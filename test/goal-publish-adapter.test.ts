@@ -589,6 +589,14 @@ test("GitHub merge classifies rejected sends while matching the expected head", 
     ],
     ["The head branch is not up to date", "publish-merge-base-moved"],
     ["Base branch policy prohibits the merge", "publish-merge-blocked"],
+    [
+      "Squash merges are not allowed on this repository",
+      "publish-merge-method-not-allowed",
+    ],
+    [
+      "Merge commits are not allowed on this repository",
+      "publish-merge-method-not-allowed",
+    ],
     ["Connection timed out", "publish-merge-failed"],
   ]) {
     response = failed("", diagnostic!);
@@ -651,4 +659,23 @@ test("GitHub Task detail detects a remote merge queue entry", async () => {
     (await provider.readPullRequest(destination, 5, options)).remoteMergeQueue,
     undefined,
   );
+});
+
+test("GitHub Task detail retries when gh does not support the merge queue field", async () => {
+  const requests: string[] = [];
+  const provider = githubGh("/checkout", {}, async (_binary, args) => {
+    const fields = args.at(-1)!;
+    requests.push(fields);
+    return fields.endsWith(",isInMergeQueue")
+      ? failed("", 'Unknown JSON field: "isInMergeQueue"')
+      : ok(JSON.stringify({ ...prJson, title: "Title", body: "" }));
+  });
+  const pr = await provider.readPullRequest(destination, 5, {
+    detectRetarget: true,
+    taskDetails: true,
+  });
+  assert.equal(pr.remoteMergeQueue, undefined);
+  assert.equal(pr.remoteMergeQueueUnknown, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], `${requests[1]},isInMergeQueue`);
 });

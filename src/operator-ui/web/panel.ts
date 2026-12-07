@@ -1701,21 +1701,14 @@ export function createInboxPanel(
           "div",
           "rowline",
           ...(pr ? [pr] : []),
-          ...("taskMerge" in item && item.taskMerge && taskId
-            ? [
-                taskMergeControls(
-                  taskId,
-                  item.taskMerge.revision,
-                  item.taskMerge.actions,
-                  channel,
-                  refresh,
-                ),
-              ]
-            : []),
           ...(openTask && goalId && taskId
             ? [
                 action(
-                  taskRef ? `Task ${taskRef} を開く` : "Task を開く",
+                  "taskMerge" in item && item.taskMerge
+                    ? "マージの確認を開く"
+                    : taskRef
+                      ? `Task ${taskRef} を開く`
+                      : "Task を開く",
                   `detail:${item.id}`,
                   () => openTask(goalId, taskId),
                   "link",
@@ -2675,6 +2668,10 @@ const publishFailures = {
   "publish-merge-head-changed": [
     "PR の先頭コミットが変わりました",
     "ホストが PR と候補の一致を確認します。",
+  ],
+  "publish-merge-method-not-allowed": [
+    "GitHub がマージ方式を拒否しました",
+    "GitHub が許可しているマージ方式を選んでください。",
   ],
   "publish-merge-pending": [
     "マージ条件を確認中",
@@ -5720,6 +5717,7 @@ function taskWaitFacts(
     "human-merge": "Operator によるマージの承認",
     "host-merge": "ホストのマージ待ち",
     "remote-checks": "GitHub のマージ条件を確認中",
+    "merge-fence": "同じベースへのマージ結果を確認中",
   };
   const date = (at: string) => new Date(at).toLocaleString();
   const event = wait.nextAutomatic;
@@ -5917,15 +5915,38 @@ export function checkApprovalControls(
   return controls.length ? group("div", "stack", card, ...controls) : card;
 }
 
+function taskMergeReviewPaths(
+  merge: NonNullable<NonNullable<TaskDetail["workflow"]>["merge"]>,
+) {
+  return group(
+    "div",
+    "stack",
+    textElement("p", "人による確認が必要なパス", "meta"),
+    textElement("pre", merge.humanReviewPaths?.join("\n") || "なし"),
+    textElement("p", "保護対象のパス", "meta"),
+    textElement("pre", merge.protectedPaths?.join("\n") || "なし"),
+  );
+}
+
 function taskMergeControls(
   id: string,
   revision: number,
-  actions: NonNullable<
-    NonNullable<NonNullable<TaskDetail["workflow"]>["merge"]>["actions"]
-  >,
+  merge: NonNullable<NonNullable<TaskDetail["workflow"]>["merge"]>,
   channel: OperatorRequest,
   refresh: () => void,
 ) {
+  const { actions, reviewDigest } = merge;
+  if (
+    !actions ||
+    !reviewDigest ||
+    !merge.humanReviewPaths ||
+    !merge.protectedPaths
+  )
+    return textElement(
+      "p",
+      "確認対象のパスを読み込めないため、マージを承認できません。",
+      "meta",
+    );
   const feedback = textElement("p", "", "meta");
   feedback.setAttribute("role", "status");
   const methods = ["squash", "merge"] as const;
@@ -5938,7 +5959,7 @@ function taskMergeControls(
         () => {
           buttons.forEach((button) => (button.disabled = true));
           void channel
-            .request("task.merge", { id, revision, method })
+            .request("task.merge", { id, revision, method, reviewDigest })
             .then(refresh, (error: unknown) => {
               feedback.textContent =
                 error instanceof Error ? error.message : "操作に失敗しました";
@@ -5947,7 +5968,13 @@ function taskMergeControls(
         },
       ),
     );
-  return group("div", "stack", group("div", "rowline", ...buttons), feedback);
+  return group(
+    "div",
+    "stack",
+    taskMergeReviewPaths(merge),
+    group("div", "rowline", ...buttons),
+    feedback,
+  );
 }
 
 function taskReviewControls(
@@ -5958,10 +5985,13 @@ function taskReviewControls(
 ) {
   const feedback = textElement("p", "", "meta");
   feedback.setAttribute("role", "status");
-  const methods = [
-    workflow.merge?.defaultMethod ?? "squash",
-    undefined,
-  ] as const;
+  const review = workflow.merge;
+  const reviewDigest =
+    review?.humanReviewPaths && review.protectedPaths
+      ? review.reviewDigest
+      : undefined;
+  const defaultMethod = review?.defaultMethod ?? "squash";
+  const methods = reviewDigest ? [defaultMethod, undefined] : [undefined];
   const buttons = methods.map((merge) =>
     action(
       merge ? "承認してマージ" : "承認のみ",
@@ -5973,7 +6003,7 @@ function taskReviewControls(
             id: task.id,
             revision: workflow.revision,
             action: "approve",
-            ...(merge && { merge }),
+            ...(merge && reviewDigest ? { merge, reviewDigest } : {}),
           })
           .then(refresh, (error: unknown) => {
             feedback.textContent =
@@ -5984,7 +6014,19 @@ function taskReviewControls(
       merge ? "btn primary" : "btn secondary",
     ),
   );
-  return group("div", "stack", group("div", "rowline", ...buttons), feedback);
+  return group(
+    "div",
+    "stack",
+    review && reviewDigest
+      ? taskMergeReviewPaths(review)
+      : textElement(
+          "p",
+          "確認対象のパスを読み込めないため、マージを承認できません。",
+          "meta",
+        ),
+    group("div", "rowline", ...buttons),
+    feedback,
+  );
 }
 
 function taskWorkflowControls(
@@ -6060,7 +6102,7 @@ function taskWorkflowControls(
             taskMergeControls(
               task.id,
               workflow.revision,
-              merge.actions,
+              merge,
               channel,
               refresh,
             );
@@ -6076,7 +6118,9 @@ function taskWorkflowControls(
         : [
             textElement(
               "p",
-              `${guide.summary} (${hold})。 ${guide.why}`,
+              hold === "merge-method-not-allowed"
+                ? `GitHub が選択したマージ方式を許可していません (${hold})。再開して、もう一方の方式を承認してください。`
+                : `${guide.summary} (${hold})。 ${guide.why}`,
               "meta",
             ),
           ];
@@ -6097,6 +6141,8 @@ function taskWorkflowControls(
         "merge-blocked",
         "merge-unconfirmed",
         "merge-rejected",
+        "merge-method-not-allowed",
+        "approval-inputs-unavailable",
         "remote-checks-failed",
         "remote-merge-queue",
       ].includes(hold) ||

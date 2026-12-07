@@ -689,11 +689,24 @@ test("preview supports both Task merge authorization paths", () => {
     const id = "task-G1-4";
     const task = methods["task.get"]({ id });
     const revision = task.workflow!.revision;
+    const reviewDigest = task.workflow!.merge!.reviewDigest!;
+    if (merge)
+      assert.throws(
+        () =>
+          methods["task.review"]({
+            id,
+            revision,
+            action: "approve",
+            merge,
+            reviewDigest: "b".repeat(64),
+          }),
+        { message: "confirmation-mismatch" },
+      );
     const approval = methods["task.review"]({
       id,
       revision,
       action: "approve",
-      ...(merge && { merge }),
+      ...(merge ? { merge, reviewDigest } : {}),
     });
     assert.equal(approval?.stage, "merge-queue");
     if (!merge) {
@@ -702,13 +715,24 @@ test("preview supports both Task merge authorization paths", () => {
       );
       assert.ok(item && "taskMerge" in item && item.taskMerge?.actions.squash);
       assert.throws(
-        () => methods["task.merge"]({ id, revision, method: "squash" }),
+        () =>
+          methods["task.merge"]({
+            id,
+            revision,
+            method: "squash",
+            reviewDigest,
+          }),
         {
           message: "invalid-transition",
         },
       );
       assert.deepEqual(
-        methods["task.merge"]({ id, revision: revision + 1, method: "squash" }),
+        methods["task.merge"]({
+          id,
+          revision: revision + 1,
+          method: "squash",
+          reviewDigest,
+        }),
         {
           queued: true,
           revision: revision + 2,

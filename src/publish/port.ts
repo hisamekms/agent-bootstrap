@@ -94,6 +94,7 @@ export interface PublishPullRequest extends PublishPrFacts {
   mergeMethod?: "squash" | "merge" | "unverified";
   baseChanged?: boolean;
   remoteMergeQueue?: boolean;
+  remoteMergeQueueUnknown?: true;
   mergedAt?: string;
   checks?: PublishChecks;
   autoMerge: AutoMerge;
@@ -121,6 +122,7 @@ export type PublishFailure =
   | "publish-merge-head-changed"
   | "publish-merge-base-moved"
   | "publish-merge-blocked"
+  | "publish-merge-method-not-allowed"
   | "publish-merge-pending"
   | "pr-retargeted"
   | "publish-close-failed"

@@ -33,10 +33,12 @@ Choose **承認してマージ** in Workplace or run
 `task-review <task> approve --merge squash` to approve the candidate and
 authorize the host to merge it. With **承認のみ** or an existing approval,
 wait for `workflow.wait.waitingFor: "human-merge"`, then use
-`task-merge <task> squash`, call `task.merge` with the current revision,
-or merge the linked PR on GitHub. Both paths support squash and merge commits.
-A host-authorized Task displays `host-merge`, or `remote-checks` with a
-deadline while GitHub is blocking the merge. Existing approvals remain valid
+`task-merge <task> squash`, call `task.merge` with the current revision and
+`reviewDigest` from `task.get`, or merge the linked PR on GitHub. API clients
+also include that digest when approving with a merge method. Both paths
+support squash and merge commits. A host-authorized Task displays
+`host-merge`. It displays `remote-checks` or `merge-fence` with a deadline
+while waiting for GitHub's merge conditions or another merge on the same base. Existing approvals remain valid
 when their evidence matches, and still require a separate merge authorization
 for the host path. Workflow v2 ignores project and Goal auto-merge settings.
 

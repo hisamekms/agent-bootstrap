@@ -258,7 +258,10 @@ export function projectInbox(
       case "task-v2-held":
       case "goal-v2-held":
         title = `${task ? `Task ${task}` : `Goal ${goalRef ?? goalId?.slice(0, 8)}`} held (${row.code})`;
-        next = `show ${taskId ?? goalId}`;
+        next =
+          row.code === "merge-method-not-allowed"
+            ? "Task を再開し、GitHub で許可されているもう一方のマージ方式を承認してください。"
+            : `show ${taskId ?? goalId}`;
         break;
       case "task-v2-review":
         title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
@@ -266,7 +269,7 @@ export function projectInbox(
         break;
       case "task-v2-merge":
         title = `Task ${task} の PR #${row.prNumber} のマージを承認してください`;
-        next = `Workplace または CLI の \`agent-bootstrap task-merge ${shellWord(task ?? "")} squash\` でホストのマージを承認できます。GitHub でのマージも可能です。`;
+        next = `Workplace で Task を開くか、CLI の \`agent-bootstrap task-merge ${shellWord(task ?? "")} <squash|merge>\` でホストのマージを承認できます。GitHub でのマージも可能です。`;
         break;
       case "execution-over-budget":
         title = `Execution ${executionId?.slice(0, 8)} exceeded its budget`;

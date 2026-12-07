@@ -781,7 +781,7 @@ function actionIntent(input: Record<string, unknown>) {
  * and answer a question using the host's status fields.
  */
 function v2TaskSummary(store: OrchestratorStore, taskId: string) {
-  const view = store.v2TaskOperatorView(taskId);
+  const view = store.v2TaskOperatorView(taskId, { includeMergeReview: false });
   if (!view) return undefined;
   const { question, wait } = view;
   return {
@@ -792,6 +792,7 @@ function v2TaskSummary(store: OrchestratorStore, taskId: string) {
         waitingFor: wait.waitingFor,
         since: wait.since,
         nextAutomatic: wait.nextAutomatic,
+        ...("deadline" in wait && wait.deadline && { deadline: wait.deadline }),
         ...("prNumber" in wait && wait.prNumber && { prNumber: wait.prNumber }),
         ...("prUrl" in wait && wait.prUrl && { prUrl: wait.prUrl }),
       },

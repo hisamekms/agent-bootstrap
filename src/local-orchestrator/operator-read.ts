@@ -525,7 +525,9 @@ export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
       item.state !== "resolved" &&
       item.subject.taskId
     ) {
-      const workflow = store.v2TaskOperatorView(item.subject.taskId);
+      const workflow = store.v2TaskOperatorView(item.subject.taskId, {
+        includeMergeReview: false,
+      });
       if (
         workflow?.merge?.actions &&
         item.id === `task-v2-merge:${workflow.taskId}:${workflow.revision}`

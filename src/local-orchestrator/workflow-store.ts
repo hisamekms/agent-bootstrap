@@ -1545,6 +1545,7 @@ export function v2MergeApproval(
      WHERE a.subject_id = ? AND a.kind = 'task.operator-action'
        AND json_extract(a.data, '$.action') = 'approve'
        AND json_extract(a.data, '$.answerer.kind') = 'human'
+       AND json_extract(a.data, '$.origin') IN ('cli', 'operator-ui')
        AND json_extract(a.data, '$.head') = ?
        AND json_extract(a.data, '$.base') = ?
        AND json_extract(a.data, '$.prNumber') = ?
@@ -1616,6 +1617,92 @@ export function v2MergeAuthorization(
     );
 }
 
+export function v2RejectedMergeMethod(
+  db: Connection,
+  taskId: string,
+  authorizationId: string,
+) {
+  return !!db
+    .query(
+      `SELECT 1 FROM events WHERE subject_id = ?
+    AND kind = 'task.publish-result' AND json_extract(data, '$.step') = 'merge'
+    AND json_extract(data, '$.authorizationId') = ?
+    AND json_extract(data, '$.reason') = 'publish-merge-method-not-allowed'`,
+    )
+    .get(taskId, authorizationId);
+}
+
+type V2MergeIntent = {
+  operationId: string;
+  destination: PublishDestination;
+  head: string;
+  base: string;
+  number: number;
+  method: TaskMergeMethod;
+};
+
+// Both the publisher and the fence use the latest result for an operation.
+// A success can arrive after an operator transition abandoned the local intent.
+const latestMergeResult = `LEFT JOIN events r ON r.rowid = (
+  SELECT max(result.rowid) FROM events result
+  WHERE result.subject_id = e.subject_id AND result.kind = 'task.publish-result'
+    AND result.rowid > e.rowid
+    AND json_extract(result.data, '$.operationId') = json_extract(e.data, '$.operationId')
+)`;
+const unresolvedMergeResult = `(r.rowid IS NULL OR json_extract(r.data, '$.accepted') = 1)`;
+
+export function v2UnresolvedMergeIntents(db: Connection, taskId: string) {
+  const rows = db
+    .query<{ data: string; at: string; acceptedAt: string | null }>(
+      `SELECT e.data, e.at, CASE WHEN json_extract(r.data, '$.accepted') = 1 THEN r.at END AS acceptedAt
+       FROM events e ${latestMergeResult}
+       WHERE e.subject_id = ? AND e.kind = 'task.publish-authorized'
+         AND json_extract(e.data, '$.step') = 'merge' AND ${unresolvedMergeResult}
+       ORDER BY e.rowid DESC`,
+    )
+    .all(taskId);
+  const intents = new Map<
+    string,
+    V2MergeIntent & { at: string; acceptedAt: string | null }
+  >();
+  for (const { data, at, acceptedAt } of rows) {
+    const { operationId, destination, head, base, number, method } = JSON.parse(
+      data,
+    ) as V2MergeIntent;
+    if (!intents.has(operationId))
+      intents.set(operationId, {
+        operationId,
+        destination,
+        head,
+        base,
+        number,
+        method,
+        at,
+        acceptedAt,
+      });
+  }
+  return [...intents.values()];
+}
+
+export function recordV2MergeResult(
+  audit: WorkflowAudit,
+  taskId: string,
+  intent: V2MergeIntent,
+  evidence: object,
+) {
+  const { operationId, destination, head, base, number, method } = intent;
+  audit.append("task.publish-result", "task", taskId, {
+    ...evidence,
+    operationId,
+    step: "merge",
+    destination,
+    head,
+    base,
+    number,
+    method,
+  });
+}
+
 export function v2BaseFenced(
   db: Connection,
   destination: PublishDestination,
@@ -1627,20 +1714,22 @@ export function v2BaseFenced(
       `SELECT 1 FROM events e
      WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
        AND json_extract(e.data, '$.destination.base') = ?2
-       AND (
-         (e.kind = 'task.publish-result'
-           AND json_extract(e.data, '$.step') IN ('merge', 'observe-merge')
-           AND json_extract(e.data, '$.mergeBase') = ?3)
-         OR (e.kind = 'task.publish-authorized'
-           AND json_extract(e.data, '$.step') = 'merge'
-           AND json_extract(e.data, '$.base') = ?3
-           AND e.subject_id IS NOT ?4
-           AND NOT EXISTS (SELECT 1 FROM events r
-             WHERE r.subject_id = e.subject_id AND r.kind = 'task.publish-result'
-               AND r.rowid > e.rowid
-               AND json_extract(r.data, '$.operationId') = json_extract(e.data, '$.operationId')
-               AND json_extract(r.data, '$.accepted') IS NOT 1))
-       )
+       AND e.kind = 'task.publish-result'
+       AND json_extract(e.data, '$.step') IN ('merge', 'observe-merge')
+       AND json_extract(e.data, '$.mergeBase') = ?3
+     UNION ALL
+     SELECT 1 FROM events e ${latestMergeResult}
+     WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+       AND json_extract(e.data, '$.destination.base') = ?2
+       AND e.kind = 'task.publish-authorized'
+       AND json_extract(e.data, '$.step') = 'merge'
+       AND json_extract(e.data, '$.base') = ?3
+       AND e.subject_id IS NOT ?4
+       AND ${unresolvedMergeResult}
+       AND (r.rowid IS NOT NULL OR EXISTS (
+         SELECT 1 FROM task_stages s WHERE s.task_id = e.subject_id
+           AND s.stage = 'merge-queue' AND s.hold_reason IS NULL
+       ))
      LIMIT 1`,
     )
     .get(destination.repository, destination.base, base, taskId ?? null);
@@ -1648,15 +1737,40 @@ export function v2BaseFenced(
 
 export function v2MergeWait(db: Connection, state: V2Task, activeOnly = true) {
   return db
-    .query<{ at: string; deadline: string }>(
-      `SELECT at, json_extract(data, '$.deadline') AS deadline FROM events e
+    .query<{ at: string; deadline: string; reason: string }>(
+      `SELECT at, json_extract(data, '$.deadline') AS deadline,
+        json_extract(data, '$.reason') AS reason FROM events e
       WHERE subject_id = ? AND kind = 'task.merge-wait'
         AND json_extract(data, '$.revision') = ?
         AND (? = 0 OR NOT EXISTS (SELECT 1 FROM events p WHERE p.subject_id = e.subject_id
-          AND p.kind = 'task.merge-precheck' AND p.rowid > e.rowid))
+          AND p.kind = 'task.merge-precheck' AND p.rowid > e.rowid
+          AND json_extract(p.data, '$.matched') = 1))
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.revision, Number(activeOnly));
+}
+
+export function recordV2FailedMergePrecheck(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  reason: string,
+) {
+  const recorded = db
+    .query(
+      `SELECT 1 FROM events WHERE subject_id = ?
+    AND kind = 'task.merge-precheck'
+    AND json_extract(data, '$.revision') = ?
+    AND json_extract(data, '$.reason') = ?
+    AND json_extract(data, '$.matched') = 0`,
+    )
+    .get(state.taskId, state.revision, reason);
+  if (!recorded)
+    audit.append("task.merge-precheck", "task", state.taskId, {
+      revision: state.revision,
+      matched: false,
+      reason,
+    });
 }
 
 export function v2MergePrecheck(db: Connection, taskId: string) {
@@ -1665,7 +1779,7 @@ export function v2MergePrecheck(db: Connection, taskId: string) {
       at: string;
       matched: number;
       reason: string | null;
-      remoteEnforcement: BaseEnforcement;
+      remoteEnforcement: BaseEnforcement | null;
     }>(
       `SELECT at, json_extract(data, '$.matched') AS matched,
         json_extract(data, '$.reason') AS reason,
@@ -1930,6 +2044,26 @@ export function transitionV2Task(
     revision: revision + 1,
     updatedAt: audit.at,
   };
+  if (
+    current.stage === "merge-queue" &&
+    (holdReason !== current.holdReason ||
+      stage !== current.stage ||
+      baseMainCommit !== current.baseMainCommit ||
+      candidateCommit !== current.candidateCommit ||
+      journalAttempt !== current.journalAttempt ||
+      checkDigest !== current.checkDigest ||
+      prNumber !== current.prNumber)
+  ) {
+    for (const intent of v2UnresolvedMergeIntents(db, taskId)) {
+      // GitHub may still complete an accepted request. Only a terminal PR
+      // observation can resolve that intent and release its fence.
+      if (!intent.acceptedAt)
+        recordV2MergeResult(audit, taskId, intent, {
+          state: "abandoned",
+          reason,
+        });
+    }
+  }
   auditStage(
     audit,
     current.stage,

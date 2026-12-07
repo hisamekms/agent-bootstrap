@@ -521,13 +521,19 @@ export interface Methods extends GoalPublishMethods {
     >;
   };
   "task.merge": {
-    params: { id: string; revision: number; method: "squash" | "merge" };
+    params: {
+      id: string;
+      revision: number;
+      method: "squash" | "merge";
+      reviewDigest: string;
+    };
     result: ReturnType<OrchestratorStore["operatorV2TaskMerge"]>;
   };
   "task.review": {
     params: { id: string; revision: number } & (
       | { action: "revise"; note: string }
-      | { action: "approve"; merge?: "squash" | "merge" }
+      | { action: "approve"; merge?: never; reviewDigest?: never }
+      | { action: "approve"; merge: "squash" | "merge"; reviewDigest: string }
       | {
           action:
             | "withdraw"
@@ -1730,7 +1736,9 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           ((value.workflow.merge === undefined ||
             validTaskMerge(value.workflow.merge)) &&
             (!record(value.workflow.wait) ||
-              value.workflow.wait.waitingFor !== "remote-checks" ||
+              !["remote-checks", "merge-fence"].includes(
+                String(value.workflow.wait.waitingFor),
+              ) ||
               timelineTime(value.workflow.wait.deadline))))
       );
     case "task.list":

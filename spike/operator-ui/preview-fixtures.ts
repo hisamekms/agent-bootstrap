@@ -1163,7 +1163,13 @@ export function createPreviewMethods(
       prNumber: 19,
       prUrl: "https://github.com/example/workplace/pull/19",
     },
-    merge: { authorized: false, defaultMethod: "squash" },
+    merge: {
+      authorized: false,
+      defaultMethod: "squash",
+      reviewDigest: "a".repeat(64),
+      humanReviewPaths: ["src/config.ts"],
+      protectedPaths: ["AGENTS.md"],
+    },
   };
   const mergedUnboundTask = task(
     main,
@@ -2932,7 +2938,12 @@ export function createPreviewMethods(
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
     "task.merge": (params) => {
-      const input = fields(params, ["id", "revision", "method"]);
+      const input = fields(params, [
+        "id",
+        "revision",
+        "method",
+        "reviewDigest",
+      ]);
       const id = identifier(input.id);
       const revision = integer(input.revision, 0, Number.MAX_SAFE_INTEGER);
       if (input.method === "rebase")
@@ -2947,7 +2958,17 @@ export function createPreviewMethods(
         current.holdReason
       )
         throw new PreviewError("invalid-transition");
-      if (current.merge?.authorized) return { queued: true, revision };
+      if (
+        typeof input.reviewDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(input.reviewDigest)
+      )
+        throw new PreviewError("invalid-params");
+      if (input.reviewDigest !== current.merge?.reviewDigest)
+        throw new PreviewError("confirmation-mismatch");
+      if (current.merge.authorized && current.merge.method === method)
+        return { queued: true, revision };
+      if (current.merge.authorized && !current.merge.actions?.[method])
+        throw new PreviewError("merge-in-flight");
       if (!current.merge?.actions?.[method])
         throw new PreviewError("invalid-transition");
       const updatedAt = new Date().toISOString();
@@ -2955,12 +2976,7 @@ export function createPreviewMethods(
         ...current,
         updatedAt,
         revision: revision + 1,
-        merge: {
-          authorized: true,
-          trigger: "human",
-          method,
-          defaultMethod: current.merge.defaultMethod,
-        },
+        merge: { ...current.merge, authorized: true, trigger: "human", method },
         wait: {
           ...current.wait,
           waitingFor: "host-merge",
@@ -2979,6 +2995,7 @@ export function createPreviewMethods(
         "action",
         "note",
         "merge",
+        "reviewDigest",
       ]);
       const id = identifier(input.id);
       const revision = integer(input.revision, 0, Number.MAX_SAFE_INTEGER);
@@ -2998,6 +3015,13 @@ export function createPreviewMethods(
         input.merge === undefined
           ? undefined
           : oneOf(input.merge, ["squash", "merge"] as const);
+      if (
+        merge
+          ? typeof input.reviewDigest !== "string" ||
+            !/^[a-f0-9]{64}$/.test(input.reviewDigest)
+          : input.reviewDigest !== undefined
+      )
+        throw new PreviewError("invalid-params");
       if (action === "revise") {
         try {
           if (!validateRetryNote(input.note))
@@ -3033,14 +3057,15 @@ export function createPreviewMethods(
       };
       if (action === "approve") {
         next.stage = "merge-queue";
-        const defaultMethod = current.merge?.defaultMethod ?? "squash";
-        next.merge = merge
-          ? { authorized: true, trigger: "human", method: merge, defaultMethod }
-          : {
-              authorized: false,
-              actions: { squash: true, merge: true },
-              defaultMethod,
-            };
+        if (merge && input.reviewDigest !== current.merge?.reviewDigest)
+          throw new PreviewError("confirmation-mismatch");
+        next.merge = {
+          ...current.merge,
+          defaultMethod: current.merge?.defaultMethod ?? "squash",
+          authorized: !!merge,
+          actions: { squash: true, merge: true },
+          ...(merge && { trigger: "human", method: merge }),
+        };
         next.wait = {
           ...current.wait,
           waitingFor: merge ? "host-merge" : "human-merge",

@@ -1067,14 +1067,17 @@ export function taskMergeAction(
   try {
     if (channel !== "cli" && channel !== "operator-ui")
       return failure("approval-forbidden");
-    const { id, revision, method, reviewDigest } = fields(
-      params,
-      channel === "cli"
-        ? ["id", "revision", "method", "reviewDigest"]
-        : ["id", "revision", "method"],
-    );
+    const { id, revision, method, reviewDigest } = fields(params, [
+      "id",
+      "revision",
+      "method",
+      "reviewDigest",
+    ]);
     if (method === "rebase") return failure("merge-method-unsupported");
-    if (channel === "cli" && typeof reviewDigest !== "string")
+    if (
+      typeof reviewDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(reviewDigest)
+    )
       throw new ContractError();
     return {
       result: store.operatorV2TaskMerge(
@@ -1082,7 +1085,7 @@ export function taskMergeAction(
         integer(revision, 0, Number.MAX_SAFE_INTEGER),
         oneOf(method, ["squash", "merge"] as const),
         channel,
-        typeof reviewDigest === "string" ? reviewDigest : undefined,
+        reviewDigest,
       ),
     };
   } catch (error) {
@@ -1102,12 +1105,14 @@ export async function taskReviewAction(
   try {
     if (channel !== "cli" && channel !== "operator-ui")
       return failure("approval-forbidden");
-    const { id, action, note, revision, merge, reviewDigest } = fields(
-      params,
-      channel === "cli"
-        ? ["id", "action", "note", "revision", "merge", "reviewDigest"]
-        : ["id", "action", "note", "revision", "merge"],
-    );
+    const { id, action, note, revision, merge, reviewDigest } = fields(params, [
+      "id",
+      "action",
+      "note",
+      "revision",
+      "merge",
+      "reviewDigest",
+    ]);
     const choice = oneOf(action, [
       "approve",
       "revise",
@@ -1125,7 +1130,12 @@ export async function taskReviewAction(
       merge === undefined
         ? undefined
         : oneOf(merge, ["squash", "merge"] as const);
-    if (mergeMethod && channel === "cli" && typeof reviewDigest !== "string")
+    if (
+      mergeMethod
+        ? typeof reviewDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(reviewDigest)
+        : reviewDigest !== undefined
+    )
       throw new ContractError();
     const instruction =
       choice === "revise" ? validateRetryNote(note) : undefined;

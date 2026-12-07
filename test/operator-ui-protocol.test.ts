@@ -1476,6 +1476,7 @@ test("Task merge protocol validates authorization receipts and inbox actions", (
       authorized: true,
       trigger: "human",
       method: "squash",
+      reviewDigest: "a".repeat(64),
       lastPrecheck: { at, matched: true },
       remoteEnforcement: "strict",
     },
@@ -1493,6 +1494,33 @@ test("Task merge protocol validates authorization receipts and inbox actions", (
     validTaskChanges("task.get", {
       ...task,
       workflow: { ...workflow, wait: { waitingFor: "remote-checks" } },
+    }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: {
+        ...workflow,
+        wait: { waitingFor: "merge-fence", deadline: at },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: { ...workflow, wait: { waitingFor: "merge-fence" } },
+    }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: {
+        ...workflow,
+        merge: { ...workflow.merge, reviewDigest: "invalid" },
+      },
     }),
     false,
   );

@@ -1052,13 +1052,14 @@ the PR and review the changes. To approve the revision and authorize the host
 to merge it, choose **承認してマージ** in Workplace or run
 `agent-bootstrap task-review <ref> approve --merge squash`. Use `merge` in
 place of `squash` to request a merge commit. API clients send `task.review`
-with `action: "approve"` and the chosen `merge` method.
+with `action: "approve"`, the chosen `merge` method, and the `reviewDigest`
+from `task.get`.
 
 Use **承認のみ** or `agent-bootstrap task-review <ref> approve` to approve
 without authorizing the host to merge. Wait for `human-merge` and use
 `agent-bootstrap task-merge <ref> squash` or `task.merge` with the current
-revision and chosen method. The CLI shows the matched human-review and
-protected paths before asking for confirmation. The same inbox item links to
+revision, chosen method, and `reviewDigest` from `task.get`. Workplace and
+the CLI display the matched human-review and protected paths before confirmation. The same inbox item links to
 GitHub if you prefer to merge directly there. Keep the reviewed head
 unchanged and confirm the base is current before merging on GitHub. To
 request changes from the review stage, use
@@ -1067,10 +1068,13 @@ request changes from the review stage, use
 If main moves, the host rebases the candidate and repeats verification and
 both reviews. A change to Check or review evidence also invalidates approval
 and restarts the relevant stage. A host-authorized Task shows `host-merge`
-or `remote-checks` with a deadline while GitHub blocks it. After investigating
-a merge hold, use `task-resume <ref>` to check the conditions again. The host
-reconciles a merge already in progress before it considers sending another
-request.
+or `remote-checks` with a deadline while GitHub blocks it. A sibling awaiting
+the outcome of another merge on the same base shows `merge-fence` with a
+deadline. After investigating a merge hold, use `task-resume <ref>` for a
+fresh retry window. If GitHub refuses the merge method, resume and authorize
+the other method. An accepted request can still complete on GitHub after
+`merge-unconfirmed`, so it continues to fence that base until the host
+observes the merge or the PR closes.
 
 After verifying the merge, Workplace marks the Task `done`. The Goal stays
 active while the Planner replans after the batch is terminal.
@@ -1088,9 +1092,9 @@ upgraded.
 
 Sibling PRs in a batch are checked against their own base. The host sends
 one merge request per base branch per cycle and waits for a fresh main after
-a sibling merge. Enable GitHub's **Require branches to be up to date before
-merging** setting to enforce freshness if main advances between the host
-check and the merge. Task and recovery budgets are spent per Task, so total
+a sibling merge. Until PR 7b, a direct GitHub merge in the same cycle as a
+host merge relies on GitHub to enforce base freshness. Enable GitHub's
+**Require branches to be up to date before merging** setting to enforce it. Task and recovery budgets are spent per Task, so total
 Goal spend can grow with `goalConcurrency`.
 
 Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's

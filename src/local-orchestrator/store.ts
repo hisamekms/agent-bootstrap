@@ -46,6 +46,7 @@ import {
 } from "./goal-planning-store.ts";
 import type { PlannerAnswer } from "./planner-answer.ts";
 import {
+  CandidateCheckDeclarationError,
   pinnedCheckConfiguration,
   type CheckConfiguration,
 } from "./check-approval.ts";
@@ -86,6 +87,8 @@ import {
   v2MergeTuple,
   v2MergeWait,
   v2MergePrecheck,
+  v2RejectedMergeMethod,
+  v2UnresolvedMergeIntents,
   v2PublishReady,
   workflowSchema,
   type V2TaskChange,
@@ -411,6 +414,8 @@ export type StoreErrorCode =
   | "invalid-params"
   | "invalid-transition"
   | "merge-method-unsupported"
+  | "merge-in-flight"
+  | "approval-inputs-unavailable"
   | "replacement-requires-human"
   | "task-retry-limit"
   | "task-retry-changed"
@@ -2554,13 +2559,14 @@ export class OrchestratorStore {
   }
 
   v2MergeVersions(state: V2Task) {
-    const reviewRulesVersion = this.#v2ReviewRulesVersion(state.goalId);
-    const configuration = this.#v2CheckConfiguration;
-    if (configuration && state.baseMainCommit && state.candidateCommit) {
-      const evidence = this.workflowRead((db) =>
-        v2CheckGateEvidence(db, state),
-      );
-      try {
+    let reviewRulesVersion = "";
+    try {
+      reviewRulesVersion = this.#v2ReviewRulesVersion(state.goalId);
+      const configuration = this.#v2CheckConfiguration;
+      if (configuration && state.baseMainCommit && state.candidateCommit) {
+        const evidence = this.workflowRead((db) =>
+          v2CheckGateEvidence(db, state),
+        );
         const current = this.v2PinnedCheckConfiguration(state)!;
         if (
           evidence ||
@@ -2576,22 +2582,27 @@ export class OrchestratorStore {
           // The legacy verification suite is not used by configured Checks.
           return { checkVersion, reviewRulesVersion };
         }
-      } catch {
-        return { checkVersion: null, reviewRulesVersion };
       }
+      const legacy = this.#readV2CheckVersions?.() ?? { checkVersion: null };
+      const checkedUnder = this.workflowRead((db) =>
+        v2LegacyVerificationReviewRules(db, state),
+      );
+      return {
+        ...legacy,
+        ...(checkedUnder &&
+          checkedUnder !== reviewRulesVersion && { checkVersion: null }),
+        reviewRulesVersion,
+      };
+    } catch (error) {
+      // A parsed but invalid candidate declaration is evidence of a change.
+      if (error instanceof CandidateCheckDeclarationError)
+        return { checkVersion: null, reviewRulesVersion };
+      return {
+        checkVersion: null,
+        reviewRulesVersion,
+        inputsUnavailable: true,
+      };
     }
-    const legacy = this.#readV2CheckVersions?.() ?? { checkVersion: null };
-    const checkedUnder = this.workflowRead((db) =>
-      v2LegacyVerificationReviewRules(db, state),
-    );
-    return {
-      ...legacy,
-      ...(checkedUnder &&
-        checkedUnder !== reviewRulesVersion && {
-          checkVersion: null,
-        }),
-      reviewRulesVersion,
-    };
   }
 
   #v2ReviewRulesVersion(goalId: string) {
@@ -2657,7 +2668,7 @@ export class OrchestratorStore {
     );
   }
 
-  v2TaskOperatorView(taskId: string) {
+  v2TaskOperatorView(taskId: string, { includeMergeReview = true } = {}) {
     return this.workflowRead((db) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
       if (!state || goalWorkflow(db, state.goalId) !== "v2") return null;
@@ -2675,13 +2686,17 @@ export class OrchestratorStore {
       const authorization =
         mergeVersions &&
         v2MergeAuthorization(db, state, mergeVersions, approval);
+      const rejectedMethod =
+        authorization &&
+        v2RejectedMergeMethod(db, state.taskId, authorization.id);
+      const hostAuthorized = authorization && !rejectedMethod;
       const remoteWait =
-        authorization && !state.holdReason && v2MergeWait(db, state);
+        hostAuthorized && !state.holdReason && v2MergeWait(db, state);
       const mergeReady = approval?.ready === 1 && !state.holdReason;
       const humanWait =
         state.stage === "human-review"
           ? this.#v2HumanWait(db, state)
-          : mergeReady && !authorization
+          : mergeReady && !hostAuthorized
             ? "human-merge"
             : undefined;
       const prUrl = mergeReady
@@ -2697,13 +2712,19 @@ export class OrchestratorStore {
                 trigger: "human" as const,
                 method: authorization.method,
               }),
-              ...(humanWait === "human-merge" && {
-                actions: { squash: true as const, merge: true as const },
-              }),
+              ...(mergeReady &&
+                !v2UnresolvedMergeIntents(db, state.taskId).length && {
+                  actions: rejectedMethod
+                    ? authorization.method === "squash"
+                      ? { merge: true as const }
+                      : { squash: true as const }
+                    : { squash: true as const, merge: true as const },
+                }),
               defaultMethod: this.#v2DefaultMergeMethod(state.goalId),
-              ...((humanWait === "human-review" ||
-                humanWait === "human-merge" ||
-                (authorization && !state.holdReason)) &&
+              ...(includeMergeReview &&
+                (humanWait === "human-review" ||
+                  humanWait === "human-merge" ||
+                  (authorization && !state.holdReason)) &&
                 this.#v2MergeReview(state, true)),
               ...(precheck && {
                 lastPrecheck: {
@@ -2711,7 +2732,9 @@ export class OrchestratorStore {
                   matched: !!precheck.matched,
                   ...(precheck.reason && { reason: precheck.reason }),
                 },
-                remoteEnforcement: precheck.remoteEnforcement,
+                ...(precheck.remoteEnforcement && {
+                  remoteEnforcement: precheck.remoteEnforcement,
+                }),
               }),
             }
           : null;
@@ -2774,8 +2797,10 @@ export class OrchestratorStore {
                         ? "publisher"
                         : (holdReason ??
                           (remoteWait
-                            ? "remote-checks"
-                            : authorization
+                            ? remoteWait.reason === "merge-fence"
+                              ? "merge-fence"
+                              : "remote-checks"
+                            : hostAuthorized
                               ? "host-merge"
                               : humanWait) ??
                           "merge-queue"),
@@ -2790,7 +2815,7 @@ export class OrchestratorStore {
                   : "planner-turn"
                 : publish
                   ? "publish-task-pr"
-                  : !holdReason && authorization
+                  : !holdReason && hostAuthorized
                     ? "host-merge"
                     : stage === "merge-queue" && !holdReason && !mergeReady
                       ? "merge-queue-check"
@@ -2853,9 +2878,11 @@ export class OrchestratorStore {
     if (state.stage === "merge-queue") {
       const versions = this.v2MergeVersions(state);
       const approval = v2MergeApproval(db, state, versions);
+      const authorization = v2MergeAuthorization(db, state, versions, approval);
       if (
         approval?.ready === 1 &&
-        !v2MergeAuthorization(db, state, versions, approval)
+        (!authorization ||
+          v2RejectedMergeMethod(db, state.taskId, authorization.id))
       )
         return "human-merge";
     }
@@ -2885,6 +2912,7 @@ export class OrchestratorStore {
              AND kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
            ORDER BY rowid DESC LIMIT 1
          ) AND json_extract(a.data, '$.answerer.kind') = 'human'
+           AND json_extract(a.data, '$.origin') IN ('cli', 'operator-ui')
            AND json_extract(a.data, '$.head') = ?2
            AND json_extract(a.data, '$.base') = ?3
            AND json_extract(a.data, '$.prNumber') = ?4
@@ -3084,7 +3112,6 @@ export class OrchestratorStore {
         !state ||
         state.revision !== revision ||
         state.stage !== "merge-queue" ||
-        state.holdReason ||
         this.#hostCheckJob() ||
         this.#goal(state.goalId)?.status !== "active"
       )
@@ -3092,8 +3119,22 @@ export class OrchestratorStore {
       const versions = this.v2MergeVersions(state);
       const approval = v2MergeApproval(db, state, versions);
       if (!approval) throw new OrchestratorStoreError("invalid-transition");
-      if (v2MergeAuthorization(db, state, versions, approval))
+      const authorization = v2MergeAuthorization(db, state, versions, approval);
+      if (
+        authorization?.method !== method &&
+        v2UnresolvedMergeIntents(db, state.taskId).length
+      )
+        throw new OrchestratorStoreError("merge-in-flight");
+      if (state.holdReason)
+        throw new OrchestratorStoreError("invalid-transition");
+      if (authorization?.method === method) {
+        if (
+          reviewDigest !== undefined &&
+          reviewDigest !== this.#v2MergeReview(state)!.reviewDigest
+        )
+          throw new OrchestratorStoreError("confirmation-mismatch");
         return { queued: true as const, revision: state.revision };
+      }
       this.#recordV2MergeAuthorization(
         audit,
         state,
@@ -3351,6 +3392,13 @@ export class OrchestratorStore {
       )
         return null;
       const versions = this.v2MergeVersions(state);
+      if (versions.inputsUnavailable) {
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason: "approval-inputs-unavailable",
+          holdReason: "approval-inputs-unavailable",
+        });
+      }
       if (v2MergeApproval(db, state, versions)) return null;
       return this.#restartV2MergeReview(
         db,
@@ -3369,6 +3417,8 @@ export class OrchestratorStore {
     versions: ReturnType<OrchestratorStore["v2MergeVersions"]>,
     reason: "approval-invalidated" | "operator-resume",
   ) {
+    if (versions.inputsUnavailable)
+      throw new OrchestratorStoreError("approval-inputs-unavailable");
     const { taskId, revision } = state;
     const approved = db
       .query<{ data: string }>(
@@ -3439,6 +3489,29 @@ export class OrchestratorStore {
         this.v2MergeVersions(current),
         "operator-resume",
       );
+    if (
+      stage === "merge-queue" &&
+      current.holdReason === "merge-method-not-allowed"
+    ) {
+      const resumed = transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "operator-resume",
+        holdReason: null,
+      })!;
+      const approval = v2MergeApproval(
+        db,
+        resumed,
+        this.v2MergeVersions(resumed),
+      );
+      if (approval?.ready)
+        audit.append("task.merge-ready", "task", taskId, {
+          approvalId: approval.id,
+          number: resumed.prNumber,
+          head: resumed.candidateCommit,
+          base: resumed.baseMainCommit,
+        });
+      return resumed;
+    }
     const wait = v2RecoveryWait(db, current);
     if (wait) {
       const now = Date.parse(audit.at);

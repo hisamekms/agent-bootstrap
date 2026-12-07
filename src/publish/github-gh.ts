@@ -732,21 +732,28 @@ export function githubGh(
     },
     async readPullRequest(destination, number, options) {
       const details = options?.taskDetails;
-      const raw = json(
-        output(
-          await gh([
-            "pr",
-            "view",
-            String(number),
-            ...repo(destination),
-            "--json",
-            details
-              ? `${prFields},title,body,mergeCommit,mergedAt,isInMergeQueue`
-              : prFields,
-          ]),
-          "publish-pr-failed",
-        ),
+      const detailFields = `${prFields},title,body,mergeCommit,mergedAt`;
+      const view = (fields: string) =>
+        gh([
+          "pr",
+          "view",
+          String(number),
+          ...repo(destination),
+          "--json",
+          fields,
+        ]);
+      let result = await view(
+        details ? `${detailFields},isInMergeQueue` : prFields,
       );
+      if (
+        details &&
+        !result.ok &&
+        /unknown (?:json )?field:?\s*["'`]?isInMergeQueue\b/i.test(
+          result.diagnostic,
+        )
+      )
+        result = await view(detailFields);
+      const raw = json(output(result, "publish-pr-failed"));
       const pr = await pullRequest(raw, destination, scan, options);
       if (pr.number !== number) throw new PublishError("publish-pr-failed");
       if (!details) return pr;
@@ -760,8 +767,11 @@ export function githubGh(
       if (typeof row.title !== "string" || typeof row.body !== "string")
         throw new PublishError("publish-pr-failed");
       pr.contentDigest = pullRequestContentDigest(row.title, row.body);
-      if (pr.state === "open" && row.isInMergeQueue === true)
-        pr.remoteMergeQueue = true;
+      if (pr.state === "open") {
+        if (row.isInMergeQueue === true) pr.remoteMergeQueue = true;
+        if (typeof row.isInMergeQueue !== "boolean")
+          pr.remoteMergeQueueUnknown = true;
+      }
       if (pr.state === "merged") {
         const commit = row.mergeCommit?.oid;
         if (typeof commit !== "string" || !headPattern.test(commit))
@@ -921,6 +931,12 @@ export function githubGh(
       ]);
       if (result.ok) return;
       const diagnostic = result.diagnostic ?? "";
+      if (
+        /(?:squash merges?|merge commits?|rebase merges?|merge method).*(?:not allowed|not enabled|disabled|not supported)|(?:does not allow|does not support) (?:squash|merge commits?|rebase)/i.test(
+          diagnostic,
+        )
+      )
+        throw new PublishError("publish-merge-method-not-allowed");
       if (
         /head (?:sha|commit|ref|branch).*(?:does not match|changed|modified|doesn.t match)|expected head (?:sha|commit)/i.test(
           diagnostic,

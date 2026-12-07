@@ -24,6 +24,7 @@ const cases: readonly [StopInput, string][] = [
   [{ code: "merge-blocked" }, "human-only"],
   [{ code: "merge-unconfirmed" }, "human-only"],
   [{ code: "merge-rejected" }, "human-only"],
+  [{ code: "merge-method-not-allowed" }, "human-only"],
   [{ code: "remote-checks-failed" }, "human-only"],
   [{ code: "remote-merge-queue" }, "human-only"],
   [{ code: "rate-limited", deadlineMs: 200 }, "human-only"],

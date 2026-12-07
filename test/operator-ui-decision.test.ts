@@ -6631,7 +6631,7 @@ test("Workplace offers approve-with-merge using the displayed default method and
   const task = methods["task.get"]({ id: "task-G1-4" });
   const workflow = {
     ...task.workflow!,
-    merge: { authorized: false, defaultMethod: "merge" as const },
+    merge: { ...task.workflow!.merge!, defaultMethod: "merge" as const },
   };
   const requests: unknown[] = [];
   for (const choice of ["merge", "only"]) {
@@ -6647,6 +6647,8 @@ test("Workplace offers approve-with-merge using the displayed default method and
     ) as unknown as TestElement;
     assert.match(controls.visibleText, /承認してマージ/);
     assert.match(controls.visibleText, /承認のみ/);
+    assert.match(controls.visibleText, /src\/config.ts/);
+    assert.match(controls.visibleText, /AGENTS.md/);
     click(`task-approve:${task.id}:${choice}`, controls);
     await settle();
   }
@@ -6656,7 +6658,14 @@ test("Workplace offers approve-with-merge using the displayed default method and
     action: "approve",
   };
   assert.deepEqual(requests, [
-    ["task.review", { ...approval, merge: "merge" }],
+    [
+      "task.review",
+      {
+        ...approval,
+        merge: "merge",
+        reviewDigest: workflow.merge.reviewDigest,
+      },
+    ],
     ["task.review", approval],
   ]);
 });
@@ -6682,6 +6691,9 @@ test("Workplace shows the human merge wait with a link to the approved Task PR",
           authorized: false,
           defaultMethod: "squash",
           actions: { squash: true, merge: true },
+          reviewDigest: "a".repeat(64),
+          humanReviewPaths: ["docs/decision.md"],
+          protectedPaths: ["AGENTS.md"],
         },
         wait: {
           waitingFor: "human-merge",
@@ -6702,6 +6714,8 @@ test("Workplace shows the human merge wait with a link to the approved Task PR",
     () => {},
   ) as unknown as TestElement;
   assert.match(controls.visibleText, /Operator によるマージの承認/);
+  assert.match(controls.visibleText, /docs\/decision.md/);
+  assert.match(controls.visibleText, /AGENTS.md/);
   assert.equal(controls.querySelector("a")?.attributes.get("href"), prUrl);
   assert.equal(controls.querySelector("a")?.textContent, "PR #17");
   assert.doesNotMatch(controls.visibleText, /マージ待ちを確認/);
@@ -6710,7 +6724,12 @@ test("Workplace shows the human merge wait with a link to the approved Task PR",
   assert.deepEqual(requests, [
     [
       "task.merge",
-      { id: task.id, revision: task.workflow!.revision, method: "merge" },
+      {
+        id: task.id,
+        revision: task.workflow!.revision,
+        method: "merge",
+        reviewDigest: "a".repeat(64),
+      },
     ],
   ]);
 });
