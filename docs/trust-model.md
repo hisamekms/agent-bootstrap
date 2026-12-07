@@ -244,17 +244,23 @@ delivery.
 ## v2 Executor WorkSession
 
 The host binds a bounded transcript to the Task's Executor using an
-owner identifier and a private snapshot. It screens the transcript on
+private snapshot keyed by the owner and bound to the delivery mode and
+secret-file variable. It screens the transcript on
 capture and restore and audits each decision before saving or launching.
 Revision feedback is bound to the checked or reviewed candidate and
 screened before persistence and delivery. For secret-file Executors, the
-guest transcript lives in memory-backed storage. The trusted host compares
-both capture and restore bytes against the value for that delivery, including
-common encodings, before those bytes can cross the WorkSession boundary.
-The exact screen uses memory only. A match or an incomplete secret-file
-transcript screen holds the Task as `credential-leak`. Other incomplete
-screens hold it as `scan-incomplete`. Research receives a new endpoint each
-invocation, independent of the transcript.
+guest transcript lives in memory-backed storage. The host checks the current
+delivery value on capture and restore. The WorkSession screen checks raw bytes and their 16-byte windows,
+standard and URL-safe base64 at all three byte alignments (including after
+removing whitespace and JSON `\n` and `\r` escapes), case-insensitive hex,
+and percent-encoded bytes with or without form-style `+` for spaces.
+It also checks the UTF-8 value, 16-byte windows, base64, and hex after up to
+two passes of JSON unescaping. These in-memory comparisons are best effort
+against adversarial encodings.
+A match or an incomplete secret-file transcript screen holds the Task as
+`credential-leak`. Other incomplete screens hold it as `scan-incomplete`.
+Research receives a new endpoint each invocation, independent of the
+transcript.
 An Operator resume from either implement-stage hold authorizes discarding
 the stored conversation before a fresh launch. An interim Git checkpoint
 stays under the private repository's checkpoint refs. The bounded progress note resumes only

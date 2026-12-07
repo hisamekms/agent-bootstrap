@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
 import { claudeSessionRoot, guestWorkSession } from "./work-session-guest.ts";
+import { createWorkSessionState } from "./work-session-state.ts";
 import type { WorkSessionLaunch } from "./work-session-state.ts";
 import {
   conciergeObserverReport,
@@ -451,7 +452,7 @@ function secretFileSetup(
     ${worker ? `chown -hR agent:agent ${cwd}` : `chmod -R a+rX ${cwd}`}
     ${secretDirectoryVariables}
     mkdir -p "$claude_home" "$claude_config" "$claude_tmp"
-    ${worker ? `mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64m tmpfs "$claude_config"` : ""}
+    ${worker ? `mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=256m tmpfs "$claude_config"` : ""}
     chmod 755 /home/agent /home/agent/run
     chown agent:agent "$claude_home" "$claude_config" "$claude_tmp"
     ${
@@ -764,8 +765,51 @@ Revision feedback for this attempt is in ${REVIEW_NOTES_GUEST_PATH}. Read it and
 export function secretFileLauncherTemplate(
   commitMessageRequired = false,
   scopeRequest = false,
+  research = false,
 ) {
+  const sessionId = "00000000-0000-0000-0000-000000000000";
+  const workSessionId = "secret-work-session-template";
+  const secretVariable = "FIXTURE_TOKEN";
+  const auth = { mode: "secret-file", variable: secretVariable } as const;
+  const worker = {
+    role: "Worker",
+    model: "fixture",
+    prompt: "Fixture",
+    maxTurns: 2,
+    timeoutMs: 1000,
+    shell: true,
+    ...(scopeRequest && { scopeRequest: true as const }),
+    ...(commitMessageRequired && { commitMessageRequired: true as const }),
+  } as const;
+  const resume = createWorkSessionState({
+    workSessionId,
+    harness: "claude",
+    sessionId,
+    secretVariable,
+    path: `projects/-workspace/${sessionId}.jsonl`,
+    bytes: new Uint8Array(),
+  });
+  const launches = [
+    { ...worker, workSession: { workSessionId } },
+    { ...worker, workSession: { workSessionId, resume } },
+    { ...worker, workSession: { workSessionId }, secretFileProbe: true },
+    {
+      ...worker,
+      baseUrl: "https://fixture.example",
+      workSession: { workSessionId, resume },
+    },
+  ] as const;
   return [
+    ...launches.map((task) => {
+      const command = buildClaudeCodeCommand(
+        task,
+        auth,
+        "alpine",
+        research,
+        sessionId,
+      );
+      return [command.argv, command.workSession?.capture];
+    }),
     secretFileSetup("/workspace", true),
     secretFileSetup("/review", false),
     secretFileSetup("/review", false, true),
@@ -907,12 +951,15 @@ ${workerScopeRequestInstruction}'`
           : promptAssignment;
   const worker = task.role === "Worker";
   const requestedSession =
-    task.workSession && worker && !task.secretFileProbe
+    task.workSession &&
+    worker &&
+    (!task.secretFileProbe || !task.workSession.resume)
       ? guestWorkSession(
           "claude",
           task.workSession,
           secretFile ? SECRET_TOOL_DIRS.config : claudeSessionRoot,
           freshSessionId,
+          secretFile ? auth.variable : undefined,
         )
       : undefined;
   const session =
@@ -967,8 +1014,8 @@ $(cat /review/operator-instruction.txt)"
   // The secret-file Worker passes the fixed bootstrap after its other
   // arguments so the launcher and bootstrap fit within the per-argument limit.
   const bootstrap = placeholderCleanup
-    ? `    umask 077
-    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"
+    ? `    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"
+    umask 077
     ${secretDirectoryVariables}`
     : `${guestSetup}    test ! -e /root/.claude`;
   const workerBootstrap = `${guestSetup}
@@ -1086,6 +1133,10 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
     fi
     ${output}
   `;
+  const researchCommand =
+    canResearch && !research
+      ? buildClaudeCodeCommand(task, auth, guest, true, freshSessionId)
+      : undefined;
   return {
     argv: [
       "/bin/sh",
@@ -1109,16 +1160,10 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
             : "session-state-missing",
       }),
     claudeMaxTurns: maxTurns,
-    ...(canResearch &&
-      !research && {
-        researchArgv: buildClaudeCodeCommand(
-          task,
-          auth,
-          guest,
-          true,
-          freshSessionId,
-        ).argv,
-      }),
+    ...(researchCommand && {
+      researchArgv: researchCommand.argv,
+      ...(researchCommand.workSession && { researchWorkSession: true }),
+    }),
     ...(secretFile ? { claudeSecretVariable: auth.variable } : {}),
     ...(task.shell ? { claudeShell: true } : {}),
     ...(task.secretFileProbe ? { secretFileProbe: true } : {}),

@@ -24,6 +24,12 @@ export function codexExecutorOptions(config: Config): CodexOptions | undefined {
       "The Codex Executor requires a model.",
       "Set codex.model and codex.auth in user configuration or target local.json.",
     );
+  if (config.codex.auth !== "siwc")
+    throw new ActorConfigError(
+      "codex.auth",
+      "The Codex Executor requires siwc authentication.",
+      "Set codex.auth to siwc in user configuration or target local.json.",
+    );
   for (const kind of ["mounts", "secretEnv"] as const)
     if (
       Object.values(config[kind] ?? {}).some(({ actors }) =>

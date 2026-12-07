@@ -638,15 +638,13 @@ function validateActorConfig(
           "Expected a boolean.",
           fix,
         );
-      if ("workSession" in entry && !("model" in entry) && !("auth" in entry))
-        continue;
-      if (!validCodexModel(entry.model))
+      if ("model" in entry && !validCodexModel(entry.model))
         throw new ActorConfigError(
           "codex.model",
           "Provide a valid Codex model ID.",
           fix,
         );
-      if (entry.auth !== "siwc")
+      if ("auth" in entry && entry.auth !== "siwc")
         throw new ActorConfigError("codex.auth", "Choose siwc.", fix);
     }
   }

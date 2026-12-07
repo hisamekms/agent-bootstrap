@@ -17,8 +17,14 @@ export function guestWorkSession(
   launch: WorkSessionLaunch,
   root: string,
   freshClaudeId?: string,
+  secretVariable?: string,
 ) {
-  const checked = workSessionResume(harness, launch.workSessionId, launch);
+  const checked = workSessionResume(
+    harness,
+    launch.workSessionId,
+    launch,
+    secretVariable,
+  );
   if ("reason" in checked) return checked;
   const resume = checked.transcript;
   const sessionId = resume?.sessionId ?? freshClaudeId;
@@ -55,6 +61,7 @@ export function guestWorkSession(
     test -f "$path" || reason invalid
     exec 3<"$path"
     test -f /proc/$$/fd/3 || reason invalid
+    test "$(stat -Lc %h /proc/$$/fd/3)" = 1 || reason invalid
     test "$(readlink /proc/$$/fd/3)" = "$root/$path" || reason invalid
     printf '%s\\n' "$path"
     head -c ${WORK_SESSION_MAX_BYTES + 1} <&3

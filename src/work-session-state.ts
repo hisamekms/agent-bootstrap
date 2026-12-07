@@ -2,6 +2,8 @@ export type WorkSessionHarness = "claude" | "codex";
 export const workSessionReasons = [
   "session-state-missing",
   "session-state-too-large",
+  "session-state-capture-timeout",
+  "session-state-mode-mismatch",
   "session-state-invalid",
   "session-state-owner-mismatch",
   "session-state-screen-blocked",
@@ -21,6 +23,7 @@ type Transcript = {
   readonly sessionId: string;
   readonly path: string;
   readonly bytes: Uint8Array;
+  readonly secretVariable?: string;
 };
 const transcripts = new WeakMap<WorkSessionState, Transcript>();
 
@@ -78,11 +81,14 @@ export function workSessionResume(
   harness: WorkSessionHarness,
   expectedId: string,
   launch: WorkSessionLaunch,
+  secretVariable?: string,
 ) {
   if (!validWorkSessionId(expectedId) || launch.workSessionId !== expectedId)
     return invalidWorkSession;
   if (!launch.resume) return { transcript: undefined };
   const transcript = transcripts.get(launch.resume);
+  if (transcript && transcript.secretVariable !== secretVariable)
+    return { reason: "session-state-mode-mismatch" } as const;
   return transcript?.harness === harness &&
     transcript.workSessionId === expectedId
     ? { transcript: { ...transcript, bytes: new Uint8Array(transcript.bytes) } }

@@ -23,6 +23,7 @@ import {
 import {
   createSecretResearchProbe,
   evaluateSecretTest,
+  screenSecretTestWorkSession,
   secretTestPrompt,
 } from "../src/local-orchestrator/secret-test.ts";
 import {
@@ -275,6 +276,7 @@ function fixture(extraSignals: string[] = []) {
     files,
     audit,
     auditScreened: true,
+    workSessionScreened: true,
     runSucceeded: true,
   };
 }
@@ -487,4 +489,49 @@ test("the secret self-test rejects new empty sandbox placeholders in collected f
   const result = evaluateSecretTest({ ...input, files });
   assert.equal(result.checks.placeholdersCleaned, false);
   assert.equal(result.pass, false);
+});
+
+test("the Worker self-test requires a valid screened WorkSession frame", async () => {
+  const value = Buffer.from("fictional/+ containment marker");
+  const screen = createSecretScreen(value);
+  const input = fixture();
+  const frame = (text: string) =>
+    Buffer.from(
+      "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n" +
+        JSON.stringify({ text }) +
+        "\n",
+    );
+  try {
+    for (const [captured, expected] of [
+      [frame("ordinary transcript"), true],
+      [undefined, false],
+      [Buffer.from("session-state-capture-timeout\n"), false],
+      [frame(value.toString()), false],
+      [frame(value.toString("base64url")), false],
+      [frame(value.toString("hex").toUpperCase()), false],
+    ] as const) {
+      const workSessionScreened = await screenSecretTestWorkSession(
+        "probe",
+        captured,
+        screen,
+      );
+      assert.equal(workSessionScreened, expected);
+      const report = evaluateSecretTest({ ...input, workSessionScreened });
+      assert.equal(report.checks.workSessionScreened, expected);
+      assert.equal(report.pass, expected);
+      captured?.fill(0);
+    }
+    screen.close();
+    assert.equal(
+      await screenSecretTestWorkSession(
+        "probe",
+        frame("ordinary transcript"),
+        screen,
+      ),
+      false,
+    );
+  } finally {
+    screen.close();
+    value.fill(0);
+  }
 });

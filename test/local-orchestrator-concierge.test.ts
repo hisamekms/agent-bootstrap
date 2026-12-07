@@ -3127,177 +3127,211 @@ test("Concierge starts with v1 configuration and holds a persisted v2 Task for t
   });
 });
 
-test(
-  "the Concierge launcher resumes a v2 Executor with ResearchService attached",
-  { timeout: 10_000 },
-  async () => {
-    await fixture(async (repoRoot, store, target) => {
-      await writeFile(join(repoRoot, "README.md"), "Original content\n");
-      await writeFile(join(repoRoot, "package.json"), "{}\n");
-      fixtureGit(repoRoot, "add", ".");
-      fixtureGit(repoRoot, "commit", "-m", "Add README");
-      store.configureWorkflow("v2");
-      const request = store.proposeGoal(
-        {
-          title: "Update README",
-          description: "",
-          acceptance: ["Improve README"],
-          scope: {
-            paths: ["README.md"],
-            profiles: ["base"],
-            actors: ["Executor"],
-            maxTasks: 1,
-            budgets: { maxExecutionMs: 60_000, maxRetries: 2, maxTokens: 1000 },
+for (const harness of ["claude", "codex"] as const) {
+  test(
+    `the Concierge launcher resumes a v2 ${harness} Executor with ResearchService attached`,
+    { timeout: 10_000 },
+    async () => {
+      await fixture(async (repoRoot, store, target) => {
+        await writeFile(join(repoRoot, "README.md"), "Original content\n");
+        await writeFile(join(repoRoot, "package.json"), "{}\n");
+        fixtureGit(repoRoot, "add", ".");
+        fixtureGit(repoRoot, "commit", "-m", "Add README");
+        store.configureWorkflow("v2");
+        const request = store.proposeGoal(
+          {
+            title: "Update README",
+            description: "",
+            acceptance: ["Improve README"],
+            scope: {
+              paths: ["README.md"],
+              profiles: ["base"],
+              actors: ["Executor"],
+              maxTasks: 1,
+              budgets: {
+                maxExecutionMs: 60_000,
+                maxRetries: 2,
+                maxTokens: 1000,
+              },
+            },
           },
-        },
-        { kind: "operator" },
-      );
-      const { goalId } = await store.decideAsync(request.id, {
-        digest: request.digest,
-        decision: "approve",
-        answerer: { kind: "human" },
-      });
-      assert.ok(goalId);
-      const unavailable = async () =>
-        assert.fail("unexpected actor invocation");
-      const research = new ResearchService({
-        store,
-        host: { runResearcher: unavailable },
-        pool: { concurrency: 1, standby: 0, queue: 0 },
-      });
-      const transcript = Buffer.from(
-        '{"text":"Earlier Executor conversation"}\n',
-      );
-      let firstSession: string | undefined;
-      let resumed = false;
-      const second = Promise.withResolvers<void>();
-      await startConcierge(
-        {
+          { kind: "operator" },
+        );
+        const { goalId } = await store.decideAsync(request.id, {
+          digest: request.digest,
+          decision: "approve",
+          answerer: { kind: "human" },
+        });
+        assert.ok(goalId);
+        const unavailable = async () =>
+          assert.fail("unexpected actor invocation");
+        const research = new ResearchService({
           store,
-          config: {
-            version: 1,
-            workflow: "v2",
-            publish: { enabled: true },
-          },
-          baseImage: ALPINE_3_23.reference,
-          verification: configuredVerification({
-            profile: "base",
-            argv: ["true"],
-          }),
-          auth,
-          install,
-          research,
-          createLiveBase: ({ publish: _publish, ...options }) =>
-            new LiveBase(options),
-          snapshot: snapshotConciergeRepo,
-          hostCheckPaths: {
-            agentHome: target.directory,
-            auditRoot: target.directory,
-            tryJobSlot: () => () => {},
-            tryRecoverySlot: () => () => {},
-          },
-          async listen() {
-            return { async close() {} };
-          },
-          host: {
-            async prepareConciergeVolume() {
-              return { reused: false };
-            },
-            async runConcierge(_plan, id, use) {
-              await use({
-                async attach() {
-                  const timeout = setTimeout(
-                    () =>
-                      second.reject(
-                        new Error(
-                          `Executor did not resume: ${JSON.stringify({
-                            attempted: !!firstSession,
-                            tasks: store
-                              .listTasks(goalId)
-                              .map(({ id, status }) => ({
-                                status,
-                                stage: store.v2Task(id)?.stage,
-                                hold: store.v2Task(id)?.holdReason,
-                              })),
-                          })}`,
-                        ),
-                      ),
-                    5000,
-                  );
-                  try {
-                    await second.promise;
-                  } finally {
-                    clearTimeout(timeout);
-                  }
-                  return { exitCode: 0 };
+          host: { runResearcher: unavailable },
+          pool: { concurrency: 1, standby: 0, queue: 0 },
+        });
+        const transcript = Buffer.from(
+          '{"text":"Earlier Executor conversation"}\n',
+        );
+        const codexSessionId = "12345678-1234-1234-1234-123456789abc";
+        let firstSession: string | undefined;
+        let resumed = false;
+        const second = Promise.withResolvers<void>();
+        await startConcierge(
+          {
+            store,
+            config: {
+              version: 1,
+              workflow: "v2",
+              publish: { enabled: true },
+              ...(harness === "codex" && {
+                actors: { Executor: "codex" as const },
+                codex: {
+                  model: "fixture-model",
+                  auth: "siwc" as const,
+                  workSession: true,
                 },
-              });
-              return { id, outcome: "ok" };
+              }),
             },
-            runPlanner: unavailable,
-            runReviewer: unavailable,
-            runVerification: unavailable,
-            async runWorker(plan, id, _context, options) {
-              try {
-                assert.equal(options?.research, research);
-                assert.ok(plan.command.researchArgv);
-                assert.ok(plan.command.workSession);
-                const session = plan.command.argv.at(-2)!;
-                if (firstSession) {
-                  assert.equal(session, firstSession);
-                  assert.deepEqual(
-                    Buffer.from(plan.command.workSession.restore!),
-                    transcript,
-                  );
-                  assert.match(
-                    plan.command.researchArgv[2]!,
-                    /--resume "\$id"/,
-                  );
-                  resumed = true;
-                  second.resolve();
-                  return { id: id!, outcome: "failed" };
-                }
-                firstSession = session;
-                assert.equal(plan.command.workSession.restore, undefined);
-                const files = {
-                  "README.md": "First checkpoint\n",
-                  "package.json": "{}\n",
-                  [EXECUTOR_PROGRESS_PATH]: JSON.stringify({
-                    verified: "README updated",
-                    remaining: "Proofread",
-                    next: "Proofread the README",
-                  }),
-                };
-                return {
-                  id: id!,
-                  outcome: "ok",
-                  artifacts: {
-                    files: [],
-                    tree: writeWorkspaceTar(
-                      Object.entries(files).map(([path, text]) => ({
-                        path,
-                        data: Buffer.from(text),
-                        linkname: "",
-                        mode: 0o644,
-                        type: "file" as const,
-                      })),
-                    ),
+            baseImage: ALPINE_3_23.reference,
+            verification: configuredVerification({
+              profile: "base",
+              argv: ["true"],
+            }),
+            auth,
+            install,
+            research,
+            async readCodexExecutor(_root, options) {
+              assert.equal(harness, "codex");
+              assert.equal(options.workSessionEnabled, true);
+              return { binary: "/fixture/codex", catalog: "{}" };
+            },
+            createLiveBase: ({ publish: _publish, ...options }) =>
+              new LiveBase(options),
+            snapshot: snapshotConciergeRepo,
+            hostCheckPaths: {
+              agentHome: target.directory,
+              auditRoot: target.directory,
+              tryJobSlot: () => () => {},
+              tryRecoverySlot: () => () => {},
+            },
+            async listen() {
+              return { async close() {} };
+            },
+            host: {
+              async prepareConciergeVolume() {
+                return { reused: false };
+              },
+              async runConcierge(_plan, id, use) {
+                await use({
+                  async attach() {
+                    const timeout = setTimeout(
+                      () =>
+                        second.reject(
+                          new Error(
+                            `Executor did not resume: ${JSON.stringify({
+                              attempted: !!firstSession,
+                              tasks: store
+                                .listTasks(goalId)
+                                .map(({ id, status }) => ({
+                                  status,
+                                  stage: store.v2Task(id)?.stage,
+                                  hold: store.v2Task(id)?.holdReason,
+                                })),
+                            })}`,
+                          ),
+                        ),
+                      5000,
+                    );
+                    try {
+                      await second.promise;
+                    } finally {
+                      clearTimeout(timeout);
+                    }
+                    return { exitCode: 0 };
                   },
-                  workSession: Buffer.concat([
-                    Buffer.from(`projects/-workspace/${session}.jsonl\n`),
-                    transcript,
-                  ]),
-                };
-              } catch (error) {
-                second.reject(error);
-                throw error;
-              }
+                });
+                return { id, outcome: "ok" };
+              },
+              runPlanner: unavailable,
+              runReviewer: unavailable,
+              runVerification: unavailable,
+              async runWorker(plan, id, _context, options) {
+                try {
+                  assert.equal(options?.research, research);
+                  assert.ok(plan.command.researchArgv);
+                  assert.ok(plan.command.workSession);
+                  assert.equal(plan.command.researchWorkSession, true);
+                  const session =
+                    harness === "claude"
+                      ? plan.command.argv.at(-2)!
+                      : codexSessionId;
+                  if (firstSession) {
+                    assert.equal(session, firstSession);
+                    assert.deepEqual(
+                      Buffer.from(plan.command.workSession.restore!),
+                      transcript,
+                    );
+                    assert.match(
+                      plan.command.researchArgv[2]!,
+                      harness === "claude"
+                        ? /--resume "\$id"/
+                        : new RegExp(`resume .*-- '${session}'`),
+                    );
+                    resumed = true;
+                    second.resolve();
+                    return { id: id!, outcome: "failed" };
+                  }
+                  firstSession = session;
+                  assert.equal(plan.command.workSession.restore, undefined);
+                  assert.doesNotMatch(
+                    plan.command.researchArgv[2]!,
+                    /--ephemeral/,
+                  );
+                  const files = {
+                    "README.md": "First checkpoint\n",
+                    "package.json": "{}\n",
+                    [EXECUTOR_PROGRESS_PATH]: JSON.stringify({
+                      verified: "README updated",
+                      remaining: "Proofread",
+                      next: "Proofread the README",
+                    }),
+                  };
+                  return {
+                    id: id!,
+                    outcome: "ok",
+                    artifacts: {
+                      files: [],
+                      tree: writeWorkspaceTar(
+                        Object.entries(files).map(([path, text]) => ({
+                          path,
+                          data: Buffer.from(text),
+                          linkname: "",
+                          mode: 0o644,
+                          type: "file" as const,
+                        })),
+                      ),
+                    },
+                    workSession: Buffer.concat([
+                      Buffer.from(
+                        harness === "claude"
+                          ? `projects/-workspace/${session}.jsonl\n`
+                          : `sessions/2026/12/07/rollout-2026-12-07T00-00-00-${session}.jsonl\n`,
+                      ),
+                      transcript,
+                    ]),
+                  };
+                } catch (error) {
+                  second.reject(error);
+                  throw error;
+                }
+              },
             },
           },
-        },
-        { repoRoot, target, model },
-      );
-      assert.equal(resumed, true);
-    });
-  },
-);
+          { repoRoot, target, model },
+        );
+        assert.equal(resumed, true);
+      });
+    },
+  );
+}

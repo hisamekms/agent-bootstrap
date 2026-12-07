@@ -8,6 +8,7 @@ import {
   type CredentialScanner,
 } from "./local-orchestrator/credential-scan.ts";
 import {
+  isSafeCredentialVariable,
   WORK_SESSION_HEADER_BYTES,
   WORK_SESSION_MAX_BYTES,
   type ExecResult,
@@ -69,6 +70,14 @@ export function executorWorkSessionId(taskId: string) {
 const maxFrameBytes = WORK_SESSION_HEADER_BYTES + WORK_SESSION_MAX_BYTES;
 const digestBytes = 65;
 const maxOwnerBytes = 97;
+const modeMismatch = { reason: "session-state-mode-mismatch" } as const;
+const maxModeBytes = "secret-file ".length + 64 + 1;
+function modeLine(secretVariable?: string) {
+  if (secretVariable === undefined) return "plain\n";
+  if (!isSafeCredentialVariable(secretVariable))
+    throw new Error("Invalid WorkSession delivery variable");
+  return `secret-file ${secretVariable}\n`;
+}
 const feedbackPrefix = "feedback ";
 const feedbackKeyPattern = /^[a-f0-9]{64}$/;
 
@@ -126,6 +135,7 @@ async function decodeFrame(
   harness: WorkSessionHarness,
   frame: Uint8Array,
   scan: CredentialScanner,
+  secretVariable?: string,
 ): Promise<WorkSessionResult> {
   if (frame.byteLength > maxFrameBytes) return tooLarge;
   const end = frame.subarray(0, WORK_SESSION_HEADER_BYTES).indexOf(10);
@@ -136,7 +146,9 @@ async function decodeFrame(
   if (reason) {
     if (body.length) return invalid;
     // Only the host can determine screening failures or owner mismatches.
-    return reason === screenBlocked || reason === "session-state-owner-mismatch"
+    return reason === screenBlocked ||
+      reason === "session-state-owner-mismatch" ||
+      reason === modeMismatch.reason
       ? { reason: "session-state-invalid", detail: "forged-reason" }
       : { reason };
   }
@@ -168,6 +180,7 @@ async function decodeFrame(
     sessionId,
     path: header,
     bytes,
+    ...(secretVariable !== undefined && { secretVariable }),
   });
   return { state };
 }
@@ -181,13 +194,14 @@ function capturedFrame(result: ExecResult) {
 export function workSessionAdapter(
   harness: WorkSessionHarness,
   scan: CredentialScanner = builtInCredentialScanner,
+  secretVariable?: string,
 ): WorkSessionAdapter {
   return {
     async captureSessionState(workSessionId, result) {
       if (!validWorkSessionId(workSessionId)) return invalid;
       const frame = capturedFrame(result);
       return frame !== undefined
-        ? decodeFrame(workSessionId, harness, frame, scan)
+        ? decodeFrame(workSessionId, harness, frame, scan, secretVariable)
         : missing;
     },
     restoreArgs(expectedId, result) {
@@ -197,6 +211,8 @@ export function workSessionAdapter(
       const transcript = workSessionTranscript(result.state);
       if (transcript && transcript.workSessionId !== expectedId)
         return { launch, reason: "session-state-owner-mismatch" };
+      if (transcript && transcript.secretVariable !== secretVariable)
+        return { launch, ...modeMismatch };
       return transcript?.harness === harness
         ? { launch: { ...launch, resume: result.state } }
         : { launch, ...invalid };
@@ -230,10 +246,8 @@ async function privateChild(parent: string, name: string, create: boolean) {
 }
 
 /** One bounded file per WorkSession. The caller serializes runs for each id
- * and audits returned reasons. Only a frame from a successful run replaces
- * the snapshot, including an explicit guest reason. Without a frame we keep
- * the existing snapshot. Missing, too-large and invalid state allow a fresh
- * session. Screen-blocked always stops the workflow for an operator decision. */
+ * and audits returned reasons. Only a validated transcript or host screening
+ * block replaces the snapshot. An unusable capture preserves the last good one. */
 export class WorkSessionStore {
   readonly #projectStateDir: string;
   readonly #scan: CredentialScanner;
@@ -279,15 +293,16 @@ export class WorkSessionStore {
     run: ExecResult,
     beforeSave?: (result: WorkSessionResult) => void,
     feedbackKey?: string,
+    secretVariable?: string,
   ): Promise<WorkSessionResult> {
     const result = await workSessionAdapter(
       harness,
       this.#scan,
+      secretVariable,
     ).captureSessionState(id, run);
     beforeSave?.(result);
-    if (capturedFrame(run) === undefined || !validWorkSessionId(id))
-      return result;
     const blocked = "reason" in result && result.reason === screenBlocked;
+    if ("reason" in result && !blocked) return result;
     let snapshot: string | undefined;
     let temporary: string | undefined;
     try {
@@ -298,12 +313,12 @@ export class WorkSessionStore {
       });
       if (previous && (!previous.isFile() || previous.nlink !== 1))
         throw new Error("Invalid WorkSession snapshot");
-      const owner = Buffer.from(id + "\n");
+      const metadata = Buffer.from(id + "\n" + modeLine(secretVariable));
       let frame: Buffer;
       if ("state" in result) {
         const transcript = workSessionTranscript(result.state)!;
         frame = Buffer.concat([
-          owner,
+          metadata,
           ...(feedbackKey && feedbackKeyPattern.test(feedbackKey)
             ? [Buffer.from(feedbackPrefix + feedbackKey + "\n")]
             : []),
@@ -312,12 +327,8 @@ export class WorkSessionStore {
         ]);
       } else {
         frame = Buffer.concat([
-          owner,
-          Buffer.from(
-            blocked
-              ? `${result.reason} ${result.detail}\n`
-              : result.reason + "\n",
-          ),
+          metadata,
+          Buffer.from(`${result.reason} ${result.detail}\n`),
         ]);
       }
       const path = join(directory, `snapshot-${randomUUID()}.tmp`);
@@ -356,6 +367,7 @@ export class WorkSessionStore {
   async load(
     id: string,
     harness: WorkSessionHarness,
+    secretVariable?: string,
   ): Promise<WorkSessionResult & { feedbackKey?: string }> {
     try {
       const path = join(await this.#directory(id, false), "snapshot");
@@ -378,6 +390,7 @@ export class WorkSessionStore {
           maxFrameBytes +
             digestBytes +
             maxOwnerBytes +
+            maxModeBytes +
             feedbackPrefix.length +
             65
         )
@@ -405,16 +418,29 @@ export class WorkSessionStore {
         const owner = Buffer.from(id + "\n");
         if (!frame.subarray(0, owner.length).equals(owner))
           return { reason: "session-state-owner-mismatch" };
-        const payload = frame.subarray(owner.length);
+        const mode = modeLine(secretVariable);
+        const stored = frame.subarray(owner.length);
+        const endOfMode = stored.subarray(0, maxModeBytes).indexOf(10);
+        const storedMode = stored.subarray(0, endOfMode + 1).toString("latin1");
+        const hasMode =
+          storedMode === "plain\n" ||
+          (storedMode.startsWith("secret-file ") &&
+            isSafeCredentialVariable(
+              storedMode.slice("secret-file ".length, -1),
+            ));
+        const payload = hasMode ? stored.subarray(endOfMode + 1) : stored;
+        // A host-recorded screening block survives a mode change or upgrade.
         for (const detail of ["credential-hit", "scanner-error"] as const) {
           if (payload.equals(Buffer.from(`${screenBlocked} ${detail}\n`)))
             return { reason: screenBlocked, detail };
         }
+        // Older transcripts had no trusted delivery metadata.
+        if (storedMode !== mode) return modeMismatch;
         if (
           payload.subarray(0, feedbackPrefix.length).toString() !==
           feedbackPrefix
         )
-          return decodeFrame(id, harness, payload, this.#scan);
+          return decodeFrame(id, harness, payload, this.#scan, secretVariable);
         const end = feedbackPrefix.length + 64;
         const feedbackKey = payload
           .subarray(feedbackPrefix.length, end)
@@ -426,6 +452,7 @@ export class WorkSessionStore {
           harness,
           payload.subarray(end + 1),
           this.#scan,
+          secretVariable,
         );
         return "state" in result ? { ...result, feedbackKey } : result;
       } finally {

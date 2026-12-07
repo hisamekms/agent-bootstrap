@@ -1,4 +1,5 @@
 import { readProjectRecoverySettings } from "../config/layers.ts";
+import { workSessionTranscript } from "../work-session-state.ts";
 import {
   WorkSessionStore,
   executorWorkSessionId,
@@ -137,7 +138,6 @@ import {
 } from "../reviewed-integration.ts";
 import {
   TASK_EXECUTION_LIMIT_MS,
-  type SandboxCommand,
   TASK_FIELDS_FILE,
   TASK_FIELDS_LIMIT,
   WORKER_MESSAGE_PATH,
@@ -798,7 +798,7 @@ export function createTaskExecutor(options: {
   environment?: TaskEnvironmentOptions;
   scan?: CredentialScanner;
   /** The final host configuration may add Executor mounts. */
-  allowsWorkSession?: (command: SandboxCommand) => boolean;
+  allowsWorkSession?: () => boolean;
 }): TaskExecutor & V2TaskExecutor {
   const { directory, repoRoot, store, host, scan, commits } = options;
   if (options.protectedPaths)
@@ -982,7 +982,7 @@ export function createTaskExecutor(options: {
         async runWorker(plan, id, context, runOptions) {
           let readOnlyFiles = plan.sandbox.readOnlyFiles;
           let command = plan.command;
-          const secretSession = command.claudeSecretVariable !== undefined;
+          const secretVariable = command.claudeSecretVariable;
           const withholdSession = (): never => {
             auditSession("task.work-session-withheld", id, {
               reason: "session-state-screen-blocked",
@@ -999,8 +999,8 @@ export function createTaskExecutor(options: {
                 plan.sandbox,
                 command,
               ) &&
-            (options.allowsWorkSession?.(command) ?? true)
-              ? workSessionAdapter(worker.harness)
+            (options.allowsWorkSession?.() ?? true)
+              ? workSessionAdapter(worker.harness, undefined, secretVariable)
               : undefined;
           const reset =
             state &&
@@ -1024,14 +1024,13 @@ export function createTaskExecutor(options: {
             });
           }
           if (adapter) {
-            const result = await sessions.load(sessionId, worker.harness);
+            const result = await sessions.load(
+              sessionId,
+              worker.harness,
+              secretVariable,
+            );
             const restored = adapter.restoreArgs(sessionId, result);
-            if (
-              secretSession &&
-              ("detail" in restored ||
-                restored.reason === "session-state-too-large")
-            )
-              withholdSession();
+            if (secretVariable && "detail" in restored) withholdSession();
             if ("detail" in restored) {
               auditSession("task.work-session-withheld", id, restored);
               throw new ClaudeRunError(
@@ -1052,8 +1051,14 @@ export function createTaskExecutor(options: {
               }),
             });
             if (
+              restored.reason === "session-state-mode-mismatch" ||
+              restored.reason === "session-state-too-large"
+            )
+              await sessions.discard(sessionId);
+            if (
               feedbackKey &&
               command.workSession?.restore &&
+              (!command.researchArgv || command.researchWorkSession) &&
               result.feedbackKey === feedbackKey
             )
               readOnlyFiles = readOnlyFiles?.filter(
@@ -1111,7 +1116,12 @@ export function createTaskExecutor(options: {
               taskExecution: true,
             },
           );
-          if (command.workSession) {
+          if (run.workSessionDiscard) {
+            auditSession("task.work-session-capture", id, {
+              reason: "session-state-invalid",
+              detail: run.workSessionDiscard,
+            });
+          } else if (command.workSession) {
             if (run.workSessionBlocked) withholdSession();
             let blocked: "credential-leak" | "scan-incomplete" | undefined;
             const recordCapture = (result: WorkSessionResult) => {
@@ -1119,7 +1129,7 @@ export function createTaskExecutor(options: {
                 "reason" in result &&
                 result.reason === "session-state-screen-blocked"
               ) {
-                if (secretSession) withholdSession();
+                if (secretVariable) withholdSession();
                 auditSession("task.work-session-withheld", id, result);
                 blocked =
                   result.detail === "credential-hit"
@@ -1129,7 +1139,13 @@ export function createTaskExecutor(options: {
                 auditSession(
                   "task.work-session-capture",
                   id,
-                  "reason" in result ? result : { status: "screened" },
+                  "reason" in result
+                    ? result
+                    : {
+                        status: "screened",
+                        bytes: workSessionTranscript(result.state)!.bytes
+                          .byteLength,
+                      },
                 );
             };
             try {
@@ -1145,6 +1161,7 @@ export function createTaskExecutor(options: {
                 },
                 recordCapture,
                 feedbackKey,
+                secretVariable,
               );
             } catch (error) {
               if (!blocked) throw error;

@@ -18,7 +18,10 @@ import {
 } from "../config/layers.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { SECRET_FILE_PLAIN_EGRESS } from "../egress-policy.ts";
-import { conciergeSecretChannelArgs } from "../microsandbox.ts";
+import {
+  conciergeSecretChannelArgs,
+  workSessionCaptureWrapper,
+} from "../microsandbox.ts";
 import { CONCIERGE_SCREEN_VERSION } from "../outbound-screen.ts";
 import type { SandboxProfile } from "../sandbox-profiles.ts";
 import { conciergeCommand } from "./concierge-command.ts";
@@ -54,7 +57,12 @@ function containment(
     .update(
       JSON.stringify({
         research,
-        launcher: secretFileLauncherTemplate(commitMessageRequired, true),
+        launcher: secretFileLauncherTemplate(
+          commitMessageRequired,
+          true,
+          research,
+        ),
+        workSessionCaptureWrapper,
         settings: (
           ["Planner", "Executor", "Reviewer", "Researcher"] as const
         ).map((actor) =>

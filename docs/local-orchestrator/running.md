@@ -40,7 +40,7 @@ target's private `local.json` with `agent-bootstrap config edit --project
 {
   "version": 1,
   "actors": { "Executor": "codex" },
-  "codex": { "model": "gpt-6.2-sol", "auth": "siwc" }
+  "codex": { "model": "gpt-6.2-sol", "auth": "siwc", "workSession": true }
 }
 ```
 
@@ -938,13 +938,22 @@ repository declaration and approved layer reject it.
 Research MCP works during fresh and resumed runs. Each invocation receives a
 new endpoint and route token through a separate guest input. The endpoint
 closes at the end of the run. If a captured transcript contains the route
-token, the host discards the transcript and the next run starts fresh.
+token, the host discards that capture and records `research-route-token`.
+The host omits WorkSession restore and capture when the selected Research
+command lacks the session arguments.
 
 Executor mounts, operator debug mounts, interactive runs, Verification,
-Researcher runs, secret self-tests, and commands with separate stdin use fresh
-conversations. The audit records why missing, invalid, or owner-mismatched
-snapshots start fresh. Oversized snapshots also start fresh for ordinary
-runs.
+Researcher runs, and commands with separate stdin use fresh conversations.
+The Worker secret self-test starts a disposable fresh session and checks its
+capture. The audit records why missing, invalid, oversized, owner-mismatched,
+or delivery-mode-mismatched snapshots start fresh. The host binds snapshots
+to plain delivery or to the exact secret-file variable name. Snapshots
+created before that metadata was recorded start fresh.
+
+Missing, invalid, oversized, or timed-out captures leave the last good
+snapshot available. The next run starts fresh if no usable snapshot exists.
+The capture audit records the accepted transcript's size in bytes.
+
 The Executor receives the Task fields and any pending feedback. A resumed
 conversation that already received the round's feedback continues without a
 repeat. A fresh conversation after a checkpoint receives the bundle labeled

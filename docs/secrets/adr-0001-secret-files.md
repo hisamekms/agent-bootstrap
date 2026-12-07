@@ -225,9 +225,10 @@ and prompt history (`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`). Claude runs use
 `--no-session-persistence` except when an eligible v2 Executor uses a
 WorkSession. That Executor writes its transcript in a guest tmpfs. Only a
 bounded, screened transcript can outlive the run in private host Task state.
-The host checks the exact delivery value and common encodings in memory
-before saving or restoring the transcript. A match or an incomplete screen
-stops the Task as `credential-leak`.
+The host binds the transcript to the delivery mode and variable and applies
+the in-memory screen in S7 before saving or restoring it. A match or an
+incomplete screen stops the Task as `credential-leak`. The Worker self-test
+starts a fresh session and requires a valid, screened capture.
 
 ### S7. The host screens for the value
 
@@ -244,10 +245,14 @@ Screening is best effort. Containment (S4 and S5) is the control.
   instead of keeping a quarantined copy. It records a
   `secret-leak-suspected` event that names the variable and the sink.
 
-The WorkSession screen also checks common encodings of the exact value,
-including base64, URL encoding, and JSON escaping. The other sinks retain
-their own screening rules. Derived credentials are outside exact-value
-screening.
+The WorkSession screen checks raw bytes and their 16-byte windows,
+standard and URL-safe base64 at all three byte alignments (including after
+removing whitespace and JSON `\n` and `\r` escapes), case-insensitive hex,
+and percent-encoded bytes with or without form-style `+` for spaces.
+It also checks the UTF-8 value, 16-byte windows, base64, and hex after up to
+two passes of JSON unescaping. These in-memory comparisons are best effort
+against adversarial encodings. The other sinks retain their own
+screening rules.
 
 This adds to `claude.leakPatterns`.
 

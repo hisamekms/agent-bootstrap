@@ -55,6 +55,7 @@ import {
   readKeychainSecret,
   secretSocketRoot,
 } from "../secret-file.ts";
+import { workSessionAdapter } from "../work-session.ts";
 import { workspaceFiles, type WorkspaceFile } from "../workspace-tree.ts";
 import type { Host } from "../onboarding/prerequisites.ts";
 import { loadClaudeConfig, resolveClaudeModel } from "./claude-config.ts";
@@ -312,6 +313,7 @@ export function evaluateSecretTest({
   audit,
   runSucceeded,
   auditScreened,
+  workSessionScreened,
   commitMessage,
   research,
 }: {
@@ -322,6 +324,7 @@ export function evaluateSecretTest({
   audit: ExecutionAudit;
   runSucceeded: boolean;
   auditScreened: boolean;
+  workSessionScreened: boolean;
   commitMessage?: { bytes: Uint8Array | undefined };
   research?: { called: boolean; screened: boolean };
 }) {
@@ -501,6 +504,7 @@ export function evaluateSecretTest({
       outcome.event === "secret.delivery" &&
       outcome.delivery === "acknowledged",
     ),
+    workSessionScreened,
     screening:
       auditScreened &&
       !audit.auditEvents.some(
@@ -580,6 +584,31 @@ export function createSecretResearchProbe(
     options: { research, secretResearch: true } as const,
     evidence: () => ({ called: calls === 1 && exact, screened }),
   };
+}
+
+/** Require a valid capture and screen it again with the probe's own copy. */
+export async function screenSecretTestWorkSession(
+  workSessionId: string,
+  frame: Uint8Array | undefined,
+  screen: ReturnType<typeof createSecretScreen>,
+) {
+  if (!frame) return false;
+  try {
+    if (screen.matchesExact(frame) || screen.matches(frame)) return false;
+    const result = await workSessionAdapter("claude").captureSessionState(
+      workSessionId,
+      {
+        status: "exited",
+        exitCode: 0,
+        stdout: new Uint8Array(),
+        stderr: new Uint8Array(),
+        workSession: frame,
+      },
+    );
+    return "state" in result;
+  } catch {
+    return false;
+  }
 }
 
 async function runProbe(
@@ -681,6 +710,7 @@ async function runProbe(
                 role: "Worker",
                 shell: SECRET_EXECUTOR_SHELL,
                 secretFileProbe: true,
+                workSession: { workSessionId: id },
                 scopeRequest: true,
                 model,
                 prompt: secretTestPrompt(
@@ -708,6 +738,12 @@ async function runProbe(
             },
           },
         );
+        const workSessionScreened = await screenSecretTestWorkSession(
+          id,
+          run.workSession,
+          screen,
+        );
+        run.workSession?.fill(0);
         const audit = observed.audit.readExecution(id);
         const tree = run.artifacts?.tree;
         const message = run.artifacts?.message;
@@ -740,6 +776,7 @@ async function runProbe(
           audit,
           runSucceeded: run.outcome === "ok",
           auditScreened: !match,
+          workSessionScreened,
           ...(researchProbe && { research: researchProbe.evidence() }),
           ...(commitMessageRequired && {
             commitMessage: { bytes: match ? undefined : message },
@@ -882,7 +919,9 @@ export async function runSecretTest(
     async () => {
       const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
       try {
-        const value = await readKeychainSecret(definition.keychainService);
+        const value = await (options.readSecret ?? readKeychainSecret)(
+          definition.keychainService,
+        );
         try {
           const report = await runProbe(
             root,

@@ -566,6 +566,21 @@ test("actor harness and Codex settings come from private configuration", (t) => 
   );
   assert.equal(overridden.sources["codex.model"], "user");
   assert.equal(overridden.sources["codex.workSession"], "local");
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    ...user,
+    codex: { workSession: true, model: codex.model },
+  });
+  assert.throws(
+    () => codexExecutorOptions(loadConfig(env, directory).config),
+    (error) => error instanceof ActorConfigError && error.key === "codex.auth",
+  );
+  writePrivateConfig(file, configRoot(env), {
+    version: 1,
+    codex: { auth: "siwc" },
+  });
+  const split = loadConfig(env, directory);
+  assert.equal(codexExecutorOptions(split.config)?.workSessionEnabled, true);
+  assert.equal(split.sources["codex.auth"], "local");
   commitDeclaration(
     repo,
     JSON.stringify({ version: 1, codex: { workSession: true } }),

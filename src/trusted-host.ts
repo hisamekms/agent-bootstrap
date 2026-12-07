@@ -119,6 +119,7 @@ import {
   WORKER_MESSAGE_LIMIT,
   WORKER_SCOPE_REQUEST_LIMIT,
 } from "./sandbox-runtime.ts";
+import { workSessionReasons } from "./work-session-state.ts";
 import {
   EgressPolicy,
   gatewayPolicyDigest,
@@ -190,7 +191,7 @@ type NetworkTransient = Extract<
   { kind: "network-transient" }
 >;
 
-const tooLargeSession = Buffer.from("session-state-too-large");
+type WorkSessionDiscard = "research-route-token" | "research-argv-incompatible";
 
 type RunFailureCode = ClaudeFailureCode | CodexFailureCode;
 
@@ -220,6 +221,7 @@ export interface WorkerRun {
   /** Untrusted guest transcript frame, available only to the Worker caller. */
   readonly workSession?: Uint8Array;
   readonly workSessionBlocked?: true;
+  readonly workSessionDiscard?: WorkSessionDiscard;
   readonly id: string;
   readonly outcome: Outcome;
   readonly networkTransient?: NetworkTransient;
@@ -497,6 +499,7 @@ export interface ClaudeHostPolicy {
 
 export interface TrustedHostOptions {
   readonly config: Pick<ObservabilityConfig, "audit" | "telemetry">;
+  readonly researchEndpointFactory?: typeof openResearchEndpoint;
   readonly gatewayFactory?: (
     options: EgressGatewayOptions,
   ) => Promise<HostGateway>;
@@ -703,6 +706,7 @@ export class TrustedHost {
   readonly #disabled: boolean;
   readonly #source = new SequenceSource("trusted-host");
   readonly #gatewayHosts: readonly string[];
+  readonly #openResearchEndpoint: typeof openResearchEndpoint;
   readonly #gatewayCredentials = new Map<
     string,
     {
@@ -746,6 +750,8 @@ export class TrustedHost {
       }
     }
     this.#gatewayHosts = [...(options?.gatewayHosts ?? [])];
+    this.#openResearchEndpoint =
+      options?.researchEndpointFactory ?? openResearchEndpoint;
     const claude = options?.claude;
     if (claude && !this.#required)
       throw new Error("Invalid audited Claude policy");
@@ -1753,6 +1759,7 @@ export class TrustedHost {
     const researchActor = role === "Worker" ? "Executor" : role;
     let researchEndpoint: Invoke["researchEndpoint"];
     let command = plan.command;
+    let incompatibleResearchSession = false;
     let run;
     try {
       if (research) {
@@ -1776,7 +1783,7 @@ export class TrustedHost {
             invocationId,
           actor: researchActor,
         } as const;
-        researchEndpoint = await openResearchEndpoint(
+        researchEndpoint = await this.#openResearchEndpoint(
           (question, signal, callerDeadline) =>
             research.research(
               {
@@ -1789,7 +1796,14 @@ export class TrustedHost {
             ),
           research.screenProbeRequest,
         );
-        command = { ...command, argv: researchArgv };
+        const { workSession, ...researchCommand } = command;
+        incompatibleResearchSession =
+          workSession !== undefined && command.researchWorkSession !== true;
+        command = {
+          ...researchCommand,
+          argv: researchArgv,
+          ...(!incompatibleResearchSession && workSession && { workSession }),
+        };
       }
       run = await this.#invoke({
         id: invocationId,
@@ -1839,6 +1853,7 @@ export class TrustedHost {
       checkResult,
       workSession,
       workSessionBlocked,
+      workSessionDiscard,
     } = run;
     return {
       id: invocationId,
@@ -1866,6 +1881,9 @@ export class TrustedHost {
       ...(checkResult && { checkResult }),
       ...(workSession && { workSession }),
       ...(workSessionBlocked && { workSessionBlocked }),
+      ...(incompatibleResearchSession
+        ? { workSessionDiscard: "research-argv-incompatible" }
+        : workSessionDiscard && { workSessionDiscard }),
     };
   }
 
@@ -1873,6 +1891,7 @@ export class TrustedHost {
     outcome: Outcome;
     workSession?: Uint8Array;
     workSessionBlocked?: true;
+    workSessionDiscard?: WorkSessionDiscard;
     code?: RunFailureCode;
     interactiveFailure?: InteractiveFailure;
     artifacts?: CollectedArtifacts;
@@ -2075,7 +2094,7 @@ export class TrustedHost {
         sandbox.debugMounts ||
         mounted.length ||
         requestedCommand?.input !== undefined ||
-        secretProbe)
+        (secretProbe && session.restore !== undefined))
     )
       throw new Error("WorkSession is unavailable for this invocation");
     if (claude && auth === "external" && sandbox.provider)
@@ -2313,31 +2332,17 @@ export class TrustedHost {
     ) => {
       if (data.some(matchesSecret)) await refuseSecret(sink);
     };
-    const screenSecretSession = async (
-      bytes: Uint8Array | undefined,
-      capture: boolean,
-    ) => {
+    const screenSecretSession = async (bytes: Uint8Array) => {
       if (!secretFile) return;
       try {
-        if (!bytes) throw new ClaudeRunError("credential-leak");
-        const header = capture
-          ? bytes.subarray(0, WORK_SESSION_HEADER_BYTES).indexOf(10)
-          : -1;
-        if (
-          (capture && header < 0) ||
-          bytes.length - header - 1 > WORK_SESSION_MAX_BYTES ||
-          (capture &&
-            Buffer.from(bytes.subarray(0, header)).equals(tooLargeSession)) ||
-          secretFile.matchesExact(bytes) ||
-          secretFile.matches(bytes)
-        )
+        if (secretFile.matchesExact(bytes) || secretFile.matches(bytes))
           throw new ClaudeRunError("credential-leak");
         await builtInCredentialScanner(bytes);
         if (claude?.scan && claude.scan !== builtInCredentialScanner)
           await claude.scan(new Uint8Array(bytes));
       } catch {
         workSessionBlocked = true;
-        bytes?.fill(0);
+        bytes.fill(0);
         await refuseSecret("work-session");
       }
     };
@@ -2492,6 +2497,7 @@ export class TrustedHost {
     let response: Uint8Array | undefined;
     let checkResult: ExecResult | undefined;
     let workSession: Uint8Array | undefined;
+    let workSessionDiscard: WorkSessionDiscard | undefined;
     let failureTail: Uint8Array | undefined;
     let actorFailure: ActorFailure | undefined;
     let networkTransient: NetworkTransient | undefined;
@@ -2641,7 +2647,9 @@ export class TrustedHost {
 
       if (secretFile && command?.workSession?.restore) {
         try {
-          await screenSecretSession(command.workSession.restore, false);
+          if (command.workSession.restore.byteLength > WORK_SESSION_MAX_BYTES)
+            throw new Error("WorkSession restore exceeds its byte limit");
+          await screenSecretSession(command.workSession.restore);
         } catch (error) {
           if (error instanceof HostAuditError) throw error;
           report(error);
@@ -3798,18 +3806,54 @@ export class TrustedHost {
         )
           try {
             const frame = result.workSession;
-            await screenSecretSession(frame, true);
-            const researchNonce = input.researchEndpoint?.url.split("/").at(-1);
-            workSession =
-              frame &&
-              researchNonce &&
-              Buffer.from(
-                frame.buffer,
-                frame.byteOffset,
-                frame.byteLength,
-              ).includes(researchNonce)
-                ? Buffer.from("session-state-invalid\n")
-                : frame;
+            if (frame) {
+              const header = frame
+                .subarray(0, WORK_SESSION_HEADER_BYTES)
+                .indexOf(10);
+              if (
+                frame.byteLength >
+                  WORK_SESSION_MAX_BYTES + WORK_SESSION_HEADER_BYTES ||
+                (header >= 0 &&
+                  frame.byteLength - header - 1 > WORK_SESSION_MAX_BYTES)
+              ) {
+                frame.fill(0);
+                workSession = Buffer.from("session-state-too-large\n");
+              } else if (header < 0) {
+                frame.fill(0);
+                workSession = Buffer.from("session-state-invalid\n");
+              } else {
+                // Only recognized status frames can cross without body screening.
+                if (header + 1 === frame.byteLength) {
+                  const status = Buffer.from(
+                    frame.subarray(0, header),
+                  ).toString("latin1");
+                  if (!workSessionReasons.some((reason) => reason === status)) {
+                    frame.fill(0);
+                    workSession = Buffer.from("session-state-invalid\n");
+                  } else {
+                    workSession = frame;
+                  }
+                } else {
+                  await screenSecretSession(frame);
+                  const researchNonce = input.researchEndpoint?.url
+                    .split("/")
+                    .at(-1);
+                  if (
+                    researchNonce &&
+                    Buffer.from(
+                      frame.buffer,
+                      frame.byteOffset,
+                      frame.byteLength,
+                    ).includes(researchNonce)
+                  ) {
+                    frame.fill(0);
+                    workSessionDiscard = "research-route-token";
+                  } else {
+                    workSession = frame;
+                  }
+                }
+              }
+            }
           } catch (error) {
             if (error instanceof HostAuditError) throw error;
             report(error);
@@ -4424,6 +4468,7 @@ export class TrustedHost {
         ...(value !== undefined ? { value } : {}),
         ...(checkResult && { checkResult }),
         ...(workSessionBlocked && { workSessionBlocked }),
+        ...(workSessionDiscard && { workSessionDiscard }),
         ...(workSession &&
           (!secretFile || (outcome === "ok" && secretFile.acknowledged)) && {
             workSession,

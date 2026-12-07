@@ -34,15 +34,28 @@ WorkSessions do not use an encrypted configuration volume.
 
 The host compares the transcript with the exact value delivered for the
 invocation before restoring it to the VM and before accepting a new
-capture. The comparison checks raw bytes, base64, URL encoding, and JSON
-escaping in memory. The existing credential scanner also runs. A match or
-an incomplete secret-file transcript screen blocks the transfer and holds
-the Task as `credential-leak`. Audit evidence names the screening sink and
-the granted variable.
+capture. The host binds snapshots to the delivery mode and secret variable.
+The WorkSession screen checks raw bytes and their 16-byte windows,
+standard and URL-safe base64 at all three byte alignments (including after
+removing whitespace and JSON `\n` and `\r` escapes), case-insensitive hex,
+and percent-encoded bytes with or without form-style `+` for spaces.
+It also checks the UTF-8 value, 16-byte windows, base64, and hex after up to
+two passes of JSON unescaping. These in-memory comparisons are best effort
+against adversarial encodings. The existing credential scanner also runs.
+A match or an incomplete transcript screen holds the Task as
+`credential-leak`. Audit evidence names the screening sink and the granted
+variable. A missing, oversized, or timed-out capture is an ordinary
+session discard.
+
+Claude's configuration tmpfs has a 256 MiB limit to accommodate its
+temporary state and long conversations. The host applies a separate 8 MiB
+transcript limit when capturing. If the tmpfs fills, the CLI receives
+`ENOSPC` and the run fails without falling back to disk.
 
 Doctor requires a new secret self-test pass after the Executor containment
-change. Passes are keyed by the containment fingerprint, so targets with
-different Research grants can keep their own passes.
+change. The Worker probe starts one fresh session and requires a valid,
+screened capture. Passes are keyed by the containment fingerprint, so
+targets with different Research grants can keep their own passes.
 
 ## Encrypted volumes and mounts
 

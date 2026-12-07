@@ -814,6 +814,26 @@ const activeMicrosandboxCreates = new Set<string>();
 
 /** Host-only adapter. Callers must supply dedicated trusted host directories and
  * a cached digest-pinned image containing /bin/sh, base64, wc and test. */
+// This wrapper is executed as root inside the disposable guest only.
+export const workSessionCaptureWrapper = `
+    # End leftover agent processes before checking and opening the transcript.
+    # Repeat to catch children that were forked during the first sweep.
+    test -r /proc/$$/status
+    while :; do
+      live=0
+      for proc in /proc/[0-9]*; do
+        if awk '/^State:/ { dead = ($2 == "Z" || $2 == "X") }
+          /^Uid:/ { agent = ($2 == 1000 || $3 == 1000 || $4 == 1000 || $5 == 1000) }
+          END { exit !(agent && !dead) }' "$proc/status" 2>/dev/null; then
+          live=1
+          kill -KILL "\${proc##*/}" 2>/dev/null || :
+        fi
+      done
+      test "$live" -ne 0 || break
+    done
+    exec /bin/sh -ec "$1"
+`;
+
 export class MicrosandboxRuntime implements SandboxRuntime {
   readonly #config: MicrosandboxConfig;
   readonly #states = new WeakMap<SandboxHandle, State>();
@@ -1818,7 +1838,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (
       workSession &&
       (!state.workSessionAllowed ||
-        command.secretFileProbe ||
+        (command.secretFileProbe && workSession.restore !== undefined) ||
         command.input !== undefined ||
         typeof workSession.capture !== "string" ||
         !workSession.capture ||
@@ -1915,11 +1935,22 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         try {
           const captured = await this.#execute(
             state,
-            ["/bin/sh", "-ec", workSession.capture],
+            [
+              "/bin/sh",
+              "-ec",
+              workSessionCaptureWrapper,
+              "work-session-capture",
+              workSession.capture,
+            ],
             10_000,
             command.signal,
             WORK_SESSION_MAX_BYTES + WORK_SESSION_HEADER_BYTES,
           );
+          if (captured.status === "timed-out")
+            return {
+              ...result,
+              workSession: Buffer.from("session-state-capture-timeout\n"),
+            };
           if (
             captured.status === "exited" &&
             captured.exitCode === 0 &&
