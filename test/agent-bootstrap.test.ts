@@ -438,6 +438,7 @@ describe("agent-bootstrap", () => {
       {
         Concierge: "claude",
         Planner: "claude",
+        Investigator: "claude",
         Executor: "codex",
         Reviewer: "claude",
       },
@@ -913,6 +914,48 @@ describe("agent-bootstrap", () => {
     host.env.MSB_HOME = "relative";
     const env = await inspect("env", "wrong");
     assert.ok(env.fix.includes('export MSB_HOME="$HOME/.msb"'));
+  });
+
+  test("doctor warns when external auth leaves v2 Investigator disabled", async () => {
+    using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
+    const root = await prepareFixture(temp.path);
+    const { host } = fakeHost(root);
+    const target = initConfigRepo(join(root, "target"));
+    const project = addProject(target, undefined, host.env);
+    const path = join(
+      projectConfigDirectory(project.name, host.env),
+      "local.json",
+    );
+    const config = {
+      version: 1,
+      workflow: "v2",
+      claude: { auth: "external" },
+      publish: { enabled: true },
+    };
+    const check = async (settings: object) => {
+      writePrivateConfig(path, configRoot(host.env), settings);
+      const result = await invoke(
+        ["doctor", "--target", target, "--json"],
+        root,
+        host,
+      );
+      return (JSON.parse(result.stdout) as Check[]).find(
+        ({ id }) => id === "investigator-auth",
+      );
+    };
+    const warning = await check(config);
+    assert.equal(warning?.status, "skipped");
+    assert.match(warning.detail, /Investigator is disabled.*secretEnv/);
+    assert.equal(
+      await check({
+        ...config,
+        secrets: { fixture: { keychainService: "fixture" } },
+        secretEnv: {
+          FIXTURE_TOKEN: { secret: "fixture", actors: ["Investigator"] },
+        },
+      }),
+      undefined,
+    );
   });
 
   test(

@@ -939,6 +939,21 @@ export async function doctor(
         check(`claude-config-warning-${index + 1}`, "skipped", warning),
         false,
       );
+    if (
+      effective.auth === "external" &&
+      effective.config.workflow === "v2" &&
+      !Object.values(effective.config.secretEnv ?? {}).some(({ actors }) =>
+        actors.includes("Investigator"),
+      )
+    )
+      add(
+        check(
+          "investigator-auth",
+          "skipped",
+          "Investigator is disabled. Add Investigator to the actors of an appropriate secretEnv grant to enable diagnosis.",
+        ),
+        false,
+      );
     for (const [variable, { actors, research }] of Object.entries(
       effective.config.secretEnv ?? {},
     )) {

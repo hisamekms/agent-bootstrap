@@ -190,6 +190,7 @@ export type AuditInput = {
   readonly role?:
     | "Worker"
     | "Planner"
+    | "Investigator"
     | "Reviewer"
     | "Researcher"
     | "Coordinator"
@@ -319,6 +320,7 @@ const outcomes = [
 const roles = [
   "Worker",
   "Planner",
+  "Investigator",
   "Reviewer",
   "Researcher",
   "Coordinator",
@@ -778,7 +780,15 @@ const networkTableV12 = schemaV11
 const schemaV12 = schemaV11.map((entry) =>
   entry.name === "network_events" ? { ...entry, sql: networkTableV12 } : entry,
 );
-const currentVersion = 12;
+const auditTableV13 = auditTableV11.replace(
+  "'Provisioner','Researcher'))",
+  "'Provisioner','Researcher','Investigator'))",
+);
+const schemaV13 = [
+  { name: "audit_events", sql: auditTableV13 },
+  ...schemaV12.slice(1),
+];
+const currentVersion = 13;
 const versionSchemas = {
   1: auditSchema,
   2: schema,
@@ -792,6 +802,7 @@ const versionSchemas = {
   10: schemaV10,
   11: schemaV11,
   12: schemaV12,
+  13: schemaV13,
 };
 
 type AuditVersion = keyof typeof versionSchemas;
@@ -1038,6 +1049,7 @@ function parseAuditDetail(
     role === "Concierge" ||
     role === "Worker" ||
     role === "Planner" ||
+    role === "Investigator" ||
     role === "Reviewer" ||
     role === "Researcher";
   if (
@@ -1942,7 +1954,7 @@ export class SqliteAudit implements AuditSink {
         database.exec("PRAGMA journal_mode=WAL");
         database.exec("BEGIN IMMEDIATE");
         try {
-          for (const entry of schemaV12) database.exec(entry.sql);
+          for (const entry of schemaV13) database.exec(entry.sql);
           database.exec(
             `PRAGMA application_id=${applicationId}; PRAGMA user_version=${currentVersion}; COMMIT`,
           );
@@ -1969,6 +1981,7 @@ export class SqliteAudit implements AuditSink {
             foundVersion !== 9 &&
             foundVersion !== 10 &&
             foundVersion !== 11 &&
+            foundVersion !== 12 &&
             foundVersion !== currentVersion)
         )
           throw new AuditStoreError("invalid-database");
@@ -2041,7 +2054,8 @@ export class SqliteAudit implements AuditSink {
           version === 8 ||
           version === 9 ||
           version === 10 ||
-          version === 11)
+          version === 11 ||
+          version === 12)
       ) {
         const upgradedVersion = version === 1 ? 2 : currentVersion;
         database.exec("BEGIN IMMEDIATE");
@@ -2053,7 +2067,7 @@ export class SqliteAudit implements AuditSink {
             throw new AuditStoreError("invalid-database");
           if (version === 1) {
             for (const entry of claimSchema) database.exec(entry.sql);
-          } else if (version < 11) {
+          } else {
             if (version === 4)
               for (const entry of v5Additions) database.exec(entry.sql);
             // Rebuild only the table whose CHECK constraints changed. Copy
@@ -2061,7 +2075,7 @@ export class SqliteAudit implements AuditSink {
             database.exec(
               "ALTER TABLE audit_events RENAME TO audit_events_previous",
             );
-            database.exec(auditTableV11);
+            database.exec(auditTableV13);
             const detailColumn = version >= 6 ? ", detail" : "";
             database.exec(`
               INSERT INTO audit_events
@@ -2083,7 +2097,7 @@ export class SqliteAudit implements AuditSink {
             database.exec(
               `ALTER TABLE network_events ADD COLUMN ${dnsResponseColumn}`,
             );
-          if (upgradedVersion === currentVersion) {
+          if (upgradedVersion === currentVersion && version < 12) {
             database.exec(
               "ALTER TABLE network_events RENAME TO network_events_previous",
             );
@@ -2219,6 +2233,8 @@ export class SqliteAudit implements AuditSink {
   append(event: AuditInput): void {
     this.#requireWriter();
     const input = parseInput(event);
+    if (this.#version < 13 && input.role === "Investigator")
+      throw new AuditStoreError("invalid-event");
     if (this.#version < 11 && input.role === "Researcher")
       throw new AuditStoreError("invalid-event");
     if (this.#version < 8 && input.role === "Provisioner")

@@ -1045,6 +1045,45 @@ recovery budget usage. The separate Resume action resets that usage.
 Projects whose Executor configuration disables WorkSession cannot use
 Executor questions.
 
+## Read an Investigator diagnosis in Workflow v2
+
+On a diagnosable hold, the Conductor starts a read-only Investigator when a
+VM slot becomes available. Task details show when diagnosis is running and,
+when available, the classification, evidence, recommendation, and
+Conductor's routing decision. The Investigator receives screened excerpts
+from the Task trace, CheckRuns, guest output, and the Executor's Goal note slice.
+
+The Conductor can return feedback to the Executor's WorkSession, retry the
+stage once within budget, or ask the Goal's Planner for an in-scope replacement.
+A human-registered Task and a withdrawal that would end its Goal stay with
+the Operator. Replanning can replace at most two consecutive Tasks per Goal.
+A merge resets the count. The Conductor hands off a replacement when its
+diagnosis has the same classification, stage, and target as the original Task.
+A later hold on the same Task goes to the Operator when its stage, target, and
+evidence all match.
+
+When a round-trip, Collision, or replan limit requires an Operator, Workplace
+shows the hold and guidance immediately. A diagnosis can appear later when a
+VM is available and the Task has recovery budget left. Auth failures, usage
+limits, credential hits, and path violations skip diagnosis.
+
+The Investigator runs in a fresh base-profile VM with the Planner's read-only
+Claude tool policy, no project mounts, no WorkSession, and no Researcher access.
+With external authentication, add `Investigator` to `secretEnv.<VAR>.actors` in
+private configuration to deliver that variable by secret file. Rerun
+`agent-bootstrap secrets test <VAR> --target <path>` after updating the grant.
+Without an Investigator grant, external authentication leaves the Investigator
+disabled and preserves the original Task hold. `agent-bootstrap doctor`
+reports the missing grant for Workflow v2.
+The Investigator requires the same current containment pass as the Planner.
+A matching pass for the same variable, pinned CLI, and containment
+configuration covers both actors.
+
+Secret-file launches use only the built-in provider egress to
+`api.anthropic.com:443`. For an API-key launch, put any required additional
+HTTPS destinations under `egress.Investigator`.
+Investigator receives added egress only from its own actor key.
+
 ## Diagnose and retry a failed Task
 
 Workflow v2 retries a stage when the trusted host's `network_events` show

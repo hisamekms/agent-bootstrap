@@ -156,7 +156,14 @@ the operator shell takes an exclusive lease. An unconfirmed VM removal
 quarantines its leases. The only adapter that can currently receive
 declared mounts is Claude. A mounted actor loses shell tools, and its
 file tools are limited to working paths with every mount denied.
-Verification receives no mounts.
+Verification receives no mounts. The v2 Investigator uses a fresh base-profile
+VM with bounded, screened read-only evidence files. It has no project mounts,
+WorkSession, or Researcher access. The trusted host applies the Planner's
+read-only Claude tool policy and looks up added egress under
+`egress.Investigator`. An explicit Investigator secret-file grant requires
+external authentication and a current shared one-shot containment self-test
+pass. The host audits delivery, screens the evidence and output, and limits
+secret-file egress to the pinned provider destination.
 
 The gateway relays TCP without terminating TLS and audits DNS and
 connection decisions. Host-generated managed settings are mounted
@@ -269,7 +276,7 @@ with the same Task and is delivered as untrusted data.
 ## Runtime observability
 
 The SQLite database is the authoritative audit store. Its current audit
-schema is v9. In required mode the trusted host records the sandbox binding
+schema is v13. In required mode the trusted host records the sandbox binding
 and create-channel digest before creation,
 and records the interactive host channels in the create request's event detail. The
 host gateway records TCP and DNS decisions before the corresponding outbound

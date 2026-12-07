@@ -587,7 +587,7 @@ test("checked audit export screens projected records before publication", async 
 
 test("reopens a current audit with legacy Claude details, appends, and exports", (t) => {
   const { db, obs, dir, audit } = fixture(t);
-  assert.equal(audit.schemaVersion, 12);
+  assert.equal(audit.schemaVersion, 13);
   audit.close();
   const conciergeId = randomUUID();
   const reviewer = { invocationId, role: "Reviewer" } as const;
@@ -660,7 +660,7 @@ test("reopens a current audit with legacy Claude details, appends, and exports",
 
   const reopened = new SqliteAudit(db);
   t.after(() => reopened.close());
-  assert.equal(reopened.schemaVersion, 12);
+  assert.equal(reopened.schemaVersion, 13);
   for (const id of [invocationId, conciergeId]) {
     const expected = legacyEvents
       .filter((event) => event.invocationId === id)

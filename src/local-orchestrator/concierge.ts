@@ -1,4 +1,6 @@
 import type { CheckConfiguration } from "./check-approval.ts";
+import type { InvestigatorInput } from "./investigator.ts";
+import { readGuestOutputTail } from "../guest-output.ts";
 import { requireV2Publish } from "../publish/tasks.ts";
 import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
 import type { ResolvedChecks } from "./checks.ts";
@@ -222,7 +224,9 @@ type ConciergeHost = Pick<
   TrustedHost,
   "runPlanner" | "runReviewer" | "prepareConciergeVolume"
 > &
-  Partial<Pick<TrustedHost, "runWorker" | "runVerification">> & {
+  Partial<
+    Pick<TrustedHost, "runWorker" | "runVerification" | "runInvestigator">
+  > & {
     runConcierge(
       plan: ConciergePlan,
       id: string,
@@ -243,6 +247,7 @@ export interface ConciergeDeps {
   readonly scan?: CredentialScanner;
   readonly host: ConciergeHost;
   readonly store: OrchestratorStore;
+  readonly readInvestigatorHostTrace?: (executionId: string) => unknown;
   readonly research?: Pick<ResearchService, "research">;
   readonly onSessionStarted?: () => Promise<void>;
   readonly retainSecret?: Parameters<typeof withActorSecret>[7];
@@ -1072,6 +1077,9 @@ export async function startConcierge(
   };
   const planner = secretHarness("Planner");
   const reviewer = secretHarness("Reviewer") ?? harness;
+  const investigator =
+    secretHarness("Investigator") ??
+    (auth.mode === "external" ? undefined : harness);
   const executor = codexOptions ? undefined : secretHarness("Executor");
   function runActor<P extends WorkerPlan | ReviewerPlan, T>(
     run: (
@@ -1101,8 +1109,9 @@ export async function startConcierge(
           baseImage,
           target.repoRoot,
           (secret) => run(plan, id, context, { ...researchOptions, ...secret }),
-          undefined,
+          deps.readSecret,
           deps.retainSecret,
+          deps.openSecretDelivery && { openDelivery: deps.openSecretDelivery },
         );
       } catch (error) {
         if (error instanceof ConfigError)
@@ -1113,6 +1122,10 @@ export async function startConcierge(
   }
   const runPlanner = runActor(host.runPlanner.bind(host));
   const runReviewer = runActor(host.runReviewer.bind(host));
+  const runInvestigator =
+    investigator && host.runInvestigator
+      ? runActor(host.runInvestigator.bind(host))
+      : undefined;
   if (auth.mode === "external" && !deps.scan)
     throw new Error("Credential screening is required");
   if (deps.scan) {
@@ -1395,6 +1408,14 @@ export async function startConcierge(
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
       },
+      ...(runInvestigator &&
+        investigator && {
+          investigatorHarness: investigator,
+          runInvestigator: (...args) => {
+            if (isStopping()) throw new Error("Concierge session ended");
+            return runInvestigator(...args);
+          },
+        }),
       runReviewer,
       harness: reviewer,
       ...(planner ? { plannerHarness: planner } : {}),
@@ -1444,6 +1465,26 @@ export async function startConcierge(
             tasks,
             currentMain,
             askPlanner: (input) => runner.answerExecutorQuestion(input),
+            ...(runInvestigator && {
+              investigate: (input: InvestigatorInput) =>
+                runner.investigate(input),
+              async readInvestigatorGuestOutput(taskId: string) {
+                const output = store.v2TaskGuestOutput(taskId);
+                if (!output) return null;
+                const result = await readGuestOutputTail(
+                  target.directory,
+                  output.id,
+                  {
+                    lines: 160,
+                    bytes: 32 * 1024,
+                  },
+                );
+                return result?.tail ?? null;
+              },
+              ...(deps.readInvestigatorHostTrace && {
+                readInvestigatorHostTrace: deps.readInvestigatorHostTrace,
+              }),
+            }),
             goalPlanner: {
               run: (input) =>
                 runner.runGoalPlanner(
@@ -1812,7 +1853,7 @@ export async function startConcierge(
             deps.readSecret,
             deps.retainSecret,
             {
-              profile: conciergeProfile!,
+              conciergeProfile: conciergeProfile!,
               ...(deps.openSecretDelivery && {
                 openDelivery: deps.openSecretDelivery,
               }),

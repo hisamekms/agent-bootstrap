@@ -323,6 +323,10 @@ function withholdReplyModelNotes(method: string, result: unknown) {
         Awaited<ReturnType<typeof readOperatorTask>>
       >;
       let changed = withhold(task.failure);
+      if (task.workflow?.diagnosis?.diagnosis) {
+        delete task.workflow.diagnosis.diagnosis;
+        changed = true;
+      }
       if (task.failure?.guestOutput && "tail" in task.failure.guestOutput) {
         const { tail: _tail, ...output } = task.failure.guestOutput;
         task.failure.guestOutput = { ...output, withheld: true };

@@ -39,6 +39,7 @@ export const DEFAULT_TASK_RECOVERY_BUDGET: TaskRecoveryBudget = {
 };
 export const DEFAULT_RECOVERY_DEADLINE_MS = 30 * 60 * 1000;
 export const CHECK_INFRASTRUCTURE_RETRIES = 2;
+export const BASE_RETRY_MS = 15_000;
 
 export interface TaskRecoverySnapshot {
   /** Completed time spent executing automatic recovery work. */
@@ -173,6 +174,8 @@ const fixedStops = {
   "goal-base-mismatch": "diagnosable",
   "host-check-verification-required": "diagnosable",
   "host-error": "diagnosable",
+  "investigator-human": "human-only",
+  "investigator-replan": "human-only",
   "integration-interrupted": "diagnosable",
   "integration-rejected": "diagnosable",
   interrupted: "diagnosable",

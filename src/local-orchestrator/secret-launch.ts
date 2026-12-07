@@ -129,8 +129,8 @@ export async function withActorSecret<T>(
   }) => Promise<T>,
   read = readKeychainSecret,
   retain?: (service: string, value: Uint8Array) => () => void,
-  concierge?: {
-    profile: SandboxProfile;
+  deliveryOptions?: {
+    conciergeProfile?: SandboxProfile;
     openDelivery?: typeof openSecretFileDelivery;
   },
 ): Promise<T> {
@@ -143,8 +143,15 @@ export async function withActorSecret<T>(
       "The secret source is unavailable.",
       "Define the secret in the user configuration.",
     );
-  if (concierge) {
-    if (!hasConciergeSecretTestPass(config, state, variable, concierge.profile))
+  if (deliveryOptions?.conciergeProfile) {
+    if (
+      !hasConciergeSecretTestPass(
+        config,
+        state,
+        variable,
+        deliveryOptions.conciergeProfile,
+      )
+    )
       throw new ConciergeSecretTestUnavailable(variable);
   } else {
     requireActorSecretTest(config, state, variable, baseImage, target);
@@ -162,7 +169,8 @@ export async function withActorSecret<T>(
     let delivery: SecretFileDelivery;
     try {
       release = retain?.(definition.keychainService, value);
-      const openDelivery = concierge?.openDelivery ?? openSecretFileDelivery;
+      const openDelivery =
+        deliveryOptions?.openDelivery ?? openSecretFileDelivery;
       delivery = await openDelivery(root, variable, value);
     } finally {
       value.fill(0);

@@ -246,6 +246,10 @@ test("the Concierge pass is recorded only for a passing report", async () => {
     concierge: false,
     worker: true,
   });
+  assert.deepEqual(secretTestRuns(["Investigator"]), {
+    concierge: false,
+    worker: true,
+  });
 });
 
 test("a complete first-launch evidence block passes every check", () => {

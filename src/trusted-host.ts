@@ -9,6 +9,7 @@ import {
   codexWorkerStderr,
   codexFailureActions,
   codexProvider,
+  matchesCodexInvestigatorCommand,
   isCodexFailureCode,
   siwcCodexEndpoint,
   type CodexFailureCode,
@@ -16,6 +17,7 @@ import {
 import {
   claudeCodeCommand,
   claudeCodeProvider,
+  matchesClaudeInvestigatorCommand,
   claudeResearcherPrepareCommand,
   claudeMountArgv,
   CLAUDE_MANAGED_PATH,
@@ -902,6 +904,46 @@ export class TrustedHost {
     return this.#readOnly("Planner", plan, id, context, options);
   }
 
+  async runInvestigator(
+    plan: ReviewerPlan,
+    id?: string,
+    context?: ExecutionContext,
+    options?: TrustedHostRunOptions,
+  ): Promise<ReviewerRun> {
+    id ??= context?.executionId ?? randomUUID();
+    this.requireTaskEnvironmentAudit(id);
+    const { command, sandbox } = plan;
+    const matches = sandbox.claude
+      ? matchesClaudeInvestigatorCommand(
+          command,
+          sandbox.provider,
+          sandbox.tools,
+        )
+      : matchesCodexInvestigatorCommand(command, sandbox.provider);
+    if (
+      !matches ||
+      "repository" in sandbox ||
+      "interactive" in sandbox ||
+      command.workSession !== undefined ||
+      command.workSessionReason !== undefined ||
+      command.researchArgv !== undefined ||
+      command.researchWorkSession !== undefined ||
+      command.claudeShell !== undefined ||
+      command.input !== undefined ||
+      "mounts" in sandbox ||
+      "debugMounts" in sandbox ||
+      options?.hostServices?.length
+    )
+      throw new Error("Investigator requires a read-only one-shot command");
+    return this.#readOnly(
+      "Investigator",
+      { command, sandbox },
+      id,
+      context,
+      options,
+    );
+  }
+
   readonly #standbys = new WeakMap<
     PreparedResearcher,
     {
@@ -1612,7 +1654,8 @@ export class TrustedHost {
   }
 
   #readOnly(
-    role: "Reviewer" | "Planner" | "Coordinator" | "Verification",
+    role:
+      "Reviewer" | "Planner" | "Investigator" | "Coordinator" | "Verification",
     plan: ReviewerPlan | VerificationPlan,
     id?: string,
     context?: ExecutionContext,
@@ -1699,7 +1742,13 @@ export class TrustedHost {
   }
 
   async #run(
-    role: "Worker" | "Reviewer" | "Planner" | "Coordinator" | "Verification",
+    role:
+      | "Worker"
+      | "Reviewer"
+      | "Planner"
+      | "Investigator"
+      | "Coordinator"
+      | "Verification",
     plan: WorkerPlan &
       Pick<VerificationPlan, "captureFailureTail" | "captureCheckResult">,
     id: string | undefined,
@@ -1756,6 +1805,7 @@ export class TrustedHost {
     const secretRun =
       options?.secretFile || plan.command.claudeSecretVariable !== undefined;
     const research =
+      role === "Investigator" ||
       options?.plannerQuestion ||
       (secretRun && options?.secretResearch !== true)
         ? undefined
@@ -1991,13 +2041,18 @@ export class TrustedHost {
       role === "Worker" &&
       !sandbox.claude &&
       sameProvider(sandbox.provider, codexProvider(siwcCodexEndpoint));
-    const actor = role === "Worker" ? "Executor" : (role as ClaudeActor);
+    const egressActor = role === "Worker" ? "Executor" : role;
+    // The Investigator shares the Planner's read-only Claude tool policy.
+    const actor =
+      role === "Investigator" ? "Planner" : (egressActor as ClaudeActor);
     const shellMount = input.shellMount;
     const mounted = Object.entries(this.#claude?.mounts ?? {})
       .filter(([name, mount]) =>
         shellMount
           ? name === shellMount
-          : role !== "Verification" && mount.actors.includes(actor),
+          : role !== "Verification" &&
+            role !== "Investigator" &&
+            mount.actors.includes(actor),
       )
       .map(([name, mount]) => ({
         name,
@@ -2033,6 +2088,20 @@ export class TrustedHost {
         ? input.command.claudeSecretVariable
         : undefined;
     const secretProbe = "command" in input && input.command.secretFileProbe;
+    if (role === "Investigator") {
+      const grants = Object.entries(this.#claude?.secretEnv ?? {}).filter(
+        ([, grant]) => grant.actors.includes("Investigator"),
+      );
+      if (
+        (grants.length || secretFile || secretVariable !== undefined) &&
+        (configuredAuth !== "external" ||
+          grants.length !== 1 ||
+          !secretFile ||
+          grants[0]?.[0] !== secretVariable ||
+          secretFile.variable !== secretVariable)
+      )
+        throw new Error("Invalid audited secret-file Investigator run");
+    }
     if (role === "Concierge") {
       const grants = Object.entries(claude?.secretEnv ?? {}).filter(
         ([, grant]) => grant.actors.includes("Concierge"),
@@ -2092,6 +2161,7 @@ export class TrustedHost {
           : (role !== "Worker" &&
               role !== "Reviewer" &&
               role !== "Planner" &&
+              role !== "Investigator" &&
               role !== "Researcher") ||
             !("plan" in input) ||
             (sandbox.profile !== undefined && sandbox.profile !== "base") ||
@@ -2117,7 +2187,7 @@ export class TrustedHost {
       role === "Verification"
         ? []
         : (this.#claude?.egress?.[
-            shellMount ? "shell" : (actor as EgressActor)
+            shellMount ? "shell" : (egressActor as EgressActor)
           ] ?? []);
     if (
       auth === "secret-file" &&
@@ -2672,6 +2742,21 @@ export class TrustedHost {
       }
       if (!failure && research) failure = await screenQuestion(research);
 
+      if (!failure && role === "Investigator") {
+        try {
+          const files = sandbox.readOnlyFiles ?? [];
+          const evidence = files.flatMap(({ path, bytes }) => [path, bytes]);
+          if (secretFile && evidence.some(matchesSecret))
+            throw new ClaudeRunError("credential-leak");
+          const scan = claude?.scan ?? builtInCredentialScanner;
+          await scan(...evidence);
+        } catch (error) {
+          if (error instanceof HostAuditError) throw error;
+          report(error);
+          failure = { error };
+        }
+      }
+
       if (!failure && secretFile && sandbox.repository) {
         try {
           await checkSecretWorkspaceArchive(sandbox.repository.tree);
@@ -2710,7 +2795,7 @@ export class TrustedHost {
           if (role === "Researcher" && settingsDigest)
             sandbox.claudeManagedSettingsDigest = settingsDigest;
           const files = sandbox.readOnlyFiles ?? [];
-          if (files.length && role !== "Researcher")
+          if (files.length && role !== "Researcher" && role !== "Investigator")
             await claude?.scan?.(
               ...files.flatMap(({ path, bytes }) => [path, bytes]),
             );
@@ -3972,7 +4057,9 @@ export class TrustedHost {
         try {
           const scanOutput =
             claude?.scan ??
-            (role === "Researcher" ? builtInCredentialScanner : undefined);
+            (role === "Researcher" || role === "Investigator"
+              ? builtInCredentialScanner
+              : undefined);
           if (scanOutput && result) {
             try {
               const answer = parseResult(result.stdout, true)?.text;
@@ -4098,7 +4185,9 @@ export class TrustedHost {
                 guestRequest(result.stdout) === "unknown") ||
                 (selectedStepCount && !stepVerdict) ||
                 (sandbox.claude &&
-                  (role === "Reviewer" || role === "Planner") &&
+                  (role === "Reviewer" ||
+                    role === "Planner" ||
+                    role === "Investigator") &&
                   !parseClaudeCodeResult(result.stdout)))))
         ) {
           // A prior safety check can withhold the output. The private bytes

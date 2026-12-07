@@ -2407,6 +2407,21 @@ function actorFailureDisplay(
   };
 }
 
+export async function screenTaskDiagnosis(
+  diagnosis: NonNullable<
+    ReturnType<OrchestratorStore["v2TaskOperatorView"]>
+  >["diagnosis"],
+  scan?: CredentialScanner,
+) {
+  if (!diagnosis?.diagnosis) return diagnosis;
+  try {
+    await checkWorkplaceText(scan, ...strictSources(diagnosis.diagnosis));
+    return diagnosis;
+  } catch {
+    return { decision: diagnosis.decision };
+  }
+}
+
 export async function readOperatorTask(
   store: OrchestratorStore,
   directory: string,
@@ -2416,6 +2431,13 @@ export async function readOperatorTask(
   const task = operatorTask(store, key);
   if (!task) return null;
   const { failure, ...detail } = task;
+  if (detail.workflow?.diagnosis) {
+    const diagnosis = await screenTaskDiagnosis(
+      detail.workflow.diagnosis,
+      scan,
+    );
+    if (diagnosis) detail.workflow.diagnosis = diagnosis;
+  }
   const failureExecution = failure
     ? taskActorFailureExecution(
         store,

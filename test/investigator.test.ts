@@ -287,12 +287,25 @@ const routes: readonly [
     { action: "human", reason: "repeat-hold" },
   ],
   [
-    "stops same class and stage on a different replacement Task in PR 6",
+    "stops the same class and cause on a replacement Task in PR 6",
     fix,
     {
       holds: {
         policy: "pr6",
-        currentCause: { ...cause, target: "replacement", evidence: "sha256:b" },
+        currentCause: { ...cause },
+        previouslyDiagnosedCauses: [],
+        replacedTaskDiagnosis: { class: "task-content", cause },
+      },
+    },
+    { action: "human", reason: "repeat-replacement-class" },
+  ],
+  [
+    "stops a replacement diagnosis with the same class, stage and target despite changed evidence",
+    fix,
+    {
+      holds: {
+        policy: "pr6",
+        currentCause: { ...cause, evidence: "sha256:b" },
         previouslyDiagnosedCauses: [],
         replacedTaskDiagnosis: { class: "task-content", cause },
       },

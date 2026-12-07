@@ -25,13 +25,17 @@ export const ACTORS = ["Coordinator", "Planner", "Worker", "Reviewer"] as const;
 export type Actor = (typeof ACTORS)[number];
 export type ActorHarnesses = Readonly<Record<Actor, Harness>>;
 export type LocalActorHarnesses = Readonly<
-  Record<"Concierge" | "Planner" | "Executor" | "Reviewer", Harness>
+  Record<
+    "Concierge" | "Planner" | "Investigator" | "Executor" | "Reviewer",
+    Harness
+  >
 >;
 
 // Default harnesses for the local orchestrator.
 export const localActorHarnesses: LocalActorHarnesses = Object.freeze({
   Concierge: "claude",
   Planner: "claude",
+  Investigator: "claude",
   Executor: "claude",
   Reviewer: "claude",
 });
@@ -85,7 +89,8 @@ export interface RoleHarness {
     readonly role: "Planner" | "Worker" | "Reviewer";
     readonly mode?: "approval";
     /** The Planner answer's top-level key: goal design or Task plans. */
-    readonly answer?: "goals" | "tasks" | "goal-turn" | "executor-question";
+    readonly answer?:
+      "goals" | "tasks" | "goal-turn" | "executor-question" | "investigator";
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly environment?: boolean;

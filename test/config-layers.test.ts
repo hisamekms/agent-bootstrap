@@ -1168,6 +1168,68 @@ test("effective secret grants check names, sources, adapter, profile, auth, moun
   assert.deepEqual(loadConfig(env, directory).config.secretEnv, secretEnv);
 });
 
+test("Investigator can receive an external secret grant or independent added egress", (t) => {
+  const { repo, env } = fixture(t);
+  const { name } = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(name, env);
+  const grant = { secret: "tool", actors: ["Investigator"] };
+  const privateConfig = (settings: object) =>
+    writePrivateConfig(join(directory, "local.json"), configRoot(env), {
+      version: 1,
+      ...settings,
+    });
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    version: 1,
+    secrets,
+  });
+  const base = {
+    claude: { auth: "external" },
+    secretEnv: { FIXTURE_TOKEN: grant },
+  };
+  const egress = {
+    Planner: ["planner.example:443"],
+    Investigator: ["investigator.example:443"],
+  };
+  privateConfig({ claude: base.claude, egress });
+  assert.deepEqual(loadConfig(env, directory).config.egress, egress);
+  privateConfig({ ...base, egress: { Planner: egress.Planner } });
+  assert.deepEqual(loadConfig(env, directory).config.secretEnv, base.secretEnv);
+  assert.throws(
+    () =>
+      loadConfig(env, directory, {
+        ...localActorHarnesses,
+        Investigator: "codex",
+      }),
+    /Investigator must use the Claude adapter/,
+  );
+  for (const [settings, error] of [
+    [{ ...base, egress }, /egress\.Investigator.*added egress/],
+    [{ secretEnv: base.secretEnv }, /require claude.auth set to external/],
+    [
+      { ...base, secretEnv: { ...base.secretEnv, SECOND_TOKEN: grant } },
+      /Investigator can receive one secret variable/,
+    ],
+    [{ ...base, profiles: { Investigator: "db" } }, /profiles\.Investigator/],
+    [
+      {
+        ...base,
+        mounts: {
+          tools: {
+            volume: "tools",
+            dir: "tool",
+            path: "/mnt/tool",
+            actors: ["Investigator"],
+          },
+        },
+      },
+      /mounts\.tools\.actors/,
+    ],
+  ] as const) {
+    privateConfig(settings);
+    assert.throws(() => loadConfig(env, directory), error);
+  }
+});
+
 test("Researcher can receive an explicit secret grant with external auth and provider-only config egress", (t) => {
   const { repo, env } = fixture(t);
   const { name } = addProject(repo, undefined, env);

@@ -6541,6 +6541,146 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
+test("Workplace shows the Investigator wait, evidence as text and the actual routing decision", async (t) => {
+  const { elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const since = "2026-12-06T00:00:00.000Z";
+  const evidence = "<img src=x onerror=alert(1)>\u001b[31m";
+  const controls = (workflow: NonNullable<typeof task.workflow>) =>
+    checkApprovalControls(
+      { ...task, workflow },
+      { request: async () => assert.fail("Unexpected request") },
+      () => {},
+    ) as unknown as TestElement;
+  const diagnosing = controls({
+    ...task.workflow!,
+    stage: "implement",
+    holdReason: "no-changes",
+    investigator: { since, attachment: false },
+    wait: {
+      waitingFor: "investigator",
+      nextAutomatic: "investigator-result",
+      since,
+      lastProgressAt: since,
+    },
+  });
+  assert.match(diagnosing.visibleText, /Investigator が診断中/);
+  assert.match(diagnosing.visibleText, /Investigator の診断結果を受け取る/);
+
+  const budgetHold = {
+    ...task.workflow!,
+    holdReason: "task-budget",
+  };
+  const attachment = {
+    ...budgetHold,
+    investigator: { since, attachment: true },
+  };
+  const attaching = controls(attachment);
+  assert.match(attaching.visibleText, /Investigator が補足の診断を実行中/);
+  assert.match(attaching.visibleText, /回復の総予算を使い切った/);
+  assert.ok(
+    attaching.find(
+      ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+    ),
+  );
+
+  const getTask = methods["task.get"];
+  methods["task.get"] = (params) =>
+    params.id === task.id
+      ? { ...task, stage: "registered", workflow: attachment }
+      : getTask(params);
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  host.show({ tab: "goals", taskId: task.id });
+  await settle();
+  const header = elements
+    .get("goal-content")
+    ?.querySelector(".work-detail-header");
+  assert.match(header?.textContent ?? "", /回復の総予算を使い切った/);
+  assert.doesNotMatch(header?.textContent ?? "", /あなたは待つだけ/);
+
+  const diagnosed = controls({
+    ...budgetHold,
+    diagnosis: {
+      diagnosis: {
+        class: "task-content",
+        evidence: [{ kind: "log", ref: evidence }],
+        recommended: "executor-fix",
+      },
+      decision: { action: "human", reason: "task-budget" },
+    },
+  });
+  assert.match(diagnosed.visibleText, /分類task-content/);
+  assert.match(
+    diagnosed.visibleText,
+    /勧める対応Executor に差し戻す \(executor-fix\)/,
+  );
+  assert.match(
+    diagnosed.visibleText,
+    /Conductor が決めた対応Operator に引き継ぐ \(human\)/,
+  );
+  assert.match(diagnosed.visibleText, /振り分けの理由task-budget/);
+  assert.equal(
+    diagnosed.find(({ tag }) => tag === "img"),
+    undefined,
+  );
+  assert.equal(
+    diagnosed.find(({ tag }) => tag === "pre")?.textContent,
+    "<img src=x onerror=alert(1)>\\u001b[31m",
+  );
+});
+
+test("Workplace offers Resume while an Investigator replan is pending", async (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const workflow = {
+    ...task.workflow!,
+    holdReason: "investigator-replan",
+  };
+  let refreshed = false;
+  const controls = checkApprovalControls(
+    { ...task, workflow },
+    {
+      async request(method, params) {
+        assert.equal(method, "task.review");
+        assert.deepEqual(params, {
+          id: task.id,
+          revision: workflow.revision,
+          action: "resume",
+        });
+        return {} as never;
+      },
+    },
+    () => {
+      refreshed = true;
+    },
+  ) as unknown as TestElement;
+  const resume = controls.find(
+    ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+  );
+  assert.ok(resume);
+  assert.equal(resume.disabled, false);
+  resume.dispatchEvent(new Event("click"));
+  await settle();
+  assert.equal(refreshed, true);
+});
+
 test("Workplace shows the pending question alongside budget controls and handles screening errors", async (t) => {
   decisionDocument(t);
   const methods = createPreviewMethods(

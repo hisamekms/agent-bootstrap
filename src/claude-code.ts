@@ -1,4 +1,5 @@
 import { plannerQuestionTransportSchema } from "./local-orchestrator/question-schema.ts";
+import { investigatorAnswerTransportSchema } from "./local-orchestrator/investigator.ts";
 import { plannerAnswerTransportSchema } from "./local-orchestrator/planner-answer.ts";
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
@@ -15,6 +16,7 @@ import {
   isSafeCredentialVariable,
   MODEL_COMMAND_TIMEOUT_MS,
   permitsProviderHeader,
+  sameProvider,
   REVIEW_NOTES_GUEST_DIR,
   REVIEW_NOTES_GUEST_PATH,
   REVIEW_NOTES_MAX_BYTES,
@@ -285,6 +287,7 @@ const roleTools = {
 export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
   "goal-turn": JSON.stringify(plannerAnswerTransportSchema),
   "executor-question": JSON.stringify(plannerQuestionTransportSchema),
+  investigator: JSON.stringify(investigatorAnswerTransportSchema),
   review: JSON.stringify({
     type: "object",
     properties: {
@@ -840,6 +843,30 @@ export function secretFileLauncherTemplate(
   ];
 }
 
+// Keep the registration private to the builder. The host verifies the
+// exact immutable command and the provider route selected by its auth mode.
+const investigatorCommands = new WeakMap<
+  SandboxCommand,
+  { provider: SandboxProvider | undefined; tools: readonly SandboxTool[] }
+>();
+
+export function matchesClaudeInvestigatorCommand(
+  command: SandboxCommand,
+  provider: SandboxProvider | undefined,
+  tools: readonly SandboxTool[] = [],
+) {
+  const binding = investigatorCommands.get(command);
+  return (
+    binding !== undefined &&
+    sameProvider(binding.provider, provider) &&
+    tools.every(({ guestPath, sha256 }) =>
+      binding.tools.some(
+        (tool) => tool.guestPath === guestPath && tool.sha256 === sha256,
+      ),
+    )
+  );
+}
+
 /**
  * A guest command running the pinned CLI headlessly. Every flag is a constant
  * or a validated value; only the prompt is caller text, as `$1`.
@@ -855,13 +882,26 @@ export function claudeCodeCommand(
   guest: GuestKind = "alpine",
   research = false,
 ): SandboxCommand {
-  return buildClaudeCodeCommand(
+  const command = buildClaudeCodeCommand(
     task,
     auth,
     guest,
     research,
     task.workSession ? randomUUID() : undefined,
   );
+  if (
+    task.answerSchema !== "investigator" ||
+    task.baseUrl ||
+    task.environment ||
+    (auth.mode !== "api-key" && auth.mode !== "secret-file")
+  )
+    return command;
+  Object.freeze(command.argv);
+  investigatorCommands.set(command, {
+    provider: auth.mode === "api-key" ? claudeCodeProvider(auth) : undefined,
+    tools: claudeCodeTools({ binary: "", packageDir: "" }, guest, auth),
+  });
+  return Object.freeze(command);
 }
 
 function buildClaudeCodeCommand(
@@ -884,13 +924,15 @@ function buildClaudeCodeCommand(
           (schema === "goals" ||
             schema === "tasks" ||
             schema === "goal-turn" ||
-            schema === "executor-question"))
+            schema === "executor-question" ||
+            schema === "investigator"))
       ))
   )
     throw new Error("Invalid answer schema");
   const secretFile = auth.mode === "secret-file";
   const researcher = task.role === "Researcher";
-  const canResearch = !researcher && task.role !== "Coordinator";
+  const canResearch =
+    !researcher && task.role !== "Coordinator" && schema !== "investigator";
   if (research && !canResearch)
     throw new Error("Research is unavailable for this role");
   if (

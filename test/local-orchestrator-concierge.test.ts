@@ -88,6 +88,7 @@ import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import { ResearchService } from "../src/local-orchestrator/research.ts";
 import { EXECUTOR_PROGRESS_PATH } from "../src/local-orchestrator/feedback-bundle.ts";
+import { v2Diagnosis } from "../src/local-orchestrator/investigator-store.ts";
 import { writeWorkspaceTar } from "../src/oci-image.ts";
 import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
@@ -3484,6 +3485,213 @@ test(
     });
   },
 );
+
+for (const mode of [
+  "external without a grant",
+  "secret with a pass",
+  "secret without a pass",
+]) {
+  test(`v2 Workplace starts Investigator with ${mode}`, async () => {
+    await fixture(async (repoRoot, store, target) => {
+      await writeFile(join(repoRoot, "README.md"), "Task context");
+      fixtureGit(repoRoot, "add", "README.md");
+      fixtureGit(repoRoot, "commit", "-m", "Add Task context");
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
+      store.configureWorkflow("v2");
+      const goal = store.proposeGoal(
+        {
+          title: "Diagnose a held Task",
+          description: "",
+          acceptance: ["Read the fixture"],
+          scope: {
+            paths: ["README.md"],
+            actors: ["Executor"],
+            profiles: ["base"],
+            maxTasks: 1,
+            budgets: { maxExecutionMs: 1000, maxRetries: 2, maxTokens: 500 },
+          },
+        },
+        { kind: "operator" },
+      );
+      const { goalId } = store.decide(goal.id, {
+        digest: goal.digest,
+        decision: "approve",
+        answerer: { kind: "human" },
+      });
+      assert.ok(goalId);
+      const task = store.listTasks(goalId)[0]!;
+      const state = store.v2Task(task.id)!;
+      store.transitionV2Task(task.id, state.revision, {
+        stage: state.stage,
+        reason: "actor-failed",
+        holdReason: "actor-failed",
+      });
+      const variable = "FIXTURE_TOKEN";
+      const value = "synthetic-investigator-fixture";
+      const baseImage = ALPINE_3_23.reference;
+      const grant = {
+        secret: "fixture",
+        actors:
+          mode === "external without a grant"
+            ? (["Planner"] as const)
+            : (["Planner", "Investigator"] as const),
+        research: true,
+      } as const;
+      const stateDirectory = userStateDirectory(target.env);
+      if (mode === "secret with a pass")
+        recordSecretTestPass(
+          stateDirectory,
+          variable,
+          undefined,
+          baseImage,
+          false,
+          true,
+        );
+      const stop = new AbortController();
+      const notes: string[] = [];
+      let reads = 0;
+      let calls = 0;
+      let closed = 0;
+      const unavailable = async () => assert.fail("unexpected host operation");
+      const noGrant = mode === "external without a grant";
+      const hasV2Work = store.hasV2Work.bind(store);
+      let schedulerTicked = false;
+      if (noGrant) {
+        store.hasV2Work = () => {
+          schedulerTicked = true;
+          setImmediate(() => stop.abort());
+          return hasV2Work();
+        };
+      }
+      const result = await startConcierge(
+        {
+          store,
+          config: {
+            version: 1,
+            workflow: "v2",
+            publish: { enabled: true },
+            secrets: { fixture: { keychainService: "fixture" } },
+            secretEnv: { [variable]: grant },
+          },
+          createLiveBase: ({ publish: _publish, ...options }) =>
+            new LiveBase(options),
+          baseImage,
+          auth: { mode: "external" },
+          verification: configuredVerification({
+            profile: "base",
+            argv: ["true"],
+          }),
+          install,
+          snapshot: unavailable,
+          async scan() {},
+          async readSecret(service) {
+            assert.equal(service, "fixture");
+            reads++;
+            return Buffer.from(value);
+          },
+          async openSecretDelivery(_root, variable, bytes) {
+            const screen = createSecretScreen(bytes);
+            return {
+              hostPath: "/fixture/delivery",
+              variable,
+              matches: screen.matches,
+              matchesExact: screen.matchesExact,
+              snapshotForResearch: screen.snapshot,
+              authorize() {},
+              auditFailed: false,
+              acknowledged: false,
+              async close() {
+                closed++;
+              },
+              clearScreen: screen.close,
+            };
+          },
+          note: (message) => notes.push(message),
+          hostCheckPaths: {
+            agentHome: target.directory,
+            auditRoot: target.directory,
+            tryJobSlot: () => () => {},
+            tryRecoverySlot: () => () => {},
+          },
+          listen: unavailable,
+          host: {
+            prepareConciergeVolume: unavailable,
+            runConcierge: unavailable,
+            runPlanner: unavailable,
+            runReviewer: unavailable,
+            runWorker: unavailable,
+            runVerification: unavailable,
+            async runInvestigator(plan, id, _context, options) {
+              calls++;
+              assert.equal(plan.sandbox.provider, undefined);
+              assert.equal(plan.command.researchArgv, undefined);
+              assert.equal(plan.command.workSession, undefined);
+              assert.equal(plan.command.claudeSecretVariable, variable);
+              assert.equal(options?.secretTest, "passed");
+              assert.equal(options.secretFile?.variable, variable);
+              assert.ok(options.secretFile?.matches(value));
+              return {
+                id: id!,
+                outcome: "ok",
+                response: Buffer.from(
+                  claudeResult({
+                    result: JSON.stringify({
+                      class: "flaky",
+                      evidence: [{ kind: "trace", ref: "fixture evidence" }],
+                      recommended: "human",
+                    }),
+                  }),
+                ),
+              };
+            },
+          },
+        },
+        {
+          repoRoot,
+          target,
+          model,
+          schedulerOnly: true,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]),
+          wakeTaskPublisher() {
+            if (store.v2Task(task.id)?.holdReason === "investigator-human")
+              stop.abort();
+          },
+        },
+      );
+      assert.equal(result.outcome, "ok");
+      assert.equal(stop.signal.aborted, true);
+      assert.equal(calls, mode === "secret with a pass" ? 1 : 0);
+      if (noGrant) {
+        assert.equal(schedulerTicked, true);
+        assert.equal(store.v2Task(task.id)?.holdReason, "actor-failed");
+        assert.equal(
+          store.workflowRead((db) => v2Diagnosis(db, task.id)),
+          undefined,
+        );
+        assert.ok(
+          !store
+            .listEvents({ subjectId: task.id, limit: 20 })
+            .some(({ kind }) => kind === "task.investigator-started"),
+        );
+        return;
+      }
+      assert.equal(reads, mode === "secret with a pass" ? 1 : 0);
+      assert.equal(closed, reads);
+      assert.equal(
+        notes.some((note) =>
+          note.includes(`secrets test ${variable} --target`),
+        ),
+        mode === "secret without a pass",
+      );
+      assert.equal(
+        store.workflowRead((db) => v2Diagnosis(db, task.id)?.decision.reason),
+        mode === "secret without a pass"
+          ? "investigator-failed"
+          : "recommended-human",
+      );
+    });
+  });
+}
 
 test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge", async () => {
   await fixture(async (repoRoot, store, target) => {

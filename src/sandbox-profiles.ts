@@ -47,6 +47,7 @@ export interface SandboxProfile extends ProfileResources {
 export type ProfileRole =
   | "Coordinator"
   | "Planner"
+  | "Investigator"
   | "Worker"
   | "Reviewer"
   | "Researcher"
@@ -60,6 +61,7 @@ export const ROLE_PROFILES: Readonly<
 > = Object.freeze({
   Coordinator: Object.freeze(["base"] as const),
   Planner: Object.freeze(["base"] as const),
+  Investigator: Object.freeze(["base"] as const),
   Reviewer: Object.freeze(["base"] as const),
   Researcher: Object.freeze(["base"] as const),
   Worker: Object.freeze(["base", "db", "browser", ...BUN_PROFILES] as const),

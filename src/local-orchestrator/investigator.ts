@@ -8,7 +8,7 @@ import {
   toTransportSchema,
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
-import type { GoalNoteCredentialScanner } from "./goal-note.ts";
+import type { GoalNote, GoalNoteCredentialScanner } from "./goal-note.ts";
 import { sameRecoveryCause } from "./stop-reasons.ts";
 import type { RecoveryCause, StopReason } from "./stop-reasons.ts";
 
@@ -111,6 +111,8 @@ export type DiagnosisDecision =
         | "unknown-class"
         | "repeat-replacement-class"
         | "replacement-requires-human"
+        | "executor-session-unavailable"
+        | "stage-not-retryable"
         | "recommended-human";
     }
   | {
@@ -179,7 +181,8 @@ export function routeDiagnosis(
     holds.policy === "pr5"
       ? holds.replacedTaskClass === diagnosis.class
       : holds.replacedTaskDiagnosis?.class === diagnosis.class &&
-        holds.replacedTaskDiagnosis.cause.stage === holds.currentCause.stage;
+        holds.replacedTaskDiagnosis.cause.stage === holds.currentCause.stage &&
+        holds.replacedTaskDiagnosis.cause.target === holds.currentCause.target;
   if (repeatedReplacement)
     return { action: "human", reason: "repeat-replacement-class" };
 
@@ -191,7 +194,7 @@ export function routeDiagnosis(
         roundTrips: state.roundTrips + 1,
       };
     case "replan":
-      if (state.consecutiveReplans >= 2)
+      if (state.consecutiveReplans >= DIAGNOSIS_REPLAN_LIMIT)
         return { action: "human", reason: "replan-limit" };
       return state.mayReplaceTask
         ? { action: "replan", reason: "recommended-replan" }
@@ -208,3 +211,15 @@ export function routeDiagnosis(
       return { action: "human", reason: "recommended-human" };
   }
 }
+
+export interface InvestigatorInput {
+  executionId: string;
+  taskId: string;
+  note: GoalNote;
+  trace: unknown;
+  checks: unknown;
+  guestOutput: string | null;
+}
+
+export const DIAGNOSIS_REPLAN_LIMIT = 2;
+export const INVESTIGATOR_STAGE_RETRY_LIMIT = 1;
