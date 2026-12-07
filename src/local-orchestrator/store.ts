@@ -1547,6 +1547,22 @@ const executionAgentColumns = ["harness", "model"]
 const eventColumns =
   "id, at, kind, subject_kind AS subjectKind, subject_id AS subjectId, session_id AS sessionId, execution_id AS executionId, data";
 
+// A v2 hold the host or the Investigator is still working on: a replan, a
+// recovery wait with an automatic retry, or an unattached Investigator run.
+const v2AiHold = (s: string) => `(${s}.hold_reason = 'investigator-replan'
+  OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
+      WHERE e.subject_kind = 'task' AND e.subject_id = ${s}.task_id
+        AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object'
+  OR EXISTS (SELECT 1 FROM events started
+      WHERE started.subject_kind = 'task' AND started.subject_id = ${s}.task_id
+        AND started.kind = 'task.investigator-started'
+        AND json_extract(started.data, '$.revision') = ${s}.revision
+        AND NOT coalesce(json_extract(started.data, '$.attachment'), 0)
+        AND NOT EXISTS (SELECT 1 FROM events finished
+          WHERE finished.subject_kind = 'task' AND finished.subject_id = ${s}.task_id
+            AND finished.kind = 'task.investigator-finished'
+            AND json_extract(finished.data, '$.revision') = ${s}.revision)))`;
+
 // The action count and inbox share the same resolution and budget predicates.
 const laterTaskStatus = `EXISTS (
   SELECT 1 FROM events AS later
@@ -2777,6 +2793,19 @@ export class OrchestratorStore {
       v2MergeApproval(db, state, this.v2MergeVersions(state))?.ready === 1
     )
       return "human-merge";
+  }
+
+  /** Whether the current v2 hold is still the host's or Investigator's to resolve. */
+  v2HoldOwnedByAi(taskId: string) {
+    return this.workflowRead(
+      (db) =>
+        !!db
+          .query(
+            `SELECT 1 FROM task_stages s WHERE s.task_id = ?
+               AND s.hold_reason IS NOT NULL AND ${v2AiHold("s")}`,
+          )
+          .get(taskId),
+    );
   }
 
   #v2InboxMergeReady(db: Connection, state: V2Task) {
@@ -15788,7 +15817,7 @@ ${result.tail}`,
                  THEN s.stage IN ('human-review', 'merge-queue') AND s.hold_reason IS NULL
                  ELSE t.status = 'awaiting-integration' END) AS awaitingIntegration,
                count(*) FILTER (WHERE s.hold_reason IS NOT NULL
-                 AND s.stage NOT IN ('done', 'withdrawn')) AS heldTasks,
+                 AND s.stage NOT IN ('done', 'withdrawn') AND NOT ${v2AiHold("s")}) AS heldTasks,
                min(t.rowid) FILTER (WHERE t.status = 'registered'
                  AND json_extract(t.content_json, '$.actor') = 'Researcher') AS firstUnavailable,
                min(t.rowid) FILTER (WHERE t.status = 'failed') AS firstFailed,
@@ -15915,7 +15944,10 @@ ${result.tail}`,
                   state.stage === "human-review"
                     ? v2PublishReady(this.#db, state)
                     : state.stage === "merge-queue" &&
-                      this.#v2InboxMergeReady(this.#db, state);
+                      // The journal check is a cheap prefilter. The full check
+                      // also binds the current Check and review-rule versions.
+                      this.#v2InboxMergeReady(this.#db, state) &&
+                      this.#v2HumanWait(this.#db, state) === "human-merge";
                 return ready
                   ? [
                       {

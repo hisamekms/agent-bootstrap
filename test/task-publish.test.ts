@@ -28,6 +28,7 @@ import {
   operatorTaskList,
 } from "../src/local-orchestrator/operator-read.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
+import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
   ensurePrivateRepository,
@@ -725,7 +726,55 @@ test("a v2 Task hold gives the Goal to the human in both implementation and revi
   }
 });
 
-test("inbox merge waits use the current revision journal without reading live versions", async () => {
+for (const hold of [
+  "recovery wait",
+  "investigator-replan",
+  "active Investigator",
+] as const)
+  test(`a v2 ${hold} hold stays with the AI in the Goal turn and Task state`, () => {
+    using f = fixture();
+    f.ready();
+    const now = Date.now();
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "implement",
+      reason: "fixture-hold",
+      holdReason:
+        hold === "investigator-replan" ? "investigator-replan" : "needs-scope",
+      ...(hold === "recovery wait" && {
+        recoveryWait: {
+          startedAtMs: now,
+          stop: {
+            kind: "recoverable",
+            code: "rate-limited",
+            deadlineMs: now + 3_600_000,
+            condition: { kind: "time", retryAtMs: now + 60_000 },
+          },
+        } as never,
+      }),
+    });
+    if (hold === "active Investigator")
+      f.store.workflowWrite((_db, audit) => {
+        audit.append("task.investigator-started", "task", f.taskId, {
+          revision: f.stage().revision,
+          attachment: false,
+        });
+      });
+    assert.equal(f.store.v2HoldOwnedByAi(f.taskId), true);
+    const goal = operatorGoalList(f.store).find(({ id }) => id === f.goalId)!;
+    assert.notEqual(goal.turn.reason.kind, "task-held");
+    const [task] = operatorGoal(f.store, f.goalId)!.tasks;
+    assert.ok(task);
+    assert.equal(
+      taskWorkState(task, {
+        blocked: false,
+        needsDecision: false,
+        running: false,
+      }),
+      "ai",
+    );
+  });
+
+test("inbox merge waits drop only their own item when live versions fail", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -748,7 +797,7 @@ test("inbox merge waits use the current revision journal without reading live ve
     code: "read-failed",
   });
   const items = inbox();
-  assert.ok(items.some(({ id }) => id === mergeWaitId));
+  assert.ok(items.every(({ id }) => id !== mergeWaitId));
   assert.ok(items.some(({ id }) => id === otherId));
 
   f.store.transitionV2Task(f.taskId, f.stage().revision, {
@@ -762,6 +811,23 @@ test("inbox merge waits use the current revision journal without reading live ve
   assert.ok(resumed.every(({ kind }) => kind !== "task-v2-merge"));
   assert.ok(resumed.some(({ id }) => id === otherId));
 });
+
+for (const change of ["review rules", "Check configuration"] as const)
+  test(`the inbox merge item disappears after a ${change} change`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    f.action("approve");
+    await publisher.tick();
+    const mergeWaitId = `task-v2-merge:${f.taskId}:${f.stage().revision}`;
+    const inbox = () => projectInbox({ store: f.store, target: "test" });
+    assert.ok(inbox().some(({ id }) => id === mergeWaitId));
+    if (change === "review rules") f.changeAutoMergeRule("squash");
+    else f.checkVersion("c".repeat(64));
+    assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+    assert.ok(inbox().every(({ kind }) => kind !== "task-v2-merge"));
+  });
 
 test("three clean rebases return to check without a round trip and the third asks the operator", async () => {
   using f = fixture();

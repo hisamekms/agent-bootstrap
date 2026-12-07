@@ -1902,6 +1902,8 @@ function taskSummary(
     ...(workflowStage && {
       workflowStage,
       workflowHoldReason: workflow.holdReason,
+      ...(workflow.holdReason &&
+        store.v2HoldOwnedByAi(id) && { workflowHoldOwner: "ai" as const }),
     }),
     ...(retired && { retired }),
     ...(supersedes && {

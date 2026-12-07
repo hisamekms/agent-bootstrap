@@ -131,11 +131,15 @@ export function taskWorkState(
     status,
     stage,
     workflowHoldReason,
-  }: Pick<TaskSummary, "status" | "stage" | "workflowHoldReason">,
+    workflowHoldOwner,
+  }: Pick<TaskSummary, "status" | "stage" | "workflowHoldReason"> & {
+    workflowHoldOwner?: "ai";
+  },
   { needsDecision, blocked, running }: TaskStateFacts,
 ): WorkState {
   if (status === "succeeded" || status === "cancelled") return "done";
-  if (workflowHoldReason != null) return "yours";
+  if (workflowHoldReason != null)
+    return workflowHoldOwner === "ai" ? "ai" : "yours";
   if (blocked || status === "failed") return "failed";
   switch (stage) {
     case "done":

@@ -262,7 +262,7 @@ export function projectInbox(
         break;
       case "task-v2-review":
         title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
-        next = `CLI で \`agent-bootstrap task-review ${task} approve\` または \`agent-bootstrap task-review ${task} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
+        next = `CLI で \`agent-bootstrap task-review ${shellWord(task ?? "")} approve\` または \`agent-bootstrap task-review ${shellWord(task ?? "")} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
         break;
       case "task-v2-merge":
         title = `Task ${task} の PR #${row.prNumber} を GitHub でマージしてください`;
