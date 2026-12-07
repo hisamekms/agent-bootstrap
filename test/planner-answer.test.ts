@@ -189,7 +189,7 @@ test("Planner and Investigator full schemas retain their object roots and varian
   ]);
   assert.equal(plannerAnswerSchema.additionalProperties, false);
   const { anyOf } = plannerAnswerSchema.properties.decision;
-  assert.equal(anyOf.length, 5);
+  assert.equal(anyOf.length, 6);
   for (const variant of anyOf) {
     assert.equal(variant.additionalProperties, false);
     assert.equal(Object.hasOwn(variant.properties, "readNoteVersion"), false);
@@ -270,7 +270,14 @@ test("transport schemas use only Claude CLI keywords", () => {
   assert.equal(decision.additionalProperties, false);
   assert.deepEqual(decision.properties.kind, {
     type: "string",
-    enum: ["next", "complete", "answer", "escalate", "withdraw-and-next"],
+    enum: [
+      "next",
+      "complete",
+      "propose-decision",
+      "answer",
+      "escalate",
+      "withdraw-and-next",
+    ],
   });
 
   const diagnosis = {

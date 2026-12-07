@@ -1,3 +1,4 @@
+import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
 import { pullRequestContentDigest } from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { createHash } from "node:crypto";
@@ -361,7 +362,12 @@ export class TaskPublisher {
             ORDER BY s.rowid`,
           )
           .all()
-          .map(({ id, busy }) => ({ state: v2Task(db, id)!, busy: !!busy })),
+          .map(({ id, busy }) => ({ state: v2Task(db, id)!, busy: !!busy }))
+          .filter(
+            ({ state }) =>
+              state.holdReason === "withdraw-pending" ||
+              !goalNoteBoundaryHold(db, state.goalId),
+          ),
       );
       for (const { state, busy } of states) {
         const now = (this.#o.clock ?? Date.now)();
@@ -418,19 +424,6 @@ export class TaskPublisher {
           }
         }
       }
-      // A pending proposal may have been rejected since the last Task ended.
-      for (const { id } of store.workflowRead((db) =>
-        db
-          .query<{ id: string }>(
-            `SELECT DISTINCT g.id FROM goals g JOIN task_stages s ON s.goal_id = g.id
-         WHERE g.status = 'active' AND s.stage = 'done'
-          AND NOT EXISTS (SELECT 1 FROM task_stages t WHERE t.goal_id = g.id AND t.stage NOT IN ('done','withdrawn'))
-          AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.kind = 'task' AND p.status = 'pending'
-            AND json_extract(p.content_json, '$.goalId') = g.id)`,
-          )
-          .all(),
-      ))
-        store.completeV2Goal(id);
     } finally {
       release();
     }
@@ -441,7 +434,12 @@ export class TaskPublisher {
     return store.workflowWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision)
         throw new ChangedTask();
-      if (store.hostCheckJob()) throw new ChangedTask();
+      if (
+        store.hostCheckJob() ||
+        (state.holdReason !== "withdraw-pending" &&
+          goalNoteBoundaryHold(db, state.goalId))
+      )
+        throw new ChangedTask();
       return write(audit);
     });
   }

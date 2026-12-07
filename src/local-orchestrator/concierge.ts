@@ -131,6 +131,7 @@ import {
 } from "./live-base.ts";
 import {
   createTaskExecutor,
+  goalMainContains,
   localGit,
   localMainCommit,
   readGoalBranchHead,
@@ -1404,6 +1405,21 @@ export async function startConcierge(
             store,
             tasks,
             currentMain,
+            goalPlanner: {
+              run: (input) =>
+                runner.runGoalPlanner(
+                  input,
+                  target.directory,
+                  () =>
+                    !Object.values(config.mounts ?? {}).some(({ actors }) =>
+                      actors.includes("Planner"),
+                    ),
+                ),
+              validateTask: (task, main) =>
+                runner.validateGoalPlannerTask(task, main),
+              contains: (commit, main) =>
+                goalMainContains(target.directory, repoRoot, commit, main),
+            },
             scan,
             tryVmJobSlot: conductorWaiter
               ? () => (isStopping() ? undefined : conductorWaiter.tryStart())

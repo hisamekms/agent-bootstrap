@@ -33,7 +33,10 @@ import { classifyTransientFailure } from "../src/transient-failure.ts";
 import type { ActorResult } from "../src/local-orchestrator/tasks.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
-import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
+import {
+  goalAcceptanceTask,
+  RELEASABLE_MAIN,
+} from "../src/local-orchestrator/next-task.ts";
 import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
 import {
   openTestStore,
@@ -98,6 +101,7 @@ function fixture(options: Options = {}) {
   const feedback: string[] = [];
 
   try {
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     const goal = store.proposeGoal(
       {
@@ -1006,6 +1010,7 @@ test("a Goal branch change skips the Conductor tick and the next tick advances",
     digest: proposal.digest,
   });
   assert.ok(goalId);
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
 
   const changing = Promise.withResolvers<void>();

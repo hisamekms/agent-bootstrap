@@ -102,6 +102,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "memory.delete",
   "memory.markSeen",
   "goal.setPolicy",
+  "goal.editNote",
   "task.setIntegrationPolicy",
   "decision.history",
   "goal.list",

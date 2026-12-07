@@ -147,7 +147,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -212,7 +212,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -929,7 +929,7 @@ test("Migration from version 22 adds the Researcher schema and preserves audit",
     store = OrchestratorStore.open(filename, null);
     assert.deepEqual(db.query(journal).all(), before);
     assert.deepEqual(db.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
     assert.equal(store.getTask(taskId)?.status, "running");
@@ -1007,7 +1007,7 @@ for (const version of [23, 24]) {
       );
       store = OrchestratorStore.open(filename, null);
       assert.deepEqual(db.query("PRAGMA user_version").get(), {
-        user_version: 26,
+        user_version: 27,
       });
       assert.deepEqual(store.researchCall(id), expected);
       assert.deepEqual(store.researchCall(pending), expectedPending);
@@ -1648,7 +1648,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -2908,7 +2908,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -2948,7 +2948,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -3594,7 +3594,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -5624,7 +5624,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 26,
+      user_version: 27,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),
@@ -5731,7 +5731,7 @@ test("v25 upgrades additively to the fresh v26 schema and reopens without change
     const upgraded = new Database(filename);
     try {
       assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-        user_version: 26,
+        user_version: 27,
       });
       assert.deepEqual(upgraded.query(schema).all(), expectedSchema);
       assert.deepEqual(snapshot(upgraded), existingRows);

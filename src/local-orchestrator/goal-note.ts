@@ -650,3 +650,32 @@ export function renderGoalNote(slice: GoalNoteSlice): string {
     "",
   ].join("\n");
 }
+
+/** Split only between records so each read-only mount stays within the file cap. */
+export function goalNoteFiles(slice: GoalNoteSlice) {
+  const files: { path: string; bytes: Buffer }[] = [];
+  let records: GoalNoteRecord[] = [];
+  let size = 0;
+  const flush = () => {
+    files.push({
+      path: files.length
+        ? `goal-note-${files.length + 1}.txt`
+        : "goal-note.txt",
+      bytes: Buffer.from(renderGoalNote({ ...slice, records })),
+    });
+    records = [];
+    size = 0;
+  };
+  for (const record of slice.records) {
+    // Reserve six UTF-8 bytes for line separators that need escaping.
+    const bytes =
+      Buffer.byteLength(
+        JSON.stringify(record).replace(/[\u0085\u2028\u2029]/g, "\\u0000"),
+      ) + 1;
+    if (size + bytes > 240 * 1024 && records.length) flush();
+    records.push(record);
+    size += bytes;
+  }
+  flush();
+  return files;
+}

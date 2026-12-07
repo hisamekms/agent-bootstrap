@@ -2307,6 +2307,34 @@ corresponding VM starts. Verification remains offline. See the
 [Bun environment guide](../environments/README.md) for allowed destinations
 and cache management.
 
+### v2 Goal notes and completion
+
+Approving a v2 Goal creates its first Goal note from the approved purpose and
+acceptance criteria. The read-only Planner starts from current main and the
+Goal note, and resumes its private Goal-scoped WorkSession when available.
+Missing, invalid or oversized session state starts a fresh session. The host
+records the reason. A credential match holds the Goal as `credential-leak`.
+
+When a Task merges or is withdrawn, its latest saved Executor progress note
+becomes an untrusted handoff. The Planner can select the handoff for the next
+Task. Workplace shows the note, including each record's author, trust level
+and source. On an active Goal, the human operator can edit the purpose and
+acceptance criteria or record a decision. This also creates a new planning
+event when the Goal is ready to plan.
+
+The Planner may propose the next Task or report completion. A completion reply
+provides a reference for every criterion. The Conductor checks for unfinished
+Tasks and pending Task proposals, verifies that each reference belongs to the
+Goal, and checks that merge and passing CheckRun commits are contained in
+current main. A human decision in the Goal note can also serve as evidence,
+including for a Goal that starts out satisfied. Workplace shows the evidence
+and main commit after completion.
+
+The host re-asks once when a reply is stale, invalid, or has insufficient
+evidence. If the second answer fails, Workplace shows the reason for the
+Operator. Specification and scope decisions requested by the Planner appear
+as `needs-human`. Goals closed by older versions retain their historical status.
+
 ### v2 Checks and CheckApproval
 
 Before AI review, v2 runs the `before-ai-review` Checks on the pinned

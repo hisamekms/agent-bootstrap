@@ -120,6 +120,7 @@ const fixedStops = {
   "instruction-layer-too-large": "human-only",
   "instruction-layer-unreadable": "human-only",
   "merged-unbound": "human-only",
+  "missing-goal-note": "human-only",
   "no-gates": "human-only",
   "planner-input-too-large": "human-only",
   "pr-closed": "human-only",

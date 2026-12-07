@@ -1,0 +1,280 @@
+import { randomUUID } from "node:crypto";
+import { builtInCredentialMatch } from "./credential-scan.ts";
+import {
+  goalEvidenceCandidates,
+  latestPlannerInvocation,
+  planningState,
+  planningTrigger,
+  readGoalNote,
+  verifyGoalCompletion,
+} from "./goal-planning-store.ts";
+import { RELEASABLE_MAIN } from "./next-task.ts";
+import { parsePlannerAnswer } from "./planner-answer.ts";
+import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
+import { ContractError, type TaskContent } from "./model.ts";
+import { HostAuditError } from "../trusted-host.ts";
+import type { ReadCurrentMain } from "./live-base.ts";
+
+export type GoalPlannerInput = {
+  goalId: string;
+  executionId: string;
+  main: string;
+  note: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
+  request: {
+    readNoteVersion: number;
+    triggerEventId: string;
+    main: string;
+    goalScope: NonNullable<
+      ReturnType<OrchestratorStore["getGoal"]>
+    >["content"]["scope"];
+    tasks: { id: string; title: string; status: string }[];
+    evidence: ReturnType<typeof goalEvidenceCandidates>;
+    previousFailure?: string;
+  };
+};
+
+export interface GoalPlanner {
+  run(
+    input: GoalPlannerInput,
+  ): Promise<{ answer: string; invocationId: string }>;
+  validateTask?(task: TaskContent, main: string): Promise<void>;
+  contains(commit: string, main: string): Promise<boolean>;
+}
+
+// A turn's launch, rejection and settlement survive a process restart.
+export async function planGoal(
+  store: OrchestratorStore,
+  currentMain: ReadCurrentMain,
+  planner: GoalPlanner,
+  turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningTurn"]>>,
+  canContinue: () => boolean,
+) {
+  const { goal, event } = turn;
+  const details = { triggerEventId: event };
+  const reject = (executionId: string | null, reason: string, last: boolean) =>
+    store.workflowWrite((db, audit) => {
+      audit.append("goal.planner-rejected", "goal", goal.id, {
+        ...details,
+        executionId,
+        reason,
+      });
+      const boundary =
+        reason === "credential-leak" || reason === "scan-incomplete";
+      if (
+        boundary ||
+        (last &&
+          planningTrigger(db, goal.id) === event &&
+          (executionId === null ||
+            latestPlannerInvocation(db, goal.id, event) === executionId))
+      ) {
+        audit.append("goal.planner-settled", "goal", goal.id, {
+          ...details,
+          executionId,
+          reason,
+        });
+        audit.append("goal.v2-held", "goal", goal.id, { ...details, reason });
+      }
+    });
+
+  if (turn.attempts >= 2) {
+    reject(null, turn.reason ?? "planner-interrupted", true);
+    return true;
+  }
+  if (!store.prepareGoalHandoffs(goal.id)) {
+    reject(null, "goal-note-handoff-withheld", true);
+    return true;
+  }
+  const note = store.getGoalNote(goal.id)!;
+  let main: string;
+  try {
+    main = await currentMain({ fresh: true });
+  } catch {
+    return false;
+  }
+  if (!canContinue()) return false;
+
+  const executionId = randomUUID();
+  const authorized = store.workflowWrite((db, audit) => {
+    if (
+      planningTrigger(db, goal.id) !== event ||
+      readGoalNote(db, goal.id)?.version !== note.version
+    )
+      return false;
+    const state = planningState(db, goal.id, event);
+    if (state.attempts !== turn.attempts || state.settled || state.blocked)
+      return false;
+    audit.append("goal.planner-authorized", "goal", goal.id, {
+      ...details,
+      executionId,
+      main,
+      noteVersion: note.version,
+      noteDigest: note.digest,
+      attempt: state.attempts + 1,
+    });
+    return true;
+  });
+  if (!authorized) return true;
+
+  const candidates = store.workflowRead((db) =>
+    goalEvidenceCandidates(db, note),
+  );
+  const tasks = store.listTasks(goal.id).map(({ id, content, status }) => ({
+    id,
+    title: content.title,
+    status,
+  }));
+  const handoffs = note.sections["findings-handoff"];
+  const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
+  const fail = (reason: string) => {
+    reject(executionId, reason, turn.attempts === 1);
+    return true;
+  };
+  let result: Awaited<ReturnType<GoalPlanner["run"]>>;
+  try {
+    result = await planner.run({
+      goalId: goal.id,
+      executionId,
+      main,
+      note,
+      request: {
+        readNoteVersion: note.version,
+        ...details,
+        main,
+        goalScope: goal.content.scope,
+        tasks,
+        evidence: candidates.slice(0, 512),
+        ...(turn.attempts > 0 && {
+          previousFailure: turn.reason ?? "planner-interrupted",
+        }),
+      },
+    });
+  } catch (error) {
+    if (error instanceof GoalPlannerFailure) {
+      if (!error.requiresOperator) return fail(error.code);
+      reject(executionId, error.code, true);
+      return true;
+    }
+    if (
+      error instanceof HostAuditError ||
+      (error instanceof OrchestratorStoreError &&
+        ["write-failed", "closed", "read-failed"].includes(error.code))
+    )
+      throw error;
+    return fail("planner-actor-failed");
+  }
+  if (!canContinue()) return false;
+  const parsed = parsePlannerAnswer(result.answer, {
+    scan: builtInCredentialMatch,
+    criterionIds: criteria.map(({ id }) => id),
+    handoffs: {
+      available: handoffs
+        .filter(({ adoption }) => !adoption)
+        .map(({ provenance }) => provenance.sourceRecordId),
+      alreadyAdopted: handoffs
+        .filter(({ adoption }) => adoption)
+        .map(({ provenance }) => provenance.sourceRecordId),
+    },
+  });
+  if (!parsed.ok && parsed.error === "credential-leak")
+    return fail(parsed.error);
+  if (
+    store.workflowRead((db) => planningTrigger(db, goal.id)) !== event ||
+    store.getGoalNote(goal.id)?.version !== note.version
+  )
+    return fail("stale-planner-answer");
+  if (!parsed.ok) return fail(parsed.error);
+  const { answer } = parsed;
+  if (
+    answer.readNoteVersion !== note.version ||
+    answer.triggerEventId !== event
+  )
+    return fail("stale-planner-answer");
+
+  if (answer.kind === "complete") {
+    if (
+      !(await verifyGoalCompletion(answer, candidates, main, planner.contains))
+    )
+      return fail("completion-evidence-invalid");
+    let current: string;
+    try {
+      current = await currentMain({ fresh: true });
+    } catch {
+      return fail("completion-main-unavailable");
+    }
+    if (!canContinue()) return false;
+    if (current !== main) return fail("completion-main-changed");
+    return (
+      store.completeV2Goal(goal.id, {
+        main,
+        ...details,
+        noteVersion: note.version,
+        executionId,
+        invocationId: result.invocationId,
+        evidence: answer.evidence,
+      }) || fail("stale-planner-answer")
+    );
+  }
+
+  if (answer.kind === "propose-decision") {
+    const reason = store.recordPlannerDecisionRequest(
+      goal.id,
+      executionId,
+      result.invocationId,
+      answer,
+    );
+    return reason ? fail(reason) : true;
+  }
+
+  if (answer.kind !== "next") return fail("unsupported-planner-decision");
+  // PR 5a schedules one Task; later planned work stays in the rationale.
+  if (answer.tasks.length !== 1) return fail("expected-one-next-task");
+  const next = answer.tasks[0]!;
+  const profile = goal.content.scope.profiles[0];
+  if (!profile) return fail("task-constraints");
+  try {
+    const task: TaskContent = {
+      goalId: goal.id,
+      actor: "Executor",
+      profile,
+      dependsOn: [],
+      title: next.title,
+      description: next.description,
+      acceptance: next.acceptance.includes(RELEASABLE_MAIN)
+        ? next.acceptance
+        : [...next.acceptance, RELEASABLE_MAIN],
+      paths: next.predictedPaths,
+      budgets: goal.content.scope.budgets,
+    };
+    await planner.validateTask?.(task, main);
+    if (!canContinue()) return false;
+    const reason = store.recordPlannerTask(
+      goal.id,
+      executionId,
+      result.invocationId,
+      answer,
+      task,
+    );
+    return reason ? fail(reason) : true;
+  } catch (error) {
+    if (error instanceof GoalPlannerFailure) return fail(error.code);
+    if (error instanceof ContractError) return fail("task-constraints");
+    if (
+      error instanceof OrchestratorStoreError &&
+      !["write-failed", "read-failed", "closed"].includes(error.code)
+    )
+      return fail(error.code);
+    throw error;
+  }
+}
+
+export class GoalPlannerFailure extends Error {
+  readonly code: string;
+
+  readonly requiresOperator: boolean;
+
+  constructor(code: string, requiresOperator = false) {
+    super(code);
+    this.code = code;
+    this.requiresOperator = requiresOperator;
+  }
+}

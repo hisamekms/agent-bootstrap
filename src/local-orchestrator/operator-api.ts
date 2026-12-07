@@ -59,6 +59,7 @@ import { readTargetInstructionLayers } from "./concierge.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
 import {
   builtInCredentialScanner,
+  credentialHoldReason,
   checkWorkplaceText,
   type CredentialScanner,
 } from "./credential-scan.ts";
@@ -78,6 +79,7 @@ import {
   gitCommit,
   identifier,
   integer,
+  string,
   oneOf,
 } from "./model.ts";
 import {
@@ -191,6 +193,10 @@ export type GoalBaseBlockReason =
 
 type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   record: GoalTimeline;
+  goalNote?: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
+  completionEvidence?: NonNullable<
+    ReturnType<OrchestratorStore["getGoalCompletionEvidence"]>
+  >;
   nextAction?:
     | Exclude<GoalNextAction, FailedGoalAction>
     | (Omit<FailedGoalAction, "task"> & {
@@ -453,6 +459,7 @@ const shutdownBlockedMethods = new Set([
   "concierge.restart",
   "inbox.markSeen",
   "goal.setPolicy",
+  "goal.editNote",
   "task.setIntegrationPolicy",
   "policy.setDefault",
   "policy.setRules",
@@ -557,9 +564,20 @@ export async function readOperatorGoal(
   const discardBinding = head.headAvailable
     ? goalDiscardBinding(store, summary.id)
     : undefined;
+  let goalNote = store.getGoalNote(summary.id);
+  const completionEvidence = store.getGoalCompletionEvidence(summary.id);
+  if (goalNote) {
+    try {
+      await checkWorkplaceText(destination?.scan, ...strictSources(goalNote));
+    } catch {
+      goalNote = null;
+    }
+  }
   const goal = {
     ...detail,
     record,
+    ...(goalNote && { goalNote }),
+    ...(completionEvidence && { completionEvidence }),
     ...(nextAction && { nextAction }),
     ...(discardBinding && { discardBinding }),
   };
@@ -1497,6 +1515,47 @@ export async function dispatchPolicy(
         const validated = validateDelegationRules(rules);
         await scan?.(JSON.stringify(validated));
         store.setRules(validated, origin, expectedRevision);
+        break;
+      }
+      case "goal.editNote": {
+        const { id, version, edit } = fields(params, ["id", "version", "edit"]);
+        const body = fields(edit, ["purpose", "acceptance", "text", "change"]);
+        const validated = Object.hasOwn(body, "purpose")
+          ? {
+              purpose: string(body.purpose, 1, 8192),
+              acceptance: array(body.acceptance, 1, 32, (text) =>
+                string(text, 1, 8192),
+              ),
+            }
+          : {
+              text: string(body.text, 1, 8192),
+              change: oneOf(body.change, [
+                "implementation",
+                "specification",
+                "scope",
+              ]),
+            };
+        let refusal: "credential-leak" | "scan-incomplete" | undefined;
+        try {
+          await builtInCredentialScanner(...strictSources(validated));
+          await scan?.(...strictSources(validated));
+        } catch (error) {
+          refusal = credentialHoldReason(error);
+        }
+        const reason = store.editHumanGoalNote(
+          identifier(id),
+          integer(version, 1, Number.MAX_SAFE_INTEGER),
+          validated,
+          origin,
+          refusal,
+        );
+        if (reason)
+          return {
+            error: {
+              code: reason === "credential-leak" ? reason : "invalid-params",
+              message: reason,
+            },
+          };
         break;
       }
       case "goal.setPolicy": {

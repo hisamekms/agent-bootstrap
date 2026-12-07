@@ -1,11 +1,32 @@
 import {
+  adoptHandoff,
+  classifyPlannerDecision,
+  handoffSource,
+  type GoalNoteProvenance,
+} from "./goal-note.ts";
+import {
+  appendTerminalTaskNotes,
+  goalNoteBoundaryHold,
+  goalPlanningSchema,
+  idlePlanningGoals,
+  latestPlannerInvocation,
+  planningState,
+  planningTrigger,
+  readCompletionEvidence,
+  readGoalNote,
+  seedGoalNote,
+  writeGoalNote,
+  type GoalCompletionEvidence,
+} from "./goal-planning-store.ts";
+import type { PlannerAnswer } from "./planner-answer.ts";
+import {
   pinnedCheckConfiguration,
   type CheckConfiguration,
 } from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { decide } from "./conductor.ts";
 import type { ResolvedChecks } from "./checks.ts";
-import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
+import type { NextTaskSource } from "./next-task.ts";
 import {
   beginCheckRun,
   beginV2Stage,
@@ -14,7 +35,6 @@ import {
   v2RecoveryWait,
   v2RecordedRecoveryUsage,
   waitingV2TaskIds,
-  completeV2Goal,
   goalWorkflow,
   initV2Task,
   isStartableV2Task,
@@ -714,7 +734,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 26;
+const schemaVersion = 27;
 const researchCallsTable = (
   table: "research_calls" | "next_research_calls",
   questionChecks: string,
@@ -1958,7 +1978,7 @@ export class OrchestratorStore {
     | undefined;
   #publishConfig: PublishConfig = publishDefaults;
   #workflow: Workflow = "v1";
-  #nextTaskSource: NextTaskSource = { next: goalAcceptanceTask };
+  #nextTaskSource: NextTaskSource | undefined;
   #outputLanguageConfig: OutputLanguageConfig | null = null;
 
   private constructor(
@@ -2093,6 +2113,7 @@ export class OrchestratorStore {
               version !== 23 &&
               version !== 24 &&
               version !== 25 &&
+              version !== 26 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -2293,6 +2314,39 @@ export class OrchestratorStore {
               ${researchCallsIndexes}
             `);
           if (version < 26) connection.exec(workflowSchema);
+          if (version < 27) {
+            connection.exec(goalPlanningSchema);
+            const at = new Date().toISOString();
+            const audit: WorkflowAudit = {
+              at,
+              append: (kind, subject, id, data) => {
+                connection
+                  .query(
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",
+                  )
+                  .run(
+                    randomUUID(),
+                    at,
+                    kind,
+                    subject,
+                    id,
+                    canonicalJson(data, eventDataLimit),
+                  );
+              },
+            };
+            const goals = connection
+              .query<GoalRow>(
+                `
+              SELECT g.id, g.proposal_id AS proposalId, g.ref, g.created_at AS createdAt,
+                g.content_json AS contentJson, g.digest, g.status, g.planning_commit AS planningCommit,
+                g.base_commit AS baseCommit FROM goals g JOIN goal_workflows w ON w.goal_id = g.id
+              WHERE w.workflow = 'v2' ORDER BY g.rowid
+            `,
+              )
+              .iterate();
+            for (const row of goals)
+              seedGoalNote(connection, audit, goalRecord(row));
+          }
           connection.exec(checkEvidenceSchema);
           // This constraint also applies to workflow rows created by the
           // original v26 schema. Install it under the schema write lock.
@@ -2899,7 +2953,12 @@ export class OrchestratorStore {
   #firstV2Task(rows: readonly { taskId: string }[]) {
     for (const { taskId } of rows) {
       const task = v2Task(this.#db, taskId);
-      if (task && !this.#goalWaiting(task.goalId)) return task;
+      if (
+        task &&
+        !this.#goalWaiting(task.goalId) &&
+        !goalNoteBoundaryHold(this.#db, task.goalId)
+      )
+        return task;
     }
     return null;
   }
@@ -2921,7 +2980,12 @@ export class OrchestratorStore {
   beginV2Stage(taskId: string, revision: number): boolean {
     return this.workflowWrite((db, audit) => {
       const task = v2Task(db, taskId);
-      if (!task || this.#hostCheckJob() || this.#goalWaiting(task.goalId))
+      if (
+        !task ||
+        this.#hostCheckJob() ||
+        this.#goalWaiting(task.goalId) ||
+        goalNoteBoundaryHold(db, task.goalId)
+      )
         return false;
       if (
         !beginV2Stage(db, audit, taskId, revision, this.#maxActiveTasksPerGoal)
@@ -2952,10 +3016,321 @@ export class OrchestratorStore {
     return this.workflowWrite((db, audit) => beginCheckRun(db, audit, input));
   }
 
-  completeV2Goal(goalId: string): boolean {
-    return this.workflowWrite((db, audit) =>
-      completeV2Goal(db, audit, this.#goalId(goalId)),
+  getGoalNote(goalId: string) {
+    return this.#read(() => readGoalNote(this.#db, this.#goalId(goalId)));
+  }
+
+  getGoalCompletionEvidence(goalId: string) {
+    return this.#read(() =>
+      readCompletionEvidence(this.#db, this.#goalId(goalId)),
     );
+  }
+
+  editHumanGoalNote(
+    goalKey: string,
+    version: number,
+    edit:
+      | { purpose: string; acceptance: readonly string[] }
+      | { text: string; change: "implementation" | "specification" | "scope" },
+    channel: SettingsOrigin,
+    refusal?: "credential-leak" | "scan-incomplete",
+  ) {
+    oneOf(channel, ["cli", "operator-ui"]);
+    return this.workflowWrite((db, audit) => {
+      const id = this.#goalId(goalKey);
+      const goal = this.#goal(id);
+      if (!goal || goal.status !== "active")
+        throw new OrchestratorStoreError("invalid-transition");
+      if (goalWorkflow(db, id) !== "v2" || this.#hostCheckJob())
+        throw new OrchestratorStoreError("invalid-transition");
+      const note =
+        readGoalNote(db, id) ?? seedGoalNote(db, audit, goalRecord(goal));
+      if (!note) return "goal-note-unavailable";
+      if (note.version !== version) return "stale-goal-note";
+      if (refusal) {
+        audit.append("goal.note-withheld", "goal", id, {
+          reason: refusal,
+          channel,
+        });
+        audit.append("goal.v2-held", "goal", id, { reason: refusal });
+        return refusal;
+      }
+      const sourceRecordId = randomUUID();
+      const provenance: GoalNoteProvenance = {
+        writer: "human",
+        trust: "canonical",
+        sourceRecordId,
+        taskId: null,
+        executionId: null,
+        timestampMs: Date.parse(audit.at),
+      };
+      const result = writeGoalNote(
+        db,
+        audit,
+        id,
+        "purpose" in edit
+          ? {
+              ...note.sections,
+              "purpose-acceptance": [
+                {
+                  provenance,
+                  purpose: edit.purpose,
+                  acceptance: edit.acceptance.map((text, index) => ({
+                    id: `criterion-${version + 1}-${index + 1}`,
+                    text,
+                  })),
+                },
+              ],
+            }
+          : {
+              ...note.sections,
+              decisions: [
+                ...note.sections.decisions,
+                { ...edit, provenance, sources: [] },
+              ],
+            },
+        provenance,
+      );
+      if (!result.ok) return result.error;
+      audit.append("goal.note-human-edited", "goal", id, {
+        version: result.note.version,
+        channel,
+        sourceRecordId,
+      });
+      return null;
+    });
+  }
+
+  nextGoalPlanningTurn() {
+    if (this.#hostCheckJob()) return;
+    for (const { id } of this.#read(() => idlePlanningGoals(this.#db))) {
+      if (this.#read(() => this.#goalWaiting(id))) continue;
+      const turn = this.#read(() => {
+        const event = planningTrigger(this.#db, id);
+        return event && { event, ...planningState(this.#db, id, event) };
+      });
+      if (!turn || turn.settled || turn.blocked) continue;
+      const goal = this.getGoal(id);
+      if (!goal) continue;
+      const note =
+        this.getGoalNote(id) ??
+        this.workflowWrite((db, audit) => {
+          const refused = db
+            .query(
+              "SELECT 1 FROM events WHERE subject_id = ? AND kind = 'goal.note-withheld'",
+            )
+            .get(id);
+          return refused ? null : seedGoalNote(db, audit, goal);
+        });
+      if (!note) continue;
+      return { goal, note, ...turn };
+    }
+  }
+
+  prepareGoalHandoffs(goalId: string) {
+    return this.workflowWrite((db, audit) => {
+      const tasks = db
+        .query<{ id: string }>(
+          "SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN ('done', 'withdrawn') ORDER BY updated_at, task_id",
+        )
+        .all(goalId);
+      for (const { id } of tasks)
+        if (!appendTerminalTaskNotes(db, audit, goalId, id)) return false;
+      return true;
+    });
+  }
+
+  selectedGoalHandoffs(taskId: string): readonly string[] {
+    return this.#read(() => {
+      const row = this.#db
+        .query<{ ids: string }>(
+          "SELECT h.source_ids_json AS ids FROM tasks t JOIN goal_task_handoffs h ON h.proposal_id = t.proposal_id WHERE t.id = ?",
+        )
+        .get(taskId);
+      return row ? JSON.parse(row.ids) : [];
+    });
+  }
+
+  // The Conductor calls this only after it verifies every reference against main.
+  completeV2Goal(goalId: string, evidence: GoalCompletionEvidence): boolean {
+    return this.workflowWrite((db, audit) => {
+      if (
+        goalWorkflow(db, goalId) !== "v2" ||
+        planningTrigger(db, goalId) !== evidence.triggerEventId ||
+        latestPlannerInvocation(db, goalId, evidence.triggerEventId) !==
+          evidence.executionId ||
+        readGoalNote(db, goalId)?.version !== evidence.noteVersion ||
+        this.#goalWaiting(goalId) ||
+        this.#hostCheckJob() ||
+        goalNoteBoundaryHold(db, goalId)
+      )
+        return false;
+      const { evidence: refs, ...metadata } = evidence;
+      audit.append("goal.v2-completed", "goal", goalId, {
+        ...metadata,
+        criteria: refs.length,
+        evidenceDigest: contentDigest(refs),
+      });
+      db.query("INSERT INTO goal_completion_evidence VALUES (?, ?)").run(
+        goalId,
+        JSON.stringify(evidence),
+      );
+      db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
+      audit.append("goal.planner-settled", "goal", goalId, {
+        triggerEventId: evidence.triggerEventId,
+        executionId: evidence.executionId,
+      });
+      return true;
+    });
+  }
+
+  recordPlannerDecisionRequest(
+    goalId: string,
+    executionId: string,
+    invocationId: string,
+    answer: Extract<PlannerAnswer, { kind: "propose-decision" }>,
+  ) {
+    return this.workflowWrite((db, audit) => {
+      const note = readGoalNote(db, goalId);
+      if (
+        !note ||
+        note.version !== answer.readNoteVersion ||
+        planningTrigger(db, goalId) !== answer.triggerEventId ||
+        latestPlannerInvocation(db, goalId, answer.triggerEventId) !==
+          executionId ||
+        this.#goalWaiting(goalId) ||
+        this.#hostCheckJob() ||
+        goalNoteBoundaryHold(db, goalId)
+      )
+        return "stale-planner-answer";
+      const provenance: GoalNoteProvenance = {
+        writer: "planner",
+        trust: "ai-judgment",
+        sourceRecordId: invocationId,
+        taskId: null,
+        executionId: invocationId,
+        timestampMs: Date.parse(audit.at),
+      };
+      const result = writeGoalNote(
+        db,
+        audit,
+        goalId,
+        {
+          ...note.sections,
+          "plan-rationale": [
+            ...note.sections["plan-rationale"],
+            {
+              provenance,
+              text: answer.text,
+              sources: [],
+            },
+          ],
+        },
+        provenance,
+      );
+      if (!result.ok) return result.error;
+      const reason = classifyPlannerDecision();
+      const event = {
+        triggerEventId: answer.triggerEventId,
+        executionId,
+        invocationId,
+        reason,
+        noteVersion: result.note.version,
+      };
+      audit.append("goal.planner-settled", "goal", goalId, event);
+      audit.append("goal.v2-held", "goal", goalId, event);
+      return null;
+    });
+  }
+
+  recordPlannerTask(
+    goalId: string,
+    executionId: string,
+    invocationId: string,
+    answer: Extract<PlannerAnswer, { kind: "next" }>,
+    task: TaskContent,
+  ) {
+    const validated = this.#validateTaskProposal(task);
+    if (validated.goalId !== goalId)
+      throw new OrchestratorStoreError("context-mismatch");
+    return this.workflowWrite((db, audit) => {
+      const note = readGoalNote(db, goalId);
+      if (
+        !note ||
+        note.version !== answer.readNoteVersion ||
+        planningTrigger(db, goalId) !== answer.triggerEventId ||
+        latestPlannerInvocation(db, goalId, answer.triggerEventId) !==
+          executionId ||
+        this.#goalWaiting(goalId) ||
+        this.#hostCheckJob() ||
+        goalNoteBoundaryHold(db, goalId)
+      )
+        return "stale-planner-answer";
+      const proposed = answer.tasks[0]!;
+      const provenance: GoalNoteProvenance = {
+        writer: "planner",
+        trust: "ai-judgment",
+        sourceRecordId: invocationId,
+        taskId: null,
+        executionId: invocationId,
+        timestampMs: Date.parse(audit.at),
+      };
+      const adopted = new Set(proposed.adoptedHandoffIds);
+      const handoffs = note.sections["findings-handoff"].map((entry) =>
+        adopted.has(entry.provenance.sourceRecordId)
+          ? adoptHandoff(entry, provenance)
+          : entry,
+      );
+      const rationale = [
+        proposed.rationale,
+        "Pacing: " + JSON.stringify(proposed.pacing),
+        answer.remaining.length
+          ? "Remaining: " + JSON.stringify(answer.remaining)
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const result = writeGoalNote(
+        db,
+        audit,
+        goalId,
+        {
+          ...note.sections,
+          "findings-handoff": handoffs,
+          "plan-rationale": [
+            ...note.sections["plan-rationale"],
+            {
+              provenance,
+              text: rationale,
+              sources: handoffs
+                .filter((entry) => adopted.has(entry.provenance.sourceRecordId))
+                .map(handoffSource),
+            },
+          ],
+        },
+        provenance,
+      );
+      if (!result.ok) return result.error;
+      const receipt = this.#proposeTask(
+        audit.at,
+        validated,
+        { kind: "host" },
+        {},
+      );
+      if (adopted.size)
+        db.query("INSERT INTO goal_task_handoffs VALUES (?, ?)").run(
+          receipt.id,
+          JSON.stringify([...adopted]),
+        );
+      audit.append("goal.planner-settled", "goal", goalId, {
+        triggerEventId: answer.triggerEventId,
+        executionId,
+        invocationId,
+        proposalId: receipt.id,
+        ...(receipt.status === "pending" && { reason: "needs-human" }),
+      });
+      return null;
+    });
   }
 
   v2TaskOwnsBranch(taskId: string): boolean {
@@ -3024,9 +3399,12 @@ export class OrchestratorStore {
   }
 
   recordGoalWorkflow(id: string): boolean {
-    return this.workflowWrite((db, audit) =>
-      recordGoalWorkflow(db, audit, id, this.#workflow),
-    );
+    return this.workflowWrite((db, audit) => {
+      const recorded = recordGoalWorkflow(db, audit, id, this.#workflow);
+      if (recorded && this.#workflow === "v2")
+        seedGoalNote(db, audit, goalRecord(required(this.#goal(id))));
+      return recorded;
+    });
   }
 
   recordCheckConfiguration(
@@ -5566,7 +5944,14 @@ export class OrchestratorStore {
           kind: "predicted",
           paths: goal.content.scope.paths,
         });
-        const task = this.#nextTaskSource.next(goal);
+        const note = seedGoalNote(this.#db, audit, goal);
+        const task = note && this.#nextTaskSource?.next(goal);
+        if (!task)
+          return freeze({
+            status,
+            goalId,
+            ref: goal.ref,
+          });
         if (task.profile === undefined) {
           this.#event(at, "goal.v2-held", "goal", goalId, {
             reason: "task-constraints",
@@ -15033,18 +15418,14 @@ ${result.tail}`,
           FROM events e JOIN goals g ON g.id = e.subject_id
           JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
           WHERE e.kind = 'goal.v2-held' AND e.subject_kind = 'goal'
-            AND e.rowid = (SELECT max(newer.rowid) FROM events newer
-              WHERE newer.subject_id = g.id AND newer.subject_kind = 'goal'
-                AND newer.kind = 'goal.v2-held')
-          UNION ALL
-          SELECT 'goal-v2-held', w.goal_id, max(s.updated_at), w.goal_id, NULL,
-                 NULL, NULL, json_extract(g.content_json, '$.title'),
-                 0, 'all-tasks-withdrawn', NULL, 0, 0, NULL, NULL
-          FROM goal_workflows w JOIN goals g ON g.id = w.goal_id
-          JOIN task_stages s ON s.goal_id = w.goal_id
-          WHERE w.workflow = 'v2' AND g.status = 'active'
-          GROUP BY w.goal_id
-          HAVING count(*) FILTER (WHERE s.stage <> 'withdrawn') = 0
+            AND g.status = 'active'
+            AND e.rowid = coalesce(
+              (SELECT max(h.rowid) FROM events h WHERE h.subject_id = g.id AND h.subject_kind = 'goal'
+                AND h.kind = 'goal.v2-held' AND json_extract(h.data, '$.reason') IN ('credential-leak', 'scan-incomplete')),
+              (SELECT max(newer.rowid) FROM events newer WHERE newer.subject_id = g.id
+                AND newer.subject_kind = 'goal'
+                AND newer.kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited'))
+            )
           UNION ALL
           SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,
                  p.id, NULL, json_extract(g.content_json, '$.title'),

@@ -218,7 +218,7 @@ export interface WorkerPlan {
 }
 
 export interface WorkerRun {
-  /** Untrusted guest transcript frame, available only to the Worker caller. */
+  /** Untrusted guest transcript frame, available to the owning actor caller. */
   readonly workSession?: Uint8Array;
   readonly workSessionBlocked?: true;
   readonly workSessionDiscard?: WorkSessionDiscard;
@@ -248,6 +248,7 @@ export interface ReviewerPlan {
 }
 
 export interface ReviewerRun {
+  readonly workSession?: Uint8Array;
   readonly id: string;
   readonly outcome: Outcome;
   readonly networkTransient?: NetworkTransient;
@@ -1909,8 +1910,8 @@ export class TrustedHost {
   }> {
     const { id, role, options } = input;
     if ("command" in input && input.command.workSession) {
-      if (role !== "Worker")
-        throw new Error("Only Worker may use a WorkSession");
+      if (role !== "Worker" && role !== "Planner")
+        throw new Error("Only Worker and Planner may use a WorkSession");
       this.requireTaskEnvironmentAudit(id);
     }
     const preparation = input.researchPreparation;
@@ -3798,7 +3799,7 @@ export class TrustedHost {
             }),
           );
         if (
-          role === "Worker" &&
+          (role === "Worker" || role === "Planner") &&
           "command" in input &&
           input.command.workSession &&
           result?.status === "exited" &&

@@ -777,6 +777,17 @@ const guides = new Map<string, FailureGuide>([
         "Goal 詳細でベースを更新してから、やり直してください。更新できなければ Goal を作り直してください。",
     }),
   ],
+  [
+    "missing-goal-note",
+    guide({
+      label: "Goal ノートがない",
+      fix: "host-setup",
+      summary: "Goal ノートがない",
+      why: "この Goal の Goal ノートがありません。ノートが保留になったか、まだ作られていません。",
+      steps:
+        "Goal 詳細で Goal ノートと保留の理由を確かめてください。直せなければ Goal を作り直してください。",
+    }),
+  ],
   // Investigate first: a safety stop or an unclear cause.
   [
     "env-lock-mismatch",

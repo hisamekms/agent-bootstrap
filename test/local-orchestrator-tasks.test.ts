@@ -4889,6 +4889,7 @@ function v2RealGitCase(configured: boolean) {
     git("add", ".");
     git("commit", "-m", "original main");
     const original = git("rev-parse", "HEAD");
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     store.setScopeGrowth("off", "cli");
     const goalId = goal(store, undefined, "base", "Goal", undefined, {
@@ -17549,6 +17550,7 @@ for (const scenario of [
       git("commit", "-m", "fixture");
       const base = git("rev-parse", "HEAD");
       const { store } = fixture;
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
       store.configureWorkflow("v2");
       const goalBudgets = {
         ...budgets,
@@ -17776,6 +17778,10 @@ for (const scenario of [
                 const file = (path: string) =>
                   plan.sandbox.readOnlyFiles?.find((file) => file.path === path)
                     ?.bytes;
+                assert.match(
+                  file("goal-note.txt")?.toString() ?? "",
+                  /"actor":"executor"/,
+                );
                 const taskFields = file("task-fields.txt")?.toString();
                 assert.ok(taskFields);
                 const progressStart = taskFields.indexOf(
@@ -17946,6 +17952,11 @@ for (const scenario of [
               },
               async runVerification(plan, id) {
                 assert.ok(!plan.command.workSession);
+                assert.ok(
+                  !plan.sandbox.readOnlyFiles?.some(
+                    ({ path }) => path === "goal-note.txt",
+                  ),
+                );
                 const gate = plan.command.argv[0] === "gate";
                 const fail = gate && ++gateRuns === 1;
                 return {
@@ -17963,6 +17974,17 @@ for (const scenario of [
               },
               async runReviewer(plan, id) {
                 assert.ok(!plan.command.workSession);
+                const note = plan.sandbox.readOnlyFiles?.find(
+                  ({ path }) => path === "goal-note.txt",
+                );
+                assert.match(
+                  note?.bytes.toString() ?? "",
+                  /"actor":"reviewer"/,
+                );
+                assert.doesNotMatch(
+                  note?.bytes.toString() ?? "",
+                  /findings-handoff|plan-rationale|BEGIN PROGRESS DATA/,
+                );
                 const fields = plan.sandbox.readOnlyFiles?.find(
                   ({ path }) => path === "task-fields.txt",
                 );

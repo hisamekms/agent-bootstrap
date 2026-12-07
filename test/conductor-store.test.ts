@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { contentDigest, goalBranch } from "../src/local-orchestrator/model.ts";
-import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
+import {
+  goalAcceptanceTask,
+  RELEASABLE_MAIN,
+} from "../src/local-orchestrator/next-task.ts";
 import { previewGoalBranchExport } from "../src/local-orchestrator/tasks.ts";
 import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
 import {
@@ -48,6 +51,7 @@ function registerGoal(store: Store, content: unknown = goal) {
 }
 
 function registerV2Task(store: Store) {
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store);
   store.configureWorkflow("v1");
@@ -94,6 +98,7 @@ test("the synthesized v2 Task honors the configured registration approval", () =
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
   store.setProjectDefaults({ "task-registration": "human" }, operator);
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store);
   const task = store
@@ -173,9 +178,10 @@ test("v2 Task registration requires the Executor actor", () => {
   );
 });
 
-test("the earliest nonterminal Task blocks later Tasks and Goal completion is audited", () => {
+test("the earliest nonterminal Task blocks later Tasks and terminal stages leave Goal completion to the Planner", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store);
   const [first] = store.listTasks(id);
@@ -185,7 +191,7 @@ test("the earliest nonterminal Task blocks later Tasks and Goal completion is au
     host,
   );
   assert.equal(second.status, "registered");
-  assert.equal(store.completeV2Goal(id), false);
+  assert.equal(store.nextGoalPlanningTurn(), undefined);
   assert.equal(store.nextStartableV2Task()?.taskId, first.id);
   assert.equal(store.beginV2Stage(second.taskId, 0), false);
   assert.equal(store.beginV2Stage(first.id, 1), false);
@@ -215,12 +221,12 @@ test("the earliest nonterminal Task blocks later Tasks and Goal completion is au
     reason: "operator-withdraw",
   });
   assert.equal(store.getTask(second.taskId)?.status, "cancelled");
-  assert.equal(store.getGoal(id)?.status, "done");
+  assert.equal(store.getGoal(id)?.status, "active");
   assert.equal(
     store
       .listEvents({ subjectId: id, limit: 20 })
       .filter(({ kind }) => kind === "goal.v2-completed").length,
-    1,
+    0,
   );
   assert.throws(
     () =>
@@ -297,9 +303,10 @@ test("the per-Goal limit admits the first two nonterminal v2 Tasks by rowid", ()
   assert.equal(limitTwo.nextStartableV2Task()?.taskId, third.taskId);
 });
 
-test("switching to v1 leaves completed v2 Goal history without requiring a v2 runtime", () => {
+test("switching to v1 leaves active v2 Goals for the v2 runtime", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store);
   const [task] = store.listTasks(id);
@@ -311,14 +318,15 @@ test("switching to v1 leaves completed v2 Goal history without requiring a v2 ru
   });
   assert.equal(store.hasV2Workflow(), true);
   store.configureWorkflow("v1");
-  assert.equal(store.getGoal(id)?.status, "done");
+  assert.equal(store.getGoal(id)?.status, "active");
   assert.equal(store.goalWorkflow(id), "v2");
-  assert.equal(store.hasV2Workflow(), false);
+  assert.equal(store.hasV2Workflow(), true);
 });
 
 test("v1 configuration holds unfinished v2 Tasks with the workflow-specific reason", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const goalId = registerGoal(store);
   const [task] = store.listTasks(goalId);
@@ -339,6 +347,7 @@ test("startup recovery leaves live and v1 executions alone", () => {
     requestedBy: host,
   });
   const session = store.startSession("Concierge", "different-launcher");
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const execution = (start: boolean) => {
     const goalId = registerGoal(store);
@@ -380,6 +389,7 @@ test("startup recovery leaves live and v1 executions alone", () => {
 test("oversized synthesized Task holds its Goal without registering partial work", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store, {
     ...goal,
@@ -399,6 +409,7 @@ test("oversized synthesized Task holds its Goal without registering partial work
 test("transition audit precedes the stage row and existing v26 stores gain terminal immutability", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store);
   const [task] = store.listTasks(id);
@@ -437,6 +448,7 @@ test("transition audit precedes the stage row and existing v26 stores gain termi
 test("v2 records the configured scope-growth override while preserving hard stops", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const goalId = registerGoal(store);
   const [task] = store.listTasks(goalId);
@@ -491,6 +503,7 @@ test("the legacy Goal publisher skips stamped v2 Goals", async () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
   const legacy = registerGoal(store);
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const id = registerGoal(store);
   const inspect = store.goalPublishRecord.bind(store);
@@ -512,12 +525,13 @@ test("the legacy Goal publisher skips stamped v2 Goals", async () => {
   assert.ok(!visited.includes(id));
 });
 
-test("v2 holds and Goals whose Tasks are all withdrawn appear in operator attention", () => {
+test("v2 holds appear in operator attention while withdrawn Goals return to planning", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
   const held = registerV2Task(store);
   const withdrawn = registerV2Task(store);
   const healthy = registerV2Task(store);
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const oversized = registerGoal(store, {
     ...goal,
@@ -538,7 +552,7 @@ test("v2 holds and Goals whose Tasks are all withdrawn appear in operator attent
       .filter(({ kind }) => kind === "goal-v2-held" || kind === "task-v2-held");
   for (const problemsOnly of [false, true]) {
     const actual = rows(problemsOnly);
-    assert.equal(actual.length, 3);
+    assert.equal(actual.length, 2);
     assert.ok(actual.every(({ goalId }) => goalId !== healthy.id));
     const byGoal = new Map(actual.map((row) => [row.goalId, row]));
     assert.partialDeepStrictEqual(byGoal.get(held.id), {
@@ -548,11 +562,7 @@ test("v2 holds and Goals whose Tasks are all withdrawn appear in operator attent
       resolved: 0,
       canRetry: 0,
     });
-    assert.partialDeepStrictEqual(byGoal.get(withdrawn.id), {
-      kind: "goal-v2-held",
-      code: "all-tasks-withdrawn",
-      taskId: null,
-    });
+    assert.equal(store.nextGoalPlanningTurn()?.goal.id, withdrawn.id);
     assert.partialDeepStrictEqual(byGoal.get(oversized), {
       kind: "goal-v2-held",
       code: "task-too-large",
@@ -562,7 +572,7 @@ test("v2 holds and Goals whose Tasks are all withdrawn appear in operator attent
   assert.equal(
     operatorProblems(store).filter(({ kind }) => kind.endsWith("-v2-held"))
       .length,
-    3,
+    2,
   );
   store.resumeV2Task(held.first.id, 1, "operator-ui");
   assert.ok(rows(true).every(({ goalId }) => goalId !== held.id));
@@ -631,7 +641,7 @@ test("GoalPublisher and legacy Goal APIs refuse v2 publication, export, base upd
     baseMainCommit: base,
     candidateCommit: "b".repeat(40),
   });
-  assert.equal(store.getGoal(id)?.status, "done");
+  assert.equal(store.getGoal(id)?.status, "active");
   assert.equal(store.goalIsPublishReady(id), false);
 });
 
