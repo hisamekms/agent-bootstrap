@@ -278,7 +278,10 @@ async function emptyJsonObject(path: string, info: Stats): Promise<boolean> {
 }
 
 // macOS creates these at the root of an attached image, owned by root and
-// unreadable to the user (for example .fseventsd on a fresh volume).
+// unreadable to the user (for example .fseventsd on a fresh volume). Their
+// contents are not scanned. .Trashes is root-owned, but .Trashes/<uid> belongs
+// to the user, so a host-side move to the trash lands there. Guests cannot
+// reach any of them.
 const osVolumeMetadata = new Set([".fseventsd", ".Spotlight-V100", ".Trashes"]);
 
 /** Whether a volume-root entry is file-system metadata that macOS owns.
