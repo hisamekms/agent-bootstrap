@@ -262,6 +262,15 @@ v2 の Workplace では Conductor が Concierge から独立して動く。Conci
 起動し、入力も出力もない時間が設定値を超えたら終了する。既定は 10 分で、再起動時は
 既存の会話を `continue` で開く。
 
+v2 の Concierge は `request_planner` を持たず、Goal の下書きを `draft_goal` で直接書く。
+D10 で Concierge は人との対話だけを受け持ち、自動の流れに Planner の実行を足す口を
+持たないためである。Goal 設計だけに絞った `request_planner` を戻すことも考えたが、
+話しかけている間だけ動く Concierge に Planner の VM を起動する経路を足すことになる。
+代わりに `draft_goal` の入力スキーマに必須の項目と上限（`acceptance` は 1〜32 件、
+`scope.paths` は 1〜64 件、`scope.maxTasks` は 1〜1000、`scope.budgets` の 3 項目）を
+すべて書き、host が拒んだときは項目名と条件だけを返す。返す文は固定で、下書きの中身は
+繰り返さない。host の検査はこれまでどおり正本で、Goal の下書きは Operator が承認する。
+
 ### Planner の会話（PR 5a）
 
 - Planner の会話は、Goal の中で続く。呼ばれるたびに前の会話を再開する。VM は毎回

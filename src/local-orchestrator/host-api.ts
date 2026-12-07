@@ -48,6 +48,11 @@ import {
 } from "./credential-scan.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { goalPrOpenGuidance } from "../publish/protocol.ts";
+import {
+  draftArgumentMessage,
+  goalContentSchema,
+  taskContentSchema,
+} from "./draft-schemas.ts";
 import { isCodexFailureCode } from "../codex-exec.ts";
 import { failureGuide, workplaceStep } from "./operator-attention.ts";
 import {
@@ -81,7 +86,6 @@ import {
   validateGoalContent,
   validateResearchQuestion,
   validateTaskContent,
-  TASK_CATEGORIES,
   type GoalContent,
 } from "./model.ts";
 import {
@@ -438,7 +442,6 @@ const pageProperties = {
     description: "Pass nextCursor from the previous page with the same query.",
   },
 };
-const contentSchema = { type: "object" };
 const memoryKeySchema = { type: "string", pattern: MEMORY_KEY_PATTERN };
 const memoryTagsSchema = (maxItems: number) => ({
   type: "array",
@@ -590,44 +593,12 @@ const tools = {
     ),
   ],
   draft_goal: [
-    'Draft a Goal proposal. Available scope.actors are Planner, Executor, and Reviewer. Use a trailing "/" for directories in scope.paths. Optional dependsOn takes 1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal’s Tasks are planned and run only after every listed Goal is done (merged).',
-    schema(
-      {
-        content: {
-          ...contentSchema,
-          properties: {
-            scope: {
-              type: "object",
-              properties: {
-                actors: {
-                  type: "array",
-                  items: {
-                    type: "string",
-                    enum: ["Planner", "Executor", "Reviewer"],
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-      ["content"],
-    ),
+    'Draft a Goal proposal for the operator to approve. content needs title, description, acceptance and scope; scope needs paths, actors, maxTasks and budgets (maxExecutionMs, maxRetries, maxTokens). Follow the input schema exactly; unknown fields are rejected. An invalid-arguments result names the field to fix. Available scope.actors are Planner, Executor, and Reviewer. Use a trailing "/" for directories in scope.paths. Optional dependsOn takes 1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal’s Tasks are planned and run only after every listed Goal is done (merged).',
+    schema({ content: goalContentSchema }, ["content"]),
   ],
   draft_task: [
-    'Draft an Executor Task proposal for a Goal that is ready to plan Tasks. Use a trailing "/" for directories in paths. The optional category is a Planner claim.',
-    schema(
-      {
-        content: {
-          ...contentSchema,
-          properties: {
-            actor: { type: "string", enum: ["Executor"] },
-            category: { type: "string", enum: TASK_CATEGORIES },
-          },
-        },
-      },
-      ["content"],
-    ),
+    'Draft an Executor Task proposal for a Goal that is ready to plan Tasks. Use a trailing "/" for directories in paths. The optional category is a Planner claim. An invalid-arguments result names the field to fix.',
+    schema({ content: taskContentSchema }, ["content"]),
   ],
   draft_supersede: [
     "Draft a replacement for a failed Task with up to eight exact files to add and optional new description and acceptance criteria. Use individual files with no trailing slash.",
@@ -2133,6 +2104,7 @@ async function callTool(
   let tool: Tool | "unknown" | "invalid" = "invalid";
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
+  let argumentMessage: string | undefined;
   const prepared: { monitorReady?: string; taskFailureSignal?: string } = {};
   if (options.secretFile && session === "active")
     code = await screenSecretRequest(options.secretFile, params, options.scan);
@@ -2170,8 +2142,13 @@ async function callTool(
       tool = "unknown";
       if (code === "ok") code = "unknown-tool";
     }
-  } catch {
-    if (code === "ok") code = "invalid-arguments";
+  } catch (error) {
+    if (code === "ok") {
+      code = "invalid-arguments";
+      // Name the failing draft field so the model can correct it.
+      if (tool === "draft_goal" || tool === "draft_task")
+        argumentMessage = draftArgumentMessage(error);
+    }
   }
 
   if (session === "unavailable") code = "audit-unavailable";
@@ -2187,7 +2164,8 @@ async function callTool(
     code === "audit-unavailable" ? "error" : "denied";
   let result: string | undefined;
   let deliveredLayers: DeliveredInstructionLayers | undefined;
-  let errorMessage: string | undefined;
+  let errorMessage: string | undefined =
+    code === "invalid-arguments" ? argumentMessage : undefined;
   let refusalReason: ConciergeRefusalReason | undefined;
   let memoryWithheld: MemoryWithheld | undefined;
   let researchFailure:

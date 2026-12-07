@@ -2112,6 +2112,17 @@ Set `concierge.idleMinutes` to an integer from 1 to 120 in private
 `local.json` and restart Workplace to change the timeout. Automatic
 failure signals and Concierge recovery actions remain available in v1.
 
+The v2 Concierge has no `request_planner` tool, so it drafts a Goal with
+`draft_goal` directly. The tool's input schema lists every required field
+and limit: `title`, `description`, `acceptance` (1 to 32 items) and
+`scope` with `paths` (1 to 64), `actors`, `maxTasks` (1 to 1000) and
+`budgets` (`maxExecutionMs`, `maxRetries`, `maxTokens`). The host still
+validates the draft. A rejected draft returns `invalid-arguments` with a
+fixed message that names the field and its constraint, such as
+`content.scope.maxTasks is required and must be an integer from 1 to 1000`.
+The message never repeats the submitted text. `draft_task` reports its
+fields the same way. The Operator approves every Concierge Goal draft.
+
 Set `concierge.baseTreesMaxBytes` in user configuration or the target's
 private `local.json` to an integer from 0 to 1 TiB in bytes. The target's
 setting takes precedence. For example, a cap of 2 GiB is

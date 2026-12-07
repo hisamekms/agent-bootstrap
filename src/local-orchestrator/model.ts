@@ -374,6 +374,39 @@ export class ContractError extends Error {
   }
 }
 
+/**
+ * A contract failure that names the failing field and its fixed constraint.
+ * The message stays generic, and neither part repeats the input.
+ */
+export class ContractFieldError extends ContractError {
+  readonly field: string;
+  readonly constraint: string;
+  constructor(field: string, constraint: string) {
+    super();
+    this.field = field;
+    this.constraint = constraint;
+  }
+}
+
+/** Name the field for the innermost contract failure in parse. */
+export function atField<T>(
+  field: string,
+  constraint: string,
+  parse: () => T,
+): T {
+  try {
+    return parse();
+  } catch (error) {
+    if (
+      error instanceof ContractError &&
+      !(error instanceof ContractFieldError) &&
+      !(error instanceof GoalTextTooLargeError)
+    )
+      throw new ContractFieldError(field, constraint);
+    throw error;
+  }
+}
+
 export class GoalTextTooLargeError extends ContractError {
   override message = `Goal description, acceptance and JSON-encoded scope.paths must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes, with at most ${GOAL_PATHS_JSON_MAX_BYTES} bytes for scope.paths`;
 }
@@ -534,28 +567,80 @@ export function mismatchesToolchain(
   return isBunProfile(profile) && profile !== toolchain;
 }
 
-function budgets(value: unknown): Budgets {
-  const input = fields(value, budgetKeys);
+export const BUDGET_LIMITS = Object.freeze({
+  maxExecutionMs: { minimum: 1, maximum: TASK_EXECUTION_LIMIT_MS },
+  maxRetries: { minimum: 0, maximum: 10 },
+  maxTokens: { minimum: 1, maximum: 10_000_000 },
+});
+export const CONTENT_TEXT_LIMITS = Object.freeze({
+  title: 200,
+  description: 20_000,
+  acceptanceItems: 32,
+  acceptanceItem: 20_000,
+  goalPaths: 64,
+  goalDependsOn: 8,
+  maxTasks: 1000,
+});
+
+function budgets(value: unknown, field: string): Budgets {
+  const input = atField(
+    field,
+    "must be an object with exactly maxExecutionMs, maxRetries and maxTokens",
+    () => fields(value, budgetKeys),
+  );
+  const limit = (key: (typeof budgetKeys)[number]) => {
+    const { minimum, maximum } = BUDGET_LIMITS[key];
+    return atField(
+      `${field}.${key}`,
+      `is required and must be an integer from ${minimum} to ${maximum}`,
+      () => integer(input[key], minimum, maximum),
+    );
+  };
   return {
-    maxExecutionMs: integer(input.maxExecutionMs, 1, TASK_EXECUTION_LIMIT_MS),
-    maxRetries: integer(input.maxRetries, 0, 10),
-    maxTokens: integer(input.maxTokens, 1, 10_000_000),
+    maxExecutionMs: limit("maxExecutionMs"),
+    maxRetries: limit("maxRetries"),
+    maxTokens: limit("maxTokens"),
   };
 }
 
 const sharedKeys = ["title", "description", "acceptance", "policies"];
 
 function shared(input: Record<string, unknown>) {
-  const title = string(input.title, 1, 200);
-  if (/\p{Cc}/u.test(title)) throw new ContractError();
+  const title = atField(
+    "title",
+    `is required and must be a string of 1 to ${CONTENT_TEXT_LIMITS.title} characters with no control characters or line breaks`,
+    () => {
+      const title = string(input.title, 1, CONTENT_TEXT_LIMITS.title);
+      if (/\p{Cc}/u.test(title)) throw new ContractError();
+      return title;
+    },
+  );
   return {
     title,
-    description: string(input.description, 0, 20_000),
-    acceptance: unique(input.acceptance, 1, 32, (item) =>
-      string(item, 1, 20_000),
+    description: atField(
+      "description",
+      `is required and must be a string of at most ${CONTENT_TEXT_LIMITS.description} characters (it may be empty)`,
+      () => string(input.description, 0, CONTENT_TEXT_LIMITS.description),
+    ),
+    acceptance: atField(
+      "acceptance",
+      `is required and must be an array of 1 to ${CONTENT_TEXT_LIMITS.acceptanceItems} distinct non-empty strings of at most ${CONTENT_TEXT_LIMITS.acceptanceItem} characters each`,
+      () =>
+        unique(
+          input.acceptance,
+          1,
+          CONTENT_TEXT_LIMITS.acceptanceItems,
+          (item) => string(item, 1, CONTENT_TEXT_LIMITS.acceptanceItem),
+        ),
     ),
     ...(Object.hasOwn(input, "policies")
-      ? { policies: validatePolicies(input.policies) }
+      ? {
+          policies: atField(
+            "policies",
+            `must be an object whose optional keys ${GATES.join(", ")} each take human or agent`,
+            () => validatePolicies(input.policies),
+          ),
+        }
       : {}),
   };
 }
@@ -565,10 +650,16 @@ export function validateGoalContent(
   defaultToolchain?: BunProfileName,
 ): GoalContent {
   const goal = parseStoredGoalContent(value, defaultToolchain);
-  if (
-    [goal.description, ...goal.acceptance].some((item) => !item.isWellFormed())
-  )
-    throw new ContractError();
+  if (!goal.description.isWellFormed())
+    throw new ContractFieldError(
+      "description",
+      "must be well-formed Unicode text",
+    );
+  if (goal.acceptance.some((item) => !item.isWellFormed()))
+    throw new ContractFieldError(
+      "acceptance",
+      "must contain only well-formed Unicode text",
+    );
   assertGoalTextSize(goal);
   return goal;
 }
@@ -594,38 +685,71 @@ export function parseStoredGoalContent(
   value: unknown,
   defaultToolchain?: BunProfileName,
 ): GoalContent {
-  const input = fields(value, [...sharedKeys, "scope", "dependsOn"]);
-  const scope = fields(input.scope, [
-    "paths",
-    "profiles",
-    "actors",
-    "maxTasks",
-    "budgets",
-  ]);
+  const input = atField(
+    "(root)",
+    "must be an object with title, description, acceptance and scope, and optionally policies and dependsOn, and no other fields",
+    () => fields(value, [...sharedKeys, "scope", "dependsOn"]),
+  );
+  const scope = atField(
+    "scope",
+    `is required and must be an object with paths, actors, maxTasks and budgets, and optionally profiles, and no other fields`,
+    () =>
+      fields(input.scope, [
+        "paths",
+        "profiles",
+        "actors",
+        "maxTasks",
+        "budgets",
+      ]),
+  );
+  const limits = CONTENT_TEXT_LIMITS;
   return freeze({
     ...shared(input),
     ...(Object.hasOwn(input, "dependsOn") && {
-      dependsOn: unique(input.dependsOn, 1, 8, (item) => {
-        const id = identifier(item);
-        if (/^g[0-9]+$/i.test(id)) return id.toUpperCase();
-        if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))
-          throw new ContractError();
-        return id;
-      }),
+      dependsOn: atField(
+        "dependsOn",
+        `must be an array of 1 to ${limits.goalDependsOn} distinct registered Goal refs such as G17 or Goal IDs (UUIDs)`,
+        () =>
+          unique(input.dependsOn, 1, limits.goalDependsOn, (item) => {
+            const id = identifier(item);
+            if (/^g[0-9]+$/i.test(id)) return id.toUpperCase();
+            if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))
+              throw new ContractError();
+            return id;
+          }),
+      ),
     }),
     scope: {
-      paths: unique(scope.paths, 1, 64, scopePath),
+      paths: atField(
+        "scope.paths",
+        `is required and must be an array of 1 to ${limits.goalPaths} distinct repository-relative paths with no empty, "." or ".." segments, backslashes, drive letters or control characters`,
+        () => unique(scope.paths, 1, limits.goalPaths, scopePath),
+      ),
       profiles:
         defaultToolchain !== undefined && !Object.hasOwn(scope, "profiles")
           ? targetTaskProfiles(defaultToolchain)
-          : unique(scope.profiles, 0, profiles.length, (item) =>
-              oneOf(item, profiles),
+          : atField(
+              "scope.profiles",
+              `must be an array of distinct profiles from ${(defaultToolchain === undefined ? profiles : targetTaskProfiles(defaultToolchain)).join(", ")}`,
+              () =>
+                unique(scope.profiles, 0, profiles.length, (item) =>
+                  oneOf(item, profiles),
+                ),
             ),
-      actors: unique(scope.actors, 0, 4, (item) =>
-        oneOf(item, ACTOR_KINDS.slice(1)),
+      actors: atField(
+        "scope.actors",
+        `is required and must be an array of distinct actors from ${ACTOR_KINDS.slice(1).join(", ")}`,
+        () =>
+          unique(scope.actors, 0, 4, (item) =>
+            oneOf(item, ACTOR_KINDS.slice(1)),
+          ),
       ),
-      maxTasks: integer(scope.maxTasks, 1, 1000),
-      budgets: budgets(scope.budgets),
+      maxTasks: atField(
+        "scope.maxTasks",
+        `is required and must be an integer from 1 to ${limits.maxTasks}`,
+        () => integer(scope.maxTasks, 1, limits.maxTasks),
+      ),
+      budgets: budgets(scope.budgets, "scope.budgets"),
     },
   });
 }
@@ -667,48 +791,86 @@ function validateTaskEnvironment(
 }
 
 export function validateTaskContent(value: unknown): TaskContent {
-  const input = fields(value, [
-    ...sharedKeys,
-    "goalId",
+  const input = atField(
+    "(root)",
+    "must be an object with goalId, title, description, acceptance, actor, profile, paths, dependsOn and budgets, and optionally category, policies, supersedes and environment, and no other fields",
+    () =>
+      fields(value, [
+        ...sharedKeys,
+        "goalId",
+        "actor",
+        "category",
+        "profile",
+        "paths",
+        "dependsOn",
+        "supersedes",
+        "budgets",
+        "environment",
+      ]),
+  );
+  const actor = atField(
     "actor",
-    "category",
+    "is required and must be Executor or Researcher",
+    () => oneOf(input.actor, ["Executor", "Researcher"] as const),
+  );
+  const profile = atField(
     "profile",
-    "paths",
-    "dependsOn",
-    "supersedes",
-    "budgets",
-    "environment",
-  ]);
-  const actor = oneOf(input.actor, ["Executor", "Researcher"]);
-  const profile = oneOf(input.profile, profiles);
+    `is required and must be one of ${profiles.join(", ")}`,
+    () => oneOf(input.profile, profiles),
+  );
   const paths =
     actor === "Executor"
-      ? unique(input.paths, 1, 64, scopePath)
-      : unique(input.paths, 0, 0, scopePath);
+      ? atField(
+          "paths",
+          `is required and must be an array of 1 to ${CONTENT_TEXT_LIMITS.goalPaths} distinct repository-relative paths with no empty, "." or ".." segments, backslashes, drive letters or control characters`,
+          () =>
+            unique(input.paths, 1, CONTENT_TEXT_LIMITS.goalPaths, scopePath),
+        )
+      : atField("paths", "must be an empty array for a Researcher Task", () =>
+          unique(input.paths, 0, 0, scopePath),
+        );
   return freeze({
     ...shared(input),
-    goalId: identifier(input.goalId),
+    goalId: atField(
+      "goalId",
+      "is required and must be a registered Goal ID",
+      () => identifier(input.goalId),
+    ),
     actor,
     ...(Object.hasOwn(input, "category")
-      ? { category: oneOf(input.category, TASK_CATEGORIES) }
+      ? {
+          category: atField(
+            "category",
+            `must be one of ${TASK_CATEGORIES.join(", ")}`,
+            () => oneOf(input.category, TASK_CATEGORIES),
+          ),
+        }
       : {}),
     profile,
     ...(Object.hasOwn(input, "environment")
       ? {
-          environment: validateTaskEnvironment(
-            input.environment,
-            actor,
-            profile,
-            paths,
+          environment: atField(
+            "environment",
+            "must be { update: { adapter: bun, packages: all or package names, allowMajor } } on an Executor Task with a Bun profile whose paths allow package.json and bun.lock; allowMajor must be false with all",
+            () =>
+              validateTaskEnvironment(input.environment, actor, profile, paths),
           ),
         }
       : {}),
     paths,
-    dependsOn: unique(input.dependsOn, 0, 1000, identifier),
+    dependsOn: atField(
+      "dependsOn",
+      "is required and must be an array of distinct Task IDs (it may be empty)",
+      () => unique(input.dependsOn, 0, 1000, identifier),
+    ),
     ...(Object.hasOwn(input, "supersedes")
-      ? { supersedes: identifier(input.supersedes) }
+      ? {
+          supersedes: atField("supersedes", "must be a Task ID", () =>
+            identifier(input.supersedes),
+          ),
+        }
       : {}),
-    budgets: budgets(input.budgets),
+    budgets: budgets(input.budgets, "budgets"),
   });
 }
 
