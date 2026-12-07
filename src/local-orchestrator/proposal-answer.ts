@@ -290,6 +290,7 @@ export async function answerFromPanel(
         ...(acknowledgeProtected && { acknowledgeProtected }),
       },
       expectedRule,
+      scan,
     );
     return { id, ok: true };
   } catch (error) {

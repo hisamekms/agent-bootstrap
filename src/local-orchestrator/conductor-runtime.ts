@@ -1,3 +1,4 @@
+import { planGoal, type GoalPlanner } from "./goal-planning.ts";
 import { nextRetry } from "../transient-failure.ts";
 import {
   assessRecoveryBudget,
@@ -186,6 +187,7 @@ interface ConductorOptions {
   tryVmJobSlot: () => (() => void) | undefined;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
+  goalPlanner?: GoalPlanner;
   finishRetryDelay?: (ms: number) => Promise<unknown>;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
@@ -459,6 +461,30 @@ export class Conductor {
       }
       return transitioned || store.v2Task(taskId)?.revision !== revision;
     }
+    if (
+      !transitioned &&
+      !usedVmSlot &&
+      !observation?.outage &&
+      this.#canContinue() &&
+      this.#options.goalPlanner
+    ) {
+      const turn = store.nextGoalPlanningTurn(clock());
+      if (!turn) return false;
+      const release = tryVmJobSlot();
+      if (!release) return false;
+      try {
+        return await planGoal(
+          store,
+          this.#options.currentMain,
+          this.#options.goalPlanner,
+          turn,
+          () => this.#canContinue(),
+          this.#options.scan,
+        );
+      } finally {
+        release();
+      }
+    }
     return transitioned;
   }
 
@@ -664,6 +690,7 @@ export class Conductor {
         "recovery-resumed",
         "host-recovery-resumed",
         "check-retry",
+        "goal-note-scan-retry",
       ].includes(lastStageReason ?? "");
     const revisingCheckedCandidate =
       state.stage === "implement" &&
@@ -2295,6 +2322,7 @@ export class Conductor {
     state: V2Task,
     notes: string,
     kind: "task.check-feedback" | "task.review-feedback",
+    executionId?: string,
   ) {
     if (!notes) return;
     const revision = state.revision + 1;
@@ -2302,6 +2330,7 @@ export class Conductor {
       revision,
       candidate: state.candidateCommit,
       notesDigest: contentDigest(notes),
+      ...(executionId && { executionId }),
     });
     saveV2CheckEvidence(db, state.taskId, revision, "feedback", {
       notes,
@@ -2399,7 +2428,14 @@ export class Conductor {
     });
     if (bundle === undefined || !this.#canContinue()) return;
     this.#advance(task, state, { type: "review-revise" }, {}, (db, audit) => {
-      this.#saveFeedback(db, audit, state, bundle, "task.review-feedback");
+      this.#saveFeedback(
+        db,
+        audit,
+        state,
+        bundle,
+        "task.review-feedback",
+        result.run,
+      );
     });
   }
 

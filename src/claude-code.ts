@@ -1,3 +1,4 @@
+import { plannerAnswerTransportSchema } from "./local-orchestrator/planner-answer.ts";
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
 import { claudeSessionRoot, guestWorkSession } from "./work-session-guest.ts";
@@ -281,6 +282,7 @@ const roleTools = {
 } as const;
 
 export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
+  "goal-turn": JSON.stringify(plannerAnswerTransportSchema),
   review: JSON.stringify({
     type: "object",
     properties: {
@@ -876,7 +878,8 @@ function buildClaudeCodeCommand(
       !(
         (task.role === "Reviewer" &&
           (schema === "review" || schema === "approval")) ||
-        (task.role === "Planner" && (schema === "goals" || schema === "tasks"))
+        (task.role === "Planner" &&
+          (schema === "goals" || schema === "tasks" || schema === "goal-turn"))
       ))
   )
     throw new Error("Invalid answer schema");
@@ -959,8 +962,10 @@ ${workerScopeRequestInstruction}'`
   const worker = task.role === "Worker";
   const requestedSession =
     task.workSession &&
-    worker &&
-    (!task.secretFileProbe || !task.workSession.resume)
+    (worker
+      ? !task.secretFileProbe || !task.workSession.resume
+      : // Secret-file Planner runs keep no persistent state.
+        task.role === "Planner" && schema === "goal-turn" && !secretFile)
       ? guestWorkSession(
           "claude",
           task.workSession,

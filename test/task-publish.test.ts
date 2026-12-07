@@ -1,3 +1,5 @@
+import { planGoal } from "../src/local-orchestrator/goal-planning.ts";
+import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { pullRequestContentDigest } from "../src/publish/pr-content.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import type { IntegrationEvent } from "../src/integration-journal.ts";
@@ -54,6 +56,7 @@ const human = { kind: "human" } as const;
 function fixture() {
   const db = orchestratorFixture("task-publish-");
   const { store, root } = db;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
   store.configureWorkflow("v2");
   const proposal = store.proposeGoal(
     {
@@ -383,6 +386,39 @@ test("Task publication audits each mutation, includes review evidence, and compl
   await publisher.tick();
   assert.equal(f.stage().stage, "done");
   assert.equal(f.store.getTask(f.taskId)?.status, "succeeded");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "active");
+  const turn = f.store.nextGoalPlanningTurn()!;
+  await planGoal(
+    f.store,
+    async () => mergedHead,
+    {
+      async run({ request, executionId }) {
+        const merge = request.evidence.find(({ kind }) => kind === "merged-pr");
+        assert.ok(merge, "the Publisher's own bound merge event is evidence");
+        return {
+          invocationId: executionId,
+          answer: JSON.stringify({
+            readNoteVersion: request.readNoteVersion,
+            triggerEventId: request.triggerEventId,
+            decision: {
+              kind: "complete",
+              evidence: [
+                {
+                  criterionId: "criterion-1",
+                  refs: [{ kind: merge.kind, id: merge.id }],
+                },
+              ],
+            },
+          }),
+        };
+      },
+      async contains() {
+        return false;
+      },
+    },
+    turn,
+    () => true,
+  );
   assert.equal(f.store.getGoal(f.goalId)?.status, "done");
   assert.ok(
     f
@@ -583,10 +619,10 @@ test("a pending Task proposal prevents Goal completion and shows operator attent
     digest: next.digest,
   });
   await f.publisher().tick();
-  assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "active");
 });
 
-test("withdrawal closes the PR and a withdrawn-only Goal remains visible", async () => {
+test("withdrawal closes the PR and a withdrawn-only Goal returns to planning", async () => {
   using f = fixture();
   f.ready();
   await f.publisher().tick();
@@ -596,14 +632,7 @@ test("withdrawal closes the PR and a withdrawn-only Goal remains visible", async
   assert.equal(f.pr()?.state, "closed");
   assert.equal(f.stage().stage, "withdrawn");
   assert.equal(f.store.getGoal(f.goalId)?.status, "active");
-  assert.ok(
-    f.store
-      .inboxRows(false, "", true)
-      .some(
-        ({ goalId, code }) =>
-          goalId === f.goalId && code === "all-tasks-withdrawn",
-      ),
-  );
+  assert.equal(f.store.nextGoalPlanningTurn()?.goal.id, f.goalId);
 });
 
 test("v2 startup requires both verification and publish opt-in", () => {
@@ -1065,7 +1094,7 @@ test("Conductor sends a rebased Task through verification and both reviews witho
   f.merge({ mergeBase: newMain });
   await publisher.tick();
   assert.equal(f.stage().stage, "done");
-  assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "active");
 });
 
 test("a merge before local approval is held even if the operator has since approved", async () => {
@@ -1288,10 +1317,7 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
     assert.ok("result" in reply);
     const accepting = action === "accept-merged";
     assert.equal(f.stage().stage, accepting ? "done" : "withdrawn");
-    assert.equal(
-      f.store.getGoal(f.goalId)?.status,
-      accepting ? "done" : "active",
-    );
+    assert.equal(f.store.getGoal(f.goalId)?.status, "active");
     assert.partialDeepStrictEqual(
       f.events().find(({ kind }) => kind === "task.operator-action")?.data,
       {

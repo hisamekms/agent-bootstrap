@@ -67,6 +67,7 @@ export const plannerAnswerSchema = objectField({
         kind: enumField("complete"),
         evidence: arrayField(evidence, 64, 1),
       }),
+      objectField({ kind: enumField("propose-decision"), text }),
       objectField({ kind: enumField("answer"), questionId: id, answer: text }),
       objectField({
         kind: enumField("escalate"),

@@ -1,3 +1,4 @@
+import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { createRequire } from "node:module";
 import {
   parseChecksConfig,
@@ -1854,6 +1855,7 @@ for (const drainTimesOut of [false, true])
         await writeFile(join(repoRoot, "README.md"), "Worker context");
         fixtureGit(repoRoot, "add", "README.md");
         fixtureGit(repoRoot, "commit", "-m", "Worker context");
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
         store.configureWorkflow("v2");
         const proposal = store.proposeGoal(
           {
@@ -3045,6 +3047,7 @@ test("Planner selection reserves space for request.json and instruction layers a
 
 test("Concierge starts with v1 configuration and holds a persisted v2 Task for the operator", async () => {
   await fixture(async (repoRoot, store, target) => {
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     const proposal = store.proposeGoal(
       {
@@ -3137,6 +3140,7 @@ for (const harness of ["claude", "codex"] as const) {
         await writeFile(join(repoRoot, "package.json"), "{}\n");
         fixtureGit(repoRoot, "add", ".");
         fixtureGit(repoRoot, "commit", "-m", "Add README");
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
         store.configureWorkflow("v2");
         const request = store.proposeGoal(
           {

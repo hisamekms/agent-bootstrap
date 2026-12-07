@@ -48,12 +48,16 @@ export type WorkSessionResult =
   | ScreenBlocked;
 
 export interface WorkSessionLaunch {
-  /** Host-assigned id derived from the Task id and actor. */
+  /** Host-assigned id derived from the actor and its Task or Goal owner. */
   readonly workSessionId: string;
   readonly resume?: WorkSessionState;
 }
 
 export const invalidWorkSession = { reason: "session-state-invalid" } as const;
+
+export function claudeWorkSessionProject(id: string) {
+  return id.startsWith("planner-") ? "-review" : "-workspace";
+}
 
 export function validWorkSessionId(id: string) {
   return (

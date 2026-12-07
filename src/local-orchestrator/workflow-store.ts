@@ -1,3 +1,4 @@
+import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
 import {
   EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
   type FeedbackBundleInput,
@@ -253,6 +254,19 @@ export const workflowSchema = `
 type WorkflowEvent =
   | "goal.workflow-set"
   | "goal.v2-completed"
+  | "goal.v2-held"
+  | "goal.boundary-hold-clear-authorized"
+  | "goal.boundary-hold-cleared"
+  | "goal.note-archived"
+  | "goal.planner-context-withheld"
+  | "goal.note-written"
+  | "goal.note-withheld"
+  | "goal.note-human-edited"
+  | "goal.note-delivered"
+  | "goal.planner-authorized"
+  | "goal.planner-session"
+  | "goal.planner-rejected"
+  | "goal.planner-settled"
   | "checks.configured"
   | "footprint.recorded"
   | "collision.recorded"
@@ -329,34 +343,6 @@ export function goalWorkflow(db: Connection, goalId: string): Workflow {
       )
       .get(goalId)?.workflow ?? "v1"
   );
-}
-
-// Interim rule. PR 5 replaces it with an explicit "complete" decision that
-// verifies evidence for every acceptance criterion.
-export function completeV2Goal(
-  db: Connection,
-  audit: WorkflowAudit,
-  goalId: string,
-) {
-  if (
-    !db
-      .query(
-        `SELECT 1 FROM goals AS g
-    JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
-    WHERE g.id = ?1 AND g.status = 'active'
-      AND EXISTS (SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage = 'done')
-      AND NOT EXISTS (SELECT 1 FROM proposals WHERE kind = 'task' AND status = 'pending'
-        AND json_extract(content_json, '$.goalId') = ?1)
-      AND NOT EXISTS (
-        SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage NOT IN (${terminalStageList})
-      )`,
-      )
-      .get(identifier(goalId))
-  )
-    return false;
-  audit.append("goal.v2-completed", "goal", goalId, {});
-  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
-  return true;
 }
 
 export function recordGoalWorkflow(
@@ -1094,11 +1080,13 @@ export function saveExecutorCheckpoint(
   state: V2Task,
   commit: string,
   note: string | null,
+  executionId?: string,
 ) {
   audit.append("task.checkpoint-saved", "task", state.taskId, {
     attempt: state.journalAttempt,
     commit,
     noteBytes: note === null ? 0 : Buffer.byteLength(note),
+    ...(executionId && { executionId }),
   });
   db.query("INSERT INTO v2_executor_checkpoints VALUES (?, ?, ?, ?, ?, ?)").run(
     state.taskId,
@@ -1684,7 +1672,8 @@ export function transitionV2Task(
       taskId,
       status,
     );
-    if (terminalStages.includes(stage)) completeV2Goal(db, audit, task.goalId);
+    if (terminalStages.includes(stage))
+      appendTerminalTaskNotes(db, audit, task.goalId, taskId);
   }
   return task;
 }

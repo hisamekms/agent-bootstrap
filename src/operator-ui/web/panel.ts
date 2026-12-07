@@ -4130,6 +4130,170 @@ function goalDelegationSection(
   ]);
 }
 
+export function goalNoteSection(
+  goal: GoalDetail,
+  save: (
+    edit:
+      | { purpose: string; acceptance: readonly string[] }
+      | { text: string; change: "implementation" | "specification" | "scope" },
+  ) => Promise<unknown>,
+  clearBoundaryHold: () => Promise<unknown>,
+) {
+  const { goalNote, completionEvidence } = goal;
+  const nodes: HTMLElement[] = [];
+  if (goal.status === "active" && goal.goalBoundaryHeld) {
+    const clear = textElement(
+      "button",
+      "境界保留を解除して Planner セッションを破棄",
+    );
+    const status = textElement("p", "");
+    status.setAttribute("role", "status");
+    clear.addEventListener("click", () => {
+      clear.disabled = true;
+      void clearBoundaryHold().catch((error: unknown) => {
+        status.textContent =
+          error instanceof Error ? error.message : "解除できませんでした";
+        clear.disabled = false;
+      });
+    });
+    const reason = goal.goalBoundaryHoldReason;
+    nodes.push(
+      group(
+        "div",
+        "stack",
+        ...(reason ? [textElement("p", `境界保留 · ${reason}`)] : []),
+        clear,
+        status,
+      ),
+    );
+  }
+  if (goalNote) {
+    const { sections, version, digest } = goalNote;
+    const records: HTMLElement[] = Object.entries(sections).flatMap(
+      ([section, entries]) =>
+        entries.map((entry: object) =>
+          group(
+            "div",
+            "stack",
+            textElement("strong", section),
+            textElement("pre", JSON.stringify(entry, null, 2)),
+          ),
+        ),
+    );
+    if (goal.status === "active") {
+      const canonical = sections["purpose-acceptance"][0]!;
+      const purpose = document.createElement("textarea");
+      purpose.value = canonical.purpose;
+      const criteria = canonical.acceptance.map(({ text }) => {
+        const input = document.createElement("textarea");
+        input.value = text;
+        return input;
+      });
+      const decision = document.createElement("textarea");
+      const change = document.createElement("select");
+      for (const [value, label] of [
+        ["implementation", "実装"],
+        ["specification", "仕様"],
+        ["scope", "範囲"],
+      ]) {
+        const option = textElement("option", label!);
+        option.setAttribute("value", value!);
+        change.append(option);
+      }
+      const status = textElement("p", "");
+      status.setAttribute("role", "status");
+      const apply = (edit: Parameters<typeof save>[0]) => {
+        status.textContent = "保存中";
+        void save(edit).then(
+          () => {
+            status.textContent = "保存しました";
+          },
+          (error: unknown) => {
+            status.textContent =
+              error instanceof Error ? error.message : "保存できませんでした";
+          },
+        );
+      };
+      const update = textElement("button", "目的・受け入れ条件を保存");
+      update.addEventListener("click", () =>
+        apply({
+          purpose: purpose.value,
+          acceptance: criteria.map(({ value }) => value),
+        }),
+      );
+      const add = textElement("button", "人の判断を記録");
+      add.addEventListener("click", () => {
+        const kind = change.value;
+        if (
+          kind === "implementation" ||
+          kind === "specification" ||
+          kind === "scope"
+        )
+          apply({ text: decision.value, change: kind });
+      });
+      records.push(
+        detailFold("人の記録を編集", `goal-note-edit:${goal.id}`, [
+          group(
+            "div",
+            "stack",
+            group("label", "stack", textElement("span", "目的"), purpose),
+            ...criteria.map((input, index) =>
+              group(
+                "label",
+                "stack",
+                textElement(
+                  "span",
+                  `受け入れ条件 ${canonical.acceptance[index]!.id}`,
+                ),
+                input,
+              ),
+            ),
+            update,
+            group("label", "stack", textElement("span", "判断の種類"), change),
+            group(
+              "label",
+              "stack",
+              textElement(
+                "span",
+                "判断（完了の証拠にする場合は受け入れ条件 ID を記載）",
+              ),
+              decision,
+            ),
+            add,
+            status,
+          ),
+        ]),
+      );
+    }
+    nodes.push(
+      detailFold(`Goal ノート · v${version}`, `goal-note:${goal.id}`, [
+        textElement("p", digest, "meta"),
+        ...records,
+      ]),
+    );
+  }
+  if (completionEvidence) {
+    nodes.push(
+      detailFold("完了の証拠", `goal-evidence:${goal.id}`, [
+        textElement(
+          "p",
+          `main ${completionEvidence.main} · Goal ノート v${completionEvidence.noteVersion}`,
+          "meta",
+        ),
+        ...completionEvidence.evidence.map(({ criterionId, refs }) =>
+          group(
+            "div",
+            "stack",
+            textElement("strong", criterionId),
+            ...refs.map(({ kind, id }) => textElement("p", `${kind} ${id}`)),
+          ),
+        ),
+      ]),
+    );
+  }
+  return nodes;
+}
+
 function goalDetail(
   goal: GoalDetail,
   bar: HTMLElement,
@@ -12704,6 +12868,25 @@ export function createHostPanel(
                         ),
                       ]
                     : []),
+                  ...goalNoteSection(
+                    detail,
+                    async (edit) => {
+                      await channel.request("goal.editNote", {
+                        id: detail.id,
+                        version: detail.goalNote!.version,
+                        edit,
+                      });
+                      previousView = "";
+                      await refresh(false);
+                    },
+                    async () => {
+                      await channel.request("goal.clearBoundaryHold", {
+                        id: detail.id,
+                      });
+                      previousView = "";
+                      await refresh(false);
+                    },
+                  ),
                   goalAgentHistory(
                     channel,
                     detail,

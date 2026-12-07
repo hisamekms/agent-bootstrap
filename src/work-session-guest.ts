@@ -4,6 +4,7 @@ import {
   type SandboxCommand,
 } from "./sandbox-runtime.ts";
 import {
+  claudeWorkSessionProject,
   workSessionResume,
   type WorkSessionHarness,
   type WorkSessionLaunch,
@@ -30,7 +31,7 @@ export function guestWorkSession(
   const sessionId = resume?.sessionId ?? freshClaudeId;
   const selector =
     harness === "claude"
-      ? `projects/-workspace/${sessionId}.jsonl`
+      ? `projects/${claudeWorkSessionProject(launch.workSessionId)}/${sessionId}.jsonl`
       : sessionId
         ? `sessions/????/??/??/rollout-*-${sessionId}.jsonl`
         : "sessions/????/??/??/rollout-*.jsonl";

@@ -4873,7 +4873,7 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
   assert.equal(store.taskTokens(taskId), 11);
 });
 
-function v2RealGitCase(configured: boolean) {
+function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
   return async () => {
     using state = orchestratorFixture("lo-v2-git-");
     const { root, store } = state;
@@ -4889,12 +4889,29 @@ function v2RealGitCase(configured: boolean) {
     git("add", ".");
     git("commit", "-m", "original main");
     const original = git("rev-parse", "HEAD");
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     store.setScopeGrowth("off", "cli");
     const goalId = goal(store, undefined, "base", "Goal", undefined, {
       ...budgets,
       maxRetries: 1,
     });
+    if (nearReviewerLimit) {
+      assert.equal(
+        store.editHumanGoalNote(
+          goalId,
+          1,
+          {
+            purpose: "Review the large candidate",
+            acceptance: Array.from({ length: 8 }, (_, index) =>
+              String(index).padEnd(16_000, "a"),
+            ),
+          },
+          "cli",
+        ),
+        null,
+      );
+    }
     const taskId = store.nextStartableV2Task()!.taskId;
     const branch = taskBranch(taskId);
 
@@ -4951,6 +4968,12 @@ function v2RealGitCase(configured: boolean) {
             "outside.txt": "Needed for the Task\n",
             "docs/credentials.ts": "export const fixture = true;\n",
           });
+          if (nearReviewerLimit)
+            for (let i = 0; i < 5; i++)
+              files.push([
+                `docs/patch-${i}.md`,
+                "line of documentation\n".repeat(10_000),
+              ]);
           return {
             id: id!,
             outcome: "ok",
@@ -5022,6 +5045,29 @@ function v2RealGitCase(configured: boolean) {
         async runReviewer(plan, id) {
           reviewerFiles = plan.sandbox.readOnlyFiles ?? [];
           checkLayers("Reviewer", reviewerFiles);
+          if (nearReviewerLimit) {
+            const bytes = reviewerFiles.reduce(
+              (total, file) => total + file.bytes.length,
+              0,
+            );
+            assert.ok(bytes <= 1024 * 1024, `Reviewer received ${bytes} bytes`);
+            assert.ok(
+              reviewerFiles.some(({ path }) => path === "goal-note.txt"),
+            );
+            const summary = JSON.parse(
+              readOnly(reviewerFiles, "candidate.summary.json"),
+            );
+            const largePatches = summary.changes.filter(
+              ({ path }: { path: string }) => path.startsWith("docs/patch-"),
+            );
+            assert.equal(largePatches.length, 5);
+            assert.ok(
+              largePatches.some(
+                ({ diffDelivered }: { diffDelivered: boolean }) =>
+                  !diffDelivered,
+              ),
+            );
+          }
           return {
             id: id!,
             outcome: "ok",
@@ -5090,8 +5136,13 @@ function v2RealGitCase(configured: boolean) {
     assert.equal(implemented.stage, "check");
     assert.ok(
       store
-        .listEvents({ subjectId: taskId, limit: 20 })
+        .listEvents({ subjectId: taskId, limit: 100 })
         .some(({ kind }) => kind === "task.scope-growth-overridden"),
+      JSON.stringify(
+        store
+          .listEvents({ subjectId: taskId, limit: 100 })
+          .map(({ kind }) => kind),
+      ),
     );
     await conductor.tick();
     if (configured) {
@@ -5214,6 +5265,12 @@ for (const configured of [false, true]) {
     v2RealGitCase(configured),
   );
 }
+
+test(
+  "v2 Reviewer reserves Goal note files in the near-limit candidate diff budget",
+  gitTestOptions,
+  v2RealGitCase(false, true),
+);
 
 function stage3Fixture(
   state: TaskState,
@@ -17517,6 +17574,8 @@ for (const scenario of [
   "checkpoint-limit",
   "checkpoint-interrupted",
   "journal-attempt-limit",
+  "executor-goal-note-scan",
+  "reviewer-goal-note-scan",
   "stale-task-stage",
   "limit",
 ] as const) {
@@ -17549,6 +17608,7 @@ for (const scenario of [
       git("commit", "-m", "fixture");
       const base = git("rev-parse", "HEAD");
       const { store } = fixture;
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
       store.configureWorkflow("v2");
       const goalBudgets = {
         ...budgets,
@@ -17698,6 +17758,13 @@ for (const scenario of [
         scenario === "progress-too-large" ||
         environment;
       let screenIncomplete = false;
+      const noteScanActor =
+        scenario === "executor-goal-note-scan"
+          ? "executor"
+          : scenario === "reviewer-goal-note-scan"
+            ? "reviewer"
+            : undefined;
+      let failNoteScan = !!noteScanActor;
       const errors: string[] = [];
       const makeConductor = (database: OrchestratorStore) =>
         new Conductor({
@@ -17757,6 +17824,13 @@ for (const scenario of [
             }),
             async scan(...sources) {
               if (
+                failNoteScan &&
+                Buffer.from(sources[0] ?? "")
+                  .toString()
+                  .includes(`"actor":"${noteScanActor}"`)
+              )
+                throw new Error("fixture Goal note scanner unavailable");
+              if (
                 scenario === "progress-scan-incomplete" &&
                 sources.some((source) =>
                   Buffer.from(source).toString().includes("Acceptance item A"),
@@ -17776,6 +17850,10 @@ for (const scenario of [
                 const file = (path: string) =>
                   plan.sandbox.readOnlyFiles?.find((file) => file.path === path)
                     ?.bytes;
+                assert.match(
+                  file("goal-note.txt")?.toString() ?? "",
+                  /"actor":"executor"/,
+                );
                 const taskFields = file("task-fields.txt")?.toString();
                 assert.ok(taskFields);
                 const progressStart = taskFields.indexOf(
@@ -17946,6 +18024,11 @@ for (const scenario of [
               },
               async runVerification(plan, id) {
                 assert.ok(!plan.command.workSession);
+                assert.ok(
+                  !plan.sandbox.readOnlyFiles?.some(
+                    ({ path }) => path === "goal-note.txt",
+                  ),
+                );
                 const gate = plan.command.argv[0] === "gate";
                 const fail = gate && ++gateRuns === 1;
                 return {
@@ -17963,6 +18046,17 @@ for (const scenario of [
               },
               async runReviewer(plan, id) {
                 assert.ok(!plan.command.workSession);
+                const note = plan.sandbox.readOnlyFiles?.find(
+                  ({ path }) => path === "goal-note.txt",
+                );
+                assert.match(
+                  note?.bytes.toString() ?? "",
+                  /"actor":"reviewer"/,
+                );
+                assert.doesNotMatch(
+                  note?.bytes.toString() ?? "",
+                  /findings-handoff|plan-rationale|BEGIN PROGRESS DATA/,
+                );
                 const fields = plan.sandbox.readOnlyFiles?.find(
                   ({ path }) => path === "task-fields.txt",
                 );
@@ -18017,6 +18111,50 @@ for (const scenario of [
         ).read();
       const conductor = makeConductor(store);
       await conductor.tick();
+      if (noteScanActor) {
+        const actorStage =
+          noteScanActor === "executor" ? "implement" : "ai-review";
+        for (let i = 0; i < 5 && stage().stage !== actorStage; i++)
+          await conductor.tick();
+        assert.equal(stage().stage, actorStage);
+        const initial = stage();
+        const workerCount = workers.length;
+        assert.equal(reviews, 0);
+        await conductor.tick();
+        assert.equal(stage().holdReason, null);
+        assert.equal(stage().journalAttempt, initial.journalAttempt + 1);
+        using restarted = openTestStore(fixture.filename);
+        const recovering = makeConductor(restarted.store);
+        await recovering.tick();
+        assert.equal(stage().holdReason, null);
+        assert.equal(stage().journalAttempt, initial.journalAttempt + 2);
+        await recovering.tick();
+        assert.equal(stage().holdReason, "scan-incomplete");
+        assert.equal(stage().stage, actorStage);
+        assert.equal(stage().candidateCommit, initial.candidateCommit);
+        assert.partialDeepStrictEqual(audit("goal.note-withheld")?.data, {
+          actor: noteScanActor,
+          reason: "scan-incomplete",
+        });
+        assert.equal(store.goalBoundaryHeld(stage().goalId), false);
+        await recovering.tick();
+        assert.equal(workers.length, workerCount);
+        assert.equal(reviews, 0);
+
+        store.resumeV2Task(taskId, stage().revision, "cli");
+        await recovering.tick();
+        assert.equal(stage().holdReason, null, errors.join(", "));
+        failNoteScan = false;
+        await recovering.tick();
+        assert.equal(stage().holdReason, null, errors.join(", "));
+        assert.equal(
+          workers.length,
+          workerCount + (noteScanActor === "executor" ? 1 : 0),
+        );
+        assert.equal(reviews, noteScanActor === "reviewer" ? 1 : 0);
+        assert.deepEqual(errors, []);
+        return;
+      }
       if (scenario === "audit-fault") {
         store.workflowWrite((db) =>
           db.exec(`

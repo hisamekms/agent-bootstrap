@@ -1,3 +1,4 @@
+import { screenGoalNoteWrite } from "./goal-planning-store.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import {
   localConfigFingerprint,
@@ -59,6 +60,7 @@ import { readTargetInstructionLayers } from "./concierge.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
 import {
   builtInCredentialScanner,
+  credentialHoldReason,
   checkWorkplaceText,
   type CredentialScanner,
 } from "./credential-scan.ts";
@@ -78,6 +80,8 @@ import {
   gitCommit,
   identifier,
   integer,
+  unique,
+  string,
   oneOf,
 } from "./model.ts";
 import {
@@ -191,6 +195,14 @@ export type GoalBaseBlockReason =
 
 type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   record: GoalTimeline;
+  goalBoundaryHeld?: true;
+  goalBoundaryHoldReason?: ReturnType<
+    OrchestratorStore["goalBoundaryHoldReason"]
+  >;
+  goalNote?: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
+  completionEvidence?: NonNullable<
+    ReturnType<OrchestratorStore["getGoalCompletionEvidence"]>
+  >;
   nextAction?:
     | Exclude<GoalNextAction, FailedGoalAction>
     | (Omit<FailedGoalAction, "task"> & {
@@ -453,6 +465,8 @@ const shutdownBlockedMethods = new Set([
   "concierge.restart",
   "inbox.markSeen",
   "goal.setPolicy",
+  "goal.editNote",
+  "goal.clearBoundaryHold",
   "task.setIntegrationPolicy",
   "policy.setDefault",
   "policy.setRules",
@@ -557,9 +571,25 @@ export async function readOperatorGoal(
   const discardBinding = head.headAvailable
     ? goalDiscardBinding(store, summary.id)
     : undefined;
+  let goalNote = store.getGoalNote(summary.id);
+  const completionEvidence = store.getGoalCompletionEvidence(summary.id);
+  if (goalNote) {
+    try {
+      await checkWorkplaceText(destination?.scan, ...strictSources(goalNote));
+    } catch {
+      goalNote = null;
+    }
+  }
+  const goalBoundaryHoldReason = store.goalBoundaryHoldReason(summary.id);
   const goal = {
     ...detail,
     record,
+    ...(goalBoundaryHoldReason && {
+      goalBoundaryHeld: true as const,
+      goalBoundaryHoldReason,
+    }),
+    ...(goalNote && { goalNote }),
+    ...(completionEvidence && { completionEvidence }),
     ...(nextAction && { nextAction }),
     ...(discardBinding && { discardBinding }),
   };
@@ -1497,6 +1527,62 @@ export async function dispatchPolicy(
         const validated = validateDelegationRules(rules);
         await scan?.(JSON.stringify(validated));
         store.setRules(validated, origin, expectedRevision);
+        break;
+      }
+      case "goal.editNote": {
+        const { id, version, edit } = fields(params, ["id", "version", "edit"]);
+        const goalId = identifier(id);
+        const expected = integer(version, 1, Number.MAX_SAFE_INTEGER);
+        const body = fields(edit, ["purpose", "acceptance", "text", "change"]);
+        const validated = Object.hasOwn(body, "purpose")
+          ? {
+              purpose: string(
+                fields(body, ["purpose", "acceptance"]).purpose,
+                1,
+                20_202,
+              ),
+              acceptance: unique(body.acceptance, 1, 32, (text) =>
+                string(text, 1, 20_000),
+              ),
+            }
+          : {
+              text: string(fields(body, ["text", "change"]).text, 1, 8192),
+              change: oneOf(body.change, [
+                "implementation",
+                "specification",
+                "scope",
+              ]),
+            };
+        let refusal: "credential-leak" | "scan-incomplete" | undefined;
+        try {
+          await screenGoalNoteWrite(scan, validated);
+        } catch (error) {
+          refusal = credentialHoldReason(error);
+        }
+        const reason = store.editHumanGoalNote(
+          goalId,
+          expected,
+          validated,
+          origin,
+          refusal,
+        );
+        if (reason)
+          return {
+            error: {
+              code: reason === "credential-leak" ? reason : "invalid-params",
+              message: reason,
+            },
+          };
+        break;
+      }
+      case "goal.clearBoundaryHold": {
+        const { id } = fields(params, ["id"]);
+        if (!target) throw new ContractError();
+        await store.clearGoalBoundaryHold(
+          identifier(id),
+          origin,
+          target.stateDirectory,
+        );
         break;
       }
       case "goal.setPolicy": {

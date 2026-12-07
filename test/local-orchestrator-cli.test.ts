@@ -546,6 +546,7 @@ test("mutating commands refuse non-TTY input without prompting or writing", asyn
   for (const args of [
     ["approve", id],
     ["reject", id],
+    ["goal-clear-boundary-hold", "G1"],
     ["approve", id, ...delegationFlags],
     ["reject", id, ...delegationFlags],
     ["policy", "set", "integration", "agent"],

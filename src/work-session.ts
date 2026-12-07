@@ -16,6 +16,7 @@ import {
   type SandboxSpec,
 } from "./sandbox-runtime.ts";
 import {
+  claudeWorkSessionProject,
   createWorkSessionState,
   invalidWorkSession as invalid,
   validWorkSessionId,
@@ -39,7 +40,8 @@ export type {
 
 const uuid = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
 const transcriptPaths = {
-  claude: new RegExp(`^projects/-workspace/(${uuid})\\.jsonl$`),
+  "-workspace": new RegExp(`^projects/-workspace/(${uuid})\\.jsonl$`),
+  "-review": new RegExp(`^projects/-review/(${uuid})\\.jsonl$`),
   codex: new RegExp(
     `^sessions/\\d{4}/\\d{2}/\\d{2}/rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${uuid})\\.jsonl$`,
   ),
@@ -66,6 +68,9 @@ const screenBlocked = "session-state-screen-blocked";
 
 export function executorWorkSessionId(taskId: string) {
   return "executor-" + createHash("sha256").update(taskId).digest("hex");
+}
+export function plannerWorkSessionId(goalId: string) {
+  return "planner-" + createHash("sha256").update(goalId).digest("hex");
 }
 const maxFrameBytes = WORK_SESSION_HEADER_BYTES + WORK_SESSION_MAX_BYTES;
 const digestBytes = 65;
@@ -152,7 +157,10 @@ async function decodeFrame(
       ? { reason: "session-state-invalid", detail: "forged-reason" }
       : { reason };
   }
-  const sessionId = transcriptPaths[harness].exec(header)?.[1];
+  const sessionId =
+    transcriptPaths[
+      harness === "claude" ? claudeWorkSessionProject(workSessionId) : harness
+    ].exec(header)?.[1];
   if (!sessionId) return invalid;
   if (body.byteLength > WORK_SESSION_MAX_BYTES) return tooLarge;
   const bytes = new Uint8Array(body);

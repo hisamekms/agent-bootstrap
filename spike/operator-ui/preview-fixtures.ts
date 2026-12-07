@@ -2500,6 +2500,9 @@ export function createPreviewMethods(
   const memoryVersions = new Map([["preference/review", 1]]);
   const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
+    "goal.editNote": unavailable,
+    "goal.clearBoundaryHold": unavailable,
+
     "device.list": unavailable,
     "device.revoke": unavailable,
     "device.pairingCode": unavailable,

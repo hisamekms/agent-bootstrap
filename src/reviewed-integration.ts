@@ -481,6 +481,9 @@ type Plan = {
   readonly allowUnverified?: true;
   readonly workerSandbox?: RoleSandbox;
   readonly reviewerSandbox?: RoleSandbox;
+  readonly reviewerFiles?: (
+    id: string | undefined,
+  ) => Promise<readonly SandboxFile[]>;
   readonly workerHostServices?: readonly HostService[];
   readonly scanCandidate?: (
     ...text: readonly (string | Uint8Array)[]
@@ -979,6 +982,7 @@ export class ReviewedIntegration {
       ...(plan.workerReport && { workerReport: plan.workerReport }),
       ...(plan.scanCandidate ? { scanCandidate: plan.scanCandidate } : {}),
       reviewerSandbox: roleSandbox(plan.reviewerSandbox),
+      ...(plan.reviewerFiles && { reviewerFiles: plan.reviewerFiles }),
       ...(plan.workerHostServices
         ? {
             workerHostServices: plan.workerHostServices.map((service) => ({
@@ -1215,6 +1219,8 @@ export class ReviewedIntegration {
         bytes: Buffer.from(JSON.stringify(grants)),
       });
     files.push(...(await this.#taskFieldsFiles()), ...this.#operatorFiles());
+    if (this.#plan.reviewerFiles)
+      files.push(...(await this.#plan.reviewerFiles(id)));
     if (this.#plan.tree)
       files.push({
         path: "candidate.message",
