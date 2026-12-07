@@ -277,6 +277,28 @@ async function emptyJsonObject(path: string, info: Stats): Promise<boolean> {
   }
 }
 
+// macOS creates these at the root of an attached image, owned by root and
+// unreadable to the user (for example .fseventsd on a fresh volume).
+const osVolumeMetadata = new Set([".fseventsd", ".Spotlight-V100", ".Trashes"]);
+
+/** Whether a volume-root entry is file-system metadata that macOS owns.
+ * Guests mount only a directory below the root, and a mount directory name
+ * cannot start with a dot. Guest writes land as the host user, so only the
+ * OS can leave a root-owned directory here. Anything else is still scanned. */
+export function osOwnedVolumeMetadata(
+  relative: string,
+  name: string,
+  info: Pick<Stats, "uid" | "isDirectory" | "isSymbolicLink">,
+): boolean {
+  return (
+    relative === "" &&
+    osVolumeMetadata.has(name) &&
+    info.uid === 0 &&
+    info.isDirectory() &&
+    !info.isSymbolicLink()
+  );
+}
+
 // Move a cut inside a UTF-8 code point back to its lead byte so the screen
 // can still apply Unicode normalization to text chunks. Leave binary runs
 // with no possible lead byte alone.
@@ -395,6 +417,7 @@ async function scanVolume(
         const entry = join(root, child);
         const info = await lstat(entry);
         if (info.dev !== rootInfo.dev) return "unsafe-entry";
+        if (osOwnedVolumeMetadata(relative, name, info)) continue;
         const mountRoot =
           !relative &&
           info.isDirectory() &&

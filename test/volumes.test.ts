@@ -42,7 +42,10 @@ import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
 import { localActorHarnesses } from "../src/actors.ts";
 import { doctor, systemHost } from "../src/onboarding/prerequisites.ts";
 import { OUTBOUND_SCREEN_MAX_INPUT_BYTES } from "../src/outbound-screen.ts";
-import { leaseConciergeVolume } from "../src/volumes/concierge.ts";
+import {
+  leaseConciergeVolume,
+  osOwnedVolumeMetadata,
+} from "../src/volumes/concierge.ts";
 import {
   MountBusy,
   Volume,
@@ -1138,6 +1141,58 @@ const signedCache = ({
     receivedAt: 1_700_000_000_000,
     ...extra,
   });
+
+test("Concierge skips only root-owned macOS metadata directories at the volume root", () => {
+  const stat = (uid: number, directory = true, link = false) => ({
+    uid,
+    isDirectory: () => directory,
+    isSymbolicLink: () => link,
+  });
+  for (const name of [".fseventsd", ".Spotlight-V100", ".Trashes"])
+    assert.equal(osOwnedVolumeMetadata("", name, stat(0)), true);
+  // A user-owned entry, a file, a link, a nested path or another name is scanned.
+  assert.equal(osOwnedVolumeMetadata("", ".fseventsd", stat(501)), false);
+  assert.equal(osOwnedVolumeMetadata("", ".fseventsd", stat(0, false)), false);
+  assert.equal(
+    osOwnedVolumeMetadata("", ".fseventsd", stat(0, true, true)),
+    false,
+  );
+  assert.equal(osOwnedVolumeMetadata("history", ".fseventsd", stat(0)), false);
+  assert.equal(osOwnedVolumeMetadata("", ".FSEventsD", stat(0)), false);
+  assert.equal(osOwnedVolumeMetadata("", "history", stat(0)), false);
+});
+
+test("Concierge still scans a user-owned .fseventsd at the volume root", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  mkdirSync(join(volume.mount, ".fseventsd"));
+  writeFileSync(
+    join(volume.mount, ".fseventsd", "log"),
+    `ghp_${"b".repeat(36)}`,
+  );
+  await assert.rejects(lease.finish([fixtureSecret]), /credential-pattern/);
+});
+
+test("Concierge still refuses an unreadable user-owned .fseventsd at the volume root", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  const dir = join(volume.mount, ".fseventsd");
+  mkdirSync(dir);
+  chmodSync(dir, 0);
+  try {
+    await assert.rejects(lease.finish([fixtureSecret]), /unreadable-entry/);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+});
 
 test("Concierge permits the CLI's signed startup caches", async (t) => {
   const { volume: makeVolume } = fixture(t);
