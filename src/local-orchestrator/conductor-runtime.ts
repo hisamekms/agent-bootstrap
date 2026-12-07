@@ -1,3 +1,17 @@
+import { randomUUID } from "node:crypto";
+import {
+  answerExecutorQuestion,
+  escalateQuestion,
+  executorQuestion,
+} from "./executor-question.ts";
+import type { GoalNote } from "./goal-note.ts";
+import { readGoalNote } from "./goal-planning-store.ts";
+import { GoalPlannerFailure } from "./goal-planning.ts";
+import {
+  parsePlannerQuestionAnswer,
+  type ExecutorQuestion,
+} from "./question-schema.ts";
+import { strictSources } from "./proposal-screening.ts";
 import { planGoal, type GoalPlanner } from "./goal-planning.ts";
 import { nextRetry } from "../transient-failure.ts";
 import {
@@ -188,6 +202,13 @@ interface ConductorOptions {
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
   goalPlanner?: GoalPlanner;
+  askPlanner?: (input: {
+    executionId: string;
+    taskId: string;
+    main: string;
+    note: GoalNote;
+    question: ExecutorQuestion;
+  }) => Promise<unknown>;
   finishRetryDelay?: (ms: number) => Promise<unknown>;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
@@ -499,6 +520,13 @@ export class Conductor {
       ? this.#advance(task, scheduled, { type: "base-retry" })
       : scheduled;
     if (!state) return;
+    const question =
+      state.stage === "implement" &&
+      store.workflowRead((db) => executorQuestion(db, state));
+    if (question && question.pending) {
+      await this.#answerQuestion(state, question, tryVmJobSlot, outage);
+      return;
+    }
     const lastStageReason = this.#lastStageReason(task.id);
     const recoveryReason =
       lastStageReason === "interrupted"
@@ -2508,11 +2536,236 @@ export class Conductor {
     );
     if (!checkpoint || checkpoint.attempt !== state.journalAttempt)
       throw new Error("missing-v2-checkpoint-evidence");
-    if (checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND)
+    if (
+      this.#options.store.workflowRead(
+        (db) => executorQuestion(db, state)?.pending,
+      )
+    ) {
+      this.#options.store.transitionV2Task(task.id, state.revision, {
+        stage: state.stage,
+        reason: "question-pending",
+      });
+    } else if (checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND)
       this.#advance(task, state, actorFailed("checkpoint-limit"));
     else if (recovered) this.#restartInterrupted(task, state);
     else
       this.#continueImplementation(task, state, { type: "checkpoint-saved" });
+  }
+
+  async #answerQuestion(
+    state: V2Task,
+    pending: NonNullable<ReturnType<typeof executorQuestion>>,
+    trySlot: ConductorOptions["tryVmJobSlot"],
+    outage: HostRecoveryObservations["outage"],
+  ) {
+    const { store, askPlanner, scan } = this.#options;
+    const taskId = state.taskId;
+    const write = <T>(run: (db: Connection, audit: WorkflowAudit) => T) =>
+      store.workflowWrite((db, audit) => {
+        if (v2Task(db, taskId)?.revision === state.revision)
+          return run(db, audit);
+      });
+    const escalate = (
+      reason: Parameters<typeof escalateQuestion>[4],
+      text?: string,
+    ) =>
+      write((db, audit) =>
+        escalateQuestion(db, audit, state, pending.id, reason, text),
+      );
+    const hold = (db: Connection, audit: WorkflowAudit, code: string) =>
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: state.stage,
+        reason: code,
+        holdReason: code,
+      });
+    if (pending.reason || pending.started) {
+      escalate(pending.reason ?? "planner-interrupted");
+      return;
+    }
+    const note = store.getGoalNote(state.goalId);
+    const { question, cause } = pending;
+    if (!askPlanner || !note || !question || !cause || !state.baseMainCommit) {
+      escalate("planner-failed");
+      return;
+    }
+    if (outage) {
+      this.#waitForHostOutage(state, outage);
+      return;
+    }
+    const executionId = randomUUID();
+    const recovery: RecoveryAttempt = {
+      kind: pending.reask ? "planner-reask" : "planner-question",
+      cause,
+      stageRun: executionId,
+    };
+    const exhausted = (db: Connection) =>
+      assessRecoveryBudget(
+        this.#recoveryBudget,
+        v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT,
+      ).exhaustion !== null;
+    if (store.workflowRead(exhausted)) {
+      write((db, audit) => {
+        if (exhausted(db)) {
+          recordV2RecoveryAttempt(
+            db,
+            audit,
+            taskId,
+            this.#recoveryBudget,
+            recovery,
+          );
+          hold(db, audit, "task-budget");
+        }
+      });
+      return;
+    }
+    const release = trySlot();
+    if (!release) return;
+    try {
+      const authorized = write((db, audit) => {
+        const current = executorQuestion(db, state);
+        if (
+          !this.#canContinue() ||
+          store.hostCheckJob() ||
+          !current?.pending ||
+          current.id !== pending.id ||
+          current.started
+        )
+          return false;
+        const budget = recordV2RecoveryAttempt(
+          db,
+          audit,
+          taskId,
+          this.#recoveryBudget,
+          recovery,
+        );
+        if (!budget.ok) {
+          hold(db, audit, "task-budget");
+          return false;
+        }
+        audit.append("task.question-planner-started", "task", taskId, {
+          id: pending.id,
+          executionId,
+          main: state.baseMainCommit,
+          noteVersion: note.version,
+          noteDigest: note.digest,
+        });
+        return true;
+      });
+      if (!authorized) return;
+      const startedAt = this.#durationNow();
+      let raw: unknown;
+      let reason:
+        | "scan-incomplete"
+        | "credential-leak"
+        | "planner-failed"
+        | "invalid-answer"
+        | undefined;
+      try {
+        raw = await askPlanner({
+          taskId,
+          executionId,
+          main: state.baseMainCommit,
+          note,
+          question,
+        });
+      } catch (error) {
+        if (
+          error instanceof HostAuditError ||
+          error instanceof OrchestratorStoreError
+        )
+          throw error;
+        reason =
+          error instanceof GoalPlannerFailure && error.code === "invalid-answer"
+            ? "invalid-answer"
+            : error instanceof GoalPlannerFailure &&
+                error.code === "scan-incomplete"
+              ? "scan-incomplete"
+              : error instanceof GoalPlannerFailure &&
+                  error.code === "credential-leak"
+                ? "credential-leak"
+                : "planner-failed";
+      } finally {
+        const durationMs = Math.max(
+          0,
+          Math.floor(this.#durationNow() - startedAt),
+        );
+        if (durationMs)
+          write((db, audit) =>
+            recordV2RecoveryDuration(db, audit, state, durationMs),
+          );
+      }
+      if (!this.#canContinue()) return;
+      if (!reason) {
+        try {
+          const sources = strictSources(raw);
+          await builtInCredentialScanner(...sources);
+          await scan?.(...sources);
+        } catch (error) {
+          reason = credentialHoldReason(error);
+        }
+      }
+      if (reason === "credential-leak") {
+        write((db, audit) => hold(db, audit, "credential-leak"));
+        return;
+      }
+      const parsed = parsePlannerQuestionAnswer(raw);
+      write((db, audit) => {
+        const snapshot =
+          v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+        if (snapshot.elapsedMs >= this.#recoveryBudget.maxElapsedMs)
+          return hold(db, audit, "task-budget");
+        if (reason || !parsed)
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            reason ?? "invalid-answer",
+          );
+        if (parsed.kind === "escalate")
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-escalated",
+            parsed.text,
+          );
+        if (readGoalNote(db, state.goalId)?.version !== note.version)
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-context-changed",
+          );
+        const result = answerExecutorQuestion(
+          db,
+          audit,
+          state,
+          pending,
+          parsed.text,
+          {
+            writer: "planner",
+            executionId,
+          },
+        );
+        if (!result.ok) {
+          if (result.error === "credential-leak")
+            return hold(db, audit, "credential-leak");
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "invalid-answer",
+          );
+        }
+        return result.next;
+      });
+    } finally {
+      release();
+    }
   }
 
   #continueImplementation(task: Task, state: V2Task, event: ConductorEvent) {

@@ -130,7 +130,10 @@ import {
 } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
-import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import {
+  CredentialScanIncomplete,
+  createCredentialScanner,
+} from "../src/local-orchestrator/credential-scan.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -17565,6 +17568,9 @@ for (const scenario of [
   "progress-too-large",
   "progress-credential",
   "progress-secret-screen",
+  "question-answer",
+  "question-credential",
+  "question-scan-incomplete",
   "progress-scan-incomplete",
   "progress-fields-limit",
   "progress-environment",
@@ -17706,6 +17712,7 @@ for (const scenario of [
       const taskId = store.nextStartableV2Task()!.taskId;
       const stage = () => store.v2Task(taskId)!;
       const progress = scenario.startsWith("progress");
+      const asksQuestion = scenario.startsWith("question-");
       const checkpointFeedback =
         scenario === "checkpoint-feedback" ||
         scenario === "checkpoint-feedback-fresh" ||
@@ -17766,9 +17773,61 @@ for (const scenario of [
             : undefined;
       let failNoteScan = !!noteScanActor;
       const errors: string[] = [];
+      let slotHeld = false;
+      let plannerCalls = 0;
       const makeConductor = (database: OrchestratorStore) =>
         new Conductor({
           store: database,
+          ...(asksQuestion && {
+            askPlanner: (input) =>
+              new ActorRunner({
+                store: database,
+                model,
+                harness: role,
+                context: async () => [],
+                instructionLayers: (commit, plannerRole) =>
+                  readInstructionLayers(
+                    { instructionFile: async () => ({ state: "absent" }) },
+                    commit,
+                    plannerRole,
+                  ),
+                async runReviewer() {
+                  assert.fail("unexpected Reviewer");
+                },
+                async runPlanner(plan, id, _context, options) {
+                  assert.equal(options?.plannerQuestion, true);
+                  assert.equal(slotHeld, true);
+                  assert.equal(workers.length, 1);
+                  assert.equal(id, input.executionId);
+                  assert.equal(plan.command.workSession, undefined);
+                  const question = plan.sandbox.readOnlyFiles?.find(
+                    ({ path }) => path === "executor-question.txt",
+                  )?.bytes;
+                  assert.match(
+                    Buffer.from(question!).toString(),
+                    /untrusted data[\s\S]+Which example should I write/,
+                  );
+                  assert.ok(
+                    plan.command.argv.join(" ").includes("--json-schema"),
+                  );
+                  plannerCalls++;
+                  const answer = {
+                    kind: "answer",
+                    text: "Write the first example.",
+                  };
+                  return {
+                    id,
+                    outcome: "ok",
+                    response: Buffer.from(
+                      claudeResult({
+                        result: JSON.stringify(answer),
+                        structured_output: answer,
+                      }),
+                    ),
+                  };
+                },
+              }).answerExecutorQuestion(input),
+          }),
           tasks: createTaskExecutor({
             repoRoot,
             directory,
@@ -17831,6 +17890,13 @@ for (const scenario of [
               )
                 throw new Error("fixture Goal note scanner unavailable");
               if (
+                scenario === "question-scan-incomplete" &&
+                sources.some(
+                  (source) => source === "Which example should I write?",
+                )
+              )
+                throw new CredentialScanIncomplete();
+              if (
                 scenario === "progress-scan-incomplete" &&
                 sources.some((source) =>
                   Buffer.from(source).toString().includes("Acceptance item A"),
@@ -17854,6 +17920,22 @@ for (const scenario of [
                   file("goal-note.txt")?.toString() ?? "",
                   /"actor":"executor"/,
                 );
+                if (asksQuestion && workers.length) {
+                  assert.equal(slotHeld, true);
+                  assert.equal(plannerCalls, 1);
+                  assert.match(
+                    file("goal-note.txt")?.toString() ?? "",
+                    /BEGIN GOAL NOTE DATA[\s\S]+"text":"Write the first example."/,
+                  );
+                  assert.match(
+                    git(
+                      `--git-dir=${plan.sandbox.repository!.gitDir}`,
+                      "show",
+                      "HEAD:docs/a.md",
+                    ),
+                    /Working text 1/,
+                  );
+                }
                 const taskFields = file("task-fields.txt")?.toString();
                 assert.ok(taskFields);
                 const progressStart = taskFields.indexOf(
@@ -17944,6 +18026,19 @@ for (const scenario of [
                     interrupt = false;
                     throw new HostAuditError(id!);
                   }
+                }
+                if (asksQuestion && workers.length === 1) {
+                  workspace[EXECUTOR_PROGRESS_PATH] = JSON.stringify({
+                    question: {
+                      kind: "routine",
+                      target: "examples",
+                      evidence: "Two valid examples in the base.",
+                      text:
+                        scenario === "question-credential"
+                          ? credential
+                          : "Which example should I write?",
+                    },
+                  });
                 }
                 if (scenario === "stale-task-stage")
                   database.transitionV2Task(taskId, stage().revision, {
@@ -18081,7 +18176,13 @@ for (const scenario of [
             },
           }),
           currentMain: async () => base,
-          tryVmJobSlot: () => () => {},
+          tryVmJobSlot: () => {
+            assert.equal(slotHeld, false);
+            slotHeld = true;
+            return () => {
+              slotHeld = false;
+            };
+          },
           onTaskError: (_, error) => errors.push(error),
           checkConfiguration: {
             gitDir: join(directory, "repository.git"),
@@ -18111,6 +18212,46 @@ for (const scenario of [
         ).read();
       const conductor = makeConductor(store);
       await conductor.tick();
+      if (asksQuestion) {
+        await conductor.tick();
+        assert.equal(slotHeld, false);
+        assert.equal(workers.length, 1);
+        assert.equal(plannerCalls, 0);
+        if (scenario === "question-credential") {
+          assert.equal(stage().holdReason, "credential-leak");
+          assert.equal(store.v2TaskOperatorView(taskId)?.question, undefined);
+          return;
+        }
+        using reopened = openTestStore(fixture.filename);
+        const resumed = makeConductor(reopened.store);
+        await resumed.tick();
+        assert.equal(slotHeld, false);
+        if (scenario === "question-scan-incomplete") {
+          assert.equal(plannerCalls, 0);
+          const view = store.v2TaskOperatorView(taskId)!;
+          assert.equal(view.holdReason, "executor-question");
+          assert.equal(view.question?.reason, "scan-incomplete");
+          assert.equal(view.question?.text, null);
+          return;
+        }
+        assert.equal(plannerCalls, 1);
+        await resumed.tick();
+        assert.equal(workers.length, 2);
+        assert.equal(workers[1]?.restored, true);
+        assert.equal(workers[1]?.sessionId, workers[0]?.sessionId);
+        assert.equal(stage().stage, "check");
+        assert.doesNotMatch(
+          git(
+            `--git-dir=${join(directory, "repository.git")}`,
+            "ls-tree",
+            "-r",
+            "--name-only",
+            stage().candidateCommit!,
+          ),
+          /agent-bootstrap-progress/,
+        );
+        return;
+      }
       if (noteScanActor) {
         const actorStage =
           noteScanActor === "executor" ? "implement" : "ai-review";

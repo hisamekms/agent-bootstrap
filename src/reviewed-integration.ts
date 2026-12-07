@@ -1,3 +1,8 @@
+import type { CapturedQuestion } from "./local-orchestrator/executor-question.ts";
+import {
+  parseExecutorQuestion,
+  QUESTION_MAX_BYTES,
+} from "./local-orchestrator/question-schema.ts";
 import {
   EXECUTOR_PROGRESS_PATH,
   frameExecutorProgress,
@@ -410,9 +415,17 @@ export class WorkerCheckpointSaved extends Error {}
 type Plan = {
   readonly executorCheckpoint?: {
     readonly previous: () => string | undefined;
-    readonly authorize: (note: string | undefined, bytes: number) => void;
+    readonly authorize: (
+      note: string | undefined,
+      bytes: number,
+      question: boolean,
+    ) => void;
     readonly withhold: (reason: "credential-leak" | "scan-incomplete") => void;
-    readonly save: (commit: string, note: string | undefined) => void;
+    readonly save: (
+      commit: string,
+      note: string | undefined,
+      question?: CapturedQuestion,
+    ) => void;
   };
   readonly operatorInstruction?: Uint8Array;
   /** Host-framed Task fields for the Worker and Reviewer, as data. */
@@ -1713,6 +1726,28 @@ export class ReviewedIntegration {
         "deleted" in change ? [change.path] : [change.path, change.bytes],
       );
     let inspected: Awaited<ReturnType<typeof readChanges>> | undefined;
+    const readQuestion = (bytes: Uint8Array) => {
+      if (bytes.byteLength > QUESTION_MAX_BYTES) return;
+      try {
+        const value: unknown = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        );
+        if (
+          value &&
+          typeof value === "object" &&
+          Object.hasOwn(value, "question")
+        )
+          return {
+            value,
+            question:
+              Object.keys(value).length === 1
+                ? parseExecutorQuestion(
+                    (value as { question: unknown }).question,
+                  )
+                : undefined,
+          };
+      } catch {}
+    };
     let inspectionAuditError: unknown;
     const refuseInspection = (error: unknown): never => {
       if (!checkpoint || error instanceof HostAuditError) throw error;
@@ -1745,12 +1780,17 @@ export class ReviewedIntegration {
               }
               if (screenSecret && result.progress) {
                 const note = frameExecutorProgress(result.progress.bytes);
-                if (note) {
-                  try {
+                const question = readQuestion(result.progress.bytes);
+                try {
+                  if (question)
+                    await screenSecret(
+                      result.progress.bytes,
+                      ...strictSources(question.value),
+                    );
+                  else if (note)
                     await screenSecret(note, ...feedbackDataStrings(note));
-                  } catch (error) {
-                    refuseInspection(error);
-                  }
+                } catch (error) {
+                  refuseInspection(error);
                 }
               }
               inspected = result;
@@ -1821,8 +1861,13 @@ export class ReviewedIntegration {
         const { bytes, mode } = collected.progress;
         const note =
           mode === "120000" ? undefined : frameExecutorProgress(bytes);
+        const question = mode === "120000" ? undefined : readQuestion(bytes);
+        let captured: CapturedQuestion | undefined =
+          question && (question.question ?? "invalid-question");
         try {
-          const fields = feedbackDataStrings(note ?? "");
+          const fields = question
+            ? strictSources(question.value)
+            : feedbackDataStrings(note ?? "");
           await builtInCredentialScanner(bytes, note ?? "", ...fields);
           if (scan && scan !== builtInCredentialScanner)
             await scan(bytes, note ?? "", ...fields);
@@ -1832,10 +1877,13 @@ export class ReviewedIntegration {
             );
         } catch (error) {
           const reason = credentialHoldReason(error);
-          checkpoint.withhold(reason);
-          throw new ClaudeRunError(reason);
+          if (!question || reason === "credential-leak") {
+            checkpoint.withhold(reason);
+            throw new ClaudeRunError(reason);
+          }
+          captured = "scan-incomplete";
         }
-        checkpoint.authorize(note, bytes.byteLength);
+        checkpoint.authorize(note, bytes.byteLength, captured !== undefined);
         const commit = collected.changes.length
           ? await this.#git.createCandidateTree(
               base,
@@ -1845,7 +1893,7 @@ export class ReviewedIntegration {
               "checkpoint",
             )
           : base;
-        checkpoint.save(commit, note);
+        checkpoint.save(commit, note, captured);
         throw new WorkerCheckpointSaved();
       }
       if (!collected?.changes?.length) {

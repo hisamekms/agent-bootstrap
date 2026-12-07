@@ -1,5 +1,6 @@
 import { screenGoalNoteWrite } from "./goal-planning-store.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
+import { validQuestionAnswerText } from "./question-schema.ts";
 import {
   localConfigFingerprint,
   type LocalConfigFingerprint,
@@ -234,6 +235,7 @@ type ErrorCode =
   | "invalid-params"
   | "goal-text-too-large"
   | "unknown-method"
+  | "terminal-idle"
   | "terminal-unavailable"
   | "terminal-restarting"
   | RestartError
@@ -444,6 +446,7 @@ const maxDraftCharacters = 2000;
 const shutdownBlockedMethods = new Set([
   "task.retry",
   "task.review",
+  "task.answerQuestion",
   "task.withdraw",
   "task.supersede",
   "hostCheck.clearInterrupted",
@@ -489,7 +492,8 @@ export function draftToConcierge(
   params: unknown,
 ): Reply {
   if (!terminal) return failure("terminal-unavailable");
-  if (terminal.status !== "ready") return failure(terminal.status);
+  if (terminal.status !== "ready" && terminal.status !== "terminal-idle")
+    return failure(terminal.status);
   if (!terminal.ownsInput(client)) return failure("terminal-read-only");
   try {
     const { text } = fields(params, ["text"]);
@@ -1005,6 +1009,50 @@ export async function operatorAction(
   }
 }
 
+export async function taskQuestionAction(
+  store: OrchestratorStore,
+  params: unknown,
+  channel: unknown,
+  scan: CredentialScanner = builtInCredentialScanner,
+): Promise<Reply> {
+  if (channel !== "cli" && channel !== "operator-ui")
+    return failure("approval-forbidden");
+  try {
+    const { id, revision, questionId, text } = fields(params, [
+      "id",
+      "revision",
+      "questionId",
+      "text",
+    ]);
+    const taskId = identifier(id);
+    const expected = integer(revision, 0, Number.MAX_SAFE_INTEGER);
+    const pendingId = identifier(questionId);
+    if (!validQuestionAnswerText(text)) throw new ContractError();
+    let hit = false;
+    try {
+      await builtInCredentialScanner(text);
+      await scan(text);
+    } catch (error) {
+      hit = credentialHoldReason(error) === "credential-leak";
+      if (!hit) return failure("write-failed");
+    }
+    const result = store.operatorAnswerExecutorQuestion(
+      taskId,
+      expected,
+      pendingId,
+      hit ? "" : text,
+      channel,
+      hit,
+    );
+    return result ? { result } : failure("credential-leak");
+  } catch (error) {
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
+    return failure(
+      error instanceof ContractError ? "invalid-params" : "write-failed",
+    );
+  }
+}
+
 export async function taskReviewAction(
   store: OrchestratorStore,
   params: unknown,
@@ -1391,6 +1439,28 @@ export async function dispatchPolicy(
         return { result: store.outputLanguageSettings() };
       case "concierge.actions": {
         fields(params, []);
+        if (store.configuredWorkflow === "v2") {
+          const workflowEvents = store.workflowRead((db) =>
+            db
+              .query<{ kind: string; at: string; ref: string | null }>(
+                `SELECT e.kind, e.at, coalesce(t.ref, g.ref) AS ref FROM events e
+               LEFT JOIN tasks t ON e.subject_kind = 'task' AND e.subject_id = t.id
+               LEFT JOIN goals g ON e.subject_kind = 'goal' AND e.subject_id = g.id
+               WHERE e.kind IN ('task.stage-changed', 'task.question-asked',
+                 'task.question-planner-started', 'task.question-escalated',
+                 'task.question-answered', 'goal.planner-authorized', 'goal.v2-completed')
+               ORDER BY e.rowid DESC LIMIT 20`,
+              )
+              .all(),
+          );
+          return {
+            result: {
+              state: store.conciergeActionsState(),
+              actions: [],
+              workflowEvents,
+            },
+          };
+        }
         const actions = await Promise.all(
           store.conciergeActionRecords().map(async (record) => {
             try {
@@ -1741,7 +1811,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           },
         };
       }
-      if (status !== "ready") return failure(status);
+      if (
+        status !== "ready" &&
+        !(method === "concierge.input" && status === "terminal-idle")
+      )
+        return failure(status);
       if (!terminal.ownsInput(client.send))
         return failure("terminal-read-only");
       if (method === "concierge.input") {
@@ -1821,6 +1895,8 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "goal.export":
         case "goal.updateBase":
           return operatorAction(store, stateDirectory, method, params, options);
+        case "task.answerQuestion":
+          return taskQuestionAction(store, params, "operator-ui", scan);
         case "task.review": {
           const reply = await taskReviewAction(
             store,

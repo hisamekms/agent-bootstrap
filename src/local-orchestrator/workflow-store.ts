@@ -283,6 +283,14 @@ type WorkflowEvent =
   | "task.review-feedback"
   | "task.checkpoint-authorized"
   | "task.checkpoint-saved"
+  | "conductor.base"
+  | "concierge.on-demand-start"
+  | "concierge.on-demand-ready"
+  | "concierge.on-demand-idle"
+  | "task.question-asked"
+  | "task.question-planner-started"
+  | "task.question-escalated"
+  | "task.question-answered"
   | "task.progress-authorized"
   | "task.progress-dropped"
   | "task.work-session-reset-requested"
@@ -1061,10 +1069,15 @@ export function v2ExecutorCheckpoint(db: Connection, state: V2Task) {
   if (state.stage !== "implement") return null;
   return db
     .query<ExecutorCheckpoint & { count: number }>(
-      `SELECT attempt, commit_oid AS "commit", note, count(*) OVER () AS count
-       FROM v2_executor_checkpoints
-       WHERE task_id = ? AND base = ? AND revision BETWEEN ? AND ?
-       ORDER BY attempt DESC LIMIT 1`,
+      `SELECT c.attempt, c.commit_oid AS "commit", c.note,
+         count(*) FILTER (WHERE NOT EXISTS (
+           SELECT 1 FROM events q WHERE q.subject_kind = 'task' AND q.subject_id = c.task_id
+             AND q.kind = 'task.question-asked'
+             AND json_extract(q.data, '$.attempt') = c.attempt
+         )) OVER () AS count
+       FROM v2_executor_checkpoints c
+       WHERE c.task_id = ? AND c.base = ? AND c.revision BETWEEN ? AND ?
+       ORDER BY c.attempt DESC LIMIT 1`,
     )
     .get(
       state.taskId,
@@ -1386,6 +1399,7 @@ function firstV2Tasks() {
         SELECT COUNT(*) FROM task_stages AS earlier
         JOIN tasks AS prior ON prior.id = earlier.task_id
         WHERE earlier.goal_id = s.goal_id AND earlier.stage NOT IN (${terminalStageList})
+          AND earlier.hold_reason IS NOT 'executor-question'
           AND prior.rowid < t.rowid
       ) < ?
       AND NOT EXISTS (

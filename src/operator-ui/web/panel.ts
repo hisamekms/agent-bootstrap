@@ -5598,6 +5598,36 @@ function taskRecord(task: TaskDetail) {
   return aside;
 }
 
+function taskWaitFacts(
+  wait: NonNullable<NonNullable<TaskDetail["workflow"]>["wait"]>,
+) {
+  const labels: Record<string, string> = {
+    "operator-answer": "Operator の回答",
+    planner: "Planner の回答",
+    "retry-time": "再開予定時刻",
+    "network-recovery": "ネットワークの復旧",
+    "planner-turn": "Planner を起動",
+    "planner-result": "Planner の結果を受け取る",
+    "host-network-check": "ホストが通信の復旧を確認",
+    "merge-queue-check": "マージ待ちを確認",
+    publisher: "Task の PR を公開",
+    "publish-task-pr": "Task の PR を準備",
+    "check-approval-required": "Operator による検査の承認",
+    "human-review": "Operator によるレビュー",
+  };
+  const date = (at: string) => new Date(at).toLocaleString();
+  const event = wait.nextAutomatic;
+  return facts([
+    ["待機対象", labels[wait.waitingFor] ?? wait.waitingFor],
+    ["待機開始", date(wait.since)],
+    ["最後に進んだ時点", date(wait.lastProgressAt)],
+    [
+      "次に自動で起きること",
+      (event && (labels[event] ?? date(event))) || "Operator の操作を待つ",
+    ],
+  ]);
+}
+
 function checkApprovalControls(
   task: TaskDetail,
   channel: OperatorRequest,
@@ -5624,6 +5654,71 @@ function checkApprovalControls(
     });
     return [resume, feedback];
   };
+  const question = workflow.question;
+  const displayWait = workflow.wait;
+  if (
+    question &&
+    (question.pending || question.response || question.escalation)
+  ) {
+    const answer = document.createElement("textarea");
+    answer.setAttribute("aria-label", "Executor への回答");
+    answer.maxLength = 2048;
+    const feedback = textElement("p", "", "meta");
+    feedback.setAttribute("role", "status");
+    const submit = action("回答して再開", `answer-question:${task.id}`, () => {
+      submit.disabled = true;
+      void channel
+        .request("task.answerQuestion", {
+          id: task.id,
+          revision: workflow.revision,
+          questionId: question.id,
+          text: answer.value,
+        })
+        .then(refresh, (error: unknown) => {
+          feedback.textContent =
+            error instanceof Error
+              ? error.message
+              : "回答を保存できませんでした";
+          submit.disabled = false;
+        });
+    });
+    return group(
+      "section",
+      "card stack",
+      sectionTitle("Executor の質問"),
+      textElement(
+        "pre",
+        escapeTerminalControls(question.text ?? "質問の本文は利用できません。"),
+      ),
+      ...(question.evidence
+        ? [
+            textElement("p", "質問の根拠", "meta"),
+            textElement("pre", escapeTerminalControls(question.evidence)),
+          ]
+        : []),
+      ...(question.escalation
+        ? [
+            textElement("p", "Planner が Operator に回した理由", "meta"),
+            textElement("pre", escapeTerminalControls(question.escalation)),
+          ]
+        : []),
+      ...(question.response
+        ? [
+            textElement(
+              "p",
+              question.writer === "human"
+                ? "Operator の回答"
+                : "Planner の回答",
+              "meta",
+            ),
+            textElement("pre", escapeTerminalControls(question.response)),
+          ]
+        : []),
+      ...(question.reason ? [facts([["理由", question.reason]])] : []),
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+      ...(question.canAnswer ? [answer, submit, feedback] : []),
+    );
+  }
   const wait = workflow.recoveryWait;
   if (wait) {
     const { condition, deadlineMs } = wait.stop;
@@ -5631,6 +5726,7 @@ function checkApprovalControls(
       "section",
       "card stack",
       sectionTitle("自動再開を待っています"),
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       facts([
         ["待機開始", new Date(wait.startedAtMs).toLocaleString()],
         [
@@ -5648,14 +5744,19 @@ function checkApprovalControls(
   if (!request) {
     const hold = workflow.holdReason;
     if (hold === "host-check-required" && task.hostCheckJob?.taskId === task.id)
-      return;
+      return displayWait ? taskWaitFacts(displayWait) : undefined;
     if (hold === "host-check-required")
-      return textElement(
-        "p",
-        "ホストでの検査が必要です。実行機能は後続の PR で追加されます。",
-        "meta",
+      return group(
+        "section",
+        "card stack",
+        textElement(
+          "p",
+          "ホストでの検査が必要です。実行機能は後続の PR で追加されます。",
+          "meta",
+        ),
+        ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       );
-    if (!hold) return;
+    if (!hold) return displayWait ? taskWaitFacts(displayWait) : undefined;
     const guide = failureGuide(hold);
     const message =
       hold === task.failure?.code
@@ -5670,12 +5771,15 @@ function checkApprovalControls(
     const atBudgetLimit =
       hold === "task-budget" || hold === "stage-retry-limit";
     if (!atBudgetLimit && hold !== "recovery-deadline-passed")
-      return message[0];
+      return displayWait
+        ? group("section", "card stack", ...message, taskWaitFacts(displayWait))
+        : message[0];
     const usage = workflow.recoveryUsage;
     return group(
       "section",
       "card stack",
       ...message,
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       ...(usage && atBudgetLimit
         ? [
             facts([
@@ -5718,6 +5822,7 @@ function checkApprovalControls(
     "section",
     "card stack",
     sectionTitle("検査の変更を確認"),
+    ...(displayWait ? [taskWaitFacts(displayWait)] : []),
     facts([
       ["基点", request.base],
       ["候補", request.head],
@@ -10623,9 +10728,11 @@ export function createHostPanel(
       lifecycleNotice.append(
         textElement(
           "p",
-          exited
-            ? "Concierge を終了しました。再開できます。"
-            : `Concierge が停止しました（${concierge.errorCode ?? "concierge-exited"}）。`,
+          concierge.errorCode === "concierge-idle"
+            ? "入力すると Concierge を起動します。"
+            : exited
+              ? "Concierge を終了しました。再開できます。"
+              : `Concierge が停止しました（${concierge.errorCode ?? "concierge-exited"}）。`,
         ),
       );
       if (concierge.errorCode === "concierge-cleanup-required") {

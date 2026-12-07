@@ -113,6 +113,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "goal.export",
   "goal.publish",
   "task.review",
+  "task.answerQuestion",
   "goal.completeAfterMerge",
   "goal.setAutoMerge",
   "goal.merge",

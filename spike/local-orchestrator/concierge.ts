@@ -1,4 +1,5 @@
 import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
+import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
 import {
   requireV2Publish,
   TaskPublisher,
@@ -878,6 +879,7 @@ async function launchConcierge(
     const launchSession = (
       sessionOptions: Pick<
         ConciergeOptions,
+        | "schedulerOnly"
         | "terminal"
         | "signal"
         | "workplaceSignal"
@@ -1033,6 +1035,28 @@ async function launchConcierge(
           bootstrapRoot,
           mode,
           initialResume: flags.continue,
+          ...(effective.config.workflow === "v2" && {
+            onDemand: {
+              idleMs:
+                (effective.config.concierge?.idleMinutes ??
+                  DEFAULT_CONCIERGE_IDLE_MINUTES) * 60_000,
+              async runScheduler(signal: AbortSignal) {
+                let runnerDrain: Promise<void> | undefined;
+                try {
+                  return await launchSession({
+                    signal,
+                    workplaceSignal: signal,
+                    schedulerOnly: true,
+                    onRunnerDrain: (drain) => {
+                      runnerDrain = drain;
+                    },
+                  });
+                } finally {
+                  await runnerDrain;
+                }
+              },
+            },
+          }),
           workplace,
           environment: createWorkplaceEnvironment({
             target,

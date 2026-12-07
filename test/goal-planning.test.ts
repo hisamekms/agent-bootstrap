@@ -1337,3 +1337,26 @@ test("Planner omits a credential-bearing repository file and still receives clea
       .some(({ kind }) => kind === "goal.planner-context-withheld"),
   );
 });
+
+test("Codex question Planner uses a one-shot read-only schema and preserves the complete JSON envelope", () => {
+  const command = codexRoleCommand(
+    {
+      role: "Planner",
+      answer: "executor-question",
+      prompt: "Answer the Executor question",
+      timeoutMs: 1000,
+    },
+    {
+      endpoint: { kind: "host-port", port: 8080 },
+      model: "gpt-6.2-sol",
+      workSessionEnabled: true,
+    },
+  );
+  assert.equal(command.workSession, undefined);
+  assert.match(command.argv[2]!, /--ephemeral/);
+  assert.match(
+    command.argv[2]!,
+    /-s read-only .* --output-schema \/review\/planner-answer-schema.json/,
+  );
+  assert.match(command.argv[2]!, /head -c 65536 \/tmp\/plan.txt/);
+});

@@ -1,6 +1,6 @@
 # v2 の担い手、知識の範囲、うまく行かない時の対応
 
-- Status: proposed (draft). PR 5a の Goal ノート、Planner の再開、引き継ぎ、完了照合は実装済み。
+- Status: proposed (draft). PR 5a の Goal ノート、Planner の再開、引き継ぎ、完了照合と、PR 5b の質問、待機表示、Concierge のオンデマンド起動は実装済み。
 - Date: 2026-12-06
 - 改訂: 2026-12-06（ADR 0006 の改訂に合わせた。承認を基点と先頭に結び付ける、外部への
   操作の照合、Goal の完了、止まった理由の分類と総予算、PR の分け方）
@@ -241,6 +241,24 @@ Executor の会話は、1 つの Task の中でだけ続く。
 - **人や答えを待つ前に、VM の枠を返す。** 質問の答え、CheckApproval、人のレビュー、
   時刻や条件で回復する停止（ADR 0006 D19）を待つ Task は、会話の状態を保存して VM を
   止める（ADR 0006 D16）。PR 4.5 と PR 5b で入れる。
+
+### Executor の質問（PR 5b）
+
+Executor は途中保存用ファイルに対象、根拠、質問、分類を含む JSON を書く。host は
+認証情報を検査し、途中の作業と WorkSession を保存して VM 枠を返す。定型の質問は
+Goal の Planner が読み取り専用 VM で 1 回だけ受け取り、`answer` か `escalate` を返す。
+仕様、範囲の大きな変更、承認、host チェック、機密情報、同じ段階・対象・根拠での聞き直しは
+Operator に回す。Planner の失敗や無効な回答、質問の検査が完了しない場合も回す。
+認証情報の検出は境界の保留になる。
+
+試行は起動前に Task の総予算に計上する。認めた回答と来歴を Goal ノートに残し、
+同じ Executor の WorkSession が DATA の記録として読む。Workplace は質問、回答、回した理由と、
+待機対象、開始時刻、最後の進捗、次の自動処理を表示する。人の回答待ちは再起動しても残る。
+Planner の途中で再起動したときは、その試行を送り直さず Operator に回す。
+
+v2 の Workplace では Conductor が Concierge から独立して動く。Concierge VM は入力時に
+起動し、入力も出力もない時間が設定値を超えたら終了する。既定は 10 分で、再起動時は
+既存の会話を `continue` で開く。
 
 ### Planner の会話（PR 5a）
 
