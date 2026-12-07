@@ -262,6 +262,12 @@ v2 の Workplace では Conductor が Concierge から独立して動く。Conci
 起動し、入力も出力もない時間が設定値を超えたら終了する。既定は 10 分で、再起動時は
 既存の会話を `continue` で開く。
 
+v2 の Concierge のシステムプロンプトは、人との対話だけに絞る。Goal を書く手伝い、
+Goal と Task の状態の説明、Executor の質問、CheckApproval、保留、レビューを Workplace で
+扱うための案内を持つ。v1 の Task の分解、Task の下書き、置き換え、後始末の操作、失敗の合図、
+Monitor の案内は持たない。v2 では `concierge.actions` を使わず、設定していれば起動時に
+無視したと知らせる。v1 のときに記録した許可が残っていても、後始末のツールは出さず、呼んでも拒む。
+
 v2 の Concierge は `request_planner` を持たず、Goal の下書きを `draft_goal` で直接書く。
 D10 で Concierge は人との対話だけを受け持ち、自動の流れに Planner の実行を足す口を
 持たないためである。Goal 設計だけに絞った `request_planner` を戻すことも考えたが、

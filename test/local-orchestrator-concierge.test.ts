@@ -55,9 +55,14 @@ import {
   contextManifestMaxBytes,
   parseConciergeMode,
   snapshotConciergeRepo,
+  conciergeActionsIgnoredInV2,
   startConcierge,
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
+import {
+  conciergeRecoveryGuide,
+  conciergeV2Guide,
+} from "../src/local-orchestrator/concierge-command.ts";
 import { createConciergeEventChannel } from "../src/local-orchestrator/concierge-events.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
@@ -3569,9 +3574,15 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
         },
       );
       let interactiveSessionId: string | undefined;
+      // A grant recorded by an earlier v1 session does not carry into v2.
+      other.recordConciergeActionsSetting(["recovery"]);
+      const notes: string[] = [];
+      let script = "";
       const interactive = await startConcierge(
         {
           ...deps,
+          config: { ...deps.config, concierge: { actions: ["recovery"] } },
+          note: (message) => notes.push(message),
           store: other,
           onSessionStarted: noHostCall,
           async listen({ requester }) {
@@ -3593,7 +3604,8 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
                 other.reconciliationPreview().sessions.includes(schedulerId),
               );
               await use({
-                async attach() {
+                async attach(command) {
+                  script = command.argv[2]!;
                   return { exitCode: 0 };
                 },
               });
@@ -3611,6 +3623,11 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
       );
       assert.equal(interactive.outcome, "ok");
       assert.deepEqual(other.reconciliationPreview().sessions, [schedulerId]);
+      assert.ok(script.includes(conciergeV2Guide));
+      assert.ok(!script.includes(conciergeRecoveryGuide));
+      assert.ok(!script.includes("Host events reach you through Monitor"));
+      assert.ok(notes.includes(conciergeActionsIgnoredInV2));
+      assert.ok(!notes.some((note) => note.startsWith("Concierge actions")));
     } finally {
       stop.abort();
       try {

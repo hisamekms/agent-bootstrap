@@ -698,7 +698,11 @@ function isActionTool(tool: string): tool is ActionTool {
 }
 function recoveryEnabled(store: OrchestratorStore) {
   try {
-    return store.conciergeActionsEnabled("recovery");
+    // Workflow v2 grants no Concierge actions (ADR 0006 D10).
+    return (
+      store.configuredWorkflow !== "v2" &&
+      store.conciergeActionsEnabled("recovery")
+    );
   } catch {
     return false;
   }
@@ -964,7 +968,10 @@ function prepareTool(
   const input = fields(args, toolProperties(tool));
   const origin = { kind: "actor", actor: "Concierge", sessionId } as const;
   const requireRecovery = () => {
-    if (!store.conciergeActionsEnabled("recovery"))
+    if (
+      store.configuredWorkflow === "v2" ||
+      !store.conciergeActionsEnabled("recovery")
+    )
       throw new OrchestratorStoreError("concierge-actions-disabled");
   };
   // Record the action, its binding and reason before the side effect. A
