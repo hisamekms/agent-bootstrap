@@ -432,43 +432,53 @@ export async function buildEnvironment(
       throw error;
   }
   const tree = options.tree ?? (await committedTree(target));
+  const profileName = environmentProfileName(profile.image);
+  const overrides = config.profileResources?.[profileName];
+  const weight = {
+    memoryMiB: overrides?.memoryMiB ?? profile.memoryMiB,
+    cpus: overrides?.cpus ?? profile.cpus,
+  };
   const plan = await planEnvironment(
     tree,
     profile.image.slice(-64),
     config.environment,
-    environmentProfileName(profile.image),
+    profileName,
   );
-  const result = await withVmJob(host.env, () =>
-    buildEnvironmentPlan(
-      plan,
-      {
-        tree,
-        profile,
-        allow: config.environment?.allow ?? [],
-      },
-      {
-        env: host.env,
-        store,
-        profileResources: config.profileResources,
-        guestOutput: environmentGuestOutput(target, host.env, config),
-        ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
-        ...(signal && { signal }),
-        ...(host.openGateway && { openGateway: host.openGateway }),
-        run(args, timeout, extra, signal) {
-          return host.command(
-            "mise",
-            [...MISE_MSB, ...args],
-            {
-              ...offlineMiseEnv(host.env),
-              MSB_HOME: home.path,
-              ...extra,
-            },
-            timeout,
-            signal,
-          );
+  const result = await withVmJob(
+    host.env,
+    () =>
+      buildEnvironmentPlan(
+        plan,
+        {
+          tree,
+          profile,
+          allow: config.environment?.allow ?? [],
         },
-      },
-    ),
+        {
+          env: host.env,
+          msbHome: home.path,
+          store,
+          profileResources: config.profileResources,
+          guestOutput: environmentGuestOutput(target, host.env, config),
+          ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
+          ...(signal && { signal }),
+          ...(host.openGateway && { openGateway: host.openGateway }),
+          run(args, timeout, extra, signal) {
+            return host.command(
+              "mise",
+              [...MISE_MSB, ...args],
+              {
+                ...offlineMiseEnv(host.env),
+                MSB_HOME: home.path,
+                ...extra,
+              },
+              timeout,
+              signal,
+            );
+          },
+        },
+      ),
+    { exclusive: true, weight },
   );
   const { key, cacheHit, size, warning } = result;
   return {

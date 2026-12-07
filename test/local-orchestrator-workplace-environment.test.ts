@@ -305,6 +305,7 @@ test("Task auto-build waits for the target holder and uses its published cache",
       allow: [],
       requireAudit() {},
       host: {
+        msbHome: host.env.MSB_HOME,
         env: host.env,
         store,
         async run() {

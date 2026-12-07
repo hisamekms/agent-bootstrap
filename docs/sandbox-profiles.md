@@ -64,6 +64,70 @@ Image builds and image smoke tests use recipe limits. Image digests,
 recipe digests, the profile lock, environment cache keys, and
 `sandbox.create` audit fields stay the same.
 
+## VM job admission
+
+The user-wide pool defaults to one VM job. Shared admission uses the
+selected profile's effective memory and CPU limits, including overrides.
+A shared profile must declare every capped resource and fit within the
+configured budget by itself. Image builds and smoke tests use the selected
+recipe's limits. The exclusive lease covers the whole profile build,
+including image tags and the profile lock update.
+
+Only the audited Concierge volume shell uses shared admission in this
+change. Debug shells, Provisioner builds, secret tests, host checks, and
+scheduled ActorRunner and Conductor work take exclusive leases. Concierge
+boot takes an exclusive lease until its terminal is ready. The persistent
+Concierge VM and existing Researcher pool sit outside the scheduled job
+budget.
+
+VM creates under one `MSB_HOME` atomically reserve a name and carry a
+create-specific cleanup label. Use a directory owned by the launching user
+with no group or other write permissions; VM jobs refuse anything else.
+Mode 0700 is recommended. When other users can read or list the home,
+doctor reports `msb-home-privacy` with a `chmod 700` fix but VM jobs still
+run. agent-bootstrap does not verify the permissions Microsandbox sets on
+files it writes inside the home. Private adapter, builder and
+Provisioner staging is per create or build. A stopped create releases its
+reservation once the backend listing confirms absence after exact-label
+cleanup. Cleanup retains the reservation when the create could still be in
+flight or when absence cannot be confirmed.
+
+Researcher recovery checks owner records and uses the exact create label.
+It can resolve an uncertain create after its owner has stopped and the
+maximum backend Researcher lifetime has elapsed, provided the VM is absent
+after cleanup. With no owner record it fences the name first, then can
+remove an older launcher's VM by its legacy Researcher label. A standby
+create that loses this race retries with a fresh name. The launcher sweeps
+abandoned reservation staging directories after five minutes when it can
+rule out an active writer.
+
+If recovery lacks enough evidence, stop all launchers and confirm backend
+work has stopped and the VMs in question are absent. Then remove the
+corresponding `.agent-bootstrap-create-*` files under that `MSB_HOME`
+manually. Older launchers may have left reservation directories under
+those names.
+
+An exclusive waiter keeps its priority while it refreshes its turn at least
+once every 10 seconds. A busy scheduling poll refreshes a pending turn every
+3 seconds when admission is available. One-shot callers such as sandbox
+shell, secret test, environment or image build, and volume shell do not
+queue. A continuously polling exclusive waiter goes first.
+
+Gateway instances, ephemeral loopback ports, DNS pins, audit binding and
+correlation IDs, child-process credential placeholders, and one-shot
+secret-file sockets already have per-invocation or per-delivery ownership.
+Named mounts retain their own directory leases, including the exclusive
+writer lease for a volume shell. Debug mounts stay on the exclusive shell
+path. The audit database uses independent SQLite connections with durable
+writes before authorization. Target JSONL telemetry has one writer. A
+dropped observer or telemetry event does not replace a required audit
+record.
+
+`vmJobs.slots > 1` is experimental. The real-VM acceptance check for
+creating and removing at least two VMs concurrently under one
+`MSB_HOME`, including egress and credential separation, is pending.
+See [ADR 0006 D16](local-orchestrator/adr-0006-five-stage-workflow.md#d16-vm-の枠を複数にする).
+
 ## Contracts
 
 ### `src/sandbox-profiles.ts` (new)

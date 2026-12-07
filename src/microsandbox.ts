@@ -1,3 +1,14 @@
+import {
+  checkMicrosandboxHome,
+  lockMicrosandboxRecovery,
+  MICROSANDBOX_CREATE_LABEL,
+  microsandboxListHas,
+  microsandboxNameReservation,
+  microsandboxOwnerAlive,
+  readMicrosandboxOwner,
+  removeStaleStaging,
+  reserveMicrosandboxName,
+} from "./microsandbox-name.ts";
 import { CONCIERGE_EVENTS_GUEST } from "./concierge-events-guest.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import {
@@ -26,7 +37,6 @@ import {
   readdir,
   readFile,
   rm,
-  rmdir,
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -206,7 +216,8 @@ const VERIFICATION_TIMEOUT_REMOVAL_MS = 3000;
 const TIMEOUT_TAIL_MS = 3000;
 const SANDBOX_NAME =
   /^bootstrap-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-const RESEARCHER_LABEL = "agent-bootstrap-researcher";
+/** Applied by launchers before per-create owner records; recovery only. */
+const LEGACY_RESEARCHER_LABEL = "agent-bootstrap-researcher";
 const RESEARCHER_AVAILABILITY_TIMEOUT_MS = 3000;
 
 /** Conservative fixed bounds for this initial offline adapter. */
@@ -364,7 +375,7 @@ type ProcessResult = {
 
 type State = {
   id: string;
-  cleanupLabel?: string;
+  reservation: Awaited<ReturnType<typeof reserveMicrosandboxName>>;
   directory: string;
   deadline: number;
   interactive: boolean;
@@ -377,6 +388,7 @@ type State = {
   busy: boolean;
   closed: boolean;
   removed: boolean;
+  createUncertain?: true;
   destruction?: Promise<void>;
   sampling?: {
     controller: AbortController;
@@ -797,6 +809,9 @@ export function digestNetworkArgs(args: readonly string[]): string {
   return createHash("sha256").update(JSON.stringify(args)).digest("hex");
 }
 
+// All adapter instances in this launcher can encounter the same owner record.
+const activeMicrosandboxCreates = new Set<string>();
+
 /** Host-only adapter. Callers must supply dedicated trusted host directories and
  * a cached digest-pinned image containing /bin/sh, base64, wc and test. */
 export class MicrosandboxRuntime implements SandboxRuntime {
@@ -1115,12 +1130,20 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           : Math.floor(state.deadline - performance.now());
       if (remaining < 1) throw new SandboxRuntimeError("lifetime-expired");
       // A failed CLI create can leave a partially created sandbox.
+      if (state.reservation.kind === "researcher")
+        await state.reservation.markCreating();
       state.removed = false;
-      return this.#checked(
+      const result = await this.#run(
         args,
-        env,
         Math.min(remaining, MICROSANDBOX_LIMITS.backendTimeoutMs),
+        undefined,
+        env,
       );
+      if (result.failure) {
+        state.createUncertain = true;
+        throw new SandboxRuntimeError(result.failure);
+      }
+      if (result.code !== 0) throw new SandboxRuntimeError("backend-failure");
     };
     const credentials = this.#config.credentials;
     if (provider && credentials)
@@ -1162,25 +1185,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       undefined,
       timeoutMs,
     );
-    let sandboxes: unknown;
-    try {
-      sandboxes = JSON.parse(result.stdout.toString("utf8"));
-    } catch {
-      throw new SandboxRuntimeError("backend-failure");
-    }
-    if (!Array.isArray(sandboxes))
-      throw new SandboxRuntimeError("backend-failure");
-    for (const sandbox of sandboxes) {
-      if (!sandbox || typeof sandbox.name !== "string")
-        throw new SandboxRuntimeError("backend-failure");
-      if (sandbox.name === sandboxId)
-        return (
-          !runningOnly ||
-          (typeof sandbox.status === "string" &&
-            sandbox.status.toLowerCase() === "running")
-        );
-    }
-    return false;
+    return microsandboxListHas(
+      result.stdout.toString("utf8"),
+      sandboxId,
+      runningOnly,
+    );
   }
 
   async #create(
@@ -1425,24 +1434,17 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (repository) await checkRepository(repository);
     let state: State | undefined;
     let directory: string | undefined;
-    let reservation: string | undefined;
+    let reservation: State["reservation"] | undefined;
     try {
       if (interactive) checkInteractivePaths(interactive);
-      if (bound) {
-        // Reserve the name across adapters and processes sharing this home.
-        const path = join(
-          this.#config.home,
-          `.agent-bootstrap-create-${sandboxId}`,
-        );
-        try {
-          await mkdir(path, { mode: 0o700 });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "EEXIST")
-            throw new SandboxRuntimeError("name-collision");
-          throw error;
-        }
-        reservation = path;
-      }
+      reservation = await reserveMicrosandboxName(
+        this.#config.home,
+        sandboxId,
+        researcher ? "researcher" : "sandbox",
+        researcher
+          ? (label) => activeMicrosandboxCreates.add(label)
+          : undefined,
+      );
       const version = await this.#checked(["--version"]);
       if (version.stdout.toString("utf8").trim() !== "msb 0.7.16")
         throw new SandboxRuntimeError("unsupported-version");
@@ -1599,9 +1601,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       }
       const current: State = {
         id: sandboxId,
-        ...(bound
-          ? { cleanupLabel: `agent-bootstrap-create=${randomUUID()}` }
-          : {}),
+        reservation,
         directory,
         deadline: Math.min(
           performance.now() + lifetime,
@@ -1651,8 +1651,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ...(invocationId
           ? ["--label", `agent-bootstrap-invocation=${invocationId}`]
           : []),
-        ...(current.cleanupLabel ? ["--label", current.cleanupLabel] : []),
-        ...(researcher ? ["--label", `${RESEARCHER_LABEL}=${current.id}`] : []),
+        "--label",
+        current.reservation.label,
         "--pull",
         "never",
         ...networkArgs,
@@ -1699,6 +1699,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         invocationId,
         researcherDeadline,
       );
+      if (researcher) await current.reservation.markCreated();
       if (stagedTree) {
         const extracted = await this.#execute(
           state,
@@ -1737,11 +1738,19 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       this.#states.set(handle, state);
       return handle;
     } catch (error) {
-      if (state) return await this.#withCleanup(state, error);
-      let cleanupFailed = false;
-      if (directory) {
+      if (state) {
         try {
-          await rm(directory, { recursive: true, force: true });
+          return await this.#withCleanup(state, error);
+        } finally {
+          activeMicrosandboxCreates.delete(state.reservation.label);
+        }
+      }
+      if (reservation) activeMicrosandboxCreates.delete(reservation.label);
+      let cleanupFailed = false;
+      for (const path of [directory, reservation?.path]) {
+        if (!path) continue;
+        try {
+          await rm(path, { recursive: true, force: true });
         } catch {
           cleanupFailed = true;
         }
@@ -1750,10 +1759,6 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         error instanceof SandboxRuntimeError ? error.code : "backend-failure",
         cleanupFailed,
       );
-    } finally {
-      // A stale reservation safely refuses reuse of this ID. Preserve the
-      // creation or cleanup outcome if the reservation cannot be removed.
-      if (reservation) await rmdir(reservation).catch(() => {});
     }
   }
 
@@ -2489,15 +2494,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         }
         const sample = await this.#sample(state.id);
         try {
-          // A failed bound create may have collided after the list check.
-          // Remove only a sandbox carrying this create attempt's label.
-          const args = [
-            "rm",
-            "--force",
-            ...(state.cleanupLabel
-              ? ["--label", state.cleanupLabel]
-              : [state.id]),
-          ];
+          const args = ["rm", "--force", "--label", state.reservation.label];
           try {
             await this.#checked(
               args,
@@ -2506,18 +2503,27 @@ export class MicrosandboxRuntime implements SandboxRuntime {
                 ? VERIFICATION_TIMEOUT_REMOVAL_MS
                 : undefined,
             );
-          } catch (error) {
-            if (!state.timedOut) throw error;
-            await this.#checked(args);
+          } catch {
+            if (state.timedOut) await this.#checked(args).catch(() => {});
+            // An exact label can already be absent. Inventory decides below.
           }
-          state.removed = true;
-          if (sample) state.finalSample = sample;
+          // A terminated CLI can leave a backend child in flight.
+          if (state.createUncertain || (await this.#hasSandbox(state.id))) {
+            failed = true;
+          } else {
+            state.removed = true;
+            if (sample) state.finalSample = sample;
+          }
         } catch {
           failed = true;
         }
       }
       try {
         await rm(state.directory, { recursive: true, force: true });
+        if (state.removed) {
+          await rm(state.reservation.path, { force: true });
+          activeMicrosandboxCreates.delete(state.reservation.label);
+        }
       } catch {
         failed = true;
       }
@@ -2547,17 +2553,109 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       !SANDBOX_NAME.test(sandboxId)
     )
       invalid();
-    // An exact label confines removal to Researcher creates even if a
-    // backend name was already occupied when the create attempt failed.
+    const home = this.#config.home;
+    await checkMicrosandboxHome(home);
+    const unlock = await lockMicrosandboxRecovery(home);
     try {
-      await this.#checked([
-        "rm",
-        "--force",
-        "--label",
-        `${RESEARCHER_LABEL}=${sandboxId}`,
-      ]);
-    } catch (error) {
-      if (await this.#hasSandbox(sandboxId)) throw error;
+      // A crashed publisher can still have a hard link in its staging directory.
+      await removeStaleStaging(home);
+      const ownerPath = microsandboxNameReservation(home, sandboxId);
+      let owner = await readMicrosandboxOwner(ownerPath);
+      if (owner === undefined) {
+        // Fence a delayed create before reconciling an absent VM.
+        try {
+          await reserveMicrosandboxName(home, sandboxId, "recovery");
+        } catch (error) {
+          if (
+            !(error instanceof SandboxRuntimeError) ||
+            error.code !== "name-collision"
+          )
+            throw error;
+        }
+        owner = await readMicrosandboxOwner(ownerPath);
+      }
+      if (owner === undefined)
+        throw new SandboxRuntimeError("researcher-owner-unknown");
+      const { pid, label, kind, created, recordedAt } = owner;
+      if (kind === "recovery") {
+        if (!(await this.#hasSandbox(sandboxId))) return;
+        try {
+          await this.#checked([
+            "rm",
+            "--force",
+            "--label",
+            `${LEGACY_RESEARCHER_LABEL}=${sandboxId}`,
+          ]);
+        } catch {
+          // Report the remaining VM below.
+        }
+        if (await this.#hasSandbox(sandboxId))
+          throw new SandboxRuntimeError("researcher-owner-unknown");
+        return;
+      }
+      if (kind !== "researcher")
+        throw new SandboxRuntimeError("researcher-owner-unknown");
+      if (
+        pid === process.pid
+          ? activeMicrosandboxCreates.has(label)
+          : microsandboxOwnerAlive(pid)
+      )
+        throw new SandboxRuntimeError("researcher-owner-live");
+      try {
+        await this.#checked(["rm", "--force", "--label", label]);
+      } catch {
+        // Confirm absence even if the CLI reports that the label matched nothing.
+      }
+      if (await this.#hasSandbox(sandboxId))
+        throw new SandboxRuntimeError("researcher-owner-unknown");
+      // A crashed create can remain in flight up to the backend VM lifetime.
+      // Persisted wall time supports comparisons across launches. Missing or
+      // future timestamps do not establish that the lifetime elapsed.
+      if (
+        !created &&
+        (recordedAt === undefined ||
+          Date.now() - recordedAt < RESEARCH_STANDBY_LIFETIME_MS)
+      )
+        throw new SandboxRuntimeError("researcher-create-uncertain");
+      await rm(ownerPath);
+    } finally {
+      unlock();
     }
+  }
+
+  // Test-only compatibility hook. Never call from production paths. Bun
+  // auto-loads .env files, so the env gate alone is not a security boundary.
+  async removeByLabelForCheck(handle: SandboxHandle, selector: string) {
+    const state = this.#states.get(handle);
+    if (
+      process.env.AGENT_BOOTSTRAP_LIVE_LABEL_CHECK !== "1" ||
+      !state ||
+      state.closed ||
+      selector === state.reservation.label ||
+      (selector !== "agent-bootstrap-create" &&
+        !MICROSANDBOX_CREATE_LABEL.test(selector))
+    )
+      invalid();
+    await this.checkLiveLabelInventory(state.id);
+    const { code, stderr, failure } = await this.#run(
+      ["rm", "--force", "--label", selector],
+      MICROSANDBOX_LIMITS.backendTimeoutMs,
+    );
+    return { code, stderr: stderr.toString("utf8"), failure };
+  }
+
+  // Test-only inventory hook. Never call from production paths. Bun
+  // auto-loads .env files, so the env gate alone is not a security boundary.
+  async checkLiveLabelInventory(expectedId?: string) {
+    if (process.env.AGENT_BOOTSTRAP_LIVE_LABEL_CHECK !== "1") invalid();
+    await checkMicrosandboxHome(this.#config.home);
+    const { stdout } = await this.#checked(["list", "--format", "json"]);
+    const inventory: unknown = JSON.parse(stdout.toString("utf8"));
+    if (
+      !Array.isArray(inventory) ||
+      inventory.length !== (expectedId === undefined ? 0 : 1) ||
+      (expectedId !== undefined && inventory[0]?.name !== expectedId)
+    )
+      throw new SandboxRuntimeError("unexpected-live-label-check-inventory");
   }
 }

@@ -13,7 +13,10 @@ for details.
 - Install Bun and the mise-pinned Microsandbox 0.7.16 tool. Create
   `$HOME/.msb` or use an existing directory via the user config's
   `microsandbox.home` or the `MSB_HOME` override. The real path must be at
-  most 40 bytes.
+  most 40 bytes and the directory must be owned by the launching user
+  with no group or other write permission (`chmod go-w`). Mode `0700` is
+  recommended; doctor warns (`msb-home-privacy`) when other users can read
+  it.
   Preload the digest-pinned Concierge image from
   `images/profiles.lock.json` and the pinned Alpine base image in that
   Microsandbox home. The base image serves Planner runs.
@@ -723,12 +726,33 @@ and neither may contain the other.
 `agent-bootstrap doctor --target <path>` reports whether the executable and
 declared Microsandbox home are available, along with trigger and VM counts
 and Keychain item names. Matching Tasks run the checks in declaration order
-after approval. The checks reserve the shared local VM job slot to validate
-and run an approved batch. Product launchers sharing a user state directory
-coordinate through that slot. The `sandbox shell`, `environment build`,
-`secrets test`, and `build-profile` commands refuse to start while the runner
-holds the slot for any job. Direct developer smoke scripts follow the
-repository's one-VM rule. Each check receives a fresh export of the pinned
+after approval. An approved host check reserves an exclusive turn in the
+user-wide VM job pool. Jobs holding leases can finish while the check waits.
+Later starts wait behind the reserved turn while its owner refreshes it at
+least once every 10 seconds. Busy scheduling polls refresh a pending turn
+every 3 seconds when admission is available. An idle turn stops blocking
+admission. A cancelled waiter or an exited launcher releases its turn.
+One-shot callers such as sandbox shell, secret test, environment or image
+build, and volume shell do not queue, so a continuously polling exclusive
+waiter goes first.
+Recovery can still claim an exclusive lease to reconcile a durable
+host-check block.
+
+Doctor lists configured slots and held retired slots individually and
+summarizes free slots above the configured count as not configured. It
+warns when slot 0 is held without a current launcher lease. Stop older
+launchers before enabling more than one slot.
+Only the audited volume shell currently shares the pool. The `sandbox
+shell`, `environment build`, `secrets test`, and `build-profile` commands
+take an exclusive lease. Direct developer smoke scripts follow the
+repository's one-VM rule.
+
+Multiple slots are experimental until at least two real VMs have been
+created and removed concurrently under the same `MSB_HOME`, with separate
+egress, audit correlation, and credential delivery verified.
+See [Sandbox profiles](../sandbox-profiles.md#vm-job-admission).
+
+Each check receives a fresh export of the pinned
 commit, a fresh home and temporary directory, and the cached environment
 from Verification when one was pinned. Cached artifact layers go into the fresh
 home. The approval also pins mise tool layers. Those Linux tools are used in

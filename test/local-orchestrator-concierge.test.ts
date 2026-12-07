@@ -81,6 +81,10 @@ import {
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
+import {
+  createExclusiveVmJobWaiter,
+  tryStartVmJob,
+} from "../src/local-orchestrator/vm-job.ts";
 import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
@@ -1621,6 +1625,7 @@ for (const autoBuild of [undefined, false, true]) {
         allow: [],
         requireAudit() {},
         host: {
+          msbHome: target.directory,
           env: target.env,
           store: new EnvironmentStore(target.project.id, target.env),
           async run(): Promise<never> {
@@ -2111,6 +2116,155 @@ test("Concierge refuses further Planner work after a failed execution audit writ
     assert.equal(plannerCalls, 0);
   });
 });
+
+for (const scenario of [
+  "stop",
+  "drain failure",
+  "no host-check attempt",
+  "aborted boot",
+] as const) {
+  test(`Concierge releases its exclusive turn after ${scenario}`, async () => {
+    await fixture(async (repoRoot, store, target) => {
+      const stop = new AbortController();
+      const hostCheck = createExclusiveVmJobWaiter(target.env);
+      const boot = createExclusiveVmJobWaiter(target.env);
+      const afterDrain = Promise.withResolvers<void>();
+      let blocker: (() => void) | undefined;
+      let factoryCalls = 0;
+      let approvedRead = 0;
+      let failedDrain = false;
+      let failOnNextProbe = false;
+      const originalHostCheckJob = store.hostCheckJob.bind(store);
+      store.hostCheckJob = () => {
+        if (failOnNextProbe) {
+          failOnNextProbe = false;
+          throw new Error("fixture drain failure");
+        }
+        return originalHostCheckJob();
+      };
+      store.hasApprovedHostCheck = () => true;
+      store.activeHostCheckGates = () => {
+        approvedRead++;
+        return [];
+      };
+      const holdTurn = () => {
+        blocker = tryStartVmJob(target.env);
+        assert.ok(blocker);
+        assert.equal(hostCheck.tryStart(), undefined);
+        assert.equal(hostCheck.pending, true);
+        blocker();
+        blocker = undefined;
+        assert.equal(tryStartVmJob(target.env), undefined);
+      };
+      const unavailable = async () => assert.fail("unexpected actor or VM");
+      const deps: ConciergeDeps = {
+        store,
+        config: { version: 1 },
+        baseImage: ALPINE_3_23.reference,
+        auth,
+        install,
+        snapshot: snapshotConciergeRepo,
+        hostCheckPaths: {
+          agentHome: target.directory,
+          auditRoot: target.directory,
+          tryJobSlot: () => assert.fail("expected the exclusive waiter"),
+          tryRecoverySlot: () => assert.fail("unexpected recovery"),
+          exclusiveWaiter() {
+            switch (factoryCalls++) {
+              case 0:
+                return {
+                  ...hostCheck,
+                  async poll(run) {
+                    try {
+                      return await hostCheck.poll(run);
+                    } catch (error) {
+                      failedDrain = true;
+                      throw error;
+                    } finally {
+                      afterDrain.resolve();
+                    }
+                  },
+                };
+              case 1:
+                return boot;
+              default:
+                return createExclusiveVmJobWaiter(target.env);
+            }
+          },
+        },
+        note(message) {
+          if (
+            scenario === "aborted boot" &&
+            message.startsWith("Waiting to start Concierge.")
+          ) {
+            assert.equal(boot.pending, true);
+            stop.abort();
+          }
+        },
+        async listen() {
+          return { async close() {} };
+        },
+        host: {
+          async prepareConciergeVolume() {
+            return { reused: true };
+          },
+          async runConcierge(_plan, id, use) {
+            assert.notEqual(scenario, "aborted boot");
+            await use({
+              async attach() {
+                // Attach runs synchronously before the initial drain starts.
+                if (scenario !== "stop") holdTurn();
+                failOnNextProbe = scenario === "drain failure";
+                await afterDrain.promise;
+                if (scenario === "stop") holdTurn();
+                else assert.equal(hostCheck.pending, false);
+                if (scenario === "no host-check attempt")
+                  assert.ok(approvedRead > 0);
+                return { exitCode: 0 };
+              },
+            });
+            return { id, outcome: "ok" };
+          },
+          runPlanner: unavailable,
+          runReviewer: unavailable,
+          runWorker: unavailable,
+          runVerification: unavailable,
+        },
+      };
+      try {
+        if (scenario === "aborted boot") {
+          blocker = tryStartVmJob(target.env);
+          assert.ok(blocker);
+        }
+        const running = startConcierge(deps, {
+          repoRoot,
+          target,
+          model,
+          signal: stop.signal,
+        });
+        if (scenario === "aborted boot") {
+          await assert.rejects(running, { name: "AbortError" });
+          blocker?.();
+          blocker = undefined;
+        } else if (scenario === "drain failure") {
+          await assert.rejects(running, /concierge-drain-failed/);
+          assert.equal(failedDrain, true);
+        } else {
+          await running;
+        }
+        assert.equal(hostCheck.pending, false);
+        assert.equal(boot.pending, false);
+        const release = tryStartVmJob(target.env);
+        assert.ok(release);
+        release();
+      } finally {
+        blocker?.();
+        hostCheck.cancel();
+        boot.cancel();
+      }
+    });
+  });
+}
 
 for (const status of ["interrupted", "tampered", "host-fault"] as const) {
   test(`Concierge directs the operator to Workplace when a host check is ${status}`, async () => {

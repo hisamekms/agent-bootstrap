@@ -11,6 +11,7 @@ import {
 import { projectEnvironmentProfile } from "../../src/onboarding/environment.ts";
 import { goalHumanReviewReader } from "../../src/local-orchestrator/human-review-paths.ts";
 import {
+  createExclusiveVmJobWaiter,
   tryLockVmJob,
   tryStartVmJob,
   withVmJob,
@@ -933,8 +934,9 @@ async function launchConcierge(
           hostCheckPaths: {
             agentHome: home,
             auditRoot: config.directory,
-            // Host checks, boot, ActorRunner and Conductor share this hook,
-            // so it stays exclusive until scheduled work gets its own hook.
+            // Scheduled jobs keep exclusive admission until they have their own profile weights.
+            exclusiveWaiter: (weight) =>
+              createExclusiveVmJobWaiter(target.env, weight),
             tryJobSlot: () => tryStartVmJob(target.env, { exclusive: true }),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
@@ -955,6 +957,7 @@ async function launchConcierge(
                   requireAudit: host.requireTaskEnvironmentAudit.bind(host),
                   host: {
                     env: target.env,
+                    msbHome: home,
                     profileResources: effective.config.profileResources,
                     bootstrapRoot,
                     store: environmentStore,

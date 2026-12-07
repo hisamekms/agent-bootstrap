@@ -711,6 +711,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
   let calls = 0;
   const host = {
     env,
+    msbHome: root,
     store,
     bootstrapRoot: root,
     async openGateway({
@@ -732,6 +733,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
       };
     },
     async run(args: readonly string[]) {
+      if (args[0] === "list") return { code: 0, stdout: "[]" };
       calls++;
       if (args[0] === "create") {
         assert.equal(args.at(-1), profile.image);

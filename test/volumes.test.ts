@@ -1758,9 +1758,9 @@ test("volume shell requires a TTY and resolves the named mount before launching"
     await runBootstrap(shell, repo, { ...io, conciergeTTY: true }, host),
     1,
   );
-  assert.ok(output.includes(`next: mkdir -p ${join(home, ".msb")}\n`));
+  assert.ok(output.includes(`next: mkdir -m 700 -p ${join(home, ".msb")}\n`));
   assert.equal(launches, 0);
-  mkdirSync(join(home, ".msb"));
+  mkdirSync(join(home, ".msb"), { mode: 0o700 });
   assert.equal(
     await runBootstrap(shell, repo, { ...io, conciergeTTY: true }, host),
     0,

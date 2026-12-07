@@ -509,19 +509,47 @@ export async function doctor(
     let vmJobs: ReturnType<typeof vmJobHeld> | undefined;
     try {
       vmJobs = vmJobHeld(host.env);
+      const visible = vmJobs.slots
+        .filter(({ held, retired }) => held || !retired)
+        .map(
+          ({ slot, held, retired }) =>
+            `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
+        );
+      const unconfigured = vmJobs.slots.filter(
+        ({ held, retired }) => retired && !held,
+      );
+      const ranges: { start: number; end: number }[] = [];
+      for (const { slot } of unconfigured) {
+        const previous = ranges.at(-1);
+        if (previous?.end === slot - 1) previous.end = slot;
+        else ranges.push({ start: slot, end: slot });
+      }
+      const summaries = ranges.map(({ start, end }) =>
+        start === end ? String(start) : `${start}–${end}`,
+      );
+      const unconfiguredSummary = summaries.length
+        ? ` ${unconfigured.length === 1 ? "Slot" : "Slots"} ${summaries.join(", ")} not configured.`
+        : "";
       add(
         check(
           "vm-job-slots",
           "ok",
-          `${vmJobs.configuredSlots} configured. ${vmJobs.slots
-            .map(
-              ({ slot, held, retired }) =>
-                `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
-            )
-            .join(", ")}.`,
+          `${vmJobs.configuredSlots} configured. ${visible.join(", ")}.${unconfiguredSummary}`,
         ),
         false,
       );
+      if (vmJobs.legacyLauncher)
+        add(
+          check(
+            "vm-job-legacy-launcher",
+            "wrong",
+            "Slot 0 is held without a current launcher lease. A slot-0-only or older launcher may be running.",
+            ["Stop older launchers before using multiple VM job slots."],
+            false,
+            true,
+          ),
+          false,
+        );
     } catch (error) {
       add(
         check(
@@ -727,8 +755,31 @@ export async function doctor(
   }
   const home =
     resolvedHome && "path" in resolvedHome ? resolvedHome.path : undefined;
-  if (resolvedHome) add(msbHomeCheck(resolvedHome));
-  else
+  if (resolvedHome) {
+    add(msbHomeCheck(resolvedHome));
+    // Gray zone: other users can read Microsandbox state. Allow and report.
+    const mode = home
+      ? (await stat(home).catch(() => undefined))?.mode
+      : undefined;
+    if (home && mode !== undefined && (mode & 0o077) !== 0)
+      add(
+        check(
+          "msb-home-privacy",
+          "wrong",
+          "Other users can read or list the Microsandbox home. VM jobs still run; agent-bootstrap does not verify the permissions Microsandbox sets on files inside it.",
+          [
+            /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(home)
+              ? "Run chmod 700 on the Microsandbox home."
+              : /^[\w./-]+$/.test(home)
+                ? `chmod 700 ${home}`
+                : `chmod 700 '${home.replaceAll("'", "'\"'\"'")}'`,
+          ],
+          false,
+          true,
+        ),
+        false,
+      );
+  } else
     add(
       check(
         "msb-home",

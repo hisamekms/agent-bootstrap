@@ -74,6 +74,7 @@ interface ProvisionerInput {
 export interface ProvisionerHost {
   readonly invocationId?: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly msbHome: string;
   readonly store: EnvironmentStore;
   readonly profileResources?: ProfileResourceOverrides | undefined;
   readonly bootstrapRoot?: string;
@@ -154,11 +155,13 @@ function networkEvidence(events: readonly NetworkEvent[]) {
 
 class CommandFailure extends EnvironmentError {
   readonly canBeFetch: boolean;
+  readonly exitCode: number | null;
 
   constructor(
     canBeFetch: boolean,
     fetchDiagnostic = false,
     lockMismatch = false,
+    exitCode: number | null = null,
   ) {
     super(
       lockMismatch
@@ -168,6 +171,7 @@ class CommandFailure extends EnvironmentError {
           : "env-build-failed",
     );
     this.canBeFetch = canBeFetch;
+    this.exitCode = exitCode;
   }
 }
 
@@ -356,6 +360,7 @@ export async function provisionEnvironment(
           memoryMiB: resources?.memoryMiB ?? profile.memoryMiB,
           cpus: resources?.cpus ?? profile.cpus,
           env,
+          home: host.msbHome,
           ...(signal && { signal }),
           provisioner: {
             audit,
@@ -403,6 +408,7 @@ export async function provisionEnvironment(
                 /lockfile had changes|frozen lockfile|^Java archive checksum mismatch$/im.test(
                   diagnostic,
                 ),
+                result.code,
               );
             }
             return result.stdout;

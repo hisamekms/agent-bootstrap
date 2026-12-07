@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   readTar,
   writeWorkspaceTar,
@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
+  link,
+  utimes,
   lstat,
   mkdir,
   mkdtemp,
@@ -19,6 +21,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:net";
+import { once } from "node:events";
 import { dirname, join } from "node:path";
 import { symlink } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
@@ -111,12 +114,17 @@ async function fixture(t: TestContext) {
   const log = join(root, "events.jsonl");
   const mode = join(root, "mode");
   const binary = join(root, "fake-msb.mjs");
-  await Promise.all([mkdir(home), mkdir(guests), writeFile(mode, "normal")]);
+  await Promise.all([
+    mkdir(home, { mode: 0o700 }),
+    mkdir(guests),
+    writeFile(mode, "normal"),
+  ]);
   await writeFile(
     binary,
     `#!${process.execPath}
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from "node:net";
+import { once } from "node:events";
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -168,6 +176,11 @@ if (args[0] === '--version') {
   event.stagedBytes = files.reduce((n, f) => n + f.bytes, 0);
   event.copyFiles = args.flatMap((a, i) => args[i - 1] === '--copy-file' ? [a] : []);
   log();
+  if (mode === 'create-pending') {
+    while (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'create-pending')
+      await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  if (mode === 'label-no-match') fail();
   if (mode === 'late-name-collision') mkdirSync(join(guests, name));
   if (existsSync(join(guests, name))) fail();
   for (const c of event.copyFiles) if (c.endsWith(':/tmp/agent-bootstrap-tree.tar')) cpSync(c.split(':')[0], join(guests, name + '.tree'));
@@ -301,6 +314,10 @@ if (args[0] === '--version') {
         return existsSync(marker) && JSON.parse(readFileSync(marker, 'utf8')).includes(args[3]);
       }).map(entry => entry.name)
     : [args[2]];
+  if (mode === 'label-no-match' && args[2] === '--label' && names.length === 0) {
+    process.stderr.write('no sandboxes matched the given labels');
+    process.exit(1);
+  }
   for (const name of names) {
     rmSync(join(guests, name), { recursive: true, force: true });
     rmSync(join(guests, name + '.tree'), { force: true });
@@ -531,38 +548,385 @@ test("standby Researcher stages managed settings and an empty review directory w
   await assertCleanup(f);
 });
 
-test("startup reaps only the audited Researcher label and can repeat cleanup", async (t) => {
+function researcherLauncher(
+  f: Awaited<ReturnType<typeof fixture>>,
+  id: string,
+  stopAfterCreate = false,
+): string[] {
+  const spec = { researcher: true, claude: true };
+  return [
+    "-e",
+    `
+      import { MicrosandboxRuntime } from ${JSON.stringify(new URL("../src/microsandbox.ts", import.meta.url).href)};
+      import { ProfileCatalog } from ${JSON.stringify(new URL("../src/sandbox-profiles.ts", import.meta.url).href)};
+      const runtime = new MicrosandboxRuntime({
+        ...${JSON.stringify({ binary: f.config.binary, home: f.home, stagingRoot: f.stagingRoot })},
+        profiles: new ProfileCatalog({ base: { image: ${JSON.stringify(image)} } }),
+      });
+      const spec = ${JSON.stringify(spec)};
+      await runtime.createBound({ ...spec, expectedNetRuleDigest: runtime.netRuleDigest(spec) }, ${JSON.stringify(id)});
+      if (${stopAfterCreate}) process.kill(process.pid, "SIGKILL");
+  `,
+  ];
+}
+
+test("startup honors a live Researcher owner and reaps only a crashed create's exact label", async (t) => {
   const f = await fixture(t);
-  const researcher = await f.runtime.create({ researcher: true, claude: true });
-  const other = await f.runtime.create({});
+  const runtime = f.runtime;
+  const restarted = new MicrosandboxRuntime(f.config);
+  const spec = { researcher: true, claude: true } as const;
+  const live = await runtime.create(spec);
+  const orphanId = `bootstrap-${randomUUID()}`;
   try {
-    const restarted = new MicrosandboxRuntime(f.config);
-    assert.equal(await f.runtime.researcherAvailable(researcher), true);
+    assert.equal(await runtime.researcherAvailable(live), true);
     await f.setMode("listed-stopped");
-    assert.equal(await f.runtime.researcherAvailable(researcher), false);
+    assert.equal(await runtime.researcherAvailable(live), false);
     await f.setMode("normal");
     await assert.rejects(restarted.reapResearcher("--all"), /invalid-input/);
-    await restarted.reapResearcher(other.id);
-    await restarted.reapResearcher(researcher.id);
-    assert.equal(await f.runtime.researcherAvailable(researcher), false);
-    await restarted.reapResearcher(researcher.id);
-    assert.deepEqual(await readdir(f.guests), [other.id]);
-    const removals = (await f.events())
-      .filter(({ args }) => args[0] === "rm")
-      .map(({ args }) => args);
+    await assert.rejects(
+      restarted.reapResearcher(live.id),
+      /researcher-owner-live/,
+    );
+
+    const child = spawnSync(
+      process.execPath,
+      researcherLauncher(f, orphanId, true),
+      { encoding: "utf8", timeout: 8000 },
+    );
+    assert.equal(child.signal, "SIGKILL", child.stderr);
     assert.deepEqual(
-      removals,
-      [other.id, researcher.id, researcher.id].map((id) => [
-        "rm",
-        "--force",
-        "--label",
-        `agent-bootstrap-researcher=${id}`,
-      ]),
+      (await readdir(f.guests)).sort(),
+      [orphanId, live.id].sort(),
+    );
+    await restarted.reapResearcher(orphanId);
+    await assert.rejects(
+      lstat(join(f.home, `.agent-bootstrap-create-${orphanId}`)),
+      { code: "ENOENT" },
+    );
+    assert.deepEqual(await readdir(f.guests), [live.id]);
+    const events = await f.events();
+    const orphanCreate = events.find(
+      ({ args }) => args[0] === "create" && args.includes(orphanId),
+    )!;
+    const label = orphanCreate.args.find((arg) =>
+      arg.startsWith("agent-bootstrap-create="),
+    );
+    assert.ok(label);
+    assert.deepEqual(
+      events.filter(({ args }) => args[0] === "rm").map(({ args }) => args),
+      [["rm", "--force", "--label", label]],
+    );
+  } finally {
+    await runtime.destroy(live);
+  }
+});
+
+test("recovery keeps an in-flight create unresolved after the launcher dies", async (t) => {
+  const f = await fixture(t);
+  const live = await f.runtime.create({});
+  const id = `bootstrap-${randomUUID()}`;
+  await f.setMode("create-pending");
+  const child = spawn(process.execPath, researcherLauncher(f, id), {
+    stdio: "ignore",
+  });
+  const closed = once(child, "close");
+  const waitUntil = async (ready: () => Promise<boolean>) => {
+    const deadline = performance.now() + 6000;
+    while (!(await ready())) {
+      assert.ok(
+        performance.now() < deadline,
+        "backend fixture did not reach its next step",
+      );
+      await delay(10);
+    }
+  };
+  try {
+    await waitUntil(async () =>
+      (await f.events()).some(
+        ({ args }) => args[0] === "create" && args.includes(id),
+      ),
+    );
+    child.kill("SIGKILL");
+    await closed;
+    const restarted = new MicrosandboxRuntime(f.config);
+    await assert.rejects(
+      restarted.reapResearcher(id),
+      /researcher-create-uncertain/,
+    );
+    assert.deepEqual(await readdir(f.guests), [live.id]);
+    await f.setMode("normal");
+    await waitUntil(
+      async () =>
+        !!(await lstat(join(f.guests, id, ".fixture-labels")).catch(
+          () => null,
+        )),
+    );
+    await assert.rejects(
+      restarted.reapResearcher(id),
+      /researcher-create-uncertain/,
+    );
+    assert.deepEqual(await readdir(f.guests), [live.id]);
+    const path = join(f.home, `.agent-bootstrap-create-${id}`);
+    const record = JSON.parse(await readFile(path, "utf8"));
+    record.recordedAt = Date.now() - RESEARCH_STANDBY_LIFETIME_MS - 1;
+    await writeFile(path, JSON.stringify(record));
+    await f.setMode("label-no-match");
+    await restarted.reapResearcher(id);
+    await assert.rejects(lstat(path), { code: "ENOENT" });
+  } finally {
+    child.kill("SIGKILL");
+    await closed;
+    await f.setMode("normal");
+    await f.runtime.destroy(live);
+  }
+});
+
+test("a timed-out create retains its name and reports cleanup as uncertain", async (t) => {
+  const f = await fixture(t);
+  await f.setMode("create-pending");
+  const id = `bootstrap-${randomUUID()}`;
+  const spec = {
+    researcher: true,
+    claude: true,
+    researcherDeadline: performance.now() + 1500,
+  } as const;
+  const bound = {
+    ...spec,
+    expectedNetRuleDigest: f.runtime.netRuleDigest(spec),
+  };
+  await assert.rejects(f.runtime.createBound(bound, id), {
+    code: "timed-out",
+    sandboxId: id,
+    cleanupFailed: true,
+  });
+  const events = await f.events();
+  const create = events.find(({ args }) => args[0] === "create")!;
+  assert.ok(create.args.includes(id));
+  assert.deepEqual(events.at(-1)?.args, [
+    "rm",
+    "--force",
+    "--label",
+    create.args.find((arg) => arg.startsWith("agent-bootstrap-create=")),
+  ]);
+  await assert.rejects(
+    new MicrosandboxRuntime(f.config).createBound(bound, id),
+    /name-collision/,
+  );
+});
+
+test("absent VMs are reconciled after a nonzero exact-label removal", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({});
+  await rm(join(f.guests, handle.id), { recursive: true });
+  await f.setMode("label-no-match");
+  await f.runtime.destroy(handle);
+  await assert.rejects(f.runtime.create({}), {
+    code: "backend-failure",
+    cleanupFailed: false,
+  });
+  assert.deepEqual(
+    (await readdir(f.home)).filter((file) =>
+      file.startsWith(".agent-bootstrap-create-"),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    (await f.events()).slice(-3).map(({ args }) => args[0]),
+    ["metrics", "rm", "list"],
+  );
+});
+
+test("same-process Researcher orphans can be reconciled and expired EPERM owners stay live", async (t) => {
+  const f = await fixture(t);
+  const record = async (pid: number) => {
+    const id = `bootstrap-${randomUUID()}`;
+    const path = join(f.home, `.agent-bootstrap-create-${id}`);
+    await writeFile(
+      path,
+      JSON.stringify({
+        kind: "researcher",
+        pid,
+        label: `agent-bootstrap-create=${randomUUID()}`,
+        created: true,
+        recordedAt: Date.now() - RESEARCH_STANDBY_LIFETIME_MS - 1,
+      }),
+      { mode: 0o600 },
+    );
+    return { id, path };
+  };
+  const own = await record(process.pid);
+  await f.runtime.reapResearcher(own.id);
+  await assert.rejects(lstat(own.path), { code: "ENOENT" });
+  const other = await record(23456);
+  const originalKill = process.kill;
+  t.mock.method(
+    process,
+    "kill",
+    (pid: number, signal?: number | NodeJS.Signals) => {
+      if (pid === 23456 && signal === 0)
+        throw Object.assign(new Error("fixture EPERM"), { code: "EPERM" });
+      return originalKill(pid, signal);
+    },
+  );
+  await assert.rejects(
+    f.runtime.reapResearcher(other.id),
+    /researcher-owner-live/,
+  );
+  assert.ok(await lstat(other.path));
+});
+
+test("unsafe homes and owner records fail closed before a backend call", async (t) => {
+  const f = await fixture(t);
+  const id = `bootstrap-${randomUUID()}`;
+  const path = join(f.home, `.agent-bootstrap-create-${id}`);
+  for (const mode of [0o775, 0o757]) {
+    await chmod(f.home, mode);
+    await assert.rejects(f.runtime.create({}), /MSB_HOME.*chmod go-w/);
+    await assert.rejects(f.runtime.reapResearcher(id), /MSB_HOME.*chmod go-w/);
+  }
+  await chmod(f.home, 0o755);
+  const target = join(f.home, "canary");
+  await writeFile(target, "private", { mode: 0o600 });
+  await symlink(target, path);
+  await assert.rejects(
+    f.runtime.reapResearcher(id),
+    /unsafe-microsandbox-owner-record/,
+  );
+  await rm(path);
+  await link(target, path);
+  await assert.rejects(
+    f.runtime.reapResearcher(id),
+    /unsafe-microsandbox-owner-record/,
+  );
+  await rm(path);
+  await writeFile(path, "private", { mode: 0o644 });
+  await assert.rejects(
+    f.runtime.reapResearcher(id),
+    /unsafe-microsandbox-owner-record/,
+  );
+  assert.deepEqual(await f.events(), []);
+});
+
+test("reservation staging sweep keeps fresh and live-owner directories", async (t) => {
+  const f = await fixture(t);
+  const unknown = await mkdtemp(join(f.home, ".agent-bootstrap-reserve-"));
+  const old = await mkdtemp(
+    join(f.home, ".agent-bootstrap-reserve-2147483647-"),
+  );
+  const live = await mkdtemp(
+    join(f.home, `.agent-bootstrap-reserve-${process.pid}-`),
+  );
+  const fresh = await mkdtemp(join(f.home, ".agent-bootstrap-reserve-"));
+  const past = new Date(Date.now() - 6 * 60_000);
+  for (const path of [old, live, unknown]) await utimes(path, past, past);
+  const handle = await f.runtime.create({});
+  try {
+    assert.deepEqual(
+      (await readdir(f.home))
+        .filter((name) => name.startsWith(".agent-bootstrap-reserve-"))
+        .sort(),
+      [live, fresh].map((path) => path.slice(f.home.length + 1)).sort(),
+    );
+  } finally {
+    await f.runtime.destroy(handle);
+  }
+});
+
+test("Researcher recovery sweeps a crashed publisher's stale hard link before reading its owner", async (t) => {
+  const f = await fixture(t);
+  await chmod(f.home, 0o755);
+  const id = `bootstrap-${randomUUID()}`;
+  const pid = 2147483647;
+  const label = `agent-bootstrap-create=${randomUUID()}`;
+  const path = join(f.home, `.agent-bootstrap-create-${id}`);
+  const stage = await mkdtemp(join(f.home, `.agent-bootstrap-reserve-${pid}-`));
+  const stagedOwner = join(stage, "owner");
+  const past = new Date(Date.now() - RESEARCH_STANDBY_LIFETIME_MS - 1);
+  await writeFile(
+    stagedOwner,
+    JSON.stringify({
+      kind: "researcher",
+      pid,
+      label,
+      created: false,
+      recordedAt: past.getTime(),
+    }),
+    { mode: 0o600 },
+  );
+  await link(stagedOwner, path);
+  await utimes(stage, past, past);
+  assert.equal((await lstat(path)).nlink, 2);
+  await mkdir(join(f.guests, id));
+  await writeFile(
+    join(f.guests, id, ".fixture-labels"),
+    JSON.stringify([label]),
+  );
+
+  await f.runtime.reapResearcher(id);
+
+  await assert.rejects(lstat(stage), { code: "ENOENT" });
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+  assert.deepEqual(await readdir(f.guests), []);
+  assert.deepEqual(
+    (await f.events()).map(({ args }) => args),
+    [
+      ["rm", "--force", "--label", label],
+      ["list", "--format", "json"],
+    ],
+  );
+});
+
+test("a legacy Researcher reservation stays fenced without owner evidence", async (t) => {
+  const f = await fixture(t);
+  const id = `bootstrap-${randomUUID()}`;
+  await mkdir(join(f.home, `.agent-bootstrap-create-${id}`), { mode: 0o700 });
+  await assert.rejects(
+    f.runtime.reapResearcher(id),
+    /researcher-legacy-reservation/,
+  );
+  assert.deepEqual(await f.events(), []);
+});
+
+test("Researcher recovery removes an older launcher's VM by its legacy label only", async (t) => {
+  const f = await fixture(t);
+  const other = await f.runtime.create({});
+  const id = `bootstrap-${randomUUID()}`;
+  try {
+    // An older launcher left a labelled VM and no owner record.
+    await mkdir(join(f.guests, id));
+    await writeFile(
+      join(f.guests, id, ".fixture-labels"),
+      JSON.stringify([`agent-bootstrap-researcher=${id}`]),
+    );
+    await f.runtime.reapResearcher(id);
+    assert.deepEqual(await readdir(f.guests), [other.id]);
+    assert.deepEqual(
+      (await f.events())
+        .filter(({ args }) => args[0] === "rm")
+        .map(({ args }) => args),
+      [["rm", "--force", "--label", `agent-bootstrap-researcher=${id}`]],
     );
   } finally {
     await f.runtime.destroy(other);
-    await f.runtime.destroy(researcher);
   }
+});
+
+test("Researcher recovery fences a delayed create before reconciling an absent VM", async (t) => {
+  const f = await fixture(t);
+  const id = `bootstrap-${randomUUID()}`;
+  await f.runtime.reapResearcher(id);
+  const spec = { researcher: true, claude: true } as const;
+  await assert.rejects(
+    f.runtime.createBound(
+      { ...spec, expectedNetRuleDigest: f.runtime.netRuleDigest(spec) },
+      id,
+    ),
+    /name-collision/,
+  );
+  assert.deepEqual(
+    (await f.events()).map(({ args }) => args[0]),
+    ["list"],
+  );
 });
 
 test("invalid paths and workspace bounds reject before backend invocation", async (t) => {
@@ -1619,7 +1983,7 @@ test("gateway mode binds exact argv and passes passwords only to create, with an
     const sample = { vcpuTimeNs: 123, memoryBytes: 456 };
     assert.deepEqual(await runtime.sampleResources(handle), sample);
     await runtime.destroy(handle);
-    assert.deepEqual((await f.events()).at(-1)?.args, [
+    assert.deepEqual((await f.events()).at(-2)?.args, [
       "rm",
       "--force",
       "--label",
@@ -1648,6 +2012,36 @@ test("bound create refuses invalid IDs and missing or mismatched digests before 
     /invalid-input/,
   );
   assert.deepEqual(await f.events(), []);
+});
+
+test("parallel fake VMs under one home have independent staging, labels, and cleanup", async (t) => {
+  const f = await fixture(t);
+  const other = new MicrosandboxRuntime(f.config);
+  const [first, second] = await Promise.all([
+    f.runtime.create({}),
+    other.create({}),
+  ]);
+  try {
+    assert.notEqual(first.id, second.id);
+    assert.deepEqual(
+      (await readdir(f.guests)).sort(),
+      [first.id, second.id].sort(),
+    );
+    const creates = (await f.events()).filter(
+      ({ args }) => args[0] === "create",
+    );
+    assert.equal(new Set(creates.map(({ workspace }) => workspace)).size, 2);
+    const labels = creates.map(({ args }) => args[args.indexOf("--label") + 1]);
+    assert.equal(new Set(labels).size, 2);
+    await f.runtime.destroy(first);
+    assert.deepEqual(await readdir(f.guests), [second.id]);
+    assert.equal((await readdir(f.stagingRoot)).length, 1);
+    assert.equal((await readdir(f.home)).length, 1);
+  } finally {
+    await Promise.all([f.runtime.destroy(first), other.destroy(second)]);
+  }
+  await assertCleanup(f, 2);
+  assert.deepEqual(await readdir(f.home), []);
 });
 
 test("bound create refuses concurrent and existing names without removing the owner", async (t) => {
@@ -1699,7 +2093,9 @@ test("failed bound create removes only its own partial sandbox", async (t) => {
   );
   assert.deepEqual(await readdir(f.guests), [sandboxId]);
   assert.deepEqual(await readdir(f.stagingRoot), []);
-  assert.deepEqual(await readdir(f.home), []);
+  assert.deepEqual(await readdir(f.home), [
+    `.agent-bootstrap-create-${sandboxId}`,
+  ]);
   const removals = (await f.events()).filter(({ args }) => args[0] === "rm");
   for (const { args } of removals)
     assert.deepEqual(args.slice(0, 3), ["rm", "--force", "--label"]);
@@ -1806,10 +2202,20 @@ test("destroy samples before removal and continues after CLI or parser failure",
     assert.equal(f.runtime.finalResourceSample(handle), null);
     await Promise.all([f.runtime.destroy(handle), f.runtime.destroy(handle)]);
     assert.deepEqual(
-      (await f.events()).slice(-2).map(({ args }) => args),
+      (await f.events()).slice(-3).map(({ args }) => args),
       [
         ["metrics", handle.id, "--format", "json"],
-        ["rm", "--force", handle.id],
+        [
+          "rm",
+          "--force",
+          "--label",
+          (await f.events())
+            .find(
+              ({ args }) => args[0] === "create" && args.includes(handle.id),
+            )!
+            .args.find((arg) => arg.startsWith("agent-bootstrap-create="))!,
+        ],
+        ["list", "--format", "json"],
       ],
     );
     assert.deepEqual(
