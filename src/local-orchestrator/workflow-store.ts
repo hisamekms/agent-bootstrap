@@ -310,6 +310,7 @@ type WorkflowEvent =
   | "task.investigator-started"
   | "task.investigator-finished"
   | "task.diagnosis-replan-authorized"
+  | "task.diagnosis-replan-retry-scheduled"
   | "task.diagnosis-withdraw-authorized"
   | "task.stage-changed"
   | "task.operator-action"

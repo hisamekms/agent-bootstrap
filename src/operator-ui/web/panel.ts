@@ -5895,6 +5895,7 @@ function taskWorkflowControls(
       hold === "task-budget" || hold === "stage-retry-limit";
     const canResume =
       investigatorOperatorHolds.has(hold) ||
+      hold === "investigator-replan" ||
       hold === "recovery-deadline-passed";
     if (workflow.question?.pending && hold === "credential-leak")
       return group(

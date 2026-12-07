@@ -20,6 +20,7 @@ import { planGoal } from "./goal-planning.ts";
 import { nextRetry } from "../transient-failure.ts";
 import {
   assessRecoveryBudget,
+  BASE_RETRY_MS,
   CHECK_INFRASTRUCTURE_RETRIES,
   classifyStop,
   DEFAULT_RECOVERY_DEADLINE_MS,
@@ -118,7 +119,6 @@ import {
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
-const BASE_RETRY_MS = 15_000;
 const NO_VERIFICATION = contentDigest(null);
 
 class CheckStartCancelled extends Error {}
@@ -428,6 +428,8 @@ export class Conductor {
       await tickInvestigator(
         {
           ...this.#options,
+          hasHostOutage: () =>
+            Boolean(this.#options.observeHostRecovery?.().outage),
           readInvestigatorJournal: this.#options.tasks.readV2Journal?.bind(
             this.#options.tasks,
           ),

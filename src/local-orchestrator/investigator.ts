@@ -181,10 +181,8 @@ export function routeDiagnosis(
     holds.policy === "pr5"
       ? holds.replacedTaskClass === diagnosis.class
       : holds.replacedTaskDiagnosis?.class === diagnosis.class &&
-        sameRecoveryCause(
-          holds.replacedTaskDiagnosis.cause,
-          holds.currentCause,
-        );
+        holds.replacedTaskDiagnosis.cause.stage === holds.currentCause.stage &&
+        holds.replacedTaskDiagnosis.cause.target === holds.currentCause.target;
   if (repeatedReplacement)
     return { action: "human", reason: "repeat-replacement-class" };
 

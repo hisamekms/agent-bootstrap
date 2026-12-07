@@ -54,6 +54,7 @@ import {
 import { classifyTransientFailure } from "../src/transient-failure.ts";
 import type { ActorResult } from "../src/local-orchestrator/tasks.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
 import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
   goalAcceptanceTask,
@@ -3733,35 +3734,44 @@ test("The Investigator spends the last Task attempt without authorizing another 
   }
 });
 
-test("Restart settles an interrupted Investigator launch without another slot or call", async () => {
-  let calls = 0;
-  const env = fixture({
-    investigator: {
+for (const enabled of [true, false]) {
+  test(`Restart settles an interrupted Investigator launch without another slot or call (enabled=${enabled})`, async () => {
+    let calls = 0;
+    using env = fixture();
+    const investigator = {
       async investigate() {
         calls++;
         throw new HostAuditError("fake");
       },
-    },
-  });
-  try {
+    };
     holdForDiagnosis(env);
-    await assert.rejects(env.conductor().tick(), HostAuditError);
+    await assert.rejects(
+      env.conductor(env.store, investigator).tick(),
+      HostAuditError,
+    );
     const slots = env.slotRequests();
-    await env.conductor().tick();
+    using reopened = openTestStore(env.filename);
+    const restarted = env.conductor(
+      reopened.store,
+      enabled ? investigator : undefined,
+    );
+    assert.equal(await restarted.tick(), true);
     assert.equal(calls, 1);
     assert.equal(env.slotRequests(), slots);
     assert.equal(env.stage().holdReason, "investigator-human");
     assert.equal(routing(env)?.reason, "investigator-failed");
+    assert.equal(
+      env.store.v2TaskOperatorView(env.taskId)?.investigator,
+      undefined,
+    );
     assert.equal(
       env.store.workflowRead(
         (db) => v2RecoverySnapshot(db, env.taskId)?.attempts.length,
       ),
       1,
     );
-  } finally {
-    env[Symbol.dispose]();
-  }
-});
+  });
+}
 
 function markPlannerTask(env: InvestigatorFixture, taskId = env.taskId) {
   const task = env.store.getTask(taskId)!;
@@ -3894,19 +3904,61 @@ for (const [code, reason] of [
     });
     markPlannerTask(env);
     const conductor = env.conductor();
-    holdForDiagnosis(env);
+    holdForDiagnosis(env, "actor-failed", env.taskId, {
+      stage: "ai-review",
+      baseMainCommit: base,
+      candidateCommit: candidate,
+      candidateDigest: digest,
+    });
     await conductor.tick();
     await conductor.tick();
     const replacement = env.store
       .listTasks(env.goalId)
       .find(({ id }) => id !== env.taskId)!;
-    holdForDiagnosis(env, code, replacement.id);
+    holdForDiagnosis(env, code, replacement.id, {
+      stage: "ai-review",
+      baseMainCommit: base,
+      candidateCommit: "f".repeat(40),
+      candidateDigest: "a".repeat(64),
+    });
     await conductor.tick();
     assert.equal(
       env.store.v2Task(replacement.id)?.holdReason,
       code === "actor-failed" ? "investigator-human" : "investigator-replan",
     );
     assert.equal(routing(env, replacement.id)?.reason, reason);
+  });
+}
+
+for (const plannerEnabled of [true, false]) {
+  test(`A pending replan is handled with the Investigator disabled (Planner enabled=${plannerEnabled})`, async () => {
+    using env = fixture();
+    const goalPlanner = replacementPlanner();
+    markPlannerTask(env);
+    holdForDiagnosis(env);
+    await env
+      .conductor(env.store, {
+        async investigate() {
+          return diagnose("replan");
+        },
+        goalPlanner,
+      })
+      .tick();
+    assert.equal(env.stage().holdReason, "investigator-replan");
+    using reopened = openTestStore(env.filename);
+    const restarted = env.conductor(
+      reopened.store,
+      plannerEnabled ? { goalPlanner } : undefined,
+    );
+    assert.equal(await restarted.tick(), true);
+    if (plannerEnabled) {
+      assert.equal(env.stage().stage, "withdrawn");
+      assert.equal(env.store.listTasks(env.goalId).length, 2);
+    } else {
+      assert.equal(env.stage().holdReason, "investigator-human");
+      assert.equal(routing(env)?.reason, "replacement-requires-human");
+      assert.equal(env.store.listTasks(env.goalId).length, 1);
+    }
   });
 }
 
@@ -4084,8 +4136,10 @@ test("An outage after Planner answers leaves a replan pending across restart", a
 });
 
 for (const recover of [true, false]) {
-  test(`Replan handles a temporary main read failure with bounded retries (recover=${recover})`, async () => {
+  test(`Replan delays its second authorization after a main read failure (recover=${recover})`, async () => {
+    let now = Date.parse(at);
     const options: Options = {
+      clock: () => now,
       investigator: {
         async investigate() {
           return diagnose("replan");
@@ -4101,9 +4155,24 @@ for (const recover of [true, false]) {
     options.mainUnavailable = true;
     await conductor.tick();
     assert.equal(env.stage().holdReason, "investigator-replan");
+    const authorizations = () =>
+      env.store
+        .listEvents({ subjectId: env.taskId, limit: 30 })
+        .filter(({ kind }) => kind === "task.diagnosis-replan-authorized");
+    assert.equal(authorizations().length, 1);
+    const slots = env.slotRequests();
     options.mainUnavailable = !recover;
-    await conductor.tick();
-    if (!recover) await conductor.tick();
+    using reopened = openTestStore(env.filename);
+    const restarted = env.conductor(reopened.store);
+    assert.equal(await restarted.tick(), false);
+    now += BASE_RETRY_MS - 1;
+    assert.equal(await restarted.tick(), false);
+    assert.equal(authorizations().length, 1);
+    assert.equal(env.slotRequests(), slots);
+    now += 1;
+    assert.equal(await restarted.tick(), true);
+    assert.equal(authorizations().length, 2);
+    if (!recover) await restarted.tick();
     assert.equal(env.stage().stage, recover ? "withdrawn" : "plan");
     if (!recover) {
       assert.equal(routing(env)?.reason, "replan-retry-limit");

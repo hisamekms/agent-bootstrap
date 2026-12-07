@@ -6642,6 +6642,45 @@ test("Workplace shows the Investigator wait, evidence as text and the actual rou
   );
 });
 
+test("Workplace offers Resume while an Investigator replan is pending", async (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const workflow = {
+    ...task.workflow!,
+    holdReason: "investigator-replan",
+  };
+  let refreshed = false;
+  const controls = checkApprovalControls(
+    { ...task, workflow },
+    {
+      async request(method, params) {
+        assert.equal(method, "task.review");
+        assert.deepEqual(params, {
+          id: task.id,
+          revision: workflow.revision,
+          action: "resume",
+        });
+        return {} as never;
+      },
+    },
+    () => {
+      refreshed = true;
+    },
+  ) as unknown as TestElement;
+  const resume = controls.find(
+    ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+  );
+  assert.ok(resume);
+  assert.equal(resume.disabled, false);
+  resume.dispatchEvent(new Event("click"));
+  await settle();
+  assert.equal(refreshed, true);
+});
+
 test("Workplace shows the pending question alongside budget controls and handles screening errors", async (t) => {
   decisionDocument(t);
   const methods = createPreviewMethods(

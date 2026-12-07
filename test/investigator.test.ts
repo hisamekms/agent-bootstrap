@@ -300,7 +300,7 @@ const routes: readonly [
     { action: "human", reason: "repeat-replacement-class" },
   ],
   [
-    "allows the same class with changed evidence on a replacement Task in PR 6",
+    "stops a replacement diagnosis with the same class, stage and target despite changed evidence",
     fix,
     {
       holds: {
@@ -310,11 +310,7 @@ const routes: readonly [
         replacedTaskDiagnosis: { class: "task-content", cause },
       },
     },
-    {
-      action: "executor-fix",
-      reason: "recommended-executor-fix",
-      roundTrips: 2,
-    },
+    { action: "human", reason: "repeat-replacement-class" },
   ],
   [
     "allows different class on replacement in PR 6",

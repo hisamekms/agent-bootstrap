@@ -39,6 +39,7 @@ import {
   plannerCreatedTask,
   replanAuthorized,
   replanAttemptCount,
+  replanRetryAt,
   v2Diagnosis,
   v2InvestigatorRun,
   type InvestigatorRun,
@@ -49,6 +50,7 @@ import { parsePlannerAnswer } from "./planner-answer.ts";
 import { strictSources } from "./proposal-screening.ts";
 import {
   assessRecoveryBudget,
+  BASE_RETRY_MS,
   EMPTY_RECOVERY_SNAPSHOT,
   sameRecoveryCause,
   type TaskRecoveryBudget,
@@ -81,6 +83,7 @@ export interface InvestigatorOptions {
       ) => Promise<readonly IntegrationEvent[]>)
     | undefined;
   goalPlanner?: GoalPlanner;
+  hasHostOutage?: () => boolean;
 }
 
 const COLLISION_LIMIT = 3;
@@ -126,7 +129,7 @@ export async function tickInvestigator(
   canLaunch: () => boolean,
 ) {
   const { store, investigate, scan, goalPlanner } = options;
-  if (!investigate || store.hostCheckJob()) return false;
+  if (store.hostCheckJob()) return false;
   const candidates = store.workflowRead((db) =>
     db
       .query<{ taskId: string }>(
@@ -138,12 +141,16 @@ export async function tickInvestigator(
       .all()
       .flatMap(({ taskId }) => {
         const state = v2Task(db, taskId);
+        if (!state) return [];
+        const run = v2InvestigatorRun(db, state);
         if (
-          !state ||
-          goalNoteBoundaryHold(db, state.goalId) ||
-          v2RecoveryWait(db, state) ||
-          (state.stage === "plan" && state.holdReason === "base-unavailable") ||
-          hostRetryReasons.has(state.holdReason!)
+          !run &&
+          ((!investigate && state.holdReason !== "investigator-replan") ||
+            goalNoteBoundaryHold(db, state.goalId) ||
+            v2RecoveryWait(db, state) ||
+            (state.stage === "plan" &&
+              state.holdReason === "base-unavailable") ||
+            hostRetryReasons.has(state.holdReason!))
         )
           return [];
         const held = heldDiagnosisContext(db, state, now());
@@ -154,7 +161,7 @@ export async function tickInvestigator(
             state,
             context: {
               ...held,
-              run: v2InvestigatorRun(db, state),
+              run,
               replacedTaskDiagnosis: diagnosisOrigin(db, state),
               mayReplaceTask:
                 state.prNumber === null &&
@@ -248,7 +255,7 @@ export async function tickInvestigator(
 
   for (const { state, context, roundLimit, attachment } of pending) {
     if (state.holdReason === "investigator-replan") {
-      if (await replan(options, state, trySlot, canLaunch)) return true;
+      if (await replan(options, state, now, trySlot, canLaunch)) return true;
       continue;
     }
     const { stop, cause, run } = context;
@@ -440,7 +447,7 @@ export async function tickInvestigator(
         0,
         "investigator-interrupted",
       );
-    if (!canLaunch()) continue;
+    if (!investigate || !canLaunch()) continue;
     const note = store.getGoalNote(state.goalId);
     if (!note) continue;
     const release = trySlot();
@@ -597,12 +604,14 @@ export async function tickInvestigator(
 async function replan(
   options: InvestigatorOptions,
   state: V2Task,
+  now: () => number,
   trySlot: () => (() => void) | undefined,
   canLaunch: () => boolean,
 ) {
   const { store, goalPlanner: planner, scan, currentMain } = options;
   const pending = store.workflowRead((db) => ({
     attempts: replanAttemptCount(db, state),
+    retryAt: replanRetryAt(db, state),
     recorded: v2Diagnosis(db, state.taskId),
   }));
   const diagnosis = pending.recorded?.diagnosis;
@@ -644,7 +653,8 @@ async function replan(
   if (pending.attempts >= REPLAN_ATTEMPT_LIMIT)
     return fail("replan-retry-limit");
   if (!planner || !diagnosis) return fail("replacement-requires-human");
-  if (!canLaunch()) return false;
+  if ((pending.retryAt !== null && now() < pending.retryAt) || !canLaunch())
+    return false;
   const release = trySlot();
   if (!release) return false;
   try {
@@ -654,10 +664,12 @@ async function replan(
     const executionId = randomUUID();
     // The execution ID also binds the replacement answer to this one-shot turn.
     const authorized = store.workflowWrite((db, audit) => {
+      const retryAt = replanRetryAt(db, state);
       if (
         v2Task(db, state.taskId)?.revision !== state.revision ||
         goalNoteBoundaryHold(db, state.goalId) ||
         replanAttemptCount(db, state) !== pending.attempts ||
+        (retryAt !== null && now() < retryAt) ||
         !canLaunch()
       )
         return false;
@@ -670,12 +682,33 @@ async function replan(
     if (!authorized) return false;
     authorizedExecution = executionId;
     const readMain = async () => {
+      let main: string | undefined;
       try {
-        return await currentMain({ fresh: true });
+        main = await currentMain({ fresh: true });
       } catch (error) {
         if (mustPropagate(error)) throw error;
-        return null;
       }
+      if (main) return main;
+      if (
+        !options.hasHostOutage?.() &&
+        pending.attempts + 1 < REPLAN_ATTEMPT_LIMIT
+      ) {
+        store.workflowWrite((db, audit) => {
+          if (!replanAuthorized(db, state.taskId, state.revision, executionId))
+            return;
+          audit.append(
+            "task.diagnosis-replan-retry-scheduled",
+            "task",
+            state.taskId,
+            {
+              revision: state.revision,
+              executionId,
+              retryAtMs: now() + BASE_RETRY_MS,
+            },
+          );
+        });
+      }
+      return null;
     };
     const main = await readMain();
     if (!main || !canLaunch()) return true;

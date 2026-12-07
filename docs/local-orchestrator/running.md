@@ -1057,8 +1057,10 @@ The Conductor can return feedback to the Executor's WorkSession, retry the
 stage once within budget, or ask the Goal's Planner for an in-scope replacement.
 A human-registered Task and a withdrawal that would end its Goal stay with
 the Operator. Replanning can replace at most two consecutive Tasks per Goal.
-A merge resets the count. A replacement with the same classification or a later
-hold with the same stage, target, and evidence goes to the Operator.
+A merge resets the count. The Conductor hands off a replacement when its
+diagnosis has the same classification, stage, and target as the original Task.
+A later hold on the same Task goes to the Operator when its stage, target, and
+evidence all match.
 
 When a round-trip, Collision, or replan limit requires an Operator, Workplace
 shows the hold and guidance immediately. A diagnosis can appear later when a
