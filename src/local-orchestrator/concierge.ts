@@ -1184,7 +1184,7 @@ export async function startConcierge(
   };
 
   try {
-    if (!schedulerOnly) options.onSession?.(sessionId);
+    options.onSession?.(sessionId);
     if (!interactiveOnly) await deps.onSessionStarted?.();
     options.signal?.throwIfAborted();
     snapshotDir = await createSnapshotDirectory(
@@ -1633,22 +1633,22 @@ export async function startConcierge(
             ),
         },
         ...(tasks ? { onTaskRegistered: scheduleDrain } : {}),
-        requester: {
-          async requestPlanner(input) {
-            if (interactiveOnly)
-              throw new OrchestratorStoreError("concierge-actions-disabled");
-            if (isStopping()) throw new Error("Concierge session ended");
-            if (drainFailed) throw new Error("concierge-runner-failed");
-            for (const id of queued)
-              if (store.getExecution(id)?.status !== "queued")
-                queued.delete(id);
-            const id = await runner.requestPlanner(input);
-            queued.add(id);
-            if (isStopping() || drainFailed) cancelQueued(id);
-            else scheduleDrain();
-            return id;
-          },
-        },
+        ...(!interactiveOnly && {
+          requester: {
+            async requestPlanner(input) {
+              if (isStopping()) throw new Error("Concierge session ended");
+              if (drainFailed) throw new Error("concierge-runner-failed");
+              for (const id of queued)
+                if (store.getExecution(id)?.status !== "queued")
+                  queued.delete(id);
+              const id = await runner.requestPlanner(input);
+              queued.add(id);
+              if (isStopping() || drainFailed) cancelQueued(id);
+              else scheduleDrain();
+              return id;
+            },
+          } satisfies HostApiOptions["requester"],
+        }),
       });
       options.signal?.throwIfAborted();
       if (!conciergeVariable) await host.prepareConciergeVolume(stateVolume);

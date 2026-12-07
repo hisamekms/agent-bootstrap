@@ -245,6 +245,7 @@ type ErrorCode =
   | ExportBlockReason
   | "already-exported"
   | "credential-leak"
+  | "scan-incomplete"
   | "workplace-unavailable"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
@@ -1034,7 +1035,7 @@ export async function taskQuestionAction(
       await scan(text);
     } catch (error) {
       hit = credentialHoldReason(error) === "credential-leak";
-      if (!hit) return failure("write-failed");
+      if (!hit) return failure("scan-incomplete");
     }
     const result = store.operatorAnswerExecutorQuestion(
       taskId,

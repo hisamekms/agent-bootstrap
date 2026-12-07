@@ -254,6 +254,8 @@ Operator に回す。Planner の失敗や無効な回答、質問の検査が完
 試行は起動前に Task の総予算に計上する。認めた回答と来歴を Goal ノートに残し、
 同じ Executor の WorkSession が DATA の記録として読む。Workplace は質問、回答、回した理由と、
 待機対象、開始時刻、最後の進捗、次の自動処理を表示する。人の回答待ちは再起動しても残る。
+`task-budget` で保留中に人が回答すると、予算の使用量を維持したまま Executor が再開する。
+予算の使用量をリセットするには、別の「再開」操作を使う。
 Planner の途中で再起動したときは、その試行を送り直さず Operator に回す。
 
 v2 の Workplace では Conductor が Concierge から独立して動く。Concierge VM は入力時に

@@ -17,6 +17,7 @@ import {
 } from "../src/operator-ui/web/delegation-panel.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
 import {
+  checkApprovalControls,
   createHostPanel,
   createInboxPanel,
   environmentControls,
@@ -6540,7 +6541,68 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
-test("Workplace escapes Check definition diff controls and displays evidence limits", async (t) => {
+test("Workplace shows the pending question alongside budget controls and handles screening errors", async (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const channel = {
+    async request() {
+      throw new Error("scan-incomplete");
+    },
+  };
+  const question = {
+    id: "question-1",
+    text: "Which order?",
+    evidence: null,
+    escalation: null,
+    reason: null,
+    response: null,
+    writer: null,
+    pending: true,
+    canAnswer: true,
+  } as const;
+  const controls = (holdReason: string, canAnswer: boolean) =>
+    checkApprovalControls(
+      {
+        ...task,
+        workflow: {
+          ...task.workflow!,
+          stage: "implement",
+          holdReason,
+          question: { ...question, canAnswer },
+        },
+      },
+      channel,
+      () => assert.fail("Should not refresh after a refused answer"),
+    ) as unknown as TestElement;
+  const budget = controls("task-budget", true);
+  assert.match(budget.textContent, /Which order/);
+  assert.ok(
+    budget.find(
+      ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+    ),
+  );
+  const answer = budget.find(
+    ({ dataset }) => dataset.focusKey === `answer-question:${task.id}`,
+  )!;
+  answer.dispatchEvent(new Event("click"));
+  await settle();
+  assert.match(budget.textContent, /機密情報の検査が未完了/);
+  assert.equal(answer.disabled, false);
+  const leak = controls("credential-leak", false);
+  assert.match(leak.textContent, /原因を解消してから再開/);
+  assert.ok(
+    leak.find(
+      ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+    ),
+  );
+  assert.doesNotMatch(leak.textContent, /Which order/);
+});
+
+test("Workplace escapes Check definition diff controls and displays evidence limits after an answered question", async (t) => {
   const { elements, click } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -6574,6 +6636,17 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
             ...held,
             stage: "check",
             holdReason: "check-approval-required",
+            question: {
+              id: "answered-question",
+              text: "Which order?",
+              evidence: null,
+              escalation: null,
+              reason: null,
+              response: "Ascending.",
+              writer: "human",
+              pending: false,
+              canAnswer: false,
+            },
             checkApproval: {
               base: "a".repeat(40),
               head: "b".repeat(40),
@@ -6612,6 +6685,8 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
   await settle();
 
   const situation = openWorkFold(goals, `task-record:${id}`);
+  assert.doesNotMatch(situation.visibleText, /Which order/);
+  assert.match(situation.visibleText, /検査の変更を承認/);
   assert.match(situation.visibleText, /before\\u202e/);
   assert.match(situation.visibleText, /after\\u2066/);
   assert.doesNotMatch(situation.visibleText, /[\u202e\u2066]/);

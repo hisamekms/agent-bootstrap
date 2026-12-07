@@ -1727,7 +1727,6 @@ export class ReviewedIntegration {
       );
     let inspected: Awaited<ReturnType<typeof readChanges>> | undefined;
     const readQuestion = (bytes: Uint8Array) => {
-      if (bytes.byteLength > QUESTION_MAX_BYTES) return;
       try {
         const value: unknown = JSON.parse(
           new TextDecoder("utf-8", { fatal: true }).decode(bytes),
@@ -1740,6 +1739,7 @@ export class ReviewedIntegration {
           return {
             value,
             question:
+              bytes.byteLength <= QUESTION_MAX_BYTES &&
               Object.keys(value).length === 1
                 ? parseExecutorQuestion(
                     (value as { question: unknown }).question,
@@ -1779,14 +1779,15 @@ export class ReviewedIntegration {
                 }
               }
               if (screenSecret && result.progress) {
-                const note = frameExecutorProgress(result.progress.bytes);
-                const question = readQuestion(result.progress.bytes);
+                const { bytes, mode } = result.progress;
+                const question =
+                  mode === "120000" ? undefined : readQuestion(bytes);
+                const note = question
+                  ? undefined
+                  : frameExecutorProgress(bytes);
                 try {
                   if (question)
-                    await screenSecret(
-                      result.progress.bytes,
-                      ...strictSources(question.value),
-                    );
+                    await screenSecret(bytes, ...strictSources(question.value));
                   else if (note)
                     await screenSecret(note, ...feedbackDataStrings(note));
                 } catch (error) {
@@ -1859,9 +1860,11 @@ export class ReviewedIntegration {
       }
       if (checkpoint && collected?.changes && collected.progress) {
         const { bytes, mode } = collected.progress;
-        const note =
-          mode === "120000" ? undefined : frameExecutorProgress(bytes);
         const question = mode === "120000" ? undefined : readQuestion(bytes);
+        const note =
+          question || mode === "120000"
+            ? undefined
+            : frameExecutorProgress(bytes);
         let captured: CapturedQuestion | undefined =
           question && (question.question ?? "invalid-question");
         try {
@@ -1883,7 +1886,12 @@ export class ReviewedIntegration {
           }
           captured = "scan-incomplete";
         }
-        checkpoint.authorize(note, bytes.byteLength, captured !== undefined);
+        const savedNote = captured === "scan-incomplete" ? undefined : note;
+        checkpoint.authorize(
+          savedNote,
+          bytes.byteLength,
+          captured !== undefined,
+        );
         const commit = collected.changes.length
           ? await this.#git.createCandidateTree(
               base,
@@ -1893,7 +1901,7 @@ export class ReviewedIntegration {
               "checkpoint",
             )
           : base;
-        checkpoint.save(commit, note, captured);
+        checkpoint.save(commit, savedNote, captured);
         throw new WorkerCheckpointSaved();
       }
       if (!collected?.changes?.length) {

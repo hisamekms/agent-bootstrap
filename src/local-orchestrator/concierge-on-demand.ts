@@ -86,6 +86,7 @@ export function createOnDemandConcierge(options: {
       }
       idled = true;
       status = { state: "recycling", automaticSignalEnabled: false };
+      terminal.beginIdleShutdown();
       idleStop.abort(CONCIERGE_RECYCLE_ABORT);
     }
 
@@ -156,7 +157,9 @@ export function createOnDemandConcierge(options: {
                 : (result.code ?? "concierge-idle"),
           ...(retryFresh && { retryFresh: true }),
         };
-        terminal.stopSession();
+        const restart = idled && !cleanupFailed && !signal.aborted;
+        terminal.stopSession(restart);
+        if (restart && terminal.hasOnDemandInput) start();
         return result;
       });
     return undefined;

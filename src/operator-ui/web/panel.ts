@@ -5628,7 +5628,69 @@ function taskWaitFacts(
   ]);
 }
 
-function checkApprovalControls(
+export function checkApprovalControls(
+  task: TaskDetail,
+  channel: OperatorRequest,
+  refresh: () => void,
+) {
+  const workflow = task.workflow;
+  const question = workflow?.question;
+  const controls = taskWorkflowControls(task, channel, refresh);
+  if (!workflow || !question?.pending || !question.canAnswer) return controls;
+  const answer = document.createElement("textarea");
+  answer.setAttribute("aria-label", "Executor への回答");
+  answer.maxLength = 2048;
+  const feedback = textElement("p", "", "meta");
+  feedback.setAttribute("role", "status");
+  const submit = action("回答して再開", `answer-question:${task.id}`, () => {
+    submit.disabled = true;
+    void channel
+      .request("task.answerQuestion", {
+        id: task.id,
+        revision: workflow.revision,
+        questionId: question.id,
+        text: answer.value,
+      })
+      .then(refresh, (error: unknown) => {
+        feedback.textContent =
+          error instanceof Error && error.message === "scan-incomplete"
+            ? "機密情報の検査が未完了のため、回答を保存できませんでした。"
+            : error instanceof Error
+              ? error.message
+              : "回答を保存できませんでした";
+        submit.disabled = false;
+      });
+  });
+  const card = group(
+    "section",
+    "card stack",
+    sectionTitle("Executor の質問"),
+    textElement(
+      "pre",
+      escapeTerminalControls(question.text ?? "質問の本文は利用できません。"),
+    ),
+    ...(question.evidence
+      ? [
+          textElement("p", "質問の根拠", "meta"),
+          textElement("pre", escapeTerminalControls(question.evidence)),
+        ]
+      : []),
+    ...(question.escalation
+      ? [
+          textElement("p", "Planner が Operator に回した理由", "meta"),
+          textElement("pre", escapeTerminalControls(question.escalation)),
+        ]
+      : []),
+    ...(question.reason ? [facts([["理由", question.reason]])] : []),
+    answer,
+    submit,
+    feedback,
+  );
+
+  return controls ? group("div", "stack", card, controls) : card;
+}
+
+function taskWorkflowControls(
   task: TaskDetail,
   channel: OperatorRequest,
   refresh: () => void,
@@ -5654,71 +5716,7 @@ function checkApprovalControls(
     });
     return [resume, feedback];
   };
-  const question = workflow.question;
   const displayWait = workflow.wait;
-  if (
-    question &&
-    (question.pending || question.response || question.escalation)
-  ) {
-    const answer = document.createElement("textarea");
-    answer.setAttribute("aria-label", "Executor への回答");
-    answer.maxLength = 2048;
-    const feedback = textElement("p", "", "meta");
-    feedback.setAttribute("role", "status");
-    const submit = action("回答して再開", `answer-question:${task.id}`, () => {
-      submit.disabled = true;
-      void channel
-        .request("task.answerQuestion", {
-          id: task.id,
-          revision: workflow.revision,
-          questionId: question.id,
-          text: answer.value,
-        })
-        .then(refresh, (error: unknown) => {
-          feedback.textContent =
-            error instanceof Error
-              ? error.message
-              : "回答を保存できませんでした";
-          submit.disabled = false;
-        });
-    });
-    return group(
-      "section",
-      "card stack",
-      sectionTitle("Executor の質問"),
-      textElement(
-        "pre",
-        escapeTerminalControls(question.text ?? "質問の本文は利用できません。"),
-      ),
-      ...(question.evidence
-        ? [
-            textElement("p", "質問の根拠", "meta"),
-            textElement("pre", escapeTerminalControls(question.evidence)),
-          ]
-        : []),
-      ...(question.escalation
-        ? [
-            textElement("p", "Planner が Operator に回した理由", "meta"),
-            textElement("pre", escapeTerminalControls(question.escalation)),
-          ]
-        : []),
-      ...(question.response
-        ? [
-            textElement(
-              "p",
-              question.writer === "human"
-                ? "Operator の回答"
-                : "Planner の回答",
-              "meta",
-            ),
-            textElement("pre", escapeTerminalControls(question.response)),
-          ]
-        : []),
-      ...(question.reason ? [facts([["理由", question.reason]])] : []),
-      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
-      ...(question.canAnswer ? [answer, submit, feedback] : []),
-    );
-  }
   const wait = workflow.recoveryWait;
   if (wait) {
     const { condition, deadlineMs } = wait.stop;
@@ -5770,6 +5768,19 @@ function checkApprovalControls(
           ];
     const atBudgetLimit =
       hold === "task-budget" || hold === "stage-retry-limit";
+    if (workflow.question?.pending && hold === "credential-leak")
+      return group(
+        "section",
+        "card stack",
+        ...message,
+        textElement(
+          "p",
+          "機密情報が入った原因を解消してから再開してください。Executor は新しい会話で始めます。",
+          "meta",
+        ),
+        ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+        ...resumeControls("再開"),
+      );
     if (!atBudgetLimit && hold !== "recovery-deadline-passed")
       return displayWait
         ? group("section", "card stack", ...message, taskWaitFacts(displayWait))

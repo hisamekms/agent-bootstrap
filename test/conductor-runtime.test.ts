@@ -2911,6 +2911,7 @@ for (const [question, reason] of [
   [{ ...routineQuestion, kind: "host-check" }, "host-check"],
   [{ ...routineQuestion, kind: "secrets" }, "secrets"],
   ["scan-incomplete", "scan-incomplete"],
+  ["invalid-question", "invalid-question"],
 ] as const satisfies readonly (readonly [CapturedQuestion, string])[]) {
   test(`Executor question goes directly to the Operator for ${reason}`, async () => {
     using f = fixture({
@@ -2982,6 +2983,14 @@ test("human answer survives reopening the store and resumes only the pending Exe
   assert.deepEqual(await taskQuestionAction(store, input, "automation"), {
     error: { code: "approval-forbidden" },
   });
+  assert.deepEqual(
+    await taskQuestionAction(store, input, "operator-ui", async () => {
+      throw new Error("fixture scanner unavailable");
+    }),
+    { error: { code: "scan-incomplete" } },
+  );
+  assert.equal(store.v2TaskOperatorView(f.taskId)?.question?.canAnswer, true);
+  assert.equal(store.getGoalNote(f.goalId)?.sections.qa.length, 0);
   assert.throws(
     () => store.resumeV2Task(f.taskId, prior.revision, "cli"),
     /invalid-transition/,
@@ -3151,23 +3160,110 @@ test("a pending Operator answer does not prevent another Task from running", asy
   assert.equal(f.stage().holdReason, "executor-question");
 });
 
-test("Planner elapsed time counts against the Task recovery budget", async () => {
-  let time = Date.parse(at);
+test("a screened Planner answer is recorded while the Conductor drains", async () => {
+  const text = "Use the base order.";
+  const scanned: unknown[] = [];
   using f = fixture({
     questions: [routineQuestion],
-    recovery: { recoveryBudget: { maxAttempts: 24, maxElapsedMs: 1000 } },
-    clock: () => time,
+    scan: async (...sources) => {
+      scanned.push(...sources);
+    },
     plannerQuestion: async () => {
-      time += 1100;
-      return { kind: "answer", text: "Use the base order." };
+      f.stopScheduling();
+      return { kind: "answer", text };
     },
   });
   const conductor = f.conductor();
   for (let index = 0; index < 3; index++) await conductor.tick();
-  assert.equal(f.stage().holdReason, "task-budget");
-  assert.equal(f.store.getGoalNote(f.goalId)?.sections.qa.length, 0);
-  assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage, {
-    attempts: 1,
-    elapsedMs: 1100,
+  assert.ok(scanned.includes(text));
+  assert.equal(f.slotHeld(), false);
+  assert.equal(
+    f.store.getGoalNote(f.goalId)?.sections.qa.at(-1)?.response?.text,
+    text,
+  );
+  assert.equal(
+    f.store.v2TaskOperatorView(f.taskId)?.question?.writer,
+    "planner",
+  );
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+  f.resumeScheduling();
+  using restarted = openTestStore(f.filename);
+  await f.conductor(restarted.store).tick();
+  assert.equal(restarted.store.v2Task(f.taskId)?.stage, "check");
+});
+
+for (const action of ["resume", "answer"] as const) {
+  test(`Operator can ${action} when a Planner turn exhausts the Task recovery budget`, async () => {
+    let time = Date.parse(at);
+    using f = fixture({
+      questions: [routineQuestion],
+      recovery: { recoveryBudget: { maxAttempts: 24, maxElapsedMs: 1000 } },
+      clock: () => time,
+      plannerQuestion: async () => {
+        time += 1100;
+        return { kind: "answer", text: "Use the base order." };
+      },
+    });
+    const conductor = f.conductor();
+    for (let index = 0; index < 3; index++) await conductor.tick();
+    assert.equal(f.stage().holdReason, "task-budget");
+    assert.equal(f.store.getGoalNote(f.goalId)?.sections.qa.length, 0);
+    assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage, {
+      attempts: 1,
+      elapsedMs: 1100,
+    });
+    const view = f.store.v2TaskOperatorView(f.taskId)!;
+    if (action === "resume") {
+      f.store.resumeV2Task(f.taskId, view.revision, "cli");
+      await conductor.tick();
+      const resumed = f.store.v2TaskOperatorView(f.taskId)!;
+      assert.equal(resumed.holdReason, "executor-question");
+      assert.equal(resumed.question?.reason, "planner-task-budget");
+      assert.deepEqual(resumed.recoveryUsage, { attempts: 0, elapsedMs: 0 });
+    } else {
+      assert.ok(
+        "result" in
+          (await taskQuestionAction(
+            f.store,
+            {
+              id: f.taskId,
+              revision: view.revision,
+              questionId: view.question!.id,
+              text: "Use the displayed order.",
+            },
+            "cli",
+          )),
+      );
+      const resumed = f.store.v2TaskOperatorView(f.taskId)!;
+      assert.equal(resumed.holdReason, null);
+      assert.equal(resumed.question?.writer, "human");
+      assert.deepEqual(resumed.recoveryUsage, view.recoveryUsage);
+    }
+    assert.equal(f.calls.filter((call) => call === "ask-planner").length, 1);
   });
+}
+
+test("question history keeps the latest escalation after duplicate answer events", async () => {
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => ({
+      kind: "escalate",
+      text: "Ask the Operator.",
+    }),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  const id = f.store.v2TaskOperatorView(f.taskId)!.question!.id;
+  f.store.workflowWrite((_db, audit) => {
+    for (const text of ["First", "Second", "Latest"])
+      audit.append("task.question-answered", "task", f.taskId, {
+        id,
+        text,
+        writer: "human",
+      });
+  });
+  const question = f.store.v2TaskOperatorView(f.taskId)?.question;
+  assert.equal(question?.response, "Latest");
+  assert.equal(question?.escalation, "Ask the Operator.");
+  assert.equal(question?.reason, "planner-escalated");
 });

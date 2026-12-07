@@ -2694,7 +2694,6 @@ export class Conductor {
             recordV2RecoveryDuration(db, audit, state, durationMs),
           );
       }
-      if (!this.#canContinue()) return;
       if (!reason) {
         try {
           const sources = strictSources(raw);

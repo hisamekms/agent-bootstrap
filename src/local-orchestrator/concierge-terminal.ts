@@ -168,6 +168,7 @@ export function createConciergeTerminalHub({
   let dormantInput: { owner: TerminalClient; bytes: Buffer } | undefined;
   let exited = false;
   let restarting = false;
+  let idling = false;
   let stopped = false;
   let lastInputAt = now();
   let lastOutputAt = lastInputAt;
@@ -278,6 +279,7 @@ export function createConciergeTerminalHub({
     },
     prepareOnDemand() {
       stopped = false;
+      idling = false;
       filter = createTerminalFilter();
       startupBytes = 0;
       screen.reset();
@@ -289,6 +291,12 @@ export function createConciergeTerminalHub({
     },
     disableOnDemand() {
       onDemand = undefined;
+    },
+    beginIdleShutdown() {
+      idling = true;
+    },
+    get hasOnDemandInput() {
+      return dormantInput !== undefined && dormantInput.owner === owner;
     },
     beginRecycle() {
       stopped = false;
@@ -304,12 +312,13 @@ export function createConciergeTerminalHub({
       restarting = false;
       notice("recycle-finished");
     },
-    stopSession() {
+    stopSession(preserveOnDemandInput = false) {
       attached = undefined;
       restarting = false;
+      idling = false;
       if (stopped) return;
       stopped = true;
-      dormantInput = undefined;
+      if (!preserveOnDemandInput) dormantInput = undefined;
       notice(onDemand ? "concierge-idle" : "concierge-stopped");
     },
     get screenUntrustedReason() {
@@ -443,7 +452,7 @@ export function createConciergeTerminalHub({
         ? "terminal-exited"
         : restarting
           ? "terminal-restarting"
-          : attached
+          : attached && !idling
             ? "ready"
             : onDemand
               ? "terminal-idle"
@@ -522,7 +531,7 @@ export function createConciergeTerminalHub({
           dormantInput?.owner === owner ? dormantInput.bytes : Buffer.alloc(0);
         if (queued.byteLength + input.byteLength > 16 * 1024)
           throw new Error("Concierge startup input limit exceeded");
-        if (!queued.length) onDemand?.();
+        if (!idling && (stopped || !queued.length)) onDemand?.();
         dormantInput = { owner, bytes: Buffer.concat([queued, input]) };
         return;
       }

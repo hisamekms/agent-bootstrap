@@ -1,6 +1,7 @@
 import { plannerWorkSessionId, WorkSessionStore } from "../work-session.ts";
 import {
   answerExecutorQuestion,
+  escalateQuestion,
   executorQuestion,
 } from "./executor-question.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
@@ -3050,15 +3051,24 @@ export class OrchestratorStore {
       current.holdReason === "stage-retry-limit"
     )
       resetV2RecoveryBudget(db, audit, taskId, current.holdReason);
-    if (
-      current.holdReason === "task-budget" &&
-      executorQuestion(db, current)?.pending
-    )
-      return transitionV2Task(db, audit, taskId, revision, {
-        stage,
-        reason: "operator-resume",
-        holdReason: null,
-      });
+    if (current.holdReason === "task-budget") {
+      const question = executorQuestion(db, current);
+      if (question?.pending) {
+        if (question.started)
+          return escalateQuestion(
+            db,
+            audit,
+            current,
+            question.id,
+            "planner-task-budget",
+          );
+        return transitionV2Task(db, audit, taskId, revision, {
+          stage,
+          reason: "operator-resume",
+          holdReason: null,
+        });
+      }
+    }
     const resetSession =
       stage === "implement" &&
       (current.holdReason === "credential-leak" ||

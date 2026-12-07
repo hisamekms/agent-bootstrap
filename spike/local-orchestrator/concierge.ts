@@ -549,6 +549,7 @@ async function launchConcierge(
   let wakeConductor: (() => void) | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
   const sessionIds: string[] = [];
+  let schedulerSessionId: string | undefined;
   async function exportSessionAudit(ids: readonly string[]) {
     if (!sessionIds.length || !observed || !store) return;
     let exported = false;
@@ -1019,7 +1020,8 @@ async function launchConcierge(
           onSession: (id) => {
             sessionIds.push(id);
             sessionOptions.onSession?.(id);
-            console.log(`Concierge session ${id}`);
+            if (sessionOptions.schedulerOnly) schedulerSessionId = id;
+            else console.log(`Concierge session ${id}`);
           },
         },
       );
@@ -1139,7 +1141,9 @@ async function launchConcierge(
     ]);
     try {
       // The final flush can include additional host shutdown evidence.
-      await exportSessionAudit(workplace ? [] : sessionIds);
+      await exportSessionAudit(
+        schedulerSessionId ? [schedulerSessionId] : workplace ? [] : sessionIds,
+      );
     } finally {
       try {
         store?.close();

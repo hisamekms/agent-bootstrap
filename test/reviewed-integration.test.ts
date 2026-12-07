@@ -13,8 +13,13 @@ import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
   ReviewedIntegration,
+  WorkerCheckpointSaved,
   WorkerNoChangesError,
 } from "../src/reviewed-integration.ts";
+import {
+  parseExecutorQuestion,
+  QUESTION_MAX_BYTES,
+} from "../src/local-orchestrator/question-schema.ts";
 import {
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
@@ -969,3 +974,105 @@ test("checkpoint inspection screens changed files with the built-in scanner", as
     code: "credential-leak",
   });
 });
+
+test("Executor question schema accepts an envelope exactly at the UTF-8 limit", () => {
+  const question = {
+    kind: "routine",
+    target: "表示順",
+    evidence: "現状は昇順です。",
+    text: "質問".repeat(300),
+  };
+  const bytes = Buffer.byteLength(JSON.stringify({ question }));
+  question.text += "x".repeat(QUESTION_MAX_BYTES - bytes);
+  assert.deepEqual(parseExecutorQuestion(question), question);
+  assert.equal(
+    parseExecutorQuestion({ ...question, text: question.text + "字" }),
+    undefined,
+  );
+});
+
+for (const [variant, reason] of [
+  ["mixed", "invalid-question"],
+  ["mixed-incomplete", "scan-incomplete"],
+  ["oversized", "invalid-question"],
+] as const) {
+  test(`question checkpoint handles ${variant} without saving a progress note`, async (t) => {
+    const { git, journal, plan, host } = await fixture(t);
+    const question = {
+      kind: "routine",
+      target: "表示順",
+      evidence: "現状は昇順です。",
+      text:
+        variant === "oversized" ? "質問".repeat(350) : "表示順はどうしますか？",
+    };
+    const payload =
+      variant === "oversized"
+        ? { question }
+        : {
+            question,
+            verified: "verified",
+            remaining: "remaining",
+            next: "next",
+          };
+    const data = Buffer.from(JSON.stringify(payload));
+    if (variant === "oversized") {
+      assert.ok(data.byteLength > QUESTION_MAX_BYTES);
+      assert.ok(question.text.length < 1024);
+      assert.equal(parseExecutorQuestion(question), undefined);
+    }
+    const tree = writeWorkspaceTar([
+      {
+        path: EXECUTOR_PROGRESS_PATH,
+        type: "file",
+        mode: 0o644,
+        linkname: "",
+        data,
+      },
+    ]);
+    let saved = false;
+    let secretScreened = false;
+    const integration = new ReviewedIntegration(
+      git,
+      {
+        runReviewer: host.runReviewer.bind(host),
+        runVerification: host.runVerification.bind(host),
+        async runWorker(_plan, id, _context, options) {
+          await options!.inspectWorkerTree!(tree, async (...sources) => {
+            assert.ok(sources.includes(question.text));
+            secretScreened = true;
+          });
+          return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
+        },
+      },
+      journal,
+      {
+        worker: plan.worker,
+        reviewer: plan.reviewer,
+        allowUnverified: true,
+        tree: {},
+        async scanCandidate(...sources) {
+          if (variant === "mixed-incomplete" && sources.includes(question.text))
+            throw new Error("fixture scanner unavailable");
+        },
+        executorCheckpoint: {
+          previous: () => undefined,
+          authorize(note, bytes, isQuestion) {
+            assert.equal(note, undefined);
+            assert.equal(bytes, data.byteLength);
+            assert.equal(isQuestion, true);
+          },
+          save(_commit, note, captured) {
+            assert.equal(note, undefined);
+            assert.equal(captured, reason);
+            saved = true;
+          },
+          withhold: () =>
+            assert.fail("Should classify the question checkpoint"),
+        },
+      },
+    );
+    await assert.rejects(integration.prepareCandidate(), WorkerCheckpointSaved);
+    assert.ok(secretScreened);
+    assert.ok(saved);
+  });
+}

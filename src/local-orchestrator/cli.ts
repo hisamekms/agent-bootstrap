@@ -835,7 +835,13 @@ async function execute(
         "cli",
         scan,
       );
-      if ("error" in reply) return refuse(io, reply.error.code);
+      if ("error" in reply)
+        return refuse(
+          io,
+          reply.error.code === "scan-incomplete"
+            ? "scan-incomplete: Credential screening did not complete. The answer was not saved."
+            : reply.error.code,
+        );
       await writeCheckedJson(reply.result);
       return 0;
     }

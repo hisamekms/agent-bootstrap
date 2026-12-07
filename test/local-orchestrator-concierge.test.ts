@@ -1746,6 +1746,7 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
             status: "failed",
             failureCode: "interrupted",
           });
+          assert.ok(options.requester);
           requester = options.requester;
           return {
             async close() {
@@ -2123,6 +2124,7 @@ test("Concierge refuses further Planner work after a failed execution audit writ
                 brief: "plan",
                 sessionId: api.sessionId,
               } as const;
+              assert.ok(api.requester);
               const first = await api.requester.requestPlanner(input);
               await failed.promise;
               await new Promise<void>((resolve) => setImmediate(resolve));
@@ -3537,6 +3539,7 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
     const stop = new AbortController();
     const started = Promise.withResolvers<void>();
     const launch = { repoRoot, target, model, workplaceSignal: stop.signal };
+    let schedulerSessionId: string | undefined;
     const scheduler = {
       ...launch,
       schedulerOnly: true,
@@ -3544,6 +3547,9 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
     } as const;
     const running = startConcierge(deps, {
       ...scheduler,
+      onSession: (id) => {
+        schedulerSessionId = id;
+      },
       registerConductorWake: (wake) => {
         if (wake) started.resolve();
       },
@@ -3555,6 +3561,7 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
       ]);
       const [schedulerId] = store.reconciliationPreview().sessions;
       assert.ok(schedulerId);
+      assert.equal(schedulerSessionId, schedulerId);
       await assert.rejects(
         startConcierge({ ...deps, store: other }, scheduler),
         {
@@ -3567,7 +3574,8 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
           ...deps,
           store: other,
           onSessionStarted: noHostCall,
-          async listen() {
+          async listen({ requester }) {
+            assert.equal(requester, undefined);
             return { async close() {} };
           },
           host: {
@@ -3612,5 +3620,10 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
       }
     }
     assert.deepEqual(store.reconciliationPreview().sessions, []);
+    assert.ok(
+      store
+        .listEvents({ subjectId: schedulerSessionId, limit: 20 })
+        .some(({ kind }) => kind === "session.ended"),
+    );
   });
 });

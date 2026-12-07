@@ -227,6 +227,22 @@ async function queuePlanner(client: HostClient) {
   return data.executionId as string;
 }
 
+test("Concierge with no Planner requester hides and refuses request_planner", async (t) => {
+  const f = hostFixture(t);
+  const client = f.connectInMemory({ requester: undefined });
+  const { result } = await client.request("tools/list");
+  const names = result.tools.map(({ name }: { name: string }) => name);
+  assert.ok(names.includes("get_goal"));
+  assert.ok(!names.includes("request_planner"));
+  const { isError, data } = await client.call("request_planner", {
+    mode: "goal-design",
+    brief: "Plan",
+  });
+  assert.equal(isError, true);
+  assert.equal(data.code, "tool-failed");
+  assert.deepEqual(f.plannerCalls, []);
+});
+
 function waitRequest(id: string, timeoutSeconds?: number, requestId = 100) {
   return wire("tools/call", requestId, {
     name: "wait_execution",

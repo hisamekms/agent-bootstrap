@@ -1015,6 +1015,8 @@ target, when it began, the last progress point and the next automatic
 event. An answer is recorded with its provenance and delivered as Goal note
 data to the same Executor WorkSession. Use the dedicated approval and
 host-check controls for those grants. Keep credentials out of the answer.
+Answering during a `task-budget` hold resumes the Executor with its current
+recovery budget usage. The separate Resume action resets that usage.
 Projects whose Executor configuration disables WorkSession cannot use
 Executor questions.
 

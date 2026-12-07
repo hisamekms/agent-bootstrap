@@ -23,6 +23,7 @@ type QuestionReason =
   | "planner-escalated"
   | "planner-context-changed"
   | "planner-interrupted"
+  | "planner-task-budget"
   | Exclude<ExecutorQuestion["kind"], "routine">;
 
 type QuestionRecord = {
@@ -100,10 +101,12 @@ export function executorQuestion(db: Connection, state: V2Task) {
   const record = JSON.parse(asked.data) as QuestionRecord & { reask: boolean };
   const events = db
     .query<QuestionEvent>(
-      `SELECT kind, at, data FROM events WHERE subject_kind = 'task'
-      AND subject_id = ? AND kind IN ('task.question-planner-started',
-        'task.question-escalated', 'task.question-answered')
-      AND json_extract(data, '$.id') = ? ORDER BY rowid DESC LIMIT 3`,
+      `SELECT kind, at, data FROM events WHERE rowid IN (
+        SELECT max(rowid) FROM events WHERE subject_kind = 'task'
+        AND subject_id = ? AND kind IN ('task.question-planner-started',
+          'task.question-escalated', 'task.question-answered')
+        AND json_extract(data, '$.id') = ? GROUP BY kind
+      ) ORDER BY rowid DESC`,
     )
     .all(state.taskId, record.id);
   const [event] = events;

@@ -149,7 +149,7 @@ export interface HostApiOptions {
   readonly monitor?: Pick<ConciergeEventChannel, "acknowledge" | "delivered">;
   readonly socketPath: string;
   readonly sessionId: string;
-  readonly requester: ExecutionRequester;
+  readonly requester?: ExecutionRequester | undefined;
   readonly research?: Pick<ResearchService, "research">;
   readonly secretFile?: {
     readonly delivery: () => ActiveSecretDelivery | undefined;
@@ -732,12 +732,13 @@ function recoveryEnabled(store: OrchestratorStore) {
     return false;
   }
 }
-const toolList = ({ store, secretFile }: HostApiOptions) => {
+const toolList = ({ store, secretFile, requester }: HostApiOptions) => {
   const recovery = recoveryEnabled(store);
   return [
     ...Object.entries(tools).filter(
       ([name]) =>
-        name !== "research" || !secretFile || secretFile.research === true,
+        (name !== "request_planner" || requester !== undefined) &&
+        (name !== "research" || !secretFile || secretFile.research === true),
     ),
     ...(recovery ? Object.entries(actionTools) : []),
   ].map(([name, [description, inputSchema]]) => ({
@@ -1511,6 +1512,8 @@ function prepareTool(
       if (typeof brief !== "string" || brief.length > briefLimit)
         throw new ContractError();
       return async () => {
+        if (!requester)
+          throw new OrchestratorStoreError("concierge-actions-disabled");
         const registered =
           goal.goalId === undefined ? undefined : store.getGoal(goal.goalId);
         if (goal.goalId !== undefined && !registered) return null;

@@ -1258,6 +1258,7 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
   const stop = new AbortController();
   const writes: string[] = [];
   const sessions: ConciergeSessionOptions[] = [];
+  const firstShutdown = Promise.withResolvers<void>();
   const terminal = createConciergeTerminalHub({
     managed: true,
     now: clock.now,
@@ -1282,7 +1283,11 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
         () => {
           session.onTerminalEnded();
           finished.resolve({ exitCode: null });
-          end.resolve({ outcome: "cancelled", exitCode: null });
+          const cleaned =
+            sessions.length === 1 ? firstShutdown.promise : Promise.resolve();
+          void cleaned.then(() =>
+            end.resolve({ outcome: "cancelled", exitCode: null }),
+          );
         },
         { once: true },
       );
@@ -1313,14 +1318,18 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
   assert.ok(!sessions[0]?.signal.aborted);
   clock.advance(minute / 2);
   assert.equal(sessions[0]?.signal.reason, CONCIERGE_RECYCLE_ABORT);
-  await controller.close();
   assert.equal(terminal.status, "terminal-idle");
+  terminal.write(Buffer.from("Continue with "));
+  await setImmediate();
+  terminal.write(Buffer.from("the same Goal\r"));
+  assert.deepEqual(writes, ["Help shape this Goal\r"]);
+  assert.equal(sessions.length, 1);
   assert.ok(
     f.store
       .listEvents({ limit: 10 })
       .some(({ kind }) => kind === "concierge.on-demand-idle"),
   );
-  terminal.write(Buffer.from("Continue with the same Goal\r"));
+  firstShutdown.resolve();
   await setImmediate();
   assert.equal(sessions[1]?.resume, true);
   assert.equal(writes.at(-1), "Continue with the same Goal\r");
