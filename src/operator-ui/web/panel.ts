@@ -5636,35 +5636,22 @@ export function checkApprovalControls(
   const workflow = task.workflow;
   const question = workflow?.question;
   const controls = taskWorkflowControls(task, channel, refresh);
-  if (!workflow || !question?.pending || !question.canAnswer) return controls;
-  const answer = document.createElement("textarea");
-  answer.setAttribute("aria-label", "Executor への回答");
-  answer.maxLength = 2048;
-  const feedback = textElement("p", "", "meta");
-  feedback.setAttribute("role", "status");
-  const submit = action("回答して再開", `answer-question:${task.id}`, () => {
-    submit.disabled = true;
-    void channel
-      .request("task.answerQuestion", {
-        id: task.id,
-        revision: workflow.revision,
-        questionId: question.id,
-        text: answer.value,
-      })
-      .then(refresh, (error: unknown) => {
-        feedback.textContent =
-          error instanceof Error && error.message === "scan-incomplete"
-            ? "機密情報の検査が未完了のため、回答を保存できませんでした。"
-            : error instanceof Error
-              ? error.message
-              : "回答を保存できませんでした";
-        submit.disabled = false;
-      });
-  });
+  if (!workflow || !question) return controls;
+  let status = "終了";
+  if (question.response !== null) status = "回答済み";
+  else if (question.pending) {
+    if (question.canAnswer) status = "Operator の回答待ち";
+    else if (workflow.wait?.nextAutomatic === "planner-result")
+      status = "Planner が回答を作成中";
+    else if (workflow.wait?.waitingFor === "planner")
+      status = "Planner の起動待ち";
+    else status = "保留中";
+  }
   const card = group(
     "section",
     "card stack",
     sectionTitle("Executor の質問"),
+    facts([["状態", status]]),
     textElement(
       "pre",
       escapeTerminalControls(question.text ?? "質問の本文は利用できません。"),
@@ -5682,10 +5669,48 @@ export function checkApprovalControls(
         ]
       : []),
     ...(question.reason ? [facts([["理由", question.reason]])] : []),
-    answer,
-    submit,
-    feedback,
+    ...(question.response !== null
+      ? [
+          textElement(
+            "p",
+            question.writer === "human"
+              ? "Operator の回答"
+              : question.writer === "planner"
+                ? "Planner の回答"
+                : "回答",
+            "meta",
+          ),
+          textElement("pre", escapeTerminalControls(question.response)),
+        ]
+      : []),
   );
+  if (question.pending && question.canAnswer) {
+    const answer = document.createElement("textarea");
+    answer.setAttribute("aria-label", "Executor への回答");
+    answer.maxLength = 2048;
+    const feedback = textElement("p", "", "meta");
+    feedback.setAttribute("role", "status");
+    const submit = action("回答して再開", `answer-question:${task.id}`, () => {
+      submit.disabled = true;
+      void channel
+        .request("task.answerQuestion", {
+          id: task.id,
+          revision: workflow.revision,
+          questionId: question.id,
+          text: answer.value,
+        })
+        .then(refresh, (error: unknown) => {
+          feedback.textContent =
+            error instanceof Error && error.message === "scan-incomplete"
+              ? "機密情報の検査が未完了のため、回答を保存できませんでした。"
+              : error instanceof Error
+                ? error.message
+                : "回答を保存できませんでした";
+          submit.disabled = false;
+        });
+    });
+    card.append(answer, submit, feedback);
+  }
 
   return controls ? group("div", "stack", card, controls) : card;
 }

@@ -3192,6 +3192,29 @@ test("a screened Planner answer is recorded while the Conductor drains", async (
   assert.equal(restarted.store.v2Task(f.taskId)?.stage, "check");
 });
 
+test("Planner elapsed time counts against the Task recovery budget", async () => {
+  let time = Date.parse(at);
+  const turnDurationMs = 1100;
+  using f = fixture({
+    questions: [routineQuestion],
+    recovery: { recoveryBudget: { maxAttempts: 24, maxElapsedMs: 2000 } },
+    clock: () => time,
+    plannerQuestion: async () => {
+      time += turnDurationMs;
+      return { kind: "answer", text: "Use the base order." };
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const before =
+    f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage?.elapsedMs ?? 0;
+  await conductor.tick();
+  const after = f.store.v2TaskOperatorView(f.taskId);
+  assert.equal(after?.question?.writer, "planner");
+  assert.equal(after?.recoveryUsage?.elapsedMs, before + turnDurationMs);
+});
+
 for (const action of ["resume", "answer"] as const) {
   test(`Operator can ${action} when a Planner turn exhausts the Task recovery budget`, async () => {
     let time = Date.parse(at);

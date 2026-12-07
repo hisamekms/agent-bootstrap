@@ -6599,8 +6599,126 @@ test("Workplace shows the pending question alongside budget controls and handles
       ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
     ),
   );
-  assert.doesNotMatch(leak.textContent, /Which order/);
+  assert.match(leak.textContent, /Which order/);
+  assert.equal(
+    leak.find(({ tag }) => tag === "textarea"),
+    undefined,
+  );
+  assert.equal(
+    leak.find(
+      ({ dataset }) => dataset.focusKey === `answer-question:${task.id}`,
+    ),
+    undefined,
+  );
 });
+
+for (const state of [
+  {
+    name: "Planner working",
+    holdReason: null,
+    waitingFor: "planner",
+    nextAutomatic: "planner-result",
+    question: {},
+    summary: ["Planner が回答を作成中", "Planner の結果を受け取る"],
+    answerable: false,
+  },
+  {
+    name: "escalated",
+    holdReason: "executor-question",
+    waitingFor: "operator-answer",
+    nextAutomatic: null,
+    question: {
+      canAnswer: true,
+      escalation: "The choice changes the specification.",
+      reason: "planner-escalated",
+    },
+    summary: [
+      "Operator の回答待ち",
+      "The choice changes the specification.",
+      "planner-escalated",
+    ],
+    answerable: true,
+  },
+  {
+    name: "answered by Planner",
+    holdReason: null,
+    waitingFor: null,
+    nextAutomatic: null,
+    question: {
+      pending: false,
+      response: "Use the base order.",
+      writer: "planner",
+    },
+    summary: ["回答済み", "Planner の回答", "Use the base order."],
+    answerable: false,
+  },
+] as const) {
+  test(`Workplace shows the Executor question summary when ${state.name}`, (t) => {
+    decisionDocument(t);
+    const methods = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const task = methods["task.get"]({ id: "task-G1-8" });
+    const at = "2026-12-06T00:00:00.000Z";
+    const panel = checkApprovalControls(
+      {
+        ...task,
+        workflow: {
+          ...task.workflow!,
+          stage: "implement",
+          holdReason: state.holdReason,
+          ...(state.waitingFor && {
+            wait: {
+              waitingFor: state.waitingFor,
+              nextAutomatic: state.nextAutomatic,
+              since: at,
+              lastProgressAt: at,
+            },
+          }),
+          question: {
+            id: "question-1",
+            text: "Which order?",
+            evidence: "The base uses ascending order.",
+            escalation: null,
+            reason: null,
+            response: null,
+            writer: null,
+            pending: true,
+            canAnswer: false,
+            ...state.question,
+          },
+        },
+      },
+      { request: async () => assert.fail("Unexpected request") },
+      () => {},
+    ) as unknown as TestElement;
+    for (const expected of [
+      "Which order?",
+      "The base uses ascending order.",
+      ...state.summary,
+    ]) {
+      assert.ok(panel.visibleText.includes(expected), expected);
+    }
+    if (state.waitingFor) {
+      assert.match(panel.visibleText, /待機開始/);
+      assert.match(panel.visibleText, /最後に進んだ時点/);
+      assert.match(panel.visibleText, /次に自動で起きること/);
+    }
+    assert.equal(
+      Boolean(panel.find(({ tag }) => tag === "textarea")),
+      state.answerable,
+    );
+    assert.equal(
+      Boolean(
+        panel.find(
+          ({ dataset }) => dataset.focusKey === `answer-question:${task.id}`,
+        ),
+      ),
+      state.answerable,
+    );
+  });
+}
 
 test("Workplace escapes Check definition diff controls and displays evidence limits after an answered question", async (t) => {
   const { elements, click } = hostDocument(t);
@@ -6640,8 +6758,8 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
               id: "answered-question",
               text: "Which order?",
               evidence: null,
-              escalation: null,
-              reason: null,
+              escalation: "Ask the Operator.",
+              reason: "planner-escalated",
               response: "Ascending.",
               writer: "human",
               pending: false,
@@ -6685,7 +6803,21 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
   await settle();
 
   const situation = openWorkFold(goals, `task-record:${id}`);
-  assert.doesNotMatch(situation.visibleText, /Which order/);
+  assert.match(situation.visibleText, /Which order/);
+  assert.match(situation.visibleText, /回答済み/);
+  assert.match(situation.visibleText, /Operator の回答/);
+  assert.match(situation.visibleText, /Ascending\./);
+  assert.match(situation.visibleText, /Ask the Operator\./);
+  assert.equal(
+    situation.find(({ tag }) => tag === "textarea"),
+    undefined,
+  );
+  assert.equal(
+    situation.find(
+      ({ dataset }) => dataset.focusKey === `answer-question:${id}`,
+    ),
+    undefined,
+  );
   assert.match(situation.visibleText, /検査の変更を承認/);
   assert.match(situation.visibleText, /before\\u202e/);
   assert.match(situation.visibleText, /after\\u2066/);
