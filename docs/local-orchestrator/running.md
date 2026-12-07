@@ -1045,6 +1045,32 @@ recovery budget usage. The separate Resume action resets that usage.
 Projects whose Executor configuration disables WorkSession cannot use
 Executor questions.
 
+## Read an Investigator diagnosis in Workflow v2
+
+On a diagnosable hold, the Conductor starts a read-only Investigator when a
+VM slot becomes available. Task details show when diagnosis is running and,
+when available, the classification, evidence, recommendation, and
+Conductor's routing decision. The Investigator receives screened excerpts
+from the Task trace, CheckRuns, guest output, and the Executor's Goal note slice.
+
+The Conductor can return feedback to the Executor's WorkSession, retry the
+stage once within budget, or ask the Goal's Planner for an in-scope replacement.
+A human-registered Task and a withdrawal that would end its Goal stay with
+the Operator. Replanning can replace at most two consecutive Tasks per Goal.
+A merge resets the count. A replacement with the same classification or a later
+hold with the same stage, target, and evidence goes to the Operator.
+
+When a round-trip, Collision, or replan limit requires an Operator, Workplace
+shows the hold and guidance immediately. A diagnosis can appear later when a
+VM is available and the Task has recovery budget left. Auth failures, usage
+limits, credential hits, and path violations skip diagnosis.
+
+The Investigator uses the base Claude harness through the existing
+model-provider route in a one-shot VM with read-only inputs. It cannot use
+a Planner's private mount, actor-specific egress grants, or role secret-file
+grant. If the harness depends on those grants for authentication, diagnosis
+fails and the Operator receives the hold.
+
 ## Diagnose and retry a failed Task
 
 Workflow v2 retries a stage when the trusted host's `network_events` show

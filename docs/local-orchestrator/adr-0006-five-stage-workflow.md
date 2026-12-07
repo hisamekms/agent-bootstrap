@@ -1,6 +1,6 @@
 # ADR 0006: 作業を 5 つの段階で進め、1 Task を 1 PR にする
 
-- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 6 の段階再試行・総予算は実装済み。
+- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 5c の Investigator・診断による回復、PR 6 の段階再試行・総予算は実装済み。
   host 全体の障害と利用上限の時刻を受け取る `observeHostRecovery` は、本番では未接続。
   本番の接続は `feat/vm-hook-split` の後に `concierge.ts` の担当で行う。
 - Date: 2026-12-06
@@ -580,8 +580,10 @@ Conductor は host にある決定的な状態機械である。LLM を使わな
   「許す、記録する」に当たり、人のゲートは足さない。ハードストップの一覧は変えない。
 - ケースごとの対応は
   [うまく行かない時のケース別リカバリー](v2-actors-and-recovery.md#うまく行かない時のケース別リカバリー)に
-  書く。PR 5c で入れる。PR 5c が入るまでは、保留は Workplace の案内を添えてそのまま
-  Operator に回す。
+  書く。PR 5c で、診断、ルールによる振り分け、計画し直し、Workplace の表示を実装した。
+  Investigator による段階のやり直しは同じ Task の段階ごとに 1 回とし、D9 とは別に数える。
+  すでに人に回した上限で診断を添えるときも、Task の総予算に余裕があることを確かめる。
+  Investigator の実行中に再起動した場合は、記録済みの試行を再送せず Operator に回す。
 
 ### D16. VM の枠を複数にする
 
@@ -940,7 +942,7 @@ v2 で流す。それができるように、後の PR が入るまでは既存�
   前にブランチが最新であることを求める」を有効にすることを勧める。
 - PR 5a で Goal 承認、Task の終了、承認待ちの Task 提案の判断、人による Goal ノートの編集を
   計画の起点にした。Planner の答えはノートの版と起点のイベント ID に結び付ける。
-  Pacing の適用と Investigator による計画し直しは PR 5c〜5d で扱う。
+  Investigator による計画し直しは PR 5c で実装した。Pacing の適用は PR 5d で扱う。
 - PR 5b で質問を出した Executor は WorkSession と途中の作業を保存して枠を返す。
   定型の質問だけを読み取り専用 Planner に 1 回渡す。段階、対象の正規化した文字列、
   証拠文から host が作ったダイジェストを比較し、聞き直しの試行を Task の総予算に記録する。
@@ -1013,8 +1015,6 @@ egress、監査、認証情報のプレースホルダーの分離を対象に�
   値は使ってみてから見直す。
 - **host 全体の一時停止を Operator に知らせるまでの時間。** 値は決めていない（D9）。
   案は 30 分である。
-- **Investigator の `retry-stage` の上限。** 回数と、D9 のやり直しとの数え分け（D15）。
-  PR 5c で決める。どちらも Task の総予算の内側で数える（D19）。
 - **同じ質問の見分け方。** D11 の「同じ質問の 2 回目」を Conductor がどう判定するか。
   PR 5b では段階と正規化した対象を結び付け、証拠文の正規化後のダイジェストを比較する。
   質問本文だけの言い換えでは別の質問にならない。

@@ -10,6 +10,12 @@
   drafting, state explanations and Workplace hand-offs. Workflow v2 ignores
   `concierge.actions` with a startup notice and does not apply recovery
   grants recorded by earlier v1 sessions.
+- Workflow v2 diagnoses eligible Task holds with a one-shot Investigator.
+  Workplace shows the evidence and the Conductor's decision. Recovery can
+  resume the Executor's WorkSession with feedback, retry the held stage,
+  or replace a Planner-created Task within the Goal. Operator guidance appears
+  before a follow-up diagnosis on limit holds.
+
 - Workflow v2 Executors can checkpoint and ask a question with a single VM
   slot. The Goal's read-only Planner answers routine questions within the
   Task recovery budget. Workplace keeps human hand-offs across restarts and

@@ -1,4 +1,5 @@
 import { plannerQuestionTransportSchema } from "./local-orchestrator/question-schema.ts";
+import { investigatorAnswerTransportSchema } from "./local-orchestrator/investigator.ts";
 import { plannerAnswerTransportSchema } from "./local-orchestrator/planner-answer.ts";
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
@@ -285,6 +286,7 @@ const roleTools = {
 export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
   "goal-turn": JSON.stringify(plannerAnswerTransportSchema),
   "executor-question": JSON.stringify(plannerQuestionTransportSchema),
+  investigator: JSON.stringify(investigatorAnswerTransportSchema),
   review: JSON.stringify({
     type: "object",
     properties: {
@@ -884,13 +886,15 @@ function buildClaudeCodeCommand(
           (schema === "goals" ||
             schema === "tasks" ||
             schema === "goal-turn" ||
-            schema === "executor-question"))
+            schema === "executor-question" ||
+            schema === "investigator"))
       ))
   )
     throw new Error("Invalid answer schema");
   const secretFile = auth.mode === "secret-file";
   const researcher = task.role === "Researcher";
-  const canResearch = !researcher && task.role !== "Coordinator";
+  const canResearch =
+    !researcher && task.role !== "Coordinator" && schema !== "investigator";
   if (research && !canResearch)
     throw new Error("Research is unavailable for this role");
   if (

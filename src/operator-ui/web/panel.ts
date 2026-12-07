@@ -5608,6 +5608,8 @@ function taskWaitFacts(
     "network-recovery": "ネットワークの復旧",
     "planner-turn": "Planner を起動",
     "planner-result": "Planner の結果を受け取る",
+    investigator: "Investigator の診断",
+    "investigator-result": "Investigator の診断結果を受け取る",
     "host-network-check": "ホストが通信の復旧を確認",
     "merge-queue-check": "マージ待ちを確認",
     publisher: "Task の PR を公開",
@@ -5628,15 +5630,105 @@ function taskWaitFacts(
   ]);
 }
 
+const investigatorOperatorHolds = new Set([
+  "investigator-human",
+  "round-trip-limit",
+  "revision-limit",
+  "collision-limit",
+  "replan-limit",
+  "task-budget",
+  "stage-retry-limit",
+]);
+
+function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
+  const { investigator, diagnosis: result } = workflow;
+  if (!investigator && !result) return;
+  const evidenceLabels = {
+    "check-run": "CheckRun",
+    trace: "Task trace",
+    log: "ログ",
+  };
+  const actionLabels = {
+    "executor-fix": "Executor に差し戻す",
+    replan: "Planner に計画し直しを依頼する",
+    "retry-stage": "段階をやり直す",
+    human: "Operator に引き継ぐ",
+    "use-resume-policy": "自動再開の条件に従う",
+  };
+  const diagnosis = result?.diagnosis;
+  const running = investigator
+    ? textElement(
+        "p",
+        investigator.attachment
+          ? "Investigator が補足の診断を実行中"
+          : "Investigator が診断中",
+      )
+    : undefined;
+  running?.setAttribute("role", "status");
+  return group(
+    "section",
+    "card stack",
+    sectionTitle("Investigator の診断"),
+    ...(running ? [running] : []),
+    ...(investigator?.attachment
+      ? [facts([["診断開始", new Date(investigator.since).toLocaleString()]])]
+      : []),
+    ...(result
+      ? [
+          facts([
+            ...(diagnosis
+              ? ([
+                  ["分類", diagnosis.class],
+                  [
+                    "勧める対応",
+                    `${actionLabels[diagnosis.recommended]} (${diagnosis.recommended})`,
+                  ],
+                ] as const)
+              : []),
+            [
+              "Conductor が決めた対応",
+              `${actionLabels[result.decision.action]} (${result.decision.action})`,
+            ],
+            ["振り分けの理由", result.decision.reason],
+          ]),
+          ...(diagnosis
+            ? [
+                textElement("p", "根拠", "meta"),
+                group(
+                  "ul",
+                  "stack",
+                  ...diagnosis.evidence.map(({ kind, ref }) =>
+                    group(
+                      "li",
+                      "stack",
+                      textElement("span", evidenceLabels[kind], "meta"),
+                      textElement("pre", escapeTerminalControls(ref)),
+                    ),
+                  ),
+                ),
+              ]
+            : [textElement("p", "診断の根拠は表示できません。", "meta")]),
+        ]
+      : []),
+  );
+}
+
 export function checkApprovalControls(
   task: TaskDetail,
   channel: OperatorRequest,
   refresh: () => void,
 ) {
   const workflow = task.workflow;
-  const question = workflow?.question;
-  const controls = taskWorkflowControls(task, channel, refresh);
-  if (!workflow || !question) return controls;
+  if (!workflow) return;
+  const { question } = workflow;
+  const controls = [
+    taskWorkflowControls(task, channel, refresh),
+    investigatorCard(workflow),
+  ].filter((node) => node !== undefined);
+  if (!question)
+    return controls.length > 1
+      ? group("div", "stack", ...controls)
+      : controls[0];
   let status = "終了";
   if (question.response !== null) status = "回答済み";
   else if (question.pending) {
@@ -5712,7 +5804,7 @@ export function checkApprovalControls(
     card.append(answer, submit, feedback);
   }
 
-  return controls ? group("div", "stack", card, controls) : card;
+  return controls.length ? group("div", "stack", card, ...controls) : card;
 }
 
 function taskWorkflowControls(
@@ -5793,6 +5885,9 @@ function taskWorkflowControls(
           ];
     const atBudgetLimit =
       hold === "task-budget" || hold === "stage-retry-limit";
+    const canResume =
+      investigatorOperatorHolds.has(hold) ||
+      hold === "recovery-deadline-passed";
     if (workflow.question?.pending && hold === "credential-leak")
       return group(
         "section",
@@ -5806,7 +5901,7 @@ function taskWorkflowControls(
         ...(displayWait ? [taskWaitFacts(displayWait)] : []),
         ...resumeControls("再開"),
       );
-    if (!atBudgetLimit && hold !== "recovery-deadline-passed")
+    if (!canResume)
       return displayWait
         ? group("section", "card stack", ...message, taskWaitFacts(displayWait))
         : message[0];
@@ -5944,13 +6039,21 @@ function taskDetail(
   // A blocked host check stops all work, but only its own Task failed.
   const ownBlock = task.hostCheckJob?.taskId === task.id;
   const ownClear = ownBlock ? hostCheckClear : undefined;
+  const diagnosing = task.workflow?.investigator?.attachment === false;
+  const hold = task.workflow?.holdReason;
+  const investigatorHandoff = investigatorOperatorHolds.has(hold ?? "");
+  const replanning = hold === "investigator-replan";
   const taskState = ownBlock
     ? "failed"
-    : taskWorkState(task, {
-        blocked: false,
-        needsDecision,
-        running: Boolean(task.runningHostCheck),
-      });
+    : diagnosing || replanning
+      ? "ai"
+      : investigatorHandoff
+        ? "yours"
+        : taskWorkState(task, {
+            blocked: false,
+            needsDecision,
+            running: Boolean(task.runningHostCheck),
+          });
   const current = ownBlock
     ? "awaiting-host-check"
     : (task.failure?.stage ?? task.stage);
@@ -6010,7 +6113,11 @@ function taskDetail(
     ? "ホスト検査中"
     : ownClear
       ? "ホスト検査で停止"
-      : taskFlowNote(task, undefined, false, needsDecision);
+      : diagnosing
+        ? "Investigator が診断中"
+        : investigatorHandoff || replanning
+          ? failureGuide(hold).summary
+          : taskFlowNote(task, undefined, false, needsDecision);
   const summary =
     taskState === "ai" || taskState === "waiting"
       ? `${note === "AI が実行中" ? "実行中" : note} · あなたは待つだけ`

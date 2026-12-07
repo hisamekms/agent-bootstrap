@@ -1,4 +1,5 @@
 import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
+import { readInvocationTrace } from "../../src/task-trace.ts";
 import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
 import {
   requireV2Publish,
@@ -907,6 +908,8 @@ async function launchConcierge(
         {
           host,
           store: apiOptions.store,
+          readInvestigatorHostTrace: (executionId) =>
+            readInvocationTrace(audit, executionId),
           research: researchForSession,
           async onSessionStarted() {
             if (standbyReady) return;

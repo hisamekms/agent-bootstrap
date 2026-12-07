@@ -79,7 +79,7 @@ test("a new database is v12 and round-trips profile, image and Verification", (t
   );
   audit.append(create(id));
   audit.close();
-  assert.equal(userVersion(filename), 12);
+  assert.equal(userVersion(filename), 13);
   const reopened = new SqliteAudit(filename, { readonly: true });
   t.after(() => reopened.close());
   const events = reopened.read(id);

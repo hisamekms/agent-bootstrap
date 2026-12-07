@@ -307,6 +307,10 @@ type WorkflowEvent =
   | "task.recovery-duration"
   | "task.recovery-budget-reset"
   | "task.stage-started"
+  | "task.investigator-started"
+  | "task.investigator-finished"
+  | "task.diagnosis-replan-authorized"
+  | "task.diagnosis-withdraw-authorized"
   | "task.stage-changed"
   | "task.operator-action"
   | "task.publish-authorized"
@@ -1015,8 +1019,14 @@ export function boundV2CheckApprovalRequest(
   };
 }
 
-// Additive storage for bounded approval displays and revise inputs.
+// Additive storage for recovery, diagnosis, approval displays and revise inputs.
 export const checkEvidenceSchema = `
+  CREATE TABLE IF NOT EXISTS v2_diagnoses (
+    execution_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES task_stages(task_id),
+    data TEXT NOT NULL CHECK(json_valid(data) AND length(CAST(data AS BLOB)) <= 262144)
+  ) STRICT;
+  ${appendOnly("v2_diagnoses", "execution_id")}
   CREATE TABLE IF NOT EXISTS v2_recovery (
     task_id TEXT PRIMARY KEY REFERENCES task_stages(task_id) ON DELETE CASCADE,
     data TEXT NOT NULL CHECK(json_valid(data))
@@ -1057,7 +1067,7 @@ export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
     WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
       AND json_extract(data, '$.to') = 'implement'
       AND (json_extract(data, '$.from') IS NOT 'implement'
-        OR json_extract(data, '$.reason') = 'candidate-rejected')
+        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix'))
     ORDER BY rowid DESC LIMIT 1
   `,
       )
@@ -1193,6 +1203,8 @@ export function v2CheckFeedback(db: Connection, state: V2Task) {
         notes:
           "The operator rejected changes to the Check definitions or grading inputs. Revise the candidate to address the rejection.",
         revision: start,
+        diagnosis: false,
+        previous: undefined,
       };
   }
   if (!evidence) return undefined;
@@ -1203,7 +1215,15 @@ export function v2CheckFeedback(db: Connection, state: V2Task) {
   )
     return undefined;
   return typeof evidence.notes === "string"
-    ? { notes: evidence.notes, revision }
+    ? {
+        notes: evidence.notes,
+        revision,
+        diagnosis: evidence.diagnosis === true,
+        previous:
+          typeof evidence.previous === "string"
+            ? gitCommit(evidence.previous)
+            : undefined,
+      }
     : undefined;
 }
 

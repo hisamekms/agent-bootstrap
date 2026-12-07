@@ -2416,6 +2416,14 @@ export async function readOperatorTask(
   const task = operatorTask(store, key);
   if (!task) return null;
   const { failure, ...detail } = task;
+  const diagnosis = detail.workflow?.diagnosis;
+  if (diagnosis?.diagnosis) {
+    try {
+      await checkWorkplaceText(scan, ...strictSources(diagnosis.diagnosis));
+    } catch {
+      delete diagnosis.diagnosis;
+    }
+  }
   const failureExecution = failure
     ? taskActorFailureExecution(
         store,

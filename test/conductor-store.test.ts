@@ -6,7 +6,11 @@ import {
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
 import { previewGoalBranchExport } from "../src/local-orchestrator/tasks.ts";
-import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
+import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.ts";
+import {
+  operatorProblems,
+  readOperatorTask,
+} from "../src/local-orchestrator/operator-read.ts";
 import {
   boundV2CheckApprovalRequest,
   MAX_V2_JOURNAL_ATTEMPT,
@@ -59,6 +63,110 @@ function registerV2Task(store: Store) {
   assert.ok(first);
   return { id, first };
 }
+
+test("Workplace shows Investigator activity and preserves the Operator hold during an attachment", async () => {
+  using fixture = orchestratorFixture("conductor-store-");
+  const { store, root } = fixture;
+  const { first } = registerV2Task(store);
+  const read = () => readOperatorTask(store, root, first.id);
+  const cause = { stage: "implement", target: "src/", evidence: "fixture" };
+  const start = (revision: number, executionId: string, attachment: boolean) =>
+    store.workflowWrite((_, audit) => {
+      audit.append("task.investigator-started", "task", first.id, {
+        revision,
+        executionId,
+        cause,
+        attachment,
+      });
+      return audit.at;
+    });
+  const held = store.transitionV2Task(first.id, 0, {
+    stage: "implement",
+    reason: "no-changes",
+    holdReason: "no-changes",
+    baseMainCommit: base,
+  })!;
+  const since = start(held.revision, "investigator-1", false);
+  const diagnosing = (await read())?.workflow;
+  assert.deepEqual(diagnosing?.investigator, { since, attachment: false });
+  assert.deepEqual(diagnosing.wait, {
+    since,
+    lastProgressAt: since,
+    waitingFor: "investigator",
+    nextAutomatic: "investigator-result",
+  });
+
+  const limited = store.transitionV2Task(first.id, held.revision, {
+    stage: "implement",
+    reason: "task-budget",
+    holdReason: "task-budget",
+  })!;
+  const attachmentSince = start(limited.revision, "investigator-2", true);
+  const attaching = (await read())?.workflow;
+  assert.deepEqual(attaching?.investigator, {
+    since: attachmentSince,
+    attachment: true,
+  });
+  assert.equal(attaching.holdReason, "task-budget");
+  assert.equal(attaching.wait?.waitingFor, "task-budget");
+  assert.equal(attaching.wait?.nextAutomatic, null);
+
+  const diagnosis = {
+    class: "task-content",
+    recommended: "executor-fix",
+    evidence: [{ kind: "log", ref: "FAILED: fixture assertion" }],
+  };
+  const decision = { action: "human", reason: "task-budget" };
+  store.workflowWrite((db, audit) => {
+    audit.append("task.investigator-finished", "task", first.id, {
+      revision: limited.revision,
+      executionId: "investigator-2",
+      cause,
+      classification: diagnosis.class,
+      recommended: diagnosis.recommended,
+      evidenceDigest: contentDigest(diagnosis.evidence),
+      decision,
+    });
+    db.query("INSERT INTO v2_diagnoses VALUES (?, ?, ?)").run(
+      "investigator-2",
+      first.id,
+      JSON.stringify(diagnosis),
+    );
+  });
+  const finished = (await read())?.workflow;
+  assert.equal(finished?.investigator, undefined);
+  assert.deepEqual(finished?.diagnosis, { diagnosis, decision });
+
+  const screened = await readOperatorTask(
+    store,
+    root,
+    first.id,
+    async (...text) => {
+      if (
+        text.some(
+          (value) =>
+            typeof value === "string" && value.includes("fixture assertion"),
+        )
+      )
+        throw new Error("screened");
+    },
+  );
+  assert.deepEqual(screened?.workflow?.diagnosis, { decision });
+  const reply = await read();
+  await screenOperatorReadReply(
+    "task.get",
+    reply,
+    JSON.stringify(reply),
+    async (serialized) => {
+      if (
+        typeof serialized === "string" &&
+        serialized.includes("fixture assertion")
+      )
+        throw new Error("screened");
+    },
+  );
+  assert.deepEqual(reply?.workflow?.diagnosis, { decision });
+});
 
 test("v2 registration records Goal workflow, footprint and initial Task proposal", () => {
   using state = orchestratorFixture("conductor-store-");

@@ -173,6 +173,8 @@ const fixedStops = {
   "goal-base-mismatch": "diagnosable",
   "host-check-verification-required": "diagnosable",
   "host-error": "diagnosable",
+  "investigator-human": "human-only",
+  "investigator-replan": "human-only",
   "integration-interrupted": "diagnosable",
   "integration-rejected": "diagnosable",
   interrupted: "diagnosable",

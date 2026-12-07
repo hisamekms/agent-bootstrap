@@ -1,3 +1,7 @@
+import {
+  tickInvestigator,
+  type InvestigatorOptions,
+} from "./investigator-runtime.ts";
 import { randomUUID } from "node:crypto";
 import {
   answerExecutorQuestion,
@@ -12,7 +16,7 @@ import {
   type ExecutorQuestion,
 } from "./question-schema.ts";
 import { strictSources } from "./proposal-screening.ts";
-import { planGoal, type GoalPlanner } from "./goal-planning.ts";
+import { planGoal } from "./goal-planning.ts";
 import { nextRetry } from "../transient-failure.ts";
 import {
   assessRecoveryBudget,
@@ -68,9 +72,7 @@ import {
   type FailedCheckSummary,
 } from "./feedback-bundle.ts";
 import type { ResolvedChecks } from "./checks.ts";
-import type { CredentialScanner } from "./credential-scan.ts";
 import { decide, type ConductorEvent } from "./conductor.ts";
-import type { ReadCurrentMain } from "./live-base.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import { readPathViolations } from "./path-violations.ts";
 import {
@@ -171,7 +173,10 @@ type Attempt = Pick<OpenedAttempt, "flow" | "patchId"> & {
 };
 type ConductorTasks = Pick<
   V2TaskExecutor,
-  "initializeV2" | "readV2VerificationDigest" | "readV2RecoverySettings"
+  | "initializeV2"
+  | "readV2VerificationDigest"
+  | "readV2RecoverySettings"
+  | "readV2Journal"
 > & {
   openV2(...args: Parameters<V2TaskExecutor["openV2"]>): Promise<Attempt>;
 };
@@ -193,15 +198,11 @@ export interface HostRecoveryObservations {
   ): { id: string; retryAtMs: number } | undefined;
 }
 
-interface ConductorOptions {
-  store: OrchestratorStore;
+interface ConductorOptions extends InvestigatorOptions {
   tasks: ConductorTasks;
-  currentMain: ReadCurrentMain;
-  scan?: CredentialScanner | undefined;
   tryVmJobSlot: () => (() => void) | undefined;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
-  goalPlanner?: GoalPlanner;
   askPlanner?: (input: {
     executionId: string;
     taskId: string;
@@ -423,6 +424,22 @@ export class Conductor {
       });
       if (changed) return true;
     }
+    if (
+      await tickInvestigator(
+        {
+          ...this.#options,
+          readInvestigatorJournal: this.#options.tasks.readV2Journal?.bind(
+            this.#options.tasks,
+          ),
+        },
+        this.#recoveryBudget,
+        () => this.#now(),
+        () => this.#durationNow(),
+        tryVmJobSlot,
+        () => !observation?.outage && this.#canContinue(),
+      )
+    )
+      return true;
     let transitioned = false;
     let usedVmSlot = false;
     while (!usedVmSlot && this.#canContinue()) {
@@ -533,7 +550,9 @@ export class Conductor {
         ? this.#lastStageReason(task.id, { skipInterruptedRetry: true })
         : lastStageReason;
     const recovering =
-      recoveryReason === "check-retry" || recoveryReason === "recovery-resumed";
+      recoveryReason === "check-retry" ||
+      recoveryReason === "recovery-resumed" ||
+      recoveryReason === "investigator-stage-retry";
     if (state.stage === "check" && state.candidateCommit) {
       // A recorded boundary failure takes precedence over new approval or
       // configuration handling after an interrupted Check batch.
@@ -719,10 +738,14 @@ export class Conductor {
         "host-recovery-resumed",
         "check-retry",
         "goal-note-scan-retry",
+        "investigator-stage-retry",
       ].includes(lastStageReason ?? "");
+    const implementationFeedback =
+      state.stage === "implement"
+        ? store.workflowRead((db) => v2CheckFeedback(db, state))
+        : undefined;
     const revisingCheckedCandidate =
-      state.stage === "implement" &&
-      !!store.workflowRead((db) => v2CheckFeedback(db, state));
+      implementationFeedback && !implementationFeedback.diagnosis;
     let attempt: Attempt;
     try {
       attempt = await tasks.openV2(task, {
@@ -1473,12 +1496,15 @@ export class Conductor {
     const { store } = this.#options;
     const { flow } = attempt;
     const revisionFeedback = this.#revisionFeedback(state, tail);
-    if (revisionFeedback) {
+    const diagnosisFeedback = !tail
+      ? store.workflowRead((db) => v2CheckFeedback(db, state))
+      : undefined;
+    const notes =
+      revisionFeedback?.notes ??
+      (diagnosisFeedback?.diagnosis ? diagnosisFeedback.notes : undefined);
+    if (notes) {
       try {
-        await this.#screenFeedback(
-          revisionFeedback.notes,
-          ...feedbackDataStrings(revisionFeedback.notes),
-        );
+        await this.#screenFeedback(notes, ...feedbackDataStrings(notes));
       } catch (error) {
         this.#holdFeedback(
           task,
@@ -1495,9 +1521,9 @@ export class Conductor {
         )
           return false;
         audit.append("task.feedback-authorized", "task", task.id, {
-          ...revisionFeedback.pin,
+          ...revisionFeedback?.pin,
           round: state.roundTrips,
-          notesDigest: contentDigest(revisionFeedback.notes),
+          notesDigest: contentDigest(notes),
         });
         return true;
       });
@@ -1521,6 +1547,9 @@ export class Conductor {
                   tail !== undefined,
                   observed,
                   revisionFeedback,
+                  diagnosisFeedback?.diagnosis && notes
+                    ? { notes, previous: diagnosisFeedback.previous }
+                    : undefined,
                 );
         } catch (error) {
           if (error instanceof WorkerCheckpointSaved) return { value: null };

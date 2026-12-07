@@ -137,6 +137,7 @@ import {
   IntegrationJournalWriteError,
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
+  type IntegrationEvent,
 } from "../integration-journal.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
@@ -257,6 +258,7 @@ export interface TaskFlow {
     revise: boolean,
     observed: ActorResult,
     checkFeedback?: { pin: PinnedCandidate; notes: string },
+    diagnosisFeedback?: { notes: string; previous: string | undefined },
   ): Promise<PinnedCandidate>;
   review(id: string, observed: ActorResult): Promise<CandidateReview>;
   verify?: (id: string, observed: ActorResult) => Promise<boolean>;
@@ -302,6 +304,10 @@ export interface TaskExecutor {
 type V2TaskBranch = { branch: string; base: string };
 
 export interface V2TaskExecutor {
+  readV2Journal?(
+    taskId: string,
+    attempt: number,
+  ): Promise<readonly IntegrationEvent[]>;
   initializeV2(task: Task, target: V2TaskBranch): Promise<boolean>;
   openV2(
     task: Task,
@@ -1552,7 +1558,7 @@ export function createTaskExecutor(options: {
     const flow: TaskFlow = {
       workerAgent: worker,
       reviewerAgent: reviewer,
-      async worker(id, revise, observed, checkFeedback) {
+      async worker(id, revise, observed, checkFeedback, diagnosisFeedback) {
         workerResult = observed;
         feedbackKey =
           state && checkFeedback
@@ -1561,10 +1567,12 @@ export function createTaskExecutor(options: {
                 checkFeedback.pin,
                 checkFeedback.notes,
               ])
-            : undefined;
+            : state && diagnosisFeedback
+              ? contentDigest([state.roundTrips, diagnosisFeedback])
+              : undefined;
         return revise
           ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
-          : integration.prepareCandidate(id);
+          : integration.prepareCandidate(id, diagnosisFeedback);
       },
       ...(v2 && {
         verificationCheckRunner: {
@@ -1752,6 +1760,13 @@ export function createTaskExecutor(options: {
       return verification && v2VerificationDigest(verification);
     },
     readV2RecoverySettings: () => readProjectRecoverySettings(directory),
+    readV2Journal(taskId, attempt) {
+      return new IntegrationJournal(
+        join(directory, "integrations", taskId, `v2-${attempt}`),
+        taskId,
+        { requireAudit: true },
+      ).read();
+    },
     async initializeV2(task, { branch, base }) {
       if (branch !== taskBranch(task.id))
         throw new GitIntegrationError("invalid-input");

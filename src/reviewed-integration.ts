@@ -1409,7 +1409,15 @@ export class ReviewedIntegration {
     return this.reviewCandidate();
   }
 
-  async prepareCandidate(id?: string): Promise<PinnedCandidate> {
+  async prepareCandidate(
+    id?: string,
+    diagnosis?: { notes: string; previous: string | undefined },
+  ): Promise<PinnedCandidate> {
+    if (diagnosis && !this.#plan.tree)
+      throw new Error("Diagnosis feedback requires a Task tree");
+    const feedback = diagnosis
+      ? [{ path: "review-notes.txt", bytes: Buffer.from(diagnosis.notes) }]
+      : [];
     if ((await this.#journal.read()).length)
       throw new Error("Integration already exists");
     const append = this.#writer(0);
@@ -1432,8 +1440,8 @@ export class ReviewedIntegration {
       return this.#produceTree(
         append,
         base,
-        undefined,
-        [],
+        diagnosis?.previous,
+        feedback,
         instructions,
         id,
         continuation.candidate,
@@ -1467,15 +1475,22 @@ export class ReviewedIntegration {
       return this.#produceTree(
         append,
         base,
-        undefined,
-        [],
+        diagnosis?.previous,
+        feedback,
         instructions,
         id,
         updated.candidate,
       );
     }
     if (this.#plan.tree)
-      return this.#produceTree(append, base, undefined, [], instructions, id);
+      return this.#produceTree(
+        append,
+        base,
+        diagnosis?.previous,
+        feedback,
+        instructions,
+        id,
+      );
     const source = await this.#git.snapshot(base, this.#plan.path!);
     return this.#produce(append, base, source, [], instructions, id);
   }

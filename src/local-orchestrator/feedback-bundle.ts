@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import type { Diagnosis } from "./investigator.ts";
 import type { CheckWhere } from "./checks.ts";
 
 export const FEEDBACK_BUNDLE_MAX_BYTES = 32 * 1024;
@@ -27,6 +28,7 @@ export interface FeedbackBundleInput {
   readonly advisoryChecks?: readonly (FailedCheckSummary & {
     readonly status: string;
   })[];
+  readonly diagnosis?: Diagnosis;
   readonly humanReviseNote?: string;
   readonly integrationCollision?: string;
 }
@@ -104,6 +106,16 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
     const note = prefix(stripVTControlCharacters(value), fieldBytes);
     truncated ||= note.truncated;
     notes.push(dataLine({ type, text: note.text }));
+  }
+  if (input.diagnosis) {
+    const { class: classification, evidence, recommended } = input.diagnosis;
+    const metadata = { type: "diagnosis", class: classification, recommended };
+    const refs = evidence.slice(0, 4).map(({ kind, ref }) => ({
+      kind,
+      ref: prefix(stripVTControlCharacters(ref), 128).text,
+    }));
+    notes.push(dataLine({ ...metadata, evidence: refs }));
+    truncated ||= refs.length !== evidence.length;
   }
   // Escapes can multiply a note's encoded size. Reserve all note records
   // before deciding how many check records will fit.

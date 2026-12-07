@@ -1,3 +1,4 @@
+import type { Diagnosis } from "./investigator.ts";
 import { randomUUID } from "node:crypto";
 import {
   builtInCredentialMatch,
@@ -17,7 +18,7 @@ import {
   verifyGoalCompletion,
 } from "./goal-planning-store.ts";
 import { RELEASABLE_MAIN } from "./next-task.ts";
-import { parsePlannerAnswer } from "./planner-answer.ts";
+import { parsePlannerAnswer, type PlannerAnswer } from "./planner-answer.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import { ContractError, type TaskContent } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
@@ -27,6 +28,7 @@ export type GoalPlannerInput = {
   goalId: string;
   executionId: string;
   main: string;
+  replan?: { taskId: string; revision: number; diagnosis: Diagnosis };
   note: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
   request: {
     readNoteVersion: number;
@@ -256,19 +258,7 @@ export async function planGoal(
   const profile = goal.content.scope.profiles[0];
   if (!profile) return fail("task-constraints");
   try {
-    const task: TaskContent = {
-      goalId: goal.id,
-      actor: "Executor",
-      profile,
-      dependsOn: [],
-      title: next.title,
-      description: next.description,
-      acceptance: next.acceptance.includes(RELEASABLE_MAIN)
-        ? next.acceptance
-        : [...next.acceptance, RELEASABLE_MAIN],
-      paths: next.predictedPaths,
-      budgets: goal.content.scope.budgets,
-    };
+    const task = plannerTask(goal, next, profile);
     await planner.validateTask?.(task, main);
     if (!canContinue()) return false;
     const reason = store.recordPlannerTask(
@@ -301,4 +291,24 @@ export class GoalPlannerFailure extends Error {
     this.code = code;
     this.requiresOperator = requiresOperator;
   }
+}
+
+export function plannerTask(
+  goal: NonNullable<ReturnType<OrchestratorStore["getGoal"]>>,
+  next: Extract<PlannerAnswer, { kind: "next" }>["tasks"][number],
+  profile: TaskContent["profile"],
+): TaskContent {
+  return {
+    goalId: goal.id,
+    actor: "Executor",
+    profile,
+    dependsOn: [],
+    title: next.title,
+    description: next.description,
+    acceptance: next.acceptance.includes(RELEASABLE_MAIN)
+      ? next.acceptance
+      : [...next.acceptance, RELEASABLE_MAIN],
+    paths: next.predictedPaths,
+    budgets: goal.content.scope.budgets,
+  };
 }

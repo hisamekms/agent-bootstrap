@@ -1,3 +1,11 @@
+import {
+  consecutiveDiagnosisReplans,
+  plannerCreatedTask,
+  replanAuthorized,
+  v2Diagnosis,
+  v2InvestigatorRun,
+} from "./investigator-store.ts";
+import { DIAGNOSIS_REPLAN_LIMIT, type Diagnosis } from "./investigator.ts";
 import { plannerWorkSessionId, WorkSessionStore } from "../work-session.ts";
 import {
   answerExecutorQuestion,
@@ -388,6 +396,7 @@ export type StoreErrorCode =
   | "audit-unavailable"
   | "invalid-params"
   | "invalid-transition"
+  | "replacement-requires-human"
   | "task-retry-limit"
   | "task-retry-changed"
   | "task-retry-available"
@@ -2624,10 +2633,19 @@ export class OrchestratorStore {
       const recoveryWait = state && v2RecoveryWait(db, state);
       const recoveryUsage = state && v2RecordedRecoveryUsage(db, state.taskId);
       const question = state && executorQuestion(db, state);
+      const investigator = state && v2InvestigatorRun(db, state);
+      const diagnosis = state && v2Diagnosis(db, state.taskId);
       const wait =
         state &&
         (() => {
           const { stage, holdReason, updatedAt } = state;
+          if (investigator && !investigator.attachment)
+            return {
+              since: investigator.at,
+              lastProgressAt: investigator.at,
+              waitingFor: "investigator",
+              nextAutomatic: "investigator-result",
+            };
           const planner = question && question.pending && !holdReason;
           const operator = holdReason === "executor-question";
           const publish =
@@ -2696,6 +2714,18 @@ export class OrchestratorStore {
           ...(checkApproval && { checkApproval }),
           ...(recoveryWait && { recoveryWait }),
           ...(wait && { wait }),
+          ...(investigator && {
+            investigator: {
+              since: investigator.at,
+              attachment: investigator.attachment,
+            },
+          }),
+          ...(diagnosis && {
+            diagnosis: {
+              ...(diagnosis.diagnosis && { diagnosis: diagnosis.diagnosis }),
+              decision: diagnosis.decision,
+            },
+          }),
           ...(question && {
             question: {
               id: question.id,
@@ -3512,6 +3542,7 @@ export class OrchestratorStore {
     invocationId: string,
     answer: Extract<PlannerAnswer, { kind: "next" }>,
     task: TaskContent,
+    replacement?: { taskId: string; revision: number; diagnosis: Diagnosis },
   ) {
     const validated = this.#validateTaskProposal(task);
     if (validated.goalId !== goalId)
@@ -3521,14 +3552,38 @@ export class OrchestratorStore {
       if (
         !note ||
         note.version !== answer.readNoteVersion ||
-        planningTrigger(db, goalId) !== answer.triggerEventId ||
-        latestPlannerInvocation(db, goalId, answer.triggerEventId) !==
-          executionId ||
+        (replacement
+          ? !replanAuthorized(
+              db,
+              replacement.taskId,
+              replacement.revision,
+              executionId,
+            )
+          : planningTrigger(db, goalId) !== answer.triggerEventId ||
+            latestPlannerInvocation(db, goalId, answer.triggerEventId) !==
+              executionId) ||
         this.#goalWaiting(goalId) ||
         this.#hostCheckJob() ||
         goalNoteBoundaryHold(db, goalId)
       )
         return "stale-planner-answer";
+      const old = replacement && v2Task(db, replacement.taskId);
+      if (
+        replacement &&
+        (!old ||
+          old.goalId !== goalId ||
+          old.prNumber !== null ||
+          old.stage === "human-review" ||
+          old.stage === "merge-queue" ||
+          !plannerCreatedTask(db, old.taskId) ||
+          consecutiveDiagnosisReplans(db, goalId) >= DIAGNOSIS_REPLAN_LIMIT ||
+          !fitsScope(
+            this.#activeGoal(goalId),
+            validated,
+            this.#taskCount(goalId) - 1,
+          ).ok)
+      )
+        return "replacement-requires-human";
       const proposed = answer.tasks[0]!;
       const provenance: GoalNoteProvenance = {
         writer: "planner",
@@ -3569,8 +3624,42 @@ export class OrchestratorStore {
         audit.at,
         validated,
         { kind: "host" },
-        {},
+        replacement ? { diagnosisReplacement: true } : {},
       );
+      if (old && replacement) {
+        if (receipt.status !== "registered")
+          throw new OrchestratorStoreError("replacement-requires-human");
+        audit.append("task.diagnosis-withdraw-authorized", "task", old.taskId, {
+          replacementTaskId: receipt.taskId,
+          executionId,
+          diagnosisClass: replacement.diagnosis.class,
+        });
+        transitionV2Task(db, audit, old.taskId, old.revision, {
+          stage: "withdrawn",
+          reason: "diagnosis-replan",
+          holdReason: null,
+        });
+        this.#run(
+          "INSERT INTO task_withdrawals VALUES (?, ?)",
+          old.taskId,
+          audit.at,
+        );
+        this.#run(
+          "INSERT INTO task_supersessions VALUES (?, ?, ?, ?)",
+          old.taskId,
+          receipt.taskId,
+          receipt.id,
+          audit.at,
+        );
+        if (this.#taskPolicyOverride(old.taskId) === "human")
+          this.#writeTaskIntegrationPolicy(
+            receipt.taskId,
+            "rule",
+            "human",
+            { kind: "host", taskId: old.taskId },
+            audit.at,
+          );
+      }
       if (adopted.size)
         db.query("INSERT INTO goal_task_handoffs VALUES (?, ?)").run(
           receipt.id,
@@ -4897,7 +4986,8 @@ export class OrchestratorStore {
     id: string,
     before: TaskPolicy,
     value: TaskPolicy,
-    origin: SettingsOrigin | ConciergeActionOrigin,
+    origin:
+      SettingsOrigin | ConciergeActionOrigin | { kind: "host"; taskId: string },
     at: string,
   ) {
     this.#run(
@@ -5562,6 +5652,7 @@ export class OrchestratorStore {
     options: {
       expectedPlanningCommit?: string | undefined;
       initialV2Task?: boolean;
+      diagnosisReplacement?: boolean;
     },
   ): PendingReceipt | RegisteredReceipt {
     const {
@@ -5589,7 +5680,11 @@ export class OrchestratorStore {
       throw new OrchestratorStoreError("task-constraints");
     const task = { ...input, goalId, dependsOn };
     const goal = this.#activeGoal(goalId);
-    const scope = fitsScope(goal, task, this.#taskCount(task.goalId));
+    const scope = fitsScope(
+      goal,
+      task,
+      this.#taskCount(task.goalId) - Number(!!options.diagnosisReplacement),
+    );
     const { gate, loosening, ...policy } = this.#taskPolicy(
       task,
       goal,
@@ -15118,6 +15213,24 @@ ${result.tail}`,
    * The guest output log of the environment failure that ended the Task's
    * latest run, if the Provisioner stored one.
    */
+  v2TaskGuestOutput(taskId: string): GuestOutputRecord | undefined {
+    return this.workflowRead((db) => {
+      const row = db
+        .query<{ data: string }>(
+          `SELECT e.data FROM events e JOIN executions x ON x.id = e.subject_id
+         WHERE x.task_id = ?1 AND e.subject_kind = 'execution'
+           AND e.kind = 'environment.finished'
+           AND json_extract(e.data, '$.guestOutput') IS NOT NULL
+           AND e.rowid > coalesce((SELECT max(s.rowid) FROM events s
+             WHERE s.subject_id = ?1 AND s.subject_kind = 'task'
+               AND s.kind = 'task.stage-started'), 0)
+         ORDER BY e.rowid DESC LIMIT 1`,
+        )
+        .get(taskId);
+      if (row) return parseGuestOutputRecord(JSON.parse(row.data).guestOutput);
+    });
+  }
+
   taskGuestOutput(taskId: string): GuestOutputRecord | undefined {
     return this.#read(() => {
       const id = this.#taskId(identifier(taskId));

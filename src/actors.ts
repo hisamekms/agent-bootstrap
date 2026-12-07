@@ -85,7 +85,8 @@ export interface RoleHarness {
     readonly role: "Planner" | "Worker" | "Reviewer";
     readonly mode?: "approval";
     /** The Planner answer's top-level key: goal design or Task plans. */
-    readonly answer?: "goals" | "tasks" | "goal-turn" | "executor-question";
+    readonly answer?:
+      "goals" | "tasks" | "goal-turn" | "executor-question" | "investigator";
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly environment?: boolean;

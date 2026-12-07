@@ -1,3 +1,12 @@
+import {
+  consecutiveDiagnosisReplans,
+  v2Diagnosis,
+} from "../src/local-orchestrator/investigator-store.ts";
+import {
+  v2CheckFeedback,
+  v2RecoverySnapshot,
+} from "../src/local-orchestrator/workflow-store.ts";
+import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import { Readable } from "node:stream";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { configEnv } from "./config-fixture.ts";
@@ -65,6 +74,10 @@ const at = "2026-12-06T00:00:00.000Z";
 const pin = { base, candidate, digest };
 
 type Options = {
+  investigator?: Pick<
+    ConstructorParameters<typeof Conductor>[0],
+    "investigate" | "goalPlanner"
+  >;
   maxRetries?: number;
   questions?: CapturedQuestion[];
   plannerQuestion?: NonNullable<
@@ -157,6 +170,7 @@ function fixture(options: Options = {}) {
     const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
       store,
       ...options.recovery,
+      ...options.investigator,
       ...(options.checkConfiguration && {
         checkConfiguration: options.checkConfiguration,
       }),
@@ -249,7 +263,14 @@ function fixture(options: Options = {}) {
                   },
                 },
               }),
-              async worker(run, revise, observed, checkFeedback) {
+              async worker(
+                run,
+                revise,
+                observed,
+                checkFeedback,
+                diagnosisFeedback,
+              ) {
+                if (diagnosisFeedback) feedback.push(diagnosisFeedback.notes);
                 if (checkFeedback) {
                   assert.deepEqual(checkFeedback.pin, pin);
                   feedback.push(checkFeedback.notes);
@@ -414,8 +435,15 @@ function fixture(options: Options = {}) {
       resumeScheduling: () => {
         canContinue = true;
       },
-      conductor: (activeStore = store) =>
-        new Conductor({ ...optionsForRuntime, store: activeStore }),
+      conductor: (
+        activeStore = store,
+        investigator?: Options["investigator"],
+      ) =>
+        new Conductor({
+          ...optionsForRuntime,
+          store: activeStore,
+          ...investigator,
+        }),
     };
   } catch (error) {
     database[Symbol.dispose]();
@@ -3289,4 +3317,625 @@ test("question history keeps the latest escalation after duplicate answer events
   assert.equal(question?.response, "Latest");
   assert.equal(question?.escalation, "Ask the Operator.");
   assert.equal(question?.reason, "planner-escalated");
+});
+
+const diagnose = (
+  recommended: Diagnosis["recommended"],
+  classification: Diagnosis["class"] = "task-content",
+): Diagnosis => ({
+  class: classification,
+  evidence: [{ kind: "trace", ref: "The held stage failed" }],
+  recommended,
+});
+
+type InvestigatorFixture = ReturnType<typeof fixture>;
+
+function holdForDiagnosis(
+  env: InvestigatorFixture,
+  holdReason = "actor-failed",
+  taskId = env.taskId,
+  fields: Partial<
+    import("../src/local-orchestrator/workflow-store.ts").V2TaskChange
+  > = {},
+) {
+  const state = env.store.v2Task(taskId)!;
+  return env.store.transitionV2Task(taskId, state.revision, {
+    stage: state.stage,
+    reason: holdReason,
+    holdReason,
+    ...fields,
+  })!;
+}
+
+function routing(env: InvestigatorFixture, taskId = env.taskId) {
+  return env.store.workflowRead((db) => v2Diagnosis(db, taskId)?.decision);
+}
+
+test("Investigator adds screened feedback and resumes the Executor's Task and WorkSession", async () => {
+  let calls = 0;
+  const env = fixture();
+  try {
+    const { store, taskId } = env;
+    const service = env.conductor();
+    await service.tick();
+    const original = env.stage();
+    assert.equal(original.stage, "implement");
+    store.workflowWrite((db, audit) => {
+      saveExecutorCheckpoint(db, audit, original, candidate, null);
+    });
+    holdForDiagnosis(env);
+    // Use the same fake ports with an Investigator for the held Task.
+    const conductor = env.conductor(store, {
+      async investigate(input) {
+        calls++;
+        assert.equal(input.taskId, taskId);
+        assert.equal(env.slotHeld(), true);
+        assert.ok(
+          store
+            .listEvents({ subjectId: taskId, limit: 5 })
+            .some(({ kind }) => kind === "task.investigator-started"),
+        );
+        return diagnose("executor-fix");
+      },
+    });
+    assert.equal(await conductor.tick(), true);
+    assert.equal(env.stage().roundTrips, 1);
+    assert.equal(env.stage().workSessionId, original.workSessionId);
+    assert.equal(routing(env)?.action, "executor-fix");
+    assert.equal(
+      store.workflowRead((db) => v2CheckFeedback(db, env.stage()))?.previous,
+      candidate,
+    );
+    await conductor.tick();
+    assert.match(env.feedback[0] ?? "", /"type":"diagnosis"/);
+    assert.equal(calls, 1);
+  } finally {
+    env[Symbol.dispose]();
+  }
+});
+
+test("Investigator retry is separately budgeted, and the same hold goes to the Operator", async () => {
+  let calls = 0;
+  const env = fixture({
+    investigator: {
+      async investigate() {
+        calls++;
+        return diagnose("retry-stage", "infrastructure");
+      },
+    },
+  });
+  try {
+    const conductor = env.conductor();
+    await conductor.tick();
+    const held = holdForDiagnosis(env);
+    await conductor.tick();
+    assert.equal(env.stage().stage, "implement");
+    assert.equal(env.stage().holdReason, null);
+    assert.equal(env.stage().journalAttempt, held.journalAttempt + 1);
+    assert.deepEqual(
+      env.store.workflowRead((db) =>
+        v2RecoverySnapshot(db, env.taskId)?.attempts.map(({ kind }) => kind),
+      ),
+      ["investigator-call", "investigator-stage-retry"],
+    );
+    holdForDiagnosis(env);
+    await conductor.tick();
+    assert.equal(env.stage().holdReason, "investigator-human");
+    assert.equal(routing(env)?.reason, "repeat-hold");
+    assert.equal(calls, 1);
+  } finally {
+    env[Symbol.dispose]();
+  }
+});
+
+test("Investigator can diagnose changed evidence on the same Task within the budget", async () => {
+  let calls = 0;
+  const env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose(++calls === 1 ? "retry-stage" : "human");
+      },
+    },
+  });
+  try {
+    const conductor = env.conductor();
+    await conductor.tick();
+    holdForDiagnosis(env, "actor-failed");
+    await conductor.tick();
+    holdForDiagnosis(env, "env-missing");
+    await conductor.tick();
+    assert.equal(calls, 2);
+    assert.equal(routing(env)?.reason, "recommended-human");
+  } finally {
+    env[Symbol.dispose]();
+  }
+});
+
+for (const [label, answer, hold, reason] of [
+  ["human", () => diagnose("human"), "investigator-human", "recommended-human"],
+  [
+    "unknown",
+    () => diagnose("retry-stage", "unknown"),
+    "investigator-human",
+    "unknown-class",
+  ],
+  [
+    "invalid",
+    () => ({ ...diagnose("retry-stage"), extra: true }),
+    "investigator-human",
+    "invalid-diagnosis",
+  ],
+  [
+    "failed",
+    () => {
+      throw new Error("fake failure");
+    },
+    "investigator-human",
+    "investigator-failed",
+  ],
+  [
+    "credential hit",
+    () => ({
+      ...diagnose("human"),
+      evidence: [{ kind: "log", ref: "elsewhere/credential-marker" }],
+    }),
+    "credential-leak",
+    "hard-stop",
+  ],
+] as const) {
+  test(`Investigator ${label} answer hands off to the Operator`, async () => {
+    const env = fixture({
+      scan: async (...sources) => {
+        if (sources.includes("elsewhere/credential-marker"))
+          throw new ClaudeRunError("credential-leak");
+      },
+      investigator: {
+        async investigate() {
+          return answer();
+        },
+      },
+    });
+    try {
+      holdForDiagnosis(env);
+      await env.conductor().tick();
+      assert.equal(env.stage().holdReason, hold);
+      assert.equal(routing(env)?.reason, reason);
+      assert.ok(
+        !JSON.stringify(
+          env.store.listEvents({ subjectId: env.taskId, limit: 15 }),
+        ).includes("credential-marker"),
+      );
+    } finally {
+      env[Symbol.dispose]();
+    }
+  });
+}
+
+for (const code of [
+  "auth-required",
+  "usage-limit",
+  "credential-leak",
+  "path-violation",
+  "task-budget",
+]) {
+  test(`Investigator skips ${code}`, async () => {
+    let calls = 0;
+    const env = fixture({
+      investigator: {
+        async investigate() {
+          calls++;
+          return diagnose("human");
+        },
+      },
+    });
+    try {
+      holdForDiagnosis(env, code);
+      assert.equal(await env.conductor().tick(), false);
+      assert.equal(calls, 0);
+      assert.equal(env.stage().holdReason, code);
+    } finally {
+      env[Symbol.dispose]();
+    }
+  });
+}
+
+test("Conductor commits the limit hand-off before asking for an Investigator slot", async () => {
+  let calls = 0;
+  const options: Options = {
+    noSlot: true,
+    investigator: {
+      async investigate() {
+        calls++;
+        return diagnose("retry-stage");
+      },
+    },
+  };
+  const env = fixture(options);
+  try {
+    holdForDiagnosis(env, "actor-failed", env.taskId, { collisions: 3 });
+    const conductor = env.conductor();
+    assert.equal(await conductor.tick(), true);
+    assert.equal(env.stage().holdReason, "collision-limit");
+    assert.equal(env.slotRequests(), 0);
+    assert.equal(await conductor.tick(), false);
+    assert.equal(calls, 0);
+    options.noSlot = false;
+    assert.equal(await conductor.tick(), true);
+    assert.equal(calls, 1);
+    assert.equal(env.stage().holdReason, "collision-limit");
+    assert.equal(routing(env)?.reason, "collision-limit");
+  } finally {
+    env[Symbol.dispose]();
+  }
+});
+
+test("The Investigator spends the last Task attempt without authorizing another recovery", async () => {
+  const env = fixture({
+    recovery: { recoveryBudget: { maxAttempts: 1, maxElapsedMs: 10_000 } },
+    investigator: {
+      async investigate() {
+        return diagnose("retry-stage");
+      },
+    },
+  });
+  try {
+    holdForDiagnosis(env);
+    await env.conductor().tick();
+    assert.equal(env.stage().holdReason, "task-budget");
+    assert.equal(routing(env)?.reason, "task-budget");
+    assert.equal(
+      env.store.workflowRead(
+        (db) => v2RecoverySnapshot(db, env.taskId)?.attempts.length,
+      ),
+      1,
+    );
+  } finally {
+    env[Symbol.dispose]();
+  }
+});
+
+test("Restart settles an interrupted Investigator launch without another slot or call", async () => {
+  let calls = 0;
+  const env = fixture({
+    investigator: {
+      async investigate() {
+        calls++;
+        throw new HostAuditError("fake");
+      },
+    },
+  });
+  try {
+    holdForDiagnosis(env);
+    await assert.rejects(env.conductor().tick(), HostAuditError);
+    const slots = env.slotRequests();
+    await env.conductor().tick();
+    assert.equal(calls, 1);
+    assert.equal(env.slotRequests(), slots);
+    assert.equal(env.stage().holdReason, "investigator-human");
+    assert.equal(routing(env)?.reason, "investigator-failed");
+    assert.equal(
+      env.store.workflowRead(
+        (db) => v2RecoverySnapshot(db, env.taskId)?.attempts.length,
+      ),
+      1,
+    );
+  } finally {
+    env[Symbol.dispose]();
+  }
+});
+
+function markPlannerTask(env: InvestigatorFixture, taskId = env.taskId) {
+  const task = env.store.getTask(taskId)!;
+  env.store.workflowWrite((_db, audit) => {
+    audit.append("goal.planner-settled", "goal", task.goalId, {
+      proposalId: task.proposalId,
+    });
+  });
+}
+
+function replacementPlanner(paths = ["docs/replacement.md"]) {
+  return {
+    contains: async () => true,
+    async run(
+      input: import("../src/local-orchestrator/goal-planning.ts").GoalPlannerInput,
+    ) {
+      assert.ok(input.replan);
+      return {
+        invocationId: input.executionId,
+        answer: JSON.stringify({
+          readNoteVersion: input.note.version,
+          triggerEventId: input.request.triggerEventId,
+          decision: {
+            kind: "withdraw-and-next",
+            taskId: input.replan.taskId,
+            tasks: [
+              {
+                title: "Replacement Task",
+                description: "Write the docs with revised scope",
+                acceptance: ["Docs explain how to run the command"],
+                predictedPaths: paths,
+                pacing: { kind: "start" },
+                overlap: "low",
+                impact: "Only touches the docs",
+                adoptedHandoffIds: [],
+                rationale: "The Planner chose a different file",
+              },
+            ],
+            remaining: [],
+          },
+        }),
+      };
+    },
+  };
+}
+
+test("Investigator replans twice, then notifies the Operator, and a Goal merge resets the count", async () => {
+  let calls = 0;
+  const classes = ["task-content", "environment", "infrastructure"] as const;
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("replan", classes[calls++]);
+      },
+      goalPlanner: replacementPlanner(),
+    },
+  });
+  markPlannerTask(env);
+  const conductor = env.conductor();
+  const { store } = env;
+  let taskId = env.taskId;
+  for (let i = 0; i < 2; i++) {
+    holdForDiagnosis(env, "actor-failed", taskId);
+    const noteVersion = store.getGoalNote(env.goalId)!.version;
+    await conductor.tick();
+    assert.equal(store.getGoalNote(env.goalId)!.version, noteVersion);
+    assert.equal(store.v2Task(taskId)?.holdReason, "investigator-replan");
+    await conductor.tick();
+    assert.equal(store.v2Task(taskId)?.stage, "withdrawn");
+    assert.equal(
+      store.workflowRead((db) => consecutiveDiagnosisReplans(db, env.goalId)),
+      i + 1,
+    );
+    const event = store
+      .listEvents({ subjectId: taskId, limit: 10 })
+      .find(({ kind }) => kind === "task.diagnosis-withdraw-authorized");
+    assert.ok(event);
+    const { replacementTaskId } = event.data as { replacementTaskId: string };
+    assert.equal(
+      store.getTask(replacementTaskId)?.content.title,
+      "Replacement Task",
+    );
+    taskId = replacementTaskId;
+  }
+  holdForDiagnosis(env, "actor-failed", taskId);
+  const slots = env.slotRequests();
+  await conductor.tick();
+  assert.equal(store.v2Task(taskId)?.holdReason, "replan-limit");
+  assert.equal(env.slotRequests(), slots);
+  await conductor.tick();
+  assert.equal(store.v2Task(taskId)?.holdReason, "replan-limit");
+  assert.equal(calls, 3);
+  const state = store.v2Task(taskId)!;
+  store.transitionV2Task(taskId, state.revision, {
+    stage: "done",
+    reason: "merged",
+    holdReason: null,
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    candidateDigest: digest,
+  });
+  assert.equal(
+    store.workflowRead((db) => consecutiveDiagnosisReplans(db, env.goalId)),
+    0,
+  );
+});
+
+test("A replacement with the same diagnosis class is held", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("replan");
+      },
+      goalPlanner: replacementPlanner(),
+    },
+  });
+  markPlannerTask(env);
+  const conductor = env.conductor();
+  holdForDiagnosis(env);
+  await conductor.tick();
+  await conductor.tick();
+  const replacement = env.store
+    .listTasks(env.goalId)
+    .find(({ id }) => id !== env.taskId)!;
+  holdForDiagnosis(env, "env-missing", replacement.id);
+  await conductor.tick();
+  assert.equal(
+    env.store.v2Task(replacement.id)?.holdReason,
+    "investigator-human",
+  );
+  assert.equal(
+    routing(env, replacement.id)?.reason,
+    "repeat-replacement-class",
+  );
+});
+
+test("Replan refuses a human-registered Task before asking Planner", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("replan");
+      },
+      goalPlanner: replacementPlanner(),
+    },
+  });
+  const original = env.store.getTask(env.taskId)!;
+  const proposal = env.store.proposeTask(
+    { ...original.content, title: "Human Task" },
+    { kind: "operator" },
+  );
+  assert.equal(proposal.status, "registered");
+  const { taskId } = proposal;
+  holdForDiagnosis(env, "actor-failed", taskId);
+  await env.conductor().tick();
+  assert.equal(env.store.v2Task(taskId)?.holdReason, "investigator-human");
+  assert.equal(routing(env, taskId)?.reason, "replacement-requires-human");
+});
+
+test("Out-of-scope replacement preserves the original Task and Goal note", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("replan");
+      },
+      goalPlanner: replacementPlanner(["src/off-limits.ts"]),
+    },
+  });
+  markPlannerTask(env);
+  holdForDiagnosis(env);
+  const note = env.store.getGoalNote(env.goalId);
+  const conductor = env.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, "investigator-human");
+  assert.equal(env.store.listTasks(env.goalId).length, 1);
+  assert.deepEqual(env.store.getGoalNote(env.goalId), note);
+});
+
+test("Investigator launch audit failure prevents the actor call", async () => {
+  let calls = 0;
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        calls++;
+        return diagnose("human");
+      },
+    },
+  });
+  holdForDiagnosis(env);
+  env.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER fail_investigator_intent BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.investigator-started'
+    BEGIN SELECT RAISE(ABORT, 'test audit unavailable'); END
+  `),
+  );
+  await assert.rejects(env.conductor().tick(), { code: "write-failed" });
+  assert.equal(calls, 0);
+  assert.equal(
+    env.store.workflowRead((db) => v2RecoverySnapshot(db, env.taskId)),
+    null,
+  );
+});
+
+test("Investigator retries Check in place with the same candidate and a new journal", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate(input) {
+        assert.match(JSON.stringify(input.trace), /execution.finished/);
+        return diagnose("retry-stage", "flaky");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(env.stage().stage, "check");
+  const held = holdForDiagnosis(env, "verification-infrastructure");
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, null);
+  assert.equal(env.stage().journalAttempt, held.journalAttempt + 1);
+  assert.equal(env.stage().candidateCommit, held.candidateCommit);
+  await conductor.tick();
+  assert.equal(env.stage().stage, "ai-review");
+  assert.equal(env.calls.filter((call) => call === "worker").length, 1);
+  assert.equal(env.calls.filter((call) => call === "verify").length, 1);
+});
+
+test("A Planner answer to complete the Goal cannot withdraw the held Task", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("replan");
+      },
+      goalPlanner: {
+        contains: async () => true,
+        async run({ executionId, note }) {
+          return {
+            invocationId: executionId,
+            answer: JSON.stringify({
+              readNoteVersion: note.version,
+              triggerEventId: executionId,
+              decision: {
+                kind: "complete",
+                evidence: [
+                  {
+                    criterionId: "criterion-1",
+                    refs: [{ kind: "check-run", id: "check" }],
+                  },
+                ],
+              },
+            }),
+          };
+        },
+      },
+    },
+  });
+  markPlannerTask(env);
+  const conductor = env.conductor();
+  holdForDiagnosis(env);
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, "investigator-human");
+  assert.equal(env.store.getGoal(env.goalId)?.status, "active");
+  assert.equal(env.store.getTask(env.taskId)?.status, "registered");
+});
+
+test("Failed withdrawal authorization leaves the original Task and rolls back replacement", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("replan");
+      },
+      goalPlanner: replacementPlanner(),
+    },
+  });
+  markPlannerTask(env);
+  holdForDiagnosis(env);
+  const conductor = env.conductor();
+  await conductor.tick();
+  const note = env.store.getGoalNote(env.goalId);
+  env.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER fail_diagnosis_withdraw BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.diagnosis-withdraw-authorized'
+    BEGIN SELECT RAISE(ABORT, 'test audit unavailable'); END
+  `),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.equal(env.stage().holdReason, "investigator-replan");
+  assert.equal(env.store.listTasks(env.goalId).length, 1);
+  assert.deepEqual(env.store.getGoalNote(env.goalId), note);
+});
+
+test("The final Investigator round trip reaches the limit and hands off without rerunning the Executor", async () => {
+  let calls = 0;
+  using env = fixture({
+    maxRetries: 1,
+    investigator: {
+      async investigate() {
+        calls++;
+        return diagnose("executor-fix");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  holdForDiagnosis(env);
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, "round-trip-limit");
+  assert.equal(env.stage().roundTrips, 1);
+  assert.equal(routing(env)?.reason, "round-trip-limit");
+  await conductor.tick();
+  assert.equal(calls, 1);
+  assert.ok(!env.calls.includes("worker"));
 });

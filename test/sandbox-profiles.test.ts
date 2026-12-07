@@ -105,7 +105,12 @@ test("role profiles are fixed and deeply frozen", () => {
     "bun",
     "bun-glibc",
   ]);
-  for (const role of ["Coordinator", "Planner", "Reviewer"] as const)
+  for (const role of [
+    "Coordinator",
+    "Planner",
+    "Reviewer",
+    "Investigator",
+  ] as const)
     assert.deepEqual(ROLE_PROFILES[role], ["base"]);
   for (const role of ["Worker", "Verification"] as const)
     assert.deepEqual(ROLE_PROFILES[role], [

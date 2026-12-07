@@ -708,7 +708,7 @@ test("Coordinator session failures are audited in order and keep their codes", a
   assert.deepEqual(calls, ["create", "destroy"]);
 });
 
-test("a new audit database uses schema 11 and records provider egress", (t) => {
+test("a new audit database uses schema 13 and records provider egress", (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   const id = randomUUID();
@@ -727,7 +727,7 @@ test("a new audit database uses schema 11 and records provider egress", (t) => {
   const reopened = new SqliteAudit(filename, { readonly: true });
   t.after(() => reopened.close());
   assert.equal(reopened.read(id).at(-1)?.operation, "provider.egress");
-  assert.equal(reopened.schemaVersion, 12);
+  assert.equal(reopened.schemaVersion, 13);
 });
 
 test("audit records an eligible secret-file research opt-in and rejects other claims", (t) => {
@@ -7337,4 +7337,175 @@ test("question Planner refuses a configured writable mount before acquiring leas
     ),
     /requires a read-only Planner/,
   );
+});
+
+test("Investigator runs one fresh sandbox with only read-only files and model egress", async (t) => {
+  const command = claudeCodeCommand({
+    role: "Planner",
+    answerSchema: "investigator",
+    model: "fixture",
+    maxTurns: 2,
+    prompt: "Diagnose the Task hold.",
+    timeoutMs: 1000,
+  });
+  const evidence = {
+    path: "investigator-trace.txt",
+    bytes: Buffer.from("untrusted fixture evidence"),
+  };
+  const { host, db, fake, calls } = observedFixture(
+    t,
+    {
+      async createBound(spec, id) {
+        calls.push("create");
+        assert.equal(spec.profile, "base");
+        assert.equal(spec.repository, undefined);
+        assert.equal(spec.interactive, undefined);
+        assert.equal(spec.mounts, undefined);
+        assert.equal(spec.debugMounts, undefined);
+        assert.equal(spec.researchMcpConfig, undefined);
+        assert.deepEqual(spec.readOnlyFiles, [evidence]);
+        assert.deepEqual(fake.opened?.policy.allow, [
+          { hostname: "api.anthropic.com", port: 443 },
+        ]);
+        assert.deepEqual(fake.opened?.policy.hostServices, []);
+        return { id, netRuleDigest: ruleDigest };
+      },
+      async exec(_handle, launched) {
+        calls.push("exec");
+        assert.equal(launched.workSession, undefined);
+        assert.equal(launched.researchArgv, undefined);
+        assert.match(launched.argv[2]!, /--no-session-persistence/);
+        assert.match(launched.argv[2]!, /--tools 'Read,Glob,Grep'/);
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from(
+            '{"result":"diagnosis","structured_output":{"class":"flaky","evidence":[{"kind":"trace","ref":"run 3"}],"recommended":"retry-stage"}}',
+          ),
+          stderr: Buffer.alloc(0),
+        };
+      },
+      async collect() {
+        assert.fail("Investigator must not collect guest files");
+      },
+    },
+    undefined,
+    {
+      claude: {
+        managedSettings(
+          actor,
+          shell,
+          mounts,
+          _auth,
+          _commit,
+          _tree,
+          researchUrl,
+        ) {
+          assert.equal(actor, "Planner");
+          assert.equal(shell, false);
+          assert.deepEqual(mounts, []);
+          assert.equal(researchUrl, undefined);
+          return new URL(import.meta.url).pathname;
+        },
+        note() {},
+        mounts: { fixture: { ...plannerMount, mode: "rw" } },
+        async beginMount() {
+          assert.fail("Investigator must not acquire Planner mounts");
+        },
+        egress: { Planner: ["extra.example:443"] },
+      },
+    },
+  );
+  const run = await host.runInvestigator({
+    sandbox: {
+      claude: true,
+      provider: {
+        host: "api.anthropic.com",
+        secretEnv: "ANTHROPIC_API_KEY",
+        header: "x-api-key",
+      },
+      readOnlyFiles: [evidence],
+    },
+    command,
+  });
+  assert.equal(run.outcome, "ok");
+  assert.equal(run.workSession, undefined);
+  assert.deepEqual(
+    calls.filter((entry) => ["create", "exec", "destroy"].includes(entry)),
+    ["create", "exec", "destroy"],
+  );
+  assert.ok(db.read(run.id).length > 0);
+  assert.ok(db.read(run.id).every(({ role }) => role === "Investigator"));
+});
+
+test("Investigator refuses session and research commands and requires a durable audit", async (t) => {
+  const { host } = observedFixture(
+    t,
+    {
+      async createBound() {
+        assert.fail("unexpected Investigator VM");
+      },
+    },
+    "operation.allowed sandbox.create",
+  );
+  const investigation = { sandbox: {}, command: plan.command };
+  await assert.rejects(host.runInvestigator(investigation), HostAuditError);
+  for (const escalation of [
+    { workSession: { capture: "fixture" } },
+    { researchArgv: ["research"] },
+    { claudeShell: true },
+  ] as const) {
+    await assert.rejects(
+      host.runInvestigator({
+        ...investigation,
+        command: { ...plan.command, ...escalation },
+      }),
+      /requires a read-only one-shot command/,
+    );
+  }
+});
+
+test("Investigator withholds a credential pattern in the guest response", async (t) => {
+  const { host } = observedFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout: Buffer.from(
+          JSON.stringify({ evidence: "sk-ant-" + "x".repeat(32) }),
+        ),
+        stderr: Buffer.alloc(0),
+      };
+    },
+  });
+  const run = await host.runInvestigator({
+    sandbox: {},
+    command: plan.command,
+  });
+  assert.equal(run.outcome, "failed");
+  assert.equal(run.code, "credential-leak");
+  assert.equal(run.response, undefined);
+});
+
+test("Investigator refuses credential-bearing evidence before creating a VM", async (t) => {
+  const { host } = observedFixture(t, {
+    async createBound() {
+      assert.fail(
+        "Investigator must not start with credential-bearing evidence",
+      );
+    },
+  });
+  const run = await host.runInvestigator({
+    sandbox: {
+      readOnlyFiles: [
+        {
+          path: "investigator-trace.txt",
+          bytes: Buffer.from("sk-ant-" + "x".repeat(32)),
+        },
+      ],
+    },
+    command: plan.command,
+  });
+  assert.equal(run.outcome, "failed");
+  assert.equal(run.code, "credential-leak");
 });

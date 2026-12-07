@@ -46,7 +46,7 @@ function fixture(t: TestContext): string {
 
 function legacy(
   filename: string,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12,
 ): void {
   const db = new Database(filename, { create: true });
   try {
@@ -159,7 +159,7 @@ test("fresh v12 stores and reopens every kind of evidence", async (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 12);
+  assert.equal(audit.schemaVersion, 13);
   assert.equal(audit.isV5Writable, true);
   audit.append(started);
   audit.claimRequest(claim);
@@ -184,7 +184,7 @@ test("fresh v12 stores and reopens every kind of evidence", async (t) => {
   audit.close();
 
   withDb(filename, (db) => {
-    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 12);
+    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 13);
     assert.equal(
       db
         .query("SELECT response_code FROM network_events WHERE phase = 'dns'")
@@ -385,7 +385,7 @@ test("read-only v4 is preserved and write-open upgrades without changing existin
 
   const writer = new SqliteAudit(filename);
   t.after(() => writer.close());
-  assert.equal(writer.schemaVersion, 12);
+  assert.equal(writer.schemaVersion, 13);
   assert.deepEqual(writer.readExecution(invocationId), expected);
   assert.equal(writer.claimRequest(claim).replayed, true);
   writer.appendExecutionContext(context);
@@ -723,7 +723,7 @@ test("v5 upgrade preserves existing history, the sequence watermark and append-o
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 12);
+  assert.equal(audit.schemaVersion, 13);
   assert.deepEqual(audit.readSince({}), oldRows);
   audit.append({
     invocationId,
@@ -789,7 +789,7 @@ test("v6 upgrade preserves Concierge detail and accepts Bun profile evidence", (
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 12);
+  assert.equal(audit.schemaVersion, 13);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -816,7 +816,7 @@ test("audit v7 migration preserves evidence and adds Provisioner events", (t) =>
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 12);
+  assert.equal(audit.schemaVersion, 13);
   audit.append({
     invocationId,
     role: "Provisioner",
@@ -851,7 +851,7 @@ test("v9 upgrade preserves the audit sequence and accepts bun-glibc", (t) => {
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 12);
+  assert.equal(audit.schemaVersion, 13);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -972,7 +972,7 @@ test("v11 network migration preserves rows, sequence and append-only checks", (t
 
   const writer = new SqliteAudit(filename);
   t.after(() => writer.close());
-  assert.equal(writer.schemaVersion, 12);
+  assert.equal(writer.schemaVersion, 13);
   assert.deepEqual(writer.readExecution(invocationId).networkEvents, original);
   writer.appendDnsQuery({
     ...dns,
@@ -1009,4 +1009,37 @@ test("v11 network migration preserves rows, sequence and append-only checks", (t
       [33, "decided", "public-https"],
     ],
   );
+});
+
+test("v12 audit migration preserves history and permits the Investigator role", (t) => {
+  const filename = fixture(t);
+  legacy(filename, 12);
+  withDb(filename, (db) => {
+    db.query(
+      `INSERT INTO audit_events (sequence, recorded_at, invocation_id, kind, role)
+       VALUES (25, ?, ?, 'invocation.started', 'Planner')`,
+    ).run(new Date().toISOString(), invocationId);
+    db.exec("UPDATE sqlite_sequence SET seq = 30 WHERE name = 'audit_events'");
+  });
+  const reader = new SqliteAudit(filename, { readonly: true });
+  assert.equal(reader.schemaVersion, 12);
+  const priorEvents = reader.read(invocationId);
+  reader.close();
+
+  const writer = new SqliteAudit(filename);
+  t.after(() => writer.close());
+  assert.equal(writer.schemaVersion, 13);
+  assert.deepEqual(writer.read(invocationId), priorEvents);
+  const id = randomUUID();
+  writer.append({
+    invocationId: id,
+    kind: "invocation.started",
+    role: "Investigator",
+  });
+  const event = writer.read(id)[0];
+  assert.equal(event?.role, "Investigator");
+  assert.equal(event?.sequence, 31);
+  withDb(filename, (db) => {
+    assert.throws(() => db.exec("DELETE FROM audit_events"));
+  });
 });

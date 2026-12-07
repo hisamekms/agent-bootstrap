@@ -1,4 +1,6 @@
 import type { CheckConfiguration } from "./check-approval.ts";
+import type { InvestigatorInput } from "./investigator.ts";
+import { readGuestOutputTail } from "../guest-output.ts";
 import { requireV2Publish } from "../publish/tasks.ts";
 import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
 import type { ResolvedChecks } from "./checks.ts";
@@ -222,7 +224,9 @@ type ConciergeHost = Pick<
   TrustedHost,
   "runPlanner" | "runReviewer" | "prepareConciergeVolume"
 > &
-  Partial<Pick<TrustedHost, "runWorker" | "runVerification">> & {
+  Partial<
+    Pick<TrustedHost, "runWorker" | "runVerification" | "runInvestigator">
+  > & {
     runConcierge(
       plan: ConciergePlan,
       id: string,
@@ -243,6 +247,7 @@ export interface ConciergeDeps {
   readonly scan?: CredentialScanner;
   readonly host: ConciergeHost;
   readonly store: OrchestratorStore;
+  readonly readInvestigatorHostTrace?: (executionId: string) => unknown;
   readonly research?: Pick<ResearchService, "research">;
   readonly onSessionStarted?: () => Promise<void>;
   readonly retainSecret?: Parameters<typeof withActorSecret>[7];
@@ -1113,6 +1118,7 @@ export async function startConcierge(
   }
   const runPlanner = runActor(host.runPlanner.bind(host));
   const runReviewer = runActor(host.runReviewer.bind(host));
+  const runInvestigator = host.runInvestigator?.bind(host);
   if (auth.mode === "external" && !deps.scan)
     throw new Error("Credential screening is required");
   if (deps.scan) {
@@ -1395,6 +1401,13 @@ export async function startConcierge(
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
       },
+      ...(runInvestigator && {
+        investigatorHarness: harness,
+        runInvestigator: (...args) => {
+          if (isStopping()) throw new Error("Concierge session ended");
+          return runInvestigator(...args);
+        },
+      }),
       runReviewer,
       harness: reviewer,
       ...(planner ? { plannerHarness: planner } : {}),
@@ -1444,6 +1457,26 @@ export async function startConcierge(
             tasks,
             currentMain,
             askPlanner: (input) => runner.answerExecutorQuestion(input),
+            ...(runInvestigator && {
+              investigate: (input: InvestigatorInput) =>
+                runner.investigate(input),
+              async readInvestigatorGuestOutput(taskId: string) {
+                const output = store.v2TaskGuestOutput(taskId);
+                if (!output) return null;
+                const result = await readGuestOutputTail(
+                  target.directory,
+                  output.id,
+                  {
+                    lines: 160,
+                    bytes: 32 * 1024,
+                  },
+                );
+                return result?.tail ?? null;
+              },
+              ...(deps.readInvestigatorHostTrace && {
+                readInvestigatorHostTrace: deps.readInvestigatorHostTrace,
+              }),
+            }),
             goalPlanner: {
               run: (input) =>
                 runner.runGoalPlanner(
