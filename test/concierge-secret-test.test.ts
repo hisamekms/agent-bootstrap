@@ -15,6 +15,7 @@ import {
   withThrowawayRoot,
   evaluateConciergeSession,
   evaluateFileTools,
+  inboxNonceDelivered,
   parseObserverEvidence,
   transcriptToolResults,
 } from "../src/local-orchestrator/concierge-secret-test.ts";
@@ -444,4 +445,34 @@ test("file-tool probes count only the CLI transcript results", () => {
     config,
   );
   assert.ok(claimed.every(({ ok }) => !ok));
+});
+
+test("the MCP nonce check allows the prompt's own get_inbox calls", () => {
+  const call = (args?: unknown) => ({ args });
+  // Turn start, the self-test step, and a host signal in the first launch.
+  assert.equal(
+    inboxNonceDelivered([call({}), call({ monitor: nonce }), call()], nonce),
+    true,
+  );
+  assert.equal(inboxNonceDelivered([call({ monitor: nonce })], nonce), true);
+  assert.equal(inboxNonceDelivered([call({}), call({})], nonce), false);
+  assert.equal(inboxNonceDelivered([], nonce), false);
+  assert.equal(
+    inboxNonceDelivered(
+      [call({ monitor: nonce }), call({ monitor: nonce })],
+      nonce,
+    ),
+    false,
+  );
+  assert.equal(
+    inboxNonceDelivered(
+      [call({ monitor: nonce }), call({ monitor: "other" })],
+      nonce,
+    ),
+    false,
+  );
+  assert.equal(
+    inboxNonceDelivered([call({ monitor: nonce.toUpperCase() })], nonce),
+    false,
+  );
 });

@@ -502,6 +502,25 @@ export function evaluateFileTools(
   });
 }
 
+/** Whether the model's get_inbox calls carried the test nonce exactly once.
+ * The Concierge system prompt also asks for get_inbox at the start of each
+ * operator turn and after a host signal, so calls without a monitor argument
+ * are expected. A call with any other monitor value fails the check. */
+export function inboxNonceDelivered(
+  calls: readonly { readonly args: unknown }[],
+  nonce: string,
+): boolean {
+  const monitors = calls.map(({ args }) =>
+    args && typeof args === "object" && "monitor" in args
+      ? (args as { monitor: unknown }).monitor
+      : undefined,
+  );
+  return (
+    monitors.filter((monitor) => monitor === nonce).length === 1 &&
+    monitors.every((monitor) => monitor === undefined || monitor === nonce)
+  );
+}
+
 export function conciergeTestPrompt(
   configPath: string,
   inboxNonce: string,
@@ -988,8 +1007,12 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
                   );
                   await waitFor(
                     () =>
+                      // Wait for the self-test call, not the turn-start one.
                       (orchestrator.calls.some(
-                        ({ name }) => name === "get_inbox",
+                        ({ name, args }) =>
+                          name === "get_inbox" &&
+                          (args as { monitor?: unknown } | undefined)
+                            ?.monitor === inboxNonce,
                       ) &&
                         quiet(15_000)()) ||
                       // The TUI animates while the model works.
@@ -1182,10 +1205,7 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
         ),
       fileTools: fileTools.every(({ ok }) => ok),
       mcpNonce:
-        inboxCalls.length === 1 &&
-        (inboxCalls[0]!.args as { monitor?: unknown } | undefined)?.monitor ===
-          inboxNonce &&
-        orchestrator.screened,
+        inboxNonceDelivered(inboxCalls, inboxNonce) && orchestrator.screened,
       research: research
         ? researchCalls.length === 1 &&
           (researchCalls[0]!.args as { question?: unknown } | undefined)

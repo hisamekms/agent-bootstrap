@@ -71,6 +71,20 @@ const cliShapeDirectories: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 ]);
 const cliFile =
   /^(?:history\.jsonl|\.claude\.json(?:\.backup.*|\.\d+\.[0-9a-z]+\.tmp)?)$/;
+// Server-fetched caches that the pinned CLI 2.1.332 writes at the config
+// root: organization policy limits, the remote managed settings signature and
+// their freshness stamps. The CLI requests both documents at each start, so a
+// stale or planted copy is replaced once the fetch lands. Its stamps only age
+// the copy it already holds; a future time reads as an unknown age. The CLI
+// can gate a stored copy on its x5c-signed JWS when that gate is on; this scan
+// does not authenticate the signature. remote-settings.json itself is managed
+// settings and stays watched unless it holds no settings. Re-check this list
+// with each CLI bump (docs/secrets/adr-0001-secret-files.md).
+const cliSignedCacheFile =
+  /^(?:policy-limits\.json(?:\.signature\.json|\.signature-iat\.json|\.stamp\.json)?|remote-settings\.json(?:\.signature\.json|\.signature-iat\.json|\.synced-at))$/;
+const cliSignedCacheSignature =
+  /^(?:policy-limits|remote-settings)\.json\.signature\.json$/;
+const remoteSettingsFile = "remote-settings.json";
 const projectConfig =
   /^(?:claude\.md|settings[^/]*\.json|commands|agents|skills|plugins|hooks)(?:$|[.~])/i;
 const userConfig =
@@ -170,6 +184,97 @@ async function configLinkTargets(
     }
   }
   return result;
+}
+
+function base64urlJson(segment: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(
+      utf8.decode(Buffer.from(segment, "base64url")),
+    );
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return;
+  }
+}
+
+/** Screen view of a CLI signed-cache signature file, or undefined when the
+ * file is not exactly the compact form the pinned CLI writes. The JWS is an
+ * attestation of a cache document, not a bearer token, but its compact form
+ * matches the JWT rule. The header and payload checks are a shape filter, not
+ * authentication. The view is the raw text with only the JWS's two dot
+ * separators changed to line breaks, so every byte is still screened by the
+ * other rules, the decoded header and payload, and the delivered-value match. */
+function signedCacheScreenView(bytes: Uint8Array): Buffer | undefined {
+  let text: string;
+  let document: unknown;
+  try {
+    text = utf8.decode(bytes);
+    document = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!document || typeof document !== "object" || Array.isArray(document))
+    return;
+  const { jws, receivedAt } = document as Record<string, unknown>;
+  if (
+    typeof jws !== "string" ||
+    typeof receivedAt !== "number" ||
+    !Number.isSafeInteger(receivedAt) ||
+    receivedAt < 0
+  )
+    return;
+  // Duplicate or escaped keys, other fields and whitespace all change the
+  // text, so a hidden value cannot sit beside the parsed one.
+  const prefix = '{"jws":"';
+  if (text !== `${prefix}${jws}","receivedAt":${receivedAt}}`) return;
+  const segments = jws.split(".");
+  if (
+    segments.length !== 3 ||
+    !segments.every((segment) => /^[A-Za-z0-9_-]+$/.test(segment))
+  )
+    return;
+  const header = base64urlJson(segments[0]!);
+  const payload = base64urlJson(segments[1]!);
+  if (
+    header?.typ !== "cc-signed-cache+jws" ||
+    typeof header.alg !== "string" ||
+    !Array.isArray(header.x5c) ||
+    !header.x5c.length ||
+    !header.x5c.every((certificate) => typeof certificate === "string") ||
+    typeof payload?.sha !== "string" ||
+    typeof payload.iat !== "number"
+  )
+    return;
+  const view = Buffer.from(bytes);
+  for (let index = 0; index < jws.length; index++)
+    if (jws[index] === ".") view[prefix.length + index] = 0x0a;
+  return view;
+}
+
+/** Whether a regular file holds exactly an empty JSON object. */
+async function emptyJsonObject(path: string, info: Stats): Promise<boolean> {
+  if (!info.isFile() || info.size > 64) return false;
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const opened = await handle.stat();
+    if (opened.dev !== info.dev || opened.ino !== info.ino) return false;
+    const value: unknown = JSON.parse(utf8.decode(await handle.readFile()));
+    return (
+      !!value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      !Object.keys(value).length
+    );
+  } catch {
+    return false;
+  } finally {
+    await handle.close();
+  }
 }
 
 // Move a cut inside a UTF-8 code point back to its lead byte so the screen
@@ -319,6 +424,13 @@ async function scanVolume(
           (!allowed?.has(name) || !info.isDirectory())
         )
           planted = true;
+        const cliCache =
+          configEntry !== undefined &&
+          scope === "config" &&
+          info.isFile() &&
+          (cliSignedCacheFile.test(name) ||
+            (name === remoteSettingsFile &&
+              (await emptyJsonObject(entry, info))));
         const watched =
           configEntry !== undefined &&
           (tracked ||
@@ -333,7 +445,8 @@ async function scanVolume(
                   info.isDirectory() &&
                   (cliDirectories.has(name) || cliDataDirectories.has(name))
                 ) &&
-                  !(info.isFile() && cliFile.test(name))))));
+                  !(info.isFile() && cliFile.test(name)) &&
+                  !cliCache))));
         let changed = false;
         if (watched) {
           const fingerprint = configEntry.fingerprint;
@@ -434,7 +547,19 @@ async function scanVolume(
               usage.bytesScanned += through - scannedThrough;
               scannedThrough = through;
               const chunk = contents.subarray(0, end);
-              hit = await inspect(chunk);
+              // Only a whole signature file at the config root gets the view.
+              const view =
+                cliCache &&
+                cliSignedCacheSignature.test(name) &&
+                through === info.size &&
+                offset === 0
+                  ? signedCacheScreenView(chunk)
+                  : undefined;
+              try {
+                hit = await inspect(view ?? chunk);
+              } finally {
+                view?.fill(0);
+              }
               if (!hit && loginState?.inspect(chunk.toString("utf8")))
                 hit = "credential-pattern";
               if (hit || through === info.size) break;
