@@ -357,7 +357,7 @@ test("transport schemas use only Claude CLI keywords", () => {
     description: "1-256 characters, not blank.",
   });
   assert.ok(acceptance && "type" in acceptance && acceptance.type === "array");
-  assert.equal(acceptance.description, "At least 1 item. Maximum: 32.");
+  assert.equal(acceptance.description, "At least 1 item. Maximum: 32 items.");
 
   const diagnosis = {
     class: "flaky",
@@ -366,6 +366,46 @@ test("transport schemas use only Claude CLI keywords", () => {
   };
   assert.equal(parseDiagnosis(diagnosis, () => false).ok, true);
   assertTransportShape(investigatorAnswerTransportSchema, diagnosis);
+});
+
+type AnswerField = Parameters<
+  typeof toTransportSchema
+>[0]["properties"][string];
+
+function assertTransportLimits(full: AnswerField, transport: TransportSchema) {
+  if ("anyOf" in full) {
+    assert.ok("anyOf" in transport);
+    assert.equal(transport.anyOf.length, full.anyOf.length);
+    for (const [index, field] of full.anyOf.entries())
+      assertTransportLimits(field, transport.anyOf[index]!);
+  } else if ("type" in full && full.type === "object") {
+    assert.ok("type" in transport && transport.type === "object");
+    for (const [name, field] of Object.entries(full.properties))
+      assertTransportLimits(field, transport.properties[name]!);
+  } else if ("type" in full && full.type === "array") {
+    assert.ok("type" in transport && transport.type === "array");
+    assert.equal(transport.maxItems, full.maxItems);
+    assert.match(
+      transport.description,
+      new RegExp(`Maximum: ${full.maxItems} items?\\.$`),
+    );
+    if (full.minItems > 0)
+      assert.match(
+        transport.description,
+        new RegExp(`^At least ${full.minItems} items?\\.`),
+      );
+    assertTransportLimits(full.items, transport.items);
+  } else if ("type" in full && full.type === "string") {
+    assert.ok("type" in transport && transport.type === "string");
+    assert.equal(
+      transport.description,
+      `${full.minLength}-${full.maxLength} characters, not blank.`,
+    );
+  }
+}
+
+test("Planner transport exposes every string and array limit", () => {
+  assertTransportLimits(plannerAnswerSchema, plannerAnswerTransportSchema);
 });
 
 test("transport schema represents a nullable object alternative as an optional property", () => {

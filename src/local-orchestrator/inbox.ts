@@ -27,6 +27,8 @@ type Kind =
   | "host-check"
   | "task-failed"
   | "task-v2-held"
+  | "task-v2-review"
+  | "task-v2-merge"
   | "goal-v2-held"
   | "execution-over-budget"
   | "pr-merge"
@@ -54,6 +56,8 @@ export interface InboxRow {
   rejectedPathsJson: string | null;
   missingEnvironmentRole: "Executor" | "Verification" | null;
   canRetry: 0 | 1;
+  prNumber: number | null;
+  prUrl: string | null;
 }
 
 export interface SecretTestFact {
@@ -80,6 +84,8 @@ export interface InboxItem {
   modelText?: string;
   next: string;
   workplace?: string;
+  prNumber?: number;
+  prUrl?: string;
   at: string | null;
   state: "open" | "seen" | "resolved";
 }
@@ -122,6 +128,8 @@ export function conciergeInbox(source: InboxSource) {
       ...(entry.workplace && { workplace: entry.workplace }),
     };
     if (kind === "goal-dependency-cancelled") return { ...item, next };
+    if (kind === "task-v2-review" || kind === "task-v2-merge")
+      return { ...item, next, prNumber: entry.prNumber };
     if (
       !subject.proposalId ||
       (kind !== "goal-registration" && kind !== "task-registration")
@@ -187,6 +195,8 @@ export function projectInbox(
     } = row;
     const ref = taskRef ?? goalRef;
     const task = taskRef ?? taskId?.slice(0, 8);
+    const taskReview = kind === "task-v2-review";
+    const taskMerge = kind === "task-v2-merge";
     let title: string;
     let next: string;
     let needsWorkplace = false;
@@ -245,6 +255,15 @@ export function projectInbox(
         title = `${task ? `Task ${task}` : `Goal ${goalRef ?? goalId?.slice(0, 8)}`} held (${row.code})`;
         next = `show ${taskId ?? goalId}`;
         break;
+      case "task-v2-review":
+        title = `Task ${task} waits for your review (PR #${row.prNumber})`;
+        next =
+          "Workplace の task.review で承認 (approve) または修正依頼 (revise) を行ってください。";
+        break;
+      case "task-v2-merge":
+        title = `Task ${task} の PR #${row.prNumber} を GitHub でマージしてください`;
+        next = "GitHub で Squash and merge を選んでください。";
+        break;
       case "execution-over-budget":
         title = `Execution ${executionId?.slice(0, 8)} exceeded its budget`;
         next = `show-execution ${executionId}`;
@@ -271,11 +290,13 @@ export function projectInbox(
       weight,
       title,
       at,
+      ...(row.prNumber && { prNumber: row.prNumber }),
+      ...(row.prUrl && { prUrl: row.prUrl }),
       ...(kind === "task-failed" && {
         workplace: `Workplace: ${goalRef ?? task} の行 — ${workplaceStep(row.code)}`,
       }),
       next:
-        kind === "goal-dependency-cancelled"
+        kind === "goal-dependency-cancelled" || taskReview || taskMerge
           ? next
           : needsWorkplace
             ? workplace
@@ -418,5 +439,6 @@ export function formatInboxItem(item: InboxItem): string {
     ? ` | untrusted model text: "${item.modelText.replaceAll('"', '\\"')}"`
     : "";
   const workplace = item.workplace ? `  ${item.workplace}\n` : "";
-  return `[${item.weight}] ${item.kind} ${item.state}${ids ? ` ${ids}` : ""} | ${item.title} | ${item.next}${model}\n${workplace}`;
+  const link = item.prUrl ? ` | ${item.prUrl}` : "";
+  return `[${item.weight}] ${item.kind} ${item.state}${ids ? ` ${ids}` : ""} | ${item.title}${link} | ${item.next}${model}\n${workplace}`;
 }

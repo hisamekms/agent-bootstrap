@@ -43,6 +43,22 @@ export function v2Diagnosis(db: Connection, taskId: string) {
   return records[0];
 }
 
+export function currentV2Diagnosis(db: Connection, state: V2Task) {
+  if (!state.holdReason) return undefined;
+  // Use journal order because a diagnosis and a transition may share a timestamp.
+  const latest = db
+    .query<{ kind: string }>(
+      `SELECT kind FROM events
+       WHERE subject_kind = 'task' AND subject_id = ?
+         AND (kind = 'task.investigator-finished' OR
+           (kind = 'task.stage-changed' AND json_extract(data, '$.hold') IS NULL))
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId);
+  if (latest?.kind === "task.investigator-finished")
+    return v2Diagnosis(db, state.taskId);
+}
+
 export function v2InvestigatorRun(
   db: Connection,
   state: V2Task,

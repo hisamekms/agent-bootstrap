@@ -1045,6 +1045,23 @@ recovery budget usage. The separate Resume action resets that usage.
 Projects whose Executor configuration disables WorkSession cannot use
 Executor questions.
 
+## Merge a v2 Task PR
+
+Workplace adds a review item to the inbox when the Task's PR is ready for
+human review. Open the PR and review the changes. Approve the current
+revision with `task.review` or `agent-bootstrap task-review <taskId> approve`.
+Approval moves the Task to `merge-queue`.
+
+If main has moved, the host rebases first, then repeats verification and
+review on the rebased candidate. Wait for the inbox merge item and
+`workflow.wait.waitingFor: "human-merge"` in Task detail. Until the merge
+queue is wired, open the linked PR in GitHub and squash merge it yourself.
+Keep the reviewed PR head unchanged.
+
+The host checks for the merge within seconds and moves the Task to
+`done` when it verifies the merge. The Planner replans once the batch
+is terminal. The Goal stays active while the Planner replans.
+
 ## Set Task pacing in Workflow v2
 
 In the target's private `local.json`, set `pacing.goalConcurrency` to 1–8
@@ -1085,7 +1102,8 @@ evidence all match.
 
 When a round-trip, Collision, or replan limit requires an Operator, Workplace
 shows the hold and guidance immediately. A diagnosis can appear later when a
-VM is available and the Task has recovery budget left. Auth failures, usage
+VM is available and the Task has recovery budget left. Task detail shows the
+diagnosis while the diagnosed hold is current. Auth failures, usage
 limits, credential hits, and path violations skip diagnosis.
 
 The Investigator runs in a fresh base-profile VM with the Planner's read-only
@@ -2179,11 +2197,16 @@ holds, reviews, merges and publishing. It leaves out the v1 guidance for
 Task decomposition, Task drafts, replacements, recovery actions, failure
 signals and Monitor. Workflow v2 ignores `concierge.actions`: the startup
 notice says so, and a grant recorded by an earlier v1 session does not
-list or allow the recovery tools. In Workflow v2, `get_goal` adds a `v2`
-field to each Task with its stage, hold reason, wait (what it waits for,
-since when, and the next automatic event) and Executor question status. The
-field holds host codes and times, never question, answer or escalation text,
-so the Concierge sends the Operator to Workplace to read those. The tool list
+list or allow the recovery tools. For a v2 Goal, `get_goal` always includes
+`progress` and adds a `v2` field to each Task with its stage, hold reason,
+wait (what it waits for, since when, and the next automatic event), and
+Executor question status. A merge-ready Task waits for `human-merge`,
+includes the PR number, and has a null `nextAutomatic`. While the host
+verifies merge readiness, the Task waits for `merge-queue` with
+`merge-queue-check` as the next automatic event. The Concierge uses the
+host's wait fields and directs the Operator to Workplace for question,
+answer, or escalation text. `get_inbox` can surface `task-v2-review` and
+`task-v2-merge` with the PR number and operator guidance. The tool list
 omits `draft_task`, `draft_supersede` and `wait_execution` in Workflow v2.
 
 The on-demand Concierge that Workplace starts in Workflow v2 has no

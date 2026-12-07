@@ -13,6 +13,7 @@ import {
 import {
   goalNoteBoundaryHold,
   latestPlannerInvocation,
+  plannerRejectionForTrigger,
   planningTrigger,
   readGoalNote,
 } from "./goal-planning-store.ts";
@@ -21,7 +22,10 @@ import { goalNoteFiles, sliceForActor } from "./goal-note.ts";
 import { WorkSessionStore, workSessionAdapter } from "../work-session.ts";
 import type { WorkSessionLaunch } from "../work-session-state.ts";
 import { GoalPlannerFailure, type GoalPlannerInput } from "./goal-planning.ts";
-import { plannerAnswerTransportSchema } from "./planner-answer.ts";
+import {
+  PLANNER_ANSWER_LIMITS,
+  plannerAnswerTransportSchema,
+} from "./planner-answer.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
 import type { ActorFailure } from "../actor-failure.ts";
 import { candidateReviewFiles } from "../candidate-review-files.ts";
@@ -1503,6 +1507,20 @@ export class ActorRunner {
         fields.activeTasksTruncated || withheldTaskIds.length > 0,
     };
     const request = plannerRequestJson(requestFields);
+    const v2 = store.goalWorkflow(input.goalId) === "v2";
+    const rejection =
+      v2 &&
+      requestFields.previousFailure === "invalid-answer" &&
+      store.workflowRead((db) =>
+        plannerRejectionForTrigger(
+          db,
+          input.goalId,
+          requestFields.triggerEventId,
+        ),
+      );
+    const retryPrompt = rejection
+      ? ` The previous answer for this trigger was rejected at ${rejection.field} (${rejection.rule}).`
+      : "";
     const diagnosisFile = input.replan && {
       path: "task-diagnosis.json",
       bytes: Buffer.from(
@@ -1530,6 +1548,7 @@ export class ActorRunner {
       ...strictSources(input.note.sections),
       request,
       ...strictSources({ goalScope, ...requestFields }),
+      ...(retryPrompt ? [retryPrompt] : []),
       ...(diagnosisFile
         ? [diagnosisFile.bytes, ...strictSources(input.replan?.diagnosis)]
         : []),
@@ -1580,6 +1599,11 @@ export class ActorRunner {
           : " Propose one to goalConcurrency in-scope Tasks that can proceed in parallel and list remaining work, or answer complete with evidence IDs from request.json for every criterion. Each Task becomes its own pull request to main and must not depend on another proposed Task. Give each Task its own pacing.") +
       " Wait only for a Task listed in request.json activeTasks, which can be incomplete when activeTasksTruncated is true. " +
       'decision must have exactly the keys of one kind: next {kind,tasks,remaining}; complete {kind,evidence}; propose-decision {kind,text}; answer {kind,questionId,answer}; escalate {kind,questionId,reason}; withdraw-and-next {kind,taskId,tasks,remaining}. Each task has exactly title, description, acceptance, predictedPaths, pacing, overlap, impact, adoptedHandoffIds, rationale. Pacing is exactly {kind:"start"}, {kind:"wait",goalId,taskId} or {kind:"start-with-caution",note}. Use [] for empty lists.' +
+      (v2
+        ? ` Each task title and each remaining item is a short title of at most ${PLANNER_ANSWER_LIMITS.titleCharacters} characters. Descriptions, impact, rationale, and notes are limited to ${PLANNER_ANSWER_LIMITS.textCharacters} characters. IDs are limited to ${PLANNER_ANSWER_LIMITS.idCharacters} characters. Supply at most ${PLANNER_ANSWER_LIMITS.tasks} tasks, ${PLANNER_ANSWER_LIMITS.remaining} remaining items, and ${PLANNER_ANSWER_LIMITS.acceptance} acceptance items per task. Answers over a limit are rejected.` +
+          " The id of merged-pr evidence is a host record ID. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>." +
+          retryPrompt
+        : "") +
       outputLanguageInstruction(store.outputLanguageChoice()?.language);
     const bounded = boundedFiles(files);
     const fresh = this.#plan(

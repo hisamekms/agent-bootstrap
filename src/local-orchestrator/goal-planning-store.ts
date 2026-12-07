@@ -1,6 +1,7 @@
 import type { Connection } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
 import { createHash } from "node:crypto";
+import { githubPullRequestUrl } from "../publish/port.ts";
 import { canonicalJson, type GoalContent } from "./model.ts";
 import {
   createGoalNote,
@@ -487,18 +488,39 @@ export function planningState(
     .get(goalId, triggerEventId)!;
 }
 
+export function plannerRejectionForTrigger(
+  db: Connection,
+  goalId: string,
+  triggerEventId: string,
+) {
+  const rejection = db
+    .query<{ field: string | null; rule: string | null }>(
+      `SELECT json_extract(data, '$.field') AS field, json_extract(data, '$.rule') AS rule
+       FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+         AND kind = 'goal.planner-rejected' AND json_extract(data, '$.triggerEventId') = ?
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(goalId, triggerEventId);
+  if (rejection?.field && rejection.rule)
+    return { field: rejection.field, rule: rejection.rule };
+}
+
 export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
   const merged = db
     .query<{
       id: string;
       commit: string;
       taskId: string;
-      number: number;
+      prNumber: number;
+      repository: string | null;
       head: string;
     }>(
       `
-    SELECT e.id, json_extract(e.data, '$.mergeCommit') AS "commit", s.task_id AS taskId, s.pr_number AS number, s.candidate_commit AS head
+    SELECT e.id, json_extract(e.data, '$.mergeCommit') AS "commit", s.task_id AS taskId,
+      s.pr_number AS prNumber, s.candidate_commit AS head,
+      json_extract(e.data, '$.destination.repository') AS repository
     FROM task_stages s JOIN events e ON e.subject_id = s.task_id AND e.subject_kind = 'task'
+    JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
     WHERE s.goal_id = ? AND s.stage = 'done' AND e.kind = 'task.publish-result'
       AND json_extract(e.data, '$.step') = 'observe-merge'
       AND json_extract(e.data, '$.state') = 'merged'
@@ -539,7 +561,10 @@ export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
     if (!mergeByTask.has(merge.taskId)) mergeByTask.set(merge.taskId, merge);
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   return [
-    ...merged.map((ref) => ({ kind: "merged-pr" as const, ...ref })),
+    ...merged.map(({ repository, ...ref }) => {
+      const prUrl = githubPullRequestUrl(repository, ref.prNumber);
+      return { kind: "merged-pr" as const, ...ref, ...(prUrl && { prUrl }) };
+    }),
     ...checks.flatMap((ref) => {
       const merge = mergeByTask.get(ref.taskId);
       return merge?.head === ref.commit

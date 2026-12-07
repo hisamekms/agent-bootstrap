@@ -1284,7 +1284,10 @@ export function operatorGoalTurn(
     exportable,
     pendingTaskProposals,
   } = facts;
-  const record = store.goalPublishRecord(goal.id);
+  const v2 = store.goalWorkflow(goal.id) === "v2";
+  if (v2 && goal.status === "done")
+    return { owner: "done", reason: { kind: "completed" } } as const;
+  const record = v2 ? null : store.goalPublishRecord(goal.id);
   const pr = record?.pr;
   const failure = publishFailure(record);
   if (failure)
@@ -1392,11 +1395,25 @@ export function operatorGoalTurn(
         taskRef: executionActor ? executionTaskRef : runningRef,
       },
     } as const;
+  // v2 Planner invocations are tracked in the journal, outside executions.
+  // A completed Task leaves its active Goal with the Planner until it settles.
+  if (
+    v2 &&
+    goal.status === "active" &&
+    !pendingTaskProposals &&
+    progress.total === progress.done + (progress.cancelled ?? 0) &&
+    !v2GoalHeld(store, goal.id)
+  )
+    return { owner: "ai", reason: { kind: "planning" } } as const;
   if (queued || progress.awaitingIntegration > 0)
     return { owner: "ai", reason: { kind: "queued" } } as const;
 
   // Task proposals the panel cannot answer are still the AI's to decide.
-  if (goal.status === "active" && progress.total === 0 && pendingTaskProposals)
+  if (
+    goal.status === "active" &&
+    (v2 || progress.total === 0) &&
+    pendingTaskProposals
+  )
     return { owner: "ai", reason: { kind: "queued" } } as const;
   if (goal.status === "active" && progress.total === 0 && planned)
     return {
@@ -1410,7 +1427,7 @@ export function operatorGoalTurn(
     !planned
   )
     return { owner: "idle", reason: { kind: "not-planned" } } as const;
-  if (goal.status === "done" || goalTasksComplete(progress)) {
+  if (!v2 && (goal.status === "done" || goalTasksComplete(progress))) {
     const head = store.goalIntegrationHead(goal.id) ?? goal.baseCommit;
     if (
       head &&
@@ -1434,7 +1451,7 @@ function goalPublishView(
   store: OrchestratorStore,
   goal: Goal,
   humanReviewPaths: readonly string[] | null = [],
-) {
+): ReturnType<typeof publishView> & { taskPullRequests?: true } {
   const view = publishView(
     store.goalPublishConfig,
     remoteGoalBranch(goal),
@@ -1442,6 +1459,12 @@ function goalPublishView(
     store.goalAutoMerge(goal.id),
     store.goalIntegrationHead(goal.id) ?? goal.baseCommit,
   );
+  if (store.goalWorkflow(goal.id) === "v2")
+    return {
+      ...view,
+      autoMerge: "off" as const,
+      taskPullRequests: true as const,
+    };
   if (humanReviewPaths === null)
     return {
       ...view,
@@ -1459,6 +1482,7 @@ function goalPublishPreview(
   publish: ReturnType<typeof goalPublishView>,
 ) {
   if (
+    publish.taskPullRequests ||
     !publish.enabled ||
     publish.closeDiscard ||
     goal.status === "cancelled" ||
@@ -1565,8 +1589,12 @@ function goalNextAction(
   if (goal.status === "cancelled") return;
   if (facts.hostCheck)
     return { kind: "host-check" as const, proposal: facts.hostCheck };
-  if (publish.closeDiscard) return;
-  if (publish.state === "merged" || publish.state === "merged-stale") {
+  const { taskPullRequests } = publish;
+  if (!taskPullRequests && publish.closeDiscard) return;
+  if (
+    !taskPullRequests &&
+    (publish.state === "merged" || publish.state === "merged-stale")
+  ) {
     if (goal.status !== "active") return;
     const completion = store.goalMergeCompletion(goal.id);
     if (completion) {
@@ -1812,14 +1840,25 @@ function taskSummary(
     id: string,
   ) => ReturnType<OrchestratorStore["taskDependency"]>,
   waitingForGoals: readonly string[] = [],
+  workflow?: Pick<
+    NonNullable<ReturnType<OrchestratorStore["v2Task"]>>,
+    "stage" | "holdReason"
+  > | null,
 ) {
-  const { id, ref, content, status, attempts, retries } = task;
+  const { id, ref, content, attempts, retries } = task;
+  const workflowStage = workflow?.stage;
+  const status = workflowStage ? v2TaskStatus[workflowStage] : task.status;
   const timing = timings.get(id);
-  const stage = taskStage(
-    status,
-    timing?.activeExecution,
-    "code" in task ? (task.code as string | undefined) : undefined,
-  );
+  const stage =
+    workflowStage === "check" || workflowStage === "ai-review"
+      ? "review"
+      : taskStage(
+          status,
+          workflowStage ? undefined : timing?.activeExecution,
+          !workflowStage && "code" in task
+            ? (task.code as string | undefined)
+            : undefined,
+        );
   const verification =
     (stage === "review" ||
       (((stage === "running" && !timing?.activeExecution) ||
@@ -1835,8 +1874,9 @@ function taskSummary(
     stage === "awaiting-host-check"
       ? undefined
       : timing?.times[stage];
+  const waitingToStart = stage === "registered" || workflowStage === "plan";
   const waitingFor =
-    stage === "registered" && dependencyFor
+    waitingToStart && dependencyFor
       ? content.dependsOn.flatMap((id) => {
           const dependency = dependencyFor(id);
           return dependency?.status === "succeeded"
@@ -1852,6 +1892,10 @@ function taskSummary(
     title: content.title,
     status,
     stage,
+    ...(workflowStage && {
+      workflowStage,
+      workflowHoldReason: workflow.holdReason,
+    }),
     ...(retired && { retired }),
     ...(supersedes && {
       supersedes: { id: supersedes.id, ref: supersedes.ref },
@@ -1861,8 +1905,7 @@ function taskSummary(
     ...(failureStage && { failureStage }),
     retries,
     ...(waitingFor.length ? { waitingFor } : {}),
-    ...(status === "registered" &&
-      waitingForGoals.length > 0 && { waitingForGoals }),
+    ...(waitingToStart && waitingForGoals.length > 0 && { waitingForGoals }),
     attempt: {
       current: attempts,
       max:
@@ -1881,6 +1924,17 @@ function taskSummary(
   };
 }
 
+const v2TaskStatus = {
+  plan: "running",
+  implement: "running",
+  check: "running",
+  "ai-review": "running",
+  "human-review": "awaiting-integration",
+  "merge-queue": "awaiting-integration",
+  done: "succeeded",
+  withdrawn: "cancelled",
+} as const;
+
 function taskSummaries(
   store: OrchestratorStore,
   goal: Goal,
@@ -1888,6 +1942,7 @@ function taskSummaries(
   dependencies = store.goalDependencies(goal.id),
 ) {
   const tasks = store.listTasks(goal.id, inboxLimit);
+  const v2 = store.goalWorkflow(goal.id) === "v2";
   const waitingForGoals = waitingGoalDependencies(goal, dependencies).map(
     ({ ref }) => ref,
   );
@@ -1898,6 +1953,7 @@ function taskSummaries(
       context,
       (id) => store.taskDependency(goal.id, id),
       waitingForGoals,
+      v2 ? store.v2Task(task.id) : undefined,
     ),
   );
 }
@@ -1917,6 +1973,20 @@ function lastPlannerRejection(store: OrchestratorStore, goalId: string) {
          AND kind = 'goal.planner-rejected' ORDER BY rowid DESC LIMIT 1`,
       )
       .get(goalId),
+  );
+}
+
+/** A v2 Goal hold waits for the Operator, so the Planner is not replanning. */
+function v2GoalHeld(store: OrchestratorStore, goalId: string) {
+  return store.workflowRead(
+    (db) =>
+      db
+        .query<{ kind: string }>(
+          `SELECT kind FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+             AND kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited', 'goal.boundary-hold-cleared')
+           ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(goalId)?.kind === "goal.v2-held",
   );
 }
 
@@ -2138,7 +2208,7 @@ export function operatorTask(
     (task.status === "registered" || task.status === "failed") &&
     taskChangeAllowed(store, goal);
   return {
-    ...taskSummary(store, task, context, undefined, waitingForGoals),
+    ...taskSummary(store, task, context, undefined, waitingForGoals, workflow),
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),

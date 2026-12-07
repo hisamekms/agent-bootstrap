@@ -957,6 +957,62 @@ test("decision cards show each subject and parent ref at most once", (t) => {
   assert.deepEqual(refs(integration, "G1"), ["#4"]);
 });
 
+test("v2 Task review and merge inbox cards link to the PR and the Task", (t) => {
+  const { inbox, click } = decisionDocument(t);
+  const opened: string[][] = [];
+  const panel = createInboxPanel(
+    { request: async () => assert.fail("Unexpected request") },
+    () => {},
+    () => {},
+    () => {},
+    undefined,
+    undefined,
+    (goalId, taskId) => opened.push([goalId, taskId]),
+  );
+  const prUrl = "https://github.com/example/project/pull/17";
+  const base = {
+    state: "open",
+    weight: "action",
+    subject: { goalId: "goal", taskId: "task", taskRef: "G1-2" },
+    at: "2026-12-06T00:00:00.000Z",
+    prNumber: 17,
+    prUrl,
+  } as const;
+  const items = [
+    {
+      ...base,
+      id: "task-v2-review:task:3",
+      kind: "task-v2-review",
+      title: "Task G1-2 waits for your review (PR #17)",
+      next: "Task の変更をレビューしてください。",
+    },
+    {
+      ...base,
+      id: "task-v2-merge:task:4",
+      kind: "task-v2-merge",
+      title: "Task G1-2 PR #17 を GitHub でマージしてください",
+      next: "GitHub で squash merge してください。",
+    },
+  ] satisfies PanelInboxItem[];
+  for (const item of items) {
+    inbox.replaceChildren(panel.card(item, () => []) as unknown as TestElement);
+    const link = inbox.querySelector("a");
+    assert.equal(link?.attributes.get("href"), prUrl);
+    assert.equal(link?.textContent, "PR #17");
+    assert.match(inbox.visibleText, /Task G1-2 を開く/);
+    assert.ok(inbox.visibleText.includes(item.next));
+    assert.doesNotMatch(
+      inbox.visibleText,
+      /CLI コマンドをコピー|AI が回答予定/,
+    );
+    click(`detail:${item.id}`);
+  }
+  assert.deepEqual(opened, [
+    ["goal", "task"],
+    ["goal", "task"],
+  ]);
+});
+
 test("a stale approval reopens the card and previews the new digest before resubmitting", async (t) => {
   const { inbox, click } = decisionDocument(t);
   const updated = "b".repeat(64);
@@ -5625,6 +5681,31 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
   };
 }
 
+test("v2 Goal publishing shows Task PR guidance in place of auto-merge controls", (t) => {
+  decisionDocument(t);
+  const fixture = fixtureGoal("goal-v2", "G12");
+  const goal: GoalDetail = {
+    ...fixture,
+    publish: {
+      ...fixture.publish,
+      enabled: true,
+      state: "pending",
+      taskPullRequests: true,
+    },
+  };
+  const root = new TestElement();
+  root.replaceChildren(
+    ...(goalPublishPanel(
+      { request: async () => assert.fail("Unexpected request") },
+      goal,
+      "",
+      () => {},
+    ) as unknown as TestElement[]),
+  );
+  assert.match(root.visibleText, /v2 は Task ごとの PR を人が GitHub でマージ/);
+  assert.equal(byName(root, "自動マージの方式"), undefined);
+});
+
 test("Goal and Task delegation label a superseded proposal beside the effective policy", (t) => {
   decisionDocument(t);
   const methods = createPreviewMethods(
@@ -6539,6 +6620,41 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
       confirm: `retry-beyond-limit ${id} 6`,
     }),
   );
+});
+
+test("Workplace shows the human merge wait with a link to the approved Task PR", (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const since = "2026-12-06T00:00:00.000Z";
+  const prUrl = "https://github.com/example/project/pull/17";
+  const controls = checkApprovalControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "merge-queue",
+        holdReason: null,
+        wait: {
+          waitingFor: "human-merge",
+          nextAutomatic: null,
+          since,
+          lastProgressAt: since,
+          prNumber: 17,
+          prUrl,
+        },
+      },
+    },
+    { request: async () => assert.fail("Unexpected request") },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(controls.visibleText, /GitHub での人のマージ待ち/);
+  assert.equal(controls.querySelector("a")?.attributes.get("href"), prUrl);
+  assert.equal(controls.querySelector("a")?.textContent, "PR #17");
+  assert.doesNotMatch(controls.visibleText, /マージ待ちを確認/);
 });
 
 test("Workplace shows the Investigator wait, evidence as text and the actual routing decision", async (t) => {

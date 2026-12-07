@@ -1215,6 +1215,7 @@ export function createInboxPanel(
   unwatch: (root: HTMLElement) => void,
   onGoalApproved: (item: PanelInboxItem, ref: string) => void = () => {},
   openHostCheck?: (item: PanelInboxItem) => void,
+  openTask?: (goalId: string, taskId: string) => void,
 ) {
   const inbox = element("inbox-items");
   const batch = element("answer-batch");
@@ -1682,6 +1683,37 @@ export function createInboxPanel(
         });
         cards.set(item.id, surfaces);
       }
+      return row;
+    }
+    if (item.kind === "task-v2-review" || item.kind === "task-v2-merge") {
+      const { goalId, goalRef, taskId, taskRef } = item.subject;
+      const pr = goalPrLink(item);
+      const row = group(
+        options.batch ? "li" : "article",
+        "card stack",
+        statusMark(
+          item.kind === "task-v2-review" ? "Task のレビュー" : "Task のマージ",
+          "attention",
+        ),
+        textElement("h3", item.title, "title"),
+        textElement("p", item.next, "meta"),
+        group(
+          "div",
+          "rowline",
+          ...(pr ? [pr] : []),
+          ...(openTask && goalId && taskId
+            ? [
+                action(
+                  taskRef ? `Task ${taskRef} を開く` : "Task を開く",
+                  `detail:${item.id}`,
+                  () => openTask(goalId, taskId),
+                  "link",
+                ),
+              ]
+            : goalLink(goalId, goalRef)),
+        ),
+      );
+      watch(row, item.state === "open" ? [item.id] : []);
       return row;
     }
     if (item.kind === "goal-dependency-cancelled") {
@@ -2980,6 +3012,17 @@ function goalRow(
   return row;
 }
 
+const workflowStageLabels = {
+  plan: "計画",
+  implement: "実装",
+  check: "検証",
+  "ai-review": "AI レビュー",
+  "human-review": "人のレビュー",
+  "merge-queue": "マージ",
+  done: "完了",
+  withdrawn: "取り下げ済み",
+} satisfies Record<NonNullable<TaskSummary["workflowStage"]>, string>;
+
 function taskFlowNote(
   task: TaskSummary,
   run: ActivityRow | undefined,
@@ -2987,6 +3030,30 @@ function taskFlowNote(
   needsDecision: boolean,
 ): string {
   if (blocked) return "ホスト検査で停止";
+  const { workflowStage, workflowHoldReason } = task;
+  if (
+    !workflowHoldReason &&
+    (task.stage === "registered" || workflowStage === "plan")
+  ) {
+    const dependencies = task.waitingFor ?? [];
+    if (task.waitingForGoals?.length)
+      return `${task.waitingForGoals.join("、")} の完了待ち`;
+    if (dependencies.length)
+      return dependencies.every((ref) => ref !== null)
+        ? `${dependencies.join("、")} 待ち`
+        : "依存 Task 待ち";
+  }
+  if (workflowStage) {
+    const label = workflowStageLabels[workflowStage];
+    if (workflowHoldReason)
+      return `${label}で保留 · ${failureGuide(workflowHoldReason).summary}`;
+    if (workflowStage === "merge-queue")
+      return needsDecision ? "GitHub での人のマージ待ち" : "マージの準備中";
+    if (workflowStage === "human-review")
+      return needsDecision ? "人のレビュー待ち" : "PR を準備中";
+    if (workflowStage === "done" || workflowStage === "withdrawn") return label;
+    return run ? runningState(run) : `${label}中`;
+  }
   switch (task.stage) {
     case "done":
       return "完了";
@@ -3002,15 +3069,8 @@ function taskFlowNote(
             : "実行";
       return stage === "レビュー" ? "レビューで指摘" : `${stage}で失敗`;
     }
-    case "registered": {
-      const dependencies = task.waitingFor ?? [];
-      if (task.waitingForGoals?.length)
-        return `${task.waitingForGoals.join("、")} の完了待ち`;
-      if (!dependencies.length) return "待ち · 順番";
-      return dependencies.every((ref) => ref !== null)
-        ? `${dependencies.join("、")} 待ち`
-        : "依存 Task 待ち";
-    }
+    case "registered":
+      return "待ち · 順番";
     case "running":
       return run ? runningState(run) : "AI が実行中";
     case "review":
@@ -3235,6 +3295,10 @@ function nowDecisionState(item: PanelInboxItem): [string, string] {
   switch (item.kind) {
     case "pr-merge":
       return ["PR のマージを判断", "公開"];
+    case "task-v2-review":
+      return ["Task の PR をレビュー", "Task のレビュー"];
+    case "task-v2-merge":
+      return ["GitHub で Task の PR をマージ", "Task のマージ"];
     case "host-check":
       return ["ホスト検査の実行を判断", "ホスト検査"];
     case "goal-dependency-cancelled":
@@ -4481,34 +4545,38 @@ function goalOperations(root: HTMLElement, goal: GoalDetail): WorkOperation[] {
         ? goalBaseBlockLabels[goal.baseUpdateBlocked.reason]
         : "更新できるベースがありません",
     ),
-    goal.prState !== "open" && autoMergeBlock(goal)
-      ? { label: "届け方を変える", reason: autoMergeBlock(goal) }
-      : operation(
-          "届け方を変える",
-          `goal-delivery:${id}`,
-          "届け方の設定がありません",
-        ),
-    {
-      label: retryPublish?.textContent || "PR を作る",
-      target: retryPublish,
-      reason: retryPublish
-        ? undefined
-        : !publish.enabled
-          ? "PR 公開が無効"
-          : goal.prState === "open"
-            ? "PR は作成済み"
-            : goal.progress.done < goal.progress.total
-              ? `統合 ${goal.progress.done}/${goal.progress.total}`
-              : "公開の準備ができていません",
-    },
-    operation("マージ", `pr-merge:${id}`, prReason),
-    operation(
-      "自動マージ",
-      `pr-auto:${id}`,
-      publish.autoMergeUnavailable
-        ? "GitHub の設定を確認してください"
-        : autoMergeBlock(goal) || prReason,
-    ),
+    ...(!publish.taskPullRequests
+      ? [
+          goal.prState !== "open" && autoMergeBlock(goal)
+            ? { label: "届け方を変える", reason: autoMergeBlock(goal) }
+            : operation(
+                "届け方を変える",
+                `goal-delivery:${id}`,
+                "届け方の設定がありません",
+              ),
+          {
+            label: retryPublish?.textContent || "PR を作る",
+            target: retryPublish,
+            reason: retryPublish
+              ? undefined
+              : !publish.enabled
+                ? "PR 公開が無効"
+                : goal.prState === "open"
+                  ? "PR は作成済み"
+                  : goal.progress.done < goal.progress.total
+                    ? `統合 ${goal.progress.done}/${goal.progress.total}`
+                    : "公開の準備ができていません",
+          },
+          operation("マージ", `pr-merge:${id}`, prReason),
+          operation(
+            "自動マージ",
+            `pr-auto:${id}`,
+            publish.autoMergeUnavailable
+              ? "GitHub の設定を確認してください"
+              : autoMergeBlock(goal) || prReason,
+          ),
+        ]
+      : []),
     goal.exportBlockReason
       ? { label: "書き出し", reason: exportReason }
       : operation("書き出し", `export:${id}`, exportReason),
@@ -5616,11 +5684,15 @@ function taskWaitFacts(
     "publish-task-pr": "Task の PR を準備",
     "check-approval-required": "Operator による検査の承認",
     "human-review": "Operator によるレビュー",
+    "human-merge": "GitHub での人のマージ待ち",
   };
   const date = (at: string) => new Date(at).toLocaleString();
   const event = wait.nextAutomatic;
   return facts([
     ["待機対象", labels[wait.waitingFor] ?? wait.waitingFor],
+    ...("prNumber" in wait && wait.prNumber
+      ? ([["PR", goalPrLink(wait) ?? `PR #${wait.prNumber}`]] as const)
+      : []),
     ["待機開始", date(wait.since)],
     ["最後に進んだ時点", date(wait.lastProgressAt)],
     [
@@ -6086,14 +6158,16 @@ function taskDetail(
         ? "failed"
         : index < currentIndex || stage === "done"
           ? "done"
-          : stage === "registered"
-            ? "waiting"
-            : stage === "awaiting-integration" &&
-                task.effectiveIntegrationPolicy.policy === "human"
-              ? "yours"
-              : current === "awaiting-host-check" && active && needsDecision
+          : active && task.workflowStage
+            ? taskState
+            : stage === "registered"
+              ? "waiting"
+              : stage === "awaiting-integration" &&
+                  task.effectiveIntegrationPolicy.policy === "human"
                 ? "yours"
-                : "ai";
+                : current === "awaiting-host-check" && active && needsDecision
+                  ? "yours"
+                  : "ai";
       const item = group(
         "li",
         `work-stage${index <= currentIndex ? " passed" : ""}${failed ? " danger" : ""}`,
@@ -6155,14 +6229,17 @@ function taskDetail(
   const pr = task.pullRequest && goalPrLink(task.pullRequest);
   const prLine = textElement("p", "", "meta");
   if (pr) prLine.append("この Task は ", pr, " に含まれます");
-  const decision = pending
-    ? action(
-        pending.kind === "host-check" ? "ホスト検査を開く" : "判断する",
-        "task-decision",
-        openDecisions,
-        "btn primary",
-      )
-    : undefined;
+  const review = pending?.kind === "task-v2-review" ? pending : undefined;
+  const reviewPr = review && goalPrLink(review);
+  const decision =
+    pending && !review && pending.kind !== "task-v2-merge"
+      ? action(
+          pending.kind === "host-check" ? "ホスト検査を開く" : "判断する",
+          "task-decision",
+          openDecisions,
+          "btn primary",
+        )
+      : undefined;
   const changes = group("div", "stack", ...(retry ? [retry] : []));
   const retryButton = task.failure
     ? (changes.querySelector<HTMLElement>("[data-failure-primary]") ??
@@ -6198,6 +6275,23 @@ function taskDetail(
         detailFold("対応の詳細", `task-attention:${task.id}`, [
           ...(ownClear ? [ownClear] : []),
           ...(decision ? [decision] : []),
+          ...(review
+            ? [
+                textElement(
+                  "p",
+                  "差分を確認し、ターミナルで承認または修正を依頼してください。",
+                ),
+                ...(reviewPr ? [reviewPr] : []),
+                textElement(
+                  "code",
+                  `agent-bootstrap task-review ${task.ref} approve`,
+                ),
+                textElement(
+                  "code",
+                  `agent-bootstrap task-review ${task.ref} revise --note-file <path>`,
+                ),
+              ]
+            : []),
           ...(taskState === "failed" || task.failure ? [changes] : []),
           ...(task.attention ? [textElement("p", task.attention, "meta")] : []),
         ]),
@@ -8301,6 +8395,14 @@ export function goalPublishPanel(
   delivery?: HTMLElement,
 ) {
   const publish = goal.publish;
+  if (publish.taskPullRequests)
+    return [
+      textElement(
+        "p",
+        "v2 は Task ごとの PR を人が GitHub でマージします。",
+        "meta",
+      ),
+    ];
   if (
     !publish.enabled &&
     publish.state === "disabled" &&
@@ -8618,7 +8720,9 @@ function goalPublication(
   const prLink = goalPrLink(publish, "PR を開く");
   if (prLink) prLink.dataset.focusKey = `open-pr:${goal.id}`;
   return goalSection("公開", [
-    ...(publish.prNumber === undefined ? [textElement("p", state)] : []),
+    ...(!publish.taskPullRequests && publish.prNumber === undefined
+      ? [textElement("p", state)]
+      : []),
     ...(prLink ? [prLink] : []),
     ...(goal.publishPreview ? [goalPublishAction(channel, goal, refresh)] : []),
     ...(!exportControls.hidden ? [exportControls] : []),
@@ -8627,7 +8731,9 @@ function goalPublication(
         "ブランチ",
         textElement("code", publish.enabled ? publish.branch : goal.branch),
       ],
-      ...(publish.enabled && publish.prNumber === undefined
+      ...(publish.enabled &&
+      !publish.taskPullRequests &&
+      publish.prNumber === undefined
         ? [
             ["マージ", `${publish.mergeMethod ?? "squash"}（既定）`] as [
               string,
@@ -11730,6 +11836,8 @@ export function createHostPanel(
           : human.filter(
               (item) =>
                 (item.kind === "pr-merge" ||
+                  item.kind === "task-v2-review" ||
+                  item.kind === "task-v2-merge" ||
                   ("answer" in item &&
                     (item.answer.approve || item.answer.reject))) &&
                 (item.subject.goalId === goal.id ||
@@ -12129,6 +12237,7 @@ export function createHostPanel(
         });
       },
       (item) => void openHostCheck(item),
+      (goalId, taskId) => navigate({ tab: "goals", goalId, taskId }),
     );
 
   function goalTitle(id?: string | null) {
