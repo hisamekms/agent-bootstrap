@@ -1,3 +1,4 @@
+import { plannerWorkSessionId, WorkSessionStore } from "../work-session.ts";
 import {
   adoptHandoff,
   classifyPlannerDecision,
@@ -7,14 +8,19 @@ import {
 import {
   appendTerminalTaskNotes,
   goalNoteBoundaryHold,
+  goalBoundaryHoldRecord,
   goalPlanningSchema,
+  goalNoteArchiveSchema,
   idlePlanningGoals,
   latestPlannerInvocation,
   planningState,
+  plannerRationale,
   planningTrigger,
   readCompletionEvidence,
   readGoalNote,
   seedGoalNote,
+  goalSeedText,
+  screenGoalNoteWrite,
   writeGoalNote,
   type GoalCompletionEvidence,
 } from "./goal-planning-store.ts";
@@ -2314,8 +2320,9 @@ export class OrchestratorStore {
               ${researchCallsIndexes}
             `);
           if (version < 26) connection.exec(workflowSchema);
+          if (version < 27) connection.exec(goalPlanningSchema);
+          connection.exec(goalNoteArchiveSchema);
           if (version < 27) {
-            connection.exec(goalPlanningSchema);
             const at = new Date().toISOString();
             const audit: WorkflowAudit = {
               at,
@@ -3043,8 +3050,7 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("invalid-transition");
       if (goalWorkflow(db, id) !== "v2" || this.#hostCheckJob())
         throw new OrchestratorStoreError("invalid-transition");
-      const note =
-        readGoalNote(db, id) ?? seedGoalNote(db, audit, goalRecord(goal));
+      const note = readGoalNote(db, id);
       if (!note) return "goal-note-unavailable";
       if (note.version !== version) return "stale-goal-note";
       if (refusal) {
@@ -3052,7 +3058,6 @@ export class OrchestratorStore {
           reason: refusal,
           channel,
         });
-        audit.append("goal.v2-held", "goal", id, { reason: refusal });
         return refusal;
       }
       const sourceRecordId = randomUUID();
@@ -3076,7 +3081,10 @@ export class OrchestratorStore {
                   provenance,
                   purpose: edit.purpose,
                   acceptance: edit.acceptance.map((text, index) => ({
-                    id: `criterion-${version + 1}-${index + 1}`,
+                    id:
+                      note.sections["purpose-acceptance"][0]?.acceptance.find(
+                        (criterion) => criterion.text === text,
+                      )?.id ?? `criterion-${version + 1}-${index + 1}`,
                     text,
                   })),
                 },
@@ -3101,6 +3109,68 @@ export class OrchestratorStore {
     });
   }
 
+  goalBoundaryHeld(goalKey: string): boolean {
+    return this.#read(() =>
+      Boolean(goalNoteBoundaryHold(this.#db, this.#goalId(goalKey))),
+    );
+  }
+
+  goalPlannerSessionId(goalId: string): string {
+    return this.#read(() => {
+      const reset = this.#db
+        .query<{ id: string }>(
+          `
+        SELECT id FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+          AND kind = 'goal.boundary-hold-cleared' ORDER BY rowid DESC LIMIT 1
+      `,
+        )
+        .get(goalId);
+      // A concurrent or interrupted clear can only discard the old owner's snapshot.
+      return plannerWorkSessionId(reset ? `${goalId}:${reset.id}` : goalId);
+    });
+  }
+
+  async clearGoalBoundaryHold(
+    goalKey: string,
+    channel: SettingsOrigin,
+    directory: string,
+  ) {
+    oneOf(channel, ["cli", "operator-ui"]);
+    const authorization = this.workflowWrite((db, audit) => {
+      const id = this.#goalId(goalKey);
+      const hold = goalBoundaryHoldRecord(db, id);
+      if (
+        this.#goal(id)?.status !== "active" ||
+        goalWorkflow(db, id) !== "v2" ||
+        this.#hostCheckJob() ||
+        !hold?.reason
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const sessionId = this.goalPlannerSessionId(id);
+      audit.append("goal.boundary-hold-clear-authorized", "goal", id, {
+        sessionId,
+        holdId: hold.id,
+        reason: hold.reason,
+        channel,
+      });
+      return { id, holdId: hold.id, sessionId };
+    });
+    const { id, holdId, sessionId } = authorization;
+    await new WorkSessionStore(directory).discard(sessionId);
+    this.workflowWrite((db, audit) => {
+      if (
+        goalBoundaryHoldRecord(db, id)?.id !== holdId ||
+        this.#goal(id)?.status !== "active" ||
+        this.#hostCheckJob()
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      audit.append("goal.boundary-hold-cleared", "goal", id, {
+        holdId,
+        channel,
+      });
+    });
+  }
+
   nextGoalPlanningTurn() {
     if (this.#hostCheckJob()) return;
     for (const { id } of this.#read(() => idlePlanningGoals(this.#db))) {
@@ -3117,7 +3187,11 @@ export class OrchestratorStore {
         this.workflowWrite((db, audit) => {
           const refused = db
             .query(
-              "SELECT 1 FROM events WHERE subject_id = ? AND kind = 'goal.note-withheld'",
+              `SELECT 1 FROM events e WHERE e.subject_kind = 'goal' AND e.subject_id = ?
+               AND e.kind = 'goal.note-withheld'
+               AND NOT EXISTS (SELECT 1 FROM events c WHERE c.subject_kind = 'goal'
+                 AND c.subject_id = e.subject_id AND c.kind = 'goal.boundary-hold-cleared'
+                 AND c.rowid > e.rowid)`,
             )
             .get(id);
           return refused ? null : seedGoalNote(db, audit, goal);
@@ -3281,15 +3355,6 @@ export class OrchestratorStore {
           ? adoptHandoff(entry, provenance)
           : entry,
       );
-      const rationale = [
-        proposed.rationale,
-        "Pacing: " + JSON.stringify(proposed.pacing),
-        answer.remaining.length
-          ? "Remaining: " + JSON.stringify(answer.remaining)
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
       const result = writeGoalNote(
         db,
         audit,
@@ -3301,7 +3366,7 @@ export class OrchestratorStore {
             ...note.sections["plan-rationale"],
             {
               provenance,
-              text: rationale,
+              text: plannerRationale(answer),
               sources: handoffs
                 .filter((entry) => adopted.has(entry.provenance.sourceRecordId))
                 .map(handoffSource),
@@ -5419,13 +5484,10 @@ export class OrchestratorStore {
     proposalId: string,
     answer: ProposalAnswer,
     expectedRule?: ExpectedDecisionRule,
+    scan?: CredentialScanner,
   ): Promise<DecisionReceipt> {
     let localMain: string | undefined;
-    if (
-      this.#workflow === "v1" &&
-      this.#readLocalMain &&
-      answer.decision === "approve"
-    ) {
+    if (answer.decision === "approve") {
       const proposal = this.#read(() => {
         const row = this.#proposal(identifier(proposalId));
         if (
@@ -5435,11 +5497,15 @@ export class OrchestratorStore {
         )
           return proposalRecord(row);
       });
-      if (proposal?.kind === "goal" && !proposal.content.dependsOn) {
-        try {
-          localMain = gitCommit(await this.#readLocalMain());
-        } catch {
-          // The decision requires this read only when the proposal has no snapshot.
+      if (proposal?.kind === "goal") {
+        if (this.#workflow === "v2") {
+          await screenGoalNoteWrite(scan, goalSeedText(proposal.content));
+        } else if (this.#readLocalMain && !proposal.content.dependsOn) {
+          try {
+            localMain = gitCommit(await this.#readLocalMain());
+          } catch {
+            // The decision requires this read only when the proposal has no snapshot.
+          }
         }
       }
     }
@@ -15421,10 +15487,12 @@ ${result.tail}`,
             AND g.status = 'active'
             AND e.rowid = coalesce(
               (SELECT max(h.rowid) FROM events h WHERE h.subject_id = g.id AND h.subject_kind = 'goal'
-                AND h.kind = 'goal.v2-held' AND json_extract(h.data, '$.reason') IN ('credential-leak', 'scan-incomplete')),
+                AND h.kind = 'goal.v2-held' AND json_extract(h.data, '$.reason') IN ('credential-leak', 'scan-incomplete')
+                AND NOT EXISTS (SELECT 1 FROM events cleared WHERE cleared.subject_kind = 'goal'
+                  AND cleared.subject_id = g.id AND cleared.kind = 'goal.boundary-hold-cleared' AND cleared.rowid > h.rowid)),
               (SELECT max(newer.rowid) FROM events newer WHERE newer.subject_id = g.id
                 AND newer.subject_kind = 'goal'
-                AND newer.kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited'))
+                AND newer.kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited', 'goal.boundary-hold-cleared'))
             )
           UNION ALL
           SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,

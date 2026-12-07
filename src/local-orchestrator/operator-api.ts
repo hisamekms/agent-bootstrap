@@ -1,3 +1,4 @@
+import { screenGoalNoteWrite } from "./goal-planning-store.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import {
   localConfigFingerprint,
@@ -79,6 +80,7 @@ import {
   gitCommit,
   identifier,
   integer,
+  unique,
   string,
   oneOf,
 } from "./model.ts";
@@ -193,6 +195,7 @@ export type GoalBaseBlockReason =
 
 type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   record: GoalTimeline;
+  goalBoundaryHeld?: true;
   goalNote?: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
   completionEvidence?: NonNullable<
     ReturnType<OrchestratorStore["getGoalCompletionEvidence"]>
@@ -460,6 +463,7 @@ const shutdownBlockedMethods = new Set([
   "inbox.markSeen",
   "goal.setPolicy",
   "goal.editNote",
+  "goal.clearBoundaryHold",
   "task.setIntegrationPolicy",
   "policy.setDefault",
   "policy.setRules",
@@ -576,6 +580,9 @@ export async function readOperatorGoal(
   const goal = {
     ...detail,
     record,
+    ...(store.goalBoundaryHeld(summary.id) && {
+      goalBoundaryHeld: true as const,
+    }),
     ...(goalNote && { goalNote }),
     ...(completionEvidence && { completionEvidence }),
     ...(nextAction && { nextAction }),
@@ -1519,16 +1526,22 @@ export async function dispatchPolicy(
       }
       case "goal.editNote": {
         const { id, version, edit } = fields(params, ["id", "version", "edit"]);
+        const goalId = identifier(id);
+        const expected = integer(version, 1, Number.MAX_SAFE_INTEGER);
         const body = fields(edit, ["purpose", "acceptance", "text", "change"]);
         const validated = Object.hasOwn(body, "purpose")
           ? {
-              purpose: string(body.purpose, 1, 8192),
-              acceptance: array(body.acceptance, 1, 32, (text) =>
-                string(text, 1, 8192),
+              purpose: string(
+                fields(body, ["purpose", "acceptance"]).purpose,
+                1,
+                20_202,
+              ),
+              acceptance: unique(body.acceptance, 1, 32, (text) =>
+                string(text, 1, 20_000),
               ),
             }
           : {
-              text: string(body.text, 1, 8192),
+              text: string(fields(body, ["text", "change"]).text, 1, 8192),
               change: oneOf(body.change, [
                 "implementation",
                 "specification",
@@ -1537,14 +1550,13 @@ export async function dispatchPolicy(
             };
         let refusal: "credential-leak" | "scan-incomplete" | undefined;
         try {
-          await builtInCredentialScanner(...strictSources(validated));
-          await scan?.(...strictSources(validated));
+          await screenGoalNoteWrite(scan, validated);
         } catch (error) {
           refusal = credentialHoldReason(error);
         }
         const reason = store.editHumanGoalNote(
-          identifier(id),
-          integer(version, 1, Number.MAX_SAFE_INTEGER),
+          goalId,
+          expected,
           validated,
           origin,
           refusal,
@@ -1556,6 +1568,16 @@ export async function dispatchPolicy(
               message: reason,
             },
           };
+        break;
+      }
+      case "goal.clearBoundaryHold": {
+        const { id } = fields(params, ["id"]);
+        if (!target) throw new ContractError();
+        await store.clearGoalBoundaryHold(
+          identifier(id),
+          origin,
+          target.stateDirectory,
+        );
         break;
       }
       case "goal.setPolicy": {

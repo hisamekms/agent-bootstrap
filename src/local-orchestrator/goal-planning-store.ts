@@ -1,14 +1,21 @@
 import type { Connection } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
-import type { GoalContent } from "./model.ts";
+import { createHash } from "node:crypto";
+import { canonicalJson, type GoalContent } from "./model.ts";
 import {
   createGoalNote,
+  GOAL_NOTE_LIMITS,
   type GoalNote,
   type GoalNoteProvenance,
   type GoalNoteSections,
 } from "./goal-note.ts";
 import type { PlannerAnswer } from "./planner-answer.ts";
-import { builtInCredentialMatch } from "./credential-scan.ts";
+import {
+  builtInCredentialMatch,
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
+import { strictSources } from "./proposal-screening.ts";
 
 function immutableRows(table: string, binding: string) {
   return `
@@ -46,6 +53,93 @@ export const goalPlanningSchema = `
   ${immutableRows("goal_completion_evidence", "goal_id = NEW.goal_id")}
 `;
 
+export const goalNoteArchiveSchema = `
+  CREATE TABLE IF NOT EXISTS goal_note_archives (
+    goal_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    count INTEGER NOT NULL CHECK (count > 0),
+    digest TEXT NOT NULL CHECK (length(digest) = 64),
+    entries_json TEXT NOT NULL CHECK (json_valid(entries_json)),
+    PRIMARY KEY (goal_id, version),
+    FOREIGN KEY (goal_id, version) REFERENCES goal_note_versions(goal_id, version)
+  ) STRICT;
+  ${immutableRows("goal_note_archives", "goal_id = NEW.goal_id AND version = NEW.version")}
+`;
+
+const rotatingSections = [
+  "plan-rationale",
+  "findings-handoff",
+  "settled-review-findings",
+] as const;
+
+function rotateGoalNote(sections: GoalNoteSections) {
+  const live = { ...sections };
+  const archived = rotatingSections.flatMap((section) => {
+    const entries = [...sections[section]];
+    const limits = GOAL_NOTE_LIMITS[section];
+    const removed = [];
+    while (
+      entries.length > limits.entries ||
+      Buffer.byteLength(canonicalJson(entries)) > limits.bytes
+    ) {
+      const index = entries.findIndex(
+        ({ provenance }) => provenance.writer !== "human",
+      );
+      if (index < 0) break;
+      removed.push({ section, entry: entries.splice(index, 1)[0]! });
+    }
+    // The entries came from this same section.
+    Object.assign(live, { [section]: entries });
+    return removed;
+  });
+  return { live, archived };
+}
+
+function canonicalPurpose(
+  provenance: GoalNoteProvenance,
+  content: GoalContent,
+) {
+  return {
+    provenance,
+    purpose: goalSeedText(content).purpose,
+    acceptance: content.acceptance.map((text, index) => ({
+      id: `criterion-${index + 1}`,
+      text,
+    })),
+  };
+}
+
+export async function screenGoalNoteWrite(
+  scan: CredentialScanner | undefined,
+  value: unknown,
+) {
+  const sources = [JSON.stringify(value), ...strictSources(value)];
+  await builtInCredentialScanner(...sources);
+  await scan?.(...sources);
+}
+
+export function goalSeedText(content: GoalContent) {
+  return {
+    purpose: [content.title, content.description].filter(Boolean).join("\n\n"),
+    acceptance: content.acceptance,
+  };
+}
+
+export function plannerRationale(
+  answer: Extract<PlannerAnswer, { kind: "next" }>,
+) {
+  const proposed = answer.tasks[0]!;
+  return [
+    proposed.rationale,
+    "Pacing: " + JSON.stringify(proposed.pacing),
+    answer.remaining.length
+      ? "Remaining: " + JSON.stringify(answer.remaining)
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export type GoalCompletionEvidence = {
   main: string;
   noteVersion: number;
@@ -62,14 +156,31 @@ export function readGoalNote(db: Connection, goalId: string): GoalNote | null {
      WHERE goal_id = ? ORDER BY version DESC LIMIT 1`,
     )
     .get(goalId);
-  return (
-    row && {
-      goalId,
-      version: row.version,
-      digest: row.digest,
-      sections: JSON.parse(row.sections),
-    }
-  );
+  if (!row) return null;
+  const sections = JSON.parse(row.sections);
+  if (sections.canonicalPurpose) {
+    const goal = db
+      .query<{ content: string }>(
+        "SELECT content_json AS content FROM goals WHERE id = ?",
+      )
+      .get(goalId)!;
+    sections["purpose-acceptance"] = [
+      canonicalPurpose(sections.canonicalPurpose, JSON.parse(goal.content)),
+    ];
+    delete sections.canonicalPurpose;
+  }
+  const archive = db
+    .query<{ count: number; digest: string }>(
+      "SELECT count, digest FROM goal_note_archives WHERE goal_id = ? ORDER BY version DESC LIMIT 1",
+    )
+    .get(goalId);
+  return {
+    goalId,
+    version: row.version,
+    digest: row.digest,
+    sections,
+    ...(archive && { archive }),
+  };
 }
 
 export function writeGoalNote(
@@ -79,23 +190,55 @@ export function writeGoalNote(
   sections: GoalNoteSections,
   author: GoalNoteProvenance,
 ) {
+  const previous = readGoalNote(db, goalId);
+  const { live, archived } = rotateGoalNote(sections);
+  const archiveHit =
+    archived.length > 0 && builtInCredentialMatch(JSON.stringify(archived));
   const result = createGoalNote(
     goalId,
-    sections,
+    live,
     author,
-    builtInCredentialMatch,
-    readGoalNote(db, goalId) ?? undefined,
+    (text) => archiveHit || builtInCredentialMatch(text),
+    previous ?? undefined,
   );
   if (!result.ok) {
     audit.append("goal.note-withheld", "goal", goalId, {
       reason: result.error,
       ...("section" in result && { section: result.section }),
     });
-    if (result.error === "credential-leak")
+    if (result.error === "credential-leak" && author.writer !== "human")
       audit.append("goal.v2-held", "goal", goalId, { reason: result.error });
     return result;
   }
   const { note } = result;
+  const purpose = note.sections["purpose-acceptance"][0]!;
+  const goal = db
+    .query<{ proposalId: string }>(
+      "SELECT proposal_id AS proposalId FROM goals WHERE id = ?",
+    )
+    .get(goalId)!;
+  // The approved Goal already owns its canonical text. Historical versions
+  // reproduce it from that record until a human supplies a new purpose.
+  const stored = JSON.stringify(
+    purpose.provenance.sourceRecordId === goal.proposalId
+      ? {
+          ...note.sections,
+          "purpose-acceptance": [],
+          canonicalPurpose: purpose.provenance,
+        }
+      : note.sections,
+  );
+  if (Buffer.byteLength(stored) > 1024 * 1024) {
+    audit.append("goal.note-withheld", "goal", goalId, {
+      reason: "section-limit",
+      section: "purpose-acceptance",
+    });
+    return {
+      ok: false,
+      error: "section-limit",
+      section: "purpose-acceptance",
+    } as const;
+  }
   audit.append("goal.note-written", "goal", goalId, {
     version: note.version,
     digest: note.digest,
@@ -105,9 +248,30 @@ export function writeGoalNote(
     goalId,
     note.version,
     note.digest,
-    JSON.stringify(note.sections),
+    stored,
     JSON.stringify(author),
   );
+  if (archived.length) {
+    const entries = canonicalJson(archived);
+    const digest = createHash("sha256")
+      .update(previous?.archive?.digest ?? "")
+      .update(entries)
+      .digest("hex");
+    const count = (previous?.archive?.count ?? 0) + archived.length;
+    audit.append("goal.note-archived", "goal", goalId, {
+      version: note.version,
+      count,
+      rotated: archived.length,
+      digest,
+    });
+    db.query("INSERT INTO goal_note_archives VALUES (?, ?, ?, ?, ?)").run(
+      goalId,
+      note.version,
+      count,
+      digest,
+      entries,
+    );
+  }
   return result;
 }
 
@@ -136,18 +300,7 @@ export function seedGoalNote(
     audit,
     goal.id,
     {
-      "purpose-acceptance": [
-        {
-          provenance,
-          purpose: [goal.content.title, goal.content.description]
-            .filter(Boolean)
-            .join("\n\n"),
-          acceptance: goal.content.acceptance.map((text, index) => ({
-            id: `criterion-${index + 1}`,
-            text,
-          })),
-        },
-      ],
+      "purpose-acceptance": [canonicalPurpose(provenance, goal.content)],
       decisions: [],
       qa: [],
       "plan-rationale": [],
@@ -157,8 +310,7 @@ export function seedGoalNote(
     provenance,
   );
   if (result.ok) return result.note;
-  if (result.error !== "credential-leak")
-    audit.append("goal.v2-held", "goal", goal.id, { reason: result.error });
+  audit.append("goal.v2-held", "goal", goal.id, { reason: result.error });
   return null;
 }
 
@@ -199,7 +351,7 @@ export function planningTrigger(db: Connection, goalId: string) {
       `
     SELECT e.id FROM events e JOIN goals g ON g.id = ?1
     WHERE ${idleGoal} AND (
-      (e.subject_kind = 'goal' AND e.subject_id = g.id AND e.kind IN ('goal.registered', 'goal.note-human-edited'))
+      (e.subject_kind = 'goal' AND e.subject_id = g.id AND e.kind IN ('goal.registered', 'goal.note-human-edited', 'goal.boundary-hold-cleared'))
       OR (e.subject_kind = 'task' AND e.kind = 'task.stage-changed'
         AND e.subject_id IN (SELECT id FROM tasks WHERE goal_id = g.id)
         AND json_extract(e.data, '$.to') IN ('done', 'withdrawn'))
@@ -213,16 +365,24 @@ export function planningTrigger(db: Connection, goalId: string) {
 }
 
 export function goalNoteBoundaryHold(db: Connection, goalId: string) {
+  return goalBoundaryHoldRecord(db, goalId)?.reason;
+}
+
+export function goalBoundaryHoldRecord(db: Connection, goalId: string) {
   return db
-    .query<{ reason: "credential-leak" | "scan-incomplete" }>(
+    .query<{
+      id: string;
+      reason: "credential-leak" | "scan-incomplete" | null;
+    }>(
       `
-    SELECT json_extract(data, '$.reason') AS reason FROM events
-    WHERE subject_kind = 'goal' AND subject_id = ? AND kind = 'goal.v2-held'
-      AND json_extract(data, '$.reason') IN ('credential-leak', 'scan-incomplete')
+    SELECT id, CASE WHEN kind = 'goal.v2-held' THEN json_extract(data, '$.reason') END AS reason
+    FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+      AND (kind = 'goal.boundary-hold-cleared' OR
+        (kind = 'goal.v2-held' AND json_extract(data, '$.reason') IN ('credential-leak', 'scan-incomplete')))
     ORDER BY rowid DESC LIMIT 1
   `,
     )
-    .get(goalId)?.reason;
+    .get(goalId);
 }
 
 export function latestPlannerInvocation(
@@ -255,10 +415,18 @@ export function planningState(
       reason: string | null;
     }>(
       `
-    SELECT count(*) FILTER (WHERE kind = 'goal.planner-authorized') AS attempts,
+    SELECT count(*) FILTER (WHERE kind = 'goal.planner-authorized' AND NOT EXISTS (
+        SELECT 1 FROM events r WHERE r.subject_id = ?1 AND r.subject_kind = 'goal'
+          AND r.kind = 'goal.planner-rejected'
+          AND json_extract(r.data, '$.reason') = 'scan-incomplete'
+          AND json_extract(r.data, '$.executionId') = json_extract(events.data, '$.executionId')
+      )) AS attempts,
       count(*) FILTER (WHERE kind = 'goal.planner-settled') AS settled,
-      count(*) FILTER (WHERE kind = 'goal.v2-held' AND json_extract(data, '$.reason')
-        IN ('credential-leak', 'scan-incomplete')) AS blocked,
+      coalesce((SELECT kind = 'goal.v2-held' FROM events b
+        WHERE b.subject_kind = 'goal' AND b.subject_id = ?1
+          AND (b.kind = 'goal.boundary-hold-cleared' OR
+            (b.kind = 'goal.v2-held' AND json_extract(b.data, '$.reason') IN ('credential-leak', 'scan-incomplete')))
+        ORDER BY b.rowid DESC LIMIT 1), 0) AS blocked,
       (SELECT json_extract(last.data, '$.reason') FROM events last
        WHERE last.subject_kind = 'goal' AND last.subject_id = ?1
          AND last.kind = 'goal.planner-rejected' AND json_extract(last.data, '$.triggerEventId') = ?2
@@ -272,9 +440,15 @@ export function planningState(
 
 export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
   const merged = db
-    .query<{ id: string; commit: string; taskId: string; number: number }>(
+    .query<{
+      id: string;
+      commit: string;
+      taskId: string;
+      number: number;
+      head: string;
+    }>(
       `
-    SELECT e.id, json_extract(e.data, '$.mergeCommit') AS "commit", s.task_id AS taskId, s.pr_number AS number
+    SELECT e.id, json_extract(e.data, '$.mergeCommit') AS "commit", s.task_id AS taskId, s.pr_number AS number, s.candidate_commit AS head
     FROM task_stages s JOIN events e ON e.subject_id = s.task_id AND e.subject_kind = 'task'
     WHERE s.goal_id = ? AND s.stage = 'done' AND e.kind = 'task.publish-result'
       AND json_extract(e.data, '$.step') = 'observe-merge'
@@ -306,20 +480,32 @@ export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
     .query<{ id: string; commit: string; taskId: string; name: string }>(
       `
     SELECT c.id, c.commit_oid AS "commit", c.task_id AS taskId, c.check_name AS name
-    FROM check_runs c JOIN tasks t ON t.id = c.task_id
-    WHERE t.goal_id = ? AND c.status = 'passed' ORDER BY c.rowid DESC
+    FROM check_runs c JOIN task_stages s ON s.task_id = c.task_id
+    WHERE s.goal_id = ? AND s.stage = 'done' AND c.status = 'passed' ORDER BY c.rowid DESC
   `,
     )
     .all(note.goalId);
+  const mergeByTask = new Map<string, (typeof merged)[number]>();
+  for (const merge of merged)
+    if (!mergeByTask.has(merge.taskId)) mergeByTask.set(merge.taskId, merge);
+  const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   return [
     ...merged.map((ref) => ({ kind: "merged-pr" as const, ...ref })),
-    ...checks.map((ref) => ({ kind: "check-run" as const, ...ref })),
+    ...checks.flatMap((ref) => {
+      const merge = mergeByTask.get(ref.taskId);
+      return merge?.head === ref.commit
+        ? [{ kind: "check-run" as const, ...ref, mergeCommit: merge.commit }]
+        : [];
+    }),
     ...note.sections.decisions
       .filter(({ provenance }) => provenance.writer === "human")
-      .map(({ provenance }) => ({
+      .map(({ provenance, text }) => ({
         kind: "human-decision" as const,
         id: provenance.sourceRecordId,
         commit: null,
+        criterionIds: criteria
+          .filter(({ id }) => text.split(/[^a-zA-Z0-9_-]+/).includes(id))
+          .map(({ id }) => id),
       })),
   ];
 }
@@ -336,7 +522,12 @@ export async function verifyGoalCompletion(
     for (const { kind, id } of criterion.refs) {
       const ref = byId.get(`${kind}:${id}`);
       if (!ref) return false;
-      if (ref.commit !== null && ref.commit !== main) commits.add(ref.commit);
+      if (ref.kind === "human-decision") {
+        if (!ref.criterionIds.includes(criterion.criterionId)) return false;
+      } else {
+        const commit = ref.kind === "check-run" ? ref.mergeCommit : ref.commit;
+        if (commit !== main) commits.add(commit);
+      }
     }
   }
   for (const commit of commits)
@@ -352,12 +543,28 @@ export function appendTerminalTaskNotes(
 ) {
   const note = readGoalNote(db, goalId);
   if (!note) return true;
-  const hasHandoff = note.sections["findings-handoff"].some(
-    ({ provenance }) => provenance.taskId === taskId,
+  const archived = new Set(
+    db
+      .query<{ section: string }>(
+        `
+    SELECT DISTINCT json_extract(entry.value, '$.section') AS section
+    FROM goal_note_archives a, json_each(a.entries_json) entry
+    WHERE a.goal_id = ? AND json_extract(entry.value, '$.entry.provenance.taskId') = ?
+  `,
+      )
+      .all(goalId, taskId)
+      .map(({ section }) => section),
   );
-  const hasReview = note.sections["settled-review-findings"].some(
-    ({ provenance }) => provenance.taskId === taskId,
-  );
+  const hasHandoff =
+    archived.has("findings-handoff") ||
+    note.sections["findings-handoff"].some(
+      ({ provenance }) => provenance.taskId === taskId,
+    );
+  const hasReview =
+    archived.has("settled-review-findings") ||
+    note.sections["settled-review-findings"].some(
+      ({ provenance }) => provenance.taskId === taskId,
+    );
   const progress = hasHandoff
     ? null
     : db
@@ -416,10 +623,14 @@ export function appendTerminalTaskNotes(
     ?.split("\n")
     .flatMap((line) => {
       if (!line.startsWith("{")) return [];
-      const record = JSON.parse(line);
-      return record.type === "ai-review" && typeof record.text === "string"
-        ? [record.text]
-        : [];
+      try {
+        const record = JSON.parse(line);
+        return record?.type === "ai-review" && typeof record.text === "string"
+          ? [record.text]
+          : [];
+      } catch {
+        return [];
+      }
     })
     .join("\n");
   const conductor: GoalNoteProvenance | undefined =

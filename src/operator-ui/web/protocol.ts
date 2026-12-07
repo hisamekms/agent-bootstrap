@@ -437,6 +437,10 @@ export interface Methods extends GoalPublishMethods {
     params: { rules: DelegationRule[]; expectedRevision?: string };
     result: SettingsReceipt;
   };
+  "goal.clearBoundaryHold": {
+    params: { id: string };
+    result: SettingsReceipt;
+  };
   "goal.editNote": {
     params: {
       id: string;

@@ -153,6 +153,7 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks>
   task-review <taskId> revise --note-file <path>
   task-resume <taskId>
+  goal-clear-boundary-hold <goalId>
   retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
   update-goal-base <goalId>
   discard-goal <goalId>
@@ -185,6 +186,7 @@ type Command =
   | { kind: "proposals"; status?: ProposalStatus }
   | { kind: "show"; id: string }
   | { kind: "task-resume"; id: string }
+  | { kind: "goal-clear-boundary-hold"; id: string }
   | {
       kind: "task-review";
       id: string;
@@ -337,6 +339,7 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         ...(action === "revise" && { noteFile: args[3]! }),
       };
     }
+    case "goal-clear-boundary-hold":
     case "task-resume":
     case "show":
     case "show-execution":
@@ -795,6 +798,15 @@ async function execute(
       io.stdout.write(`Exported ${branch} into the operator checkout.\n`);
       return 0;
     }
+    case "goal-clear-boundary-hold": {
+      if (!directory)
+        return refuse(io, "This command requires a configured target.");
+      await store.clearGoalBoundaryHold(command.id, "cli", directory);
+      io.stdout.write(
+        "Goal boundary hold cleared. Planner session discarded.\n",
+      );
+      return 0;
+    }
     case "task-review":
     case "task-resume": {
       const state = store.v2TaskOperatorView(command.id);
@@ -1212,14 +1224,19 @@ async function execute(
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
       await writeCheckedJson(
-        await store.decideAsync(proposal.id, {
-          digest,
-          decision: command.kind,
-          answerer: {
-            kind: "human",
-            ...(command.delegate && { delegate: command.delegate }),
+        await store.decideAsync(
+          proposal.id,
+          {
+            digest,
+            decision: command.kind,
+            answerer: {
+              kind: "human",
+              ...(command.delegate && { delegate: command.delegate }),
+            },
           },
-        }),
+          undefined,
+          scan,
+        ),
       );
       if (command.delegate) io.stdout.write("Answer recorded as delegated.\n");
       return 0;
@@ -1360,6 +1377,7 @@ export async function runCli(
       "retry-task",
       "task-review",
       "task-resume",
+      "goal-clear-boundary-hold",
       "update-goal-base",
       "discard-goal",
       "export-goal-branch",

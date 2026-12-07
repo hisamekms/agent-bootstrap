@@ -4130,16 +4130,34 @@ function goalDelegationSection(
   ]);
 }
 
-function goalNoteSection(
+export function goalNoteSection(
   goal: GoalDetail,
   save: (
     edit:
       | { purpose: string; acceptance: readonly string[] }
       | { text: string; change: "implementation" | "specification" | "scope" },
   ) => Promise<unknown>,
+  clearBoundaryHold: () => Promise<unknown>,
 ) {
   const { goalNote, completionEvidence } = goal;
   const nodes: HTMLElement[] = [];
+  if (goal.status === "active" && goal.goalBoundaryHeld) {
+    const clear = textElement(
+      "button",
+      "境界保留を解除して Planner セッションを破棄",
+    );
+    const status = textElement("p", "");
+    status.setAttribute("role", "status");
+    clear.addEventListener("click", () => {
+      clear.disabled = true;
+      void clearBoundaryHold().catch((error: unknown) => {
+        status.textContent =
+          error instanceof Error ? error.message : "解除できませんでした";
+        clear.disabled = false;
+      });
+    });
+    nodes.push(group("div", "stack", clear, status));
+  }
   if (goalNote) {
     const { sections, version, digest } = goalNote;
     const records: HTMLElement[] = Object.entries(sections).flatMap(
@@ -4214,13 +4232,24 @@ function goalNoteSection(
               group(
                 "label",
                 "stack",
-                textElement("span", `受け入れ条件 ${index + 1}`),
+                textElement(
+                  "span",
+                  `受け入れ条件 ${canonical.acceptance[index]!.id}`,
+                ),
                 input,
               ),
             ),
             update,
             group("label", "stack", textElement("span", "判断の種類"), change),
-            group("label", "stack", textElement("span", "判断"), decision),
+            group(
+              "label",
+              "stack",
+              textElement(
+                "span",
+                "判断（完了の証拠にする場合は受け入れ条件 ID を記載）",
+              ),
+              decision,
+            ),
             add,
             status,
           ),
@@ -12830,15 +12859,25 @@ export function createHostPanel(
                         ),
                       ]
                     : []),
-                  ...goalNoteSection(detail, async (edit) => {
-                    await channel.request("goal.editNote", {
-                      id: detail.id,
-                      version: detail.goalNote!.version,
-                      edit,
-                    });
-                    previousView = "";
-                    await refresh(false);
-                  }),
+                  ...goalNoteSection(
+                    detail,
+                    async (edit) => {
+                      await channel.request("goal.editNote", {
+                        id: detail.id,
+                        version: detail.goalNote!.version,
+                        edit,
+                      });
+                      previousView = "";
+                      await refresh(false);
+                    },
+                    async () => {
+                      await channel.request("goal.clearBoundaryHold", {
+                        id: detail.id,
+                      });
+                      previousView = "";
+                      await refresh(false);
+                    },
+                  ),
                   goalAgentHistory(
                     channel,
                     detail,

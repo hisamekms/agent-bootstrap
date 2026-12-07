@@ -5,15 +5,20 @@ import { WORK_SESSION_MAX_BYTES } from "../src/sandbox-runtime.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import { claudeRoleHarness } from "../src/actors.ts";
 import { readInstructionLayers } from "../src/instruction-layers.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { frameExecutorProgress } from "../src/local-orchestrator/feedback-bundle.ts";
-import { sliceForActor } from "../src/local-orchestrator/goal-note.ts";
+import {
+  goalNoteFiles,
+  sliceForActor,
+} from "../src/local-orchestrator/goal-note.ts";
 import {
   planGoal,
+  GoalPlannerFailure,
   type GoalPlanner,
   type GoalPlannerInput,
 } from "../src/local-orchestrator/goal-planning.ts";
@@ -25,9 +30,10 @@ import { ActorRunner } from "../src/local-orchestrator/runner.ts";
 import {
   finishCheckRun,
   saveExecutorCheckpoint,
+  saveV2CheckEvidence,
   transitionV2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
-import { plannerWorkSessionId } from "../src/work-session.ts";
+import { plannerWorkSessionId, WorkSessionStore } from "../src/work-session.ts";
 import {
   claudeResult,
   openTestStore,
@@ -36,6 +42,7 @@ import {
 
 const main = "a".repeat(40);
 const candidate = "b".repeat(40);
+const squashCommit = "c".repeat(40);
 const budgets = { maxExecutionMs: 500, maxRetries: 1, maxTokens: 500 };
 const goalContent = {
   title: "Document the fixtures",
@@ -281,22 +288,190 @@ test("a human Goal note survives restart with immutable versions and provenance"
   );
 });
 
-test("version 26 migration seeds the note for a Goal with an open Task", () => {
+test("a long Goal seeds during registration and its canonical criteria fit per-file limits", () => {
+  using f = fixture();
+  const description = "d".repeat(20_000);
+  const acceptance = Array.from({ length: 24 }, (_, i) =>
+    String(i).padEnd(20_000, "a"),
+  );
+  const id = register(f.store, { ...goalContent, description, acceptance });
+  const note = f.store.getGoalNote(id)!;
+  assert.equal(
+    note.sections["purpose-acceptance"][0]!.purpose,
+    `${goalContent.title}\n\n${description}`,
+  );
+  assert.deepEqual(
+    note.sections["purpose-acceptance"][0]!.acceptance.map(({ text }) => text),
+    acceptance,
+  );
+  const files = goalNoteFiles(sliceForActor(note, "reviewer"));
+  assert.ok(files.length > 1);
+  assert.ok(files.every(({ bytes }) => bytes.length <= 256 * 1024));
+});
+
+test("schema 26 migration seeds the long v2 Goal and leaves the v1 Goal without a note", () => {
+  using f = fixture();
+  f.store.close();
+  // Captured with OrchestratorStore at 6de6883 after real v1/v2 registration
+  // and Task registration for G2. Neither Goal has an existing Goal note.
+  writeFileSync(
+    f.filename,
+    gunzipSync(
+      readFileSync(
+        new URL("./fixtures/goal-planning-v26.sqlite.gz", import.meta.url),
+      ),
+    ),
+  );
+  using reopened = openTestStore(f.filename);
+  const store = reopened.store;
+  const id = store.getGoal("G2")!.id;
+  assert.equal(store.getGoalNote("G1"), null);
+  assert.equal(store.v2Task(store.listTasks(id)[0]!.id)?.stage, "plan");
+  const note = store.getGoalNote(id)!;
+  assert.equal(note.version, 1);
+  const canonical = note.sections["purpose-acceptance"][0]!;
+  assert.equal(canonical.provenance.writer, "human");
+  assert.equal(
+    canonical.purpose,
+    `Schema 26 fixture\n\n${"Description ".repeat(1000)}`,
+  );
+  assert.equal(canonical.acceptance[0]!.text, "Acceptance ".repeat(1000));
+});
+
+test("a configured scanner screens the assembled seed before approval", async () => {
+  using f = fixture();
+  const proposal = f.store.proposeGoal(goalContent, { kind: "operator" });
+  await assert.rejects(
+    f.store.decideAsync(
+      proposal.id,
+      {
+        digest: proposal.digest,
+        decision: "approve",
+        answerer: { kind: "human" },
+      },
+      undefined,
+      async (...sources) => {
+        if (
+          sources.includes(`${goalContent.title}\n\n${goalContent.description}`)
+        )
+          throw new ClaudeRunError("credential-leak");
+      },
+    ),
+    { code: "credential-leak" },
+  );
+  assert.equal(f.store.getProposalDetails(proposal.id)?.status, "pending");
+  assert.equal(f.store.getGoal("G1"), null);
+});
+
+test("the configured scanner screens assembled Planner rationale before writing it", async () => {
   using f = fixture();
   const id = register(f.store);
-  const taskId = addTask(f.store, id);
-  f.store.workflowWrite((db) =>
-    db.exec("DROP TABLE goal_note_versions; PRAGMA user_version=26"),
+  await planGoal(
+    f.store,
+    async () => main,
+    {
+      run: async (input) => answer(input, nextTask()),
+      contains: async () => false,
+    },
+    f.store.nextGoalPlanningTurn()!,
+    () => true,
+    async (...sources) => {
+      if (
+        sources.some(
+          (source) =>
+            typeof source === "string" && source.includes("\nPacing: "),
+        )
+      )
+        throw new ClaudeRunError("credential-leak");
+    },
   );
-  f.store.close();
-  using reopened = openTestStore(f.filename);
-  assert.equal(reopened.store.v2Task(taskId)?.stage, "plan");
-  const note = reopened.store.getGoalNote(id)!;
-  assert.equal(note.version, 1);
-  assert.equal(
-    note.sections["purpose-acceptance"][0]?.provenance.writer,
-    "human",
+  assert.equal(f.store.goalBoundaryHeld(id), true);
+  assert.equal(f.store.getGoalNote(id)?.version, 1);
+  assert.deepEqual(f.store.listTasks(id), []);
+});
+
+test("long-running Goals rotate old rationale, handoffs and review findings with provenance", async () => {
+  using f = fixture();
+  const id = register(f.store, {
+    ...goalContent,
+    scope: { ...goalContent.scope, maxTasks: 80 },
+  });
+  for (let i = 0; i < 55; i++) {
+    await turn(f.store, async (input) => answer(input, nextTask()));
+    const taskId = f.store
+      .listTasks(id)
+      .find(({ status }) => status === "registered")!.id;
+    f.store.workflowWrite((db, audit) =>
+      transitionV2Task(db, audit, taskId, f.store.v2Task(taskId)!.revision, {
+        stage: "ai-review",
+        reason: "check-passed",
+        baseMainCommit: main,
+        candidateCommit: candidate,
+        candidateDigest: "d".repeat(64),
+      }),
+    );
+    const { id: executionId } = f.store.createExecution({
+      actor: "Reviewer",
+      mode: "review",
+      taskId,
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(executionId);
+    f.store.finishExecution(executionId, "succeeded");
+    f.store.workflowWrite((db, audit) => {
+      const state = f.store.v2Task(taskId)!;
+      saveExecutorCheckpoint(
+        db,
+        audit,
+        { ...state, baseMainCommit: main },
+        candidate,
+        frameExecutorProgress(
+          Buffer.from(
+            JSON.stringify({
+              verified: "x".repeat(1950),
+              remaining: "",
+              next: "Continue",
+            }),
+          ),
+        )!,
+        randomUUID(),
+      );
+      const revision = state.revision + 1;
+      saveV2CheckEvidence(db, taskId, revision, "feedback", {
+        notes:
+          "{broken JSON on one line}\n" +
+          JSON.stringify({ type: "ai-review", text: "Preserve this finding" }),
+      });
+      audit.append("task.review-feedback", "task", taskId, {
+        revision,
+        executionId,
+      });
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: "withdrawn",
+        reason: "operator-withdraw",
+      });
+    });
+  }
+  const note = f.store.getGoalNote(id)!;
+  assert.equal(note.sections["plan-rationale"].length, 32);
+  assert.equal(note.sections["settled-review-findings"].length, 32);
+  assert.ok(note.sections["findings-handoff"].length < 55);
+  assert.ok(note.archive && note.archive.count > 4);
+  assert.match(note.archive.digest, /^[a-f0-9]{64}$/);
+  const planner = sliceForActor(note, "planner");
+  assert.deepEqual(planner.archive, note.archive);
+  assert.equal(sliceForActor(note, "reviewer").archive, undefined);
+  const version = note.version;
+  assert.ok(f.store.prepareGoalHandoffs(id));
+  assert.equal(f.store.getGoalNote(id)?.version, version);
+  const archive = f.store.workflowRead((db) =>
+    db
+      .query<{ json: string }>(
+        "SELECT entries_json AS json FROM goal_note_archives WHERE goal_id = ? ORDER BY version LIMIT 1",
+      )
+      .get(id),
   );
+  assert.ok(JSON.parse(archive!.json)[0].entry.provenance.sourceRecordId);
 });
 
 test("Planner adoption links a withdrawn Task's progress to only the selected Executor", async () => {
@@ -397,7 +572,7 @@ test("audit-backed human criteria evidence closes a Goal without any Task", asyn
     id,
     version: 1,
     edit: {
-      text: "An existing fixture meets the criterion.",
+      text: "An existing fixture meets criterion-1.",
       change: "specification",
     },
   });
@@ -432,6 +607,9 @@ for (const scenario of [
   "foreign-pr",
   "check-on-main",
   "check-off-main",
+  "check-wrong-candidate",
+  "check-withdrawn",
+  "check-squash",
   "missing-criterion",
 ] as const) {
   test(`completion evidence is checked for ${scenario}`, async () => {
@@ -459,22 +637,36 @@ for (const scenario of [
         location: "verification-vm",
         mode: "gate",
         point: "before-ai-review",
-        commit: candidate,
+        commit: scenario === "check-wrong-candidate" ? main : candidate,
       });
       f.store.workflowWrite((db, audit) =>
         finishCheckRun(db, audit, { runId: ref, status: "passed" }),
       );
     }
-    const pr = merge(
-      f.store,
-      task,
-      candidate,
-      scenario === "held-merge" ? "merge-unbound" : null,
+    if (scenario === "check-withdrawn") {
+      f.store.workflowWrite((db, audit) =>
+        transitionV2Task(db, audit, task, f.store.v2Task(task)!.revision, {
+          stage: "withdrawn",
+          reason: "operator-withdraw",
+        }),
+      );
+    } else {
+      const pr = merge(
+        f.store,
+        task,
+        scenario === "check-squash" ? squashCommit : candidate,
+        scenario === "held-merge" ? "merge-unbound" : null,
+      );
+      ref ||= pr;
+    }
+    const valid = ["merged", "check-on-main", "check-squash"].includes(
+      scenario,
     );
-    ref ||= pr;
-    const valid = scenario === "merged" || scenario === "check-on-main";
     const contains = async (commit: string, current: string) => {
-      assert.equal(commit, candidate);
+      assert.equal(
+        commit,
+        scenario === "check-squash" ? squashCommit : candidate,
+      );
       assert.equal(current, main);
       return scenario !== "check-off-main";
     };
@@ -551,12 +743,8 @@ test("a boundary hold during planning prevents an otherwise valid Task proposal"
   using f = fixture();
   const id = register(f.store);
   await turn(f.store, async (input) => {
-    f.store.editHumanGoalNote(
-      id,
-      1,
-      { text: "mock scanner hit", change: "scope" },
-      "cli",
-      "credential-leak",
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("goal.v2-held", "goal", id, { reason: "credential-leak" }),
     );
     return answer(input, nextTask());
   });
@@ -608,7 +796,7 @@ test("audit failure prevents Planner launch and Goal closure", async () => {
       f.store.editHumanGoalNote(
         id,
         1,
-        { text: "Approved evidence", change: "specification" },
+        { text: "Approved evidence for criterion-1", change: "specification" },
         "cli",
       ),
       null,
@@ -640,6 +828,9 @@ function runner(
   store: Store,
   runPlanner: ConstructorParameters<typeof ActorRunner>[0]["runPlanner"],
   scan?: ConstructorParameters<typeof ActorRunner>[0]["scan"],
+  context: ConstructorParameters<
+    typeof ActorRunner
+  >[0]["context"] = async () => [],
 ) {
   return new ActorRunner({
     store,
@@ -660,7 +851,7 @@ function runner(
         commit,
         role,
       ),
-    context: async () => [],
+    context,
   });
 }
 
@@ -807,6 +998,7 @@ test("Codex Planner commands use the read-only schema path and a read-only resum
   const options = {
     endpoint: { kind: "host-port", port: 8080 },
     model: "gpt-6.2-sol",
+    workSessionEnabled: true,
   } as const;
   const start = codexRoleCommand(
     { ...task, workSession: { workSessionId: owner } },
@@ -833,6 +1025,13 @@ test("Codex Planner commands use the read-only schema path and a read-only resum
     options,
   );
   assert.ok(resume.workSession?.restore);
+  const disabled = codexRoleCommand(
+    { ...task, workSession: { workSessionId: owner, resume: captured.state } },
+    { ...options, workSessionEnabled: false },
+  );
+  assert.equal(disabled.workSession, undefined);
+  assert.match(disabled.argv[2]!, /--ephemeral/);
+  assert.doesNotMatch(resume.argv[2]!, /--output-schema/);
   assert.match(
     resume.argv[2]!,
     /-C \/review resume .*sandbox_mode="read-only"/,
@@ -843,7 +1042,7 @@ test("Codex Planner commands use the read-only schema path and a read-only resum
   );
 });
 
-test("a second transcript screen refusal persists the boundary hold before capture", async () => {
+test("an incomplete transcript screen is retried without a hold", async () => {
   using f = fixture();
   const id = register(f.store);
   let screens = 0;
@@ -878,8 +1077,171 @@ test("a second transcript screen refusal persists the boundary hold before captu
       data.reason === "session-state-screen-blocked",
   );
   assert.notEqual(withheld, -1);
-  assert.ok(
-    events.slice(withheld + 1).some(({ kind }) => kind === "goal.v2-held"),
+  assert.equal(
+    events.some(({ kind }) => kind === "goal.v2-held"),
+    false,
   );
+  assert.equal(f.store.nextGoalPlanningTurn()?.attempts, 0);
+  await turn(f.store, async (input) => answer(input, nextTask()));
+  assert.equal(f.store.listTasks(id).length, 1);
+});
+
+test("a human decision unrelated to the acceptance criterion cannot close a Goal", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  f.store.editHumanGoalNote(
+    id,
+    1,
+    { text: "General approval, criterion-10", change: "specification" },
+    "cli",
+  );
+  const ref =
+    f.store.getGoalNote(id)!.sections.decisions[0]!.provenance.sourceRecordId;
+  await turn(f.store, async (input) =>
+    answer(input, completion("human-decision", ref)),
+  );
+  assert.equal(f.store.getGoal(id)?.status, "active");
+  assert.equal(
+    f.store.nextGoalPlanningTurn()?.reason,
+    "completion-evidence-invalid",
+  );
+});
+
+test("human note edits reject stale, invalid, and refused inputs without holding the Goal", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const original = f.store.getGoalNote(id);
+  const edit = { text: "Write a different example", change: "scope" };
+  const stale = await dispatchPolicy(f.store, "goal.editNote", {
+    id,
+    version: 2,
+    edit,
+  });
+  assert.ok(stale && "error" in stale);
+  assert.equal(stale.error.message, "stale-goal-note");
+  for (const bad of [
+    { ...edit, purpose: "Change purpose", acceptance: ["new"] },
+    { purpose: "Purpose", acceptance: ["duplicate", "duplicate"] },
+    { text: "Change", change: "unknown" },
+  ]) {
+    const invalid = await dispatchPolicy(f.store, "goal.editNote", {
+      id,
+      version: 1,
+      edit: bad,
+    });
+    assert.ok(invalid && "error" in invalid);
+    assert.equal(invalid.error.code, "invalid-params");
+  }
+  for (const scanner of [
+    async () => {
+      throw new ClaudeRunError("credential-leak");
+    },
+    async () => {
+      throw new Error("mock scanner timeout");
+    },
+  ]) {
+    const refused = await dispatchPolicy(
+      f.store,
+      "goal.editNote",
+      { id, version: 1, edit },
+      scanner,
+    );
+    assert.ok(refused && "error" in refused);
+  }
+  const builtin = await dispatchPolicy(f.store, "goal.editNote", {
+    id,
+    version: 1,
+    edit: { ...edit, text: "Bearer " + "a".repeat(30) },
+  });
+  assert.ok(builtin && "error" in builtin);
+  assert.deepEqual(f.store.getGoalNote(id), original);
+  assert.equal(f.store.goalBoundaryHeld(id), false);
+});
+
+test("a human can clear a Goal boundary hold and discard the Planner snapshot", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const sessionId = plannerWorkSessionId(id);
+  const sessions = new WorkSessionStore(f.root);
+  await sessions.capture(
+    sessionId,
+    "claude",
+    {
+      status: "exited",
+      exitCode: 0,
+      stdout: new Uint8Array(),
+      stderr: new Uint8Array(),
+      workSession: frame(),
+    },
+    () => {},
+  );
+  const snapshot = join(f.root, "work-sessions", sessionId, "snapshot");
+  assert.ok(existsSync(snapshot));
+  await turn(f.store, async () => {
+    throw new GoalPlannerFailure("credential-leak");
+  });
   assert.equal(f.store.nextGoalPlanningTurn(), undefined);
+  const result = await dispatchPolicy(
+    f.store,
+    "goal.clearBoundaryHold",
+    { id },
+    undefined,
+    {
+      stateDirectory: f.root,
+      target: f.root,
+      localConfigFile: join(f.root, "local.json"),
+    },
+  );
+  assert.ok(result && "result" in result);
+  assert.equal(existsSync(snapshot), false);
+  assert.notEqual(f.store.goalPlannerSessionId(id), sessionId);
+  assert.equal(f.store.goalBoundaryHeld(id), false);
+  assert.equal(f.store.nextGoalPlanningTurn()?.attempts, 0);
+  assert.ok(
+    !f.store
+      .inboxRows(false, "", true)
+      .some(({ code }) => code === "credential-leak"),
+  );
+});
+
+test("Planner omits a credential-bearing repository file and still receives clean context", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const request = f.store.nextGoalPlanningTurn()!;
+  const actor = runner(
+    f.store,
+    async (plan, executionId) => {
+      const paths = plan.sandbox.readOnlyFiles?.map(({ path }) => path);
+      assert.ok(paths?.includes("repo/clean.txt"));
+      assert.ok(!paths?.includes("repo/withheld.txt"));
+      return {
+        id: executionId,
+        outcome: "ok",
+        response: Buffer.from(
+          claudeResult({
+            result: JSON.stringify({
+              readNoteVersion: request.note.version,
+              triggerEventId: request.event,
+              decision: nextTask(),
+            }),
+          }),
+        ),
+      };
+    },
+    undefined,
+    async () => [
+      { path: "withheld.txt", bytes: Buffer.from("Bearer " + "a".repeat(30)) },
+      { path: "clean.txt", bytes: Buffer.from("clean") },
+    ],
+  );
+  await turn(f.store, (input) =>
+    actor.runGoalPlanner(input, f.root, () => false),
+  );
+  assert.equal(f.store.goalBoundaryHeld(id), false);
+  assert.equal(f.store.listTasks(id).length, 1);
+  assert.ok(
+    f.store
+      .listEvents({ subjectId: id, limit: 30 })
+      .some(({ kind }) => kind === "goal.planner-context-withheld"),
+  );
 });

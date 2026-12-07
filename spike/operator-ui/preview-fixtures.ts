@@ -2501,6 +2501,8 @@ export function createPreviewMethods(
   const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
     "goal.editNote": unavailable,
+    "goal.clearBoundaryHold": unavailable,
+
     "device.list": unavailable,
     "device.revoke": unavailable,
     "device.pairingCode": unavailable,

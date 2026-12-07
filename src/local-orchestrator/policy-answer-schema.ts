@@ -42,8 +42,8 @@ type AnswerValue<S> = S extends { type: "null" }
               ? AnswerValue<V>
               : never;
 
-export function stringField(maxLength: number) {
-  return { type: "string", minLength: 1, maxLength, pattern: "\\S" } as const;
+export function stringField(maxLength: number, pattern = "\\S") {
+  return { type: "string", minLength: 1, maxLength, pattern } as const;
 }
 
 export function enumField<const T extends readonly string[]>(...values: T) {
@@ -181,7 +181,7 @@ function matches(schema: AnswerSchema, value: unknown): boolean {
         typeof value === "string" &&
         value.length <= schema.maxLength * 2 &&
         Array.from(value).length <= schema.maxLength &&
-        /\S/.test(value)
+        new RegExp(schema.pattern).test(value)
       );
     case "integer":
       return (

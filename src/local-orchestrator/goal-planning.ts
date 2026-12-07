@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { builtInCredentialMatch } from "./credential-scan.ts";
+import {
+  builtInCredentialMatch,
+  credentialHoldReason,
+  type CredentialScanner,
+} from "./credential-scan.ts";
 import {
   goalEvidenceCandidates,
   latestPlannerInvocation,
   planningState,
+  plannerRationale,
+  screenGoalNoteWrite,
   planningTrigger,
   readGoalNote,
   verifyGoalCompletion,
@@ -48,6 +54,7 @@ export async function planGoal(
   planner: GoalPlanner,
   turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningTurn"]>>,
   canContinue: () => boolean,
+  scan?: CredentialScanner,
 ) {
   const { goal, event } = turn;
   const details = { triggerEventId: event };
@@ -58,8 +65,8 @@ export async function planGoal(
         executionId,
         reason,
       });
-      const boundary =
-        reason === "credential-leak" || reason === "scan-incomplete";
+      if (reason === "scan-incomplete") return;
+      const boundary = reason === "credential-leak";
       if (
         boundary ||
         (last &&
@@ -127,7 +134,7 @@ export async function planGoal(
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   const fail = (reason: string) => {
     reject(executionId, reason, turn.attempts === 1);
-    return true;
+    return reason !== "scan-incomplete";
   };
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
@@ -215,6 +222,20 @@ export async function planGoal(
     );
   }
 
+  if (answer.kind !== "propose-decision" && answer.kind !== "next")
+    return fail("unsupported-planner-decision");
+  // PR 5a schedules one Task; later planned work stays in the rationale.
+  if (answer.kind === "next" && answer.tasks.length !== 1)
+    return fail("expected-one-next-task");
+  try {
+    await screenGoalNoteWrite(
+      scan,
+      answer.kind === "next" ? plannerRationale(answer) : answer.text,
+    );
+  } catch (error) {
+    return fail(credentialHoldReason(error));
+  }
+  if (!canContinue()) return false;
   if (answer.kind === "propose-decision") {
     const reason = store.recordPlannerDecisionRequest(
       goal.id,
@@ -224,10 +245,6 @@ export async function planGoal(
     );
     return reason ? fail(reason) : true;
   }
-
-  if (answer.kind !== "next") return fail("unsupported-planner-decision");
-  // PR 5a schedules one Task; later planned work stays in the rationale.
-  if (answer.tasks.length !== 1) return fail("expected-one-next-task");
   const next = answer.tasks[0]!;
   const profile = goal.content.scope.profiles[0];
   if (!profile) return fail("task-constraints");

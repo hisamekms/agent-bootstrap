@@ -1270,27 +1270,10 @@ export function createTaskExecutor(options: {
             : run;
         },
         async runReviewer(plan, id, context, runOptions) {
-          const noteFiles = await goalNoteFiles("reviewer", id);
-          const run = await host.runReviewer(
-            noteFiles.length
-              ? {
-                  ...plan,
-                  sandbox: {
-                    ...plan.sandbox,
-                    readOnlyFiles: [
-                      ...(plan.sandbox.readOnlyFiles ?? []),
-                      ...noteFiles,
-                    ],
-                  },
-                }
-              : plan,
-            id,
-            context,
-            {
-              ...runOptions,
-              taskExecution: true,
-            },
-          );
+          const run = await host.runReviewer(plan, id, context, {
+            ...runOptions,
+            taskExecution: true,
+          });
           if (run.response) {
             try {
               await scanCandidate?.(
@@ -1438,6 +1421,7 @@ export function createTaskExecutor(options: {
           },
         }),
         reviewer: reviewerCommand,
+        ...(v2 && { reviewerFiles: (id) => goalNoteFiles("reviewer", id) }),
         workerSandbox: { ...worker.sandbox, profile: task.content.profile },
         onWorkerStderr(bytes) {
           if (worker.harness === "codex") {

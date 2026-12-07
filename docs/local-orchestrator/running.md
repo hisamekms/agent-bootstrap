@@ -2311,24 +2311,40 @@ and cache management.
 
 Approving a v2 Goal creates its first Goal note from the approved purpose and
 acceptance criteria. The read-only Planner starts from current main and the
-Goal note, and resumes its private Goal-scoped WorkSession when available.
-Missing, invalid or oversized session state starts a fresh session. The host
-records the reason. A credential match holds the Goal as `credential-leak`.
+Goal note. Planner WorkSessions use the same enablement setting as Executor
+WorkSessions. When enabled, missing, invalid or oversized session state starts
+a fresh session and the host records the reason. Codex `exec resume` has no
+`--output-schema` option. The host applies the strict Planner answer parser
+to resumed answers.
+
+A credential match in a Planner answer or session holds the Goal as
+`credential-leak`. An incomplete scan leaves the turn retryable. A repository
+context file with a credential match is omitted and the host audits the
+omission. To clear a boundary hold, use the Goal detail in Workplace or run
+`bun lo goal-clear-boundary-hold <goalId>` from a terminal. The host audits the
+action and discards the Planner snapshot before reopening planning.
 
 When a Task merges or is withdrawn, its latest saved Executor progress note
 becomes an untrusted handoff. The Planner can select the handoff for the next
 Task. Workplace shows the note, including each record's author, trust level
 and source. On an active Goal, the human operator can edit the purpose and
-acceptance criteria or record a decision. This also creates a new planning
-event when the Goal is ready to plan.
+acceptance criteria or record a decision. A successful edit creates a new
+planning event when the Goal is ready to plan. A refused edit leaves the note
+version and Goal hold state as they were. When rationale, handoffs, or settled
+review findings reach their limits, the host archives the oldest non-human
+entries with their provenance. The Planner sees the archive count and digest.
+
+The first Goal note is seeded for v2 Goals when a schema-26 store migrates to
+schema 27. Binaries that support schema 26 cannot open a schema-27 store.
 
 The Planner may propose the next Task or report completion. A completion reply
 provides a reference for every criterion. The Conductor checks for unfinished
 Tasks and pending Task proposals, verifies that each reference belongs to the
-Goal, and checks that merge and passing CheckRun commits are contained in
-current main. A human decision in the Goal note can also serve as evidence,
-including for a Goal that starts out satisfied. Workplace shows the evidence
-and main commit after completion.
+Goal, and verifies that the observed merge commit is in current main. A
+passing CheckRun must belong to a done Task and match the head of that Task's
+observed merged PR. This also works for squash merges. A human decision can
+serve as evidence when its text explicitly names the criterion ID, such as
+`criterion-1`. Workplace shows the evidence and main commit after completion.
 
 The host re-asks once when a reply is stale, invalid, or has insufficient
 evidence. If the second answer fails, Workplace shows the reason for the

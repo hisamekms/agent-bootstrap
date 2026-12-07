@@ -2647,6 +2647,8 @@ test("Concierge MCP cannot read or write Workplace settings", async (t) => {
     "policy.setDefault",
     "policy.setRules",
     "goal.setPolicy",
+    "goal.editNote",
+    "goal.clearBoundaryHold",
   ]) {
     assert.ok(
       result.tools.every(({ name }: { name: string }) => name !== method),

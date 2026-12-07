@@ -479,6 +479,7 @@ export class Conductor {
           this.#options.goalPlanner,
           turn,
           () => this.#canContinue(),
+          this.#options.scan,
         );
       } finally {
         release();

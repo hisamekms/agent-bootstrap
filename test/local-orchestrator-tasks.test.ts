@@ -4873,7 +4873,7 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
   assert.equal(store.taskTokens(taskId), 11);
 });
 
-function v2RealGitCase(configured: boolean) {
+function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
   return async () => {
     using state = orchestratorFixture("lo-v2-git-");
     const { root, store } = state;
@@ -4896,6 +4896,22 @@ function v2RealGitCase(configured: boolean) {
       ...budgets,
       maxRetries: 1,
     });
+    if (nearReviewerLimit) {
+      assert.equal(
+        store.editHumanGoalNote(
+          goalId,
+          1,
+          {
+            purpose: "Review the large candidate",
+            acceptance: Array.from({ length: 8 }, (_, index) =>
+              String(index).padEnd(16_000, "a"),
+            ),
+          },
+          "cli",
+        ),
+        null,
+      );
+    }
     const taskId = store.nextStartableV2Task()!.taskId;
     const branch = taskBranch(taskId);
 
@@ -4952,6 +4968,12 @@ function v2RealGitCase(configured: boolean) {
             "outside.txt": "Needed for the Task\n",
             "docs/credentials.ts": "export const fixture = true;\n",
           });
+          if (nearReviewerLimit)
+            for (let i = 0; i < 5; i++)
+              files.push([
+                `docs/patch-${i}.md`,
+                "line of documentation\n".repeat(10_000),
+              ]);
           return {
             id: id!,
             outcome: "ok",
@@ -5023,6 +5045,29 @@ function v2RealGitCase(configured: boolean) {
         async runReviewer(plan, id) {
           reviewerFiles = plan.sandbox.readOnlyFiles ?? [];
           checkLayers("Reviewer", reviewerFiles);
+          if (nearReviewerLimit) {
+            const bytes = reviewerFiles.reduce(
+              (total, file) => total + file.bytes.length,
+              0,
+            );
+            assert.ok(bytes <= 1024 * 1024, `Reviewer received ${bytes} bytes`);
+            assert.ok(
+              reviewerFiles.some(({ path }) => path === "goal-note.txt"),
+            );
+            const summary = JSON.parse(
+              readOnly(reviewerFiles, "candidate.summary.json"),
+            );
+            const largePatches = summary.changes.filter(
+              ({ path }: { path: string }) => path.startsWith("docs/patch-"),
+            );
+            assert.equal(largePatches.length, 5);
+            assert.ok(
+              largePatches.some(
+                ({ diffDelivered }: { diffDelivered: boolean }) =>
+                  !diffDelivered,
+              ),
+            );
+          }
           return {
             id: id!,
             outcome: "ok",
@@ -5091,8 +5136,13 @@ function v2RealGitCase(configured: boolean) {
     assert.equal(implemented.stage, "check");
     assert.ok(
       store
-        .listEvents({ subjectId: taskId, limit: 20 })
+        .listEvents({ subjectId: taskId, limit: 100 })
         .some(({ kind }) => kind === "task.scope-growth-overridden"),
+      JSON.stringify(
+        store
+          .listEvents({ subjectId: taskId, limit: 100 })
+          .map(({ kind }) => kind),
+      ),
     );
     await conductor.tick();
     if (configured) {
@@ -5215,6 +5265,12 @@ for (const configured of [false, true]) {
     v2RealGitCase(configured),
   );
 }
+
+test(
+  "v2 Reviewer reserves Goal note files in the near-limit candidate diff budget",
+  gitTestOptions,
+  v2RealGitCase(false, true),
+);
 
 function stage3Fixture(
   state: TaskState,

@@ -24,6 +24,7 @@ import {
   goalBaseUpdate,
   goalExport,
   goalProgress,
+  goalNoteSection,
   goalPublishPanel,
   problemActions,
   workplaceStopControls,
@@ -9910,4 +9911,84 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
     methods["task.get"]({ id: clicked!.taskId! }).id,
   );
   assert.ok(goals.querySelector(".task-record"));
+});
+
+test("Goal note shows canonical provenance, completion evidence and operator controls", async (t) => {
+  decisionDocument(t);
+  const goal = fixtureGoal("goal", "G1");
+  const provenance = {
+    writer: "human",
+    trust: "canonical",
+    timestampMs: 0,
+    taskId: null,
+    executionId: null,
+    sourceRecordId: "proposal-ref",
+  } as const;
+  const edits: unknown[] = [];
+  let clears = 0;
+  const nodes = goalNoteSection(
+    {
+      ...goal,
+      goalBoundaryHeld: true,
+      goalNote: {
+        goalId: goal.id,
+        version: 3,
+        digest: "d".repeat(64),
+        sections: {
+          "purpose-acceptance": [
+            {
+              provenance,
+              purpose: "Explain setup",
+              acceptance: [{ id: "criterion-1", text: "Show a local example" }],
+            },
+          ],
+          decisions: [],
+          qa: [],
+          "plan-rationale": [],
+          "findings-handoff": [],
+          "settled-review-findings": [],
+        },
+      },
+      completionEvidence: {
+        main: "main-commit",
+        noteVersion: 3,
+        executionId: "execution",
+        invocationId: "invocation",
+        triggerEventId: "event",
+        evidence: [
+          {
+            criterionId: "criterion-1",
+            refs: [{ kind: "check-run", id: "check-ref" }],
+          },
+        ],
+      },
+    },
+    async (edit) => edits.push(edit),
+    async () => {
+      clears++;
+    },
+  ) as unknown as TestElement[];
+  const root = new TestElement("div");
+  root.append(...nodes);
+  assert.match(root.textContent, /Goal ノート · v3/);
+  assert.match(root.textContent, /"trust": "canonical"/);
+  assert.match(root.textContent, /proposal-ref/);
+  assert.match(root.textContent, /check-run check-ref/);
+  root
+    .find(
+      (node) =>
+        node.textContent === "目的・受け入れ条件を保存" &&
+        node.tag === "button",
+    )
+    ?.dispatchEvent(new Event("click"));
+  root
+    .find(
+      (node) =>
+        node.textContent.includes("境界保留を解除") && node.tag === "button",
+    )
+    ?.dispatchEvent(new Event("click"));
+  assert.deepEqual(edits, [
+    { purpose: "Explain setup", acceptance: ["Show a local example"] },
+  ]);
+  assert.equal(clears, 1);
 });
