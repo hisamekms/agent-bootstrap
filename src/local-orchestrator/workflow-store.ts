@@ -608,7 +608,7 @@ const runningV2Tasks = `
 `;
 
 export function plannerActiveTasks(db: Connection, goalId: string) {
-  return db
+  const rows = db
     .query<{
       taskId: string;
       goalId: string;
@@ -621,13 +621,16 @@ export function plannerActiveTasks(db: Connection, goalId: string) {
       (SELECT json_group_array(value) FROM (
         SELECT value FROM json_each(t.content_json, '$.paths') LIMIT 32
       )) AS paths
-    ${runningV2Tasks} AND s.goal_id <> ? ORDER BY t.rowid LIMIT 32`,
+    ${runningV2Tasks} AND s.goal_id <> ? ORDER BY t.rowid LIMIT 33`,
     )
-    .all(goalId)
-    .map(({ paths, ...task }) => ({
+    .all(goalId);
+  return {
+    activeTasks: rows.slice(0, 32).map(({ paths, ...task }) => ({
       ...task,
       predictedPaths: JSON.parse(paths) as string[],
-    }));
+    })),
+    activeTasksTruncated: rows.length > 32,
+  };
 }
 
 export function v2PacingInput(db: Connection, taskId: string) {
@@ -641,22 +644,14 @@ export function v2PacingInput(db: Connection, taskId: string) {
       caution: string | null;
       overlap: PacingInput["overlap"];
       impact: string | null;
-      readNoteVersion: number;
-      triggerEventId: string;
       waitedAt: string | null;
     }>(
       `SELECT p.goal_id AS goalId, p.planner_execution_id AS plannerExecutionId,
       p.kind, p.wait_goal_id AS waitGoalId, p.wait_task_id AS waitTaskId,
       p.caution, p.overlap, p.impact,
-      json_extract(e.data, '$.readNoteVersion') AS readNoteVersion,
-      json_extract(e.data, '$.triggerEventId') AS triggerEventId,
       (SELECT at FROM pacing_decisions
         WHERE task_id = t.id AND resolved = 'wait' ORDER BY id LIMIT 1) AS waitedAt
     FROM tasks t JOIN task_pacing_proposals p ON p.proposal_id = t.proposal_id
-    LEFT JOIN events e ON e.subject_kind = 'goal' AND e.subject_id = p.goal_id
-      AND e.kind = 'goal.planner-settled'
-      AND json_extract(e.data, '$.executionId') = p.planner_execution_id
-      AND json_type(e.data, '$.readNoteVersion') = 'integer'
     WHERE t.id = ?`,
     )
     .get(taskId);
@@ -671,8 +666,9 @@ export function v2PacingInput(db: Connection, taskId: string) {
     taskId,
     goalId: row.goalId,
     proposal,
-    readNoteVersion: row.readNoteVersion,
-    triggerEventId: row.triggerEventId,
+    // Re-evaluation is disabled (maxReEvaluations: 0).
+    readNoteVersion: 0,
+    triggerEventId: "",
     ...(row.waitedAt !== null && { waitingSinceMs: Date.parse(row.waitedAt) }),
   };
   const running = db
@@ -1570,13 +1566,14 @@ function firstV2Tasks() {
     JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.status = 'active' AND t.status = 'registered'
-      AND (
-        SELECT COUNT(*) FROM task_stages AS earlier
-        JOIN tasks AS prior ON prior.id = earlier.task_id
-        WHERE earlier.goal_id = s.goal_id AND earlier.stage NOT IN (${terminalStageList})
-          AND earlier.hold_reason IS NOT 'executor-question'
-          AND prior.rowid < t.rowid
-      ) < ?
+      AND (s.base_main_commit IS NOT NULL OR (
+        SELECT COUNT(*) FROM task_stages AS sibling
+        JOIN tasks AS other ON other.id = sibling.task_id
+        WHERE sibling.goal_id = s.goal_id AND sibling.stage NOT IN (${terminalStageList})
+          AND sibling.hold_reason IS NOT 'executor-question'
+          AND sibling.task_id <> s.task_id
+          AND (sibling.base_main_commit IS NOT NULL OR other.rowid < t.rowid)
+      ) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
           AND e.status IN ('queued', 'running')

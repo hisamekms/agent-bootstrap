@@ -632,12 +632,13 @@ function reviewContent({
 function plannerRequestJson(
   request: Omit<GoalPlannerInput["request"], "goalScope">,
 ) {
-  let encoded = JSON.stringify(request);
+  const encoded = JSON.stringify(request);
   if (Buffer.byteLength(encoded) <= MICROSANDBOX_LIMITS.fileBytes)
     return encoded;
 
   // Keep the started Task IDs visible before spending the file budget on paths.
   const { activeTasks, ...rest } = request;
+  rest.activeTasksTruncated = true;
   const shown = activeTasks.map((task) => ({
     ...task,
     predictedPaths: [] as string[],
@@ -659,8 +660,7 @@ function plannerRequestJson(
       room -= bytes;
     }
   }
-  encoded = JSON.stringify({ ...rest, activeTasks: shown });
-  return encoded;
+  return JSON.stringify({ ...rest, activeTasks: shown });
 }
 
 function boundedFiles(files: readonly SandboxFile[]): readonly SandboxFile[] {
@@ -1473,7 +1473,35 @@ export class ActorRunner {
       }
     };
     const noteFiles = goalNoteFiles(sliceForActor(input.note, "planner"));
-    const { goalScope, ...requestFields } = input.request;
+    const { goalScope, activeTasks, ...fields } = input.request;
+    const screenedTasks: typeof activeTasks = [];
+    const withheldTaskIds: string[] = [];
+    for (const task of activeTasks) {
+      try {
+        await scan(task.title, ...task.predictedPaths);
+        screenedTasks.push(task);
+      } catch (error) {
+        const reason = credentialHoldReason(error);
+        if (reason === "scan-incomplete") throw hold(input.executionId, reason);
+        withheldTaskIds.push(task.taskId);
+      }
+    }
+    if (withheldTaskIds.length) {
+      store.workflowWrite((_db, audit) => {
+        audit.append("goal.planner-context-withheld", "goal", input.goalId, {
+          executionId: input.executionId,
+          reason: "active-task-withheld",
+          omitted: withheldTaskIds.length,
+          taskIds: withheldTaskIds,
+        });
+      });
+    }
+    const requestFields = {
+      ...fields,
+      activeTasks: screenedTasks,
+      activeTasksTruncated:
+        fields.activeTasksTruncated || withheldTaskIds.length > 0,
+    };
     const request = plannerRequestJson(requestFields);
     const diagnosisFile = input.replan && {
       path: "task-diagnosis.json",
@@ -1501,7 +1529,7 @@ export class ActorRunner {
       ...noteFiles.map(({ bytes }) => bytes),
       ...strictSources(input.note.sections),
       request,
-      ...strictSources(input.request),
+      ...strictSources({ goalScope, ...requestFields }),
       ...(diagnosisFile
         ? [diagnosisFile.bytes, ...strictSources(input.replan?.diagnosis)]
         : []),
@@ -1550,7 +1578,7 @@ export class ActorRunner {
         : input.request.goalConcurrency === 1
           ? " Propose exactly one in-scope next Task and list remaining work, or answer complete with evidence IDs from request.json for every criterion."
           : " Propose one to goalConcurrency in-scope Tasks that can proceed in parallel and list remaining work, or answer complete with evidence IDs from request.json for every criterion. Each Task becomes its own pull request to main and must not depend on another proposed Task. Give each Task its own pacing.") +
-      " Wait only for a Task listed in request.json activeTasks. " +
+      " Wait only for a Task listed in request.json activeTasks, which can be incomplete when activeTasksTruncated is true. " +
       'decision must have exactly the keys of one kind: next {kind,tasks,remaining}; complete {kind,evidence}; propose-decision {kind,text}; answer {kind,questionId,answer}; escalate {kind,questionId,reason}; withdraw-and-next {kind,taskId,tasks,remaining}. Each task has exactly title, description, acceptance, predictedPaths, pacing, overlap, impact, adoptedHandoffIds, rationale. Pacing is exactly {kind:"start"}, {kind:"wait",goalId,taskId} or {kind:"start-with-caution",note}. Use [] for empty lists.' +
       outputLanguageInstruction(store.outputLanguageChoice()?.language);
     const bounded = boundedFiles(files);

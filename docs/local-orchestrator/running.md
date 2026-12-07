@@ -1051,8 +1051,16 @@ In the target's private `local.json`, set `pacing.goalConcurrency` to 1–8
 (default 1) to limit how many Tasks each Goal can have in progress. The Planner
 proposes a batch when the Goal is idle and plans again once that batch is
 terminal. Tasks each open a PR to main and share the exclusive VM lease
-stage by stage. With a limit of 2 or more, enable GitHub's **Require branches
-to be up to date before merging** setting for main.
+stage by stage. Lowering `goalConcurrency` never stops started Tasks. An
+older binary uses a limit of 1 in registration order, so a later started
+Task in a batch pauses until earlier Tasks finish or the binary is
+upgraded.
+
+Sibling PRs in a batch are each checked against their own base. Until PR 7
+adds a pre-merge check, keep GitHub's **Require branches to be up to date
+before merging** setting enabled for main to account for changes from
+sibling PRs. Task and recovery budgets are spent per Task, so total Goal
+spend can grow with `goalConcurrency`.
 
 Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's
 wait for an already-started Task. Set it to 0 to start immediately and record

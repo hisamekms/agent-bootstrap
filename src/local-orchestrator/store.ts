@@ -250,7 +250,7 @@ import {
   builtInCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
-import { environmentDestination } from "../config/layers.ts";
+import { environmentDestination, MAX_VM_JOB_SLOTS } from "../config/layers.ts";
 import {
   GOAL_POLICIES,
   TASK_POLICIES,
@@ -2024,7 +2024,7 @@ export class OrchestratorStore {
     this.#maxActiveTasksPerGoal = integer(
       maxActiveTasksPerGoal,
       1,
-      Number.MAX_SAFE_INTEGER,
+      MAX_VM_JOB_SLOTS,
     );
     this.#researchLimits = {
       maxCalls: integer(
@@ -3746,6 +3746,10 @@ export class OrchestratorStore {
         proposalId: receipt.id,
         ...(receipts.length > 1 && {
           proposalIds: receipts.map(({ id }) => id),
+        }),
+        ...(receipts.filter(({ status }) => status === "registered").length >
+          1 && {
+          grayZone: "parallel-merge-combination",
         }),
         readNoteVersion: answer.readNoteVersion,
         taskCount: receipts.length,

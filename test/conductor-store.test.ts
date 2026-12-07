@@ -413,6 +413,49 @@ test("the per-Goal limit admits the first two nonterminal v2 Tasks by rowid", ()
   assert.equal(limitTwo.nextStartableV2Task()?.taskId, third.taskId);
 });
 
+for (const pinFirst of [true, false]) {
+  test(`lowering the Goal limit preserves pinned Tasks (first pinned: ${pinFirst})`, () => {
+    using state = orchestratorFixture("conductor-store-");
+    using concurrent = openTestStore(state.filename, undefined, {
+      maxActiveTasksPerGoal: 2,
+    });
+    const { store } = concurrent;
+    const { first } = registerV2Task(store);
+    const second = store.proposeTask(
+      { ...first.content, title: "Second" },
+      host,
+    );
+    const third = store.proposeTask({ ...first.content, title: "Third" }, host);
+    assert.equal(second.status, "registered");
+    assert.equal(third.status, "registered");
+
+    const pinned = pinFirst ? [first.id, second.taskId] : [second.taskId];
+    for (const taskId of pinned) {
+      assert.equal(store.beginV2Stage(taskId, 0), true);
+      store.transitionV2Task(taskId, 0, {
+        stage: "implement",
+        reason: "fixture-start",
+        baseMainCommit: base,
+      });
+    }
+    store.close();
+
+    using reopened = openTestStore(state.filename, undefined, {
+      maxActiveTasksPerGoal: 1,
+    });
+    const lower = reopened.store;
+    const seen = new Set<string>();
+    for (const taskId of pinned) {
+      assert.equal(lower.nextStartableV2Task(seen)?.taskId, taskId);
+      assert.equal(lower.beginV2Stage(taskId, 1), true);
+      seen.add(taskId);
+    }
+    assert.equal(lower.nextStartableV2Task(seen), null);
+    if (!pinFirst) assert.equal(lower.beginV2Stage(first.id, 0), false);
+    assert.equal(lower.beginV2Stage(third.taskId, 0), false);
+  });
+}
+
 test("switching to v1 leaves active v2 Goals for the v2 runtime", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;

@@ -730,9 +730,7 @@ async function replan(
         main,
         goalScope: goal.content.scope,
         goalConcurrency: store.v2GoalConcurrency,
-        activeTasks: store.workflowRead((db) =>
-          plannerActiveTasks(db, goal.id),
-        ),
+        ...store.workflowRead((db) => plannerActiveTasks(db, goal.id)),
         tasks: store.listTasks(goal.id).map(({ id, content, status }) => ({
           id,
           title: content.title,

@@ -31,7 +31,7 @@ export type GoalPlannerInput = {
   main: string;
   replan?: { taskId: string; revision: number; diagnosis: Diagnosis };
   note: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
-  request: {
+  request: ReturnType<typeof plannerActiveTasks> & {
     readNoteVersion: number;
     triggerEventId: string;
     main: string;
@@ -39,7 +39,6 @@ export type GoalPlannerInput = {
       ReturnType<OrchestratorStore["getGoal"]>
     >["content"]["scope"];
     goalConcurrency: number;
-    activeTasks: ReturnType<typeof plannerActiveTasks>;
     tasks: { id: string; title: string; status: string }[];
     evidence: ReturnType<typeof goalEvidenceCandidates>;
     previousFailure?: string;
@@ -170,9 +169,7 @@ export async function planGoal(
         main,
         goalScope: goal.content.scope,
         goalConcurrency,
-        activeTasks: store.workflowRead((db) =>
-          plannerActiveTasks(db, goal.id),
-        ),
+        ...store.workflowRead((db) => plannerActiveTasks(db, goal.id)),
         tasks,
         evidence: candidates.slice(0, 512),
         ...(turn.attempts > 0 && {

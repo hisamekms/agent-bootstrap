@@ -4303,23 +4303,24 @@ function pacingFixture(maxWaitMs?: number) {
   store.configureWorkflow("v2");
   const initialized: string[] = [];
   let now = Date.now();
-  const conductor = new Conductor({
-    store,
-    currentMain: async () => base,
-    clock: () => now,
-    pacingMaxWaitMs: maxWaitMs,
-    tryVmJobSlot: () =>
-      assert.fail("pacing and base pinning do not use VM slots"),
-    canContinue: () => true,
-    tasks: {
-      readV2VerificationDigest: () => digest,
-      async initializeV2(task) {
-        initialized.push(task.id);
-        return true;
+  const newConductor = (currentMain = async () => base) =>
+    new Conductor({
+      store,
+      currentMain,
+      clock: () => now,
+      pacingMaxWaitMs: maxWaitMs,
+      tryVmJobSlot: () =>
+        assert.fail("pacing and base pinning do not use VM slots"),
+      canContinue: () => true,
+      tasks: {
+        readV2VerificationDigest: () => digest,
+        async initializeV2(task) {
+          initialized.push(task.id);
+          return true;
+        },
+        openV2: async () => assert.fail("unexpected Executor"),
       },
-      openV2: async () => assert.fail("unexpected Executor"),
-    },
-  });
+    });
   function task(title: string) {
     const budgets = { maxRetries: 1, maxTokens: 500, maxExecutionMs: 1000 };
     const paths = ["docs/"];
@@ -4380,11 +4381,6 @@ function pacingFixture(maxWaitMs?: number) {
               adoptedHandoffIds: [],
             },
           );
-          audit.append("goal.planner-settled", "goal", goalId!, {
-            executionId,
-            readNoteVersion: 1,
-            triggerEventId: "fixture-trigger",
-          });
         });
       },
       holdStarted() {
@@ -4419,7 +4415,8 @@ function pacingFixture(maxWaitMs?: number) {
   return {
     ...fixture,
     task,
-    conductor,
+    conductor: newConductor(),
+    newConductor,
     initialized,
     setClock(value: number) {
       now = value;
@@ -4513,6 +4510,63 @@ for (const [label, maxWaitMs, elapsed, expectedRows] of [
     assert.equal(decisions.at(-1)?.waited_ms, elapsed);
   });
 }
+
+test("a restarted Conductor times out from the original pacing wait", async () => {
+  using f = pacingFixture(100);
+  const target = f.task("Started wait target");
+  const waiter = f.task("Waiter");
+  target.holdStarted();
+  waiter.propose({
+    kind: "wait",
+    goalId: target.goalId,
+    taskId: target.taskId,
+  });
+  await f.conductor.tick();
+  const [wait] = waiter.decisions();
+  assert.equal(wait?.resolved, "wait");
+  assert.equal(waiter.state().baseMainCommit, null);
+
+  const restarted = f.newConductor();
+  f.setClock(Date.parse(wait.at) + 99);
+  await restarted.tick();
+  assert.equal(waiter.state().baseMainCommit, null);
+  assert.deepEqual(waiter.decisions(), [wait]);
+
+  f.setClock(Date.parse(wait.at) + 101);
+  await restarted.tick();
+  assert.equal(waiter.state().baseMainCommit, base);
+  const decisions = waiter.decisions();
+  assert.equal(decisions.length, 2);
+  assert.partialDeepStrictEqual(decisions[1], {
+    resolved: "start",
+    rule: "wait-timeout",
+    waited_ms: 101,
+  });
+});
+
+test("pacing rechecks a newly started wait target before pinning a base", async () => {
+  using f = pacingFixture(100);
+  const waiter = f.task("Waiter");
+  const target = f.task("Unstarted wait target");
+  waiter.propose({
+    kind: "wait",
+    goalId: target.goalId,
+    taskId: target.taskId,
+  });
+  let mainReads = 0;
+  const conductor = f.newConductor(async () => {
+    mainReads++;
+    target.holdStarted();
+    return base;
+  });
+
+  await conductor.tick();
+  assert.equal(mainReads, 1);
+  assert.equal(target.state().baseMainCommit, base);
+  assert.equal(waiter.state().baseMainCommit, null);
+  assert.deepEqual(waiter.decisions(), []);
+  assert.deepEqual(f.initialized, []);
+});
 
 for (const scenario of [
   "unknown",
