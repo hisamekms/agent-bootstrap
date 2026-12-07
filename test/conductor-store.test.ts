@@ -647,8 +647,8 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
   });
   store.transitionV2Task(held.first.id, 0, {
     stage: "plan",
-    holdReason: "base-unavailable",
-    reason: "base-unavailable",
+    holdReason: "check-command-not-found",
+    reason: "check-command-not-found",
   });
   store.transitionV2Task(withdrawn.first.id, 0, {
     stage: "withdrawn",
@@ -665,7 +665,7 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
     const byGoal = new Map(actual.map((row) => [row.goalId, row]));
     assert.partialDeepStrictEqual(byGoal.get(held.id), {
       kind: "task-v2-held",
-      code: "base-unavailable",
+      code: "check-command-not-found",
       taskId: held.first.id,
       resolved: 0,
       canRetry: 0,
@@ -677,10 +677,30 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
       taskId: null,
     });
   }
-  assert.equal(
-    operatorProblems(store).filter(({ kind }) => kind.endsWith("-v2-held"))
-      .length,
-    2,
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.v2-held", "goal", oversized, {
+      reason: "invalid-answer",
+    }),
+  );
+  const problems = operatorProblems(store).filter(({ kind }) =>
+    kind.endsWith("-v2-held"),
+  );
+  assert.equal(problems.length, 2);
+  assert.partialDeepStrictEqual(
+    problems.find(({ taskId }) => taskId === held.first.id),
+    {
+      code: "check-command-not-found",
+      detail: "ワークフロー v2 の保留 (check-command-not-found)",
+    },
+  );
+  const taskProblem = problems.find(({ kind }) => kind === "task-v2-held");
+  const goalProblem = problems.find(({ kind }) => kind === "goal-v2-held");
+  assert.ok(taskProblem && "guidance" in taskProblem);
+  assert.ok(goalProblem && "guidance" in goalProblem);
+  assert.match(taskProblem.guidance ?? "", /task\.get.*bun\.lock/);
+  assert.match(
+    goalProblem.guidance ?? "",
+    /goal\.planner-rejected.*field.*rule.*goal\.editNote/,
   );
   store.resumeV2Task(held.first.id, 1, "operator-ui");
   assert.ok(rows(true).every(({ goalId }) => goalId !== held.id));

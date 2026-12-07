@@ -86,7 +86,10 @@ import {
   verificationDirectScript,
   verificationShellScript,
 } from "../src/verification-output.ts";
-import { identifyEnvironment } from "../src/environments/adapter.ts";
+import {
+  EnvironmentError,
+  identifyEnvironment,
+} from "../src/environments/adapter.ts";
 import { bunAdapter } from "../src/environments/bun.ts";
 import {
   operatorActivity,
@@ -5266,6 +5269,286 @@ for (const configured of [false, true]) {
     `v2 real Git pins fresh main and reviews a classified candidate after ${configured ? "configured Checks" : "legacy verification"}`,
     gitTestOptions,
     v2RealGitCase(configured),
+  );
+}
+
+for (const scenario of [
+  "cached",
+  "command-not-found",
+  "env-lock-mismatch",
+  "env-output-collision",
+  "env-missing",
+] as const) {
+  test(
+    `v2 Bun verification Check handles ${scenario} environment`,
+    gitTestOptions,
+    async () => {
+      const profile = "bun-glibc";
+      const cached =
+        scenario === "cached" ||
+        scenario === "command-not-found" ||
+        scenario === "env-output-collision";
+      using state = orchestratorFixture("lo-v2-check-env-", undefined, profile);
+      const { root, store } = state;
+      const repoRoot = join(root, "checkout");
+      const directory = join(root, "workplace");
+      mkdirSync(join(repoRoot, "docs"), { recursive: true });
+      mkdirSync(directory, { mode: 0o700 });
+      const git = (...args: string[]) =>
+        String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+      const files: Record<string, string> = {
+        "package.json": '{"name":"fixture"}',
+        "bun.lock": '{"lockfileVersion":1,"packages":{}}',
+        ...(scenario === "env-lock-mismatch" && {
+          "mise.toml": '[tools]\njava = "temurin-21"\n',
+        }),
+      };
+      git("init", "--template=", "--initial-branch=main");
+      for (const [path, content] of Object.entries(files))
+        writeFileSync(join(repoRoot, path), content);
+      writeFileSync(join(repoRoot, "docs/a.md"), "Base docs");
+      git("add", ".");
+      git("commit", "-m", "fixture");
+      const base = git("rev-parse", "HEAD");
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
+      store.configureWorkflow("v2");
+      goal(store);
+      const taskId = store.nextStartableV2Task()!.taskId;
+
+      const env = configEnv(root);
+      const cache = new EnvironmentStore("a".repeat(12), env);
+      const profileDigest = "a".repeat(64);
+      const archive = writeWorkspaceTar([
+        {
+          path: "node_modules",
+          type: "directory",
+          mode: 0o755,
+          linkname: "",
+          data: Buffer.alloc(0),
+        },
+      ]);
+      if (cached) {
+        const { key } = await identifyEnvironment(
+          {
+            paths: Object.keys(files),
+            async read(path) {
+              const content = files[path];
+              return content === undefined ? undefined : Buffer.from(content);
+            },
+          },
+          profileDigest,
+          bunAdapter,
+          profile,
+        );
+        await cache.publish(
+          {
+            key,
+            profileDigest,
+            size: archive.byteLength,
+            adapter: "bun",
+            profile,
+            hasLock: true,
+            packages: [],
+            createdAt: new Date().toISOString(),
+          },
+          archive,
+        );
+      }
+
+      const executions = new Set<string>();
+      let verificationRuns = 0;
+      const executor = createTaskExecutor({
+        repoRoot,
+        directory,
+        store,
+        snapshotCommit: base,
+        worker: () => harness,
+        reviewer: harness,
+        environment: {
+          profile: {
+            image: `localhost/agent-bootstrap/${profile}@sha256:${profileDigest}`,
+            recipeDigest: profileDigest,
+            memoryMiB: 2048,
+            cpus: 2,
+          },
+          ...(scenario === "env-lock-mismatch" && {
+            layers: { mise: { tools: ["java"] } },
+          }),
+          allow: [],
+          requireAudit(id) {
+            assert.partialDeepStrictEqual(store.getExecution(id), {
+              status: "running",
+              mode: "verification",
+              taskId,
+            });
+            executions.add(id);
+          },
+          host: {
+            msbHome: privateMsbHome(directory),
+            env,
+            store: cache,
+            async run() {
+              assert.fail("unexpected provisioning");
+            },
+            async openGateway() {
+              assert.fail("unexpected gateway");
+            },
+          },
+        },
+        host: {
+          async runWorker(_plan, id) {
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: {
+                files: [],
+                tree: writeWorkspaceTar([
+                  {
+                    path: "docs",
+                    type: "directory",
+                    mode: 0o755,
+                    linkname: "",
+                    data: Buffer.alloc(0),
+                  },
+                  ...Object.entries({
+                    ...files,
+                    "docs/a.md": "Candidate docs",
+                  }).map(([path, content]) => ({
+                    path,
+                    type: "file" as const,
+                    mode: 0o644,
+                    linkname: "",
+                    data: Buffer.from(content),
+                  })),
+                ]),
+              },
+            };
+          },
+          async runVerification(plan, id) {
+            verificationRuns++;
+            assert.ok(cached);
+            assert.ok(id && executions.has(id));
+            assert.equal(plan.sandbox.profile, profile);
+            assert.deepEqual(plan.sandbox.environment?.archive, archive);
+            if (scenario === "env-output-collision")
+              throw new EnvironmentError(scenario);
+            return {
+              id,
+              outcome: scenario === "cached" ? "ok" : "failed",
+              checkResult: {
+                status: "exited",
+                exitCode: scenario === "cached" ? 0 : 127,
+                stdout: Buffer.alloc(0),
+                stderr: Buffer.from(
+                  scenario === "cached" ? "" : "sh: oxlint: command not found",
+                ),
+              },
+            };
+          },
+          async runReviewer() {
+            assert.fail("unexpected review");
+          },
+        },
+      });
+      const conductor = new Conductor({
+        store,
+        tasks: executor,
+        tryVmJobSlot: () => () => {},
+        currentMain: async () => base,
+        checkConfiguration: {
+          gitDir: join(directory, "repository.git"),
+          readLocal: () => ({
+            checks: parseChecksConfig(
+              {
+                profile,
+                definitions: [
+                  {
+                    name: "verify",
+                    where: "verification-vm",
+                    mode: "gate",
+                    when: ["before-ai-review"],
+                    argv: ["bun", "run", "verify"],
+                    inputs: ["package.json"],
+                  },
+                ],
+              },
+              "local",
+            ),
+          }),
+        },
+      });
+      await conductor.tick();
+      await conductor.tick();
+      assert.equal(store.v2Task(taskId)?.stage, "check");
+      await conductor.tick();
+
+      const stage = store.v2Task(taskId);
+      assert.equal(verificationRuns, cached ? 1 : 0, JSON.stringify(stage));
+      assert.equal(executions.size, 1, JSON.stringify(stage));
+      const [executionId] = executions;
+      assert.partialDeepStrictEqual(store.getExecution(executionId!), {
+        status:
+          scenario === "cached" || scenario === "command-not-found"
+            ? "succeeded"
+            : "failed",
+        result: { phase: "check", tokens: 0 },
+      });
+      const runs = store.workflowRead((db) =>
+        db
+          .query<{ status: string; result_json: string }>(
+            "SELECT status, result_json FROM check_runs WHERE task_id = ?",
+          )
+          .all(taskId),
+      );
+      assert.equal(runs.length, 1);
+      const run = runs[0]!;
+      const result = JSON.parse(run.result_json);
+      if (scenario === "cached") {
+        assert.equal(store.v2Task(taskId)?.stage, "ai-review");
+        assert.equal(run.status, "passed");
+      } else if (scenario === "command-not-found") {
+        assert.equal(
+          store.v2Task(taskId)?.holdReason,
+          "check-command-not-found",
+        );
+        assert.equal(run.status, "error");
+        assert.partialDeepStrictEqual(result, {
+          classification: "infrastructure",
+          code: "command-not-found",
+          lastLines: ["sh: oxlint: command not found"],
+        });
+        assert.partialDeepStrictEqual(
+          (await readOperatorTask(store, directory, taskId))?.heldCheckRun,
+          {
+            code: "command-not-found",
+            lastLines: ["sh: oxlint: command not found"],
+          },
+        );
+      } else if (
+        scenario === "env-lock-mismatch" ||
+        scenario === "env-output-collision"
+      ) {
+        assert.equal(store.v2Task(taskId)?.stage, "implement");
+        assert.equal(run.status, "failed");
+        assert.partialDeepStrictEqual(result, {
+          classification: "check",
+          code: "check-failed",
+          lastLines: [
+            scenario === "env-lock-mismatch"
+              ? environmentLockMismatchNote
+              : environmentOutputCollisionNote,
+          ],
+        });
+      } else {
+        assert.equal(store.v2Task(taskId)?.holdReason, "env-missing");
+        assert.equal(run.status, "error");
+        assert.partialDeepStrictEqual(result, {
+          classification: "infrastructure",
+          code: "env-unavailable",
+          environmentFailure: scenario,
+        });
+      }
+    },
   );
 }
 

@@ -1055,6 +1055,7 @@ export class Conductor {
            AND q.subject_kind = 'execution' AND q.kind = 'execution.queued'
          WHERE x.task_id = ?1 AND x.mode = ?2
            AND json_extract(x.requested_by_json, '$.kind') = 'host'
+           AND json_extract(x.result_json, '$.phase') IS NOT 'check'
            AND q.rowid > (
              SELECT rowid FROM events WHERE subject_kind = 'task' AND subject_id = ?1
                AND kind = 'task.stage-changed' ORDER BY rowid DESC LIMIT 1
@@ -2165,6 +2166,23 @@ export class Conductor {
     const infrastructure = lastGate.filter(
       (run) => run.classification === "infrastructure",
     );
+    const deterministic = infrastructure.find(
+      ({ result: { code } }) =>
+        code === "command-not-found" || code === "env-unavailable",
+    )?.result;
+    if (deterministic) {
+      const environmentFailure = deterministic.environmentFailure;
+      const reason =
+        deterministic.code === "command-not-found"
+          ? "check-command-not-found"
+          : environmentFailure?.startsWith("env-") &&
+              classifyStop({ code: environmentFailure }, 0).code ===
+                environmentFailure
+            ? environmentFailure
+            : "env-missing";
+      this.#advance(task, state, actorFailed(reason));
+      return;
+    }
     if (infrastructure.length) {
       this.#retryCheckInfrastructure(
         state,

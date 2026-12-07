@@ -1,3 +1,4 @@
+import type { EnvironmentFailure } from "../environments/adapter.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import {
   MODEL_COMMAND_TIMEOUT_MS,
@@ -108,12 +109,29 @@ export interface VerificationCheckRunner {
   run(request: VerificationCheckRequest): ReturnType<SandboxRuntime["exec"]>;
 }
 
-export class VerificationCheckError extends Error {
-  readonly code: "vm-start-failed" | "command-not-found" | "runner-timeout";
+type CheckOutput = { stdout: Uint8Array; stderr: Uint8Array };
 
-  constructor(code: VerificationCheckError["code"]) {
+export class VerificationCheckError extends Error {
+  readonly code:
+    | "vm-start-failed"
+    | "command-not-found"
+    | "runner-timeout"
+    | "env-unavailable";
+  readonly environmentFailure?: EnvironmentFailure;
+  readonly output?: CheckOutput;
+
+  constructor(
+    code: VerificationCheckError["code"],
+    details: {
+      environmentFailure?: EnvironmentFailure;
+      output?: CheckOutput | undefined;
+    } = {},
+  ) {
     super(code);
     this.code = code;
+    if (details.environmentFailure !== undefined)
+      this.environmentFailure = details.environmentFailure;
+    if (details.output !== undefined) this.output = details.output;
   }
 }
 
@@ -150,7 +168,11 @@ type Outcome =
   | {
       classification: "infrastructure";
       status: "error";
-      code: "vm-start-failed" | "command-not-found" | "runner-error";
+      code:
+        | "vm-start-failed"
+        | "command-not-found"
+        | "runner-error"
+        | "env-unavailable";
     }
   | {
       classification: "boundary-violation";
@@ -163,6 +185,7 @@ type CheckResultSummary = {
   exitCode: number | null;
   durationMs: number;
   lastLines: string[];
+  environmentFailure?: EnvironmentFailure;
   gradingInputDigest: string;
 };
 
@@ -443,7 +466,8 @@ export class CheckRunner {
     const maxLifetimeMs = timeoutMs + VERIFICATION_LIFETIME_GRACE_MS;
     const signal = AbortSignal.timeout(maxLifetimeMs);
     let outcome: Outcome;
-    let resultReceived = false;
+    let output: CheckOutput | undefined;
+    let environmentFailure: EnvironmentFailure | undefined;
     let exitCode: number | null = null;
     let lastLines: string[] = [];
     try {
@@ -452,11 +476,36 @@ export class CheckRunner {
         sandbox: { profile, verification: true, maxLifetimeMs },
         command: { argv: [...check.argv], timeoutMs, signal },
       });
-      resultReceived = true;
       outcome = signal.aborted ? runnerTimeout : runnerOutcome(result);
       exitCode = result.exitCode;
+      output = result;
+    } catch (error) {
+      if (error instanceof HostAuditError) throw error;
+      const code =
+        error instanceof VerificationCheckError ? error.code : "runner-error";
+      if (error instanceof VerificationCheckError) {
+        ({ output, environmentFailure } = error);
+      }
+      outcome =
+        error instanceof ClaudeRunError && error.code === "credential-leak"
+          ? {
+              classification: "boundary-violation",
+              status: "error",
+              code:
+                error instanceof CredentialScanIncomplete
+                  ? "scan-incomplete"
+                  : "credential-leak",
+            }
+          : code === "runner-timeout" ||
+              (signal.aborted &&
+                code !== "env-unavailable" &&
+                code !== "command-not-found")
+            ? runnerTimeout
+            : { classification: "infrastructure", status: "error", code };
+    }
+    if (output) {
       try {
-        const { stdout, stderr } = result;
+        const { stdout, stderr } = output;
         await builtInCredentialScanner(stdout, stderr);
         if (scan !== builtInCredentialScanner) await scan(stdout, stderr);
         lastLines = [...outputLines(stdout), ...outputLines(stderr)]
@@ -475,23 +524,6 @@ export class CheckRunner {
               : "scan-incomplete",
         };
       }
-    } catch (error) {
-      if (error instanceof HostAuditError) throw error;
-      const code =
-        error instanceof VerificationCheckError ? error.code : "runner-error";
-      outcome =
-        error instanceof ClaudeRunError && error.code === "credential-leak"
-          ? {
-              classification: "boundary-violation",
-              status: "error",
-              code:
-                error instanceof CredentialScanIncomplete
-                  ? "scan-incomplete"
-                  : "credential-leak",
-            }
-          : code === "runner-timeout" || (!resultReceived && signal.aborted)
-            ? runnerTimeout
-            : { classification: "infrastructure", status: "error", code };
     }
     return {
       ...pin,
@@ -507,6 +539,8 @@ export class CheckRunner {
         exitCode,
         durationMs: Math.round(performance.now() - started),
         lastLines,
+        ...(outcome.code === "env-unavailable" &&
+          environmentFailure && { environmentFailure }),
         gradingInputDigest: inputDigest,
       }),
     };

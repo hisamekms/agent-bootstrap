@@ -563,6 +563,7 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
   const cases = [
     "broken",
     "command-not-found",
+    "env-unavailable",
     "exit-127",
     "flaky-timeout",
     "runner-timeout",
@@ -584,7 +585,13 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
           case "startup":
             throw new VerificationCheckError("vm-start-failed");
           case "command-not-found":
-            throw new VerificationCheckError("command-not-found");
+            throw new VerificationCheckError("command-not-found", {
+              output: exits(127, "", "sh: oxlint: command not found\n"),
+            });
+          case "env-unavailable":
+            throw new VerificationCheckError("env-unavailable", {
+              environmentFailure: "env-missing",
+            });
           case "runner-timeout":
             throw new VerificationCheckError("runner-timeout");
           case "exit-127":
@@ -622,6 +629,7 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
     [
       ["check", "failed", false, "check-failed"],
       ["infrastructure", "error", false, "command-not-found"],
+      ["infrastructure", "error", false, "env-unavailable"],
       ["check", "failed", false, "check-failed"],
       ["check", "failed", true, "check-failed"],
       ["check", "timed-out", false, "check-timeout"],
@@ -631,6 +639,10 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
       ["check", "timed-out", false, "check-timeout"],
     ],
   );
+  assert.deepEqual(batch.gateRuns[1]?.result.lastLines, [
+    "sh: oxlint: command not found",
+  ]);
+  assert.equal(batch.gateRuns[2]?.result.environmentFailure, "env-missing");
   const evidence = batch.gateRuns[0]!.result;
   assert.equal(evidence.exitCode, 1);
   assert.ok(evidence.durationMs >= 0);
@@ -640,6 +652,45 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
       ?.endsWith("\\u001b[31m\\u000d\\u009b\\u202e雪fixture"),
   );
   assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= 4096);
+});
+
+test("Check error output is withheld if either screen fails", async (t) => {
+  const repo = repository(t);
+  const commit = repo.commit();
+  for (const builtInHit of [true, false]) {
+    const batch = await new CheckRunner(
+      {
+        async run() {
+          throw new VerificationCheckError("command-not-found", {
+            output: exits(
+              127,
+              "",
+              builtInHit ? `Bearer ${"x".repeat(24)}` : "unavailable",
+            ),
+          });
+        },
+      },
+      new CheckSlots(1),
+    ).run({
+      taskId: "task",
+      gitDir: repo.gitDir,
+      checks: localChecks(check),
+      commit,
+      point: "before-ai-review",
+      scan() {
+        assert.ok(!builtInHit);
+        throw new Error("scanner unavailable");
+      },
+    });
+    assert.equal(batch.hardStop, true);
+    assert.partialDeepStrictEqual(batch.gateRuns[0], {
+      classification: "boundary-violation",
+      result: {
+        code: builtInHit ? "credential-leak" : "scan-incomplete",
+        lastLines: [],
+      },
+    });
+  }
 });
 
 test("outer timeout applies only before the runner result is received", async (t) => {
