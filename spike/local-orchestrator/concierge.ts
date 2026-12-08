@@ -87,6 +87,7 @@ import { selectsCodex } from "../../src/local-orchestrator/codex-executor.ts";
 import {
   OrchestratorStore,
   OrchestratorStoreError,
+  storeOptionsFromConfig,
 } from "../../src/local-orchestrator/store.ts";
 import { localMainCommit } from "../../src/local-orchestrator/tasks.ts";
 import {
@@ -603,6 +604,7 @@ async function launchConcierge(
         join(directory, "state.db"),
         () => readLiveBase?.() ?? localMainCommit(repoRoot, true),
         verificationConfig?.profile,
+        storeOptionsFromConfig(layers.config),
       );
     store?.recoverInterruptedV2Executions();
     store?.configureWorkflow(layers.config.workflow ?? "v1");

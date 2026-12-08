@@ -107,6 +107,7 @@ import {
 import {
   MAX_TASK_RETRIES,
   OrchestratorStore,
+  storeOptionsFromConfig,
   OrchestratorStoreError,
   parseHumanDelegate,
 } from "./store.ts";
@@ -1553,7 +1554,7 @@ export async function runCli(
         return localMainCommit(repoRoot, true);
       },
       config.verification?.profile,
-      { maxActiveTasksPerGoal: config.pacing?.goalConcurrency ?? 1 },
+      storeOptionsFromConfig(config),
     );
     try {
       const note = (message: string) => io.stderr.write(message + "\n");
