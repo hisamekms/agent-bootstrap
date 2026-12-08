@@ -261,8 +261,14 @@ test("a crashed exclusive waiter stops blocking the shared pool", async () => {
       import { createExclusiveVmJobWaiter } from ${JSON.stringify(new URL("../src/local-orchestrator/vm-job.ts", import.meta.url).href)};
       const waiter = createExclusiveVmJobWaiter(process.env);
       if (waiter.tryStart()) process.exit(2);
-      console.log("waiting");
-      setInterval(() => {}, 1000);
+      // bun:sqlite closes a collected connection, which frees the turn's OS
+      // lock. Keep the waiter reachable and collect once before reporting so
+      // a lost reference fails here instead of only under CI memory pressure.
+      setInterval(() => waiter.pending, 1000);
+      setTimeout(() => {
+        Bun.gc(true);
+        console.log("waiting");
+      }, 0);
     `,
     ],
     { env: state.env, stdout: "pipe", stderr: "inherit" },
