@@ -1459,6 +1459,43 @@ test("a rule withdrawal explains a PR closed before the publisher sends the clos
   assert.ok(!f.mutations.includes("close-pr"));
 });
 
+test("a PR a human closed on GitHub keeps its branch after withdrawal", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("withdraw");
+  f.prState({ state: "closed" });
+  await publisher.tick();
+  f.advanceClock(60_000);
+  await publisher.tick();
+
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.ok(!f.mutations.includes("close-pr"));
+  assert.deepEqual(f.branchDeletes, []);
+  assert.equal(f.branchHead(), candidate);
+  assert.ok(
+    !f
+      .events()
+      .some(({ data }) => (data as { step?: string }).step === "delete-branch"),
+  );
+});
+
+test("a host-closed withdrawal deletes the Task branch", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("withdraw");
+  await publisher.tick();
+
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.ok(f.mutations.includes("close-pr"));
+  const branch = `ab/${f.store.getTask(f.taskId)!.ref.toLowerCase()}-${f.taskId.slice(0, 8)}`;
+  assert.deepEqual(f.branchDeletes, [{ branch, head: candidate }]);
+  assert.equal(f.branchHead(), null);
+});
+
 test("withdrawal comment authorization must persist before either the comment or close", async () => {
   using f = fixture();
   f.ready();

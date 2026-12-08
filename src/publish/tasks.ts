@@ -575,6 +575,15 @@ export class TaskPublisher {
            AND json_extract(c.data, '$.step') = 'close-pr'
            AND json_extract(c.data, '$.state') = 'closed'
            AND s.stage = 'withdrawn' AND s.pr_number = json_extract(c.data, '$.number')
+           -- Only a close the host itself authorized. A PR a human closed on
+           -- GitHub keeps its branch.
+           AND EXISTS (
+             SELECT 1 FROM events a WHERE a.subject_id = s.task_id
+               AND a.kind = 'task.publish-authorized'
+               AND json_extract(a.data, '$.step') = 'close-pr'
+               AND json_extract(a.data, '$.number') = s.pr_number
+               AND a.rowid < c.rowid
+           )
            AND NOT EXISTS (
              SELECT 1 FROM events WHERE subject_id = s.task_id
                AND kind = 'task.publish-result'
