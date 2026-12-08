@@ -6184,6 +6184,16 @@ function taskWorkflowControls(
       };
       const rows = [
         ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+        ...(merge?.approvalCarriedFrom
+          ? [
+              facts([
+                [
+                  "承認の引き継ぎ元",
+                  `carried from ${merge.approvalCarriedFrom}`,
+                ],
+              ]),
+            ]
+          : []),
         ...(reviewTier
           ? [
               facts([

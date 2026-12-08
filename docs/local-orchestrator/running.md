@@ -1087,6 +1087,9 @@ request. Closing or merging the PR also clears an unknown outcome. After
 `merge-unconfirmed`, check the PR on GitHub. If it merged, resume to record
 completion. To stop the merge, withdraw the Task or close the PR.
 
+When GitHub reports a merged PR before supplying its merge commit, the host
+polls for up to ten minutes from the first such read. If the commit is still
+missing at the deadline, the Task is held as `merged-unbound`.
 After verifying the merge, Workplace marks the Task `done`. The Goal stays
 active while the Planner replans after the batch is terminal.
 
@@ -1131,8 +1134,10 @@ unavailable. Changes outside the predicted footprint are recorded.
 Workplace shows the tier and the reasons on the Task.
 The `repository-control-paths` reason always requires human review for
 `.github/**` (including workflows, CODEOWNERS, Dependabot and actions),
-`.gitmodules` and `.gitattributes` at any depth, and `AGENTS.md` and
-`CLAUDE.md` at any depth. Both sides of a rename are checked. Other reasons
+`CODEOWNERS` at the repository root or under `docs/`, and `.gitmodules`,
+`.gitattributes`, `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`,
+`GEMINI.md`, `.claude/**`, and `.codex/**` at any depth.
+Both sides of a rename are checked. Other reasons
 include `ai-review-unavailable` for missing AI review evidence,
 `check-evidence-unavailable` for missing evidence under the current Check
 configuration, `rule-approval-void` for a voided rule approval, and
@@ -1167,12 +1172,18 @@ Legacy verification reports `diff-unavailable` when evaluating the AI tier.
 When a person approves a patch, the host records its patch ID and the
 reasons for human review. After a clean rebase, it reruns Check and AI
 review on the new head. If both pass, the patch ID and Check and review-rule
-versions match, the new tier adds no human-review reason, and the approval
-is still the latest decision, the host records the carry-over and binds the
-human approval to the new base and head. If both pass and the approval
+versions match, the new tier adds no human-review reason apart from the Goal
+switch or project mode, and the approval is still the latest decision, the
+host records the carry-over and binds the human approval to the new base
+and head. If both pass and the approval
 cannot carry, a human reviews the rebased PR. A failed Check or AI review
-follows the usual workflow. An explicit human merge authorization carries
-with the approval and can merge under the usual human authorization rules.
+follows the usual workflow. The Task record shows which approval was carried.
+An explicit human merge authorization carries with the approval and is
+recorded as `carried-human` in the merge precheck. The host requires verified
+strict remote enforcement for this trigger. If enforcement is absent or
+unverified, the Task waits for `task.merge` with
+`remote-enforcement-unverified`. An operator who authorizes the current
+tuple can proceed with any enforcement status.
 A carried approval by itself waits for `task.merge` when Goal auto-merge
 is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
@@ -1181,7 +1192,9 @@ human review again.
 
 On upgrade, v2 Goal switches start at `off` until an operator sets them.
 The review-rule digest changes, so approvals already in flight invalidate
-once and resume from Check. An approval from before explicit merge
+once and resume from Check. The expanded repository-control path list also
+changes the digest for approvals already queued under the prior list.
+An approval from before explicit merge
 authorization requires `task-merge` once the candidate is approved again
 and the Goal switch is off.
 An unresolved 7a merge intent or a PR merged in GitHub across the upgrade

@@ -330,6 +330,7 @@ type WorkflowEvent =
   | "task.merge-authorized"
   | "task.merge-precheck"
   | "task.merge-wait"
+  | "task.merge-commit-pending"
   | "task.approval-invalidated"
   | "goal.auto-merge-set"
   | "task.ai-review-passed"
@@ -1584,7 +1585,7 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
       changed?: string[];
       tuple?: ReturnType<typeof v2MergeTuple>;
       origin?: string;
-      answerer?: { kind: string; rule?: string };
+      answerer?: { kind: string; rule?: string; carried?: true };
     },
   };
 }
@@ -1731,10 +1732,12 @@ export function v2HumanMergeAuthorization(
       method: TaskMergeMethod;
       reviewDigest: string;
       origin: "cli" | "operator-ui";
+      carriedFrom: string | null;
     }>(
       `SELECT id, json_extract(data, '$.method') AS method,
         json_extract(data, '$.origin') AS origin,
-        json_extract(data, '$.reviewDigest') AS reviewDigest
+        json_extract(data, '$.reviewDigest') AS reviewDigest,
+        json_extract(data, '$.carriedFrom') AS carriedFrom
       FROM events WHERE subject_id = ? AND kind = 'task.merge-authorized'
         AND json_extract(data, '$.answerer.kind') = 'human'
         AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')
@@ -1769,7 +1772,14 @@ export function v2MergeAuthorization(
 ) {
   if (!approval) return null;
   const human = v2HumanMergeAuthorization(db, state.taskId, approval);
-  if (human) return { ...human, trigger: "human" as const };
+  if (human)
+    return {
+      ...human,
+      trigger:
+        human.carriedFrom === null
+          ? ("human" as const)
+          : ("carried-human" as const),
+    };
   if (humanOnly || !isTaskMergeMethod(versions.goalAutoMerge?.method))
     return null;
   const { revision, method } = versions.goalAutoMerge!;

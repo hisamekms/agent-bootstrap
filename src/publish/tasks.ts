@@ -1232,7 +1232,12 @@ export class TaskPublisher {
       !run ||
       tier.reasons.includes("diff-unavailable") ||
       !approvedReasons ||
-      tier.reasons.some((reason) => !approvedReasons.includes(reason))
+      tier.reasons.some(
+        (reason) =>
+          reason !== "goal-auto-merge-off" &&
+          reason !== "project-human-only" &&
+          !approvedReasons.includes(reason),
+      )
     )
       return false;
 
@@ -1254,7 +1259,7 @@ export class TaskPublisher {
       {
         ...tuple,
         action: "approve",
-        answerer: source.data.answerer,
+        answerer: { ...source.data.answerer, kind: "human", carried: true },
         origin: source.data.origin,
         revision: state.revision,
         patchId,
@@ -1608,7 +1613,9 @@ export class TaskPublisher {
           revision: state.revision,
           authorizationId: authorization.id,
           trigger: authorization.trigger,
-          goalAutoMergeRevision: authorization.goalAutoMergeRevision,
+          ...("goalAutoMergeRevision" in authorization && {
+            goalAutoMergeRevision: authorization.goalAutoMergeRevision,
+          }),
           remoteEnforcement,
           matched: false,
           reason: "remote-enforcement-unverified",
@@ -1651,7 +1658,7 @@ export class TaskPublisher {
           authorizationId: authorization.id,
           approvalKind: approval.kind,
           trigger: authorization.trigger,
-          ...(authorization.trigger !== "human" && {
+          ...("goalAutoMergeRevision" in authorization && {
             goalAutoMergeRevision: authorization.goalAutoMergeRevision,
           }),
           method,
@@ -1667,7 +1674,7 @@ export class TaskPublisher {
           approvalId: approval.id,
           ...(approval.kind === "rule"
             ? { goalAutoMergeRevision: approval.data.goalAutoMergeRevision }
-            : authorization.trigger !== "human"
+            : "goalAutoMergeRevision" in authorization
               ? { goalAutoMergeRevision: authorization.goalAutoMergeRevision }
               : {}),
         });
@@ -1773,11 +1780,32 @@ export class TaskPublisher {
         );
       return;
     }
-    const { provider } = this.#o;
-    const main = await provider.remoteHead({
-      ...destination,
-      branch: destination.base,
-    });
+    const { provider, clock } = this.#o;
+    if (!pr.mergeCommit) {
+      const now = (clock ?? Date.now)();
+      const deadline = this.#write(state, (audit, db) => {
+        const pending = db
+          .query<{ deadline: number }>(
+            `SELECT json_extract(data, '$.deadline') AS deadline FROM events
+             WHERE subject_id = ? AND kind = 'task.merge-commit-pending'
+               AND json_extract(data, '$.number') = ?
+             ORDER BY rowid LIMIT 1`,
+          )
+          .get(state.taskId, pr.number);
+        if (pending) return pending.deadline;
+        const deadline = now + reconcileDeadlineMs;
+        audit.append("task.merge-commit-pending", "task", state.taskId, {
+          number: pr.number,
+          head: pr.head,
+          deadline,
+        });
+        return deadline;
+      });
+      if (now < deadline) return;
+    }
+    const main = pr.mergeCommit
+      ? await provider.remoteHead({ ...destination, branch: destination.base })
+      : null;
     const onMain =
       !this.#unboundMergeReason(state, pr, allowAcceptance) &&
       !!main &&

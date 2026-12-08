@@ -33,7 +33,8 @@ FROM orchestrator_records(stream);
 CREATE OR REPLACE TEMP VIEW lo_events AS
 SELECT * FROM lo_rows('events',
     '{"sequence":"BIGINT","kind":"VARCHAR","subject_kind":"VARCHAR","subject_id":"VARCHAR",
-      "at":"TIMESTAMPTZ","mode":"VARCHAR","status":"VARCHAR","code":"VARCHAR"}');
+      "at":"TIMESTAMPTZ","mode":"VARCHAR","status":"VARCHAR","code":"VARCHAR",
+      "operator_action":"VARCHAR","approval_carried":"BOOLEAN","approval_carried_from":"VARCHAR"}');
 
 CREATE OR REPLACE TEMP VIEW lo_proposals AS
 SELECT * FROM lo_rows('proposals',

@@ -239,6 +239,16 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "task.integrated":
       return { proposal_id: label(data.proposalId) };
+    case "task.operator-action": {
+      const answerer = data.answerer as Row | undefined;
+      if (data.action !== "approve" || answerer?.kind !== "human") return {};
+      return {
+        operator_action: "approve",
+        approval_carried:
+          answerer.carried === true || typeof data.carriedFrom === "string",
+        approval_carried_from: label(data.carriedFrom),
+      };
+    }
     case "task.scope-requested":
       return {
         attempt: Number.isSafeInteger(data.attempt) ? data.attempt : null,

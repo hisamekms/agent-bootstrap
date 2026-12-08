@@ -69,13 +69,15 @@ authentication and isolation. Before sending, the host checks the PR head
 and base, the approval's Check and review-rule versions, applicable Goal
 revision, and the destination's outstanding merge intents. The precheck and
 intent commit in one transaction. Automatic merges also require verified
-strict GitHub base enforcement. Explicit human authorizations record the
-enforcement status and can proceed with unknown or absent enforcement. The
+strict GitHub base enforcement. Explicit human authorizations on the
+current tuple record the enforcement status and can proceed with unknown
+or absent enforcement. The
 host reconciles outstanding merge intents after restart before sending again.
 Changes to `.github/**` (including workflows, CODEOWNERS, Dependabot and
-actions), `.gitmodules` and `.gitattributes` at any depth, and `AGENTS.md`
-and `CLAUDE.md` at any depth always require human review. The host checks
-both paths of a rename.
+actions), `CODEOWNERS` at the repository root or under `docs/`, and
+`.gitmodules`, `.gitattributes`, `AGENTS.md`, `AGENTS.override.md`,
+`CLAUDE.md`, `GEMINI.md`, `.claude/**`, and `.codex/**` at any depth
+always require human review. The host checks both paths of a rename.
 
 A clean rebase can carry a rule approval when Check passes again, the patch
 identity and Check and review-rule versions match, the Goal setting revision
@@ -86,7 +88,12 @@ bound to the reviewed base and head. After a clean rebase with the identical
 patch, the host reruns Check and AI review. It binds the approval and any
 explicit human merge authorization to the new base and head only if both
 pass, the Check and review-rule versions match, the tier adds no reason for
-human review, and no newer decision supersedes the approval.
+human review apart from the Goal switch or project mode, and no newer decision
+supersedes the approval. The carried
+approval records its source. A carried merge authorization uses the
+`carried-human` trigger and requires verified strict GitHub base enforcement.
+With absent or unverified enforcement, the host waits for authorization
+on the current tuple and reports `remote-enforcement-unverified`.
 
 In tree mode, the task Reviewer and integration approval Reviewer receive
 the full candidate checkout at `/workspace` with Git history and, when

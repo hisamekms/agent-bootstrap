@@ -1566,13 +1566,20 @@ test("Task protocol accepts tier evidence and automatic merge triggers", () => {
   );
   const task = methods["task.get"]({ id: "task-G1-4" });
   assert.equal(validTaskChanges("task.get", task), true);
-  for (const trigger of ["rule", "goal-auto-merge"]) {
+  for (const trigger of ["rule", "goal-auto-merge", "carried-human"]) {
     assert.equal(
       validTaskChanges("task.get", {
         ...task,
         workflow: {
           ...task.workflow,
-          merge: { authorized: true, trigger, method: "squash" },
+          merge: {
+            authorized: true,
+            trigger,
+            method: "squash",
+            ...(trigger === "carried-human" && {
+              approvalCarriedFrom: "93513ab9-587b-4967-a4e2-57b8da63121f",
+            }),
+          },
         },
       }),
       true,

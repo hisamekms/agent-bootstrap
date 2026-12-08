@@ -1812,6 +1812,7 @@ const taskTimelineTaskKinds = [
   "task.superseded",
   "task.withdrawn",
   "task.integrated",
+  "task.approval-carried",
   "task.budget-exceeded",
   "task.scope-requested",
   "host-check.started",
@@ -2674,6 +2675,7 @@ export class OrchestratorStore {
   ) {
     return contentDigest({
       humanReviewPaths,
+      repositoryControlPathsVersion: 2,
       tier: {
         mode: tier.mode,
         ...(tier.mode === "ai-tier" && {
@@ -3035,6 +3037,10 @@ export class OrchestratorStore {
         state.stage === "human-review" || state.stage === "merge-queue"
           ? {
               authorized: !!authorization && !remoteEnforcementUnverified,
+              ...(approval?.kind === "human" &&
+                approval.data.carriedFrom && {
+                  approvalCarriedFrom: approval.data.carriedFrom,
+                }),
               ...(authorization && {
                 trigger: authorization.trigger,
                 method: authorization.method,
@@ -3339,7 +3345,10 @@ export class OrchestratorStore {
         )
         .sort();
       const humanReviewPaths = [
-        ...(this.#readHumanReviewPaths?.(base, head) ?? []),
+        ...new Set([
+          ...(this.#readHumanReviewPaths?.(base, head) ?? []),
+          ...paths.filter(isRepositoryControlPath),
+        ]),
       ];
       return {
         humanReviewPaths,
@@ -3413,14 +3422,16 @@ export class OrchestratorStore {
         approval,
         true,
       );
+      const alreadyAuthorized =
+        authorization?.trigger === "human" && authorization.method === method;
       if (
-        authorization?.method !== method &&
+        !alreadyAuthorized &&
         v2UnresolvedMergeIntents(db, state.taskId).length
       )
         throw new OrchestratorStoreError("merge-in-flight");
       if (state.holdReason)
         throw new OrchestratorStoreError("invalid-transition");
-      if (authorization?.method === method) {
+      if (alreadyAuthorized) {
         if (
           reviewDigest !== undefined &&
           reviewDigest !== this.#v2MergeReview(state)!.reviewDigest
@@ -16664,6 +16675,8 @@ ${result.tail}`,
                         taskId,
                         revision: state.revision,
                         prUrl: this.#v2TaskPullRequestUrl(this.#db, state),
+                        approvalCarriedFrom:
+                          workflow?.merge?.approvalCarriedFrom,
                         info:
                           wait?.nextAutomatic === "host-merge" &&
                           workflow?.merge?.trigger !== "human"
@@ -16865,6 +16878,10 @@ ${result.tail}`,
                  SELECT json_extract(value, '$.prUrl') FROM json_each(?5)
                  WHERE json_extract(value, '$.taskId') = ranked.taskId
                ) WHEN kind = 'task-v2-auto-merge-sample' THEN (SELECT json_extract(data, '$.prUrl') FROM events WHERE id = ranked.version) END AS prUrl,
+               CASE WHEN kind = 'task-v2-merge' THEN (
+                 SELECT json_extract(value, '$.approvalCarriedFrom') FROM json_each(?5)
+                 WHERE json_extract(value, '$.taskId') = ranked.taskId
+               ) END AS approvalCarriedFrom,
                CASE WHEN code = 'env-missing' THEN json_extract(
                  (SELECT data FROM events WHERE events.id = ranked.version), '$.missingEnvironmentRole'
                ) END AS missingEnvironmentRole,

@@ -65,12 +65,19 @@ export function supersedePathNeedsCaution(path: string) {
 
 export function isRepositoryControlPath(path: string) {
   const key = foldTreePath(path);
-  const filename = key.split("/").at(-1);
+  const parts = key.split("/");
+  const filename = parts.at(-1);
   return (
     key === ".github" ||
+    key === "codeowners" ||
+    key === "docs/codeowners" ||
     supersedePathNeedsCaution(path) ||
     filename === foldTreePath(AGENTS_INSTRUCTION_PATH) ||
-    filename === "claude.md"
+    filename === "agents.override.md" ||
+    filename === "claude.md" ||
+    filename === "gemini.md" ||
+    parts.includes(".claude") ||
+    parts.includes(".codex")
   );
 }
 

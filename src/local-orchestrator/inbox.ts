@@ -60,6 +60,7 @@ export interface InboxRow {
   canRetry: 0 | 1;
   prNumber: number | null;
   prUrl: string | null;
+  approvalCarriedFrom: string | null;
 }
 
 export interface SecretTestFact {
@@ -279,16 +280,20 @@ export function projectInbox(
         title = `Task ${task} の自動マージ抜き取り確認 (PR #${row.prNumber})`;
         next = "PR を開いて変更を確認できます。";
         break;
-      case "task-v2-merge":
+      case "task-v2-merge": {
+        const carried = row.approvalCarriedFrom
+          ? ` (carried from ${escapeTerminalControls(row.approvalCarriedFrom)})`
+          : "";
         if (row.info) {
           weight = "info";
-          title = `Task ${task} の PR #${row.prNumber} の自動マージ待ち`;
+          title = `Task ${task} の PR #${row.prNumber} の自動マージ待ち${carried}`;
           next = "ホストがマージ条件を確認しています。";
           break;
         }
-        title = `Task ${task} の PR #${row.prNumber} のマージを承認してください${row.code === "remote-enforcement-unverified" ? " (remote-enforcement-unverified)" : ""}`;
+        title = `Task ${task} の PR #${row.prNumber} のマージを承認してください${row.code === "remote-enforcement-unverified" ? " (remote-enforcement-unverified)" : ""}${carried}`;
         next = `Workplace で Task を開くか、CLI の \`agent-bootstrap task-merge ${shellWord(task ?? "")} <squash|merge>\` でホストのマージを承認できます。GitHub でのマージも可能です。`;
         break;
+      }
       case "execution-over-budget":
         title = `Execution ${executionId?.slice(0, 8)} exceeded its budget`;
         next = `show-execution ${executionId}`;

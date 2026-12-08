@@ -3737,6 +3737,14 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
   for (const event of inputs.events) {
     const { at, kind, data } = event;
     switch (kind) {
+      case "task.approval-carried":
+        if (data.kind === "human" && typeof data.fromApprovalId === "string")
+          add(at, {
+            tone: "neutral",
+            text: "人の承認を引き継いだ",
+            note: `carried from ${timelineText(data.fromApprovalId)}`,
+          });
+        break;
       case "task.registered":
       case "task.auto-registered": {
         const draft = attempts.length

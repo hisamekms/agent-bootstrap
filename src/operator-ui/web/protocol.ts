@@ -1641,6 +1641,7 @@ function validTaskMerge(value: unknown) {
   const {
     authorized,
     trigger,
+    approvalCarriedFrom,
     method,
     actions,
     lastPrecheck,
@@ -1654,7 +1655,9 @@ function validTaskMerge(value: unknown) {
   return (
     typeof authorized === "boolean" &&
     (trigger === undefined ||
-      choice(trigger, ["human", "goal-auto-merge", "rule"])) &&
+      choice(trigger, ["human", "carried-human", "goal-auto-merge", "rule"])) &&
+    (approvalCarriedFrom === undefined ||
+      boundedText(approvalCarriedFrom, 120, 1)) &&
     (method === undefined || choice(method, mergeMethods)) &&
     (!authorized || (trigger !== undefined && choice(method, mergeMethods))) &&
     (defaultMethod === undefined || choice(defaultMethod, mergeMethods)) &&
