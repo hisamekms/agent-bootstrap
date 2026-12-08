@@ -3372,6 +3372,32 @@ test("opening a current database restores the missing host-check inputs table", 
   assert.deepEqual(store.waitingHostCheckInputs(), []);
 });
 
+test("opening a current database removes unversioned Task publish indexes", () => {
+  store.close();
+  const db = new Database(filename);
+  try {
+    db.exec(`
+      CREATE INDEX events_task_publish_close_results ON events(subject_id);
+      CREATE INDEX events_task_publish_branch_outcomes ON events(subject_id, kind);
+    `);
+  } finally {
+    db.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  const indexes = store.workflowRead((db) =>
+    db
+      .query(
+        `SELECT name FROM sqlite_schema WHERE type = 'index'
+        AND name GLOB 'events_task_publish_*' ORDER BY name`,
+      )
+      .all(),
+  );
+  assert.deepEqual(indexes, [
+    { name: "events_task_publish_branch_outcomes_v1" },
+    { name: "events_task_publish_close_results_v1" },
+  ]);
+});
+
 test("host-check migration preserves legacy evidence and constrains the new approval", () => {
   const id = goalId();
   const registered = store.proposeTask({ ...task, goalId: id }, operator);

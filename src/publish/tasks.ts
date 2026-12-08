@@ -93,6 +93,7 @@ import {
   type PublishDestination,
   type PublishProvider,
   type PublishPullRequest,
+  type PullRequestCommentOutcome,
 } from "./port.ts";
 
 const pollMs = 15_000;
@@ -723,8 +724,13 @@ export class TaskPublisher {
       const pr = await provider.readPullRequest(destination, state.prNumber!);
       if (pr.state !== "closed") {
         outcome = { result: "skipped", code: "publish-pr-not-closed" };
+      } else if (typeof provider.findOpenBranchPullRequest !== "function") {
+        outcome = {
+          result: "skipped",
+          code: "publish-branch-in-use-unchecked",
+        };
       } else if (
-        (await provider.findOpenBranchPullRequest?.(destination))?.state ===
+        (await provider.findOpenBranchPullRequest(destination))?.state ===
         "open"
       ) {
         outcome = { result: "skipped", code: "publish-branch-in-use" };
@@ -2696,9 +2702,10 @@ export class TaskPublisher {
         onto,
         main,
       });
+    let commentOutcome: PullRequestCommentOutcome | undefined;
     if (correction && previousComment) {
       correction.authorize();
-      await provider.ensurePullRequestComment!(
+      commentOutcome = await provider.ensurePullRequestComment!(
         destination,
         previousComment.number,
         withdrawalCancelledComment,
@@ -2714,7 +2721,15 @@ export class TaskPublisher {
       );
     }
     this.#write(state, (audit, db) => {
-      correction?.result({ state: "reconciled" }, audit);
+      if (correction && commentOutcome)
+        correction.result(
+          {
+            state: "reconciled",
+            comment: commentOutcome.outcome,
+            author: commentOutcome.author,
+          },
+          audit,
+        );
       audit.append("task.already-applied-invalidated", "task", state.taskId, {
         previousOnto: onto,
         main,
@@ -2863,7 +2878,7 @@ export class TaskPublisher {
     const wasOpen = pr.state === "open";
     if (alreadyApplied && comment && post && !post.finished()) {
       post.authorize();
-      await provider.ensurePullRequestComment!(
+      const { outcome, author } = await provider.ensurePullRequestComment!(
         destination,
         number,
         comment.body,
@@ -2874,7 +2889,7 @@ export class TaskPublisher {
           }),
         },
       );
-      post.result({ state: "reconciled" });
+      post.result({ state: "reconciled", comment: outcome, author });
       pr = await provider.readPullRequest(destination, number, detailOptions);
       if (pr.state !== "merged" && !ruleCloseAllowed(pr)) return;
       if (pr.state === "open" && pr.head !== head) {

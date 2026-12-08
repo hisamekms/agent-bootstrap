@@ -298,13 +298,17 @@ function fixture(sibling?: {
       const superseded = closeComments.findLastIndex((body) =>
         options?.supersedes.includes(body),
       );
-      if (options?.onlyIfPresent && superseded < 0) return;
+      const author = "fixture-user";
+      if (options?.onlyIfPresent && superseded < 0)
+        return { outcome: "skipped", author };
       if (
-        !closeComments
+        closeComments
           .slice(superseded + 1)
           .some((body) => body === comment || body === options?.equivalentBody)
       )
-        closeComments.push(comment);
+        return { outcome: "existing", author };
+      closeComments.push(comment);
+      return { outcome: "posted", author };
     },
     async closePullRequest(_, number) {
       expectedStep("close-pr");
@@ -1136,6 +1140,11 @@ test("already-applied withdrawal audits the comment, close and leased branch del
     ["task.publish-authorized", "delete-branch"],
     ["task.publish-result", "delete-branch"],
   ]);
+  assert.partialDeepStrictEqual(commentResults(f)[0]?.data, {
+    state: "reconciled",
+    comment: "posted",
+    author: "fixture-user",
+  });
   assert.partialDeepStrictEqual(events.at(-1)?.data, {
     result: "deleted",
     head: candidate,
@@ -1144,6 +1153,47 @@ test("already-applied withdrawal audits the comment, close and leased branch del
   await publisher.tick();
   assert.deepEqual(f.mutations, mutations);
   assert.deepEqual([...f.events()].reverse(), events);
+});
+
+function commentResults(f: ReturnType<typeof fixture>) {
+  return f
+    .events()
+    .filter(
+      ({ kind, data }) =>
+        kind === "task.publish-result" &&
+        (data as { step?: string }).step === "comment-pr",
+    );
+}
+
+test("withdrawal resumes after a legacy comment result without outcome or author", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.main(newMain);
+  f.git.rebase = async (_, ontoMain, authorize) => {
+    authorize();
+    return { result: "already-applied", ontoMain, patchIdBefore: digest };
+  };
+  await publisher.tick();
+  f.crashAfter("close-pr");
+  await assert.rejects(publisher.tick(), /simulated crash/);
+  f.store.workflowRead((db) =>
+    db.exec(`
+      DROP TRIGGER events_no_update;
+      UPDATE events SET data = json_remove(data, '$.comment', '$.author')
+        WHERE kind = 'task.publish-result' AND json_extract(data, '$.step') = 'comment-pr';
+    `),
+  );
+  const [result] = commentResults(f);
+  assert.partialDeepStrictEqual(result?.data, { state: "reconciled" });
+  assert.ok(!Object.hasOwn(result!.data as object, "comment"));
+  assert.ok(!Object.hasOwn(result!.data as object, "author"));
+
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.deepEqual(commentResults(f), [result]);
+  assert.equal(f.mutations.filter((step) => step === "comment-pr").length, 1);
 });
 
 test("withdrawal cleanup records a terminal skip when the remote head moves after close", async () => {
@@ -1403,6 +1453,23 @@ test("withdrawal cleanup keeps the branch when a human closes after a failed hos
   assert.equal(f.stage().stage, "withdrawn");
   assert.deepEqual(branchCleanupEvents(f), []);
   assert.equal(f.branchHead(), candidate);
+});
+
+test("withdrawal cleanup keeps the branch when the provider cannot check for open PRs", async () => {
+  using f = fixture();
+  await closeWithCleanupDeferred(f);
+  Reflect.deleteProperty(f.provider, "findOpenBranchPullRequest");
+
+  await f.publisher().tick();
+
+  assert.deepEqual(f.branchDeletes, []);
+  assert.equal(f.branchHead(), candidate);
+  const [result, ...rest] = branchCleanupEvents(f);
+  assert.deepEqual(rest, []);
+  assert.partialDeepStrictEqual(result, {
+    kind: "task.publish-result",
+    data: { result: "skipped", code: "publish-branch-in-use-unchecked" },
+  });
 });
 
 for (const situation of ["reopened", "merged", "another open PR"] as const) {
@@ -1948,13 +2015,14 @@ for (const result of ["empty", "already-applied"] as const) {
     const post = f.provider.ensurePullRequestComment!;
     const current = "1".repeat(40);
     f.provider.ensurePullRequestComment = async (...args) => {
-      await post(...args);
+      const outcome = await post(...args);
       if (!args[3]?.onlyIfPresent) {
         f.main(current);
       } else if (f.closeComments.length === 2) {
         f.provider.ensurePullRequestComment = post;
         throw new Error("simulated crash after correction");
       }
+      return outcome;
     };
     await assert.rejects(publisher.tick(), /simulated crash after correction/);
     assert.equal(f.pr()?.state, "open");
@@ -1969,6 +2037,12 @@ for (const result of ["empty", "already-applied"] as const) {
       f.closeComments[1],
       "The Task withdrawal was cancelled because main moved.",
     );
+    assert.partialDeepStrictEqual(commentResults(f)[0]?.data, {
+      reason: "withdrawal-cancelled",
+      state: "reconciled",
+      comment: "existing",
+      author: "fixture-user",
+    });
     assert.equal(
       f
         .events()
@@ -2105,6 +2179,12 @@ for (const operatorWithdraws of [false, true]) {
       }
       assert.equal(f.pr()?.state, "open");
       assert.equal(f.stage().holdReason, null);
+      assert.partialDeepStrictEqual(commentResults(f)[0]?.data, {
+        reason: "withdrawal-cancelled",
+        state: "reconciled",
+        comment: "skipped",
+        author: "fixture-user",
+      });
       assert.partialDeepStrictEqual(
         f
           .events()

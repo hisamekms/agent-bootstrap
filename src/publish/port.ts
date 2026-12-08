@@ -160,6 +160,11 @@ export function normalizePublishMergedAt(value: unknown): string {
   return date.toISOString();
 }
 
+export interface PullRequestCommentOutcome {
+  outcome: "posted" | "existing" | "skipped";
+  author: string;
+}
+
 export interface PublishProvider {
   repository(remote: string): Promise<string>;
   remoteHead(destination: PublishDestination): Promise<string | null>;
@@ -226,7 +231,7 @@ export interface PublishProvider {
       readonly onlyIfPresent?: boolean;
       readonly equivalentBody?: string;
     },
-  ): Promise<void>;
+  ): Promise<PullRequestCommentOutcome>;
   closePullRequest(
     destination: PublishDestination,
     number: number,
