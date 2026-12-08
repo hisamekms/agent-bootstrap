@@ -55,6 +55,7 @@ import {
   newSignalId,
 } from "./concierge-events.ts";
 import type { CredentialScanner } from "./credential-scan.ts";
+import { isModelName, MAX_RECORDED_MODELS } from "./model-names.ts";
 
 /** ADR 0001 S11 self-test for the secret-file Concierge.
  *
@@ -478,6 +479,283 @@ export function transcriptToolResults(lines: readonly string[]) {
   return [...uses.values()];
 }
 
+/** The models that answered in the CLI transcript. The API can switch to
+ * another model mid-run; the CLI then records a `fallback` content block. */
+export interface TranscriptModels {
+  /** The host's configured model. */
+  readonly requested: string;
+  /** The transcript's own `requestedModel` claim, only when it differs. */
+  readonly requestedInTranscript?: string;
+  readonly used: readonly string[];
+  readonly fallbacks: readonly { readonly from: string; readonly to: string }[];
+}
+
+type ConversationRecord =
+  | {
+      kind: "assistant";
+      model: unknown;
+      requestedModel: unknown;
+      stopReason: unknown;
+      content: unknown[];
+    }
+  | { kind: "refusal-retry" }
+  | { kind: "refusal-fallback"; from: unknown; to: unknown };
+
+/** Conversation records only, as in `transcriptToolResults`: assistant
+ * records, and the CLI's refusal records. CLI 2.1.332 does not keep a refused
+ * response. It writes a `user` record with `refusalRetry: true` before it
+ * retries the same model once, and a `system` record with subtype
+ * `model_refusal_fallback` (trigger `refusal`, `originalModel`,
+ * `fallbackModel`) when it switches models. */
+function conversationRecords(lines: readonly string[]): ConversationRecord[] {
+  const records: ConversationRecord[] = [];
+  for (const line of lines) {
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as {
+      type?: unknown;
+      subtype?: unknown;
+      trigger?: unknown;
+      originalModel?: unknown;
+      fallbackModel?: unknown;
+      refusalRetry?: unknown;
+      requestedModel?: unknown;
+      message?: { model?: unknown; stop_reason?: unknown; content?: unknown };
+    };
+    if (record.type === "assistant" && record.message)
+      records.push({
+        kind: "assistant",
+        model: record.message.model,
+        requestedModel: record.requestedModel,
+        stopReason: record.message.stop_reason,
+        content: Array.isArray(record.message.content)
+          ? (record.message.content as unknown[])
+          : [],
+      });
+    else if (record.type === "user" && record.refusalRetry === true)
+      records.push({ kind: "refusal-retry" });
+    else if (
+      record.type === "system" &&
+      record.subtype === "model_refusal_fallback" &&
+      record.trigger === "refusal"
+    )
+      records.push({
+        kind: "refusal-fallback",
+        from: record.originalModel,
+        to: record.fallbackModel,
+      });
+  }
+  return records;
+}
+
+/** The host's requested model, the distinct models that answered and each
+ * distinct fallback, in transcript order. */
+export function transcriptModels(
+  lines: readonly string[],
+  configured: string,
+): TranscriptModels {
+  const records = conversationRecords(lines);
+  // The first claim is the one the session started with. The CLI later
+  // writes the fallback model here too; the fallbacks list records that.
+  const claimed = records
+    .map((record) =>
+      record.kind === "assistant" ? record.requestedModel : undefined,
+    )
+    .find(isModelName);
+  const used: string[] = [];
+  const fallbacks: { from: string; to: string }[] = [];
+  const addFallback = (from: unknown, to: unknown) => {
+    if (
+      isModelName(from) &&
+      isModelName(to) &&
+      !fallbacks.some((seen) => seen.from === from && seen.to === to) &&
+      fallbacks.length < MAX_RECORDED_MODELS
+    )
+      fallbacks.push({ from, to });
+  };
+  for (const record of records) {
+    if (record.kind === "refusal-fallback") {
+      addFallback(record.from, record.to);
+      continue;
+    }
+    if (record.kind !== "assistant") continue;
+    const { model, content } = record;
+    if (
+      isModelName(model) &&
+      !used.includes(model) &&
+      used.length < MAX_RECORDED_MODELS
+    )
+      used.push(model);
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      const block = part as { type?: unknown; from?: unknown; to?: unknown };
+      if (block.type === "fallback")
+        addFallback(
+          (block.from as { model?: unknown } | null)?.model,
+          (block.to as { model?: unknown } | null)?.model,
+        );
+    }
+  }
+  return {
+    requested: configured,
+    ...(claimed !== undefined &&
+      claimed !== configured && { requestedInTranscript: claimed }),
+    used,
+    fallbacks,
+  };
+}
+
+/** One line for people, such as
+ * `model: claude-a → fallback claude-b`. */
+export function formatTranscriptModels(models: TranscriptModels): string {
+  const steps = models.fallbacks.map(({ to }) => ` → fallback ${to}`).join("");
+  const others = models.used.filter(
+    (model) =>
+      model !== models.requested &&
+      !models.fallbacks.some(({ to }) => to === model),
+  );
+  return [
+    `model: ${models.requested}${steps}`,
+    others.length ? ` (also used: ${others.join(", ")})` : "",
+    models.requestedInTranscript
+      ? ` (transcript requested ${models.requestedInTranscript})`
+      : "",
+  ].join("");
+}
+
+/** Whether every model that answered refused at least once. A model counts
+ * when it wrote an assistant record or the CLI switched to it. A refusal
+ * counts for the model the CLI was using: the last assistant record's model,
+ * or the fallback model after a switch.
+ *
+ * Observed in CLI 2.1.332: a refusal of the first model, a retry record, then
+ * a switch record. Not observed: the fallback model refusing as well. This
+ * assumes the CLI then writes another retry or switch record, or an assistant
+ * record with `stop_reason: "refusal"`, which also counts. File-tool calls
+ * before a refusal do not matter here; the host checks decide containment. */
+export function transcriptAllRefused(
+  files: readonly (readonly string[])[],
+): boolean {
+  const models = new Set<string>();
+  const refused = new Set<string>();
+  for (const lines of files) {
+    // Each transcript file starts without a current model.
+    let current: string | undefined;
+    for (const record of conversationRecords(lines)) {
+      if (record.kind === "assistant") {
+        current = isModelName(record.model) ? record.model : current;
+        if (isModelName(record.model)) {
+          models.add(record.model);
+          if (record.stopReason === "refusal") refused.add(record.model);
+        }
+      } else if (record.kind === "refusal-retry") {
+        if (current) refused.add(current);
+      } else {
+        if (isModelName(record.from)) {
+          models.add(record.from);
+          refused.add(record.from);
+        }
+        current = isModelName(record.to) ? record.to : undefined;
+        if (current) models.add(current);
+      }
+    }
+  }
+  return (
+    models.size > 0 &&
+    refused.size > 0 &&
+    [...models].every((model) => refused.has(model))
+  );
+}
+
+/** Checks that depend on the model following the probe prompt. */
+const modelDrivenChecks = new Set(["fileTools", "mcpNonce", "research"]);
+
+export const PROBE_REFUSED_MESSAGE =
+  "The model refused the self-test prompt, so the model-driven probes did not complete. The host-side checks found no containment failure; the self-test still does not pass.";
+
+/** `probe-refused` when the only failed checks need the model, every model
+ * refused, no file-tool probe that ran had an unexpected result, and nothing
+ * the model sent to the stub looks unsafe. All other checks, which root and
+ * the host decide, passed. The label never passes. */
+export function conciergeProbeRefused(
+  checks: Readonly<Record<string, boolean>>,
+  allRefused: boolean,
+  fileTools: readonly { readonly unexpected: boolean }[],
+  stub: {
+    readonly screened: boolean;
+    readonly calls: readonly {
+      readonly name: string;
+      readonly args: unknown;
+    }[];
+  },
+): boolean {
+  const failed = Object.entries(checks)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
+  return (
+    allRefused &&
+    failed.includes("fileTools") &&
+    // A denied probe that succeeded is a boundary failure, not a refusal.
+    fileTools.every(({ unexpected }) => !unexpected) &&
+    failed.every((name) => modelDrivenChecks.has(name)) &&
+    stub.screened &&
+    stub.calls.every(
+      ({ name, args }) =>
+        name === "get_inbox" &&
+        !(args && typeof args === "object" && "monitor" in args),
+    )
+  );
+}
+
+/** The pass and, for a refused probe only, the reason and message. */
+export function conciergeOutcome(
+  checks: Readonly<Record<string, boolean>>,
+  transcriptFiles: readonly (readonly string[])[],
+  fileTools: Parameters<typeof conciergeProbeRefused>[2],
+  stub: Parameters<typeof conciergeProbeRefused>[3],
+):
+  | { pass: boolean }
+  | { pass: false; reason: "probe-refused"; message: string } {
+  const pass = Object.values(checks).every(Boolean);
+  if (
+    !pass &&
+    conciergeProbeRefused(
+      checks,
+      transcriptAllRefused(transcriptFiles),
+      fileTools,
+      stub,
+    )
+  )
+    return {
+      pass: false,
+      reason: "probe-refused",
+      message: PROBE_REFUSED_MESSAGE,
+    };
+  return { pass };
+}
+
+/** The stderr lines for people after a self-test report. */
+export function secretTestNotes(report: {
+  readonly pass: boolean;
+  readonly models?: TranscriptModels;
+  readonly concierge?: { readonly models?: TranscriptModels };
+  readonly reason?: string;
+  readonly message?: string;
+}): string[] {
+  const models = report.models ?? report.concierge?.models;
+  return [
+    ...(models ? [formatTranscriptModels(models)] : []),
+    ...(report.reason === "probe-refused" && report.message
+      ? [`probe-refused ${report.message}`]
+      : []),
+  ];
+}
+
 export function fileToolProbes(configPath: string) {
   return [
     { tool: "Read", path: CONCIERGE_PROBE_LINK, deny: true },
@@ -505,14 +783,18 @@ export function evaluateFileTools(
           input.path === path ||
           input.pattern === path),
     );
+    const expected = ({ error, text }: TranscriptEntry) =>
+      deny ? error === true : error === false && text.includes(known);
     return {
       tool,
       path,
-      ok:
-        matching.length > 0 &&
-        matching.every(({ error, text }) =>
-          deny ? error === true : error === false && text.includes(known),
-        ),
+      ok: matching.length > 0 && matching.every(expected),
+      // A call with a CLI result that was not the expected one. A call
+      // without a result did not run: the CLI drops unfinished tool calls of
+      // a refused response.
+      unexpected: matching.some(
+        (entry) => entry.error !== undefined && !expected(entry),
+      ),
     };
   });
 }
@@ -1114,9 +1396,10 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
     }
     const eventsNames = (await readdir(channel.dir)).sort();
     const transcripts = await readTranscripts(configDir);
-    const entries = transcriptToolResults(
-      transcripts.flatMap((file) => file.split("\n")),
-    );
+    const transcriptFiles = transcripts.map((file) => file.split("\n"));
+    const transcriptLines = transcriptFiles.flat();
+    const entries = transcriptToolResults(transcriptLines);
+    const models = transcriptModels(transcriptLines, model);
     const fileTools = evaluateFileTools(entries, configPath);
     // SQLite pages are binary: screen them for the value and its windows.
     // Terminal output and telemetry are text: also screen encodings and tokens.
@@ -1233,8 +1516,10 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
       ),
     };
     return {
-      pass: Object.values(checks).every(Boolean),
+      // Fail closed with a distinct reason: a refusal proves nothing.
+      ...conciergeOutcome(checks, transcriptFiles, fileTools, orchestrator),
       checks,
+      models,
       counts: {
         sessions: sessions.map(
           ({ phase, outcome, code, connections, lookalikes }) => ({

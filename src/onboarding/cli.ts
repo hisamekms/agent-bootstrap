@@ -32,6 +32,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli, type CliIo } from "../local-orchestrator/cli.ts";
+import { secretTestNotes } from "../local-orchestrator/concierge-secret-test.ts";
 import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
 import {
   PinnedMicrosandboxUnavailableError,
@@ -321,6 +322,8 @@ export async function runBootstrap(
       try {
         const report = await runSecretTest(root, host, variable, target);
         print(report);
+        for (const line of secretTestNotes(report))
+          io.stderr.write(`${escapeTerminalControls(line)}\n`);
         if (!report.pass)
           hint(
             "Review the failed checks and run agent-bootstrap help secrets.",

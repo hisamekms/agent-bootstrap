@@ -78,6 +78,7 @@ import { resolveConfigTarget } from "./target.ts";
 import {
   finishConciergeSecretTest,
   runConciergeSecretTest,
+  type TranscriptModels,
   secretTestRuns,
   withThrowawayRoot,
 } from "./concierge-secret-test.ts";
@@ -862,6 +863,8 @@ export async function runSecretTest(
   );
   const baseImage = profiles.get("base").image;
   const runs = secretTestRuns(grant?.actors ?? []);
+  // The passing Concierge run's models, shown with a following Worker report.
+  let concierge: { pass: true; models: TranscriptModels } | undefined;
   if (runs.concierge) {
     const conciergeProfile = profiles.has("concierge")
       ? profiles.get("concierge")
@@ -909,12 +912,15 @@ export async function runSecretTest(
         userStateDirectory(host.env),
         variable,
         conciergeProfile,
+        undefined,
+        conciergeReport.models,
       ),
     );
     if (!runs.worker || !conciergeReport.pass)
       return { ...conciergeReport, actor: "Concierge" as const };
+    concierge = { pass: true, models: conciergeReport.models };
   }
-  return withVmJob(
+  const workerReport = await withVmJob(
     host.env,
     async () => {
       const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
@@ -953,4 +959,5 @@ export async function runSecretTest(
     },
     { exclusive: true, weight: profiles.get("base") },
   );
+  return concierge ? { ...workerReport, concierge } : workerReport;
 }

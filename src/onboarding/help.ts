@@ -498,7 +498,7 @@ export const onboardingOutputs = {
   },
   secrets: {
     usage: "secrets test <variable> [--target <path>] [--json]",
-    json: "{ pass, checks, counts }. Exit 1 can also return the failed check report.",
+    json: "{ pass, checks, counts, models?, reason?, message?, concierge? }. models records the configured model, the models that answered and any API fallback; stderr shows it on one line. A Worker report after a passing Concierge run carries the Concierge models in concierge. Exit 1 can also return the failed check report. reason probe-refused means every model refused the probe prompt and the host-side checks found no containment failure; it still does not pass.",
   },
 } as const;
 
