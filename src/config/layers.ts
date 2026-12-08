@@ -1,3 +1,7 @@
+import {
+  defaultReviewAutoMerge,
+  type ReviewAutoMerge,
+} from "../local-orchestrator/review-tier.ts";
 import { MAX_PACING_WAIT_MS } from "../local-orchestrator/pacing.ts";
 import {
   parseChecksConfig,
@@ -189,7 +193,7 @@ export interface Config {
   vmJobs?: VmJobsConfig;
   repositories?: { root: string };
   verification?: VerificationConfig;
-  review?: { humanPaths: readonly string[] };
+  review?: { humanPaths?: readonly string[]; autoMerge?: ReviewAutoMerge };
   commits?: CommitConvention;
   language?: { output?: OutputLanguage };
   /** Private debugging settings, local.json only. */
@@ -903,6 +907,65 @@ function validatePacing(settings: object, layer: Layer, next: ConfigFix) {
   }
 }
 
+function privateReviewKey(value: unknown) {
+  return value && typeof value === "object" && Object.hasOwn(value, "autoMerge")
+    ? "review.autoMerge"
+    : "review.humanPaths";
+}
+
+function parseReviewAutoMerge(
+  value: unknown,
+  next: ConfigFix,
+): ReviewAutoMerge {
+  const rule = record(value, "review.autoMerge", next, [
+    "mode",
+    "maxChangedFiles",
+    "maxChangedLines",
+    "sampleRate",
+  ]);
+  const result = { ...defaultReviewAutoMerge };
+  if (Object.hasOwn(rule, "mode")) {
+    if (rule.mode !== "human-only" && rule.mode !== "ai-tier")
+      invalid("review.autoMerge.mode", "Expected human-only or ai-tier.", next);
+    result.mode = rule.mode;
+  }
+  for (const [key, limit] of [
+    ["maxChangedFiles", 1000],
+    ["maxChangedLines", 100000],
+  ] as const) {
+    if (!Object.hasOwn(rule, key)) continue;
+    const size = rule[key];
+    if (
+      typeof size !== "number" ||
+      !Number.isInteger(size) ||
+      size < 1 ||
+      size > limit
+    )
+      invalid(
+        `review.autoMerge.${key}`,
+        `Expected an integer from 1 to ${limit}.`,
+        next,
+      );
+    result[key] = size;
+  }
+  if (Object.hasOwn(rule, "sampleRate")) {
+    const rate = rule.sampleRate;
+    if (
+      typeof rate !== "number" ||
+      !Number.isFinite(rate) ||
+      rate < 0 ||
+      rate > 1
+    )
+      invalid(
+        "review.autoMerge.sampleRate",
+        "Expected a number from 0 to 1.",
+        next,
+      );
+    result.sampleRate = rate;
+  }
+  return result;
+}
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -986,7 +1049,11 @@ export function parseConfig(
   if (Object.hasOwn(raw, "hostChecks") && layer !== "local")
     invalid("hostChecks", "Allowed only in private local.json.", next);
   if (Object.hasOwn(raw, "review") && layer !== "local")
-    invalid("review.humanPaths", "Allowed only in private local.json.", next);
+    invalid(
+      privateReviewKey(raw.review),
+      "Allowed only in private local.json.",
+      next,
+    );
   if (Object.hasOwn(raw, "diagnostics")) {
     // Guest output is private debugging data about this machine's runs.
     if (layer !== "local")
@@ -1462,11 +1529,16 @@ export function parseConfig(
   }
   const config = raw as unknown as Config;
   if (Object.hasOwn(raw, "review")) {
-    const review = record(raw.review, "review", next, ["humanPaths"]);
+    const review = record(raw.review, "review", next, [
+      "humanPaths",
+      "autoMerge",
+    ]);
+    config.review = {};
     try {
-      config.review = {
-        humanPaths: validateHumanReviewPatterns(review.humanPaths),
-      };
+      if (Object.hasOwn(review, "humanPaths"))
+        config.review.humanPaths = validateHumanReviewPatterns(
+          review.humanPaths,
+        );
     } catch {
       invalid(
         "review.humanPaths",
@@ -1474,6 +1546,8 @@ export function parseConfig(
         next,
       );
     }
+    if (Object.hasOwn(review, "autoMerge"))
+      config.review.autoMerge = parseReviewAutoMerge(review.autoMerge, next);
   }
   return {
     ...config,
@@ -1598,10 +1672,10 @@ export function mergeConfig(
     sources["repositories.root"] = "user";
   }
   for (const layer of ["user", "approved"] as const) {
-    const settings = layer === "user" ? user : (approved ?? {});
-    if (Object.hasOwn(settings, "review"))
+    const settings = layer === "user" ? user : approved;
+    if (settings && Object.hasOwn(settings, "review"))
       invalid(
-        "review.humanPaths",
+        privateReviewKey(settings.review),
         "Allowed only in private local.json.",
         layerFile(layer, env, directory),
       );
@@ -1644,7 +1718,8 @@ export function mergeConfig(
   }
   if (local.review) {
     config.review = local.review;
-    sources["review.humanPaths"] = "local";
+    if (local.review.humanPaths) sources["review.humanPaths"] = "local";
+    if (local.review.autoMerge) sources["review.autoMerge"] = "local";
   }
   if (local.diagnostics?.guestOutput !== undefined) {
     config.diagnostics = { guestOutput: local.diagnostics.guestOutput };

@@ -597,6 +597,8 @@ export class Conductor {
       await this.#answerQuestion(state, question, tryVmJobSlot, outage);
       return;
     }
+    if (store.workflowRead((db) => store.v2CarriedReviewPending(db, state)))
+      return;
     const lastStageReason = this.#lastStageReason(task.id);
     const recoveryReason =
       lastStageReason === "interrupted"
@@ -883,6 +885,12 @@ export class Conductor {
       this.#waitForHostOutage(state, outage, recovering);
       return;
     }
+    if (
+      state.stage === "ai-review" &&
+      (await store.prepareV2CarriedReview(state))
+    )
+      return;
+    if (!this.#canContinue()) return;
     const release = tryVmJobSlot();
     if (!release) return;
     try {
@@ -2631,6 +2639,13 @@ export class Conductor {
         state,
         { type: "review-pass" },
         { ...pinFields(pin), patchId },
+        (_db, audit) =>
+          audit.append("task.ai-review-passed", "task", task.id, {
+            run: result.run,
+            base: pin.base,
+            head: pin.candidate,
+            journalAttempt: state.journalAttempt,
+          }),
       );
       return;
     }

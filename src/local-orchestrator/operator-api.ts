@@ -1999,9 +1999,18 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           if ("result" in reply) options.taskPublisher?.wake();
           return reply;
         }
+        case "goal.setAutoMerge": {
+          const reply = await goalPublishAction(
+            store,
+            options.publisher,
+            method,
+            params,
+          );
+          if ("result" in reply) options.taskPublisher?.wake();
+          return reply;
+        }
         case "goal.publish":
         case "goal.completeAfterMerge":
-        case "goal.setAutoMerge":
         case "goal.merge":
         case "goal.closePr":
         case "goal.closePrAndDiscard":

@@ -1489,7 +1489,6 @@ function goalPublishView(
   if (store.goalWorkflow(goal.id) === "v2")
     return {
       ...view,
-      autoMerge: "off" as const,
       taskPullRequests: true as const,
     };
   if (humanReviewPaths === null)
@@ -2651,6 +2650,15 @@ export async function readOperatorTask(
     scan,
   );
   const { failure, ...detail } = task;
+  const tier = detail.workflow?.reviewTier;
+  if (tier) {
+    try {
+      await checkWorkplaceText(scan, ...tier.paths);
+      tier.paths = tier.paths.map(escapeTerminalControls);
+    } catch {
+      tier.paths = [];
+    }
+  }
   const merge = detail.workflow?.merge;
   if (merge && detail.workflow) {
     const { humanReviewPaths, protectedPaths, reviewDigest, ...summary } =

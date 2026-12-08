@@ -848,6 +848,11 @@ export function createPreviewMethods(
   );
   const failureTime = new Date(Date.now() - 2 * 60_000).toISOString();
   let draftingReplacement = false;
+  const v2Goal = goal("G90", "Task ごとの公開を設定する", {
+    owner: "idle",
+    reason: { kind: "idle" },
+  });
+  v2Goal.publish.taskPullRequests = true;
   const goals = [
     main,
     active,
@@ -874,6 +879,7 @@ export function createPreviewMethods(
       reason: { kind: "completed" },
     }),
     processing,
+    v2Goal,
     publishGoal(
       "G10",
       "レシートを月ごとにまとめる",
@@ -1162,6 +1168,11 @@ export function createPreviewMethods(
       nextAutomatic: null,
       prNumber: 19,
       prUrl: "https://github.com/example/workplace/pull/19",
+    },
+    reviewTier: {
+      tier: "human",
+      reasons: ["human-review-paths", "protected-paths"],
+      paths: ["AGENTS.md", "src/config.ts"],
     },
     merge: {
       authorized: false,
@@ -3325,7 +3336,10 @@ export function createPreviewMethods(
       const entry = find(goals, id);
       if (!autoMergeMethods.includes(method) || !/^[a-f0-9]{64}$/.test(confirm))
         throw new PreviewError("invalid-params");
-      if (!entry.publish.enabled) throw new PreviewError("publish-disabled");
+      if (entry.publish.taskPullRequests && method === "rebase")
+        throw new PreviewError("merge-method-unsupported");
+      if (!entry.publish.taskPullRequests && !entry.publish.enabled)
+        throw new PreviewError("publish-disabled");
       if (
         entry.status !== "active" ||
         entry.prState === "closed" ||

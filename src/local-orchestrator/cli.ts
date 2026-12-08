@@ -782,7 +782,15 @@ async function execute(
     case "set-auto-merge": {
       const goal = store.getGoal(command.id);
       if (!goal) return refuse(io, "not-found");
-      if (command.method !== "off") {
+      const v2 = store.goalWorkflow(goal.id) === "v2";
+      if (v2 && command.method === "rebase")
+        return refuse(io, "merge-method-unsupported");
+      if (!v2 && command.method !== "off") {
+        if (!directory)
+          return refuse(
+            io,
+            "With a custom --db, pass --target for the launcher target before the command.",
+          );
         const head = store.goalIntegrationHead(goal.id);
         if (
           head &&
@@ -792,7 +800,8 @@ async function execute(
           return refuse(io, "export-head-mismatch");
       }
       const confirm = store.goalAutoMergeConfirmations(goal.id)[command.method];
-      const phrase = `set-auto-merge ${goal.ref} ${command.method}`;
+      const revision = v2 ? ` ${store.goalAutoMerge(goal.id).revision}` : "";
+      const phrase = `set-auto-merge ${goal.ref}${revision} ${command.method}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
       const { method: autoMerge, source: autoMergeSource } =
@@ -1509,8 +1518,7 @@ export async function runCli(
     (command.kind === "export-goal-branch" ||
       command.kind === "publish-goal" ||
       command.kind === "merge-goal" ||
-      command.kind === "close-goal-pr" ||
-      (command.kind === "set-auto-merge" && command.method !== "off")) &&
+      command.kind === "close-goal-pr") &&
     db !== undefined &&
     targetPath === undefined
   )
@@ -1615,8 +1623,7 @@ export async function runCli(
             verificationVersion,
           };
         },
-        () =>
-          loadConfig(env, target?.configDirectory).config.publish?.autoMerge,
+        () => loadConfig(env, target?.configDirectory).config.review?.autoMerge,
       );
       const language = config.language?.output;
       const source = sources["language.output"];

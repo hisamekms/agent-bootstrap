@@ -5681,7 +5681,7 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
   };
 }
 
-test("v2 Goal publishing shows Task PR guidance in place of auto-merge controls", (t) => {
+test("v2 Goal publishing shows an auto-merge switch with Task PR guidance", (t) => {
   decisionDocument(t);
   const fixture = fixtureGoal("goal-v2", "G12");
   const goal: GoalDetail = {
@@ -5702,8 +5702,10 @@ test("v2 Goal publishing shows Task PR guidance in place of auto-merge controls"
       () => {},
     ) as unknown as TestElement[]),
   );
-  assert.match(root.visibleText, /v2 は Task ごとの PR を人が GitHub でマージ/);
-  assert.equal(byName(root, "自動マージの方式"), undefined);
+  assert.match(root.visibleText, /Task ごとに PR を公開/);
+  const methods = byName(root, "自動マージの方式");
+  assert.ok(methods);
+  assert.ok(!methods.textContent.includes("Rebase"));
 });
 
 test("Goal and Task delegation label a superseded proposal beside the effective policy", (t) => {

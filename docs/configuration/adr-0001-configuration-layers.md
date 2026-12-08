@@ -155,7 +155,7 @@ Version 1 allows only these keys:
 
 The declaration cannot contain volume definitions, mounts, secret sources
 (`secrets`), actor secret grants (`secretEnv`), `microsandbox`, `actors`,
-`codex`, `hostChecks`, or `review.humanPaths`.
+`codex`, `hostChecks`, `review.humanPaths`, or `review.autoMerge`.
 
 ### C4. Approval and drift
 
@@ -212,9 +212,18 @@ declaration prerequisites. The approval gate and execution are pending.
 
 `review.humanPaths` accepts up to 64 repository-relative patterns for
 changes that require a direct human decision in Workplace. It is allowed
-only in the target's private `local.json`. Matching Goals also require a
-Workplace merge confirmation and are ineligible for auto-merge.
+only in the target's private `local.json`. A matching v1 Goal PR requires a
+Workplace merge confirmation. A matching v2 Task requires human review.
 [Require human review for sensitive paths](../local-orchestrator/running.md#require-human-review-for-sensitive-paths)
+
+`review.autoMerge` is allowed only in the target's private `local.json`.
+Its Workflow v2 mode defaults to `human-only`. Set mode to `ai-tier` to
+allow rule approval for eligible Task PRs whose Goal has auto-merge on.
+`maxChangedFiles` accepts integers from 1 to 1000, `maxChangedLines`
+accepts integers from 1 to 100000, and omitted limits are unlimited.
+`sampleRate` accepts numbers from 0 to 1 and defaults to 0. The host
+requires verified strict remote base enforcement for automatic merges.
+[Configure v2 review tiers and auto-merge](../local-orchestrator/running.md#configure-v2-review-tiers-and-auto-merge)
 
 `concierge.actions` lists the groups of operator actions the Concierge may
 take (`recovery`, `planning`, `answers`). It is allowed only in the target's

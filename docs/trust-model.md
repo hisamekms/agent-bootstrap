@@ -59,16 +59,26 @@ the host. Claude guest access depends on the configured authentication mode. Wor
 human approval to the request and pinned candidate and base. Before integrating,
 it rechecks the expected base, review evidence, and verification results.
 
-**v2 Task PR merges.** An Operator can authorize the host to merge a
-specific approved Task PR. The Concierge cannot authorize or send a merge.
-Before sending, the host checks the current PR head and base, the approval
-and its Check and review-rule versions, and the destination's outstanding
-merge intents. The precheck and merge intent must commit in one audit
-transaction. GitHub enforces the expected head. The host records what it
-learns about GitHub's up-to-date branch requirement, which can enforce base
-freshness after the host's check. A human-authorized merge can proceed
-when that requirement is absent or unknown. The host reconciles outstanding
-intents after restart before it sends another request.
+**v2 Task PR merges.** The trusted host can merge an approved Task PR
+on explicit operator authorization, on the operator's Goal auto-merge setting
+after human approval, or under a tier rule the operator enabled in private
+`local.json`. Concierge lacks the capability to merge or change the Goal
+switch. The operator socket represents the operator, so the trusted host
+keeps it outside the guest and relies on the existing operator-channel
+authentication and isolation. Before sending, the host checks the PR head
+and base, the approval's Check and review-rule versions, applicable Goal
+revision, and the destination's outstanding merge intents. The precheck and
+intent commit in one transaction. Automatic merges also require verified
+strict GitHub base enforcement. Explicit human authorizations record the
+enforcement status and can proceed with unknown or absent enforcement. The
+host reconciles outstanding merge intents after restart before sending again.
+
+A clean rebase can carry a rule approval when Check passes again, the patch
+identity and Check and review-rule versions match, the Goal setting revision
+is unchanged and on, the candidate still qualifies for the AI tier, and no
+newer human decision exists. The host records the carry-over and binds a
+fresh rule approval to the new base and head. Human approvals bind to the
+original base and head.
 
 In tree mode, the task Reviewer and integration approval Reviewer receive
 the full candidate checkout at `/workspace` with Git history and, when

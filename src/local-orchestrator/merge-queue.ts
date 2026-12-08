@@ -44,6 +44,105 @@ const conflictFileLimit = 1024;
 const conflictByteLimit = 256 * 1024;
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
+// Verbatim patch ID preserves whitespace and ignores hunk line offsets.
+// Hash it with the exact raw paths, statuses and modes, excluding blob IDs.
+// Use an empty attributes tree to fix the diff presentation.
+async function queuePatchId(
+  gitBinary: string,
+  gitOptions: Parameters<typeof runLocalGit>[2],
+  emptyTree: string,
+  from: string,
+  to: string,
+): Promise<string> {
+  const diffArgs = [
+    "-c",
+    `attr.tree=${emptyTree}`,
+    "diff-tree",
+    "--no-commit-id",
+    "-r",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+  ];
+  const stdout = await pipeLocalGit(
+    gitBinary,
+    [
+      ...diffArgs,
+      "--patch",
+      "--binary",
+      "--no-color",
+      "--diff-algorithm=myers",
+      "--no-indent-heuristic",
+      "--unified=3",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      from,
+      to,
+      "--",
+    ],
+    ["patch-id", "--verbatim"],
+    { ...gitOptions, timeout: queueGitTimeout },
+  );
+  const [id, sourceId, extra] = stdout.toString().trim().split(/\s+/);
+  if (
+    !id ||
+    !objectId.test(id) ||
+    !sourceId ||
+    !/^0+$/.test(sourceId) ||
+    extra !== undefined
+  )
+    throw new GitIntegrationError("git-failed");
+  const identity = createHash("sha256").update(id).update("\0");
+  await streamLocalGit(
+    gitBinary,
+    [...diffArgs, "--raw", "-z", from, to, "--"],
+    { ...gitOptions, timeout: queueGitTimeout },
+    async (raw) => {
+      // Each header is followed by an exact path, which may contain
+      // non-UTF-8 bytes. Both fields are NUL-terminated.
+      let pathExpected = false;
+      for await (const field of nulFields(raw)) {
+        if (pathExpected) {
+          if (!field.length) throw new GitIntegrationError("git-failed");
+          identity.update(field).update("\0");
+        } else {
+          const modes =
+            /^:([0-7]{6} [0-7]{6}) [a-f0-9]+ [a-f0-9]+ ([A-Z])$/.exec(
+              field.toString("latin1"),
+            );
+          if (!modes) throw new GitIntegrationError("git-failed");
+          identity.update(`${modes[1]} ${modes[2]}\0`);
+        }
+        pathExpected = !pathExpected;
+      }
+      if (pathExpected) throw new GitIntegrationError("git-failed");
+    },
+  );
+  return identity.digest("hex");
+}
+
+export async function mergeQueuePatchId(
+  repository: string,
+  from: string,
+  to: string,
+) {
+  if (!objectId.test(from) || !objectId.test(to))
+    throw new GitIntegrationError("invalid-object");
+  const gitBinary = "/usr/bin/git";
+  const gitOptions = { cwd: repository, gitDir: repository };
+  const { stdout } = await runLocalGit(gitBinary, ["mktree"], {
+    ...gitOptions,
+    input: Buffer.alloc(0),
+  });
+  return queuePatchId(
+    gitBinary,
+    gitOptions,
+    stdout.toString().trim(),
+    from,
+    to,
+  );
+}
+
 /**
  * Replay the net Task delta as one three-way merge with baseMain as its
  * explicit base. A private bare repository owns the temporary ref and Git
@@ -159,76 +258,8 @@ export async function prepareMergeQueueCandidate({
       .stdout;
     if (beforeTree.equals(candidateTree)) return { result: "empty" };
 
-    // Verbatim patch ID preserves whitespace and ignores hunk line offsets.
-    // Hash it with the exact raw paths, statuses and modes, excluding blob IDs.
-    // Use an empty attributes tree to fix the diff presentation.
-    async function patchId(from: string, to: string): Promise<string> {
-      const diffArgs = [
-        "-c",
-        `attr.tree=${emptyTree}`,
-        "diff-tree",
-        "--no-commit-id",
-        "-r",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-      ];
-      const stdout = await pipeLocalGit(
-        gitBinary,
-        [
-          ...diffArgs,
-          "--patch",
-          "--binary",
-          "--no-color",
-          "--diff-algorithm=myers",
-          "--no-indent-heuristic",
-          "--unified=3",
-          "--src-prefix=a/",
-          "--dst-prefix=b/",
-          from,
-          to,
-          "--",
-        ],
-        ["patch-id", "--verbatim"],
-        { ...gitOptions, timeout: queueGitTimeout },
-      );
-      const [id, sourceId, extra] = stdout.toString().trim().split(/\s+/);
-      if (
-        !id ||
-        !objectId.test(id) ||
-        !sourceId ||
-        !/^0+$/.test(sourceId) ||
-        extra !== undefined
-      )
-        throw new GitIntegrationError("git-failed");
-      const identity = createHash("sha256").update(id).update("\0");
-      await streamLocalGit(
-        gitBinary,
-        [...diffArgs, "--raw", "-z", from, to, "--"],
-        { ...gitOptions, timeout: queueGitTimeout },
-        async (raw) => {
-          // Each header is followed by an exact path, which may contain
-          // non-UTF-8 bytes. Both fields are NUL-terminated.
-          let pathExpected = false;
-          for await (const field of nulFields(raw)) {
-            if (pathExpected) {
-              if (!field.length) throw new GitIntegrationError("git-failed");
-              identity.update(field).update("\0");
-            } else {
-              const modes =
-                /^:([0-7]{6} [0-7]{6}) [a-f0-9]+ [a-f0-9]+ ([A-Z])$/.exec(
-                  field.toString("latin1"),
-                );
-              if (!modes) throw new GitIntegrationError("git-failed");
-              identity.update(`${modes[1]} ${modes[2]}\0`);
-            }
-            pathExpected = !pathExpected;
-          }
-          if (pathExpected) throw new GitIntegrationError("git-failed");
-        },
-      );
-      return identity.digest("hex");
-    }
+    const patchId = (from: string, to: string) =>
+      queuePatchId(gitBinary, gitOptions, emptyTree, from, to);
 
     const patchIdBefore = await patchId(baseMain, candidate);
     const upToDate = await git(

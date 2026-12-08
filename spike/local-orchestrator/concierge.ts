@@ -828,7 +828,7 @@ async function launchConcierge(
       },
       () =>
         loadConfig({ ...process.env, MSB_HOME: home }, configDirectory).config
-          .publish?.autoMerge,
+          .review?.autoMerge,
     );
     const publishProvider = githubGh(repoRoot, target.env, undefined, scan);
     publisher = new GoalPublisher(

@@ -1544,3 +1544,55 @@ test("Task merge protocol validates authorization receipts and inbox actions", (
     false,
   );
 });
+
+test("Task protocol accepts tier evidence and automatic merge triggers", () => {
+  assert.equal(
+    validTaskChanges("goal.setAutoMerge", {
+      autoMerge: "squash",
+      autoMergeSource: "goal",
+    }),
+    true,
+  );
+  assert.equal(
+    validTaskChanges("goal.setAutoMerge", {
+      autoMerge: true,
+      autoMergeSource: "goal",
+    }),
+    false,
+  );
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  assert.equal(validTaskChanges("task.get", task), true);
+  for (const trigger of ["rule", "goal-auto-merge"]) {
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        workflow: {
+          ...task.workflow,
+          merge: { authorized: true, trigger, method: "squash" },
+        },
+      }),
+      true,
+    );
+  }
+  for (const reviewTier of [
+    { tier: "unknown", reasons: [], paths: [] },
+    { tier: "human", reasons: ["unknown"], paths: [] },
+    {
+      tier: "human",
+      reasons: ["size-limit"],
+      paths: Array.from({ length: 33 }, () => "docs/file"),
+    },
+  ]) {
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        workflow: { ...task.workflow, reviewTier },
+      }),
+      false,
+    );
+  }
+});

@@ -25,10 +25,11 @@ import {
   type CredentialScanner,
 } from "../local-orchestrator/credential-scan.ts";
 import {
+  mergeQueuePatchId,
   prepareMergeQueueCandidate,
   type MergeQueueResult,
 } from "../local-orchestrator/merge-queue.ts";
-import { gitCommit } from "../local-orchestrator/model.ts";
+import { contentDigest, gitCommit } from "../local-orchestrator/model.ts";
 import {
   OrchestratorStoreError,
   type Connection,
@@ -47,6 +48,10 @@ import {
   v2Task,
   v2CheckGateEvidence,
   v2MergeApproval,
+  v2LatestReviewDecision,
+  v2ReviewTierEvidence,
+  v2MergePrecheck,
+  v2ChecksCurrent,
   v2MergeAuthorization,
   v2MergeTuple,
   v2BaseFenced,
@@ -685,6 +690,7 @@ export class TaskPublisher {
             .query<{ count: number }>(
               `SELECT count(*) AS count FROM events WHERE subject_id = ?
            AND kind = 'task.publish-authorized' AND json_extract(data, '$.operationId') = ?
+           AND (instr(?3, ':') = 0 OR json_extract(data, '$.authorizationId') = ?3)
            AND rowid > coalesce((SELECT max(rowid) FROM events WHERE subject_id = ?1 AND
              (id = ?3 OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'resume'
                AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')))), 0)`,
@@ -710,10 +716,11 @@ export class TaskPublisher {
               state.checkDigest,
             ),
       );
-    const authorize = (audit: WorkflowAudit) =>
+    const authorize = (audit: WorkflowAudit, evidence: object = {}) =>
       audit.append("task.publish-authorized", "task", state.taskId, {
         operationId,
         ...data,
+        ...evidence,
         revision: state.revision,
         journalAttempt: state.journalAttempt,
         checkVersion: state.checkDigest,
@@ -723,7 +730,21 @@ export class TaskPublisher {
       intended: () => known("task.publish-authorized"),
       intendedForAttempt: () => known("task.publish-authorized", true),
       finished: () => known("task.publish-result"),
-      authorize: () => this.#write(state, authorize),
+      authorize: () =>
+        this.#write(state, (audit, db) => {
+          const { store } = this.#o;
+          if (
+            state.stage === "ai-review" &&
+            (step === "export" ||
+              step === "push" ||
+              step === "update-pr" ||
+              step === "create-pr") &&
+            (!store.v2CarriedReviewPending(db, state) ||
+              !store.v2CarryApproval(db, state, store.v2MergeVersions(state)))
+          )
+            throw new ChangedTask();
+          authorize(audit);
+        }),
       recordObservation: authorize,
       result: (evidence: object, audit?: WorkflowAudit) => {
         const append = (target: WorkflowAudit) =>
@@ -800,11 +821,29 @@ export class TaskPublisher {
     if (state.holdReason === "merged-unbound") return;
     const task = store.getTask(state.taskId)!;
     const withdrawing = state.holdReason === "withdraw-pending";
+    const carryPending = store.workflowRead((db) =>
+      store.v2CarriedReviewPending(db, state),
+    );
     const publishing =
       !state.holdReason &&
-      (state.stage === "human-review" || state.stage === "merge-queue");
+      (state.stage === "human-review" ||
+        state.stage === "merge-queue" ||
+        carryPending);
     const canAct = !busy && (withdrawing || publishing);
     if (!state.prNumber && !canAct) return;
+
+    if (
+      canAct &&
+      state.stage === "merge-queue" &&
+      store.workflowRead(
+        (db) =>
+          !v2UnresolvedMergeIntents(db, state.taskId).length &&
+          store.v2RuleRevisionChanged(db, state),
+      )
+    ) {
+      if (store.restartV2MergeApproval(state)) this.#o.wakeConductor?.();
+      return;
+    }
 
     const bound = this.#boundDestination(state);
     if (withdrawing && !bound && !state.prNumber) {
@@ -881,6 +920,19 @@ export class TaskPublisher {
       else throw new PublishError("publish-merge-failed");
       return;
     }
+    if (canAct && carryPending) {
+      const versions = store.v2MergeVersions(state);
+      if (versions.inputsUnavailable) return;
+      if (
+        !store.workflowRead((db) => store.v2CarryApproval(db, state, versions))
+      ) {
+        this.#transition(state, {
+          stage: "ai-review",
+          reason: "carry-review-unavailable",
+        });
+        return;
+      }
+    }
     const remoteHead = await provider.remoteHead(destination);
     if (pr && remoteHead !== pr.head) {
       this.#recordSkippedMerge(state, "remote-head-mismatch");
@@ -931,7 +983,15 @@ export class TaskPublisher {
       return;
     }
     if (
-      this.#reconcilePublish(
+      currentBase &&
+      pr?.head === state.candidateCommit &&
+      this.#published(candidate)
+    ) {
+      await this.#evaluateReviewTier(task, candidate);
+      return;
+    }
+    if (
+      await this.#reconcilePublish(
         candidate,
         destination,
         pr,
@@ -954,16 +1014,167 @@ export class TaskPublisher {
     );
   }
 
+  #sameTierInputs(
+    a: ReturnType<OrchestratorStore["v2MergeVersions"]>,
+    b: ReturnType<OrchestratorStore["v2MergeVersions"]>,
+  ) {
+    return (
+      a.inputsUnavailable === b.inputsUnavailable &&
+      a.humanPathPolicyUnavailable === b.humanPathPolicyUnavailable &&
+      a.pinnedChecks?.configVersion === b.pinnedChecks?.configVersion &&
+      a.reviewRulesVersion === b.reviewRulesVersion &&
+      a.goalAutoMerge.revision === b.goalAutoMerge.revision &&
+      a.checkVersion === b.checkVersion &&
+      a.verificationVersion === b.verificationVersion
+    );
+  }
+
+  #tierEvidence(
+    db: Connection,
+    state: Candidate,
+    evaluation: {
+      versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
+      tier: Awaited<ReturnType<OrchestratorStore["evaluateV2ReviewTier"]>>;
+    },
+  ) {
+    const { versions, tier } = evaluation;
+    return {
+      ...v2MergeTuple(state, versions.reviewRulesVersion),
+      ...tier,
+      goalAutoMergeRevision: versions.goalAutoMerge.revision,
+      checksCurrent: v2ChecksCurrent(db, state, versions),
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+    };
+  }
+
+  async #reviewTier(state: Candidate) {
+    const { store, git } = this.#o;
+    const versions = store.v2MergeVersions(state);
+    const { pending, source, reviewRun, previous } = store.workflowRead(
+      (db) => ({
+        pending: store.v2CarriedReviewPending(db, state),
+        source: store.v2CarryApproval(db, state, versions),
+        reviewRun: store.v2ReviewRun(db, state),
+        previous: v2ReviewTierEvidence(db, state, versions),
+      }),
+    );
+    const run = pending ? source?.data.aiReviewRunId : reviewRun;
+    if (previous?.tier === "human" && !pending)
+      return {
+        versions,
+        pending,
+        source,
+        run,
+        repository: undefined,
+        tier: previous,
+        previous,
+      };
+    const repository = await git.repository(state).catch(() => undefined);
+    const tier = await store.evaluateV2ReviewTier(
+      state,
+      repository,
+      versions,
+      run,
+    );
+    try {
+      await screen(this.#scan, ...tier.paths, ...tier.outsidePredictedPaths);
+    } catch {
+      tier.paths = [];
+      tier.outsidePredictedPaths = [];
+    }
+    return { versions, pending, source, run, repository, tier, previous };
+  }
+
+  async #evaluateReviewTier(task: Task, state: Candidate) {
+    const { store } = this.#o;
+    const evaluation = await this.#reviewTier(state);
+    const { versions, pending, source, run, repository, tier, previous } =
+      evaluation;
+    if (previous && !pending && previous.tier === "human") return;
+    // Merge-queue identity includes whitespace, raw paths, and modes.
+    const patchId =
+      tier.tier === "ai" && repository
+        ? await mergeQueuePatchId(
+            repository,
+            state.baseMainCommit,
+            state.candidateCommit,
+          ).catch(() => null)
+        : null;
+    const changed = this.#write(state, (audit, db) => {
+      const current = store.v2MergeVersions(state);
+      if (
+        store.getGoal(state.goalId)?.status !== "active" ||
+        !v2PublishReady(db, state) ||
+        !this.#sameTierInputs(versions, current)
+      )
+        return null;
+      const currentSource = pending
+        ? store.v2CarryApproval(db, state, current)
+        : null;
+      if (
+        pending &&
+        (tier.tier !== "ai" ||
+          !source ||
+          currentSource?.id !== source.id ||
+          patchId !== source.data.patchId)
+      )
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: "ai-review",
+          reason: "carry-review-unavailable",
+        });
+      const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+      const evidence = this.#tierEvidence(db, state, evaluation);
+      if (tier.tier === "ai" && (!run || !v2ChecksCurrent(db, state, current)))
+        return null;
+      if (!previous || contentDigest(tier) !== contentDigest(previous))
+        audit.append("task.review-tier", "task", state.taskId, evidence);
+      if (tier.tier !== "ai" || !run) return null;
+      if (currentSource) {
+        audit.append("task.approval-carried", "task", state.taskId, {
+          fromApprovalId: currentSource.id,
+          patchId: state.patchId,
+          fromBase: currentSource.data.base,
+          toBase: state.baseMainCommit,
+          fromHead: currentSource.data.head,
+          toHead: state.candidateCommit,
+        });
+      }
+      audit.append("task.rule-approval", "task", state.taskId, {
+        ...tuple,
+        answerer: { kind: "rule", rule: "ai-tier" },
+        goalAutoMergeRevision: versions.goalAutoMerge.revision,
+        tierEvidenceDigest: contentDigest(evidence),
+        aiReviewRunId: run,
+        patchId,
+        sampleRate: versions.tierRule.sampleRate,
+        ...(currentSource && { carriedFrom: currentSource.id }),
+      });
+      const decision = decide(
+        state,
+        { type: "rule-approve" },
+        task.content.budgets,
+      );
+      return transitionV2Task(db, audit, state.taskId, state.revision, {
+        stage: decision.stage,
+        reason: decision.reason,
+      });
+    });
+    if (changed) this.#o.wakeConductor?.();
+  }
+
   #published(state: Candidate) {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
 
-  #recordPr(
+  async #recordPr(
     state: Candidate,
     pr: PublishPullRequest,
     ready: boolean,
     record?: (audit: WorkflowAudit) => void,
   ) {
+    const { store } = this.#o;
+    const candidate = { ...state, prNumber: pr.number };
+    const evaluation = ready ? await this.#reviewTier(candidate) : null;
     this.#transition(
       state,
       {
@@ -972,6 +1183,25 @@ export class TaskPublisher {
         prNumber: pr.number,
       },
       (audit) => {
+        if (evaluation) {
+          const current = store.v2MergeVersions(candidate);
+          if (!this.#sameTierInputs(evaluation.versions, current))
+            throw new ChangedTask();
+          store.workflowRead((db) => {
+            if (
+              evaluation.tier.tier === "ai" &&
+              !v2ChecksCurrent(db, candidate, current)
+            )
+              return;
+            if (!v2ReviewTierEvidence(db, candidate, current))
+              audit.append(
+                "task.review-tier",
+                "task",
+                state.taskId,
+                this.#tierEvidence(db, candidate, evaluation),
+              );
+          });
+        }
         record?.(audit);
         if (ready)
           audit.append("task.publish-ready", "task", state.taskId, {
@@ -985,7 +1215,7 @@ export class TaskPublisher {
     );
   }
 
-  #reconcilePublish(
+  async #reconcilePublish(
     state: Candidate,
     destination: PublishDestination,
     pr: PublishPullRequest | null,
@@ -1021,16 +1251,41 @@ export class TaskPublisher {
       if (!op.finished()) op.result(evidence);
       return false;
     }
-    this.#recordPr(state, pr, ready, (audit) => {
+    await this.#recordPr(state, pr, ready, (audit) => {
       if (!op.finished()) op.result(evidence, audit);
     });
     return true;
   }
 
-  #approval(state: V2Task) {
+  #approval(state: V2Task, merged?: PublishPullRequest) {
     const { store } = this.#o;
     const versions = store.v2MergeVersions(state);
-    return store.workflowRead((db) => v2MergeApproval(db, state, versions));
+    return store.workflowRead((db) => {
+      const current = v2MergeApproval(db, state, versions);
+      if (current || merged?.state !== "merged") return current;
+      // After a send, a new Goal switch revision cannot revoke the request.
+      // Only a matching unresolved host intent can settle under its old revision.
+      const latest = v2LatestReviewDecision(db, state.taskId);
+      if (latest?.kind !== "rule") return null;
+      const intent = v2UnresolvedMergeIntents(db, state.taskId).find(
+        (entry) =>
+          entry.number === merged.number &&
+          entry.head === merged.head &&
+          entry.base === merged.mergeBase &&
+          entry.method === merged.mergeMethod &&
+          entry.approvalId === latest.id &&
+          entry.goalAutoMergeRevision === latest.data.goalAutoMergeRevision,
+      );
+      return intent
+        ? v2MergeApproval(db, state, {
+            ...versions,
+            goalAutoMerge: {
+              method: intent.method,
+              revision: intent.goalAutoMergeRevision!,
+            },
+          })
+        : null;
+    });
   }
 
   #waitForMerge(
@@ -1080,6 +1335,15 @@ export class TaskPublisher {
         authorization: v2MergeAuthorization(db, state, versions, approval),
       };
     });
+    if (
+      !approval &&
+      store.workflowRead((db) =>
+        store.v2RuleRevisionChanged(db, state, versions.goalAutoMerge.revision),
+      )
+    ) {
+      if (store.restartV2MergeApproval(state)) this.#o.wakeConductor?.();
+      return;
+    }
     const fenced = store.workflowRead((db) =>
       v2BaseFenced(
         db,
@@ -1182,6 +1446,28 @@ export class TaskPublisher {
         }
       }
     }
+    if (authorization.trigger !== "human" && remoteEnforcement !== "strict") {
+      this.#write(state, (audit, db) => {
+        const previous = v2MergePrecheck(db, state.taskId);
+        if (
+          previous?.revision === state.revision &&
+          previous.authorizationId === authorization.id &&
+          previous.reason === "remote-enforcement-unverified" &&
+          previous.remoteEnforcement === remoteEnforcement
+        )
+          return;
+        audit.append("task.merge-precheck", "task", state.taskId, {
+          revision: state.revision,
+          authorizationId: authorization.id,
+          trigger: authorization.trigger,
+          goalAutoMergeRevision: authorization.goalAutoMergeRevision,
+          remoteEnforcement,
+          matched: false,
+          reason: "remote-enforcement-unverified",
+        });
+      });
+      return;
+    }
     let authorized: boolean | "fenced";
     try {
       authorized = this.#write(state, (audit, db) => {
@@ -1215,7 +1501,11 @@ export class TaskPublisher {
           tuple: v2MergeTuple(state, currentVersions.reviewRulesVersion),
           approvalId: approval.id,
           authorizationId: authorization.id,
-          trigger: "human",
+          approvalKind: approval.kind,
+          trigger: authorization.trigger,
+          ...(authorization.trigger !== "human" && {
+            goalAutoMergeRevision: authorization.goalAutoMergeRevision,
+          }),
           method,
           remoteEnforcement,
           mergeable: pr.mergeable,
@@ -1224,7 +1514,15 @@ export class TaskPublisher {
           fenceChecked: true,
           matched: true,
         });
-        op.recordObservation(audit);
+        op.recordObservation(audit, {
+          authorizationId: authorization.id,
+          approvalId: approval.id,
+          ...(approval.kind === "rule"
+            ? { goalAutoMergeRevision: approval.data.goalAutoMergeRevision }
+            : authorization.trigger !== "human"
+              ? { goalAutoMergeRevision: authorization.goalAutoMergeRevision }
+              : {}),
+        });
         return true;
       });
     } catch (error) {
@@ -1366,6 +1664,23 @@ export class TaskPublisher {
         ...(!result && { heldRevision: state.revision + 1 }),
       };
       operation.result(evidence, audit);
+      const approval = result && this.#approval(state, pr);
+      if (approval && approval.kind === "rule" && pr.mergeCommit) {
+        const rate = approval.data.sampleRate ?? 0;
+        const sampled =
+          createHash("sha256")
+            .update(state.taskId + pr.mergeCommit)
+            .digest()[0]! /
+            256 <
+          rate;
+        audit.append("task.auto-merge-sampled", "task", state.taskId, {
+          sampled,
+          rate,
+          number: pr.number,
+          prUrl: pr.url,
+          mergeCommit: pr.mergeCommit,
+        });
+      }
       for (const intent of intents)
         recordV2MergeResult(audit, state.taskId, intent, {
           ...evidence,
@@ -1402,7 +1717,7 @@ export class TaskPublisher {
       state.holdReason ||
       state.prNumber !== pr.number ||
       pr.head !== state.candidateCommit ||
-      this.#approval(state)?.ready !== 1
+      this.#approval(state, pr)?.ready !== 1
     )
       return "approval-not-bound";
     return null;
@@ -1557,7 +1872,7 @@ export class TaskPublisher {
         state: pr.state,
         remoteHead: pr.head,
       };
-      this.#recordPr(state, pr, true, (audit) =>
+      await this.#recordPr(state, pr, true, (audit) =>
         update.result(evidence, audit),
       );
       return;
@@ -1575,7 +1890,7 @@ export class TaskPublisher {
     if (pr.contentDigest !== content)
       throw new PublishError("publish-pr-failed");
     const { number } = pr;
-    this.#recordPr(
+    await this.#recordPr(
       state,
       pr,
       true,
@@ -1687,17 +2002,32 @@ export class TaskPublisher {
           files: result.files,
         });
       const head = clean ? result.rebasedCommit : null;
+      const approval =
+        clean && state.stage === "merge-queue"
+          ? v2MergeApproval(db, state, store.v2MergeVersions(state))
+          : null;
+      const carryApprovalId =
+        clean &&
+        approval?.kind === "rule" &&
+        approval.data.patchId === result.patchIdAfter &&
+        approval.data.patchId === result.patchIdBefore
+          ? approval.id
+          : undefined;
       audit.append("task.base-updated", "task", state.taskId, {
         previousBase: state.baseMainCommit,
         base: main,
         head,
         consecutiveReruns: clean ? reruns : 0,
+        ...(carryApprovalId && {
+          carryApprovalId,
+          journalAttempt: state.journalAttempt + 1,
+        }),
       });
       rebase.result({ base: main, head }, audit);
       return transitionV2Task(db, audit, state.taskId, state.revision, {
         stage: clean ? "check" : "implement",
         reason: clean ? "clean-rebase" : "rebase-collision",
-        // ADR 0006 D13.9: hold at three until PR 6 adds the total budget.
+        // The existing rerun limit stays in effect until PR 7c.
         holdReason: clean && reruns >= 3 ? "clean-rebase-limit" : null,
         baseMainCommit: main,
         candidateCommit: head,

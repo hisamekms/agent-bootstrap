@@ -1036,6 +1036,14 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     assert.ok(names.includes(listed), listed);
   for (const [method, params] of [
     [
+      "goal.setAutoMerge",
+      {
+        id: goalId,
+        method: "squash",
+        confirm: store.goalAutoMergeConfirmations(goalId).squash,
+      },
+    ],
+    [
       "task.merge",
       {
         id: "G1-1",
@@ -1097,7 +1105,7 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
   const checkVersion = "c".repeat(64);
   store.configureV2MergeVersions(
     () => ({ checkVersion }),
-    () => "off",
+    () => undefined,
   );
   const merge = store.transitionV2Task(taskId, store.v2Task(taskId)!.revision, {
     stage: "merge-queue",

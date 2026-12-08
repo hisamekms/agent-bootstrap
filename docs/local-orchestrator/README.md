@@ -36,11 +36,22 @@ wait for `workflow.wait.waitingFor: "human-merge"`, then use
 `task-merge <task> squash`, call `task.merge` with the current revision and
 `reviewDigest` from `task.get`, or merge the linked PR on GitHub. API clients
 also include that digest when approving with a merge method. Both paths
-support squash and merge commits. A host-authorized Task displays
-`host-merge`. It displays `remote-checks` or `merge-fence` with a deadline
+support squash and merge commits. An explicitly authorized Task displays
+`host-merge`. An automatically authorized Task displays `merge-queue`. The
+Task displays `remote-checks` or `merge-fence` with a deadline
 while waiting for GitHub's merge conditions or another merge on the same base. Existing approvals remain valid
 when their evidence matches, and still require a separate merge authorization
-for the host path. Workflow v2 ignores project and Goal auto-merge settings.
+for the host path when the Goal switch is off.
+
+A v2 Goal starts with auto-merge off. Use the Goal's delivery settings in
+Workplace or `agent-bootstrap set-auto-merge <goal> squash` in a terminal to
+turn it on. The default `review.autoMerge.mode` of `human-only` keeps review
+with the operator, even when the host merges automatically after approval.
+Set `"review": { "autoMerge": { "mode": "ai-tier" } }` in the target's private
+`local.json` to allow rule approval for eligible Tasks when the Goal switch
+is on. Automatic merges require verified strict protection on the base.
+Sampling for rule-approved merges defaults to 0.
+[Rules, settings, and upgrade behavior](running.md#configure-v2-review-tiers-and-auto-merge)
 
 The host rechecks the approved head and base before each send. GitHub enforces
 the expected head and can enforce that the branch stays current with main
@@ -49,8 +60,10 @@ records whether it could verify that server-side base enforcement. A merge
 performed directly on GitHub still needs to use the reviewed head and current
 base for Workplace to recognize it.
 
-If the base moves, Workplace restarts verification and both reviews on the
-rebased candidate. The third consecutive clean rebase waits for the operator
+If the base moves, Workplace repeats Check on the rebased candidate. A
+clean rebase can carry a rule approval when the patch ID, Check and review
+versions, Goal setting revision, and AI tier still match. A human approval
+requires both reviews again. The third consecutive clean rebase waits for the operator
 before verification. A collision returns the Task to implementation and
 records the conflicting paths. Workplace watches an existing PR even while
 its Task is back in implementation or verification. A closed PR, an untrusted
