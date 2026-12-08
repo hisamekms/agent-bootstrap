@@ -358,6 +358,7 @@ export function githubGh(
     run("git", ["-c", "core.hooksPath=/dev/null", ...args], checkout, env);
   const gh = (args: readonly string[], body?: string) =>
     run("gh", args, checkout, ghEnv, body);
+  let commentLogin: Promise<string> | undefined;
 
   const output = (
     result: Awaited<ReturnType<Command>>,
@@ -962,6 +963,18 @@ export function githubGh(
     async ensurePullRequestComment(destination, number, comment, options) {
       // The comment and close are separate remote effects. Reconcile the
       // comment first so a successful comment survives a failed close.
+      commentLogin ??= gh(["api", "user", "--jq", ".login"])
+        .then((result) => {
+          const login = output(result, "publish-close-failed").trim();
+          if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(login))
+            throw new PublishError("publish-close-failed");
+          return login;
+        })
+        .catch(() => {
+          commentLogin = undefined;
+          throw new PublishError("publish-close-failed");
+        });
+      const login = await commentLogin;
       const latestComment = async (body: string) => {
         const matches = output(
           await gh([
@@ -969,7 +982,7 @@ export function githubGh(
             "--paginate",
             `repos/${destination.repository}/issues/${number}/comments?per_page=100`,
             "--jq",
-            `.[] | select(.body == ${JSON.stringify(body)}) | .id`,
+            `.[] | select(.body == ${JSON.stringify(body)} and .user.login == ${JSON.stringify(login)}) | .id`,
           ]),
           "publish-close-failed",
         ).trim();

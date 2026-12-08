@@ -325,6 +325,7 @@ type WorkflowEvent =
   | "task.operator-action"
   | "task.publish-authorized"
   | "task.publish-result"
+  | "task.publish-failed"
   | "task.publish-ready"
   | "task.merge-ready"
   | "task.merge-authorized"
@@ -1936,6 +1937,7 @@ export function v2CleanRebaseReruns(db: Connection, taskId: string) {
 }
 
 export type V2AlreadyApplied = {
+  id: string;
   onto: string;
   result: "empty" | "already-applied";
   legacy: boolean;
@@ -1947,11 +1949,12 @@ export function v2AlreadyApplied(
 ): V2AlreadyApplied | null {
   const row = db
     .query<{
+      id: string;
       onto: string | null;
       result: V2AlreadyApplied["result"];
       legacy: number;
     }>(
-      `SELECT json_extract(data, '$.onto') AS onto,
+      `SELECT id, json_extract(data, '$.onto') AS onto,
           json_type(data, '$.result') IS NULL AS legacy,
           coalesce(json_extract(data, '$.result'),
             CASE WHEN json_type(data, '$.patchIdBefore') = 'null' THEN 'empty' ELSE 'already-applied' END
@@ -1963,7 +1966,7 @@ export function v2AlreadyApplied(
     )
     .get(taskId);
   return row?.onto
-    ? { onto: row.onto, result: row.result, legacy: !!row.legacy }
+    ? { id: row.id, onto: row.onto, result: row.result, legacy: !!row.legacy }
     : null;
 }
 
@@ -2033,7 +2036,11 @@ export function recordV2FailedMergePrecheck(
     });
 }
 
-export function v2MergePrecheck(db: Connection, taskId: string) {
+export function v2MergePrecheck(
+  db: Connection,
+  taskId: string,
+  decisive?: { revision: number; authorizationId: string },
+) {
   return db
     .query<{
       at: string;
@@ -2049,9 +2056,13 @@ export function v2MergePrecheck(db: Connection, taskId: string) {
         json_extract(data, '$.reason') AS reason,
         json_extract(data, '$.remoteEnforcement') AS remoteEnforcement
       FROM events WHERE subject_id = ? AND kind = 'task.merge-precheck'
+      AND (?2 IS NULL OR (
+        json_extract(data, '$.revision') = ?2
+        AND json_extract(data, '$.authorizationId') = ?3
+      ))
       ORDER BY rowid DESC LIMIT 1`,
     )
-    .get(taskId);
+    .get(taskId, decisive?.revision ?? null, decisive?.authorizationId ?? null);
 }
 
 function firstV2Tasks() {

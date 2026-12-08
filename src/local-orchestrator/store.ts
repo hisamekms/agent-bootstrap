@@ -292,7 +292,7 @@ import {
   type RuleGate,
   type TaskPolicy,
 } from "./delegation.ts";
-import type { InboxRow } from "./inbox.ts";
+import type { InboxRow, InboxTaskMerge } from "./inbox.ts";
 import {
   operatorInstructionDigest,
   operatorInstructionFile,
@@ -2033,6 +2033,15 @@ function parseGoalEvent<Row extends GoalEventRow>({ data, ...row }: Row) {
   return { ...row, data: JSON.parse(data) as GoalTimelineEvent["data"] };
 }
 
+interface InboxMergeInputs {
+  goals: Map<string, ReturnType<OrchestratorStore["goalAutoMerge"]>>;
+  tierRule?: ReviewAutoMerge;
+  humanReviewPaths?: ReturnType<OrchestratorStore["humanReviewPathRules"]>;
+  reviewRulesVersion?: string;
+  legacyChecks?: { checkVersion: string | null; verificationVersion?: string };
+  checks?: CheckConfiguration;
+}
+
 export class OrchestratorStore {
   readonly #db: Connection;
   readonly #readLocalMain: LocalMainReader;
@@ -2292,6 +2301,16 @@ export class OrchestratorStore {
           connection.exec(executionBaselineSchema);
           connection.exec(executionTaskIndexSchema);
           connection.exec(goalTimelineIndexSchema);
+          connection.exec(`
+            CREATE INDEX IF NOT EXISTS events_task_publish_close_results
+              ON events(subject_id)
+              WHERE kind = 'task.publish-result'
+                AND json_extract(data, '$.step') = 'close-pr'
+                AND json_extract(data, '$.state') = 'closed';
+            CREATE INDEX IF NOT EXISTS events_task_publish_branch_outcomes
+              ON events(subject_id, kind)
+              WHERE json_extract(data, '$.step') = 'delete-branch';
+          `);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
@@ -2571,20 +2590,26 @@ export class OrchestratorStore {
     return this.#readV2AutoMergeRule?.() ?? defaultReviewAutoMerge;
   }
 
-  v2PinnedCheckConfiguration(state: V2Task) {
-    if (
-      this.#v2CheckConfiguration &&
-      state.baseMainCommit &&
-      state.candidateCommit
-    )
+  v2PinnedCheckConfiguration(
+    state: V2Task,
+    configuration = this.#v2CheckConfiguration,
+  ) {
+    if (configuration && state.baseMainCommit && state.candidateCommit)
       return pinnedCheckConfiguration(
-        this.#v2CheckConfiguration,
+        configuration,
         state.baseMainCommit,
         state.candidateCommit,
       );
   }
 
-  v2MergeVersions(state: V2Task): {
+  v2MergeVersions(state: V2Task) {
+    return this.#v2MergeVersions(state);
+  }
+
+  #v2MergeVersions(
+    state: V2Task,
+    inbox?: InboxMergeInputs,
+  ): {
     checkVersion: string | null;
     verificationVersion?: string;
     reviewRulesVersion: string;
@@ -2603,21 +2628,29 @@ export class OrchestratorStore {
       !!this.#readHumanReviewPaths?.matchPaths &&
       !this.#readHumanReviewPaths.privatePatterns;
     let privateHumanPaths: readonly string[] = [];
-    const goalAutoMerge = this.goalAutoMerge(state.goalId);
+    const goalAutoMerge =
+      inbox?.goals.get(state.goalId) ?? this.goalAutoMerge(state.goalId);
+    inbox?.goals.set(state.goalId, goalAutoMerge);
     try {
-      tierRule = this.v2ReviewAutoMerge();
-      const humanReviewPaths = this.humanReviewPathRules();
+      tierRule = inbox
+        ? (inbox.tierRule ??= this.v2ReviewAutoMerge())
+        : this.v2ReviewAutoMerge();
+      const humanReviewPaths = inbox
+        ? (inbox.humanReviewPaths ??= this.humanReviewPathRules())
+        : this.humanReviewPathRules();
       privateHumanPaths = humanReviewPaths.privatePatterns;
-      reviewRulesVersion = this.#v2ReviewRulesVersion(
-        tierRule,
-        humanReviewPaths,
-      );
-      const configuration = this.#v2CheckConfiguration;
+      reviewRulesVersion = inbox
+        ? (inbox.reviewRulesVersion ??= this.#v2ReviewRulesVersion(
+            tierRule,
+            humanReviewPaths,
+          ))
+        : this.#v2ReviewRulesVersion(tierRule, humanReviewPaths);
+      const configuration = inbox ? inbox.checks : this.#v2CheckConfiguration;
       if (configuration && state.baseMainCommit && state.candidateCommit) {
         const evidence = this.workflowRead((db) =>
           v2CheckGateEvidence(db, state),
         );
-        const current = this.v2PinnedCheckConfiguration(state)!;
+        const current = this.v2PinnedCheckConfiguration(state, configuration)!;
         if (
           evidence ||
           current.baseChecks ||
@@ -2641,7 +2674,11 @@ export class OrchestratorStore {
           };
         }
       }
-      const legacy = this.#readV2CheckVersions?.() ?? { checkVersion: null };
+      const readLegacy = () =>
+        this.#readV2CheckVersions?.() ?? { checkVersion: null };
+      const legacy = inbox
+        ? (inbox.legacyChecks ??= readLegacy())
+        : readLegacy();
       const checkedUnder = this.workflowRead((db) =>
         v2LegacyVerificationReviewRules(db, state),
       );
@@ -2983,6 +3020,14 @@ export class OrchestratorStore {
   }
 
   v2TaskOperatorView(taskId: string, { includeMergeReview = true } = {}) {
+    return this.#v2TaskOperatorView(taskId, includeMergeReview);
+  }
+
+  #v2TaskOperatorView(
+    taskId: string,
+    includeMergeReview: boolean,
+    inbox?: InboxMergeInputs,
+  ) {
     return this.workflowRead((db) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
       if (!state || goalWorkflow(db, state.goalId) !== "v2") return null;
@@ -2994,8 +3039,11 @@ export class OrchestratorStore {
       const question = state && executorQuestion(db, state);
       const investigator = state && v2InvestigatorRun(db, state);
       const diagnosis = currentV2Diagnosis(db, state);
-      const mergeVersions =
-        state.stage === "merge-queue" ? this.v2MergeVersions(state) : null;
+      const versions =
+        state.stage === "merge-queue" || state.stage === "human-review"
+          ? this.#v2MergeVersions(state, inbox)
+          : null;
+      const mergeVersions = state.stage === "merge-queue" ? versions : null;
       const approval =
         mergeVersions && v2MergeApproval(db, state, mergeVersions);
       const authorization =
@@ -3009,10 +3057,10 @@ export class OrchestratorStore {
       const remoteEnforcementUnverified =
         !!authorization &&
         authorization.trigger !== "human" &&
-        precheck &&
-        precheck.revision === state.revision &&
-        precheck.authorizationId === authorization.id &&
-        precheck.reason === "remote-enforcement-unverified";
+        v2MergePrecheck(db, state.taskId, {
+          revision: state.revision,
+          authorizationId: authorization.id,
+        })?.reason === "remote-enforcement-unverified";
       const hostAuthorized =
         authorization && !rejectedMethod && !remoteEnforcementUnverified;
       const remoteWait =
@@ -3024,8 +3072,8 @@ export class OrchestratorStore {
       const mergeReady =
         approval?.ready === 1 && !state.holdReason && !mergeCommitPending;
       const reviewTierEvidence =
-        state.stage === "human-review"
-          ? this.#v2ReviewTierView(db, state)
+        state.stage === "human-review" && versions
+          ? v2ReviewTierEvidence(db, state, versions)
           : null;
       const reviewTier = reviewTierEvidence && {
         tier: reviewTierEvidence.tier,
@@ -3068,7 +3116,9 @@ export class OrchestratorStore {
                       : { squash: true as const }
                     : { squash: true as const, merge: true as const },
                 }),
-              defaultMethod: this.#v2DefaultMergeMethod(state.goalId),
+              defaultMethod: this.#v2DefaultMergeMethod(
+                versions!.goalAutoMerge.method,
+              ),
               ...(includeMergeReview &&
                 (humanWait === "human-review" ||
                   humanWait === "human-merge" ||
@@ -3247,10 +3297,6 @@ export class OrchestratorStore {
     });
   }
 
-  #v2ReviewTierView(db: Connection, state: V2Task) {
-    return v2ReviewTierEvidence(db, state, this.v2MergeVersions(state));
-  }
-
   /** Whether the current v2 hold is still the host's or Investigator's to resolve. */
   v2HoldOwnedByAi(taskId: string) {
     return this.workflowRead(
@@ -3342,8 +3388,7 @@ export class OrchestratorStore {
     });
   }
 
-  #v2DefaultMergeMethod(goalId: string): TaskMergeMethod {
-    const goalMethod = this.goalAutoMerge(goalId).method;
+  #v2DefaultMergeMethod(goalMethod: AutoMerge): TaskMergeMethod {
     if (isTaskMergeMethod(goalMethod)) return goalMethod;
     return isTaskMergeMethod(this.#publishConfig.mergeMethod)
       ? this.#publishConfig.mergeMethod
@@ -16672,8 +16717,18 @@ ${result.tail}`,
     cutoff: string,
     problemsOnly = false,
     limit = 200,
+    taskMerges?: Map<string, InboxTaskMerge | null>,
   ): InboxRow[] {
     return this.#read(() => {
+      const inputs: InboxMergeInputs = { goals: new Map() };
+      if (this.#v2CheckConfiguration) {
+        const configuration = this.#v2CheckConfiguration;
+        let local: ReturnType<CheckConfiguration["readLocal"]> | undefined;
+        inputs.checks = {
+          gitDir: configuration.gitDir,
+          readLocal: () => (local ??= configuration.readLocal()),
+        };
+      }
       const waits = problemsOnly
         ? []
         : this.#db
@@ -16689,26 +16744,36 @@ ${result.tail}`,
               try {
                 const state = v2Task(this.#db, taskId);
                 if (!state?.prNumber || state.holdReason) return [];
-                const workflow = this.v2TaskOperatorView(taskId, {
-                  includeMergeReview: false,
-                });
-                const wait = workflow?.wait;
+                const workflow = this.#v2TaskOperatorView(
+                  taskId,
+                  false,
+                  inputs,
+                );
+                if (!workflow) return [];
+                const { wait, merge, mergeReady } = workflow;
+                const { revision } = state;
                 const ready =
                   wait?.waitingFor === "human-review" ||
-                  (workflow?.mergeReady &&
-                    (workflow.merge?.trigger !== "human" ||
+                  (mergeReady &&
+                    (merge?.trigger !== "human" ||
                       wait?.waitingFor === "human-merge"));
+                if (ready && workflow.stage === "merge-queue")
+                  taskMerges?.set(
+                    `task-v2-merge:${taskId}:${revision}`,
+                    merge?.actions
+                      ? { revision, actions: merge.actions }
+                      : null,
+                  );
                 return ready
                   ? [
                       {
                         taskId,
-                        revision: state.revision,
+                        revision,
                         prUrl: this.#v2TaskPullRequestUrl(this.#db, state),
-                        approvalCarriedFrom:
-                          workflow?.merge?.approvalCarriedFrom,
+                        approvalCarriedFrom: merge?.approvalCarriedFrom,
                         info:
                           wait?.nextAutomatic === "host-merge" &&
-                          workflow?.merge?.trigger !== "human"
+                          merge?.trigger !== "human"
                             ? 1
                             : 0,
                         action:

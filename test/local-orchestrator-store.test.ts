@@ -3385,7 +3385,8 @@ test("host-check migration preserves legacy evidence and constrains the new appr
   const schemaObjects = `SELECT name, type, tbl_name, sql FROM sqlite_schema
     WHERE type IN ('index', 'trigger') AND sql IS NOT NULL
       AND name NOT IN ('memory_session_writes', 'events_goal_record_milestones_v1',
-        'events_recent_goal_milestones_v1', 'events_goal_pr_state_v1', 'executions_goal_decomposition_v1')
+        'events_recent_goal_milestones_v1', 'events_goal_pr_state_v1', 'executions_goal_decomposition_v1',
+        'events_task_publish_close_results', 'events_task_publish_branch_outcomes')
     ORDER BY name`;
   const approvalRows = `SELECT id, proposal_id, gate, digest, policy, policy_source, answerer_kind,
         answerer_json, decision, at, policy_details_json, reasons_json FROM approvals ORDER BY rowid`;
