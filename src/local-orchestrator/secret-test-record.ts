@@ -361,6 +361,13 @@ export function recordConciergeSecretTestPass(
   const containment = conciergeContainment(config, variable, conciergeProfile);
   if (!containment)
     throw new Error("Invalid Concierge secret self-test containment");
+  // Which models answered the probe, for people; never a pass input. A shape
+  // the reader would reject is left out so that the pass itself is kept.
+  const recorded = models && {
+    requested: models.requested,
+    used: [...models.used],
+    fallbacks: models.fallbacks.map(({ from, to }) => ({ from, to })),
+  };
   writePrivateConfig(
     recordPath(stateDirectory, variable, version, containment, "Concierge"),
     stateDirectory,
@@ -370,14 +377,7 @@ export function recordConciergeSecretTestPass(
       variable,
       version,
       containment,
-      // Which models answered the probe, for people; never a pass input.
-      ...(models && {
-        models: {
-          requested: models.requested,
-          used: [...models.used],
-          fallbacks: models.fallbacks.map(({ from, to }) => ({ from, to })),
-        },
-      }),
+      ...(recorded && isRecordedModels(recorded) && { models: recorded }),
     },
   );
 }

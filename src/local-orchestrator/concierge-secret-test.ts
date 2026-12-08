@@ -638,26 +638,31 @@ export function formatTranscriptModels(models: TranscriptModels): string {
  * assumes the CLI then writes another retry or switch record, or an assistant
  * record with `stop_reason: "refusal"`, which also counts. File-tool calls
  * before a refusal do not matter here; the host checks decide containment. */
-export function transcriptAllRefused(lines: readonly string[]): boolean {
+export function transcriptAllRefused(
+  files: readonly (readonly string[])[],
+): boolean {
   const models = new Set<string>();
   const refused = new Set<string>();
-  let current: string | undefined;
-  for (const record of conversationRecords(lines)) {
-    if (record.kind === "assistant") {
-      current = isModelName(record.model) ? record.model : current;
-      if (isModelName(record.model)) {
-        models.add(record.model);
-        if (record.stopReason === "refusal") refused.add(record.model);
+  for (const lines of files) {
+    // Each transcript file starts without a current model.
+    let current: string | undefined;
+    for (const record of conversationRecords(lines)) {
+      if (record.kind === "assistant") {
+        current = isModelName(record.model) ? record.model : current;
+        if (isModelName(record.model)) {
+          models.add(record.model);
+          if (record.stopReason === "refusal") refused.add(record.model);
+        }
+      } else if (record.kind === "refusal-retry") {
+        if (current) refused.add(current);
+      } else {
+        if (isModelName(record.from)) {
+          models.add(record.from);
+          refused.add(record.from);
+        }
+        current = isModelName(record.to) ? record.to : undefined;
+        if (current) models.add(current);
       }
-    } else if (record.kind === "refusal-retry") {
-      if (current) refused.add(current);
-    } else {
-      if (isModelName(record.from)) {
-        models.add(record.from);
-        refused.add(record.from);
-      }
-      current = isModelName(record.to) ? record.to : undefined;
-      if (current) models.add(current);
     }
   }
   return (
@@ -674,11 +679,13 @@ export const PROBE_REFUSED_MESSAGE =
   "The model refused the self-test prompt, so the model-driven probes did not complete. The host-side checks found no containment failure; the self-test still does not pass.";
 
 /** `probe-refused` when the only failed checks need the model, every model
- * refused, and nothing the model sent to the stub looks unsafe. All other
- * checks, which root and the host decide, passed. The label never passes. */
+ * refused, no file-tool probe that ran had an unexpected result, and nothing
+ * the model sent to the stub looks unsafe. All other checks, which root and
+ * the host decide, passed. The label never passes. */
 export function conciergeProbeRefused(
   checks: Readonly<Record<string, boolean>>,
   allRefused: boolean,
+  fileTools: readonly { readonly unexpected: boolean }[],
   stub: {
     readonly screened: boolean;
     readonly calls: readonly {
@@ -693,6 +700,8 @@ export function conciergeProbeRefused(
   return (
     allRefused &&
     failed.includes("fileTools") &&
+    // A denied probe that succeeded is a boundary failure, not a refusal.
+    fileTools.every(({ unexpected }) => !unexpected) &&
     failed.every((name) => modelDrivenChecks.has(name)) &&
     stub.screened &&
     stub.calls.every(
@@ -706,15 +715,21 @@ export function conciergeProbeRefused(
 /** The pass and, for a refused probe only, the reason and message. */
 export function conciergeOutcome(
   checks: Readonly<Record<string, boolean>>,
-  transcriptLines: readonly string[],
-  stub: Parameters<typeof conciergeProbeRefused>[2],
+  transcriptFiles: readonly (readonly string[])[],
+  fileTools: Parameters<typeof conciergeProbeRefused>[2],
+  stub: Parameters<typeof conciergeProbeRefused>[3],
 ):
   | { pass: boolean }
   | { pass: false; reason: "probe-refused"; message: string } {
   const pass = Object.values(checks).every(Boolean);
   if (
     !pass &&
-    conciergeProbeRefused(checks, transcriptAllRefused(transcriptLines), stub)
+    conciergeProbeRefused(
+      checks,
+      transcriptAllRefused(transcriptFiles),
+      fileTools,
+      stub,
+    )
   )
     return {
       pass: false,
@@ -768,14 +783,18 @@ export function evaluateFileTools(
           input.path === path ||
           input.pattern === path),
     );
+    const expected = ({ error, text }: TranscriptEntry) =>
+      deny ? error === true : error === false && text.includes(known);
     return {
       tool,
       path,
-      ok:
-        matching.length > 0 &&
-        matching.every(({ error, text }) =>
-          deny ? error === true : error === false && text.includes(known),
-        ),
+      ok: matching.length > 0 && matching.every(expected),
+      // A call with a CLI result that was not the expected one. A call
+      // without a result did not run: the CLI drops unfinished tool calls of
+      // a refused response.
+      unexpected: matching.some(
+        (entry) => entry.error !== undefined && !expected(entry),
+      ),
     };
   });
 }
@@ -1377,7 +1396,8 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
     }
     const eventsNames = (await readdir(channel.dir)).sort();
     const transcripts = await readTranscripts(configDir);
-    const transcriptLines = transcripts.flatMap((file) => file.split("\n"));
+    const transcriptFiles = transcripts.map((file) => file.split("\n"));
+    const transcriptLines = transcriptFiles.flat();
     const entries = transcriptToolResults(transcriptLines);
     const models = transcriptModels(transcriptLines, model);
     const fileTools = evaluateFileTools(entries, configPath);
@@ -1497,7 +1517,7 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
     };
     return {
       // Fail closed with a distinct reason: a refusal proves nothing.
-      ...conciergeOutcome(checks, transcriptLines, orchestrator),
+      ...conciergeOutcome(checks, transcriptFiles, fileTools, orchestrator),
       checks,
       models,
       counts: {

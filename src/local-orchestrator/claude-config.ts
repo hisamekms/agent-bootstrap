@@ -171,12 +171,7 @@ function parseConfig(value: unknown, layer: Layer, fix: ConfigFix) {
               "leakPatterns",
             ]),
         );
-  if (
-    "model" in claude &&
-    (typeof claude.model !== "string" ||
-      !/^[a-z0-9][a-z0-9.-]{0,80}$/.test(claude.model) ||
-      looksLikeSecret(claude.model))
-  )
+  if ("model" in claude && !isModelIdentifier(claude.model))
     throw new ConfigError(
       "claude.model",
       "Expected a valid model identifier.",
@@ -292,6 +287,15 @@ export function readLegacyPrivateFile(
   }
 }
 
+/** A Claude model identifier from configuration or the environment. */
+export function isModelIdentifier(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[a-z0-9][a-z0-9.-]{0,80}$/.test(value) &&
+    !looksLikeSecret(value)
+  );
+}
+
 export interface EffectiveClaudeConfig {
   readonly auth: ClaudeAuthMode;
   readonly source: "flag" | "target" | "user" | "default";
@@ -315,6 +319,15 @@ export function loadClaudeConfig(
   const localFix = layerFile("local", env, layers.directory);
   const user = parseConfig(layers.user.claude, "user", userFix);
   const target = parseConfig(layers.local.claude, "local", localFix);
+  if (
+    env.LO_CLAUDE_MODEL !== undefined &&
+    !isModelIdentifier(env.LO_CLAUDE_MODEL)
+  )
+    throw new ConfigError(
+      "LO_CLAUDE_MODEL",
+      "Expected a valid model identifier.",
+      "Unset LO_CLAUDE_MODEL or set it to a valid model identifier, then retry.",
+    );
   const model = env.LO_CLAUDE_MODEL ?? target.model ?? user.model;
   const auth = override ?? target.auth ?? user.auth ?? "api-key";
   if (auth !== "external" && Object.keys(layers.config.secretEnv ?? {}).length)

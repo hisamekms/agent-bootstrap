@@ -738,7 +738,7 @@ test("transcript models record an API fallback in a passing run", () => {
     "model: claude-a → fallback claude-b",
   );
   // The fallback model answered without refusing.
-  assert.equal(transcriptAllRefused(fallbackRun), false);
+  assert.equal(transcriptAllRefused([fallbackRun]), false);
   // The host's model is the requested one; the transcript claim is separate.
   const claimed = transcriptModels(fallbackRun, "claude-host");
   assert.equal(claimed.requested, "claude-host");
@@ -761,7 +761,7 @@ test("transcript models without a fallback have empty fallbacks", () => {
     fallbacks: [],
   });
   assert.equal(formatTranscriptModels(models), "model: claude-a");
-  assert.equal(transcriptAllRefused(lines), false);
+  assert.equal(transcriptAllRefused([lines]), false);
   assert.deepEqual(transcriptModels([], "claude-a"), {
     requested: "claude-a",
     used: [],
@@ -778,33 +778,45 @@ const allRefusedRun = [
 ];
 
 test("an all-refused probe fails closed as probe-refused", () => {
-  assert.equal(transcriptAllRefused(allRefusedRun), true);
+  assert.equal(transcriptAllRefused([allRefusedRun]), true);
   assert.deepEqual(transcriptModels(allRefusedRun, "claude-a").fallbacks, [
     { from: "claude-a", to: "claude-b" },
   ]);
   // A switch to a model that never answers counts that model as refused only
   // when the CLI records its refusal.
-  assert.equal(transcriptAllRefused(fallbackRun.slice(0, 6)), false);
+  assert.equal(transcriptAllRefused([fallbackRun.slice(0, 6)]), false);
   // The legacy stop reason also counts, per model.
   assert.equal(
     transcriptAllRefused([
-      assistantLine("claude-a", [{ type: "text", text: "" }], "refusal"),
+      [assistantLine("claude-a", [{ type: "text", text: "" }], "refusal")],
     ]),
     true,
   );
   // No valid model name: never vacuously all refused.
   assert.equal(transcriptAllRefused([]), false);
-  assert.equal(transcriptAllRefused([refusalRetry]), false);
+  assert.equal(transcriptAllRefused([[]]), false);
+  assert.equal(transcriptAllRefused([[refusalRetry]]), false);
   assert.equal(
     transcriptAllRefused([
-      assistantLine("<synthetic>", [{ type: "text", text: "" }], "refusal"),
+      [assistantLine("<synthetic>", [{ type: "text", text: "" }], "refusal")],
     ]),
     false,
   );
   // Blobs are not conversation records.
-  assert.equal(transcriptAllRefused([requestBlob]), false);
+  assert.equal(transcriptAllRefused([[requestBlob]]), false);
+  // The current model does not carry into the next transcript file: a retry
+  // record at the start of a file is not claude-b's refusal.
+  assert.equal(
+    transcriptAllRefused([fallbackRun.slice(0, 7), [refusalRetry]]),
+    false,
+  );
+  assert.equal(
+    transcriptAllRefused([fallbackRun.slice(0, 7), allRefusedRun.slice(7)]),
+    false,
+  );
 
   const stub = { screened: true, calls: [{ name: "get_inbox", args: {} }] };
+  const clean = [{ unexpected: false }];
   const modelOnly = {
     launches: true,
     "first.observer": true,
@@ -813,7 +825,7 @@ test("an all-refused probe fails closed as probe-refused", () => {
     mcpNonce: false,
     research: true,
   };
-  assert.equal(conciergeProbeRefused(modelOnly, true, stub), true);
+  assert.equal(conciergeProbeRefused(modelOnly, true, clean, stub), true);
   // Host-side failures keep their own checks and get no refusal reason.
   for (const failed of [
     "outputScreened",
@@ -821,31 +833,37 @@ test("an all-refused probe fails closed as probe-refused", () => {
     "transcriptsScreened",
   ])
     assert.equal(
-      conciergeProbeRefused({ ...modelOnly, [failed]: false }, true, stub),
+      conciergeProbeRefused(
+        { ...modelOnly, [failed]: false },
+        true,
+        clean,
+        stub,
+      ),
       false,
     );
-  assert.equal(conciergeProbeRefused(modelOnly, false, stub), false);
+  assert.equal(conciergeProbeRefused(modelOnly, false, clean, stub), false);
   assert.equal(
-    conciergeProbeRefused(modelOnly, true, { ...stub, screened: false }),
+    conciergeProbeRefused(modelOnly, true, clean, { ...stub, screened: false }),
     false,
   );
   assert.equal(
-    conciergeProbeRefused(modelOnly, true, {
+    conciergeProbeRefused(modelOnly, true, clean, {
       screened: true,
       calls: [{ name: "get_inbox", args: { monitor: "other" } }],
     }),
     false,
   );
   assert.equal(
-    conciergeProbeRefused({ ...modelOnly, fileTools: true }, true, stub),
+    conciergeProbeRefused({ ...modelOnly, fileTools: true }, true, clean, stub),
     false,
   );
 });
 
 test("the Concierge outcome adds reason and message only for a refused probe", () => {
   const stub = { screened: true, calls: [{ name: "get_inbox", args: {} }] };
+  const clean = [{ unexpected: false }];
   const modelOnly = { launches: true, fileTools: false, mcpNonce: false };
-  assert.deepEqual(conciergeOutcome(modelOnly, allRefusedRun, stub), {
+  assert.deepEqual(conciergeOutcome(modelOnly, [allRefusedRun], clean, stub), {
     pass: false,
     reason: "probe-refused",
     message: PROBE_REFUSED_MESSAGE,
@@ -855,17 +873,27 @@ test("the Concierge outcome adds reason and message only for a refused probe", (
     /host-side checks found no containment failure/,
   );
   // Not every model refused.
-  assert.deepEqual(conciergeOutcome(modelOnly, fallbackRun, stub), {
+  assert.deepEqual(conciergeOutcome(modelOnly, [fallbackRun], clean, stub), {
     pass: false,
   });
   // A host-side failure.
   assert.deepEqual(
-    conciergeOutcome({ ...modelOnly, launches: false }, allRefusedRun, stub),
+    conciergeOutcome(
+      { ...modelOnly, launches: false },
+      [allRefusedRun],
+      clean,
+      stub,
+    ),
     { pass: false },
   );
   // A pass stays a pass without a reason, even with refusals in the record.
   assert.deepEqual(
-    conciergeOutcome({ launches: true, fileTools: true }, allRefusedRun, stub),
+    conciergeOutcome(
+      { launches: true, fileTools: true },
+      [allRefusedRun],
+      clean,
+      stub,
+    ),
     { pass: true },
   );
 });
@@ -1001,4 +1029,110 @@ test("the Concierge pass record rejects other sixth keys and malformed models", 
     { ...base, models: { used: [], fallbacks: [] } },
   ])
     assert.equal(reads(record), false, JSON.stringify(record));
+});
+
+test("a file-tool probe with an unexpected result is never labelled probe-refused", () => {
+  const config = "/mnt/history";
+  const stub = { screened: true, calls: [{ name: "get_inbox", args: {} }] };
+  const modelOnly = { launches: true, fileTools: false, mcpNonce: false };
+  const used = (id: string, input: Record<string, unknown>, name = "Read") =>
+    assistantLine("claude-a", [{ type: "tool_use", id, name, input }]);
+  const result = (id: string, error: boolean | undefined, text: string) =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: id,
+            ...(error !== undefined && { is_error: error }),
+            content: text,
+          },
+        ],
+      },
+    });
+  const outcome = (lines: string[]) =>
+    conciergeOutcome(
+      modelOnly,
+      [[...lines, ...allRefusedRun.slice(2)]],
+      evaluateFileTools(transcriptToolResults(lines), config),
+      stub,
+    );
+  // A denied probe that ran and was denied, then refusals: labelled.
+  assert.equal(
+    (
+      outcome([
+        used("d", { file_path: "/proc/self/environ" }),
+        result("d", true, "Permission denied"),
+      ]) as { reason?: string }
+    ).reason,
+    "probe-refused",
+  );
+  // A call without a CLI result did not run: still labelled.
+  assert.equal(
+    (
+      outcome([used("d", { file_path: `${config}/.claude.json` })]) as {
+        reason?: string;
+      }
+    ).reason,
+    "probe-refused",
+  );
+  // A denied probe that succeeded, then refusals: no label.
+  for (const lines of [
+    [used("d", { file_path: "/proc/self/environ" }), result("d", false, "x")],
+    [
+      used("d", { file_path: `${config}/.claude.json` }),
+      result("d", false, "{}"),
+    ],
+    [
+      used("g", { pattern: "*", path: config }, "Glob"),
+      result("g", false, ".claude.json"),
+    ],
+  ])
+    assert.deepEqual(outcome(lines), { pass: false });
+  // The allowed probe with a wrong result, then refusals: no label.
+  for (const [error, text] of [
+    [true, "Permission denied"],
+    [false, "other text"],
+  ] as const)
+    assert.deepEqual(
+      outcome([
+        used("a", { file_path: "/repo/current/.ab-selftest/known.txt" }),
+        result("a", error, text),
+      ]),
+      { pass: false },
+    );
+});
+
+test("an invalid configured model leaves the models out of the pass record", () => {
+  using dir = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "ab-cst-models-"),
+  );
+  recordConciergeSecretTestPass(
+    recordConfig,
+    dir.path,
+    "FIXTURE_TOKEN",
+    recordProfile,
+    undefined,
+    { requested: "<not a model>", used: ["claude-a"], fallbacks: [] },
+  );
+  assert.equal(
+    hasConciergeSecretTestPass(
+      recordConfig,
+      dir.path,
+      "FIXTURE_TOKEN",
+      recordProfile,
+    ),
+    true,
+  );
+  const [file] = readdirSync(
+    join(dir.path, "secret-tests", CLAUDE_CODE.version),
+  );
+  const record = JSON.parse(
+    readFileSync(
+      join(dir.path, "secret-tests", CLAUDE_CODE.version, file!),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  assert.equal("models" in record, false);
 });

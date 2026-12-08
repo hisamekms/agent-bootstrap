@@ -35,6 +35,7 @@ import {
   userStateDirectory,
   writePrivateConfig,
 } from "../src/config/layers.ts";
+import { loadClaudeConfig } from "../src/local-orchestrator/claude-config.ts";
 import { codexExecutorOptions } from "../src/local-orchestrator/codex-executor.ts";
 import { ActorConfigError, ConfigError } from "../src/config/messages.ts";
 import { migrate } from "../src/config/migrate.ts";
@@ -2131,5 +2132,29 @@ test("v2 pacing settings belong to private local.json and enforce their bounds",
         () => parseConfig({ version: 1, pacing: { [field]: value } }, "local"),
         new RegExp(`pacing\\.${field}`),
       );
+  }
+});
+
+test("LO_CLAUDE_MODEL is validated like claude.model", () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "ab-model-env-"));
+  try {
+    const env = {
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_STATE_HOME: join(home, ".state"),
+    };
+    assert.equal(
+      loadClaudeConfig({ ...env, LO_CLAUDE_MODEL: "claude-model.1" }).model,
+      "claude-model.1",
+    );
+    for (const value of ["", "bad model", "Claude-Model", "<synthetic>"])
+      assert.throws(
+        () => loadClaudeConfig({ ...env, LO_CLAUDE_MODEL: value }),
+        (error: unknown) =>
+          error instanceof ConfigError &&
+          error.message.includes("LO_CLAUDE_MODEL"),
+      );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
