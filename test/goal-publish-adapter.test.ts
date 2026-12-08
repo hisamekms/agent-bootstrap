@@ -288,11 +288,17 @@ test("GitHub adapter ignores a foreign withdrawal comment and caches the author 
         : ok();
     },
   );
-  await provider.ensurePullRequestComment!(destination, 5, comment);
+  assert.deepEqual(
+    await provider.ensurePullRequestComment!(destination, 5, comment),
+    { outcome: "posted", author: "fixture-user" },
+  );
   await assert.rejects(provider.closePullRequest(destination, 5), {
     code: "publish-close-failed",
   });
-  await provider.ensurePullRequestComment!(destination, 5, comment);
+  assert.deepEqual(
+    await provider.ensurePullRequestComment!(destination, 5, comment),
+    { outcome: "existing", author: "fixture-user" },
+  );
   await provider.closePullRequest(destination, 5);
   assert.equal(commentAttempts, 1);
   assert.equal(closeAttempts, 2);
@@ -384,10 +390,16 @@ test("GitHub adapter reconciles each withdrawal and correction in order, includi
       equivalentBody: legacy,
     });
   comments.push(legacy); // A foreign legacy comment cannot trigger correction.
-  await correct();
+  assert.deepEqual(await correct(), {
+    outcome: "skipped",
+    author: "fixture-user",
+  });
   assert.equal(posts, 0);
   comments.push(legacy);
-  await withdraw();
+  assert.deepEqual(await withdraw(), {
+    outcome: "existing",
+    author: "fixture-user",
+  });
   assert.equal(posts, 0);
   await correct();
   await correct();

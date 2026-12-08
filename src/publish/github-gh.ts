@@ -1000,13 +1000,15 @@ export function githubGh(
         const id = await latestComment(body);
         if (id > superseded) superseded = id;
       }
-      if (options?.onlyIfPresent && !superseded) return;
-      if ((await latestComment(comment)) > superseded) return;
+      if (options?.onlyIfPresent && !superseded)
+        return { outcome: "skipped", author: login };
+      if ((await latestComment(comment)) > superseded)
+        return { outcome: "existing", author: login };
       if (
         options?.equivalentBody &&
         (await latestComment(options.equivalentBody)) > superseded
       )
-        return;
+        return { outcome: "existing", author: login };
       output(
         await gh(
           [
@@ -1021,6 +1023,7 @@ export function githubGh(
         ),
         "publish-close-failed",
       );
+      return { outcome: "posted", author: login };
     },
     async closePullRequest(destination, number) {
       output(

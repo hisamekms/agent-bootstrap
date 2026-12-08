@@ -1943,6 +1943,9 @@ const goalTimelineIndexSchema = `
 `;
 
 const taskPublishIndexSchema = `
+  -- Remove development indexes superseded by the versioned indexes.
+  DROP INDEX IF EXISTS events_task_publish_close_results;
+  DROP INDEX IF EXISTS events_task_publish_branch_outcomes;
   CREATE INDEX IF NOT EXISTS events_task_publish_close_results_v1
     ON events(subject_id)
     WHERE kind = 'task.publish-result'
