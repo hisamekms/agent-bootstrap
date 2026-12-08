@@ -272,7 +272,12 @@ test("partial and complete upstream absorption change approval identity", async 
   f.write("second", "second\n");
   const absorbed = f.commit("absorbed second");
   const complete = await f.prepare(base, candidate, absorbed);
-  assert.deepEqual(complete, { result: "already-applied", ontoMain: absorbed });
+  assert.partialDeepStrictEqual(complete, {
+    result: "already-applied",
+    ontoMain: absorbed,
+  });
+  assert.equal(complete.result, "already-applied");
+  assert.match(complete.patchIdBefore, /^[a-f0-9]{64}$/);
   assertNoOp(complete);
   assert.deepEqual(readdirSync(f.stagingRoot), []);
 });

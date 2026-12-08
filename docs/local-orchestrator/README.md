@@ -62,13 +62,21 @@ base for Workplace to recognize it.
 
 If the base moves, Workplace repeats Check on the rebased candidate. A
 clean rebase can carry a rule approval when the patch ID, Check and review
-versions, Goal setting revision, and AI tier still match. A human approval
-requires both reviews again. The third consecutive clean rebase waits for the operator
-before verification. A collision returns the Task to implementation and
-records the conflicting paths. Workplace watches an existing PR even while
+versions, Goal setting revision, and AI tier still match. A human approval can carry after Check and AI review pass
+and the approval still satisfies the carry-over rules. A clean-rebase
+rerun spends one Task recovery attempt. The third consecutive rerun
+notifies the operator and gives the Task merge-queue priority. An exhausted
+budget holds as `task-budget`. A collision returns the Task to
+implementation and records the conflicting paths. Workplace watches an existing PR even while
 its Task is back in implementation or verification. A closed PR, an untrusted
 head, or armed auto-merge puts the Task on hold. If Git and GitHub disagree
 about an open PR's head, Workplace retries before holding the Task.
+
+If the diff is empty or already on main, Workplace records the result,
+withdraws the Task, and closes its PR with a comment and an informational
+inbox link. The Goal continues through normal planning and completion
+evaluation. Resume a legacy `rebase-empty` or `clean-rebase-limit` hold to
+use the current behavior.
 
 Changes to the Check configuration, grading inputs, or review rules
 invalidate approval. The host records the change and returns the Task to

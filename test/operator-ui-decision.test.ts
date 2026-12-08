@@ -6918,6 +6918,35 @@ test("Workplace offers Resume while an Investigator replan is pending", async (t
   assert.equal(refreshed, true);
 });
 
+test("Workplace offers resume for legacy merge-queue and rebase holds", (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  for (const [stage, holdReason] of [
+    ["merge-queue", "rebase-empty"],
+    ["check", "clean-rebase-limit"],
+  ] as const) {
+    const controls = checkApprovalControls(
+      { ...task, workflow: { ...task.workflow!, stage, holdReason } },
+      {
+        async request() {
+          throw new Error("Unexpected request");
+        },
+      },
+      () => {},
+    ) as unknown as TestElement;
+    assert.match(controls.textContent, new RegExp(holdReason));
+    const resume = controls.find(
+      ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+    );
+    assert.ok(resume);
+    assert.equal(resume.disabled, false);
+  }
+});
+
 test("Workplace shows the pending question alongside budget controls and handles screening errors", async (t) => {
   decisionDocument(t);
   const methods = createPreviewMethods(

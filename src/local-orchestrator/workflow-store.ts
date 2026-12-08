@@ -331,6 +331,9 @@ type WorkflowEvent =
   | "task.merge-precheck"
   | "task.merge-wait"
   | "task.merge-commit-pending"
+  | "task.merge-queue-notice"
+  | "task.already-applied"
+  | "task.already-applied-invalidated"
   | "task.approval-invalidated"
   | "goal.auto-merge-set"
   | "task.ai-review-passed"
@@ -1905,6 +1908,91 @@ export function v2BaseFenced(
      LIMIT 1`,
     )
     .get(destination.repository, destination.base, base, taskId ?? null);
+}
+
+export const cleanRebasePriorityThreshold = 3;
+
+// Before base-updated included the source stage, the next stage transition
+// (written in the same transaction) recorded it in "from".
+export const v2RebaseSourceStage = `coalesce(json_extract(rebase.data, '$.stage'), (
+  SELECT json_extract(transition.data, '$.from') FROM events transition
+  WHERE transition.subject_id = rebase.subject_id AND transition.rowid > rebase.rowid
+    AND transition.kind = 'task.stage-changed'
+  ORDER BY transition.rowid LIMIT 1
+))`;
+
+export function v2CleanRebaseReruns(db: Connection, taskId: string) {
+  return db
+    .query<{ count: number }>(
+      `SELECT count(*) AS count FROM events rebase WHERE subject_id = ?1 AND kind = 'task.base-updated'
+        AND json_extract(data, '$.head') IS NOT NULL AND ${v2RebaseSourceStage} = 'merge-queue'
+        AND rowid > coalesce((
+          SELECT max(rowid) FROM events WHERE subject_id = ?1 AND (
+            (kind = 'task.stage-changed' AND json_extract(data, '$.to') = 'implement')
+            OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'resume')
+          )), 0)`,
+    )
+    .get(taskId)!.count;
+}
+
+export type V2AlreadyApplied = {
+  onto: string;
+  result: "empty" | "already-applied";
+  legacy: boolean;
+};
+
+export function v2AlreadyApplied(
+  db: Connection,
+  taskId: string,
+): V2AlreadyApplied | null {
+  const row = db
+    .query<{
+      onto: string | null;
+      result: V2AlreadyApplied["result"];
+      legacy: number;
+    }>(
+      `SELECT json_extract(data, '$.onto') AS onto,
+          json_type(data, '$.result') IS NULL AS legacy,
+          coalesce(json_extract(data, '$.result'),
+            CASE WHEN json_type(data, '$.patchIdBefore') = 'null' THEN 'empty' ELSE 'already-applied' END
+          ) AS result
+       FROM events WHERE subject_id = ?
+         AND (kind IN ('task.already-applied', 'task.already-applied-invalidated')
+           OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'withdraw'))
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId);
+  return row?.onto
+    ? { onto: row.onto, result: row.result, legacy: !!row.legacy }
+    : null;
+}
+
+export function v2MergeCommitPending(
+  db: Connection,
+  taskId: string,
+  number: number | null,
+) {
+  return db
+    .query<{
+      at: string;
+      deadline: number;
+      number: number;
+      prUrl: string | null;
+    }>(
+      `SELECT at, json_extract(data, '$.deadline') AS deadline,
+         json_extract(data, '$.number') AS number, json_extract(data, '$.prUrl') AS prUrl
+       FROM events
+       WHERE subject_id = ? AND kind = 'task.merge-commit-pending'
+         AND (?2 IS NULL OR json_extract(data, '$.number') = ?2)
+         AND NOT EXISTS (
+           SELECT 1 FROM events r WHERE r.subject_id = events.subject_id
+             AND r.kind = 'task.publish-result' AND r.rowid > events.rowid
+             AND json_extract(r.data, '$.step') = 'observe-merge'
+             AND json_extract(r.data, '$.number') = json_extract(events.data, '$.number')
+         )
+       ORDER BY rowid LIMIT 1`,
+    )
+    .get(taskId, number);
 }
 
 export function v2MergeWait(db: Connection, state: V2Task, activeOnly = true) {

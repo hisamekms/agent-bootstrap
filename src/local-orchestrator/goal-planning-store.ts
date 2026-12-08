@@ -349,6 +349,33 @@ const idleGoal = `
   AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.kind = 'task' AND p.status = 'pending'
     AND json_extract(p.content_json, '$.goalId') = g.id)`;
 
+export function plannerGoalTasks(db: Connection, goalId: string) {
+  return db
+    .query<{
+      id: string;
+      title: string;
+      status: string;
+      withdrawalReason: string | null;
+    }>(
+      `
+    SELECT t.id, json_extract(t.content_json, '$.title') AS title, t.status,
+      CASE WHEN s.stage = 'withdrawn' THEN (
+        SELECT json_extract(e.data, '$.reason') FROM events e
+        WHERE e.subject_kind = 'task' AND e.subject_id = t.id AND e.kind = 'task.stage-changed'
+          AND json_extract(e.data, '$.to') = 'withdrawn'
+        ORDER BY e.rowid DESC LIMIT 1
+      ) END AS withdrawalReason
+    FROM tasks t LEFT JOIN task_stages s ON s.task_id = t.id
+    WHERE t.goal_id = ? ORDER BY t.rowid
+  `,
+    )
+    .all(goalId)
+    .map(({ withdrawalReason, ...task }) => ({
+      ...task,
+      ...(withdrawalReason && { withdrawalReason }),
+    }));
+}
+
 export function idlePlanningGoals(db: Connection) {
   return db
     .query<{ id: string }>(

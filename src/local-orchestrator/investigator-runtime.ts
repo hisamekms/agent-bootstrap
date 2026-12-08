@@ -14,6 +14,7 @@ import {
 import { buildFeedbackBundle } from "./feedback-bundle.ts";
 import {
   goalEvidenceCandidates,
+  plannerGoalTasks,
   goalNoteBoundaryHold,
   screenGoalNoteWrite,
   plannerRationale,
@@ -731,11 +732,7 @@ async function replan(
         goalScope: goal.content.scope,
         goalConcurrency: store.v2GoalConcurrency,
         ...store.workflowRead((db) => plannerActiveTasks(db, goal.id)),
-        tasks: store.listTasks(goal.id).map(({ id, content, status }) => ({
-          id,
-          title: content.title,
-          status,
-        })),
+        tasks: store.workflowRead((db) => plannerGoalTasks(db, goal.id)),
         evidence: store
           .workflowRead((db) => goalEvidenceCandidates(db, note))
           .slice(0, 512),

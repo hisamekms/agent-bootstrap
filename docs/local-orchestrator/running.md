@@ -1136,7 +1136,8 @@ The `repository-control-paths` reason always requires human review for
 `.github/**` (including workflows, CODEOWNERS, Dependabot and actions),
 `CODEOWNERS` at the repository root or under `docs/`, and `.gitmodules`,
 `.gitattributes`, `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`,
-`GEMINI.md`, `.claude/**`, and `.codex/**` at any depth.
+`GEMINI.md`, `.claude/**`, `.codex/**`, `.cursorrules`, `.cursor/**`, and
+`.gemini/**` at any depth.
 Both sides of a rename are checked. Other reasons
 include `ai-review-unavailable` for missing AI review evidence,
 `check-evidence-unavailable` for missing evidence under the current Check
@@ -1190,10 +1191,49 @@ valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
 
-On upgrade, v2 Goal switches start at `off` until an operator sets them.
-The review-rule digest changes, so approvals already in flight invalidate
-once and resume from Check. The expanded repository-control path list also
-changes the digest for approvals already queued under the prior list.
+When a clean rebase from the merge queue requires another Check run, the host
+charges one `clean-rebase-rerun` attempt to the Task recovery budget. Time
+spent running Check and AI review for that rerun also uses the budget. Before
+refreshing the base for a potential merge-queue rerun, the host holds the Task
+as `task-budget` if its budget is exhausted. Clean rebases from human review
+use the normal Check and AI review path outside this rerun budget and streak.
+The third consecutive merge-queue rerun adds an informational inbox item
+with the PR link when available. Tasks with at least three consecutive
+reruns take priority when they return to the merge queue.
+Within each group the queue stays FIFO, and the host sends at most one
+merge per destination per cycle. A return to implementation or an operator
+resume starts a new streak. GitHub polling and merge waits do not spend
+recovery attempts.
+
+When the candidate has no diff against its main base or rebase shows that its
+change is already on main, the host records `task.already-applied` with
+`result: "empty"` or `result: "already-applied"` and withdraws the Task by rule.
+This applies to Planner-created and human-created Tasks. The inbox and PR
+comment identify the reason and the inbox links to the PR when one exists.
+The host checks main before closing an open PR. If main moves and cancels a
+withdrawal after the host commented, the host posts one correction. A
+provider without PR comment support holds as `publish-comment-unsupported`
+before the host authorizes a PR close.
+
+The Planner sees the withdrawal reason in the Task list. If a human lands
+the change directly on main and this was the Goal's only Task, the Planner
+still gets a completion turn. A withdrawal alone supplies no completion
+evidence. When a completion proposal lacks verified evidence, the Goal
+shows `completion-evidence-invalid`. An Operator who verifies the change on
+main can add a human decision to the Goal note citing the relevant criterion
+ID, for example `criterion-1`. The note edit opens a new planning turn and
+the Planner can cite that decision as completion evidence. Operators can
+still resume legacy `rebase-empty` and `clean-rebase-limit` holds.
+
+When GitHub reports a merge before returning its commit, `task.get` shows
+`merge-commit-pending` and the reconciliation deadline. The host polls for
+up to ten minutes, then holds as `merged-unbound` if the commit is still
+unavailable.
+
+When upgrading from before PR 7b, v2 Goal switches start at `off` until an
+operator sets them. The repository-control rules version changes again in
+PR 7c for the Cursor and Gemini paths. Queued approvals under the previous
+version invalidate once and restart from Check.
 An approval from before explicit merge
 authorization requires `task-merge` once the candidate is approved again
 and the Goal switch is off.

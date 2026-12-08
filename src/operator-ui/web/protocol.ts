@@ -1780,9 +1780,11 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
             (value.workflow.canRevise === undefined ||
               value.workflow.canRevise === true) &&
             (!record(value.workflow.wait) ||
-              !["remote-checks", "merge-fence"].includes(
-                String(value.workflow.wait.waitingFor),
-              ) ||
+              ![
+                "remote-checks",
+                "merge-fence",
+                "merge-commit-pending",
+              ].includes(String(value.workflow.wait.waitingFor)) ||
               timelineTime(value.workflow.wait.deadline))))
       );
     case "task.list":

@@ -1497,23 +1497,22 @@ test("Task merge protocol validates authorization receipts and inbox actions", (
     }),
     false,
   );
-  assert.equal(
-    validTaskChanges("task.get", {
-      ...task,
-      workflow: {
-        ...workflow,
-        wait: { waitingFor: "merge-fence", deadline: at },
-      },
-    }),
-    true,
-  );
-  assert.equal(
-    validTaskChanges("task.get", {
-      ...task,
-      workflow: { ...workflow, wait: { waitingFor: "merge-fence" } },
-    }),
-    false,
-  );
+  for (const waitingFor of ["merge-fence", "merge-commit-pending"]) {
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        workflow: { ...workflow, wait: { waitingFor, deadline: at } },
+      }),
+      true,
+    );
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        workflow: { ...workflow, wait: { waitingFor } },
+      }),
+      false,
+    );
+  }
   assert.equal(
     validTaskChanges("task.get", {
       ...task,

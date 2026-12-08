@@ -234,6 +234,126 @@ test("GitHub branch deletion check finds open PRs into other bases", async () =>
   );
 });
 
+test("GitHub adapter reconciles the withdrawal comment when the close is retried", async () => {
+  const comment =
+    "This Task was withdrawn because its change is already on main.";
+  let commented = false;
+  let closeAttempts = 0;
+  let commentAttempts = 0;
+  const provider = githubGh(
+    "/checkout",
+    {},
+    async (binary, args, _cwd, _env, body) => {
+      assert.equal(binary, "gh");
+      if (args[0] === "api") {
+        assert.deepEqual(args, [
+          "api",
+          "--paginate",
+          "repos/fixture/project/issues/5/comments?per_page=100",
+          "--jq",
+          `.[] | select(.body == ${JSON.stringify(comment)}) | .id`,
+        ]);
+        return ok(commented ? "123\n" : "");
+      }
+      assert.deepEqual(args.slice(2, 5), [
+        "5",
+        "--repo",
+        "github.com/fixture/project",
+      ]);
+      if (args[1] === "comment") {
+        assert.deepEqual(args.slice(5), ["--body-file", "-"]);
+        assert.equal(body, comment);
+        commentAttempts++;
+        commented = true;
+        return ok();
+      }
+      assert.equal(args[1], "close");
+      assert.equal(commented, true);
+      closeAttempts++;
+      return closeAttempts === 1
+        ? { ok: false, stdout: "", diagnostic: "" }
+        : ok();
+    },
+  );
+  await provider.ensurePullRequestComment!(destination, 5, comment);
+  await assert.rejects(provider.closePullRequest(destination, 5), {
+    code: "publish-close-failed",
+  });
+  await provider.ensurePullRequestComment!(destination, 5, comment);
+  await provider.closePullRequest(destination, 5);
+  assert.equal(commentAttempts, 1);
+  assert.equal(closeAttempts, 2);
+});
+
+for (const [condition, result] of [
+  ["gh api fails", failed("", "unavailable")],
+  ["gh api returns a non-numeric comment ID", ok("invalid\n")],
+] as const) {
+  test(`GitHub adapter fails closed without posting when ${condition}`, async () => {
+    const commands: string[] = [];
+    const provider = githubGh("/checkout", {}, async (_, args) => {
+      commands.push(args[0]!);
+      return result;
+    });
+    await assert.rejects(
+      provider.ensurePullRequestComment!(destination, 5, "Withdrawal comment."),
+      { code: "publish-close-failed" },
+    );
+    assert.deepEqual(commands, ["api"]);
+  });
+}
+
+test("GitHub adapter reconciles each withdrawal and correction in order, including legacy bodies", async () => {
+  const original = "Withdrawal comment.";
+  const followUp = "The Task withdrawal was cancelled because main moved.";
+  const legacy = "Legacy withdrawal comment.";
+  const comments: string[] = [];
+  let posts = 0;
+  const provider = githubGh("/checkout", {}, async (_, args, __, ___, body) => {
+    if (args[0] === "api") {
+      const match = args.at(-1)!;
+      return ok(
+        comments
+          .flatMap((comment, index) =>
+            match === `.[] | select(.body == ${JSON.stringify(comment)}) | .id`
+              ? [String(index + 123)]
+              : [],
+          )
+          .join("\n"),
+      );
+    }
+    assert.equal(args[1], "comment");
+    assert.ok(body === followUp || body === original);
+    comments.push(body);
+    posts++;
+    return ok();
+  });
+  const correct = () =>
+    provider.ensurePullRequestComment!(destination, 5, followUp, {
+      supersedes: [original, legacy],
+      onlyIfPresent: true,
+    });
+  const withdraw = () =>
+    provider.ensurePullRequestComment!(destination, 5, original, {
+      supersedes: [followUp],
+      equivalentBody: legacy,
+    });
+  await correct();
+  assert.equal(posts, 0);
+  comments.push(legacy);
+  await withdraw();
+  assert.equal(posts, 0);
+  await correct();
+  await correct();
+  assert.equal(posts, 1);
+  await withdraw();
+  await withdraw();
+  await correct();
+  await correct();
+  assert.deepEqual(comments, [legacy, followUp, original, followUp]);
+  assert.equal(posts, 3);
+});
+
 test("GitHub adapter uses explicit repo and refs, strips token variables and feeds PR body through stdin", async () => {
   const commands: Parameters<NonNullable<Parameters<typeof githubGh>[2]>>[] =
     [];

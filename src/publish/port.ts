@@ -128,6 +128,7 @@ export type PublishFailure =
   | "pr-retargeted"
   | "publish-close-failed"
   | "publish-close-unconfirmed"
+  | "publish-comment-unsupported"
   | "publish-branch-delete-failed"
   | "publish-branch-delete-rejected"
   | "publish-checks-failed"
@@ -214,6 +215,17 @@ export interface PublishProvider {
     number: number,
     method: MergeMethod,
     expectedHead: string,
+  ): Promise<void>;
+  ensurePullRequestComment?(
+    destination: PublishDestination,
+    number: number,
+    comment: string,
+    options?: {
+      // A newer comment must follow the latest matching body, if there is one.
+      readonly supersedes: readonly string[];
+      readonly onlyIfPresent?: boolean;
+      readonly equivalentBody?: string;
+    },
   ): Promise<void>;
   closePullRequest(
     destination: PublishDestination,

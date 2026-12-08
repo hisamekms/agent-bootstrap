@@ -135,6 +135,7 @@ const fixedStops = {
   "planner-input-too-large": "human-only",
   "pr-closed": "human-only",
   "publish-close-unconfirmed": "human-only",
+  "publish-comment-unsupported": "human-only",
   "publish-disabled": "human-only",
   "publish-failed": "human-only",
   "publish-invalid-title": "human-only",

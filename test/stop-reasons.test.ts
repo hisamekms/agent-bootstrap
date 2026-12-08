@@ -53,8 +53,17 @@ const cases: readonly [StopInput, string][] = [
     "recoverable",
   ],
   [{ code: "task-budget" }, "budget-exhausted"],
+  [{ code: "publish-comment-unsupported" }, "human-only"],
   [{ code: "replan-limit" }, "budget-exhausted"],
 ];
+
+test("already-applied is a withdrawal reason outside the stop registry", () => {
+  assert.deepEqual(classifyStop({ code: "already-applied" }, 100), {
+    kind: "boundary-violation",
+    code: "unknown-stop",
+    originalCode: "already-applied",
+  });
+});
 
 for (const [input, kind] of cases) {
   test(`D19 classifies ${input.code} as ${kind}`, () => {

@@ -2689,6 +2689,10 @@ const publishFailures = {
     "PR が開いたままです",
     "Goal は残しています。GitHub で PR の状態を確認してください。",
   ],
+  "publish-comment-unsupported": [
+    "PR に取り下げの理由を投稿できません",
+    "PR へのコメントに対応する Publish プロバイダーを使ってください。",
+  ],
   "publish-branch-delete-failed": [
     "リモートブランチを削除できませんでした",
     "Goal は残しています。GitHub の接続と書き込み権限を確認してください。",
@@ -3998,6 +4002,8 @@ function goalHistory(
       const ref = item.subject.taskRef ?? item.subject.goalRef ?? goal.ref;
       const sentence =
         item.kind === "task-v2-auto-merge-sample" ||
+        item.kind === "task-v2-already-applied" ||
+        item.kind === "task-v2-merge-queue-notice" ||
         item.kind === "task-v2-merge"
           ? item.title
           : item.kind === "task-running"
@@ -4013,6 +4019,8 @@ function goalHistory(
         unread: item.state === "open" ? [item.id] : [],
         pr:
           item.kind === "task-v2-auto-merge-sample" ||
+          item.kind === "task-v2-already-applied" ||
+          item.kind === "task-v2-merge-queue-notice" ||
           item.kind === "task-v2-merge"
             ? goalPrLink(item)
             : null,
@@ -5738,6 +5746,7 @@ function taskWaitFacts(
     "host-merge": "ホストのマージ待ち",
     "remote-checks": "GitHub のマージ条件を確認中",
     "merge-fence": "同じベースへのマージ結果を確認中",
+    "merge-commit-pending": "GitHub のマージコミットを確認中",
   };
   const date = (at: string) => new Date(at).toLocaleString();
   const event = wait.nextAutomatic;
@@ -6266,6 +6275,8 @@ function taskWorkflowControls(
       investigatorOperatorHolds.has(hold) ||
       [
         "approval-stale",
+        "rebase-empty",
+        "clean-rebase-limit",
         "merge-blocked",
         "merge-unconfirmed",
         "merge-rejected",
