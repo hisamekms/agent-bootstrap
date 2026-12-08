@@ -96,6 +96,8 @@ import {
   v2MergeAuthorization,
   v2MergeTuple,
   v2MergeWait,
+  v2MergeCommitPending,
+  v2AlreadyApplied,
   v2MergePrecheck,
   v2RejectedMergeMethod,
   v2UnresolvedMergeIntents,
@@ -2682,7 +2684,7 @@ export class OrchestratorStore {
   ) {
     return contentDigest({
       humanReviewPaths,
-      repositoryControlPathsVersion: 2,
+      repositoryControlPathsVersion: 3,
       tier: {
         mode: tier.mode,
         ...(tier.mode === "ai-tier" && {
@@ -3015,7 +3017,12 @@ export class OrchestratorStore {
         authorization && !rejectedMethod && !remoteEnforcementUnverified;
       const remoteWait =
         hostAuthorized && !state.holdReason && v2MergeWait(db, state);
-      const mergeReady = approval?.ready === 1 && !state.holdReason;
+      const mergeCommitPending =
+        state.stage !== "done" && state.stage !== "withdrawn"
+          ? v2MergeCommitPending(db, state.taskId, state.prNumber)
+          : undefined;
+      const mergeReady =
+        approval?.ready === 1 && !state.holdReason && !mergeCommitPending;
       const reviewTierEvidence =
         state.stage === "human-review"
           ? this.#v2ReviewTierView(db, state)
@@ -3086,6 +3093,20 @@ export class OrchestratorStore {
         state &&
         (() => {
           const { stage, holdReason, updatedAt } = state;
+          if (mergeCommitPending) {
+            const { at, deadline, number, prUrl } = mergeCommitPending;
+            const url = prUrl ?? this.#v2TaskPullRequestUrl(db, state);
+            return {
+              since: at,
+              lastProgressAt: at,
+              waitingFor: "merge-commit-pending",
+              reason: "merge-commit-pending",
+              deadline: new Date(deadline).toISOString(),
+              nextAutomatic: "merge-queue-check",
+              prNumber: number,
+              ...(url && { prUrl: url }),
+            };
+          }
           if (investigator && !investigator.attachment)
             return {
               since: investigator.at,
@@ -3818,6 +3839,7 @@ export class OrchestratorStore {
   ) {
     const { stage, taskId, revision } = current;
     if (
+      v2AlreadyApplied(db, taskId) ||
       db
         .query(
           `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.operator-action'
@@ -16797,6 +16819,18 @@ ${result.tail}`,
             AND s.revision = json_extract(wait.value, '$.revision')
           JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
           UNION ALL
+          SELECT 'task-v2-already-applied', e.id, e.at, t.goal_id, t.id,
+                 NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL
+          FROM events e JOIN tasks t ON t.id = e.subject_id
+          WHERE e.kind = 'task.stage-changed' AND e.at >= ?2
+            AND json_extract(e.data, '$.to') = 'withdrawn'
+            AND json_extract(e.data, '$.reason') = 'already-applied'
+          UNION ALL
+          SELECT 'task-v2-merge-queue-notice', e.id, e.at, t.goal_id, t.id,
+                 NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL
+          FROM events e JOIN tasks t ON t.id = e.subject_id
+          WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
+          UNION ALL
           SELECT 'task-v2-auto-merge-sample', e.id, e.at, t.goal_id, t.id,
                  NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL
           FROM events e JOIN tasks t ON t.id = e.subject_id
@@ -16850,7 +16884,8 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, CASE WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
+          SELECT history.*, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
+            WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
             WHEN kind = 'execution-over-budget' OR code = 'actor-unavailable' THEN wasResolved
@@ -16880,11 +16915,18 @@ ${result.tail}`,
                rejectedCount, canRetry, rejectedPathsJson,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
-               ) WHEN kind = 'task-v2-auto-merge-sample' THEN (SELECT json_extract(data, '$.number') FROM events WHERE id = ranked.version) END AS prNumber,
+               ) WHEN kind = 'task-v2-already-applied' THEN (
+                 SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
+               ) WHEN kind IN ('task-v2-auto-merge-sample', 'task-v2-merge-queue-notice') THEN (SELECT json_extract(data, '$.number') FROM events WHERE id = ranked.version) END AS prNumber,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT json_extract(value, '$.prUrl') FROM json_each(?5)
                  WHERE json_extract(value, '$.taskId') = ranked.taskId
-               ) WHEN kind = 'task-v2-auto-merge-sample' THEN (SELECT json_extract(data, '$.prUrl') FROM events WHERE id = ranked.version) END AS prUrl,
+               ) WHEN kind = 'task-v2-already-applied' THEN (
+                 SELECT json_extract(data, '$.prUrl') FROM events
+                 WHERE subject_id = ranked.taskId AND kind = 'task.publish-result'
+                   AND json_extract(data, '$.step') = 'close-pr'
+                 ORDER BY rowid DESC LIMIT 1
+               ) WHEN kind IN ('task-v2-auto-merge-sample', 'task-v2-merge-queue-notice') THEN (SELECT json_extract(data, '$.prUrl') FROM events WHERE id = ranked.version) END AS prUrl,
                CASE WHEN kind = 'task-v2-merge' THEN (
                  SELECT json_extract(value, '$.approvalCarriedFrom') FROM json_each(?5)
                  WHERE json_extract(value, '$.taskId') = ranked.taskId

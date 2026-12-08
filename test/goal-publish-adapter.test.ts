@@ -234,6 +234,57 @@ test("GitHub branch deletion check finds open PRs into other bases", async () =>
   );
 });
 
+test("GitHub adapter reconciles the withdrawal comment when the close is retried", async () => {
+  const comment =
+    "This Task was withdrawn because its change is already on main.";
+  let commented = false;
+  let closeAttempts = 0;
+  let commentAttempts = 0;
+  const provider = githubGh(
+    "/checkout",
+    {},
+    async (binary, args, _cwd, _env, body) => {
+      assert.equal(binary, "gh");
+      if (args[0] === "api") {
+        assert.deepEqual(args, [
+          "api",
+          "--paginate",
+          "repos/fixture/project/issues/5/comments?per_page=100",
+          "--jq",
+          `.[] | select(.body == ${JSON.stringify(comment)}) | .id`,
+        ]);
+        return ok(commented ? "123\n" : "");
+      }
+      assert.deepEqual(args.slice(2, 5), [
+        "5",
+        "--repo",
+        "github.com/fixture/project",
+      ]);
+      if (args[1] === "comment") {
+        assert.deepEqual(args.slice(5), ["--body-file", "-"]);
+        assert.equal(body, comment);
+        commentAttempts++;
+        commented = true;
+        return ok();
+      }
+      assert.equal(args[1], "close");
+      assert.equal(commented, true);
+      closeAttempts++;
+      return closeAttempts === 1
+        ? { ok: false, stdout: "", diagnostic: "" }
+        : ok();
+    },
+  );
+  await provider.ensurePullRequestComment!(destination, 5, comment);
+  await assert.rejects(provider.closePullRequest(destination, 5), {
+    code: "publish-close-failed",
+  });
+  await provider.ensurePullRequestComment!(destination, 5, comment);
+  await provider.closePullRequest(destination, 5);
+  assert.equal(commentAttempts, 1);
+  assert.equal(closeAttempts, 2);
+});
+
 test("GitHub adapter uses explicit repo and refs, strips token variables and feeds PR body through stdin", async () => {
   const commands: Parameters<NonNullable<Parameters<typeof githubGh>[2]>>[] =
     [];

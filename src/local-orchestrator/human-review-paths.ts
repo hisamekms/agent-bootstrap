@@ -76,6 +76,9 @@ export function isRepositoryControlPath(path: string) {
     filename === "agents.override.md" ||
     filename === "claude.md" ||
     filename === "gemini.md" ||
+    filename === ".cursorrules" ||
+    parts.includes(".cursor") ||
+    parts.includes(".gemini") ||
     parts.includes(".claude") ||
     parts.includes(".codex")
   );

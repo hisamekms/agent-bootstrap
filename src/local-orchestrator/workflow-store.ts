@@ -331,6 +331,9 @@ type WorkflowEvent =
   | "task.merge-precheck"
   | "task.merge-wait"
   | "task.merge-commit-pending"
+  | "task.merge-queue-notice"
+  | "task.already-applied"
+  | "task.already-applied-invalidated"
   | "task.approval-invalidated"
   | "goal.auto-merge-set"
   | "task.ai-review-passed"
@@ -1905,6 +1908,63 @@ export function v2BaseFenced(
      LIMIT 1`,
     )
     .get(destination.repository, destination.base, base, taskId ?? null);
+}
+
+export const cleanRebasePriorityThreshold = 3;
+
+export function v2CleanRebaseReruns(db: Connection, taskId: string) {
+  return db
+    .query<{ count: number }>(
+      `SELECT count(*) AS count FROM events WHERE subject_id = ?1 AND kind = 'task.base-updated'
+        AND json_extract(data, '$.head') IS NOT NULL AND rowid > coalesce((
+          SELECT max(rowid) FROM events WHERE subject_id = ?1 AND (
+            (kind = 'task.stage-changed' AND json_extract(data, '$.to') = 'implement')
+            OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'resume')
+          )), 0)`,
+    )
+    .get(taskId)!.count;
+}
+
+export function v2AlreadyApplied(db: Connection, taskId: string) {
+  return (
+    db
+      .query<{ onto: string | null }>(
+        `SELECT json_extract(data, '$.onto') AS onto
+       FROM events WHERE subject_id = ?
+         AND (kind IN ('task.already-applied', 'task.already-applied-invalidated')
+           OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'withdraw'))
+       ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(taskId)?.onto ?? null
+  );
+}
+
+export function v2MergeCommitPending(
+  db: Connection,
+  taskId: string,
+  number: number | null,
+) {
+  return db
+    .query<{
+      at: string;
+      deadline: number;
+      number: number;
+      prUrl: string | null;
+    }>(
+      `SELECT at, json_extract(data, '$.deadline') AS deadline,
+         json_extract(data, '$.number') AS number, json_extract(data, '$.prUrl') AS prUrl
+       FROM events
+       WHERE subject_id = ? AND kind = 'task.merge-commit-pending'
+         AND (?2 IS NULL OR json_extract(data, '$.number') = ?2)
+         AND NOT EXISTS (
+           SELECT 1 FROM events r WHERE r.subject_id = events.subject_id
+             AND r.kind = 'task.publish-result' AND r.rowid > events.rowid
+             AND json_extract(r.data, '$.step') = 'observe-merge'
+             AND json_extract(r.data, '$.number') = json_extract(events.data, '$.number')
+         )
+       ORDER BY rowid LIMIT 1`,
+    )
+    .get(taskId, number);
 }
 
 export function v2MergeWait(db: Connection, state: V2Task, activeOnly = true) {

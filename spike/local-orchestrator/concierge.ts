@@ -1,3 +1,4 @@
+import { DEFAULT_TASK_RECOVERY_BUDGET } from "../../src/local-orchestrator/stop-reasons.ts";
 import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
 import { readInvocationTrace } from "../../src/task-trace.ts";
 import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
@@ -849,6 +850,14 @@ async function launchConcierge(
       git: taskPublishGit(directory, repoRoot),
       ...(effective.config.publish && { config: effective.config.publish }),
       ...(effective.config.commits && { commits: effective.config.commits }),
+      recoveryBudget: {
+        maxAttempts:
+          effective.config.recovery?.maxAttempts ??
+          DEFAULT_TASK_RECOVERY_BUDGET.maxAttempts,
+        maxElapsedMs:
+          effective.config.recovery?.maxElapsedMs ??
+          DEFAULT_TASK_RECOVERY_BUDGET.maxElapsedMs,
+      },
       ...(effective.config.recovery?.deadlineMs !== undefined && {
         recoveryDeadlineMs: effective.config.recovery.deadlineMs,
       }),

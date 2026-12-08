@@ -604,10 +604,6 @@ export class Conductor {
       lastStageReason === "interrupted"
         ? this.#lastStageReason(task.id, { skipInterruptedRetry: true })
         : lastStageReason;
-    const recovering =
-      recoveryReason === "check-retry" ||
-      recoveryReason === "recovery-resumed" ||
-      recoveryReason === "investigator-stage-retry";
     if (state.stage === "check" && state.candidateCommit) {
       // A recorded boundary failure takes precedence over new approval or
       // configuration handling after an interrupted Check batch.
@@ -784,6 +780,12 @@ export class Conductor {
     );
     const rebasedCandidate =
       rebase?.head != null && rebase.head === state.candidateCommit;
+    const recovering =
+      recoveryReason === "check-retry" ||
+      recoveryReason === "recovery-resumed" ||
+      recoveryReason === "investigator-stage-retry" ||
+      (rebasedCandidate &&
+        (state.stage === "check" || state.stage === "ai-review"));
     const resumingPinnedStage =
       (state.stage === "check" || state.stage === "ai-review") &&
       [

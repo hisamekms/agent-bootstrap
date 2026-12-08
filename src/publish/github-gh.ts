@@ -959,6 +959,37 @@ export function githubGh(
         throw new PublishError("publish-merge-blocked");
       throw new PublishError("publish-merge-failed");
     },
+    async ensurePullRequestComment(destination, number, comment) {
+      // The comment and close are separate remote effects. Reconcile the
+      // comment first so a successful comment survives a failed close.
+      const matches = output(
+        await gh([
+          "api",
+          "--paginate",
+          `repos/${destination.repository}/issues/${number}/comments?per_page=100`,
+          "--jq",
+          `.[] | select(.body == ${JSON.stringify(comment)}) | .id`,
+        ]),
+        "publish-close-failed",
+      ).trim();
+      if (matches && !matches.split("\n").every((id) => /^[0-9]+$/.test(id)))
+        throw new PublishError("publish-close-failed");
+      if (!matches)
+        output(
+          await gh(
+            [
+              "pr",
+              "comment",
+              String(number),
+              ...repo(destination),
+              "--body-file",
+              "-",
+            ],
+            comment,
+          ),
+          "publish-close-failed",
+        );
+    },
     async closePullRequest(destination, number) {
       output(
         await gh(["pr", "close", String(number), ...repo(destination)]),

@@ -30,6 +30,8 @@ type Kind =
   | "task-v2-review"
   | "task-v2-merge"
   | "task-v2-auto-merge-sample"
+  | "task-v2-already-applied"
+  | "task-v2-merge-queue-notice"
   | "goal-v2-held"
   | "execution-over-budget"
   | "pr-merge"
@@ -134,7 +136,9 @@ export function conciergeInbox(source: InboxSource) {
     if (
       kind === "task-v2-review" ||
       kind === "task-v2-merge" ||
-      kind === "task-v2-auto-merge-sample"
+      kind === "task-v2-auto-merge-sample" ||
+      kind === "task-v2-already-applied" ||
+      kind === "task-v2-merge-queue-notice"
     )
       return {
         ...item,
@@ -209,7 +213,10 @@ export function projectInbox(
     const task = taskRef ?? taskId?.slice(0, 8);
     const taskReview = kind === "task-v2-review";
     const taskMerge =
-      kind === "task-v2-merge" || kind === "task-v2-auto-merge-sample";
+      kind === "task-v2-merge" ||
+      kind === "task-v2-auto-merge-sample" ||
+      kind === "task-v2-already-applied" ||
+      kind === "task-v2-merge-queue-notice";
     let title: string;
     let next: string;
     let needsWorkplace = false;
@@ -274,6 +281,18 @@ export function projectInbox(
       case "task-v2-review":
         title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
         next = `CLI で \`agent-bootstrap task-review ${shellWord(task ?? "")} approve --merge squash\`、承認のみは \`agent-bootstrap task-review ${shellWord(task ?? "")} approve\`、修正依頼は \`agent-bootstrap task-review ${shellWord(task ?? "")} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
+        break;
+      case "task-v2-already-applied":
+        weight = "info";
+        title = `Task ${task} は変更が main にあるため取り下げました`;
+        next = row.prNumber
+          ? "PR を開いて取り下げの理由を確認できます。"
+          : "Goal で進捗を確認できます。";
+        break;
+      case "task-v2-merge-queue-notice":
+        weight = "info";
+        title = `Task ${task} は連続 3 回の rebase によりマージキューで優先されます`;
+        next = "ホストが新しい先頭で検査を通し直します。";
         break;
       case "task-v2-auto-merge-sample":
         weight = "info";

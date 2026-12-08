@@ -215,6 +215,11 @@ export interface PublishProvider {
     method: MergeMethod,
     expectedHead: string,
   ): Promise<void>;
+  ensurePullRequestComment?(
+    destination: PublishDestination,
+    number: number,
+    comment: string,
+  ): Promise<void>;
   closePullRequest(
     destination: PublishDestination,
     number: number,

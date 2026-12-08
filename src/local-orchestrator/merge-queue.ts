@@ -37,7 +37,11 @@ export type MergeQueueResult =
       readonly ontoMain: string;
     }
   | { readonly result: "empty" }
-  | { readonly result: "already-applied"; readonly ontoMain: string };
+  | {
+      readonly result: "already-applied";
+      readonly ontoMain: string;
+      readonly patchIdBefore: string;
+    };
 
 const queueGitTimeout = 120_000;
 const conflictFileLimit = 1024;
@@ -270,7 +274,7 @@ export async function prepareMergeQueueCandidate({
       // Already on top of ontoMain: keep the candidate rather than rewrite it.
       const ontoTree = (await git(["rev-parse", `${ontoMain}^{tree}`])).stdout;
       if (ontoTree.equals(candidateTree))
-        return { result: "already-applied", ontoMain };
+        return { result: "already-applied", ontoMain, patchIdBefore };
       const patchIdAfter =
         ontoMain === baseMain
           ? patchIdBefore
@@ -315,7 +319,8 @@ export async function prepareMergeQueueCandidate({
     const ontoTree = (await git(["rev-parse", `${ontoMain}^{tree}`])).stdout
       .toString()
       .trim();
-    if (merge.tree === ontoTree) return { result: "already-applied", ontoMain };
+    if (merge.tree === ontoTree)
+      return { result: "already-applied", ontoMain, patchIdBefore };
     const rebasedCommit = (
       await git(["commit-tree", merge.tree, "-p", ontoMain, "-F", "-"], {
         input: messageBytes,

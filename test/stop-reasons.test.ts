@@ -53,6 +53,7 @@ const cases: readonly [StopInput, string][] = [
     "recoverable",
   ],
   [{ code: "task-budget" }, "budget-exhausted"],
+  [{ code: "already-applied" }, "human-only"],
   [{ code: "replan-limit" }, "budget-exhausted"],
 ];
 
