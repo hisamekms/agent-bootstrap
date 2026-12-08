@@ -26,6 +26,7 @@ import { CONCIERGE_SCREEN_VERSION } from "../outbound-screen.ts";
 import type { SandboxProfile } from "../sandbox-profiles.ts";
 import { conciergeCommand } from "./concierge-command.ts";
 import type { TranscriptModels } from "./concierge-secret-test.ts";
+import { isModelName, MAX_RECORDED_MODELS } from "./model-names.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
 import {
   RESEARCH_MCP_BASE_URL,
@@ -291,7 +292,7 @@ export function hasConciergeSecretTestPass(
         stateDirectory,
         "secret-tests",
         conciergeSecretTestNext,
-        4096,
+        8192,
       );
     // Older Concierge records use the same fingerprint in the file body.
     const record = read(containment) ?? read();
@@ -302,8 +303,7 @@ export function hasConciergeSecretTestPass(
       (Object.keys(record).length === 5 ||
         (Object.keys(record).length === 6 &&
           "models" in record &&
-          typeof record.models === "object" &&
-          record.models !== null)) &&
+          isRecordedModels(record.models))) &&
       "schema" in record &&
       record.schema === 2 &&
       "actor" in record &&
@@ -318,6 +318,36 @@ export function hasConciergeSecretTestPass(
   } catch {
     return false;
   }
+}
+
+const isStringArray = (value: unknown, max: number): value is string[] =>
+  Array.isArray(value) &&
+  value.length <= max &&
+  value.every((item) => isModelName(item));
+
+/** The exact `models` shape that `recordConciergeSecretTestPass` writes. */
+function isRecordedModels(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const models = value as Record<string, unknown>;
+  const keys = Object.keys(models).sort();
+  return (
+    JSON.stringify(keys) ===
+      JSON.stringify(["fallbacks", "requested", "used"]) &&
+    isModelName(models.requested) &&
+    isStringArray(models.used, MAX_RECORDED_MODELS) &&
+    Array.isArray(models.fallbacks) &&
+    models.fallbacks.length <= MAX_RECORDED_MODELS &&
+    models.fallbacks.every(
+      (entry: unknown) =>
+        !!entry &&
+        typeof entry === "object" &&
+        !Array.isArray(entry) &&
+        JSON.stringify(Object.keys(entry).sort()) ===
+          JSON.stringify(["from", "to"]) &&
+        isModelName((entry as { from: unknown }).from) &&
+        isModelName((entry as { to: unknown }).to),
+    )
+  );
 }
 
 export function recordConciergeSecretTestPass(
