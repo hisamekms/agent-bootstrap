@@ -61,6 +61,7 @@ import {
   type InboxItem,
   type InboxRow,
   type InboxSource,
+  type InboxTaskMerge,
 } from "./inbox.ts";
 import type { EffectivePolicy, RuleGate } from "./delegation.ts";
 import { GATES, goalBranch, type Policy } from "./model.ts";
@@ -518,27 +519,47 @@ export function operatorStatus(store: OrchestratorStore) {
   };
 }
 
-export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
+export function projectOperatorInbox(
+  source: InboxSource,
+  options: Omit<
+    NonNullable<Parameters<typeof projectInbox>[1]>,
+    "taskMerges"
+  > = {},
+) {
+  const taskMerges = new Map<string, InboxTaskMerge | null>();
+  return operatorInbox(
+    source.store,
+    projectInbox(source, { ...options, taskMerges }),
+    taskMerges,
+  );
+}
+
+export function operatorInbox(
+  store: OrchestratorStore,
+  items: InboxItem[],
+  taskMerges?: ReadonlyMap<string, InboxTaskMerge | null>,
+) {
   return items.map((item) => {
     if (
       item.kind === "task-v2-merge" &&
       item.state !== "resolved" &&
       item.subject.taskId
     ) {
-      const workflow = store.v2TaskOperatorView(item.subject.taskId, {
-        includeMergeReview: false,
-      });
-      if (
-        workflow?.merge?.actions &&
-        item.id === `task-v2-merge:${workflow.taskId}:${workflow.revision}`
-      )
-        return {
-          ...item,
-          taskMerge: {
+      let taskMerge = taskMerges?.get(item.id);
+      if (taskMerge === undefined) {
+        const workflow = store.v2TaskOperatorView(item.subject.taskId, {
+          includeMergeReview: false,
+        });
+        if (
+          workflow?.merge?.actions &&
+          item.id === `task-v2-merge:${workflow.taskId}:${workflow.revision}`
+        )
+          taskMerge = {
             revision: workflow.revision,
             actions: workflow.merge.actions,
-          },
-        };
+          };
+      }
+      if (taskMerge) return { ...item, taskMerge };
     }
     if (item.kind === "pr-merge" || item.kind === "pr-auto-merge") {
       const goal = item.subject.goalId && store.getGoal(item.subject.goalId);
@@ -1218,7 +1239,7 @@ export function operatorActivity(source: InboxSource, now = Date.now()) {
   const queued = rows.filter(({ status }) => status !== "running");
   const yourTurn = countYourTurn(
     goalList(source.store, undefined, now, byGoal),
-    operatorInbox(source.store, projectInbox(source)),
+    projectOperatorInbox(source),
     operatorProblems(source.store),
   );
   return { running, queued, queuedCount: queued.length, yourTurn };

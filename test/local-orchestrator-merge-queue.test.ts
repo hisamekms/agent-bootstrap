@@ -93,6 +93,56 @@ function fixture(t: TestContext) {
   };
 }
 
+test("local probe reports only no-op candidates and writes no commit or ref", async (t) => {
+  const f = fixture(t);
+  f.write("task", "base\n");
+  const base = f.commit("base");
+  f.git("switch", "-c", "task");
+  f.write("task", "candidate\n");
+  const candidate = f.commit("candidate");
+  f.git("switch", "main");
+  f.write("other", "upstream\n");
+  const clean = f.commit("upstream");
+  f.write("task", "conflict\n");
+  const conflict = f.commit("conflicting upstream");
+  f.write("task", "candidate\n");
+  const applied = f.commit("already applied upstream");
+
+  const probe = (head: string, ontoMain: string) =>
+    prepareMergeQueueCandidate(
+      {
+        repository: f.repository,
+        stagingRoot: f.stagingRoot,
+        baseMain: base,
+        candidate: head,
+        ontoMain,
+        commitMessage: message,
+      },
+      true,
+    );
+  const commits = () =>
+    f
+      .git("cat-file", "--batch-all-objects", "--batch-check")
+      .split("\n")
+      .filter((entry) => entry.includes(" commit "))
+      .sort();
+  const before = { refs: f.refs(), commits: commits() };
+
+  assert.partialDeepStrictEqual(await probe(candidate, applied), {
+    result: "already-applied",
+    ontoMain: applied,
+  });
+  assert.deepEqual(await probe(base, clean), { result: "empty" });
+  assert.equal(await probe(candidate, base), undefined);
+  assert.equal(await probe(candidate, clean), undefined);
+  assert.equal(await probe(candidate, conflict), undefined);
+  await assert.rejects(probe(candidate, "f".repeat(40)), {
+    code: "git-failed",
+  });
+  assert.deepEqual({ refs: f.refs(), commits: commits() }, before);
+  assert.deepEqual(readdirSync(f.stagingRoot), []);
+});
+
 test("rebases a multi-commit Task with the same patch ID and keeps refs and a dirty checkout intact", async (t) => {
   const f = fixture(t);
   f.write("task", "base\n");

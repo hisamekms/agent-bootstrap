@@ -101,6 +101,11 @@ export interface InboxSource {
   secretTests?: () => readonly SecretTestFact[];
 }
 
+export interface InboxTaskMerge {
+  revision: number;
+  actions: { squash?: true; merge?: true };
+}
+
 /** The Concierge receives host summaries without operator-only diagnostics. */
 export function conciergeInbox(source: InboxSource) {
   let availableOverlapBytes = inboxOverlapBytes;
@@ -187,7 +192,17 @@ export function conciergeInbox(source: InboxSource) {
 
 export function projectInbox(
   { store, target, secretTests }: InboxSource,
-  { includeResolved = false, now = Date.now(), limit = inboxLimit } = {},
+  {
+    includeResolved = false,
+    now = Date.now(),
+    limit = inboxLimit,
+    taskMerges,
+  }: {
+    includeResolved?: boolean;
+    now?: number;
+    limit?: number;
+    taskMerges?: Map<string, InboxTaskMerge | null>;
+  } = {},
 ): InboxItem[] {
   const command = `agent-bootstrap --target ${shellWord(target)}`;
   const workplace = `agent-bootstrap workplace --target ${shellWord(target)}`;
@@ -196,6 +211,7 @@ export function projectInbox(
     new Date(now - week).toISOString(),
     false,
     limit,
+    taskMerges,
   );
   const items = rows.map((row): InboxItem => {
     const {

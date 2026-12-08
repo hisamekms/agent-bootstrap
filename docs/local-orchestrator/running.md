@@ -1193,9 +1193,11 @@ human review again.
 
 When a clean rebase from the merge queue requires another Check run, the host
 charges one `clean-rebase-rerun` attempt to the Task recovery budget. Time
-spent running Check and AI review for that rerun also uses the budget. Before
-refreshing the base for a potential merge-queue rerun, the host holds the Task
-as `task-budget` if its budget is exhausted. Clean rebases from human review
+spent running Check and AI review for that rerun also uses the budget. Before a
+potential rerun with an exhausted budget, the host probes using local Git
+objects. If the probe confirms that the candidate is empty or already applied,
+the host withdraws it without refreshing the remote base. Otherwise the Task
+holds as `task-budget`. Clean rebases from human review
 use the normal Check and AI review path outside this rerun budget and streak.
 The third consecutive merge-queue rerun adds an informational inbox item
 with the PR link when available. Tasks with at least three consecutive
@@ -1213,7 +1215,18 @@ comment identify the reason and the inbox links to the PR when one exists.
 The host checks main before closing an open PR. If main moves and cancels a
 withdrawal after the host commented, the host posts one correction. A
 provider without PR comment support holds as `publish-comment-unsupported`
-before the host authorizes a PR close.
+before the host authorizes a PR close. GitHub matches withdrawal and correction
+comments by body and the authenticated `gh` user's login. Use a user token.
+GitHub App installation tokens and bot identities fail closed with
+`publish-close-failed`.
+
+After the host closes a withdrawn Task's PR, it deletes the Task's `ab/`
+head branch under a lease against the last confirmed push. The PR must still
+be closed, and the branch must have no open PRs. PRs a human closed keep their
+branches. Cleanup backs off, stops after ten transient failures, and never
+holds the Task. Cleanup needs audit evidence that the host itself closed the
+PR. Withdrawals recorded before this cleanup existed lack that evidence and
+keep their branches.
 
 The Planner sees the withdrawal reason in the Task list. If a human lands
 the change directly on main and this was the Goal's only Task, the Planner

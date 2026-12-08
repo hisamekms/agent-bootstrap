@@ -43,6 +43,11 @@ export type MergeQueueResult =
       readonly patchIdBefore: string;
     };
 
+export type AlreadyAppliedResult = Extract<
+  MergeQueueResult,
+  { result: "empty" | "already-applied" }
+>;
+
 const queueGitTimeout = 120_000;
 const conflictFileLimit = 1024;
 const conflictByteLimit = 256 * 1024;
@@ -159,16 +164,28 @@ export async function mergeQueuePatchId(
  * head SHA, and approvals bound to it, stay valid. Otherwise the rewrite is
  * deterministic for the same inputs only if the caller passes the same
  * commit message (author and committer dates are fixed).
+ * A probe reports only empty or already-applied outcomes and skips creating
+ * a rebased commit.
  */
-export async function prepareMergeQueueCandidate({
-  repository,
-  candidate,
-  baseMain,
-  ontoMain,
-  commitMessage: message,
-  gitBinary = "/usr/bin/git",
-  stagingRoot = tmpdir(),
-}: MergeQueueInput): Promise<MergeQueueResult> {
+export function prepareMergeQueueCandidate(
+  input: MergeQueueInput,
+): Promise<MergeQueueResult>;
+export function prepareMergeQueueCandidate(
+  input: MergeQueueInput,
+  probeOnly: true,
+): Promise<AlreadyAppliedResult | undefined>;
+export async function prepareMergeQueueCandidate(
+  {
+    repository,
+    candidate,
+    baseMain,
+    ontoMain,
+    commitMessage: message,
+    gitBinary = "/usr/bin/git",
+    stagingRoot = tmpdir(),
+  }: MergeQueueInput,
+  probeOnly = false,
+): Promise<MergeQueueResult | undefined> {
   const commits = [baseMain, candidate, ontoMain];
   if (commits.some((commit) => !objectId.test(commit)))
     throw new GitIntegrationError("invalid-object");
@@ -238,7 +255,8 @@ export async function prepareMergeQueueCandidate({
       args: readonly string[],
       options?: Partial<Parameters<typeof runLocalGit>[2]>,
     ) => runLocalGit(gitBinary, args, { ...gitOptions, ...options });
-    for (const commit of commits) {
+    // This repository has no remotes, and local Git disables lazy fetching.
+    for (const commit of [ontoMain, baseMain, candidate]) {
       const type = (await git(["cat-file", "-t", commit])).stdout
         .toString()
         .trim();
@@ -275,6 +293,7 @@ export async function prepareMergeQueueCandidate({
       const ontoTree = (await git(["rev-parse", `${ontoMain}^{tree}`])).stdout;
       if (ontoTree.equals(candidateTree))
         return { result: "already-applied", ontoMain, patchIdBefore };
+      if (probeOnly) return;
       const patchIdAfter =
         ontoMain === baseMain
           ? patchIdBefore
@@ -288,8 +307,8 @@ export async function prepareMergeQueueCandidate({
         sameIdentity: patchIdBefore === patchIdAfter,
       };
     }
-    const ref = "refs/heads/candidate";
-    await git(["update-ref", ref, candidate]);
+    const ref = probeOnly ? candidate : "refs/heads/candidate";
+    if (!probeOnly) await git(["update-ref", ref, candidate]);
     const { output: merge, exitCode } = await streamLocalGit(
       gitBinary,
       [
@@ -307,12 +326,14 @@ export async function prepareMergeQueueCandidate({
       readMergeTree,
     );
     if (exitCode === 1)
-      return {
-        result: "conflict",
-        files: merge.files,
-        truncated: merge.truncated,
-        ontoMain,
-      };
+      return probeOnly
+        ? undefined
+        : {
+            result: "conflict",
+            files: merge.files,
+            truncated: merge.truncated,
+            ontoMain,
+          };
     if (merge.files.length || merge.truncated)
       throw new GitIntegrationError("git-failed");
 
@@ -321,6 +342,7 @@ export async function prepareMergeQueueCandidate({
       .trim();
     if (merge.tree === ontoTree)
       return { result: "already-applied", ontoMain, patchIdBefore };
+    if (probeOnly) return;
     const rebasedCommit = (
       await git(["commit-tree", merge.tree, "-p", ontoMain, "-F", "-"], {
         input: messageBytes,

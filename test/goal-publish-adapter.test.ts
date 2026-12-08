@@ -234,26 +234,38 @@ test("GitHub branch deletion check finds open PRs into other bases", async () =>
   );
 });
 
-test("GitHub adapter reconciles the withdrawal comment when the close is retried", async () => {
+test("GitHub adapter ignores a foreign withdrawal comment and caches the author across close retries", async () => {
   const comment =
     "This Task was withdrawn because its change is already on main.";
   let commented = false;
   let closeAttempts = 0;
   let commentAttempts = 0;
+  let loginLookups = 0;
+  const comments = [{ body: comment, login: "someone-else", id: "122" }];
   const provider = githubGh(
     "/checkout",
     {},
     async (binary, args, _cwd, _env, body) => {
       assert.equal(binary, "gh");
+      if (args[1] === "user") {
+        assert.deepEqual(args, ["api", "user", "--jq", ".login"]);
+        loginLookups++;
+        return ok("fixture-user\n");
+      }
       if (args[0] === "api") {
         assert.deepEqual(args, [
           "api",
           "--paginate",
           "repos/fixture/project/issues/5/comments?per_page=100",
           "--jq",
-          `.[] | select(.body == ${JSON.stringify(comment)}) | .id`,
+          `.[] | select(.body == ${JSON.stringify(comment)} and .user.login == "fixture-user") | .id`,
         ]);
-        return ok(commented ? "123\n" : "");
+        return ok(
+          comments
+            .filter(({ login }) => login === "fixture-user")
+            .map(({ id }) => id)
+            .join("\n"),
+        );
       }
       assert.deepEqual(args.slice(2, 5), [
         "5",
@@ -265,6 +277,7 @@ test("GitHub adapter reconciles the withdrawal comment when the close is retried
         assert.equal(body, comment);
         commentAttempts++;
         commented = true;
+        comments.push({ body: comment, login: "fixture-user", id: "123" });
         return ok();
       }
       assert.equal(args[1], "close");
@@ -283,25 +296,55 @@ test("GitHub adapter reconciles the withdrawal comment when the close is retried
   await provider.closePullRequest(destination, 5);
   assert.equal(commentAttempts, 1);
   assert.equal(closeAttempts, 2);
+  assert.equal(loginLookups, 1);
 });
 
 for (const [condition, result] of [
-  ["gh api fails", failed("", "unavailable")],
-  ["gh api returns a non-numeric comment ID", ok("invalid\n")],
+  ["gh api user fails", failed("", "unavailable")],
+  ["gh api user returns an empty login", ok("\n")],
+  ["gh api user returns an invalid login", ok("invalid/login\n")],
 ] as const) {
-  test(`GitHub adapter fails closed without posting when ${condition}`, async () => {
-    const commands: string[] = [];
+  test(`GitHub adapter fails closed and retries lookup when ${condition}`, async () => {
+    const commands: string[][] = [];
+    let lookedUp = false;
     const provider = githubGh("/checkout", {}, async (_, args) => {
-      commands.push(args[0]!);
+      commands.push([...args]);
+      if (args[1] !== "user") return ok();
+      if (lookedUp) return ok("fixture-user\n");
+      lookedUp = true;
       return result;
     });
     await assert.rejects(
       provider.ensurePullRequestComment!(destination, 5, "Withdrawal comment."),
       { code: "publish-close-failed" },
     );
-    assert.deepEqual(commands, ["api"]);
+    const lookup = ["api", "user", "--jq", ".login"];
+    assert.deepEqual(commands, [lookup]);
+    await provider.ensurePullRequestComment!(
+      destination,
+      5,
+      "Withdrawal comment.",
+    );
+    assert.deepEqual(commands[1], lookup);
+    assert.deepEqual(
+      commands.map((args) => args[0]),
+      ["api", "api", "api", "pr"],
+    );
   });
 }
+
+test("GitHub adapter fails closed without posting on a non-numeric comment ID", async () => {
+  const commands: string[] = [];
+  const provider = githubGh("/checkout", {}, async (_, args) => {
+    commands.push(args[0]!);
+    return args[1] === "user" ? ok("fixture-user\n") : ok("invalid\n");
+  });
+  await assert.rejects(
+    provider.ensurePullRequestComment!(destination, 5, "Withdrawal comment."),
+    { code: "publish-close-failed" },
+  );
+  assert.deepEqual(commands, ["api", "api"]);
+});
 
 test("GitHub adapter reconciles each withdrawal and correction in order, including legacy bodies", async () => {
   const original = "Withdrawal comment.";
@@ -310,12 +353,14 @@ test("GitHub adapter reconciles each withdrawal and correction in order, includi
   const comments: string[] = [];
   let posts = 0;
   const provider = githubGh("/checkout", {}, async (_, args, __, ___, body) => {
+    if (args[1] === "user") return ok("fixture-user\n");
     if (args[0] === "api") {
       const match = args.at(-1)!;
       return ok(
         comments
           .flatMap((comment, index) =>
-            match === `.[] | select(.body == ${JSON.stringify(comment)}) | .id`
+            match ===
+            `.[] | select(.body == ${JSON.stringify(comment)} and .user.login == ${JSON.stringify(index === 0 ? "someone-else" : "fixture-user")}) | .id`
               ? [String(index + 123)]
               : [],
           )
@@ -338,6 +383,7 @@ test("GitHub adapter reconciles each withdrawal and correction in order, includi
       supersedes: [followUp],
       equivalentBody: legacy,
     });
+  comments.push(legacy); // A foreign legacy comment cannot trigger correction.
   await correct();
   assert.equal(posts, 0);
   comments.push(legacy);
@@ -350,7 +396,7 @@ test("GitHub adapter reconciles each withdrawal and correction in order, includi
   await withdraw();
   await correct();
   await correct();
-  assert.deepEqual(comments, [legacy, followUp, original, followUp]);
+  assert.deepEqual(comments, [legacy, legacy, followUp, original, followUp]);
   assert.equal(posts, 3);
 });
 

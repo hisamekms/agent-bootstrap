@@ -69,7 +69,6 @@ import {
   changedInboxIds,
   inboxLimit,
   inboxSnapshot,
-  projectInbox,
   type InboxSource,
 } from "./inbox.ts";
 import {
@@ -92,7 +91,8 @@ import {
   operatorActivityRevision,
   operatorGoal,
   operatorGoalList,
-  operatorInbox,
+  type operatorInbox,
+  projectOperatorInbox,
   operatorProposal,
   operatorStatus,
   operatorTaskList,
@@ -1840,7 +1840,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   const activityRevision = () =>
     `${operatorActivityRevision(options)}:${JSON.stringify(options.conciergeLifecycle?.() ?? null)}`;
   const project = (includeResolved = false) =>
-    operatorInbox(store, projectInbox(options, { includeResolved }));
+    projectOperatorInbox(options, { includeResolved });
 
   // CLI merge authorization is written by a separate process.
   let mergeWatchCursor = options.taskPublisher

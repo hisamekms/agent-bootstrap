@@ -42,6 +42,18 @@ or `agent-bootstrap help --json` for help topics and machine-readable command
 contracts. Read [Getting started](docs/getting-started.md) for the setup,
 Goal and Task, audit, and performance workflows.
 
+With workflow v2, the host probes locally before a potential merge-queue rerun
+with an exhausted recovery budget. Empty or already-applied candidates can still be withdrawn without
+refreshing the remote base. Other candidates hold as `task-budget`. After the
+host closes a withdrawn Task's PR, it deletes the unused `ab/` head branch under
+a lease against the last confirmed push. PRs a human closed keep their branches.
+Cleanup retries are bounded and never hold the Task. Withdrawals recorded
+before this cleanup existed lack host-close evidence and keep their branches.
+
+GitHub withdrawal and correction comments are matched against the authenticated
+`gh` user's login. Use a user token. GitHub App installation tokens and bot
+identities fail closed with `publish-close-failed`.
+
 ## Reference
 
 - [Concierge and operator commands](docs/local-orchestrator/running.md)

@@ -334,6 +334,10 @@ function reserveVmJob(
     }
     admission.exec("COMMIT");
     admitted = true;
+    // The leases are bun:sqlite connections, and bun:sqlite closes a
+    // connection once it is garbage collected. Callers must keep this release
+    // function reachable for the whole job: dropping it frees the slot's OS
+    // lock as if the job had crashed.
     return () => {
       for (const lock of leases.values()) lock.close();
       leases.clear();
@@ -364,6 +368,11 @@ export function tryLockVmJob(env: NodeJS.ProcessEnv): (() => void) | undefined {
 /**
  * Keep an exclusive turn between attempts. Polling callers own cancellation
  * as soon as the request goes away; one-shot callers use tryStartVmJob.
+ *
+ * The turn is held by a bun:sqlite connection, and bun:sqlite closes a
+ * connection once it is garbage collected. Callers must keep the waiter (and
+ * any release it returns) reachable while they still want the turn;
+ * an unreachable waiter gives up its turn as if its process had crashed.
  */
 export function createExclusiveVmJobWaiter(
   env: NodeJS.ProcessEnv,
