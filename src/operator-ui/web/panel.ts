@@ -6049,6 +6049,46 @@ function taskReviewControls(
   );
 }
 
+function taskReviseControls(
+  id: string,
+  revision: number,
+  channel: OperatorRequest,
+  refresh: () => void,
+) {
+  const note = document.createElement("textarea");
+  note.rows = 3;
+  const label = textElement("label", "修正指示", "stack");
+  label.append(note);
+  const feedback = textElement("p", "", "meta");
+  feedback.setAttribute("role", "status");
+  const submit = action("修正を依頼", `task-revise:${id}`, () => {
+    if (!note.value.trim() || Array.from(note.value).length > retryNoteLimit) {
+      feedback.textContent = `修正指示を ${retryNoteLimit} 文字以内で入力してください。`;
+      note.focus();
+      return;
+    }
+    feedback.textContent = "";
+    submit.disabled = true;
+    void channel
+      .request("task.review", {
+        id,
+        revision,
+        action: "revise",
+        note: note.value,
+      })
+      .then(refresh, (error: unknown) => {
+        feedback.textContent =
+          error instanceof Error ? error.message : "操作に失敗しました";
+        submit.disabled = false;
+      });
+  });
+  return detailFold("修正を依頼", `task-revise-form:${id}`, [
+    label,
+    submit,
+    feedback,
+  ]);
+}
+
 function taskWorkflowControls(
   task: TaskDetail,
   channel: OperatorRequest,
@@ -6130,11 +6170,14 @@ function taskWorkflowControls(
         "project-human-only": "プロジェクト設定",
         "goal-auto-merge-off": "Goal の自動マージがオフ",
         "human-review-paths": "人の確認が必要なパス",
+        "repository-control-paths":
+          "リポジトリの制御またはエージェントの指示ファイル",
         "protected-paths": "検査の保護パスまたは採点入力",
         "check-approval": "今回の検査に人の承認あり",
         "size-limit": "変更量の上限を超過",
         "diff-unavailable": "差分を確認できない",
         "rule-approval-void": "Goal の自動マージ設定が変更された",
+        "human-approval-not-carried": "rebase 後に人の承認を引き継げなかった",
         "ai-review-unavailable": "AI レビューの記録を確認できない",
         "check-evidence-unavailable":
           "現在の設定に対応する検査結果を確認できない",
@@ -6178,12 +6221,7 @@ function taskWorkflowControls(
             ]
           : []),
         ...(workflow.canRevise
-          ? [
-              textElement(
-                "code",
-                `agent-bootstrap task-review ${task.ref} revise --note-file <path>`,
-              ),
-            ]
+          ? [taskReviseControls(task.id, workflow.revision, channel, refresh)]
           : []),
         ...(controls ? [controls] : []),
       ];

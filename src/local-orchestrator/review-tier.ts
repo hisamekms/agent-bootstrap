@@ -37,6 +37,7 @@ export async function reviewDiff(
       "--numstat",
       "-z",
       "--no-relative",
+      // Treat renames as a deletion and an addition so both paths are checked.
       "--no-renames",
       "--no-ext-diff",
       "--no-textconv",

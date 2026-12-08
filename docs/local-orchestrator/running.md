@@ -1065,9 +1065,10 @@ unchanged and confirm the base is current before merging on GitHub. To
 request changes from the review stage, use
 `agent-bootstrap task-review <ref> revise --note-file <path>`.
 
-If main moves, the host rebases the candidate and repeats Check. It repeats
-both reviews after a human approval. A rule approval can carry over under
-the conditions below. A change to Check or review evidence also invalidates approval
+If main moves, the host rebases the candidate and repeats Check. For a
+human-approved Task, it also repeats AI review and can carry the human
+approval to an identical patch under the conditions below. A change to
+Check or review evidence also invalidates approval
 and restarts the relevant stage. A host-authorized Task shows `host-merge`
 or `remote-checks` with a deadline while GitHub blocks it. A sibling awaiting
 the outcome of another merge on the same base shows `merge-fence` with a
@@ -1128,6 +1129,15 @@ additions plus deletions from Git. Omitted limits are unlimited. A line
 limit routes binary changes to human review because their line count is
 unavailable. Changes outside the predicted footprint are recorded.
 Workplace shows the tier and the reasons on the Task.
+The `repository-control-paths` reason always requires human review for
+`.github/**` (including workflows, CODEOWNERS, Dependabot and actions),
+`.gitmodules` and `.gitattributes` at any depth, and `AGENTS.md` and
+`CLAUDE.md` at any depth. Both sides of a rename are checked. Other reasons
+include `ai-review-unavailable` for missing AI review evidence,
+`check-evidence-unavailable` for missing evidence under the current Check
+configuration, `rule-approval-void` for a voided rule approval, and
+`human-approval-not-carried` if a human-approved Task needs another review
+after rebasing even though it qualifies for the AI tier.
 
 Automatic merges require GitHub's **Require branches to be up to date before
 merging** rule. With base enforcement absent or unverified, the host reports
@@ -1136,22 +1146,47 @@ explicit operator authorization can proceed, and the host records the
 enforcement status. The host records sampling for every observed rule-approved
 merge. `sampleRate` accepts 0 to 1 and defaults to 0. Sampled merges appear
 as informational inbox items with a PR link.
+Strict detection does not account for ruleset bypass actors or classic
+branch protection with `enforce_admins: false`. Admin or bypass tokens
+weaken the guarantee.
 
-If the Goal switch changes while a rule-approved Task is queued for merge,
-the host voids the rule approval and returns the Task to human review. A
+After an operator sets the Goal switch, if the host finds the queued
+rule-approved Task's PR still open, it voids the rule approval and returns the
+Task to human review. Setting the same method again also voids the
+approval. An explicit `task.merge` can still be voided by a switch change
+while its underlying rule approval is queued. A
 human approval stays valid across a switch change. After a clean rebase
 the host always reruns Check on the new head. It issues a fresh rule
 approval without rerunning AI or human review when the patch ID, Check
 version, review-rule version, and Goal switch revision match, the switch
 is still on, the Task still qualifies for the AI tier, and no newer human
 decision exists. Carry-over records both bases and heads and links the
-new approval to the prior one.
+new approval to the prior one. Rule carry-over requires configured Checks.
+Legacy verification reports `diff-unavailable` when evaluating the AI tier.
+
+When a person approves a patch, the host records its patch ID and the
+reasons for human review. After a clean rebase, it reruns Check and AI
+review on the new head. If both pass, the patch ID and Check and review-rule
+versions match, the new tier adds no human-review reason, and the approval
+is still the latest decision, the host records the carry-over and binds the
+human approval to the new base and head. If both pass and the approval
+cannot carry, a human reviews the rebased PR. A failed Check or AI review
+follows the usual workflow. An explicit human merge authorization carries
+with the approval and can merge under the usual human authorization rules.
+A carried approval by itself waits for `task.merge` when Goal auto-merge
+is off. When it is on, the Goal switch authorizes the merge as for any
+valid approval, and verified strict remote enforcement is still required.
+An older approval without recorded patch or tier evidence goes through
+human review again.
 
 On upgrade, v2 Goal switches start at `off` until an operator sets them.
 The review-rule digest changes, so approvals already in flight invalidate
 once and resume from Check. An approval from before explicit merge
 authorization requires `task-merge` once the candidate is approved again
 and the Goal switch is off.
+An unresolved 7a merge intent or a PR merged in GitHub across the upgrade
+can appear as `merged-unbound`. Use `accept-merged` after confirming the
+merge in GitHub.
 
 ## Set Task pacing in Workflow v2
 

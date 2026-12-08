@@ -72,13 +72,21 @@ intent commit in one transaction. Automatic merges also require verified
 strict GitHub base enforcement. Explicit human authorizations record the
 enforcement status and can proceed with unknown or absent enforcement. The
 host reconciles outstanding merge intents after restart before sending again.
+Changes to `.github/**` (including workflows, CODEOWNERS, Dependabot and
+actions), `.gitmodules` and `.gitattributes` at any depth, and `AGENTS.md`
+and `CLAUDE.md` at any depth always require human review. The host checks
+both paths of a rename.
 
 A clean rebase can carry a rule approval when Check passes again, the patch
 identity and Check and review-rule versions match, the Goal setting revision
 is unchanged and on, the candidate still qualifies for the AI tier, and no
 newer human decision exists. The host records the carry-over and binds a
-fresh rule approval to the new base and head. Human approvals bind to the
-original base and head.
+fresh rule approval to the new base and head. A human approves the patch
+bound to the reviewed base and head. After a clean rebase with the identical
+patch, the host reruns Check and AI review. It binds the approval and any
+explicit human merge authorization to the new base and head only if both
+pass, the Check and review-rule versions match, the tier adds no reason for
+human review, and no newer decision supersedes the approval.
 
 In tree mode, the task Reviewer and integration approval Reviewer receive
 the full candidate checkout at `/workspace` with Git history and, when

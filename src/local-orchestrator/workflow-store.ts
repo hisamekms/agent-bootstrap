@@ -346,7 +346,7 @@ export interface WorkflowAudit {
     subject: "goal" | "task" | "project",
     id: string,
     data: object,
-  ): void;
+  ): string;
 }
 
 function digest64(value: string) {
@@ -1089,13 +1089,15 @@ export function v2Task(db: Connection, taskId: string): V2Task | null {
     .get(taskId);
 }
 
-export function v2PublishReady(db: Connection, state: V2Task): boolean {
-  return !!db
-    .query(
-      `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
+export function v2PublishEvidence(db: Connection, state: V2Task) {
+  return db
+    .query<{ patchId: string | null }>(
+      `SELECT json_extract(data, '$.patchId') AS patchId
+     FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
      AND json_extract(data, '$.head') = ? AND json_extract(data, '$.base') = ?
      AND json_extract(data, '$.number') = ? AND json_extract(data, '$.journalAttempt') = ?
-     AND json_extract(data, '$.checkVersion') IS ?`,
+     AND json_extract(data, '$.checkVersion') IS ?
+     ORDER BY rowid DESC LIMIT 1`,
     )
     .get(
       state.taskId,
@@ -1105,6 +1107,10 @@ export function v2PublishReady(db: Connection, state: V2Task): boolean {
       state.journalAttempt,
       state.checkDigest,
     );
+}
+
+export function v2PublishReady(db: Connection, state: V2Task): boolean {
+  return !!v2PublishEvidence(db, state);
 }
 
 export function v2HeldMerge(db: Connection, state: V2Task) {
@@ -1543,6 +1549,8 @@ type ApprovalData = ReturnType<typeof v2MergeTuple> & {
   patchId?: string;
   aiReviewRunId?: string;
   sampleRate?: number;
+  humanReasons?: string[];
+  carriedFrom?: string;
 };
 
 export function v2LatestReviewDecision(db: Connection, taskId: string) {
@@ -1585,6 +1593,7 @@ export function v2MergeApproval(
   db: Connection,
   state: V2Task,
   versions: MergeVersions,
+  observedRuleApprovalId?: string,
 ) {
   if (
     state.stage !== "merge-queue" ||
@@ -1601,8 +1610,10 @@ export function v2MergeApproval(
       data.answerer.rule !== "ai-tier" ||
       versions.tierRule?.mode !== "ai-tier" ||
       versions.humanPathPolicyUnavailable ||
-      !isTaskMergeMethod(versions.goalAutoMerge?.method) ||
-      data.goalAutoMergeRevision !== versions.goalAutoMerge?.revision
+      (observedRuleApprovalId !== undefined
+        ? approval.id !== observedRuleApprovalId
+        : !isTaskMergeMethod(versions.goalAutoMerge?.method) ||
+          data.goalAutoMergeRevision !== versions.goalAutoMerge?.revision)
     )
       return null;
   } else if (
@@ -1668,11 +1679,11 @@ export function v2ReviewTierEvidence(
   };
 }
 
-export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
-  if (!state.patchId) return null;
-  const row = db
-    .query<{ approvalId: string }>(
-      `SELECT json_extract(data, '$.carryApprovalId') AS approvalId
+function v2RebaseApprovalEvidence(db: Connection, state: V2Task) {
+  return db
+    .query<{ approvalId: string | null; humanApproval: number | null }>(
+      `SELECT json_extract(data, '$.carryApprovalId') AS approvalId,
+        json_extract(data, '$.humanApproval') AS humanApproval
     FROM events WHERE subject_id = ? AND kind = 'task.base-updated'
       AND json_extract(data, '$.base') = ? AND json_extract(data, '$.head') = ?
       AND json_extract(data, '$.journalAttempt') = ?
@@ -1684,10 +1695,17 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
       state.candidateCommit,
       state.journalAttempt,
     );
+}
+
+export function v2RebaseRequiresHumanReview(db: Connection, state: V2Task) {
+  return v2RebaseApprovalEvidence(db, state)?.humanApproval === 1;
+}
+
+export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
+  const row = v2RebaseApprovalEvidence(db, state);
+  if (!row?.approvalId) return null;
   const approval = v2LatestReviewDecision(db, state.taskId);
-  return approval?.kind === "rule" && row?.approvalId === approval.id
-    ? approval
-    : null;
+  return approval?.id === row.approvalId ? approval : null;
 }
 
 export function v2MergeTuple(state: V2Task, reviewRulesVersion: string) {
@@ -1701,18 +1719,21 @@ export function v2MergeTuple(state: V2Task, reviewRulesVersion: string) {
   };
 }
 
-export function v2MergeAuthorization(
+export function v2HumanMergeAuthorization(
   db: Connection,
-  state: V2Task,
-  versions: Parameters<typeof v2MergeApproval>[2],
-  approval = v2MergeApproval(db, state, versions),
-  humanOnly = false,
+  taskId: string,
+  approval: { id: string; data: ReturnType<typeof v2MergeTuple> },
 ) {
-  if (!approval) return null;
-  const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-  const human = db
-    .query<{ id: string; method: TaskMergeMethod; reviewDigest: string }>(
+  const { data: tuple } = approval;
+  return db
+    .query<{
+      id: string;
+      method: TaskMergeMethod;
+      reviewDigest: string;
+      origin: "cli" | "operator-ui";
+    }>(
       `SELECT id, json_extract(data, '$.method') AS method,
+        json_extract(data, '$.origin') AS origin,
         json_extract(data, '$.reviewDigest') AS reviewDigest
       FROM events WHERE subject_id = ? AND kind = 'task.merge-authorized'
         AND json_extract(data, '$.answerer.kind') = 'human'
@@ -1728,7 +1749,7 @@ export function v2MergeAuthorization(
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(
-      state.taskId,
+      taskId,
       approval.id,
       tuple.base,
       tuple.head,
@@ -1737,6 +1758,17 @@ export function v2MergeAuthorization(
       tuple.checkVersion,
       tuple.reviewRulesVersion,
     );
+}
+
+export function v2MergeAuthorization(
+  db: Connection,
+  state: V2Task,
+  versions: Parameters<typeof v2MergeApproval>[2],
+  approval = v2MergeApproval(db, state, versions),
+  humanOnly = false,
+) {
+  if (!approval) return null;
+  const human = v2HumanMergeAuthorization(db, state.taskId, approval);
   if (human) return { ...human, trigger: "human" as const };
   if (humanOnly || !isTaskMergeMethod(versions.goalAutoMerge?.method))
     return null;

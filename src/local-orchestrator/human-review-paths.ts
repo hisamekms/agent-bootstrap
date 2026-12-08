@@ -63,6 +63,17 @@ export function supersedePathNeedsCaution(path: string) {
   );
 }
 
+export function isRepositoryControlPath(path: string) {
+  const key = foldTreePath(path);
+  const filename = key.split("/").at(-1);
+  return (
+    key === ".github" ||
+    supersedePathNeedsCaution(path) ||
+    filename === foldTreePath(AGENTS_INSTRUCTION_PATH) ||
+    filename === "claude.md"
+  );
+}
+
 export function humanReviewDigest(paths: readonly string[]) {
   if (paths.length)
     return createHash("sha256").update(JSON.stringify(paths)).digest("hex");

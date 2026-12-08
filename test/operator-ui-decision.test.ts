@@ -6672,6 +6672,48 @@ test("Workplace offers approve-with-merge using the displayed default method and
   ]);
 });
 
+test("Workplace sends a revision note for a rule-approved merge-queue Task", async (t) => {
+  const { click } = decisionDocument(t);
+  const requests: unknown[] = [];
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const workflow = {
+    ...task.workflow!,
+    stage: "merge-queue" as const,
+    holdReason: null,
+    canRevise: true as const,
+  };
+  const controls = checkApprovalControls(
+    { ...task, workflow },
+    {
+      async request(method, params) {
+        requests.push([method, params]);
+        return {} as never;
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  const note = controls.querySelector("textarea");
+  assert.ok(note);
+  note.value = "具体例を追加してください。";
+  click(`task-revise:${task.id}`, controls);
+  await settle();
+  assert.deepEqual(requests, [
+    [
+      "task.review",
+      {
+        id: task.id,
+        revision: workflow.revision,
+        action: "revise",
+        note: note.value,
+      },
+    ],
+  ]);
+});
+
 test("Workplace shows the human merge wait with a link to the approved Task PR", async (t) => {
   const { click } = decisionDocument(t);
   const requests: unknown[] = [];

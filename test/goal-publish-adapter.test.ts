@@ -640,6 +640,31 @@ test("GitHub reports strict rules or classic protection and preserves uncertaint
   assert.equal(await provider.baseEnforcement?.(branch), "unknown");
 });
 
+test("GitHub Task detail reports a merged PR before its merge commit is available", async () => {
+  const provider = githubGh("/checkout", {}, async (_binary, args) => {
+    assert.deepEqual(args.slice(0, 2), ["pr", "view"]);
+    return ok(
+      JSON.stringify({
+        ...prJson,
+        state: "MERGED",
+        title: "Title",
+        body: "",
+        autoMergeRequest: null,
+        mergeCommit: null,
+        mergedAt: "2026-12-08T00:00:00Z",
+      }),
+    );
+  });
+  const pr = await provider.readPullRequest(destination, 5, {
+    detectRetarget: true,
+    taskDetails: true,
+  });
+  assert.equal(pr.state, "merged");
+  assert.equal(pr.mergeCommit, undefined);
+  assert.equal(pr.mergeBase, undefined);
+  assert.equal(pr.mergeMethod, undefined);
+});
+
 test("GitHub Task detail detects a remote merge queue entry", async () => {
   let isInMergeQueue = true;
   const provider = githubGh("/checkout", {}, async (_binary, args) => {

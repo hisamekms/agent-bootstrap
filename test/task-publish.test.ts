@@ -1,6 +1,7 @@
 import { parseConfig } from "../src/config/layers.ts";
 import { mergeQueuePatchId } from "../src/local-orchestrator/merge-queue.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
+import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { planGoal } from "../src/local-orchestrator/goal-planning.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { pullRequestContentDigest } from "../src/publish/pr-content.ts";
@@ -80,6 +81,21 @@ const prIdentity = {
 } as const;
 const operator = { kind: "operator" } as const;
 const human = { kind: "human" } as const;
+const reviewChecks = parseChecksConfig(
+  {
+    definitions: [
+      {
+        name: "unit",
+        argv: ["test"],
+        mode: "gate",
+        where: "verification-vm",
+        when: ["before-ai-review"],
+        inputs: ["test"],
+      },
+    ],
+  },
+  "local",
+);
 
 function fixture(sibling?: {
   db: ReturnType<typeof orchestratorFixture>;
@@ -1369,11 +1385,19 @@ function reviewConductor(
   runs: string[],
   base = main,
   head = candidate,
+  gitDir?: string,
+  rebasedReview: "pass" | "concern" = "pass",
 ) {
   const journals = new Map<number, IntegrationEvent[]>();
   const at = "2026-12-06T00:00:00.000Z";
   return new Conductor({
     store: f.store,
+    ...(gitDir && {
+      checkConfiguration: {
+        gitDir,
+        readLocal: () => ({ checks: reviewChecks }),
+      },
+    }),
     currentMain: async () => base,
     tryVmJobSlot: () => () => {},
     tasks: {
@@ -1396,13 +1420,30 @@ function reviewConductor(
             at,
           });
         if (resumePin && !journal.length) {
-          assert.equal(target.previousBase, base);
+          assert.ok(target.previousBase);
+          if (gitDir)
+            await localGit(f.root, taskBranch(f.taskId)).updateTaskBranchBase(
+              f.taskId,
+              target.previousBase,
+              target.base,
+            );
           created();
         }
         return {
           patchId: async () => digest,
           journal: { read: async () => [...journal] },
           flow: {
+            verificationCheckRunner: {
+              async run() {
+                runs.push("check");
+                return {
+                  status: "exited",
+                  exitCode: 0,
+                  stdout: new Uint8Array(),
+                  stderr: new Uint8Array(),
+                };
+              },
+            },
             async worker() {
               runs.push("Executor");
               created();
@@ -1422,15 +1463,16 @@ function reviewConductor(
             },
             async review(run) {
               runs.push("review");
+              const review = target.previousBase ? rebasedReview : "pass";
               journal.push({ kind: "review.authorized", ...pin, at });
               journal.push({
                 kind: "review.submitted",
                 run,
                 digest: pin.digest,
-                review: "pass",
+                review,
                 at,
               });
-              return { ...pin, review: "pass" };
+              return { ...pin, review };
             },
             async changes() {
               return [{ path: "docs/guide.md", newMode: "100644" }];
@@ -1518,6 +1560,20 @@ function recordCheckApproval(f: ReturnType<typeof fixture>) {
   );
 }
 
+function recordConfiguredCheck(f: ReturnType<typeof fixture>) {
+  const state = f.stage();
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.checks-passed", "task", f.taskId, {
+      head: state.candidateCommit,
+      base: state.baseMainCommit,
+      checkDefinitionVersion: state.checkDigest,
+      reviewRuleVersion: f.store.v2ReviewRulesVersion(f.goalId),
+      configVersion: f.store.v2PinnedCheckConfiguration(state)!.configVersion,
+      gates: ["unit"],
+    }),
+  );
+}
+
 for (const scenario of [
   "project-human-only",
   "human-review-paths",
@@ -1527,16 +1583,40 @@ for (const scenario of [
   "size-files",
   "size-lines",
   "diff-unavailable",
+  ".github/workflows/ci.yml",
+  ".github/CODEOWNERS",
+  ".github/dependabot.yml",
+  ".github/actions/ci/action.yml",
+  ".gitmodules",
+  ".gitattributes",
+  "AGENTS.md",
+  "docs/deep/AGENTS.md",
+  "docs/deep/CLAUDE.md",
+  "rename-into-github",
+  "rename-out-of-github",
 ] as const) {
   test(`v2 review tier requires a human for ${scenario} and the Goal can merge after approval`, async () => {
     using f = fixture();
     const repo = gitCheckout(f.root);
-    repo.write("guide", "old\n");
-    const base = repo.commit("docs: initialize");
+    const path =
+      scenario.includes("/") || scenario.includes(".") ? scenario : null;
+    const githubPath = ".github/workflows/source.yml";
+    mkdirSync(join(repo.checkout, ".github/workflows"), { recursive: true });
+    mkdirSync(join(repo.checkout, ".github/actions/ci"), { recursive: true });
+    mkdirSync(join(repo.checkout, "docs/deep"), { recursive: true });
     repo.write(
-      scenario === "human-review-paths" ? "AGENTS.md" : "guide",
-      "new\nmore\n",
+      scenario === "rename-out-of-github" ? githubPath : "guide",
+      "old\n",
     );
+    const base = repo.commit("docs: initialize");
+    if (scenario === "rename-into-github") repo.git("mv", "guide", githubPath);
+    else if (scenario === "rename-out-of-github")
+      repo.git("mv", githubPath, "guide");
+    else
+      repo.write(
+        scenario === "human-review-paths" ? ".envrc" : (path ?? "guide"),
+        "new\nmore\n",
+      );
     if (scenario === "size-files") repo.write("second", "new\n");
     const head = repo.commit(subject);
     const repository = join(repo.checkout, ".git");
@@ -1567,7 +1647,11 @@ for (const scenario of [
         gitDir: repository,
         readLocal: () => ({ checks }),
       });
-    }
+    } else
+      f.store.configureV2Checks({
+        gitDir: repository,
+        readLocal: () => ({ checks: reviewChecks }),
+      });
     if (scenario !== "project-human-only")
       f.changeAutoMergeRule({
         mode: "ai-tier",
@@ -1576,30 +1660,24 @@ for (const scenario of [
         ...(scenario === "size-lines" && { maxChangedLines: 1 }),
       });
     goalSwitch(f, "merge");
-    if (scenario === "protected-paths" || scenario === "grading-input")
-      f.store.workflowWrite((_db, audit) =>
-        audit.append("task.checks-passed", "task", f.taskId, {
-          head,
-          base,
-          checkDefinitionVersion: checkVersion,
-          reviewRuleVersion: f.store.v2ReviewRulesVersion(f.goalId),
-          configVersion: f.store.v2PinnedCheckConfiguration(f.stage())!
-            .configVersion,
-          gates: ["unit"],
-        }),
-      );
+    recordConfiguredCheck(f);
     f.provider.baseEnforcement = async () => "strict";
     const publisher = f.publisher();
     await publisher.tick();
     await publisher.tick();
     const tier = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
-    const code = scenario.startsWith("size")
-      ? "size-limit"
-      : scenario === "grading-input"
-        ? "protected-paths"
-        : scenario;
+    const code =
+      path || scenario.startsWith("rename-")
+        ? "repository-control-paths"
+        : scenario.startsWith("size")
+          ? "size-limit"
+          : scenario === "grading-input"
+            ? "protected-paths"
+            : scenario;
     assert.equal(tier?.tier, "human");
     assert.ok(tier.reasons.includes(code), JSON.stringify(tier));
+    if (path || scenario.startsWith("rename-"))
+      assert.ok(tier.paths.includes(path ?? githubPath));
     assert.equal(
       f.events().filter(({ kind }) => kind === "task.review-tier").length,
       1,
@@ -1620,13 +1698,20 @@ for (const scenario of [
   });
 }
 
-function prepareAiTier(f: ReturnType<typeof fixture>, sampleRate = 0) {
+async function prepareAiTier(
+  f: ReturnType<typeof fixture>,
+  sampleRate = 0,
+  configured = true,
+) {
   const repo = gitCheckout(f.root);
   repo.write("guide", "old\n");
   const base = repo.commit("docs: initialize");
   repo.write("guide", "new\n");
   const head = repo.commit(subject);
-  f.git.repository = async () => join(repo.checkout, ".git");
+  const gitDir = await ensurePrivateRepository(f.root);
+  await importGoalBase(repo.checkout, gitDir, head);
+  const configuration = { gitDir, readLocal: () => ({ checks: reviewChecks }) };
+  f.git.repository = async () => gitDir;
   f.main(base);
   f.changeAutoMergeRule(
     parseConfig(
@@ -1643,15 +1728,19 @@ function prepareAiTier(f: ReturnType<typeof fixture>, sampleRate = 0) {
     ).review!.autoMerge!,
   );
   f.ready(base, head);
+  if (configured) {
+    f.store.configureV2Checks(configuration);
+    recordConfiguredCheck(f);
+  }
   recordReviewPass(f);
   f.provider.baseEnforcement = async () => "strict";
-  return { repo, base, head };
+  return { repo, base, head, configuration };
 }
 
 for (const sampled of [false, true]) {
   test(`v2 ai-tier writes a rule approval and samples at rate ${Number(sampled)}`, async () => {
     using f = fixture();
-    const { head } = prepareAiTier(f, sampled ? 1 : undefined);
+    const { head } = await prepareAiTier(f, sampled ? 1 : undefined);
     goalSwitch(f, "squash");
     const publisher = f.publisher();
     await publisher.tick();
@@ -1698,15 +1787,16 @@ for (const sampled of [false, true]) {
   });
 }
 
-for (const method of ["off", "merge"] as const) {
+for (const method of ["off", "merge", "squash"] as const) {
   test(`switching a rule-approved Goal to ${method} voids the approval and opens human review`, async () => {
     using f = fixture();
-    prepareAiTier(f);
+    await prepareAiTier(f);
     goalSwitch(f, "squash");
     const publisher = f.publisher();
     await publisher.tick();
     await publisher.tick();
     const version = f.store.v2ReviewRulesVersion(f.goalId);
+    if (method === "squash") f.authorizeMerge("merge");
     goalSwitch(f, method);
     assert.equal(f.store.v2ReviewRulesVersion(f.goalId), version);
     await publisher.tick();
@@ -1730,7 +1820,7 @@ for (const method of ["off", "merge"] as const) {
 
 test("failure to audit a rule approval leaves the Task out of the merge queue", async () => {
   using f = fixture();
-  prepareAiTier(f);
+  const { configuration } = await prepareAiTier(f);
   goalSwitch(f, "squash");
   const publisher = f.publisher();
   await publisher.tick();
@@ -1746,6 +1836,7 @@ test("failure to audit a rule approval leaves the Task out of the merge queue", 
   assert.deepEqual(f.mergeCalls, []);
   assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
   using reopened = openTestStore(f.filename);
+  reopened.store.configureV2Checks(configuration);
   const restarted = f.publisher(reopened.store);
   await restarted.tick();
   await restarted.tick();
@@ -1754,7 +1845,7 @@ test("failure to audit a rule approval leaves the Task out of the merge queue", 
 
 test("changing an ai-tier limit invalidates a queued rule approval", async () => {
   using f = fixture();
-  prepareAiTier(f);
+  await prepareAiTier(f);
   goalSwitch(f, "squash");
   const publisher = f.publisher();
   await publisher.tick();
@@ -1772,7 +1863,7 @@ test("changing an ai-tier limit invalidates a queued rule approval", async () =>
 
 test("a custom path matcher without versioned patterns cannot grant a rule approval", async () => {
   using f = fixture();
-  prepareAiTier(f);
+  await prepareAiTier(f);
   goalSwitch(f, "squash");
   f.store.configureHumanReview(
     Object.assign(() => ["guide"], {
@@ -1791,18 +1882,238 @@ test("a custom path matcher without versioned patterns cannot grant a rule appro
   );
 });
 
-test("a rule-approved Task still accepts an operator revision before merge", async () => {
+for (const channel of ["cli", "operator-ui"] as const) {
+  for (const inFlight of [false, true]) {
+    test(`rule-approved merge-queue revision via ${channel} ${inFlight ? "is refused while a merge intent is unresolved" : "returns to implementation"}`, async () => {
+      using f = fixture();
+      await prepareAiTier(f);
+      goalSwitch(f, "squash");
+      const publisher = f.publisher();
+      await publisher.tick();
+      await publisher.tick();
+      assert.equal(f.stage().stage, "merge-queue");
+      if (inFlight) {
+        f.crashAfter("merge-before-effect");
+        await assert.rejects(publisher.tick(), /simulated crash/);
+      }
+      assert.equal(
+        f.store.v2TaskOperatorView(f.taskId)?.canRevise,
+        inFlight ? undefined : true,
+      );
+      const note = "Use the revised guide format.";
+      const revision = f.stage().revision;
+      if (channel === "cli") {
+        const noteFile = join(f.root, "revise.txt");
+        writeFileSync(noteFile, note);
+        let diagnostic = "";
+        const exit = await runCli(
+          [
+            "--db",
+            f.filename,
+            "task-review",
+            f.taskId,
+            "revise",
+            "--note-file",
+            noteFile,
+          ],
+          {
+            stdin: process.stdin,
+            stdout: { write() {} },
+            stderr: {
+              write(line) {
+                diagnostic += line;
+              },
+            },
+            isTTY: true,
+            prompt: () => `task-revise ${f.taskId} ${revision}`,
+          },
+          f.root,
+        );
+        if (inFlight) {
+          assert.notEqual(exit, 0);
+          assert.match(diagnostic, /invalid-transition/);
+        } else assert.equal(exit, 0, diagnostic);
+      } else {
+        const reply = await taskReviewAction(
+          f.store,
+          { id: f.taskId, revision, action: "revise", note },
+          channel,
+        );
+        if (inFlight)
+          assert.deepEqual(reply, { error: { code: "invalid-transition" } });
+        else assert.ok("result" in reply);
+      }
+      assert.equal(f.stage().stage, inFlight ? "merge-queue" : "implement");
+      assert.equal(
+        f.store.v2OperatorNote(f.taskId),
+        inFlight ? undefined : note,
+      );
+      assert.equal(f.mergeCalls.length, Number(inFlight));
+    });
+  }
+}
+
+test("a bound GitHub merge is observed before a new Goal switch revision can void its rule approval", async () => {
   using f = fixture();
-  prepareAiTier(f);
+  const { base } = await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  f.provider.baseEnforcement = async () => "unknown";
+  const publisher = f.publisher();
+  for (let i = 0; i < 3; i++) await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+  f.merge({ mergeBase: base });
+  goalSwitch(f, "off");
+  await publisher.tick();
+  assert.equal(f.stage().stage, "done");
+  assert.deepEqual(f.mergeCalls, []);
+  assert.ok(
+    !f.events().some(({ kind }) => kind === "task.approval-invalidated"),
+  );
+});
+
+test("an observed rule-approved merge without a merge commit records sampled false", async () => {
+  using f = fixture();
+  const { base } = await prepareAiTier(f, 1);
+  goalSwitch(f, "squash");
+  f.provider.baseEnforcement = async () => "unknown";
+  const publisher = f.publisher();
+  for (let i = 0; i < 3; i++) await publisher.tick();
+  f.merge({ mergeBase: base });
+  const read = f.provider.readPullRequest;
+  f.provider.readPullRequest = async (...args) => {
+    const {
+      mergeCommit: _sha,
+      mergeBase: _base,
+      mergeMethod: _method,
+      ...pr
+    } = await read(...args);
+    return pr;
+  };
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+  const samples = f
+    .events()
+    .filter(({ kind }) => kind === "task.auto-merge-sampled");
+  assert.equal(samples.length, 1);
+  assert.partialDeepStrictEqual(samples[0]?.data, {
+    sampled: false,
+    rate: 1,
+    mergeCommit: null,
+  });
+});
+
+test("a temporary review diff failure is retried and can recover to the AI tier", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const repository = f.git.repository;
+  f.git.repository = async () => f.root;
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.partialDeepStrictEqual(
+    f.store.v2TaskOperatorView(f.taskId)?.reviewTier,
+    {
+      tier: "human",
+      reasons: ["diff-unavailable"],
+    },
+  );
+  f.git.repository = repository;
+  await publisher.tick();
+  assert.equal(f.stage().stage, "merge-queue");
+  assert.ok(f.events().some(({ kind }) => kind === "task.rule-approval"));
+});
+
+test("legacy verification keeps an otherwise eligible candidate in human review", async () => {
+  using f = fixture();
+  await prepareAiTier(f, 0, false);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.partialDeepStrictEqual(
+    f.store.v2TaskOperatorView(f.taskId)?.reviewTier,
+    {
+      tier: "human",
+      reasons: ["diff-unavailable"],
+    },
+  );
+  assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+});
+
+test("review-rule versions ignore sampling and human-only limits, and bind AI limits and mode", () => {
+  using f = fixture();
+  const version = () => f.store.v2ReviewRulesVersion(f.goalId);
+  const humanVersion = version();
+  f.changeAutoMergeRule({
+    mode: "human-only",
+    sampleRate: 1,
+    maxChangedFiles: 1,
+    maxChangedLines: 2,
+  });
+  assert.equal(version(), humanVersion);
+  f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 0 });
+  const aiVersion = version();
+  assert.notEqual(aiVersion, humanVersion);
+  f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 1 });
+  assert.equal(version(), aiVersion);
+  f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 1, maxChangedLines: 2 });
+  assert.notEqual(version(), aiVersion);
+});
+
+test("changing only the sample rate leaves a queued rule approval valid", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
   goalSwitch(f, "squash");
   const publisher = f.publisher();
   await publisher.tick();
   await publisher.tick();
   assert.equal(f.stage().stage, "merge-queue");
-  f.action("revise", "Use the revised guide format.");
-  assert.equal(f.stage().stage, "implement");
+  f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 1 });
   await publisher.tick();
-  assert.deepEqual(f.mergeCalls, []);
+  assert.equal(f.stage().stage, "done");
+  assert.ok(
+    !f.events().some(({ kind }) => kind === "task.approval-invalidated"),
+  );
+});
+
+test("a pre-7b human approval in merge-queue is invalidated exactly once and restarts at Check", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve");
+  const approval = f
+    .events()
+    .find(({ kind }) => kind === "task.operator-action");
+  assert.ok(approval);
+  const oldVersion = contentDigest({
+    humanReviewPaths: f.store.humanReviewPathRules(),
+    autoMerge: "off",
+    goalAutoMerge: "off",
+  });
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.operator-action", "task", f.taskId, {
+      ...(approval.data as object),
+      reviewRulesVersion: oldVersion,
+    }),
+  );
+  const attempt = f.stage().journalAttempt;
+  using reopened = openTestStore(f.filename);
+  const publisher = f.publisher(reopened.store);
+  await publisher.tick();
+  await publisher.tick();
+  assert.partialDeepStrictEqual(reopened.store.v2Task(f.taskId), {
+    stage: "check",
+    journalAttempt: attempt + 1,
+    checkDigest: null,
+  });
+  const invalidations = f
+    .events(reopened.store)
+    .filter(({ kind }) => kind === "task.approval-invalidated");
+  assert.equal(invalidations.length, 1);
+  assert.partialDeepStrictEqual(invalidations[0]?.data, {
+    changed: ["reviewRulesVersion"],
+  });
 });
 
 test("a v2 Goal switch uses the operator's revision-bound confirmation and ignores legacy settings", async () => {
@@ -1857,9 +2168,11 @@ test("a v2 Goal switch uses the operator's revision-bound confirmation and ignor
 for (const trigger of ["rule", "goal-auto-merge"] as const) {
   test(`unverified base protection waits for explicit authorization of a ${trigger} merge`, async () => {
     using f = fixture();
-    prepareAiTier(f);
-    if (trigger === "goal-auto-merge")
+    await prepareAiTier(f);
+    if (trigger === "goal-auto-merge") {
       f.changeAutoMergeRule({ mode: "human-only", sampleRate: 0 });
+      recordConfiguredCheck(f);
+    }
     goalSwitch(f, "squash");
     f.provider.baseEnforcement = async () => "unknown";
     const publisher = f.publisher();
@@ -1906,7 +2219,7 @@ for (const trigger of ["rule", "goal-auto-merge"] as const) {
 
 test("an ai-tier Goal with the switch off waits for human review and a separate merge authorization", async () => {
   using f = fixture();
-  prepareAiTier(f);
+  await prepareAiTier(f);
   const publisher = f.publisher();
   await publisher.tick();
   await publisher.tick();
@@ -1930,13 +2243,26 @@ test("an ai-tier Goal with the switch off waits for human review and a separate 
 
 for (const outcome of [
   "carry",
+  "restart-while-carry-pending",
+  "retry-carry-write-race",
+  "main-moves-while-carry-pending",
   "changed-patch",
   "human-tier",
   "switch-off",
   "switch-during-publish",
-  "human-approval",
+  "human-approve-and-merge",
+  "human-approve-only",
+  "human-changed-patch",
+  "human-review-concern",
+  "human-newer-revise",
+  "human-new-tier-reason",
+  "human-review-rules-changed",
+  "human-main-moves-again",
 ] as const) {
-  test(`clean sibling rebase uses the correct review path for ${outcome}`, async () => {
+  const humanApproval =
+    outcome.startsWith("human-") && outcome !== "human-tier";
+  const name = `clean sibling rebase uses the correct review path for ${outcome}`;
+  test(name, { timeout: 15_000 }, async () => {
     using db = orchestratorFixture("task-publish-carry-");
     using active = openTestStore(db.filename, undefined, {
       maxActiveTasksPerGoal: 2,
@@ -1944,7 +2270,10 @@ for (const outcome of [
     const f = fixture({ db: { ...db, store: active.store } });
     f.store.setProjectDefaults({ "task-registration": "human" }, operator);
     const proposal = f.store.proposeTask(
-      { ...f.store.getTask(f.taskId)!.content, title: "Change a second guide" },
+      {
+        ...f.store.getTask(f.taskId)!.content,
+        title: "Change a second guide",
+      },
       { kind: "host" },
     );
     f.store.decide(proposal.id, {
@@ -1960,6 +2289,7 @@ for (const outcome of [
     const checkout = gitCheckout(f.root);
     mkdirSync(join(checkout.checkout, "docs"));
     checkout.write("docs/guide.md", "old\n");
+    checkout.write("test", "stable check input\n");
     const base = checkout.commit("docs: initialize");
     checkout.git("switch", "--quiet", "-c", "work");
     checkout.write("docs/guide.md", "new\n");
@@ -1967,22 +2297,29 @@ for (const outcome of [
     checkout.git("switch", "--quiet", "main");
     checkout.write("docs/another.md", "sibling\n");
     const onto = checkout.commit("docs: advance main with sibling");
-    checkout.git("switch", "--quiet", "-c", "different");
+    checkout.write("docs/extra.md", "later\n");
+    const later = checkout.commit("docs: advance main again");
+    checkout.git("switch", "--quiet", "-c", "different", onto);
     checkout.write("docs/guide.md", "different\n");
     const different = checkout.commit("docs: different patch");
     const repository = await ensurePrivateRepository(f.root);
-    for (const commit of [head, onto, different])
+    for (const commit of [head, onto, later, different])
       await importGoalBase(checkout.checkout, repository, commit);
     const local = localGit(f.root, taskBranch(f.taskId));
     await local.initializePrivateBranch(base, f.taskId);
     await local.pinTaskCandidate(f.taskId, base, head);
     const adapter = taskPublishGit(f.root, checkout.checkout);
-    f.store.configureV2Checks({ gitDir: repository, readLocal: () => ({}) });
+    const configuration = {
+      gitDir: repository,
+      readLocal: () => ({ checks: reviewChecks }),
+    };
+    f.store.configureV2Checks(configuration);
     f.git.repository = async () => repository;
     f.git.rebase = async (state, target, authorize) => {
       const result = await adapter.rebase(state, target, authorize);
       assert.equal(result.result, "clean");
-      if (outcome !== "changed-patch") return result;
+      if (outcome !== "changed-patch" && outcome !== "human-changed-patch")
+        return result;
       return {
         ...result,
         rebasedCommit: different,
@@ -1990,12 +2327,17 @@ for (const outcome of [
         patchIdAfter: await mergeQueuePatchId(repository, onto, different),
       };
     };
-    if (outcome !== "human-approval")
+    if (
+      !humanApproval ||
+      outcome === "human-changed-patch" ||
+      outcome === "human-main-moves-again"
+    )
       f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 0 });
     f.main(base);
     sibling.main(base);
     sibling.ready(base, onto);
-    goalSwitch(f, "squash");
+    if (!humanApproval || outcome === "human-review-rules-changed")
+      goalSwitch(f, "squash");
     let remoteMain = base;
     const siblingBranch = `ab/${other.ref.toLowerCase()}-${sibling.taskId.slice(0, 8)}`;
     const owner = (dest: PublishDestination) =>
@@ -2023,7 +2365,7 @@ for (const outcome of [
         return owner(dest).provider.push(dest, ...args);
       },
       async baseEnforcement() {
-        return outcome === "human-approval" ? "not-strict" : "strict";
+        return humanApproval ? "not-strict" : "strict";
       },
       async mergePullRequest(dest, ...args) {
         await owner(dest).provider.mergePullRequest(dest, ...args);
@@ -2034,29 +2376,32 @@ for (const outcome of [
         } else remoteMain = mergedHead;
       },
     };
-    const publisher = f.publisher(
-      f.store,
-      {
-        ...f.git,
-        async screen(state, ...args) {
-          return (state.taskId === f.taskId ? f.git : sibling.git).screen(
-            state,
-            ...args,
-          );
-        },
-        async export(state, ...args) {
-          return (state.taskId === f.taskId ? f.git : sibling.git).export(
-            state,
-            ...args,
-          );
-        },
+    const taskGit: TaskPublishGit = {
+      ...f.git,
+      async screen(state, ...args) {
+        return (state.taskId === f.taskId ? f.git : sibling.git).screen(
+          state,
+          ...args,
+        );
       },
-      true,
-      undefined,
-      provider,
-    );
+      async export(state, ...args) {
+        return (state.taskId === f.taskId ? f.git : sibling.git).export(
+          state,
+          ...args,
+        );
+      },
+    };
+    let publisher = f.publisher(f.store, taskGit, true, undefined, provider);
+    recordConfiguredCheck(sibling);
     const runs: string[] = [];
-    const conductor = reviewConductor(f, runs, base, head);
+    const conductor = reviewConductor(
+      f,
+      runs,
+      base,
+      head,
+      repository,
+      outcome === "human-review-concern" ? "concern" : "pass",
+    );
     for (const stage of ["implement", "check", "ai-review", "human-review"]) {
       await conductor.tick();
       assert.equal(f.stage().stage, stage);
@@ -2064,7 +2409,19 @@ for (const outcome of [
     await publisher.tick();
     sibling.action("approve", undefined, "squash");
     sibling.prState({ mergeable: "blocked" });
-    if (outcome === "human-approval") f.action("approve");
+    if (humanApproval)
+      f.action(
+        "approve",
+        undefined,
+        outcome === "human-approve-only" ? undefined : "squash",
+      );
+    const originalHuman = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action");
+    const originalAuthorization = f
+      .events()
+      .find(({ kind }) => kind === "task.merge-authorized");
+    if (humanApproval) f.prState({ mergeable: "blocked" });
     await publisher.tick();
     assert.equal(f.stage().stage, "merge-queue");
     sibling.prState({ mergeable: "clean" });
@@ -2073,20 +2430,148 @@ for (const outcome of [
     assert.deepEqual(sibling.mergeCalls, [
       { number: 8, method: "squash", head: onto },
     ]);
+    if (humanApproval) f.prState({ mergeable: "clean" });
+    if (outcome === "human-review-rules-changed")
+      f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 0 });
     await publisher.tick();
     assert.equal(f.stage().stage, "check");
     const newHead = f.stage().candidateCommit;
     const originalRule = f
       .events()
       .find(({ kind }) => kind === "task.rule-approval");
-    if (outcome !== "human-approval") assert.ok(originalRule);
+    if (!humanApproval) assert.ok(originalRule);
     assert.deepEqual(f.mergeCalls, []);
     if (outcome === "switch-off") goalSwitch(f, "off");
+    if (outcome === "human-changed-patch") goalSwitch(f, "squash");
     await conductor.tick();
     assert.equal(f.stage().stage, "ai-review");
-    if (outcome === "human-tier") recordCheckApproval(f);
+    if (outcome === "human-tier" || outcome === "human-new-tier-reason")
+      recordCheckApproval(f);
+    if (outcome === "human-newer-revise") {
+      // Exercise the decision-history guard independently of stage/revision guards.
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.operator-action", "task", f.taskId, {
+          action: "revise",
+          answerer: human,
+          origin: "operator-ui",
+        }),
+      );
+    }
+    if (outcome === "retry-carry-write-race") {
+      const revision = f.stage().revision;
+      const prepare = f.store.prepareV2CarriedReview.bind(f.store);
+      const write = f.store.workflowWrite;
+      f.store.prepareV2CarriedReview = async (state) => {
+        f.store.workflowWrite = () => null as never;
+        try {
+          return await prepare(state);
+        } finally {
+          f.store.workflowWrite = write;
+        }
+      };
+      await conductor.tick();
+      f.store.prepareV2CarriedReview = prepare;
+      assert.equal(f.stage().revision, revision);
+      assert.deepEqual(runs, ["Executor", "check", "review", "check"]);
+    }
     await conductor.tick();
 
+    if (outcome === "human-main-moves-again") {
+      assert.equal(f.stage().stage, "human-review");
+      goalSwitch(f, "squash");
+      remoteMain = later;
+      f.main(later);
+      await publisher.tick();
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "check",
+        baseMainCommit: later,
+      });
+      await conductor.tick();
+      await conductor.tick();
+      await publisher.tick();
+      await publisher.tick();
+      assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+        stage: "human-review",
+        wait: { waitingFor: "human-review" },
+        reviewTier: { tier: "human", reasons: ["human-approval-not-carried"] },
+      });
+      assert.deepEqual(runs, [
+        "Executor",
+        "check",
+        "review",
+        "check",
+        "review",
+        "check",
+        "review",
+      ]);
+      assert.ok(
+        !f.events().some(({ kind }) => kind === "task.approval-carried"),
+      );
+      assert.deepEqual(f.mergeCalls, []);
+      return;
+    }
+
+    if (outcome === "main-moves-while-carry-pending") {
+      assert.ok(
+        f.store.workflowRead((connection) =>
+          f.store.v2CarriedReviewPending(connection, f.stage()),
+        ),
+      );
+      await publisher.tick();
+      assert.equal(f.pr()?.head, newHead);
+      const readRepository = taskGit.repository;
+      taskGit.repository = async (state) => {
+        taskGit.repository = readRepository;
+        remoteMain = later;
+        f.main(later);
+        return readRepository(state);
+      };
+      await publisher.tick();
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "check",
+        baseMainCommit: later,
+      });
+      await conductor.tick();
+      await conductor.tick();
+      assert.equal(f.stage().stage, "human-review");
+      assert.deepEqual(runs, [
+        "Executor",
+        "check",
+        "review",
+        "check",
+        "check",
+        "review",
+      ]);
+      assert.ok(
+        !f.events().some(({ kind }) => kind === "task.approval-carried"),
+      );
+      assert.deepEqual(f.mergeCalls, []);
+      return;
+    }
+    using reopened =
+      outcome === "restart-while-carry-pending"
+        ? openTestStore(f.filename, undefined, {
+            maxActiveTasksPerGoal: 2,
+          })
+        : undefined;
+    if (reopened) {
+      reopened.store.configureV2Checks(configuration);
+      assert.ok(
+        reopened.store.workflowRead((connection) =>
+          reopened.store.v2CarriedReviewPending(
+            connection,
+            reopened.store.v2Task(f.taskId)!,
+          ),
+        ),
+      );
+      publisher = f.publisher(
+        reopened.store,
+        taskGit,
+        true,
+        undefined,
+        provider,
+      );
+    }
     if (outcome === "switch-during-publish") {
       assert.equal(f.stage().stage, "ai-review");
       const mutations = [...f.mutations];
@@ -2101,7 +2586,122 @@ for (const outcome of [
       f.git.screen = async () => subject;
       await conductor.tick();
     }
-    if (outcome === "carry") {
+    if (outcome === "human-review-concern") {
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "ai-review",
+        holdReason: "review-concern",
+      });
+      await publisher.tick();
+      assert.deepEqual(runs, [
+        "Executor",
+        "check",
+        "review",
+        "check",
+        "review",
+      ]);
+      assert.equal(
+        f.events().filter(({ kind }) => kind === "task.ai-review-passed")
+          .length,
+        1,
+      );
+      assert.ok(
+        !f.events().some(({ kind }) => kind === "task.approval-carried"),
+      );
+      assert.deepEqual(f.mergeCalls, []);
+    } else if (
+      outcome === "human-approve-and-merge" ||
+      outcome === "human-approve-only"
+    ) {
+      // AI review passes before the updated PR is ready for the new approval.
+      assert.equal(f.stage().stage, "human-review");
+      assert.notEqual(
+        f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+        "human-review",
+      );
+      await publisher.tick();
+      assert.equal(f.stage().stage, "merge-queue");
+      assert.deepEqual(runs, [
+        "Executor",
+        "check",
+        "review",
+        "check",
+        "review",
+      ]);
+      assert.equal(
+        f.events().filter(({ kind }) => kind === "task.ai-review-passed")
+          .length,
+        2,
+      );
+      const patchId = await mergeQueuePatchId(repository, base, head);
+      assert.partialDeepStrictEqual(originalHuman?.data, { patchId });
+      assert.partialDeepStrictEqual(
+        f.events().find(({ kind }) => kind === "task.approval-carried")?.data,
+        {
+          kind: "human",
+          fromApprovalId: originalHuman?.id,
+          patchId,
+          fromBase: base,
+          toBase: onto,
+          fromHead: head,
+          toHead: newHead,
+        },
+      );
+      const rebound = f
+        .events()
+        .find(({ kind }) => kind === "task.operator-action");
+      assert.partialDeepStrictEqual(rebound?.data, {
+        carriedFrom: originalHuman?.id,
+        action: "approve",
+        answerer: human,
+        origin: "operator-ui",
+        base: onto,
+        head: newHead,
+        patchId,
+      });
+      if (outcome === "human-approve-and-merge") {
+        assert.partialDeepStrictEqual(
+          f.events().find(({ kind }) => kind === "task.merge-authorized")?.data,
+          {
+            carriedFrom: originalAuthorization?.id,
+            approvalId: rebound?.id,
+            answerer: human,
+            method: "squash",
+            tuple: { base: onto, head: newHead },
+          },
+        );
+      } else {
+        assert.ok(
+          !f.events().some(({ kind }) => kind === "task.merge-authorized"),
+        );
+        goalSwitch(f, "squash");
+        await publisher.tick();
+        assert.deepEqual(f.mergeCalls, []);
+        assert.equal(
+          f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+          "merge-authorization",
+        );
+        assert.partialDeepStrictEqual(
+          projectInbox({ store: f.store, target: "test" }).find(
+            ({ kind }) => kind === "task-v2-merge",
+          ),
+          { weight: "action", prUrl: prIdentity.url },
+        );
+        f.authorizeMerge();
+      }
+      await publisher.tick();
+      assert.equal(f.stage().stage, "done");
+      assert.deepEqual(f.mergeCalls, [
+        { number: 7, method: "squash", head: newHead },
+      ]);
+      assert.partialDeepStrictEqual(
+        f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+        { trigger: "human", remoteEnforcement: "not-strict", matched: true },
+      );
+    } else if (
+      outcome === "carry" ||
+      outcome === "restart-while-carry-pending" ||
+      outcome === "retry-carry-write-race"
+    ) {
       assert.equal(f.stage().stage, "ai-review");
       await publisher.tick();
       await publisher.tick();
@@ -2115,6 +2715,7 @@ for (const outcome of [
       const carried = f
         .events()
         .find(({ kind }) => kind === "task.approval-carried");
+      assert.ok(originalRule);
       assert.partialDeepStrictEqual(carried?.data, {
         fromApprovalId: originalRule?.id,
         fromBase: base,
@@ -2128,7 +2729,8 @@ for (const outcome of [
           carriedFrom: originalRule?.id,
           base: onto,
           head: newHead,
-          checkVersion,
+          checkVersion: (originalRule.data as { checkVersion: string })
+            .checkVersion,
         },
       );
       await publisher.tick();
@@ -2139,6 +2741,22 @@ for (const outcome of [
     } else {
       assert.equal(f.stage().stage, "human-review");
       await publisher.tick();
+      if (humanApproval) await publisher.tick();
+      if (humanApproval)
+        assert.equal(
+          f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+          "human-review",
+        );
+      if (
+        outcome === "human-changed-patch" ||
+        outcome === "human-review-rules-changed"
+      )
+        assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+          reviewTier: {
+            tier: "human",
+            reasons: ["human-approval-not-carried"],
+          },
+        });
       assert.deepEqual(runs, [
         "Executor",
         "check",

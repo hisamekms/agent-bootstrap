@@ -99,6 +99,7 @@ import {
   v2RejectedMergeMethod,
   v2UnresolvedMergeIntents,
   v2PublishReady,
+  v2PublishEvidence,
   workflowSchema,
   type V2TaskChange,
   type Workflow,
@@ -217,6 +218,7 @@ import {
   humanReviewReason,
   DEFAULT_HUMAN_REVIEW_PATHS,
   matchDefaultHumanReviewPaths,
+  isRepositoryControlPath,
   supersedePathNeedsCaution,
   type HumanReviewReader,
 } from "./human-review-paths.ts";
@@ -2391,18 +2393,20 @@ export class OrchestratorStore {
             const audit: WorkflowAudit = {
               at,
               append: (kind, subject, id, data) => {
+                const eventId = randomUUID();
                 connection
                   .query(
                     "INSERT INTO events VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",
                   )
                   .run(
-                    randomUUID(),
+                    eventId,
                     at,
                     kind,
                     subject,
                     id,
                     canonicalJson(data, eventDataLimit),
                   );
+                return eventId;
               },
             };
             const goals = connection
@@ -2502,9 +2506,8 @@ export class OrchestratorStore {
   #workflowAudit(at: string): WorkflowAudit {
     return {
       at,
-      append: (kind, subject, id, data) => {
-        this.#event(at, kind, subject, id, data);
-      },
+      append: (kind, subject, id, data) =>
+        this.#event(at, kind, subject, id, data),
     };
   }
 
@@ -2669,7 +2672,20 @@ export class OrchestratorStore {
     tier = this.v2ReviewAutoMerge(),
     humanReviewPaths = this.humanReviewPathRules(),
   ) {
-    return contentDigest({ humanReviewPaths, tier });
+    return contentDigest({
+      humanReviewPaths,
+      tier: {
+        mode: tier.mode,
+        ...(tier.mode === "ai-tier" && {
+          ...(tier.maxChangedFiles !== undefined && {
+            maxChangedFiles: tier.maxChangedFiles,
+          }),
+          ...(tier.maxChangedLines !== undefined && {
+            maxChangedLines: tier.maxChangedLines,
+          }),
+        }),
+      },
+    });
   }
 
   v2ReviewRun(db: Connection, state: V2Task) {
@@ -2768,20 +2784,27 @@ export class OrchestratorStore {
         ...BASE_PROTECTED_PATHS,
         ...new Set(checkRules),
       ])(diff.paths);
-      const paths = [...new Set([...human, ...protectedPaths])].sort();
+      const controlPaths = diff.paths.filter(isRepositoryControlPath);
+      const paths = [
+        ...new Set([...human, ...protectedPaths, ...controlPaths]),
+      ].sort();
       const footprint = predicted ? (JSON.parse(predicted) as string[]) : [];
       const outsidePredicted = diff.paths.filter(
         (path) => !allowsPath(footprint, path),
       );
       if (human.length) reasons.push("human-review-paths");
       if (protectedPaths.length) reasons.push("protected-paths");
+      if (controlPaths.length) reasons.push("repository-control-paths");
       if (
-        (tierRule.maxChangedFiles !== undefined &&
+        tierRule.mode === "ai-tier" &&
+        ((tierRule.maxChangedFiles !== undefined &&
           diff.paths.length > tierRule.maxChangedFiles) ||
-        (tierRule.maxChangedLines !== undefined &&
-          (diff.binary || diff.lines > tierRule.maxChangedLines))
+          (tierRule.maxChangedLines !== undefined &&
+            (diff.binary || diff.lines > tierRule.maxChangedLines)))
       )
         reasons.push("size-limit");
+      if (tierRule.mode === "ai-tier" && !checks)
+        reasons.push("diff-unavailable");
       return {
         tier: reasons.length ? "human" : "ai",
         reasons,
@@ -2823,7 +2846,7 @@ export class OrchestratorStore {
   ) {
     const source = v2RebaseApprovalSource(db, state);
     if (
-      !source ||
+      source?.kind !== "rule" ||
       !source.data.aiReviewRunId ||
       source.data.patchId !== state.patchId ||
       source.data.checkVersion !== state.checkDigest ||
@@ -2831,6 +2854,7 @@ export class OrchestratorStore {
       source.data.goalAutoMergeRevision !== versions.goalAutoMerge.revision ||
       !isTaskMergeMethod(versions.goalAutoMerge.method) ||
       versions.tierRule.mode !== "ai-tier" ||
+      !versions.pinnedChecks ||
       versions.humanPathPolicyUnavailable ||
       !v2ChecksCurrent(db, state, versions)
     )
@@ -2838,6 +2862,7 @@ export class OrchestratorStore {
     return source;
   }
 
+  /** True defers the review actor to the publisher or to the next tick. */
   async prepareV2CarriedReview(state: V2Task) {
     const carry = this.workflowRead((db) =>
       this.#v2CarriedReviewState(db, state),
@@ -2855,7 +2880,7 @@ export class OrchestratorStore {
       source.data.aiReviewRunId,
     );
     if (tier.tier !== "ai") return false;
-    return !!this.workflowWrite((db, audit) => {
+    this.workflowWrite((db, audit) => {
       if (
         v2Task(db, state.taskId)?.revision !== state.revision ||
         this.#hostCheckJob() ||
@@ -2870,6 +2895,8 @@ export class OrchestratorStore {
         reason: "carry-review-pending",
       });
     });
+    // A stale write leaves the carry decision to the next conductor tick.
+    return true;
   }
 
   #v2CarriedReviewState(db: Connection, state: V2Task) {
@@ -3529,6 +3556,14 @@ export class OrchestratorStore {
       const observed = resolvingMerge ? v2HeldMerge(db, state) : null;
       if (resolvingMerge && !observed)
         throw new OrchestratorStoreError("invalid-transition");
+      const approvalVersions =
+        action === "approve" ? this.v2MergeVersions(state) : undefined;
+      const approvalTier = approvalVersions
+        ? v2ReviewTierEvidence(db, state, approvalVersions)
+        : null;
+      const approvalPatchId = approvalVersions
+        ? v2PublishEvidence(db, state)?.patchId
+        : undefined;
       const approvalId = this.#event(
         audit.at,
         "task.operator-action",
@@ -3542,10 +3577,12 @@ export class OrchestratorStore {
           head: state.candidateCommit,
           base: state.baseMainCommit,
           prNumber: state.prNumber,
-          ...(action === "approve" && {
+          ...(approvalVersions && {
             journalAttempt: state.journalAttempt,
             checkVersion: state.checkDigest,
-            reviewRulesVersion: this.#v2ReviewRulesVersion(),
+            reviewRulesVersion: approvalVersions.reviewRulesVersion,
+            ...(approvalPatchId && { patchId: approvalPatchId }),
+            ...(approvalTier && { humanReasons: approvalTier.reasons }),
           }),
           ...(checkApproval && {
             journalAttempt: state.journalAttempt,

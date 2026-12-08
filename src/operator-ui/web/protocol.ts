@@ -1682,17 +1682,19 @@ function validReviewTier(value: unknown) {
     keys(value, ["tier", "reasons", "paths"]) &&
     choice(value.tier, ["human", "ai"]) &&
     Array.isArray(value.reasons) &&
-    value.reasons.length <= 10 &&
+    value.reasons.length <= 12 &&
     value.reasons.every((reason) =>
       choice(reason, [
         "project-human-only",
         "goal-auto-merge-off",
         "human-review-paths",
+        "repository-control-paths",
         "protected-paths",
         "check-approval",
         "size-limit",
         "diff-unavailable",
         "rule-approval-void",
+        "human-approval-not-carried",
         "ai-review-unavailable",
         "check-evidence-unavailable",
       ]),
