@@ -59,16 +59,41 @@ the host. Claude guest access depends on the configured authentication mode. Wor
 human approval to the request and pinned candidate and base. Before integrating,
 it rechecks the expected base, review evidence, and verification results.
 
-**v2 Task PR merges.** An Operator can authorize the host to merge a
-specific approved Task PR. The Concierge cannot authorize or send a merge.
-Before sending, the host checks the current PR head and base, the approval
-and its Check and review-rule versions, and the destination's outstanding
-merge intents. The precheck and merge intent must commit in one audit
-transaction. GitHub enforces the expected head. The host records what it
-learns about GitHub's up-to-date branch requirement, which can enforce base
-freshness after the host's check. A human-authorized merge can proceed
-when that requirement is absent or unknown. The host reconciles outstanding
-intents after restart before it sends another request.
+**v2 Task PR merges.** The trusted host can merge an approved Task PR
+on explicit operator authorization, on the operator's Goal auto-merge setting
+after human approval, or under a tier rule the operator enabled in private
+`local.json`. Concierge lacks the capability to merge or change the Goal
+switch. The operator socket represents the operator, so the trusted host
+keeps it outside the guest and relies on the existing operator-channel
+authentication and isolation. Before sending, the host checks the PR head
+and base, the approval's Check and review-rule versions, applicable Goal
+revision, and the destination's outstanding merge intents. The precheck and
+intent commit in one transaction. Automatic merges also require verified
+strict GitHub base enforcement. Explicit human authorizations on the
+current tuple record the enforcement status and can proceed with unknown
+or absent enforcement. The
+host reconciles outstanding merge intents after restart before sending again.
+Changes to `.github/**` (including workflows, CODEOWNERS, Dependabot and
+actions), `CODEOWNERS` at the repository root or under `docs/`, and
+`.gitmodules`, `.gitattributes`, `AGENTS.md`, `AGENTS.override.md`,
+`CLAUDE.md`, `GEMINI.md`, `.claude/**`, and `.codex/**` at any depth
+always require human review. The host checks both paths of a rename.
+
+A clean rebase can carry a rule approval when Check passes again, the patch
+identity and Check and review-rule versions match, the Goal setting revision
+is unchanged and on, the candidate still qualifies for the AI tier, and no
+newer human decision exists. The host records the carry-over and binds a
+fresh rule approval to the new base and head. A human approves the patch
+bound to the reviewed base and head. After a clean rebase with the identical
+patch, the host reruns Check and AI review. It binds the approval and any
+explicit human merge authorization to the new base and head only if both
+pass, the Check and review-rule versions match, the tier adds no reason for
+human review apart from the Goal switch or project mode, and no newer decision
+supersedes the approval. The carried
+approval records its source. A carried merge authorization uses the
+`carried-human` trigger and requires verified strict GitHub base enforcement.
+With absent or unverified enforcement, the host waits for authorization
+on the current tuple and reports `remote-enforcement-unverified`.
 
 In tree mode, the task Reviewer and integration approval Reviewer receive
 the full candidate checkout at `/workspace` with Git history and, when

@@ -760,7 +760,7 @@ export function githubGh(
       const row = raw as {
         title?: unknown;
         body?: unknown;
-        mergeCommit?: { oid?: unknown };
+        mergeCommit?: { oid?: unknown } | null;
         mergedAt?: unknown;
         isInMergeQueue?: unknown;
       };
@@ -773,10 +773,12 @@ export function githubGh(
           pr.remoteMergeQueueUnknown = true;
       }
       if (pr.state === "merged") {
+        pr.mergedAt = normalizePublishMergedAt(row.mergedAt);
+        if (row.mergeCommit === null || row.mergeCommit === undefined)
+          return pr;
         const commit = row.mergeCommit?.oid;
         if (typeof commit !== "string" || !headPattern.test(commit))
           throw new PublishError("publish-pr-failed");
-        pr.mergedAt = normalizePublishMergedAt(row.mergedAt);
         const commitFacts = async (sha: string) => {
           const result = json(
             output(

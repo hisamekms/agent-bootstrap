@@ -1861,6 +1861,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           `SELECT (SELECT coalesce(max(rowid), 0) FROM events) AS row,
                 EXISTS(SELECT 1 FROM events WHERE rowid > ?
                   AND kind = 'task.merge-authorized'
+                  AND json_extract(data, '$.carriedFrom') IS NULL
                   AND json_extract(data, '$.origin') = 'cli') AS authorized`,
         )
         .get(mergeWatchCursor)!,
@@ -1999,9 +2000,18 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           if ("result" in reply) options.taskPublisher?.wake();
           return reply;
         }
+        case "goal.setAutoMerge": {
+          const reply = await goalPublishAction(
+            store,
+            options.publisher,
+            method,
+            params,
+          );
+          if ("result" in reply) options.taskPublisher?.wake();
+          return reply;
+        }
         case "goal.publish":
         case "goal.completeAfterMerge":
-        case "goal.setAutoMerge":
         case "goal.merge":
         case "goal.closePr":
         case "goal.closePrAndDiscard":

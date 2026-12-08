@@ -1641,6 +1641,7 @@ function validTaskMerge(value: unknown) {
   const {
     authorized,
     trigger,
+    approvalCarriedFrom,
     method,
     actions,
     lastPrecheck,
@@ -1653,9 +1654,12 @@ function validTaskMerge(value: unknown) {
   const mergeMethods = ["squash", "merge"];
   return (
     typeof authorized === "boolean" &&
-    (trigger === undefined || trigger === "human") &&
+    (trigger === undefined ||
+      choice(trigger, ["human", "carried-human", "goal-auto-merge", "rule"])) &&
+    (approvalCarriedFrom === undefined ||
+      boundedText(approvalCarriedFrom, 120, 1)) &&
     (method === undefined || choice(method, mergeMethods)) &&
-    (!authorized || (trigger === "human" && choice(method, mergeMethods))) &&
+    (!authorized || (trigger !== undefined && choice(method, mergeMethods))) &&
     (defaultMethod === undefined || choice(defaultMethod, mergeMethods)) &&
     (reviewDigest === undefined || token(reviewDigest, /^[a-f0-9]{64}$/)) &&
     (protectedPaths === undefined ||
@@ -1675,8 +1679,44 @@ function validTaskMerge(value: unknown) {
   );
 }
 
+function validReviewTier(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["tier", "reasons", "paths"]) &&
+    choice(value.tier, ["human", "ai"]) &&
+    Array.isArray(value.reasons) &&
+    value.reasons.length <= 12 &&
+    value.reasons.every((reason) =>
+      choice(reason, [
+        "project-human-only",
+        "goal-auto-merge-off",
+        "human-review-paths",
+        "repository-control-paths",
+        "protected-paths",
+        "check-approval",
+        "size-limit",
+        "diff-unavailable",
+        "rule-approval-void",
+        "human-approval-not-carried",
+        "ai-review-unavailable",
+        "check-evidence-unavailable",
+      ]),
+    ) &&
+    Array.isArray(value.paths) &&
+    value.paths.length <= 32 &&
+    value.paths.every(plainText)
+  );
+}
+
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
+    case "goal.setAutoMerge":
+      return (
+        record(value) &&
+        keys(value, ["autoMerge", "autoMergeSource"]) &&
+        choice(value.autoMerge, ["off", "squash", "merge", "rebase"]) &&
+        choice(value.autoMergeSource, ["goal", "project"])
+      );
     case "task.merge":
       return (
         record(value) &&
@@ -1735,6 +1775,10 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         (!record(value.workflow) ||
           ((value.workflow.merge === undefined ||
             validTaskMerge(value.workflow.merge)) &&
+            (value.workflow.reviewTier === undefined ||
+              validReviewTier(value.workflow.reviewTier)) &&
+            (value.workflow.canRevise === undefined ||
+              value.workflow.canRevise === true) &&
             (!record(value.workflow.wait) ||
               !["remote-checks", "merge-fence"].includes(
                 String(value.workflow.wait.waitingFor),

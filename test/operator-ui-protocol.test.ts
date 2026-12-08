@@ -1544,3 +1544,76 @@ test("Task merge protocol validates authorization receipts and inbox actions", (
     false,
   );
 });
+
+test("Task protocol accepts tier evidence and automatic merge triggers", () => {
+  assert.equal(
+    validTaskChanges("goal.setAutoMerge", {
+      autoMerge: "squash",
+      autoMergeSource: "goal",
+    }),
+    true,
+  );
+  assert.equal(
+    validTaskChanges("goal.setAutoMerge", {
+      autoMerge: true,
+      autoMergeSource: "goal",
+    }),
+    false,
+  );
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  assert.equal(validTaskChanges("task.get", task), true);
+  for (const trigger of ["rule", "goal-auto-merge", "carried-human"]) {
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        workflow: {
+          ...task.workflow,
+          merge: {
+            authorized: true,
+            trigger,
+            method: "squash",
+            ...(trigger === "carried-human" && {
+              approvalCarriedFrom: "93513ab9-587b-4967-a4e2-57b8da63121f",
+            }),
+          },
+        },
+      }),
+      true,
+    );
+  }
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: {
+        ...task.workflow,
+        reviewTier: {
+          tier: "human",
+          reasons: ["repository-control-paths", "human-approval-not-carried"],
+          paths: ["docs/deep/AGENTS.md"],
+        },
+      },
+    }),
+    true,
+  );
+  for (const reviewTier of [
+    { tier: "unknown", reasons: [], paths: [] },
+    { tier: "human", reasons: ["unknown"], paths: [] },
+    {
+      tier: "human",
+      reasons: ["size-limit"],
+      paths: Array.from({ length: 33 }, () => "docs/file"),
+    },
+  ]) {
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        workflow: { ...task.workflow, reviewTier },
+      }),
+      false,
+    );
+  }
+});

@@ -5681,7 +5681,7 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
   };
 }
 
-test("v2 Goal publishing shows Task PR guidance in place of auto-merge controls", (t) => {
+test("v2 Goal publishing shows an auto-merge switch with Task PR guidance", (t) => {
   decisionDocument(t);
   const fixture = fixtureGoal("goal-v2", "G12");
   const goal: GoalDetail = {
@@ -5702,8 +5702,10 @@ test("v2 Goal publishing shows Task PR guidance in place of auto-merge controls"
       () => {},
     ) as unknown as TestElement[]),
   );
-  assert.match(root.visibleText, /v2 は Task ごとの PR を人が GitHub でマージ/);
-  assert.equal(byName(root, "自動マージの方式"), undefined);
+  assert.match(root.visibleText, /Task ごとに PR を公開/);
+  const methods = byName(root, "自動マージの方式");
+  assert.ok(methods);
+  assert.ok(!methods.textContent.includes("Rebase"));
 });
 
 test("Goal and Task delegation label a superseded proposal beside the effective policy", (t) => {
@@ -6667,6 +6669,48 @@ test("Workplace offers approve-with-merge using the displayed default method and
       },
     ],
     ["task.review", approval],
+  ]);
+});
+
+test("Workplace sends a revision note for a rule-approved merge-queue Task", async (t) => {
+  const { click } = decisionDocument(t);
+  const requests: unknown[] = [];
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const workflow = {
+    ...task.workflow!,
+    stage: "merge-queue" as const,
+    holdReason: null,
+    canRevise: true as const,
+  };
+  const controls = checkApprovalControls(
+    { ...task, workflow },
+    {
+      async request(method, params) {
+        requests.push([method, params]);
+        return {} as never;
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  const note = controls.querySelector("textarea");
+  assert.ok(note);
+  note.value = "具体例を追加してください。";
+  click(`task-revise:${task.id}`, controls);
+  await settle();
+  assert.deepEqual(requests, [
+    [
+      "task.review",
+      {
+        id: task.id,
+        revision: workflow.revision,
+        action: "revise",
+        note: note.value,
+      },
+    ],
   ]);
 });
 

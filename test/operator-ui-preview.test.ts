@@ -750,3 +750,48 @@ test("preview supports both Task merge authorization paths", () => {
     );
   }
 });
+
+test("preview exposes a v2 Goal switch and Task review tier", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G90" });
+  assert.equal(goal.publish.taskPullRequests, true);
+  assert.equal(goal.publish.autoMerge, "off");
+  const stale = goal.autoMergeConfirmations.squash;
+  assert.throws(
+    () =>
+      methods["goal.setAutoMerge"]({
+        id: goal.id,
+        method: "rebase",
+        confirm: goal.autoMergeConfirmations.rebase,
+      }),
+    { message: "merge-method-unsupported" },
+  );
+  assert.deepEqual(
+    methods["goal.setAutoMerge"]({
+      id: goal.id,
+      method: "squash",
+      confirm: stale,
+    }),
+    { autoMerge: "squash", autoMergeSource: "goal" },
+  );
+  assert.throws(
+    () =>
+      methods["goal.setAutoMerge"]({
+        id: goal.id,
+        method: "squash",
+        confirm: stale,
+      }),
+    { message: "stale-confirmation" },
+  );
+  assert.deepEqual(
+    methods["task.get"]({ id: "task-G1-4" }).workflow?.reviewTier,
+    {
+      tier: "human",
+      reasons: ["human-review-paths", "protected-paths"],
+      paths: ["AGENTS.md", "src/config.ts"],
+    },
+  );
+});

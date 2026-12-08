@@ -3997,17 +3997,25 @@ function goalHistory(
     ...activity.map((item) => {
       const ref = item.subject.taskRef ?? item.subject.goalRef ?? goal.ref;
       const sentence =
-        item.kind === "task-running"
-          ? `${ref} を開始`
-          : item.kind === "task-failed"
-            ? item.title === failureReason("actor-unavailable")
-              ? `${ref} · ${item.title}`
-              : `${ref} が失敗（${item.title}）`
-            : `${ref} が完了`;
+        item.kind === "task-v2-auto-merge-sample" ||
+        item.kind === "task-v2-merge"
+          ? item.title
+          : item.kind === "task-running"
+            ? `${ref} を開始`
+            : item.kind === "task-failed"
+              ? item.title === failureReason("actor-unavailable")
+                ? `${ref} · ${item.title}`
+                : `${ref} が失敗（${item.title}）`
+              : `${ref} が完了`;
       return {
         at: item.at,
         sentence,
         unread: item.state === "open" ? [item.id] : [],
+        pr:
+          item.kind === "task-v2-auto-merge-sample" ||
+          item.kind === "task-v2-merge"
+            ? goalPrLink(item)
+            : null,
       };
     }),
     ...(goal.timeline ?? []).map(({ kind, at, ref, proposalKind }) => {
@@ -4022,13 +4030,13 @@ function goalHistory(
       const sentence = label
         ? `${target} の${/^[A-Za-z]/.test(label) ? " " : ""}${label}を${result}`
         : `${target} を${result}`;
-      return { at, sentence, unread: [] };
+      return { at, sentence, unread: [], pr: null };
     }),
   ].sort(
     (a, b) => (Date.parse(b.at ?? "") || 0) - (Date.parse(a.at ?? "") || 0),
   );
   const today = new Date().toDateString();
-  const rows = recent.map(({ at, sentence, unread }) => {
+  const rows = recent.map(({ at, sentence, unread, pr }) => {
     const timestamp = Date.parse(at ?? "");
     const date = new Date(timestamp);
     const stamp = textElement(
@@ -4039,7 +4047,13 @@ function goalHistory(
       "meta",
     );
     if (at !== null) stamp.dateTime = at;
-    const row = group("li", "", stamp, textElement("span", sentence));
+    const row = group(
+      "li",
+      "",
+      stamp,
+      textElement("span", sentence),
+      ...(pr ? [pr] : []),
+    );
     watch(row, unread);
     return row;
   });
@@ -5719,6 +5733,8 @@ function taskWaitFacts(
     "check-approval-required": "Operator による検査の承認",
     "human-review": "Operator によるレビュー",
     "human-merge": "Operator によるマージの承認",
+    "merge-authorization": "Operator によるマージの承認",
+    "merge-queue": "マージキュー",
     "host-merge": "ホストのマージ待ち",
     "remote-checks": "GitHub のマージ条件を確認中",
     "merge-fence": "同じベースへのマージ結果を確認中",
@@ -6033,6 +6049,46 @@ function taskReviewControls(
   );
 }
 
+function taskReviseControls(
+  id: string,
+  revision: number,
+  channel: OperatorRequest,
+  refresh: () => void,
+) {
+  const note = document.createElement("textarea");
+  note.rows = 3;
+  const label = textElement("label", "修正指示", "stack");
+  label.append(note);
+  const feedback = textElement("p", "", "meta");
+  feedback.setAttribute("role", "status");
+  const submit = action("修正を依頼", `task-revise:${id}`, () => {
+    if (!note.value.trim() || Array.from(note.value).length > retryNoteLimit) {
+      feedback.textContent = `修正指示を ${retryNoteLimit} 文字以内で入力してください。`;
+      note.focus();
+      return;
+    }
+    feedback.textContent = "";
+    submit.disabled = true;
+    void channel
+      .request("task.review", {
+        id,
+        revision,
+        action: "revise",
+        note: note.value,
+      })
+      .then(refresh, (error: unknown) => {
+        feedback.textContent =
+          error instanceof Error ? error.message : "操作に失敗しました";
+        submit.disabled = false;
+      });
+  });
+  return detailFold("修正を依頼", `task-revise-form:${id}`, [
+    label,
+    submit,
+    feedback,
+  ]);
+}
+
 function taskWorkflowControls(
   task: TaskDetail,
   channel: OperatorRequest,
@@ -6098,7 +6154,7 @@ function taskWorkflowControls(
         ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       );
     if (!hold) {
-      const { merge } = workflow;
+      const { merge, reviewTier } = workflow;
       const controls =
         displayWait?.waitingFor === "human-review"
           ? taskReviewControls(task, workflow, channel, refresh)
@@ -6110,10 +6166,76 @@ function taskWorkflowControls(
               channel,
               refresh,
             );
-      if (!displayWait) return controls;
-      return controls
-        ? group("section", "card stack", taskWaitFacts(displayWait), controls)
-        : taskWaitFacts(displayWait);
+      const tierReasons: Record<string, string> = {
+        "project-human-only": "プロジェクト設定",
+        "goal-auto-merge-off": "Goal の自動マージがオフ",
+        "human-review-paths": "人の確認が必要なパス",
+        "repository-control-paths":
+          "リポジトリの制御またはエージェントの指示ファイル",
+        "protected-paths": "検査の保護パスまたは採点入力",
+        "check-approval": "今回の検査に人の承認あり",
+        "size-limit": "変更量の上限を超過",
+        "diff-unavailable": "差分を確認できない",
+        "rule-approval-void": "Goal の自動マージ設定が変更された",
+        "human-approval-not-carried": "rebase 後に人の承認を引き継げなかった",
+        "ai-review-unavailable": "AI レビューの記録を確認できない",
+        "check-evidence-unavailable":
+          "現在の設定に対応する検査結果を確認できない",
+      };
+      const rows = [
+        ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+        ...(merge?.approvalCarriedFrom
+          ? [
+              facts([
+                [
+                  "承認の引き継ぎ元",
+                  `carried from ${merge.approvalCarriedFrom}`,
+                ],
+              ]),
+            ]
+          : []),
+        ...(reviewTier
+          ? [
+              facts([
+                ["レビューの階層", reviewTier.tier === "human" ? "人" : "AI"],
+                ...(reviewTier.reasons.length
+                  ? [
+                      [
+                        "理由",
+                        reviewTier.reasons
+                          .map((reason) => tierReasons[reason] ?? reason)
+                          .join("、"),
+                      ] as [string, string],
+                    ]
+                  : []),
+                ...(reviewTier.paths.length
+                  ? [
+                      ["対象パス", reviewPathList(reviewTier.paths)] as [
+                        string,
+                        Node,
+                      ],
+                    ]
+                  : []),
+              ]),
+            ]
+          : []),
+        ...(displayWait &&
+        "reason" in displayWait &&
+        displayWait.reason === "remote-enforcement-unverified"
+          ? [
+              textElement(
+                "p",
+                "GitHub で最新の基点を要求する保護を確認できません (remote-enforcement-unverified)。自動マージを待機しています。",
+                "meta",
+              ),
+            ]
+          : []),
+        ...(workflow.canRevise
+          ? [taskReviseControls(task.id, workflow.revision, channel, refresh)]
+          : []),
+        ...(controls ? [controls] : []),
+      ];
+      return rows.length ? group("section", "card stack", ...rows) : undefined;
     }
     const guide = failureGuide(hold);
     const message =
@@ -7609,6 +7731,8 @@ function unseen(node: HTMLElement) {
 
 function autoMergeBlock(goal: GoalDetail) {
   const { enabled, humanReviewPaths } = goal.publish;
+  if (goal.publish.taskPullRequests)
+    return goal.status === "active" ? "" : "Goal は終了しています。";
   if (goal.publish.humanReviewDiffUnavailable)
     return "変更パスを確認できないため、自動マージは無効です。";
   if (humanReviewPaths?.length)
@@ -8586,22 +8710,15 @@ export function goalPublishPanel(
   delivery?: HTMLElement,
 ) {
   const publish = goal.publish;
-  if (publish.taskPullRequests)
-    return [
-      textElement(
-        "p",
-        "v2 は Task ごとの PR を人が GitHub でマージします。",
-        "meta",
-      ),
-    ];
   if (
+    !publish.taskPullRequests &&
     !publish.enabled &&
     publish.state === "disabled" &&
     !publish.humanReviewPaths?.length
   )
     return [];
 
-  const isPr = publish.prNumber !== undefined;
+  const isPr = !publish.taskPullRequests && publish.prNumber !== undefined;
   const stateLabel = publish.closeDiscard
     ? prShortState(publish)
     : goal.prState === "open"
@@ -8618,54 +8735,56 @@ export function goalPublishPanel(
   const displayState = delivery
     ? stateLabel.replaceAll(" · ", "、")
     : stateLabel;
-  const state = isPr
-    ? group(
-        "div",
-        "rowline pr-detail-header",
-        visual("pullRequest", "PR"),
-        sectionTitle("PR"),
-        prHeaderLink(publish),
-        chip(
-          displayState,
-          publish.state === "failed" ||
-            publish.failure ||
-            publish.checks === "failed" ||
-            prBlock(publish)
-            ? "danger"
-            : publish.state === "merged"
-              ? "done"
-              : publish.state === "merged-stale" ||
-                  publish.checks === "unknown" ||
-                  publish.prActionOutcome
-                ? "caution"
-                : publish.state === "pushing"
-                  ? "ai"
-                  : publish.state === "pr-open" &&
-                      publish.checks === "passed" &&
-                      publish.mergeable === "clean" &&
-                      !publish.autoMergeEnabled
-                    ? "attention"
-                    : "neutral",
-        ),
-        ...(publish.checks === "none" && stateLabel !== "チェックなし"
-          ? [chip("チェックなし", "neutral")]
-          : []),
-        ...prActionWarning(publish),
-        ...(!delivery
-          ? [textElement("span", publish.branch, "grow meta")]
-          : []),
-        textElement(
-          "span",
-          `最終確認 ${formatTimestamp(publish.lastCheckedAt ?? null)}`,
-          "meta",
-        ),
-      )
-    : group(
-        "div",
-        "turn-line",
-        visual(publishStateIcons[publish.state], stateLabel),
-        textElement("span", stateLabel),
-      );
+  const state = publish.taskPullRequests
+    ? textElement("p", "Task ごとに PR を公開します。", "meta")
+    : isPr
+      ? group(
+          "div",
+          "rowline pr-detail-header",
+          visual("pullRequest", "PR"),
+          sectionTitle("PR"),
+          prHeaderLink(publish),
+          chip(
+            displayState,
+            publish.state === "failed" ||
+              publish.failure ||
+              publish.checks === "failed" ||
+              prBlock(publish)
+              ? "danger"
+              : publish.state === "merged"
+                ? "done"
+                : publish.state === "merged-stale" ||
+                    publish.checks === "unknown" ||
+                    publish.prActionOutcome
+                  ? "caution"
+                  : publish.state === "pushing"
+                    ? "ai"
+                    : publish.state === "pr-open" &&
+                        publish.checks === "passed" &&
+                        publish.mergeable === "clean" &&
+                        !publish.autoMergeEnabled
+                      ? "attention"
+                      : "neutral",
+          ),
+          ...(publish.checks === "none" && stateLabel !== "チェックなし"
+            ? [chip("チェックなし", "neutral")]
+            : []),
+          ...prActionWarning(publish),
+          ...(!delivery
+            ? [textElement("span", publish.branch, "grow meta")]
+            : []),
+          textElement(
+            "span",
+            `最終確認 ${formatTimestamp(publish.lastCheckedAt ?? null)}`,
+            "meta",
+          ),
+        )
+      : group(
+          "div",
+          "turn-line",
+          visual(publishStateIcons[publish.state], stateLabel),
+          textElement("span", stateLabel),
+        );
   const failure = publish.failure && publishFailures[publish.failure];
   const feedback = textElement("p", message, "meta decision-event");
   feedback.setAttribute("role", "status");
@@ -8676,6 +8795,7 @@ export function goalPublishPanel(
   method.className = "publish-method";
   method.setAttribute("aria-label", "自動マージの方式");
   for (const value of autoMergeMethods) {
+    if (publish.taskPullRequests && value === "rebase") continue;
     const option = textElement("option", autoMergeLabels[value]);
     option.value = value;
     method.append(option);
@@ -8716,7 +8836,9 @@ export function goalPublishPanel(
   const source =
     publish.autoMergeSource === "goal"
       ? "この Goal の設定"
-      : "プロジェクトの既定値";
+      : publish.taskPullRequests
+        ? "既定値"
+        : "プロジェクトの既定値";
   const settings = group(
     "div",
     "goal-section-content",

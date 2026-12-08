@@ -29,6 +29,7 @@ type Kind =
   | "task-v2-held"
   | "task-v2-review"
   | "task-v2-merge"
+  | "task-v2-auto-merge-sample"
   | "goal-v2-held"
   | "execution-over-budget"
   | "pr-merge"
@@ -39,6 +40,7 @@ type Kind =
   | "task-running";
 
 export interface InboxRow {
+  info?: number;
   id: string;
   kind: Exclude<Kind, "secret-test-required" | "pr-merge" | "pr-auto-merge">;
   at: string;
@@ -58,6 +60,7 @@ export interface InboxRow {
   canRetry: 0 | 1;
   prNumber: number | null;
   prUrl: string | null;
+  approvalCarriedFrom: string | null;
 }
 
 export interface SecretTestFact {
@@ -128,7 +131,11 @@ export function conciergeInbox(source: InboxSource) {
       ...(entry.workplace && { workplace: entry.workplace }),
     };
     if (kind === "goal-dependency-cancelled") return { ...item, next };
-    if (kind === "task-v2-review" || kind === "task-v2-merge")
+    if (
+      kind === "task-v2-review" ||
+      kind === "task-v2-merge" ||
+      kind === "task-v2-auto-merge-sample"
+    )
       return {
         ...item,
         next,
@@ -201,7 +208,8 @@ export function projectInbox(
     const ref = taskRef ?? goalRef;
     const task = taskRef ?? taskId?.slice(0, 8);
     const taskReview = kind === "task-v2-review";
-    const taskMerge = kind === "task-v2-merge";
+    const taskMerge =
+      kind === "task-v2-merge" || kind === "task-v2-auto-merge-sample";
     let title: string;
     let next: string;
     let needsWorkplace = false;
@@ -267,10 +275,25 @@ export function projectInbox(
         title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
         next = `CLI で \`agent-bootstrap task-review ${shellWord(task ?? "")} approve --merge squash\`、承認のみは \`agent-bootstrap task-review ${shellWord(task ?? "")} approve\`、修正依頼は \`agent-bootstrap task-review ${shellWord(task ?? "")} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
         break;
-      case "task-v2-merge":
-        title = `Task ${task} の PR #${row.prNumber} のマージを承認してください`;
+      case "task-v2-auto-merge-sample":
+        weight = "info";
+        title = `Task ${task} の自動マージ抜き取り確認 (PR #${row.prNumber})`;
+        next = "PR を開いて変更を確認できます。";
+        break;
+      case "task-v2-merge": {
+        const carried = row.approvalCarriedFrom
+          ? ` (carried from ${escapeTerminalControls(row.approvalCarriedFrom)})`
+          : "";
+        if (row.info) {
+          weight = "info";
+          title = `Task ${task} の PR #${row.prNumber} の自動マージ待ち${carried}`;
+          next = "ホストがマージ条件を確認しています。";
+          break;
+        }
+        title = `Task ${task} の PR #${row.prNumber} のマージを承認してください${row.code === "remote-enforcement-unverified" ? " (remote-enforcement-unverified)" : ""}${carried}`;
         next = `Workplace で Task を開くか、CLI の \`agent-bootstrap task-merge ${shellWord(task ?? "")} <squash|merge>\` でホストのマージを承認できます。GitHub でのマージも可能です。`;
         break;
+      }
       case "execution-over-budget":
         title = `Execution ${executionId?.slice(0, 8)} exceeded its budget`;
         next = `show-execution ${executionId}`;

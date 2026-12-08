@@ -1803,6 +1803,65 @@ test("human review paths are bounded and allowed only in private local.json", (t
     );
 });
 
+test("review auto-merge is private, defaults to human-only with no sampling, and validates bounds", () => {
+  const base = { version: 1 } as const;
+  const rule = {
+    mode: "ai-tier",
+    maxChangedFiles: 1000,
+    maxChangedLines: 100000,
+    sampleRate: 0.25,
+  };
+  const input = { ...base, review: { autoMerge: rule } };
+  const local = parseConfig(input, "local");
+  const { config, sources } = mergeConfig(base, undefined, local);
+  assert.deepEqual(config.review?.autoMerge, rule);
+  assert.equal(sources["review.autoMerge"], "local");
+  assert.deepEqual(
+    parseConfig({ ...base, review: { autoMerge: {} } }, "local").review
+      ?.autoMerge,
+    { mode: "human-only", sampleRate: 0 },
+  );
+  assert.deepEqual(
+    parseConfig(
+      { ...base, review: { autoMerge: { mode: "ai-tier" } } },
+      "local",
+    ).review?.autoMerge,
+    { mode: "ai-tier", sampleRate: 0 },
+  );
+  for (const layer of ["user", "approved"] as const)
+    assert.throws(
+      () => parseConfig(input, layer),
+      /review\.autoMerge.*private local\.json/,
+    );
+  assert.throws(
+    () => mergeConfig(local, undefined, base),
+    /review\.autoMerge.*private local\.json/,
+  );
+  assert.throws(
+    () => mergeConfig(base, local, base),
+    /review\.autoMerge.*private local\.json/,
+  );
+  for (const autoMerge of [
+    null,
+    { mode: "off" },
+    { maxChangedFiles: 0 },
+    { maxChangedFiles: 1001 },
+    { maxChangedFiles: 1.5 },
+    { maxChangedLines: 0 },
+    { maxChangedLines: 100001 },
+    { maxChangedLines: "2" },
+    { sampleRate: -0.1 },
+    { sampleRate: 1.1 },
+    { sampleRate: Number.NaN },
+    { sampleRate: "0" },
+    { limit: 1 },
+  ])
+    assert.throws(
+      () => parseConfig({ ...base, review: { autoMerge } }, "local"),
+      ConfigError,
+    );
+});
+
 test("Concierge lifetime is an integer from 60 to 720 in the private layer", () => {
   const base = { version: 1 } as const;
   for (const lifetimeMinutes of [60, 480, 720]) {

@@ -1237,3 +1237,37 @@ test("Task merge authorization requires a terminal", async () => {
   assert.match(result.stderr, /merge-method-unsupported/);
   assert.deepEqual(result.questions, []);
 });
+
+test("v2 Goal auto-merge requires a terminal and a revision-bound phrase", async () => {
+  using fixture = orchestratorFixture("lo-cli-v2-goal-auto-merge-");
+  const { store } = fixture;
+  store.configureWorkflow("v2");
+  const proposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  assert.ok(goalId);
+  const { ref } = store.getGoal(goalId)!;
+  const args = ["set-auto-merge", ref, "squash"];
+  const nonTty = await cli(fixture, args);
+  assert.match(nonTty.stderr, /requires a terminal/);
+  const wrong = await cli(fixture, args, {
+    isTTY: true,
+    answer: () => `set-auto-merge ${ref} squash`,
+  });
+  assert.equal(wrong.code, 1);
+  assert.equal(store.goalAutoMerge(goalId).method, "off");
+  const accepted = await cli(fixture, args, {
+    isTTY: true,
+    answer: () => `set-auto-merge ${ref} 0 squash`,
+  });
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.equal(store.goalAutoMerge(goalId).method, "squash");
+  const invalid = await cli(fixture, ["set-auto-merge", ref, "rebase"], {
+    isTTY: true,
+  });
+  assert.match(invalid.stderr, /merge-method-unsupported/);
+  assert.deepEqual(invalid.questions, []);
+});

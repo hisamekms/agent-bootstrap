@@ -42,6 +42,8 @@ export type ConductorEvent =
         | "review-pass"
         | "review-revise"
         | "review-concern"
+        | "rule-approve"
+        | "approval-void"
         | "operator-approve"
         | "operator-revise"
         | "operator-withdraw"
@@ -84,6 +86,7 @@ const rules: Partial<
     "check-infra": { stage: "check", hold: "verification-infrastructure" },
   },
   "ai-review": {
+    "rule-approve": { stage: "merge-queue" },
     "review-pass": { stage: "human-review" },
     "review-revise": { stage: "implement", roundTripDelta: 1 },
     "review-concern": { stage: "ai-review", hold: "review-concern" },
@@ -91,9 +94,12 @@ const rules: Partial<
   "human-review": {
     "pr-opened": { stage: "human-review" },
     "operator-approve": { stage: "merge-queue" },
+    "rule-approve": { stage: "merge-queue" },
     "operator-revise": { stage: "implement", roundTripDelta: 1 },
   },
   "merge-queue": {
+    "approval-void": { stage: "human-review" },
+    "operator-revise": { stage: "implement", roundTripDelta: 1 },
     "pr-merged": { stage: "done" },
     "pr-closed": { stage: "merge-queue", hold: "pr-closed" },
   },

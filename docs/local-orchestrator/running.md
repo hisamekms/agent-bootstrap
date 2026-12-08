@@ -1056,7 +1056,7 @@ with `action: "approve"`, the chosen `merge` method, and the `reviewDigest`
 from `task.get`.
 
 Use **承認のみ** or `agent-bootstrap task-review <ref> approve` to approve
-without authorizing the host to merge. Wait for `human-merge` and use
+with a separate merge decision when Goal auto-merge is off. Wait for `human-merge` and use
 `agent-bootstrap task-merge <ref> squash` or `task.merge` with the current
 revision, chosen method, and `reviewDigest` from `task.get`. Workplace and
 the CLI display the matched human-review and protected paths before confirmation. The same inbox item links to
@@ -1065,8 +1065,10 @@ unchanged and confirm the base is current before merging on GitHub. To
 request changes from the review stage, use
 `agent-bootstrap task-review <ref> revise --note-file <path>`.
 
-If main moves, the host rebases the candidate and repeats verification and
-both reviews. A change to Check or review evidence also invalidates approval
+If main moves, the host rebases the candidate and repeats Check. For a
+human-approved Task, it also repeats AI review and can carry the human
+approval to an identical patch under the conditions below. A change to
+Check or review evidence also invalidates approval
 and restarts the relevant stage. A host-authorized Task shows `host-merge`
 or `remote-checks` with a deadline while GitHub blocks it. A sibling awaiting
 the outcome of another merge on the same base shows `merge-fence` with a
@@ -1085,8 +1087,119 @@ request. Closing or merging the PR also clears an unknown outcome. After
 `merge-unconfirmed`, check the PR on GitHub. If it merged, resume to record
 completion. To stop the merge, withdraw the Task or close the PR.
 
+When GitHub reports a merged PR before supplying its merge commit, the host
+polls for up to ten minutes from the first such read. If the commit is still
+missing at the deadline, the Task is held as `merged-unbound`.
 After verifying the merge, Workplace marks the Task `done`. The Goal stays
 active while the Planner replans after the batch is terminal.
+
+## Configure v2 review tiers and auto-merge
+
+Set the Goal switch under its delivery settings in Workplace or run
+`agent-bootstrap set-auto-merge <goal> <off|squash|merge>` in a terminal and
+type the displayed confirmation. v2 Goals start at `off`. The setting applies
+to Task PRs in that Goal. Update the project's tier rule through
+`agent-bootstrap config edit --project <name>` in the target's private
+`local.json`.
+
+```json
+{
+  "version": 1,
+  "review": {
+    "autoMerge": {
+      "mode": "ai-tier",
+      "maxChangedFiles": 10,
+      "maxChangedLines": 300,
+      "sampleRate": 0
+    }
+  }
+}
+```
+
+| Project mode | Goal switch | Task tier | Approval                            | Merge authorization      |
+| ------------ | ----------- | --------- | ----------------------------------- | ------------------------ |
+| `human-only` | Off         | Human     | Operator                            | Explicit operator action |
+| `human-only` | On          | Human     | Operator                            | Goal switch              |
+| `ai-tier`    | Off         | Human     | Operator                            | Explicit operator action |
+| `ai-tier`    | On          | Human     | Operator                            | Goal switch              |
+| `ai-tier`    | On          | AI        | Rule after Check and AI review pass | Rule                     |
+
+`human-only` is the project default. With `ai-tier` and the Goal switch on,
+human review is still required for human-review paths, Check protected paths
+and grading inputs, a CheckApproval in the current attempt, a diff the host
+cannot read, or a diff exceeding either configured limit. The host counts
+additions plus deletions from Git. Omitted limits are unlimited. A line
+limit routes binary changes to human review because their line count is
+unavailable. Changes outside the predicted footprint are recorded.
+Workplace shows the tier and the reasons on the Task.
+The `repository-control-paths` reason always requires human review for
+`.github/**` (including workflows, CODEOWNERS, Dependabot and actions),
+`CODEOWNERS` at the repository root or under `docs/`, and `.gitmodules`,
+`.gitattributes`, `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`,
+`GEMINI.md`, `.claude/**`, and `.codex/**` at any depth.
+Both sides of a rename are checked. Other reasons
+include `ai-review-unavailable` for missing AI review evidence,
+`check-evidence-unavailable` for missing evidence under the current Check
+configuration, `rule-approval-void` for a voided rule approval, and
+`human-approval-not-carried` if a human-approved Task needs another review
+after rebasing even though it qualifies for the AI tier.
+
+Automatic merges require GitHub's **Require branches to be up to date before
+merging** rule. With base enforcement absent or unverified, the host reports
+`remote-enforcement-unverified` and waits for merge authorization. An
+explicit operator authorization can proceed, and the host records the
+enforcement status. The host records sampling for every observed rule-approved
+merge. `sampleRate` accepts 0 to 1 and defaults to 0. Sampled merges appear
+as informational inbox items with a PR link.
+Strict detection does not account for ruleset bypass actors or classic
+branch protection with `enforce_admins: false`. Admin or bypass tokens
+weaken the guarantee.
+
+After an operator sets the Goal switch, if the host finds the queued
+rule-approved Task's PR still open, it voids the rule approval and returns the
+Task to human review. Setting the same method again also voids the
+approval. An explicit `task.merge` can still be voided by a switch change
+while its underlying rule approval is queued. A
+human approval stays valid across a switch change. After a clean rebase
+the host always reruns Check on the new head. It issues a fresh rule
+approval without rerunning AI or human review when the patch ID, Check
+version, review-rule version, and Goal switch revision match, the switch
+is still on, the Task still qualifies for the AI tier, and no newer human
+decision exists. Carry-over records both bases and heads and links the
+new approval to the prior one. Rule carry-over requires configured Checks.
+Legacy verification reports `diff-unavailable` when evaluating the AI tier.
+
+When a person approves a patch, the host records its patch ID and the
+reasons for human review. After a clean rebase, it reruns Check and AI
+review on the new head. If both pass, the patch ID and Check and review-rule
+versions match, the new tier adds no human-review reason apart from the Goal
+switch or project mode, and the approval is still the latest decision, the
+host records the carry-over and binds the human approval to the new base
+and head. If both pass and the approval
+cannot carry, a human reviews the rebased PR. A failed Check or AI review
+follows the usual workflow. The Task record shows which approval was carried.
+An explicit human merge authorization carries with the approval and is
+recorded as `carried-human` in the merge precheck. The host requires verified
+strict remote enforcement for this trigger. If enforcement is absent or
+unverified, the Task waits for `task.merge` with
+`remote-enforcement-unverified`. An operator who authorizes the current
+tuple can proceed with any enforcement status.
+A carried approval by itself waits for `task.merge` when Goal auto-merge
+is off. When it is on, the Goal switch authorizes the merge as for any
+valid approval, and verified strict remote enforcement is still required.
+An older approval without recorded patch or tier evidence goes through
+human review again.
+
+On upgrade, v2 Goal switches start at `off` until an operator sets them.
+The review-rule digest changes, so approvals already in flight invalidate
+once and resume from Check. The expanded repository-control path list also
+changes the digest for approvals already queued under the prior list.
+An approval from before explicit merge
+authorization requires `task-merge` once the candidate is approved again
+and the Goal switch is off.
+An unresolved 7a merge intent or a PR merged in GitHub across the upgrade
+can appear as `merged-unbound`. Use `accept-merged` after confirming the
+merge in GitHub.
 
 ## Set Task pacing in Workflow v2
 
@@ -1101,10 +1214,11 @@ upgraded.
 
 Sibling PRs in a batch are checked against their own base. The host sends
 one merge request per base branch per cycle and waits for a fresh main after
-a sibling merge. Until PR 7b, a direct GitHub merge in the same cycle as a
-host merge relies on GitHub to enforce base freshness. Enable GitHub's
-**Require branches to be up to date before merging** setting to enforce it. Task and recovery budgets are spent per Task, so total
-Goal spend can grow with `goalConcurrency`.
+a sibling merge. Automatic host merges require verified strict base
+enforcement. GitHub's **Require branches to be up to date before merging**
+setting also protects direct GitHub merges when main advances in the same
+cycle. Task and recovery budgets are spent per Task, so total Goal spend
+can grow with `goalConcurrency`.
 
 Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's
 wait for an already-started Task. Set it to 0 to start immediately and record
@@ -2227,11 +2341,12 @@ notice says so, and a grant recorded by an earlier v1 session does not
 list or allow the recovery tools. For a v2 Goal, `get_goal` always includes
 `progress` and adds a `v2` field to each Task with its stage, hold reason,
 wait (what it waits for, since when, and the next automatic event), and
-Executor question status. An approved Task awaiting merge authorization shows `human-merge`, includes
-the PR number and link when available, and has a null `nextAutomatic`. An
-authorized Task shows `host-merge` or `remote-checks`. While the host verifies
-merge readiness, the Task waits for `merge-queue` with `merge-queue-check` as
-the next automatic event. The Concierge uses the
+Executor question status. A Task awaiting explicit merge authorization shows
+`human-merge` or `merge-authorization`, includes the PR number and link when
+available, and has a null `nextAutomatic`. A Task queued for automatic merge
+shows `merge-queue` with `host-merge` as the next event. An explicitly authorized
+Task shows `host-merge`. Both can wait for `remote-checks`. While the host
+verifies readiness, the next event is `merge-queue-check`. The Concierge uses the
 host's wait fields and directs the Operator to Workplace for question,
 answer, or escalation text. `get_inbox` can surface `task-v2-review` and
 `task-v2-merge` with the PR number, link when available, and operator guidance.

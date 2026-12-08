@@ -1865,7 +1865,7 @@ for (const drift of ["review-rules", "config", "shutdown"] as const) {
         if (++reads === 2)
           f.store.configureV2MergeVersions(
             () => ({ checkVersion: null }),
-            () => "squash",
+            () => ({ mode: "ai-tier", sampleRate: 0 }),
           );
         return readReviewRules(goalId);
       };
@@ -2122,7 +2122,7 @@ test("review-rule drift before AI review reruns gates even without CheckApproval
 
   f.store.configureV2MergeVersions(
     () => ({ checkVersion: null }),
-    () => "squash",
+    () => ({ mode: "ai-tier", sampleRate: 0 }),
   );
   await conductor.tick();
   assert.partialDeepStrictEqual(f.stage(), {
@@ -2187,7 +2187,7 @@ test("v2 legacy verification reruns after review-rule drift before AI review", a
 
   f.store.configureV2MergeVersions(
     () => ({ checkVersion: checkDigest }),
-    () => "squash",
+    () => ({ mode: "ai-tier", sampleRate: 0 }),
   );
   await conductor.tick();
   assert.equal(f.stage().stage, "check");
@@ -2228,7 +2228,7 @@ test("restart restores a Check boundary hold before reevaluating stale approval"
   using reopened = openTestStore(f.filename);
   reopened.store.configureV2MergeVersions(
     () => ({ checkVersion: null }),
-    () => "squash",
+    () => ({ mode: "ai-tier", sampleRate: 0 }),
   );
   await f.conductor(reopened.store).tick();
   assert.equal(reopened.store.v2Task(f.taskId)?.holdReason, "credential-leak");
