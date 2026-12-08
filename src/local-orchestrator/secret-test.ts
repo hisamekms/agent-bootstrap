@@ -909,6 +909,8 @@ export async function runSecretTest(
         userStateDirectory(host.env),
         variable,
         conciergeProfile,
+        undefined,
+        conciergeReport.models,
       ),
     );
     if (!runs.worker || !conciergeReport.pass)

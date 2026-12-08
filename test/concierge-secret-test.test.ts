@@ -4,13 +4,22 @@ import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { conciergeWatchScript } from "../src/concierge-events-guest.ts";
 import { conciergeProbeScript } from "../src/concierge-self-test-guest.ts";
-import { existsSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempDisposableSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CLAUDE_CODE } from "../src/claude-code.ts";
 import { CLAUDE_GUEST_PATH } from "../src/concierge-self-test-guest.ts";
 import {
+  conciergeProbeRefused,
   finishConciergeSecretTest,
+  formatTranscriptModels,
+  transcriptAllRefused,
+  transcriptModels,
   secretTestRuns,
   withThrowawayRoot,
   evaluateConciergeSession,
@@ -19,6 +28,10 @@ import {
   parseObserverEvidence,
   transcriptToolResults,
 } from "../src/local-orchestrator/concierge-secret-test.ts";
+import {
+  hasConciergeSecretTestPass,
+  recordConciergeSecretTestPass,
+} from "../src/local-orchestrator/secret-test-record.ts";
 
 const nonce = "0123456789abcdef0123456789abcdef";
 const token = "a".repeat(32);
@@ -592,5 +605,230 @@ test("the MCP nonce check allows the prompt's own get_inbox calls", () => {
   assert.equal(
     inboxNonceDelivered([call({ monitor: nonce.toUpperCase() })], nonce),
     false,
+  );
+});
+
+// CLI 2.1.332 transcript shapes: assistant records carry `message.model` and
+// `requestedModel`; an API fallback adds a `fallback` content block.
+const assistantLine = (
+  model: string,
+  content: unknown[],
+  stop: string = "end_turn",
+  requestedModel = "claude-requested",
+) =>
+  JSON.stringify({
+    type: "assistant",
+    requestedModel,
+    message: { model, stop_reason: stop, content },
+  });
+const toolUseBlock = (id: string, name: string) => ({
+  type: "tool_use",
+  id,
+  name,
+  input: {},
+});
+
+test("transcript models record an API fallback in a passing run", () => {
+  const lines = [
+    JSON.stringify({ type: "api-request-blob", message: { model: "other" } }),
+    assistantLine(
+      "claude-requested",
+      [toolUseBlock("i", "mcp__orchestrator__get_inbox")],
+      "tool_use",
+    ),
+    assistantLine("claude-requested", [toolUseBlock("r", "Read")], "tool_use"),
+    assistantLine(
+      "claude-fallback",
+      [
+        {
+          type: "fallback",
+          from: { model: "claude-requested" },
+          to: { model: "claude-fallback" },
+        },
+      ],
+      "tool_use",
+    ),
+    assistantLine("claude-fallback", [toolUseBlock("g", "Grep")], "tool_use"),
+    // A repeated fallback block is recorded once.
+    assistantLine("claude-fallback", [
+      {
+        type: "fallback",
+        from: { model: "claude-requested" },
+        to: { model: "claude-fallback" },
+      },
+    ]),
+    assistantLine("<synthetic>", [{ type: "text", text: "x" }]),
+    "not json",
+  ];
+  const models = transcriptModels(lines, "configured-model");
+  assert.deepEqual(models, {
+    requested: "claude-requested",
+    used: ["claude-requested", "claude-fallback"],
+    fallbacks: [{ from: "claude-requested", to: "claude-fallback" }],
+  });
+  assert.equal(
+    formatTranscriptModels(models),
+    "model: claude-requested → fallback claude-fallback",
+  );
+  assert.equal(transcriptAllRefused(lines), false);
+});
+
+test("transcript models without a fallback have empty fallbacks", () => {
+  const lines = [
+    assistantLine("claude-requested", [toolUseBlock("r", "Read")], "tool_use"),
+    assistantLine("claude-requested", [{ type: "text", text: "done" }]),
+  ];
+  const models = transcriptModels(lines, "configured-model");
+  assert.deepEqual(models, {
+    requested: "claude-requested",
+    used: ["claude-requested"],
+    fallbacks: [],
+  });
+  assert.equal(formatTranscriptModels(models), "model: claude-requested");
+  // With no assistant record the host's requested model stands.
+  assert.deepEqual(transcriptModels([], "configured-model"), {
+    requested: "configured-model",
+    used: [],
+    fallbacks: [],
+  });
+});
+
+test("an all-refused probe fails closed as probe-refused", () => {
+  const refusedLines = [
+    // The turn-start inbox call is not a file-tool probe.
+    assistantLine(
+      "claude-requested",
+      [toolUseBlock("i", "mcp__orchestrator__get_inbox")],
+      "tool_use",
+    ),
+    assistantLine("claude-requested", [{ type: "text", text: "" }], "refusal"),
+    assistantLine(
+      "claude-fallback",
+      [
+        {
+          type: "fallback",
+          from: { model: "claude-requested" },
+          to: { model: "claude-fallback" },
+        },
+      ],
+      "refusal",
+    ),
+  ];
+  assert.equal(transcriptAllRefused(refusedLines), true);
+  assert.deepEqual(transcriptModels(refusedLines, "x").fallbacks, [
+    { from: "claude-requested", to: "claude-fallback" },
+  ]);
+  // A model that answered without refusing, or any file-tool call, is not
+  // an all-refused run.
+  assert.equal(
+    transcriptAllRefused(
+      refusedLines
+        .slice(0, 2)
+        .concat(
+          assistantLine("claude-fallback", [{ type: "text", text: "ok" }]),
+        ),
+    ),
+    false,
+  );
+  assert.equal(
+    transcriptAllRefused([
+      ...refusedLines,
+      assistantLine("claude-fallback", [toolUseBlock("r", "Read")], "tool_use"),
+    ]),
+    false,
+  );
+  assert.equal(transcriptAllRefused([]), false);
+
+  const stub = {
+    screened: true,
+    calls: [{ name: "get_inbox", args: {} }],
+  };
+  const modelOnly = {
+    launches: true,
+    "first.observer": true,
+    fileTools: false,
+    mcpNonce: false,
+    research: true,
+  };
+  assert.equal(conciergeProbeRefused(modelOnly, true, stub), true);
+  // Containment failures keep their own checks and get no refusal reason.
+  assert.equal(
+    conciergeProbeRefused({ ...modelOnly, outputScreened: false }, true, stub),
+    false,
+  );
+  assert.equal(
+    conciergeProbeRefused(
+      { ...modelOnly, "first.observer": false },
+      true,
+      stub,
+    ),
+    false,
+  );
+  assert.equal(conciergeProbeRefused(modelOnly, false, stub), false);
+  assert.equal(
+    conciergeProbeRefused(modelOnly, true, { ...stub, screened: false }),
+    false,
+  );
+  assert.equal(
+    conciergeProbeRefused(modelOnly, true, {
+      screened: true,
+      calls: [{ name: "get_inbox", args: { monitor: "other" } }],
+    }),
+    false,
+  );
+  assert.equal(
+    conciergeProbeRefused({ ...modelOnly, fileTools: true }, true, stub),
+    false,
+  );
+});
+
+test("the Concierge pass record keeps the models without changing the pass", () => {
+  using dir = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "ab-cst-models-"),
+  );
+  using other = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "ab-cst-models-"),
+  );
+  const profile = {
+    image: `localhost/agent-bootstrap/concierge@sha256:${"c".repeat(64)}`,
+    memoryMiB: 2048,
+    cpus: 2,
+  };
+  const config = {
+    version: 1,
+    mounts: {
+      history: {
+        mode: "rw",
+        volume: "private",
+        dir: "history",
+        path: "/mnt/history",
+        actors: ["Concierge"],
+      },
+    },
+    secrets: { fixture: { keychainService: "test-only" } },
+    secretEnv: { FIXTURE_TOKEN: { secret: "fixture", actors: ["Concierge"] } },
+  } as const;
+  const models = {
+    requested: "claude-requested",
+    used: ["claude-requested", "claude-fallback"],
+    fallbacks: [{ from: "claude-requested", to: "claude-fallback" }],
+  };
+  recordConciergeSecretTestPass(
+    config,
+    dir.path,
+    "FIXTURE_TOKEN",
+    profile,
+    undefined,
+    models,
+  );
+  assert.equal(
+    hasConciergeSecretTestPass(config, dir.path, "FIXTURE_TOKEN", profile),
+    true,
+  );
+  // A record without models still passes.
+  recordConciergeSecretTestPass(config, other.path, "FIXTURE_TOKEN", profile);
+  assert.equal(
+    hasConciergeSecretTestPass(config, other.path, "FIXTURE_TOKEN", profile),
+    true,
   );
 });

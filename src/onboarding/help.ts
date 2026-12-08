@@ -498,7 +498,7 @@ export const onboardingOutputs = {
   },
   secrets: {
     usage: "secrets test <variable> [--target <path>] [--json]",
-    json: "{ pass, checks, counts }. Exit 1 can also return the failed check report.",
+    json: "{ pass, checks, counts, models? }. models records the requested model, the models that answered and any API fallback; stderr shows it on one line. Exit 1 can also return the failed check report. reason probe-refused means the model refused the probe prompt: not a containment failure, and still no pass.",
   },
 } as const;
 

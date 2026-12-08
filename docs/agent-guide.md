@@ -426,7 +426,7 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap config edit [--project <name>]` → { edited: true } after the editor exits and file validation succeeds.
 - `agent-bootstrap migrate [<original-target-path>...]` → { projects, orphanedVolumes, volumeMigration? } with project names, legacy Concierge volume names and any mount migration guidance.
 - `agent-bootstrap volume <init|attach|detach|status> <name> [--force for detach] | volume shell <mount> [--target <path>]` → { mounted, active, stale, quarantine? } for status or { status } after a completed action.
-- `agent-bootstrap secrets test <variable> [--target <path>] [--json]` → { pass, checks, counts }. Exit 1 can also return the failed check report.
+- `agent-bootstrap secrets test <variable> [--target <path>] [--json]` → { pass, checks, counts, models? }. models records the requested model, the models that answered and any API fallback; stderr shows it on one line. Exit 1 can also return the failed check report. reason probe-refused means the model refused the probe prompt: not a containment failure, and still no pass.
 - `agent-bootstrap status` → { counts, pending, recentExecutions, recentTasks }
 - `agent-bootstrap inbox [--all] [--json]` → Array of inbox items with subject IDs, state and the next command.
 - `agent-bootstrap watch` → Streams human-readable inbox lines until Ctrl-C.

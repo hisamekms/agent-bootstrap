@@ -25,6 +25,7 @@ import {
 import { CONCIERGE_SCREEN_VERSION } from "../outbound-screen.ts";
 import type { SandboxProfile } from "../sandbox-profiles.ts";
 import { conciergeCommand } from "./concierge-command.ts";
+import type { TranscriptModels } from "./concierge-secret-test.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
 import {
   RESEARCH_MCP_BASE_URL,
@@ -290,14 +291,19 @@ export function hasConciergeSecretTestPass(
         stateDirectory,
         "secret-tests",
         conciergeSecretTestNext,
-        512,
+        4096,
       );
     // Older Concierge records use the same fingerprint in the file body.
     const record = read(containment) ?? read();
     return Boolean(
       record &&
       typeof record === "object" &&
-      Object.keys(record).length === 5 &&
+      // A sixth key records the models that answered; it is not evidence.
+      (Object.keys(record).length === 5 ||
+        (Object.keys(record).length === 6 &&
+          "models" in record &&
+          typeof record.models === "object" &&
+          record.models !== null)) &&
       "schema" in record &&
       record.schema === 2 &&
       "actor" in record &&
@@ -320,6 +326,7 @@ export function recordConciergeSecretTestPass(
   variable: string,
   conciergeProfile: SandboxProfile,
   version: string = CLAUDE_CODE.version,
+  models?: TranscriptModels,
 ): void {
   const containment = conciergeContainment(config, variable, conciergeProfile);
   if (!containment)
@@ -327,7 +334,21 @@ export function recordConciergeSecretTestPass(
   writePrivateConfig(
     recordPath(stateDirectory, variable, version, containment, "Concierge"),
     stateDirectory,
-    { schema: 2, actor: "Concierge", variable, version, containment },
+    {
+      schema: 2,
+      actor: "Concierge",
+      variable,
+      version,
+      containment,
+      // Which models answered the probe, for people; never a pass input.
+      ...(models && {
+        models: {
+          requested: models.requested,
+          used: [...models.used],
+          fallbacks: models.fallbacks.map(({ from, to }) => ({ from, to })),
+        },
+      }),
+    },
   );
 }
 
