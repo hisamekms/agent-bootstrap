@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtempDisposableSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { storeOptionsFromConfig } from "../src/local-orchestrator/store.ts";
+import { openTestStore } from "./local-orchestrator-fixture.ts";
 import {
   arbitratePacing,
   DEFAULT_MAX_PACING_WAIT_MS,
@@ -305,3 +310,37 @@ for (const [label, config, expected] of [
     });
   });
 }
+
+test("pacing.goalConcurrency reaches the store through the shared options", () => {
+  assert.deepEqual(storeOptionsFromConfig({}), { maxActiveTasksPerGoal: 1 });
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "pacing-store-options-"),
+  );
+  using opened = openTestStore(
+    join(temp.path, "state.db"),
+    undefined,
+    storeOptionsFromConfig({ pacing: { goalConcurrency: 2 } }),
+  );
+  assert.equal(opened.store.v2GoalConcurrency, 2);
+});
+
+test("every host path that opens the store passes config store options", () => {
+  for (const file of [
+    "../src/local-orchestrator/cli.ts",
+    "../spike/local-orchestrator/concierge.ts",
+  ]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    const calls = source.split("OrchestratorStore.open(").slice(1);
+    assert.ok(calls.length > 0, file);
+    for (const call of calls) {
+      let depth = 1;
+      let end = 0;
+      while (depth > 0 && end < call.length) {
+        if (call[end] === "(") depth++;
+        else if (call[end] === ")") depth--;
+        end++;
+      }
+      assert.match(call.slice(0, end), /storeOptionsFromConfig\(/, file);
+    }
+  }
+});

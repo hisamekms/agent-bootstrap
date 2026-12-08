@@ -45,6 +45,7 @@ import {
   type GoalCompletionEvidence,
 } from "./goal-planning-store.ts";
 import type { PlannerAnswer } from "./planner-answer.ts";
+import type { Config } from "../config/layers.ts";
 import {
   CandidateCheckDeclarationError,
   pinnedCheckConfiguration,
@@ -813,9 +814,15 @@ export interface ResearchLimits {
   readonly maxCalls?: number;
   readonly maxConcurrent?: number;
 }
-interface StoreOptions {
+export interface StoreOptions {
   readonly researchLimits?: ResearchLimits;
   readonly maxActiveTasksPerGoal?: number;
+}
+/** Store options from loaded config. Every host path that opens the store uses this. */
+export function storeOptionsFromConfig(
+  config: Pick<Config, "pacing">,
+): StoreOptions {
+  return { maxActiveTasksPerGoal: config.pacing?.goalConcurrency ?? 1 };
 }
 const defaultResearchLimits = { maxCalls: 32, maxConcurrent: 1 } as const;
 const processStartedAt = new Date(performance.timeOrigin).toISOString();
