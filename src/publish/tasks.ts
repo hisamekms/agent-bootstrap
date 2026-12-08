@@ -324,6 +324,11 @@ class ChangedTask extends OrchestratorStoreError {
   }
 }
 
+const maxBranchDeleteFailures = 10;
+const publishableTaskStages = `g.status = 'active' AND s.stage NOT IN ('done','withdrawn')
+  AND (s.pr_number IS NOT NULL OR s.hold_reason = 'withdraw-pending'
+       OR (s.stage IN ('human-review','merge-queue') AND s.hold_reason IS NULL))`;
+
 const waitingFailures = new Set([
   "publish-merge-pending",
   "publish-merge-outcome-unknown",
@@ -434,23 +439,35 @@ export class TaskPublisher {
     return this.#pending;
   }
 
-  async #cycle() {
-    const { store, directory } = this.#o;
-    const active = store.hasV2Work();
-    if (store.hostCheckJob() || (!active && !this.#config.enabled)) return;
-    const release = lockPublisher(directory);
-    try {
-      const states = active
-        ? store.workflowRead((db) =>
-            db
-              .query<{ id: string; busy: number }>(
-                `SELECT s.task_id AS id, EXISTS (
+  #hasActiveStates() {
+    const { store } = this.#o;
+    if (!store.hasV2Work()) return false;
+    return store.workflowRead((db) =>
+      db
+        .query<{ goalId: string; withdrawing: number }>(
+          `SELECT DISTINCT s.goal_id AS goalId, s.hold_reason IS 'withdraw-pending' AS withdrawing
+           FROM task_stages s JOIN goals g ON g.id = s.goal_id
+           WHERE ${publishableTaskStages}`,
+        )
+        .all()
+        .some(
+          ({ goalId, withdrawing }) =>
+            withdrawing || !goalNoteBoundaryHold(db, goalId),
+        ),
+    );
+  }
+
+  #activeStates() {
+    const { store } = this.#o;
+    if (!store.hasV2Work()) return [];
+    return store.workflowRead((db) =>
+      db
+        .query<{ id: string; busy: number }>(
+          `SELECT s.task_id AS id, EXISTS (
               SELECT 1 FROM executions e WHERE e.task_id = s.task_id
                 AND e.status IN ('queued','running')
             ) AS busy FROM task_stages s JOIN goals g ON g.id = s.goal_id
-            WHERE g.status = 'active' AND s.stage NOT IN ('done','withdrawn')
-              AND (s.pr_number IS NOT NULL OR s.hold_reason = 'withdraw-pending'
-                   OR (s.stage IN ('human-review','merge-queue') AND s.hold_reason IS NULL))
+            WHERE ${publishableTaskStages}
             ORDER BY s.stage = 'merge-queue' DESC,
               CASE WHEN s.stage = 'merge-queue' THEN (
                 SELECT max(e.rowid) FROM events e
@@ -459,26 +476,50 @@ export class TaskPublisher {
                     AND json_extract(e.data, '$.from') IS NOT 'merge-queue'
               ) END,
               s.rowid`,
-              )
-              .all()
-              .map(({ id, busy }) => {
-                const state = v2Task(db, id)!;
-                return {
-                  state,
-                  busy: !!busy,
-                  priority:
-                    state.stage === "merge-queue" &&
-                    v2CleanRebaseReruns(db, id) >= cleanRebasePriorityThreshold,
-                };
-              })
-              .filter(
-                ({ state }) =>
-                  state.holdReason === "withdraw-pending" ||
-                  !goalNoteBoundaryHold(db, state.goalId),
-              )
-              .sort((a, b) => Number(b.priority) - Number(a.priority)),
-          )
-        : [];
+        )
+        .all()
+        .map(({ id, busy }) => {
+          const state = v2Task(db, id)!;
+          return {
+            state,
+            busy: !!busy,
+            priority:
+              state.stage === "merge-queue" &&
+              v2CleanRebaseReruns(db, id) >= cleanRebasePriorityThreshold,
+          };
+        })
+        .filter(
+          ({ state }) =>
+            state.holdReason === "withdraw-pending" ||
+            !goalNoteBoundaryHold(db, state.goalId),
+        )
+        .sort((a, b) => Number(b.priority) - Number(a.priority)),
+    );
+  }
+
+  async #cycle() {
+    const { store, directory } = this.#o;
+    if (store.hostCheckJob()) return;
+    const hasActiveStates = this.#hasActiveStates();
+    if (
+      !hasActiveStates &&
+      (!this.#config.enabled || !this.#pendingBranchCleanup(1).length)
+    )
+      return;
+    let release: () => void;
+    try {
+      release = lockPublisher(directory);
+    } catch (error) {
+      if (
+        !hasActiveStates &&
+        error instanceof PublishError &&
+        error.code === "publish-busy"
+      )
+        return;
+      throw error;
+    }
+    try {
+      const states = this.#activeStates();
       const cycle: MergeCycle = { sent: new Set(), enforcement: new Map() };
       for (const { state, busy } of states) {
         const now = (this.#o.clock ?? Date.now)();
@@ -550,9 +591,9 @@ export class TaskPublisher {
     }
   }
 
-  async #cleanupWithdrawnBranches() {
+  #pendingBranchCleanup(limit = -1) {
     const { store, clock } = this.#o;
-    const pending = store.workflowRead((db) =>
+    return store.workflowRead((db) =>
       db
         .query<{
           id: string;
@@ -563,10 +604,12 @@ export class TaskPublisher {
           `SELECT s.task_id AS id, json_extract(c.data, '$.destination') AS destination,
                 json_extract(c.data, '$.remoteHead') AS remoteHead,
                 json_extract(f.data, '$.retryDelayMs') AS delay
-         FROM events c INDEXED BY events_task_publish_close_results
+         FROM events c INDEXED BY events_task_publish_close_results_v1
          CROSS JOIN task_stages s ON s.task_id = c.subject_id
          LEFT JOIN events f ON f.rowid = (
-           SELECT rowid FROM events WHERE subject_id = s.task_id
+           SELECT rowid FROM events INDEXED BY events_task_publish_branch_outcomes_v1
+           WHERE subject_id = s.task_id
+             AND kind IN ('task.publish-authorized','task.publish-result','task.publish-failed')
              AND kind = 'task.publish-failed'
              AND json_extract(data, '$.step') = 'delete-branch'
            ORDER BY rowid DESC LIMIT 1
@@ -575,17 +618,20 @@ export class TaskPublisher {
            AND json_extract(c.data, '$.step') = 'close-pr'
            AND json_extract(c.data, '$.state') = 'closed'
            AND s.stage = 'withdrawn' AND s.pr_number = json_extract(c.data, '$.number')
-           -- Only a close the host itself authorized. A PR a human closed on
-           -- GitHub keeps its branch.
+           AND json_extract(c.data, '$.closedBy') = 'host'
+           -- The closed result must confirm the same authorized operation.
            AND EXISTS (
              SELECT 1 FROM events a WHERE a.subject_id = s.task_id
                AND a.kind = 'task.publish-authorized'
                AND json_extract(a.data, '$.step') = 'close-pr'
-               AND json_extract(a.data, '$.number') = s.pr_number
+               AND json_type(a.data, '$.wasOpen') = 'true'
+               AND json_extract(a.data, '$.operationId') = json_extract(c.data, '$.operationId')
                AND a.rowid < c.rowid
            )
            AND NOT EXISTS (
-             SELECT 1 FROM events WHERE subject_id = s.task_id
+             SELECT 1 FROM events INDEXED BY events_task_publish_branch_outcomes_v1
+             WHERE subject_id = s.task_id
+               AND kind IN ('task.publish-authorized','task.publish-result','task.publish-failed')
                AND kind = 'task.publish-result'
                AND json_extract(data, '$.step') = 'delete-branch'
            )
@@ -594,11 +640,23 @@ export class TaskPublisher {
                AND status IN ('queued','running')
            )
            AND (f.rowid IS NULL OR
-                json_extract(f.data, '$.failedAt') + json_extract(f.data, '$.retryDelayMs') <= ?)`,
+                json_extract(f.data, '$.failedAt') + json_extract(f.data, '$.retryDelayMs') <= ?)
+         LIMIT ?`,
         )
-        .all((clock ?? Date.now)()),
+        .all((clock ?? Date.now)(), limit),
     );
-    for (const { id, destination, remoteHead, delay } of pending) {
+  }
+
+  async #cleanupWithdrawnBranches() {
+    const { store } = this.#o;
+    // The publisher lock keeps the remote checks, audit and delete serialized
+    // with other publishers using this directory.
+    for (const {
+      id,
+      destination,
+      remoteHead,
+      delay,
+    } of this.#pendingBranchCleanup()) {
       if (store.hostCheckJob()) return;
       try {
         const state = store.v2Task(id);
@@ -629,6 +687,15 @@ export class TaskPublisher {
       head: remoteHead,
     });
     if (operation.finished()) return;
+    const exhausted = {
+      result: "skipped",
+      code: "publish-branch-delete-retries-exhausted",
+    };
+    const failures = operation.failedAttempts();
+    if (failures >= maxBranchDeleteFailures) {
+      operation.result(exhausted);
+      return;
+    }
     // The close can be reconciled from a push intent alone. Deletion requires
     // a confirmed push to the same published destination and at the same head.
     if (
@@ -643,8 +710,9 @@ export class TaskPublisher {
       });
       return;
     }
-    let result: "deleted" | "absent";
+    let outcome: { result: "deleted" | "absent" | "skipped"; code?: string };
     try {
+      store.assertGoalScheduling(state.goalId);
       const { remote, base } = this.#config;
       if (
         destination.remote !== remote ||
@@ -652,26 +720,46 @@ export class TaskPublisher {
         destination.repository !== (await provider.repository(remote))
       )
         throw new PublishError("publish-destination-changed");
-      operation.authorize();
-      result = await provider.deleteBranch(destination, remoteHead);
+      const pr = await provider.readPullRequest(destination, state.prNumber!);
+      if (pr.state !== "closed") {
+        outcome = { result: "skipped", code: "publish-pr-not-closed" };
+      } else if (
+        (await provider.findOpenBranchPullRequest?.(destination))?.state ===
+        "open"
+      ) {
+        outcome = { result: "skipped", code: "publish-branch-in-use" };
+      } else {
+        operation.authorize();
+        outcome = {
+          result: await provider.deleteBranch(destination, remoteHead),
+        };
+      }
     } catch (error) {
       if (error instanceof ChangedTask) return;
       const code =
         error instanceof PublishError || error instanceof OrchestratorStoreError
           ? error.code
           : "publish-branch-delete-failed";
-      if (code === "publish-remote-head-changed") {
-        operation.result({ result: "skipped", code });
+      if (code === "integration-uncertain") return;
+      if (
+        code === "publish-remote-head-changed" ||
+        code === "publish-branch-delete-rejected" ||
+        code === "publish-destination-changed"
+      ) {
+        outcome = { result: "skipped", code };
       } else {
         operation.failed({
           code,
           failedAt: (clock ?? Date.now)(),
           retryDelayMs: Math.min((previousDelay ?? pollMs / 2) * 2, 60_000),
         });
+        // Keep the failure count durable even if writing the terminal result fails.
+        if (failures + 1 >= maxBranchDeleteFailures)
+          operation.result(exhausted);
+        return;
       }
-      return;
     }
-    operation.result({ result });
+    operation.result(outcome);
   }
 
   #write<T>(
@@ -886,6 +974,7 @@ export class TaskPublisher {
             .query<{ count: number }>(
               `SELECT count(*) AS count FROM events WHERE subject_id = ?
            AND kind = 'task.publish-authorized' AND json_extract(data, '$.operationId') = ?
+           AND json_type(data, '$.localOnly') IS NOT 'true'
            AND (instr(?3, ':') = 0 OR json_extract(data, '$.authorizationId') = ?3)
            AND rowid > coalesce((SELECT max(rowid) FROM events WHERE subject_id = ?1 AND
              (id = ?3 OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'resume'
@@ -941,10 +1030,20 @@ export class TaskPublisher {
     };
     return {
       attempts,
+      failedAttempts: () =>
+        this.#o.store.workflowRead(
+          (db) =>
+            db
+              .query<{ count: number }>(
+                `SELECT count(*) AS count FROM events WHERE subject_id = ?
+             AND kind = 'task.publish-failed' AND json_extract(data, '$.operationId') = ?`,
+              )
+              .get(state.taskId, operationId)!.count,
+        ),
       intended: () => known("task.publish-authorized"),
       intendedForAttempt: () => known("task.publish-authorized", true),
       finished: () => known("task.publish-result"),
-      authorize: () =>
+      authorize: (evidence?: { wasOpen: true }) =>
         this.#write(state, (audit, db) => {
           const { store } = this.#o;
           if (step === "delete-branch") {
@@ -969,7 +1068,7 @@ export class TaskPublisher {
               !store.v2CarryApproval(db, state, store.v2MergeVersions(state)))
           )
             throw new ChangedTask();
-          authorize(audit);
+          authorize(audit, evidence);
         }),
       recordObservation: authorize,
       result: (evidence: object, audit?: WorkflowAudit) =>
@@ -981,7 +1080,7 @@ export class TaskPublisher {
   #lastPush(state: V2Task, destination?: PublishDestination) {
     const last = this.#o.store.workflowRead((db) =>
       db
-        .query<{ head: string; destination: string }>(
+        .query<{ head: string; destination: string | null }>(
           `SELECT json_extract(data, '$.head') AS head,
                     json_extract(data, '$.destination') AS destination FROM events
        WHERE subject_id = ? AND kind = 'task.publish-result' AND json_extract(data, '$.step') = 'push'
@@ -991,8 +1090,15 @@ export class TaskPublisher {
     );
     if (!last) return null;
     if (destination) {
-      const pushed = JSON.parse(last.destination) as PublishDestination;
+      if (!last.destination) return null;
+      let pushed: PublishDestination | null;
+      try {
+        pushed = JSON.parse(last.destination) as PublishDestination | null;
+      } catch {
+        return null;
+      }
       if (
+        !pushed ||
         pushed.remote !== destination.remote ||
         pushed.repository !== destination.repository ||
         pushed.base !== destination.base ||
@@ -1021,6 +1127,7 @@ export class TaskPublisher {
         .query<{ value: string }>(
           `SELECT json_extract(data, '$.destination') AS value FROM events
        WHERE subject_id = ? AND kind = 'task.publish-authorized'
+         AND json_type(data, '$.localOnly') IS NOT 'true'
        ORDER BY rowid LIMIT 1`,
         )
         .get(state.taskId),
@@ -2431,7 +2538,7 @@ export class TaskPublisher {
         { ...destination, branch: destination.base },
         repository,
         main,
-        refresh.authorize,
+        () => refresh.authorize(),
       );
       prepared = await git.rebase(state, main, rebase.authorize);
     }
@@ -2785,9 +2892,11 @@ export class TaskPublisher {
       )
         return;
     }
+    let closedByHost = false;
     if (wasOpen && pr.state === "open") {
-      close.authorize();
+      close.authorize({ wasOpen: true });
       await provider.closePullRequest(destination, number);
+      closedByHost = true;
       pr = await provider.readPullRequest(destination, number, detailOptions);
     }
     if (pr.state === "merged") {
@@ -2815,7 +2924,11 @@ export class TaskPublisher {
           remoteHead: pr.head,
           ...(alreadyApplied && { prUrl: pr.url }),
         };
-        close.result(evidence, audit);
+        // A later observation alone cannot tell who closed the PR.
+        close.result(
+          { ...evidence, ...(closedByHost && { closedBy: "host" }) },
+          audit,
+        );
         for (const intent of this.#mergeIntents(state, pr.number).filter(
           ({ acceptedAt }) => acceptedAt,
         ))

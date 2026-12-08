@@ -12,7 +12,13 @@ import type { IntegrationEvent } from "../src/integration-journal.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
@@ -39,6 +45,8 @@ import {
   projectOperatorInbox,
   readTaskTimeline,
 } from "../src/local-orchestrator/operator-read.ts";
+import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
+import { lockPublisher } from "../src/publish/goals.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
@@ -1304,6 +1312,322 @@ test("a failed branch deletion authorization leaves the withdrawn Task and branc
   assert.equal(f.branchHead(), candidate);
 });
 
+async function closeWithCleanupDeferred(f: ReturnType<typeof fixture>) {
+  f.ready();
+  await f.publisher().tick();
+  f.action("withdraw");
+  const assertScheduling = f.store.assertGoalScheduling;
+  f.store.assertGoalScheduling = (goalId) => {
+    if (f.stage().stage === "withdrawn")
+      throw new OrchestratorStoreError("integration-uncertain");
+    assertScheduling.call(f.store, goalId);
+  };
+  try {
+    await f.publisher().tick();
+  } finally {
+    f.store.assertGoalScheduling = assertScheduling;
+  }
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.equal(f.pr()?.state, "closed");
+  assert.equal(f.branchHead(), candidate);
+  assert.deepEqual(branchCleanupEvents(f), []);
+}
+
+function branchCleanupEvents(f: ReturnType<typeof fixture>) {
+  return f
+    .events()
+    .filter(({ data }) => (data as { step?: string }).step === "delete-branch");
+}
+
+for (const [label, authorizationEdit] of [
+  [
+    "legacy close authorization without wasOpen",
+    "json_remove(data, '$.wasOpen')",
+  ],
+  [
+    "close authorization for another operation",
+    "json_set(data, '$.operationId', 'other')",
+  ],
+] as const) {
+  test(`withdrawal cleanup keeps the branch with ${label}`, async () => {
+    using f = fixture();
+    await closeWithCleanupDeferred(f);
+    f.store.workflowRead((db) =>
+      db.exec(`
+      DROP TRIGGER events_no_update;
+      UPDATE events SET data = ${authorizationEdit}
+        WHERE kind = 'task.publish-authorized' AND json_extract(data, '$.step') = 'close-pr';
+    `),
+    );
+
+    await f.publisher().tick();
+    assert.deepEqual(branchCleanupEvents(f), []);
+    assert.equal(f.branchHead(), candidate);
+  });
+}
+
+test("withdrawal cleanup keeps the branch when a human closes after a failed host close", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("withdraw");
+  f.provider.closePullRequest = async () => {
+    throw new PublishError("publish-close-failed");
+  };
+  await publisher.tick();
+  assert.equal(f.pr()?.state, "open");
+  const authorization = f
+    .events()
+    .find(
+      ({ kind, data }) =>
+        kind === "task.publish-authorized" &&
+        (data as { step?: string }).step === "close-pr",
+    );
+  assert.partialDeepStrictEqual(authorization?.data, { wasOpen: true });
+  f.prState({ state: "closed" });
+  f.advanceClock(60_000);
+  await publisher.tick();
+  const result = f
+    .events()
+    .find(
+      ({ kind, data }) =>
+        kind === "task.publish-result" &&
+        (data as { step?: string }).step === "close-pr",
+    );
+  assert.partialDeepStrictEqual(result?.data, {
+    state: "closed",
+    operationId: (authorization!.data as { operationId: string }).operationId,
+  });
+  assert.equal(Object.hasOwn(result!.data as object, "closedBy"), false);
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.deepEqual(branchCleanupEvents(f), []);
+  assert.equal(f.branchHead(), candidate);
+});
+
+for (const situation of ["reopened", "merged", "another open PR"] as const) {
+  test(`withdrawal cleanup keeps the branch with ${situation}`, async () => {
+    using f = fixture();
+    await closeWithCleanupDeferred(f);
+    if (situation === "another open PR") {
+      const other = { ...f.pr()!, number: 8, state: "open" } as const;
+      f.provider.findOpenBranchPullRequest = async (destination) => {
+        assert.match(destination.branch, /^ab\//);
+        return other;
+      };
+    } else {
+      f.prState({ state: situation === "reopened" ? "open" : "merged" });
+    }
+    await f.publisher().tick();
+
+    assert.equal(f.branchHead(), candidate);
+    const [result, ...rest] = branchCleanupEvents(f);
+    assert.deepEqual(rest, []);
+    assert.partialDeepStrictEqual(result, {
+      kind: "task.publish-result",
+      data: {
+        result: "skipped",
+        code:
+          situation === "another open PR"
+            ? "publish-branch-in-use"
+            : "publish-pr-not-closed",
+      },
+    });
+  });
+}
+
+for (const read of ["readPullRequest", "findOpenBranchPullRequest"] as const) {
+  test(`withdrawal cleanup backs off on ${read} failure`, async () => {
+    using f = fixture();
+    await closeWithCleanupDeferred(f);
+    const original = f.provider[read];
+    f.provider[read] = async () => {
+      throw new PublishError("publish-pr-failed");
+    };
+
+    const publisher = f.publisher();
+    await publisher.tick();
+    assert.equal(f.branchHead(), candidate);
+    const failures = branchCleanupEvents(f);
+    assert.equal(failures.length, 1);
+    assert.partialDeepStrictEqual(failures[0], {
+      kind: "task.publish-failed",
+      data: { code: "publish-pr-failed", retryDelayMs: 15_000 },
+    });
+    Object.assign(f.provider, { [read]: original });
+    await publisher.tick();
+    assert.deepEqual(branchCleanupEvents(f), failures);
+    f.advanceClock(15_000);
+    await publisher.tick();
+    assert.equal(f.branchHead(), null);
+  });
+}
+
+for (const code of [
+  "publish-branch-delete-rejected",
+  "publish-destination-changed",
+] as const) {
+  test(`withdrawal cleanup stops after ${code}`, async () => {
+    using f = fixture();
+    await closeWithCleanupDeferred(f);
+    if (code === "publish-destination-changed") {
+      f.provider.repository = async () => "example/new-repo";
+    } else {
+      f.provider.deleteBranch = async () => {
+        throw new PublishError(code);
+      };
+    }
+    const publisher = f.publisher();
+    await publisher.tick();
+    const events = branchCleanupEvents(f);
+    assert.partialDeepStrictEqual(events[0], {
+      kind: "task.publish-result",
+      data: { result: "skipped", code },
+    });
+    assert.ok(events.every(({ kind }) => kind !== "task.publish-failed"));
+    f.advanceClock(60_000);
+    await publisher.tick();
+    assert.deepEqual(branchCleanupEvents(f), events);
+    assert.equal(f.branchHead(), candidate);
+  });
+}
+
+test("withdrawal cleanup defers an integrating Goal without consuming a retry", async () => {
+  using f = fixture();
+  await closeWithCleanupDeferred(f);
+  const assertScheduling = f.store.assertGoalScheduling;
+  const findOpen = f.provider.findOpenBranchPullRequest;
+  f.provider.findOpenBranchPullRequest = async (destination) => {
+    f.store.assertGoalScheduling = () => {
+      throw new OrchestratorStoreError("integration-uncertain");
+    };
+    return findOpen(destination);
+  };
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.deepEqual(branchCleanupEvents(f), []);
+  assert.equal(f.branchHead(), candidate);
+  f.store.assertGoalScheduling = assertScheduling;
+  f.provider.findOpenBranchPullRequest = findOpen;
+  await publisher.tick();
+  assert.equal(f.branchHead(), null);
+});
+
+test("withdrawal cleanup stops after ten transient failures across publisher restarts", async () => {
+  using f = fixture();
+  await closeWithCleanupDeferred(f);
+  let calls = 0;
+  f.provider.deleteBranch = async () => {
+    calls++;
+    throw new PublishError("publish-branch-delete-failed");
+  };
+  for (let i = 0; i < 11; i++) {
+    await f.publisher().tick();
+    f.advanceClock(60_000);
+  }
+  const events = branchCleanupEvents(f);
+  const failures = events.filter(({ kind }) => kind === "task.publish-failed");
+  assert.equal(calls, 10);
+  assert.equal(failures.length, 10);
+  assert.partialDeepStrictEqual(events[0], {
+    kind: "task.publish-result",
+    data: {
+      result: "skipped",
+      code: "publish-branch-delete-retries-exhausted",
+      operationId: (failures[0]!.data as { operationId: string }).operationId,
+    },
+  });
+  assert.equal(f.branchHead(), candidate);
+  assert.equal(f.stage().holdReason, null);
+});
+
+test("withdrawal cleanup preserves the retry cap when the terminal audit write fails", async () => {
+  using f = fixture();
+  await closeWithCleanupDeferred(f);
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER refuse_exhausted_result BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.publish-result'
+      AND json_extract(NEW.data, '$.code') = 'publish-branch-delete-retries-exhausted'
+    BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;
+  `),
+  );
+  let calls = 0;
+  f.provider.deleteBranch = async () => {
+    calls++;
+    throw new PublishError("publish-branch-delete-failed");
+  };
+  const publisher = f.publisher();
+  for (let i = 0; i < 10; i++) {
+    await publisher.tick();
+    f.advanceClock(60_000);
+  }
+  assert.equal(calls, 10);
+  assert.equal(
+    branchCleanupEvents(f).filter(({ kind }) => kind === "task.publish-failed")
+      .length,
+    10,
+  );
+  f.store.workflowRead((db) => db.exec("DROP TRIGGER refuse_exhausted_result"));
+  using reopened = openTestStore(f.filename);
+  await f.publisher(reopened.store).tick();
+  assert.equal(calls, 10);
+  assert.partialDeepStrictEqual(f.events(reopened.store)[0], {
+    kind: "task.publish-result",
+    data: {
+      result: "skipped",
+      code: "publish-branch-delete-retries-exhausted",
+    },
+  });
+});
+
+test("an idle Task publisher does not open the publisher lock", async () => {
+  using f = fixture();
+  await f.publisher().tick();
+  assert.equal(existsSync(join(f.root, "publish.lock.db")), false);
+});
+
+test("cleanup-only lock contention defers deletion until the publisher lock is free", async () => {
+  using f = fixture();
+  await closeWithCleanupDeferred(f);
+  const release = lockPublisher(f.root);
+  try {
+    await f.publisher().tick();
+    assert.deepEqual(branchCleanupEvents(f), []);
+    assert.equal(f.branchHead(), candidate);
+  } finally {
+    release();
+  }
+
+  await f.publisher().tick();
+  assert.equal(f.branchHead(), null);
+});
+
+for (const [label, pushEdit] of [
+  ["missing", "json_remove(data, '$.destination')"],
+  ["unparseable", "json_set(data, '$.destination', '{')"],
+] as const) {
+  test(`withdrawal cleanup skips a push result with ${label} destination`, async () => {
+    using f = fixture();
+    await closeWithCleanupDeferred(f);
+    f.store.workflowRead((db) =>
+      db.exec(`
+      DROP TRIGGER events_no_update;
+      UPDATE events SET data = ${pushEdit}
+        WHERE kind = 'task.publish-result' AND json_extract(data, '$.step') = 'push';
+    `),
+    );
+    await f.publisher().tick();
+
+    assert.equal(f.branchHead(), candidate);
+    assert.equal(branchCleanupEvents(f).length, 1);
+    assert.partialDeepStrictEqual(branchCleanupEvents(f)[0], {
+      kind: "task.publish-result",
+      data: { result: "skipped", code: "publish-branch-ownership-unconfirmed" },
+    });
+  });
+}
+
 function registerHumanTask(f: ReturnType<typeof fixture>) {
   f.store.setProjectDefaults({ "task-registration": "human" }, operator);
   const proposal = f.store.proposeTask(
@@ -1835,6 +2159,27 @@ test("an empty diff refreshes main and rebases even with an exhausted recovery b
   assert.equal(f.stage().stage, "withdrawn");
 });
 
+test("a local-only rebase observation does not bind the publish destination", async () => {
+  using f = fixture();
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.publish-authorized", "task", f.taskId, {
+      step: "rebase",
+      operationId: "local-probe",
+      localOnly: true,
+      destination: {
+        repository: "example/old-repo",
+        remote: "origin",
+        base: "main",
+        branch: "ab/old",
+      },
+    });
+  });
+  f.ready();
+  await f.publisher().tick();
+  assert.equal(f.pr()?.state, "open");
+  assert.equal(f.stage().holdReason, null);
+});
+
 test("a clean rebase cannot start a rerun after the Task budget is exhausted", async () => {
   using f = fixture();
   f.ready();
@@ -2080,6 +2425,16 @@ for (const outcome of [
       );
       assert.ok(
         !f.events().some(({ kind }) => kind === "task.recovery-exhausted"),
+      );
+      assert.equal(
+        f.store.workflowRead((db) => v2CleanRebaseReruns(db, f.taskId)),
+        0,
+      );
+      assert.equal(
+        f.store.workflowRead(
+          (db) => v2RecordedRecoveryUsage(db, f.taskId)?.attempts ?? 0,
+        ),
+        0,
       );
       await publisher.tick();
       assert.equal(f.stage().stage, "withdrawn");

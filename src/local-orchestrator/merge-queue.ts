@@ -307,8 +307,8 @@ export async function prepareMergeQueueCandidate(
         sameIdentity: patchIdBefore === patchIdAfter,
       };
     }
-    const ref = "refs/heads/candidate";
-    await git(["update-ref", ref, candidate]);
+    const ref = probeOnly ? candidate : "refs/heads/candidate";
+    if (!probeOnly) await git(["update-ref", ref, candidate]);
     const { output: merge, exitCode } = await streamLocalGit(
       gitBinary,
       [

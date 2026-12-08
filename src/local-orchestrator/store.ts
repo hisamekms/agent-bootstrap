@@ -1942,6 +1942,18 @@ const goalTimelineIndexSchema = `
       AND status IN ('succeeded', 'failed', 'timed-out');
 `;
 
+const taskPublishIndexSchema = `
+  CREATE INDEX IF NOT EXISTS events_task_publish_close_results_v1
+    ON events(subject_id)
+    WHERE kind = 'task.publish-result'
+      AND json_extract(data, '$.step') = 'close-pr'
+      AND json_extract(data, '$.state') = 'closed';
+  CREATE INDEX IF NOT EXISTS events_task_publish_branch_outcomes_v1
+    ON events(subject_id, kind)
+    WHERE kind IN ('task.publish-authorized','task.publish-result','task.publish-failed')
+      AND json_extract(data, '$.step') = 'delete-branch';
+`;
+
 // A poll can record later changes to an already merged or closed PR. Only
 // the first observation of the new state (for that PR number) is a milestone.
 const prStateChanged = `(
@@ -2301,16 +2313,7 @@ export class OrchestratorStore {
           connection.exec(executionBaselineSchema);
           connection.exec(executionTaskIndexSchema);
           connection.exec(goalTimelineIndexSchema);
-          connection.exec(`
-            CREATE INDEX IF NOT EXISTS events_task_publish_close_results
-              ON events(subject_id)
-              WHERE kind = 'task.publish-result'
-                AND json_extract(data, '$.step') = 'close-pr'
-                AND json_extract(data, '$.state') = 'closed';
-            CREATE INDEX IF NOT EXISTS events_task_publish_branch_outcomes
-              ON events(subject_id, kind)
-              WHERE json_extract(data, '$.step') = 'delete-branch';
-          `);
+          connection.exec(taskPublishIndexSchema);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
