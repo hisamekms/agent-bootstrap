@@ -100,7 +100,6 @@ export function accountRecoveryAttempt(
 const fixedStops = {
   "approval-inputs-unavailable": "human-only",
   "approval-stale": "human-only",
-  "already-applied": "human-only",
   "merge-blocked": "human-only",
   "merge-unconfirmed": "human-only",
   "merge-rejected": "human-only",
@@ -136,6 +135,7 @@ const fixedStops = {
   "planner-input-too-large": "human-only",
   "pr-closed": "human-only",
   "publish-close-unconfirmed": "human-only",
+  "publish-comment-unsupported": "human-only",
   "publish-disabled": "human-only",
   "publish-failed": "human-only",
   "publish-invalid-title": "human-only",

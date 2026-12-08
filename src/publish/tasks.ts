@@ -19,8 +19,10 @@ import {
 } from "../local-orchestrator/checks.ts";
 import { VerificationConfigError } from "../local-orchestrator/verification.ts";
 import {
+  assessRecoveryBudget,
   DEFAULT_RECOVERY_DEADLINE_MS,
   DEFAULT_TASK_RECOVERY_BUDGET,
+  EMPTY_RECOVERY_SNAPSHOT,
   type TaskRecoveryBudget,
 } from "../local-orchestrator/stop-reasons.ts";
 import { decide } from "../local-orchestrator/conductor.ts";
@@ -51,6 +53,7 @@ import {
   recordV2RecoveryAttempt,
   v2AlreadyApplied,
   v2CleanRebaseReruns,
+  v2RecoverySnapshot,
   v2MergeCommitPending,
   restartV2CheckChange,
   transitionV2Task,
@@ -74,6 +77,7 @@ import {
   v2RejectedMergeMethod,
   v2PublishReady,
   type V2Task,
+  type V2AlreadyApplied,
   type V2TaskChange,
   type WorkflowAudit,
 } from "../local-orchestrator/workflow-store.ts";
@@ -95,8 +99,14 @@ const alreadyAppliedAnswerer = {
   kind: "rule",
   rule: "already-applied",
 } as const;
-const alreadyAppliedComment =
-  "This Task was withdrawn because its change is already on main.";
+const withdrawalComments = {
+  empty:
+    "This Task was withdrawn because its candidate had no changes against its main base.",
+  "already-applied":
+    "This Task was withdrawn because its change is already on main.",
+};
+const withdrawalCancelledComment =
+  "The Task withdrawal was cancelled because main moved.";
 const reconcileDeadlineMs = 10 * 60_000;
 const taskLookup = { taskLookup: true } as const;
 const detailOptions = { detectRetarget: true, taskDetails: true } as const;
@@ -115,6 +125,7 @@ type Operation =
   | "observe-merge"
   | "merge"
   | "close-pr"
+  | "comment-pr"
   | "refresh-base"
   | "rebase";
 type Rebase = MergeQueueResult & { digest?: string };
@@ -852,7 +863,7 @@ export class TaskPublisher {
     if (state.holdReason === "merged-unbound") return;
     const task = store.getTask(state.taskId)!;
     const withdrawing = state.holdReason === "withdraw-pending";
-    const alreadyAppliedOnto = withdrawing
+    const alreadyApplied = withdrawing
       ? store.workflowRead((db) => v2AlreadyApplied(db, state.taskId))
       : null;
     const carryPending = store.workflowRead((db) =>
@@ -867,7 +878,7 @@ export class TaskPublisher {
     if (!state.prNumber && !canAct) return;
 
     const bound = this.#boundDestination(state);
-    if (withdrawing && !alreadyAppliedOnto && !bound && !state.prNumber) {
+    if (withdrawing && !alreadyApplied && !bound && !state.prNumber) {
       store.assertGoalScheduling(state.goalId);
       this.#transition(state, {
         stage: "withdrawn",
@@ -903,7 +914,7 @@ export class TaskPublisher {
         state,
         destination,
         repeatedMismatch,
-        alreadyAppliedOnto,
+        alreadyApplied,
       );
       return;
     }
@@ -2177,6 +2188,33 @@ export class TaskPublisher {
     main: string,
   ) {
     const { provider, git, store } = this.#o;
+    const budget = this.#o.recoveryBudget ?? DEFAULT_TASK_RECOVERY_BUDGET;
+    const mergeQueue = state.stage === "merge-queue";
+    const rerunCause = {
+      stage: state.stage,
+      target: `${state.baseMainCommit}→${main}`,
+    };
+    if (mergeQueue && state.candidateDigest !== emptyDiffDigest) {
+      const exhausted = this.#write(state, (audit, db) => {
+        const snapshot =
+          v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+        if (!assessRecoveryBudget(budget, snapshot).exhaustion) return false;
+        recordV2RecoveryAttempt(db, audit, state.taskId, budget, {
+          kind: "clean-rebase-rerun",
+          cause: { ...rerunCause, evidence: state.candidateDigest },
+        });
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason: "task-budget",
+          holdReason: "task-budget",
+        });
+        return true;
+      });
+      if (exhausted) {
+        this.#o.wakeConductor?.();
+        return;
+      }
+    }
     const refresh = this.#operation(state, destination, "refresh-base", {
       onto: main,
     });
@@ -2194,6 +2232,7 @@ export class TaskPublisher {
     if (result.result === "empty" || result.result === "already-applied") {
       this.#write(state, (audit, db) => {
         audit.append("task.already-applied", "task", state.taskId, {
+          result: result.result,
           base: state.baseMainCommit,
           onto: main,
           headBefore: state.candidateCommit,
@@ -2204,7 +2243,7 @@ export class TaskPublisher {
         rebase.result({ base: main, head: null, result: result.result }, audit);
         return transitionV2Task(db, audit, state.taskId, state.revision, {
           stage: state.stage,
-          reason: "already-applied",
+          reason: result.result,
           holdReason: "withdraw-pending",
         })!;
       });
@@ -2217,18 +2256,18 @@ export class TaskPublisher {
     if (clean && (!result.digest || main === state.baseMainCommit))
       throw new PublishError("publish-stale-head");
     const changed = this.#write(state, (audit, db) => {
-      const reruns = clean ? v2CleanRebaseReruns(db, state.taskId) + 1 : 0;
-      if (clean) {
+      const rerun = clean && mergeQueue;
+      const reruns = rerun ? v2CleanRebaseReruns(db, state.taskId) + 1 : 0;
+      if (rerun) {
         const recovery = recordV2RecoveryAttempt(
           db,
           audit,
           state.taskId,
-          this.#o.recoveryBudget ?? DEFAULT_TASK_RECOVERY_BUDGET,
+          budget,
           {
             kind: "clean-rebase-rerun",
             cause: {
-              stage: "merge-queue",
-              target: `${state.baseMainCommit}→${main}`,
+              ...rerunCause,
               evidence: result.patchIdAfter,
             },
           },
@@ -2294,10 +2333,11 @@ export class TaskPublisher {
           ? approval.id
           : undefined;
       audit.append("task.base-updated", "task", state.taskId, {
+        stage: state.stage,
         previousBase: state.baseMainCommit,
         base: main,
         head,
-        consecutiveReruns: clean ? reruns : 0,
+        ...(mergeQueue && { consecutiveReruns: reruns }),
         ...((carryApprovalId || humanApproval) && {
           journalAttempt: state.journalAttempt + 1,
         }),
@@ -2324,14 +2364,42 @@ export class TaskPublisher {
     state: V2Task,
     destination: PublishDestination,
     onto: string,
+    previousComment?: { number: number; body: string; equivalentBody?: string },
   ) {
-    const main = await this.#o.provider.remoteHead({
+    const { provider } = this.#o;
+    const main = await provider.remoteHead({
       ...destination,
       branch: destination.base,
     });
     if (!main) throw new PublishError("publish-poll-failed");
     if (main === onto) return true;
+    const correction =
+      previousComment &&
+      this.#operation(state, destination, "comment-pr", {
+        number: previousComment.number,
+        reason: "withdrawal-cancelled",
+        onto,
+        main,
+      });
+    if (correction && previousComment) {
+      correction.authorize();
+      await provider.ensurePullRequestComment!(
+        destination,
+        previousComment.number,
+        withdrawalCancelledComment,
+        {
+          supersedes: [
+            previousComment.body,
+            ...(previousComment.equivalentBody
+              ? [previousComment.equivalentBody]
+              : []),
+          ],
+          onlyIfPresent: true,
+        },
+      );
+    }
     this.#write(state, (audit, db) => {
+      correction?.result({ state: "reconciled" }, audit);
       audit.append("task.already-applied-invalidated", "task", state.taskId, {
         previousOnto: onto,
         main,
@@ -2351,10 +2419,10 @@ export class TaskPublisher {
     state: V2Task,
     destination: PublishDestination,
     repeatedMismatch: boolean,
-    alreadyAppliedOnto: string | null,
+    alreadyApplied: V2AlreadyApplied | null,
   ) {
     const { provider, store } = this.#o;
-    const reason = alreadyAppliedOnto ? "already-applied" : "operator-withdraw";
+    const reason = alreadyApplied?.result ?? "operator-withdraw";
     const prior = store.workflowRead((db) =>
       db
         .query<{ head: string; content: string }>(
@@ -2372,11 +2440,11 @@ export class TaskPublisher {
         : null;
     if (!found) {
       if (
-        alreadyAppliedOnto &&
+        alreadyApplied &&
         !(await this.#alreadyAppliedStillCurrent(
           state,
           destination,
-          alreadyAppliedOnto,
+          alreadyApplied.onto,
         ))
       )
         return;
@@ -2436,33 +2504,51 @@ export class TaskPublisher {
       }
       return true;
     };
-    if (alreadyAppliedOnto && !ruleCloseAllowed(pr)) return;
+    if (alreadyApplied && !ruleCloseAllowed(pr)) return;
+    if (alreadyApplied && !provider.ensurePullRequestComment)
+      throw new PublishError("publish-comment-unsupported");
     const { number } = pr;
     const close = this.#operation(state, destination, "close-pr", {
       number,
       remoteHead: pr.head,
-      ...(alreadyAppliedOnto && { reason, onto: alreadyAppliedOnto }),
+      ...(alreadyApplied && {
+        reason: "already-applied",
+        onto: alreadyApplied.onto,
+      }),
     });
+    const comment = alreadyApplied && {
+      number,
+      body: withdrawalComments[alreadyApplied.result],
+      ...(alreadyApplied.legacy &&
+        alreadyApplied.result === "empty" && {
+          equivalentBody: withdrawalComments["already-applied"],
+        }),
+    };
     if (
-      alreadyAppliedOnto &&
+      alreadyApplied &&
       (pr.state === "open" || !close.intended()) &&
       !(await this.#alreadyAppliedStillCurrent(
         state,
         destination,
-        alreadyAppliedOnto,
+        alreadyApplied.onto,
+        comment && close.intended() ? comment : undefined,
       ))
     )
       return;
     const wasOpen = pr.state === "open";
-    if (wasOpen || alreadyAppliedOnto) {
+    if (wasOpen || alreadyApplied) {
       close.authorize();
-      if (alreadyAppliedOnto) {
-        if (!provider.ensurePullRequestComment)
-          throw new PublishError("publish-close-failed");
-        await provider.ensurePullRequestComment(
+      if (alreadyApplied && comment) {
+        await provider.ensurePullRequestComment!(
           destination,
           number,
-          alreadyAppliedComment,
+          comment.body,
+          {
+            supersedes: [withdrawalCancelledComment],
+            ...(comment.equivalentBody && {
+              equivalentBody: comment.equivalentBody,
+            }),
+          },
         );
         pr = await provider.readPullRequest(destination, number, detailOptions);
         if (pr.state !== "merged" && !ruleCloseAllowed(pr)) return;
@@ -2470,6 +2556,16 @@ export class TaskPublisher {
           this.#hold(state, "foreign-head");
           return;
         }
+        if (
+          pr.state === "open" &&
+          !(await this.#alreadyAppliedStillCurrent(
+            state,
+            destination,
+            alreadyApplied.onto,
+            comment,
+          ))
+        )
+          return;
       }
       if (wasOpen && pr.state === "open") {
         await provider.closePullRequest(destination, number);
@@ -2499,7 +2595,7 @@ export class TaskPublisher {
           number,
           state: pr.state,
           remoteHead: pr.head,
-          ...(alreadyAppliedOnto && { prUrl: pr.url }),
+          ...(alreadyApplied && { prUrl: pr.url }),
         };
         close.result(evidence, audit);
         for (const intent of this.#mergeIntents(state, pr.number).filter(

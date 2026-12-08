@@ -285,6 +285,75 @@ test("GitHub adapter reconciles the withdrawal comment when the close is retried
   assert.equal(closeAttempts, 2);
 });
 
+for (const [condition, result] of [
+  ["gh api fails", failed("", "unavailable")],
+  ["gh api returns a non-numeric comment ID", ok("invalid\n")],
+] as const) {
+  test(`GitHub adapter fails closed without posting when ${condition}`, async () => {
+    const commands: string[] = [];
+    const provider = githubGh("/checkout", {}, async (_, args) => {
+      commands.push(args[0]!);
+      return result;
+    });
+    await assert.rejects(
+      provider.ensurePullRequestComment!(destination, 5, "Withdrawal comment."),
+      { code: "publish-close-failed" },
+    );
+    assert.deepEqual(commands, ["api"]);
+  });
+}
+
+test("GitHub adapter reconciles each withdrawal and correction in order, including legacy bodies", async () => {
+  const original = "Withdrawal comment.";
+  const followUp = "The Task withdrawal was cancelled because main moved.";
+  const legacy = "Legacy withdrawal comment.";
+  const comments: string[] = [];
+  let posts = 0;
+  const provider = githubGh("/checkout", {}, async (_, args, __, ___, body) => {
+    if (args[0] === "api") {
+      const match = args.at(-1)!;
+      return ok(
+        comments
+          .flatMap((comment, index) =>
+            match === `.[] | select(.body == ${JSON.stringify(comment)}) | .id`
+              ? [String(index + 123)]
+              : [],
+          )
+          .join("\n"),
+      );
+    }
+    assert.equal(args[1], "comment");
+    assert.ok(body === followUp || body === original);
+    comments.push(body);
+    posts++;
+    return ok();
+  });
+  const correct = () =>
+    provider.ensurePullRequestComment!(destination, 5, followUp, {
+      supersedes: [original, legacy],
+      onlyIfPresent: true,
+    });
+  const withdraw = () =>
+    provider.ensurePullRequestComment!(destination, 5, original, {
+      supersedes: [followUp],
+      equivalentBody: legacy,
+    });
+  await correct();
+  assert.equal(posts, 0);
+  comments.push(legacy);
+  await withdraw();
+  assert.equal(posts, 0);
+  await correct();
+  await correct();
+  assert.equal(posts, 1);
+  await withdraw();
+  await withdraw();
+  await correct();
+  await correct();
+  assert.deepEqual(comments, [legacy, followUp, original, followUp]);
+  assert.equal(posts, 3);
+});
+
 test("GitHub adapter uses explicit repo and refs, strips token variables and feeds PR body through stdin", async () => {
   const commands: Parameters<NonNullable<Parameters<typeof githubGh>[2]>>[] =
     [];

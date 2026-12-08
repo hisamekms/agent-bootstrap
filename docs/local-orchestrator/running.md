@@ -1191,25 +1191,39 @@ valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
 
-When a clean rebase requires another Check run, the host charges one
-`clean-rebase-rerun` attempt to the Task recovery budget. Time spent running
-Check and AI review for the rebased candidate also uses that budget. A Task that has
-exhausted its budget holds as `task-budget`. The third consecutive rerun
-adds an informational inbox item with the PR link when available. Tasks
-with at least three consecutive reruns take priority in the merge queue.
+When a clean rebase from the merge queue requires another Check run, the host
+charges one `clean-rebase-rerun` attempt to the Task recovery budget. Time
+spent running Check and AI review for that rerun also uses the budget. Before
+refreshing the base for a potential merge-queue rerun, the host holds the Task
+as `task-budget` if its budget is exhausted. Clean rebases from human review
+use the normal Check and AI review path outside this rerun budget and streak.
+The third consecutive merge-queue rerun adds an informational inbox item
+with the PR link when available. Tasks with at least three consecutive
+reruns take priority when they return to the merge queue.
 Within each group the queue stays FIFO, and the host sends at most one
 merge per destination per cycle. A return to implementation or an operator
 resume starts a new streak. GitHub polling and merge waits do not spend
 recovery attempts.
 
-When the candidate is empty or rebase shows that its change is already on
-main, the host records `task.already-applied` and withdraws the Task by rule.
-This applies to Planner-created and human-created Tasks. The host checks
-that main still matches the recorded base before closing an open PR. It
-leaves a comment and posts an informational inbox item with the PR
-link if there is a PR. Goal planning and completion evaluation proceed as
-after any Task withdrawal. Operators can still resume legacy
-`rebase-empty` and `clean-rebase-limit` holds.
+When the candidate has no diff against its main base or rebase shows that its
+change is already on main, the host records `task.already-applied` with
+`result: "empty"` or `result: "already-applied"` and withdraws the Task by rule.
+This applies to Planner-created and human-created Tasks. The inbox and PR
+comment identify the reason and the inbox links to the PR when one exists.
+The host checks main before closing an open PR. If main moves and cancels a
+withdrawal after the host commented, the host posts one correction. A
+provider without PR comment support holds as `publish-comment-unsupported`
+before the host authorizes a PR close.
+
+The Planner sees the withdrawal reason in the Task list. If a human lands
+the change directly on main and this was the Goal's only Task, the Planner
+still gets a completion turn. A withdrawal alone supplies no completion
+evidence. When a completion proposal lacks verified evidence, the Goal
+shows `completion-evidence-invalid`. An Operator who verifies the change on
+main can add a human decision to the Goal note citing the relevant criterion
+ID, for example `criterion-1`. The note edit opens a new planning turn and
+the Planner can cite that decision as completion evidence. Operators can
+still resume legacy `rebase-empty` and `clean-rebase-limit` holds.
 
 When GitHub reports a merge before returning its commit, `task.get` shows
 `merge-commit-pending` and the reconciliation deadline. The host polls for

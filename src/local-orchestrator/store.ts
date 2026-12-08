@@ -16820,11 +16820,11 @@ ${result.tail}`,
           JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
           UNION ALL
           SELECT 'task-v2-already-applied', e.id, e.at, t.goal_id, t.id,
-                 NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL
+                 NULL, NULL, NULL, 0, json_extract(e.data, '$.reason'), NULL, 1, 0, e.rowid, NULL
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.stage-changed' AND e.at >= ?2
             AND json_extract(e.data, '$.to') = 'withdrawn'
-            AND json_extract(e.data, '$.reason') = 'already-applied'
+            AND json_extract(e.data, '$.reason') IN ('already-applied', 'empty')
           UNION ALL
           SELECT 'task-v2-merge-queue-notice', e.id, e.at, t.goal_id, t.id,
                  NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL

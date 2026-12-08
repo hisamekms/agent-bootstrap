@@ -7,6 +7,7 @@ import {
 } from "./credential-scan.ts";
 import {
   goalEvidenceCandidates,
+  plannerGoalTasks,
   holdForIncompletePlannerScan,
   latestPlannerInvocation,
   plannerScanFailures,
@@ -39,7 +40,7 @@ export type GoalPlannerInput = {
       ReturnType<OrchestratorStore["getGoal"]>
     >["content"]["scope"];
     goalConcurrency: number;
-    tasks: { id: string; title: string; status: string }[];
+    tasks: ReturnType<typeof plannerGoalTasks>;
     evidence: ReturnType<typeof goalEvidenceCandidates>;
     previousFailure?: string;
   };
@@ -147,11 +148,7 @@ export async function planGoal(
   const candidates = store.workflowRead((db) =>
     goalEvidenceCandidates(db, note),
   );
-  const tasks = store.listTasks(goal.id).map(({ id, content, status }) => ({
-    id,
-    title: content.title,
-    status,
-  }));
+  const tasks = store.workflowRead((db) => plannerGoalTasks(db, goal.id));
   const handoffs = note.sections["findings-handoff"];
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   const fail = (reason: string, mismatch?: RejectionDetails) =>

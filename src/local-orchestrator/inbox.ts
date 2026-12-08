@@ -284,14 +284,17 @@ export function projectInbox(
         break;
       case "task-v2-already-applied":
         weight = "info";
-        title = `Task ${task} は変更が main にあるため取り下げました`;
+        title =
+          row.code === "empty"
+            ? `Task ${task} は main との差分がないため取り下げました`
+            : `Task ${task} は変更が main にあるため取り下げました`;
         next = row.prNumber
           ? "PR を開いて取り下げの理由を確認できます。"
           : "Goal で進捗を確認できます。";
         break;
       case "task-v2-merge-queue-notice":
         weight = "info";
-        title = `Task ${task} は連続 3 回の rebase によりマージキューで優先されます`;
+        title = `Task ${task} はマージキューからの連続 3 回の clean rebase により、次にマージキューへ入ったときに優先されます`;
         next = "ホストが新しい先頭で検査を通し直します。";
         break;
       case "task-v2-auto-merge-sample":

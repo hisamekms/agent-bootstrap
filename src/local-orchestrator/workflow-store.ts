@@ -1912,11 +1912,21 @@ export function v2BaseFenced(
 
 export const cleanRebasePriorityThreshold = 3;
 
+// Before base-updated included the source stage, the next stage transition
+// (written in the same transaction) recorded it in "from".
+export const v2RebaseSourceStage = `coalesce(json_extract(rebase.data, '$.stage'), (
+  SELECT json_extract(transition.data, '$.from') FROM events transition
+  WHERE transition.subject_id = rebase.subject_id AND transition.rowid > rebase.rowid
+    AND transition.kind = 'task.stage-changed'
+  ORDER BY transition.rowid LIMIT 1
+))`;
+
 export function v2CleanRebaseReruns(db: Connection, taskId: string) {
   return db
     .query<{ count: number }>(
-      `SELECT count(*) AS count FROM events WHERE subject_id = ?1 AND kind = 'task.base-updated'
-        AND json_extract(data, '$.head') IS NOT NULL AND rowid > coalesce((
+      `SELECT count(*) AS count FROM events rebase WHERE subject_id = ?1 AND kind = 'task.base-updated'
+        AND json_extract(data, '$.head') IS NOT NULL AND ${v2RebaseSourceStage} = 'merge-queue'
+        AND rowid > coalesce((
           SELECT max(rowid) FROM events WHERE subject_id = ?1 AND (
             (kind = 'task.stage-changed' AND json_extract(data, '$.to') = 'implement')
             OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'resume')
@@ -1925,18 +1935,36 @@ export function v2CleanRebaseReruns(db: Connection, taskId: string) {
     .get(taskId)!.count;
 }
 
-export function v2AlreadyApplied(db: Connection, taskId: string) {
-  return (
-    db
-      .query<{ onto: string | null }>(
-        `SELECT json_extract(data, '$.onto') AS onto
+export type V2AlreadyApplied = {
+  onto: string;
+  result: "empty" | "already-applied";
+  legacy: boolean;
+};
+
+export function v2AlreadyApplied(
+  db: Connection,
+  taskId: string,
+): V2AlreadyApplied | null {
+  const row = db
+    .query<{
+      onto: string | null;
+      result: V2AlreadyApplied["result"];
+      legacy: number;
+    }>(
+      `SELECT json_extract(data, '$.onto') AS onto,
+          json_type(data, '$.result') IS NULL AS legacy,
+          coalesce(json_extract(data, '$.result'),
+            CASE WHEN json_type(data, '$.patchIdBefore') = 'null' THEN 'empty' ELSE 'already-applied' END
+          ) AS result
        FROM events WHERE subject_id = ?
          AND (kind IN ('task.already-applied', 'task.already-applied-invalidated')
            OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'withdraw'))
        ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(taskId)?.onto ?? null
-  );
+    )
+    .get(taskId);
+  return row?.onto
+    ? { onto: row.onto, result: row.result, legacy: !!row.legacy }
+    : null;
 }
 
 export function v2MergeCommitPending(

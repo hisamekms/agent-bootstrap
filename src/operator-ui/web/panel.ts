@@ -2689,6 +2689,10 @@ const publishFailures = {
     "PR が開いたままです",
     "Goal は残しています。GitHub で PR の状態を確認してください。",
   ],
+  "publish-comment-unsupported": [
+    "PR に取り下げの理由を投稿できません",
+    "PR へのコメントに対応する Publish プロバイダーを使ってください。",
+  ],
   "publish-branch-delete-failed": [
     "リモートブランチを削除できませんでした",
     "Goal は残しています。GitHub の接続と書き込み権限を確認してください。",

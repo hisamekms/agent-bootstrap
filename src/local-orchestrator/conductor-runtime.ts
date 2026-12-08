@@ -100,6 +100,7 @@ import {
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
   v2RecoverySnapshot,
+  v2RebaseSourceStage,
   type RecoveryWait,
   boundV2CheckApprovalRequest,
   finishCheckRun,
@@ -770,9 +771,10 @@ export class Conductor {
     }
     const rebase = store.workflowRead((db) =>
       db
-        .query<{ previousBase: string; head: string | null }>(
+        .query<{ previousBase: string; head: string | null; stage: string }>(
           `SELECT json_extract(data, '$.previousBase') AS previousBase,
-              json_extract(data, '$.head') AS head FROM events
+              json_extract(data, '$.head') AS head, ${v2RebaseSourceStage} AS stage
+       FROM events rebase
        WHERE subject_id = ? AND kind = 'task.base-updated'
          AND json_extract(data, '$.base') = ? ORDER BY rowid DESC LIMIT 1`,
         )
@@ -785,6 +787,7 @@ export class Conductor {
       recoveryReason === "recovery-resumed" ||
       recoveryReason === "investigator-stage-retry" ||
       (rebasedCandidate &&
+        rebase.stage === "merge-queue" &&
         (state.stage === "check" || state.stage === "ai-review"));
     const resumingPinnedStage =
       (state.stage === "check" || state.stage === "ai-review") &&

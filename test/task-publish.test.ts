@@ -51,6 +51,7 @@ import {
   finishCheckRun,
   saveV2CheckEvidence,
   v2BaseFenced,
+  v2CleanRebaseReruns,
   v2RecordedRecoveryUsage,
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
@@ -265,15 +266,26 @@ function fixture(sibling?: {
     async setAutoMerge() {
       throw new Error("v2 must never arm auto-merge");
     },
-    async ensurePullRequestComment(_, number, comment) {
+    async ensurePullRequestComment(_, number, comment, options) {
       assert.ok(pull);
       assert.equal(pull.number, number);
       assert.equal(events()[0]?.kind, "task.publish-authorized");
       assert.partialDeepStrictEqual(events()[0]?.data, {
-        step: "close-pr",
-        reason: "already-applied",
+        step: options?.onlyIfPresent ? "comment-pr" : "close-pr",
+        reason: options?.onlyIfPresent
+          ? "withdrawal-cancelled"
+          : "already-applied",
       });
-      if (!closeComments.includes(comment)) closeComments.push(comment);
+      const superseded = closeComments.findLastIndex((body) =>
+        options?.supersedes.includes(body),
+      );
+      if (options?.onlyIfPresent && superseded < 0) return;
+      if (
+        !closeComments
+          .slice(superseded + 1)
+          .some((body) => body === comment || body === options?.equivalentBody)
+      )
+        closeComments.push(comment);
     },
     async closePullRequest(_, number) {
       expectedStep("close-pr");
@@ -1127,6 +1139,7 @@ for (const origin of ["Planner", "human"] as const) {
         onto: newMain,
         headBefore: candidate,
         patchIdBefore: digest,
+        result: "already-applied",
         answerer: { kind: "rule", rule: "already-applied" },
       },
     );
@@ -1153,6 +1166,7 @@ for (const origin of ["Planner", "human"] as const) {
       );
     assert.partialDeepStrictEqual(info(), {
       weight: "info",
+      title: `Task ${target.store.getTask(target.taskId)?.ref} は変更が main にあるため取り下げました`,
       prUrl: target.pr()?.url,
     });
     assert.equal(f.store.getGoal(f.goalId)?.status, "active");
@@ -1239,9 +1253,120 @@ test("an empty candidate on the current main is withdrawn before opening a PR", 
       base: main,
       onto: main,
       patchIdBefore: null,
+      result: "empty",
     },
   );
 });
+
+test("an empty candidate with a PR explains the empty diff in the comment and inbox", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.main(newMain);
+  f.git.rebase = async (_, __, authorize) => {
+    authorize();
+    return { result: "empty" };
+  };
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.equal(f.pr()?.state, "closed");
+  assert.deepEqual(f.closeComments, [
+    "This Task was withdrawn because its candidate had no changes against its main base.",
+  ]);
+  assert.partialDeepStrictEqual(
+    projectInbox({ store: f.store, target: "test" }).find(
+      ({ kind }) => kind === "task-v2-already-applied",
+    ),
+    {
+      title: `Task ${f.store.getTask(f.taskId)?.ref} は main との差分がないため取り下げました`,
+      weight: "info",
+      prUrl: f.pr()?.url,
+    },
+  );
+});
+
+test("a missing PR comment capability holds once without authorizing a close", async () => {
+  using f = fixture();
+  f.ready();
+  delete f.provider.ensurePullRequestComment;
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.main(newMain);
+  f.git.rebase = async (_, ontoMain, authorize) => {
+    authorize();
+    return { result: "already-applied", ontoMain, patchIdBefore: digest };
+  };
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "publish-comment-unsupported");
+  const events = f.events();
+  f.advanceClock(60_000);
+  await publisher.tick();
+  await f.publisher().tick();
+  assert.deepEqual(f.events(), events);
+  assert.ok(
+    !events.some(
+      ({ kind, data }) =>
+        kind === "task.publish-authorized" &&
+        (data as { step?: string }).step === "close-pr",
+    ),
+  );
+  assert.equal(f.pr()?.state, "open");
+  assert.deepEqual(f.closeComments, []);
+});
+
+for (const result of ["empty", "already-applied"] as const) {
+  test(`a posted ${result} comment gets one correction when main moves`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    f.main(newMain);
+    const rebased = f.git.rebase;
+    f.git.rebase = async (state, ontoMain, authorize) => {
+      if (ontoMain !== newMain) return rebased(state, ontoMain, authorize);
+      authorize();
+      return result === "empty"
+        ? { result }
+        : { result, ontoMain, patchIdBefore: digest };
+    };
+    await publisher.tick();
+    const post = f.provider.ensurePullRequestComment!;
+    const current = "1".repeat(40);
+    f.provider.ensurePullRequestComment = async (...args) => {
+      await post(...args);
+      if (!args[3]?.onlyIfPresent) {
+        f.main(current);
+      } else if (f.closeComments.length === 2) {
+        f.provider.ensurePullRequestComment = post;
+        throw new Error("simulated crash after correction");
+      }
+    };
+    await assert.rejects(publisher.tick(), /simulated crash after correction/);
+    assert.equal(f.pr()?.state, "open");
+    const restarted = f.publisher();
+    await restarted.tick();
+    await restarted.tick();
+    assert.equal(f.stage().stage, "check");
+    assert.equal(f.stage().baseMainCommit, current);
+    assert.equal(f.pr()?.state, "open");
+    assert.equal(f.closeComments.length, 2);
+    assert.equal(
+      f.closeComments[1],
+      "The Task withdrawal was cancelled because main moved.",
+    );
+    assert.equal(
+      f
+        .events()
+        .filter(({ kind }) => kind === "task.already-applied-invalidated")
+        .length,
+      1,
+    );
+    assert.ok(!f.mutations.includes("close-pr"));
+  });
+}
 
 test("an already-applied audit failure leaves the Task, PR and inbox unchanged", async () => {
   using f = fixture();
@@ -1271,6 +1396,47 @@ test("an already-applied audit failure leaves the Task, PR and inbox unchanged",
       ({ kind }) => kind === "task-v2-already-applied",
     ),
   );
+});
+
+test("an in-flight legacy empty withdrawal corrects its original PR comment", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.already-applied", "task", f.taskId, {
+      base: main,
+      onto: newMain,
+      headBefore: candidate,
+      patchIdBefore: null,
+      answerer: { kind: "rule", rule: "already-applied" },
+    });
+  });
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: f.stage().stage,
+    reason: "already-applied",
+    holdReason: "withdraw-pending",
+  });
+  f.main(newMain);
+  const post = f.provider.ensurePullRequestComment!;
+  f.provider.ensurePullRequestComment = async (dest, number) => {
+    await post(
+      dest,
+      number,
+      "This Task was withdrawn because its change is already on main.",
+    );
+    throw new Error("simulated exit after the legacy comment");
+  };
+  await assert.rejects(publisher.tick(), /simulated exit/);
+  f.provider.ensurePullRequestComment = post;
+  f.main("1".repeat(40));
+  await f.publisher().tick();
+  assert.equal(f.stage().holdReason, null);
+  assert.equal(f.pr()?.state, "open");
+  assert.deepEqual(f.closeComments, [
+    "This Task was withdrawn because its change is already on main.",
+    "The Task withdrawal was cancelled because main moved.",
+  ]);
 });
 
 for (const operatorWithdraws of [false, true]) {
@@ -1365,10 +1531,24 @@ test("a clean rebase cannot start a rerun after the Task budget is exhausted", a
   f.action("approve");
   const onto = "1".repeat(40);
   f.main(onto);
+  const mutations = [...f.mutations];
+  const authorizations = f
+    .events()
+    .filter(({ kind }) => kind === "task.publish-authorized");
+  const ensureReviewBase = f.provider.ensureReviewBase;
+  f.provider.ensureReviewBase = async () =>
+    assert.fail("unexpected base refresh");
+  const rebase = f.git.rebase;
+  f.git.rebase = async () => assert.fail("unexpected rebase");
   await publisher.tick();
   assert.equal(f.stage().stage, "merge-queue");
   assert.equal(f.stage().holdReason, "task-budget");
   assert.equal(f.stage().baseMainCommit, newMain);
+  assert.deepEqual(f.mutations, mutations);
+  assert.deepEqual(
+    f.events().filter(({ kind }) => kind === "task.publish-authorized"),
+    authorizations,
+  );
   assert.equal(
     f.events().filter(({ kind }) => kind === "task.recovery-attempt").length,
     1,
@@ -1385,6 +1565,8 @@ test("a clean rebase cannot start a rerun after the Task budget is exhausted", a
       },
     },
   );
+  f.provider.ensureReviewBase = ensureReviewBase;
+  f.git.rebase = rebase;
   f.action("resume");
   await publisher.tick();
   assert.equal(f.stage().stage, "check");
@@ -1485,6 +1667,126 @@ function gitCheckout(root: string) {
   };
   return { checkout, git, write, commit };
 }
+
+test("a Goal with only an externally applied Task can complete via a human decision", async () => {
+  using f = fixture();
+  const repo = gitCheckout(f.root);
+  repo.write("guide", "old");
+  const base = repo.commit("docs: Initialize");
+  repo.git("switch", "--quiet", "-c", "work");
+  repo.write("guide", "Document the default.");
+  const head = repo.commit(subject);
+  repo.git("switch", "--quiet", "main");
+  repo.write("guide", "Document the default.");
+  const landed = repo.commit("docs: Document the default manually");
+  assert.notEqual(landed, head);
+
+  const repository = await ensurePrivateRepository(f.root);
+  for (const commit of [head, landed])
+    await importGoalBase(repo.checkout, repository, commit);
+  const git = localGit(f.root, taskBranch(f.taskId));
+  await git.initializePrivateBranch(base, f.taskId);
+  await git.pinTaskCandidate(f.taskId, base, head);
+  f.ready(
+    base,
+    head,
+    createHash("sha256")
+      .update(await git.diff(base, head))
+      .digest("hex"),
+  );
+  f.main(base);
+  const publisher = f.publisher(f.store, taskPublishGit(f.root, repo.checkout));
+  await publisher.tick();
+  f.action("approve");
+  f.main(landed);
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.equal(f.pr()?.state, "closed");
+  assert.equal(f.store.listTasks(f.goalId).length, 1);
+
+  const evaluate = async () => {
+    const turn = f.store.nextGoalPlanningTurn();
+    assert.equal(turn?.goal.id, f.goalId);
+    assert.equal(
+      await planGoal(
+        f.store,
+        async () => landed,
+        {
+          async run({ request, executionId }) {
+            assert.deepEqual(request.tasks, [
+              {
+                id: f.taskId,
+                title: f.store.getTask(f.taskId)?.content.title,
+                status: "cancelled",
+                withdrawalReason: "already-applied",
+              },
+            ]);
+            const evidence = request.evidence[0];
+            assert.equal(
+              evidence?.kind,
+              f.store.getGoalNote(f.goalId)?.sections.decisions.length
+                ? "human-decision"
+                : undefined,
+            );
+            return {
+              invocationId: executionId,
+              answer: JSON.stringify({
+                readNoteVersion: request.readNoteVersion,
+                triggerEventId: request.triggerEventId,
+                decision: {
+                  kind: "complete",
+                  evidence: [
+                    {
+                      criterionId: "criterion-1",
+                      refs: [
+                        {
+                          kind: "human-decision",
+                          id: evidence?.id ?? executionId,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }),
+            };
+          },
+          async contains() {
+            assert.fail("this Goal has only human completion evidence");
+          },
+        },
+        turn!,
+        () => true,
+      ),
+      true,
+    );
+  };
+  await evaluate();
+  await evaluate();
+  assert.equal(f.store.nextGoalPlanningTurn(), undefined);
+  assert.ok(
+    projectInbox({ store: f.store, target: "test" }).some(
+      ({ kind, title }) =>
+        kind === "goal-v2-held" &&
+        title.includes("completion-evidence-invalid"),
+    ),
+  );
+  assert.equal(
+    f.store.editHumanGoalNote(
+      f.goalId,
+      f.store.getGoalNote(f.goalId)!.version,
+      {
+        text: "I verified criterion-1 on main after the manual commit.",
+        change: "implementation",
+      },
+      "cli",
+    ),
+    null,
+  );
+  await evaluate();
+  assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+  assert.equal(f.store.nextGoalPlanningTurn(), undefined);
+});
 
 for (const stage of ["human-review", "merge-queue"] as const)
   test(`an invalid candidate Check declaration restarts Check from ${stage}`, async () => {
@@ -1983,6 +2285,74 @@ for (const maxElapsedMs of [100, 25]) {
     }
   });
 }
+
+test("human-review rebases leave recovery time and priority unchanged until a merge-queue rerun", async () => {
+  using f = fixture();
+  let now = Date.now();
+  const recoveryBudget = { maxAttempts: 1, maxElapsedMs: 25 };
+  const runs: string[] = [];
+  const conductor = reviewConductor(
+    f,
+    runs,
+    main,
+    candidate,
+    undefined,
+    "pass",
+    {
+      clock: () => now,
+      runStage: () => {
+        now += 30;
+      },
+      recoveryBudget,
+    },
+  );
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  const publisher = f.publisher(
+    undefined,
+    undefined,
+    true,
+    undefined,
+    undefined,
+    recoveryBudget,
+  );
+  const usage = () =>
+    f.store.workflowRead((db) => v2RecordedRecoveryUsage(db, f.taskId));
+  const reruns = () =>
+    f.store.workflowRead((db) => v2CleanRebaseReruns(db, f.taskId));
+  for (const onto of [newMain, "1".repeat(40), "2".repeat(40)]) {
+    assert.equal(f.stage().stage, "human-review");
+    await publisher.tick();
+    f.main(onto);
+    await publisher.tick();
+    assert.equal(f.stage().stage, "check");
+    await conductor.tick();
+    assert.equal(f.stage().stage, "ai-review");
+    await conductor.tick();
+    assert.equal(f.stage().stage, "human-review");
+    assert.equal(f.stage().holdReason, null);
+  }
+  assert.equal(usage(), null);
+  assert.equal(reruns(), 0);
+  const rebaseEvents = f
+    .events()
+    .filter(({ kind }) => kind === "task.base-updated");
+  assert.equal(rebaseEvents.length, 3);
+  for (const event of rebaseEvents)
+    assert.partialDeepStrictEqual(event.data, { stage: "human-review" });
+  assert.ok(!f.events().some(({ kind }) => kind === "task.merge-queue-notice"));
+  await publisher.tick();
+  f.action("approve");
+  f.main("3".repeat(40));
+  await publisher.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(reruns(), 1);
+  assert.deepEqual(usage(), { attempts: 1, elapsedMs: 0 });
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.recovery-attempt")?.data,
+    { kind: "clean-rebase-rerun", cause: { stage: "merge-queue" } },
+  );
+  assert.ok(!f.events().some(({ kind }) => kind === "task.merge-queue-notice"));
+});
 
 function goalSwitch(
   f: ReturnType<typeof fixture>,
@@ -4680,6 +5050,8 @@ for (const [earlierReruns, laterReruns, laterFirst] of [
   [2, 3, true],
   [3, 5, false],
   [0, 2, false],
+  [0, 0, true],
+  [3, 3, true],
 ] as const) {
   test(`merge order for FIFO entries with ${earlierReruns} and ${laterReruns} consecutive reruns`, async () => {
     using f = fixture();
@@ -4736,16 +5108,21 @@ for (const [earlierReruns, laterReruns, laterFirst] of [
     f.ready();
     later.ready();
     await publisher.tick();
-    for (const [entry, reruns] of [
+    const entries = [
       [f, earlierReruns],
       [later, laterReruns],
-    ] as const) {
+    ] as const;
+    // Equal-priority Tasks enter the queue in reverse registration order.
+    for (const [entry, reruns] of earlierReruns === laterReruns
+      ? entries.toReversed()
+      : entries) {
       f.store.workflowWrite((_db, audit) => {
         for (let i = 1; i <= reruns; i++)
           audit.append("task.base-updated", "task", entry.taskId, {
             previousBase: candidate,
             base: main,
             head: candidate,
+            stage: "merge-queue",
             consecutiveReruns: i,
           });
       });
