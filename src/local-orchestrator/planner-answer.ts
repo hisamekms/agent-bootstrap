@@ -10,12 +10,23 @@ import {
 import type { AnswerValue } from "./policy-answer-schema.ts";
 
 export const PLANNER_ANSWER_LIMITS = {
+  rawBytes: 1024 * 1024,
   idCharacters: 256,
   titleCharacters: 256,
   textCharacters: 4096,
   tasks: 16,
   remaining: 64,
   acceptance: 32,
+  ask: {
+    questionCharacters: 1024,
+    labelCharacters: 64,
+    optionTextCharacters: 512,
+    reasonCharacters: 1024,
+    minOptions: 2,
+    maxOptions: 4,
+    criterionIds: 32,
+    jsonBytes: 65536,
+  },
 } as const;
 
 const id = stringField(PLANNER_ANSWER_LIMITS.idCharacters);
@@ -63,6 +74,81 @@ const evidence = objectField({
   ),
 });
 
+const nullable = { type: "null" } as const;
+const askLimits = PLANNER_ANSWER_LIMITS.ask;
+const optionLabel = stringField(askLimits.labelCharacters);
+export const plannerStructuredAskSchema = {
+  ...objectField({
+    question: stringField(askLimits.questionCharacters),
+    options: arrayField(
+      objectField({
+        label: optionLabel,
+        text: stringField(askLimits.optionTextCharacters),
+      }),
+      askLimits.maxOptions,
+      askLimits.minOptions,
+    ),
+    recommended: {
+      anyOf: [
+        objectField({
+          label: optionLabel,
+          reason: stringField(askLimits.reasonCharacters),
+        }),
+        nullable,
+      ],
+    },
+    criterionIds: arrayField(id, askLimits.criterionIds),
+  }),
+  maxJsonBytes: askLimits.jsonBytes,
+} as const;
+export type PlannerStructuredAsk = AnswerValue<
+  typeof plannerStructuredAskSchema
+>;
+
+type AskMismatch = { field?: string; rule: string };
+
+export function plannerStructuredAskMismatch(
+  ask: PlannerStructuredAsk,
+  criterionIds?: readonly string[],
+): AskMismatch | undefined {
+  // Labels and IDs are single-line. Prose may break lines. Neither may carry
+  // format or bidi controls that could disguise host-authored text.
+  const singleLine = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+  const prose = /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]|(?![\n\t])\p{Cc}/u;
+  const fields: [string, string, RegExp][] = [
+    ["question", ask.question, prose],
+    ...ask.options.flatMap(({ label, text }, index) => [
+      [`options[${index}].label`, label, singleLine] as [
+        string,
+        string,
+        RegExp,
+      ],
+      [`options[${index}].text`, text, prose] as [string, string, RegExp],
+    ]),
+    ...(ask.recommended
+      ? ([
+          ["recommended.label", ask.recommended.label, singleLine],
+          ["recommended.reason", ask.recommended.reason, prose],
+        ] as [string, string, RegExp][])
+      : []),
+    ...ask.criterionIds.map(
+      (id, index) =>
+        [`criterionIds[${index}]`, id, singleLine] as [string, string, RegExp],
+    ),
+  ];
+  for (const [field, value, forbidden] of fields)
+    if (forbidden.test(value)) return { field, rule: "control-character" };
+  const labels = new Set(ask.options.map(({ label }) => label));
+  if (labels.size !== ask.options.length)
+    return { field: "options", rule: "duplicate-option-label" };
+  if (new Set(ask.criterionIds).size !== ask.criterionIds.length)
+    return { field: "criterionIds", rule: "duplicate-criterion" };
+  if (criterionIds && ask.criterionIds.some((id) => !criterionIds.includes(id)))
+    return { field: "criterionIds", rule: "unknown-criterion" };
+  if (ask.recommended && !labels.has(ask.recommended.label))
+    return { field: "recommended.label", rule: "recommended-not-an-option" };
+}
+
 export const plannerAnswerSchema = objectField({
   ...contextFields,
   decision: {
@@ -76,7 +162,11 @@ export const plannerAnswerSchema = objectField({
         kind: enumField("complete"),
         evidence: arrayField(evidence, 64, 1),
       }),
-      objectField({ kind: enumField("propose-decision"), text }),
+      objectField({
+        kind: enumField("propose-decision"),
+        text,
+        ask: { anyOf: [plannerStructuredAskSchema, nullable] },
+      }),
       objectField({ kind: enumField("answer"), questionId: id, answer: text }),
       objectField({
         kind: enumField("escalate"),
@@ -96,11 +186,27 @@ export const plannerAnswerSchema = objectField({
 /** Pass this schema to `--json-schema`. The host parser always enforces the full bounds. */
 export const plannerAnswerTransportSchema =
   toTransportSchema(plannerAnswerSchema);
+/**
+ * Pass this schema to strict output schemas such as Codex `--output-schema`,
+ * which require every property. Nullable fields accept an explicit null.
+ */
+export const plannerAnswerStrictTransportSchema = toTransportSchema(
+  plannerAnswerSchema,
+  "null",
+);
 
 type PlannerAnswerEnvelope = AnswerValue<typeof plannerAnswerSchema>;
 /** The validated decision with its context fields available directly to callers. */
 export type PlannerAnswer = Omit<PlannerAnswerEnvelope, "decision"> &
-  PlannerAnswerEnvelope["decision"];
+  (
+    | Exclude<PlannerAnswerEnvelope["decision"], { kind: "propose-decision" }>
+    | (Extract<
+        PlannerAnswerEnvelope["decision"],
+        { kind: "propose-decision" }
+      > & {
+        readonly askDropped?: AskMismatch;
+      })
+  );
 export type PacingAnswer = AnswerValue<typeof pacing>;
 export type PlannerAnswerError =
   | "invalid-json"
@@ -143,7 +249,7 @@ export function parsePlannerAnswer(
   if (typeof input === "string") {
     if (scan?.(input)) return { ok: false, error: "credential-leak" };
     // Bound the raw transport independently of the decoded field limits.
-    if (Buffer.byteLength(input) > 1024 * 1024)
+    if (Buffer.byteLength(input) > PLANNER_ANSWER_LIMITS.rawBytes)
       return { ok: false, error: "invalid-answer" };
     try {
       value = JSON.parse(input);
@@ -153,6 +259,36 @@ export function parsePlannerAnswer(
   }
   if (scan && containsCredential(value, scan))
     return { ok: false, error: "credential-leak" };
+  let ask: unknown = null;
+  if (value && typeof value === "object") {
+    const decision = Object.getOwnPropertyDescriptor(value, "decision");
+    if (
+      decision?.enumerable &&
+      "value" in decision &&
+      decision.value &&
+      typeof decision.value === "object" &&
+      !Array.isArray(decision.value) &&
+      Object.getOwnPropertyDescriptor(decision.value, "kind")?.value ===
+        "propose-decision"
+    ) {
+      // Keep unrelated properties intact so validation still rejects extras and
+      // accessors. Model-supplied getters are never invoked.
+      const descriptors = Object.getOwnPropertyDescriptors(decision.value);
+      const askField = descriptors.ask;
+      if (askField) ask = askField.enumerable ? askField.value : undefined;
+      descriptors.ask = { value: null, enumerable: true };
+      value = Object.create(Object.getPrototypeOf(value), {
+        ...Object.getOwnPropertyDescriptors(value),
+        decision: {
+          ...decision,
+          value: Object.create(
+            Object.getPrototypeOf(decision.value),
+            descriptors,
+          ),
+        },
+      });
+    }
+  }
   const mismatch = explainMismatch(plannerAnswerSchema, value);
   if (mismatch)
     return {
@@ -162,6 +298,37 @@ export function parsePlannerAnswer(
       rule: mismatch.rule,
     };
   const { decision, ...metadata } = value as PlannerAnswerEnvelope;
+  if (decision.kind === "propose-decision" && ask !== null) {
+    // Transport schemas express a nullable field by omission.
+    if (
+      ask &&
+      typeof ask === "object" &&
+      !Array.isArray(ask) &&
+      !Object.hasOwn(ask, "recommended")
+    )
+      ask = Object.create(Object.getPrototypeOf(ask), {
+        ...Object.getOwnPropertyDescriptors(ask),
+        recommended: { value: null, enumerable: true },
+      });
+    const schemaMismatch = explainMismatch(plannerStructuredAskSchema, ask);
+    const askDropped = schemaMismatch
+      ? {
+          field: schemaMismatch.path || "ask",
+          rule: schemaMismatch.rule,
+        }
+      : plannerStructuredAskMismatch(
+          ask as PlannerStructuredAsk,
+          context.criterionIds,
+        );
+    return {
+      ok: true,
+      answer: {
+        ...metadata,
+        ...decision,
+        ...(askDropped ? { askDropped } : { ask: ask as PlannerStructuredAsk }),
+      },
+    };
+  }
   if (decision.kind === "complete") {
     const covered = new Set(
       decision.evidence.map(({ criterionId }) => criterionId),

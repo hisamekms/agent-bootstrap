@@ -1,8 +1,13 @@
-import { contentDigest } from "../src/local-orchestrator/model.ts";
+import { createHash } from "node:crypto";
+import {
+  canonicalJson,
+  contentDigest,
+} from "../src/local-orchestrator/model.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { codexRoleCommand } from "../src/codex-exec.ts";
+import { plannerAnswerStrictTransportSchema } from "../src/local-orchestrator/planner-answer.ts";
 import { workSessionAdapter } from "../src/work-session.ts";
 import { WORK_SESSION_MAX_BYTES } from "../src/sandbox-runtime.ts";
 import assert from "node:assert/strict";
@@ -11,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
-import { claudeRoleHarness } from "../src/actors.ts";
+import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import { readInstructionLayers } from "../src/instruction-layers.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import {
@@ -743,6 +748,231 @@ test("legacy and unmatched needs-human holds remain visible without a Planner as
   ]);
 });
 
+const structuredPlannerAsk = {
+  question: "Which scope should the example cover?",
+  options: [
+    { label: "A", text: "Document the offline fixture." },
+    { label: "B", text: "Document every fixture." },
+  ],
+  recommended: { label: "A", reason: "Keep the approved scope." },
+  criterionIds: ["criterion-1"],
+};
+
+test("structured and legacy asks surface together and screening withholds the whole structured ask", async () => {
+  using f = fixture();
+  const { store, root } = f;
+  const text = "Choose which fixtures to document.";
+  const legacyId = register(store);
+  await turn(store, async (input) =>
+    answer(input, { kind: "propose-decision", text }),
+  );
+  const structuredId = register(store, {
+    ...goalContent,
+    title: "Document offline fixtures",
+  });
+  await turn(store, async (input) =>
+    answer(input, {
+      kind: "propose-decision",
+      text,
+      ask: structuredPlannerAsk,
+    }),
+  );
+  const legacy = (await readOperatorGoal(store, root, legacyId))?.plannerAsk;
+  const goal = await readOperatorGoal(store, root, structuredId);
+  const available = goal?.plannerAsk;
+  assert.ok(legacy && "text" in legacy);
+  assert.equal(Object.hasOwn(legacy, "structured"), false);
+  assert.ok(available && "text" in available);
+  assert.deepEqual(available.structured, structuredPlannerAsk);
+  assert.deepEqual(
+    store.workflowRead((db) =>
+      db.query("SELECT * FROM goal_planner_asks").all(),
+    ),
+    [
+      {
+        invocation_id: available.invocationId,
+        goal_id: structuredId,
+        note_version: available.noteVersion,
+        ask_json: canonicalJson(structuredPlannerAsk),
+      },
+    ],
+  );
+  const settled = store.workflowRead((db) =>
+    db
+      .query<{ data: string }>(
+        "SELECT data FROM events WHERE kind = 'goal.planner-settled' AND subject_id = ?",
+      )
+      .all(structuredId)
+      .map(({ data }) => JSON.parse(data)),
+  );
+  assert.partialDeepStrictEqual(settled.at(-1), {
+    structuredAsk: true,
+    structuredAskDigest: createHash("sha256")
+      .update(canonicalJson(structuredPlannerAsk))
+      .digest("hex"),
+  });
+  const problems = await readOperatorProblems(store, root);
+  for (const [id, plannerAsk] of [
+    [legacyId, legacy],
+    [structuredId, available],
+  ] as const) {
+    const problem = problems.find(({ goalId }) => goalId === id);
+    assert.ok(problem && "plannerAsk" in problem);
+    assert.deepEqual(problem.plannerAsk, plannerAsk);
+  }
+
+  const sensitive = structuredPlannerAsk.recommended.reason;
+  const scan: CredentialScanner = async (...sources) => {
+    if (sources.includes(sensitive)) throw new CredentialScanIncomplete();
+  };
+  const screenedGoal = await readOperatorGoal(store, root, structuredId, {
+    target: root,
+    scan,
+  });
+  assert.deepEqual(screenedGoal?.plannerAsk, { withheld: true });
+  assert.ok(!JSON.stringify(screenedGoal).includes(text));
+  const screenedProblem = (
+    await readOperatorProblems(store, root, false, scan)
+  ).find(({ goalId }) => goalId === structuredId);
+  assert.partialDeepStrictEqual(screenedProblem, {
+    plannerAsk: { withheld: true },
+  });
+
+  const replyScan: CredentialScanner = async (...sources) => {
+    if (
+      sources.some(
+        (source) => typeof source === "string" && source.includes(sensitive),
+      )
+    )
+      throw new CredentialScanIncomplete();
+  };
+  await screenOperatorReadReply(
+    "goal.get",
+    goal,
+    JSON.stringify(goal),
+    replyScan,
+  );
+  await screenOperatorReadReply(
+    "problem.list",
+    problems,
+    JSON.stringify(problems),
+    replyScan,
+  );
+  assert.deepEqual(goal?.plannerAsk, { withheld: true });
+  assert.ok(!JSON.stringify(goal).includes(text));
+  assert.ok(!JSON.stringify(problems).includes(sensitive));
+  assert.partialDeepStrictEqual(
+    problems.find(({ goalId }) => goalId === structuredId),
+    {
+      plannerAsk: { withheld: true },
+    },
+  );
+});
+
+test("a dropped Planner ask retains the free text and audits only validation metadata", async () => {
+  using f = fixture();
+  const { store, root } = f;
+  const id = register(store);
+  const text = "Choose which fixtures to document.";
+  const ask = {
+    ...structuredPlannerAsk,
+    criterionIds: ["unapproved-criterion"],
+  };
+  await turn(store, async (input) =>
+    answer(input, { kind: "propose-decision", text, ask }),
+  );
+  const available = (await readOperatorGoal(store, root, id))?.plannerAsk;
+  assert.ok(available && "text" in available);
+  assert.equal(available.text, text);
+  assert.equal(Object.hasOwn(available, "structured"), false);
+  const event = store.workflowRead((db) =>
+    db
+      .query<{ data: string }>(
+        "SELECT data FROM events WHERE kind = 'goal.planner-ask-dropped'",
+      )
+      .get(),
+  );
+  assert.ok(event);
+  assert.deepEqual(JSON.parse(event.data), {
+    invocationId: available.invocationId,
+    field: "criterionIds",
+    rule: "unknown-criterion",
+  });
+});
+
+test("a structured string that fails the write screen prevents the ask and note from being stored", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const version = store.getGoalNote(id)?.version;
+  const input = store.nextGoalPlanningTurn();
+  assert.ok(input);
+  await planGoal(
+    store,
+    async () => main,
+    {
+      contains: async () => false,
+      run: async (input) =>
+        answer(input, {
+          kind: "propose-decision",
+          text: "Choose a scope.",
+          ask: structuredPlannerAsk,
+        }),
+    },
+    input,
+    () => true,
+    async (...sources) => {
+      if (sources.includes(structuredPlannerAsk.options[0]!.text))
+        throw new CredentialScanIncomplete();
+    },
+  );
+  assert.equal(store.getGoalNote(id)?.version, version);
+  assert.equal(
+    store.workflowRead(
+      (db) =>
+        db
+          .query<{ reason: string }>(
+            `SELECT json_extract(data, '$.reason') AS reason
+         FROM events WHERE kind = 'goal.planner-rejected' AND subject_id = ?`,
+          )
+          .get(id)?.reason,
+    ),
+    "scan-incomplete",
+  );
+  assert.equal(store.v2GoalPlannerAsk(id), null);
+});
+
+test("Planner ask storage rolls back if the hold cannot be audited", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const version = store.getGoalNote(id)?.version;
+  store.workflowWrite((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER reject_planner_hold BEFORE INSERT ON events
+    WHEN NEW.kind = 'goal.v2-held'
+    BEGIN SELECT RAISE(ABORT, 'test hold audit failure'); END;
+  `),
+  );
+  await assert.rejects(
+    turn(store, async (input) =>
+      answer(input, {
+        kind: "propose-decision",
+        text: "Choose a scope.",
+        ask: structuredPlannerAsk,
+      }),
+    ),
+  );
+  assert.equal(store.getGoalNote(id)?.version, version);
+  assert.deepEqual(
+    store.workflowRead((db) =>
+      db.query("SELECT * FROM goal_planner_asks").all(),
+    ),
+    [],
+  );
+  assert.equal(store.v2GoalPlannerAsk(id), null);
+});
+
 test("audit-backed human criteria evidence closes a Goal without any Task", async () => {
   using f = fixture();
   const id = register(f.store);
@@ -1032,6 +1262,75 @@ function runner(
     context,
   });
 }
+
+test("A Codex Planner reads the strict answer schema with nullable fields required", async () => {
+  using f = fixture();
+  register(f.store);
+  let schema: unknown;
+  await turn(f.store, (input) => {
+    const actor = new ActorRunner({
+      store: f.store,
+      runPlanner: async (plan) => {
+        const file = plan.sandbox.readOnlyFiles?.find(({ path }) =>
+          path.endsWith("planner-answer-schema.json"),
+        );
+        schema = file && JSON.parse(Buffer.from(file.bytes).toString());
+        throw new Error("captured");
+      },
+      model: "gpt-6.2-sol",
+      harness: claudeRoleHarness({
+        tools: [],
+        auth: { mode: "external" },
+        model: "haiku",
+      }),
+      plannerHarness: codexRoleHarness(
+        { endpoint: { kind: "host-port", port: 8080 }, model: "gpt-6.2-sol" },
+        [],
+      ),
+      runReviewer: async () => {
+        throw new Error("unexpected reviewer");
+      },
+      instructionLayers: (commit, role) =>
+        readInstructionLayers(
+          { instructionFile: async () => ({ state: "absent" }) },
+          commit,
+          role,
+        ),
+      context: async () => [],
+    });
+    return actor
+      .runGoalPlanner(input, f.root, () => false)
+      .catch(() => {
+        throw new GoalPlannerFailure("captured");
+      });
+  }).catch(() => {});
+  assert.deepEqual(schema, plannerAnswerStrictTransportSchema);
+});
+
+test("A Claude Planner answer that omits the recommendation stores it as null", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const { recommended: _recommended, ...ask } = structuredPlannerAsk;
+  await turn(f.store, (input) => {
+    const actor = runner(f.store, async (_plan, id) => ({
+      id,
+      outcome: "ok",
+      response: Buffer.from(
+        claudeResult({
+          result: answer(input, {
+            kind: "propose-decision",
+            text: "Choose a scope.",
+            ask,
+          }).answer,
+        }),
+      ),
+    }));
+    return actor.runGoalPlanner(input, f.root, () => false);
+  });
+  const plannerAsk = (await readOperatorGoal(f.store, f.root, id))?.plannerAsk;
+  assert.ok(plannerAsk && "text" in plannerAsk);
+  assert.deepEqual(plannerAsk.structured, { ...ask, recommended: null });
+});
 
 test("A diagnosis replan delivers the Goal note without a Planner session audit", async () => {
   using f = fixture();

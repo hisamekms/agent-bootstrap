@@ -257,7 +257,11 @@ export async function planGoal(
   try {
     await screenGoalNoteWrite(
       scan,
-      answer.kind === "next" ? plannerRationale(answer) : answer.text,
+      answer.kind === "next"
+        ? plannerRationale(answer)
+        : answer.ask
+          ? [answer.text, answer.ask]
+          : answer.text,
     );
   } catch (error) {
     return fail(credentialHoldReason(error));

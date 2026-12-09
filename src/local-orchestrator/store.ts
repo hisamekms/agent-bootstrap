@@ -55,11 +55,17 @@ import {
   readGoalNote,
   seedGoalNote,
   goalSeedText,
+  goalPlannerAskSchema,
   screenGoalNoteWrite,
   writeGoalNote,
   type GoalCompletionEvidence,
 } from "./goal-planning-store.ts";
-import type { PlannerAnswer } from "./planner-answer.ts";
+import {
+  plannerStructuredAskMismatch,
+  plannerStructuredAskSchema,
+  type PlannerAnswer,
+} from "./planner-answer.ts";
+import { matchesAnswer } from "./policy-answer-schema.ts";
 import type { Config } from "../config/layers.ts";
 import {
   CandidateCheckDeclarationError,
@@ -2500,6 +2506,7 @@ export class OrchestratorStore {
               seedGoalNote(connection, audit, goalRecord(row));
           }
           connection.exec(checkEvidenceSchema);
+          connection.exec(goalPlannerAskSchema);
           connection.exec(taskPacingProposalSchema);
           // This constraint also applies to workflow rows created by the
           // original v26 schema. Install it under the schema write lock.
@@ -4189,15 +4196,23 @@ export class OrchestratorStore {
           provenance.writer === "planner" &&
           provenance.sourceRecordId === invocationId,
       );
-      return entry
-        ? {
-            status: "available" as const,
-            text: entry.text,
-            invocationId,
-            noteVersion,
-            holdEventId,
-          }
-        : unavailable;
+      if (!entry) return unavailable;
+      const row = this.#db
+        .query<{ json: string }>(
+          `SELECT ask_json AS json FROM goal_planner_asks
+           WHERE invocation_id = ? AND goal_id = ? AND note_version = ?`,
+        )
+        .get(invocationId, goalId, noteVersion);
+      const structured: unknown = row ? JSON.parse(row.json) : undefined;
+      return {
+        status: "available" as const,
+        text: entry.text,
+        invocationId,
+        noteVersion,
+        holdEventId,
+        ...(matchesAnswer(plannerStructuredAskSchema, structured) &&
+          !plannerStructuredAskMismatch(structured) && { structured }),
+      };
     });
   }
 
@@ -4503,12 +4518,32 @@ export class OrchestratorStore {
       );
       if (!result.ok) return result.error;
       const reason = classifyPlannerDecision();
+      const askJson = answer.ask && canonicalJson(answer.ask, 65536);
+      if (askJson)
+        db.query("INSERT INTO goal_planner_asks VALUES (?, ?, ?, ?)").run(
+          invocationId,
+          goalId,
+          result.note.version,
+          askJson,
+        );
+      if (answer.askDropped)
+        audit.append("goal.planner-ask-dropped", "goal", goalId, {
+          invocationId,
+          ...(answer.askDropped.field && { field: answer.askDropped.field }),
+          rule: answer.askDropped.rule,
+        });
       const event = {
         triggerEventId: answer.triggerEventId,
         executionId,
         invocationId,
         reason,
         noteVersion: result.note.version,
+        structuredAsk: Boolean(answer.ask),
+        ...(askJson && {
+          structuredAskDigest: createHash("sha256")
+            .update(askJson)
+            .digest("hex"),
+        }),
       };
       audit.append("goal.planner-settled", "goal", goalId, event);
       audit.append("goal.v2-held", "goal", goalId, event);

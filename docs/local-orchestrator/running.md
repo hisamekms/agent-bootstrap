@@ -2784,9 +2784,25 @@ serve as evidence when its text explicitly names the criterion ID, such as
 The host re-asks once when a reply is stale, invalid, or has insufficient
 evidence. If the second answer fails, Workplace shows the reason for the
 Operator. Specification and scope decisions requested by the Planner appear
-as `needs-human`. Workplace screens the Planner's question for credentials
-and shows it in the held inbox row and in Goal detail next to the decision
-editor. Recording a human decision in the Goal note resumes planning.
+as `needs-human`. The Planner can attach a structured ask with a question,
+two to four labeled options, an optional recommendation with a reason, and
+criterion IDs from the pinned acceptance list. Workplace labels the
+recommendation “Planner のおすすめ” and presents it as advice for the human
+decision. The host drops and audits an invalid structured ask while keeping
+the free-text question. Labels and criterion IDs must be single-line, and
+no part may contain format or bidi control characters. The
+`goal.planner-settled` event records a SHA-256 digest of the stored ask. The
+Claude CLI receives nullable fields as optional properties. Codex receives
+them as required properties that accept `null`. Workplace screens both parts for credentials and
+withholds the entire ask if either part fails screening. Available asks
+appear in the held inbox row and in Goal detail next to the decision editor.
+Workplace prefills an empty editor with a `criterion-N: ` line for each
+included criterion ID. The option buttons only fill draft text. Text that
+the operator inserts from an option and submits is recorded as the human
+decision. A draft belongs to one Planner ask, and a new ask replaces it with
+the new prefill. Submission stays disabled while the draft holds only
+criterion labels.
+Recording a human decision in the Goal note resumes planning.
 Goals closed by older versions retain their historical status.
 
 ### v2 Checks and CheckApproval

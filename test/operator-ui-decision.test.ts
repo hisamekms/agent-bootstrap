@@ -10793,6 +10793,145 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
   assert.equal(findAction(`goal-note:${goal.id}`, detail)?.parent?.open, true);
 });
 
+test("a structured Planner ask fills decision drafts without submitting and preserves edits on refresh", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const goal = fixtureGoal("goal-22", "G22");
+  const criterionIds = ["criterion-7", "criterion-8"];
+  goal.goalNote = {
+    goalId: goal.id,
+    version: 2,
+    digest: "d".repeat(64),
+    sections: {
+      "purpose-acceptance": [
+        {
+          provenance: {
+            writer: "human",
+            trust: "canonical",
+            timestampMs: 0,
+            taskId: null,
+            executionId: null,
+            sourceRecordId: "proposal-ref",
+          },
+          purpose: "仕様の確認",
+          acceptance: criterionIds.map((id) => ({
+            id,
+            text: "互換性を維持する",
+          })),
+        },
+      ],
+      decisions: [],
+      qa: [],
+      "plan-rationale": [],
+      "findings-handoff": [],
+      "settled-review-findings": [],
+    },
+  };
+  goal.plannerAsk = {
+    text: "仕様の範囲を決めてください。",
+    invocationId: "planner-invocation",
+    noteVersion: 2,
+    structured: {
+      question: "どこまで変更しますか？",
+      options: [
+        { label: "A", text: "現状維持" },
+        { label: "B", text: "<新仕様>" },
+      ],
+      recommended: { label: "A", reason: "互換性を維持できます。" },
+      criterionIds,
+    },
+  };
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  const calls: (keyof Methods)[] = [];
+  channel.request = async (method, params) => {
+    calls.push(method);
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const detail = elements.get("goal-content")!;
+  click(goal.id, detail);
+  await settle();
+  openWorkFold(detail, `goal-info:${goal.id}`);
+  openWorkFold(detail, `goal-note:${goal.id}`);
+  openWorkFold(detail, `goal-note-edit:${goal.id}`);
+  assert.match(
+    detail.visibleText,
+    /仕様の範囲を決めてください。.*どこまで変更しますか？/,
+  );
+  assert.match(detail.visibleText, /A — 現状維持.*B — <新仕様>/);
+  assert.match(
+    detail.visibleText,
+    /Planner のおすすめ: A\s+互換性を維持できます。/,
+  );
+  assert.match(
+    detail.visibleText,
+    /おすすめは参考情報です。決めるのは人です。/,
+  );
+
+  const editor = () => findAction(`goal-note-decision:${goal.id}`, detail)!;
+  const original = editor();
+  assert.equal(original.value, "criterion-7: \ncriterion-8: ");
+  const change = () =>
+    detail.find(
+      (node) =>
+        node.tag === "select" &&
+        node.children.some((option) => option.textContent === "仕様"),
+    )!;
+  change().value = "scope";
+  change().dispatchEvent(new Event("change"));
+  const option = detail.find(
+    (node) =>
+      node.tag === "button" && node.textContent === "「B」を下書きに入れる",
+  )!;
+  const requestCount = calls.length;
+  const submit = detail.find(
+    (node) => node.tag === "button" && node.textContent === "人の判断を記録",
+  )!;
+  assert.equal(submit.disabled, true);
+  submit.dispatchEvent(new Event("click"));
+  option.dispatchEvent(new Event("click"));
+  await settle();
+  assert.equal(calls.length, requestCount);
+  assert.equal(change().value, "scope");
+  assert.equal(document.activeElement, original);
+  assert.equal(submit.disabled, false);
+  assert.equal(original.value, "criterion-7: \ncriterion-8: \nB: <新仕様>");
+
+  for (const draft of ["criterion-7: 人が書いた判断", ""]) {
+    const previous = editor();
+    previous.value = draft;
+    previous.dispatchEvent(new Event("input"));
+    goal.goalNote = { ...goal.goalNote, version: goal.goalNote.version + 1 };
+    await host.refresh();
+    assert.notEqual(editor(), previous);
+    assert.equal(editor().value, draft);
+    assert.equal(change().value, "scope");
+  }
+
+  const button = (text: string) =>
+    detail.find((node) => node.tag === "button" && node.textContent === text)!;
+  button("「B」を下書きに入れる").dispatchEvent(new Event("click"));
+  assert.equal(editor().value, "B: <新仕様>");
+  editor().value = "criterion-7:\ncriterion-8: ";
+  editor().dispatchEvent(new Event("input"));
+  assert.equal(button("人の判断を記録").disabled, true);
+
+  // A new Planner ask replaces the previous ask's draft with its own prefill.
+  goal.plannerAsk = {
+    ...goal.plannerAsk,
+    invocationId: "planner-invocation-2",
+    structured: {
+      ...goal.plannerAsk.structured!,
+      criterionIds: ["criterion-8"],
+    },
+  };
+  await host.refresh();
+  assert.equal(editor().value, "criterion-8: ");
+});
+
 test("Goal note shows canonical provenance, completion evidence and operator controls", async (t) => {
   decisionDocument(t);
   const goal = fixtureGoal("goal", "G1");
