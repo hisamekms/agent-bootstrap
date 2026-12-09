@@ -5,6 +5,12 @@ import {
   EXECUTOR_PROGRESS_PATH,
 } from "../src/local-orchestrator/feedback-bundle.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
+import { readTaskTimeline } from "../src/local-orchestrator/operator-read.ts";
+import {
+  REVIEW_ANSWER_LIMIT_BYTES,
+  REVIEW_ASSESSMENT_LIMIT_BYTES,
+} from "../src/local-orchestrator/review-criteria.ts";
+import { rawReviewerAnswer } from "../src/local-orchestrator/reviewer-answer.ts";
 import { taskFieldsFile } from "../src/local-orchestrator/task-fields.ts";
 import {
   MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
@@ -3047,6 +3053,19 @@ testActorOutputLanguage(
   },
 );
 
+test("v2 raw Reviewer diagnostics screen the full answer before clipping", () => {
+  const credential = ["ghp_", "abcdefghij".repeat(4)].join("");
+  const prefix = "x".repeat(REVIEW_ANSWER_LIMIT_BYTES - 10);
+  const response = (result: string) => Buffer.from(claudeResult({ result }));
+  assert.equal(rawReviewerAnswer(harness, response(prefix), true), prefix);
+  for (const token of [credential, "\\u0067" + credential.slice(1)]) {
+    assert.equal(
+      rawReviewerAnswer(harness, response(prefix + token), true),
+      undefined,
+    );
+  }
+});
+
 test(
   "strict review concerns retain raw answers and operator retries start fresh journals",
   gitTestOptions,
@@ -5274,13 +5293,23 @@ for (const configured of [false, true]) {
   );
 }
 
-for (const scenario of ["publish", "credential", "missing-check"] as const) {
+for (const scenario of [
+  "publish",
+  "credential",
+  "missing-check",
+  "override",
+  "override-limit",
+] as const) {
   test(
     scenario === "credential"
       ? "v2 withholds Reviewer PR text containing a credential"
       : scenario === "missing-check"
         ? "v2 holds Reviewer PR preview when Check evidence is missing"
-        : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
+        : scenario === "override"
+          ? "v2 sends assigned unmet PR description feedback to the Executor"
+          : scenario === "override-limit"
+            ? "v2 counts repeated criterion overrides toward the round-trip limit"
+            : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
     gitTestOptions,
     async () => {
       using fixture = orchestratorFixture("lo-v2-pr-text-");
@@ -5296,9 +5325,28 @@ for (const scenario of ["publish", "credential", "missing-check"] as const) {
       git("add", ".");
       git("commit", "-m", "docs: initialize");
       const base = git("rev-parse", "HEAD");
-      store.configureNextTaskSource({ next: goalAcceptanceTask });
+      const overriding =
+        scenario === "override" || scenario === "override-limit";
+      store.configureNextTaskSource({
+        next(goal) {
+          const draft = goalAcceptanceTask(goal);
+          return overriding
+            ? {
+                ...draft,
+                acceptance: [
+                  "criterion-1: Mention migration in the PR description.",
+                ],
+              }
+            : draft;
+        },
+      });
       store.configureWorkflow("v2");
-      goal(store);
+      if (overriding)
+        goal(store, undefined, "base", "Goal", undefined, {
+          ...budgets,
+          maxRetries: 2,
+        });
+      else goal(store);
       const taskId = store.nextStartableV2Task()!.taskId;
       const stage = () => store.v2Task(taskId)!;
       const credential = ["ghp_", "1234567890".repeat(4)].join("");
@@ -5309,6 +5357,8 @@ for (const scenario of ["publish", "credential", "missing-check"] as const) {
         descriptionDigest: string;
       }[] = [];
       let workerRuns = 0;
+      const feedback: string[] = [];
+      const evidence = "PR description lacks the migration example.";
       const tree = writeWorkspaceTar([
         {
           path: "docs",
@@ -5336,6 +5386,10 @@ for (const scenario of ["publish", "credential", "missing-check"] as const) {
         host: {
           async runWorker(plan, id) {
             assert.equal(plan.commitMessageFileOnly, undefined);
+            const note = plan.sandbox.readOnlyFiles?.find(
+              ({ path }) => path === "review-notes.txt",
+            );
+            if (note) feedback.push(Buffer.from(note.bytes).toString());
             const description =
               scenario === "credential"
                 ? credential
@@ -5364,13 +5418,38 @@ for (const scenario of ["publish", "credential", "missing-check"] as const) {
               ({ path }) => path === "pr.json",
             );
             assert.ok(file);
-            previews.push(JSON.parse(Buffer.from(file.bytes).toString("utf8")));
+            const preview = JSON.parse(
+              Buffer.from(file.bytes).toString("utf8"),
+            );
+            const journal = new IntegrationJournal(
+              join(
+                directory,
+                "integrations",
+                taskId,
+                `v2-${stage().journalAttempt}`,
+              ),
+              taskId,
+            );
+            assert.partialDeepStrictEqual((await journal.read()).at(-1), {
+              kind: "review.authorized",
+              prContentDigest: preview.digest,
+              prDescriptionDigest: preview.descriptionDigest,
+            });
+            previews.push(preview);
+            const unmet =
+              scenario === "override-limit" ||
+              (scenario === "override" && workerRuns === 1);
+            const result = unmet
+              ? JSON.stringify({
+                  review: "pass",
+                  notes: "Keep the example short.",
+                  criteria: [{ id: "criterion-1", outcome: "unmet", evidence }],
+                })
+              : '{"review":"pass"}';
             return {
               id: id!,
               outcome: "ok",
-              response: Buffer.from(
-                claudeResult({ result: '{"review":"pass"}' }),
-              ),
+              response: Buffer.from(claudeResult({ result })),
             };
           },
         },
@@ -5400,6 +5479,84 @@ for (const scenario of ["publish", "credential", "missing-check"] as const) {
       await conductor.tick();
       assert.equal(stage().stage, "implement");
       await proceedThroughReview();
+      if (overriding) {
+        const journal = new IntegrationJournal(
+          join(
+            directory,
+            "integrations",
+            taskId,
+            `v2-${stage().journalAttempt}`,
+          ),
+          taskId,
+        );
+        const events = await journal.read();
+        const submission = events.at(-1);
+        const note = events.at(-2);
+        assert.equal(stage().stage, "implement");
+        assert.equal(stage().roundTrips, 1);
+        assert.equal(stage().holdReason, null);
+        assert.equal(submission?.kind, "review.submitted");
+        assert.partialDeepStrictEqual(submission, {
+          review: "revise",
+          override: "criterion-unmet",
+          unmetCriterionIds: ["criterion-1"],
+        });
+        assert.ok(submission.criteriaDigest);
+        assert.deepEqual(
+          JSON.parse(
+            Buffer.from(
+              await journal.readNote(
+                submission.criteriaDigest,
+                REVIEW_ASSESSMENT_LIMIT_BYTES,
+              ),
+            ).toString(),
+          ),
+          [{ id: "criterion-1", outcome: "unmet", evidence, assigned: true }],
+        );
+        assert.equal(note?.kind, "review.noted");
+        assert.equal(
+          Buffer.from(await journal.readNote(note.notes)).toString(),
+          `criterion-1 unmet: ${evidence}\nKeep the example short.`,
+        );
+        const timeline = await readTaskTimeline(store, directory, {
+          id: taskId,
+          status: store.getTask(taskId)!.status,
+        });
+        assert.ok(
+          timeline.attempts
+            .flatMap(({ events }) => events)
+            .some(
+              ({ text }) =>
+                text ===
+                `Executor に差し戻しました · criterion-1 · ${evidence}`,
+            ),
+        );
+
+        await proceedThroughReview();
+        assert.match(
+          feedback[0] ?? "",
+          /criterion-1 unmet: PR description lacks the migration example\./,
+        );
+        assert.match(feedback[0] ?? "", /Keep the example short\./);
+        if (scenario === "override-limit") {
+          assert.equal(stage().stage, "implement");
+          assert.equal(stage().roundTrips, 2);
+          assert.equal(stage().holdReason, "round-trip-limit");
+          const repeated = (await journal.read()).at(-1);
+          assert.partialDeepStrictEqual(repeated, {
+            kind: "review.submitted",
+            review: "revise",
+            override: "criterion-unmet",
+          });
+          await conductor.tick();
+          assert.equal(workerRuns, 2);
+          assert.equal(previews.length, 2);
+        } else {
+          assert.equal(stage().stage, "human-review");
+          assert.equal(stage().roundTrips, 1);
+        }
+        return;
+      }
       if (scenario !== "publish") {
         assert.equal(
           stage().holdReason,

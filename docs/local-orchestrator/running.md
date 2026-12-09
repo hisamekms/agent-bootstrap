@@ -953,6 +953,15 @@ advisory Check results for the reviewed candidate. A Task holds for the
 operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Collisions
 use a separate counter.
 
+v2 では、Task の受け入れ条件に `criterion-2: …` のように書かれた ID を、
+AI レビューに渡した Goal ノートの条件 ID と照合して、その Task の担当条件を決めます。
+Reviewer が `pass` を返しても、担当条件を一つでも `unmet` と評価していれば、
+ホストは判定を `revise` に変え、条件 ID と根拠をフィードバックの先頭に付けて
+Executor に差し戻します。Workplace の Task 詳細の「記録」には差し戻しの理由が表示されます。
+この差し戻しも通常の修正と同様に往復を 1 回消費し、
+`min(budgets.maxRetries, MAX_REVISIONS)` に達すると既存の上限で保留します。
+`unclear` や担当外の条件の `unmet` は監査に記録し、判定は変えません。
+
 The host keeps one private WorkSession snapshot per Task under
 `work-sessions/` in the project state directory. Claude Code resumes by
 default in v2, including for eligible Executors using secret-file delivery.
@@ -1061,12 +1070,20 @@ marker and one code unit. If the host sections alone exceed the body limit,
 the host uses `[PR body truncated]`. The existing 3,584 UTF-8 byte budget for
 the Executor commit message still applies.
 
-After Check passes, the Reviewer reads the credential-screened
-`/review/pr.json` containing the exact rendered title and body, plus both
-digests. The host records `prContentDigest` for the title and full body and
-`prDescriptionDigest` for the title and sanitized, budgeted description text
-on `review.submitted` in the integration journal. A new reviewed candidate
-can update the text of an existing open PR.
+Check が通ると、ホストは資格情報を検査済みのタイトルと本文を
+`/review/pr.json` にまとめます。タイトルと本文全体の `prContentDigest` と、
+タイトルと公開用の説明欄の `prDescriptionDigest` を、Reviewer に渡す前に
+統合ジャーナルの `review.authorized` に記録します。レビュー結果の
+`review.submitted` にも同じ値が残ります。新しい変更候補やリベース後の
+候補を公開する際は、既存の PR のタイトルと本文を再生成することがあります。
+
+PR の説明に必要な記述があるかは、Reviewer が `/review/pr.json` の公開用本文で確認します。
+担当する Goal 条件の記述が不足していて `unmet` と報告された場合は、ホストが
+通常の修正フローに戻します。条件ごとの ID、判定、担当の有無、資格情報を検査済みの
+短い根拠は、統合ジャーナルの `review.submitted.criteriaDigest` が指す
+同じディレクトリの `note-<digest>` に記録します。Goal ノートに存在しない形式上有効な
+ID も担当外の所見として記録します。ホストが判定を変えた場合は、同じイベントに
+`override: "criterion-unmet"` と該当する `unmetCriterionIds` が残ります。
 
 Workplace adds a review item to the inbox when the Task's PR is ready. Open
 the PR and review the changes. To approve the revision and authorize the host
@@ -1085,6 +1102,23 @@ GitHub if you prefer to merge directly there. Keep the reviewed head
 unchanged and confirm the base is current before merging on GitHub. To
 request changes from the review stage, use
 `agent-bootstrap task-review <ref> revise --note-file <path>`.
+
+ホストがマージする直前に、人間の承認、自動承認、リベース後に引き継いだ
+承認のいずれでも、現在の公開用テキストを照合します。タイトルと説明欄が
+AI Reviewer の確認した `prDescriptionDigest` と一致しなければ、
+`pr-description-unreviewed` を記録し、新しいレビュー試行に戻します。
+承認を引き継ぐ場合は、承認の根拠となったレビューを参照します。
+旧形式のレビューにダイジェストがない場合は、マージ前の監査に
+`prDescriptionEvidence: "legacy"` を記録します。
+
+同じ候補コミットのまま GitHub でタイトルや本文が編集された場合は、
+`pr-content-changed` を記録します。監査には GitHub 上の値とホストが
+計算した値の両方が残ります。ホストは承認を取り消して Task を保留し、
+同じコミットの PR に残っている編集を保持します。ホストが公開した内容に
+戻した場合は、Task を再開して改めてレビューと承認を進めてください。
+編集後のテキストを指定して人間が承認する操作は未対応です。
+GitHub のマージ API が照合できるのは head のため、最終取得からマージまでの
+間に入った同一 head の編集には、マージ側での照合はかかりません。
 
 If main moves, the host rebases the candidate and repeats Check. For a
 human-approved Task, it also repeats AI review and can carry the human

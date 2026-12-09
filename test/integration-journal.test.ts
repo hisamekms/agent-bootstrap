@@ -43,6 +43,40 @@ test("candidate.failed keeps an optional, well-formed runtimeCode", async () => 
   }
 });
 
+test("review.authorized validates both optional PR digests", async () => {
+  using fixture = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-journal-pr-authorization-"),
+  );
+  const journal = new IntegrationJournal(fixture.path, randomUUID());
+  const authorization = {
+    kind: "review.authorized",
+    base: "a".repeat(40),
+    candidate: "b".repeat(40),
+    digest: "c".repeat(64),
+  } as const;
+  await journal.append(0, authorization);
+  const digests = {
+    prContentDigest: "d".repeat(64),
+    prDescriptionDigest: "e".repeat(64),
+  };
+  await journal.append(1, { ...authorization, ...digests });
+  assert.partialDeepStrictEqual((await journal.read()).at(-1), digests);
+  for (const field of Object.keys(digests)) {
+    // Write directly to exercise validation of an existing journal as well.
+    writeFileSync(
+      join(fixture.path, `${journal.id}.3.json`),
+      JSON.stringify({
+        ...authorization,
+        ...digests,
+        [field]: "invalid",
+        at: "2026-01-01T00:00:00.000Z",
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(journal.read(), /Journal could not be read/);
+  }
+});
+
 test("review.submitted accepts an optional 64-hex PR description digest", async () => {
   using fixture = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "lo-journal-pr-description-"),
@@ -68,6 +102,48 @@ test("review.submitted accepts an optional 64-hex PR description digest", async 
   assert.deepEqual(await journal.read(), [withDescription]);
   for (const prDescriptionDigest of ["c".repeat(63), "g".repeat(64), null]) {
     write({ ...review, prDescriptionDigest });
+    await assert.rejects(journal.read(), /Journal could not be read/);
+  }
+});
+
+test("review.submitted validates the criterion assessment digest and override", async () => {
+  using fixture = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-journal-review-criteria-"),
+  );
+  const id = randomUUID();
+  const journal = new IntegrationJournal(fixture.path, id);
+  const assessment = {
+    kind: "review.submitted",
+    run: randomUUID(),
+    digest: "a".repeat(64),
+    review: "pass",
+    criteriaDigest: "b".repeat(64),
+    at: "2026-01-01T00:00:00.000Z",
+  };
+  const override = {
+    ...assessment,
+    review: "revise",
+    override: "criterion-unmet",
+    unmetCriterionIds: ["criterion-2-3"],
+  };
+  const write = (event: unknown) =>
+    writeFileSync(join(fixture.path, `${id}.1.json`), JSON.stringify(event), {
+      mode: 0o600,
+    });
+  for (const event of [assessment, override]) {
+    write(event);
+    assert.deepEqual(await journal.read(), [event]);
+  }
+  for (const event of [
+    { ...assessment, criteriaDigest: "x" },
+    { ...override, criteriaDigest: undefined },
+    { ...override, override: undefined },
+    { ...override, review: "pass" },
+    { ...override, unmetCriterionIds: [] },
+    { ...override, unmetCriterionIds: ["criterion-2", "criterion-2"] },
+    { ...override, unmetCriterionIds: ["fake-2"] },
+  ]) {
+    write(event);
     await assert.rejects(journal.read(), /Journal could not be read/);
   }
 });

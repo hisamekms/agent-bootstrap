@@ -1,3 +1,4 @@
+import { reviewCriteriaSchema } from "./local-orchestrator/review-criteria.ts";
 import { plannerQuestionTransportSchema } from "./local-orchestrator/question-schema.ts";
 import { investigatorAnswerTransportSchema } from "./local-orchestrator/investigator.ts";
 import { plannerAnswerTransportSchema } from "./local-orchestrator/planner-answer.ts";
@@ -293,6 +294,7 @@ export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
     properties: {
       review: { type: "string", enum: ["pass", "revise"] },
       notes: { type: "string" },
+      criteria: reviewCriteriaSchema,
     },
     required: ["review"],
     additionalProperties: false,

@@ -1,3 +1,4 @@
+import { reviewedPrDescription } from "./review-evidence.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
 import { renderTaskPullRequest } from "./pr-content.ts";
@@ -1339,6 +1340,13 @@ export class TaskPublisher {
       await this.#rebase(candidate, destination, main);
       return;
     }
+    if (currentBase && pr && this.#sameHeadPrEdit(candidate, pr)) {
+      const { digest } = await this.#prText(task, candidate);
+      if (pr.contentDigest !== digest) {
+        this.#hold(state, "pr-content-changed");
+        return;
+      }
+    }
     if (state.stage === "merge-queue") {
       if (!pr || pr.head !== state.candidateCommit) {
         this.#recordSkippedMerge(state, "publish-not-ready");
@@ -1837,6 +1845,38 @@ export class TaskPublisher {
     throw new PublishError("publish-merge-pending");
   }
 
+  #sameHeadPrEdit(state: Candidate, pr: PublishPullRequest) {
+    return (
+      pr.head === state.candidateCommit &&
+      this.#o.store.workflowRead(
+        (db) =>
+          !!db
+            .query(
+              `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.merge-precheck'
+          AND json_extract(data, '$.reason') = 'pr-content-changed'
+          AND json_extract(data, '$.remoteHead') = ?
+          AND json_extract(data, '$.number') = ? LIMIT 1`,
+            )
+            .get(state.taskId, pr.head, pr.number),
+      )
+    );
+  }
+
+  #lastPublishedPrContent(state: Candidate, pr: PublishPullRequest) {
+    return this.#o.store.workflowRead(
+      (db) =>
+        db
+          .query<{ digest: string }>(
+            `SELECT json_extract(data, '$.content') AS digest FROM events
+          WHERE subject_id = ? AND kind = 'task.publish-result'
+          AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
+          AND json_extract(data, '$.head') = ?
+          AND json_extract(data, '$.number') = ? ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(state.taskId, pr.head, pr.number)?.digest,
+    );
+  }
+
   async #mergeQueue(
     task: Task,
     state: Candidate,
@@ -1990,7 +2030,57 @@ export class TaskPublisher {
       });
       return;
     }
-    let authorized: boolean | "fenced";
+    const expected = await this.#prText(task, state);
+    const reviewed = await reviewedPrDescription(
+      store,
+      this.#o.directory,
+      state,
+      approval,
+    );
+    // Read the text again after preparing the local evidence and checking GitHub's
+    // enforcement. The merge API can only enforce the head on its side.
+    const observed = await provider.readPullRequest(
+      destination,
+      pr.number,
+      detailOptions,
+    );
+    if (
+      observed.number !== pr.number ||
+      observed.state !== "open" ||
+      observed.head !== state.candidateCommit ||
+      observed.baseHead !== main ||
+      observed.baseChanged ||
+      observed.autoMerge !== pr.autoMerge ||
+      observed.remoteMergeQueue ||
+      observed.mergeable !== pr.mergeable ||
+      observed.checks !== pr.checks
+    ) {
+      this.#recordSkippedMerge(state, "pr-changed-during-precheck");
+      return;
+    }
+    pr = observed;
+    const descriptionUnreviewed =
+      reviewed !== undefined && reviewed !== expected.descriptionDigest;
+    // A new local rendering can differ from the last text the host published.
+    // In that case send it to review. An operator edit takes precedence.
+    const contentChanged =
+      pr.contentDigest !== expected.digest &&
+      (!descriptionUnreviewed ||
+        !pr.contentDigest ||
+        pr.contentDigest !== this.#lastPublishedPrContent(state, pr));
+    const prEvidence = {
+      observedPrContentDigest: pr.contentDigest ?? null,
+      expectedPrContentDigest: expected.digest,
+      expectedPrDescriptionDigest: expected.descriptionDigest,
+      reviewedPrDescriptionDigest: reviewed ?? null,
+      prDescriptionEvidence:
+        reviewed === undefined
+          ? "legacy"
+          : reviewed === null
+            ? "unavailable"
+            : "recorded",
+    };
+    let authorized: boolean | "fenced" | "reassess";
     try {
       authorized = this.#write(state, (audit, db) => {
         const currentVersions = store.v2MergeVersions(state);
@@ -2014,6 +2104,44 @@ export class TaskPublisher {
         }
         if (v2BaseFenced(db, destination, main, state.taskId)) return "fenced";
         store.assertGoalScheduling(state.goalId);
+        if (contentChanged || descriptionUnreviewed) {
+          const reason = contentChanged
+            ? "pr-content-changed"
+            : "pr-description-unreviewed";
+          const tuple = v2MergeTuple(state, currentVersions.reviewRulesVersion);
+          audit.append("task.merge-precheck", "task", state.taskId, {
+            revision: state.revision,
+            authorizationId: authorization.id,
+            approvalId: approval.id,
+            trigger: authorization.trigger,
+            number: pr.number,
+            remoteHead: pr.head,
+            matched: false,
+            reason,
+            ...prEvidence,
+          });
+          audit.append("task.approval-invalidated", "task", state.taskId, {
+            changed: [contentChanged ? "prContent" : "prDescription"],
+            tuple,
+          });
+          const changed = transitionV2Task(
+            db,
+            audit,
+            state.taskId,
+            state.revision,
+            {
+              ...(contentChanged
+                ? { stage: state.stage, holdReason: reason }
+                : {
+                    stage: "ai-review" as const,
+                    journalAttempt: state.journalAttempt + 1,
+                  }),
+              reason,
+            },
+          );
+          if (changed) return "reassess";
+          return false;
+        }
         audit.append("task.merge-precheck", "task", state.taskId, {
           revision: state.revision,
           number: pr.number,
@@ -2034,6 +2162,7 @@ export class TaskPublisher {
           // Older gh releases cannot report merge queue membership.
           remoteMergeQueue: pr.remoteMergeQueueUnknown ? "unknown" : "absent",
           fenceChecked: true,
+          ...prEvidence,
           matched: true,
         });
         op.recordObservation(audit, {
@@ -2061,6 +2190,7 @@ export class TaskPublisher {
     }
     if (authorized === "fenced")
       this.#waitForMerge(state, "merge-fence", "merge-fence");
+    if (authorized === "reassess") this.#o.wakeConductor?.();
     if (authorized !== true) return;
 
     cycle.sent.add(key);
@@ -2399,6 +2529,10 @@ export class TaskPublisher {
       )
         return;
       if (pr.contentDigest !== content) {
+        if (this.#sameHeadPrEdit(state, pr)) {
+          this.#hold(state, "pr-content-changed");
+          return;
+        }
         update.authorize();
         await provider.updatePullRequest(destination, pr.number, title, body);
         pr = await provider.readPullRequest(

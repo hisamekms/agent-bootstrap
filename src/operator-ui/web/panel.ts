@@ -6753,6 +6753,7 @@ function taskWorkflowControls(
         "clean-rebase-limit",
         "merge-blocked",
         "merge-unconfirmed",
+        "pr-content-changed",
         "merge-rejected",
         "merge-method-not-allowed",
         "approval-inputs-unavailable",

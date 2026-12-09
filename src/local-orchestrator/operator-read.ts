@@ -14,7 +14,7 @@ import {
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
-import { rawAnswerLimit } from "./reviewer-answer.ts";
+import { reviewerCaptureLimit } from "./reviewer-answer.ts";
 import { hostCheckExposure } from "./host-checks.ts";
 import {
   publishFailure,
@@ -24,6 +24,7 @@ import {
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import {
   approvalFailureDisplay,
+  criterionOverrideText,
   executionDisplay,
   instructionFailureDisplay,
 } from "./execution-display.ts";
@@ -244,7 +245,7 @@ async function screenModelNotes(
           truncatedCredential(
             raw,
             kind === "reviewFindings"
-              ? rawAnswerLimit
+              ? reviewerCaptureLimit(raw)
               : EXECUTOR_REPORT_LIMIT_BYTES,
           )
         )
@@ -3775,9 +3776,12 @@ async function screenTimelineReason(
   scan: CredentialScanner | undefined,
   eventId: string,
   value: unknown,
+  reviewEvidence = false,
 ) {
   if (typeof value !== "string") return;
-  const reason = escapeMultilineText(value.replaceAll("\t", "    "));
+  const reason = reviewEvidence
+    ? timelineText(value, 100)
+    : escapeMultilineText(value.replaceAll("\t", "    "));
   try {
     await checkWorkplaceText(scan, value, reason);
     reasons.set(eventId, reason);
@@ -3854,6 +3858,14 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
             note: `carried from ${timelineText(data.fromApprovalId)}`,
           });
         break;
+      case "task.review-feedback": {
+        const text = criterionOverrideText(
+          data.criterionOverrideId,
+          inputs.reasons?.get(event.id) ?? "",
+        );
+        if (text) add(at, { tone: "neutral", text });
+        break;
+      }
       case "task.registered":
       case "task.auto-registered": {
         const draft = attempts.length
@@ -4198,9 +4210,19 @@ export async function readTaskTimeline(
   const outputs = new Map<string, NonNullable<TaskTimelineEntry["output"]>>();
   await Promise.all([
     ...events
-      .filter(({ kind }) => kind === "concierge.action-authorized")
-      .map(({ id: eventId, data }) =>
-        screenTimelineReason(reasons, scan, eventId, data.reason),
+      .filter(
+        ({ kind }) =>
+          kind === "concierge.action-authorized" ||
+          kind === "task.review-feedback",
+      )
+      .map(({ kind, id: eventId, data }) =>
+        screenTimelineReason(
+          reasons,
+          scan,
+          eventId,
+          data.reason,
+          kind === "task.review-feedback",
+        ),
       ),
     ...events
       .filter(

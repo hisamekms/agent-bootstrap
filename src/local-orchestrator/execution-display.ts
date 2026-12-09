@@ -7,6 +7,7 @@ import { declarationFailureNote } from "../environments/declarations.ts";
 import { commitMessageRevisionNote } from "../commit-convention.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import { escapeTerminalControls } from "./analysis.ts";
+import { validReviewCriterionIds } from "./review-criteria.ts";
 import {
   failureGuide,
   workerNoChangesReason,
@@ -20,6 +21,14 @@ export function safeErrorClass(value: unknown): string | undefined {
     /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(value)
   )
     return value;
+}
+
+export function criterionOverrideText(id: unknown, evidence: string) {
+  const ids = [id];
+  if (!validReviewCriterionIds(ids)) return;
+  return ["Executor に差し戻しました", ids[0], evidence]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 const maxFieldLength = 4000;

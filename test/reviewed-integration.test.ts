@@ -32,6 +32,11 @@ import { fakeGateway } from "./fake-gateway.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { verificationStepsVersion } from "../src/verification-output.ts";
+import {
+  assignedReviewCriteria,
+  REVIEW_ANSWER_LIMIT_BYTES,
+  REVIEW_ASSESSMENT_LIMIT_BYTES,
+} from "../src/local-orchestrator/review-criteria.ts";
 
 const profiles = new ProfileCatalog({
   base: { image: `fixture.invalid/alpine@sha256:${"a".repeat(64)}` },
@@ -824,6 +829,224 @@ for (const [answer, notes] of [
     );
   });
 }
+
+test("assignment matches known criterion IDs with explicit boundaries", () => {
+  const criteria = [
+    "criterion-1",
+    "criterion-12",
+    "criterion-2",
+    "criterion-2-3",
+  ].map((id) => ({ id }));
+  assert.deepEqual(
+    assignedReviewCriteria(criteria, [
+      "criterion-12: add docs",
+      "Refer to (criterion-2-3).",
+      "xcriterion-1 _criterion-1 -criterion-1 ０criterion-1 語criterion-1",
+      "criterion-1-2 criterion-123 criterion-9",
+    ]),
+    ["criterion-12", "criterion-2-3"],
+  );
+  for (const line of [
+    "criterion-1を満たす",
+    "criterion-1:",
+    "(criterion-1)",
+    "cri\u200Bterion-1の説明",
+  ])
+    assert.deepEqual(assignedReviewCriteria(criteria, [line]), ["criterion-1"]);
+  assert.deepEqual(assignedReviewCriteria(criteria, ["criterion-2の説明"]), [
+    "criterion-2",
+  ]);
+  assert.deepEqual(
+    assignedReviewCriteria(criteria, [
+      "語\u200Bcriterion-1 criterion-1\u200B2-4",
+    ]),
+    [],
+  );
+  assert.deepEqual(assignedReviewCriteria(criteria, ["Add docs."]), []);
+});
+
+const unmetCriterion = {
+  id: "criterion-1",
+  outcome: "unmet",
+  evidence: "Missing migration example",
+};
+
+for (const [name, criteria] of [
+  ["overlong evidence", [{ ...unmetCriterion, evidence: "界".repeat(101) }]],
+  ["duplicate IDs", [unmetCriterion, unmetCriterion]],
+  ["bad outcome", [{ ...unmetCriterion, outcome: "maybe" }]],
+  ["malformed ID", [{ ...unmetCriterion, id: "criterion-1 " }]],
+  [
+    "too many entries",
+    Array.from({ length: 33 }, (_, i) => ({
+      ...unmetCriterion,
+      id: `criterion-${i}`,
+    })),
+  ],
+] as const) {
+  test(`v2 flags criterion answers with ${name} as invalid`, async (t) => {
+    const { plan, git, host, journal } = await fixture(t);
+    const flow = new ReviewedIntegration(git, host, journal, {
+      ...plan,
+      reviewerGoalContext: async () => ({
+        files: [],
+        assignedCriterionIds: ["criterion-1"],
+      }),
+      reviewerOutput: () =>
+        Buffer.from(JSON.stringify({ review: "pass", criteria })),
+    });
+    await flow.prepareCandidate();
+    assert.equal((await flow.reviewCandidate()).review, "concern");
+    const [noted, submitted] = (await journal.read()).slice(-2);
+    assert.equal(noted?.kind, "review.noted");
+    assert.equal(
+      Buffer.from(await journal.readNote(noted.notes)).toString(),
+      "Reviewer answer was not valid review JSON.",
+    );
+    assert.equal(submitted?.kind, "review.submitted");
+    assert.equal(submitted.criteriaDigest, undefined);
+  });
+}
+
+for (const scenario of [
+  "unassigned",
+  "unclear",
+  "explicit-revise",
+  "large",
+  "oversized",
+  "credential",
+  "github-token",
+  "credential-in-notes",
+] as const) {
+  test(`v2 criterion assessment handles ${scenario} evidence`, async (t) => {
+    const { plan, git, host, journal } = await fixture(t);
+    const item = {
+      ...unmetCriterion,
+      id: scenario === "unassigned" ? "criterion-12" : "criterion-1",
+      outcome: scenario === "unclear" ? "unclear" : "unmet",
+      evidence:
+        scenario === "credential"
+          ? ["sk-", "ant-", "abcdefghij".repeat(4)].join("\u200B")
+          : scenario === "github-token"
+            ? ["gh", "p_", "abcdefghij".repeat(4)].join("\uFEFF")
+            : "Missing\u200B evidence\nfrom the PR.\u2060",
+    };
+    const criteria =
+      scenario === "large"
+        ? Array.from({ length: 32 }, (_, i) => ({
+            ...item,
+            id: `criterion-${i + 1}`,
+            evidence: "証".repeat(100),
+          }))
+        : [item];
+    const reply = scenario === "explicit-revise" ? "revise" : "pass";
+    const notes =
+      scenario === "large"
+        ? "続".repeat(600)
+        : scenario === "credential-in-notes"
+          ? ["gh", "p_", "abcdefghij".repeat(4)].join("\x1b[31m")
+          : undefined;
+    const json = JSON.stringify({ review: reply, notes, criteria });
+    const flow = new ReviewedIntegration(git, host, journal, {
+      ...plan,
+      reviewerGoalContext: async () => ({
+        files: [],
+        assignedCriterionIds:
+          scenario === "large" ? criteria.map(({ id }) => id) : ["criterion-1"],
+      }),
+      reviewerOutput: () =>
+        Buffer.from(
+          scenario === "oversized"
+            ? json.padEnd(REVIEW_ANSWER_LIMIT_BYTES + 1)
+            : json,
+        ),
+    });
+    await flow.prepareCandidate();
+    if (
+      scenario === "credential" ||
+      scenario === "github-token" ||
+      scenario === "credential-in-notes"
+    ) {
+      await assert.rejects(flow.reviewCandidate(), { code: "credential-leak" });
+      assert.equal((await journal.read()).at(-1)?.kind, "review.authorized");
+      return;
+    }
+    const expected =
+      scenario === "oversized"
+        ? "concern"
+        : scenario === "large"
+          ? "revise"
+          : reply;
+    assert.equal((await flow.reviewCandidate()).review, expected);
+    const [noted, submitted] = (await journal.read()).slice(-2);
+    assert.equal(submitted?.kind, "review.submitted");
+    if (scenario === "oversized") {
+      assert.equal(submitted.criteriaDigest, undefined);
+      return;
+    }
+    assert.ok(submitted.criteriaDigest);
+    const recorded = JSON.parse(
+      Buffer.from(
+        await journal.readNote(
+          submitted.criteriaDigest,
+          REVIEW_ASSESSMENT_LIMIT_BYTES,
+        ),
+      ).toString(),
+    );
+    if (scenario === "large") {
+      assert.ok(Buffer.byteLength(json) > 4096);
+      assert.equal(recorded.length, 32);
+      assert.equal(submitted.override, "criterion-unmet");
+      assert.equal(submitted.unmetCriterionIds?.length, 32);
+      assert.equal(noted?.kind, "review.noted");
+      const feedback = new TextDecoder("utf-8", { fatal: true }).decode(
+        await journal.readNote(noted.notes),
+      );
+      for (const [i, line] of feedback.split("\n").slice(0, 32).entries())
+        assert.ok(line.startsWith(`criterion-${i + 1} unmet: 証`));
+      assert.match(feedback, /\n続+$/);
+      return;
+    }
+    assert.equal(submitted.override, undefined);
+    assert.deepEqual(recorded, [
+      {
+        ...item,
+        assigned: scenario !== "unassigned",
+        evidence: "Missing evidence from the PR.",
+      },
+    ]);
+  });
+}
+
+test("criterion audit storage fits a near-limit answer with host assignment flags", async (t) => {
+  const { plan, git, host, journal } = await fixture(t);
+  const criteria = Array.from({ length: 32 }, (_, i) => ({
+    id: `criterion-${i + 1}`,
+    outcome: "unmet",
+    evidence: "x".repeat(150) + '"'.repeat(150),
+  }));
+  const response = Buffer.from(JSON.stringify({ review: "pass", criteria }));
+  assert.ok(response.length <= REVIEW_ANSWER_LIMIT_BYTES);
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    reviewerGoalContext: async () => ({ files: [], assignedCriterionIds: [] }),
+    reviewerOutput: () => response,
+  });
+  await flow.prepareCandidate();
+  assert.equal((await flow.reviewCandidate()).review, "pass");
+  const submitted = (await journal.read()).at(-1);
+  assert.equal(submitted?.kind, "review.submitted");
+  assert.ok(submitted.criteriaDigest);
+  const stored = await journal.readNote(
+    submitted.criteriaDigest,
+    REVIEW_ASSESSMENT_LIMIT_BYTES,
+  );
+  assert.ok(stored.byteLength > REVIEW_ANSWER_LIMIT_BYTES);
+  assert.deepEqual(
+    JSON.parse(Buffer.from(stored).toString()),
+    criteria.map((item) => ({ ...item, assigned: false })),
+  );
+});
 
 test("a failed authorization write prevents the integration ref update", async (t) => {
   const { plan, git, host, journal, journalDir } = await fixture(t);

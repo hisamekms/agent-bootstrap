@@ -1,25 +1,52 @@
 import type { RoleHarness } from "../actors.ts";
 import { parseClaudeCodeResult } from "../claude-code.ts";
+import { containsCredentialToken } from "../outbound-screen.ts";
+import {
+  LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
+  REVIEW_ANSWER_LIMIT_BYTES,
+} from "./review-criteria.ts";
 
-export const rawAnswerLimit = 4096;
+export const rawAnswerLimit = LEGACY_REVIEW_ANSWER_LIMIT_BYTES;
+
+export function reviewerCaptureLimit(answer: string): number {
+  return Buffer.byteLength(answer) <= rawAnswerLimit
+    ? rawAnswerLimit
+    : REVIEW_ANSWER_LIMIT_BYTES;
+}
 
 export function rawReviewerAnswer(
   harness: RoleHarness,
   response: Uint8Array | undefined,
+  v2 = false,
 ): string | undefined {
   if (response === undefined) return undefined;
+  // Codex emits one extra byte to signal that the response exceeded its cap.
+  if (
+    v2 &&
+    harness.harness === "codex" &&
+    response.byteLength > REVIEW_ANSWER_LIMIT_BYTES
+  )
+    return undefined;
   const result =
     harness.harness === "claude" ? parseClaudeCodeResult(response) : null;
-  const bytes = Buffer.from(
-    result
-      ? result.text === "" && result.structuredOutput !== undefined
-        ? JSON.stringify(result.structuredOutput)
-        : result.text
-      : Buffer.from(response).toString(),
-  );
+  const text = result
+    ? result.text === "" && result.structuredOutput !== undefined
+      ? JSON.stringify(result.structuredOutput)
+      : result.text
+    : Buffer.from(response).toString();
+  if (v2) {
+    const normalized = text
+      .replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16)),
+      )
+      .replace(/\p{Cf}/gu, "");
+    // Check before clipping so a token cannot be cut below the match length.
+    if ([text, normalized].some(containsCredentialToken)) return undefined;
+  }
+  const bytes = Buffer.from(text);
   // Streaming decode preserves complete code points at the byte boundary.
   return new TextDecoder("utf-8", { ignoreBOM: true }).decode(
-    bytes.subarray(0, rawAnswerLimit),
+    bytes.subarray(0, v2 ? REVIEW_ANSWER_LIMIT_BYTES : rawAnswerLimit),
     { stream: true },
   );
 }

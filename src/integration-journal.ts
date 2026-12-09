@@ -1,4 +1,5 @@
 import { environmentPath } from "./environments/bun.ts";
+import { validReviewCriterionIds } from "./local-orchestrator/review-criteria.ts";
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -125,6 +126,27 @@ type EnvironmentPaths = {
    */
   readonly implicitPaths?: readonly string[];
 };
+type ReviewPullRequestDigests = {
+  /** Digest of the Task PR title and body delivered to this Reviewer. */
+  readonly prContentDigest?: string;
+  readonly prDescriptionDigest?: string;
+};
+
+export function matchesAuthorizedPrDigests(
+  authorized: ReviewPullRequestDigests,
+  submitted: ReviewPullRequestDigests,
+): boolean {
+  // Older authorizations predate delivery digests.
+  if (!authorized.prContentDigest && !authorized.prDescriptionDigest)
+    return true;
+  return (
+    authorized.prContentDigest !== undefined &&
+    authorized.prDescriptionDigest !== undefined &&
+    authorized.prContentDigest === submitted.prContentDigest &&
+    authorized.prDescriptionDigest === submitted.prDescriptionDigest
+  );
+}
+
 type EventDetails = {
   requested: {
     readonly operatorInstructionDigest?: string;
@@ -133,13 +155,14 @@ type EventDetails = {
   "revision.requested": {
     readonly instructionLayers?: { readonly worker: InstructionLayersRecord };
   };
-  "review.authorized": {
+  "review.authorized": ReviewPullRequestDigests & {
     readonly instructionLayers?: { readonly reviewer: InstructionLayersRecord };
   };
-  "review.submitted": {
-    /** Digest of the Task PR title and body delivered to this Reviewer. */
-    readonly prContentDigest?: string;
-    readonly prDescriptionDigest?: string;
+  "review.submitted": ReviewPullRequestDigests & {
+    /** Digest of the screened, content-addressed criterion assessment. */
+    readonly criteriaDigest?: string;
+    readonly override?: "criterion-unmet";
+    readonly unmetCriterionIds?: readonly string[];
   };
   denied: {
     readonly notes?: string;
@@ -487,15 +510,34 @@ function decode(value: unknown): IntegrationEvent {
     kind === "candidate.created" && Object.hasOwn(data, "protectedCount");
   const hasMessageDigest =
     kind === "candidate.created" && Object.hasOwn(data, "messageDigest");
-  let prDigestCount = 0;
-  if (kind === "review.submitted") {
-    for (const field of ["prContentDigest", "prDescriptionDigest"]) {
+  let reviewFieldCount = 0;
+  if (kind === "review.authorized" || kind === "review.submitted") {
+    for (const field of [
+      "prContentDigest",
+      "prDescriptionDigest",
+      ...(kind === "review.submitted" ? ["criteriaDigest"] : []),
+    ]) {
       if (!Object.hasOwn(data, field)) continue;
       const digest = data[field];
       if (typeof digest !== "string" || !fields.digest.test(digest))
         throw new Error("Invalid integration event fields");
-      prDigestCount++;
+      reviewFieldCount++;
     }
+  }
+  if (
+    kind === "review.submitted" &&
+    (Object.hasOwn(data, "override") ||
+      Object.hasOwn(data, "unmetCriterionIds"))
+  ) {
+    if (
+      data.override !== "criterion-unmet" ||
+      data.review !== "revise" ||
+      !Object.hasOwn(data, "criteriaDigest") ||
+      !validReviewCriterionIds(data.unmetCriterionIds) ||
+      data.unmetCriterionIds.length === 0
+    )
+      throw new Error("Invalid integration event fields");
+    reviewFieldCount += 2;
   }
   const hasResolved =
     kind === "candidate.created" && Object.hasOwn(data, "resolved");
@@ -637,7 +679,7 @@ function decode(value: unknown): IntegrationEvent {
     throw new Error("Invalid integration event fields");
   if (
     Object.keys(data).length !==
-      expected.length + 2 + optional + prDigestCount ||
+      expected.length + 2 + optional + reviewFieldCount ||
     typeof data.at !== "string" ||
     new Date(data.at).toISOString() !== data.at ||
     expected.some((field) => {

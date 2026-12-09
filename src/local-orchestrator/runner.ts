@@ -1616,6 +1616,7 @@ export class ActorRunner {
       (v2
         ? ` Each task title and each remaining item is a short title of at most ${PLANNER_ANSWER_LIMITS.titleCharacters} characters. Descriptions, impact, rationale, and notes are limited to ${PLANNER_ANSWER_LIMITS.textCharacters} characters. IDs are limited to ${PLANNER_ANSWER_LIMITS.idCharacters} characters. Supply at most ${PLANNER_ANSWER_LIMITS.tasks} tasks, ${PLANNER_ANSWER_LIMITS.remaining} remaining items, and ${PLANNER_ANSWER_LIMITS.acceptance} acceptance items per task. Answers over a limit are rejected outside the structured ask.` +
           ` For ask, question and reason allow ${PLANNER_ANSWER_LIMITS.ask.questionCharacters} and ${PLANNER_ANSWER_LIMITS.ask.reasonCharacters} characters respectively, labels allow ${PLANNER_ANSWER_LIMITS.ask.labelCharacters}, option text allows ${PLANNER_ANSWER_LIMITS.ask.optionTextCharacters}, and criterionIds allows up to ${PLANNER_ANSWER_LIMITS.ask.criterionIds} IDs. An invalid structured ask is dropped.` +
+          " Start each Task acceptance line that implements a Goal criterion with its ID, for example criterion-2: followed by the acceptance text." +
           " The id of merged-pr evidence is a host record ID. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>." +
           retryPrompt
         : "") +

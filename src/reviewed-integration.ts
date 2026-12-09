@@ -1,4 +1,15 @@
+import {
+  cleanCriterionEvidence,
+  criterionRevisionNotes,
+  LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
+  REVIEW_ANSWER_LIMIT_BYTES,
+  REVIEW_ASSESSMENT_LIMIT_BYTES,
+  validReviewCriteria,
+  type AssessedCriterion,
+} from "./local-orchestrator/review-criteria.ts";
 import type { CapturedQuestion } from "./local-orchestrator/executor-question.ts";
+import { containsCredentialToken } from "./outbound-screen.ts";
+import { stripVTControlCharacters } from "node:util";
 import {
   parseExecutorQuestion,
   QUESTION_MAX_BYTES,
@@ -318,12 +329,14 @@ export function workerCommitCandidateMessage(
             ? subject.trimEnd()
             : [...subject].slice(0, commitSubjectLimit).join(""),
         ]),
-    ...body.filter(
-      (line) =>
-        !/^\s*(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
-          line,
-        ) && !MARKER_LIKE.test(line),
-    ),
+    ...body.filter((line) => {
+      const visible = line.replace(/\p{Cf}/gu, "").trimStart();
+      return (
+        !/^(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
+          visible,
+        ) && !MARKER_LIKE.test(line)
+      );
+    }),
   ];
   const text = lines.join("\n").trimEnd();
   const from = Buffer.byteLength(text);
@@ -497,6 +510,10 @@ type Plan = {
   readonly reviewerFiles?: (
     id: string | undefined,
   ) => Promise<readonly SandboxFile[]>;
+  readonly reviewerGoalContext?: (id: string | undefined) => Promise<{
+    files: readonly SandboxFile[];
+    assignedCriterionIds: readonly string[];
+  }>;
   readonly reviewerPullRequest?: (
     pin: PinnedCandidate,
     message: Uint8Array,
@@ -794,38 +811,65 @@ export function verificationResult(run: VerificationRun): {
 /** `{"review": "pass" | "revise"}`, optionally with bounded `notes` text for
  * the next Worker; blank notes mean none. A successful run with a missing or
  * invalid answer adds a diagnostic note to the concern. */
-function reviewResult(run: ReviewerRun): { review: Review; notes?: string } {
+function reviewResult(
+  run: ReviewerRun,
+  assignedCriterionIds: readonly string[] | undefined,
+): {
+  review: Review;
+  notes?: string;
+  criteria?: AssessedCriterion[];
+} {
   if (run.outcome !== "ok") return { review: "concern" };
   const bytes = run.response;
   if (!bytes?.length) return { review: "concern", notes: MISSING_ANSWER_NOTE };
   const invalid = { review: "concern", notes: INVALID_ANSWER_NOTE } as const;
-  if (bytes.length > 4096) return invalid;
+  if (
+    bytes.length >
+    (assignedCriterionIds
+      ? REVIEW_ANSWER_LIMIT_BYTES
+      : LEGACY_REVIEW_ANSWER_LIMIT_BYTES)
+  )
+    return invalid;
   try {
-    const result = JSON.parse(
+    const result: unknown = JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     );
     if (!result || Array.isArray(result) || typeof result !== "object")
       return invalid;
-    const keys = Object.keys(result);
-    const review = result.review;
+    const { review, notes, criteria, ...extra } = result as Record<
+      string,
+      unknown
+    >;
+    if (Object.keys(extra).length) return invalid;
     if (review !== "pass" && review !== "revise") return invalid;
-    if (keys.length === 1) return { review };
-    const notes = result.notes;
-    // A structured-output schema may require `notes`; blank means none.
-    if (keys.length === 2 && typeof notes === "string" && !notes.trim())
-      return { review };
     if (
-      keys.length === 2 &&
-      typeof notes === "string" &&
-      notes.trim().length > 0 &&
-      Buffer.byteLength(notes) <= NOTE_LIMIT_BYTES &&
-      !notes.includes("\0")
+      notes !== undefined &&
+      (typeof notes !== "string" ||
+        (notes.trim() &&
+          (Buffer.byteLength(notes) > NOTE_LIMIT_BYTES ||
+            notes.includes("\0"))))
     )
-      return { review, notes };
+      return invalid;
+    if (
+      criteria !== undefined &&
+      (!validReviewCriteria(criteria) ||
+        (!assignedCriterionIds && criteria.length))
+    )
+      return invalid;
+    return {
+      review,
+      ...(notes?.trim() && { notes }),
+      ...(criteria &&
+        assignedCriterionIds && {
+          criteria: criteria.map((item) => ({
+            ...item,
+            assigned: assignedCriterionIds.includes(item.id),
+          })),
+        }),
+    };
   } catch {
     return invalid;
   }
-  return invalid;
 }
 
 function samePin(a: PinnedCandidate, b: PinnedCandidate): boolean {
@@ -1004,6 +1048,9 @@ export class ReviewedIntegration {
       ...(plan.scanCandidate ? { scanCandidate: plan.scanCandidate } : {}),
       reviewerSandbox: roleSandbox(plan.reviewerSandbox),
       ...(plan.reviewerFiles && { reviewerFiles: plan.reviewerFiles }),
+      ...(plan.reviewerGoalContext && {
+        reviewerGoalContext: plan.reviewerGoalContext,
+      }),
       ...(plan.reviewerPullRequest && {
         reviewerPullRequest: plan.reviewerPullRequest,
       }),
@@ -1212,6 +1259,8 @@ export class ReviewedIntegration {
     pin: PinnedCandidate,
     diff: Uint8Array,
     instructions: RunInstructions | undefined,
+    message: Uint8Array | undefined,
+    prFile: SandboxFile | undefined,
     id?: string,
   ) {
     const tree = this.#plan.tree;
@@ -1245,19 +1294,10 @@ export class ReviewedIntegration {
     files.push(...(await this.#taskFieldsFiles()), ...this.#operatorFiles());
     if (this.#plan.reviewerFiles)
       files.push(...(await this.#plan.reviewerFiles(id)));
-    let prContentDigest: string | undefined;
-    let prDescriptionDigest: string | undefined;
-    if (tree) {
-      const message = await this.candidateMessage(pin);
-      files.push({ path: "candidate.message", bytes: message });
-      if (this.#plan.reviewerPullRequest) {
-        const { file, digest, descriptionDigest } =
-          await this.#plan.reviewerPullRequest(pin, message);
-        files.push(file);
-        prContentDigest = digest;
-        prDescriptionDigest = descriptionDigest;
-      }
-    }
+    const goalContext = await this.#plan.reviewerGoalContext?.(id);
+    if (goalContext) files.push(...goalContext.files);
+    if (message) files.push({ path: "candidate.message", bytes: message });
+    if (prFile) files.push(prFile);
     if (id && this.#plan.packageDiff) {
       const { added, removed, changed } = await this.#plan.packageDiff(
         pin,
@@ -1332,8 +1372,7 @@ export class ReviewedIntegration {
         run,
         omitted,
         undeterminable,
-        prContentDigest,
-        prDescriptionDigest,
+        assignedCriterionIds: goalContext?.assignedCriterionIds,
       };
     } finally {
       if (prepared)
@@ -2501,11 +2540,21 @@ export class ReviewedIntegration {
       throw new Error("Candidate evidence does not match its durable pin");
     const append = this.#writer(events.length);
     const instructions = await this.#readInstructions("Reviewer");
+    const message = this.#plan.tree
+      ? await this.candidateMessage(pin)
+      : undefined;
+    const pr =
+      message && (await this.#plan.reviewerPullRequest?.(pin, message));
+    const prDigests = pr && {
+      prContentDigest: pr.digest,
+      prDescriptionDigest: pr.descriptionDigest,
+    };
     // This sequence CAS wins before snapshot import or Reviewer VM creation.
     // An authorized review without a result remains uncertain after a crash.
     await append({
       kind: "review.authorized",
       ...pin,
+      ...prDigests,
       ...(instructions && {
         instructionLayers: { reviewer: instructionLayersRecord(instructions) },
       }),
@@ -2514,16 +2563,15 @@ export class ReviewedIntegration {
       run: reviewer,
       omitted,
       undeterminable,
-      prContentDigest,
-      prDescriptionDigest,
-    } = await this.#review(pin, diff, instructions, id);
+      assignedCriterionIds,
+    } = await this.#review(pin, diff, instructions, message, pr?.file, id);
     const response =
       omitted || undeterminable
         ? undefined
         : this.#plan.reviewerOutput
           ? this.#plan.reviewerOutput(reviewer.response)
           : reviewer.response;
-    const { review, notes } = omitted
+    const answer = omitted
       ? {
           review: "concern" as const,
           notes: `Review evidence omitted ${omitted} changed paths.`,
@@ -2534,26 +2582,68 @@ export class ReviewedIntegration {
             notes:
               "Review evidence is incomplete: the base tree was unavailable and some changed paths had no delivered diff.",
           }
-        : reviewResult({
-            id: reviewer.id,
-            outcome: reviewer.outcome,
-            ...(response ? { response } : {}),
-          });
-    if (notes !== undefined) {
-      const scan = this.#plan.scanCandidate;
-      if (review === "revise" && scan) {
-        try {
-          await builtInCredentialScanner(notes);
-          if (scan !== builtInCredentialScanner) await scan(notes);
-        } catch (error) {
-          if (
-            error instanceof ClaudeRunError &&
-            error.code === "credential-leak"
+        : reviewResult(
+            {
+              id: reviewer.id,
+              outcome: reviewer.outcome,
+              ...(response ? { response } : {}),
+            },
+            assignedCriterionIds,
+          );
+    const suppliedCriteria = answer.criteria ?? [];
+    const criteria = suppliedCriteria.map((item) => ({
+      ...item,
+      evidence: cleanCriterionEvidence(item.evidence),
+    }));
+    const assessment = criteria.length ? JSON.stringify(criteria) : undefined;
+    const unmet =
+      answer.review === "pass"
+        ? criteria.filter(
+            ({ assigned, outcome }) => assigned && outcome === "unmet",
           )
-            throw error;
-          throw new CredentialScanIncomplete();
-        }
+        : [];
+    const review = unmet.length ? "revise" : answer.review;
+    const notes = unmet.length
+      ? criterionRevisionNotes(unmet, answer.notes, NOTE_LIMIT_BYTES)
+      : answer.notes;
+    const scan = this.#plan.scanCandidate;
+    const sources = [
+      ...suppliedCriteria.map(({ evidence }) => evidence),
+      ...criteria.map(({ evidence }) => evidence),
+      ...(assessment === undefined ? [] : [assessment]),
+      ...(notes !== undefined &&
+      (assignedCriterionIds || (review === "revise" && scan))
+        ? [notes]
+        : []),
+      ...(unmet.length && answer.notes ? [answer.notes] : []),
+    ];
+    if (sources.length) {
+      try {
+        if (
+          assignedCriterionIds &&
+          sources.some(
+            (source) =>
+              containsCredentialToken(stripVTControlCharacters(source)) ||
+              containsCredentialToken(source),
+          )
+        )
+          throw new ClaudeRunError("credential-leak");
+        await builtInCredentialScanner(...sources);
+        if (scan && scan !== builtInCredentialScanner) await scan(...sources);
+      } catch (error) {
+        if (error instanceof ClaudeRunError && error.code === "credential-leak")
+          throw error;
+        throw new CredentialScanIncomplete();
       }
+    }
+    const criteriaDigest =
+      assessment === undefined
+        ? undefined
+        : await this.#journal.saveNote(
+            assessment,
+            REVIEW_ASSESSMENT_LIMIT_BYTES,
+          );
+    if (notes !== undefined) {
       await append({
         kind: "review.noted",
         run: reviewer.id,
@@ -2565,8 +2655,12 @@ export class ReviewedIntegration {
       run: reviewer.id,
       digest: pin.digest,
       review,
-      ...(prContentDigest && { prContentDigest }),
-      ...(prDescriptionDigest && { prDescriptionDigest }),
+      ...prDigests,
+      ...(criteriaDigest && { criteriaDigest }),
+      ...(unmet.length && {
+        override: "criterion-unmet" as const,
+        unmetCriterionIds: unmet.map(({ id }) => id),
+      }),
     });
     return { ...pin, review };
   }

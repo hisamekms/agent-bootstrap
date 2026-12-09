@@ -102,6 +102,7 @@ const fixedStops = {
   "approval-stale": "human-only",
   "merge-blocked": "human-only",
   "merge-unconfirmed": "human-only",
+  "pr-content-changed": "human-only",
   "merge-rejected": "human-only",
   "merge-method-not-allowed": "human-only",
   "remote-checks-failed": "human-only",
