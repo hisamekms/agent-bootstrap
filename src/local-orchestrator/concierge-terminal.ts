@@ -340,15 +340,13 @@ export function createConciergeTerminalHub({
     if (owner === client) return;
     owner = client;
     // A draft is authorized at admission. Unsent keystrokes belong to the old owner.
-    const previousLength = inputQueue.length;
+    // The previous owner already receives input-transferred.
     inputQueue = inputQueue.filter((segment) => segment.kind === "draft");
     queuedBytes = inputQueue.reduce(
       (total, segment) => total + segment.bytes.byteLength,
       0,
     );
     if (!inputQueue.length) resetQueueWait();
-    if (inputQueue.length < previousLength)
-      notifyInputDiscarded("input-discarded");
   }
 
   function notifyDraft(callback: () => void) {

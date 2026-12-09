@@ -285,7 +285,7 @@ test("input takeover drops the previous owner's queued Enter", async () => {
   await Promise.resolve();
   assert.deepEqual(f.writes, [paste("a draft")]);
   assert.deepEqual(f.delivered, [0]);
-  assert.deepEqual(f.notices, ["input-transferred", "input-discarded"]);
+  assert.deepEqual(f.notices, ["input-transferred"]);
 });
 
 test("timeout drops the entire unwritten queue and reports draft failure", async () => {
