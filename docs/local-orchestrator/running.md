@@ -2891,7 +2891,10 @@ run before advisories, which are skipped if a VM gate still fails after any
 retry.
 A Task passes Check only after at least one gate ran and all executed gates
 passed. If the only gates are host gates and triggers skip all of them,
-the Task holds at `gates-skipped`.
+the Task holds at `gates-skipped`. A retry on the same candidate gives the
+same result; change the Check configuration or withdraw the Task.
+A configuration that sets `triggers` on every Verification-VM gate at a point
+no longer loads; add a trigger-free gate or remove the triggers.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show

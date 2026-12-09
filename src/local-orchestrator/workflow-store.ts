@@ -917,7 +917,6 @@ export function finishCheckRun(
     ...(status === "skipped" &&
       result !== null &&
       typeof result === "object" &&
-      Object.hasOwn(result, "code") &&
       "code" in result &&
       typeof result.code === "string" && { code: result.code }),
   });
