@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -1054,6 +1054,13 @@ test("draft sends capped bracketed paste through the owned terminal after durabl
       resize: () => {},
     },
   });
+  const { startup } = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/claude-code-paste/idle-120x36.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  terminal.data(Buffer.from(startup));
   terminal.attach(owner);
   assert.deepEqual(call("draft", stranger), {
     error: { code: "terminal-read-only" },

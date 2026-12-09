@@ -24,7 +24,10 @@ import {
   CONCIERGE_ACTION_NAMES,
 } from "./concierge-actions.ts";
 import { CONCIERGE_REFUSAL_REASONS } from "./concierge-refusals.ts";
-import { SIGNAL_BLOCK_REASONS } from "./concierge-terminal.ts";
+import {
+  CONCIERGE_DRAFT_FAILURE_REASONS,
+  SIGNAL_BLOCK_REASONS,
+} from "./concierge-terminal.ts";
 import { SCREEN_UNTRUSTED_REASONS } from "./terminal-screen.ts";
 import { safeErrorClass } from "./execution-display.ts";
 import { ACTOR_KINDS } from "./model.ts";
@@ -207,6 +210,24 @@ function eventFields(kind: unknown, data: Row) {
         commit: label(data.commit, oid),
         bytes: nonnegativeInteger(data.bytes),
         entry: label(data.entry, snapshotDirectoryId),
+      };
+    case "concierge.draft-queued":
+      return {
+        sha256: label(data.sha256, /^[a-f0-9]{64}$/),
+        characters: nonnegativeInteger(data.characters),
+        status: known(data.status, ["ready", "terminal-idle"]),
+        wait_ms: nonnegativeInteger(data.waitMs),
+      };
+    case "concierge.draft-delivered":
+      return {
+        sha256: label(data.sha256, /^[a-f0-9]{64}$/),
+        waited_ms: nonnegativeInteger(data.waitedMs),
+      };
+    case "concierge.draft-failed":
+      return {
+        sha256: label(data.sha256, /^[a-f0-9]{64}$/),
+        reason: known(data.reason, CONCIERGE_DRAFT_FAILURE_REASONS),
+        waited_ms: nonnegativeInteger(data.waitedMs),
       };
     case "concierge.signal-blocked":
       return {

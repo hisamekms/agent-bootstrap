@@ -69,8 +69,8 @@ export function createOnDemandConcierge(options: {
       if (sessionSignal.aborted) return;
       const { lastInputAt, lastOutputAt } = terminal.activity;
       const untilIdle = idleMs - (now() - Math.max(lastInputAt, lastOutputAt));
-      if (untilIdle > 0) {
-        cancelIdle = schedule(checkIdle, untilIdle);
+      if (untilIdle > 0 || terminal.hasOnDemandInput) {
+        cancelIdle = schedule(checkIdle, untilIdle > 0 ? untilIdle : idleMs);
         return;
       }
       try {
@@ -112,7 +112,6 @@ export function createOnDemandConcierge(options: {
             resume = true;
             readyAt = now();
             status = { state: "running", automaticSignalEnabled: false };
-            terminal.flushOnDemandInput();
             terminal.notice("terminal-ready");
             cancelIdle = schedule(checkIdle, idleMs);
           },

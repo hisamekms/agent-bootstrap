@@ -160,6 +160,7 @@ import {
 } from "./concierge-recycle.ts";
 import {
   SIGNAL_BLOCK_REASONS,
+  type ConciergeDraftFailureReason,
   type SignalBlockReason,
 } from "./concierge-terminal.ts";
 import {
@@ -5098,6 +5099,48 @@ export class OrchestratorStore {
         origin: { kind: "operator", channel: "operator-ui" },
         characters,
         sha256,
+      });
+    });
+  }
+
+  recordConciergeDraftQueued(
+    sha256: string,
+    characters: number,
+    status: "ready" | "terminal-idle",
+    waitMs: number,
+  ): void {
+    this.#write((at) => {
+      this.#event(at, "concierge.draft-queued", "actor", "Concierge", {
+        origin: { kind: "operator", channel: "operator-ui" },
+        sha256,
+        characters,
+        status,
+        waitMs,
+      });
+    });
+  }
+
+  recordConciergeDraftDelivered(sha256: string, waitedMs: number): void {
+    this.#write((at) => {
+      this.#event(at, "concierge.draft-delivered", "actor", "Concierge", {
+        origin: { kind: "operator", channel: "operator-ui" },
+        sha256,
+        waitedMs,
+      });
+    });
+  }
+
+  recordConciergeDraftFailed(
+    sha256: string,
+    reason: ConciergeDraftFailureReason,
+    waitedMs: number,
+  ): void {
+    this.#write((at) => {
+      this.#event(at, "concierge.draft-failed", "actor", "Concierge", {
+        origin: { kind: "operator", channel: "operator-ui" },
+        sha256,
+        reason,
+        waitedMs,
       });
     });
   }

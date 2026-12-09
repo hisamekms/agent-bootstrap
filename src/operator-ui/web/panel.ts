@@ -9766,7 +9766,7 @@ function draftButton(
   key: string,
   text: string,
   status: HTMLElement,
-  onDraft: () => void,
+  onDraft: (queued: boolean) => void,
   success: string,
   repeatable = false,
 ) {
@@ -9776,11 +9776,14 @@ function draftButton(
     status.textContent = "";
     void channel
       .request("concierge.draft", { text })
-      .then(() => {
-        status.textContent = success;
-        if (repeatable) button.disabled = false;
+      .then((result) => {
+        const queued = result?.queued === true;
+        status.textContent = queued
+          ? "Concierge の起動を待ってから下書きを入れます。"
+          : success;
+        if (repeatable || queued) button.disabled = false;
         else if (key.startsWith("plan:")) button.remove();
-        onDraft();
+        onDraft(queued);
       })
       .catch((error: unknown) => {
         button.disabled = false;
@@ -10859,8 +10862,8 @@ function failureNext(
         `task-supersede:${id}:consult${again ? ":again" : ""}`,
         replacementRequest(ref, code),
         status,
-        () => {
-          if (guide.fix === "change-task") {
+        (queued) => {
+          if (!queued && guide.fix === "change-task") {
             replacementDrafts.set(id, Date.now());
             view.refresh();
           }
@@ -12034,9 +12037,10 @@ export function createHostPanel(
         `plan:${ref}`,
         planningDraft(ref, title),
         status,
-        () => {
-          (emptyDecomposition ? draftedEmptyPlans : draftedPlans).add(ref);
+        (queued) => {
           focusConcierge();
+          if (queued) return;
+          (emptyDecomposition ? draftedEmptyPlans : draftedPlans).add(ref);
           void refresh(false);
         },
         message,
