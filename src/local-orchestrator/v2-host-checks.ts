@@ -27,6 +27,7 @@ import {
   type HostCheckRunner,
 } from "./host-check-run.ts";
 import {
+  boundedChangedPaths,
   hostCheckExposure,
   hostCheckRequirement,
   readHostCheckPin,
@@ -67,17 +68,6 @@ export interface V2HostCheckExecution extends V2HostCheckInputs {
 }
 
 const point = "before-ai-review";
-
-function boundedPaths(paths: readonly string[]) {
-  const kept = [];
-  let size = 2;
-  for (const path of paths) {
-    size += Buffer.byteLength(JSON.stringify(path)) + 1;
-    if (size > 2048) break;
-    kept.push(path);
-  }
-  return kept;
-}
 
 export async function screenHostCheckEvidence(
   scan: CredentialScanner,
@@ -226,7 +216,7 @@ export async function recordV2HostSkips(
       result: {
         code: "no-trigger",
         bindingDigest,
-        changedPaths: boundedPaths(plan.changedPaths ?? []),
+        changedPaths: boundedChangedPaths(plan.changedPaths ?? []),
       },
     })),
   ];

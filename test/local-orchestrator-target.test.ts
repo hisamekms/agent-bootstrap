@@ -340,6 +340,53 @@ test("external snapshots pin local main and limit Planner context to the target'
     assert.equal(existsSync(join(target, ".local")), false);
   }));
 
+test("verification set refuses a conflicting Checks profile before confirmation", () =>
+  fixture(async (root) => {
+    const bootstrap = await repo(join(root, "bootstrap"));
+    const target = await repo(join(root, "target"));
+    const env = configEnv(root);
+    addProject(target, undefined, env);
+    const { configDirectory } = await resolveTarget(target, bootstrap, env);
+    const path = join(configDirectory, "local.json");
+    const local = JSON.stringify({
+      version: 1,
+      checks: {
+        profile: "bun",
+        definitions: [
+          {
+            name: "unit",
+            argv: ["bun", "test"],
+            where: "verification-vm",
+            when: ["before-ai-review"],
+            mode: "gate",
+            inputs: ["package.json"],
+          },
+        ],
+      },
+    });
+    await writeFile(path, local, { mode: 0o600 });
+    const result = await cli(
+      bootstrap,
+      [
+        "--target",
+        target,
+        "verification",
+        "set",
+        "--profile",
+        "base",
+        "--",
+        "true",
+      ],
+      () => assert.fail("Asked for confirmation before checking the profile"),
+    );
+    assert.equal(result.code, 1);
+    assert.match(
+      result.stderr,
+      /verification\.profile and checks\.profile name different profiles/,
+    );
+    assert.equal(await readFile(path, "utf8"), local);
+  }));
+
 test("verification CLI scopes audited config to each target and requires a typed terminal answer", () =>
   fixture(async (root) => {
     const bootstrap = await repo(join(root, "bootstrap"));

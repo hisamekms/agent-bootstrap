@@ -374,8 +374,19 @@ const baselineNames = new Set([
 type CandidateChange = Awaited<
   ReturnType<LocalGitIntegration["candidateChanges"]>
 >[number];
-type ChangedPath = Pick<CandidateChange, "path" | "newMode"> &
+export type ChangedPath = Pick<CandidateChange, "path" | "newMode"> &
   Partial<Pick<CandidateChange, "oldMode">>;
+
+export function boundedChangedPaths(paths: readonly string[]) {
+  const kept = [];
+  let size = 2;
+  for (const path of paths) {
+    size += Buffer.byteLength(JSON.stringify(path)) + 1;
+    if (size > 2048) break;
+    kept.push(path);
+  }
+  return kept;
+}
 
 function fileDirectoryReplacements(
   changes: readonly ChangedPath[],

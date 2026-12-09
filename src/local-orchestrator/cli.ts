@@ -609,15 +609,13 @@ async function execute(
           current: layers.config.verification ?? null,
           local: localVerification ?? null,
           verification:
-            config ??
             mergeConfig(
               layers.user,
               layers.approved?.config,
-              local,
+              config === null ? local : { ...local, verification: config },
               env,
               configDirectory,
-            ).config.verification ??
-            null,
+            ).config.verification ?? null,
         };
       };
       const previous = preview();

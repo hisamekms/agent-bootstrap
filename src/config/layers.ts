@@ -2036,6 +2036,18 @@ export function mergeConfig(
       directory,
     ),
   );
+  const checksProfile = local.checks?.profile ?? approved?.checks?.profile;
+  const verificationProfile = config.verification?.profile;
+  if (
+    verificationProfile &&
+    checksProfile &&
+    verificationProfile !== checksProfile
+  )
+    invalid(
+      "checks.profile",
+      "verification.profile and checks.profile name different profiles. Use one profile for both, or remove one of them.",
+      layerFile(local.checks?.profile ? "local" : "approved", env, directory),
+    );
   let checks: ResolvedChecks | null;
   try {
     checks = resolveChecks(

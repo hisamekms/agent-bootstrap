@@ -70,7 +70,8 @@ still apply.
 When omitted, a new Goal's `scope.profiles` starts with the target's Bun
 toolchain profile, followed by `base`, `db`, and `browser`. v2 Planner Tasks
 use the first profile in the Goal scope. The host reads `verification.profile`
-first and uses `checks.profile` when that field is absent. An unset or non-Bun
+first and uses `checks.profile` when that field is absent. If both are set,
+they must name the same profile. An unset or non-Bun
 profile defaults the toolchain to `bun`. The host rejects
 Goal and Task proposals or approvals using the other Bun-family profile
 with `toolchain-profile`. Stored records retain their declared profiles.

@@ -18,6 +18,7 @@ import {
   recordTaskPacingProposal,
   v2CheckFeedback,
   v2RecoverySnapshot,
+  v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
 import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import { Readable } from "node:stream";
@@ -1630,13 +1631,12 @@ for (const scenario of [
     const definitions: object[] = [
       {
         ...vmGate,
-        ...(scenario === "no-gates" || scenario === "boundary"
-          ? { mode: "advisory" }
-          : {}),
+        ...(scenario === "no-gates" ? { mode: "advisory" } : {}),
         ...(scenario === "flaky" ? { flaky: "retry-once" } : {}),
       },
     ];
-    if (scenario === "boundary") definitions.push({ ...vmGate, name: "later" });
+    if (scenario === "boundary")
+      definitions.push({ ...vmGate, name: "z-later" });
     const checks = parseChecksConfig({ definitions }, "local");
     let runs = 0;
     using f = fixture({
@@ -4951,6 +4951,7 @@ function hostGateFixture(
     second?: boolean;
     revisionPin?: () => typeof pin;
     runVm?: () => string | null | void;
+    vmDefinitions?: readonly object[];
   } = {},
 ) {
   const order: string[] = [];
@@ -4974,7 +4975,7 @@ function hostGateFixture(
   const checks = parseChecksConfig(
     {
       definitions: [
-        vmGate,
+        ...(options.vmDefinitions ?? [vmGate]),
         { ...nativeGate, ...(options.advisory && { mode: "advisory" }) },
         ...(options.second
           ? [
@@ -5380,6 +5381,62 @@ for (const advisory of [false, true]) {
     assert.equal(
       recordedChecks(f).filter(({ location }) => location === "host").length,
       1,
+    );
+  });
+}
+
+for (const scenario of ["vm-advisory", "vm-gate", "host-gate"] as const) {
+  test(`v2 advances to AI review with a non-matching ${scenario} trigger`, async () => {
+    using repo = checkRepository();
+    const triggeredVm = {
+      ...vmGate,
+      name: "triggered-vm",
+      triggers: ["src/"],
+      ...(scenario === "vm-advisory" && { mode: "advisory" }),
+    };
+    using f = hostGateFixture(repo, {
+      vmDefinitions:
+        scenario === "host-gate"
+          ? []
+          : scenario === "vm-advisory"
+            ? [triggeredVm, vmGate]
+            : [triggeredVm],
+      advisory: scenario !== "host-gate",
+      triggers: ["native/"],
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    assert.equal(f.stage().stage, "ai-review");
+    assert.deepEqual(f.order, scenario === "vm-advisory" ? ["vm"] : []);
+    const location = scenario === "host-gate" ? "host" : "verification-vm";
+    const name = scenario === "host-gate" ? nativeGate.name : triggeredVm.name;
+    assert.partialDeepStrictEqual(
+      recordedChecks(f).find((run) => run.name === name),
+      {
+        location,
+        status: "skipped",
+        code: "no-trigger",
+      },
+    );
+    const events = f.store.listEvents({ subjectId: f.taskId, limit: 40 });
+    const passed = events.find(({ kind }) => kind === "task.checks-passed");
+    assert.ok(passed);
+    if (scenario === "vm-advisory")
+      assert.ok(!Object.hasOwn(passed.data as object, "skippedGates"));
+    else {
+      assert.partialDeepStrictEqual(passed.data, {
+        gates: [],
+        skippedGates: [name],
+      });
+      const state = f.stage();
+      assert.deepEqual(
+        f.store.workflowRead((db) => v2TaskPullRequestCheck(db, state)),
+        { status: "passed", result: `- ${name}: skipped (no-trigger)` },
+      );
+    }
+    assert.equal(
+      events.filter(({ kind }) => kind === "check.vm-authorized").length,
+      f.order.length,
     );
   });
 }
