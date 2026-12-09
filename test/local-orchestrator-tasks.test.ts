@@ -18438,12 +18438,19 @@ test("Planner workspace imports the pinned main tree before any Task and cleans 
     reviewer: harness,
     host: { runWorker: unused, runReviewer: unused, runVerification: unused },
   });
-  const { repository, cleanup } =
-    await executor.preparePlannerWorkspace!(pinned);
+  const { repository, cleanup } = await executor.preparePlannerWorkspace!(
+    pinned,
+    async () => true,
+  );
   try {
     assert.equal(
-      git(`--git-dir=${repository.gitDir}`, "rev-parse", "HEAD"),
-      pinned,
+      git(
+        `--git-dir=${repository.gitDir}`,
+        "cat-file",
+        "--batch-all-objects",
+        "--batch-check",
+      ),
+      "",
     );
     const tree = readTar(readFileSync(repository.tree), undefined, true);
     assert.deepEqual(
@@ -18697,6 +18704,11 @@ for (const scenario of [
         gitDir: "/fixture/git",
         tree: "/fixture/tree.tar",
       };
+      const checkoutAudit = {
+        delivery: "checkout",
+        treeDigest: "f".repeat(64),
+        withheld: 0,
+      } as const;
       let plannerCheckoutCleaned = false;
       const makeConductor = (database: OrchestratorStore) =>
         new Conductor({
@@ -18716,6 +18728,8 @@ for (const scenario of [
                       throw new GitIntegrationError("unsupported-entry");
                     return {
                       repository: questionRepository,
+                      treeDigest: checkoutAudit.treeDigest,
+                      withheld: checkoutAudit.withheld,
                       cleanup: async () => {
                         plannerCheckoutCleaned = true;
                       },
@@ -18780,7 +18794,7 @@ for (const scenario of [
                             delivery: "context",
                             reason: "unsupported-entry",
                           }
-                        : { commit: base, delivery: "checkout" },
+                        : { commit: base, ...checkoutAudit },
                     },
                   );
                   const question = plan.sandbox.readOnlyFiles?.find(

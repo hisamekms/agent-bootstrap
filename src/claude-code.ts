@@ -1011,7 +1011,8 @@ ${workerScopeRequestInstruction}'`
   const worker = task.role === "Worker";
   const readOnlyCheckout =
     task.role === "Reviewer" ||
-    (task.role === "Planner" && schema !== "investigator");
+    (task.role === "Planner" &&
+      (schema === "goal-turn" || schema === "executor-question"));
   const requestedSession =
     task.workSession &&
     (worker

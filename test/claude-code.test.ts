@@ -709,21 +709,32 @@ test("shell adds Bash for the Worker only, and only as a boolean", () => {
     );
 });
 
-test("Claude Planner can read the checkout in standard and secret-file runs", () => {
+test("Claude exposes the checkout only to the goal-turn and question Planner schemas", () => {
   for (const auth of [
     { mode: "external" },
     { mode: "secret-file", variable: "CLAUDE_CODE_OAUTH_TOKEN" },
   ] as const) {
-    const script = claudeCodeCommand({ ...task, role: "Planner" }, auth)
-      .argv[2]!;
-    assert.match(
-      script,
-      /if test -d \/workspace; then set -- "\$@" --add-dir \/workspace; fi/,
-    );
-    assert.match(script, /--tools 'Read,Glob,Grep'/);
-    assert.doesNotMatch(script, /--tools '[^']*(?:Edit|Write|Bash)/);
-    if (auth.mode === "secret-file")
-      assert.match(script, /chmod -R a\+rX,a-w,u-s,g-s \/workspace\n/);
+    for (const answerSchema of [
+      "goal-turn",
+      "executor-question",
+      "goals",
+      "tasks",
+    ] as const) {
+      const script = claudeCodeCommand(
+        { ...task, role: "Planner", answerSchema },
+        auth,
+      ).argv[2]!;
+      const checkout =
+        answerSchema === "goal-turn" || answerSchema === "executor-question";
+      assert.equal(script.includes("--add-dir /workspace"), checkout);
+      assert.match(script, /--tools 'Read,Glob,Grep'/);
+      assert.doesNotMatch(script, /--tools '[^']*(?:Edit|Write|Bash)/);
+      if (auth.mode === "secret-file")
+        assert.equal(
+          script.includes("chmod -R a+rX,a-w,u-s,g-s /workspace\n"),
+          checkout,
+        );
+    }
   }
 });
 

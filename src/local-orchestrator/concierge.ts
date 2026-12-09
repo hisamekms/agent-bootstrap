@@ -609,6 +609,7 @@ async function listConciergeTree(
   );
   const files: string[] = [];
   const symlinks: { path: string; oid: string; size: number }[] = [];
+  const regularFiles = new Map<string, { oid: string; size: number }>();
   let count = 0;
   let totalBytes = 0;
   let pending = "";
@@ -640,6 +641,8 @@ async function listConciergeTree(
         if (/^\.local(?:\/|$)/i.test(path)) continue;
         files.push(path);
         if (mode === "120000") symlinks.push({ path, oid: oid!, size });
+        if (mode === "100644" || mode === "100755")
+          regularFiles.set(path, { oid: oid!, size });
       }
       pending = pending.slice(start);
     }
@@ -649,7 +652,7 @@ async function listConciergeTree(
     listing.kill("SIGKILL");
     await completed;
   }
-  return { files, symlinks };
+  return { files, symlinks, regularFiles };
 }
 
 /** Materialize a commit into an empty directory owned by the caller. */
@@ -854,6 +857,70 @@ export async function conciergeContext(
   snapshot: Pick<ConciergeSnapshot, "dir" | "files">,
   includeOrchestratorDocs = true,
 ): Promise<SandboxFile[]> {
+  return renderConciergeContext(
+    snapshot.files,
+    includeOrchestratorDocs,
+    (path, remainingBytes) =>
+      readContextFile(snapshot.dir, path, remainingBytes),
+  );
+}
+
+/** Build Planner context directly from Git when the tree cannot be extracted. */
+export function conciergeContextFromCommit(
+  repoRoot: string,
+  targetDirectory: string,
+  commit: string,
+  goalRepository: boolean,
+  includeOrchestratorDocs: boolean,
+): Promise<SandboxFile[]> {
+  gitCommit(commit);
+  const objects = join(targetDirectory, "repository.git", "objects");
+  return withGitObjectStore(
+    repoRoot,
+    targetDirectory,
+    commit,
+    goalRepository ? objects : undefined,
+    objects,
+    async (options) => {
+      const { files, regularFiles } = await listConciergeTree(
+        commit,
+        options,
+        conciergeTreeLimits,
+      );
+      return renderConciergeContext(
+        files,
+        includeOrchestratorDocs,
+        async (path, remainingBytes) => {
+          const entry = regularFiles.get(path);
+          if (!entry) return { reason: "not-regular-file" };
+          if (entry.size > MICROSANDBOX_LIMITS.fileBytes)
+            return { reason: "too-large" };
+          if (remainingBytes === undefined || entry.size > remainingBytes)
+            return { reason: "budget" };
+          const { stdout: bytes } = await runFile(
+            "/usr/bin/git",
+            ["cat-file", "blob", entry.oid],
+            {
+              ...options,
+              encoding: "buffer",
+              maxBuffer: MICROSANDBOX_LIMITS.fileBytes,
+            },
+          );
+          return { bytes };
+        },
+      );
+    },
+  );
+}
+
+async function renderConciergeContext(
+  trackedFiles: readonly string[],
+  includeOrchestratorDocs: boolean,
+  read: (
+    path: string,
+    remainingBytes?: number,
+  ) => ReturnType<typeof readContextFile>,
+): Promise<SandboxFile[]> {
   const { fileBytes, files, workspaceBytes } = MICROSANDBOX_LIMITS;
   let remaining =
     workspaceBytes -
@@ -862,7 +929,7 @@ export async function conciergeContext(
     CODEX_INSTRUCTION_LITERAL_MAX_BYTES -
     contextManifestMaxBytes;
   const tracked = new Set(
-    snapshot.files.filter((path) => !/^\.local(?:\/|$)/i.test(path)),
+    trackedFiles.filter((path) => !/^\.local(?:\/|$)/i.test(path)),
   );
   const { chunks, indexedPaths, omittedPaths } = trackedPathIndex(
     tracked,
@@ -884,8 +951,7 @@ export async function conciergeContext(
     const result =
       path.length > 236
         ? { reason: "path-too-long" }
-        : await readContextFile(
-            snapshot.dir,
+        : await read(
             path,
             context.length < contextPayloadMaxFiles ? remaining : undefined,
           );
@@ -1442,17 +1508,29 @@ export async function startConcierge(
           role,
           source,
         ),
-      context: async (commit, goalRepository) => {
+      context: async (commit, goalRepository, options) => {
         const context = base.context(commit);
         if (context !== undefined) return context;
         if (commit === null) throw new Error("Concierge base unavailable");
-        const pinned = await deps.snapshot(
-          repoRoot,
-          randomUUID(),
-          commit,
-          goalRepository,
-          target,
-        );
+        const pinned = await deps
+          .snapshot(repoRoot, randomUUID(), commit, goalRepository, target)
+          .catch((error: unknown) => {
+            if (
+              options?.screenedFallback &&
+              error instanceof GitIntegrationError &&
+              error.code === "unsafe-input-symlink"
+            )
+              return undefined;
+            throw error;
+          });
+        if (!pinned)
+          return conciergeContextFromCommit(
+            repoRoot,
+            target.directory,
+            commit,
+            goalRepository,
+            target.isDefault,
+          );
         try {
           if (pinned.commit !== commit)
             throw new Error("Planner snapshot mismatch");

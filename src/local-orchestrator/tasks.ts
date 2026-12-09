@@ -116,7 +116,6 @@ import {
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { safeErrorClass } from "./execution-display.ts";
-import { checkSecretWorkspaceArchive } from "../workspace-tree.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   failureHasPaths,
@@ -142,6 +141,7 @@ import {
   GitIntegrationError,
   LocalGitIntegration,
   gitInstructionCommitExists,
+  type CheckoutScreen,
 } from "../git-integration.ts";
 import {
   IntegrationJournal,
@@ -304,6 +304,8 @@ export interface ReviewWorkspace {
 
 export interface PlannerWorkspace {
   readonly repository: { gitDir: string; tree: string };
+  readonly treeDigest: string;
+  readonly withheld: number;
   cleanup(): Promise<void>;
 }
 
@@ -317,7 +319,10 @@ export interface TaskExecutor {
   prepareReviewWorkspace?(
     content: IntegrationContent,
   ): Promise<ReviewWorkspace>;
-  preparePlannerWorkspace?(commit: string): Promise<PlannerWorkspace>;
+  preparePlannerWorkspace?(
+    commit: string,
+    include: CheckoutScreen,
+  ): Promise<PlannerWorkspace>;
   integrate?(proposalId: string): Promise<void | "deferred">;
   resumeHostChecks?(): Promise<void>;
 }
@@ -2463,32 +2468,28 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       if (scan) await scan(diff, await git.candidateMessage(content.candidate));
       return diff;
     },
-    async preparePlannerWorkspace(commit) {
+    async preparePlannerWorkspace(commit, include) {
       if (!/^[a-f0-9]{40}$/.test(commit))
         throw new GitIntegrationError("invalid-input");
       await ensurePrivateRepository(directory);
       const git = localGit(directory, "main");
       await git.targetId();
-      await importGoalBase(repoRoot, repository, commit);
+      try {
+        await importGoalBase(repoRoot, repository, commit);
+      } catch (cause) {
+        throw new GitIntegrationError("import-failed", false, { cause });
+      }
       const {
         gitDir,
         tree,
         directory: workspace,
-      } = await git.prepareWorkspace({ base: commit });
-      try {
-        await checkSecretWorkspaceArchive(tree);
-      } catch (error) {
-        try {
-          await git.cleanupWorkspace(workspace);
-        } catch {
-          throw new GitIntegrationError("cleanup-failed", true, {
-            cause: error,
-          });
-        }
-        throw error;
-      }
+        treeDigest,
+        withheld,
+      } = await git.preparePlannerWorkspace(commit, include);
       return {
         repository: { gitDir, tree },
+        treeDigest,
+        withheld,
         cleanup: () => git.cleanupWorkspace(workspace),
       };
     },

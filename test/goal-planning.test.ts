@@ -14,7 +14,18 @@ import { WORK_SESSION_MAX_BYTES } from "../src/sandbox-runtime.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { conciergeContextFromCommit } from "../src/local-orchestrator/concierge.ts";
+import { createTaskExecutor } from "../src/local-orchestrator/tasks.ts";
+import { readTar } from "../src/oci-image.ts";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
@@ -68,6 +79,11 @@ import {
 } from "./local-orchestrator-fixture.ts";
 
 const main = "a".repeat(40);
+const checkoutAudit = {
+  delivery: "checkout",
+  treeDigest: "f".repeat(64),
+  withheld: 0,
+} as const;
 const candidate = "b".repeat(40);
 const squashCommit = "c".repeat(40);
 const budgets = { maxExecutionMs: 500, maxRetries: 1, maxTokens: 500 };
@@ -1523,7 +1539,7 @@ for (const scenario of ["checkout", "run-failure", "fallback"] as const) {
           {
             source: fallback
               ? { commit: main, delivery: "context", reason: "output-limit" }
-              : { commit: main, delivery: "checkout" },
+              : { commit: main, ...checkoutAudit },
           },
         );
         ran = true;
@@ -1558,6 +1574,8 @@ for (const scenario of ["checkout", "run-failure", "fallback"] as const) {
         if (fallback) throw new GitIntegrationError("output-limit");
         return {
           repository,
+          treeDigest: checkoutAudit.treeDigest,
+          withheld: checkoutAudit.withheld,
           cleanup: async () => {
             cleaned = true;
           },
@@ -1578,6 +1596,199 @@ for (const scenario of ["checkout", "run-failure", "fallback"] as const) {
       f.store.listTasks(goalId).length,
       scenario === "run-failure" ? 0 : 1,
     );
+  });
+}
+
+for (const scenario of [
+  "checkout",
+  "unsafe-link",
+  "import-failed",
+  "scan-incomplete",
+] as const) {
+  test(`Planner prepares a screened pinned source (${scenario})`, async () => {
+    using f = fixture();
+    const goalId = register(f.store);
+    const request = f.store.nextGoalPlanningTurn()!;
+    const repoRoot = join(f.root, "checkout");
+    const directory = join(f.root, "state");
+    mkdirSync(repoRoot);
+    mkdirSync(directory, { mode: 0o700 });
+    const git = (...args: string[]) =>
+      execFileSync("/usr/bin/git", args, {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          PATH: "/usr/bin:/bin",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_AUTHOR_NAME: "Fixture",
+          GIT_AUTHOR_EMAIL: "fixture@localhost",
+          GIT_COMMITTER_NAME: "Fixture",
+          GIT_COMMITTER_EMAIL: "fixture@localhost",
+        },
+      }).trim();
+    git("init", "--quiet", "--template=", "--initial-branch=main");
+    writeFileSync(join(repoRoot, "README.md"), "fixture README");
+    if (scenario === "checkout")
+      writeFileSync(join(repoRoot, "withheld.txt"), "Bearer " + "a".repeat(30));
+    if (scenario === "unsafe-link")
+      symlinkSync("/fixture/absolute", join(repoRoot, "unsafe"));
+    git("add", ".");
+    git("commit", "--quiet", "-m", "Planner fixture");
+    const pinned = git("rev-parse", "HEAD");
+    const unused = () => assert.fail("unexpected actor invocation");
+    const executor = createTaskExecutor({
+      repoRoot:
+        scenario === "import-failed" ? join(repoRoot, "missing") : repoRoot,
+      directory,
+      store: f.store,
+      worker: unused,
+      reviewer: claudeRoleHarness({
+        tools: [],
+        auth: { mode: "external" },
+        model: "haiku",
+      }),
+      host: { runWorker: unused, runReviewer: unused, runVerification: unused },
+    });
+    let calls = 0;
+    let checked = false;
+    const reason =
+      scenario === "unsafe-link" ? "unsupported-entry" : "import-failed";
+    const actor = runner(
+      f.store,
+      async (plan, id) => {
+        calls++;
+        const events = f.store.listEvents({ subjectId: goalId, limit: 30 });
+        const delivered = events.find(
+          ({ kind }) => kind === "goal.note-delivered",
+        )?.data;
+        const repository = plan.sandbox.repository;
+        if (scenario === "checkout") {
+          assert.ok(repository);
+          const archive = readFileSync(repository.tree);
+          assert.deepEqual(
+            readTar(archive, undefined, true).map(({ path, data }) => [
+              path,
+              Buffer.from(data).toString(),
+            ]),
+            [["README.md", "fixture README"]],
+          );
+          assert.equal(
+            git(
+              `--git-dir=${repository.gitDir}`,
+              "cat-file",
+              "--batch-all-objects",
+              "--batch-check",
+            ),
+            "",
+          );
+          assert.equal(
+            git(`--git-dir=${repository.gitDir}`, "for-each-ref"),
+            "",
+          );
+          assert.partialDeepStrictEqual(delivered, {
+            source: {
+              commit: pinned,
+              delivery: "checkout",
+              treeDigest: createHash("sha256").update(archive).digest("hex"),
+              withheld: 1,
+            },
+          });
+          assert.deepEqual(
+            events
+              .filter(({ kind }) => kind === "goal.planner-context-withheld")
+              .map(({ data }) => data),
+            [
+              {
+                executionId: id,
+                reason: "credential-leak",
+                digest: createHash("sha256")
+                  .update("withheld.txt")
+                  .digest("hex"),
+              },
+            ],
+          );
+          assert.match(
+            plan.command.argv.join(" "),
+            /There is no Git history.*Files that looked like credentials were withheld.*Never quote secret or credential-like values/,
+          );
+        } else {
+          assert.equal(repository, undefined);
+          assert.ok(
+            plan.sandbox.readOnlyFiles?.some(
+              ({ path }) => path === "repo/README.md",
+            ),
+          );
+          assert.ok(
+            plan.sandbox.readOnlyFiles?.some(
+              ({ path }) => path === "repo/files.txt",
+            ),
+          );
+          assert.partialDeepStrictEqual(delivered, {
+            source: { commit: pinned, delivery: "context", reason },
+          });
+        }
+        checked = true;
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(
+            claudeResult({
+              result: JSON.stringify({
+                readNoteVersion: request.note.version,
+                triggerEventId: request.event,
+                decision: nextTask(),
+              }),
+            }),
+          ),
+        };
+      },
+      async (...sources) => {
+        if (
+          scenario === "scan-incomplete" &&
+          sources.includes("repo/README.md")
+        )
+          throw new CredentialScanIncomplete();
+      },
+      (commit, goalRepository, options) => {
+        assert.ok(scenario === "unsafe-link" || scenario === "import-failed");
+        assert.equal(commit, pinned);
+        assert.equal(goalRepository, false);
+        assert.equal(options?.screenedFallback, true);
+        return conciergeContextFromCommit(
+          repoRoot,
+          directory,
+          pinned,
+          false,
+          false,
+        );
+      },
+      executor.preparePlannerWorkspace,
+    );
+    await planGoal(
+      f.store,
+      async () => pinned,
+      {
+        contains: async () => false,
+        run: (input) => {
+          const result = actor.runGoalPlanner(input, f.root, () => false);
+          if (scenario !== "scan-incomplete") return result;
+          return assert
+            .rejects(result, { code: "scan-incomplete" })
+            .then(() => {
+              throw new GoalPlannerFailure("scan-incomplete");
+            });
+        },
+      },
+      request,
+      () => true,
+    );
+    assert.equal(calls, scenario === "scan-incomplete" ? 0 : 1);
+    assert.equal(checked, scenario !== "scan-incomplete");
+    assert.equal(f.store.listTasks(goalId).length, calls);
+    const worktrees = join(directory, "worktrees");
+    if (existsSync(worktrees)) assert.deepEqual(readdirSync(worktrees), []);
   });
 }
 
@@ -1763,6 +1974,8 @@ for (const scenario of [
       preparations++;
       return {
         repository,
+        treeDigest: checkoutAudit.treeDigest,
+        withheld: checkoutAudit.withheld,
         cleanup: async () => {
           cleanups++;
         },
@@ -1846,7 +2059,7 @@ for (const scenario of [
       assert.equal(launch?.reason, "session-resume-failed");
       assert.partialDeepStrictEqual(
         events.find(({ kind }) => kind === "goal.note-delivered")?.data,
-        { source: { commit: main, delivery: "checkout" } },
+        { source: { commit: main, ...checkoutAudit } },
       );
     }
     if (scenario === "invalid" || scenario === "too-large")

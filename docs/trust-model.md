@@ -47,12 +47,12 @@ The host derives role and invocation identity from the authenticated sandbox
 session, validates inputs and artifact grants, and applies capability checks
 before calling any privileged implementation.
 
-| Role        | Repository access                                       | Other capabilities                                                                     |
-| ----------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Coordinator | None                                                    | Delegate, inspect task and invocation status, ask a human, submit integration requests |
-| Planner     | Read-only pinned main checkout or README and file index | Writable scratch and plan evidence                                                     |
-| Worker      | One writable isolated workspace                         | Local tests and a local commit or receipt                                              |
-| Reviewer    | Read-only pinned diff, snapshot, or candidate checkout  | Writable scratch and structured review evidence                                        |
+| Role        | Repository access                                                                                                                                                  | Other capabilities                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Coordinator | None                                                                                                                                                               | Delegate, inspect task and invocation status, ask a human, submit integration requests |
+| Planner     | Read-only tracked files at pinned main without Git history, or README and file index. Both use the same credential screen and audit withheld files by path digest. | Writable scratch and plan evidence                                                     |
+| Worker      | One writable isolated workspace                                                                                                                                    | Local tests and a local commit or receipt                                              |
+| Reviewer    | Read-only pinned diff, snapshot, or candidate checkout                                                                                                             | Writable scratch and structured review evidence                                        |
 
 Each role runs in a separate sandbox. Direct Git integration belongs to
 the host. Claude guest access depends on the configured authentication mode. Worker cannot push. The host binds explicit
