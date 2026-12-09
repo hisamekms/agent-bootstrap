@@ -6459,7 +6459,7 @@ export class OrchestratorStore {
       this.assertToolchainProfile(profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
-      if (source.kind === "operator") this.#assertNoRunningV2HostCheck();
+      this.#assertNoRunningV2HostCheck();
       const goal = this.#resolveGoalDependencies(parsed);
       const policy = this.#goalPolicy(goal, source);
       const row = this.#newProposal("goal", goal, source, "pending", at);
@@ -6760,7 +6760,7 @@ export class OrchestratorStore {
     const input = this.#validateTaskProposal(content);
     const source = parseOrigin(origin);
     return this.#write((at) => {
-      if (source.kind === "operator") this.#assertNoRunningV2HostCheck();
+      this.#assertNoRunningV2HostCheck();
       return this.#proposeTask(at, input, source, { expectedPlanningCommit });
     });
   }

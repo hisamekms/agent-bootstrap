@@ -5333,6 +5333,18 @@ test("v2 host check refuses operator Goal policy and auto-merge writes during th
           ),
         { code: "host-check-blocked" },
       );
+      for (const origin of [
+        { kind: "operator" },
+        { kind: "actor", actor: "Concierge" },
+      ] as const)
+        assert.throws(
+          () =>
+            f.store.proposeGoal(
+              { ...f.store.getGoal(f.goalId)!.content, title: "During run" },
+              origin,
+            ),
+          { code: "host-check-blocked" },
+        );
       return hostOutcome(0);
     },
   });
