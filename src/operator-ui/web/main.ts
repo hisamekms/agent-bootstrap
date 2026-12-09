@@ -391,9 +391,12 @@ function openChannel() {
                 ? "Concierge の VM を入れ替えました（会話は継続）"
                 : "";
             break;
-          case "draft-failed": {
+          case "draft-failed":
+          case "input-discarded": {
             const message =
-              "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。";
+              params.code === "draft-failed"
+                ? "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。"
+                : "Concierge の準備ができなかったため、入力を捨てました。もう一度入力してください。";
             if (terminalState === "read-only") showTerminalTakeover(message);
             else terminalNotice.textContent = message;
             break;

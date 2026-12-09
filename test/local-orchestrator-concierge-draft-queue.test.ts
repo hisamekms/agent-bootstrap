@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createOnDemandConcierge } from "../src/local-orchestrator/concierge-on-demand.ts";
 import {
   createConciergeTerminalHub,
   type ConciergeDraftFailureReason,
@@ -20,24 +21,25 @@ const waitMs = 1_000;
 const paste = (text: string) => Buffer.from(`\x1b[200~${text}\x1b[201~`);
 const enter = Buffer.from("\r");
 
-function fixture() {
+function fixture(managed = true) {
   let now = 0;
   let starts = 0;
-  let timeout: (() => void) | undefined;
+  let timeout: { fn: () => void; at: number } | undefined;
   const writes: Buffer[] = [];
   const notices: ConciergeNoticeCode[] = [];
+  const exits: (number | null)[] = [];
   const queued: [string, number][] = [];
   const delivered: number[] = [];
   const failed: [ConciergeDraftFailureReason, number][] = [];
   const hub = createConciergeTerminalHub({
-    managed: true,
+    managed,
     onDemand: () => starts++,
     now: () => now,
     draftWaitMs: waitMs,
     schedule(fn, ms) {
       assert.equal(ms, waitMs);
       assert.equal(timeout, undefined);
-      timeout = fn;
+      timeout = { fn, at: now + ms };
       return () => {
         timeout = undefined;
       };
@@ -45,6 +47,7 @@ function fixture() {
   });
   const client: Parameters<typeof hub.attach>[0] = (event) => {
     if (event.method === "concierge.notice") notices.push(event.params.code);
+    if (event.method === "concierge.exit") exits.push(event.params.exitCode);
   };
   hub.attach(client);
   return {
@@ -52,6 +55,7 @@ function fixture() {
     client,
     writes,
     notices,
+    exits,
     queued,
     delivered,
     failed,
@@ -59,16 +63,20 @@ function fixture() {
     setTime: (ms: number) => {
       now = ms;
     },
-    timeout() {
+    timeout(at = timeout?.at) {
       assert.ok(timeout);
-      now = waitMs;
-      timeout();
+      assert.ok(at !== undefined);
+      now = at;
+      if (now >= timeout.at) timeout.fn();
     },
-    start(onReady?: () => void) {
+    start(onReady?: () => void, onWrite?: (bytes: Uint8Array) => void) {
       hub.start(
         {
           terminal: {
-            write: (bytes) => writes.push(Buffer.from(bytes)),
+            write(bytes) {
+              writes.push(Buffer.from(bytes));
+              onWrite?.(bytes);
+            },
             resize() {},
           },
           finished: new Promise(() => {}),
@@ -134,21 +142,90 @@ test("startup replay flushes a draft as soon as the PTY attaches", async () => {
   assert.deepEqual(f.delivered, [0]);
 });
 
-test("a failed ready audit prevents startup replay from flushing", async () => {
+for (const managed of [true, false]) {
+  test(`a failed ready audit in ${managed ? "managed" : "standalone"} mode prevents startup replay from flushing`, async () => {
+    const f = fixture(managed);
+    f.draft();
+    f.data();
+    assert.throws(
+      () =>
+        f.start(() => {
+          throw new Error("ready audit failed");
+        }),
+      /ready audit failed/,
+    );
+    f.data();
+    await Promise.resolve();
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.failed, [["terminal-stopped", 0]]);
+    assert.deepEqual(f.exits, managed ? [] : [null]);
+    assert.equal(f.hub.status, managed ? "terminal-idle" : "terminal-exited");
+    if (!managed) assert.throws(() => f.start(), /already started/);
+  });
+}
+
+for (const dialog of [
+  "Quick safety check\r\n❯ 1. Yes",
+  startup + "\x1b[6;1H❯ 1. Resume",
+]) {
+  test(`startup forwards dialog keys ${dialog.startsWith(startup) ? "above the input box" : "before the input box appears"}`, async () => {
+    const f = fixture();
+    const wake = Buffer.from(" ");
+    const answer = Buffer.from("1");
+    const draft = paste("a draft");
+    f.hub.write(wake);
+    f.draft(draft);
+    f.hub.write(enter);
+    f.start();
+    f.data("\x1b[?2026h" + dialog);
+    assert.deepEqual(f.writes, []);
+    f.data("\x1b[?2026l");
+    assert.deepEqual(f.writes, [wake]);
+
+    f.hub.write(answer);
+    f.hub.write(enter);
+    assert.deepEqual(f.writes, [wake, answer, enter]);
+    f.data("\x1b[2J\x1b[H" + startup);
+    assert.deepEqual(f.writes, [wake, answer, enter, draft]);
+    f.data(echo);
+    assert.deepEqual(f.writes, [wake, answer, enter, draft, enter]);
+    await Promise.resolve();
+    assert.deepEqual(f.delivered, [0]);
+  });
+}
+
+test("synchronous PTY output during a queued write preserves input order", async () => {
+  const f = fixture();
+  const wake = Buffer.from(" ");
+  const draft = paste("a draft");
+  f.hub.write(wake);
+  f.draft(draft);
+  f.hub.write(enter);
+  f.start(undefined, (bytes) => {
+    f.data(Buffer.from(bytes).equals(draft) ? echo : "\x1b[0m");
+  });
+  f.data();
+  assert.deepEqual(f.writes, [wake, draft, enter]);
+  assert.equal(f.hub.hasOnDemandInput, false);
+  await Promise.resolve();
+  assert.deepEqual(f.delivered, [0]);
+});
+
+test("a queued write that throws fails the draft and discards the remaining input", async () => {
   const f = fixture();
   f.draft();
-  f.data();
-  assert.throws(
-    () =>
-      f.start(() => {
-        throw new Error("ready audit failed");
-      }),
-    /ready audit failed/,
-  );
+  f.hub.write(enter);
+  f.start(undefined, () => {
+    f.data(echo);
+    throw new Error("write failed");
+  });
   f.data();
   await Promise.resolve();
-  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.writes, [paste("a draft")]);
+  assert.deepEqual(f.delivered, []);
   assert.deepEqual(f.failed, [["terminal-stopped", 0]]);
+  assert.deepEqual(f.notices, ["draft-failed"]);
+  assert.equal(f.hub.hasOnDemandInput, false);
 });
 
 test("a ready terminal queues startup drafts and following keys until the input box appears", async () => {
@@ -208,6 +285,7 @@ test("input takeover drops the previous owner's queued Enter", async () => {
   await Promise.resolve();
   assert.deepEqual(f.writes, [paste("a draft")]);
   assert.deepEqual(f.delivered, [0]);
+  assert.deepEqual(f.notices, ["input-transferred", "input-discarded"]);
 });
 
 test("timeout drops the entire unwritten queue and reports draft failure", async () => {
@@ -230,15 +308,37 @@ test("timeout drops the remaining input after a delivered draft", async () => {
   f.hub.write(enter);
   f.draft(paste("another draft"));
   f.start();
+  f.setTime(750);
   f.data();
+  f.timeout(waitMs);
+  assert.equal(f.hub.hasOnDemandInput, true);
   f.timeout();
   f.data(echo);
   await Promise.resolve();
   assert.deepEqual(f.writes, [paste("a draft")]);
-  assert.deepEqual(f.delivered, [0]);
-  assert.deepEqual(f.failed, [["terminal-not-ready", waitMs]]);
+  assert.deepEqual(f.delivered, [750]);
+  assert.deepEqual(f.failed, [["terminal-not-ready", 750 + waitMs]]);
   assert.deepEqual(f.notices, ["draft-failed"]);
 });
+
+for (const reason of ["timeout", "session stop"]) {
+  test(`${reason} reports discarded keys after a delivered draft`, async () => {
+    const f = fixture();
+    f.draft();
+    f.hub.write(enter);
+    f.start();
+    f.data();
+    if (reason === "timeout") f.timeout();
+    else f.hub.stopSession();
+    f.data(echo);
+    await Promise.resolve();
+    assert.deepEqual(f.writes, [paste("a draft")]);
+    assert.deepEqual(f.delivered, [0]);
+    assert.deepEqual(f.failed, []);
+    assert.equal(f.notices.at(-1), "input-discarded");
+    assert.equal(f.hub.hasOnDemandInput, false);
+  });
+}
 
 for (const [reason, end] of [
   [
@@ -288,6 +388,68 @@ test("idle shutdown preserves queued input and its original wait", async () => {
   assert.deepEqual(f.writes, [paste("a draft")]);
   assert.deepEqual(f.delivered, [500]);
   assert.deepEqual(f.failed, []);
+});
+
+test("queued input updates activity and defers on-demand idle shutdown", async () => {
+  using state = orchestratorFixture("concierge-queued-idle-");
+  const f = fixture();
+  const stop = new AbortController();
+  let now = 0;
+  let idlePoll: (() => void) | undefined;
+  let idleDelay: number | undefined;
+  let sessionSignal: AbortSignal | undefined;
+  const controller = createOnDemandConcierge({
+    terminal: f.hub,
+    store: state.store,
+    signal: stop.signal,
+    idleMs: 100,
+    now: () => now,
+    schedule(poll, ms) {
+      idlePoll = poll;
+      idleDelay = ms;
+      return () => {
+        idlePoll = undefined;
+      };
+    },
+    async launch(session) {
+      sessionSignal = session.signal;
+      f.start(session.onTerminalReady);
+      await new Promise<void>((resolve) =>
+        session.signal.addEventListener("abort", () => resolve(), {
+          once: true,
+        }),
+      );
+      return { outcome: "cancelled", exitCode: null };
+    },
+  });
+  try {
+    assert.equal(controller.start(), undefined);
+    await Promise.resolve();
+    assert.equal(idleDelay, 100);
+    now = 75;
+    f.setTime(now);
+    f.draft();
+    assert.equal(f.hub.activity.lastInputAt, 75);
+
+    now = 100;
+    idlePoll!();
+    assert.equal(idleDelay, 75);
+    now = 175;
+    idlePoll!();
+    assert.equal(idleDelay, 100);
+    assert.equal(sessionSignal?.aborted, false);
+    assert.equal(controller.status().state, "running");
+
+    f.setTime(now);
+    f.data();
+    assert.deepEqual(f.writes, [paste("a draft")]);
+    now = 275;
+    idlePoll!();
+    assert.equal(sessionSignal?.aborted, true);
+  } finally {
+    stop.abort();
+    await controller.close();
+  }
 });
 
 test("a visible input box accepts an immediate draft even when it contains text", () => {
