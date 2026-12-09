@@ -1,6 +1,10 @@
 import { renderTaskPullRequest } from "../publish/pr-content.ts";
 import { PublishError } from "../publish/port.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
+import type {
+  V2HostCheckExecution,
+  V2HostCheckInputs,
+} from "./v2-host-checks.ts";
 import {
   executorQuestion,
   saveExecutorQuestion,
@@ -257,6 +261,7 @@ type CandidateReview = PinnedCandidate & {
 
 export interface TaskFlow {
   readonly verificationCheckRunner?: VerificationCheckRunner;
+  readonly v2HostChecks?: V2HostCheckExecution;
 
   readonly workerAgent?: Pick<RoleHarness, "harness" | "model">;
   readonly reviewerAgent?: Pick<RoleHarness, "harness" | "model">;
@@ -394,6 +399,26 @@ export function localGit(directory: string, branch: string) {
     stagingRoot: join(directory, "worktrees"),
     branch,
   });
+}
+
+export interface TaskHostCheckInputOptions {
+  protectedPaths?: V2HostCheckInputs["readProtectedPaths"];
+  environment?: TaskEnvironmentOptions;
+}
+
+export function createV2HostCheckInputs(
+  git: V2HostCheckInputs["git"],
+  repository: string,
+  readDeclarations: V2HostCheckInputs["readDeclarations"],
+  options: TaskHostCheckInputOptions,
+): V2HostCheckInputs {
+  return {
+    git,
+    readDeclarations,
+    readProtectedPaths: () => options.protectedPaths?.() ?? [],
+    archiveDigest: (commit, profile) =>
+      hostCheckArchiveDigest(options.environment, repository, commit, profile),
+  };
 }
 
 export async function goalCommitSubject(
@@ -829,32 +854,32 @@ export function v2VerificationDigest(verification: Verification) {
   });
 }
 
-export function createTaskExecutor(options: {
-  repoRoot: string;
-  directory: string;
-  store: OrchestratorStore;
-  snapshotCommit?: string;
-  currentMain?: ReadCurrentMain;
-  host: TaskHost;
-  worker: (profile: ProfileName) => RoleHarness;
-  reviewer: RoleHarness;
-  verification?: Verification;
-  readVerification?: () => Verification | undefined;
-  commits?: CommitConvention;
-  protectedPaths?: () => readonly string[];
-  hostChecks?:
-    readonly HostCheckDeclaration[] | (() => readonly HostCheckDeclaration[]);
-  hostCheckRun?: {
-    runner: HostCheckRunner;
-    agentHome?: string;
-    configFiles: readonly string[];
-    tryJobSlot?: () => (() => void) | undefined;
-  };
-  environment?: TaskEnvironmentOptions;
-  scan?: CredentialScanner;
-  /** The final host configuration may add Executor mounts. */
-  allowsWorkSession?: () => boolean;
-}): TaskExecutor & V2TaskExecutor {
+export function createTaskExecutor(
+  options: TaskHostCheckInputOptions & {
+    repoRoot: string;
+    directory: string;
+    store: OrchestratorStore;
+    snapshotCommit?: string;
+    currentMain?: ReadCurrentMain;
+    host: TaskHost;
+    worker: (profile: ProfileName) => RoleHarness;
+    reviewer: RoleHarness;
+    verification?: Verification;
+    readVerification?: () => Verification | undefined;
+    commits?: CommitConvention;
+    hostChecks?:
+      readonly HostCheckDeclaration[] | (() => readonly HostCheckDeclaration[]);
+    hostCheckRun?: {
+      runner: HostCheckRunner;
+      agentHome?: string;
+      configFiles: readonly string[];
+      tryJobSlot?: () => (() => void) | undefined;
+    };
+    scan?: CredentialScanner;
+    /** The final host configuration may add Executor mounts. */
+    allowsWorkSession?: () => boolean;
+  },
+): TaskExecutor & V2TaskExecutor {
   const { directory, repoRoot, store, host, scan, commits } = options;
   if (options.protectedPaths)
     store.configureIntegrationProtectedPaths(options.protectedPaths);
@@ -1638,6 +1663,27 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           : integration.prepareCandidate(id, diagnosisFeedback);
       },
       ...(v2 && {
+        v2HostChecks: {
+          ...createV2HostCheckInputs(git, repository, readHostChecks, options),
+          archive: (commit, profile) =>
+            readHostCheckArchive(
+              options.environment,
+              repository,
+              commit,
+              profile,
+            ),
+          pack: async (commit, path) =>
+            (await LocalGitIntegration.committedTree(repository, commit)).pack(
+              path,
+            ),
+          ...(options.hostCheckRun && {
+            runner: options.hostCheckRun.runner,
+            configFiles: options.hostCheckRun.configFiles,
+            ...(options.hostCheckRun.agentHome && {
+              agentHome: options.hostCheckRun.agentHome,
+            }),
+          }),
+        },
         verificationCheckRunner: {
           async run({ commit, command, sandbox, outsideTimeout }) {
             const { candidate } = await integration.currentCandidate();
@@ -1676,6 +1722,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               if (command.signal.aborted)
                 throw new VerificationCheckError("runner-timeout");
               const environment = held?.environment;
+              const environmentArchiveDigest = environment
+                ? deliveredEnvironmentDigest(environment)
+                : null;
               const result = await host.runVerification(
                 {
                   sandbox: {
@@ -1708,7 +1757,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                 result.checkResult?.exitCode === 127;
               if (result.checkResult) {
                 if (!infrastructure && !missingCommand)
-                  return result.checkResult;
+                  return { ...result.checkResult, environmentArchiveDigest };
                 const { stdout, stderr } = result.checkResult;
                 try {
                   await builtInCredentialScanner(stdout, stderr);

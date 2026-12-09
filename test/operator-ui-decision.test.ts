@@ -50,6 +50,7 @@ import {
   type Proposal,
   type Problem,
   type ReviewFindings,
+  type TaskDetail,
 } from "../src/operator-ui/web/protocol.ts";
 
 class TestElement extends EventTarget {
@@ -6761,6 +6762,172 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
       confirm: `retry-beyond-limit ${id} 6`,
     }),
   );
+});
+
+test("Workplace explains a host Check archive mismatch and offers resume", (t) => {
+  const { findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const hold = checkApprovalControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "check",
+        holdReason: "host-check-inputs-unavailable",
+      },
+    },
+    {
+      allowHostChecks: true,
+      async request() {
+        return {} as never;
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(hold.visibleText, /環境アーカイブが一致しません/);
+  assert.match(hold.visibleText, /再開/);
+  assert.equal(
+    findAction(`task-host-check:approve:${task.id}`, hold),
+    undefined,
+  );
+});
+
+test("Workplace shows pinned host Checks and requires exposure acknowledgement only for approval", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const approvalDigest = "a".repeat(64);
+  const revision = task.workflow!.revision;
+  const hostCheckRequest: NonNullable<TaskDetail["hostCheckRequest"]> = {
+    approvalDigest,
+    revision,
+    base: "a".repeat(40),
+    candidate: "b".repeat(40),
+    protectedPaths: ["grading/fixture.sh"],
+    carryOverDiff: {
+      changedPaths: ["docs/overview.md"],
+      truncated: true,
+    },
+    checks: [
+      {
+        name: "host-smoke",
+        argv: ["bun", "test"],
+        timeoutMs: 1000,
+        envNames: ["MSB_HOME"],
+        keychainServices: ["vm-fixture"],
+        vmCount: 1,
+        matchedPaths: ["native/fixture.ts"],
+        carryOver: {
+          since: {
+            proposalId: "previous-check",
+            changedPaths: ["bun.lock"],
+            declarationChanged: false,
+            executableChanged: true,
+            keychainChanged: false,
+            environmentChanged: true,
+            protectedPathsChanged: false,
+          },
+        },
+      },
+    ],
+    exposure: "Runs on the host",
+  };
+  const requests: unknown[] = [];
+  const render = (allowHostChecks: boolean, previousPinUnavailable?: true) =>
+    checkApprovalControls(
+      {
+        ...task,
+        hostCheckRequest: {
+          ...hostCheckRequest,
+          ...(previousPinUnavailable && { previousPinUnavailable }),
+        },
+        workflow: {
+          ...task.workflow!,
+          stage: "check",
+          holdReason: "host-check-required",
+        },
+      },
+      {
+        allowHostChecks,
+        async request(method, params) {
+          requests.push([method, params]);
+          return {} as never;
+        },
+      },
+      () => {},
+    ) as unknown as TestElement;
+  const disabled = render(false);
+  const key = `task-host-check:approve:${task.id}`;
+  const reject = `task-host-check:reject:${task.id}`;
+  const exposure = `task-host-check:exposure:${task.id}`;
+  assert.match(disabled.visibleText, /--dev-bridge-host-checks/);
+  assert.equal(findAction(key, disabled)?.disabled, true);
+  assert.equal(findAction(reject, disabled)?.disabled, false);
+  assert.equal(findAction(exposure, disabled)?.disabled, true);
+  click(reject, disabled);
+  await settle();
+  const unavailable = render(true, true);
+  assert.match(unavailable.visibleText, /承認内容を再確認/);
+  assert.equal(findAction(key, unavailable)?.disabled, true);
+  assert.equal(findAction(exposure, unavailable)?.disabled, true);
+  const enabled = render(true);
+  assert.match(enabled.visibleText, /host-smoke.*bun.*test/s);
+  assert.match(enabled.visibleText, /Runs on the host/);
+  assert.match(enabled.visibleText, /native\/fixture\.ts/);
+  assert.match(
+    enabled.visibleText,
+    /前回の承認からの変更ファイル.*docs\/overview\.md.*ほか省略/s,
+  );
+  assert.match(
+    enabled.visibleText,
+    /前回の承認から変わった入力.*bun\.lock.*検査の宣言.*変更なし/s,
+  );
+  assert.match(
+    enabled.visibleText,
+    /argv\[0\] の実パス・SHA-256.*変更あり.*キーチェーン項目.*変更なし/s,
+  );
+  assert.match(
+    enabled.visibleText,
+    /依存パッケージの環境.*変更あり.*保護パス.*変更なし/s,
+  );
+  assert.match(enabled.visibleText, new RegExp(approvalDigest));
+  assert.equal(findAction(key, enabled)?.disabled, true);
+  assert.equal(findAction(reject, enabled)?.disabled, false);
+  const acknowledge = findAction(exposure, enabled);
+  assert.ok(acknowledge);
+  acknowledge.checked = true;
+  acknowledge.dispatchEvent(new Event("change"));
+  click(key, enabled);
+  await settle();
+  assert.deepEqual(requests, [
+    [
+      "task.answerHostCheck",
+      {
+        taskId: task.id,
+        revision,
+        decision: "reject",
+        approvalDigest,
+        acknowledgeExposure: false,
+      },
+    ],
+    [
+      "task.answerHostCheck",
+      {
+        taskId: task.id,
+        revision,
+        decision: "approve",
+        approvalDigest,
+        acknowledgeExposure: true,
+      },
+    ],
+  ]);
 });
 
 test("Workplace offers approve-with-merge using the displayed default method and approve only", async (t) => {

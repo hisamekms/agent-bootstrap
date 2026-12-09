@@ -115,6 +115,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "task.review",
   "task.merge",
   "task.answerQuestion",
+  "task.answerHostCheck",
   "goal.completeAfterMerge",
   "goal.setAutoMerge",
   "goal.merge",
@@ -145,6 +146,21 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "concierge.actions",
   "concierge.stopActions",
 ]);
+
+export function requiresHostCheckOptIn(method: string, params: unknown) {
+  const object = params !== null && typeof params === "object";
+  if (method === "task.answerHostCheck")
+    return (
+      !object ||
+      Object.getOwnPropertyDescriptor(params, "decision")?.value !== "reject"
+    );
+  return (
+    method === "proposal.answer" &&
+    object &&
+    Object.hasOwn(params, "approvalDigest")
+  );
+}
+
 const messageLimit = 64 * 1024;
 const pendingLimit = 1024 * 1024;
 const authTimeoutMs = 5000;
@@ -481,10 +497,7 @@ export function startDevBridge(options: {
           }
           if (
             options.allowHostChecks !== true &&
-            request.method === "proposal.answer" &&
-            request.params !== null &&
-            typeof request.params === "object" &&
-            Object.hasOwn(request.params, "approvalDigest")
+            requiresHostCheckOptIn(request.method, request.params)
           ) {
             ws.sendText(
               JSON.stringify({

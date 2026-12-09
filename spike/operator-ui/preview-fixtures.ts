@@ -2529,6 +2529,7 @@ export function createPreviewMethods(
   const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
     "task.answerQuestion": unavailable,
+    "task.answerHostCheck": unavailable,
     "goal.editNote": unavailable,
     "goal.clearBoundaryHold": unavailable,
 

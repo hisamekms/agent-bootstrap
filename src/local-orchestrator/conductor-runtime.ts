@@ -1,4 +1,14 @@
 import {
+  planV2HostChecks,
+  recordV2HostSkips,
+  runV2HostChecks,
+  screenHostCheckEvidence,
+} from "./v2-host-checks.ts";
+import {
+  saveV2HostCheckRequest,
+  type V2HostCheckRequest,
+} from "./v2-host-check-store.ts";
+import {
   arbitratePacing,
   DEFAULT_MAX_PACING_WAIT_MS,
   MAX_PACING_WAIT_MS,
@@ -103,6 +113,7 @@ import {
   v2RebaseSourceStage,
   type RecoveryWait,
   boundV2CheckApprovalRequest,
+  maxCheckEvidenceBytes,
   finishCheckRun,
   recordFootprint,
   recordPacing,
@@ -543,6 +554,7 @@ export class Conductor {
         )
           throw error;
         const current = store.v2Task(taskId);
+        if (current?.holdReason === "host-check-interrupted") return true;
         if (
           current?.stage === "done" ||
           current?.stage === "withdrawn" ||
@@ -2221,6 +2233,47 @@ export class Conductor {
       this.#advance(task, state, actorFailed("no-gates"));
       return;
     }
+    const current = () =>
+      this.#canContinue() && store.v2Task(task.id)?.revision === state.revision;
+    const execution = attempt.flow.v2HostChecks;
+    const hostPlan = await planV2HostChecks(
+      store,
+      state,
+      binding,
+      checks,
+      execution,
+    );
+    let hostInputs:
+      Awaited<ReturnType<NonNullable<typeof hostPlan.pin>>> | undefined;
+    if (hostPlan.required.length && hostPlan.pin) {
+      try {
+        hostInputs = await hostPlan.pin();
+      } catch {
+        this.#advance(task, state, actorFailed("approval-inputs-unavailable"));
+        return;
+      }
+    }
+    if (!current()) return;
+    const hostAuthorization =
+      hostInputs &&
+      store.v2HostCheckAuthorization(state, binding, hostInputs.request.pin);
+    if (hostInputs && !hostAuthorization) {
+      await this.#requestHostCheck(task, state, hostInputs.request);
+      return;
+    }
+    const skipBlocked = await recordV2HostSkips(
+      store,
+      state,
+      binding,
+      gitDir,
+      hostPlan,
+      scan,
+      current,
+    );
+    if (skipBlocked) {
+      this.#holdFeedback(task, state, skipBlocked, skipBlocked);
+      return;
+    }
     const runner = attempt.flow.verificationCheckRunner;
     if (!runner) throw new Error("missing-v2-check-runner");
     const recover = store.workflowWrite((db, audit) => {
@@ -2231,7 +2284,7 @@ export class Conductor {
         return false;
       for (const { id } of db
         .query<{ id: string }>(
-          "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running'",
+          "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running' AND location <> 'host'",
         )
         .all(task.id)) {
         finishCheckRun(db, audit, { runId: id, status: "interrupted" });
@@ -2249,7 +2302,12 @@ export class Conductor {
       result = await new CheckRunner(runner, this.#checkSlots).run({
         taskId: task.id,
         gitDir,
-        checks,
+        checks: {
+          ...checks,
+          definitions: checks.definitions.filter(
+            ({ where }) => where !== "host",
+          ),
+        },
         commit: head,
         point: "before-ai-review",
         scan,
@@ -2470,14 +2528,90 @@ export class Conductor {
       );
       return;
     }
-    if (result.status !== "pass") {
-      this.#advance(
-        task,
-        state,
-        actorFailed(
-          result.status === "pending-host" ? "host-check-required" : "no-gates",
-        ),
+    let hostGates: { name: string; runId: string }[] = [];
+    if (hostInputs && hostAuthorization && execution) {
+      const bindingCurrent = () => {
+        if (!current()) return false;
+        try {
+          return (
+            store.v2ReviewRulesVersion(state.goalId) === reviewRuleVersion &&
+            pinnedCheckConfiguration(checkConfiguration!, base, head)
+              .configVersion === config.configVersion
+          );
+        } catch {
+          // The next Check pass handles an invalid or unreadable configuration.
+          return false;
+        }
+      };
+      const archiveMismatch = lastGate.some(
+        ({ status, result }) =>
+          status === "passed" &&
+          result.environmentArchiveDigest != null &&
+          result.environmentArchiveDigest !== hostInputs.archive,
       );
+      const host = archiveMismatch
+        ? { status: "drift" as const, archiveChanged: true }
+        : await runV2HostChecks({
+            store,
+            state,
+            binding,
+            gitDir,
+            checks,
+            plan: hostPlan,
+            ...hostInputs,
+            authorization: hostAuthorization,
+            execution,
+            scan,
+            current: bindingCurrent,
+          });
+      if (host.status === "blocked" || !current()) return;
+      if (host.status === "boundary") {
+        this.#holdFeedback(task, state, host.reason, host.reason);
+        return;
+      }
+      if (host.status === "fail") {
+        await this.#recordCheckFeedback(task, state, [host.feedback]);
+        return;
+      }
+      if (host.status === "stale" || !bindingCurrent()) {
+        this.#advance(task, state, { type: "check-approved" });
+        return;
+      }
+      if (host.status === "drift") {
+        const latest = await planV2HostChecks(
+          store,
+          state,
+          binding,
+          checks,
+          execution,
+        ).catch(() => undefined);
+        if (latest && !latest.required.length) {
+          this.#advance(task, state, { type: "check-approved" });
+        } else {
+          const updated = await latest?.pin?.().catch(() => undefined);
+          const request = updated?.request ?? {
+            ...hostInputs.request,
+            previousPinUnavailable: true as const,
+          };
+          if (
+            host.archiveChanged &&
+            request.pin.digest === hostInputs.request.pin.digest
+          ) {
+            this.#advance(
+              task,
+              state,
+              actorFailed("host-check-inputs-unavailable"),
+            );
+            return;
+          }
+          await this.#requestHostCheck(task, state, request);
+        }
+        return;
+      }
+      hostGates = host.gates;
+    }
+    if (result.status !== "pass" && !hostGates.length) {
+      this.#advance(task, state, actorFailed("no-gates"));
       return;
     }
     this.#advance(
@@ -2488,6 +2622,7 @@ export class Conductor {
       (db, audit) => {
         saveV2CheckEvidence(db, task.id, state.revision + 1, "feedback", {
           advisoryCheckRunIds: [...advisoryRunIds.values()],
+          hostCheckRunIds: hostGates.map(({ runId }) => runId),
           candidate: head,
           digest: pin.digest,
         });
@@ -2495,9 +2630,41 @@ export class Conductor {
           ...binding,
           configVersion: config.configVersion,
           approvalRequired: approval.required,
-          gates: lastGate.map(({ name }) => name),
+          gates: [...lastGate, ...hostGates].map(({ name }) => name),
+          ...(hostGates.length && {
+            hostCheckRuns: hostGates.map(({ runId }) => runId),
+          }),
         });
       },
+    );
+  }
+
+  async #requestHostCheck(
+    task: Task,
+    state: V2Task,
+    request: V2HostCheckRequest,
+  ) {
+    const evidence = JSON.stringify(request);
+    if (Buffer.byteLength(evidence) > maxCheckEvidenceBytes) {
+      this.#advance(task, state, actorFailed("approval-inputs-unavailable"));
+      return;
+    }
+    try {
+      await screenHostCheckEvidence(
+        this.#options.scan ?? builtInCredentialScanner,
+        evidence,
+      );
+    } catch (error) {
+      this.#advance(task, state, actorFailed(credentialHoldReason(error)));
+      return;
+    }
+    if (!this.#canContinue()) return;
+    this.#advance(
+      task,
+      state,
+      actorFailed("host-check-required"),
+      {},
+      (db, audit) => saveV2HostCheckRequest(db, audit, state, request),
     );
   }
 

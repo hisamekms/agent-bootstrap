@@ -273,6 +273,7 @@ export interface ConciergeDeps {
   readonly auth: ClaudeCodeAuth;
   readonly config: Config;
   readonly readHostChecks?: () => NonNullable<Config["hostChecks"]>;
+  readonly protectedPaths?: () => readonly string[];
   readonly hostCheckPaths?: {
     agentHome: string;
     auditRoot: string;
@@ -1354,6 +1355,7 @@ export async function startConcierge(
             reviewer,
             ...(config.commits ? { commits: config.commits } : {}),
             hostChecks: deps.readHostChecks ?? config.hostChecks ?? [],
+            ...(deps.protectedPaths && { protectedPaths: deps.protectedPaths }),
             ...(deps.hostCheckPaths && {
               hostCheckRun: {
                 agentHome: deps.hostCheckPaths.agentHome,

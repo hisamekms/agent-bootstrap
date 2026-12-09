@@ -52,6 +52,7 @@ import type {
   PolicyGate,
 } from "../../local-orchestrator/model.ts";
 import type {
+  hostCheckRequestDisplay,
   readOperatorGoal,
   readOperatorGoalList,
   TaskSupersedePreview,
@@ -158,7 +159,9 @@ export type TaskSummary = NonNullable<
 >[number];
 export type TaskDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorTask>>
->;
+> & {
+  hostCheckRequest?: Awaited<ReturnType<typeof hostCheckRequestDisplay>>;
+};
 export type VerificationRound = TaskDetail["verificationRounds"][number];
 export type TaskTimelineAttempt = TaskDetail["timeline"]["attempts"][number];
 export type TaskTimelineEntry = TaskTimelineAttempt["events"][number];
@@ -524,6 +527,16 @@ export interface Methods extends GoalPublishMethods {
     result: NonNullable<
       ReturnType<OrchestratorStore["operatorAnswerExecutorQuestion"]>
     >;
+  };
+  "task.answerHostCheck": {
+    params: {
+      taskId: string;
+      revision: number;
+      decision: "approve" | "reject";
+      approvalDigest: string;
+      acknowledgeExposure: boolean;
+    };
+    result: ReturnType<OrchestratorStore["answerV2HostCheck"]>;
   };
   "task.merge": {
     params: {
@@ -1759,6 +1772,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
             typeof value.attention === "string")) &&
         (!Object.hasOwn(value, "hostCheckCarryOvers") ||
           validHostCheckCarryOverEvents(value.hostCheckCarryOvers)) &&
+        (!Object.hasOwn(value, "hostCheckRequest") ||
+          validTaskHostCheckRequest(value.hostCheckRequest)) &&
         (value.scopeGrants === undefined
           ? value.scopeGrantsOmitted === undefined
           : Array.isArray(value.scopeGrants) &&
@@ -2285,7 +2300,10 @@ function isHostCheckCarryOver(value: unknown) {
   )
     return false;
   if (!Object.hasOwn(value, "since")) return true;
-  const since = value.since;
+  return validHostCheckCarryOverSince(value.since);
+}
+
+function validHostCheckCarryOverSince(since: unknown) {
   return (
     record(since) &&
     keys(since, [
@@ -2307,6 +2325,27 @@ function isHostCheckCarryOver(value: unknown) {
       typeof since.environmentChanged === "boolean") &&
     (!Object.hasOwn(since, "protectedPathsChanged") ||
       typeof since.protectedPathsChanged === "boolean")
+  );
+}
+
+function validTaskHostCheckRequest(value: unknown) {
+  return (
+    record(value) &&
+    (!Object.hasOwn(value, "previousPinUnavailable") ||
+      value.previousPinUnavailable === true) &&
+    (!Object.hasOwn(value, "carryOverDiff") ||
+      (record(value.carryOverDiff) &&
+        keys(value.carryOverDiff, ["changedPaths", "truncated"]) &&
+        validCarryOverPaths(value.carryOverDiff))) &&
+    Array.isArray(value.checks) &&
+    value.checks.every(
+      (check: unknown) =>
+        record(check) &&
+        (!Object.hasOwn(check, "carryOver") ||
+          (record(check.carryOver) &&
+            keys(check.carryOver, ["since"]) &&
+            validHostCheckCarryOverSince(check.carryOver.since))),
+    )
   );
 }
 

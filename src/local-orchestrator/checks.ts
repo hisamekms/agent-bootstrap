@@ -235,6 +235,11 @@ function parseCheck(
     ...(inputs && { inputs }),
   };
   if (where === "host") {
+    if (common.flaky === "retry-once")
+      throw new VerificationConfigError(
+        `${key}.flaky`,
+        "Host Checks do not support retry-once.",
+      );
     if (layer !== "local")
       throw new VerificationConfigError(
         `${key}.where`,

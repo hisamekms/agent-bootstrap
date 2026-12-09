@@ -12,6 +12,7 @@ import {
   operatorBridgeMethods,
   DevBridgePortInUseError,
   parseAllowedOrigin,
+  requiresHostCheckOptIn,
   startDevBridge,
 } from "../src/local-orchestrator/dev-bridge.ts";
 import { socketUrl } from "../src/operator-ui/web/channel.ts";
@@ -28,6 +29,21 @@ const csp =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const remoteHost = "workplace.example.ts.net";
 const remoteOrigin = `https://${remoteHost}`;
+
+test("bridge requires host Check opt-in for approval and permits rejection", () => {
+  const request = "task.answerHostCheck";
+  assert.equal(requiresHostCheckOptIn(request, { decision: "reject" }), false);
+  assert.equal(requiresHostCheckOptIn(request, { decision: "approve" }), true);
+  assert.equal(
+    requiresHostCheckOptIn(request, Object.create({ decision: "reject" })),
+    true,
+  );
+  assert.equal(requiresHostCheckOptIn(request, null), true);
+  assert.equal(
+    requiresHostCheckOptIn("proposal.answer", { approvalDigest: "digest" }),
+    true,
+  );
+});
 
 function assertSecurityHeaders(
   headers: import("node:http").IncomingHttpHeaders,
@@ -852,6 +868,36 @@ test(
           id: hostApproval.id,
           error: { code: "bridge-host-checks-disabled" },
         });
+        const taskHostApproval = {
+          id: "task-host-approval",
+          method: "task.answerHostCheck",
+          params: {
+            taskId: "G1-1",
+            revision: 4,
+            decision: "approve",
+            approvalDigest: "b".repeat(64),
+            acknowledgeExposure: true,
+          },
+        };
+        client.ws.send(JSON.stringify(taskHostApproval));
+        assert.deepEqual(await client.next(), {
+          id: taskHostApproval.id,
+          error: { code: "bridge-host-checks-disabled" },
+        });
+        const taskHostRejection = {
+          ...taskHostApproval,
+          id: "task-host-rejection",
+          params: {
+            ...taskHostApproval.params,
+            decision: "reject",
+            acknowledgeExposure: false,
+          },
+        };
+        client.ws.send(JSON.stringify(taskHostRejection));
+        assert.deepEqual(await client.next(), {
+          id: taskHostRejection.id,
+          result: JSON.stringify(taskHostRejection),
+        });
         const flags = parseWorkplaceArgs([
           "--target",
           fixture.root,
@@ -870,6 +916,11 @@ test(
           assert.deepEqual(await operator.next(), {
             id: hostApproval.id,
             result: JSON.stringify(hostApproval),
+          });
+          operator.ws.send(JSON.stringify(taskHostApproval));
+          assert.deepEqual(await operator.next(), {
+            id: taskHostApproval.id,
+            result: JSON.stringify(taskHostApproval),
           });
         } finally {
           await enabled.close();
