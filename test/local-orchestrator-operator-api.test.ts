@@ -3590,6 +3590,7 @@ test(
       conciergeLifecycle: () => concierge,
       restartConcierge: () => {
         attempts++;
+        return undefined;
       },
     });
     try {

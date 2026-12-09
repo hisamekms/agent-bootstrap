@@ -70,6 +70,55 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   };
 };
 
+test("v2 holds provide Workplace instructions alongside the legacy CLI command", () => {
+  using f = orchestratorFixture("inbox-v2-holds-");
+  const { store } = f;
+  store.configureWorkflow("v2");
+  const { goalId } = answer(store, store.proposeGoal(inboxGoal, operator));
+  assert.ok(goalId);
+  const task = store.proposeTask({ ...taskContent, goalId }, host);
+  assert.equal(task.status, "registered");
+  for (const [code, label, next] of [
+    ["executor-question", "Executor の質問", "質問に回答してください"],
+    [
+      "merged-unbound",
+      "ホストの承認に結びついていないマージ",
+      "マージ結果を確認",
+    ],
+    ["old-hold-code", "理由コード old-hold-code", "理由を確認"],
+  ] as const) {
+    store.transitionV2Task(task.taskId, store.v2Task(task.taskId)!.revision, {
+      stage: "implement",
+      reason: code,
+      holdReason: code,
+      baseMainCommit: "a".repeat(40),
+    });
+    const held = projectInbox({ store, target: f.root }).find(
+      ({ kind }) => kind === "task-v2-held",
+    );
+    assert.partialDeepStrictEqual(held, {
+      title: `Task ${task.ref} が止まっています（${label}）`,
+      subject: { goalId, taskId: task.taskId, taskRef: task.ref },
+    });
+    assert.ok(held?.workplaceNext?.includes(next));
+    assert.ok(held?.next.endsWith(` show ${task.taskId}`));
+  }
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.v2-held", "goal", goalId, {
+      reason: "missing-goal-note",
+    }),
+  );
+  const held = projectInbox({ store, target: f.root }).find(
+    ({ kind }) => kind === "goal-v2-held",
+  );
+  assert.partialDeepStrictEqual(held, {
+    title: "Goal G1 が止まっています（Goal ノートがない）",
+    subject: { goalId, goalRef: "G1" },
+    workplaceNext: "Goal 詳細で理由を確認してください。",
+  });
+  assert.ok(held?.next.endsWith(` show ${goalId}`));
+});
+
 test("inbox recommends replacement or retry according to the failure guide", () => {
   using state = orchestratorFixture("inbox-failure-guide-");
   const { store } = state;

@@ -126,12 +126,17 @@ import {
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
-type PacingResolution = NonNullable<ReturnType<typeof v2PacingInput>> & {
-  decision: Extract<
-    ReturnType<typeof arbitratePacing>,
-    { action: "wait" | "start" }
-  >;
-  waitedMs: number;
+type PacingInput = NonNullable<ReturnType<typeof v2PacingInput>>;
+type PacingDecision = Extract<
+  ReturnType<typeof arbitratePacing>,
+  { action: "wait" | "start" }
+>;
+type PacingStartReason = Extract<
+  PacingDecision,
+  { action: "start" }
+>["startReason"];
+type PacingResolution = PacingInput & {
+  decision: PacingDecision;
 };
 
 const NO_VERIFICATION = contentDigest(null);
@@ -498,7 +503,13 @@ export class Conductor {
                 const latest = this.#pacing(db, taskId);
                 if (latest?.decision.action !== "wait") return false;
                 if (latest.candidate.waitingSinceMs === undefined)
-                  this.#recordPacing(db, audit, current, latest);
+                  this.#recordPacing(
+                    db,
+                    audit,
+                    current,
+                    latest,
+                    latest.decision,
+                  );
                 return true;
               });
               if (!stillWaiting) return true;
@@ -901,6 +912,8 @@ export class Conductor {
     if (!release) return;
     try {
       if (!store.beginV2Stage(task.id, state.revision)) return;
+      if (state.stage === "implement" && !this.#recordPacingStart(task, state))
+        return;
       if (recovering)
         this.#activeRecovery = { state, startedAt: this.#durationNow() };
       switch (state.stage) {
@@ -1044,7 +1057,6 @@ export class Conductor {
     return {
       ...input,
       decision,
-      waitedMs: Math.max(0, nowMs - (candidate.waitingSinceMs ?? nowMs)),
     };
   }
 
@@ -1052,7 +1064,14 @@ export class Conductor {
     db: Connection,
     audit: WorkflowAudit,
     state: V2Task,
-    pacing: PacingResolution | null,
+    pacing: PacingInput | null,
+    decision:
+      | Pick<Extract<PacingDecision, { action: "wait" }>, "action" | "target">
+      | Pick<
+          Extract<PacingDecision, { action: "start" }>,
+          "action" | "startReason"
+        >,
+    waitedMs = 0,
   ) {
     const common = {
       goalId: state.goalId,
@@ -1065,10 +1084,11 @@ export class Conductor {
         resolved: "start",
         rule: "no-planner",
         startReason: "no-planner",
+        waitedMs,
       });
       return;
     }
-    const { row, decision, waitedMs } = pacing;
+    const { row } = pacing;
     const waitGoalId =
       row.waitGoalId &&
       db.query("SELECT 1 FROM goals WHERE id = ?").get(row.waitGoalId)
@@ -1119,6 +1139,39 @@ export class Conductor {
     });
   }
 
+  #recordPacingStart(task: Task, state: V2Task) {
+    const { store } = this.#options;
+    return store.workflowWrite((db, audit) => {
+      if (v2Task(db, task.id)?.revision !== state.revision) return false;
+      const pinned = db
+        .query<{ at: string; reason: PacingStartReason | null }>(
+          `SELECT at, json_extract(data, '$.pacingStartReason') AS reason
+         FROM events WHERE subject_kind = 'task' AND subject_id = ?
+           AND kind = 'task.verification-pinned'
+           AND json_type(data, '$.pacingStartReason') IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM pacing_decisions WHERE task_id = ? AND resolved = 'start'
+           )
+         ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(task.id, task.id);
+      if (!pinned) return true;
+
+      const pacing = v2PacingInput(db, task.id);
+      const waitingSince =
+        pacing?.candidate.waitingSinceMs ?? Date.parse(pinned.at);
+      this.#recordPacing(
+        db,
+        audit,
+        state,
+        pacing,
+        { action: "start", startReason: pinned.reason ?? "requested-start" },
+        Math.max(0, this.#now() - waitingSince),
+      );
+      return true;
+    });
+  }
+
   async #plan(task: Task, state: V2Task) {
     const { store, tasks, currentMain } = this.#options;
     if (!store.beginV2Stage(task.id, state.revision)) return;
@@ -1154,9 +1207,10 @@ export class Conductor {
           });
           return null;
         }
-        this.#recordPacing(db, audit, state, pacing);
         audit.append("task.verification-pinned", "task", task.id, {
           verificationDigest: verificationDigest ?? NO_VERIFICATION,
+          // Keep the arbitration result while the Executor waits for a VM slot.
+          pacingStartReason: pacing?.decision.startReason ?? null,
         });
         return transitionV2Task(db, audit, task.id, state.revision, {
           stage: state.stage,

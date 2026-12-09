@@ -957,7 +957,7 @@ test("decision cards show each subject and parent ref at most once", (t) => {
   assert.deepEqual(refs(integration, "G1"), ["#4"]);
 });
 
-test("v2 Task review and merge inbox cards link to the PR and the Task", (t) => {
+test("v2 Task inbox cards link to the Task and any available PR", (t) => {
   const { inbox, click } = decisionDocument(t);
   const opened: string[][] = [];
   const panel = createInboxPanel(
@@ -993,6 +993,28 @@ test("v2 Task review and merge inbox cards link to the PR and the Task", (t) => 
       title: "Task G1-2 の PR #17 を GitHub でマージしてください",
       next: "GitHub で squash merge してください。",
     },
+    ...(
+      [
+        "task-v2-already-applied",
+        "task-v2-auto-merge-sample",
+        "task-v2-merge-queue-notice",
+      ] as const
+    ).map((kind) => ({
+      ...base,
+      kind,
+      id: kind,
+      weight: "info" as const,
+      title: "Task G1-2 の通知",
+      next: "変更を確認できます。",
+    })),
+    {
+      ...base,
+      kind: "task-v2-held",
+      id: "task-v2-held:task:5",
+      title: "Task G1-2 が止まっています（Executor の質問）",
+      next: "agent-bootstrap --target project show task",
+      workplaceNext: "質問に回答してください（Task 詳細で回答）。",
+    },
   ] satisfies PanelInboxItem[];
   for (const item of items) {
     inbox.replaceChildren(panel.card(item, () => []) as unknown as TestElement);
@@ -1000,17 +1022,134 @@ test("v2 Task review and merge inbox cards link to the PR and the Task", (t) => 
     assert.equal(link?.attributes.get("href"), prUrl);
     assert.equal(link?.textContent, "PR #17");
     assert.match(inbox.visibleText, /Task G1-2 を開く/);
-    assert.ok(inbox.visibleText.includes(item.next));
+    assert.ok(
+      inbox.visibleText.includes(
+        "workplaceNext" in item ? item.workplaceNext : item.next,
+      ),
+    );
     assert.doesNotMatch(
       inbox.visibleText,
-      /CLI コマンドをコピー|AI が回答予定/,
+      /CLI コマンドをコピー|AI が回答予定|agent-bootstrap.*show task/,
     );
     click(`detail:${item.id}`);
   }
-  assert.deepEqual(opened, [
-    ["goal", "task"],
-    ["goal", "task"],
-  ]);
+  assert.deepEqual(
+    opened,
+    items.map(() => ["goal", "task"]),
+  );
+
+  const goal = {
+    ...base,
+    kind: "goal-v2-held",
+    id: "goal-v2-held:goal",
+    subject: { goalId: "goal", goalRef: "G1" },
+    title: "Goal G1 が止まっています（Goal ノートがない）",
+    next: "agent-bootstrap --target project show goal",
+    workplaceNext: "Goal 詳細で理由を確認してください。",
+  } satisfies PanelInboxItem;
+  inbox.replaceChildren(
+    panel.card(goal, (id, ref) => {
+      assert.equal(id, "goal");
+      assert.equal(ref, "G1");
+      const link = document.createElement("button");
+      link.textContent = "Goal G1";
+      return [link];
+    }) as unknown as TestElement,
+  );
+  assert.match(
+    inbox.visibleText,
+    /Goal G1 が止まっています.*Goal 詳細で理由を確認してください。.*Goal G1/s,
+  );
+  assert.doesNotMatch(inbox.visibleText, /agent-bootstrap.*show goal/);
+});
+
+test("Workplace accepts an observed GitHub merge at the displayed Task revision", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "task-G1-8";
+  const task = methods["task.get"]({ id });
+  let refreshed = false;
+  const controls = checkApprovalControls(
+    task,
+    {
+      async request(method, params) {
+        assert.equal(method, "task.review");
+        assert.deepEqual(params, {
+          id,
+          revision: task.workflow!.revision,
+          action: "accept-merged",
+        });
+        methods["task.review"](params as Methods["task.review"]["params"]);
+        return {} as never;
+      },
+    },
+    () => {
+      refreshed = true;
+    },
+  ) as unknown as TestElement;
+  assert.match(controls.visibleText, /PR は GitHub でマージ済みです/);
+  assert.match(controls.visibleText, /この Task を完了として記録します/);
+  assert.equal(
+    findAction(`accept-merged:${id}`, controls)?.textContent,
+    "マージを受け入れる",
+  );
+  click(`accept-merged:${id}`, controls);
+  await settle();
+  assert.equal(refreshed, true);
+  assert.equal(methods["task.get"]({ id }).workflow?.stage, "done");
+});
+
+test("a v2 Task history link opens the Task and shows its approval carry", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const getTask = methods["task.get"];
+  const getInbox = methods["inbox.list"];
+  const item = {
+    id: "task-v2-merge-queue-notice:carry",
+    kind: "task-v2-merge-queue-notice",
+    weight: "info",
+    state: "open",
+    subject: { goalId: "goal-G25", taskId: "task-G25-3", taskRef: "G25-3" },
+    title: "Task G25-3 のマージキュー通知",
+    at: new Date().toISOString(),
+    next: "ホストが新しい先頭で検査を通し直します。",
+  } satisfies PanelInboxItem;
+  methods["inbox.list"] = (params) => [item, ...getInbox(params)];
+  methods["task.get"] = (params) => {
+    const { runningHostCheck: _running, ...task } = getTask(params);
+    return {
+      ...task,
+      stage: "review",
+      workflowStage: "ai-review",
+      workflowHoldReason: null,
+      workflowCarryPending: true,
+    };
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click("goal-G25", goals);
+  await settle();
+  click(`detail:${item.id}`, goals);
+  await settle();
+  assert.match(goals.visibleText, /承認を引き継いでいます/);
+  assert.doesNotMatch(goals.visibleText, /AI レビュー中/);
 });
 
 test("a stale approval reopens the card and previews the new digest before resubmitting", async (t) => {

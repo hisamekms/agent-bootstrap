@@ -32,7 +32,11 @@ import {
   readOperatorGoal,
 } from "../src/local-orchestrator/operator-api.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
-import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
+import {
+  operatorProblems,
+  operatorTask,
+  operatorTaskList,
+} from "../src/local-orchestrator/operator-read.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   finishCheckRun,
@@ -2099,6 +2103,7 @@ test("a batch adopts all handoffs in one Goal note and supplies each Task its ow
 test("discarding a v2 Goal lapses pending Planner proposals and clears its inbox", async () => {
   using f = fixture();
   const { store } = f;
+  store.configureGoalPublishing({ enabled: true });
   const id = register(store);
   const { ref } = store.getGoal(id)!;
   const decision = nextTask();
@@ -2156,13 +2161,153 @@ test("discarding a v2 Goal lapses pending Planner proposals and clears its inbox
   );
   assert.equal(store.getProposal(proposal.id)?.status, "lapsed");
   assert.deepEqual(projectInbox({ store, target: f.root }), []);
-  assert.equal((await readOperatorGoal(store, f.root, id))?.discarded, true);
+  assert.partialDeepStrictEqual(await readOperatorGoal(store, f.root, id), {
+    discarded: true,
+    publish: { state: "cancelled", taskPullRequests: true },
+  });
   assert.ok(
     projectInbox({ store, target: f.root }, { includeResolved: true }).some(
       (item) =>
         item.subject.proposalId === proposal.id && item.state === "resolved",
     ),
   );
+});
+
+test("the Goal hold returns to the operator when Planner Task approval is exhausted", async () => {
+  using f = fixture();
+  const { store } = f;
+  const goalId = register(store);
+  store.setGoalPolicy(goalId, "task-registration", "agent", "operator-ui");
+  await turn(store, async (input) => answer(input, nextTask()));
+  const [proposal] = store.listProposals({ status: "pending" });
+  assert.ok(proposal);
+  assert.equal(store.getProposalDetails(proposal.id)?.policy, "agent");
+  const settled = store
+    .listEvents({ subjectId: goalId, limit: 20 })
+    .find(({ kind }) => kind === "goal.planner-settled");
+  assert.partialDeepStrictEqual(settled?.data, {
+    reason: "awaiting-agent-approval",
+  });
+  const hold = () =>
+    projectInbox({ store, target: f.root }).find(
+      ({ kind, subject }) =>
+        kind === "goal-v2-held" && subject.proposalId === proposal.id,
+    );
+  assert.partialDeepStrictEqual(hold(), {
+    weight: "info",
+    title: "Goal G1 は AI による Task 提案の承認待ちです",
+  });
+  assert.ok(operatorProblems(store).every(({ goalId: id }) => id !== goalId));
+
+  const { id } = store.createExecution({
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: { kind: "host" },
+    goalId,
+    approvalProposalId: proposal.id,
+  });
+  store.startExecution(id);
+  store.finishExecution(id, "failed", { code: "contract-violation" });
+  assert.deepEqual(store.exhaustedAgentApproval(proposal.id), {
+    code: "contract-violation",
+  });
+  assert.partialDeepStrictEqual(hold(), { weight: "action" });
+  assert.partialDeepStrictEqual(
+    operatorProblems(store).find(
+      ({ kind, goalId: id }) => kind === "goal-v2-held" && id === goalId,
+    ),
+    { code: "pending-task-proposal" },
+  );
+});
+
+test("Planner settlement and the scheduler agree on an agent's reject-only first review", async () => {
+  using f = fixture();
+  const { store } = f;
+  const goalId = register(store);
+  store.setGoalPolicy(goalId, "task-registration", "agent", "operator-ui");
+  store.setGoalPolicy(goalId, "integration", "human", "operator-ui");
+  const input = store.nextGoalPlanningTurn();
+  assert.ok(input);
+  await planGoal(
+    store,
+    async () => main,
+    {
+      run: async (request) => answer(request, nextTask()),
+      contains: async () => false,
+      async validateTask(task) {
+        Object.assign(task, { policies: { integration: "agent" } });
+      },
+    },
+    input,
+    () => true,
+  );
+  const [proposal] = store.listProposals({ status: "pending" });
+  assert.ok(proposal);
+  assert.partialDeepStrictEqual(store.getProposalDetails(proposal.id), {
+    policy: "agent",
+    humanApprovalRequired: true,
+  });
+  assert.deepEqual(store.pendingRegistrationApprovals(0, 10).ids, [
+    proposal.id,
+  ]);
+  assert.equal(store.proposalAwaitsAgentApproval(proposal.id), true);
+  const settled = store
+    .listEvents({ subjectId: goalId, limit: 20 })
+    .find(({ kind }) => kind === "goal.planner-settled");
+  assert.partialDeepStrictEqual(settled?.data, {
+    reason: "awaiting-agent-approval",
+  });
+});
+
+test("goal.registered records the workflow-specific auto-merge default", () => {
+  using f = fixture();
+  const { store } = f;
+  store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+  const v2 = register(store);
+  store.configureWorkflow("v1");
+  const v1 = register(store);
+  for (const [id, autoMerge] of [
+    [v2, "off"],
+    [v1, "squash"],
+  ] as const) {
+    const event = store
+      .listEvents({ subjectId: id, limit: 20 })
+      .find(({ kind }) => kind === "goal.registered");
+    assert.partialDeepStrictEqual(event?.data, { autoMerge });
+    assert.equal(store.goalAutoMerge(id).method, autoMerge);
+  }
+});
+
+test("Task detail and Goal Task list identify an approval carry in progress", () => {
+  using f = fixture();
+  const { store } = f;
+  const goalId = register(store);
+  const taskId = addTask(store, goalId);
+  const initial = store.transitionV2Task(
+    taskId,
+    store.v2Task(taskId)!.revision,
+    {
+      stage: "ai-review",
+      reason: "checks-passed",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    },
+  );
+  assert.ok(initial);
+  assert.equal(operatorTask(store, taskId)?.workflowCarryPending, undefined);
+  store.transitionV2Task(taskId, initial.revision, {
+    stage: "ai-review",
+    reason: "carry-review-pending",
+  });
+  for (const task of [
+    operatorTask(store, taskId),
+    operatorTaskList(store, goalId)?.[0],
+  ]) {
+    assert.partialDeepStrictEqual(task, {
+      workflowStage: "ai-review",
+      workflowCarryPending: true,
+    });
+  }
 });
 
 test("a late Planner answer is audited and cannot advance a discarding Goal", async () => {

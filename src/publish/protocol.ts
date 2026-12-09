@@ -30,6 +30,7 @@ export interface GoalPublishView extends PublishPrFacts {
     | "merged"
     | "merged-stale"
     | "closed"
+    | "cancelled"
     | "failed";
   branch: string;
   prNumber?: number;

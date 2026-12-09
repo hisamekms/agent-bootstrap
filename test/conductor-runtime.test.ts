@@ -4498,14 +4498,14 @@ function pacingFixture(maxWaitMs?: number) {
   store.configureWorkflow("v2");
   const initialized: string[] = [];
   let now = Date.now();
+  let vmAvailable = false;
   const newConductor = (currentMain = async () => base) =>
     new Conductor({
       store,
       currentMain,
       clock: () => now,
       pacingMaxWaitMs: maxWaitMs,
-      tryVmJobSlot: () =>
-        assert.fail("pacing and base pinning do not use VM slots"),
+      tryVmJobSlot: () => (vmAvailable ? () => {} : undefined),
       canContinue: () => true,
       tasks: {
         readV2VerificationDigest: () => digest,
@@ -4513,7 +4513,20 @@ function pacingFixture(maxWaitMs?: number) {
           initialized.push(task.id);
           return true;
         },
-        openV2: async () => assert.fail("unexpected Executor"),
+        async openV2() {
+          return {
+            patchId: async () => assert.fail("unexpected patch"),
+            journal: { read: async () => [] },
+            flow: {
+              worker: async () => {
+                throw new ClaudeRunError("auth-required");
+              },
+              review: async () => assert.fail("unexpected review"),
+              reject: async () => assert.fail("unexpected rejection"),
+              changes: async () => assert.fail("unexpected candidate"),
+            },
+          };
+        },
       },
     });
   function task(title: string) {
@@ -4607,12 +4620,21 @@ function pacingFixture(maxWaitMs?: number) {
         ),
     };
   }
+  const conductor = newConductor();
   return {
     ...fixture,
     task,
-    conductor: newConductor(),
+    conductor,
     newConductor,
     initialized,
+    async launch(runtime = conductor) {
+      vmAvailable = true;
+      try {
+        await runtime.tick();
+      } finally {
+        vmAvailable = false;
+      }
+    },
     setClock(value: number) {
       now = value;
     },
@@ -4634,6 +4656,7 @@ test("pacing logs one wait without starving a later Goal, then starts when its t
   assert.deepEqual(f.initialized, [later.taskId]);
   assert.equal(waiter.state().stage, "plan");
   assert.equal(waiter.state().baseMainCommit, null);
+  await f.launch();
   assert.equal(later.decisions()[0]?.rule, "no-planner");
   const waitingOnWaiter = f.task("Waiting Tasks are not targets");
   waitingOnWaiter.propose({
@@ -4643,6 +4666,7 @@ test("pacing logs one wait without starving a later Goal, then starts when its t
   });
   later.holdStarted();
   await f.conductor.tick();
+  await f.launch();
   assert.equal(waitingOnWaiter.decisions()[0]?.rule, "wait-target-idle");
   const [wait] = waiter.decisions();
   assert.equal(waiter.decisions().length, 1);
@@ -4668,9 +4692,12 @@ test("pacing logs one wait without starving a later Goal, then starts when its t
   f.setClock(Date.parse(wait.at) + 30);
   await f.conductor.tick();
   assert.equal(waiter.state().baseMainCommit, base);
+  assert.deepEqual(waiter.decisions(), [wait]);
+  f.setClock(Date.parse(wait.at) + 55);
+  await f.launch();
   const start = waiter.decisions()[1];
   assert.equal(start?.rule, "wait-target-idle");
-  assert.equal(start.waited_ms, 30);
+  assert.equal(start.waited_ms, 55);
 });
 
 for (const [label, maxWaitMs, elapsed, expectedRows] of [
@@ -4699,6 +4726,7 @@ for (const [label, maxWaitMs, elapsed, expectedRows] of [
       await f.conductor.tick();
     }
     assert.equal(waiter.state().baseMainCommit, base);
+    await f.launch();
     const decisions = waiter.decisions();
     assert.equal(decisions.length, expectedRows);
     assert.equal(decisions.at(-1)?.rule, "wait-timeout");
@@ -4730,6 +4758,7 @@ test("a restarted Conductor times out from the original pacing wait", async () =
   f.setClock(Date.parse(wait.at) + 101);
   await restarted.tick();
   assert.equal(waiter.state().baseMainCommit, base);
+  await f.launch(restarted);
   const decisions = waiter.decisions();
   assert.equal(decisions.length, 2);
   assert.partialDeepStrictEqual(decisions[1], {
@@ -4761,6 +4790,42 @@ test("pacing rechecks a newly started wait target before pinning a base", async 
   assert.equal(waiter.state().baseMainCommit, null);
   assert.deepEqual(waiter.decisions(), []);
   assert.deepEqual(f.initialized, []);
+});
+
+test("pacing counts from the plan pin when the Executor acquires a VM slot after restart", async (t) => {
+  using f = pacingFixture();
+  const createdAt = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: createdAt });
+  t.after(() => t.mock.timers.reset());
+  const task = f.task("Waiting for a VM slot");
+  task.propose({ kind: "start" });
+  assert.equal(Date.parse(f.store.getTask(task.taskId)!.createdAt), createdAt);
+  const pinnedAt = createdAt + 100;
+  t.mock.timers.setTime(pinnedAt);
+  f.setClock(pinnedAt);
+  await f.conductor.tick();
+  assert.equal(task.state().stage, "implement");
+  assert.deepEqual(task.decisions(), []);
+  const pin = f.store
+    .listEvents({ subjectId: task.taskId, limit: 20 })
+    .find(({ kind }) => kind === "task.verification-pinned");
+  assert.equal(pin?.at, new Date(pinnedAt).toISOString());
+
+  f.setClock(pinnedAt + 200);
+  await f.conductor.tick();
+  assert.deepEqual(task.decisions(), []);
+
+  f.setClock(pinnedAt + 350);
+  await f.launch(f.newConductor());
+  assert.equal(task.decisions().length, 1);
+  assert.partialDeepStrictEqual(task.decisions()[0], {
+    waited_ms: 350,
+    resolved: "start",
+  });
+  const event = f.store
+    .listEvents({ subjectId: task.goalId, limit: 20 })
+    .find(({ kind }) => kind === "pacing.resolved");
+  assert.partialDeepStrictEqual(event?.data, { waitedMs: 350 });
 });
 
 for (const scenario of [
@@ -4815,6 +4880,7 @@ for (const scenario of [
     }
     await f.conductor.tick();
     assert.equal(task.state().baseMainCommit, base);
+    await f.launch();
     const [start] = task.decisions();
     assert.equal(start?.resolved, "start");
     assert.equal(

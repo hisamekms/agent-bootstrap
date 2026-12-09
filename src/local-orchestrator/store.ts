@@ -1565,6 +1565,9 @@ type EventRow = {
 
 const proposalColumns =
   "id, kind, content_json AS contentJson, digest, source_json AS sourceJson, status, created_at AS createdAt, decided_at AS decidedAt";
+type RegistrationApprovalRow = ProposalRow & { previouslyReviewed: number };
+const registrationApprovalColumns = `${proposalColumns},
+  EXISTS (SELECT 1 FROM proposal_approval_runs WHERE proposal_id = proposals.id) AS previouslyReviewed`;
 const registrationApprovalRetryBlocked = `EXISTS (
   SELECT 1 FROM proposal_approval_runs a
   JOIN executions e ON e.id = a.execution_id
@@ -4635,6 +4638,7 @@ export class OrchestratorStore {
             predictedOverlaps++;
         }
       }
+      const pending = receipts.filter(({ status }) => status === "pending");
       audit.append("goal.planner-settled", "goal", goalId, {
         triggerEventId: answer.triggerEventId,
         executionId,
@@ -4651,8 +4655,12 @@ export class OrchestratorStore {
         taskCount: receipts.length,
         goalConcurrency: this.v2GoalConcurrency,
         predictedOverlaps,
-        ...(receipts.some(({ status }) => status === "pending") && {
-          reason: "needs-human",
+        ...(pending.length > 0 && {
+          reason: pending.some(
+            ({ id }) => !this.proposalAwaitsAgentApproval(id),
+          )
+            ? "needs-human"
+            : "awaiting-agent-approval",
         }),
       });
       return null;
@@ -7257,7 +7265,8 @@ export class OrchestratorStore {
         goalId,
         {
           proposalId: id,
-          autoMerge: this.#publishConfig.autoMerge,
+          autoMerge:
+            this.#workflow === "v2" ? "off" : this.#publishConfig.autoMerge,
           planningCommit,
           ...(dependsOn && { dependsOn, planningDeferred: true }),
           ...(conciergeCommit && { conciergeCommit }),
@@ -13016,14 +13025,42 @@ ${result.tail}`,
     );
   }
 
+  #permitsRegistrationAgentAnswer(row: RegistrationApprovalRow) {
+    const proposal = proposalRecord(row);
+    const { policy, source, loosening } = this.#proposalGate(proposal);
+    return permitsAgentAnswer(
+      proposal.source,
+      {
+        policy,
+        ...proposalAnswerRequirements(proposal, policy, loosening, source),
+      },
+      row.previouslyReviewed ? "approve" : "reject",
+    );
+  }
+
+  proposalAwaitsAgentApproval(proposalId: string): boolean {
+    return this.#read(() => {
+      const row = this.#db
+        .query<RegistrationApprovalRow>(
+          `SELECT ${registrationApprovalColumns} FROM proposals
+         WHERE id = ? AND status = 'pending' AND kind IN ('goal', 'task')`,
+        )
+        .get(identifier(proposalId));
+      return (
+        row !== null &&
+        this.#permitsRegistrationAgentAnswer(row) &&
+        !this.exhaustedAgentApproval(proposalId)
+      );
+    });
+  }
+
   pendingRegistrationApprovals(cursor: number, limit: number) {
     integer(cursor, 0, Number.MAX_SAFE_INTEGER);
     integer(limit, 1, 100);
     return this.#read(() => {
       const rows = this.#db
-        .query<ProposalRow & { cursor: number; previouslyReviewed: number }>(
-          `SELECT ${proposalColumns}, rowid AS cursor,
-           EXISTS (SELECT 1 FROM proposal_approval_runs WHERE proposal_id = proposals.id) AS previouslyReviewed
+        .query<RegistrationApprovalRow & { cursor: number }>(
+          `SELECT ${registrationApprovalColumns}, rowid AS cursor
          FROM proposals
          WHERE rowid > ? AND status = 'pending' AND kind IN ('goal', 'task')
            AND NOT ${registrationApprovalRetryBlocked}
@@ -13031,20 +13068,9 @@ ${result.tail}`,
          ORDER BY rowid LIMIT ?`,
         )
         .all(cursor, limit);
-      const ids = rows.flatMap((row) => {
-        const proposal = proposalRecord(row);
-        const { policy, source, loosening } = this.#proposalGate(proposal);
-        return permitsAgentAnswer(
-          proposal.source,
-          {
-            policy,
-            ...proposalAnswerRequirements(proposal, policy, loosening, source),
-          },
-          row.previouslyReviewed ? "approve" : "reject",
-        )
-          ? [proposal.id]
-          : [];
-      });
+      const ids = rows.flatMap((row) =>
+        this.#permitsRegistrationAgentAnswer(row) ? [row.id] : [],
+      );
       return { ids, cursor: rows.length < limit ? 0 : rows.at(-1)!.cursor };
     });
   }
