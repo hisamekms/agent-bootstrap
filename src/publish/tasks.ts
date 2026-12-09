@@ -1,10 +1,21 @@
+import {
+  lastPublishedPrContent,
+  previousReadyPrDigest,
+  reviewedObservedPrText,
+  type ObservedPrText,
+} from "./observed-pr.ts";
 import { reviewedPrDescription } from "./review-evidence.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
-import { renderTaskPullRequest } from "./pr-content.ts";
+import {
+  pullRequestContentDigest,
+  renderTaskPullRequest,
+  TASK_PR_BODY_LIMIT,
+} from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { CommitConvention } from "../commit-convention.ts";
 import { ConfigError } from "../config/messages.ts";
 import { GitIntegrationError } from "../git-integration.ts";
@@ -120,6 +131,9 @@ type Candidate = V2Task & {
   candidateCommit: string;
   candidateDigest: string;
 };
+type PrContentMatch =
+  | { kind: "expected" | "host-published" | "operator-edit" }
+  | { kind: "reviewed" | "prior-review"; text: ObservedPrText };
 type Operation =
   | "export"
   | "push"
@@ -152,6 +166,15 @@ export interface TaskPublishGit {
     onto: string,
     authorize: () => void,
   ): Promise<Rebase>;
+}
+
+function prDescriptionEvidence(
+  digest: string | null | undefined,
+  humanApproved?: true,
+) {
+  if (humanApproved) return "human-approved";
+  if (digest === undefined) return "legacy";
+  return digest === null ? "unavailable" : "recorded";
 }
 
 async function screen(
@@ -1159,6 +1182,14 @@ export class TaskPublisher {
     const withdrawing =
       state.holdReason === "withdraw-pending" && !settlingMerge;
     if (discarding && (busy || (!withdrawing && !settlingMerge))) return;
+    if (!busy && state.holdReason === "pr-content-changed") {
+      this.#transition(state, {
+        stage: state.stage,
+        holdReason: null,
+        reason: "pr-content-recheck",
+      });
+      return;
+    }
     const alreadyApplied =
       withdrawing && !discarding
         ? store.workflowRead((db) => v2AlreadyApplied(db, state.taskId))
@@ -1340,13 +1371,6 @@ export class TaskPublisher {
       await this.#rebase(candidate, destination, main);
       return;
     }
-    if (currentBase && pr && this.#sameHeadPrEdit(candidate, pr)) {
-      const { digest } = await this.#prText(task, candidate);
-      if (pr.contentDigest !== digest) {
-        this.#hold(state, "pr-content-changed");
-        return;
-      }
-    }
     if (state.stage === "merge-queue") {
       if (!pr || pr.head !== state.candidateCommit) {
         this.#recordSkippedMerge(state, "publish-not-ready");
@@ -1357,14 +1381,19 @@ export class TaskPublisher {
     }
     if (
       currentBase &&
-      pr?.head === state.candidateCommit &&
+      pr?.head === candidate.candidateCommit &&
       this.#published(candidate)
     ) {
-      await this.#evaluateReviewTier(task, candidate, destination);
-      return;
+      const expected = await this.#prText(task, candidate);
+      const match = this.#prContentMatch(candidate, pr, expected.digest);
+      if (match.kind === "expected" || match.kind === "reviewed") {
+        await this.#evaluateReviewTier(task, candidate, destination);
+        return;
+      }
     }
     if (
       await this.#reconcilePublish(
+        task,
         candidate,
         destination,
         pr,
@@ -1732,6 +1761,7 @@ export class TaskPublisher {
             base: state.baseMainCommit,
             journalAttempt: state.journalAttempt,
             checkVersion: state.checkDigest,
+            prContentDigest: pr.contentDigest,
             ...(patchId && { patchId }),
           });
         return {
@@ -1748,6 +1778,7 @@ export class TaskPublisher {
   }
 
   async #reconcilePublish(
+    task: Task,
     state: Candidate,
     destination: PublishDestination,
     pr: PublishPullRequest | null,
@@ -1769,6 +1800,33 @@ export class TaskPublisher {
         content: pr.contentDigest,
       },
     );
+    if (
+      creating &&
+      currentBase &&
+      pr.head === head &&
+      remoteHead === head &&
+      pr.contentDigest &&
+      !op.intended()
+    ) {
+      const expected = await this.#prText(task, state);
+      const create = this.#operation(state, destination, "create-pr", {
+        content: expected.digest,
+      });
+      if (create.intended()) {
+        await this.#reassessObservedPr(
+          state,
+          pr,
+          expected.digest,
+          undefined,
+          (audit) =>
+            create.result(
+              { number: pr.number, state: pr.state, remoteHead },
+              audit,
+            ),
+        );
+        return true;
+      }
+    }
     if (pr.head !== head || !pr.contentDigest || !op.intended()) {
       if (creating) this.#hold(state, "publish-not-ready");
       return creating;
@@ -1845,36 +1903,128 @@ export class TaskPublisher {
     throw new PublishError("publish-merge-pending");
   }
 
-  #sameHeadPrEdit(state: Candidate, pr: PublishPullRequest) {
-    return (
-      pr.head === state.candidateCommit &&
-      this.#o.store.workflowRead(
-        (db) =>
-          !!db
-            .query(
-              `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.merge-precheck'
-          AND json_extract(data, '$.reason') = 'pr-content-changed'
-          AND json_extract(data, '$.remoteHead') = ?
-          AND json_extract(data, '$.number') = ? LIMIT 1`,
-            )
-            .get(state.taskId, pr.head, pr.number),
+  #prContentMatch(
+    state: Candidate,
+    pr: PublishPullRequest,
+    expected: string,
+  ): PrContentMatch {
+    const { contentDigest, head, number } = pr;
+    if (!contentDigest) throw new PublishError("publish-pr-failed");
+    return this.#o.store.workflowRead((db) => {
+      const reviewed = reviewedObservedPrText(db, state, pr, contentDigest);
+      if (contentDigest === expected) {
+        return reviewed?.current
+          ? { kind: "reviewed", text: reviewed }
+          : { kind: "expected" };
+      }
+      const published = lastPublishedPrContent(db, state.taskId, number, head);
+      if (contentDigest === published?.digest)
+        return { kind: "host-published" };
+      if (reviewed)
+        return {
+          kind: reviewed.current ? "reviewed" : "prior-review",
+          text: reviewed,
+        };
+      // When the host has just advanced the PR head, GitHub still serves the
+      // old body until the first update for the new candidate.
+      if (
+        !published &&
+        (contentDigest === previousReadyPrDigest(db, state.taskId, pr) ||
+          contentDigest ===
+            lastPublishedPrContent(db, state.taskId, number, null)?.digest)
       )
-    );
+        return { kind: "host-published" };
+      return { kind: "operator-edit" };
+    });
   }
 
-  #lastPublishedPrContent(state: Candidate, pr: PublishPullRequest) {
-    return this.#o.store.workflowRead(
-      (db) =>
-        db
-          .query<{ digest: string }>(
-            `SELECT json_extract(data, '$.content') AS digest FROM events
-          WHERE subject_id = ? AND kind = 'task.publish-result'
-          AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
-          AND json_extract(data, '$.head') = ?
-          AND json_extract(data, '$.number') = ? ORDER BY rowid DESC LIMIT 1`,
-          )
-          .get(state.taskId, pr.head, pr.number)?.digest,
+  async #screenObservedPr(pr: PublishPullRequest): Promise<ObservedPrText> {
+    const { title, body } = pr;
+    if (title === undefined || body === undefined)
+      throw new PublishError("publish-pr-failed");
+    await screen(
+      this.#scan,
+      title,
+      body,
+      stripVTControlCharacters(title.replace(/\p{Cf}/gu, "")),
+      stripVTControlCharacters(body.replace(/\p{Cf}/gu, "")),
     );
+    if (
+      title.length > TASK_PR_BODY_LIMIT ||
+      body.length > TASK_PR_BODY_LIMIT ||
+      title.includes("\0") ||
+      body.includes("\0") ||
+      pullRequestContentDigest(title, body) !== pr.contentDigest
+    )
+      throw new PublishError("publish-pr-failed");
+    return { title, body, digest: pr.contentDigest };
+  }
+
+  #recordPrReassessment(
+    db: Connection,
+    audit: WorkflowAudit,
+    state: Candidate,
+    pr: PublishPullRequest,
+    reason: string,
+    changed: "prContent" | "prDescription",
+    evidence: Record<string, unknown>,
+    observed?: ObservedPrText,
+  ) {
+    if (observed)
+      audit.append("task.pr-content-observed", "task", state.taskId, {
+        number: pr.number,
+        head: pr.head,
+        ...observed,
+      });
+    audit.append("task.merge-precheck", "task", state.taskId, {
+      revision: state.revision,
+      number: pr.number,
+      remoteHead: pr.head,
+      matched: false,
+      reason,
+      ...evidence,
+    });
+    audit.append("task.approval-invalidated", "task", state.taskId, {
+      changed: [changed],
+      tuple: v2MergeTuple(
+        state,
+        this.#o.store.v2ReviewRulesVersion(state.goalId),
+      ),
+    });
+    return transitionV2Task(db, audit, state.taskId, state.revision, {
+      stage: "ai-review",
+      prNumber: pr.number,
+      journalAttempt: state.journalAttempt + 1,
+      reason,
+    });
+  }
+
+  async #reassessObservedPr(
+    state: Candidate,
+    pr: PublishPullRequest,
+    expected: string,
+    evidence?: Record<string, unknown>,
+    record?: (audit: WorkflowAudit) => void,
+  ) {
+    const observed = await this.#screenObservedPr(pr);
+    const changed = this.#write(state, (audit, db) => {
+      record?.(audit);
+      return this.#recordPrReassessment(
+        db,
+        audit,
+        state,
+        pr,
+        "pr-content-changed",
+        "prContent",
+        {
+          expectedPrContentDigest: expected,
+          observedPrContentDigest: observed.digest,
+          ...evidence,
+        },
+        observed,
+      );
+    });
+    if (changed) this.#o.wakeConductor?.();
   }
 
   async #mergeQueue(
@@ -1939,8 +2089,32 @@ export class TaskPublisher {
         });
       });
     }
+    const expected = await this.#prText(task, state);
+    const initialMatch = this.#prContentMatch(state, pr, expected.digest);
     if (
-      !authorization ||
+      initialMatch.kind === "operator-edit" ||
+      initialMatch.kind === "prior-review"
+    ) {
+      const { digest: reviewed, humanApproved } = await reviewedPrDescription(
+        store,
+        this.#o.directory,
+        state,
+        approval,
+      );
+      await this.#reassessObservedPr(state, pr, expected.digest, {
+        approvalId: approval.id,
+        ...(authorization && {
+          authorizationId: authorization.id,
+          trigger: authorization.trigger,
+        }),
+        prDescriptionEvidence: prDescriptionEvidence(reviewed, humanApproved),
+        expectedPrDescriptionDigest: expected.descriptionDigest,
+        reviewedPrDescriptionDigest: reviewed ?? null,
+      });
+      return;
+    }
+    if (!authorization) return;
+    if (
       store.workflowRead((db) =>
         v2RejectedMergeMethod(db, state.taskId, authorization.id),
       )
@@ -2030,13 +2204,11 @@ export class TaskPublisher {
       });
       return;
     }
-    const expected = await this.#prText(task, state);
-    const reviewed = await reviewedPrDescription(
-      store,
-      this.#o.directory,
-      state,
-      approval,
-    );
+    const {
+      digest: reviewed,
+      humanApproved,
+      reviewedObservedContent,
+    } = await reviewedPrDescription(store, this.#o.directory, state, approval);
     // Read the text again after preparing the local evidence and checking GitHub's
     // enforcement. The merge API can only enforce the head on its side.
     const observed = await provider.readPullRequest(
@@ -2059,26 +2231,38 @@ export class TaskPublisher {
       return;
     }
     pr = observed;
+    const match = this.#prContentMatch(state, pr, expected.digest);
+    const observedText =
+      match.kind === "operator-edit" || match.kind === "prior-review"
+        ? await this.#screenObservedPr(pr)
+        : undefined;
+    // A pass on the observed text attests only to that text. If the PR was
+    // restored, restart review with the host preview instead of the old edit.
+    const restoredHostText =
+      reviewedObservedContent &&
+      (match.kind === "expected" || match.kind === "host-published");
     const descriptionUnreviewed =
-      reviewed !== undefined && reviewed !== expected.descriptionDigest;
-    // A new local rendering can differ from the last text the host published.
-    // In that case send it to review. An operator edit takes precedence.
-    const contentChanged =
-      pr.contentDigest !== expected.digest &&
-      (!descriptionUnreviewed ||
-        !pr.contentDigest ||
-        pr.contentDigest !== this.#lastPublishedPrContent(state, pr));
+      match.kind !== "reviewed" &&
+      (restoredHostText ||
+        (reviewed !== undefined && reviewed !== expected.descriptionDigest));
+    const mergeText = match.kind === "reviewed" ? match.text : expected;
+    const squashMessage =
+      method === "squash"
+        ? {
+            // Match GitHub's default squash subject, which appends the PR number.
+            subject: `${mergeText.title} (#${pr.number})`,
+            body: mergeText.body,
+          }
+        : undefined;
     const prEvidence = {
       observedPrContentDigest: pr.contentDigest ?? null,
       expectedPrContentDigest: expected.digest,
       expectedPrDescriptionDigest: expected.descriptionDigest,
       reviewedPrDescriptionDigest: reviewed ?? null,
       prDescriptionEvidence:
-        reviewed === undefined
-          ? "legacy"
-          : reviewed === null
-            ? "unavailable"
-            : "recorded",
+        match.kind === "reviewed"
+          ? "reviewed-content"
+          : prDescriptionEvidence(reviewed, humanApproved),
     };
     let authorized: boolean | "fenced" | "reassess";
     try {
@@ -2104,43 +2288,40 @@ export class TaskPublisher {
         }
         if (v2BaseFenced(db, destination, main, state.taskId)) return "fenced";
         store.assertGoalScheduling(state.goalId);
-        if (contentChanged || descriptionUnreviewed) {
-          const reason = contentChanged
+        if (
+          observedText ||
+          descriptionUnreviewed ||
+          match.kind === "host-published"
+        ) {
+          if (restoredHostText)
+            audit.append("task.pr-content-restored", "task", state.taskId, {
+              number: pr.number,
+              head: pr.head,
+              digest: pr.contentDigest,
+            });
+          const reason = observedText
             ? "pr-content-changed"
-            : "pr-description-unreviewed";
-          const tuple = v2MergeTuple(state, currentVersions.reviewRulesVersion);
-          audit.append("task.merge-precheck", "task", state.taskId, {
-            revision: state.revision,
-            authorizationId: authorization.id,
-            approvalId: approval.id,
-            trigger: authorization.trigger,
-            number: pr.number,
-            remoteHead: pr.head,
-            matched: false,
-            reason,
-            ...prEvidence,
-          });
-          audit.append("task.approval-invalidated", "task", state.taskId, {
-            changed: [contentChanged ? "prContent" : "prDescription"],
-            tuple,
-          });
-          const changed = transitionV2Task(
+            : descriptionUnreviewed
+              ? "pr-description-unreviewed"
+              : "pr-rendering-changed";
+          const changed = this.#recordPrReassessment(
             db,
             audit,
-            state.taskId,
-            state.revision,
+            state,
+            pr,
+            reason,
+            descriptionUnreviewed && !observedText
+              ? "prDescription"
+              : "prContent",
             {
-              ...(contentChanged
-                ? { stage: state.stage, holdReason: reason }
-                : {
-                    stage: "ai-review" as const,
-                    journalAttempt: state.journalAttempt + 1,
-                  }),
-              reason,
+              authorizationId: authorization.id,
+              approvalId: approval.id,
+              trigger: authorization.trigger,
+              ...prEvidence,
             },
+            observedText,
           );
-          if (changed) return "reassess";
-          return false;
+          return changed ? "reassess" : false;
         }
         audit.append("task.merge-precheck", "task", state.taskId, {
           revision: state.revision,
@@ -2163,6 +2344,8 @@ export class TaskPublisher {
           remoteMergeQueue: pr.remoteMergeQueueUnknown ? "unknown" : "absent",
           fenceChecked: true,
           ...prEvidence,
+          prContentMatch: match.kind,
+          squashMessagePinned: squashMessage !== undefined,
           matched: true,
         });
         op.recordObservation(audit, {
@@ -2195,7 +2378,13 @@ export class TaskPublisher {
 
     cycle.sent.add(key);
     try {
-      await provider.mergePullRequest(destination, pr.number, method, pr.head);
+      await provider.mergePullRequest(
+        destination,
+        pr.number,
+        method,
+        pr.head,
+        ...(squashMessage ? ([squashMessage] as const) : []),
+      );
     } catch (error) {
       if (!(error instanceof PublishError)) throw error;
       if (error.code === "publish-merge-method-not-allowed") {
@@ -2451,8 +2640,6 @@ export class TaskPublisher {
       this.#hold(state, "publish-remote-head-changed");
       return;
     }
-    if (pr?.head === head && remoteHead === head && this.#published(state))
-      return;
     const { title, body, digest: content } = await this.#prText(task, state);
     const create = this.#operation(state, destination, "create-pr", {
       content,
@@ -2510,8 +2697,6 @@ export class TaskPublisher {
         number: pr.number,
         content,
       });
-      if (pr.state !== "open" || !provider.updatePullRequest)
-        throw new PublishError("publish-destination-changed");
       // Observe the branch update at GitHub before changing PR metadata.
       pr = await provider.readPullRequest(
         destination,
@@ -2528,11 +2713,18 @@ export class TaskPublisher {
         ))
       )
         return;
-      if (pr.contentDigest !== content) {
-        if (this.#sameHeadPrEdit(state, pr)) {
-          this.#hold(state, "pr-content-changed");
-          return;
-        }
+      const match = this.#prContentMatch(state, pr, content);
+      if (match.kind === "reviewed") {
+        await this.#recordPr(state, pr, true, destination);
+        return;
+      }
+      if (match.kind === "operator-edit" || match.kind === "prior-review") {
+        await this.#reassessObservedPr(state, pr, content);
+        return;
+      }
+      if (match.kind === "host-published") {
+        if (!provider.updatePullRequest)
+          throw new PublishError("publish-destination-changed");
         update.authorize();
         await provider.updatePullRequest(destination, pr.number, title, body);
         pr = await provider.readPullRequest(
@@ -2551,8 +2743,15 @@ export class TaskPublisher {
         ))
       )
         return;
-      if (pr.contentDigest !== content)
-        throw new PublishError("publish-pr-failed");
+      if (pr.contentDigest !== content) {
+        const afterUpdate = this.#prContentMatch(state, pr, content);
+        if (afterUpdate.kind === "host-published")
+          throw new PublishError("publish-pr-failed");
+        if (afterUpdate.kind === "reviewed")
+          await this.#recordPr(state, pr, true, destination);
+        else await this.#reassessObservedPr(state, pr, content);
+        return;
+      }
       const evidence = {
         number: pr.number,
         state: pr.state,
@@ -2573,9 +2772,20 @@ export class TaskPublisher {
       ))
     )
       return;
-    if (pr.contentDigest !== content)
-      throw new PublishError("publish-pr-failed");
     const { number } = pr;
+    if (pr.contentDigest !== content) {
+      await this.#reassessObservedPr(
+        state,
+        pr,
+        content,
+        undefined,
+        state.prNumber === null
+          ? (audit) =>
+              create.result({ number, state: "open", remoteHead: head }, audit)
+          : undefined,
+      );
+      return;
+    }
     await this.#recordPr(
       state,
       pr,

@@ -1,5 +1,5 @@
 import {
-  cleanCriterionEvidence,
+  assessReviewCriteria,
   criterionRevisionNotes,
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ANSWER_LIMIT_BYTES,
@@ -7,6 +7,10 @@ import {
   validReviewCriteria,
   type AssessedCriterion,
 } from "./local-orchestrator/review-criteria.ts";
+import {
+  visibleCommitMessageLine,
+  isCommitMessageTrailer,
+} from "./commit-convention.ts";
 import type { CapturedQuestion } from "./local-orchestrator/executor-question.ts";
 import { containsCredentialToken } from "./outbound-screen.ts";
 import { stripVTControlCharacters } from "node:util";
@@ -320,7 +324,9 @@ export function workerCommitCandidateMessage(
   const [subject = "", ...body] = workerMessageLines(proposal);
   if (rules && !validCommitSubject(subject.trimEnd(), rules)) return undefined;
   const forgedSubject =
-    !rules && (/^Agent-Bootstrap-/i.test(subject) || MARKER_LIKE.test(subject));
+    !rules &&
+    (isCommitMessageTrailer(subject) ||
+      MARKER_LIKE.test(visibleCommitMessageLine(subject)));
   const lines = [
     ...(forgedSubject
       ? []
@@ -329,14 +335,11 @@ export function workerCommitCandidateMessage(
             ? subject.trimEnd()
             : [...subject].slice(0, commitSubjectLimit).join(""),
         ]),
-    ...body.filter((line) => {
-      const visible = line.replace(/\p{Cf}/gu, "").trimStart();
-      return (
-        !/^(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
-          visible,
-        ) && !MARKER_LIKE.test(line)
-      );
-    }),
+    ...body.filter(
+      (line) =>
+        !isCommitMessageTrailer(line) &&
+        !MARKER_LIKE.test(visibleCommitMessageLine(line)),
+    ),
   ];
   const text = lines.join("\n").trimEnd();
   const from = Buffer.byteLength(text);
@@ -818,18 +821,13 @@ function reviewResult(
   review: Review;
   notes?: string;
   criteria?: AssessedCriterion[];
+  criterionEvidence?: string[];
 } {
   if (run.outcome !== "ok") return { review: "concern" };
   const bytes = run.response;
   if (!bytes?.length) return { review: "concern", notes: MISSING_ANSWER_NOTE };
   const invalid = { review: "concern", notes: INVALID_ANSWER_NOTE } as const;
-  if (
-    bytes.length >
-    (assignedCriterionIds
-      ? REVIEW_ANSWER_LIMIT_BYTES
-      : LEGACY_REVIEW_ANSWER_LIMIT_BYTES)
-  )
-    return invalid;
+  if (bytes.length > REVIEW_ANSWER_LIMIT_BYTES) return invalid;
   try {
     const result: unknown = JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(bytes),
@@ -851,21 +849,20 @@ function reviewResult(
     )
       return invalid;
     if (
-      criteria !== undefined &&
-      (!validReviewCriteria(criteria) ||
-        (!assignedCriterionIds && criteria.length))
+      !assignedCriterionIds &&
+      (criteria === undefined
+        ? bytes.length
+        : Buffer.byteLength(JSON.stringify({ review, notes }))) >
+        LEGACY_REVIEW_ANSWER_LIMIT_BYTES
     )
       return invalid;
+    const answer = { review, ...(notes?.trim() && { notes }) } as const;
+    if (!assignedCriterionIds || criteria === undefined) return answer;
+    if (!validReviewCriteria(criteria)) return invalid;
     return {
-      review,
-      ...(notes?.trim() && { notes }),
-      ...(criteria &&
-        assignedCriterionIds && {
-          criteria: criteria.map((item) => ({
-            ...item,
-            assigned: assignedCriterionIds.includes(item.id),
-          })),
-        }),
+      ...answer,
+      criteria: assessReviewCriteria(criteria, assignedCriterionIds),
+      criterionEvidence: criteria.map(({ evidence }) => evidence),
     };
   } catch {
     return invalid;
@@ -2571,7 +2568,7 @@ export class ReviewedIntegration {
         : this.#plan.reviewerOutput
           ? this.#plan.reviewerOutput(reviewer.response)
           : reviewer.response;
-    const answer = omitted
+    const answer: ReturnType<typeof reviewResult> = omitted
       ? {
           review: "concern" as const,
           notes: `Review evidence omitted ${omitted} changed paths.`,
@@ -2590,11 +2587,7 @@ export class ReviewedIntegration {
             },
             assignedCriterionIds,
           );
-    const suppliedCriteria = answer.criteria ?? [];
-    const criteria = suppliedCriteria.map((item) => ({
-      ...item,
-      evidence: cleanCriterionEvidence(item.evidence),
-    }));
+    const criteria = answer.criteria ?? [];
     const assessment = criteria.length ? JSON.stringify(criteria) : undefined;
     const unmet =
       answer.review === "pass"
@@ -2608,25 +2601,25 @@ export class ReviewedIntegration {
       : answer.notes;
     const scan = this.#plan.scanCandidate;
     const sources = [
-      ...suppliedCriteria.map(({ evidence }) => evidence),
+      ...(answer.criterionEvidence ?? []),
       ...criteria.map(({ evidence }) => evidence),
       ...(assessment === undefined ? [] : [assessment]),
-      ...(notes !== undefined &&
-      (assignedCriterionIds || (review === "revise" && scan))
-        ? [notes]
-        : []),
+      ...(notes === undefined ? [] : [notes]),
       ...(unmet.length && answer.notes ? [answer.notes] : []),
-    ];
+    ].flatMap((source) => {
+      const visible = source.replace(/\p{Cf}/gu, "");
+      return [
+        ...new Set([
+          source,
+          stripVTControlCharacters(source),
+          visible,
+          stripVTControlCharacters(visible),
+        ]),
+      ];
+    });
     if (sources.length) {
       try {
-        if (
-          assignedCriterionIds &&
-          sources.some(
-            (source) =>
-              containsCredentialToken(stripVTControlCharacters(source)) ||
-              containsCredentialToken(source),
-          )
-        )
+        if (sources.some(containsCredentialToken))
           throw new ClaudeRunError("credential-leak");
         await builtInCredentialScanner(...sources);
         if (scan && scan !== builtInCredentialScanner) await scan(...sources);

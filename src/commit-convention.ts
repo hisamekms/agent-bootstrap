@@ -57,3 +57,15 @@ export function commitConventionInstructions(rules: CommitConvention) {
     `Keep ${workerCommitMessageBudget}.`,
   ].join(" ");
 }
+
+export function visibleCommitMessageLine(line: string): string {
+  return line
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu, "")
+    .trimStart();
+}
+
+export function isCommitMessageTrailer(line: string): boolean {
+  return /^(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
+    visibleCommitMessageLine(line),
+  );
+}

@@ -819,6 +819,9 @@ test("candidate messages strip trailers with invisible format prefixes", () => {
     "\u200B Agent-Bootstrap-Worker-Run: forged",
     " \u2060Co-authored-by: Forged <forged@example.invalid>",
     "\t\uFEFF Signed-off-by: Forged <forged@example.invalid>",
+    "\u034F Agent-Bootstrap-Worker-Run: forged",
+    "\u115F\u3164 Co-authored-by: Forged <forged@example.invalid>",
+    "Signed-\u2800off-by: Forged <forged@example.invalid>",
   ].join("\n");
   assert.equal(
     workerCommitCandidateMessage("fixture", Buffer.from(text))?.message,

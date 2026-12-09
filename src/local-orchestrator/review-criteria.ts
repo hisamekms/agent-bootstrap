@@ -1,4 +1,11 @@
 import { terminalControlPattern } from "./display-text.ts";
+import {
+  arrayField,
+  enumField,
+  objectField,
+  stringField,
+  toTransportSchema,
+} from "./policy-answer-schema.ts";
 
 export const REVIEW_ANSWER_LIMIT_BYTES = 16 * 1024;
 export const LEGACY_REVIEW_ANSWER_LIMIT_BYTES = 4096;
@@ -18,39 +25,60 @@ type Criterion = {
 };
 export type AssessedCriterion = Criterion & { assigned: boolean };
 
-export const reviewCriteriaSchema = {
-  type: "array",
-  maxItems: criterionLimit,
-  items: {
-    type: "object",
-    properties: {
-      id: {
-        type: "string",
-        pattern: criterionIdPattern.source,
-        maxLength: criterionIdLimit,
-      },
-      outcome: { type: "string", enum: outcomes },
-      evidence: { type: "string", maxLength: evidenceLimit },
+const reviewCriteriaSchema = arrayField(
+  objectField({
+    id: {
+      ...stringField(criterionIdLimit, criterionIdPattern.source),
+      description: `Use the Goal criterion ID, for example criterion-2 or criterion-2-1. Maximum: ${criterionIdLimit} characters.`,
     },
-    required: ["id", "outcome", "evidence"],
-    additionalProperties: false,
-  },
-} as const;
+    outcome: enumField(...outcomes),
+    evidence: {
+      type: "string",
+      minLength: 0,
+      maxLength: evidenceLimit,
+      pattern: "",
+      description: `Short evidence, at most ${evidenceLimit} UTF-8 bytes (about 100 Japanese characters).`,
+    },
+  }),
+  criterionLimit,
+);
+
+export const reviewCriteriaTransportSchema = toTransportSchema(
+  objectField({ criteria: reviewCriteriaSchema }),
+).properties.criteria!;
+
+function normalizeCriterionId(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/[\u2010-\u2015\u2212\uFE63\uFF0D]/gu, "-")
+    .toLowerCase();
+}
 
 export function assignedReviewCriteria(
   criteria: readonly { id: string }[],
   acceptance: readonly string[],
 ): string[] {
-  const text = acceptance.join("\n").replace(/\p{Cf}/gu, "");
+  const text = normalizeCriterionId(
+    acceptance.join("\n").replace(/\p{Cf}/gu, ""),
+  );
   return criteria
     .map(({ id }) => id)
     .filter(
       (id) =>
         criterionIdPattern.test(id) &&
-        new RegExp(`(?<![\\p{L}\\p{N}_-])${id}(?![0-9]|-[0-9])`, "u").test(
-          text,
-        ),
+        new RegExp(
+          `(?<![\\p{L}\\p{N}_-])${normalizeCriterionId(id)}(?![0-9]|-[0-9])`,
+          "u",
+        ).test(text),
     );
+}
+
+function validReviewCriterionId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    id.length <= criterionIdLimit &&
+    criterionIdPattern.test(id)
+  );
 }
 
 export function validReviewCriterionIds(value: unknown): value is string[] {
@@ -58,12 +86,7 @@ export function validReviewCriterionIds(value: unknown): value is string[] {
     Array.isArray(value) &&
     value.length <= criterionLimit &&
     new Set(value).size === value.length &&
-    value.every(
-      (id) =>
-        typeof id === "string" &&
-        id.length <= criterionIdLimit &&
-        criterionIdPattern.test(id),
-    )
+    value.every(validReviewCriterionId)
   );
 }
 
@@ -77,16 +100,42 @@ export function validReviewCriteria(value: unknown): value is Criterion[] {
         typeof item === "object" &&
         !Array.isArray(item) &&
         Object.keys(item).length === 3 &&
+        Object.hasOwn(item, "id") &&
+        Object.hasOwn(item, "outcome") &&
+        Object.hasOwn(item, "evidence") &&
+        typeof item.id === "string" &&
+        validReviewCriterionId(normalizeCriterionId(item.id)) &&
         outcomes.includes(item.outcome) &&
         typeof item.evidence === "string" &&
-        item.evidence.isWellFormed() &&
-        Buffer.byteLength(item.evidence) <= evidenceLimit,
-    ) &&
-    validReviewCriterionIds(value.map(({ id }) => id))
+        item.evidence.isWellFormed(),
+    )
   );
 }
 
-export function cleanCriterionEvidence(evidence: string): string {
+export function assessReviewCriteria(
+  criteria: readonly Criterion[],
+  assignedIds: readonly string[],
+): AssessedCriterion[] {
+  const assigned = new Map(
+    assignedIds.map((id) => [normalizeCriterionId(id), id]),
+  );
+  const assessments = new Map<string, AssessedCriterion>();
+  for (const { id, outcome, evidence } of criteria) {
+    const normalized = normalizeCriterionId(id);
+    const previous = assessments.get(normalized);
+    if (!previous || (outcome === "unmet" && previous.outcome !== "unmet")) {
+      assessments.set(normalized, {
+        id: assigned.get(normalized) ?? normalized,
+        outcome,
+        evidence: utf8Prefix(cleanCriterionEvidence(evidence), evidenceLimit),
+        assigned: assigned.has(normalized),
+      });
+    }
+  }
+  return [...assessments.values()];
+}
+
+function cleanCriterionEvidence(evidence: string): string {
   return evidence
     .replace(terminalControlPattern(), (character) =>
       /[\t\r\n\v\f\u0085\p{Zl}\p{Zp}]/u.test(character) ? " " : "",

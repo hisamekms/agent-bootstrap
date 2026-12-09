@@ -955,6 +955,7 @@ use a separate counter.
 
 v2 では、Task の受け入れ条件に `criterion-2: …` のように書かれた ID を、
 AI レビューに渡した Goal ノートの条件 ID と照合して、その Task の担当条件を決めます。
+照合では英字の大小や全角・半角、ハイフンの表記ゆれを吸収し、Goal ノートの ID を記録します。
 Reviewer が `pass` を返しても、担当条件を一つでも `unmet` と評価していれば、
 ホストは判定を `revise` に変え、条件 ID と根拠をフィードバックの先頭に付けて
 Executor に差し戻します。Workplace の Task 詳細の「記録」には差し戻しの理由が表示されます。
@@ -1074,14 +1075,15 @@ Check が通ると、ホストは資格情報を検査済みのタイトルと�
 `/review/pr.json` にまとめます。タイトルと本文全体の `prContentDigest` と、
 タイトルと公開用の説明欄の `prDescriptionDigest` を、Reviewer に渡す前に
 統合ジャーナルの `review.authorized` に記録します。レビュー結果の
-`review.submitted` にも同じ値が残ります。新しい変更候補やリベース後の
-候補を公開する際は、既存の PR のタイトルと本文を再生成することがあります。
+`review.submitted` にも同じ値が残ります。
 
 PR の説明に必要な記述があるかは、Reviewer が `/review/pr.json` の公開用本文で確認します。
 担当する Goal 条件の記述が不足していて `unmet` と報告された場合は、ホストが
 通常の修正フローに戻します。条件ごとの ID、判定、担当の有無、資格情報を検査済みの
-短い根拠は、統合ジャーナルの `review.submitted.criteriaDigest` が指す
-同じディレクトリの `note-<digest>` に記録します。Goal ノートに存在しない形式上有効な
+根拠は UTF-8 で 300 バイトまで（日本語で約 100 文字）を採用し、統合ジャーナルの
+`review.submitted.criteriaDigest` が指す
+同じディレクトリの `note-<digest>` に記録します。同じ ID が複数あれば最初の評価を採用し、
+`unmet` があればその評価を優先します。Goal ノートに存在しない形式上有効な
 ID も担当外の所見として記録します。ホストが判定を変えた場合は、同じイベントに
 `override: "criterion-unmet"` と該当する `unmetCriterionIds` が残ります。
 
@@ -1108,17 +1110,26 @@ request changes from the review stage, use
 AI Reviewer の確認した `prDescriptionDigest` と一致しなければ、
 `pr-description-unreviewed` を記録し、新しいレビュー試行に戻します。
 承認を引き継ぐ場合は、承認の根拠となったレビューを参照します。
-旧形式のレビューにダイジェストがない場合は、マージ前の監査に
-`prDescriptionEvidence: "legacy"` を記録します。
+旧形式のパスにダイジェストがない場合は `prDescriptionEvidence: "legacy"`、
+AI のパスなしで人間が公開済みの PR を承認した場合は
+`prDescriptionEvidence: "human-approved"` をマージ前の監査に記録します。
 
-同じ候補コミットのまま GitHub でタイトルや本文が編集された場合は、
-`pr-content-changed` を記録します。監査には GitHub 上の値とホストが
-計算した値の両方が残ります。ホストは承認を取り消して Task を保留し、
-同じコミットの PR に残っている編集を保持します。ホストが公開した内容に
-戻した場合は、Task を再開して改めてレビューと承認を進めてください。
-編集後のテキストを指定して人間が承認する操作は未対応です。
-GitHub のマージ API が照合できるのは head のため、最終取得からマージまでの
-間に入った同一 head の編集には、マージ側での照合はかかりません。
+同じ候補コミットのまま GitHub でタイトルや本文が編集された場合、ホストは
+認証情報が含まれていないことを確認し、観測したテキストとダイジェストを
+`task.pr-content-observed` に保存します。承認を取り消し、
+`pr-content-changed` を記録して、新しい AI レビュー試行に戻します。
+Reviewer は `/review/pr.json` で GitHub 上のテキストを確認します。
+パスしたテキストが GitHub に残っていれば、その内容を保持して承認・マージを
+進めます。ホストが公開したテキストに戻った場合は、ホストの公開用テキストでレビューをやり直します。
+認証情報が検出された場合は `publish-screen-blocked` で保留し、テキストを
+保存しません。編集が繰り返された場合は作業履歴の試行上限を適用します。
+
+GitHub のテキストがホストの前回公開時のままなら、ホスト側のレンダリング変更
+として扱います。公開内容を更新し、必要に応じて AI レビューをやり直します。
+リベースなどで候補コミットが変わった場合、ホストは新しい候補から PR の
+テキストを作り直します。squash マージでは、照合したタイトルと本文をコミットの
+件名と本文に指定します。マージ直前に GitHub 上で PR が編集されても、ホストが
+照合したテキストをコミットに使います。
 
 If main moves, the host rebases the candidate and repeats Check. For a
 human-approved Task, it also repeats AI review and can carry the human

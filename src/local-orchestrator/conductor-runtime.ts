@@ -818,6 +818,9 @@ export class Conductor {
       (state.stage === "check" || state.stage === "ai-review") &&
       [
         "operator-resume",
+        "pr-content-changed",
+        "pr-description-unreviewed",
+        "pr-rendering-changed",
         "check-binding-changed",
         "recovery-resumed",
         "host-recovery-resumed",
@@ -2922,6 +2925,9 @@ export class Conductor {
         (_db, audit) =>
           audit.append("task.ai-review-passed", "task", task.id, {
             run: result.run,
+            ...(result.prContentDigest && {
+              prContentDigest: result.prContentDigest,
+            }),
             ...(result.prDescriptionDigest && {
               prDescriptionDigest: result.prDescriptionDigest,
             }),

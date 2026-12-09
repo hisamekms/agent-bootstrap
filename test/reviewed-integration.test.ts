@@ -842,7 +842,7 @@ test("assignment matches known criterion IDs with explicit boundaries", () => {
       "criterion-12: add docs",
       "Refer to (criterion-2-3).",
       "xcriterion-1 _criterion-1 -criterion-1 ０criterion-1 語criterion-1",
-      "criterion-1-2 criterion-123 criterion-9",
+      "criterion-1-2 criterion-123 criterion-9 criterion-1‐４",
     ]),
     ["criterion-12", "criterion-2-3"],
   );
@@ -850,6 +850,8 @@ test("assignment matches known criterion IDs with explicit boundaries", () => {
     "criterion-1を満たす",
     "criterion-1:",
     "(criterion-1)",
+    "（ＣＲＩＴＥＲＩＯＮ−１）",
+    "(Criterion—1)",
     "cri\u200Bterion-1の説明",
   ])
     assert.deepEqual(assignedReviewCriteria(criteria, [line]), ["criterion-1"]);
@@ -872,8 +874,6 @@ const unmetCriterion = {
 };
 
 for (const [name, criteria] of [
-  ["overlong evidence", [{ ...unmetCriterion, evidence: "界".repeat(101) }]],
-  ["duplicate IDs", [unmetCriterion, unmetCriterion]],
   ["bad outcome", [{ ...unmetCriterion, outcome: "maybe" }]],
   ["malformed ID", [{ ...unmetCriterion, id: "criterion-1 " }]],
   [
@@ -908,6 +908,93 @@ for (const [name, criteria] of [
   });
 }
 
+test("criteria are clipped on a UTF-8 boundary and a duplicate unmet wins", async (t) => {
+  const { plan, git, host, journal } = await fixture(t);
+  const evidence = "証".repeat(99) + "𠮷続";
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    reviewerGoalContext: async () => ({
+      files: [],
+      assignedCriterionIds: ["criterion-1", "criterion-2"],
+    }),
+    reviewerOutput: () =>
+      Buffer.from(
+        JSON.stringify({
+          review: "pass",
+          criteria: [
+            { id: "criterion-2", outcome: "met", evidence },
+            { id: "Criterion—2", outcome: "unclear", evidence: "duplicate" },
+            { id: "criterion-1", outcome: "met", evidence: "duplicate" },
+            { id: "ＣＲＩＴＥＲＩＯＮ−１", outcome: "unmet", evidence },
+            {
+              id: "criterion-1",
+              outcome: "unmet",
+              evidence: "later duplicate",
+            },
+          ],
+        }),
+      ),
+  });
+  await flow.prepareCandidate();
+  assert.equal((await flow.reviewCandidate()).review, "revise");
+  const submitted = (await journal.read()).at(-1);
+  assert.equal(submitted?.kind, "review.submitted");
+  assert.ok(submitted.criteriaDigest);
+  const recorded = JSON.parse(
+    Buffer.from(await journal.readNote(submitted.criteriaDigest)).toString(),
+  );
+  assert.deepEqual(recorded, [
+    {
+      id: "criterion-2",
+      outcome: "met",
+      evidence: "証".repeat(99),
+      assigned: true,
+    },
+    {
+      id: "criterion-1",
+      outcome: "unmet",
+      evidence: "証".repeat(99),
+      assigned: true,
+    },
+  ]);
+});
+
+test("v1 keeps the verdict and ignores even malformed criteria", async (t) => {
+  const { plan, git, host, journal } = await fixture(t);
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    reviewerOutput: () =>
+      Buffer.from(
+        JSON.stringify({
+          review: "pass",
+          criteria: [unmetCriterion, { invalid: "界".repeat(1500) }],
+        }),
+      ),
+  });
+  await flow.prepareCandidate();
+  assert.equal((await flow.reviewCandidate()).review, "pass");
+  const submitted = (await journal.read()).at(-1);
+  assert.equal(submitted?.kind, "review.submitted");
+  assert.equal(submitted.criteriaDigest, undefined);
+});
+
+test("legacy revise rejects a zero-width-split token in notes", async (t) => {
+  const { plan, git, host, journal } = await fixture(t);
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    reviewerOutput: () =>
+      Buffer.from(
+        JSON.stringify({
+          review: "revise",
+          notes: ["gh", "p_", "abcdefghij".repeat(4)].join("\u200B"),
+        }),
+      ),
+  });
+  await flow.prepareCandidate();
+  await assert.rejects(flow.reviewCandidate(), { code: "credential-leak" });
+  assert.equal((await journal.read()).at(-1)?.kind, "review.authorized");
+});
+
 for (const scenario of [
   "unassigned",
   "unclear",
@@ -917,6 +1004,7 @@ for (const scenario of [
   "credential",
   "github-token",
   "credential-in-notes",
+  "invisible-credential-in-notes",
 ] as const) {
   test(`v2 criterion assessment handles ${scenario} evidence`, async (t) => {
     const { plan, git, host, journal } = await fixture(t);
@@ -945,7 +1033,9 @@ for (const scenario of [
         ? "続".repeat(600)
         : scenario === "credential-in-notes"
           ? ["gh", "p_", "abcdefghij".repeat(4)].join("\x1b[31m")
-          : undefined;
+          : scenario === "invisible-credential-in-notes"
+            ? ["gh", "p_", "abcdefghij".repeat(4)].join("\u200B")
+            : undefined;
     const json = JSON.stringify({ review: reply, notes, criteria });
     const flow = new ReviewedIntegration(git, host, journal, {
       ...plan,
@@ -965,7 +1055,8 @@ for (const scenario of [
     if (
       scenario === "credential" ||
       scenario === "github-token" ||
-      scenario === "credential-in-notes"
+      scenario === "credential-in-notes" ||
+      scenario === "invisible-credential-in-notes"
     ) {
       await assert.rejects(flow.reviewCandidate(), { code: "credential-leak" });
       assert.equal((await journal.read()).at(-1)?.kind, "review.authorized");

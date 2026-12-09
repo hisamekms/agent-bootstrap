@@ -476,7 +476,10 @@ test("GitHub adapter uses explicit repo and refs, strips token variables and fee
     autoMerge: "squash",
   });
 
-  await provider.mergePullRequest(destination, 5, "squash", head);
+  await provider.mergePullRequest(destination, 5, "squash", head, {
+    subject: "--literal title",
+    body: "fixture body\nwith a second line",
+  });
   await provider.closePullRequest(destination, 5);
   assert.deepEqual(commands.at(-2)?.[1], [
     "pr",
@@ -487,6 +490,10 @@ test("GitHub adapter uses explicit repo and refs, strips token variables and fee
     "--squash",
     "--match-head-commit",
     head,
+    "--subject",
+    "--literal title",
+    "--body",
+    "fixture body\nwith a second line",
   ]);
   assert.deepEqual(commands.at(-1)?.[1], [
     "pr",

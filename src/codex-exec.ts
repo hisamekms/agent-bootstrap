@@ -1,6 +1,6 @@
 import {
   REVIEW_ANSWER_LIMIT_BYTES,
-  reviewCriteriaSchema,
+  reviewCriteriaTransportSchema,
 } from "./local-orchestrator/review-criteria.ts";
 import { createHash } from "node:crypto";
 import { OPERATOR_INSTRUCTION_MAX_BYTES } from "./operator-instruction.ts";
@@ -75,7 +75,7 @@ export const CODEX_REVIEW_SCHEMA = JSON.stringify({
   properties: {
     review: { type: "string", enum: ["pass", "revise"] },
     notes: { type: "string" },
-    criteria: reviewCriteriaSchema,
+    criteria: reviewCriteriaTransportSchema,
   },
   required: ["review", "notes", "criteria"],
   additionalProperties: false,

@@ -1,3 +1,4 @@
+import { reviewedObservedPrText } from "./observed-pr.ts";
 import { join } from "node:path";
 import {
   IntegrationJournal,
@@ -17,7 +18,11 @@ export async function reviewedPrDescription(
   directory: string,
   state: V2Task,
   approval: Approval,
-): Promise<string | null | undefined> {
+): Promise<{
+  digest: string | null | undefined;
+  humanApproved?: true;
+  reviewedObservedContent?: boolean;
+}> {
   const run = approval.data.aiReviewRunId ?? null;
   const carriedReview = approval.kind === "rule" && !!approval.data.carriedFrom;
   const pass = store.workflowRead((db) =>
@@ -28,12 +33,14 @@ export async function reviewedPrDescription(
         base: string;
         attempt: number;
         descriptionDigest: string | null;
+        prContentDigest: string | null;
       }>(
         `SELECT json_extract(data, '$.run') AS run,
           json_extract(data, '$.head') AS head,
           json_extract(data, '$.base') AS base,
           json_extract(data, '$.journalAttempt') AS attempt,
-          json_extract(data, '$.prDescriptionDigest') AS descriptionDigest
+          json_extract(data, '$.prDescriptionDigest') AS descriptionDigest,
+          json_extract(data, '$.prContentDigest') AS prContentDigest
         FROM events WHERE subject_id = ?1 AND kind = 'task.ai-review-passed'
           AND (?2 IS NULL OR json_extract(data, '$.run') = ?2)
           AND (?3 OR (json_extract(data, '$.head') = ?4
@@ -50,8 +57,27 @@ export async function reviewedPrDescription(
         state.journalAttempt,
       ),
   );
-  if (!pass && run) return null;
-  if (pass?.descriptionDigest != null) return pass.descriptionDigest;
+  if (!pass && run)
+    return approval.kind === "human"
+      ? { digest: undefined, humanApproved: true }
+      : { digest: null };
+  if (pass?.descriptionDigest != null) {
+    const { prContentDigest } = pass;
+    const number = state.prNumber;
+    const reviewedObservedContent =
+      prContentDigest !== null &&
+      number !== null &&
+      store.workflowRead(
+        (db) =>
+          !!reviewedObservedPrText(
+            db,
+            state,
+            { number, head: pass.head },
+            prContentDigest,
+          ),
+      );
+    return { digest: pass.descriptionDigest, reviewedObservedContent };
+  }
 
   // Older pass events omit the digest even when the journal already has it.
   const journal = new IntegrationJournal(
@@ -71,7 +97,9 @@ export async function reviewedPrDescription(
     );
     const submitted = events[index];
     if (submitted?.kind !== "review.submitted")
-      return events.length ? null : undefined;
+      return !pass && approval.kind === "human"
+        ? { digest: undefined, humanApproved: true }
+        : { digest: events.length ? null : undefined };
     const authorized = events
       .slice(0, index)
       .findLast(({ kind }) => kind === "review.authorized");
@@ -82,12 +110,19 @@ export async function reviewedPrDescription(
       authorized.digest !== submitted.digest ||
       submitted.review !== "pass"
     )
-      return null;
-    if (!matchesAuthorizedPrDigests(authorized, submitted)) return null;
-    return submitted.prDescriptionDigest;
+      return !pass && approval.kind === "human" && submitted.review !== "pass"
+        ? { digest: undefined, humanApproved: true }
+        : { digest: null };
+    if (!matchesAuthorizedPrDigests(authorized, submitted))
+      return { digest: null };
+    return { digest: submitted.prDescriptionDigest };
   } catch (error) {
     // Older stores and fixtures can predate the v2 journal directory.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return {
+        digest: undefined,
+        ...(!pass && approval.kind === "human" && { humanApproved: true }),
+      };
+    return { digest: null };
   }
 }

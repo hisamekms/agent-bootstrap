@@ -5578,10 +5578,11 @@ for (const scenario of [
       const open = provider.openPullRequest;
       provider.openPullRequest = async (destination, title, body) => {
         const result = await open(destination, title, body);
-        remote.controls.pr!.contentDigest = pullRequestContentDigest(
+        Object.assign(remote.controls.pr!, {
           title,
           body,
-        );
+          contentDigest: pullRequestContentDigest(title, body),
+        });
         return result;
       };
       provider.updatePullRequest = async (
@@ -5592,10 +5593,11 @@ for (const scenario of [
       ) => {
         assert.equal(remote.controls.pr?.number, number);
         remote.files.push({ title, body });
-        remote.controls.pr!.contentDigest = pullRequestContentDigest(
+        Object.assign(remote.controls.pr!, {
           title,
           body,
-        );
+          contentDigest: pullRequestContentDigest(title, body),
+        });
       };
       const publisher = new TaskPublisher({
         store,
@@ -5663,6 +5665,36 @@ for (const scenario of [
       );
       assert.equal(stage().prNumber, prNumber);
       assert.equal(remote.calls.filter((step) => step === "open-pr").length, 1);
+      const title = "docs: update guide (edited)";
+      const body = remote.files[1]!.body + "\n\nEdited on GitHub.";
+      const editedDigest = pullRequestContentDigest(title, body);
+      Object.assign(remote.controls.pr!, {
+        title,
+        body,
+        contentDigest: editedDigest,
+      });
+      const mutations = [...remote.mutations];
+      const attempt = stage().journalAttempt;
+      await publisher.tick();
+      assert.partialDeepStrictEqual(stage(), {
+        stage: "ai-review",
+        holdReason: null,
+        journalAttempt: attempt + 1,
+      });
+      await conductor.tick();
+      assert.equal(stage().stage, "human-review", JSON.stringify(stage()));
+      assert.deepEqual(previews[2], {
+        title,
+        body,
+        digest: editedDigest,
+        descriptionDigest: previews[1]!.descriptionDigest,
+        githubEdited: true,
+      });
+      assert.equal(workerRuns, 2);
+      await publisher.tick();
+      assert.deepEqual(remote.mutations, mutations);
+      assert.equal(stage().holdReason, null);
+      assert.equal(remote.controls.pr?.contentDigest, editedDigest);
     },
   );
 }

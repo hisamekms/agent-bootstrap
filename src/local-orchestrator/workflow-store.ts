@@ -354,6 +354,8 @@ type WorkflowEvent =
   | "task.already-applied-invalidated"
   | "task.approval-invalidated"
   | "goal.auto-merge-set"
+  | "task.pr-content-observed"
+  | "task.pr-content-restored"
   | "task.ai-review-passed"
   | "task.review-tier"
   | "task.rule-approval"
