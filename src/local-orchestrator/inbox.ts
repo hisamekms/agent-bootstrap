@@ -9,6 +9,7 @@ import {
 } from "./secret-test-record.ts";
 import {
   failureGuide,
+  knownFailureCode,
   researcherUnavailable,
   workplaceStep,
 } from "./operator-attention.ts";
@@ -88,6 +89,8 @@ export interface InboxItem {
   title: string;
   modelText?: string;
   next: string;
+  /** Operator guidance when next contains a CLI command. */
+  workplaceNext?: string;
   workplace?: string;
   prNumber?: number;
   prUrl?: string;
@@ -104,6 +107,32 @@ export interface InboxSource {
 export interface InboxTaskMerge {
   revision: number;
   actions: { squash?: true; merge?: true };
+}
+
+const holdLabels: ReadonlyMap<string, string> = new Map([
+  ["executor-question", "Executor の質問"],
+  ["question-session-unavailable", "Executor の会話を再開できない"],
+  ["merged-unbound", "ホストの承認に結びついていないマージ"],
+  ["merge-method-not-allowed", "マージ方式が許可されていない"],
+  ["merge-unconfirmed", "マージ結果を確認できない"],
+  ["pending-task-proposal", "Task 提案の承認待ち"],
+  ["invalid-answer", "Planner の回答形式が不正"],
+  ["invalid-json", "Planner の回答形式が不正"],
+  ["task-constraints", "Task が制約を満たしていない"],
+  ["task-too-large", "Task の提案が大きすぎる"],
+]);
+
+export function isAgentTaskProposalHold(
+  store: OrchestratorStore,
+  row: InboxRow,
+) {
+  if (
+    row.kind !== "goal-v2-held" ||
+    row.code !== "pending-task-proposal" ||
+    !row.proposalId
+  )
+    return false;
+  return store.proposalAwaitsAgentApproval(row.proposalId);
 }
 
 /** The Concierge receives host summaries without operator-only diagnostics. */
@@ -235,6 +264,7 @@ export function projectInbox(
       kind === "task-v2-merge-queue-notice";
     let title: string;
     let next: string;
+    let workplaceNext: string | undefined;
     let needsWorkplace = false;
     let weight: InboxItem["weight"] = "action";
     switch (kind) {
@@ -287,13 +317,38 @@ export function projectInbox(
         break;
       }
       case "task-v2-held":
-      case "goal-v2-held":
-        title = `${task ? `Task ${task}` : `Goal ${goalRef ?? goalId?.slice(0, 8)}`} held (${row.code})`;
+      case "goal-v2-held": {
+        const isTask = kind === "task-v2-held";
+        const subject = isTask
+          ? `Task ${task}`
+          : `Goal ${goalRef ?? goalId?.slice(0, 8)}`;
+        const code = escapeTerminalControls(row.code ?? "unknown");
+        const agentApproval = isAgentTaskProposalHold(store, row);
+        const label =
+          holdLabels.get(code) ??
+          (knownFailureCode(code)
+            ? failureGuide(code).summary
+            : `理由コード ${code}`);
+        title = agentApproval
+          ? `${subject} は AI による Task 提案の承認待ちです`
+          : `${subject} が止まっています（${label}）`;
+        if (agentApproval) weight = "info";
+        workplaceNext =
+          code === "executor-question"
+            ? "質問に回答してください（Task 詳細で回答）。"
+            : code === "merged-unbound"
+              ? "Task 詳細で PR のマージ結果を確認してください。"
+              : code === "merge-method-not-allowed"
+                ? "Task を再開し、GitHub で許可されているもう一方のマージ方式を承認してください。"
+                : agentApproval
+                  ? "AI が Task 提案を確認します。"
+                  : `${isTask ? "Task" : "Goal"} 詳細で理由を確認してください。`;
         next =
-          row.code === "merge-method-not-allowed"
-            ? "Task を再開し、GitHub で許可されているもう一方のマージ方式を承認してください。"
+          code === "merge-method-not-allowed"
+            ? workplaceNext
             : `show ${taskId ?? goalId}`;
         break;
+      }
       case "task-v2-review":
         title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
         next = `CLI で \`agent-bootstrap task-review ${shellWord(task ?? "")} approve --merge squash\`、承認のみは \`agent-bootstrap task-review ${shellWord(task ?? "")} approve\`、修正依頼は \`agent-bootstrap task-review ${shellWord(task ?? "")} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
@@ -358,6 +413,7 @@ export function projectInbox(
       weight,
       title,
       at,
+      ...(workplaceNext && { workplaceNext }),
       ...(row.prNumber && { prNumber: row.prNumber }),
       ...(row.prUrl && { prUrl: row.prUrl }),
       ...(kind === "task-failed" && {

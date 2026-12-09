@@ -57,6 +57,7 @@ import {
 } from "../sandbox-runtime.ts";
 import {
   inboxLimit,
+  isAgentTaskProposalHold,
   projectInbox,
   type InboxItem,
   type InboxRow,
@@ -1531,6 +1532,7 @@ function goalPublishView(
   if (store.goalWorkflow(goal.id) === "v2")
     return {
       ...view,
+      ...(goal.status === "cancelled" && { state: "cancelled" as const }),
       taskPullRequests: true as const,
     };
   if (humanReviewPaths === null)
@@ -1921,10 +1923,7 @@ function taskSummary(
     id: string,
   ) => ReturnType<OrchestratorStore["taskDependency"]>,
   waitingForGoals: readonly string[] = [],
-  workflow?: Pick<
-    NonNullable<ReturnType<OrchestratorStore["v2Task"]>>,
-    "stage" | "holdReason"
-  > | null,
+  workflow?: ReturnType<OrchestratorStore["v2Task"]>,
 ) {
   const { id, ref, content, attempts, retries } = task;
   const workflowStage = workflow?.stage;
@@ -1976,6 +1975,13 @@ function taskSummary(
     ...(workflowStage && {
       workflowStage,
       workflowHoldReason: workflow.holdReason,
+      ...(workflowStage === "ai-review" &&
+        !workflow.holdReason &&
+        store.workflowRead((db) =>
+          store.v2CarriedReviewPending(db, workflow),
+        ) && {
+          workflowCarryPending: true as const,
+        }),
       ...(workflow.holdReason &&
         store.v2HoldOwnedByAi(id) && { workflowHoldOwner: "ai" as const }),
     }),
@@ -2991,7 +2997,10 @@ function operatorProblemRows(
   includeResolved: boolean,
 ) {
   const discardableByGoal = new Map<string, boolean>();
-  return store.inboxRows(includeResolved, "", true).map((row) => {
+  const rows = store
+    .inboxRows(includeResolved, "", true)
+    .filter((row) => !isAgentTaskProposalHold(store, row));
+  return rows.map((row) => {
     const { at, goalId, taskId, goalRef, taskRef, executionId, modelText } =
       row;
     if (goalId && !discardableByGoal.has(goalId))

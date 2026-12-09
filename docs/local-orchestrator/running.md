@@ -1034,7 +1034,8 @@ invalid Planner answer, an interrupted Planner turn and an incomplete
 question or answer screen also go to the Operator. Credential hits hold the
 Task as `credential-leak`.
 
-Open the Task's question in Workplace and enter the answer, or run
+In the Workplace inbox, choose **Task <ref> を開く** on the
+**Executor の質問** card. Enter the answer in Task detail, or run
 `task-answer <taskId>` in an operator TTY. The question view shows the wait
 target, when it began, the last progress point and the next automatic
 event. An answer is recorded with its provenance and delivered as Goal note
@@ -1251,8 +1252,9 @@ An approval from before explicit merge
 authorization requires `task-merge` once the candidate is approved again
 and the Goal switch is off.
 An unresolved 7a merge intent or a PR merged in GitHub across the upgrade
-can appear as `merged-unbound`. Use `accept-merged` after confirming the
-merge in GitHub.
+can appear as `merged-unbound`. Follow the inbox link to Task detail and
+confirm the merge in GitHub before choosing **マージを受け入れる** or using
+`accept-merged`. This records the Task as complete at the observed PR head.
 
 ## Set Task pacing in Workflow v2
 
@@ -1275,7 +1277,8 @@ can grow with `goalConcurrency`.
 
 Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's
 wait for an already-started Task. Set it to 0 to start immediately and record
-a timeout. The audit timeline records pacing decisions.
+a timeout. The recorded wait counts from the first pacing wait, or from the
+plan pin when the Task did not wait, until Executor acquires its first VM slot.
 
 ## Read an Investigator diagnosis in Workflow v2
 

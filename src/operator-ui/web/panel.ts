@@ -1685,36 +1685,44 @@ export function createInboxPanel(
       }
       return row;
     }
-    if (item.kind === "task-v2-review" || item.kind === "task-v2-merge") {
-      const { goalId, goalRef, taskId, taskRef } = item.subject;
+    if (
+      item.kind.startsWith("task-v2-") ||
+      (item.kind === "goal-v2-held" && !answer)
+    ) {
+      const { goalId, goalRef, taskId } = item.subject;
       const pr = goalPrLink(item);
+      const taskLink =
+        openTask && goalId && taskId
+          ? inboxTaskLink(item, () => openTask(goalId, taskId))
+          : null;
       const row = group(
         options.batch ? "li" : "article",
         "card stack",
-        statusMark(
-          item.kind === "task-v2-review" ? "Task のレビュー" : "Task のマージ",
-          "attention",
-        ),
+        ...(item.kind === "task-v2-review" || item.kind === "task-v2-merge"
+          ? [
+              statusMark(
+                item.kind === "task-v2-review"
+                  ? "Task のレビュー"
+                  : "Task のマージ",
+                "attention",
+              ),
+            ]
+          : []),
         textElement("h3", item.title, "title"),
-        textElement("p", item.next, "meta"),
+        textElement(
+          "p",
+          item.workplaceNext ??
+            (item.next.startsWith("agent-bootstrap ") &&
+            (item.kind === "task-v2-held" || item.kind === "goal-v2-held")
+              ? `${taskId ? "Task" : "Goal"} 詳細で理由を確認してください。`
+              : item.next),
+          "meta",
+        ),
         group(
           "div",
           "rowline",
           ...(pr ? [pr] : []),
-          ...(openTask && goalId && taskId
-            ? [
-                action(
-                  "taskMerge" in item && item.taskMerge
-                    ? "マージの確認を開く"
-                    : taskRef
-                      ? `Task ${taskRef} を開く`
-                      : "Task を開く",
-                  `detail:${item.id}`,
-                  () => openTask(goalId, taskId),
-                  "link",
-                ),
-              ]
-            : goalLink(goalId, goalRef)),
+          ...(taskLink ? [taskLink] : goalLink(goalId, goalRef)),
         ),
       );
       watch(row, item.state === "open" ? [item.id] : []);
@@ -1917,6 +1925,9 @@ export function createInboxPanel(
       "actions decision-actions",
       ...(!compact ? [toggle] : []),
       ...(hostCheckDetail ? [hostCheckDetail] : []),
+      ...(compact && item.kind === "goal-v2-held"
+        ? goalLink(subject.goalId, subject.goalRef)
+        : []),
       menu,
       textElement("span", "", "spacer"),
       hint,
@@ -2157,6 +2168,9 @@ export function createInboxPanel(
         ...(options.goalRef || (goalProposal && subjectRef)
           ? []
           : goalLink(subject.goalId, subject.goalRef)),
+        ...(item.workplaceNext
+          ? [textElement("p", item.workplaceNext, "meta")]
+          : []),
         keyFact,
         warnings,
         command.text,
@@ -2550,6 +2564,7 @@ const publishStateLabels = {
   merged: "マージ済み",
   "merged-stale": "マージ後に変更あり",
   closed: "クローズ済み",
+  cancelled: "取り消し済み",
   failed: "公開処理に失敗",
 } satisfies Record<GoalSummary["publish"]["state"], string>;
 
@@ -2562,6 +2577,7 @@ const publishStateIcons = {
   merged: "merge",
   "merged-stale": "merge",
   closed: "cross",
+  cancelled: "cross",
   failed: "warning",
 } as const;
 
@@ -3087,8 +3103,13 @@ function taskFlowNote(
   }
   if (workflowStage) {
     const label = workflowStageLabels[workflowStage];
+    if (workflowHoldReason === "executor-question")
+      return "Executor の質問への回答待ち";
+    if (workflowHoldReason === "merged-unbound")
+      return "GitHub のマージ結果の確認待ち";
     if (workflowHoldReason)
       return `${label}で保留 · ${failureGuide(workflowHoldReason).summary}`;
+    if (task.workflowCarryPending) return "承認を引き継いでいます";
     if (workflowStage === "merge-queue")
       return needsDecision ? "GitHub での人のマージ待ち" : "マージの準備中";
     if (workflowStage === "human-review")
@@ -3995,20 +4016,34 @@ const goalHistoryDate = new Intl.DateTimeFormat("ja-JP", {
   day: "numeric",
 });
 
+function inboxTaskLink(item: PanelInboxItem, open: () => void) {
+  const { taskRef } = item.subject;
+  return action(
+    "taskMerge" in item && item.taskMerge
+      ? "マージの確認を開く"
+      : taskRef
+        ? `Task ${taskRef} を開く`
+        : "Task を開く",
+    `detail:${item.id}`,
+    open,
+    "link",
+  );
+}
+
 function goalHistory(
   goal: GoalDetail,
   activity: PanelInboxItem[],
   watch: Watch,
   opened: Set<string>,
+  open: (view: View) => void,
 ) {
   const recent = [
     ...activity.map((item) => {
       const ref = item.subject.taskRef ?? item.subject.goalRef ?? goal.ref;
+      const v2Task = item.kind.startsWith("task-v2-");
+      const { goalId, taskId } = item.subject;
       const sentence =
-        item.kind === "task-v2-auto-merge-sample" ||
-        item.kind === "task-v2-already-applied" ||
-        item.kind === "task-v2-merge-queue-notice" ||
-        item.kind === "task-v2-merge"
+        v2Task || item.kind === "goal-v2-held"
           ? item.title
           : item.kind === "task-running"
             ? `${ref} を開始`
@@ -4021,12 +4056,10 @@ function goalHistory(
         at: item.at,
         sentence,
         unread: item.state === "open" ? [item.id] : [],
-        pr:
-          item.kind === "task-v2-auto-merge-sample" ||
-          item.kind === "task-v2-already-applied" ||
-          item.kind === "task-v2-merge-queue-notice" ||
-          item.kind === "task-v2-merge"
-            ? goalPrLink(item)
+        pr: v2Task ? goalPrLink(item) : null,
+        taskLink:
+          v2Task && goalId && taskId
+            ? inboxTaskLink(item, () => open({ tab: "goals", goalId, taskId }))
             : null,
       };
     }),
@@ -4042,13 +4075,13 @@ function goalHistory(
       const sentence = label
         ? `${target} の${/^[A-Za-z]/.test(label) ? " " : ""}${label}を${result}`
         : `${target} を${result}`;
-      return { at, sentence, unread: [], pr: null };
+      return { at, sentence, unread: [], pr: null, taskLink: null };
     }),
   ].sort(
     (a, b) => (Date.parse(b.at ?? "") || 0) - (Date.parse(a.at ?? "") || 0),
   );
   const today = new Date().toDateString();
-  const rows = recent.map(({ at, sentence, unread, pr }) => {
+  const rows = recent.map(({ at, sentence, unread, pr, taskLink }) => {
     const timestamp = Date.parse(at ?? "");
     const date = new Date(timestamp);
     const stamp = textElement(
@@ -4065,6 +4098,7 @@ function goalHistory(
       stamp,
       textElement("span", sentence),
       ...(pr ? [pr] : []),
+      ...(taskLink ? [taskLink] : []),
     );
     watch(row, unread);
     return row;
@@ -4470,7 +4504,7 @@ function goalDetail(
     goalScope(goal),
     publication,
     goalDelegationSection(goal, delegation, opened),
-    goalHistory(goal, activity, watch, opened),
+    goalHistory(goal, activity, watch, opened, open),
     ...dependencies,
     ...supplementary,
   );
@@ -6131,6 +6165,40 @@ function taskWorkflowControls(
     return [resume, feedback];
   };
   const displayWait = workflow.wait;
+  if (workflow.holdReason === "executor-question" && workflow.question?.pending)
+    return displayWait ? taskWaitFacts(displayWait) : undefined;
+  if (workflow.holdReason === "merged-unbound") {
+    const feedback = textElement("p", "", "meta");
+    feedback.setAttribute("role", "status");
+    const accept = action(
+      "マージを受け入れる",
+      `accept-merged:${task.id}`,
+      () => {
+        accept.disabled = true;
+        void channel
+          .request("task.review", {
+            id: task.id,
+            revision: workflow.revision,
+            action: "accept-merged",
+          })
+          .then(refresh, (error: unknown) => {
+            feedback.textContent =
+              error instanceof Error ? error.message : "操作に失敗しました";
+            accept.disabled = false;
+          });
+      },
+    );
+    return group(
+      "section",
+      "card stack",
+      sectionTitle("GitHub のマージを確認"),
+      textElement(
+        "p",
+        "PR は GitHub でマージ済みです。このマージをホストの承認と結びつけられなかったため、Task は保留中です。GitHub で内容を確認してマージを受け入れると、この Task を完了として記録します。",
+      ),
+      ...(workflow.mergedObservation ? [accept, feedback] : []),
+    );
+  }
   const wait = workflow.recoveryWait;
   if (wait) {
     const { condition, deadlineMs } = wait.stop;
