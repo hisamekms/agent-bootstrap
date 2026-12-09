@@ -649,7 +649,7 @@ export interface Methods extends GoalPublishMethods {
   };
   "concierge.draft": {
     params: { text: string };
-    result: { characters: number };
+    result: { characters: number; queued?: boolean };
   };
   "goal.get": { params: { id: string }; result: GoalDetail };
   "goal.recent": { params: Record<string, never>; result: RecentGoalEvents };

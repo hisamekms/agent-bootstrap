@@ -1786,8 +1786,9 @@ export async function startConcierge(
                 if (!options.signal?.aborted) options.terminal?.data(chunk);
               },
             });
-            options.terminal.start(attachment);
-            options.onTerminalReady?.();
+            options.terminal.start(attachment, () =>
+              options.onTerminalReady?.(),
+            );
             ({ exitCode } = await attachment.finished);
           } finally {
             options.onTerminalEnded?.();

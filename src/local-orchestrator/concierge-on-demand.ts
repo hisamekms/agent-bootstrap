@@ -112,7 +112,6 @@ export function createOnDemandConcierge(options: {
             resume = true;
             readyAt = now();
             status = { state: "running", automaticSignalEnabled: false };
-            terminal.flushOnDemandInput();
             terminal.notice("terminal-ready");
             cancelIdle = schedule(checkIdle, idleMs);
           },

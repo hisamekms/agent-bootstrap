@@ -1299,6 +1299,7 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
         finished: finished.promise,
       });
       session.onTerminalReady();
+      terminal.data(Buffer.from(inputBox()));
       return end.promise;
     },
   });
@@ -1332,7 +1333,7 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
   firstShutdown.resolve();
   await setImmediate();
   assert.equal(sessions[1]?.resume, true);
-  assert.equal(writes.at(-1), "Continue with the same Goal\r");
+  assert.equal(writes.slice(1).join(""), "Continue with the same Goal\r");
   stop.abort();
   await controller.close();
 });

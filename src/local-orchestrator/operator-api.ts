@@ -560,8 +560,25 @@ export function draftToConcierge(
     const sanitized = characters.join("");
     const sha256 = createHash("sha256").update(sanitized).digest("hex");
     store.recordConciergeDraft(characters.length, sha256);
-    terminal.write(Buffer.from(`\x1b[200~${sanitized}\x1b[201~`));
-    return { result: { characters: characters.length } };
+    const queued = terminal.queueDraft(
+      Buffer.from(`\x1b[200~${sanitized}\x1b[201~`),
+      {
+        onQueued: (status, waitMs) =>
+          store.recordConciergeDraftQueued(
+            sha256,
+            characters.length,
+            status,
+            waitMs,
+          ),
+        onDelivered: (waitedMs) =>
+          store.recordConciergeDraftDelivered(sha256, waitedMs),
+        onFailed: (reason, waitedMs) =>
+          store.recordConciergeDraftFailed(sha256, reason, waitedMs),
+      },
+    );
+    return {
+      result: { characters: characters.length, ...(queued && { queued }) },
+    };
   } catch (error) {
     return failure(
       error instanceof ContractError ? "invalid-params" : "write-failed",

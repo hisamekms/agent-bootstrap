@@ -6262,7 +6262,7 @@ test("an empty successful decomposition offers the Concierge draft in the Goal l
     if (method === "inbox.list") return [] as never;
     if (method === "concierge.draft") {
       drafts.push(params);
-      return { characters: 1 } as never;
+      return { characters: 1, queued: drafts.length === 1 } as never;
     }
     return request(method, params);
   };
@@ -6292,15 +6292,21 @@ test("an empty successful decomposition offers the Concierge draft in the Goal l
   await settle();
   assert.equal(focuses, 1);
   assert.equal(findAction("plan:G1", attention)?.disabled, false);
+  assert.match(
+    attention.visibleText,
+    /Concierge の起動を待ってから下書きを入れます。/,
+  );
+  click("plan:G1", attention);
+  await settle();
+  assert.equal(focuses, 2);
   await host.refresh();
   const refreshed = goals.find(({ className }) =>
     className.includes("goal-main"),
   )!;
   assert.match(refreshed.visibleText, /下書きを入れました/);
   assert.equal(findAction("plan:G1", refreshed)?.textContent, label);
-  assert.deepEqual(drafts, [
-    { text: `G1「${goal.title}」が承認されました。Task に分けてください。` },
-  ]);
+  const text = `G1「${goal.title}」が承認されました。Task に分けてください。`;
+  assert.deepEqual(drafts, [{ text }, { text }]);
 });
 
 test("Goal details show Task progress, decisions, and collapsible information", async (t) => {
@@ -9403,8 +9409,11 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
         method: M,
         params: Methods[M]["params"],
       ) {
-        if (method === "concierge.draft")
-          drafts.push((params as Methods["concierge.draft"]["params"]).text);
+        if (method === "concierge.draft") {
+          const { text } = params as Methods["concierge.draft"]["params"];
+          drafts.push(text);
+          return { characters: text.length, queued: drafts.length > 1 };
+        }
         if (method === "activity.get") return { ...activity, handoffDue };
         return methods[method](params);
       },
@@ -9427,6 +9436,13 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
   ]);
   assert.equal(focus, 1);
   assert.match(notice.visibleText, /Enter を押して送信/);
+  click("memory:handoff-draft", notice);
+  await settle();
+  assert.equal(focus, 2);
+  assert.match(
+    notice.visibleText,
+    /Concierge の起動を待ってから下書きを入れます。/,
+  );
   handoffDue = undefined;
   await host.refresh();
   assert.equal(notice.hidden, true);
