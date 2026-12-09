@@ -1,4 +1,5 @@
 import type { RoleHarness } from "../actors.ts";
+import { stripDefaultIgnorable } from "../commit-convention.ts";
 import { parseClaudeCodeResult } from "../claude-code.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import {
@@ -35,13 +36,13 @@ export function rawReviewerAnswer(
       : result.text
     : Buffer.from(response).toString();
   if (v2) {
-    const normalized = text
-      .replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      )
-      .replace(/\p{Cf}/gu, "");
+    const normalized = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    const stripped = stripDefaultIgnorable(normalized);
     // Check before clipping so a token cannot be cut below the match length.
-    if ([text, normalized].some(containsCredentialToken)) return undefined;
+    if ([text, normalized, stripped].some(containsCredentialToken))
+      return undefined;
   }
   const bytes = Buffer.from(text);
   // Streaming decode preserves complete code points at the byte boundary.
