@@ -1065,7 +1065,7 @@ test("Verification audits create-stage invalid-input in both modes and treats it
   assert.deepEqual(calls, []);
 });
 
-test("Reviewer accepts an uncollected checkout and other read-only roles refuse it", async (t) => {
+test("Reviewer and Planner accept read-only checkouts and only Reviewer accepts a base tree", async (t) => {
   const audit = new SqliteAudit(fixture(t));
   t.after(() => audit.close());
   const { specs, runtime } = recorder();
@@ -1080,7 +1080,32 @@ test("Reviewer accepts an uncollected checkout and other read-only roles refuse 
   assert.deepEqual(specs[0]?.repository, repository);
   assert.equal(specs[0]?.reviewerRepository, true);
   assert.equal(specs[0]?.profile, "base");
-  await assert.rejects(host.runPlanner(review), /may use a repository/);
+  const plannerRepository = {
+    gitDir: repository.gitDir,
+    tree: repository.tree,
+  };
+  const planner = { ...quick, sandbox: { repository: plannerRepository } };
+  const planned = await host.runPlanner(planner);
+  assert.equal(planned.outcome, "ok");
+  assert.deepEqual(specs[1]?.repository, plannerRepository);
+  assert.equal(specs[1]?.reviewerRepository, true);
+  assert.equal(specs[1]?.profile, "base");
+  assert.ok(
+    !audit
+      .read(planned.id)
+      .some(({ operation }) => operation === "sandbox.collect"),
+  );
+  await assert.rejects(
+    host.runPlanner(review),
+    /requires a Reviewer repository/,
+  );
+  await assert.rejects(
+    host.runPlanner({
+      ...planner,
+      sandbox: { ...planner.sandbox, environment: {} } as never,
+    }),
+    /may use an environment/,
+  );
   await assert.rejects(
     host.runVerification(review),
     /requires a Reviewer repository/,
@@ -1122,7 +1147,7 @@ test("Reviewer accepts an uncollected checkout and other read-only roles refuse 
       false,
     );
   }
-  assert.equal(specs.length, 3);
+  assert.equal(specs.length, 4);
 });
 
 test("runVerification refuses provider, tools and hostTcpPort without auditing", async (t) => {
@@ -1531,7 +1556,6 @@ test("collectTree with paths and repository on other roles are refused before an
   );
   const sandbox = { repository } as never;
   const command = plan.command;
-  await assert.rejects(host.runPlanner({ sandbox, command }), /repository/);
   await assert.rejects(
     host.runCoordinator({ sandbox, command }),
     /Coordinator requires/,
@@ -7436,18 +7460,25 @@ test("Investigator runs one fresh sandbox with read-only files and its own egres
       },
     },
   );
-  const run = await host.runInvestigator({
+  const investigation = {
     sandbox: {
-      claude: true,
-      provider: {
-        host: "api.anthropic.com",
-        secretEnv: "ANTHROPIC_API_KEY",
-        header: "x-api-key",
-      },
+      ...investigatorPlan().sandbox,
       readOnlyFiles: [evidence],
     },
     command,
-  });
+  };
+  await assert.rejects(
+    host.runInvestigator({
+      ...investigation,
+      sandbox: {
+        ...investigation.sandbox,
+        repository: { gitDir: "/x/git", tree: "/x/tree.tar" },
+      },
+    }),
+    /requires a read-only one-shot command/,
+  );
+  assert.deepEqual(calls, []);
+  const run = await host.runInvestigator(investigation);
   assert.equal(run.outcome, "ok");
   assert.equal(run.workSession, undefined);
   assert.deepEqual(

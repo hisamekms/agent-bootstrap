@@ -117,7 +117,11 @@ host の記録をすべて読める。Workplace は、そのうち必要なも�
 担い手ごとの決まりは次のとおりである。
 
 - **Planner は、その Goal についてすべてを見る。** Executor と Investigator が書いた文は
-  データとして渡す。Executor が書いた質問の文、Reviewer の指摘もデータである。ログと trace は
+  データとして渡す。Executor が書いた質問の文、Reviewer の指摘もデータである。Planner は
+  固定した main の全追跡ファイルと、そのコミットからたどれる Git 履歴を読み取り専用の
+  `/workspace` で読む。アーカイブの検査はパスとエントリの安全性を対象とし、Planner が
+  読み取った内容はモデルのプロバイダーに渡り得る。チェックアウトを作れない場合は
+  `/review/repo/` の README とファイル一覧を読む。ログと trace は
   大きいので、Conductor が要約と該当する部分を渡す。見えないのは Executor の会話そのもの、
   候補のチェックアウト、認証情報と host の設定である。ほかの Goal については、Pacing に
   要るもの（題、段階、footprint の予測と実際）だけを受け取る。

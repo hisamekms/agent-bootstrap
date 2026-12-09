@@ -6,6 +6,7 @@ import {
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { GitIntegrationError } from "../src/git-integration.ts";
 import { codexRoleCommand } from "../src/codex-exec.ts";
 import { plannerAnswerStrictTransportSchema } from "../src/local-orchestrator/planner-answer.ts";
 import { workSessionAdapter } from "../src/work-session.ts";
@@ -1447,10 +1448,20 @@ function runner(
   context: ConstructorParameters<
     typeof ActorRunner
   >[0]["context"] = async () => [],
+  preparePlannerWorkspace?: NonNullable<
+    ConstructorParameters<typeof ActorRunner>[0]["tasks"]
+  >["preparePlannerWorkspace"],
 ) {
   return new ActorRunner({
     store,
     runPlanner,
+    ...(preparePlannerWorkspace && {
+      tasks: {
+        preparePlannerWorkspace,
+        open: async () => assert.fail("unexpected Task"),
+        diff: async () => assert.fail("unexpected diff"),
+      },
+    }),
     ...(scan && { scan }),
     model: "haiku",
     harness: claudeRoleHarness({
@@ -1468,6 +1479,105 @@ function runner(
         role,
       ),
     context,
+  });
+}
+
+for (const scenario of ["checkout", "run-failure", "fallback"] as const) {
+  test(`Planner binds source to pinned main on a goal turn (${scenario})`, async () => {
+    using f = fixture();
+    const goalId = register(f.store);
+    const request = f.store.nextGoalPlanningTurn()!;
+    const repository = { gitDir: "/fixture/git", tree: "/fixture/tree.tar" };
+    const fallback = scenario === "fallback";
+    const runError = new Error("fixture run failure");
+    let prepared = false;
+    let cleaned = false;
+    let ran = false;
+    const actor = runner(
+      f.store,
+      async (plan, id) => {
+        assert.ok(prepared);
+        assert.equal(cleaned, false);
+        assert.deepEqual(
+          plan.sandbox.repository,
+          fallback ? undefined : repository,
+        );
+        const repoFiles = plan.sandbox.readOnlyFiles
+          ?.map(({ path }) => path)
+          .filter((path) => path.startsWith("repo/"));
+        assert.deepEqual(
+          repoFiles,
+          fallback ? ["repo/README.md", "repo/files.txt"] : [],
+        );
+        const prompt = plan.command.argv.join(" ");
+        if (fallback)
+          assert.match(prompt, /checkout is unavailable.*\/review\/repo\//);
+        else {
+          assert.ok(prompt.includes(main));
+          assert.match(prompt, /read-only at \/workspace/);
+        }
+        assert.partialDeepStrictEqual(
+          f.store
+            .listEvents({ subjectId: goalId, limit: 30 })
+            .find(({ kind }) => kind === "goal.note-delivered")?.data,
+          {
+            source: fallback
+              ? { commit: main, delivery: "context", reason: "output-limit" }
+              : { commit: main, delivery: "checkout" },
+          },
+        );
+        ran = true;
+        if (scenario === "run-failure") throw runError;
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(
+            claudeResult({
+              result: JSON.stringify({
+                readNoteVersion: request.note.version,
+                triggerEventId: request.event,
+                decision: nextTask(),
+              }),
+            }),
+          ),
+        };
+      },
+      undefined,
+      async (commit, goalRepository) => {
+        assert.ok(fallback);
+        assert.equal(commit, main);
+        assert.equal(goalRepository, false);
+        return [
+          { path: "README.md", bytes: Buffer.from("README") },
+          { path: "files.txt", bytes: Buffer.from("README.md") },
+        ];
+      },
+      async (commit) => {
+        assert.equal(commit, main);
+        prepared = true;
+        if (fallback) throw new GitIntegrationError("output-limit");
+        return {
+          repository,
+          cleanup: async () => {
+            cleaned = true;
+          },
+        };
+      },
+    );
+    await turn(f.store, async (input) => {
+      const pending = actor.runGoalPlanner(input, f.root, () => false);
+      if (scenario === "run-failure") {
+        await assert.rejects(pending, (error) => error === runError);
+        throw new GoalPlannerFailure("fixture-run-failure");
+      }
+      return pending;
+    });
+    assert.ok(ran);
+    assert.equal(cleaned, !fallback);
+    assert.equal(
+      f.store.listTasks(goalId).length,
+      scenario === "run-failure" ? 0 : 1,
+    );
   });
 }
 
@@ -1635,6 +1745,7 @@ const frame = (text = "prior Planner turn") =>
 
 for (const scenario of [
   "resume",
+  "resume-retry",
   "invalid",
   "too-large",
   "role-mount",
@@ -1643,10 +1754,26 @@ for (const scenario of [
     using f = fixture();
     const id = register(f.store);
     let calls = 0;
+    let checkedCalls = 0;
+    let cleanups = 0;
+    let preparations = 0;
+    const repository = { gitDir: "/fixture/git", tree: "/fixture/tree.tar" };
+    const prepare = async (commit: string) => {
+      assert.equal(commit, main);
+      preparations++;
+      return {
+        repository,
+        cleanup: async () => {
+          cleanups++;
+        },
+      };
+    };
     const invoke: ConstructorParameters<
       typeof ActorRunner
     >[0]["runPlanner"] = async (plan, id) => {
       calls++;
+      assert.deepEqual(plan.sandbox.repository, repository);
+      assert.equal(cleanups, calls === 1 ? 0 : 1);
       assert.ok(plan.command.argv.every((arg) => arg.length <= 8192));
       assert.equal(
         plan.sandbox.readOnlyFiles?.some(
@@ -1666,8 +1793,11 @@ for (const scenario of [
         );
       assert.equal(
         !!plan.command.workSession?.restore,
-        calls > 1 && scenario === "resume",
+        calls === 2 && (scenario === "resume" || scenario === "resume-retry"),
       );
+      checkedCalls++;
+      if (calls === 2 && scenario === "resume-retry")
+        return { id, outcome: "failed", failure: { class: "prompt-too-long" } };
       return {
         id,
         outcome: "ok",
@@ -1675,7 +1805,7 @@ for (const scenario of [
         workSession: frame(),
       };
     };
-    const first = runner(f.store, invoke);
+    const first = runner(f.store, invoke, undefined, undefined, prepare);
     await turn(f.store, (input) =>
       first.runGoalPlanner(input, f.root, () => scenario !== "role-mount"),
     );
@@ -1690,11 +1820,19 @@ for (const scenario of [
       writeFileSync(snapshot, Buffer.alloc(WORK_SESSION_MAX_BYTES + 1024));
     f.store.close();
     using reopened = openTestStore(f.filename);
-    const second = runner(reopened.store, invoke);
+    const second = runner(
+      reopened.store,
+      invoke,
+      undefined,
+      undefined,
+      prepare,
+    );
     await turn(reopened.store, (input) =>
       second.runGoalPlanner(input, f.root, () => scenario !== "role-mount"),
     );
-    assert.equal(calls, 2);
+    assert.equal(checkedCalls, scenario === "resume-retry" ? 3 : 2);
+    assert.equal(preparations, 2);
+    assert.equal(cleanups, 2);
     const events = reopened.store.listEvents({ subjectId: id, limit: 30 });
     const launch = events.find(
       ({ kind, data }) =>
@@ -1704,6 +1842,13 @@ for (const scenario of [
         "mode" in data,
     )?.data as { mode: string; reason?: string } | undefined;
     assert.equal(launch?.mode, scenario === "resume" ? "resume" : "fresh");
+    if (scenario === "resume-retry") {
+      assert.equal(launch?.reason, "session-resume-failed");
+      assert.partialDeepStrictEqual(
+        events.find(({ kind }) => kind === "goal.note-delivered")?.data,
+        { source: { commit: main, delivery: "checkout" } },
+      );
+    }
     if (scenario === "invalid" || scenario === "too-large")
       assert.equal(launch?.reason, `session-state-${scenario}`);
   });
@@ -1797,6 +1942,8 @@ test("Codex Planner commands use the read-only schema path and a read-only resum
     options,
   );
   assert.ok(resume.workSession?.restore);
+  for (const command of [start, resume])
+    assert.doesNotMatch(command.argv[2]!, /You do not need any tools/);
   const disabled = codexRoleCommand(
     { ...task, workSession: { workSessionId: owner, resume: captured.state } },
     { ...options, workSessionEnabled: false },
@@ -2259,10 +2406,19 @@ test("Planner omits a credential-bearing repository file and still receives clea
   );
   assert.equal(f.store.goalBoundaryHeld(id), false);
   assert.equal(f.store.listTasks(id).length, 1);
+  const events = f.store.listEvents({ subjectId: id, limit: 30 });
   assert.ok(
-    f.store
-      .listEvents({ subjectId: id, limit: 30 })
-      .some(({ kind }) => kind === "goal.planner-context-withheld"),
+    events.some(({ kind }) => kind === "goal.planner-context-withheld"),
+  );
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "goal.note-delivered")?.data,
+    {
+      source: {
+        commit: main,
+        delivery: "context",
+        reason: "checkout-unavailable",
+      },
+    },
   );
 });
 

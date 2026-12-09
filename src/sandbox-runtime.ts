@@ -233,7 +233,7 @@ export interface SandboxSpec {
    * so the audit cannot name one image while another boots. */
   readonly imageDigest?: string;
   readonly files?: readonly SandboxFile[];
-  /** Host-prepared repository for a Worker: a git directory (full history)
+  /** Host-prepared repository: a git directory (full history)
    * and the HEAD tree as a tar. The VM gets `/workspace` = the extracted tree
    * plus `/workspace/.git` = a copy of the git directory. Absolute host
    * paths. Mutually exclusive with `files`. */
@@ -274,7 +274,8 @@ export interface SandboxSpec {
   readonly maxLifetimeMs?: number;
   /** Assigned by the trusted host for an offline Verification command. */
   readonly verification?: true;
-  /** Assigned by the trusted host for a Reviewer candidate checkout. */
+  /** Assigned by the trusted host for a read-only actor checkout
+   * (Reviewer candidate or Planner main). */
   readonly reviewerRepository?: true;
   /** Assigned by the trusted host for a mount-free Researcher VM. */
   readonly researcher?: true;

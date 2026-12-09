@@ -1666,19 +1666,17 @@ export class TrustedHost {
     if (
       "repository" in plan.sandbox &&
       role !== "Verification" &&
-      role !== "Reviewer"
+      role !== "Reviewer" &&
+      role !== "Planner"
     )
       throw new Error(
-        "Only Worker, Reviewer or Verification may use a repository",
+        "Only Worker, Reviewer, Planner or Verification may use a repository",
       );
     if ("environment" in plan.sandbox && role !== "Verification")
       throw new Error("Only Worker or Verification may use an environment");
     const wide: ReviewerPlan["sandbox"] =
       role === "Verification" ? {} : (plan.sandbox as ReviewerPlan["sandbox"]);
-    const repository =
-      role === "Verification" || role === "Reviewer"
-        ? plan.sandbox.repository
-        : undefined;
+    const repository = plan.sandbox.repository;
     const environment =
       role === "Verification"
         ? (plan.sandbox as VerificationPlan["sandbox"]).environment
@@ -1759,10 +1757,11 @@ export class TrustedHost {
       plan.sandbox.repository !== undefined &&
       role !== "Worker" &&
       role !== "Verification" &&
-      role !== "Reviewer"
+      role !== "Reviewer" &&
+      role !== "Planner"
     )
       throw new Error(
-        "Only Worker, Reviewer or Verification may use a repository",
+        "Only Worker, Reviewer, Planner or Verification may use a repository",
       );
     const baseTree = plan.sandbox.repository?.baseTree;
     if (
@@ -2003,7 +2002,7 @@ export class TrustedHost {
         : url;
     }
     if (role === "Verification" && "plan" in input) sandbox.verification = true;
-    if (role === "Reviewer" && sandbox.repository)
+    if ((role === "Reviewer" || role === "Planner") && sandbox.repository)
       sandbox.reviewerRepository = true;
     if (role === "Researcher") {
       sandbox.researcher = true;

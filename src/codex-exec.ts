@@ -434,7 +434,8 @@ export function codexRoleCommand(
     goalTurn && session?.sessionId
       ? `${CODEX.guestPath} exec --color never -C /review resume ${isolation} --skip-git-repo-check ${optionsFlags} -c 'sandbox_mode="read-only"' -o /tmp/plan.txt -- '${session.sessionId}'`
       : `${exec} -s read-only -C /review ${plannerSchema ? `--output-schema /review/${plannerSchema} ` : ""}-o /tmp/plan.txt`;
-  const toolsInstruction = research ? "" : "You do not need any tools. ";
+  const toolsInstruction =
+    research || task.role === "Planner" ? "" : "You do not need any tools. ";
   const roleBody =
     task.role === "Worker"
       ? `${task.commitMessageRequired || task.scopeRequest ? "mkdir -p /tmp/agent-bootstrap\n    " : ""}prompt="$prompt
