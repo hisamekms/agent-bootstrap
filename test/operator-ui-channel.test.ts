@@ -81,6 +81,26 @@ test("Workplace times out only the bounded request and removes it from pending",
   });
   await assert.rejects(recent, { message: "invalid-response" });
 
+  for (const [id, reason] of [
+    [7, "stale-goal-note"],
+    [8, "stale-planner-ask"],
+  ] as const) {
+    const edit = channel.request("goal.editNote", {
+      id: "goal-1",
+      version: 1,
+      edit: { text: "Use the local fixture.", change: "specification" },
+    });
+    channel.socket.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          id,
+          error: { code: "invalid-params", message: reason },
+        }),
+      }),
+    );
+    await assert.rejects(edit, { message: reason });
+  }
+
   const abandoned = channel.request("status", {});
   channel.reconnect();
   await assert.rejects(abandoned, { message: "disconnected" });

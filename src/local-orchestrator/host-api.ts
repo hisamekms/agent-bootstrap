@@ -79,6 +79,7 @@ import {
   array,
   canonicalJson,
   ContractError,
+  defaultGoalProfiles,
   fields,
   identifier,
   integer,
@@ -735,7 +736,7 @@ const toolList = ({ store, secretFile, requester }: HostApiOptions) => {
           ? `${description} You can use confirm_supersede within the Goal scope. Tasks a human registered or replaced, and a third consecutive Concierge replacement, stay with the operator. The result reports whether you can confirm and gives a reason if you cannot.`
           : `${description} Only the operator can confirm the replacement in Workplace.`
         : name === "draft_goal"
-          ? `${description} When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
+          ? `${description} When scope.profiles is omitted it defaults to [${defaultGoalProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
           : name === "draft_task"
             ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
             : description,

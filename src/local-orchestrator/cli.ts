@@ -47,7 +47,12 @@ import {
   SCOPE_GROWTH_MODES,
   type ScopeGrowthMode,
 } from "./scope-growth-settings.ts";
-import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
+import {
+  loadConfig,
+  mergeConfig,
+  readLayer,
+  targetVerificationProfile,
+} from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
   checkWorkplaceText,
@@ -1580,7 +1585,7 @@ export async function runCli(
         if (snapshot !== null) return snapshot;
         return localMainCommit(repoRoot, true);
       },
-      config.verification?.profile,
+      targetVerificationProfile(config),
       storeOptionsFromConfig(config),
     );
     try {
@@ -1624,7 +1629,7 @@ export async function runCli(
             return {
               checks: current.local.checks,
               hostChecks: current.config.hostChecks,
-              profile: current.config.verification?.profile,
+              profile: targetVerificationProfile(current.config),
             };
           },
         });

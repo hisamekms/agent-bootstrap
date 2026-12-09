@@ -1298,7 +1298,7 @@ test("Planner sees the target toolchain and rejects a mismatched Task batch befo
       const { contract } = JSON.parse(file(plan, "request.json"));
       assert.match(
         contract.answer.goals[0].scope["profiles?"],
-        /\[base, db, browser, bun-glibc\]/,
+        /\[bun-glibc, base, db, browser\]/,
       );
       return response(id, { goals: [{ ...goal, scope }] });
     },
@@ -1314,10 +1314,10 @@ test("Planner sees the target toolchain and rejects a mismatched Task batch befo
   });
   assert.ok(goalId);
   assert.deepEqual(store.getGoal(goalId)?.content.scope.profiles, [
+    "bun-glibc",
     "base",
     "db",
     "browser",
-    "bun-glibc",
   ]);
   const work = runner(store, {
     runPlanner: async (plan, id) => {

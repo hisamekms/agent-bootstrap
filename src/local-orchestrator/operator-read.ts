@@ -2942,7 +2942,12 @@ type StoredPlannerAsk = NonNullable<
 export type PlannerAsk =
   | Pick<
       Extract<StoredPlannerAsk, { status: "available" }>,
-      "text" | "invocationId" | "noteVersion" | "structured"
+      | "text"
+      | "invocationId"
+      | "holdEventId"
+      | "noteVersion"
+      | "structured"
+      | "criteria"
     >
   | typeof withheldField
   | { unavailable: true };
@@ -2952,12 +2957,14 @@ export async function screenPlannerAsk(
   scan?: CredentialScanner,
 ): Promise<PlannerAsk> {
   if (ask.status === "unavailable") return { unavailable: true };
-  const { text, invocationId, noteVersion, structured } = ask;
+  const { text, invocationId, holdEventId, noteVersion, structured, criteria } =
+    ask;
   const field = {
     text,
     invocationId,
+    holdEventId,
     noteVersion,
-    ...(structured && { structured }),
+    ...(structured && { structured, criteria }),
   };
   try {
     await checkWorkplaceText(scan, ...strictSources(field));

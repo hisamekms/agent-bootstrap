@@ -94,7 +94,7 @@ const taskContent = {
 };
 type Store = ReturnType<typeof orchestratorFixture>["store"];
 
-function register(store: Store, content = goalContent) {
+function register(store: Store, content: unknown = goalContent) {
   const proposal = store.proposeGoal(content, { kind: "operator" });
   return store.decide(proposal.id, {
     digest: proposal.digest,
@@ -176,6 +176,27 @@ function addTask(store: Store, goalId: string) {
   );
   assert.equal(receipt.status, "registered");
   return receipt.taskId;
+}
+
+for (const toolchain of ["bun", "bun-glibc"] as const) {
+  test(`Planner's next Task uses ${toolchain} when the Goal omits profiles`, async () => {
+    using state = orchestratorFixture("goal-planning-", undefined, toolchain);
+    const { store } = state;
+    store.configureWorkflow("v2");
+    const { profiles: _profiles, ...scope } = goalContent.scope;
+    const id = register(store, { ...goalContent, scope });
+    assert.deepEqual(store.getGoal(id)?.content.scope.profiles, [
+      toolchain,
+      "base",
+      "db",
+      "browser",
+    ]);
+    await turn(store, async (input) => answer(input, nextTask()));
+    assert.deepEqual(
+      store.listTasks(id).map(({ content }) => content.profile),
+      [toolchain],
+    );
+  });
 }
 
 function merge(
@@ -578,20 +599,20 @@ test("the current Planner ask is read from its held note version and screened fo
   const note = store.getGoalNote(id)!;
   assert.deepEqual(note.sections.decisions, []);
   const heldEntry = note.sections["plan-rationale"][0]!;
-  const expected = {
-    text,
-    invocationId: heldEntry.provenance.sourceRecordId,
-    noteVersion: note.version,
-  };
   assert.equal(heldEntry.text, text);
   const hold = store
     .inboxRows(false, "", true)
     .find(({ goalId, code }) => goalId === id && code === "needs-human");
   assert.ok(hold);
+  const expected = {
+    text,
+    invocationId: heldEntry.provenance.sourceRecordId,
+    holdEventId: hold.id.slice("goal-v2-held:".length),
+    noteVersion: note.version,
+  };
   assert.deepEqual(store.v2GoalPlannerAsk(id), {
     ...expected,
     status: "available",
-    holdEventId: hold.id.slice("goal-v2-held:".length),
   });
   const project = { store, target: root };
   const concierge = conciergeInbox(project);
@@ -784,6 +805,9 @@ test("structured and legacy asks surface together and screening withholds the wh
   assert.equal(Object.hasOwn(legacy, "structured"), false);
   assert.ok(available && "text" in available);
   assert.deepEqual(available.structured, structuredPlannerAsk);
+  assert.deepEqual(available.criteria, [
+    { id: "criterion-1", text: goalContent.acceptance[0] },
+  ]);
   assert.deepEqual(
     store.workflowRead((db) =>
       db.query("SELECT * FROM goal_planner_asks").all(),
@@ -1008,6 +1032,190 @@ test("audit-backed human criteria evidence closes a Goal without any Task", asyn
     decision.provenance.sourceRecordId,
   );
 });
+
+for (const scenario of [
+  "inherits",
+  "explicit",
+  "removed",
+  "no echo",
+] as const) {
+  test(`human decision evidence for a structured ask: ${scenario}`, async () => {
+    using f = fixture();
+    const { store } = f;
+    const id = register(store, {
+      ...goalContent,
+      acceptance:
+        scenario === "explicit"
+          ? [...goalContent.acceptance, "Include an invocation example"]
+          : goalContent.acceptance,
+    });
+    await turn(store, async (input) =>
+      answer(input, {
+        kind: "propose-decision",
+        text: "Choose which fixtures to document.",
+        ask: structuredPlannerAsk,
+      }),
+    );
+    const ask = store.v2GoalPlannerAsk(id);
+    assert.ok(ask?.status === "available" && ask.structured);
+    const { invocationId, holdEventId, noteVersion } = ask;
+    const answeredAsk = { invocationId, holdEventId, noteVersion };
+    const edit = {
+      text:
+        scenario === "explicit"
+          ? "The existing invocation meets (criterion-2)."
+          : scenario === "removed"
+            ? `The existing fixture is sufficient (criterion-${noteVersion + 2}-1).`
+            : "The existing offline fixture is sufficient.",
+      change: "specification",
+    };
+    const params = { id, version: noteVersion, edit };
+    if (scenario === "inherits") {
+      const original = store.getGoalNote(id);
+      for (const mismatch of [
+        { invocationId: "other-invocation" },
+        { holdEventId: "other-event" },
+        { noteVersion: noteVersion + 1 },
+      ]) {
+        const stale = await dispatchPolicy(store, "goal.editNote", {
+          ...params,
+          answeredAsk: { ...answeredAsk, ...mismatch },
+        });
+        assert.deepEqual(stale, {
+          error: { code: "invalid-params", message: "stale-planner-ask" },
+        });
+      }
+      for (const invalidParams of [
+        { ...params, answeredAsk: { ...answeredAsk, extra: true } },
+        { ...params, answeredAsk: { ...answeredAsk, noteVersion: "2" } },
+        {
+          ...params,
+          answeredAsk,
+          edit: {
+            purpose: goalContent.description,
+            acceptance: goalContent.acceptance,
+          },
+        },
+      ]) {
+        const invalid = await dispatchPolicy(
+          store,
+          "goal.editNote",
+          invalidParams,
+        );
+        assert.ok(invalid && "error" in invalid);
+        assert.equal(invalid.error.code, "invalid-params");
+      }
+      assert.deepEqual(store.getGoalNote(id), original);
+      assert.equal(
+        store
+          .listEvents({ subjectId: id, limit: 20 })
+          .some(({ kind }) => kind === "goal.note-human-edited"),
+        false,
+      );
+    }
+    const saved = await dispatchPolicy(store, "goal.editNote", {
+      ...params,
+      ...(scenario !== "no echo" && { answeredAsk }),
+    });
+    assert.ok(saved && "result" in saved);
+    const note = store.getGoalNote(id)!;
+    const ref = note.sections.decisions[0]!.provenance.sourceRecordId;
+    const criterionIds =
+      scenario === "no echo"
+        ? []
+        : [scenario === "explicit" ? "criterion-2" : "criterion-1"];
+    const criterionSource =
+      scenario === "no echo"
+        ? "none"
+        : scenario === "explicit"
+          ? "text"
+          : "ask";
+    const event = store
+      .listEvents({ subjectId: id, limit: 10 })
+      .find(({ kind }) => kind === "goal.note-human-edited");
+    assert.partialDeepStrictEqual(event?.data, {
+      sourceRecordId: ref,
+      criterionIds,
+      criterionSource,
+      ...(scenario !== "no echo" && {
+        answeredAsk: {
+          ...answeredAsk,
+          structuredAskDigest: createHash("sha256")
+            .update(canonicalJson(structuredPlannerAsk))
+            .digest("hex"),
+        },
+      }),
+    });
+    if (scenario === "no echo")
+      assert.equal(Object.hasOwn(event!.data as object, "answeredAsk"), false);
+    assert.equal(store.v2GoalPlannerAsk(id), null);
+    if (scenario === "inherits") {
+      assert.deepEqual(
+        await dispatchPolicy(store, "goal.editNote", {
+          ...params,
+          answeredAsk,
+        }),
+        { error: { code: "invalid-params", message: "stale-planner-ask" } },
+      );
+      assert.deepEqual(store.getGoalNote(id), note);
+    }
+    if (scenario === "removed") {
+      // A later criterion must not retroactively acquire this decision as evidence.
+      assert.equal(
+        store.editHumanGoalNote(
+          id,
+          note.version,
+          {
+            purpose: goalContent.description,
+            acceptance: ["Explain the replacement fixture"],
+          },
+          "cli",
+        ),
+        null,
+      );
+      const updated = store.getGoalNote(id)!;
+      const purposeEdit = store
+        .listEvents({ subjectId: id, limit: 10 })
+        .find(({ kind }) => kind === "goal.note-human-edited");
+      assert.deepEqual(purposeEdit?.data, {
+        version: updated.version,
+        channel: "cli",
+        sourceRecordId:
+          updated.sections["purpose-acceptance"][0]!.provenance.sourceRecordId,
+      });
+    }
+    await turn(store, async (input) => {
+      assert.deepEqual(
+        input.request.evidence.find(({ id }) => id === ref),
+        {
+          kind: "human-decision",
+          id: ref,
+          commit: null,
+          criterionIds: scenario === "removed" ? [] : criterionIds,
+          criterionSource: scenario === "removed" ? "none" : criterionSource,
+        },
+      );
+      const currentCriteria =
+        input.note.sections["purpose-acceptance"][0]!.acceptance;
+      return answer(input, {
+        kind: "complete",
+        evidence: currentCriteria.map(({ id }) => ({
+          criterionId: id,
+          refs: [{ kind: "human-decision", id: ref }],
+        })),
+      });
+    });
+    assert.equal(
+      store.getGoal(id)?.status,
+      scenario === "inherits" ? "done" : "active",
+    );
+    if (scenario !== "inherits")
+      assert.equal(
+        store.nextGoalPlanningTurn()?.reason,
+        "completion-evidence-invalid",
+      );
+  });
+}
 
 for (const scenario of [
   "merged",
@@ -1361,6 +1569,10 @@ test("A diagnosis replan delivers the Goal note without a Planner session audit"
     assert.match(
       prompt,
       /The id of merged-pr evidence is a host record ID\. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>\./,
+    );
+    assert.match(
+      prompt,
+      /Cite a human-decision evidence ID only for a criterion listed in its criterionIds\./,
     );
     assert.ok(
       plan.sandbox.readOnlyFiles?.some(
@@ -1888,9 +2100,26 @@ test("a human decision unrelated to the acceptance criterion cannot close a Goal
   );
   const ref =
     f.store.getGoalNote(id)!.sections.decisions[0]!.provenance.sourceRecordId;
-  await turn(f.store, async (input) =>
-    answer(input, completion("human-decision", ref)),
-  );
+  const event = f.store
+    .listEvents({ subjectId: id, limit: 10 })
+    .find(({ kind }) => kind === "goal.note-human-edited");
+  assert.partialDeepStrictEqual(event?.data, {
+    sourceRecordId: ref,
+    criterionIds: [],
+    criterionSource: "none",
+  });
+  await turn(f.store, async (input) => {
+    assert.deepEqual(input.request.evidence, [
+      {
+        kind: "human-decision",
+        id: ref,
+        commit: null,
+        criterionIds: [],
+        criterionSource: "none",
+      },
+    ]);
+    return answer(input, completion("human-decision", ref));
+  });
   assert.equal(f.store.getGoal(id)?.status, "active");
   assert.equal(
     f.store.nextGoalPlanningTurn()?.reason,

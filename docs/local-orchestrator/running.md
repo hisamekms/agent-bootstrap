@@ -2765,11 +2765,15 @@ Tasks using the stored environment show a cache hit (「キャッシュ」) in T
 detail.
 
 The target uses one Bun toolchain profile for Executor and Verification.
-Set `verification.profile` to `bun-glibc` for native glibc dependencies.
-An unset or non-Bun Verification profile defaults the Bun toolchain to `bun`.
+The toolchain comes from `verification.profile`, or from `checks.profile`
+when no Verification profile is set. Use `bun-glibc` for native glibc
+dependencies. An unset or non-Bun profile defaults the Bun toolchain to `bun`.
+When a Goal omits `scope.profiles`, the list starts with the target's Bun
+toolchain profile, followed by `base`, `db`, and `browser`. v2 Planner Tasks
+use the first profile in the Goal scope.
 Environment build, status, and doctor use the target's toolchain profile.
 A Goal or Task that names the other Bun profile is rejected with
-`toolchain-profile`. After changing `verification.profile`, Goals registered
+`toolchain-profile`. After changing the target toolchain, Goals registered
 earlier still list the old Bun profile in their scope. Their Bun Tasks then
 fall outside the scope and wait for a human. Re-draft such a Goal, or approve
 the scope loosening for its Tasks.
@@ -2820,7 +2824,7 @@ becomes an untrusted handoff. The Planner can select the handoff for the next
 Task. Workplace shows the note, including each record's author, trust level
 and source. On an active Goal, the human operator can edit the purpose and
 acceptance criteria or record a decision. Editing a criterion's text gives it
-a new ID, so older human decisions that named the old ID no longer count as
+a new ID, so older human decisions linked to the old ID no longer count as
 evidence for it. Unchanged criterion text keeps its ID. A successful edit
 creates a new planning event when the Goal is ready to plan. A refused edit
 leaves the note version and Goal hold state as they were. When rationale,
@@ -2837,8 +2841,12 @@ Tasks and pending Task proposals, verifies that each reference belongs to the
 Goal, and verifies that the observed merge commit is in current main. A
 passing CheckRun must belong to a done Task and match the head of that Task's
 observed merged PR. This also works for squash merges. A human decision can
-serve as evidence when its text explicitly names the criterion ID, such as
-`criterion-1`. Workplace shows the evidence and main commit after completion.
+serve as evidence for current criterion IDs explicitly named in its text,
+such as `criterion-1`. Workplace shows the criteria attached to a structured
+Planner ask. When a decision names no current criterion IDs and includes a
+reference matching the open structured ask, the host records the ask reference
+and digest with the inherited current criterion IDs. Workplace shows the
+evidence and main commit after completion.
 
 The host re-asks once when a reply is stale, invalid, or has insufficient
 evidence. If the second answer fails, Workplace shows the reason for the

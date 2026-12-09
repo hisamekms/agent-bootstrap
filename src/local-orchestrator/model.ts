@@ -560,6 +560,13 @@ export function targetTaskProfiles(toolchain: BunProfileName) {
   );
 }
 
+export function defaultGoalProfiles(toolchain: BunProfileName) {
+  return [
+    toolchain,
+    ...targetTaskProfiles(toolchain).filter((profile) => profile !== toolchain),
+  ];
+}
+
 export function mismatchesToolchain(
   profile: ProfileName,
   toolchain: BunProfileName,
@@ -727,7 +734,7 @@ export function parseStoredGoalContent(
       ),
       profiles:
         defaultToolchain !== undefined && !Object.hasOwn(scope, "profiles")
-          ? targetTaskProfiles(defaultToolchain)
+          ? defaultGoalProfiles(defaultToolchain)
           : atField(
               "scope.profiles",
               `must be an array of distinct profiles from ${(defaultToolchain === undefined ? profiles : targetTaskProfiles(defaultToolchain)).join(", ")}`,

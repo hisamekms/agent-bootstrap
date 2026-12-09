@@ -31,6 +31,7 @@ import {
   readProjectRecoverySettings,
   privatePath,
   resolvedChecks,
+  targetVerificationProfile,
   userConfigPath,
   userStateDirectory,
   writePrivateConfig,
@@ -1974,6 +1975,62 @@ test("workflow is private and supports v1 and v2", () => {
       .workflow,
     "local",
   );
+});
+
+test("Checks supply the target profile when Verification is absent", () => {
+  const base = { version: 1 } as const;
+  const checks = parseConfig(
+    {
+      ...base,
+      workflow: "v2",
+      checks: {
+        profile: "bun-glibc",
+        definitions: [
+          {
+            name: "unit",
+            argv: ["bun", "test"],
+            when: ["before-pr"],
+            where: "verification-vm",
+            mode: "gate",
+            inputs: ["package.json"],
+          },
+        ],
+      },
+    },
+    "local",
+  );
+  const localOnly = mergeConfig(base, undefined, checks);
+  assert.equal(localOnly.config.verification, undefined);
+  assert.equal(targetVerificationProfile(localOnly.config), "bun-glibc");
+
+  const approvedChecks = parseConfig(
+    {
+      ...base,
+      checks: { ...checks.checks, profile: "bun" },
+    },
+    "approved",
+  );
+  assert.equal(
+    targetVerificationProfile(mergeConfig(base, approvedChecks, base).config),
+    "bun",
+  );
+  assert.equal(
+    targetVerificationProfile(mergeConfig(base, approvedChecks, checks).config),
+    "bun-glibc",
+  );
+  const both = mergeConfig(
+    base,
+    approvedChecks,
+    parseConfig(
+      {
+        ...checks,
+        verification: { profile: "bun", argv: ["bun", "verify"] },
+      },
+      "local",
+    ),
+  );
+  assert.equal(targetVerificationProfile(both.config), "bun");
+  assert.equal(resolvedChecks(both)?.profile, "bun-glibc");
 });
 
 test("loaded Checks come from approved main and local settings, with their sources", async (t) => {

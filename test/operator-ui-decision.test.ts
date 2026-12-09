@@ -10835,7 +10835,12 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
 test("a held Goal shows the Planner question and opens the decision editor", async (t) => {
   const { inbox, elements, click, findAction } = hostDocument(t);
   const text = `criterion-7 はどの案にしますか？\nA. 現状維持\nB. 新仕様\nC. 保留\n\n推奨: A\n${"互換性を維持します。".repeat(25)}`;
-  const ask = { text, invocationId: "planner-invocation", noteVersion: 2 };
+  const ask = {
+    text,
+    invocationId: "planner-invocation",
+    holdEventId: "hold-1",
+    noteVersion: 2,
+  };
   const goal: GoalDetail = {
     ...fixtureGoal("goal-22", "G22"),
     plannerAsk: ask,
@@ -10996,7 +11001,9 @@ test("a structured Planner ask fills decision drafts without submitting and pres
   goal.plannerAsk = {
     text: "仕様の範囲を決めてください。",
     invocationId: "planner-invocation",
+    holdEventId: "hold-1",
     noteVersion: 2,
+    criteria: criterionIds.map((id) => ({ id, text: "互換性を維持する" })),
     structured: {
       question: "どこまで変更しますか？",
       options: [
@@ -11010,8 +11017,10 @@ test("a structured Planner ask fills decision drafts without submitting and pres
   const channel = goalChannel([goal]);
   const request = channel.request.bind(channel);
   const calls: (keyof Methods)[] = [];
+  const edits: unknown[] = [];
   channel.request = async (method, params) => {
     calls.push(method);
+    if (method === "goal.editNote") edits.push(params);
     return request(method, params);
   };
   const host = createHostPanel(channel);
@@ -11029,6 +11038,11 @@ test("a structured Planner ask fills decision drafts without submitting and pres
     /仕様の範囲を決めてください。.*どこまで変更しますか？/,
   );
   assert.match(detail.visibleText, /A — 現状維持.*B — <新仕様>/);
+  assert.match(
+    detail.visibleText,
+    /criterion-7 — 互換性を維持する.*criterion-8 — 互換性を維持する/,
+  );
+  assert.match(detail.visibleText, /判断に条件 ID を書かない場合/);
   assert.match(
     detail.visibleText,
     /Planner のおすすめ: A\s+互換性を維持できます。/,
@@ -11090,6 +11104,8 @@ test("a structured Planner ask fills decision drafts without submitting and pres
   goal.plannerAsk = {
     ...goal.plannerAsk,
     invocationId: "planner-invocation-2",
+    holdEventId: "hold-2",
+    criteria: [{ id: "criterion-8", text: "互換性を維持する" }],
     structured: {
       ...goal.plannerAsk.structured!,
       criterionIds: ["criterion-8"],
@@ -11097,6 +11113,43 @@ test("a structured Planner ask fills decision drafts without submitting and pres
   };
   await host.refresh();
   assert.equal(editor().value, "criterion-8: ");
+  const decision = { text: "現状維持を選びます。", change: "implementation" };
+  const submitDecision = async () => {
+    change().value = decision.change;
+    editor().value = decision.text;
+    editor().dispatchEvent(new Event("input"));
+    button("人の判断を記録").dispatchEvent(new Event("click"));
+    await settle();
+  };
+  const params = {
+    id: goal.id,
+    version: goal.goalNote!.version,
+    edit: decision,
+  };
+  await submitDecision();
+  assert.deepEqual(edits.pop(), {
+    ...params,
+    answeredAsk: {
+      invocationId: "planner-invocation-2",
+      holdEventId: "hold-2",
+      noteVersion: 2,
+    },
+  });
+  for (const plannerAsk of [
+    { withheld: true },
+    { unavailable: true },
+    {
+      text: "旧形式の質問",
+      invocationId: "legacy",
+      holdEventId: "hold-3",
+      noteVersion: 2,
+    },
+  ] as const) {
+    goal.plannerAsk = plannerAsk;
+    await host.refresh();
+    await submitDecision();
+    assert.deepEqual(edits.pop(), params);
+  }
 });
 
 test("Goal note shows canonical provenance, completion evidence and operator controls", async (t) => {

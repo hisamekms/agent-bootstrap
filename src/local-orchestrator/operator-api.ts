@@ -1892,7 +1892,12 @@ export async function dispatchPolicy(
         break;
       }
       case "goal.editNote": {
-        const { id, version, edit } = fields(params, ["id", "version", "edit"]);
+        const { id, version, edit, answeredAsk } = fields(params, [
+          "id",
+          "version",
+          "edit",
+          "answeredAsk",
+        ]);
         const goalId = identifier(id);
         const expected = integer(version, 1, Number.MAX_SAFE_INTEGER);
         const body = fields(edit, ["purpose", "acceptance", "text", "change"]);
@@ -1915,6 +1920,20 @@ export async function dispatchPolicy(
                 "scope",
               ]),
             };
+        let askReference;
+        if (answeredAsk !== undefined) {
+          if (!("text" in validated)) throw new ContractError();
+          const ask = fields(answeredAsk, [
+            "invocationId",
+            "holdEventId",
+            "noteVersion",
+          ]);
+          askReference = {
+            invocationId: identifier(ask.invocationId),
+            holdEventId: identifier(ask.holdEventId),
+            noteVersion: integer(ask.noteVersion, 1, Number.MAX_SAFE_INTEGER),
+          };
+        }
         let refusal: "credential-leak" | "scan-incomplete" | undefined;
         try {
           await screenGoalNoteWrite(scan, validated);
@@ -1927,6 +1946,7 @@ export async function dispatchPolicy(
           validated,
           origin,
           refusal,
+          askReference,
         );
         if (reason)
           return {

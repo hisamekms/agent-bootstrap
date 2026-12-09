@@ -77,6 +77,7 @@ import {
   allowsPath,
   assertGoalTextSize,
   ContractError,
+  defaultGoalProfiles,
   fields,
   GOAL_PATHS_JSON_MAX_BYTES,
   GOAL_TEXT_MAX_BYTES,
@@ -555,7 +556,7 @@ const goalContract = (toolchain: BunProfileName) => ({
         scope: {
           paths:
             '1..64 distinct repository-relative paths. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
-          "profiles?": `Distinct sandbox profile names. Defaults to [${targetTaskProfiles(toolchain).join(", ")}]. Use ${toolchain} for Bun work on this target.`,
+          "profiles?": `Distinct sandbox profile names. Defaults to [${defaultGoalProfiles(toolchain).join(", ")}]. Use ${toolchain} for Bun work on this target.`,
           actors: "distinct actor names (Planner, Executor or Reviewer)",
           maxTasks: "integer, 1..1000",
           budgets: budgetContract,
@@ -1618,6 +1619,7 @@ export class ActorRunner {
           ` For ask, question and reason allow ${PLANNER_ANSWER_LIMITS.ask.questionCharacters} and ${PLANNER_ANSWER_LIMITS.ask.reasonCharacters} characters respectively, labels allow ${PLANNER_ANSWER_LIMITS.ask.labelCharacters}, option text allows ${PLANNER_ANSWER_LIMITS.ask.optionTextCharacters}, and criterionIds allows up to ${PLANNER_ANSWER_LIMITS.ask.criterionIds} IDs. An invalid structured ask is dropped.` +
           " Start each Task acceptance line that implements a Goal criterion with its ID, for example criterion-2: followed by the acceptance text." +
           " The id of merged-pr evidence is a host record ID. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>." +
+          " Cite a human-decision evidence ID only for a criterion listed in its criterionIds." +
           retryPrompt
         : "") +
       outputLanguageInstruction(store.outputLanguageChoice()?.language);
