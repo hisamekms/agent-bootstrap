@@ -165,13 +165,17 @@ export type GoalCompletionEvidence = {
   evidence: Extract<PlannerAnswer, { kind: "complete" }>["evidence"];
 };
 
-export function readGoalNote(db: Connection, goalId: string): GoalNote | null {
+export function readGoalNote(
+  db: Connection,
+  goalId: string,
+  version?: number,
+): GoalNote | null {
   const row = db
     .query<{ version: number; digest: string; sections: string }>(
       `SELECT version, digest, sections_json AS sections FROM goal_note_versions
-     WHERE goal_id = ? ORDER BY version DESC LIMIT 1`,
+     WHERE goal_id = ? ${version === undefined ? "ORDER BY version DESC LIMIT 1" : "AND version = ?"}`,
     )
-    .get(goalId);
+    .get(goalId, ...(version === undefined ? [] : [version]));
   if (!row) return null;
   const sections = JSON.parse(row.sections);
   if (sections.canonicalPurpose) {

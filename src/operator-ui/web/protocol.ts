@@ -2060,6 +2060,26 @@ function validScopeRequestField(value: unknown, eligible: boolean) {
   );
 }
 
+function validPlannerAskField(
+  value: Record<string, unknown>,
+  eligible: boolean,
+) {
+  if (!Object.hasOwn(value, "plannerAsk")) return true;
+  const ask = value.plannerAsk;
+  return (
+    eligible &&
+    (withheld(ask) ||
+      (record(ask) &&
+        ((keys(ask, ["unavailable"]) && ask.unavailable === true) ||
+          (keys(ask, ["text", "invocationId", "noteVersion"]) &&
+            typeof ask.text === "string" &&
+            ask.text.length > 0 &&
+            plainText(ask.invocationId) &&
+            ask.invocationId.length > 0 &&
+            count(ask.noteVersion, 1, Number.MAX_SAFE_INTEGER)))))
+  );
+}
+
 export function validReviewFindings(method: keyof Methods, value: unknown) {
   const validFields = (slot: unknown, code?: unknown, taskFailure = false) =>
     validModelNoteField(slot, "reviewFindings", code === "review-concern") &&
@@ -2079,7 +2099,12 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
       return true;
     }
     case "goal.get": {
-      if (!record(value) || !validFields(value)) return false;
+      if (
+        !record(value) ||
+        !validFields(value) ||
+        !validPlannerAskField(value, value.status === "active")
+      )
+        return false;
       const next = value.nextAction;
       return (
         !record(next) ||
@@ -2106,6 +2131,14 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
         value.every(
           (problem: unknown) =>
             record(problem) &&
+            validPlannerAskField(
+              problem,
+              problem.kind === "goal-v2-held" &&
+                problem.code === "needs-human" &&
+                typeof problem.goalId === "string" &&
+                typeof problem.holdInboxId === "string" &&
+                problem.holdInboxId.startsWith("goal-v2-held:"),
+            ) &&
             validFields(
               problem,
               problem.kind === "task-failed" ? problem.code : undefined,

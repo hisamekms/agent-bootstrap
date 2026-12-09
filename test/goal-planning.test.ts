@@ -14,12 +14,16 @@ import { join } from "node:path";
 import { claudeRoleHarness } from "../src/actors.ts";
 import { readInstructionLayers } from "../src/instruction-layers.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
-import { CredentialScanIncomplete } from "../src/local-orchestrator/credential-scan.ts";
+import {
+  CredentialScanIncomplete,
+  type CredentialScanner,
+} from "../src/local-orchestrator/credential-scan.ts";
 import { frameExecutorProgress } from "../src/local-orchestrator/feedback-bundle.ts";
 import {
   goalNoteFiles,
   sliceForActor,
 } from "../src/local-orchestrator/goal-note.ts";
+import { writeGoalNote } from "../src/local-orchestrator/goal-planning-store.ts";
 import {
   planGoal,
   GoalPlannerFailure,
@@ -30,14 +34,19 @@ import {
   dispatchPolicy,
   operatorAction,
   readOperatorGoal,
+  screenOperatorReadReply,
 } from "../src/local-orchestrator/operator-api.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
 import {
   operatorProblems,
+  readOperatorProblems,
   operatorTask,
   operatorTaskList,
 } from "../src/local-orchestrator/operator-read.ts";
-import { projectInbox } from "../src/local-orchestrator/inbox.ts";
+import {
+  conciergeInbox,
+  projectInbox,
+} from "../src/local-orchestrator/inbox.ts";
 import {
   finishCheckRun,
   saveExecutorCheckpoint,
@@ -546,37 +555,192 @@ test("Planner adoption links a withdrawn Task's progress to only the selected Ex
   assert.equal(sliceForActor(note, "reviewer").records.length, 1);
 });
 
-test("Planner scope and specification requests appear as needs-human without altering decisions", async () => {
+test("the current Planner ask is read from its held note version and screened for operators", async () => {
   using f = fixture();
-  const id = register(f.store);
-  await turn(f.store, async (input) =>
-    answer(input, {
-      kind: "propose-decision",
-      text: "Change the requested format.",
-    }),
+  const { store, root } = f;
+  const id = register(store);
+  const text = [
+    "criterion-7 の対象範囲はどれにしますか？",
+    "A. 既存の利用者のみ",
+    "B. すべての利用者",
+    "C. 次のリリースまで保留",
+    "",
+    "推奨: A（互換性を維持できます）",
+  ].join("\n");
+  await turn(store, async (input) =>
+    answer(input, { kind: "propose-decision", text }),
   );
-  const note = f.store.getGoalNote(id)!;
+  const note = store.getGoalNote(id)!;
   assert.deepEqual(note.sections.decisions, []);
-  assert.equal(
-    note.sections["plan-rationale"][0]?.text,
-    "Change the requested format.",
+  const heldEntry = note.sections["plan-rationale"][0]!;
+  const expected = {
+    text,
+    invocationId: heldEntry.provenance.sourceRecordId,
+    noteVersion: note.version,
+  };
+  assert.equal(heldEntry.text, text);
+  const hold = store
+    .inboxRows(false, "", true)
+    .find(({ goalId, code }) => goalId === id && code === "needs-human");
+  assert.ok(hold);
+  assert.deepEqual(store.v2GoalPlannerAsk(id), {
+    ...expected,
+    status: "available",
+    holdEventId: hold.id.slice("goal-v2-held:".length),
+  });
+  const project = { store, target: root };
+  const concierge = conciergeInbox(project);
+  assert.ok(concierge.some((row) => row.id === hold.id));
+  assert.doesNotMatch(
+    JSON.stringify(concierge),
+    /criterion-7|既存の利用者のみ/,
   );
-  assert.ok(
-    f.store
-      .inboxRows(false, "", true)
-      .some(({ goalId, code }) => goalId === id && code === "needs-human"),
+  assert.equal(store.nextGoalPlanningTurn(), undefined);
+
+  const goal = await readOperatorGoal(store, root, id);
+  const problems = await readOperatorProblems(store, root);
+  assert.deepEqual(goal?.plannerAsk, expected);
+  assert.partialDeepStrictEqual(problems, [
+    {
+      kind: "goal-v2-held",
+      code: "needs-human",
+      holdInboxId: hold.id,
+      plannerAsk: expected,
+    },
+  ]);
+
+  const scan: CredentialScanner = async (...sources) => {
+    if (sources.includes(text)) throw new CredentialScanIncomplete();
+  };
+  const screenedGoal = await readOperatorGoal(store, root, id, {
+    target: root,
+    scan,
+  });
+  assert.deepEqual(screenedGoal?.plannerAsk, { withheld: true });
+  assert.partialDeepStrictEqual(
+    await readOperatorProblems(store, root, false, scan),
+    [
+      {
+        kind: "goal-v2-held",
+        plannerAsk: { withheld: true },
+      },
+    ],
   );
-  assert.equal(f.store.nextGoalPlanningTurn(), undefined);
-  assert.equal(
-    f.store.editHumanGoalNote(
+
+  // Individual fields pass, but together with an adjacent field the reply fails.
+  for (const [method, result, adjacentField] of [
+    ["goal.get", goal, "goalNote"],
+    ["problem.list", problems, "holdInboxId"],
+  ] as const) {
+    await screenOperatorReadReply(
+      method,
+      result,
+      JSON.stringify(result),
+      async (...sources) => {
+        if (
+          sources.some(
+            (source) =>
+              typeof source === "string" &&
+              source.includes('"plannerAsk":{"text"') &&
+              source.includes(`"${adjacentField}":`),
+          )
+        )
+          throw new CredentialScanIncomplete();
+      },
+    );
+  }
+  assert.deepEqual(goal?.plannerAsk, { withheld: true });
+  assert.partialDeepStrictEqual(problems, [{ plannerAsk: { withheld: true } }]);
+
+  assert.doesNotMatch(JSON.stringify(goal), /既存の利用者のみ/);
+  assert.ok(goal?.goalNote?.sections["purpose-acceptance"].length);
+  assert.doesNotMatch(JSON.stringify(screenedGoal), /既存の利用者のみ/);
+  assert.ok(screenedGoal?.goalNote?.sections["purpose-acceptance"].length);
+
+  // A later note version need not retain this rationale.
+  const sourceRecordId = randomUUID();
+  const laterAuthor = {
+    ...heldEntry.provenance,
+    sourceRecordId,
+    executionId: sourceRecordId,
+  };
+  const laterNote = store.workflowWrite((db, audit) =>
+    writeGoalNote(
+      db,
+      audit,
       id,
-      note.version,
+      {
+        ...note.sections,
+        "plan-rationale": [
+          {
+            ...heldEntry,
+            provenance: laterAuthor,
+            text: "A different rationale.",
+          },
+        ],
+      },
+      laterAuthor,
+    ),
+  );
+  assert.ok(laterNote.ok);
+  assert.ok(laterNote.note.version > note.version);
+
+  assert.deepEqual(
+    (await readOperatorGoal(store, root, id))?.plannerAsk,
+    expected,
+  );
+
+  assert.equal(
+    store.editHumanGoalNote(
+      id,
+      laterNote.note.version,
       { text: "Keep the approved format.", change: "specification" },
       "operator-ui",
     ),
     null,
   );
-  assert.equal(f.store.nextGoalPlanningTurn()?.goal.id, id);
+  assert.equal(store.nextGoalPlanningTurn()?.goal.id, id);
+  assert.equal(store.v2GoalPlannerAsk(id), null);
+  assert.equal(
+    (await readOperatorGoal(store, root, id))?.plannerAsk,
+    undefined,
+  );
+  assert.deepEqual(await readOperatorProblems(store, root, true), []);
+});
+
+test("legacy and unmatched needs-human holds remain visible without a Planner ask", async () => {
+  using f = fixture();
+  const { store, root } = f;
+  const id = register(store);
+  for (const data of [{}, { invocationId: randomUUID(), noteVersion: 1 }]) {
+    store.workflowWrite((_db, audit) =>
+      audit.append("goal.v2-held", "goal", id, {
+        reason: "needs-human",
+        ...data,
+      }),
+    );
+    assert.equal(store.v2GoalPlannerAsk(id)?.status, "unavailable");
+    assert.deepEqual((await readOperatorGoal(store, root, id))?.plannerAsk, {
+      unavailable: true,
+    });
+    assert.partialDeepStrictEqual(await readOperatorProblems(store, root), [
+      {
+        kind: "goal-v2-held",
+        plannerAsk: { unavailable: true },
+      },
+    ]);
+  }
+  store.workflowWrite((_db, audit) => {
+    audit.append("goal.v2-held", "goal", id, { reason: "scan-incomplete" });
+    audit.append("goal.v2-held", "goal", id, { reason: "needs-human" });
+  });
+  assert.equal(store.v2GoalPlannerAsk(id), null);
+  assert.partialDeepStrictEqual(await readOperatorProblems(store, root), [
+    {
+      kind: "goal-v2-held",
+      code: "scan-incomplete",
+    },
+  ]);
 });
 
 test("audit-backed human criteria evidence closes a Goal without any Task", async () => {

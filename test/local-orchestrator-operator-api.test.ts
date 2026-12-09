@@ -30,6 +30,7 @@ import {
   operatorAction,
   readOperatorGoal,
   readOperatorGoalList,
+  screenOperatorReadReply,
   type TaskSupersedePreview,
 } from "../src/local-orchestrator/operator-api.ts";
 import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
@@ -2665,6 +2666,22 @@ test("problems drop early path violations after success and disappear when the G
   assert.partialDeepStrictEqual(taskProblems(true), [
     { kind: "path-violation", rejectedPaths: latestPaths, canRetry: false },
   ]);
+});
+
+test("problem.list uses default reply screening when Planner ask text is present", async () => {
+  const problem = {
+    kind: "goal-v2-held",
+    code: "needs-human",
+    title: '{"accessToken":"fixture-access","refreshToken":"fixture-refresh"}',
+    plannerAsk: {
+      text: '{"expiresAt":1}',
+      invocationId: "planner-invocation",
+      noteVersion: 2,
+    },
+  };
+  const result = [problem];
+  await screenOperatorReadReply("problem.list", result, JSON.stringify(result));
+  assert.deepEqual(problem.plannerAsk, { withheld: true });
 });
 
 test("operator API keeps default problem.list scans scoped to replies with findings text", async (t) => {

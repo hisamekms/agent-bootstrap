@@ -365,6 +365,47 @@ test("Workplace validates Worker note shapes and failure placements", () => {
   }
 });
 
+test("Planner asks are accepted on active Goal details and matching problem rows", () => {
+  const problem = {
+    kind: "goal-v2-held",
+    code: "needs-human",
+    goalId: "goal-22",
+    holdInboxId: "goal-v2-held:hold-22",
+  };
+  for (const plannerAsk of [
+    {
+      text: "どの案にしますか？\nA. 続ける",
+      invocationId: "planner-run",
+      noteVersion: 2,
+    },
+    { withheld: true },
+    { unavailable: true },
+  ]) {
+    assert.ok(
+      validReviewFindings("goal.get", { status: "active", plannerAsk }),
+    );
+    assert.ok(
+      validReviewFindings("problem.list", [{ ...problem, plannerAsk }]),
+    );
+    assert.equal(
+      validReviewFindings("goal.get", { status: "done", plannerAsk }),
+      false,
+    );
+    assert.equal(
+      validReviewFindings("problem.list", [
+        { ...problem, code: "scan-incomplete", plannerAsk },
+      ]),
+      false,
+    );
+  }
+  assert.equal(
+    validReviewFindings("problem.list", [
+      { ...problem, plannerAsk: { text: "missing provenance" } },
+    ]),
+    false,
+  );
+});
+
 test("Workplace validates bounded Worker scope requests on Task failures", () => {
   const valid = {
     paths: ["package.json", ".github/workflows/ci.yml"],

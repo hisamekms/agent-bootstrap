@@ -1208,6 +1208,44 @@ type Watch = (
 ) => void;
 type GoalLink = (id?: string | null, ref?: string | null) => Node[];
 
+function plannerAskBlock(
+  ask: NonNullable<GoalDetail["plannerAsk"]>,
+  inboxId?: string,
+) {
+  if ("withheld" in ask)
+    return textElement(
+      "p",
+      "Planner の質問は認証情報の検査で非表示にしました。",
+      "meta",
+    );
+  if ("unavailable" in ask)
+    return textElement(
+      "p",
+      inboxId
+        ? "Goal 詳細のメモ（plan-rationale）で Planner の質問を確認してください。"
+        : "Planner の質問は下のメモ（plan-rationale）で確認してください。",
+      "meta",
+    );
+
+  const excerpt = inboxId
+    ? Array.from(ask.text).slice(0, 200).join("")
+    : ask.text;
+  const clipped = excerpt !== ask.text;
+  return group(
+    "div",
+    "stack",
+    textElement("strong", "Planner からの質問"),
+    textElement("p", clipped ? `${excerpt}…` : excerpt, "planner-ask-text"),
+    ...(clipped
+      ? [
+          detailFold("質問の全文を表示", `planner-ask:${inboxId}`, [
+            textElement("p", ask.text, "planner-ask-text"),
+          ]),
+        ]
+      : []),
+  );
+}
+
 export function createInboxPanel(
   channel: Pick<WorkplaceChannel, "request">,
   refresh: (message?: string) => void,
@@ -1216,6 +1254,10 @@ export function createInboxPanel(
   onGoalApproved: (item: PanelInboxItem, ref: string) => void = () => {},
   openHostCheck?: (item: PanelInboxItem) => void,
   openTask?: (goalId: string, taskId: string) => void,
+  planner?: {
+    askFor: (item: PanelInboxItem) => GoalDetail["plannerAsk"];
+    openEditor: (goalId: string) => void;
+  },
 ) {
   const inbox = element("inbox-items");
   const batch = element("answer-batch");
@@ -1650,11 +1692,16 @@ export function createInboxPanel(
     const name = answer?.title ?? item.modelText;
     const id = item.subject.proposalId;
     const needsReview = id !== undefined && stale.has(id);
+    const ask =
+      item.kind === "goal-v2-held" && options.surface === "decisions"
+        ? planner?.askFor(item)
+        : undefined;
     const signature = JSON.stringify([
       decisionSnapshot([item]),
       { ...cacheOptions, compact: Boolean(compact) },
       id && stale.get(id),
       stalePolicy.has(item.id),
+      ask,
     ]);
     const cached = options.surface && cards.get(item.id)?.get(options.surface);
     if (cached && signature === cached.signature) {
@@ -1718,14 +1765,34 @@ export function createInboxPanel(
               : item.next),
           "meta",
         ),
+        ...(ask ? [plannerAskBlock(ask, item.id)] : []),
         group(
           "div",
           "rowline",
           ...(pr ? [pr] : []),
           ...(taskLink ? [taskLink] : goalLink(goalId, goalRef)),
+          ...(ask && planner && goalId
+            ? [
+                action(
+                  "判断をメモに書く",
+                  `planner-decision:${item.id}`,
+                  () => planner.openEditor(goalId),
+                  "link",
+                ),
+              ]
+            : []),
         ),
       );
       watch(row, item.state === "open" ? [item.id] : []);
+      if (ask && options.surface) {
+        const surfaces = cards.get(item.id) ?? new Map();
+        surfaces.set(options.surface, {
+          signature,
+          node: row,
+          updateButtons: () => {},
+        });
+        cards.set(item.id, surfaces);
+      }
       return row;
     }
     if (item.kind === "goal-dependency-cancelled") {
@@ -2309,6 +2376,7 @@ export function createInboxPanel(
         tracking,
         decisionSnapshot(rows),
         rows.map((row) => goalTitle(row.subject.goalId)),
+        rows.map((row) => row.kind === "goal-v2-held" && planner?.askFor(row)),
       ]);
       if (
         snapshot === previous ||
@@ -4297,7 +4365,7 @@ export function goalNoteSection(
   ) => Promise<unknown>,
   clearBoundaryHold: () => Promise<unknown>,
 ) {
-  const { goalNote, completionEvidence } = goal;
+  const { goalNote, completionEvidence, plannerAsk } = goal;
   const nodes: HTMLElement[] = [];
   if (goal.status === "active" && goal.goalBoundaryHeld) {
     const clear = textElement(
@@ -4325,6 +4393,7 @@ export function goalNoteSection(
       ),
     );
   }
+  if (plannerAsk) nodes.push(plannerAskBlock(plannerAsk));
   if (goalNote) {
     const { sections, version, digest } = goalNote;
     const records: HTMLElement[] = Object.entries(sections).flatMap(
@@ -4348,6 +4417,7 @@ export function goalNoteSection(
         return input;
       });
       const decision = document.createElement("textarea");
+      decision.dataset.focusKey = `goal-note-decision:${goal.id}`;
       const change = document.createElement("select");
       for (const [value, label] of [
         ["implementation", "実装"],
@@ -11525,6 +11595,7 @@ export function createHostPanel(
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
   let pendingTaskDraft: string | undefined;
+  let pendingGoalNoteDecision: string | undefined;
   let failureWake: ReturnType<typeof setTimeout> | undefined;
   let failureWakeAt = Infinity;
   function clearFailureWake() {
@@ -12702,6 +12773,23 @@ export function createHostPanel(
       },
       (item) => void openHostCheck(item),
       (goalId, taskId) => navigate({ tab: "goals", goalId, taskId }),
+      {
+        askFor: (item) => {
+          for (const group of problems)
+            for (const problem of group)
+              if (
+                problem.goalId === item.subject.goalId &&
+                problem.kind === "goal-v2-held" &&
+                problem.code === "needs-human" &&
+                problem.holdInboxId === item.id
+              )
+                return problem.plannerAsk;
+        },
+        openEditor: (goalId) => {
+          navigate({ tab: "goals", goalId });
+          pendingGoalNoteDecision = goalId;
+        },
+      },
     );
 
   function goalTitle(id?: string | null) {
@@ -13003,7 +13091,7 @@ export function createHostPanel(
     }
     const wasHistory = view.history;
     view = next;
-    pendingTaskDraft = undefined;
+    pendingTaskDraft = pendingGoalNoteDecision = undefined;
     clearFailureWake();
     previousView = "";
     pendingFocus = decisionId;
@@ -13399,7 +13487,18 @@ export function createHostPanel(
           ];
         }
         renderNow(pending);
-        if (itemResult.status === "fulfilled")
+        // A failed Goal load must not move focus on a later refresh.
+        if (
+          goalTab &&
+          !current.taskId &&
+          pendingGoalNoteDecision === current.goalId &&
+          (goal.status === "rejected" || !goal.value)
+        )
+          pendingGoalNoteDecision = undefined;
+        if (
+          itemResult.status === "fulfilled" ||
+          problemResult.status === "fulfilled"
+        )
           inbox?.render(
             pending,
             goalLink,
@@ -13759,6 +13858,14 @@ export function createHostPanel(
             undefined,
             detail,
           );
+          if (pendingGoalNoteDecision === detail.id) {
+            pendingGoalNoteDecision = undefined;
+            const panel = element("goal-content");
+            const editor = operationTargets(panel)(
+              `goal-note-decision:${detail.id}`,
+            );
+            if (editor) revealOperation(panel, editor);
+          }
         } else if (task.status === "fulfilled" && task.value) {
           const detail = task.value;
           const decision = pending.find(

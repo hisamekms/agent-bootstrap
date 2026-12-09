@@ -98,9 +98,11 @@ import {
   operatorTaskList,
   readGoalTimeline,
   type GoalTimeline,
+  type PlannerAsk,
   readOperatorProblems,
   readOperatorRecentGoalEvents,
   readOperatorTask,
+  screenPlannerAsk,
   readReviewFindings,
   readWorkerNote,
   type ReviewFindings,
@@ -200,6 +202,7 @@ type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   goalBoundaryHoldReason?: ReturnType<
     OrchestratorStore["goalBoundaryHoldReason"]
   >;
+  plannerAsk?: PlannerAsk;
   goalNote?: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
   completionEvidence?: NonNullable<
     ReturnType<OrchestratorStore["getGoalCompletionEvidence"]>
@@ -269,6 +272,26 @@ export type TaskSupersedePreview = ReturnType<
 type Reply =
   { result: unknown } | { error: { code: ErrorCode; message?: string } };
 
+function withoutPlannerAsk(
+  note: NonNullable<OperatorGoalDetail["goalNote"]>,
+  text: string,
+) {
+  const rationale = note.sections["plan-rationale"].filter(
+    (entry) => entry.text !== text,
+  );
+  return {
+    ...note,
+    sections: { ...note.sections, "plan-rationale": rationale },
+  };
+}
+
+function replyHasPlannerAskText(result: unknown) {
+  return (
+    Array.isArray(result) &&
+    result.some((problem) => typeof problem?.plannerAsk?.text === "string")
+  );
+}
+
 function replyHasModelNoteText(result: unknown) {
   return (
     Array.isArray(result) &&
@@ -284,10 +307,15 @@ function withholdReplyModelNotes(method: string, result: unknown) {
   const withhold = (slot?: {
     reviewFindings?: ReviewFindings;
     workerNote?: ReviewFindings;
+    plannerAsk?: PlannerAsk;
     scopeRequest?: { reason: ReviewFindings };
   }) => {
     let changed = false;
-    for (const field of ["reviewFindings", "workerNote"] as const) {
+    for (const field of [
+      "reviewFindings",
+      "workerNote",
+      "plannerAsk",
+    ] as const) {
       const note = slot?.[field];
       if (slot && note && "text" in note) {
         slot[field] = withheldField;
@@ -311,9 +339,16 @@ function withholdReplyModelNotes(method: string, result: unknown) {
   };
   switch (method) {
     case "goal.get": {
-      const { nextAction, record } = result as OperatorGoalDetail;
-      let changed =
-        nextAction?.kind === "failed" && withhold(nextAction.task ?? undefined);
+      const goal = result as OperatorGoalDetail;
+      const { nextAction, record, plannerAsk, goalNote } = goal;
+      let changed = withhold(goal);
+      if (goalNote && plannerAsk && "text" in plannerAsk)
+        goal.goalNote = withoutPlannerAsk(goalNote, plannerAsk.text);
+      if (
+        nextAction?.kind === "failed" &&
+        withhold(nextAction.task ?? undefined)
+      )
+        changed = true;
       for (const entry of record?.entries ?? [])
         if (withholdReason(entry)) changed = true;
       return changed;
@@ -348,7 +383,7 @@ function withholdReplyModelNotes(method: string, result: unknown) {
       for (const problem of result as Awaited<
         ReturnType<typeof readOperatorProblems>
       >) {
-        if (problem.kind === "task-failed" && withhold(problem)) changed = true;
+        if ("code" in problem && withhold(problem)) changed = true;
       }
       return changed;
     }
@@ -381,11 +416,14 @@ export async function screenOperatorReadReply(
     method === "memory.get"
   )
     return;
+  const hasPlannerAsk =
+    method === "problem.list" && replyHasPlannerAskText(result);
   const check =
     method === "goal.get" ||
     method === "task.get" ||
     method === "task.withdrawPreview" ||
-    (method === "problem.list" && replyHasModelNoteText(result))
+    (method === "problem.list" &&
+      (hasPlannerAsk || replyHasModelNoteText(result)))
       ? (scan ?? builtInCredentialScanner)
       : scan;
   try {
@@ -423,8 +461,9 @@ export async function screenOperatorReadReply(
         }
       }
     }
+    const recheck = method === "problem.list" && !hasPlannerAsk ? scan : check;
     if (!withholdReplyModelNotes(method, result)) throw error;
-    await (method === "problem.list" ? scan : check)?.(JSON.stringify(result));
+    await recheck?.(JSON.stringify(result));
   }
 }
 
@@ -585,6 +624,15 @@ export async function readOperatorGoal(
     : undefined;
   let goalNote = store.getGoalNote(summary.id);
   const completionEvidence = store.getGoalCompletionEvidence(summary.id);
+  const ask = store.v2GoalPlannerAsk(summary.id);
+  const plannerAsk = ask && (await screenPlannerAsk(ask, destination?.scan));
+  if (
+    goalNote &&
+    ask?.status === "available" &&
+    plannerAsk &&
+    "withheld" in plannerAsk
+  )
+    goalNote = withoutPlannerAsk(goalNote, ask.text);
   if (goalNote) {
     try {
       await checkWorkplaceText(destination?.scan, ...strictSources(goalNote));
@@ -604,6 +652,7 @@ export async function readOperatorGoal(
       goalBoundaryHoldReason,
     }),
     ...(goalNote && { goalNote }),
+    ...(plannerAsk && { plannerAsk }),
     ...(completionEvidence && { completionEvidence }),
     ...(nextAction && { nextAction }),
     ...(discardBinding && { discardBinding }),
