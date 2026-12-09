@@ -1,3 +1,4 @@
+import type { TaskPullRequestCheck } from "../publish/pr-content.ts";
 import {
   discardIdle,
   runningTerminalTaskChecks,
@@ -1510,6 +1511,25 @@ export function v2CheckGateEvidence(db: Connection, state: V2Task) {
         gates: string[];
       })
     : null;
+}
+
+export function v2TaskPullRequestCheck(
+  db: Connection,
+  state: V2Task,
+): TaskPullRequestCheck | null {
+  const gates = v2CheckGateEvidence(db, state)?.gates;
+  if (gates?.length)
+    return {
+      status: "passed",
+      result: gates.map((name) => `- ${name}: passed`).join("\n"),
+    };
+  return db
+    .query<TaskPullRequestCheck>(
+      `SELECT status, result_json AS result FROM check_runs WHERE task_id = ? AND commit_oid = ?
+       AND check_name = 'verification' AND status = 'passed' AND check_digest IS ?
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId, state.candidateCommit, state.checkDigest);
 }
 
 export function v2LegacyVerificationReviewRules(db: Connection, state: V2Task) {

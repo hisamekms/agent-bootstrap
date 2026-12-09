@@ -497,6 +497,14 @@ type Plan = {
   readonly reviewerFiles?: (
     id: string | undefined,
   ) => Promise<readonly SandboxFile[]>;
+  readonly reviewerPullRequest?: (
+    pin: PinnedCandidate,
+    message: Uint8Array,
+  ) => Promise<{
+    file: SandboxFile;
+    digest: string;
+    descriptionDigest: string;
+  }>;
   readonly workerHostServices?: readonly HostService[];
   readonly scanCandidate?: (
     ...text: readonly (string | Uint8Array)[]
@@ -996,6 +1004,9 @@ export class ReviewedIntegration {
       ...(plan.scanCandidate ? { scanCandidate: plan.scanCandidate } : {}),
       reviewerSandbox: roleSandbox(plan.reviewerSandbox),
       ...(plan.reviewerFiles && { reviewerFiles: plan.reviewerFiles }),
+      ...(plan.reviewerPullRequest && {
+        reviewerPullRequest: plan.reviewerPullRequest,
+      }),
       ...(plan.workerHostServices
         ? {
             workerHostServices: plan.workerHostServices.map((service) => ({
@@ -1234,11 +1245,19 @@ export class ReviewedIntegration {
     files.push(...(await this.#taskFieldsFiles()), ...this.#operatorFiles());
     if (this.#plan.reviewerFiles)
       files.push(...(await this.#plan.reviewerFiles(id)));
-    if (this.#plan.tree)
-      files.push({
-        path: "candidate.message",
-        bytes: await this.candidateMessage(pin),
-      });
+    let prContentDigest: string | undefined;
+    let prDescriptionDigest: string | undefined;
+    if (tree) {
+      const message = await this.candidateMessage(pin);
+      files.push({ path: "candidate.message", bytes: message });
+      if (this.#plan.reviewerPullRequest) {
+        const { file, digest, descriptionDigest } =
+          await this.#plan.reviewerPullRequest(pin, message);
+        files.push(file);
+        prContentDigest = digest;
+        prDescriptionDigest = descriptionDigest;
+      }
+    }
     if (id && this.#plan.packageDiff) {
       const { added, removed, changed } = await this.#plan.packageDiff(
         pin,
@@ -1309,7 +1328,13 @@ export class ReviewedIntegration {
           ? { hostServices: this.#plan.reviewerHostServices }
           : undefined,
       );
-      return { run, omitted, undeterminable };
+      return {
+        run,
+        omitted,
+        undeterminable,
+        prContentDigest,
+        prDescriptionDigest,
+      };
     } finally {
       if (prepared)
         await this.#cleanup(prepared, () =>
@@ -2489,6 +2514,8 @@ export class ReviewedIntegration {
       run: reviewer,
       omitted,
       undeterminable,
+      prContentDigest,
+      prDescriptionDigest,
     } = await this.#review(pin, diff, instructions, id);
     const response =
       omitted || undeterminable
@@ -2538,6 +2565,8 @@ export class ReviewedIntegration {
       run: reviewer.id,
       digest: pin.digest,
       review,
+      ...(prContentDigest && { prContentDigest }),
+      ...(prDescriptionDigest && { prDescriptionDigest }),
     });
     return { ...pin, review };
   }

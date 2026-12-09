@@ -136,6 +136,11 @@ type EventDetails = {
   "review.authorized": {
     readonly instructionLayers?: { readonly reviewer: InstructionLayersRecord };
   };
+  "review.submitted": {
+    /** Digest of the Task PR title and body delivered to this Reviewer. */
+    readonly prContentDigest?: string;
+    readonly prDescriptionDigest?: string;
+  };
   denied: {
     readonly notes?: string;
     readonly paths?: string;
@@ -482,6 +487,16 @@ function decode(value: unknown): IntegrationEvent {
     kind === "candidate.created" && Object.hasOwn(data, "protectedCount");
   const hasMessageDigest =
     kind === "candidate.created" && Object.hasOwn(data, "messageDigest");
+  let prDigestCount = 0;
+  if (kind === "review.submitted") {
+    for (const field of ["prContentDigest", "prDescriptionDigest"]) {
+      if (!Object.hasOwn(data, field)) continue;
+      const digest = data[field];
+      if (typeof digest !== "string" || !fields.digest.test(digest))
+        throw new Error("Invalid integration event fields");
+      prDigestCount++;
+    }
+  }
   const hasResolved =
     kind === "candidate.created" && Object.hasOwn(data, "resolved");
   if (hasResolved && data.resolved !== true)
@@ -621,7 +636,8 @@ function decode(value: unknown): IntegrationEvent {
   )
     throw new Error("Invalid integration event fields");
   if (
-    Object.keys(data).length !== expected.length + 2 + optional ||
+    Object.keys(data).length !==
+      expected.length + 2 + optional + prDigestCount ||
     typeof data.at !== "string" ||
     new Date(data.at).toISOString() !== data.at ||
     expected.some((field) => {
