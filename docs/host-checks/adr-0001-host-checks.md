@@ -325,3 +325,19 @@ Task's carry-over records. An integrate-on-pass decision applies only to
 the directly approved proposal. Integration remains a separate gate
 after a carried-over check. When the gate needs an answer, Workplace
 shows the available input changes since the source approval.
+
+## Addendum: workflow v2
+
+In workflow v2, the Check stage asks for host approval after CheckApproval
+and before starting the verification-VM gates. The Task waits at
+`host-check-required` and releases the job slot while the operator decides
+in Workplace. The host rechecks the Task revision and the approval pin.
+After the VM gates pass, the host runs the approved checks in the same pass.
+Passing every gate moves the Task to AI review.
+
+Rejection sends the candidate back to implementation and spends one round
+trip. Merge stays a separate v2 decision. When every required host check
+opts in, the host can carry over a direct approval within the same Task
+attempt and base, subject to the input comparisons above and the current
+Check and review rules. The exclusive job slot, audit, tamper checks and
+`hostCheck.clearInterrupted` recovery action also apply to v2.

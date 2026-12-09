@@ -293,6 +293,13 @@ type WorkflowEvent =
   | "check.run-started"
   | "check.run-finished"
   | "check.vm-authorized"
+  | "host-check.v2-requested"
+  | "host-check.v2-decided"
+  | "host-check.v2-carried-over"
+  | "host-check.v2-started"
+  | "host-check.v2-finished"
+  | "host-check.v2-settled"
+  | "host-check.v2-cleared"
   | "task.check-approval-required"
   | "task.check-config-invalid"
   | "task.check-feedback"
@@ -1179,7 +1186,7 @@ export type V2CheckApprovalRequest = CheckApprovalBinding & {
   revision: number;
 };
 
-const maxCheckEvidenceBytes = 256 * 1024;
+export const maxCheckEvidenceBytes = 256 * 1024;
 
 export function boundV2CheckApprovalRequest(
   request: V2CheckApprovalRequest,

@@ -146,12 +146,17 @@ import {
   WorkplaceEnvironmentError,
   type WorkplaceEnvironment,
 } from "./workplace-environment.ts";
+import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
 
 interface OperatorApiOptions extends InboxSource {
   stateDirectory: string;
   /** The target's private local.json, fingerprinted when actions stop. */
   localConfigFile?: string;
   tryHostCheckRecoverySlot?: () => (() => void) | undefined;
+  refreshV2HostCheckRequest?: (
+    taskId: string,
+  ) => Promise<V2HostCheckRequest | null | undefined>;
+  wakeV2HostCheck?: () => void;
   repository?: { project: string; repositoryPath: string };
   scan?: CredentialScanner;
   maxLineBytes?: number;
@@ -492,6 +497,7 @@ const shutdownBlockedMethods = new Set([
   "task.review",
   "task.merge",
   "task.answerQuestion",
+  "task.answerHostCheck",
   "task.withdraw",
   "task.supersede",
   "hostCheck.clearInterrupted",
@@ -1121,6 +1127,101 @@ export async function taskQuestionAction(
       error instanceof ContractError ? "invalid-params" : "write-failed",
     );
   }
+}
+
+export async function taskHostCheckAction(
+  store: Pick<
+    OrchestratorStore,
+    "v2Task" | "v2HostCheckRequest" | "answerV2HostCheck"
+  >,
+  params: unknown,
+  options: Pick<
+    OperatorApiOptions,
+    "refreshV2HostCheckRequest" | "wakeV2HostCheck" | "scan"
+  >,
+): Promise<Reply> {
+  try {
+    const { taskId, revision, decision, approvalDigest, acknowledgeExposure } =
+      fields(params, [
+        "taskId",
+        "revision",
+        "decision",
+        "approvalDigest",
+        "acknowledgeExposure",
+      ]);
+    const id = identifier(taskId);
+    const expected = integer(revision, 0, Number.MAX_SAFE_INTEGER);
+    const choice = oneOf(decision, ["approve", "reject"] as const);
+    if (
+      acknowledgeExposure !== true ||
+      typeof approvalDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(approvalDigest)
+    )
+      throw new ContractError();
+    const request = store.v2HostCheckRequest(id);
+    if (!request)
+      return failure(store.v2Task(id) ? "invalid-transition" : "not-found");
+    if (request.revision !== expected) return failure("stale-task-stage");
+    if (request.pin.digest !== approvalDigest) return failure("stale-digest");
+    const fresh = await options
+      .refreshV2HostCheckRequest?.(id)
+      .catch(() => null);
+    if (!fresh) return failure("approval-inputs-unavailable");
+    if (fresh.pin.digest !== approvalDigest) return failure("stale-digest");
+    try {
+      await checkWorkplaceText(options.scan, ...strictSources(fresh));
+    } catch (error) {
+      return failure(credentialHoldReason(error));
+    }
+    const result = store.answerV2HostCheck(id, expected, {
+      origin: "operator-ui",
+      decision: choice,
+      digest: approvalDigest,
+      acknowledgeExposure,
+      binding: fresh.binding,
+      pin: fresh.pin,
+    });
+    options.wakeV2HostCheck?.();
+    return { result };
+  } catch (error) {
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
+    if (error instanceof ContractError) return failure("invalid-params");
+    return failure("write-failed");
+  }
+}
+
+export function hostCheckRequestDisplay(
+  request: V2HostCheckRequest & { revision: number },
+) {
+  const { binding, pin, revision, exposure, carryOverNotice } = request;
+  return {
+    revision,
+    base: binding.base,
+    candidate: binding.head,
+    approvalDigest: pin.digest,
+    protectedPaths: pin.protectedPaths,
+    checks: pin.checks.map(
+      ({
+        name,
+        argv,
+        envNames,
+        keychainServices,
+        vmCount,
+        timeoutMs,
+        matchedPaths,
+      }) => ({
+        name,
+        argv,
+        envNames,
+        keychainServices,
+        vmCount,
+        timeoutMs,
+        matchedPaths,
+      }),
+    ),
+    exposure,
+    ...(carryOverNotice && { carryOverNotice }),
+  };
 }
 
 export function taskMergeAction(
@@ -2049,6 +2150,8 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           return operatorAction(store, stateDirectory, method, params, options);
         case "task.answerQuestion":
           return taskQuestionAction(store, params, "operator-ui", scan);
+        case "task.answerHostCheck":
+          return taskHostCheckAction(store, params, options);
         case "task.merge": {
           const reply = taskMergeAction(store, params, "operator-ui");
           if ("result" in reply) options.taskPublisher?.wake();
@@ -2207,6 +2310,22 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             result.paths,
             ...ruleText(result.effectiveIntegrationPolicy),
           );
+          const hostCheckRequest =
+            result.workflow?.holdReason === "host-check-required"
+              ? store.v2HostCheckRequest(result.id)
+              : undefined;
+          if (
+            hostCheckRequest &&
+            hostCheckRequest.revision === result.workflow?.revision
+          ) {
+            try {
+              const display = hostCheckRequestDisplay(hostCheckRequest);
+              await checkWorkplaceText(scan, ...strictSources(display));
+              return { result: { ...result, hostCheckRequest: display } };
+            } catch {
+              // Keep the Task readable without exposing an unscreened request.
+            }
+          }
           return { result };
         }
         case "task.list": {

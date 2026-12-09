@@ -31,8 +31,10 @@ import {
   readOperatorGoal,
   readOperatorGoalList,
   screenOperatorReadReply,
+  taskHostCheckAction,
   type TaskSupersedePreview,
 } from "../src/local-orchestrator/operator-api.ts";
+import type { V2HostCheckRequest } from "../src/local-orchestrator/v2-host-check-store.ts";
 import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
@@ -75,6 +77,65 @@ const goal = {
     budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
   },
 };
+
+test("operator host Check answers require the current revision, digest, and exposure acknowledgement", async () => {
+  const taskId = "task-1";
+  const revision = 4;
+  const approvalDigest = "a".repeat(64);
+  const request: V2HostCheckRequest & { revision: number } = {
+    type: "host-check",
+    revision,
+    attempt: 1,
+    binding: {
+      base: "a".repeat(40),
+      head: "b".repeat(40),
+      checkDefinitionVersion: "checks",
+      reviewRuleVersion: "rules",
+    },
+    pin: { digest: approvalDigest, protectedPaths: [], checks: [] },
+    exposure: "Runs on the host",
+  };
+  const store: Parameters<typeof taskHostCheckAction>[0] = {
+    v2Task: () => null,
+    v2HostCheckRequest(id) {
+      assert.equal(id, taskId);
+      return request;
+    },
+    answerV2HostCheck: () => assert.fail("The answer must not be written"),
+  };
+  const params = {
+    taskId,
+    revision,
+    decision: "approve",
+    approvalDigest,
+    acknowledgeExposure: true,
+  };
+  const check = async (values: object, code: string) =>
+    assert.deepEqual(
+      await taskHostCheckAction(
+        store,
+        { ...params, ...values },
+        {
+          refreshV2HostCheckRequest: async () =>
+            assert.fail("Unexpected refresh"),
+        },
+      ),
+      { error: { code } },
+    );
+  await check({ acknowledgeExposure: false }, "invalid-params");
+  await check({ origin: "delegated" }, "invalid-params");
+  await check({ revision: revision - 1 }, "stale-task-stage");
+  await check({ approvalDigest: "b".repeat(64) }, "stale-digest");
+  assert.deepEqual(
+    await taskHostCheckAction(store, params, {
+      refreshV2HostCheckRequest: async () => ({
+        ...request,
+        pin: { ...request.pin, digest: "b".repeat(64) },
+      }),
+    }),
+    { error: { code: "stale-digest" } },
+  );
+});
 
 test("operator closed-PR discard requires a publisher observation on confirmation", async () => {
   using state = orchestratorFixture("lo-op-discard-pr-");
@@ -3228,6 +3289,16 @@ test(
             id: registered,
             confirm: withdrawal.confirm,
             revision: withdrawal.revision,
+          },
+        ],
+        [
+          "task.answerHostCheck",
+          {
+            taskId: registered,
+            revision: 4,
+            decision: "approve",
+            approvalDigest: "a".repeat(64),
+            acknowledgeExposure: true,
           },
         ],
         ["settings.setOutputLanguage", { language: null }],

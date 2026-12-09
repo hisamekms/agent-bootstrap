@@ -115,6 +115,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "task.review",
   "task.merge",
   "task.answerQuestion",
+  "task.answerHostCheck",
   "goal.completeAfterMerge",
   "goal.setAutoMerge",
   "goal.merge",
@@ -481,10 +482,11 @@ export function startDevBridge(options: {
           }
           if (
             options.allowHostChecks !== true &&
-            request.method === "proposal.answer" &&
-            request.params !== null &&
-            typeof request.params === "object" &&
-            Object.hasOwn(request.params, "approvalDigest")
+            (request.method === "task.answerHostCheck" ||
+              (request.method === "proposal.answer" &&
+                request.params !== null &&
+                typeof request.params === "object" &&
+                Object.hasOwn(request.params, "approvalDigest")))
           ) {
             ws.sendText(
               JSON.stringify({

@@ -450,7 +450,12 @@ export class CheckRunner {
       const id = recorder?.start({ ...pin, rerun: false, skipped: true });
       if (id)
         recorder!.finish(id, "skipped", {
-          code: hardStop ? "hard-stop" : "host-check-required",
+          code:
+            pin.mode === "advisory"
+              ? "host-check-advisory"
+              : hardStop
+                ? "hard-stop"
+                : "host-check-required",
         });
     }
     const status =

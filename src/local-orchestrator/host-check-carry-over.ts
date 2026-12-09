@@ -237,3 +237,47 @@ export async function hostCheckApproval(
     }),
   };
 }
+
+export function matchesHostCheckCarryOver(
+  { checks }: HostCheckContent["hostCheck"],
+  source: {
+    proposalId: string;
+    checks: HostCheckContent["hostCheck"]["checks"];
+  },
+) {
+  if (checks.length !== source.checks.length) return false;
+  return checks.every((check, index) => {
+    const carryOver = check.carryOver;
+    const since = carryOver?.since;
+    const previous = source.checks[index];
+    return (
+      carryOver !== undefined &&
+      since !== undefined &&
+      since.proposalId === source.proposalId &&
+      since.changedPaths.length === 0 &&
+      !since.truncated &&
+      !since.declarationChanged &&
+      !since.executableChanged &&
+      !since.keychainChanged &&
+      since.environmentChanged === false &&
+      since.protectedPathsChanged === false &&
+      previous?.carryOver !== undefined &&
+      previous.name === check.name &&
+      previous.declarationDigest === check.declarationDigest &&
+      carryOver.environmentArchiveDigest !== undefined &&
+      previous.carryOver.environmentArchiveDigest ===
+        carryOver.environmentArchiveDigest &&
+      carryOver.protectedPathsDigest !== undefined &&
+      previous.carryOver.protectedPathsDigest ===
+        carryOver.protectedPathsDigest &&
+      carryOver.executablePath !== undefined &&
+      previous.carryOver.executablePath === carryOver.executablePath &&
+      previous.carryOver.pathsDigest === carryOver.pathsDigest &&
+      previous.carryOver.executableSha256 === carryOver.executableSha256 &&
+      previous.keychainServices.length === check.keychainServices.length &&
+      previous.keychainServices.every(
+        (service, index) => service === check.keychainServices[index],
+      )
+    );
+  });
+}

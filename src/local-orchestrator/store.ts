@@ -69,6 +69,8 @@ import { matchesAnswer } from "./policy-answer-schema.ts";
 import type { Config } from "../config/layers.ts";
 import {
   CandidateCheckDeclarationError,
+  matchesCheckApprovalBinding,
+  type CheckApprovalBinding,
   pinnedCheckConfiguration,
   type CheckConfiguration,
 } from "./check-approval.ts";
@@ -81,6 +83,7 @@ import {
   deferV2GoalWithdrawal,
   finalizeV2GoalDiscard,
   requestV2TaskWithdrawal,
+  saveV2CheckEvidence,
   beginV2Stage,
   finishCheckRun,
   finishV2RecoveryWait,
@@ -232,6 +235,24 @@ import {
   type ConciergeRefusalReason,
 } from "./concierge-refusals.ts";
 import { findSupersedeContradictions } from "./supersede-contradictions.ts";
+import type { CheckRunStart } from "./check-runner.ts";
+import { matchesHostCheckCarryOver } from "./host-check-carry-over.ts";
+import {
+  clearV2HostCheck,
+  finishV2HostCheck,
+  interruptV2HostCheck,
+  lapseV2HostChecks,
+  matchesV2HostCheckState,
+  readV2HostCheckJob,
+  readV2HostCheckRequest,
+  recordV2HostCheckDecision,
+  startV2HostCheck,
+  v2HostCheckAuthorization,
+  v2HostCheckCarryOverSource,
+  type V2HostCheckAnswer,
+  type V2HostCheckFinish,
+  type V2HostCheckStart,
+} from "./v2-host-check-store.ts";
 import type { HostCheckOutcome } from "./host-check-run.ts";
 import {
   humanReviewDiffUnavailable,
@@ -9467,7 +9488,7 @@ export class OrchestratorStore {
     )
       return;
     const source = this.#hostCheckCarryOverSource(taskId, base);
-    if (!source || !this.#matchesHostCheckCarryOver(hostCheck, source)) return;
+    if (!source || !matchesHostCheckCarryOver(hostCheck, source)) return;
     const checks = hostCheck.checks.map(
       ({ name, declarationDigest, carryOver }) => ({
         name,
@@ -9505,50 +9526,6 @@ export class OrchestratorStore {
       "host-check-approved-pending-run",
       at,
     );
-  }
-
-  #matchesHostCheckCarryOver(
-    { checks }: HostCheckContent["hostCheck"],
-    source: {
-      proposalId: string;
-      checks: HostCheckContent["hostCheck"]["checks"];
-    },
-  ) {
-    if (checks.length !== source.checks.length) return false;
-    return checks.every((check, index) => {
-      const carryOver = check.carryOver;
-      const since = carryOver?.since;
-      const previous = source.checks[index];
-      return (
-        carryOver !== undefined &&
-        since !== undefined &&
-        since.proposalId === source.proposalId &&
-        since.changedPaths.length === 0 &&
-        !since.truncated &&
-        !since.declarationChanged &&
-        !since.executableChanged &&
-        !since.keychainChanged &&
-        since.environmentChanged === false &&
-        since.protectedPathsChanged === false &&
-        previous?.carryOver !== undefined &&
-        previous.name === check.name &&
-        previous.declarationDigest === check.declarationDigest &&
-        carryOver.environmentArchiveDigest !== undefined &&
-        previous.carryOver.environmentArchiveDigest ===
-          carryOver.environmentArchiveDigest &&
-        carryOver.protectedPathsDigest !== undefined &&
-        previous.carryOver.protectedPathsDigest ===
-          carryOver.protectedPathsDigest &&
-        carryOver.executablePath !== undefined &&
-        previous.carryOver.executablePath === carryOver.executablePath &&
-        previous.carryOver.pathsDigest === carryOver.pathsDigest &&
-        previous.carryOver.executableSha256 === carryOver.executableSha256 &&
-        previous.keychainServices.length === check.keychainServices.length &&
-        previous.keychainServices.every(
-          (service, index) => service === check.keychainServices[index],
-        )
-      );
-    });
   }
 
   hostCheckCarryOverEvents(taskId: string) {
@@ -9953,6 +9930,215 @@ export class OrchestratorStore {
     return this.getProposalDetails(row.id)!;
   }
 
+  v2HostCheckRequest(taskId: string) {
+    return this.workflowRead((db) => {
+      const state = v2Task(db, this.#taskId(identifier(taskId)));
+      return state ? readV2HostCheckRequest(db, state) : null;
+    });
+  }
+
+  answerV2HostCheck(
+    taskId: string,
+    revision: number,
+    input: V2HostCheckAnswer,
+  ) {
+    if (input.origin !== "operator-ui")
+      throw new OrchestratorStoreError("approval-forbidden");
+    if (
+      (input.decision !== "approve" && input.decision !== "reject") ||
+      input.acknowledgeExposure !== true
+    )
+      throw new OrchestratorStoreError("invalid-params");
+    return this.workflowWrite((db, audit) => {
+      const task = taskRecord(
+        required(this.#task(this.#taskId(identifier(taskId)))),
+      );
+      this.#assertGoalNotDiscarding(task.goalId);
+      const state = v2Task(db, task.id);
+      if (
+        !state ||
+        state.revision !== revision ||
+        this.#hostCheckJob() ||
+        this.#goal(state.goalId)?.status !== "active"
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const request = readV2HostCheckRequest(db, state);
+      if (
+        !request ||
+        !matchesCheckApprovalBinding(request.binding, input.binding) ||
+        this.#v2ReviewRulesVersion() !== request.binding.reviewRuleVersion ||
+        input.digest !== request.pin.digest ||
+        input.pin.digest !== request.pin.digest
+      )
+        throw new OrchestratorStoreError("stale-digest");
+      const { revision: _revision, ...evidence } = request;
+      recordV2HostCheckDecision(
+        audit,
+        state,
+        evidence,
+        input.decision,
+        input.acknowledgeExposure === true,
+      );
+      const result = decide(
+        { ...state, holdReason: null },
+        {
+          type:
+            input.decision === "approve" ? "check-approved" : "check-failed",
+        },
+        task.content.budgets,
+      );
+      if (input.decision === "reject")
+        saveV2CheckEvidence(db, state.taskId, state.revision + 1, "feedback", {
+          candidate: state.candidateCommit,
+          digest: state.candidateDigest,
+          notes: "The operator rejected host Check approval.",
+        });
+      return transitionV2Task(db, audit, state.taskId, state.revision, {
+        stage: result.stage,
+        holdReason: result.hold ?? null,
+        reason:
+          input.decision === "approve"
+            ? "approve-host-check"
+            : "reject-host-check",
+        roundTrips: state.roundTrips + result.roundTripDelta,
+      });
+    });
+  }
+
+  v2HostCheckAuthorization(
+    state: V2Task,
+    binding: CheckApprovalBinding,
+    pin: HostCheckContent["hostCheck"],
+  ) {
+    return this.workflowRead((db) =>
+      matchesV2HostCheckState(v2Task(db, state.taskId), state) &&
+      !this.#hostCheckJob() &&
+      this.#goal(state.goalId)?.status === "active" &&
+      this.#v2ReviewRulesVersion() === binding.reviewRuleVersion
+        ? v2HostCheckAuthorization(db, state, binding, pin)
+        : undefined,
+    );
+  }
+
+  v2HostCheckCarryOverSource(state: V2Task, binding: CheckApprovalBinding) {
+    return this.workflowRead((db) =>
+      v2HostCheckCarryOverSource(db, state, binding),
+    );
+  }
+
+  beginV2HostCheck(
+    state: V2Task,
+    binding: CheckApprovalBinding,
+    pin: HostCheckContent["hostCheck"],
+    run: CheckRunStart,
+    options: V2HostCheckStart,
+  ) {
+    return this.workflowWrite((db, audit) => {
+      this.#assertGoalNotDiscarding(state.goalId);
+      if (
+        !matchesV2HostCheckState(v2Task(db, state.taskId), state) ||
+        this.#goal(state.goalId)?.status !== "active" ||
+        this.#v2ReviewRulesVersion() !== binding.reviewRuleVersion
+      )
+        throw new OrchestratorStoreError("stale-task-stage");
+      const current = this.#hostCheckJob();
+      if (current && options.index === 0)
+        throw new OrchestratorStoreError("session-busy");
+      const runId = startV2HostCheck(
+        db,
+        audit,
+        state,
+        binding,
+        pin,
+        run,
+        options,
+        current && "workflow" in current ? current : undefined,
+      );
+      if (!runId) throw new OrchestratorStoreError("approval-forbidden");
+      return runId;
+    });
+  }
+
+  finishV2HostCheck(
+    state: V2Task,
+    runId: string,
+    outcome: HostCheckOutcome,
+    tampered: boolean,
+    options: V2HostCheckFinish,
+  ) {
+    return this.workflowWrite((db, audit) => {
+      const current = this.#hostCheckJob();
+      if (
+        !current ||
+        !("workflow" in current) ||
+        current.status !== "running" ||
+        current.runId !== runId ||
+        current.taskId !== state.taskId ||
+        current.revision !== state.revision ||
+        current.pid !== process.pid
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const result = finishV2HostCheck(
+        db,
+        audit,
+        current,
+        outcome,
+        tampered,
+        options,
+      );
+      if (!result) throw new OrchestratorStoreError("invalid-transition");
+      return result.blockedReason;
+    });
+  }
+
+  lapseV2HostChecks(state: V2Task, batchId: string) {
+    return this.workflowWrite((db, audit) => {
+      const current = this.#hostCheckJob();
+      if (
+        !current ||
+        !("workflow" in current) ||
+        current.status !== "running" ||
+        current.proposalId !== batchId ||
+        current.taskId !== state.taskId ||
+        current.revision !== state.revision ||
+        current.pid !== process.pid ||
+        !lapseV2HostChecks(db, audit, current)
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+    });
+  }
+
+  v2HostCheckTamperDigest(taskId: string) {
+    return this.workflowRead((db) =>
+      db
+        .transaction(() =>
+          contentDigest([
+            this.hostCheckTamperDigest("", taskId),
+            db
+              .query(
+                `SELECT rowid, * FROM events
+           WHERE subject_kind = 'task' AND subject_id = ?
+             AND (kind LIKE 'host-check.v2-%' OR kind LIKE 'task.%')
+           ORDER BY rowid`,
+              )
+              .all(taskId),
+            db.query("SELECT * FROM task_stages WHERE task_id = ?").all(taskId),
+            db
+              .query(
+                "SELECT * FROM v2_check_evidence WHERE task_id = ? ORDER BY revision, kind",
+              )
+              .all(taskId),
+            db
+              .query(
+                "SELECT * FROM check_runs WHERE task_id = ? ORDER BY rowid",
+              )
+              .all(taskId),
+          ]),
+        )
+        .deferred(),
+    );
+  }
+
   static inspectHostCheckJob(filename: string) {
     try {
       if (!lstatSync(filename).isFile()) return null;
@@ -9964,7 +10150,10 @@ export class OrchestratorStore {
             .get()
         )
           return null;
-        return OrchestratorStore.#readHostCheckJob(db);
+        const hasV2 = !!db
+          .query("SELECT 1 FROM sqlite_master WHERE name = 'check_runs'")
+          .get();
+        return OrchestratorStore.#readHostCheckJob(db, hasV2);
       } finally {
         db.close();
       }
@@ -9978,7 +10167,7 @@ export class OrchestratorStore {
     return OrchestratorStore.#readHostCheckJob(this.#db);
   }
 
-  static #readHostCheckJob(db: Connection) {
+  static #readHostCheckJob(db: Connection, hasV2 = true) {
     const row = db
       .query<HostCheckRunRow & { signal: NodeJS.Signals | null }>(
         `
@@ -9995,7 +10184,7 @@ export class OrchestratorStore {
     `,
       )
       .get();
-    if (!row) return row;
+    if (!row) return hasV2 ? (readV2HostCheckJob(db) ?? null) : null;
     const { signal, ...job } = row;
     return { ...job, ...(signal && { signal }) };
   }
@@ -10026,7 +10215,7 @@ export class OrchestratorStore {
       const start = this.#db
         .query<{ at: string }>(
           `SELECT at FROM events WHERE subject_kind = 'task' AND subject_id = ?
-           AND kind = 'host-check.started'
+           AND kind IN ('host-check.started', 'host-check.v2-started')
            AND json_extract(data, '$.proposalId') = ? ORDER BY rowid DESC LIMIT 1`,
         )
         .get(taskId, job.proposalId);
@@ -10040,21 +10229,28 @@ export class OrchestratorStore {
     const release = tryRecoverySlot?.();
     if (tryRecoverySlot && !release) return;
     try {
-      if (!release) {
+      const v2 = "workflow" in job;
+      if (!release || v2) {
         try {
           process.kill(job.pid, 0);
           return;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          const code = (error as NodeJS.ErrnoException).code;
+          if (v2 && code === "EPERM") return;
+          if (code !== "ESRCH") throw error;
         }
       }
       this.#write((at) => {
         const current = this.#hostCheckJob();
         if (
-          current?.proposalId === job.proposalId &&
-          current.status === "running"
+          current?.proposalId !== job.proposalId ||
+          current.status !== "running"
         )
-          this.#interruptHostCheck(current, at);
+          return;
+        if ("workflow" in current) {
+          if (v2 && current.runId === job.runId && current.pid === job.pid)
+            interruptV2HostCheck(this.#db, this.#workflowAudit(at), current);
+        } else if (!v2) this.#interruptHostCheck(current, at);
       });
     } finally {
       release?.();
@@ -10090,6 +10286,10 @@ export class OrchestratorStore {
         current.status === "running"
       )
         throw new OrchestratorStoreError("invalid-transition");
+      if ("workflow" in current) {
+        clearV2HostCheck(this.#workflowAudit(at), current);
+        return { id };
+      }
       this.#run(
         "UPDATE host_check_runs SET status = 'cleared' WHERE proposal_id = ?",
         current.proposalId,
@@ -10160,7 +10360,7 @@ export class OrchestratorStore {
       !source ||
       source.proposalId !== carried.sourceProposalId ||
       source.approvalId !== carried.sourceApprovalId ||
-      !this.#matchesHostCheckCarryOver(proposal.content.hostCheck, source)
+      !matchesHostCheckCarryOver(proposal.content.hostCheck, source)
     )
       throw new OrchestratorStoreError("invalid-transition");
     return {

@@ -852,6 +852,22 @@ test(
           id: hostApproval.id,
           error: { code: "bridge-host-checks-disabled" },
         });
+        const taskHostApproval = {
+          id: "task-host-approval",
+          method: "task.answerHostCheck",
+          params: {
+            taskId: "G1-1",
+            revision: 4,
+            decision: "approve",
+            approvalDigest: "b".repeat(64),
+            acknowledgeExposure: true,
+          },
+        };
+        client.ws.send(JSON.stringify(taskHostApproval));
+        assert.deepEqual(await client.next(), {
+          id: taskHostApproval.id,
+          error: { code: "bridge-host-checks-disabled" },
+        });
         const flags = parseWorkplaceArgs([
           "--target",
           fixture.root,
@@ -870,6 +886,11 @@ test(
           assert.deepEqual(await operator.next(), {
             id: hostApproval.id,
             result: JSON.stringify(hostApproval),
+          });
+          operator.ws.send(JSON.stringify(taskHostApproval));
+          assert.deepEqual(await operator.next(), {
+            id: taskHostApproval.id,
+            result: JSON.stringify(taskHostApproval),
           });
         } finally {
           await enabled.close();

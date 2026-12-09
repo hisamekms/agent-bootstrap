@@ -1,3 +1,8 @@
+import { refreshV2HostCheckRequest } from "../../src/local-orchestrator/v2-host-checks.ts";
+import {
+  hostCheckArchiveDigest,
+  type TaskEnvironmentOptions,
+} from "../../src/local-orchestrator/task-environment.ts";
 import { DEFAULT_TASK_RECOVERY_BUDGET } from "../../src/local-orchestrator/stop-reasons.ts";
 import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
 import { readInvocationTrace } from "../../src/task-trace.ts";
@@ -90,7 +95,10 @@ import {
   OrchestratorStoreError,
   storeOptionsFromConfig,
 } from "../../src/local-orchestrator/store.ts";
-import { localMainCommit } from "../../src/local-orchestrator/tasks.ts";
+import {
+  localGit,
+  localMainCommit,
+} from "../../src/local-orchestrator/tasks.ts";
 import {
   bootstrapCheckout,
   prepareTargetDirectory,
@@ -865,6 +873,51 @@ async function launchConcierge(
       wakeConductor: () => wakeConductor?.(),
       onError: () => console.error("task-publisher-cycle-failed"),
     });
+    const environmentStore = new EnvironmentStore(
+      target.project.id,
+      target.env,
+    );
+    const taskEnvironment: TaskEnvironmentOptions | undefined = effective.config
+      .environment?.enabled
+      ? {
+          profiles: profileLock.profiles,
+          allow: effective.config.environment.allow ?? [],
+          requireAudit: host.requireTaskEnvironmentAudit.bind(host),
+          host: {
+            env: target.env,
+            msbHome: home,
+            profileResources: effective.config.profileResources,
+            bootstrapRoot,
+            store: environmentStore,
+            guestOutput: {
+              stateDirectory: directory,
+              mode:
+                effective.config.diagnostics?.guestOutput ??
+                DEFAULT_GUEST_OUTPUT_MODE,
+              // The configured scanner with private leak patterns,
+              // also in volume-shell mode.
+              scan: claude.scan,
+            },
+            run(args, timeout, extra, signal) {
+              return systemHost.command(
+                "mise",
+                [...MISE_MSB, ...args],
+                {
+                  ...offlineMiseEnv(target.env),
+                  MSB_HOME: home,
+                  ...extra,
+                },
+                timeout,
+                signal,
+              );
+            },
+          },
+          layers: effective.config.environment,
+        }
+      : undefined;
+    const readHostChecks = () =>
+      loadConfig({ ...process.env, MSB_HOME: home }, configDirectory).config
+        .hostChecks ?? [];
     const apiOptions = {
       store,
       publisher,
@@ -873,6 +926,23 @@ async function launchConcierge(
       localConfigFile: join(configDirectory, "local.json"),
       target: repoRoot,
       tryHostCheckRecoverySlot: () => tryLockVmJob(target.env),
+      refreshV2HostCheckRequest: async (taskId: string) => {
+        const branch = store?.v2Task(taskId)?.branch;
+        if (!store || !branch) return;
+        return refreshV2HostCheckRequest(store, taskId, checkConfiguration, {
+          readDeclarations: readHostChecks,
+          git: localGit(directory, branch),
+          readProtectedPaths: () => [],
+          archiveDigest: (commit, profile) =>
+            hostCheckArchiveDigest(
+              taskEnvironment,
+              checkConfiguration.gitDir,
+              commit,
+              profile,
+            ),
+        });
+      },
+      wakeV2HostCheck: () => wakeConductor?.(),
       repository: {
         project: target.project.name,
         repositoryPath: target.repositoryPath,
@@ -886,10 +956,6 @@ async function launchConcierge(
         ),
       ...(scan ? { scan } : {}),
     };
-    const environmentStore = new EnvironmentStore(
-      target.project.id,
-      target.env,
-    );
     // Retention: remove guest output logs older than 30 days at startup.
     await pruneGuestOutput(directory).catch(() => 0);
     const launchSession = (
@@ -961,52 +1027,13 @@ async function launchConcierge(
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
           checkConfiguration,
-          readHostChecks: () =>
-            loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
-              .config.hostChecks ?? [],
+          readHostChecks,
           ...(!volumeShell && {
             readVerification,
           }),
           baseImage,
           conciergeProfile,
-          ...(effective.config.environment?.enabled
-            ? {
-                taskEnvironment: {
-                  profiles: profileLock.profiles,
-                  allow: effective.config.environment.allow ?? [],
-                  requireAudit: host.requireTaskEnvironmentAudit.bind(host),
-                  host: {
-                    env: target.env,
-                    msbHome: home,
-                    profileResources: effective.config.profileResources,
-                    bootstrapRoot,
-                    store: environmentStore,
-                    guestOutput: {
-                      stateDirectory: directory,
-                      mode:
-                        effective.config.diagnostics?.guestOutput ??
-                        DEFAULT_GUEST_OUTPUT_MODE,
-                      // The configured scanner with private leak patterns,
-                      // also in volume-shell mode.
-                      scan: claude.scan,
-                    },
-                    run(args, timeout, extra, signal) {
-                      return systemHost.command(
-                        "mise",
-                        [...MISE_MSB, ...args],
-                        {
-                          ...offlineMiseEnv(target.env),
-                          MSB_HOME: home,
-                          ...extra,
-                        },
-                        timeout,
-                        signal,
-                      );
-                    },
-                  },
-                },
-              }
-            : {}),
+          ...(taskEnvironment && { taskEnvironment }),
           note: (message) => console.error(message),
           ...(verificationConfig
             ? { verification: configuredVerification(verificationConfig) }

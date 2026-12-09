@@ -1,6 +1,7 @@
 import { renderTaskPullRequest } from "../publish/pr-content.ts";
 import { PublishError } from "../publish/port.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
+import type { V2HostCheckExecution } from "./v2-host-checks.ts";
 import {
   executorQuestion,
   saveExecutorQuestion,
@@ -257,6 +258,7 @@ type CandidateReview = PinnedCandidate & {
 
 export interface TaskFlow {
   readonly verificationCheckRunner?: VerificationCheckRunner;
+  readonly v2HostChecks?: V2HostCheckExecution;
 
   readonly workerAgent?: Pick<RoleHarness, "harness" | "model">;
   readonly reviewerAgent?: Pick<RoleHarness, "harness" | "model">;
@@ -1638,6 +1640,36 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           : integration.prepareCandidate(id, diagnosisFeedback);
       },
       ...(v2 && {
+        v2HostChecks: {
+          readDeclarations: readHostChecks,
+          git,
+          readProtectedPaths: options.protectedPaths ?? (() => []),
+          archiveDigest: (commit, profile) =>
+            hostCheckArchiveDigest(
+              options.environment,
+              repository,
+              commit,
+              profile,
+            ),
+          archive: (commit, profile) =>
+            readHostCheckArchive(
+              options.environment,
+              repository,
+              commit,
+              profile,
+            ),
+          pack: async (commit, path) =>
+            (await LocalGitIntegration.committedTree(repository, commit)).pack(
+              path,
+            ),
+          ...(options.hostCheckRun && {
+            runner: options.hostCheckRun.runner,
+            configFiles: options.hostCheckRun.configFiles,
+            ...(options.hostCheckRun.agentHome && {
+              agentHome: options.hostCheckRun.agentHome,
+            }),
+          }),
+        },
         verificationCheckRunner: {
           async run({ commit, command, sandbox, outsideTimeout }) {
             const { candidate } = await integration.currentCandidate();

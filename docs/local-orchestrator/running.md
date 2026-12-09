@@ -827,11 +827,11 @@ the same source proposal and approval are still eligible. The tamper
 snapshot includes the running Task's carry-over records. Integration
 goes through its own gate.
 
-To approve through the loopback dev-bridge, launch Workplace with both
-`--dev-bridge` and `--dev-bridge-host-checks`. With only `--dev-bridge`,
-the detail view shows how to restart Workplace with host-check approval
-enabled, and the bridge returns `bridge-host-checks-disabled` on approval
-requests. Rejection remains available.
+To approve a v1 host-check proposal through the loopback dev-bridge, launch
+Workplace with both `--dev-bridge` and `--dev-bridge-host-checks`. With only
+`--dev-bridge`, the detail view shows how to restart Workplace with host-check
+approval enabled, and the bridge returns `bridge-host-checks-disabled` on
+approval requests. Rejection remains available.
 
 Open **ファイルと差分** to review the pinned changes. The list puts files
 marked **範囲外** or **要確認** first. Select a file for its unified diff,
@@ -2853,10 +2853,37 @@ Invalid candidate declarations return to implementation. If the diagnostic
 triggers credential screening or cannot be scanned, the Worker receives a
 generic diagnostic, and the host audits the redaction.
 
-Verification-VM Checks run offline. A required host Check holds the Task at
-`host-check-required`. A later PR will wire host Check execution into the v2
-Check stage. Host advisory Checks are recorded as skipped, and the VM gates
-still determine the result.
+After CheckApproval, the host compares the candidate with the Task's pinned
+base and evaluates the triggers in the private host-check declarations. See
+[Declare host checks for the target](#declare-host-checks-for-the-target).
+When a host gate is required, the Task waits at `host-check-required` before
+any VM gate runs. The wait releases the job slot.
+If the Check profile uses a cached environment, its archive must already
+be available so the host can include its digest in the approval.
+
+Only a human can answer in the Workplace Task detail. Review the pinned
+checks, the host exposure and the digest, then acknowledge the exposure to
+approve or reject. The loopback bridge requires both `--dev-bridge` and
+`--dev-bridge-host-checks`. If the request becomes stale, resume the Task to
+refresh the request. Rejection returns the candidate to implementation and
+spends one round trip.
+
+After approval, the conductor takes an exclusive job slot. It runs the
+verification-VM gates offline and, when those pass, runs the required host
+gates in private declaration order. Approval covers one batch for that pin.
+Eligible checks that opt into `approvalCarryOver` can reuse a direct human
+approval on a revised candidate in the same Task attempt and on the same
+base. A host gate outside the triggers is skipped with `no-trigger`.
+Host advisory Checks are always skipped. Host Checks cannot use
+`flaky: "retry-once"`.
+
+When all required gates pass, the Task proceeds to AI review. A nonzero exit,
+signal or timeout returns screened feedback to implementation. A host setup
+fault, a tamper detection or an interruption holds at `host-check-fault`,
+`host-check-tampered` or `host-check-interrupted` and blocks other jobs.
+Inspect the host, clear the block in the Workplace warning banner, then
+resume the Task and approve the new request.
+
 Infrastructure retries count every `check-retry` transition across the Task
 against `budgets.maxRetries`, up to the system revision limit.
 With workflow v1 configured, unfinished v2 Tasks eligible to run are held at

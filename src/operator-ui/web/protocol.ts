@@ -52,6 +52,7 @@ import type {
   PolicyGate,
 } from "../../local-orchestrator/model.ts";
 import type {
+  hostCheckRequestDisplay,
   readOperatorGoal,
   readOperatorGoalList,
   TaskSupersedePreview,
@@ -158,7 +159,9 @@ export type TaskSummary = NonNullable<
 >[number];
 export type TaskDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorTask>>
->;
+> & {
+  hostCheckRequest?: ReturnType<typeof hostCheckRequestDisplay>;
+};
 export type VerificationRound = TaskDetail["verificationRounds"][number];
 export type TaskTimelineAttempt = TaskDetail["timeline"]["attempts"][number];
 export type TaskTimelineEntry = TaskTimelineAttempt["events"][number];
@@ -524,6 +527,16 @@ export interface Methods extends GoalPublishMethods {
     result: NonNullable<
       ReturnType<OrchestratorStore["operatorAnswerExecutorQuestion"]>
     >;
+  };
+  "task.answerHostCheck": {
+    params: {
+      taskId: string;
+      revision: number;
+      decision: "approve" | "reject";
+      approvalDigest: string;
+      acknowledgeExposure: true;
+    };
+    result: ReturnType<OrchestratorStore["answerV2HostCheck"]>;
   };
   "task.merge": {
     params: {
