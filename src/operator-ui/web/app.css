@@ -1295,6 +1295,11 @@ pre,
   border: 0;
   overflow-wrap: normal;
 }
+.planner-ask-text {
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+  overflow-wrap: anywhere;
+}
 .review-findings,
 .review-actions,
 .review-choice {

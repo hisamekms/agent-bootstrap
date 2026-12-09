@@ -10665,6 +10665,134 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
   assert.ok(goals.querySelector(".task-record"));
 });
 
+test("a held Goal shows the Planner question and opens the decision editor", async (t) => {
+  const { inbox, elements, click, findAction } = hostDocument(t);
+  const text = `criterion-7 はどの案にしますか？\nA. 現状維持\nB. 新仕様\nC. 保留\n\n推奨: A\n${"互換性を維持します。".repeat(25)}`;
+  const ask = { text, invocationId: "planner-invocation", noteVersion: 2 };
+  const goal: GoalDetail = {
+    ...fixtureGoal("goal-22", "G22"),
+    plannerAsk: ask,
+    goalNote: {
+      goalId: "goal-22",
+      version: 2,
+      digest: "d".repeat(64),
+      sections: {
+        "purpose-acceptance": [
+          {
+            provenance: {
+              writer: "human",
+              trust: "canonical",
+              timestampMs: 0,
+              taskId: null,
+              executionId: null,
+              sourceRecordId: "proposal-ref",
+            },
+            purpose: "仕様の確認",
+            acceptance: [{ id: "criterion-7", text: "互換性を維持する" }],
+          },
+        ],
+        decisions: [],
+        qa: [],
+        "plan-rationale": [],
+        "findings-handoff": [],
+        "settled-review-findings": [],
+      },
+    },
+  };
+  const item = {
+    id: "goal-v2-held:current",
+    kind: "goal-v2-held",
+    weight: "action",
+    state: "open",
+    at: "2026-11-26T00:00:00Z",
+    subject: { goalId: goal.id, goalRef: goal.ref },
+    title: "Goal G22 が止まっています（理由コード needs-human）",
+    next: "Goal 詳細で理由を確認してください。",
+  } satisfies PanelInboxItem;
+  const problem = {
+    at: item.at,
+    goalId: goal.id,
+    goalRef: goal.ref,
+    ref: goal.ref,
+    taskId: null,
+    taskRef: null,
+    title: goal.title,
+    detail: "ワークフロー v2 の保留 (needs-human)",
+    kind: "goal-v2-held",
+    code: "needs-human",
+    holdInboxId: "goal-v2-held:older",
+    plannerAsk: ask,
+  } satisfies Methods["problem.list"]["result"][number];
+  let problems: Methods["problem.list"]["result"] = [problem];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return [item] as Methods[M]["result"];
+    if (method === "problem.list") return problems as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  await settle();
+  assert.doesNotMatch(inbox.visibleText, /Planner からの質問/);
+
+  problems = [{ ...problem, holdInboxId: item.id }];
+  await host.refresh();
+  assert.match(inbox.visibleText, /Planner からの質問/);
+  assert.equal(
+    inbox.querySelector(".planner-ask-text")?.textContent,
+    text.slice(0, 200) + "…",
+  );
+  assert.ok(!inbox.visibleText.includes(text));
+  const full = findAction(`planner-ask:${item.id}`)!.parent!;
+  full.open = true;
+  assert.equal(full.querySelector(".planner-ask-text")?.textContent, text);
+  assert.ok(inbox.visibleText.includes(text));
+
+  problems = [
+    { ...problem, holdInboxId: item.id, plannerAsk: { withheld: true } },
+  ];
+  await host.refresh();
+  assert.match(
+    inbox.visibleText,
+    /Planner の質問は認証情報の検査で非表示にしました/,
+  );
+  assert.doesNotMatch(inbox.textContent, /A\. 現状維持/);
+
+  problems = [
+    { ...problem, holdInboxId: item.id, plannerAsk: { unavailable: true } },
+  ];
+  await host.refresh();
+  assert.match(
+    inbox.visibleText,
+    /Goal 詳細のメモ（plan-rationale）で Planner の質問を確認してください/,
+  );
+
+  problems = [{ ...problem, holdInboxId: item.id }];
+  await host.refresh();
+  assert.equal(
+    findAction(`planner-decision:${item.id}`)?.textContent,
+    "判断をメモに書く",
+  );
+  click(`planner-decision:${item.id}`);
+  await settle();
+  const detail = elements.get("goal-content")!;
+  assert.match(detail.visibleText, /Planner からの質問/);
+  assert.equal(detail.querySelector(".planner-ask-text")?.textContent, text);
+  const editor = findAction(`goal-note-decision:${goal.id}`, detail)!;
+  assert.equal(editor.tag, "textarea");
+  assert.equal(document.activeElement, editor);
+  assert.equal(
+    findAction(`goal-note-edit:${goal.id}`, detail)?.parent?.open,
+    true,
+  );
+  assert.equal(findAction(`goal-note:${goal.id}`, detail)?.parent?.open, true);
+});
+
 test("Goal note shows canonical provenance, completion evidence and operator controls", async (t) => {
   decisionDocument(t);
   const goal = fixtureGoal("goal", "G1");

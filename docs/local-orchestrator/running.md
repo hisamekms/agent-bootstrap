@@ -2760,7 +2760,10 @@ serve as evidence when its text explicitly names the criterion ID, such as
 The host re-asks once when a reply is stale, invalid, or has insufficient
 evidence. If the second answer fails, Workplace shows the reason for the
 Operator. Specification and scope decisions requested by the Planner appear
-as `needs-human`. Goals closed by older versions retain their historical status.
+as `needs-human`. Workplace screens the Planner's question for credentials
+and shows it in the held inbox row and in Goal detail next to the decision
+editor. Recording a human decision in the Goal note resumes planning.
+Goals closed by older versions retain their historical status.
 
 ### v2 Checks and CheckApproval
 

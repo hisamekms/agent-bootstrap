@@ -2935,6 +2935,32 @@ export async function readOperatorTask(
   };
 }
 
+type StoredPlannerAsk = NonNullable<
+  ReturnType<OrchestratorStore["v2GoalPlannerAsk"]>
+>;
+export type PlannerAsk =
+  | Pick<
+      Extract<StoredPlannerAsk, { status: "available" }>,
+      "text" | "invocationId" | "noteVersion"
+    >
+  | typeof withheldField
+  | { unavailable: true };
+
+export async function screenPlannerAsk(
+  ask: StoredPlannerAsk,
+  scan?: CredentialScanner,
+): Promise<PlannerAsk> {
+  if (ask.status === "unavailable") return { unavailable: true };
+  const { text, invocationId, noteVersion } = ask;
+  const field = { text, invocationId, noteVersion };
+  try {
+    await checkWorkplaceText(scan, ...strictSources(field));
+    return field;
+  } catch {
+    return withheldField;
+  }
+}
+
 export function operatorProblems(
   store: OrchestratorStore,
   includeResolved = false,
@@ -2954,6 +2980,8 @@ type OperatorProblem =
       actorFailure?: ActorFailureDisplay;
       reviewFindings?: ReviewFindings;
       workerNote?: ReviewFindings;
+      plannerAsk?: PlannerAsk;
+      holdInboxId?: string;
       cleanupFailedSandboxIds?: string[];
     });
 
@@ -3039,6 +3067,8 @@ function operatorProblemRows(
         code: row.code ?? "unknown",
         detail: `ワークフロー v2 の保留 (${row.code})`,
         ...(guidance && { guidance }),
+        ...(row.kind === "goal-v2-held" &&
+          row.code === "needs-human" && { holdInboxId: row.id }),
         ...(rejection &&
           rejection.reason === row.code && { lastPlannerRejection: rejection }),
       };
@@ -3180,6 +3210,14 @@ export async function readOperatorProblems(
         { resolved: _resolved, ...problem },
         index,
       ): Promise<OperatorProblem> => {
+        if ("holdInboxId" in problem && problem.goalId) {
+          const ask = store.v2GoalPlannerAsk(problem.goalId);
+          if (ask && problem.holdInboxId === `goal-v2-held:${ask.holdEventId}`)
+            return {
+              ...problem,
+              plannerAsk: await screenPlannerAsk(ask, scan),
+            };
+        }
         const journal = journals[index];
         if (!journal) return problem;
         const [events, reviewFindings, workerNote, actorFailure] =

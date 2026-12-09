@@ -1005,6 +1005,24 @@ const inboxSeenSchema = "CREATE TABLE inbox_seen (id TEXT PRIMARY KEY) STRICT;";
 export const MAX_TASK_RETRIES = 6;
 export const MAX_TASK_RETRY_OVERRIDES = 6;
 type TaskRetryOverride = { confirm: string };
+
+// Shared by the inbox and the Planner ask lookup. An uncleared boundary hold wins.
+const openV2GoalHoldSql = `
+  FROM events e JOIN goals g ON g.id = e.subject_id
+  JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
+  WHERE e.kind = 'goal.v2-held' AND e.subject_kind = 'goal'
+    AND g.status = 'active'
+    AND e.rowid = coalesce(
+      (SELECT max(h.rowid) FROM events h WHERE h.subject_id = g.id AND h.subject_kind = 'goal'
+        AND h.kind = 'goal.v2-held' AND json_extract(h.data, '$.reason') IN ('credential-leak', 'scan-incomplete')
+        AND NOT EXISTS (SELECT 1 FROM events cleared WHERE cleared.subject_kind = 'goal'
+          AND cleared.subject_id = g.id AND cleared.kind = 'goal.boundary-hold-cleared' AND cleared.rowid > h.rowid)),
+      (SELECT max(newer.rowid) FROM events newer WHERE newer.subject_id = g.id
+        AND newer.subject_kind = 'goal'
+        AND newer.kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited', 'goal.boundary-hold-cleared'))
+    )
+`;
+
 const proposalColumnsSql = `
     id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('goal', 'task', 'integration', 'host-check')),
     content_json TEXT NOT NULL, digest TEXT NOT NULL, source_json TEXT NOT NULL,
@@ -4136,6 +4154,51 @@ export class OrchestratorStore {
 
   getGoalNote(goalId: string) {
     return this.#read(() => readGoalNote(this.#db, this.#goalId(goalId)));
+  }
+
+  v2GoalPlannerAsk(goalKey: string) {
+    return this.#read(() => {
+      const goalId = this.#goalId(goalKey);
+      const hold = this.#db
+        .query<{
+          holdEventId: string;
+          invocationId: unknown;
+          noteVersion: unknown;
+        }>(
+          `SELECT e.id AS holdEventId, json_extract(e.data, '$.invocationId') AS invocationId,
+                  json_extract(e.data, '$.noteVersion') AS noteVersion
+           ${openV2GoalHoldSql}
+           AND g.id = ? AND json_extract(e.data, '$.reason') = 'needs-human'
+           AND NOT ${v2GoalDiscardAuthorized("g.id")}`,
+        )
+        .get(goalId);
+      if (!hold) return null;
+      const { holdEventId, invocationId, noteVersion } = hold;
+      const unavailable = { status: "unavailable", holdEventId } as const;
+      if (
+        typeof invocationId !== "string" ||
+        !invocationId ||
+        typeof noteVersion !== "number" ||
+        !Number.isSafeInteger(noteVersion) ||
+        noteVersion < 1
+      )
+        return unavailable;
+      const note = readGoalNote(this.#db, goalId, noteVersion);
+      const entry = note?.sections["plan-rationale"].find(
+        ({ provenance }) =>
+          provenance.writer === "planner" &&
+          provenance.sourceRecordId === invocationId,
+      );
+      return entry
+        ? {
+            status: "available" as const,
+            text: entry.text,
+            invocationId,
+            noteVersion,
+            holdEventId,
+          }
+        : unavailable;
+    });
   }
 
   getGoalCompletionEvidence(goalId: string) {
@@ -17147,19 +17210,7 @@ ${result.tail}`,
           SELECT 'goal-v2-held', e.id, e.at, e.subject_id, NULL,
                  NULL, NULL, json_extract(g.content_json, '$.title'),
                  0, json_extract(e.data, '$.reason'), NULL, 0, 0, e.rowid, NULL
-          FROM events e JOIN goals g ON g.id = e.subject_id
-          JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
-          WHERE e.kind = 'goal.v2-held' AND e.subject_kind = 'goal'
-            AND g.status = 'active'
-            AND e.rowid = coalesce(
-              (SELECT max(h.rowid) FROM events h WHERE h.subject_id = g.id AND h.subject_kind = 'goal'
-                AND h.kind = 'goal.v2-held' AND json_extract(h.data, '$.reason') IN ('credential-leak', 'scan-incomplete')
-                AND NOT EXISTS (SELECT 1 FROM events cleared WHERE cleared.subject_kind = 'goal'
-                  AND cleared.subject_id = g.id AND cleared.kind = 'goal.boundary-hold-cleared' AND cleared.rowid > h.rowid)),
-              (SELECT max(newer.rowid) FROM events newer WHERE newer.subject_id = g.id
-                AND newer.subject_kind = 'goal'
-                AND newer.kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited', 'goal.boundary-hold-cleared'))
-            )
+          ${openV2GoalHoldSql}
           UNION ALL
           SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,
                  p.id, NULL, json_extract(g.content_json, '$.title'),
