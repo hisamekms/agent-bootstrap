@@ -1,13 +1,10 @@
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
-import { pullRequestContentDigest } from "./pr-content.ts";
+import { renderTaskPullRequest } from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import {
-  validCommitSubject,
-  type CommitConvention,
-} from "../commit-convention.ts";
+import type { CommitConvention } from "../commit-convention.ts";
 import { ConfigError } from "../config/messages.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
@@ -61,7 +58,7 @@ import {
   restartV2CheckChange,
   transitionV2Task,
   v2Task,
-  v2CheckGateEvidence,
+  v2TaskPullRequestCheck,
   v2MergeApproval,
   v2HumanMergeAuthorization,
   v2LatestReviewDecision,
@@ -137,6 +134,7 @@ type Operation =
 type Rebase = MergeQueueResult & { digest?: string };
 
 export interface TaskPublishGit {
+  /** Screen the pinned history and return the candidate commit message. */
   screen(state: Candidate, scan: CredentialScanner): Promise<string>;
   export(
     state: Candidate,
@@ -210,7 +208,7 @@ export function taskPublishGit(
       await pinnedDiff(git, { base, candidate: head, digest });
       const { stdout } = await gitCommandHistory(directory, base, head);
       let previous = base;
-      let subject = "";
+      let commitMessage = "";
       for (const commit of stdout.trim().split("\n").map(gitCommit)) {
         const message = await git.candidateMessage(commit);
         await screen(
@@ -218,13 +216,13 @@ export function taskPublishGit(
           await git.candidateCommitObject(commit),
           await git.diff(previous, commit),
         );
-        subject = new TextDecoder("utf-8", { fatal: true })
-          .decode(message)
-          .split("\n", 1)[0]!;
+        commitMessage = new TextDecoder("utf-8", { fatal: true }).decode(
+          message,
+        );
         previous = commit;
       }
       if (previous !== head) throw new PublishError("publish-stale-head");
-      return subject;
+      return commitMessage;
     },
     async export(state, previous, authorize) {
       const preview = await localGit(directory, state.branch).previewGoalExport(
@@ -349,32 +347,6 @@ const waitingFailures = new Set([
   "publish-close-unconfirmed",
   "publish-busy",
 ]);
-const defaultCommits = {
-  convention: "conventional",
-  types: [
-    "feat",
-    "fix",
-    "docs",
-    "refactor",
-    "test",
-    "chore",
-    "build",
-    "ci",
-    "perf",
-    "style",
-    "revert",
-  ],
-  maxSubjectLength: 72,
-} satisfies CommitConvention;
-
-function display(text: string) {
-  return text
-    .replace(/@/g, "＠")
-    .replace(/#/g, "＃")
-    .replace(/[<>]/g, (c) => (c === "<" ? "＜" : "＞"))
-    .replace(/[\p{Cc}\p{Cf}]/gu, (c) => (c === "\n" ? c : " "));
-}
-
 type MergeCycle = {
   sent: Set<string>;
   enforcement: Map<string, BaseEnforcement>;
@@ -2351,8 +2323,7 @@ export class TaskPublisher {
     }
     if (pr?.head === head && remoteHead === head && this.#published(state))
       return;
-    const { title, body } = await this.#prText(task, state);
-    const content = pullRequestContentDigest(title, body);
+    const { title, body, digest: content } = await this.#prText(task, state);
     const create = this.#operation(state, destination, "create-pr", {
       content,
     });
@@ -2484,51 +2455,40 @@ export class TaskPublisher {
   }
 
   async #prText(task: Task, state: Candidate) {
-    const subject = await this.#o.git.screen(state, this.#scan);
-    const check = this.#o.store.workflowRead((db) => {
-      const gates = v2CheckGateEvidence(db, state)?.gates;
-      if (gates?.length)
-        return {
-          status: "passed",
-          result: gates.map((name) => `- ${name}: passed`).join("\n"),
-        };
-      return db
-        .query<{ status: string; result: string | null }>(
-          `SELECT status, result_json AS result FROM check_runs WHERE task_id = ? AND commit_oid = ?
-       AND check_name = 'verification' AND status = 'passed' AND check_digest IS ?
-       ORDER BY rowid DESC LIMIT 1`,
-        )
-        .get(task.id, state.candidateCommit, state.checkDigest);
-    });
+    const commitMessage = await this.#o.git.screen(state, this.#scan);
+    const check = this.#o.store.workflowRead((db) =>
+      v2TaskPullRequestCheck(db, state),
+    );
     if (!check) throw new PublishError("publish-not-ready");
-    const { title: taskTitle, description, acceptance } = task.content;
-    let title = display(subject);
-    if (!validCommitSubject(title, this.#o.commits ?? defaultCommits)) {
-      if (this.#o.commits) throw new PublishError("publish-invalid-title");
-      const summary = display(taskTitle).replace(/\s+/gu, " ").trim();
-      title = `chore: ${Array.from(summary).slice(0, 65).join("").trimEnd() || task.ref}`;
-    }
-    let body = [
-      `## Task ${task.ref}\n\n${display(taskTitle)}\n\n${display(description)}`,
-      `## Acceptance criteria\n\n${acceptance.map((line) => `- ${display(line)}`).join("\n")}`,
-      `## Verification\n\n${check.status} at \`${state.candidateCommit}\`${state.checkDigest ? `\n\nCheck version: \`${state.checkDigest}\`` : ""}\n\n${display(check.result ?? "")}`,
-    ].join("\n\n");
-    const truncation = "\n\n[PR body truncated]";
-    if (body.length > 60_000) {
-      body =
-        body.slice(0, 60_000 - truncation.length).toWellFormed() + truncation;
-    }
+    const {
+      title: taskTitle,
+      description: taskDescription,
+      acceptance,
+    } = task.content;
+    await screen(this.#scan, commitMessage);
+    const rendered = renderTaskPullRequest({
+      taskRef: task.ref,
+      taskTitle,
+      taskDescription,
+      acceptance,
+      candidateCommit: state.candidateCommit,
+      checkDigest: state.checkDigest,
+      check,
+      commitMessage,
+      commits: this.#o.commits,
+    });
     await screen(
       this.#scan,
-      subject,
-      title,
+      commitMessage.split("\n", 1)[0]!,
+      rendered.title,
       taskTitle,
-      description,
+      taskDescription,
       ...acceptance,
       check.result ?? "",
-      body,
+      rendered.description,
+      rendered.body,
     );
-    return { title, body };
+    return rendered;
   }
 
   async #rebase(

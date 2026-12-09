@@ -1,3 +1,5 @@
+import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
+import { pullRequestContentDigest } from "../src/publish/pr-content.ts";
 import {
   EXECUTOR_PROGRESS_MAX_BYTES,
   EXECUTOR_PROGRESS_PATH,
@@ -5269,6 +5271,216 @@ for (const configured of [false, true]) {
     `v2 real Git pins fresh main and reviews a classified candidate after ${configured ? "configured Checks" : "legacy verification"}`,
     gitTestOptions,
     v2RealGitCase(configured),
+  );
+}
+
+for (const blocked of [false, true]) {
+  test(
+    blocked
+      ? "v2 withholds Reviewer PR text containing a credential"
+      : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
+    gitTestOptions,
+    async () => {
+      using fixture = orchestratorFixture("lo-v2-pr-text-");
+      const { root, store } = fixture;
+      const repoRoot = join(root, "checkout");
+      const directory = join(root, "workplace");
+      mkdirSync(join(repoRoot, "docs"), { recursive: true });
+      mkdirSync(directory, { mode: 0o700 });
+      const git = (...args: string[]) =>
+        String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+      git("init", "--template=", "--initial-branch=main");
+      writeFileSync(join(repoRoot, "docs/a.md"), "Original docs\n");
+      git("add", ".");
+      git("commit", "-m", "docs: initialize");
+      const base = git("rev-parse", "HEAD");
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
+      store.configureWorkflow("v2");
+      goal(store);
+      const taskId = store.nextStartableV2Task()!.taskId;
+      const stage = () => store.v2Task(taskId)!;
+      const credential = ["ghp_", "1234567890".repeat(4)].join("");
+      const previews: { title: string; body: string; digest: string }[] = [];
+      let workerRuns = 0;
+      const tree = writeWorkspaceTar([
+        {
+          path: "docs",
+          type: "directory",
+          mode: 0o755,
+          linkname: "",
+          data: Buffer.alloc(0),
+        },
+        {
+          path: "docs/a.md",
+          type: "file",
+          mode: 0o644,
+          linkname: "",
+          data: Buffer.from("Candidate docs\n"),
+        },
+      ]);
+      const executor = createTaskExecutor({
+        repoRoot,
+        directory,
+        store,
+        snapshotCommit: base,
+        worker: () => harness,
+        reviewer: harness,
+        verification: { command: { argv: ["verify"], timeoutMs: 1000 } },
+        host: {
+          async runWorker(plan, id) {
+            assert.equal(plan.commitMessageFileOnly, undefined);
+            const description = blocked
+              ? credential
+              : ++workerRuns === 1
+                ? "Documented the original example."
+                : "Documented the requested migration example.";
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: {
+                files: [],
+                tree,
+                message: Buffer.from(`docs: update guide\n\n${description}\n`),
+              },
+            };
+          },
+          async runVerification(_plan, id) {
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from('{"review":"pass"}'),
+            };
+          },
+          async runReviewer(plan, id) {
+            const file = plan.sandbox.readOnlyFiles!.find(
+              ({ path }) => path === "pr.json",
+            );
+            assert.ok(file);
+            previews.push(JSON.parse(Buffer.from(file.bytes).toString("utf8")));
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from(
+                claudeResult({ result: '{"review":"pass"}' }),
+              ),
+            };
+          },
+        },
+      });
+      const conductor = new Conductor({
+        store,
+        tasks: executor,
+        tryVmJobSlot: () => () => {},
+        async currentMain() {
+          return base;
+        },
+      });
+      async function proceedThroughReview() {
+        for (const next of ["check", "ai-review"]) {
+          await conductor.tick();
+          assert.equal(stage().stage, next, JSON.stringify(stage()));
+        }
+        await conductor.tick();
+      }
+
+      await conductor.tick();
+      assert.equal(stage().stage, "implement");
+      await proceedThroughReview();
+      if (blocked) {
+        assert.equal(stage().holdReason, "credential-leak");
+        assert.deepEqual(previews, []);
+        return;
+      }
+      const first = stage();
+      assert.equal(first.stage, "human-review", JSON.stringify(first));
+      assert.match(
+        previews[0]!.body,
+        /^## Description\n\nDocumented the original example\.\n\n## Task /,
+      );
+
+      const remote = fakePublishRemote();
+      const { provider } = remote;
+      const remoteHead = provider.remoteHead;
+      provider.remoteHead = (destination) =>
+        destination.branch === destination.base
+          ? Promise.resolve(base)
+          : remoteHead(destination);
+      const open = provider.openPullRequest;
+      provider.openPullRequest = async (destination, title, body) => {
+        const result = await open(destination, title, body);
+        remote.controls.pr!.contentDigest = pullRequestContentDigest(
+          title,
+          body,
+        );
+        return result;
+      };
+      provider.updatePullRequest = async (
+        _destination,
+        number,
+        title,
+        body,
+      ) => {
+        assert.equal(remote.controls.pr?.number, number);
+        remote.files.push({ title, body });
+        remote.controls.pr!.contentDigest = pullRequestContentDigest(
+          title,
+          body,
+        );
+      };
+      const publisher = new TaskPublisher({
+        store,
+        directory,
+        provider,
+        git: taskPublishGit(directory, repoRoot),
+        config: { enabled: true },
+      });
+      async function assertPublishedPreview(index: number) {
+        const { title, body, digest } = previews[index]!;
+        assert.deepEqual(remote.files[index], { title, body });
+        assert.equal(remote.controls.pr?.contentDigest, digest);
+        assert.equal(pullRequestContentDigest(title, body), digest);
+        const journal = new IntegrationJournal(
+          join(
+            directory,
+            "integrations",
+            taskId,
+            `v2-${stage().journalAttempt}`,
+          ),
+          taskId,
+        );
+        assert.partialDeepStrictEqual(
+          (await journal.read()).findLast(
+            ({ kind }) => kind === "review.submitted",
+          ),
+          { prContentDigest: digest },
+        );
+      }
+      await publisher.tick();
+      await assertPublishedPreview(0);
+      const prNumber = stage().prNumber;
+      assert.ok(prNumber);
+      store.operatorV2TaskAction(
+        taskId,
+        stage().revision,
+        "revise",
+        "cli",
+        "Mention the migration example in the PR description.",
+      );
+      await proceedThroughReview();
+      const repaired = stage();
+      assert.equal(repaired.stage, "human-review", JSON.stringify(repaired));
+      assert.notEqual(repaired.candidateCommit, first.candidateCommit);
+      assert.equal(repaired.candidateDigest, first.candidateDigest);
+      assert.equal(repaired.patchId, first.patchId);
+      assert.match(
+        previews[1]!.body,
+        /^## Description\n\nDocumented the requested migration example\.\n\n## Task /,
+      );
+      await publisher.tick();
+      await assertPublishedPreview(1);
+      assert.equal(stage().prNumber, prNumber);
+      assert.equal(remote.calls.filter((step) => step === "open-pr").length, 1);
+    },
   );
 }
 

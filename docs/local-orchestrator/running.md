@@ -1048,6 +1048,19 @@ Executor questions.
 
 ## Merge a v2 Task PR
 
+A v2 Task PR starts with **Description** when the candidate commit has a message
+body. The host removes its `Agent-Bootstrap-*` trailers and retains the commit
+message truncation marker if present. The Task, acceptance criteria, and
+verification sections follow. The description is capped at 16,000 UTF-16 code
+units with `[PR description truncated]`, and the full PR body at 60,000 with
+`[PR body truncated]`. The existing 3,584 UTF-8 byte budget for the Executor
+commit message still applies.
+
+After Check passes, the Reviewer reads the credential-screened
+`/review/pr.json` containing the exact rendered title, body, and content
+digest. The host records the digest on `review.submitted` in the integration
+journal. A new reviewed candidate can update the text of an existing open PR.
+
 Workplace adds a review item to the inbox when the Task's PR is ready. Open
 the PR and review the changes. To approve the revision and authorize the host
 to merge it, choose **承認してマージ** in Workplace or run
@@ -2537,7 +2550,11 @@ When the Executor produces changes, the host checks the sanitised subject and
 asks for a revision if the file is missing or the subject fails validation.
 This uses the Task's existing revision budget. The host adds the
 `Agent-Bootstrap-Worker-Run` trailer to accepted Worker messages. With no
-`commits` setting, the message remains optional.
+`commits` setting, the message remains optional and the host still reads it.
+For a v2 Task, put any PR text required by the Goal or Task in the commit
+message body after the subject. To revise only the PR description, update the
+message file and leave the candidate's source files as they were. The host
+creates a new candidate commit and runs Check and AI review on it again.
 If the Executor uses a secret-file grant, run
 `agent-bootstrap secrets test <variable> --target <path>` after enabling the
 convention. The self-test records a pass for the Executor policy that

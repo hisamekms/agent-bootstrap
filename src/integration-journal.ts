@@ -136,6 +136,10 @@ type EventDetails = {
   "review.authorized": {
     readonly instructionLayers?: { readonly reviewer: InstructionLayersRecord };
   };
+  "review.submitted": {
+    /** Digest of the Task PR title and body delivered to this Reviewer. */
+    readonly prContentDigest?: string;
+  };
   denied: {
     readonly notes?: string;
     readonly paths?: string;
@@ -482,6 +486,14 @@ function decode(value: unknown): IntegrationEvent {
     kind === "candidate.created" && Object.hasOwn(data, "protectedCount");
   const hasMessageDigest =
     kind === "candidate.created" && Object.hasOwn(data, "messageDigest");
+  const hasPrContentDigest =
+    kind === "review.submitted" && Object.hasOwn(data, "prContentDigest");
+  if (
+    hasPrContentDigest &&
+    (typeof data.prContentDigest !== "string" ||
+      !fields.digest.test(data.prContentDigest))
+  )
+    throw new Error("Invalid integration event fields");
   const hasResolved =
     kind === "candidate.created" && Object.hasOwn(data, "resolved");
   if (hasResolved && data.resolved !== true)
@@ -577,6 +589,7 @@ function decode(value: unknown): IntegrationEvent {
     hasCleanupFailedSandboxId,
     hasProtectedCount,
     hasMessageDigest,
+    hasPrContentDigest,
     hasResolved,
     hasMessageTruncated,
     hasProtectedDigest,
