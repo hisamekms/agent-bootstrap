@@ -1,7 +1,8 @@
 import {
   lastPublishedPrContent,
-  previousReadyPrDigest,
+  latestObservedPrText,
   reviewedObservedPrText,
+  wasPrContentOnOlderHead,
   type ObservedPrText,
 } from "./observed-pr.ts";
 import { reviewedPrDescription } from "./review-evidence.ts";
@@ -16,7 +17,10 @@ import { containsCredentialToken } from "../outbound-screen.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import type { CommitConvention } from "../commit-convention.ts";
+import {
+  stripDefaultIgnorable,
+  type CommitConvention,
+} from "../commit-convention.ts";
 import { ConfigError } from "../config/messages.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
@@ -1379,16 +1383,26 @@ export class TaskPublisher {
       await this.#mergeQueue(task, candidate, destination, pr, main, cycle);
       return;
     }
-    if (
-      currentBase &&
-      pr?.head === candidate.candidateCommit &&
-      this.#published(candidate)
-    ) {
-      const expected = await this.#prText(task, candidate);
-      const match = this.#prContentMatch(candidate, pr, expected.digest);
-      if (match.kind === "expected" || match.kind === "reviewed") {
-        await this.#evaluateReviewTier(task, candidate, destination);
-        return;
+    if (currentBase && pr?.head === candidate.candidateCommit) {
+      const published = this.#published(candidate);
+      const reviewedEdit = this.#hasReviewedPrEdit(candidate, pr);
+      if (published || reviewedEdit) {
+        const expected = await this.#prText(task, candidate);
+        const match = this.#prContentMatch(candidate, pr, expected.digest);
+        if (
+          reviewedEdit &&
+          (match.kind === "expected" || match.kind === "host-published")
+        ) {
+          this.#reassessRestoredPr(candidate, pr, expected.digest);
+          return;
+        }
+        if (
+          published &&
+          (match.kind === "expected" || match.kind === "reviewed")
+        ) {
+          await this.#evaluateReviewTier(task, candidate, destination);
+          return;
+        }
       }
     }
     if (
@@ -1925,39 +1939,88 @@ export class TaskPublisher {
           kind: reviewed.current ? "reviewed" : "prior-review",
           text: reviewed,
         };
-      // When the host has just advanced the PR head, GitHub still serves the
-      // old body until the first update for the new candidate.
+      // Before the first write on this head, GitHub can still show text
+      // left behind when the host pushed the new candidate.
       if (
         !published &&
-        (contentDigest === previousReadyPrDigest(db, state.taskId, pr) ||
-          contentDigest ===
-            lastPublishedPrContent(db, state.taskId, number, null)?.digest)
+        wasPrContentOnOlderHead(db, state.taskId, pr, contentDigest)
       )
         return { kind: "host-published" };
       return { kind: "operator-edit" };
     });
   }
 
-  async #screenObservedPr(pr: PublishPullRequest): Promise<ObservedPrText> {
-    const { title, body } = pr;
+  async #screenObservedPr({
+    title,
+    body,
+    contentDigest,
+  }: Pick<
+    PublishPullRequest,
+    "title" | "body" | "contentDigest"
+  >): Promise<ObservedPrText> {
     if (title === undefined || body === undefined)
       throw new PublishError("publish-pr-failed");
     await screen(
       this.#scan,
       title,
       body,
-      stripVTControlCharacters(title.replace(/\p{Cf}/gu, "")),
-      stripVTControlCharacters(body.replace(/\p{Cf}/gu, "")),
+      stripVTControlCharacters(stripDefaultIgnorable(title)),
+      stripVTControlCharacters(stripDefaultIgnorable(body)),
     );
     if (
       title.length > TASK_PR_BODY_LIMIT ||
       body.length > TASK_PR_BODY_LIMIT ||
       title.includes("\0") ||
       body.includes("\0") ||
-      pullRequestContentDigest(title, body) !== pr.contentDigest
+      pullRequestContentDigest(title, body) !== contentDigest
     )
       throw new PublishError("publish-pr-failed");
-    return { title, body, digest: pr.contentDigest };
+    return { title, body, digest: contentDigest };
+  }
+
+  #hasReviewedPrEdit(state: Candidate, pr: PublishPullRequest) {
+    return this.#o.store.workflowRead((db) => {
+      const observed = latestObservedPrText(db, state);
+      return (
+        observed &&
+        reviewedObservedPrText(db, state, pr, observed.digest)?.current
+      );
+    });
+  }
+
+  #reassessRestoredPr(
+    state: Candidate,
+    pr: PublishPullRequest,
+    expected: string,
+  ) {
+    const changed = this.#write(state, (audit, db) => {
+      this.#recordRestoredPr(audit, state, pr);
+      return this.#recordPrReassessment(
+        db,
+        audit,
+        state,
+        pr,
+        "pr-description-unreviewed",
+        "prDescription",
+        {
+          expectedPrContentDigest: expected,
+          observedPrContentDigest: pr.contentDigest,
+        },
+      );
+    });
+    if (changed) this.#o.wakeConductor?.();
+  }
+
+  #recordRestoredPr(
+    audit: WorkflowAudit,
+    state: Candidate,
+    pr: PublishPullRequest,
+  ) {
+    audit.append("task.pr-content-restored", "task", state.taskId, {
+      number: pr.number,
+      head: pr.head,
+      digest: pr.contentDigest,
+    });
   }
 
   #recordPrReassessment(
@@ -2246,14 +2309,30 @@ export class TaskPublisher {
       (restoredHostText ||
         (reviewed !== undefined && reviewed !== expected.descriptionDigest));
     const mergeText = match.kind === "reviewed" ? match.text : expected;
-    const squashMessage =
+    if (match.kind === "reviewed")
+      await this.#screenObservedPr({
+        ...mergeText,
+        contentDigest: mergeText.digest,
+      });
+    const prUrl = githubPullRequestUrl(destination.repository, pr.number);
+    const owner =
+      prUrl?.toLowerCase() === pr.url.toLowerCase()
+        ? pr.url.split("/")[3]
+        : undefined;
+    const mergeMessage =
       method === "squash"
         ? {
-            // Match GitHub's default squash subject, which appends the PR number.
             subject: `${mergeText.title} (#${pr.number})`,
             body: mergeText.body,
           }
-        : undefined;
+        : {
+            ...(owner && {
+              subject: `Merge pull request #${pr.number} from ${owner}/${destination.branch}`,
+            }),
+            body: mergeText.body
+              ? `${mergeText.title}\n\n${mergeText.body}`
+              : mergeText.title,
+          };
     const prEvidence = {
       observedPrContentDigest: pr.contentDigest ?? null,
       expectedPrContentDigest: expected.digest,
@@ -2293,12 +2372,7 @@ export class TaskPublisher {
           descriptionUnreviewed ||
           match.kind === "host-published"
         ) {
-          if (restoredHostText)
-            audit.append("task.pr-content-restored", "task", state.taskId, {
-              number: pr.number,
-              head: pr.head,
-              digest: pr.contentDigest,
-            });
+          if (restoredHostText) this.#recordRestoredPr(audit, state, pr);
           const reason = observedText
             ? "pr-content-changed"
             : descriptionUnreviewed
@@ -2345,7 +2419,8 @@ export class TaskPublisher {
           fenceChecked: true,
           ...prEvidence,
           prContentMatch: match.kind,
-          squashMessagePinned: squashMessage !== undefined,
+          mergeMessagePinned: true,
+          mergeSubjectPinned: mergeMessage.subject !== undefined,
           matched: true,
         });
         op.recordObservation(audit, {
@@ -2383,7 +2458,7 @@ export class TaskPublisher {
         pr.number,
         method,
         pr.head,
-        ...(squashMessage ? ([squashMessage] as const) : []),
+        mergeMessage,
       );
     } catch (error) {
       if (!(error instanceof PublishError)) throw error;
@@ -2714,7 +2789,14 @@ export class TaskPublisher {
       )
         return;
       const match = this.#prContentMatch(state, pr, content);
-      if (match.kind === "reviewed") {
+      if (
+        (match.kind === "expected" || match.kind === "host-published") &&
+        this.#hasReviewedPrEdit(state, pr)
+      ) {
+        this.#reassessRestoredPr(state, pr, content);
+        return;
+      }
+      if (match.kind === "reviewed" || match.kind === "expected") {
         await this.#recordPr(state, pr, true, destination);
         return;
       }
@@ -2722,17 +2804,15 @@ export class TaskPublisher {
         await this.#reassessObservedPr(state, pr, content);
         return;
       }
-      if (match.kind === "host-published") {
-        if (!provider.updatePullRequest)
-          throw new PublishError("publish-destination-changed");
-        update.authorize();
-        await provider.updatePullRequest(destination, pr.number, title, body);
-        pr = await provider.readPullRequest(
-          destination,
-          pr.number,
-          detailOptions,
-        );
-      }
+      if (!provider.updatePullRequest)
+        throw new PublishError("publish-destination-changed");
+      update.authorize();
+      await provider.updatePullRequest(destination, pr.number, title, body);
+      pr = await provider.readPullRequest(
+        destination,
+        pr.number,
+        detailOptions,
+      );
       if (
         !(await this.#confirmPublishedPr(
           task,
@@ -2743,15 +2823,8 @@ export class TaskPublisher {
         ))
       )
         return;
-      if (pr.contentDigest !== content) {
-        const afterUpdate = this.#prContentMatch(state, pr, content);
-        if (afterUpdate.kind === "host-published")
-          throw new PublishError("publish-pr-failed");
-        if (afterUpdate.kind === "reviewed")
-          await this.#recordPr(state, pr, true, destination);
-        else await this.#reassessObservedPr(state, pr, content);
-        return;
-      }
+      if (pr.contentDigest !== content)
+        throw new PublishError("publish-pr-failed");
       const evidence = {
         number: pr.number,
         state: pr.state,
@@ -2773,19 +2846,8 @@ export class TaskPublisher {
     )
       return;
     const { number } = pr;
-    if (pr.contentDigest !== content) {
-      await this.#reassessObservedPr(
-        state,
-        pr,
-        content,
-        undefined,
-        state.prNumber === null
-          ? (audit) =>
-              create.result({ number, state: "open", remoteHead: head }, audit)
-          : undefined,
-      );
-      return;
-    }
+    if (pr.contentDigest !== content)
+      throw new PublishError("publish-pr-failed");
     await this.#recordPr(
       state,
       pr,

@@ -58,9 +58,13 @@ export function commitConventionInstructions(rules: CommitConvention) {
   ].join(" ");
 }
 
+export function stripDefaultIgnorable(text: string): string {
+  return text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "");
+}
+
 export function visibleCommitMessageLine(line: string): string {
-  return line
-    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu, "")
+  return stripDefaultIgnorable(line)
+    .replace(/\u2800/gu, "")
     .trimStart();
 }
 

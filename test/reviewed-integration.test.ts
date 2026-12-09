@@ -1005,6 +1005,7 @@ for (const scenario of [
   "github-token",
   "credential-in-notes",
   "invisible-credential-in-notes",
+  "variation-selector-in-notes",
 ] as const) {
   test(`v2 criterion assessment handles ${scenario} evidence`, async (t) => {
     const { plan, git, host, journal } = await fixture(t);
@@ -1016,7 +1017,7 @@ for (const scenario of [
         scenario === "credential"
           ? ["sk-", "ant-", "abcdefghij".repeat(4)].join("\u200B")
           : scenario === "github-token"
-            ? ["gh", "p_", "abcdefghij".repeat(4)].join("\uFEFF")
+            ? ["gh", "p_", "abcdefghij".repeat(4)].join("\uFE0F")
             : "Missing\u200B evidence\nfrom the PR.\u2060",
     };
     const criteria =
@@ -1035,7 +1036,9 @@ for (const scenario of [
           ? ["gh", "p_", "abcdefghij".repeat(4)].join("\x1b[31m")
           : scenario === "invisible-credential-in-notes"
             ? ["gh", "p_", "abcdefghij".repeat(4)].join("\u200B")
-            : undefined;
+            : scenario === "variation-selector-in-notes"
+              ? ["gh", "p_", "abcdefghij".repeat(4)].join("\uFE0F")
+              : undefined;
     const json = JSON.stringify({ review: reply, notes, criteria });
     const flow = new ReviewedIntegration(git, host, journal, {
       ...plan,
@@ -1056,7 +1059,8 @@ for (const scenario of [
       scenario === "credential" ||
       scenario === "github-token" ||
       scenario === "credential-in-notes" ||
-      scenario === "invisible-credential-in-notes"
+      scenario === "invisible-credential-in-notes" ||
+      scenario === "variation-selector-in-notes"
     ) {
       await assert.rejects(flow.reviewCandidate(), { code: "credential-leak" });
       assert.equal((await journal.read()).at(-1)?.kind, "review.authorized");

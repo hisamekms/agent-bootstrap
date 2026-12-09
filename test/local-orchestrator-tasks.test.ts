@@ -5295,6 +5295,7 @@ for (const configured of [false, true]) {
 
 for (const scenario of [
   "publish",
+  "reject-github-edit",
   "credential",
   "missing-check",
   "override",
@@ -5309,7 +5310,9 @@ for (const scenario of [
           ? "v2 sends assigned unmet PR description feedback to the Executor"
           : scenario === "override-limit"
             ? "v2 counts repeated criterion overrides toward the round-trip limit"
-            : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
+            : scenario === "reject-github-edit"
+              ? "v2 replaces a rejected GitHub edit with the new candidate's PR text"
+              : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
     gitTestOptions,
     async () => {
       using fixture = orchestratorFixture("lo-v2-pr-text-");
@@ -5395,7 +5398,9 @@ for (const scenario of [
                 ? credential
                 : ++workerRuns === 1
                   ? "Documented the original example."
-                  : "Documented the requested migration example.";
+                  : workerRuns === 2
+                    ? "Documented the requested migration example."
+                    : "Clarified the migration steps.";
             return {
               id: id!,
               outcome: "ok",
@@ -5445,7 +5450,9 @@ for (const scenario of [
                   notes: "Keep the example short.",
                   criteria: [{ id: "criterion-1", outcome: "unmet", evidence }],
                 })
-              : '{"review":"pass"}';
+              : scenario === "reject-github-edit" && preview.githubEdited
+                ? '{"review":"revise","notes":"Clarify the migration steps."}'
+                : '{"review":"pass"}';
             return {
               id: id!,
               outcome: "ok",
@@ -5557,7 +5564,7 @@ for (const scenario of [
         }
         return;
       }
-      if (scenario !== "publish") {
+      if (scenario === "credential" || scenario === "missing-check") {
         assert.equal(
           stage().holdReason,
           scenario === "credential" ? "credential-leak" : "publish-not-ready",
@@ -5609,8 +5616,10 @@ for (const scenario of [
       async function assertPublishedPreview(
         index: number,
         description: string,
+        previewIndex = index,
       ) {
-        const { title, body, digest, descriptionDigest } = previews[index]!;
+        const { title, body, digest, descriptionDigest } =
+          previews[previewIndex]!;
         const published = remote.files[index]!;
         assert.deepEqual(published, { title, body });
         assert.equal(remote.controls.pr?.contentDigest, digest);
@@ -5682,7 +5691,11 @@ for (const scenario of [
         journalAttempt: attempt + 1,
       });
       await conductor.tick();
-      assert.equal(stage().stage, "human-review", JSON.stringify(stage()));
+      assert.equal(
+        stage().stage,
+        scenario === "reject-github-edit" ? "implement" : "human-review",
+        JSON.stringify(stage()),
+      );
       assert.deepEqual(previews[2], {
         title,
         body,
@@ -5691,6 +5704,30 @@ for (const scenario of [
         githubEdited: true,
       });
       assert.equal(workerRuns, 2);
+      if (scenario === "reject-github-edit") {
+        await proceedThroughReview();
+        assert.equal(stage().stage, "human-review");
+        assert.equal(stage().holdReason, null);
+        assert.notEqual(stage().candidateCommit, repaired.candidateCommit);
+        assert.equal(workerRuns, 3);
+        assert.match(feedback.at(-1) ?? "", /Clarify the migration steps/);
+        await publisher.tick();
+        await assertPublishedPreview(2, "Clarified the migration steps.", 3);
+        assert.equal(stage().prNumber, prNumber);
+        assert.equal(remote.controls.pr?.head, stage().candidateCommit);
+        await publisher.tick();
+        assert.equal(stage().stage, "human-review");
+        assert.equal(stage().roundTrips, 2);
+        assert.equal(previews.length, 4);
+        Object.assign(remote.controls.pr!, {
+          title,
+          body,
+          contentDigest: editedDigest,
+        });
+        await publisher.tick();
+        assert.equal(stage().stage, "ai-review");
+        return;
+      }
       await publisher.tick();
       assert.deepEqual(remote.mutations, mutations);
       assert.equal(stage().holdReason, null);

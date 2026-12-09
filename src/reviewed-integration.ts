@@ -8,6 +8,7 @@ import {
   type AssessedCriterion,
 } from "./local-orchestrator/review-criteria.ts";
 import {
+  stripDefaultIgnorable,
   visibleCommitMessageLine,
   isCommitMessageTrailer,
 } from "./commit-convention.ts";
@@ -2607,7 +2608,7 @@ export class ReviewedIntegration {
       ...(notes === undefined ? [] : [notes]),
       ...(unmet.length && answer.notes ? [answer.notes] : []),
     ].flatMap((source) => {
-      const visible = source.replace(/\p{Cf}/gu, "");
+      const visible = stripDefaultIgnorable(source);
       return [
         ...new Set([
           source,

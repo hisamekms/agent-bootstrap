@@ -222,7 +222,7 @@ export interface PublishProvider {
     number: number,
     method: MergeMethod,
     expectedHead: string,
-    squashMessage?: { subject: string; body: string },
+    mergeMessage?: { subject?: string; body: string },
   ): Promise<void>;
   ensurePullRequestComment?(
     destination: PublishDestination,

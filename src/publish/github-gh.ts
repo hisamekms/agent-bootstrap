@@ -931,20 +931,26 @@ export function githubGh(
       number,
       method,
       expectedHead,
-      squashMessage,
+      mergeMessage,
     ) {
-      const result = await gh([
-        "pr",
-        "merge",
-        String(number),
-        ...repo(destination),
-        `--${method}`,
-        "--match-head-commit",
-        expectedHead,
-        ...(method === "squash" && squashMessage
-          ? ["--subject", squashMessage.subject, "--body", squashMessage.body]
-          : []),
-      ]);
+      const message = method === "rebase" ? undefined : mergeMessage;
+      const result = await gh(
+        [
+          "pr",
+          "merge",
+          String(number),
+          ...repo(destination),
+          `--${method}`,
+          "--match-head-commit",
+          expectedHead,
+          ...(message?.subject === undefined
+            ? []
+            : [`--subject=${message.subject}`]),
+          ...(message ? ["--body-file", "-"] : []),
+        ],
+        // gh omits the commit body field if the supplied string is empty.
+        message && (message.body || "\n"),
+      );
       if (result.ok) return;
       const diagnostic = result.diagnostic ?? "";
       if (

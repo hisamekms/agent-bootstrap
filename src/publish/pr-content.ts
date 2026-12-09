@@ -8,7 +8,7 @@ import { PublishError } from "./port.ts";
 
 export function pullRequestContentDigest(title: string, body: string) {
   return createHash("sha256")
-    .update(JSON.stringify([title, body.trimEnd()]))
+    .update(JSON.stringify([title, body.replace(/\r\n?/g, "\n").trimEnd()]))
     .digest("hex");
 }
 

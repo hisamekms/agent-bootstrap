@@ -1,3 +1,4 @@
+import { pullRequestContentDigest } from "./pr-content.ts";
 import type { Connection } from "../local-orchestrator/store.ts";
 import type { V2Task } from "../local-orchestrator/workflow-store.ts";
 
@@ -13,7 +14,7 @@ export function lastPublishedPrContent(
   db: Connection,
   taskId: string,
   number: number,
-  head: string | null,
+  head: string,
 ) {
   return db
     .query<{ digest: string; sequence: number }>(
@@ -21,14 +22,14 @@ export function lastPublishedPrContent(
     FROM events WHERE subject_id = ?1 AND kind = 'task.publish-result'
       AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
       AND json_extract(data, '$.number') = ?2
-      AND (?3 IS NULL OR json_extract(data, '$.head') = ?3)
+      AND json_extract(data, '$.head') = ?3
     ORDER BY rowid DESC LIMIT 1`,
     )
     .get(taskId, number, head);
 }
 
 export function latestObservedPrText(db: Connection, state: V2Task) {
-  if (state.prNumber === null) return null;
+  if (state.prNumber === null || state.candidateCommit === null) return null;
   const lastPublish = lastPublishedPrContent(
     db,
     state.taskId,
@@ -91,20 +92,51 @@ export function reviewedObservedPrText(
     );
 }
 
-// A branch push leaves the text of the previous publication in place until
-// the new candidate's PR update completes.
-export function previousReadyPrDigest(
+// A branch push leaves the previous candidate's PR text in place until the
+// new head is ready. After that, matching historical text can be a new edit.
+export function wasPrContentOnOlderHead(
   db: Connection,
   taskId: string,
   pr: PrIdentity,
+  digest: string,
 ) {
-  return db
-    .query<{ digest: string | null }>(
-      `SELECT json_extract(data, '$.prContentDigest') AS digest
-    FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
-      AND json_extract(data, '$.number') = ?
-      AND json_extract(data, '$.head') != ?
-    ORDER BY rowid DESC LIMIT 1`,
+  const ready = db
+    .query(
+      `SELECT 1 FROM events WHERE subject_id = ?1 AND kind = 'task.publish-ready'
+      AND json_extract(data, '$.number') = ?2
+      AND json_extract(data, '$.head') = ?3
+    LIMIT 1`,
     )
-    .get(taskId, pr.number, pr.head)?.digest;
+    .get(taskId, pr.number, pr.head);
+  if (ready) return false;
+  const match = db
+    .query(
+      `SELECT 1 FROM events WHERE subject_id = ?1
+      AND json_extract(data, '$.number') = ?2
+      AND json_extract(data, '$.head') != ?3
+      AND (
+        (kind = 'task.pr-content-observed' AND json_extract(data, '$.digest') = ?4)
+        OR (kind = 'task.publish-ready' AND json_extract(data, '$.prContentDigest') = ?4)
+        OR (kind = 'task.publish-result'
+          AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
+          AND json_extract(data, '$.content') = ?4)
+      )
+    LIMIT 1`,
+    )
+    .get(taskId, pr.number, pr.head, digest);
+  if (match) return true;
+  // Older observed edits were hashed before body line endings were normalized.
+  return db
+    .query<{ title: string; body: string }>(
+      `SELECT json_extract(data, '$.title') AS title,
+        json_extract(data, '$.body') AS body
+      FROM events WHERE subject_id = ?1 AND kind = 'task.pr-content-observed'
+        AND json_extract(data, '$.number') = ?2
+        AND json_extract(data, '$.head') != ?3
+        AND instr(json_extract(data, '$.body'), char(13)) > 0`,
+    )
+    .all(taskId, pr.number, pr.head)
+    .some(
+      ({ title, body }) => pullRequestContentDigest(title, body) === digest,
+    );
 }
