@@ -3,6 +3,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   loadConfig,
+  targetVerificationProfile,
   projectConfigDirectory,
   projectStateDirectory,
 } from "../config/layers.ts";
@@ -266,7 +267,7 @@ export async function environmentDoctor(
     const entry =
       "image" in profile
         ? profile
-        : projectEnvironmentProfile(profile, config.verification?.profile);
+        : projectEnvironmentProfile(profile, targetVerificationProfile(config));
     if (!entry)
       return {
         id,
@@ -508,7 +509,7 @@ export async function runEnvironmentCommand(
   }
   const profile = projectEnvironmentProfile(
     await readLock(root),
-    targetConfig(target).verification?.profile,
+    targetVerificationProfile(targetConfig(target)),
   );
   if (!profile) throw new EnvironmentError();
   if (options.command === "status") {

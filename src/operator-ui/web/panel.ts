@@ -1247,6 +1247,22 @@ function plannerAskBlock(
     ...(structured
       ? [
           textElement("p", structured.question, "planner-ask-text"),
+          ...(ask.criteria?.length
+            ? [
+                group(
+                  "ul",
+                  "stack",
+                  ...ask.criteria.map(({ id, text }) =>
+                    textElement("li", `${id} — ${text}`, "planner-ask-text"),
+                  ),
+                ),
+                textElement(
+                  "p",
+                  "判断に条件 ID を書かない場合は、ここに表示した条件に対する判断として記録されます。",
+                  "meta",
+                ),
+              ]
+            : []),
           ...(!inboxId
             ? [
                 group(
@@ -4404,6 +4420,7 @@ export function goalNoteSection(
     edit:
       | { purpose: string; acceptance: readonly string[] }
       | { text: string; change: "implementation" | "specification" | "scope" },
+    answeredAsk?: Methods["goal.editNote"]["params"]["answeredAsk"],
   ) => Promise<unknown>,
   clearBoundaryHold: () => Promise<unknown>,
   decisionDrafts?: Map<string, GoalDecisionDraft>,
@@ -4461,14 +4478,22 @@ export function goalNoteSection(
       });
       const decision = document.createElement("textarea");
       decision.dataset.focusKey = `goal-note-decision:${goal.id}`;
-      const structured =
-        plannerAsk && "text" in plannerAsk ? plannerAsk.structured : undefined;
+      const displayedAsk =
+        plannerAsk && "text" in plannerAsk && plannerAsk.structured
+          ? plannerAsk
+          : undefined;
+      const structured = displayedAsk?.structured;
+      const answeredAsk = displayedAsk && {
+        invocationId: displayedAsk.invocationId,
+        holdEventId: displayedAsk.holdEventId,
+        noteVersion: displayedAsk.noteVersion,
+      };
       const criterionIds = structured?.criterionIds ?? [];
       const prefill = criterionIds.map((id) => `${id}: `).join("\n");
       // A draft belongs to one Planner ask. A new ask brings a new prefill.
       const askKey =
         plannerAsk && "text" in plannerAsk
-          ? `${plannerAsk.invocationId}:${plannerAsk.noteVersion}`
+          ? `${plannerAsk.invocationId}:${plannerAsk.holdEventId}:${plannerAsk.noteVersion}`
           : "";
       // A withheld or unavailable ask has no key. Keep the operator's draft.
       const stored = decisionDrafts?.get(goal.id);
@@ -4535,7 +4560,7 @@ export function goalNoteSection(
       status.setAttribute("role", "status");
       const apply = (edit: Parameters<typeof save>[0]) => {
         status.textContent = "保存中";
-        void save(edit).then(
+        void save(edit, "text" in edit ? answeredAsk : undefined).then(
           () => {
             status.textContent = "保存しました";
           },
@@ -14102,12 +14127,13 @@ export function createHostPanel(
                     : []),
                   ...goalNoteSection(
                     detail,
-                    async (edit) => {
+                    async (edit, answeredAsk) => {
                       const draft = goalDecisionDrafts.get(detail.id);
                       await channel.request("goal.editNote", {
                         id: detail.id,
                         version: detail.goalNote!.version,
                         edit,
+                        ...(answeredAsk && { answeredAsk }),
                       });
                       if (
                         "text" in edit &&

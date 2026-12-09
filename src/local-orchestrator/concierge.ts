@@ -70,7 +70,11 @@ import {
 } from "../instruction-layers.ts";
 import { isSafeSymlinkTarget } from "../workspace-tree.ts";
 import type { HostApiSecretRefusal } from "../audit.ts";
-import type { ProfileResources, SandboxProfile } from "../sandbox-profiles.ts";
+import type {
+  ProfileName,
+  ProfileResources,
+  SandboxProfile,
+} from "../sandbox-profiles.ts";
 import { CONCIERGE_MCP_PORT, MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import {
   INTERACTIVE_MAX_LIFETIME_MS,
@@ -288,6 +292,7 @@ export interface ConciergeDeps {
   readonly note?: (message: string) => void;
   readonly verification?: Verification;
   readonly readVerification?: () => Verification | undefined;
+  readonly readToolchainProfile?: () => ProfileName | undefined;
   readonly readChecks?: () => Pick<
     ResolvedChecks,
     "digest" | "protectedPaths"
@@ -1384,6 +1389,9 @@ export async function startConcierge(
             ...(deps.verification ? { verification: deps.verification } : {}),
             ...(deps.readVerification && {
               readVerification: deps.readVerification,
+            }),
+            ...(deps.readToolchainProfile && {
+              readToolchainProfile: deps.readToolchainProfile,
             }),
             ...(environment ? { environment } : {}),
           })

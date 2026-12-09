@@ -222,6 +222,21 @@ export interface Config {
   secretEnv?: Record<string, SecretEnvGrant>;
 }
 
+/** Read the target profile from merged settings or from the layers being merged. */
+export function targetVerificationProfile(
+  config: {
+    verification?: VerificationConfig;
+    checks?: ChecksConfig | undefined;
+  },
+  local?: Pick<Config, "checks">,
+): ProfileName | undefined {
+  return (
+    config.verification?.profile ??
+    local?.checks?.profile ??
+    config.checks?.profile
+  );
+}
+
 export interface ApprovedConfig {
   version: 1;
   commit: string;
@@ -2027,7 +2042,7 @@ export function mergeConfig(
       approved?.checks,
       local.checks,
       config.hostChecks,
-      config.verification?.profile,
+      targetVerificationProfile({ ...config, checks: approved?.checks }, local),
     );
   } catch (error) {
     if (!(error instanceof VerificationConfigError)) throw error;

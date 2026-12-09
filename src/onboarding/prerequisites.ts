@@ -26,6 +26,7 @@ import {
 } from "../volumes/volume.ts";
 import {
   loadConfig,
+  targetVerificationProfile,
   missing,
   privatePath,
   readLayer,
@@ -593,7 +594,7 @@ export async function doctor(
       );
       const drift = driftWarning(target.project, layers.approved);
       if (drift) add(check("configuration-drift", "skipped", drift), false);
-      verifyProfile = layers.config.verification?.profile;
+      verifyProfile = targetVerificationProfile(layers.config);
       const valid =
         !verifyProfile ||
         verifyProfile === "base" ||
@@ -603,10 +604,10 @@ export async function doctor(
           "verification",
           !valid ? "wrong" : verifyProfile ? "ok" : "skipped",
           !valid
-            ? "The configured Verification profile is not locked."
+            ? "The target toolchain profile is not locked."
             : verifyProfile
-              ? "Target verification configuration is valid."
-              : "Target has no verification configuration.",
+              ? "The target toolchain profile is valid."
+              : "The target uses the default Bun toolchain.",
           ["agent-bootstrap help targets"],
           false,
           true,

@@ -15,7 +15,8 @@ import {
 } from "./protocol.ts";
 
 type Reply =
-  { id: number; result: unknown } | { id: number; error: { code: string } };
+  | { id: number; result: unknown }
+  | { id: number; error: { code: string; message?: string } };
 
 /** Use wss: on an https page (such as behind an HTTPS reverse proxy). */
 export function socketUrl(page: { protocol: string; host: string }) {
@@ -56,6 +57,7 @@ export class WorkplaceChannel {
     number,
     {
       socket: WebSocket;
+      method: keyof Methods;
       timer: ReturnType<typeof setTimeout> | undefined;
       resolve: (value: unknown) => void;
       reject: (error: Error) => void;
@@ -102,8 +104,18 @@ export class WorkplaceChannel {
       if (!request || request.socket !== socket) return;
       this.pending.delete(message.id);
       clearTimeout(request.timer);
-      if ("error" in message) request.reject(new Error(message.error.code));
-      else request.resolve(message.result);
+      if ("error" in message) {
+        const { code, message: reason } = message.error;
+        request.reject(
+          new Error(
+            request.method === "goal.editNote" &&
+              code === "invalid-params" &&
+              (reason === "stale-goal-note" || reason === "stale-planner-ask")
+              ? reason
+              : code,
+          ),
+        );
+      } else request.resolve(message.result);
     });
     socket.addEventListener("close", () => this.rejectPending(socket));
     return socket;
@@ -123,6 +135,7 @@ export class WorkplaceChannel {
       this.socket.send(JSON.stringify({ id, method, params }));
       this.pending.set(id, {
         socket: this.socket,
+        method,
         timer:
           timeoutMs === undefined
             ? undefined

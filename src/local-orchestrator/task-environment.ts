@@ -151,9 +151,9 @@ async function hostCheckEnvironmentPlan(
   options: TaskEnvironmentOptions | undefined,
   repository: string,
   candidate: string,
-  verificationProfile: ProfileName | undefined,
+  toolchainProfile: ProfileName | undefined,
 ) {
-  if (!options || !isBunProfile(verificationProfile)) return null;
+  if (!options || !isBunProfile(toolchainProfile)) return null;
   const tree = await LocalGitIntegration.committedTree(repository, candidate);
   const hasWorkspace = hasBunLayout(tree);
   if (
@@ -162,13 +162,13 @@ async function hostCheckEnvironmentPlan(
     !options.layers?.artifacts?.length
   )
     return null;
-  const profile = taskEnvironmentProfile(options, verificationProfile);
+  const profile = taskEnvironmentProfile(options, toolchainProfile);
   if (!profile) throw new EnvironmentError("env-missing");
   const plan = await planEnvironment(
     tree,
     profile.image.slice(-64),
     options.layers,
-    verificationProfile,
+    toolchainProfile,
   );
   if (!hasWorkspace && !plan.layers.length) return null;
   return {
@@ -601,6 +601,7 @@ export function taskEnvironmentPlan({
   task,
   store,
   verificationProfile,
+  toolchainProfile,
   scan,
   protectedPaths = () => [],
   v2,
@@ -611,6 +612,7 @@ export function taskEnvironmentPlan({
   task: NonNullable<ReturnType<OrchestratorStore["claimTask"]>>;
   store: OrchestratorStore;
   verificationProfile: ProfileName | undefined;
+  toolchainProfile?: ProfileName | undefined;
   scan: CredentialScanner | undefined;
   /** Live host-protected paths, read when an update changes key files. */
   protectedPaths?: () => readonly string[];
@@ -622,9 +624,8 @@ export function taskEnvironmentPlan({
     environment: declaration,
   } = task.content;
   const bunVerification = isBunProfile(verificationProfile);
-  const candidateProfile = bunVerification
-    ? verificationProfile
-    : executorProfile;
+  const profile = verificationProfile ?? toolchainProfile;
+  const candidateProfile = isBunProfile(profile) ? profile : executorProfile;
   const environment =
     envOptions && taskEnvironment(envOptions, store, repository);
   const autoBuild = envOptions?.autoBuild === true;

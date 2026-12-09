@@ -547,6 +547,13 @@ export function plannerRejectionForTrigger(
     return { field: rejection.field, rule: rejection.rule };
 }
 
+export function namedDecisionCriteria(note: GoalNote, text: string) {
+  const tokens = new Set(text.split(/[^a-zA-Z0-9_-]+/));
+  return note.sections["purpose-acceptance"]
+    [0]!.acceptance.filter(({ id }) => tokens.has(id))
+    .map(({ id }) => id);
+}
+
 export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
   const merged = db
     .query<{
@@ -600,6 +607,18 @@ export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
   for (const merge of merged)
     if (!mergeByTask.has(merge.taskId)) mergeByTask.set(merge.taskId, merge);
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
+  const decisionEvidence = db.query<{
+    criterionIds: string;
+    criterionSource: "text" | "ask" | "none";
+  }>(
+    `SELECT json_extract(data, '$.criterionIds') AS criterionIds,
+            json_extract(data, '$.criterionSource') AS criterionSource
+     FROM events
+     WHERE subject_kind = 'goal' AND subject_id = ? AND kind = 'goal.note-human-edited'
+       AND json_extract(data, '$.sourceRecordId') = ?
+       AND json_extract(data, '$.criterionSource') IN ('text', 'ask', 'none')
+       AND json_type(data, '$.criterionIds') = 'array'`,
+  );
   return [
     ...merged.map((ref) => ({ kind: "merged-pr" as const, ...ref })),
     ...checks.flatMap((ref) => {
@@ -610,14 +629,38 @@ export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
     }),
     ...note.sections.decisions
       .filter(({ provenance }) => provenance.writer === "human")
-      .map(({ provenance, text }) => ({
-        kind: "human-decision" as const,
-        id: provenance.sourceRecordId,
-        commit: null,
-        criterionIds: criteria
-          .filter(({ id }) => text.split(/[^a-zA-Z0-9_-]+/).includes(id))
-          .map(({ id }) => id),
-      })),
+      .map(({ provenance, text }) => {
+        const id = provenance.sourceRecordId;
+        const candidate = { kind: "human-decision" as const, id, commit: null };
+        const event = decisionEvidence.get(note.goalId, id);
+        if (!event) {
+          const criterionIds = namedDecisionCriteria(note, text);
+          return {
+            ...candidate,
+            criterionIds,
+            criterionSource: criterionIds.length
+              ? ("text" as const)
+              : ("none" as const),
+          };
+        }
+        let recorded: unknown[] = [];
+        try {
+          recorded = JSON.parse(event.criterionIds) as unknown[];
+        } catch {
+          // A malformed record links no criterion.
+        }
+        const criterionIds = criteria
+          .filter(({ id }) => recorded.includes(id))
+          .map(({ id }) => id);
+        return {
+          ...candidate,
+          criterionIds,
+          // Criteria removed since the decision leave no link.
+          criterionSource: criterionIds.length
+            ? event.criterionSource
+            : ("none" as const),
+        };
+      }),
   ];
 }
 

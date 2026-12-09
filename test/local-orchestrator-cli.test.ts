@@ -3,6 +3,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import {
+  configRoot,
+  projectConfigDirectory,
+  writePrivateConfig,
+} from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
@@ -400,6 +405,60 @@ test("a TTY approval shows the proposal first and records a human answer bound t
     data: { decision: "approve", digest, answererKind: "human" },
   });
   assert.doesNotMatch(JSON.stringify(event.data), /"delegated"/);
+});
+
+test("CLI approval uses the checks-only Bun toolchain for Goals", async () => {
+  using state = orchestratorFixture(
+    "lo-cli-check-profile-",
+    undefined,
+    "bun-glibc",
+  );
+  const { store, root } = state;
+  const target = initConfigRepo(join(root, "repo"));
+  const env = configEnv(root);
+  const project = addProject(target, undefined, env);
+  writePrivateConfig(
+    join(projectConfigDirectory(project.name, env), "local.json"),
+    configRoot(env),
+    {
+      version: 1,
+      workflow: "v2",
+      checks: {
+        profile: "bun-glibc",
+        definitions: [
+          {
+            name: "unit",
+            where: "verification-vm",
+            when: ["before-pr"],
+            mode: "gate",
+            argv: ["bun", "test"],
+            inputs: ["package.json"],
+          },
+        ],
+      },
+    },
+  );
+  const { profiles: _profiles, ...scope } = goal.scope;
+  for (const proposedScope of [{ ...scope, profiles: ["bun-glibc"] }, scope]) {
+    const { id, digest } = store.proposeGoal(
+      { ...goal, scope: proposedScope },
+      origin,
+    );
+    const approved = await cli(state, ["approve", id], {
+      isTTY: true,
+      target,
+      answer: () => `approve ${digest.slice(0, 12)}`,
+    });
+    assert.equal(approved.code, 0, approved.stderr);
+    assert.equal(store.getProposal(id)?.status, "approved");
+  }
+  assert.deepEqual(
+    store
+      .listGoals()
+      .map(({ content }) => content.scope.profiles)
+      .sort((a, b) => a.length - b.length),
+    [["bun-glibc"], ["bun-glibc", "base", "db", "browser"]],
+  );
 });
 
 test("an unreadable target main leaves Goal registration pending", async () => {

@@ -24,6 +24,7 @@ import type {
 } from "../push/devices.ts";
 import type { PushResult } from "../push/send.ts";
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
+import type { PlannerAskReference } from "../../local-orchestrator/store.ts";
 import type { GoalPublishMethods } from "../../publish/protocol.ts";
 import {
   plannerStructuredAskMismatch,
@@ -454,6 +455,7 @@ export interface Methods extends GoalPublishMethods {
     params: {
       id: string;
       version: number;
+      answeredAsk?: PlannerAskReference;
       edit:
         | { purpose: string; acceptance: readonly string[] }
         | {
@@ -2080,6 +2082,23 @@ function validScopeRequestField(value: unknown, eligible: boolean) {
   );
 }
 
+function validPlannerAskCriteria(value: unknown, ids: readonly string[]) {
+  return (
+    Array.isArray(value) &&
+    value.length <= ids.length &&
+    new Set(value.map((criterion) => criterion?.id)).size === value.length &&
+    value.every(
+      (criterion) =>
+        record(criterion) &&
+        keys(criterion, ["id", "text"]) &&
+        typeof criterion.id === "string" &&
+        ids.includes(criterion.id) &&
+        typeof criterion.text === "string" &&
+        criterion.text.length > 0,
+    )
+  );
+}
+
 function validPlannerAskField(
   value: Record<string, unknown>,
   eligible: boolean,
@@ -2091,15 +2110,29 @@ function validPlannerAskField(
     (withheld(ask) ||
       (record(ask) &&
         ((keys(ask, ["unavailable"]) && ask.unavailable === true) ||
-          (keys(ask, ["text", "invocationId", "noteVersion", "structured"]) &&
+          (keys(ask, [
+            "text",
+            "invocationId",
+            "holdEventId",
+            "noteVersion",
+            "structured",
+            "criteria",
+          ]) &&
             typeof ask.text === "string" &&
             ask.text.length > 0 &&
             plainText(ask.invocationId) &&
             ask.invocationId.length > 0 &&
+            plainText(ask.holdEventId) &&
+            ask.holdEventId.length > 0 &&
             count(ask.noteVersion, 1, Number.MAX_SAFE_INTEGER) &&
-            (!Object.hasOwn(ask, "structured") ||
-              (matchesAnswer(plannerStructuredAskSchema, ask.structured) &&
-                !plannerStructuredAskMismatch(ask.structured)))))))
+            (Object.hasOwn(ask, "structured")
+              ? matchesAnswer(plannerStructuredAskSchema, ask.structured) &&
+                !plannerStructuredAskMismatch(ask.structured) &&
+                validPlannerAskCriteria(
+                  ask.criteria,
+                  ask.structured.criterionIds,
+                )
+              : !Object.hasOwn(ask, "criteria"))))))
   );
 }
 

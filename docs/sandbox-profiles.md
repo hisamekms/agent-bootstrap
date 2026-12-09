@@ -353,9 +353,12 @@ Java build when it runs, so the Debian image receives a glibc JDK.
 
 The Provisioner uses the consuming profile's image. Cache keys for Bun
 dependencies, mise tools, and artifacts keep Alpine and Debian builds
-separate. Each target has one Bun toolchain profile. A Bun-family
-`verification.profile` selects `bun` or `bun-glibc`. An unset or non-Bun
-Verification profile selects the default toolchain, `bun`.
+separate. Each target has one Bun toolchain profile. The host reads
+`verification.profile` first and uses `checks.profile` when that field is
+absent. An unset or non-Bun profile selects the default toolchain, `bun`.
+When a Goal omits `scope.profiles`, the list starts with the selected toolchain
+profile, followed by `base`, `db`, and `browser`. v2 Planner Tasks use the
+first profile in the Goal scope.
 Executor and Verification use the selected profile for Bun-family work.
 `environment build`, `environment status`, and doctor use that same profile.
 The orchestrator rejects Goal scopes and Tasks that name the other Bun profile

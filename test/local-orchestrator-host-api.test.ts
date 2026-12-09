@@ -704,7 +704,12 @@ test("Concierge sees the target toolchain and receives specific proposal errors"
     const tool = result.tools.find(
       (tool: { name: string }) => tool.name === name,
     );
-    assert.match(tool.description, /\[base, db, browser, bun-glibc\]/);
+    assert.match(
+      tool.description,
+      name === "draft_goal"
+        ? /\[bun-glibc, base, db, browser\]/
+        : /\[base, db, browser, bun-glibc\]/,
+    );
   }
   const { profiles: _profiles, ...scope } = goalContent.scope;
   const { data: receipt } = await client.call("draft_goal", {
@@ -717,10 +722,10 @@ test("Concierge sees the target toolchain and receives specific proposal errors"
   });
   assert.ok(goalId);
   assert.deepEqual(store.getGoal(goalId)?.content.scope.profiles, [
+    "bun-glibc",
     "base",
     "db",
     "browser",
-    "bun-glibc",
   ]);
   for (const [tool, content] of [
     ["draft_goal", { ...goalContent, scope: { ...scope, profiles: ["bun"] } }],

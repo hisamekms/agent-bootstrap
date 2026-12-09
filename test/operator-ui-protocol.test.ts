@@ -376,6 +376,7 @@ test("Planner asks are accepted on active Goal details and matching problem rows
     {
       text: "どの案にしますか？\nA. 続ける",
       invocationId: "planner-run",
+      holdEventId: "hold-22",
       noteVersion: 2,
     },
     { withheld: true },
@@ -422,8 +423,13 @@ test("Workplace validates structured Planner ask options, recommendation and bou
       plannerAsk: {
         text: "Choose a plan.",
         invocationId: "run",
+        holdEventId: "hold-22",
         noteVersion: 2,
         structured: ask,
+        criteria:
+          ask === structured
+            ? [{ id: "criterion-7", text: "Keep compatibility." }]
+            : [],
       },
     });
   assert.equal(valid(structured), true);

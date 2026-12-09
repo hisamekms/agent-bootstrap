@@ -45,6 +45,7 @@ import {
   holdForIncompletePlannerScan,
   idlePlanningGoals,
   latestPlannerInvocation,
+  namedDecisionCriteria,
   plannerScanFailures,
   planningState,
   plannerRationale,
@@ -689,6 +690,12 @@ type Decision = "approve" | "reject";
 type HostCheckLapseReason =
   "stale-base" | "candidate-changed" | "approval-inputs-changed";
 type ApprovalPolicy = EffectivePolicy;
+export interface PlannerAskReference {
+  invocationId: string;
+  holdEventId: string;
+  noteVersion: number;
+}
+
 type SettingsOrigin = "cli" | "operator-ui";
 /** A Concierge Task action the host authorized and recorded first (ADR 0004). */
 export type ConciergeActionChannel = {
@@ -4192,56 +4199,71 @@ export class OrchestratorStore {
   }
 
   v2GoalPlannerAsk(goalKey: string) {
-    return this.#read(() => {
-      const goalId = this.#goalId(goalKey);
-      const hold = this.#db
-        .query<{
-          holdEventId: string;
-          invocationId: unknown;
-          noteVersion: unknown;
-        }>(
-          `SELECT e.id AS holdEventId, json_extract(e.data, '$.invocationId') AS invocationId,
-                  json_extract(e.data, '$.noteVersion') AS noteVersion
-           ${openV2GoalHoldSql}
-           AND g.id = ? AND json_extract(e.data, '$.reason') = 'needs-human'
-           AND NOT ${v2GoalDiscardAuthorized("g.id")}`,
-        )
-        .get(goalId);
-      if (!hold) return null;
-      const { holdEventId, invocationId, noteVersion } = hold;
-      const unavailable = { status: "unavailable", holdEventId } as const;
-      if (
-        typeof invocationId !== "string" ||
-        !invocationId ||
-        typeof noteVersion !== "number" ||
-        !Number.isSafeInteger(noteVersion) ||
-        noteVersion < 1
+    return this.#read(() => this.#v2GoalPlannerAsk(this.#goalId(goalKey)));
+  }
+
+  #v2GoalPlannerAsk(goalId: string) {
+    const hold = this.#db
+      .query<{
+        holdEventId: string;
+        invocationId: unknown;
+        noteVersion: unknown;
+      }>(
+        `SELECT e.id AS holdEventId, json_extract(e.data, '$.invocationId') AS invocationId,
+                json_extract(e.data, '$.noteVersion') AS noteVersion
+         ${openV2GoalHoldSql}
+         AND g.id = ? AND json_extract(e.data, '$.reason') = 'needs-human'
+         AND NOT ${v2GoalDiscardAuthorized("g.id")}`,
       )
-        return unavailable;
-      const note = readGoalNote(this.#db, goalId, noteVersion);
-      const entry = note?.sections["plan-rationale"].find(
-        ({ provenance }) =>
-          provenance.writer === "planner" &&
-          provenance.sourceRecordId === invocationId,
-      );
-      if (!entry) return unavailable;
-      const row = this.#db
-        .query<{ json: string }>(
-          `SELECT ask_json AS json FROM goal_planner_asks
-           WHERE invocation_id = ? AND goal_id = ? AND note_version = ?`,
-        )
-        .get(invocationId, goalId, noteVersion);
-      const structured: unknown = row ? JSON.parse(row.json) : undefined;
-      return {
-        status: "available" as const,
-        text: entry.text,
-        invocationId,
-        noteVersion,
-        holdEventId,
-        ...(matchesAnswer(plannerStructuredAskSchema, structured) &&
-          !plannerStructuredAskMismatch(structured) && { structured }),
-      };
-    });
+      .get(goalId);
+    if (!hold) return null;
+    const { holdEventId, invocationId, noteVersion } = hold;
+    const unavailable = { status: "unavailable", holdEventId } as const;
+    if (
+      typeof invocationId !== "string" ||
+      !invocationId ||
+      typeof noteVersion !== "number" ||
+      !Number.isSafeInteger(noteVersion) ||
+      noteVersion < 1
+    )
+      return unavailable;
+    const note = readGoalNote(this.#db, goalId, noteVersion);
+    const entry = note?.sections["plan-rationale"].find(
+      ({ provenance }) =>
+        provenance.writer === "planner" &&
+        provenance.sourceRecordId === invocationId,
+    );
+    if (!note || !entry) return unavailable;
+    const row = this.#db
+      .query<{ json: string }>(
+        `SELECT ask_json AS json FROM goal_planner_asks
+         WHERE invocation_id = ? AND goal_id = ? AND note_version = ?`,
+      )
+      .get(invocationId, goalId, noteVersion);
+    let structured: unknown;
+    try {
+      structured = row ? JSON.parse(row.json) : undefined;
+    } catch {
+      // A malformed stored ask shows as free text and links no criterion.
+    }
+    return {
+      status: "available" as const,
+      text: entry.text,
+      invocationId,
+      noteVersion,
+      holdEventId,
+      ...(row &&
+        matchesAnswer(plannerStructuredAskSchema, structured) &&
+        !plannerStructuredAskMismatch(structured) && {
+          structured,
+          criteria: note.sections["purpose-acceptance"][0]!.acceptance.filter(
+            ({ id }) => structured.criterionIds.includes(id),
+          ),
+          structuredAskDigest: createHash("sha256")
+            .update(row.json)
+            .digest("hex"),
+        }),
+    };
   }
 
   getGoalCompletionEvidence(goalId: string) {
@@ -4258,8 +4280,10 @@ export class OrchestratorStore {
       | { text: string; change: "implementation" | "specification" | "scope" },
     channel: SettingsOrigin,
     refusal?: "credential-leak" | "scan-incomplete",
+    answeredAsk?: PlannerAskReference,
   ) {
     oneOf(channel, ["cli", "operator-ui"]);
+    if (answeredAsk && !("text" in edit)) throw new ContractError();
     return this.workflowWrite((db, audit) => {
       this.#assertNoRunningV2HostCheck();
       const id = this.#goalId(goalKey);
@@ -4271,6 +4295,17 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("invalid-transition");
       const note = readGoalNote(db, id);
       if (!note) return "goal-note-unavailable";
+      const openAsk = answeredAsk ? this.#v2GoalPlannerAsk(id) : null;
+      const ask =
+        answeredAsk &&
+        openAsk?.status === "available" &&
+        openAsk.structured &&
+        openAsk.invocationId === answeredAsk.invocationId &&
+        openAsk.holdEventId === answeredAsk.holdEventId &&
+        openAsk.noteVersion === answeredAsk.noteVersion
+          ? openAsk
+          : undefined;
+      if (answeredAsk && !ask) return "stale-planner-ask";
       if (note.version !== version) return "stale-goal-note";
       if (refusal) {
         audit.append("goal.note-withheld", "goal", id, {
@@ -4319,10 +4354,37 @@ export class OrchestratorStore {
         provenance,
       );
       if (!result.ok) return result.error;
+      let evidence;
+      if ("text" in edit) {
+        const named = namedDecisionCriteria(note, edit.text);
+        const inherited =
+          ask?.structured?.criterionIds.filter((criterionId) =>
+            note.sections["purpose-acceptance"][0]!.acceptance.some(
+              ({ id }) => id === criterionId,
+            ),
+          ) ?? [];
+        evidence = {
+          criterionIds: named.length ? named : inherited,
+          criterionSource: named.length
+            ? "text"
+            : inherited.length
+              ? "ask"
+              : "none",
+          ...(ask && {
+            answeredAsk: {
+              invocationId: ask.invocationId,
+              holdEventId: ask.holdEventId,
+              noteVersion: ask.noteVersion,
+              structuredAskDigest: ask.structuredAskDigest,
+            },
+          }),
+        };
+      }
       audit.append("goal.note-human-edited", "goal", id, {
         version: result.note.version,
         channel,
         sourceRecordId,
+        ...evidence,
       });
       return null;
     });

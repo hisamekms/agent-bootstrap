@@ -32,6 +32,7 @@ import { secretTestFacts } from "../../src/local-orchestrator/secret-test-record
 import {
   DEFAULT_CONCIERGE_LIFETIME_MINUTES,
   loadConfig,
+  targetVerificationProfile,
   readLayer,
   resolvedChecks,
 } from "../../src/config/layers.ts";
@@ -474,6 +475,7 @@ async function launchConcierge(
   const verificationConfig = volumeShell
     ? undefined
     : layers.config.verification;
+  const toolchainProfile = targetVerificationProfile(layers.config);
   let verificationStepsSeen = verificationConfig?.steps !== undefined;
   if (verificationConfig && !profiles.has(verificationConfig.profile))
     throw new Error(
@@ -611,7 +613,7 @@ async function launchConcierge(
       store = OrchestratorStore.open(
         join(directory, "state.db"),
         () => readLiveBase?.() ?? localMainCommit(repoRoot, true),
-        verificationConfig?.profile,
+        toolchainProfile,
         storeOptionsFromConfig(layers.config),
       );
     store?.recoverInterruptedV2Executions();
@@ -814,7 +816,7 @@ async function launchConcierge(
         return {
           checks: current.local.checks,
           hostChecks: current.config.hostChecks,
-          profile: current.config.verification?.profile,
+          profile: targetVerificationProfile(current.config),
         };
       },
     };
@@ -1034,6 +1036,11 @@ async function launchConcierge(
           }),
           ...(!volumeShell && {
             readVerification,
+            readToolchainProfile: () =>
+              targetVerificationProfile(
+                loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
+                  .config,
+              ),
           }),
           baseImage,
           conciergeProfile,
@@ -1112,10 +1119,7 @@ async function launchConcierge(
           workplace,
           environment: createWorkplaceEnvironment({
             target,
-            profile: projectEnvironmentProfile(
-              profileLock,
-              verificationConfig?.profile,
-            ),
+            profile: projectEnvironmentProfile(profileLock, toolchainProfile),
             host: systemHost,
             signal: workplace.signal,
             journal: store,

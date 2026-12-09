@@ -1856,10 +1856,10 @@ test("Goal defaults and Task proposals use the selected Bun toolchain", () => {
   const { profiles: _profiles, ...scope } = goal.scope;
   const id = goalId({ ...goal, scope: { ...scope, maxTasks: 4 } });
   assert.deepEqual(store.getGoal(id)?.content.scope.profiles, [
+    "bun-glibc",
     "base",
     "db",
     "browser",
-    "bun-glibc",
   ]);
   assert.throws(
     () =>
