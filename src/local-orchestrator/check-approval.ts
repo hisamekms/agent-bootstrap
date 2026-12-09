@@ -153,15 +153,21 @@ export function matchesCheckApprovalBinding(
   approved: CheckApprovalBinding,
   current: CheckApprovalBinding,
 ): boolean {
-  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
   return (
     approved.base === current.base &&
     approved.head === current.head &&
     approved.checkDefinitionVersion === current.checkDefinitionVersion &&
     approved.reviewRuleVersion === current.reviewRuleVersion &&
-    fullSha.test(current.base) &&
-    fullSha.test(current.head) &&
-    [current.checkDefinitionVersion, current.reviewRuleVersion].every(
+    validCheckApprovalBinding(current)
+  );
+}
+
+export function validCheckApprovalBinding(binding: CheckApprovalBinding) {
+  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  return (
+    fullSha.test(binding.base) &&
+    fullSha.test(binding.head) &&
+    [binding.checkDefinitionVersion, binding.reviewRuleVersion].every(
       (version) => typeof version === "string" && version.trim().length > 0,
     )
   );

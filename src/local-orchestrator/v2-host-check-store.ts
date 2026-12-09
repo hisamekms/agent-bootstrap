@@ -1,5 +1,6 @@
 import {
   matchesCheckApprovalBinding,
+  validCheckApprovalBinding,
   type CheckApprovalBinding,
 } from "./check-approval.ts";
 import type { CheckRunStart } from "./check-runner.ts";
@@ -82,21 +83,15 @@ function requestAtRevision(db: Connection, taskId: string, revision: number) {
   return row ? (JSON.parse(row.data) as V2HostCheckRequest) : undefined;
 }
 
-function matchesCandidate(
-  state: V2Task,
-  binding: CheckApprovalBinding,
-  requested: CheckApprovalBinding = binding,
-) {
+function matchesCandidate(state: V2Task, binding: CheckApprovalBinding) {
+  // Check and review versions are checked against fresh inputs when the
+  // conductor authorizes a run and when the operator answers the request.
   return (
     state.stage === "check" &&
     !!state.candidateDigest &&
     state.baseMainCommit === binding.base &&
     state.candidateCommit === binding.head &&
-    matchesCheckApprovalBinding(requested, {
-      ...binding,
-      base: state.baseMainCommit,
-      head: state.candidateCommit,
-    })
+    validCheckApprovalBinding(binding)
   );
 }
 
@@ -308,7 +303,7 @@ export function v2HostCheckAuthorization(
       latestDecision?.id === approvalId &&
       requestRevision < state.revision &&
       request.pin.digest === pin.digest &&
-      matchesCandidate(state, binding, request.binding) &&
+      matchesCheckApprovalBinding(request.binding, binding) &&
       !previouslyStarted(db, state, binding, pin, approvalId),
   );
   if (direct)

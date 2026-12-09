@@ -6616,6 +6616,8 @@ function taskWorkflowControls(
         ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       );
     const hostCheckStop = {
+      "host-check-inputs-unavailable":
+        "検証 VM とホスト検査の環境アーカイブが一致しません。環境を確認してから再開してください。",
       "host-check-fault":
         "ホスト検査に障害が発生しました。原因を修復してからブロックを解除してください。",
       "host-check-tampered":

@@ -121,6 +121,7 @@ const fixedStops = {
   "goal-text-too-large": "human-only",
   "goal-waiting": "human-only",
   "host-check-required": "human-only",
+  "host-check-inputs-unavailable": "human-only",
   "host-check-fault": "human-only",
   "host-check-interrupted": "human-only",
   "executor-question": "human-only",

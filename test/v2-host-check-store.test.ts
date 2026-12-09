@@ -349,6 +349,25 @@ test("v2 host crash recovery between checks preserves the passed run", () => {
   );
 });
 
+test("v2 host request evidence requires a valid binding for the actual candidate", () => {
+  using env = fixture();
+  const { store, state, request } = env;
+  store.workflowWrite((db, audit) => {
+    const current = state();
+    const approval = request();
+    assert.throws(() =>
+      saveV2HostCheckRequest(db, audit, current, request(revised)),
+    );
+    assert.throws(() =>
+      saveV2HostCheckRequest(db, audit, current, {
+        ...approval,
+        binding: { ...approval.binding, reviewRuleVersion: "" },
+      }),
+    );
+    saveV2HostCheckRequest(db, audit, current, approval);
+  });
+});
+
 test("v2 host tamper snapshots ignore Task progress and track host authorization evidence", () => {
   using env = fixture();
   const { store, taskId, state } = env;
@@ -370,6 +389,18 @@ test("v2 host tamper snapshots ignore Task progress and track host authorization
       .run(taskId),
   );
   assert.notEqual(store.v2HostCheckTamperDigest(taskId), requested);
+});
+
+test("v2 host tamper snapshots track the running Task's candidate binding", () => {
+  using env = fixture();
+  const { store, taskId, state } = env;
+  const original = store.v2HostCheckTamperDigest(taskId);
+  store.transitionV2Task(taskId, state().revision, {
+    stage: "check",
+    reason: "fixture-candidate-change",
+    candidateCommit: revised,
+  });
+  assert.notEqual(store.v2HostCheckTamperDigest(taskId), original);
 });
 
 for (const boundary of [

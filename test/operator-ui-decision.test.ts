@@ -6764,6 +6764,38 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
+test("Workplace explains a host Check archive mismatch and offers resume", (t) => {
+  const { findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const hold = checkApprovalControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "check",
+        holdReason: "host-check-inputs-unavailable",
+      },
+    },
+    {
+      allowHostChecks: true,
+      async request() {
+        return {} as never;
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(hold.visibleText, /環境アーカイブが一致しません/);
+  assert.match(hold.visibleText, /再開/);
+  assert.equal(
+    findAction(`task-host-check:approve:${task.id}`, hold),
+    undefined,
+  );
+});
+
 test("Workplace shows pinned host Checks and requires exposure acknowledgement only for approval", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

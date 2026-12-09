@@ -283,7 +283,8 @@ type Failure = {
   tail: string;
 };
 type BatchResult = { gates: GateResult[] } & (
-  | { status: "pass" | "stale" | "drift" | "blocked" }
+  | { status: "pass" | "stale" | "blocked" }
+  | { status: "drift"; archiveChanged?: boolean }
   | { status: "boundary"; reason: string }
   | { status: "fail"; feedback: Failure }
 );
@@ -439,9 +440,8 @@ export async function runV2HostChecks({
         if (
           error instanceof OrchestratorStoreError &&
           (error.code === "goal-discarding" ||
-            (!batchId &&
-              (error.code === "stale-task-stage" ||
-                error.code === "approval-forbidden")))
+            error.code === "stale-task-stage" ||
+            error.code === "approval-forbidden")
         )
           return lapse("stale");
         throw error;
@@ -513,7 +513,12 @@ export async function runV2HostChecks({
       });
       if (block) return { status: "blocked", gates };
       if (boundary) return { status: "boundary", reason: boundary, gates };
-      if (drift) return { status: "drift", gates };
+      if (drift)
+        return {
+          status: "drift",
+          archiveChanged: outcome.failure === "archive-changed",
+          gates,
+        };
       if (status !== "passed")
         return {
           status: "fail",
@@ -532,7 +537,21 @@ export async function runV2HostChecks({
     }
     return { status: "pass", gates };
   } catch (error) {
-    if (batchId) store.interruptV2HostChecks(state, batchId);
+    if (batchId) {
+      try {
+        store.interruptV2HostChecks(state, batchId);
+      } catch (interruptError) {
+        if (error instanceof Error)
+          Reflect.defineProperty(error, "cause", {
+            value:
+              error.cause === undefined
+                ? interruptError
+                : new AggregateError([error.cause, interruptError]),
+            configurable: true,
+            writable: true,
+          });
+      }
+    }
     throw error;
   }
 }

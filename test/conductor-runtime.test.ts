@@ -5235,6 +5235,116 @@ for (const scenario of [
   });
 }
 
+for (const authority of [
+  "auto-merge",
+  "other Task action",
+  "project policy",
+  "review rules",
+] as const) {
+  test(`v2 host check detects changes to ${authority}`, async () => {
+    using repo = checkRepository();
+    let otherTaskId: string;
+    let privatePatterns: string[] = [];
+    using f = hostGateFixture(repo, {
+      run() {
+        if (authority === "review rules") {
+          privatePatterns = ["docs/"];
+        } else {
+          f.store.workflowWrite((db, audit) => {
+            if (authority === "auto-merge")
+              audit.append("goal.auto-merge-set", "goal", f.goalId, {
+                autoMerge: "squash",
+                workflow: "v2",
+                origin: "operator-ui",
+              });
+            else if (authority === "other Task action")
+              audit.append("task.operator-action", "task", otherTaskId, {
+                action: "approve",
+                origin: "operator-ui",
+              });
+            else
+              db.query(
+                "UPDATE project_policy SET policies_json = ? WHERE id = 1",
+              ).run(
+                JSON.stringify({
+                  "goal-registration": "agent",
+                  "task-registration": "human",
+                  integration: "human",
+                }),
+              );
+          });
+        }
+        return hostOutcome(0);
+      },
+    });
+    if (authority === "review rules")
+      f.store.configureHumanReview(
+        Object.assign(() => [], { privatePatterns: () => privatePatterns }),
+      );
+    const conductor = await implement(f);
+    await conductor.tick();
+    await f.answer();
+    if (authority === "other Task action") {
+      const other = f.store.proposeGoal(
+        { ...f.store.getGoal(f.goalId)!.content, title: "Other Goal" },
+        { kind: "operator" },
+      );
+      const { goalId } = f.store.decide(other.id, {
+        digest: other.digest,
+        decision: "approve",
+        answerer: { kind: "human" },
+      });
+      otherTaskId = f.store.listTasks(goalId!)[0]!.id;
+    }
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "host-check-tampered");
+    assert.equal(f.store.hostCheckJob()?.status, "tampered");
+  });
+}
+
+test("v2 host check refuses operator Goal policy and auto-merge writes during the run", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, {
+    run() {
+      assert.throws(
+        () =>
+          f.store.setGoalPolicy(
+            f.goalId,
+            "integration",
+            "human",
+            "operator-ui",
+          ),
+        { code: "host-check-blocked" },
+      );
+      assert.throws(
+        () =>
+          f.store.setGoalAutoMerge(
+            f.goalId,
+            "squash",
+            f.store.goalAutoMergeConfirmations(f.goalId).squash,
+            "operator-ui",
+          ),
+        { code: "host-check-blocked" },
+      );
+      assert.throws(
+        () =>
+          f.store.changeVerification(null, () =>
+            assert.fail("verification config changed"),
+          ),
+        { code: "host-check-blocked" },
+      );
+      return hostOutcome(0);
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await f.answer();
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm", "native"]);
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.store.hostCheckJob(), null);
+});
+
 for (const advisory of [false, true]) {
   test(`v2 skips ${advisory ? "advisory host Checks" : "host gates outside triggers"}`, async () => {
     using repo = checkRepository();
@@ -5360,29 +5470,40 @@ test("v2 refresh reproduces the executor host approval pin with protected paths"
   assert.equal(f.stage().stage, "ai-review");
 });
 
-test("v2 lapses approval when VM gates used a different archive from the host pin", async () => {
-  using repo = checkRepository();
-  const approvedArchive = "d".repeat(64);
-  let vmArchive = "e".repeat(64);
-  using f = hostGateFixture(repo, { runVm: () => vmArchive });
-  f.execution.archiveDigest = async () => approvedArchive;
-  const conductor = await implement(f);
-  await conductor.tick();
-  const previous = await f.answer();
-  await conductor.tick();
-  assert.deepEqual(f.order, ["vm"]);
-  assert.equal(f.stage().holdReason, "host-check-required");
-  assert.equal(f.store.hostCheckJob(), null);
-  const request = f.store.v2HostCheckRequest(f.taskId);
-  assert.ok(request);
-  assert.equal(request.pin.digest, previous.pin.digest);
-  assert.ok(request.revision > previous.revision);
-  vmArchive = approvedArchive;
-  await f.answer();
-  await conductor.tick();
-  assert.deepEqual(f.order, ["vm", "vm", "native"]);
-  assert.equal(f.stage().stage, "ai-review");
-});
+for (const source of ["VM gate", "host runner"] as const) {
+  test(`v2 holds when the ${source} reports an archive mismatch and the pin is unchanged`, async () => {
+    using repo = checkRepository();
+    const archive = "d".repeat(64);
+    using f = hostGateFixture(repo, {
+      runVm: () => (source === "VM gate" ? "e".repeat(64) : archive),
+      run: () => emptyHostCheckOutcome("archive-changed"),
+    });
+    f.execution.archiveDigest = async () => archive;
+    const conductor = await implement(f);
+    await conductor.tick();
+    await f.answer();
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "host-check-inputs-unavailable");
+    assert.equal(f.store.v2HostCheckRequest(f.taskId), null);
+    assert.equal(f.store.hostCheckJob(), null);
+    await conductor.tick();
+    assert.deepEqual(f.order, source === "VM gate" ? ["vm"] : ["vm", "native"]);
+  });
+}
+
+for (const archive of [undefined, null, "d".repeat(64)]) {
+  test(`v2 host gate proceeds with a VM archive digest of ${archive}`, async () => {
+    using repo = checkRepository();
+    using f = hostGateFixture(repo, { runVm: () => archive });
+    f.execution.archiveDigest = async () => "d".repeat(64);
+    const conductor = await implement(f);
+    await conductor.tick();
+    await f.answer();
+    await conductor.tick();
+    assert.deepEqual(f.order, ["vm", "native"]);
+    assert.equal(f.stage().stage, "ai-review");
+  });
+}
 
 for (const finishEvent of [
   "host-check.v2-finished",
@@ -5413,7 +5534,13 @@ for (const finishEvent of [
   });
 }
 
-for (const code of ["goal-discarding", "write-failed"] as const) {
+for (const code of [
+  "goal-discarding",
+  "stale-task-stage",
+  "approval-forbidden",
+  "invalid-transition",
+  "write-failed",
+] as const) {
   test(`v2 host batch settles if the next check cannot start (${code})`, async (t) => {
     using repo = checkRepository();
     using f = hostGateFixture(repo, { second: true });
@@ -5429,13 +5556,16 @@ for (const code of ["goal-discarding", "write-failed"] as const) {
         return begin(...args);
       },
     );
-    if (code === "goal-discarding") {
-      await conductor.tick();
-      assert.equal(f.store.hostCheckJob(), null);
-    } else {
+    const interrupted =
+      code === "invalid-transition" || code === "write-failed";
+    if (code === "write-failed")
       await assert.rejects(conductor.tick(), { code });
+    else await conductor.tick();
+    if (interrupted) {
       assert.equal(f.stage().holdReason, "host-check-interrupted");
       assert.equal(f.store.hostCheckJob()?.status, "interrupted");
+    } else {
+      assert.equal(f.store.hostCheckJob(), null);
     }
     assert.deepEqual(f.order, ["vm", "second"]);
     assert.equal(recordedChecks(f).at(-1)?.status, "passed");
@@ -5450,12 +5580,42 @@ for (const code of ["goal-discarding", "write-failed"] as const) {
     assert.ok(settle);
     assert.partialDeepStrictEqual(
       settle.data,
-      code === "goal-discarding"
-        ? { status: "lapsed" }
-        : { status: "interrupted", beforeCheckIndex: 1 },
+      interrupted
+        ? { status: "interrupted", beforeCheckIndex: 1 }
+        : { status: "lapsed" },
     );
+    await conductor.tick();
+    assert.deepEqual(f.order, ["vm", "second"]);
+    if (!interrupted) assert.equal(f.stage().holdReason, "host-check-required");
   });
 }
+
+test("v2 host interruption preserves the original error when settlement also fails", async (t) => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, { second: true });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await f.answer();
+  const begin = f.store.beginV2HostCheck.bind(f.store);
+  const original = new OrchestratorStoreError("write-failed");
+  const secondary = new Error("interrupt failed");
+  t.mock.method(
+    f.store,
+    "beginV2HostCheck",
+    (...args: Parameters<typeof begin>) => {
+      if (args[4].index === 1) throw original;
+      return begin(...args);
+    },
+  );
+  t.mock.method(f.store, "interruptV2HostChecks", () => {
+    throw secondary;
+  });
+  await assert.rejects(conductor.tick(), (error: unknown) => {
+    assert.equal(error, original);
+    assert.equal(original.cause, secondary);
+    return true;
+  });
+});
 
 test("an executable removed during the VM pass returns to host approval", async () => {
   using repo = checkRepository();

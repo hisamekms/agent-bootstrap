@@ -554,7 +554,7 @@ export class Conductor {
         )
           throw error;
         const current = store.v2Task(taskId);
-        if (current?.holdReason === "host-check-interrupted") throw error;
+        if (current?.holdReason === "host-check-interrupted") return true;
         if (
           current?.stage === "done" ||
           current?.stage === "withdrawn" ||
@@ -2544,11 +2544,13 @@ export class Conductor {
         }
       };
       const archiveMismatch = lastGate.some(
-        ({ result }) =>
-          (result.environmentArchiveDigest ?? null) !== hostInputs.archive,
+        ({ status, result }) =>
+          status === "passed" &&
+          result.environmentArchiveDigest != null &&
+          result.environmentArchiveDigest !== hostInputs.archive,
       );
       const host = archiveMismatch
-        ? { status: "drift" as const }
+        ? { status: "drift" as const, archiveChanged: true }
         : await runV2HostChecks({
             store,
             state,
@@ -2587,14 +2589,22 @@ export class Conductor {
           this.#advance(task, state, { type: "check-approved" });
         } else {
           const updated = await latest?.pin?.().catch(() => undefined);
-          await this.#requestHostCheck(
-            task,
-            state,
-            updated?.request ?? {
-              ...hostInputs.request,
-              previousPinUnavailable: true,
-            },
-          );
+          const request = updated?.request ?? {
+            ...hostInputs.request,
+            previousPinUnavailable: true as const,
+          };
+          if (
+            host.archiveChanged &&
+            request.pin.digest === hostInputs.request.pin.digest
+          ) {
+            this.#advance(
+              task,
+              state,
+              actorFailed("host-check-inputs-unavailable"),
+            );
+            return;
+          }
+          await this.#requestHostCheck(task, state, request);
         }
         return;
       }

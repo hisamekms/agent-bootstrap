@@ -47,6 +47,7 @@ import { EnvironmentStore } from "../src/environments/store.ts";
 import {
   deliveredEnvironmentDigest,
   hostCheckArchiveDigest,
+  readHostCheckArchive,
   taskEnvironment,
 } from "../src/local-orchestrator/task-environment.ts";
 import { MISE_RELEASE_SHA256 } from "../src/mise-tools.ts";
@@ -919,6 +920,20 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
     { recordTaskEnvironment() {} },
     target.project.identity,
   );
+  const archiveInputs = [
+    options,
+    target.project.identity,
+    commit,
+    "bun-glibc",
+  ] as const;
+  const cachedArchive = await readHostCheckArchive(...archiveInputs);
+  assert.ok(cachedArchive);
+  const approvedArchiveDigest = await hostCheckArchiveDigest(...archiveInputs);
+  assert.match(approvedArchiveDigest ?? "", /^[a-f0-9]{64}$/);
+  assert.equal(
+    deliveredEnvironmentDigest(cachedArchive),
+    approvedArchiveDigest,
+  );
   for (const role of ["Executor", "Verification"] as const) {
     const delivered = await deliver({
       commit,
@@ -929,12 +944,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
     try {
       assert.equal(
         deliveredEnvironmentDigest(delivered.environment),
-        await hostCheckArchiveDigest(
-          options,
-          target.project.identity,
-          commit,
-          "bun-glibc",
-        ),
+        approvedArchiveDigest,
       );
       const { staged, pathEntries } = prepareSandboxLayers(
         delivered.environment,
