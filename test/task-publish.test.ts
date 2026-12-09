@@ -185,8 +185,9 @@ function fixture(sibling?: {
     [];
   const events = (s = store) =>
     s.listEvents({ subjectId: taskId, limit: 1000 });
+  let auditStore = store;
   const expectedStep = (step: string) => {
-    const last = events()[0]!;
+    const last = events(auditStore)[0]!;
     assert.equal(last.kind, "task.publish-authorized");
     assert.ok(!Object.hasOwn(last.data as object, "filename"));
     assert.partialDeepStrictEqual(last.data, {
@@ -214,7 +215,7 @@ function fixture(sibling?: {
     },
     async deleteBranch(destination, head) {
       expectedStep("delete-branch");
-      assert.equal(stage().stage, "withdrawn");
+      assert.equal(auditStore.v2Task(taskId)?.stage, "withdrawn");
       assert.equal(pull?.state, "closed");
       branchDeletes.push({ branch: destination.branch, head });
       if (remoteHead === null) return "absent";
@@ -395,6 +396,9 @@ function fixture(sibling?: {
   }
   return {
     ...db,
+    observeAuditFrom: (source: typeof store) => {
+      auditStore = source;
+    },
     provider,
     git,
     title: () => text.title,
@@ -7112,4 +7116,391 @@ test("an unclassified send error after GitHub merged keeps the sibling fenced un
   );
   assert.equal(aSends, 1);
   assert.deepEqual(b.mergeCalls, []);
+});
+
+for (const restart of [false, true]) {
+  test(`v2 Goal discard closes and cleans up a Task PR${restart ? " after restart" : ""}`, async () => {
+    using f = fixture();
+    f.ready();
+    await f.publisher().tick();
+    assert.equal(f.pr()?.state, "open");
+    const goal = f.store.getGoal(f.goalId)!;
+    const other = f.store.proposeTask(
+      { ...f.store.getTask(f.taskId)!.content, title: "Previously merged" },
+      { kind: "host" },
+    );
+    assert.equal(other.status, "registered");
+    const done = f.store.transitionV2Task(other.taskId, 0, {
+      stage: "done",
+      reason: "pr-merged",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    });
+
+    assert.equal(
+      f.store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+      "discarding",
+    );
+    assert.equal(f.stage().holdReason, "withdraw-pending");
+    assert.equal(operatorGoal(f.store, goal.id)?.status, "discarding");
+    assert.equal(operatorGoalList(f.store, "discarding")[0]?.id, goal.id);
+    assert.equal(operatorGoalList(f.store, "active").length, 0);
+    assert.throws(() => f.authorizeMerge(), { code: "goal-discarding" });
+
+    if (restart) f.store.close();
+    using reopened = restart ? openTestStore(f.filename) : undefined;
+    const store = reopened?.store ?? f.store;
+    f.observeAuditFrom(store);
+    assert.equal(
+      store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+      "discarding",
+    );
+    await f.publisher(store).tick();
+    assert.equal(f.pr()?.state, "closed");
+    assert.equal(f.branchDeletes.length, 1);
+    for (const kind of ["task.publish-authorized", "task.publish-result"])
+      assert.ok(
+        store
+          .listEvents({ subjectId: f.taskId, limit: 100 })
+          .some(
+            (event) =>
+              event.kind === kind &&
+              (event.data as { step?: string }).step === "close-pr" &&
+              (event.data as { reason?: string }).reason === "goal-discard",
+          ),
+      );
+    assert.equal(store.v2Task(f.taskId)?.stage, "withdrawn");
+    assert.deepEqual(store.v2Task(other.taskId), done);
+    assert.equal(operatorGoal(store, goal.id)?.discarded, true);
+    assert.equal(store.getGoal(goal.id)?.status, "cancelled");
+    assert.equal(
+      store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+      "cancelled",
+    );
+    const events = store.listEvents({ subjectId: goal.id, limit: 100 });
+    assert.deepEqual(
+      events
+        .filter(
+          ({ kind }) =>
+            kind === "goal.discard-authorized" || kind === "goal.status",
+        )
+        .map(({ kind, data }) => ({ kind, data }))
+        .reverse(),
+      [
+        {
+          kind: "goal.discard-authorized",
+          data: {
+            workflow: "v2",
+            origin: { kind: "operator", channel: "operator-ui" },
+            tasks: [f.taskId],
+            deferred: [],
+          },
+        },
+        {
+          kind: "goal.status",
+          data: {
+            workflow: "v2",
+            origin: { kind: "operator", channel: "operator-ui" },
+            status: "cancelled",
+            discarded: true,
+          },
+        },
+      ],
+    );
+  });
+}
+
+for (const recovery of [false, true]) {
+  test(`v2 Goal discard interrupts a leaked Check on a withdrawn Task${recovery ? " on the publisher cycle" : ""}`, async () => {
+    using f = fixture();
+    const goal = f.store.getGoal(f.goalId)!;
+    const runId = f.store.beginCheckRun({
+      taskId: f.taskId,
+      name: "verification",
+      location: "verification-vm",
+      mode: "gate",
+      point: "before-ai-review",
+      commit: candidate,
+    });
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "withdrawn",
+      reason: "operator-withdraw",
+    });
+
+    if (recovery) {
+      // Simulate an older store with a discard stuck behind the leaked Check.
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("goal.discard-authorized", "goal", goal.id, {
+          workflow: "v2",
+          origin: { kind: "operator", channel: "operator-ui" },
+          tasks: [],
+          deferred: [],
+        }),
+      );
+      await f.publisher().tick();
+    } else {
+      assert.equal(
+        f.store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+        "cancelled",
+      );
+    }
+    assert.equal(f.store.getGoal(goal.id)?.status, "cancelled");
+    assert.equal(
+      f.store.workflowWrite((db, audit) =>
+        finishCheckRun(db, audit, { runId, status: "passed" }),
+      ),
+      false,
+    );
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "check.run-finished")?.data,
+      { runId, status: "interrupted" },
+    );
+  });
+}
+
+test("reconcile interrupts an orphan Check and v2 Goal discard finalizes", async () => {
+  using f = fixture();
+  f.ready();
+  const goal = f.store.getGoal(f.goalId)!;
+  const runId = f.store.beginCheckRun({
+    taskId: f.taskId,
+    name: "fixture-check",
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+    commit: candidate,
+  });
+  const discard = () => f.store.discardV2Goal(goal.id, goal.ref, "operator-ui");
+  assert.equal(discard().status, "discarding");
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "withdraw-pending");
+  assert.equal(discard().status, "discarding");
+  const preview = f.store.reconciliationPreview();
+  assert.deepEqual(preview, {
+    sessions: [],
+    executions: [],
+    tasks: [],
+    checkRuns: [runId],
+  });
+  const code = await runCli(
+    ["--db", f.filename, "reconcile"],
+    {
+      stdin: process.stdin,
+      stdout: { write() {} },
+      stderr: { write: (message) => assert.fail(message) },
+      isTTY: true,
+      prompt: (message) => {
+        assert.match(message, /Stop the launcher first/);
+        return "reconcile 1";
+      },
+    },
+    f.root,
+  );
+  assert.equal(code, 0);
+  const finished = f
+    .events()
+    .filter(({ kind }) => kind === "check.run-finished");
+  assert.ok(
+    finished.some(
+      ({ data }) =>
+        (data as { runId: string; status: string }).runId === runId &&
+        (data as { status: string }).status === "interrupted",
+    ),
+  );
+  assert.equal(
+    f.store.workflowWrite((db, audit) =>
+      finishCheckRun(db, audit, { runId, status: "passed" }),
+    ),
+    false,
+  );
+  await publisher.tick();
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.stage-changed")?.data,
+    { to: "withdrawn", reason: "goal-discard" },
+  );
+  assert.equal(f.store.getGoal(goal.id)?.status, "cancelled");
+});
+
+test("v2 Goal discard waits for a live Check execution across restart until reconciliation", async () => {
+  using f = fixture();
+  f.ready();
+  const goal = f.store.getGoal(f.goalId)!;
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "check",
+    reason: "fixture-verification",
+  });
+  const execution = f.store.createExecution({
+    actor: "Reviewer",
+    mode: "verification",
+    requestedBy: { kind: "host" },
+    taskId: f.taskId,
+  });
+  f.store.startExecution(execution.id);
+  const runId = f.store.beginCheckRun({
+    taskId: f.taskId,
+    name: "fixture-check",
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+    commit: candidate,
+  });
+  f.store.discardV2Goal(goal.id, goal.ref, "operator-ui");
+  f.store.close();
+
+  using reopened = openTestStore(f.filename);
+  const { store } = reopened;
+  f.observeAuditFrom(store);
+  const publisher = f.publisher(store);
+  const status = () =>
+    store.workflowRead((db) =>
+      db.query("SELECT status FROM check_runs WHERE id = ?").get(runId),
+    );
+  await publisher.tick();
+  assert.equal(store.v2Task(f.taskId)?.holdReason, "withdraw-pending");
+  assert.deepEqual(status(), { status: "running" });
+  const preview = store.reconciliationPreview();
+  assert.deepEqual(preview.executions, [
+    { id: execution.id, status: "running" },
+  ]);
+  store.reconcile(preview);
+  assert.deepEqual(status(), { status: "interrupted" });
+  await publisher.tick();
+  assert.equal(store.v2Task(f.taskId)?.stage, "withdrawn");
+  assert.equal(store.getGoal(goal.id)?.status, "cancelled");
+});
+
+for (const outcome of ["open", "closed", "merged"] as const) {
+  test(`v2 Goal discard settles an authorized merge when the PR is ${outcome}`, async () => {
+    using f = fixture();
+    f.ready();
+    await f.publisher().tick();
+    f.action("approve", undefined, "squash");
+    f.provider.mergePullRequest = async () => {
+      const goal = f.store.getGoal(f.goalId)!;
+      assert.equal(
+        f.store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+        "discarding",
+      );
+      assert.equal(f.stage().holdReason, null);
+      if (outcome === "merged") f.merge();
+      if (outcome === "closed") f.prState({ state: "closed" });
+      throw new PublishError("publish-merge-failed");
+    };
+    await f.publisher().tick();
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: f.goalId, limit: 10 })
+        .find(({ kind }) => kind === "goal.discard-authorized")?.data,
+      { tasks: [], deferred: [f.taskId] },
+    );
+    await f.publisher().tick();
+    await f.publisher().tick();
+    assert.equal(f.stage().stage, outcome === "merged" ? "done" : "withdrawn");
+    assert.equal(f.pr()?.state, outcome === "merged" ? "merged" : "closed");
+    assert.equal(f.store.getGoal(f.goalId)?.status, "cancelled");
+  });
+}
+
+test("v2 Goal discard observes a previously accepted merge", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve", undefined, "squash");
+  f.provider.mergePullRequest = async () => {};
+  await f.publisher().tick();
+  assert.partialDeepStrictEqual(
+    mergeAudit(f.events(), "task.publish-result")[0],
+    {
+      state: "accepted",
+      accepted: true,
+    },
+  );
+  const goal = f.store.getGoal(f.goalId)!;
+  f.store.discardV2Goal(goal.id, goal.ref, "operator-ui");
+  assert.equal(f.stage().holdReason, null);
+  f.merge();
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "done");
+  assert.equal(f.store.getGoal(goal.id)?.status, "cancelled");
+});
+
+test("v2 Goal discard keeps an unresolved merge fenced while the PR is remotely queued", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve", undefined, "squash");
+  const goal = f.store.getGoal(f.goalId)!;
+  f.provider.mergePullRequest = async () => {
+    f.store.discardV2Goal(goal.id, goal.ref, "operator-ui");
+    f.prState({ remoteMergeQueue: true });
+    throw new PublishError("publish-merge-failed");
+  };
+  await f.publisher().tick();
+  const observer = f.publisher();
+  await observer.tick();
+  assert.deepEqual(mergeAudit(f.events(), "task.publish-result"), []);
+  assert.equal(f.pr()?.state, "open");
+  f.merge({ remoteMergeQueue: false });
+  await observer.tick();
+  assert.equal(f.stage().stage, "done");
+  assert.equal(f.store.getGoal(goal.id)?.status, "cancelled");
+});
+
+for (const action of ["close-as-withdrawn", "accept-merged"] as const) {
+  test(`v2 Goal discard preserves merged-unbound for operator ${action}`, async () => {
+    using f = fixture();
+    f.ready();
+    await f.publisher().tick();
+    f.merge();
+    await f.publisher().tick();
+    const held = f.stage();
+    assert.equal(held.holdReason, "merged-unbound");
+    const goal = f.store.getGoal(f.goalId)!;
+    assert.equal(
+      f.store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+      "discarding",
+    );
+    assert.deepEqual(f.stage(), held);
+    await f.publisher().tick();
+    assert.deepEqual(f.stage(), held);
+    f.action(action);
+    assert.equal(
+      f.stage().stage,
+      action === "accept-merged" ? "done" : "withdrawn",
+    );
+    assert.equal(f.store.getGoal(goal.id)?.status, "cancelled");
+  });
+}
+
+test("v2 Goal discard surfaces a publisher hold and an operator resume retries withdrawal", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const goal = f.store.getGoal(f.goalId)!;
+  f.store.discardV2Goal(goal.id, goal.ref, "operator-ui");
+  const inbox = () => projectInbox({ store: f.store, target: f.root });
+  assert.ok(!inbox().some(({ subject }) => subject.taskId === f.taskId));
+  f.prState({ head: newMain });
+  f.remote(newMain);
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "foreign-head");
+  assert.ok(inbox().some(({ subject }) => subject.taskId === f.taskId));
+  assert.partialDeepStrictEqual(operatorGoal(f.store, goal.id), {
+    status: "discarding",
+    turn: { owner: "human" },
+    nextAction: {
+      kind: "discard-task-held",
+      task: { id: f.taskId, holdReason: "foreign-head" },
+    },
+  });
+  f.prState({ head: candidate });
+  f.remote(candidate);
+  f.action("resume");
+  assert.equal(f.stage().holdReason, "withdraw-pending");
+  await publisher.tick();
+  assert.equal(f.store.getGoal(goal.id)?.status, "cancelled");
 });

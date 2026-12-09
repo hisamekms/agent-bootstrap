@@ -1,3 +1,4 @@
+import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
 import { randomUUID } from "node:crypto";
 import { HostAuditError } from "../trusted-host.ts";
@@ -138,6 +139,7 @@ export async function tickInvestigator(
         `SELECT s.task_id AS taskId FROM task_stages s JOIN goals g ON g.id = s.goal_id
         JOIN tasks t ON t.id = s.task_id
         WHERE g.status = 'active' AND t.status = 'registered' AND s.hold_reason IS NOT NULL
+          AND NOT ${v2GoalDiscardAuthorized("g.id")}
           AND s.stage NOT IN ('done', 'withdrawn') ORDER BY s.updated_at, s.task_id`,
       )
       .all()

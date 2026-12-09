@@ -3272,12 +3272,13 @@ export function createPreviewMethods(
       if (confirm !== entry.prActions?.closeAndDiscard)
         throw new PreviewError("stale-confirmation");
       finishPullRequest(id, "close", entry.prActions.close!);
-      return methods["goal.discard"]({
+      methods["goal.discard"]({
         id,
         confirm: entry.ref,
         expectedHead: entry.head,
         expectedClosedPrNumber: number,
       });
+      return { id: entry.id, ref: entry.ref, status: "cancelled" };
     },
     "goal.publish": ({ id, expectedHead, confirm, expectedPr }) => {
       const entry = find(goals, id);

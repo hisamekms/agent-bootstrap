@@ -1,3 +1,5 @@
+import { contentDigest } from "../src/local-orchestrator/model.ts";
+import { runCli } from "../src/local-orchestrator/cli.ts";
 import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { codexRoleCommand } from "../src/codex-exec.ts";
@@ -26,10 +28,12 @@ import {
 } from "../src/local-orchestrator/goal-planning.ts";
 import {
   dispatchPolicy,
+  operatorAction,
   readOperatorGoal,
 } from "../src/local-orchestrator/operator-api.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
 import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
+import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   finishCheckRun,
   saveExecutorCheckpoint,
@@ -2090,4 +2094,385 @@ test("a batch adopts all handoffs in one Goal note and supplies each Task its ow
     tasks.map(({ id }) => store.selectedGoalHandoffs(id)),
     handoffIds.map((id) => [id]),
   );
+});
+
+test("discarding a v2 Goal lapses pending Planner proposals and clears its inbox", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const { ref } = store.getGoal(id)!;
+  const decision = nextTask();
+  decision.tasks[0]!.predictedPaths = ["outside.md"];
+  await turn(store, async (input) => answer(input, decision));
+  assert.deepEqual(store.listTasks(id), []);
+  const [proposal] = store.listProposals({ status: "pending" });
+  assert.ok(proposal);
+  assert.ok(
+    projectInbox({ store, target: f.root }).some(
+      ({ subject }) => subject.goalId === id,
+    ),
+  );
+  assert.ok(
+    store
+      .listEvents({ subjectId: id, limit: 20 })
+      .some(
+        ({ kind, data }) =>
+          kind === "goal.planner-settled" &&
+          (data as { reason?: string }).reason === "needs-human",
+      ),
+  );
+
+  const snapshot = () => ({
+    goal: store.getGoal(id),
+    proposal: store.getProposal(proposal.id),
+    tasks: store.listTasks(id),
+    events: store.listEvents({ limit: 100 }),
+  });
+  const before = snapshot();
+  assert.throws(() => store.discardV2Goal(id, ref, "concierge"), {
+    code: "approval-forbidden",
+  });
+  assert.deepEqual(snapshot(), before);
+  for (const legacy of [
+    { expectedHead: null },
+    { withoutPr: true },
+    { expectedClosedPrNumber: 1 },
+  ])
+    assert.deepEqual(
+      await operatorAction(store, f.root, "goal.discard", {
+        id,
+        confirm: ref,
+        ...legacy,
+      }),
+      { error: { code: "invalid-params" } },
+    );
+  assert.deepEqual(
+    await operatorAction(store, f.root, "goal.discard", { id, confirm: id }),
+    { error: { code: "confirmation-mismatch" } },
+  );
+  assert.deepEqual(
+    await operatorAction(store, f.root, "goal.discard", { id, confirm: ref }),
+    { result: { id, ref, status: "cancelled" } },
+  );
+  assert.equal(store.getProposal(proposal.id)?.status, "lapsed");
+  assert.deepEqual(projectInbox({ store, target: f.root }), []);
+  assert.equal((await readOperatorGoal(store, f.root, id))?.discarded, true);
+  assert.ok(
+    projectInbox({ store, target: f.root }, { includeResolved: true }).some(
+      (item) =>
+        item.subject.proposalId === proposal.id && item.state === "resolved",
+    ),
+  );
+});
+
+test("a late Planner answer is audited and cannot advance a discarding Goal", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const { ref } = store.getGoal(id)!;
+  const launched = Promise.withResolvers<GoalPlannerInput>();
+  const done = Promise.withResolvers<void>();
+  const running = turn(store, async (input) => {
+    launched.resolve(input);
+    await done.promise;
+    return answer(input, nextTask());
+  });
+  const input = await launched.promise;
+  assert.equal(store.getExecution(input.executionId), null);
+  assert.equal(store.discardV2Goal(id, ref, "operator-ui").status, "cancelled");
+  assert.equal(
+    (await readOperatorGoal(store, f.root, id))?.status,
+    "cancelled",
+  );
+  assert.equal(store.nextGoalPlanningTurn(), undefined);
+  assert.throws(() => addTask(store, id), { code: "goal-discarding" });
+
+  done.resolve();
+  await running;
+  assert.deepEqual(store.listTasks(id), []);
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.equal(store.getExecution(input.executionId), null);
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.ok(
+    store
+      .listEvents({ subjectId: id, limit: 30 })
+      .some(
+        ({ kind, data }) =>
+          kind === "goal.planner-rejected" &&
+          (data as { reason?: string }).reason === "goal-discarding",
+      ),
+  );
+});
+
+test("discard audit failure preserves the Goal, Tasks, executions and proposals", () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const { ref } = store.getGoal(id)!;
+  const taskId = addTask(store, id);
+  store.transitionV2Task(taskId, 0, {
+    stage: "implement",
+    reason: "planned",
+    baseMainCommit: main,
+  });
+  const queued = store.createExecution({
+    actor: "Executor",
+    mode: "task",
+    requestedBy: { kind: "host" },
+    taskId,
+  });
+  const pending = store.proposeTask(
+    { ...taskContent, goalId: id, paths: ["outside.md"] },
+    { kind: "host" },
+  );
+  assert.equal(pending.status, "pending");
+  store.workflowWrite((db) =>
+    db.exec(`
+    CREATE TRIGGER fail_goal_discard BEFORE INSERT ON events
+    WHEN NEW.kind = 'goal.discard-authorized'
+    BEGIN SELECT RAISE(ABORT, 'fixture audit write failed'); END;
+  `),
+  );
+  const snapshot = () =>
+    store.workflowRead((db) =>
+      [
+        "goals",
+        "tasks",
+        "task_stages",
+        "executions",
+        "proposals",
+        "events",
+      ].map((table) => db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()),
+    );
+  const before = snapshot();
+  assert.throws(() => store.discardV2Goal(id, ref, "operator-ui"), {
+    code: "write-failed",
+  });
+  assert.deepEqual(snapshot(), before);
+  assert.throws(() => store.startExecution(queued.id), {
+    code: "write-failed",
+  });
+});
+
+test("Goal discard cancels queued executions and waits for a running Task result", () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const { ref } = store.getGoal(id)!;
+  const taskId = addTask(store, id);
+  store.transitionV2Task(taskId, 0, {
+    stage: "implement",
+    reason: "planned",
+    baseMainCommit: main,
+  });
+  const stage = store.v2Task(taskId)!;
+  const running = store.createExecution({
+    actor: "Executor",
+    mode: "task",
+    requestedBy: { kind: "host" },
+    taskId,
+  });
+  store.startExecution(running.id);
+  const researchRequest = {
+    callerExecutionId: running.id,
+    callerActor: "Executor" as const,
+    question: "Find documentation for the fixture.",
+  };
+  const research = store.requestResearch(researchRequest);
+  assert.equal(research.status, "requested");
+  const queued = store.createExecution({
+    actor: "Planner",
+    mode: "goal-design",
+    requestedBy: { kind: "host" },
+    goalId: id,
+  });
+
+  assert.equal(
+    store.discardV2Goal(id, ref, "operator-ui").status,
+    "discarding",
+  );
+  assert.equal(store.getExecution(queued.id)?.status, "cancelled");
+  assert.equal(store.getExecution(running.id)?.status, "running");
+  assert.deepEqual(store.requestResearch(researchRequest), {
+    status: "refused",
+    code: "goal-discarding",
+  });
+  assert.deepEqual(store.startResearch(research.id, "fixture-researcher"), {
+    status: "refused",
+    code: "goal-discarding",
+  });
+  assert.equal(store.nextStartableV2Task(), null);
+  assert.throws(
+    () =>
+      store.createExecution({
+        actor: "Executor",
+        mode: "task",
+        requestedBy: { kind: "host" },
+        taskId,
+      }),
+    { code: "goal-discarding" },
+  );
+  assert.equal(
+    store.transitionV2Task(taskId, stage.revision, {
+      stage: "check",
+      reason: "implemented",
+      candidateCommit: candidate,
+    }),
+    null,
+  );
+  const pending = store.v2Task(taskId)!;
+  assert.equal(pending.holdReason, "withdraw-pending");
+  // A terminal Task alone is insufficient to finalize a Goal with live work.
+  store.transitionV2Task(taskId, pending.revision, {
+    stage: "withdrawn",
+    reason: "operator-withdraw",
+    holdReason: null,
+  });
+  assert.equal(store.getGoal(id)?.status, "active");
+  store.finishExecution(running.id, "succeeded", { candidate });
+  assert.equal(store.getExecution(running.id)?.status, "cancelled");
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+});
+
+test("a plain v2 discard request is invalid for a v1 Goal", async () => {
+  using f = orchestratorFixture("v1-discard-");
+  const id = register(f.store);
+  const { ref } = f.store.getGoal(id)!;
+  assert.deepEqual(
+    await operatorAction(f.store, f.root, "goal.discard", { id, confirm: ref }),
+    {
+      error: { code: "invalid-params" },
+    },
+  );
+  assert.equal(f.store.getGoal(id)?.status, "active");
+});
+
+test("a reopened Store can reconcile a discarding Goal after a recovery audit failure", () => {
+  using f = fixture();
+  const id = register(f.store);
+  f.store.workflowWrite((db, audit) => {
+    audit.append("goal.discard-authorized", "goal", id, {
+      workflow: "v2",
+      origin: { kind: "operator", channel: "operator-ui" },
+      tasks: [],
+    });
+    db.exec(`CREATE TRIGGER fail_discard_finalization BEFORE INSERT ON events
+      WHEN NEW.kind = 'goal.status'
+      BEGIN SELECT RAISE(ABORT, 'fixture recovery audit write failed'); END;`);
+  });
+  f.store.close();
+  {
+    using reopened = openTestStore(f.filename);
+    assert.equal(reopened.store.getGoal(id)?.status, "active");
+    assert.throws(() => reopened.store.recoverV2GoalDiscards(), {
+      code: "write-failed",
+    });
+    assert.equal(reopened.store.getGoal(id)?.status, "active");
+  }
+
+  using reopened = openTestStore(f.filename);
+  assert.equal(reopened.store.getGoal(id)?.status, "active");
+  reopened.store.workflowWrite((db) =>
+    db.exec("DROP TRIGGER fail_discard_finalization"),
+  );
+  const preview = reopened.store.reconciliationPreview();
+  reopened.store.reconcile(preview);
+  reopened.store.reconcile(preview);
+  assert.equal(reopened.store.getGoal(id)?.status, "cancelled");
+  assert.equal(
+    reopened.store
+      .listEvents({ subjectId: id, limit: 30 })
+      .filter(({ kind }) => kind === "goal.status").length,
+    1,
+  );
+});
+
+test("large v2 Goal discard audits the Task count and sorted ID digest", () => {
+  using f = fixture();
+  const { store } = f;
+  const count = 101;
+  const id = register(store, {
+    ...goalContent,
+    scope: { ...goalContent.scope, maxTasks: count },
+  });
+  const ids = Array.from({ length: count }, () => addTask(store, id));
+  store.discardV2Goal(id, store.getGoal(id)!.ref, "operator-ui");
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: id, limit: 30 })
+      .find(({ kind }) => kind === "goal.discard-authorized")?.data,
+    {
+      workflow: "v2",
+      origin: { kind: "operator", channel: "operator-ui" },
+      taskCount: count,
+      taskDigest: contentDigest(ids.toSorted()),
+      deferred: [],
+    },
+  );
+  assert.ok(
+    ids.every(
+      (taskId) => store.v2Task(taskId)?.holdReason === "withdraw-pending",
+    ),
+  );
+});
+
+test("v2 Goal discard audit fits 96 deferred IDs alongside the Task digest", () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store, {
+    ...goalContent,
+    scope: { ...goalContent.scope, maxTasks: 196 },
+  });
+  const tasks = Array.from({ length: 100 }, () => addTask(store, id));
+  const deferred = Array.from({ length: 96 }, () => addTask(store, id));
+  for (const deferredId of deferred)
+    store.transitionV2Task(deferredId, store.v2Task(deferredId)!.revision, {
+      stage: "merge-queue",
+      reason: "fixture-merged-unbound",
+      holdReason: "merged-unbound",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    });
+  store.discardV2Goal(id, store.getGoal(id)!.ref, "operator-ui");
+  const event = store.workflowRead((db) =>
+    db
+      .query<{ data: string }>(
+        "SELECT data FROM events WHERE subject_id = ? AND kind = 'goal.discard-authorized'",
+      )
+      .get(id),
+  );
+  assert.ok(event);
+  assert.ok(Buffer.byteLength(event.data) < 4096);
+  assert.deepEqual(JSON.parse(event.data), {
+    workflow: "v2",
+    origin: { kind: "operator", channel: "operator-ui" },
+    taskCount: tasks.length,
+    taskDigest: contentDigest(tasks.toSorted()),
+    deferred,
+  });
+});
+
+test("the CLI discards a v2 Goal with its typed ref and the local database", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const { ref } = f.store.getGoal(id)!;
+  const output: unknown[] = [];
+  const code = await runCli(
+    ["--db", f.filename, "discard-goal", ref],
+    {
+      stdin: process.stdin,
+      stdout: { write() {} },
+      stderr: { write: (message) => assert.fail(message) },
+      isTTY: true,
+      prompt: (message) => {
+        assert.match(message, new RegExp(ref));
+        return ref;
+      },
+      json: (serialized) => output.push(JSON.parse(serialized)),
+    },
+    f.root,
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(output.at(-1), { id, ref, status: "cancelled" });
+  assert.equal(f.store.getGoal(id)?.status, "cancelled");
 });

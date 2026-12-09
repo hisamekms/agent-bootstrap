@@ -1830,6 +1830,36 @@ branch and the stored base and event before retrying.
 
 ## Discard an active Goal
 
+### Workflow v2
+
+In Workplace, open any active v2 Goal and select **Goal を取り消す**.
+Review the Task count and type the displayed Goal ref, for example `G14`.
+From a host terminal, `agent-bootstrap discard-goal <goalId>` prompts for the
+same ref. The Operator socket accepts `goal.discard` with `{id, confirm}`, where
+`confirm` is the Goal ref. Discard is reserved for the human operator.
+Workflow v2 uses individual Task branches.
+
+The host records authorization before changing workflow state. It cancels
+queued executions, lapses pending Task proposals, and requests withdrawal of
+each unfinished Task. The publisher closes open Task PRs and cleans up
+eligible branches using its existing lease checks. Completed Tasks keep their
+status. The publisher observes the outcome of already-authorized merges
+before withdrawing those Tasks. A Task held as `merged-unbound` still needs
+the operator to accept the merge or close the Task as withdrawn. Running
+executions can finish, and the host ignores their results for workflow
+advancement.
+
+The Goal shows **取り消し中** (`discarding`) while withdrawals, executions, or
+Checks remain. The publisher waits for a Task's running Checks to finish before
+withdrawing it. The host stops scheduling work and merges for this Goal and
+continues withdrawal processing after a restart. With the launcher stopped,
+`reconcile` records any running Checks of a discarding Goal as interrupted.
+The Goal links to a held Task when withdrawal needs the operator. When all
+Tasks are terminal and all executions and Checks have ended, the Goal becomes
+`cancelled`. A Goal with only pending proposals is cancelled immediately.
+
+### Workflow v1
+
 In Workplace, select **Goal を取り消す** on the Goal list card or in the
 Goal detail and confirm. An eligible active Goal with a closed PR can be
 discarded in either view. For an eligible active Goal with no PR and no publish

@@ -535,7 +535,8 @@ export class Conductor {
         if (
           current?.stage === "done" ||
           current?.stage === "withdrawn" ||
-          current?.holdReason === "withdraw-pending"
+          current?.holdReason === "withdraw-pending" ||
+          (current && store.v2GoalDiscardRequested(current.goalId))
         )
           return true;
         if (
@@ -986,11 +987,23 @@ export class Conductor {
     event: ConductorEvent,
     fields: TransitionFields = {},
     before?: (db: Connection, audit: WorkflowAudit) => void,
+    checkRunId?: string,
   ) {
     const result = decide(state, event, task.content.budgets);
     this.#finishActiveRecovery();
-    return this.#options.store.workflowWrite((db, audit) => {
-      if (v2Task(db, task.id)?.revision !== state.revision) return null;
+    const { store } = this.#options;
+    return store.workflowWrite((db, audit) => {
+      if (
+        v2Task(db, task.id)?.revision !== state.revision ||
+        (checkRunId && store.v2GoalDiscardRequested(state.goalId))
+      ) {
+        if (checkRunId)
+          finishCheckRun(db, audit, {
+            runId: checkRunId,
+            status: "interrupted",
+          });
+        return null;
+      }
       before?.(db, audit);
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...fields,
@@ -1810,6 +1823,17 @@ export class Conductor {
     );
   }
 
+  #interruptStaleCheck(state: V2Task, runId: string) {
+    const { store } = this.#options;
+    store.workflowWrite((db, audit) => {
+      if (
+        store.v2GoalDiscardRequested(state.goalId) ||
+        v2Task(db, state.taskId)?.revision !== state.revision
+      )
+        finishCheckRun(db, audit, { runId, status: "interrupted" });
+    });
+  }
+
   #finishCheck(
     task: Task,
     state: V2Task,
@@ -1821,16 +1845,23 @@ export class Conductor {
     fields?: TransitionFields,
     before?: (db: Connection, audit: WorkflowAudit) => void,
   ) {
-    this.#advance(task, state, event, fields, (db, audit) => {
-      before?.(db, audit);
-      if (run)
-        finishCheckRun(db, audit, {
-          runId: run.id,
-          status,
-          ...(result !== undefined && { result }),
-          ...(executionId !== undefined && { executionId }),
-        });
-    });
+    this.#advance(
+      task,
+      state,
+      event,
+      fields,
+      (db, audit) => {
+        before?.(db, audit);
+        if (run)
+          finishCheckRun(db, audit, {
+            runId: run.id,
+            status,
+            ...(result !== undefined && { result }),
+            ...(executionId !== undefined && { executionId }),
+          });
+      },
+      run?.id,
+    );
   }
 
   async #recordVerification(
@@ -1867,35 +1898,39 @@ export class Conductor {
             : "error";
     let bundle: string | undefined;
     if (outcome.type === "check-failed") {
-      const tail =
-        event.notes && attempt.journal.readNote
-          ? Buffer.from(
-              await attempt.journal.readNote(
-                event.notes,
-                VERIFICATION_NOTE_LIMIT_BYTES,
-              ),
-            ).toString("utf8")
-          : "The host verification suite failed.";
-      bundle = await this.#revisionBundle(
-        task,
-        state,
-        {
-          failedChecks: [
-            {
-              name: "verification",
-              location: "verification-vm",
-              exitCode: null,
-              tail,
-            },
-          ],
-        },
-        (db, audit) =>
-          finishCheckRun(db, audit, {
-            runId: run.id,
-            status: "error",
-            result: { code: "credential-leak" },
-          }),
-      );
+      try {
+        const tail =
+          event.notes && attempt.journal.readNote
+            ? Buffer.from(
+                await attempt.journal.readNote(
+                  event.notes,
+                  VERIFICATION_NOTE_LIMIT_BYTES,
+                ),
+              ).toString("utf8")
+            : "The host verification suite failed.";
+        bundle = await this.#revisionBundle(
+          task,
+          state,
+          {
+            failedChecks: [
+              {
+                name: "verification",
+                location: "verification-vm",
+                exitCode: null,
+                tail,
+              },
+            ],
+          },
+          (db, audit) =>
+            finishCheckRun(db, audit, {
+              runId: run.id,
+              status: "error",
+              result: { code: "credential-leak" },
+            }),
+        );
+      } finally {
+        if (bundle === undefined) this.#interruptStaleCheck(state, run.id);
+      }
       if (bundle === undefined) return;
     }
     if (outcome.type === "check-infra") {
@@ -1986,86 +2021,87 @@ export class Conductor {
       return;
     }
     const previous = this.#runningCheck(task.id);
-    const run = {
-      id: store.workflowWrite((db, audit) => {
-        if (
-          !this.#canContinue() ||
-          v2Task(db, task.id)?.revision !== state.revision
-        )
-          return null;
-        if (previous)
-          finishCheckRun(db, audit, {
-            runId: previous.id,
-            status: "interrupted",
-          });
-        const rerun =
-          rebased ||
-          !!db
-            .query(
-              `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = 'verification'
+    const runId = store.workflowWrite((db, audit) => {
+      if (
+        !this.#canContinue() ||
+        v2Task(db, task.id)?.revision !== state.revision
+      )
+        return null;
+      if (previous)
+        finishCheckRun(db, audit, {
+          runId: previous.id,
+          status: "interrupted",
+        });
+      const rerun =
+        rebased ||
+        !!db
+          .query(
+            `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = 'verification'
            AND commit_oid = ? LIMIT 1`,
-            )
-            .get(task.id, commit);
-        const digest =
-          this.#options.readChecks?.()?.digest ?? verificationDigest;
-        const id = beginCheckRun(db, audit, {
-          taskId: task.id,
-          name: "verification",
-          location: "verification-vm",
-          point: "before-ai-review",
-          mode: "gate",
-          commit,
-          digest,
-          rerun,
-        });
-        audit.append("check.vm-authorized", "task", task.id, {
-          runId: id,
-          legacyVerification: true,
-          base: pin.base,
-          head: commit,
-          checkDefinitionVersion: digest,
-          reviewRuleVersion: store.v2ReviewRulesVersion(task.goalId),
-        });
-        return id;
-      }),
-    };
-    if (!run.id) return;
-    const checked = await runTaskActor(
-      store,
-      task,
-      "Reviewer",
-      "verification",
-      undefined,
-      async (id, observed) => {
-        const value = await verify(id, observed);
-        const code =
-          observed.code ?? (value ? undefined : "verification-failed");
-        return { value, ...(code && { code }) };
-      },
-      { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
-    );
-    const events = await attempt.journal.read();
-    const result = workTail(events);
-    if (
-      result?.kind === "verification.finished" &&
-      (!checked.failure ||
-        this.#hasStageResult(state, result, {
+          )
+          .get(task.id, commit);
+      const digest = this.#options.readChecks?.()?.digest ?? verificationDigest;
+      const id = beginCheckRun(db, audit, {
+        taskId: task.id,
+        name: "verification",
+        location: "verification-vm",
+        point: "before-ai-review",
+        mode: "gate",
+        commit,
+        digest,
+        rerun,
+      });
+      audit.append("check.vm-authorized", "task", task.id, {
+        runId: id,
+        legacyVerification: true,
+        base: pin.base,
+        head: commit,
+        checkDefinitionVersion: digest,
+        reviewRuleVersion: store.v2ReviewRulesVersion(task.goalId),
+      });
+      return id;
+    });
+    if (!runId) return;
+    try {
+      const checked = await runTaskActor(
+        store,
+        task,
+        "Reviewer",
+        "verification",
+        undefined,
+        async (id, observed) => {
+          const value = await verify(id, observed);
+          const code =
+            observed.code ?? (value ? undefined : "verification-failed");
+          return { value, ...(code && { code }) };
+        },
+        { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
+      );
+      const events = await attempt.journal.read();
+      const result = workTail(events);
+      if (
+        result?.kind === "verification.finished" &&
+        (!checked.failure ||
+          this.#hasStageResult(state, result, {
+            id: checked.executionId,
+            code: checked.failure,
+          }))
+      ) {
+        await this.#recordVerification(task, state, result, events, attempt);
+        return;
+      }
+      if (!checked.failure) throw new Error("missing-v2-verification-evidence");
+      this.#recordActorFailure(
+        task,
+        state,
+        this.#stageFailure(state) ?? {
           id: checked.executionId,
           code: checked.failure,
-        }))
-    ) {
-      await this.#recordVerification(task, state, result, events, attempt);
-      return;
+        },
+      );
+    } finally {
+      this.#interruptStaleCheck(state, runId);
     }
-    if (!checked.failure) throw new Error("missing-v2-verification-evidence");
-    this.#recordActorFailure(
-      task,
-      state,
-      this.#stageFailure(state) ?? {
-        id: checked.executionId,
-        code: checked.failure,
-      },
-    );
   }
 
   #revisionFeedback(state: V2Task, tail?: IntegrationEvent) {
@@ -2153,6 +2189,7 @@ export class Conductor {
     let rulesAtStart = reviewRuleVersion;
     const advisoryRunIds = new Map<string, string>();
     let flakyRecovery: { id: string; startedAt: number } | undefined;
+    let activeRunId: string | undefined;
     let result;
     try {
       result = await new CheckRunner(runner, this.#checkSlots).run({
@@ -2241,11 +2278,13 @@ export class Conductor {
               flakyRecovery = { id: runId, startedAt: this.#durationNow() };
             if (run.mode === "advisory" && !run.skipped)
               advisoryRunIds.set(run.name, runId);
+            activeRunId = runId;
             return runId;
           },
-          finish: (id, status, result) =>
+          finish: (id, status, result) => {
             store.workflowWrite((db, audit) => {
-              finishCheckRun(db, audit, { runId: id, status, result });
+              if (!finishCheckRun(db, audit, { runId: id, status, result }))
+                return;
               if (flakyRecovery?.id === id) {
                 const durationMs = Math.floor(
                   this.#durationNow() - flakyRecovery.startedAt,
@@ -2254,10 +2293,13 @@ export class Conductor {
                   recordV2RecoveryDuration(db, audit, state, durationMs);
                 flakyRecovery = undefined;
               }
-            }),
+            });
+            activeRunId = undefined;
+          },
         },
       });
     } catch (error) {
+      if (activeRunId) this.#interruptStaleCheck(state, activeRunId);
       if (error instanceof CheckRecoveryExhausted) return;
       if (error instanceof CandidateCheckDeclarationError) {
         await this.#recordCheckFeedback(task, state, [
@@ -2805,7 +2847,8 @@ export class Conductor {
     }
     const note = store.getGoalNote(state.goalId);
     const { question, cause } = pending;
-    if (!askPlanner || !note || !question || !cause || !state.baseMainCommit) {
+    const { baseMainCommit } = state;
+    if (!askPlanner || !note || !question || !cause || !baseMainCommit) {
       escalate("planner-failed");
       return;
     }
@@ -2885,7 +2928,7 @@ export class Conductor {
         raw = await askPlanner({
           taskId,
           executionId,
-          main: state.baseMainCommit,
+          main: baseMainCommit,
           note,
           question,
         });

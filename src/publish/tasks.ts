@@ -1,3 +1,4 @@
+import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
 import { pullRequestContentDigest } from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
@@ -73,6 +74,7 @@ import {
   v2MergeTuple,
   v2BaseFenced,
   v2MergeWait,
+  hasV2UnresolvedMergeIntent,
   v2UnresolvedMergeIntents,
   recordV2MergeResult,
   recordV2FailedMergePrecheck,
@@ -327,8 +329,12 @@ class ChangedTask extends OrchestratorStoreError {
 
 const maxBranchDeleteFailures = 10;
 const publishableTaskStages = `g.status = 'active' AND s.stage NOT IN ('done','withdrawn')
-  AND (s.pr_number IS NOT NULL OR s.hold_reason = 'withdraw-pending'
-       OR (s.stage IN ('human-review','merge-queue') AND s.hold_reason IS NULL))`;
+  AND (s.hold_reason = 'withdraw-pending' OR (
+       ${v2GoalDiscardAuthorized("g.id")} AND s.hold_reason IS NOT 'merged-unbound'
+       AND ${hasV2UnresolvedMergeIntent("s.task_id")}) OR (
+       NOT ${v2GoalDiscardAuthorized("g.id")}
+       AND (s.pr_number IS NOT NULL OR
+         (s.stage IN ('human-review','merge-queue') AND s.hold_reason IS NULL))))`;
 
 const waitingFailures = new Set([
   "publish-merge-pending",
@@ -446,7 +452,7 @@ export class TaskPublisher {
     return store.workflowRead((db) =>
       db
         .query<{ goalId: string; withdrawing: number }>(
-          `SELECT DISTINCT s.goal_id AS goalId, s.hold_reason IS 'withdraw-pending' AS withdrawing
+          `SELECT DISTINCT s.goal_id AS goalId, (s.hold_reason IS 'withdraw-pending' OR ${v2GoalDiscardAuthorized("g.id")}) AS withdrawing
            FROM task_stages s JOIN goals g ON g.id = s.goal_id
            WHERE ${publishableTaskStages}`,
         )
@@ -464,10 +470,13 @@ export class TaskPublisher {
     return store.workflowRead((db) =>
       db
         .query<{ id: string; busy: number }>(
-          `SELECT s.task_id AS id, EXISTS (
+          `SELECT s.task_id AS id, (EXISTS (
               SELECT 1 FROM executions e WHERE e.task_id = s.task_id
                 AND e.status IN ('queued','running')
-            ) AS busy FROM task_stages s JOIN goals g ON g.id = s.goal_id
+            ) OR EXISTS (
+              SELECT 1 FROM check_runs c WHERE c.task_id = s.task_id
+                AND c.status = 'running' AND ${v2GoalDiscardAuthorized("g.id")}
+            )) AS busy FROM task_stages s JOIN goals g ON g.id = s.goal_id
             WHERE ${publishableTaskStages}
             ORDER BY s.stage = 'merge-queue' DESC,
               CASE WHEN s.stage = 'merge-queue' THEN (
@@ -492,6 +501,7 @@ export class TaskPublisher {
         .filter(
           ({ state }) =>
             state.holdReason === "withdraw-pending" ||
+            store.v2GoalDiscardRequested(state.goalId) ||
             !goalNoteBoundaryHold(db, state.goalId),
         )
         .sort((a, b) => Number(b.priority) - Number(a.priority)),
@@ -501,6 +511,7 @@ export class TaskPublisher {
   async #cycle() {
     const { store, directory } = this.#o;
     if (store.hostCheckJob()) return;
+    store.recoverV2GoalDiscards();
     const hasActiveStates = this.#hasActiveStates();
     if (
       !hasActiveStates &&
@@ -532,7 +543,12 @@ export class TaskPublisher {
           await this.#process(state, busy, wait?.mismatch === true, cycle);
           this.#wait.delete(state.taskId);
         } catch (error) {
-          if (error instanceof ChangedTask) continue;
+          if (
+            error instanceof ChangedTask ||
+            (error instanceof OrchestratorStoreError &&
+              error.code === "goal-discarding")
+          )
+            continue;
           if (
             error instanceof PublishError &&
             waitingFailures.has(error.code)
@@ -713,7 +729,7 @@ export class TaskPublisher {
     }
     let outcome: { result: "deleted" | "absent" | "skipped"; code?: string };
     try {
-      store.assertGoalScheduling(state.goalId);
+      store.assertGoalScheduling(state.goalId, "withdraw");
       const { remote, base } = this.#config;
       if (
         destination.remote !== remote ||
@@ -780,6 +796,7 @@ export class TaskPublisher {
         store.hostCheckJob() ||
         (state.stage !== "withdrawn" &&
           state.holdReason !== "withdraw-pending" &&
+          !store.v2GoalDiscardRequested(state.goalId) &&
           goalNoteBoundaryHold(db, state.goalId))
       )
         throw new ChangedTask();
@@ -1049,7 +1066,7 @@ export class TaskPublisher {
       intended: () => known("task.publish-authorized"),
       intendedForAttempt: () => known("task.publish-authorized", true),
       finished: () => known("task.publish-result"),
-      authorize: (evidence?: { wasOpen: true }) =>
+      authorize: (evidence?: { wasOpen: true; reason?: "goal-discard" }) =>
         this.#write(state, (audit, db) => {
           const { store } = this.#o;
           if (step === "delete-branch") {
@@ -1062,7 +1079,7 @@ export class TaskPublisher {
                 .get(state.taskId)
             )
               throw new ChangedTask();
-            store.assertGoalScheduling(state.goalId);
+            store.assertGoalScheduling(state.goalId, "withdraw");
           }
           if (
             state.stage === "ai-review" &&
@@ -1164,14 +1181,20 @@ export class TaskPublisher {
     const { provider, store } = this.#o;
     if (state.holdReason === "merged-unbound") return;
     const task = store.getTask(state.taskId)!;
-    const withdrawing = state.holdReason === "withdraw-pending";
-    const alreadyApplied = withdrawing
-      ? store.workflowRead((db) => v2AlreadyApplied(db, state.taskId))
-      : null;
+    const discarding = store.v2GoalDiscardRequested(state.goalId);
+    const settlingMerge = discarding && this.#mergeIntents(state).length > 0;
+    const withdrawing =
+      state.holdReason === "withdraw-pending" && !settlingMerge;
+    if (discarding && (busy || (!withdrawing && !settlingMerge))) return;
+    const alreadyApplied =
+      withdrawing && !discarding
+        ? store.workflowRead((db) => v2AlreadyApplied(db, state.taskId))
+        : null;
     const carryPending = store.workflowRead((db) =>
       store.v2CarriedReviewPending(db, state),
     );
     const publishing =
+      !discarding &&
       !state.holdReason &&
       (state.stage === "human-review" ||
         state.stage === "merge-queue" ||
@@ -1181,11 +1204,11 @@ export class TaskPublisher {
 
     const bound = this.#boundDestination(state);
     if (withdrawing && !alreadyApplied && !bound && !state.prNumber) {
-      store.assertGoalScheduling(state.goalId);
+      store.assertGoalScheduling(state.goalId, "withdraw");
       this.#transition(state, {
         stage: "withdrawn",
         holdReason: null,
-        reason: "operator-withdraw",
+        reason: discarding ? "goal-discard" : "operator-withdraw",
       });
       return;
     }
@@ -1210,7 +1233,7 @@ export class TaskPublisher {
       throw new PublishError("publish-destination-changed");
 
     if (withdrawing && canAct) {
-      store.assertGoalScheduling(state.goalId);
+      store.assertGoalScheduling(state.goalId, "withdraw");
       await this.#withdraw(
         task,
         state,
@@ -1242,6 +1265,7 @@ export class TaskPublisher {
       throw new PublishError("pr-retargeted");
     }
     if (pr?.remoteMergeQueue) {
+      if (settlingMerge) return;
       this.#recordSkippedMerge(state, "remote-merge-queue");
       this.#hold(state, "remote-merge-queue");
       return;
@@ -1251,13 +1275,29 @@ export class TaskPublisher {
       this.#hold(state, "auto-merge-enabled");
       return;
     }
-    if (pr && (await this.#settleUnknownMerges(state, destination, pr, canAct)))
+    if (
+      pr &&
+      (await this.#settleUnknownMerges(
+        state,
+        destination,
+        pr,
+        canAct || settlingMerge,
+      ))
+    )
       return;
-    const acceptedAt = canAct ? this.#acceptedMergeTime(state) : undefined;
+    const acceptedAt =
+      canAct || settlingMerge ? this.#acceptedMergeTime(state) : undefined;
     if (acceptedAt !== undefined) {
       if ((this.#o.clock ?? Date.now)() - acceptedAt >= reconcileDeadlineMs)
         this.#hold(state, "merge-unconfirmed");
       else throw new PublishError("publish-merge-failed");
+      return;
+    }
+    if (settlingMerge) {
+      if (pr) {
+        store.recoverV2GoalDiscards();
+        this.wake();
+      }
       return;
     }
     if (
@@ -2116,6 +2156,17 @@ export class TaskPublisher {
   ) {
     const intents = this.#mergeIntents(state, pr.number);
     if (pr.state === "closed") {
+      const discarding = this.#o.store.v2GoalDiscardRequested(state.goalId);
+      const closedIntents = intents.filter(
+        ({ acceptedAt }) => discarding || acceptedAt,
+      );
+      const record = (audit: WorkflowAudit) => {
+        for (const intent of closedIntents)
+          recordV2MergeResult(audit, state.taskId, intent, {
+            state: "closed",
+            remoteHead: pr.head,
+          });
+      };
       if (state.holdReason !== "pr-closed")
         this.#transition(
           state,
@@ -2125,14 +2176,9 @@ export class TaskPublisher {
             holdReason: "pr-closed",
             prNumber: pr.number,
           },
-          (audit) => {
-            for (const intent of intents.filter(({ acceptedAt }) => acceptedAt))
-              recordV2MergeResult(audit, state.taskId, intent, {
-                state: "closed",
-                remoteHead: pr.head,
-              });
-          },
+          record,
         );
+      else if (discarding && closedIntents.length) this.#write(state, record);
       return;
     }
     const { provider, clock } = this.#o;
@@ -2687,11 +2733,15 @@ export class TaskPublisher {
     onto: string,
     previousComment?: { number: number; body: string; equivalentBody?: string },
   ) {
-    const { provider } = this.#o;
+    const { provider, store } = this.#o;
     const main = await provider.remoteHead({
       ...destination,
       branch: destination.base,
     });
+    if (store.v2GoalDiscardRequested(state.goalId)) {
+      this.wake();
+      return false;
+    }
     if (!main) throw new PublishError("publish-poll-failed");
     if (main === onto) return true;
     const correction =
@@ -2721,6 +2771,7 @@ export class TaskPublisher {
       );
     }
     this.#write(state, (audit, db) => {
+      if (store.v2GoalDiscardRequested(state.goalId)) return;
       if (correction && commentOutcome)
         correction.result(
           {
@@ -2752,7 +2803,11 @@ export class TaskPublisher {
     alreadyApplied: V2AlreadyApplied | null,
   ) {
     const { provider, store } = this.#o;
-    const reason = alreadyApplied?.result ?? "operator-withdraw";
+    const discardRequested = () => store.v2GoalDiscardRequested(state.goalId);
+    const withdrawalReason = () =>
+      discardRequested()
+        ? "goal-discard"
+        : (alreadyApplied?.result ?? "operator-withdraw");
     const prior = store.workflowRead((db) =>
       db
         .query<{ head: string; content: string }>(
@@ -2780,7 +2835,7 @@ export class TaskPublisher {
         return;
       this.#transition(state, {
         stage: "withdrawn",
-        reason,
+        reason: withdrawalReason(),
         holdReason: null,
       });
       return;
@@ -2909,7 +2964,10 @@ export class TaskPublisher {
     }
     let closedByHost = false;
     if (wasOpen && pr.state === "open") {
-      close.authorize({ wasOpen: true });
+      close.authorize({
+        wasOpen: true,
+        ...(discardRequested() && { reason: "goal-discard" }),
+      });
       await provider.closePullRequest(destination, number);
       closedByHost = true;
       pr = await provider.readPullRequest(destination, number, detailOptions);
@@ -2924,6 +2982,7 @@ export class TaskPublisher {
     }
     if (pr.state !== "closed")
       throw new PublishError("publish-close-unconfirmed");
+    const reason = withdrawalReason();
     this.#transition(
       state,
       {
@@ -2938,6 +2997,7 @@ export class TaskPublisher {
           state: pr.state,
           remoteHead: pr.head,
           ...(alreadyApplied && { prUrl: pr.url }),
+          ...(reason === "goal-discard" && { reason }),
         };
         // A later observation alone cannot tell who closed the PR.
         close.result(

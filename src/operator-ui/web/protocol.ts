@@ -583,12 +583,15 @@ export interface Methods extends GoalPublishMethods {
     result: { ok: true };
   };
   "goal.discard": {
-    params: {
-      id: string;
-      confirm: string;
-      expectedHead: string | null;
-    } & GoalDiscardBinding;
-    result: { id: string; ref: string; status: "cancelled" };
+    params: { id: string; confirm: string } & (
+      | {
+          expectedHead?: never;
+          expectedClosedPrNumber?: never;
+          withoutPr?: never;
+        }
+      | ({ expectedHead: string | null } & GoalDiscardBinding)
+    );
+    result: { id: string; ref: string; status: "discarding" | "cancelled" };
   };
   "goal.export": {
     params: { id: string; confirm: string; expectedHead: string };

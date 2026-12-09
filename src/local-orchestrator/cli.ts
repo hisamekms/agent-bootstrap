@@ -661,9 +661,21 @@ async function execute(
       return 0;
     }
     case "discard-goal": {
+      const goal = store.getGoal(command.id);
+      if (goal && store.goalWorkflow(goal.id) === "v2") {
+        await writeCheckedJson({
+          id: goal.id,
+          ref: goal.ref,
+          tasksToWithdraw: store.v2GoalDiscardTaskCount(goal.id),
+          pullRequests: "Open Task PRs will be closed.",
+        });
+        if ((await io.prompt(`Type "${goal.ref}" to confirm: `)) !== goal.ref)
+          return refuse(io, "Confirmation did not match. Operation cancelled.");
+        await writeCheckedJson(store.discardV2Goal(goal.id, goal.ref, "cli"));
+        return 0;
+      }
       if (directory === undefined)
         return refuse(io, "discard-goal with --db requires --target <path>.");
-      const goal = store.getGoal(command.id);
       if (!goal) throw new OrchestratorStoreError("not-found");
       const pr = store.goalPublishRecord(goal.id)?.pr;
       const binding = !store.goalHasPublishActivity(goal.id)
@@ -1030,7 +1042,10 @@ async function execute(
       const rows = store.reconciliationPreview();
       const recoverySlot = directory ? () => tryLockVmJob(env) : undefined;
       const count =
-        rows.sessions.length + rows.executions.length + rows.tasks.length;
+        rows.sessions.length +
+        rows.executions.length +
+        rows.tasks.length +
+        (rows.checkRuns?.length ?? 0);
       if (count > 0) {
         await writeCheckedJson({ pending: rows });
         const phrase = `reconcile ${count}`;
@@ -1053,7 +1068,10 @@ async function execute(
               ),
               recoverySlot,
             );
-      if (!count) store.recoverHostCheck(recoverySlot);
+      if (!count) {
+        store.recoverHostCheck(recoverySlot);
+        store.recoverV2GoalDiscards();
+      }
       await writeCheckedJson({ reconciled });
       return 0;
     }

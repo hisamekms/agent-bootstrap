@@ -64,6 +64,7 @@ export async function planGoal(
   scan?: CredentialScanner,
 ) {
   const { goal, event } = turn;
+  if (store.v2GoalDiscardRequested(goal.id)) return true;
   const goalConcurrency = store.v2GoalConcurrency;
   const details = { triggerEventId: event };
   type RejectionDetails = { field?: string; rule?: string };
@@ -74,13 +75,15 @@ export async function planGoal(
     { field, rule }: RejectionDetails = {},
   ) =>
     store.workflowWrite((db, audit) => {
+      const discarded = store.v2GoalDiscardRequested(goal.id);
       audit.append("goal.planner-rejected", "goal", goal.id, {
         ...details,
         executionId,
-        reason,
+        reason: discarded ? "goal-discarding" : reason,
         ...(field !== undefined && { field }),
         ...(rule !== undefined && { rule }),
       });
+      if (discarded) return true;
       if (reason === "scan-incomplete")
         return holdForIncompletePlannerScan(db, audit, goal.id, event);
       const boundary = reason === "credential-leak";
@@ -188,6 +191,7 @@ export async function planGoal(
       throw error;
     return fail("planner-actor-failed");
   }
+  if (store.v2GoalDiscardRequested(goal.id)) return fail("goal-discarding");
   if (!canContinue()) return false;
   const parsed = parsePlannerAnswer(result.answer, {
     scan: builtInCredentialMatch,

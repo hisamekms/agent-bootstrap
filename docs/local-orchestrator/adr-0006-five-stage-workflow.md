@@ -999,6 +999,13 @@ egress、監査、認証情報のプレースホルダーの分離を対象に�
 
 ## 決めたこと
 
+- v2 Goal の取り消しは Operator だけが承認できる。host は同じトランザクションの最初に
+  `goal.discard-authorized` を記録し、未完了 Task を `withdraw-pending` に移す。
+  Publisher は実行中の Check が終了してから Task を取り下げ、再起動後も処理を続ける。
+  launcher の停止後に `reconcile` を実行すると、取り消し中の Goal に残る実行中の Check を
+  `interrupted` として記録する。すべての Task が終端に達し、待機中または実行中の
+  Execution と実行中の Check がなくなった時点で Goal を `cancelled` にする。
+
 - D19 の Task 総予算の既定値は 24 試行と 6 時間。経過時間に数えるのは、自動回復として
   行った試行や段階の再実行にかかった時間だけである。自動再開待ち、人が対応するまでの
   保留、通常の Executor の作業時間は含めない。

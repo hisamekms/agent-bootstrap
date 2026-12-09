@@ -54,6 +54,7 @@ function nextActionState(
     case "empty-decomposition":
     case "merged":
     case "idle":
+    case "discard-task-held":
       return "yours";
     default:
       return unhandled(next);
@@ -71,6 +72,8 @@ export function goalWorkState({
   if (nextAction) return nextActionState(nextAction);
 
   switch (reason.kind) {
+    case "discarding":
+      return "waiting";
     case "cancelled":
       return "done";
     case "pr-open":
