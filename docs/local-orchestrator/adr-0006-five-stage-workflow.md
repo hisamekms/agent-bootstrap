@@ -1000,7 +1000,6 @@ egress、監査、認証情報のプレースホルダーの分離を対象に�
 ## 決めたこと
 
 - v2 Task PR の説明には候補コミットの本文を使い、Reviewer に公開用のタイトル、本文、ダイジェストを渡す。
-
 - v2 Goal の取り消しは Operator だけが承認できる。host は同じトランザクションの最初に
   `goal.discard-authorized` を記録し、未完了 Task を `withdraw-pending` に移す。
   Publisher は実行中の Check が終了してから Task を取り下げ、再起動後も処理を続ける。

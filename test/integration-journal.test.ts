@@ -42,3 +42,32 @@ test("candidate.failed keeps an optional, well-formed runtimeCode", async () => 
     await assert.rejects(journal.read());
   }
 });
+
+test("review.submitted accepts an optional 64-hex PR description digest", async () => {
+  using fixture = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-journal-pr-description-"),
+  );
+  const id = randomUUID();
+  const journal = new IntegrationJournal(fixture.path, id);
+  const review = {
+    kind: "review.submitted",
+    run: randomUUID(),
+    digest: "a".repeat(64),
+    review: "pass",
+    prContentDigest: "b".repeat(64),
+    at: "2026-01-01T00:00:00.000Z",
+  };
+  const write = (event: unknown) =>
+    writeFileSync(join(fixture.path, `${id}.1.json`), JSON.stringify(event), {
+      mode: 0o600,
+    });
+  write(review);
+  assert.deepEqual(await journal.read(), [review]);
+  const withDescription = { ...review, prDescriptionDigest: "c".repeat(64) };
+  write(withDescription);
+  assert.deepEqual(await journal.read(), [withDescription]);
+  for (const prDescriptionDigest of ["c".repeat(63), "g".repeat(64), null]) {
+    write({ ...review, prDescriptionDigest });
+    await assert.rejects(journal.read(), /Journal could not be read/);
+  }
+});

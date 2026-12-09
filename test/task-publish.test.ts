@@ -2712,6 +2712,24 @@ for (const stage of ["human-review", "merge-queue"] as const)
   });
 
 const fakeCredential = ["ghp_", "1234567890".repeat(4)].join("");
+test("publisher screening blocks a credential in the Executor PR description", async () => {
+  using f = fixture();
+  f.ready();
+  let screenedCandidate: string | undefined;
+  const publisher = f.publisher(f.store, {
+    ...f.git,
+    async screen(state) {
+      screenedCandidate = state.candidateCommit;
+      return `${subject}\n\nExecutor details: ${fakeCredential}`;
+    },
+  });
+  await publisher.tick();
+  assert.equal(screenedCandidate, candidate);
+  assert.equal(f.stage().holdReason, "publish-screen-blocked");
+  assert.deepEqual(f.mutations, []);
+  assert.equal(f.pr(), null);
+});
+
 for (const location of ["commit message", "commit header", "diff"] as const)
   test(`credentials in the Git ${location} prevent Task push`, async () => {
     using f = fixture();

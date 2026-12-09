@@ -1050,16 +1050,23 @@ Executor questions.
 
 A v2 Task PR starts with **Description** when the candidate commit has a message
 body. The host removes its `Agent-Bootstrap-*` trailers and retains the commit
-message truncation marker if present. The Task, acceptance criteria, and
-verification sections follow. The description is capped at 16,000 UTF-16 code
-units with `[PR description truncated]`, and the full PR body at 60,000 with
-`[PR body truncated]`. The existing 3,584 UTF-8 byte budget for the Executor
-commit message still applies.
+message truncation marker if present. GitHub shows the description as a
+plain-text block with Markdown rendering disabled. The Task, acceptance
+criteria, and verification sections follow. The description budget is the
+smaller of 16,000 UTF-16 code units and the space remaining within the
+60,000-unit body limit after reserving the host sections and the description
+wrapper. The host puts `[PR description truncated]` inside the block when
+shortening the text and omits the block if there is too little room for the
+marker and one code unit. If the host sections alone exceed the body limit,
+the host uses `[PR body truncated]`. The existing 3,584 UTF-8 byte budget for
+the Executor commit message still applies.
 
 After Check passes, the Reviewer reads the credential-screened
-`/review/pr.json` containing the exact rendered title, body, and content
-digest. The host records the digest on `review.submitted` in the integration
-journal. A new reviewed candidate can update the text of an existing open PR.
+`/review/pr.json` containing the exact rendered title and body, plus both
+digests. The host records `prContentDigest` for the title and full body and
+`prDescriptionDigest` for the title and sanitized, budgeted description text
+on `review.submitted` in the integration journal. A new reviewed candidate
+can update the text of an existing open PR.
 
 Workplace adds a review item to the inbox when the Task's PR is ready. Open
 the PR and review the changes. To approve the revision and authorize the host

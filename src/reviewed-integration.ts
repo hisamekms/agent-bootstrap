@@ -500,7 +500,11 @@ type Plan = {
   readonly reviewerPullRequest?: (
     pin: PinnedCandidate,
     message: Uint8Array,
-  ) => Promise<{ file: SandboxFile; digest: string }>;
+  ) => Promise<{
+    file: SandboxFile;
+    digest: string;
+    descriptionDigest: string;
+  }>;
   readonly workerHostServices?: readonly HostService[];
   readonly scanCandidate?: (
     ...text: readonly (string | Uint8Array)[]
@@ -1242,16 +1246,16 @@ export class ReviewedIntegration {
     if (this.#plan.reviewerFiles)
       files.push(...(await this.#plan.reviewerFiles(id)));
     let prContentDigest: string | undefined;
+    let prDescriptionDigest: string | undefined;
     if (tree) {
       const message = await this.candidateMessage(pin);
       files.push({ path: "candidate.message", bytes: message });
       if (this.#plan.reviewerPullRequest) {
-        const { file, digest } = await this.#plan.reviewerPullRequest(
-          pin,
-          message,
-        );
+        const { file, digest, descriptionDigest } =
+          await this.#plan.reviewerPullRequest(pin, message);
         files.push(file);
         prContentDigest = digest;
+        prDescriptionDigest = descriptionDigest;
       }
     }
     if (id && this.#plan.packageDiff) {
@@ -1324,7 +1328,13 @@ export class ReviewedIntegration {
           ? { hostServices: this.#plan.reviewerHostServices }
           : undefined,
       );
-      return { run, omitted, undeterminable, prContentDigest };
+      return {
+        run,
+        omitted,
+        undeterminable,
+        prContentDigest,
+        prDescriptionDigest,
+      };
     } finally {
       if (prepared)
         await this.#cleanup(prepared, () =>
@@ -2505,6 +2515,7 @@ export class ReviewedIntegration {
       omitted,
       undeterminable,
       prContentDigest,
+      prDescriptionDigest,
     } = await this.#review(pin, diff, instructions, id);
     const response =
       omitted || undeterminable
@@ -2555,6 +2566,7 @@ export class ReviewedIntegration {
       digest: pin.digest,
       review,
       ...(prContentDigest && { prContentDigest }),
+      ...(prDescriptionDigest && { prDescriptionDigest }),
     });
     return { ...pin, review };
   }

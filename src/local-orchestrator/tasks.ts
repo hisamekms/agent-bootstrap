@@ -1,4 +1,5 @@
 import { renderTaskPullRequest } from "../publish/pr-content.ts";
+import { PublishError } from "../publish/port.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import {
   executorQuestion,
@@ -1538,9 +1539,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               )
                 throw new OrchestratorStoreError("stale-task-stage");
               const evidence = v2TaskPullRequestCheck(db, current);
-              if (!evidence) throw new TaskError("missing-v2-check-evidence");
-              return { ...evidence, digest: current.checkDigest };
+              return evidence && { ...evidence, digest: current.checkDigest };
             });
+            if (!check) throw new PublishError("publish-not-ready");
             const commitMessage = new TextDecoder("utf-8", {
               fatal: true,
             }).decode(message);
@@ -1549,18 +1550,24 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               description: taskDescription,
               acceptance,
             } = task.content;
-            const { title, body, digest } = renderTaskPullRequest({
-              taskRef: task.ref,
-              taskTitle,
-              taskDescription,
-              acceptance,
-              candidateCommit: pin.candidate,
-              checkDigest: check.digest,
-              check,
-              commitMessage,
-              commits,
+            const { title, body, digest, descriptionDigest } =
+              renderTaskPullRequest({
+                taskRef: task.ref,
+                taskTitle,
+                taskDescription,
+                acceptance,
+                candidateCommit: pin.candidate,
+                checkDigest: check.digest,
+                check,
+                commitMessage,
+                commits,
+              });
+            const json = JSON.stringify({
+              title,
+              body,
+              digest,
+              descriptionDigest,
             });
-            const json = JSON.stringify({ title, body, digest });
             const sources = [commitMessage, title, body, json];
             if (sources.some(containsCredentialToken))
               throw new ClaudeRunError("credential-leak");
@@ -1570,6 +1577,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             return {
               file: { path: "pr.json", bytes: Buffer.from(json) },
               digest,
+              descriptionDigest,
             };
           },
         }),
@@ -2557,6 +2565,7 @@ export async function runTaskActor<T>(
       error instanceof EnvironmentError ||
       error instanceof InstructionLayerError ||
       error instanceof SecretTestRequiredError ||
+      (error instanceof PublishError && error.code === "publish-not-ready") ||
       (error instanceof OrchestratorStoreError &&
         error.code === "stale-task-stage") ||
       (error instanceof GitIntegrationError &&

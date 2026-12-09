@@ -5274,11 +5274,13 @@ for (const configured of [false, true]) {
   );
 }
 
-for (const blocked of [false, true]) {
+for (const scenario of ["publish", "credential", "missing-check"] as const) {
   test(
-    blocked
+    scenario === "credential"
       ? "v2 withholds Reviewer PR text containing a credential"
-      : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
+      : scenario === "missing-check"
+        ? "v2 holds Reviewer PR preview when Check evidence is missing"
+        : "v2 publishes the Reviewer PR text and updates it after a message-only revision",
     gitTestOptions,
     async () => {
       using fixture = orchestratorFixture("lo-v2-pr-text-");
@@ -5300,7 +5302,12 @@ for (const blocked of [false, true]) {
       const taskId = store.nextStartableV2Task()!.taskId;
       const stage = () => store.v2Task(taskId)!;
       const credential = ["ghp_", "1234567890".repeat(4)].join("");
-      const previews: { title: string; body: string; digest: string }[] = [];
+      const previews: {
+        title: string;
+        body: string;
+        digest: string;
+        descriptionDigest: string;
+      }[] = [];
       let workerRuns = 0;
       const tree = writeWorkspaceTar([
         {
@@ -5329,11 +5336,12 @@ for (const blocked of [false, true]) {
         host: {
           async runWorker(plan, id) {
             assert.equal(plan.commitMessageFileOnly, undefined);
-            const description = blocked
-              ? credential
-              : ++workerRuns === 1
-                ? "Documented the original example."
-                : "Documented the requested migration example.";
+            const description =
+              scenario === "credential"
+                ? credential
+                : ++workerRuns === 1
+                  ? "Documented the original example."
+                  : "Documented the requested migration example.";
             return {
               id: id!,
               outcome: "ok",
@@ -5380,23 +5388,28 @@ for (const blocked of [false, true]) {
           await conductor.tick();
           assert.equal(stage().stage, next, JSON.stringify(stage()));
         }
+        if (scenario === "missing-check") {
+          store.workflowWrite((db) => {
+            db.exec("DROP TRIGGER check_runs_no_delete");
+            db.query("DELETE FROM check_runs WHERE task_id = ?").run(taskId);
+          });
+        }
         await conductor.tick();
       }
 
       await conductor.tick();
       assert.equal(stage().stage, "implement");
       await proceedThroughReview();
-      if (blocked) {
-        assert.equal(stage().holdReason, "credential-leak");
+      if (scenario !== "publish") {
+        assert.equal(
+          stage().holdReason,
+          scenario === "credential" ? "credential-leak" : "publish-not-ready",
+        );
         assert.deepEqual(previews, []);
         return;
       }
       const first = stage();
       assert.equal(first.stage, "human-review", JSON.stringify(first));
-      assert.match(
-        previews[0]!.body,
-        /^## Description\n\nDocumented the original example\.\n\n## Task /,
-      );
 
       const remote = fakePublishRemote();
       const { provider } = remote;
@@ -5434,11 +5447,25 @@ for (const blocked of [false, true]) {
         git: taskPublishGit(directory, repoRoot),
         config: { enabled: true },
       });
-      async function assertPublishedPreview(index: number) {
-        const { title, body, digest } = previews[index]!;
-        assert.deepEqual(remote.files[index], { title, body });
+      async function assertPublishedPreview(
+        index: number,
+        description: string,
+      ) {
+        const { title, body, digest, descriptionDigest } = previews[index]!;
+        const published = remote.files[index]!;
+        assert.deepEqual(published, { title, body });
         assert.equal(remote.controls.pr?.contentDigest, digest);
         assert.equal(pullRequestContentDigest(title, body), digest);
+        const fenced = published.body.match(
+          /^## Description\n\nWritten by the Executor\. Shown as plain text\.\n\n```text\n([^\n]+)\n```\n\n## Task /,
+        );
+        assert.equal(fenced?.[1], description);
+        assert.equal(
+          descriptionDigest,
+          createHash("sha256")
+            .update(JSON.stringify([published.title, fenced?.[1]]))
+            .digest("hex"),
+        );
         const journal = new IntegrationJournal(
           join(
             directory,
@@ -5452,11 +5479,11 @@ for (const blocked of [false, true]) {
           (await journal.read()).findLast(
             ({ kind }) => kind === "review.submitted",
           ),
-          { prContentDigest: digest },
+          { prContentDigest: digest, prDescriptionDigest: descriptionDigest },
         );
       }
       await publisher.tick();
-      await assertPublishedPreview(0);
+      await assertPublishedPreview(0, "Documented the original example.");
       const prNumber = stage().prNumber;
       assert.ok(prNumber);
       store.operatorV2TaskAction(
@@ -5472,12 +5499,11 @@ for (const blocked of [false, true]) {
       assert.notEqual(repaired.candidateCommit, first.candidateCommit);
       assert.equal(repaired.candidateDigest, first.candidateDigest);
       assert.equal(repaired.patchId, first.patchId);
-      assert.match(
-        previews[1]!.body,
-        /^## Description\n\nDocumented the requested migration example\.\n\n## Task /,
-      );
       await publisher.tick();
-      await assertPublishedPreview(1);
+      await assertPublishedPreview(
+        1,
+        "Documented the requested migration example.",
+      );
       assert.equal(stage().prNumber, prNumber);
       assert.equal(remote.calls.filter((step) => step === "open-pr").length, 1);
     },
