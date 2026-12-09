@@ -1,0 +1,173 @@
+import { terminalControlPattern } from "./display-text.ts";
+import {
+  arrayField,
+  enumField,
+  objectField,
+  stringField,
+  toTransportSchema,
+} from "./policy-answer-schema.ts";
+
+export const REVIEW_ANSWER_LIMIT_BYTES = 16 * 1024;
+export const LEGACY_REVIEW_ANSWER_LIMIT_BYTES = 4096;
+const criterionIdLimit = 40;
+const criterionLimit = 32;
+// The stored assessment adds the host's assignment flag to each item.
+export const REVIEW_ASSESSMENT_LIMIT_BYTES =
+  REVIEW_ANSWER_LIMIT_BYTES + criterionLimit * ',"assigned":false'.length;
+const evidenceLimit = 300;
+const criterionIdPattern = /^criterion-[0-9]+(?:-[0-9]+)*$/;
+const outcomes = ["met", "unmet", "unclear"] as const;
+
+type Criterion = {
+  id: string;
+  outcome: (typeof outcomes)[number];
+  evidence: string;
+};
+export type AssessedCriterion = Criterion & { assigned: boolean };
+
+const reviewCriteriaSchema = arrayField(
+  objectField({
+    id: {
+      ...stringField(criterionIdLimit, criterionIdPattern.source),
+      description: `Use the Goal criterion ID, for example criterion-2 or criterion-2-1. Maximum: ${criterionIdLimit} characters.`,
+    },
+    outcome: enumField(...outcomes),
+    evidence: {
+      type: "string",
+      minLength: 0,
+      maxLength: evidenceLimit,
+      pattern: "",
+      description: `Short evidence, at most ${evidenceLimit} UTF-8 bytes (about 100 Japanese characters).`,
+    },
+  }),
+  criterionLimit,
+);
+
+export const reviewCriteriaTransportSchema = toTransportSchema(
+  objectField({ criteria: reviewCriteriaSchema }),
+).properties.criteria!;
+
+function normalizeCriterionId(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/[\u2010-\u2015\u2212\uFE63\uFF0D]/gu, "-")
+    .toLowerCase();
+}
+
+export function assignedReviewCriteria(
+  criteria: readonly { id: string }[],
+  acceptance: readonly string[],
+): string[] {
+  const text = normalizeCriterionId(
+    acceptance.join("\n").replace(/\p{Cf}/gu, ""),
+  );
+  return criteria
+    .map(({ id }) => id)
+    .filter(
+      (id) =>
+        criterionIdPattern.test(id) &&
+        new RegExp(
+          `(?<![\\p{L}\\p{N}_-])${normalizeCriterionId(id)}(?![0-9]|-[0-9])`,
+          "u",
+        ).test(text),
+    );
+}
+
+function validReviewCriterionId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    id.length <= criterionIdLimit &&
+    criterionIdPattern.test(id)
+  );
+}
+
+export function validReviewCriterionIds(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= criterionLimit &&
+    new Set(value).size === value.length &&
+    value.every(validReviewCriterionId)
+  );
+}
+
+export function validReviewCriteria(value: unknown): value is Criterion[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= criterionLimit &&
+    value.every(
+      (item) =>
+        item !== null &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        Object.keys(item).length === 3 &&
+        Object.hasOwn(item, "id") &&
+        Object.hasOwn(item, "outcome") &&
+        Object.hasOwn(item, "evidence") &&
+        typeof item.id === "string" &&
+        validReviewCriterionId(normalizeCriterionId(item.id)) &&
+        outcomes.includes(item.outcome) &&
+        typeof item.evidence === "string" &&
+        item.evidence.isWellFormed(),
+    )
+  );
+}
+
+export function assessReviewCriteria(
+  criteria: readonly Criterion[],
+  assignedIds: readonly string[],
+): AssessedCriterion[] {
+  const assigned = new Map(
+    assignedIds.map((id) => [normalizeCriterionId(id), id]),
+  );
+  const assessments = new Map<string, AssessedCriterion>();
+  for (const { id, outcome, evidence } of criteria) {
+    const normalized = normalizeCriterionId(id);
+    const previous = assessments.get(normalized);
+    if (!previous || (outcome === "unmet" && previous.outcome !== "unmet")) {
+      assessments.set(normalized, {
+        id: assigned.get(normalized) ?? normalized,
+        outcome,
+        evidence: utf8Prefix(cleanCriterionEvidence(evidence), evidenceLimit),
+        assigned: assigned.has(normalized),
+      });
+    }
+  }
+  return [...assessments.values()];
+}
+
+function cleanCriterionEvidence(evidence: string): string {
+  return evidence
+    .replace(terminalControlPattern(), (character) =>
+      /[\t\r\n\v\f\u0085\p{Zl}\p{Zp}]/u.test(character) ? " " : "",
+    )
+    .trim();
+}
+
+function utf8Prefix(text: string, budget: number): string {
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    Buffer.from(text).subarray(0, budget),
+    { stream: true },
+  );
+}
+
+export function criterionRevisionNotes(
+  unmet: readonly AssessedCriterion[],
+  notes: string | undefined,
+  budget: number,
+): string {
+  const prefixes = unmet.map(({ id }) => `${id} unmet: `);
+  // The ID and entry limits leave room for every prefix and some original notes.
+  const available =
+    budget - Buffer.byteLength(prefixes.join("\n")) - Number(!!notes);
+  const reserved = notes ? Math.min(Buffer.byteLength(notes), 256) : 0;
+  const perCriterion = Math.floor((available - reserved) / unmet.length);
+  const findings = unmet
+    .map(
+      ({ evidence }, index) =>
+        prefixes[index] + utf8Prefix(evidence, perCriterion),
+    )
+    .join("\n");
+  return notes
+    ? `${findings}\n${utf8Prefix(notes, budget - Buffer.byteLength(findings) - 1)}`
+    : findings;
+}

@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Diagnosis } from "./investigator.ts";
 import type { CheckWhere } from "./checks.ts";
+import { NOTE_LIMIT_BYTES } from "../sandbox-runtime.ts";
 
 export const FEEDBACK_BUNDLE_MAX_BYTES = 32 * 1024;
 export const FEEDBACK_CHECK_TAIL_LINES = 20;
@@ -24,6 +25,7 @@ export interface FeedbackBundleInput {
   readonly review?: {
     readonly review: "pass" | "revise";
     readonly notes?: string;
+    readonly criterionOverride?: true;
   };
   readonly advisoryChecks?: readonly (FailedCheckSummary & {
     readonly status: string;
@@ -103,7 +105,11 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
     ["integration-collision", input.integrationCollision],
   ] as const) {
     if (!value) continue;
-    const note = prefix(stripVTControlCharacters(value), fieldBytes);
+    const limit =
+      type === "ai-review" && input.review?.criterionOverride
+        ? NOTE_LIMIT_BYTES
+        : fieldBytes;
+    const note = prefix(stripVTControlCharacters(value), limit);
     truncated ||= note.truncated;
     notes.push(dataLine({ type, text: note.text }));
   }

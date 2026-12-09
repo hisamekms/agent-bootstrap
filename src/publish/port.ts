@@ -89,6 +89,8 @@ export interface PublishPullRequest extends PublishPrFacts {
   head: string;
   baseHead?: string;
   contentDigest?: string;
+  title?: string;
+  body?: string;
   mergeCommit?: string;
   mergeBase?: string;
   mergeMethod?: "squash" | "merge" | "unverified";
@@ -220,6 +222,7 @@ export interface PublishProvider {
     number: number,
     method: MergeMethod,
     expectedHead: string,
+    mergeMessage?: { subject?: string; body: string },
   ): Promise<void>;
   ensurePullRequestComment?(
     destination: PublishDestination,

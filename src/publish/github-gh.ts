@@ -769,6 +769,10 @@ export function githubGh(
         throw new PublishError("publish-pr-failed");
       pr.contentDigest = pullRequestContentDigest(row.title, row.body);
       if (pr.state === "open") {
+        pr.title = row.title;
+        pr.body = row.body;
+      }
+      if (pr.state === "open") {
         if (row.isInMergeQueue === true) pr.remoteMergeQueue = true;
         if (typeof row.isInMergeQueue !== "boolean")
           pr.remoteMergeQueueUnknown = true;
@@ -922,16 +926,31 @@ export function githubGh(
         return "unknown";
       }
     },
-    async mergePullRequest(destination, number, method, expectedHead) {
-      const result = await gh([
-        "pr",
-        "merge",
-        String(number),
-        ...repo(destination),
-        `--${method}`,
-        "--match-head-commit",
-        expectedHead,
-      ]);
+    async mergePullRequest(
+      destination,
+      number,
+      method,
+      expectedHead,
+      mergeMessage,
+    ) {
+      const message = method === "rebase" ? undefined : mergeMessage;
+      const result = await gh(
+        [
+          "pr",
+          "merge",
+          String(number),
+          ...repo(destination),
+          `--${method}`,
+          "--match-head-commit",
+          expectedHead,
+          ...(message?.subject === undefined
+            ? []
+            : [`--subject=${message.subject}`]),
+          ...(message ? ["--body-file", "-"] : []),
+        ],
+        // gh omits the commit body field if the supplied string is empty.
+        message && (message.body || "\n"),
+      );
       if (result.ok) return;
       const diagnostic = result.diagnostic ?? "";
       if (

@@ -5,6 +5,7 @@ type AnswerSchema =
       readonly minLength: number;
       readonly maxLength: number;
       readonly pattern: string;
+      readonly description?: string;
     }
   | { readonly enum: readonly string[] }
   | {
@@ -182,7 +183,9 @@ function transportField(
     const notBlank = variants.every((schema) => schema.pattern === "\\S");
     return {
       type: "string",
-      description: `${minLength}-${maxLength} characters${notBlank ? ", not blank" : ""}.`,
+      description:
+        (variants.length === 1 ? variants[0]?.description : undefined) ??
+        `${minLength}-${maxLength} characters${notBlank ? ", not blank" : ""}.`,
     };
   }
   if (variants.every((schema) => "type" in schema && schema.type === "integer"))

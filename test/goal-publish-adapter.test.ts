@@ -476,9 +476,11 @@ test("GitHub adapter uses explicit repo and refs, strips token variables and fee
     autoMerge: "squash",
   });
 
-  await provider.mergePullRequest(destination, 5, "squash", head);
-  await provider.closePullRequest(destination, 5);
-  assert.deepEqual(commands.at(-2)?.[1], [
+  await provider.mergePullRequest(destination, 5, "squash", head, {
+    subject: "--literal title",
+    body: "fixture body\nwith a second line",
+  });
+  assert.deepEqual(commands.at(-1)?.[1], [
     "pr",
     "merge",
     "5",
@@ -487,7 +489,47 @@ test("GitHub adapter uses explicit repo and refs, strips token variables and fee
     "--squash",
     "--match-head-commit",
     head,
+    "--subject=--literal title",
+    "--body-file",
+    "-",
   ]);
+  assert.equal(commands.at(-1)?.[4], "fixture body\nwith a second line");
+  const largeBody = "検".repeat(60_000);
+  await provider.mergePullRequest(destination, 5, "merge", head, {
+    subject: "Merge pull request #5 from fixture/task",
+    body: largeBody,
+  });
+  assert.deepEqual(commands.at(-1)?.[1], [
+    "pr",
+    "merge",
+    "5",
+    "--repo",
+    "github.com/fixture/project",
+    "--merge",
+    "--match-head-commit",
+    head,
+    "--subject=Merge pull request #5 from fixture/task",
+    "--body-file",
+    "-",
+  ]);
+  assert.equal(commands.at(-1)?.[4], largeBody);
+  await provider.mergePullRequest(destination, 5, "squash", head, {
+    subject: "Empty body",
+    body: "",
+  });
+  assert.deepEqual(commands.at(-1)?.[1].slice(-3), [
+    "--subject=Empty body",
+    "--body-file",
+    "-",
+  ]);
+  assert.equal(commands.at(-1)?.[4], "\n");
+  await provider.mergePullRequest(destination, 5, "merge", head, {
+    body: "Title only",
+  });
+  assert.deepEqual(commands.at(-1)?.[1].slice(-2), ["--body-file", "-"]);
+  assert.ok(!commands.at(-1)?.[1].some((arg) => arg.startsWith("--subject")));
+  assert.equal(commands.at(-1)?.[4], "Title only");
+  await provider.closePullRequest(destination, 5);
   assert.deepEqual(commands.at(-1)?.[1], [
     "pr",
     "close",

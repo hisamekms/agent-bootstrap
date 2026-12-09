@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  isCommitMessageTrailer,
   validCommitSubject,
   type CommitConvention,
 } from "../commit-convention.ts";
@@ -7,7 +8,7 @@ import { PublishError } from "./port.ts";
 
 export function pullRequestContentDigest(title: string, body: string) {
   return createHash("sha256")
-    .update(JSON.stringify([title, body.trimEnd()]))
+    .update(JSON.stringify([title, body.replace(/\r\n?/g, "\n").trimEnd()]))
     .digest("hex");
 }
 
@@ -38,7 +39,7 @@ function display(text: string) {
 }
 
 export const TASK_PR_DESCRIPTION_LIMIT = 16_000;
-const BODY_LIMIT = 60_000;
+export const TASK_PR_BODY_LIMIT = 60_000;
 const DESCRIPTION_MARKER = "\n\n[PR description truncated]";
 const DESCRIPTION_INTRO =
   "## Description\n\nWritten by the Executor. Shown as plain text.\n\n";
@@ -119,12 +120,7 @@ export function renderTaskPullRequest({
   }
   const descriptionText = display(
     messageBody
-      .filter(
-        (line) =>
-          !/^Agent-Bootstrap-[\w-]+:/i.test(
-            line.replace(/\p{Cf}/gu, "").trimStart(),
-          ),
-      )
+      .filter((line) => !isCommitMessageTrailer(line))
       .join("\n")
       .trim(),
   );
@@ -135,11 +131,11 @@ export function renderTaskPullRequest({
   ].join("\n\n");
   const { description, section } = fitDescription(
     descriptionText,
-    BODY_LIMIT - hostSections.length,
+    TASK_PR_BODY_LIMIT - hostSections.length,
   );
   const body = cap(
     section + hostSections,
-    BODY_LIMIT,
+    TASK_PR_BODY_LIMIT,
     "\n\n[PR body truncated]",
   );
   return {

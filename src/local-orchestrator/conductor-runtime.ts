@@ -75,6 +75,7 @@ import {
   MAX_REVISIONS,
   VERIFICATION_NOTE_LIMIT_BYTES,
   IntegrationJournalWriteError,
+  matchesAuthorizedPrDigests,
   type IntegrationEvent,
 } from "../integration-journal.ts";
 import {
@@ -817,6 +818,9 @@ export class Conductor {
       (state.stage === "check" || state.stage === "ai-review") &&
       [
         "operator-resume",
+        "pr-content-changed",
+        "pr-description-unreviewed",
+        "pr-rendering-changed",
         "check-binding-changed",
         "recovery-resumed",
         "host-recovery-resumed",
@@ -2828,6 +2832,7 @@ export class Conductor {
     notes: string,
     kind: "task.check-feedback" | "task.review-feedback",
     executionId?: string,
+    criterionOverride?: { id: string; evidence: string },
   ) {
     if (!notes) return;
     const revision = state.revision + 1;
@@ -2836,6 +2841,10 @@ export class Conductor {
       candidate: state.candidateCommit,
       notesDigest: contentDigest(notes),
       ...(executionId && { executionId }),
+      ...(criterionOverride && {
+        criterionOverrideId: criterionOverride.id,
+        reason: criterionOverride.evidence,
+      }),
     });
     saveV2CheckEvidence(db, state.taskId, revision, "feedback", {
       notes,
@@ -2869,6 +2878,7 @@ export class Conductor {
     if (!authorization || authorization.digest !== digest)
       throw new Error("candidate-mismatch");
     assertPin(state, authorization);
+    return authorization;
   }
 
   async #recordReview(
@@ -2878,12 +2888,17 @@ export class Conductor {
     result: Extract<IntegrationEvent, { kind: "review.submitted" }>,
     events: readonly IntegrationEvent[],
   ) {
-    this.#assertAuthorization(
+    const authorization = this.#assertAuthorization(
       state,
       events,
       "review.authorized",
       result.digest,
     );
+    if (
+      authorization.kind !== "review.authorized" ||
+      !matchesAuthorizedPrDigests(authorization, result)
+    )
+      throw new Error("candidate-mismatch");
     const execution = this.#reviewerExecution(task, result.run, "review");
     const evidence = execution.result;
     const code =
@@ -2910,6 +2925,12 @@ export class Conductor {
         (_db, audit) =>
           audit.append("task.ai-review-passed", "task", task.id, {
             run: result.run,
+            ...(result.prContentDigest && {
+              prContentDigest: result.prContentDigest,
+            }),
+            ...(result.prDescriptionDigest && {
+              prDescriptionDigest: result.prDescriptionDigest,
+            }),
             base: pin.base,
             head: pin.candidate,
             journalAttempt: state.journalAttempt,
@@ -2935,10 +2956,25 @@ export class Conductor {
     );
     const bundle = await this.#revisionBundle(task, state, {
       failedChecks: [],
-      review: { review: "revise", ...(notes !== undefined && { notes }) },
+      review: {
+        review: "revise",
+        ...(notes !== undefined && { notes }),
+        ...(result.override === "criterion-unmet" && {
+          criterionOverride: true,
+        }),
+      },
       advisoryChecks,
     });
     if (bundle === undefined || !this.#canContinue()) return;
+    const criterionId = result.unmetCriterionIds?.[0];
+    const firstLine = notes?.split("\n", 1)[0];
+    const prefix = `${criterionId} unmet: `;
+    const criterionOverride =
+      result.override === "criterion-unmet" &&
+      criterionId &&
+      firstLine?.startsWith(prefix)
+        ? { id: criterionId, evidence: firstLine.slice(prefix.length) }
+        : undefined;
     this.#advance(task, state, { type: "review-revise" }, {}, (db, audit) => {
       this.#saveFeedback(
         db,
@@ -2947,6 +2983,7 @@ export class Conductor {
         bundle,
         "task.review-feedback",
         result.run,
+        criterionOverride,
       );
     });
   }

@@ -1,3 +1,4 @@
+import { latestObservedPrText } from "../src/publish/observed-pr.ts";
 import { parseConfig } from "../src/config/layers.ts";
 import { mergeQueuePatchId } from "../src/local-orchestrator/merge-queue.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
@@ -5,13 +6,19 @@ import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { planGoal } from "../src/local-orchestrator/goal-planning.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
-import { pullRequestContentDigest } from "../src/publish/pr-content.ts";
+import {
+  renderTaskPullRequest,
+  pullRequestContentDigest,
+} from "../src/publish/pr-content.ts";
 import type { TaskRecoveryBudget } from "../src/local-orchestrator/stop-reasons.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
-import type { IntegrationEvent } from "../src/integration-journal.ts";
+import {
+  IntegrationJournal,
+  type IntegrationEvent,
+} from "../src/integration-journal.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -183,6 +190,7 @@ function fixture(sibling?: {
   const closeComments: string[] = [];
   const mergeCalls: Array<{ number: number; method: string; head: string }> =
     [];
+  const mergeMessages: { subject?: string; body: string }[] = [];
   const events = (s = store) =>
     s.listEvents({ subjectId: taskId, limit: 1000 });
   let auditStore = store;
@@ -271,13 +279,14 @@ function fixture(sibling?: {
       pull = { ...pull, contentDigest: pullRequestContentDigest(title, body) };
       after("update-pr");
     },
-    async mergePullRequest(_, number, method, head) {
+    async mergePullRequest(_, number, method, head, mergeMessage) {
       expectedStep("merge");
       assert.equal(events()[1]?.kind, "task.merge-precheck");
       assert.ok(pull);
       assert.equal(pull.number, number);
       assert.equal(pull.head, head);
       mergeCalls.push({ number, method, head });
+      if (mergeMessage) mergeMessages.push(mergeMessage);
       after("merge-before-effect");
       if (method === "squash" || method === "merge")
         remoteMerge({ mergeBase: remoteMain, mergeMethod: method });
@@ -409,6 +418,7 @@ function fixture(sibling?: {
     events,
     mutations,
     mergeCalls,
+    mergeMessages,
     branchDeletes,
     branchHead: () => remoteHead,
     closeComments,
@@ -422,6 +432,15 @@ function fixture(sibling?: {
       if (pull?.state === "open") pull = { ...pull, baseHead: head };
     },
     pr: () => pull,
+    editPr: (title: string, body: string) => {
+      assert.ok(pull);
+      pull = {
+        ...pull,
+        title,
+        body,
+        contentDigest: pullRequestContentDigest(title, body),
+      };
+    },
     prState: (pr: Partial<PublishPullRequest>) => {
       assert.ok(pull);
       pull = { ...pull, ...pr };
@@ -2972,6 +2991,7 @@ function reviewConductor(
     runStage: () => void;
     recoveryBudget: TaskRecoveryBudget;
   },
+  prDescriptionDigest?: string,
 ) {
   const journals = new Map<number, IntegrationEvent[]>();
   const at = "2026-12-06T00:00:00.000Z";
@@ -3056,9 +3076,19 @@ function reviewConductor(
               timing?.runStage();
               runs.push("review");
               const review = target.previousBase ? rebasedReview : "pass";
-              journal.push({ kind: "review.authorized", ...pin, at });
+              const prDigests = prDescriptionDigest && {
+                prContentDigest: digest,
+                prDescriptionDigest,
+              };
+              journal.push({
+                kind: "review.authorized",
+                ...pin,
+                ...prDigests,
+                at,
+              });
               journal.push({
                 kind: "review.submitted",
+                ...prDigests,
                 run,
                 digest: pin.digest,
                 review,
@@ -3251,11 +3281,17 @@ function goalSwitch(
   );
 }
 
-function recordReviewPass(f: ReturnType<typeof fixture>) {
+function recordReviewPass(
+  f: ReturnType<typeof fixture>,
+  prDescriptionDigest?: string,
+  prContentDigest?: string,
+) {
   const state = f.stage();
   f.store.workflowWrite((_db, audit) =>
     audit.append("task.ai-review-passed", "task", f.taskId, {
       run: "review-run",
+      ...(prDescriptionDigest && { prDescriptionDigest }),
+      ...(prContentDigest && { prContentDigest }),
       head: state.candidateCommit,
       base: state.baseMainCommit,
       journalAttempt: state.journalAttempt,
@@ -3468,6 +3504,582 @@ async function prepareAiTier(
   return { repo, base, head, configuration };
 }
 
+for (const trigger of [
+  "ai-tier",
+  "human",
+  "human with a restore between reads",
+  "human after the host rendering changes",
+] as const) {
+  test(`a same-head PR body edit returns ${trigger} approval to AI review`, async () => {
+    using f = fixture();
+    const humanApproval = trigger !== "ai-tier";
+    if (trigger === "ai-tier") {
+      await prepareAiTier(f);
+      goalSwitch(f, "squash");
+    } else {
+      f.ready();
+      recordReviewPass(f, contentDigest([subject, ""]));
+    }
+    const publisher = f.publisher();
+    await publisher.tick();
+    if (humanApproval) f.action("approve", undefined, "squash");
+    else await publisher.tick();
+    assert.equal(f.stage().stage, "merge-queue");
+    const { journalAttempt } = f.stage();
+
+    const expectedPrContentDigest = f.pr()?.contentDigest;
+    const hostTitle = f.title();
+    const hostBody = f.body();
+    const title = "docs: operator title";
+    const body = hostBody + "\nOperator edit";
+    if (humanApproval) {
+      const read = f.provider.readPullRequest;
+      let reads = 0;
+      f.provider.readPullRequest = async (...args) => {
+        if (++reads === 2) f.editPr(title, body);
+        return read(...args);
+      };
+    } else {
+      f.editPr(title, body);
+    }
+    const observedPrContentDigest = pullRequestContentDigest(title, body);
+    const mutations = [...f.mutations];
+    await publisher.tick();
+    assert.deepEqual(f.mergeCalls, []);
+    assert.deepEqual(f.mutations, mutations);
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "ai-review",
+      holdReason: null,
+      journalAttempt: journalAttempt + 1,
+    });
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+      {
+        reason: "pr-content-changed",
+        matched: false,
+        expectedPrContentDigest,
+        observedPrContentDigest,
+      },
+    );
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.approval-invalidated")?.data,
+      { changed: ["prContent"] },
+    );
+    assert.deepEqual(
+      f.events().find(({ kind }) => kind === "task.pr-content-observed")?.data,
+      {
+        number: f.pr()!.number,
+        head: f.pr()!.head,
+        digest: observedPrContentDigest,
+        title,
+        body,
+      },
+    );
+
+    const state = f.stage();
+    recordReviewPass(f, contentDigest([subject, ""]), observedPrContentDigest);
+    f.store.transitionV2Task(f.taskId, state.revision, {
+      stage: "human-review",
+      reason: "review-pass",
+    });
+    await publisher.tick();
+    if (
+      trigger === "human" ||
+      trigger === "human after the host rendering changes"
+    )
+      f.editPr(hostTitle, hostBody);
+    const rendererChanged =
+      trigger === "human after the host rendering changes";
+    if (rendererChanged)
+      f.git.screen = async () => `${subject}\n\nNew host rendering`;
+    if (trigger === "human with a restore between reads") {
+      f.editPr(title, body + "\nAnother edit");
+      const read = f.provider.readPullRequest;
+      let reads = 0;
+      f.provider.readPullRequest = async (...args) => {
+        if (++reads === 2) f.editPr(hostTitle, hostBody);
+        return read(...args);
+      };
+    }
+    await publisher.tick();
+    if (humanApproval) {
+      const restored = f.stage();
+      assert.partialDeepStrictEqual(restored, {
+        stage: "ai-review",
+        holdReason: null,
+        journalAttempt: journalAttempt + 2,
+      });
+      assert.equal(
+        f.store.workflowRead((db) => latestObservedPrText(db, restored)),
+        null,
+      );
+      assert.deepEqual(f.mutations, mutations);
+      if (rendererChanged) return;
+      recordReviewPass(
+        f,
+        contentDigest([subject, ""]),
+        expectedPrContentDigest,
+      );
+      f.store.transitionV2Task(f.taskId, restored.revision, {
+        stage: "human-review",
+        reason: "review-pass",
+      });
+      await publisher.tick();
+      f.action("approve", undefined, "squash");
+      await publisher.tick();
+    } else await publisher.tick();
+    assert.equal(f.stage().stage, "done");
+    assert.deepEqual(f.mutations, [...mutations, "merge"]);
+    assert.deepEqual(f.mergeMessages, [
+      humanApproval
+        ? { subject: `${hostTitle} (#${f.pr()!.number})`, body: hostBody }
+        : { subject: `${title} (#${f.pr()!.number})`, body },
+    ]);
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+      {
+        matched: true,
+        prContentMatch: humanApproval ? "expected" : "reviewed",
+        mergeMessagePinned: true,
+      },
+    );
+  });
+}
+
+test("publisher replaces an older observed edit with a pre-normalization digest", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const title = "docs: edited title";
+  const body = "First line\r\nSecond line";
+  const legacyDigest = createHash("sha256")
+    .update(JSON.stringify([title, body]))
+    .digest("hex");
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.pr-content-observed", "task", f.taskId, {
+      number: f.pr()!.number,
+      head: f.pr()!.head,
+      digest: legacyDigest,
+      title,
+      body,
+    });
+  });
+  f.editPr(title, body.replaceAll("\r\n", "\n"));
+  f.ready(main, newMain);
+  await publisher.tick();
+  assert.equal(f.mutations.at(-1), "update-pr");
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.pr()?.head, newMain);
+  assert.ok(f.body().includes(newMain));
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.pr-content-observed").length,
+    1,
+  );
+});
+
+test("publisher reassesses historical text edited onto an already reviewed head", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const older = { title: f.title(), body: f.body() };
+  const title = "docs: new operator edit";
+  const body = "New text on the new head.";
+  const push = f.provider.push;
+  f.provider.push = async (...args) => {
+    await push(...args);
+    f.editPr(title, body);
+  };
+  f.ready(main, newMain);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  recordReviewPass(
+    f,
+    contentDigest([subject, ""]),
+    pullRequestContentDigest(title, body),
+  );
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "review-pass",
+  });
+  await publisher.tick();
+  assert.ok(
+    f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-ready" &&
+          (data as { head?: string }).head === newMain,
+      ),
+  );
+  const mutations = [...f.mutations];
+  assert.ok(!mutations.includes("update-pr"));
+  f.editPr(older.title, older.body);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(f.mutations, mutations);
+});
+
+for (const recover of [false, true]) {
+  test(`publisher ${recover ? "reassesses a changed create after restart" : "treats an immediate create mismatch as a write failure"}`, async () => {
+    using f = fixture();
+    f.ready();
+    const body = "Edited before the create was confirmed.";
+    const open = f.provider.openPullRequest;
+    f.provider.openPullRequest = async (...args) => {
+      await open(...args);
+      f.editPr(f.title(), body);
+      if (recover) throw new Error("create reply lost");
+    };
+    const publisher = f.publisher();
+    if (recover) {
+      await assert.rejects(publisher.tick(), /create reply lost/);
+      assert.equal(f.stage().prNumber, null);
+      await f.publisher().tick();
+    } else {
+      await publisher.tick();
+      assert.equal(f.stage().stage, "human-review");
+      assert.equal(f.stage().prNumber, null);
+      assert.ok(
+        !f.events().some(({ kind }) => kind === "task.pr-content-observed"),
+      );
+      assert.ok(
+        !f
+          .events()
+          .some(
+            ({ kind, data }) =>
+              kind === "task.publish-result" &&
+              (data as { step?: string }).step === "create-pr",
+          ),
+      );
+      return;
+    }
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "ai-review",
+      holdReason: null,
+      prNumber: prIdentity.number,
+    });
+    assert.equal(f.mutations.filter((step) => step === "create-pr").length, 1);
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.pr-content-observed")?.data,
+      { body, number: prIdentity.number },
+    );
+    assert.ok(!f.mutations.includes("update-pr"));
+  });
+}
+
+test("publisher accepts normalized line endings and trailing whitespace after create and update", async () => {
+  using f = fixture();
+  f.ready();
+  const normalize = () =>
+    f.editPr(f.title(), f.body().replaceAll("\n", "\r\n") + "\r\n \t");
+  const create = f.provider.openPullRequest;
+  f.provider.openPullRequest = async (...args) => {
+    await create(...args);
+    normalize();
+  };
+  const update = f.provider.updatePullRequest!;
+  f.provider.updatePullRequest = async (...args) => {
+    await update(...args);
+    normalize();
+  };
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.equal(f.stage().prNumber, prIdentity.number);
+  f.git.screen = async () => `${subject}\n\nRevised rendering`;
+  await publisher.tick();
+  assert.equal(f.mutations.at(-1), "update-pr");
+  assert.equal(f.stage().stage, "human-review");
+  assert.ok(
+    f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-result" &&
+          (data as { step?: string }).step === "update-pr",
+      ),
+  );
+  assert.ok(
+    !f.events().some(({ kind }) => kind === "task.pr-content-observed"),
+  );
+});
+
+test("publisher treats an immediate update mismatch as a write failure", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.git.screen = async () => `${subject}\n\nRevised rendering`;
+  const update = f.provider.updatePullRequest!;
+  f.provider.updatePullRequest = async (...args) => {
+    await update(...args);
+    f.editPr(f.title(), "Unconfirmed body");
+  };
+  await publisher.tick();
+  assert.equal(f.mutations.at(-1), "update-pr");
+  assert.equal(f.stage().stage, "human-review");
+  assert.ok(
+    !f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-result" &&
+          (data as { step?: string }).step === "update-pr",
+      ),
+  );
+  assert.ok(
+    !f.events().some(({ kind }) => kind === "task.pr-content-observed"),
+  );
+});
+
+test("a legacy PR edit hold becomes eligible for automatic reassessment", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
+  f.editPr(f.title(), "The edit is still on GitHub.");
+  const queued = f.stage();
+  f.store.transitionV2Task(f.taskId, queued.revision, {
+    stage: "merge-queue",
+    holdReason: "pr-content-changed",
+    reason: "pr-content-changed",
+  });
+  await publisher.tick();
+  await publisher.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "ai-review",
+    holdReason: null,
+  });
+  assert.deepEqual(f.mergeCalls, []);
+});
+
+test("publisher updates a host-side rendering change while the old host text is still on GitHub", async () => {
+  using f = fixture();
+  f.ready();
+  recordReviewPass(f, contentDigest([subject, ""]));
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.git.screen = async () => `${subject}\n\nNew host rendering`;
+  await publisher.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.stage().holdReason, null);
+  assert.match(f.body(), /New host rendering/);
+  assert.equal(f.mutations.at(-1), "update-pr");
+  assert.ok(
+    !f.events().some(({ kind }) => kind === "task.pr-content-observed"),
+  );
+});
+
+for (const stage of ["human-review", "merge-queue"] as const) {
+  test(`publisher holds ${stage} without storing an edited PR body containing a credential`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    if (stage === "merge-queue") f.action("approve", undefined, "squash");
+    const token = ["gh", "p_", "abcdefghij".repeat(4)].join("\uFE0F");
+    f.editPr(f.title(), token);
+    const mutations = [...f.mutations];
+    await publisher.tick();
+    assert.equal(f.stage().stage, stage);
+    assert.equal(f.stage().holdReason, "publish-screen-blocked");
+    assert.deepEqual(f.mutations, mutations);
+    assert.ok(
+      !f.events().some(({ kind }) => kind === "task.pr-content-observed"),
+    );
+    assert.ok(!JSON.stringify(f.events()).includes(token));
+    await publisher.tick();
+    assert.deepEqual(f.mutations, mutations);
+  });
+}
+
+test("publisher re-screens a previously reviewed edit before pinning it", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const title = f.title();
+  const body = ["gh", "p_", "abcdefghij".repeat(4)].join("\uFE0F");
+  f.editPr(title, body);
+  const { number, head, contentDigest: observedDigest } = f.pr()!;
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.pr-content-observed", "task", f.taskId, {
+      number,
+      head,
+      digest: observedDigest,
+      title,
+      body,
+    });
+  });
+  recordReviewPass(f, contentDigest([subject, ""]), observedDigest);
+  f.action("approve", undefined, "merge");
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "publish-screen-blocked");
+  assert.deepEqual(f.mergeCalls, []);
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.pr-content-observed").length,
+    1,
+  );
+});
+
+test("publisher pins the reviewed title and body when making a merge commit", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const title = "docs: title edited on GitHub";
+  const body = "Reviewed body.";
+  f.editPr(title, body);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  recordReviewPass(
+    f,
+    contentDigest([subject, ""]),
+    pullRequestContentDigest(title, body),
+  );
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "review-pass",
+  });
+  await publisher.tick();
+  f.action("approve", undefined, "merge");
+  await publisher.tick();
+  assert.deepEqual(f.mergeMessages, [
+    {
+      subject: `Merge pull request #${prIdentity.number} from example/ab/${f.store.getTask(f.taskId)!.ref.toLowerCase()}-${f.taskId.slice(0, 8)}`,
+      body: `${title}\n\n${body}`,
+    },
+  ]);
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+    { matched: true, mergeMessagePinned: true, mergeSubjectPinned: true },
+  );
+});
+
+test("a human approval over AI revise skips the description check", async () => {
+  using f = fixture();
+  f.ready();
+  const root = join(
+    f.root,
+    "integrations",
+    f.taskId,
+    `v2-${f.stage().journalAttempt}`,
+  );
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const journal = new IntegrationJournal(root, f.taskId);
+  const prDescriptionDigest = contentDigest([subject, "Original description"]);
+  await journal.append(0, {
+    kind: "review.authorized",
+    base: main,
+    candidate,
+    digest,
+    prDescriptionDigest,
+  });
+  await journal.append(1, {
+    kind: "review.submitted",
+    run: randomUUID(),
+    digest,
+    review: "revise",
+    prDescriptionDigest,
+  });
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
+  await publisher.tick();
+  assert.equal(f.stage().stage, "done");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+    {
+      matched: true,
+      prDescriptionEvidence: "human-approved",
+      mergeMessagePinned: true,
+    },
+  );
+});
+
+test("the PR description strips trailers with hidden default-ignorable characters", () => {
+  const { description } = renderTaskPullRequest({
+    taskRef: "T-1",
+    taskTitle: "Update",
+    taskDescription: "",
+    acceptance: [],
+    candidateCommit: candidate,
+    checkDigest: null,
+    check: { status: "passed", result: null },
+    commitMessage: `${subject}\n\nKeep this.\n\u034FAgent-Bootstrap-Worker-Run: forged\nCo-\u115Fauthored-by: forged\n\u3164\u2800Signed-off-by: forged`,
+  });
+  assert.equal(description, "Keep this.");
+});
+
+test("an unreviewed PR description returns to AI review with a fresh attempt", async () => {
+  using f = fixture();
+  f.ready();
+  recordReviewPass(f, contentDigest([subject, "Original"]));
+  const publisher = f.publisher();
+  await publisher.tick();
+  const attempt = f.stage().journalAttempt;
+  f.action("approve", undefined, "squash");
+  f.git.screen = async () => `${subject}\n\nNew description`;
+  await publisher.tick();
+  assert.deepEqual(f.mergeCalls, []);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "ai-review",
+    holdReason: null,
+    journalAttempt: attempt + 1,
+  });
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+    {
+      reason: "pr-description-unreviewed",
+      matched: false,
+      expectedPrDescriptionDigest: contentDigest([subject, "New description"]),
+      reviewedPrDescriptionDigest: contentDigest([subject, "Original"]),
+    },
+  );
+});
+
+test("merge precheck reads a pre-upgrade description digest from the review journal", async () => {
+  using f = fixture();
+  f.ready();
+  const root = join(
+    f.root,
+    "integrations",
+    f.taskId,
+    `v2-${f.stage().journalAttempt}`,
+  );
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const journal = new IntegrationJournal(root, f.taskId);
+  await journal.append(0, {
+    kind: "review.authorized",
+    base: main,
+    candidate,
+    digest,
+  });
+  await journal.append(1, {
+    kind: "review.submitted",
+    run: randomUUID(),
+    digest,
+    review: "pass",
+    prDescriptionDigest: contentDigest([subject, "Old description"]),
+  });
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
+  await publisher.tick();
+  assert.deepEqual(f.mergeCalls, []);
+  assert.equal(f.stage().stage, "ai-review");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+    {
+      reason: "pr-description-unreviewed",
+      matched: false,
+      prDescriptionEvidence: "recorded",
+    },
+  );
+});
+
 for (const sampled of [false, true]) {
   test(`v2 ai-tier writes a rule approval and samples at rate ${Number(sampled)}`, async () => {
     using f = fixture();
@@ -3502,6 +4114,10 @@ for (const sampled of [false, true]) {
     );
     await publisher.tick();
     assert.equal(f.stage().stage, "done");
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+      { matched: true, prDescriptionEvidence: "legacy" },
+    );
     assert.partialDeepStrictEqual(
       f.events().find(({ kind }) => kind === "task.auto-merge-sampled")?.data,
       { sampled, rate: Number(sampled) },
@@ -4187,6 +4803,8 @@ for (const outcome of [
   "carry",
   "restart-while-carry-pending",
   "retry-carry-write-race",
+  "carried-description-changed",
+  "carried-body-edited",
   "main-moves-while-carry-pending",
   "changed-patch",
   "human-tier",
@@ -4366,6 +4984,12 @@ for (const outcome of [
       head,
       repository,
       outcome === "human-review-concern" ? "concern" : "pass",
+      undefined,
+      outcome === "carried-description-changed"
+        ? contentDigest([subject, "Old description"])
+        : outcome === "carry" || outcome === "carried-body-edited"
+          ? contentDigest([subject, ""])
+          : undefined,
     );
     for (const stage of ["implement", "check", "ai-review", "human-review"]) {
       await conductor.tick();
@@ -4734,7 +5358,9 @@ for (const outcome of [
     } else if (
       outcome === "carry" ||
       outcome === "restart-while-carry-pending" ||
-      outcome === "retry-carry-write-race"
+      outcome === "retry-carry-write-race" ||
+      outcome === "carried-description-changed" ||
+      outcome === "carried-body-edited"
     ) {
       assert.equal(f.stage().stage, "ai-review");
       await publisher.tick();
@@ -4767,7 +5393,27 @@ for (const outcome of [
             .checkVersion,
         },
       );
+      if (outcome === "carried-body-edited")
+        f.editPr(f.title(), f.body() + "\nOperator edit");
+      const mutations = [...f.mutations];
       await publisher.tick();
+      if (
+        outcome === "carried-description-changed" ||
+        outcome === "carried-body-edited"
+      ) {
+        const reason =
+          outcome === "carried-description-changed"
+            ? "pr-description-unreviewed"
+            : "pr-content-changed";
+        assert.deepEqual(f.mergeCalls, []);
+        assert.deepEqual(f.mutations, mutations);
+        assert.partialDeepStrictEqual(
+          f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+          { matched: false, reason, prDescriptionEvidence: "recorded" },
+        );
+        assert.equal(f.stage().stage, "ai-review");
+        return;
+      }
       assert.equal(f.stage().stage, "done");
       assert.deepEqual(f.mergeCalls, [
         { number: 7, method: "squash", head: newHead },

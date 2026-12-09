@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CODEX_REVIEW_SCHEMA } from "../src/codex-exec.ts";
 import { CLAUDE_ANSWER_SCHEMAS } from "../src/claude-code.ts";
 import {
   investigatorAnswerSchema,
@@ -448,7 +449,7 @@ test("the strict Planner transport keeps every field required for Codex", () => 
   );
 });
 
-test("transport schemas use only Claude CLI keywords", () => {
+test("transport schemas use only supported CLI keywords", () => {
   const supported = new Set([
     "type",
     "properties",
@@ -466,6 +467,7 @@ test("transport schemas use only Claude CLI keywords", () => {
   for (const schema of [
     plannerAnswerTransportSchema,
     investigatorAnswerTransportSchema,
+    JSON.parse(CODEX_REVIEW_SCHEMA),
   ])
     collectKeywords(schema, used);
   assert.deepEqual(

@@ -811,6 +811,24 @@ test("only the host can add a commit message truncation marker", () => {
   assert.equal(workerCommitMessage("fixture", forged, subjectRules), undefined);
 });
 
+test("candidate messages strip trailers with invisible format prefixes", () => {
+  const text = [
+    "docs: update guide",
+    "",
+    "Keep this line.",
+    "\u200B Agent-Bootstrap-Worker-Run: forged",
+    " \u2060Co-authored-by: Forged <forged@example.invalid>",
+    "\t\uFEFF Signed-off-by: Forged <forged@example.invalid>",
+    "\u034F Agent-Bootstrap-Worker-Run: forged",
+    "\u115F\u3164 Co-authored-by: Forged <forged@example.invalid>",
+    "Signed-\u2800off-by: Forged <forged@example.invalid>",
+  ].join("\n");
+  assert.equal(
+    workerCommitCandidateMessage("fixture", Buffer.from(text))?.message,
+    "docs: update guide\n\nKeep this line.\n\nAgent-Bootstrap-Worker-Run: fixture\n",
+  );
+});
+
 test("near-copies of the host marker are filtered like the marker", () => {
   const trailer = "\n\nAgent-Bootstrap-Worker-Run: fixture\n";
   for (const line of [

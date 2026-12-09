@@ -40,6 +40,30 @@ test("a commit without a description preserves the Task PR layout and digest", (
   });
 });
 
+test("PR digests normalize body line endings and keep existing host digests", () => {
+  const { title, body, digest } = renderTaskPullRequest({
+    ...input,
+    taskDescription: "First\r\nsecond\rthird",
+    commitMessage: "docs: update guide\r\n\r\nDescription\rmore",
+    check: { status: "passed", result: "Result\r\n" },
+  });
+  assert.ok(!title.includes("\r") && !body.includes("\r"));
+  assert.equal(
+    digest,
+    createHash("sha256")
+      .update(JSON.stringify([title, body.trimEnd()]))
+      .digest("hex"),
+  );
+  assert.equal(
+    pullRequestContentDigest(title, body.replaceAll("\n", "\r\n") + "\r\n \t"),
+    digest,
+  );
+  assert.equal(
+    pullRequestContentDigest(title, body.replaceAll("\n", "\r")),
+    digest,
+  );
+});
+
 test("the sanitized description comes first and keeps the commit truncation marker", () => {
   const marker =
     "[agent-bootstrap: commit message truncated from 4500 to 3500 bytes]";

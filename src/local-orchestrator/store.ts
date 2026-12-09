@@ -1893,6 +1893,7 @@ const taskTimelineTaskKinds = [
   "task.approval-carried",
   "task.budget-exceeded",
   "task.scope-requested",
+  "task.review-feedback",
   "host-check.started",
   "host-check.finished",
   "host-check.passed",

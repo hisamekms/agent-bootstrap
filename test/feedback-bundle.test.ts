@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { NOTE_LIMIT_BYTES } from "../src/sandbox-runtime.ts";
 import {
   buildFeedbackBundle,
   FEEDBACK_BUNDLE_MAX_BYTES,
@@ -103,6 +104,18 @@ test("feedback keeps only recent check lines and caps multibyte and escaped evid
       .map(({ type }) => type),
     ["ai-review", "human-revise", "integration-collision"],
   );
+});
+
+test("criterion override feedback keeps findings through the full review note budget", () => {
+  const lastFinding = "\ncriterion-32 unmet: Missing evidence.";
+  const notes = "x".repeat(NOTE_LIMIT_BYTES - lastFinding.length) + lastFinding;
+  const message = buildFeedbackBundle({
+    round: 1,
+    roundLimit: 2,
+    failedChecks: [],
+    review: { review: "revise", notes, criterionOverride: true },
+  });
+  assert.deepEqual(records(message), [{ type: "ai-review", text: notes }]);
 });
 
 test("feedback drops oversized tails before dropping check metadata", () => {
