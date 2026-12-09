@@ -9,6 +9,7 @@ import {
 import {
   parsePlannerAnswer,
   plannerAnswerSchema,
+  plannerAnswerStrictTransportSchema,
   plannerAnswerTransportSchema,
 } from "../src/local-orchestrator/planner-answer.ts";
 import {
@@ -89,12 +90,105 @@ for (const decision of [
       parsePlannerAnswer(JSON.stringify(envelope(decision)), parseContext),
       {
         ok: true,
-        answer: { ...context, ...decision },
+        answer: {
+          ...context,
+          ...decision,
+          ...(decision.kind === "propose-decision" && { ask: null }),
+        },
       },
     );
     assertTransportShape(plannerAnswerTransportSchema, envelope(decision));
   });
 }
+
+const askText = { kind: "propose-decision", text: "Choose a plan." } as const;
+const ask = {
+  question: "Which plan?",
+  options: [
+    { label: "A", text: "Keep the current plan." },
+    { label: "B", text: "Change the plan." },
+  ],
+  recommended: { label: "A", reason: "Keep compatibility." },
+  criterionIds: ["a"],
+};
+
+test("Planner accepts null and valid structured asks", () => {
+  for (const structured of [null, ask, { ...ask, recommended: null }]) {
+    const decision = { ...askText, ask: structured };
+    assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
+      ok: true,
+      answer: { ...context, ...decision },
+    });
+  }
+});
+
+const { recommended: _recommendation, ...withoutRecommendation } = ask;
+test("Planner reads an omitted recommendation as null", () => {
+  const decision = { ...askText, ask: withoutRecommendation };
+  assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
+    ok: true,
+    answer: { ...context, ...askText, ask: { ...ask, recommended: null } },
+  });
+});
+
+for (const [structured, field, rule] of [
+  [{ ...ask, criterionIds: ["another"] }, "criterionIds", "unknown-criterion"],
+  [{ ...ask, criterionIds: ["a", "a"] }, "criterionIds", "duplicate-criterion"],
+  [
+    { ...ask, recommended: { ...ask.recommended, label: "C" } },
+    "recommended.label",
+    "recommended-not-an-option",
+  ],
+  [
+    { ...ask, options: [ask.options[0], ask.options[0]] },
+    "options",
+    "duplicate-option-label",
+  ],
+  [{ ...ask, question: "x".repeat(1025) }, "question", "too-long"],
+  [
+    {
+      ...ask,
+      options: [{ label: "A\u202e", text: "x" }, ask.options[1]],
+    },
+    "options[0].label",
+    "control-character",
+  ],
+  [{ ...ask, question: "Which\u0007?" }, "question", "control-character"],
+] as const) {
+  test(`Planner keeps the free text when a structured ask fails ${rule}`, () => {
+    assert.deepEqual(
+      parsePlannerAnswer(
+        envelope({ ...askText, ask: structured }),
+        parseContext,
+      ),
+      {
+        ok: true,
+        answer: {
+          ...context,
+          ...askText,
+          ask: null,
+          askDropped: { field, rule },
+        },
+      },
+    );
+  });
+}
+
+test("Planner rejects credentials inside a structured ask even when it would be dropped", () => {
+  const value = envelope({
+    ...askText,
+    ask: { ...ask, question: "CANARY", criterionIds: ["another"] },
+  });
+  for (const input of [value, JSON.stringify(value)]) {
+    assert.deepEqual(
+      parsePlannerAnswer(input, {
+        ...parseContext,
+        scan: (text) => text.includes("CANARY"),
+      }),
+      { ok: false, error: "credential-leak" },
+    );
+  }
+});
 
 const bad = [
   ["broken JSON", "{", "invalid-json"],
@@ -271,8 +365,12 @@ function assertTransportShape(schema: TransportSchema, value: unknown): void {
       (variant) =>
         "type" in variant &&
         variant.type === "object" &&
-        keys.length === variant.required.length &&
-        keys.every((key) => variant.required.includes(key)),
+        variant.required.every((key) => keys.includes(key)) &&
+        keys.every((key) => Object.hasOwn(variant.properties, key)) &&
+        (!("kind" in value) ||
+          !variant.properties.kind ||
+          ("enum" in variant.properties.kind &&
+            variant.properties.kind.enum?.some((kind) => kind === value.kind))),
     );
     assert.equal(variants.length, 1);
     assertTransportShape(variants[0]!, value);
@@ -303,13 +401,52 @@ function assertClosedObjects(schema: TransportSchema): void {
     }
   } else if (schema.type === "object") {
     assert.equal(schema.additionalProperties, false);
-    assert.deepEqual(schema.required, Object.keys(schema.properties));
+    const optional = Object.keys(schema.properties).filter(
+      (name) => !schema.required.includes(name),
+    );
+    assert.ok(
+      optional.every((name) => name === "ask" || name === "recommended"),
+    );
     for (const field of Object.values(schema.properties))
       assertClosedObjects(field);
   } else if (schema.type === "array") {
     assertClosedObjects(schema.items);
   }
 }
+
+function assertStrictObjects(schema: TransportSchema): void {
+  if ("anyOf" in schema) {
+    for (const variant of schema.anyOf) assertStrictObjects(variant);
+  } else if (schema.type === "object") {
+    assert.equal(schema.additionalProperties, false);
+    assert.deepEqual(schema.required, Object.keys(schema.properties));
+    for (const field of Object.values(schema.properties))
+      assertStrictObjects(field);
+  } else if (schema.type === "array") {
+    assertStrictObjects(schema.items);
+  }
+}
+
+test("the strict Planner transport keeps every field required for Codex", () => {
+  assertStrictObjects(plannerAnswerStrictTransportSchema);
+  const decision = plannerAnswerStrictTransportSchema.properties.decision;
+  assert.ok(decision && "anyOf" in decision);
+  const askVariant = decision.anyOf[2]!;
+  assert.ok("type" in askVariant && askVariant.type === "object");
+  const field = askVariant.properties.ask;
+  assert.ok(field && "anyOf" in field);
+  assert.deepEqual(field.anyOf[1], { type: "null" });
+  const structured = field.anyOf[0]!;
+  assert.ok("type" in structured && structured.type === "object");
+  const recommended = structured.properties.recommended;
+  assert.ok(recommended && "anyOf" in recommended);
+  assert.deepEqual(recommended.anyOf[1], { type: "null" });
+  // The Claude form is unchanged apart from the optional fields.
+  assert.deepEqual(
+    toTransportSchema(plannerAnswerSchema),
+    plannerAnswerTransportSchema,
+  );
+});
 
 test("transport schemas use only Claude CLI keywords", () => {
   const supported = new Set([
@@ -340,6 +477,25 @@ test("transport schemas use only Claude CLI keywords", () => {
   const decision = plannerAnswerTransportSchema.properties.decision;
   assert.ok(decision && "anyOf" in decision);
   assert.equal(decision.anyOf.length, 6);
+  const askVariant = decision.anyOf[2]!;
+  assert.ok("type" in askVariant && askVariant.type === "object");
+  assert.deepEqual(askVariant.required, ["kind", "text"]);
+  const transportAsk = askVariant.properties.ask;
+  assert.ok(
+    transportAsk && "type" in transportAsk && transportAsk.type === "object",
+  );
+  assert.deepEqual(transportAsk.required, [
+    "question",
+    "options",
+    "criterionIds",
+  ]);
+  assertTransportShape(
+    plannerAnswerTransportSchema,
+    envelope({
+      ...askText,
+      ask: withoutRecommendation,
+    }),
+  );
   const nextVariant = decision.anyOf[0]!;
   assert.ok("type" in nextVariant && nextVariant.type === "object");
   assert.deepEqual(nextVariant.properties.kind, {
@@ -374,9 +530,16 @@ type AnswerField = Parameters<
 
 function assertTransportLimits(full: AnswerField, transport: TransportSchema) {
   if ("anyOf" in full) {
+    const variants = full.anyOf.filter(
+      (field) => !("type" in field && field.type === "null"),
+    );
+    if (variants.length === 1) {
+      assertTransportLimits(variants[0]!, transport);
+      return;
+    }
     assert.ok("anyOf" in transport);
-    assert.equal(transport.anyOf.length, full.anyOf.length);
-    for (const [index, field] of full.anyOf.entries())
+    assert.equal(transport.anyOf.length, variants.length);
+    for (const [index, field] of variants.entries())
       assertTransportLimits(field, transport.anyOf[index]!);
   } else if ("type" in full && full.type === "object") {
     assert.ok("type" in transport && transport.type === "object");

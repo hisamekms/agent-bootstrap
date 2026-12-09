@@ -25,6 +25,11 @@ import type {
 import type { PushResult } from "../push/send.ts";
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { GoalPublishMethods } from "../../publish/protocol.ts";
+import {
+  plannerStructuredAskMismatch,
+  plannerStructuredAskSchema,
+} from "../../local-orchestrator/planner-answer.ts";
+import { matchesAnswer } from "../../local-orchestrator/policy-answer-schema.ts";
 export {
   aiPending,
   countYourTurn,
@@ -2071,12 +2076,15 @@ function validPlannerAskField(
     (withheld(ask) ||
       (record(ask) &&
         ((keys(ask, ["unavailable"]) && ask.unavailable === true) ||
-          (keys(ask, ["text", "invocationId", "noteVersion"]) &&
+          (keys(ask, ["text", "invocationId", "noteVersion", "structured"]) &&
             typeof ask.text === "string" &&
             ask.text.length > 0 &&
             plainText(ask.invocationId) &&
             ask.invocationId.length > 0 &&
-            count(ask.noteVersion, 1, Number.MAX_SAFE_INTEGER)))))
+            count(ask.noteVersion, 1, Number.MAX_SAFE_INTEGER) &&
+            (!Object.hasOwn(ask, "structured") ||
+              (matchesAnswer(plannerStructuredAskSchema, ask.structured) &&
+                !plannerStructuredAskMismatch(ask.structured)))))))
   );
 }
 

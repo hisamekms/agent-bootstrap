@@ -106,14 +106,35 @@ function isNullVariant(schema: FieldVariant): boolean {
   return "type" in schema && schema.type === "null";
 }
 
-function transportObject(schema: ObjectAnswerSchema): TransportObjectSchema {
+/**
+ * `omit` expresses a nullable field by leaving it out of `required` (Claude
+ * CLI). `null` keeps every field required and allows an explicit null, as
+ * strict output schemas such as Codex `--output-schema` require.
+ */
+type NullableForm = "omit" | "null";
+
+function transportObject(
+  schema: ObjectAnswerSchema,
+  nullable: NullableForm,
+): TransportObjectSchema {
   const required: string[] = [];
   const properties = Object.fromEntries(
     Object.entries(schema.properties).map(([name, field]) => {
       const alternatives = fieldVariants(field);
-      if (schema.required.includes(name) && !alternatives.some(isNullVariant))
+      if (
+        schema.required.includes(name) &&
+        (nullable === "null" || !alternatives.some(isNullVariant))
+      )
         required.push(name);
-      return [name, transportField(alternatives)];
+      const value = transportField(alternatives, nullable);
+      return [
+        name,
+        nullable === "null" &&
+        alternatives.some(isNullVariant) &&
+        !alternatives.every(isNullVariant)
+          ? { anyOf: [value, { type: "null" } as const] }
+          : value,
+      ];
     }),
   );
   return { type: "object", properties, required, additionalProperties: false };
@@ -121,6 +142,7 @@ function transportObject(schema: ObjectAnswerSchema): TransportObjectSchema {
 
 function transportField(
   alternatives: readonly FieldVariant[],
+  nullable: NullableForm,
 ): TransportSchema {
   const variants = alternatives.filter((schema) => !isNullVariant(schema));
   if (variants.length === 0) return { type: "null" };
@@ -133,7 +155,7 @@ function transportField(
   if (
     variants.every((schema) => "type" in schema && schema.type === "object")
   ) {
-    const objects = variants.map(transportObject);
+    const objects = variants.map((schema) => transportObject(schema, nullable));
     return objects.length === 1 ? objects[0]! : { anyOf: objects };
   }
   if (variants.every((schema) => "type" in schema && schema.type === "array")) {
@@ -143,6 +165,7 @@ function transportField(
       type: "array",
       items: transportField(
         variants.flatMap((schema) => fieldVariants(schema.items)),
+        nullable,
       ),
       maxItems,
       description:
@@ -170,8 +193,9 @@ function transportField(
 /** Derive a CLI object schema using the supported transport keywords. */
 export function toTransportSchema(
   schema: ObjectAnswerSchema,
+  nullable: NullableForm = "omit",
 ): TransportObjectSchema {
-  return transportObject(schema);
+  return transportObject(schema, nullable);
 }
 
 type Mismatch = { path: string; rule: string };

@@ -67,6 +67,17 @@ export const goalNoteArchiveSchema = `
   ${immutableRows("goal_note_archives", "goal_id = NEW.goal_id AND version = NEW.version")}
 `;
 
+export const goalPlannerAskSchema = `
+  CREATE TABLE IF NOT EXISTS goal_planner_asks (
+    invocation_id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    note_version INTEGER NOT NULL CHECK (note_version > 0),
+    ask_json TEXT NOT NULL CHECK (json_valid(ask_json) AND
+      length(CAST(ask_json AS BLOB)) <= 65536)
+  ) STRICT;
+  ${immutableRows("goal_planner_asks", "invocation_id = NEW.invocation_id")}
+`;
+
 const rotatingSections = [
   "plan-rationale",
   "findings-handoff",

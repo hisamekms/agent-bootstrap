@@ -406,6 +406,49 @@ test("Planner asks are accepted on active Goal details and matching problem rows
   );
 });
 
+test("Workplace validates structured Planner ask options, recommendation and bounds", () => {
+  const structured = {
+    question: "Which plan?",
+    options: [
+      { label: "A", text: "Keep it." },
+      { label: "B", text: "Change it." },
+    ],
+    recommended: { label: "A", reason: "Keep compatibility." },
+    criterionIds: ["criterion-7"],
+  };
+  const valid = (ask: unknown) =>
+    validReviewFindings("goal.get", {
+      status: "active",
+      plannerAsk: {
+        text: "Choose a plan.",
+        invocationId: "run",
+        noteVersion: 2,
+        structured: ask,
+      },
+    });
+  assert.equal(valid(structured), true);
+  assert.equal(
+    valid({ ...structured, recommended: null, criterionIds: [] }),
+    true,
+  );
+  for (const ask of [
+    null,
+    { ...structured, extra: true },
+    {
+      ...structured,
+      options: [
+        { ...structured.options[0], extra: true },
+        structured.options[1],
+      ],
+    },
+    { ...structured, options: structured.options.slice(0, 1) },
+    { ...structured, question: "x".repeat(1025) },
+    { ...structured, criterionIds: [7] },
+    { ...structured, recommended: { ...structured.recommended, label: "C" } },
+  ])
+    assert.equal(valid(ask), false);
+});
+
 test("Workplace validates bounded Worker scope requests on Task failures", () => {
   const valid = {
     paths: ["package.json", ".github/workflows/ci.yml"],

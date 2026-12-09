@@ -284,6 +284,7 @@ type WorkflowEvent =
   | "goal.planner-authorized"
   | "goal.planner-session"
   | "goal.planner-rejected"
+  | "goal.planner-ask-dropped"
   | "goal.planner-settled"
   | "checks.configured"
   | "footprint.recorded"

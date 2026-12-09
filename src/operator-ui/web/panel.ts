@@ -1231,6 +1231,7 @@ function plannerAskBlock(
     ? Array.from(ask.text).slice(0, 200).join("")
     : ask.text;
   const clipped = excerpt !== ask.text;
+  const structured = ask.structured;
   return group(
     "div",
     "stack",
@@ -1241,6 +1242,45 @@ function plannerAskBlock(
           detailFold("質問の全文を表示", `planner-ask:${inboxId}`, [
             textElement("p", ask.text, "planner-ask-text"),
           ]),
+        ]
+      : []),
+    ...(structured
+      ? [
+          textElement("p", structured.question, "planner-ask-text"),
+          ...(!inboxId
+            ? [
+                group(
+                  "ul",
+                  "stack",
+                  ...structured.options.map(({ label, text }) =>
+                    textElement("li", `${label} — ${text}`, "planner-ask-text"),
+                  ),
+                ),
+              ]
+            : []),
+          ...(structured.recommended
+            ? [
+                textElement(
+                  "p",
+                  `Planner のおすすめ: ${structured.recommended.label}${
+                    inboxId
+                      ? ` — ${
+                          structured.options.find(
+                            ({ label }) =>
+                              label === structured.recommended?.label,
+                          )?.text ?? ""
+                        }`
+                      : ""
+                  }\n${structured.recommended.reason}`,
+                  "planner-ask-text",
+                ),
+                textElement(
+                  "p",
+                  "おすすめは参考情報です。決めるのは人です。",
+                  "meta",
+                ),
+              ]
+            : []),
         ]
       : []),
   );
@@ -4356,6 +4396,8 @@ function goalDelegationSection(
   ]);
 }
 
+type GoalDecisionDraft = { ask: string; text?: string; change?: string };
+
 export function goalNoteSection(
   goal: GoalDetail,
   save: (
@@ -4364,6 +4406,7 @@ export function goalNoteSection(
       | { text: string; change: "implementation" | "specification" | "scope" },
   ) => Promise<unknown>,
   clearBoundaryHold: () => Promise<unknown>,
+  decisionDrafts?: Map<string, GoalDecisionDraft>,
 ) {
   const { goalNote, completionEvidence, plannerAsk } = goal;
   const nodes: HTMLElement[] = [];
@@ -4418,6 +4461,62 @@ export function goalNoteSection(
       });
       const decision = document.createElement("textarea");
       decision.dataset.focusKey = `goal-note-decision:${goal.id}`;
+      const structured =
+        plannerAsk && "text" in plannerAsk ? plannerAsk.structured : undefined;
+      const criterionIds = structured?.criterionIds ?? [];
+      const prefill = criterionIds.map((id) => `${id}: `).join("\n");
+      // A draft belongs to one Planner ask. A new ask brings a new prefill.
+      const askKey =
+        plannerAsk && "text" in plannerAsk
+          ? `${plannerAsk.invocationId}:${plannerAsk.noteVersion}`
+          : "";
+      // A withheld or unavailable ask has no key. Keep the operator's draft.
+      const stored = decisionDrafts?.get(goal.id);
+      const draft =
+        stored && (askKey === "" || stored.ask === askKey) ? stored : undefined;
+      if (stored && !draft) decisionDrafts?.delete(goal.id);
+      decision.value = draft?.text ?? prefill;
+      const saveDraft = (edit: Omit<GoalDecisionDraft, "ask">) =>
+        decisionDrafts?.set(goal.id, {
+          ...decisionDrafts.get(goal.id),
+          ...edit,
+          ask: askKey || (decisionDrafts.get(goal.id)?.ask ?? ""),
+        });
+      const add = textElement("button", "人の判断を記録");
+      const updateDecisionSubmit = () => {
+        // Only criterion labels without a decision are an untouched template.
+        add.disabled =
+          prefill !== "" &&
+          decision.value
+            .split("\n")
+            .every((line) => /^\s*(criterion-\S+:\s*)?$/.test(line));
+      };
+      updateDecisionSubmit();
+      const updateDecision = () => {
+        saveDraft({ text: decision.value });
+        updateDecisionSubmit();
+      };
+      decision.addEventListener("input", updateDecision);
+      const optionButtons =
+        structured?.options.map(({ label, text }) => {
+          const button = document.createElement("button");
+          // Isolate the model label from the host-authored text.
+          button.append("「", textElement("bdi", label), "」を下書きに入れる");
+          button.type = "button";
+          button.addEventListener("click", () => {
+            const option = `${label}: ${text}`.replaceAll("\0", "\uFFFD");
+            const current = decision.value.trimEnd();
+            decision.value =
+              current === prefill.trimEnd()
+                ? `${prefill ? prefill + "\n" : ""}${option}`
+                : current
+                  ? `${current}\n${option}`
+                  : option;
+            updateDecision();
+            decision.focus();
+          });
+          return button;
+        }) ?? [];
       const change = document.createElement("select");
       for (const [value, label] of [
         ["implementation", "実装"],
@@ -4428,6 +4527,10 @@ export function goalNoteSection(
         option.setAttribute("value", value!);
         change.append(option);
       }
+      if (draft?.change !== undefined) change.value = draft.change;
+      change.addEventListener("change", () =>
+        saveDraft({ change: change.value }),
+      );
       const status = textElement("p", "");
       status.setAttribute("role", "status");
       const apply = (edit: Parameters<typeof save>[0]) => {
@@ -4449,8 +4552,8 @@ export function goalNoteSection(
           acceptance: criteria.map(({ value }) => value),
         }),
       );
-      const add = textElement("button", "人の判断を記録");
       add.addEventListener("click", () => {
+        if (add.disabled) return;
         const kind = change.value;
         if (
           kind === "implementation" ||
@@ -4487,6 +4590,7 @@ export function goalNoteSection(
               ),
               decision,
             ),
+            ...optionButtons,
             add,
             status,
           ),
@@ -11596,6 +11700,7 @@ export function createHostPanel(
   let previousView = "";
   let pendingTaskDraft: string | undefined;
   let pendingGoalNoteDecision: string | undefined;
+  const goalDecisionDrafts = new Map<string, GoalDecisionDraft>();
   let failureWake: ReturnType<typeof setTimeout> | undefined;
   let failureWakeAt = Infinity;
   function clearFailureWake() {
@@ -13810,11 +13915,17 @@ export function createHostPanel(
                   ...goalNoteSection(
                     detail,
                     async (edit) => {
+                      const draft = goalDecisionDrafts.get(detail.id);
                       await channel.request("goal.editNote", {
                         id: detail.id,
                         version: detail.goalNote!.version,
                         edit,
                       });
+                      if (
+                        "text" in edit &&
+                        goalDecisionDrafts.get(detail.id) === draft
+                      )
+                        goalDecisionDrafts.delete(detail.id);
                       previousView = "";
                       await refresh(false);
                     },
@@ -13825,6 +13936,7 @@ export function createHostPanel(
                       previousView = "";
                       await refresh(false);
                     },
+                    goalDecisionDrafts,
                   ),
                   goalAgentHistory(
                     channel,

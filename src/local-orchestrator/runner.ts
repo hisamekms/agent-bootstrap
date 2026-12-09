@@ -24,6 +24,7 @@ import type { WorkSessionLaunch } from "../work-session-state.ts";
 import { GoalPlannerFailure, type GoalPlannerInput } from "./goal-planning.ts";
 import {
   PLANNER_ANSWER_LIMITS,
+  plannerAnswerStrictTransportSchema,
   plannerAnswerTransportSchema,
 } from "./planner-answer.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
@@ -1536,7 +1537,13 @@ export class ActorRunner {
         }),
       ),
     };
-    const schema = JSON.stringify(plannerAnswerTransportSchema);
+    // The Claude CLI receives the omission form through --json-schema.
+    // Codex reads this file as a strict output schema.
+    const schema = JSON.stringify(
+      selected.harness === "claude"
+        ? plannerAnswerTransportSchema
+        : plannerAnswerStrictTransportSchema,
+    );
     const layers = await this.#instructionLayers(
       input.main,
       "Planner",
@@ -1601,9 +1608,14 @@ export class ActorRunner {
           ? " Propose exactly one in-scope next Task and list remaining work, or answer complete with evidence IDs from request.json for every criterion."
           : " Propose one to goalConcurrency in-scope Tasks that can proceed in parallel and list remaining work, or answer complete with evidence IDs from request.json for every criterion. Each Task becomes its own pull request to main and must not depend on another proposed Task. Give each Task its own pacing.") +
       " Wait only for a Task listed in request.json activeTasks, which can be incomplete when activeTasksTruncated is true. " +
-      'decision must have exactly the keys of one kind: next {kind,tasks,remaining}; complete {kind,evidence}; propose-decision {kind,text}; answer {kind,questionId,answer}; escalate {kind,questionId,reason}; withdraw-and-next {kind,taskId,tasks,remaining}. Each task has exactly title, description, acceptance, predictedPaths, pacing, overlap, impact, adoptedHandoffIds, rationale. Pacing is exactly {kind:"start"}, {kind:"wait",goalId,taskId} or {kind:"start-with-caution",note}. Use [] for empty lists.' +
+      'decision must have exactly the keys of one kind: next {kind,tasks,remaining}; complete {kind,evidence}; propose-decision {kind,text,ask}; answer {kind,questionId,answer}; escalate {kind,questionId,reason}; withdraw-and-next {kind,taskId,tasks,remaining}. Each task has exactly title, description, acceptance, predictedPaths, pacing, overlap, impact, adoptedHandoffIds, rationale. Pacing is exactly {kind:"start"}, {kind:"wait",goalId,taskId} or {kind:"start-with-caution",note}. Use [] for empty lists.' +
+      " For propose-decision, ask is null or {question, options (2–4 {label,text}), recommended (null or {label,reason}, using an option label), criterionIds (only IDs from the Goal note acceptance list)}. Keep the full human-readable question in text. The recommendation is advice only." +
+      (selected.harness === "claude"
+        ? " Omit null ask or recommended fields in the CLI response."
+        : " Use null for an absent ask or recommendation.") +
       (v2
-        ? ` Each task title and each remaining item is a short title of at most ${PLANNER_ANSWER_LIMITS.titleCharacters} characters. Descriptions, impact, rationale, and notes are limited to ${PLANNER_ANSWER_LIMITS.textCharacters} characters. IDs are limited to ${PLANNER_ANSWER_LIMITS.idCharacters} characters. Supply at most ${PLANNER_ANSWER_LIMITS.tasks} tasks, ${PLANNER_ANSWER_LIMITS.remaining} remaining items, and ${PLANNER_ANSWER_LIMITS.acceptance} acceptance items per task. Answers over a limit are rejected.` +
+        ? ` Each task title and each remaining item is a short title of at most ${PLANNER_ANSWER_LIMITS.titleCharacters} characters. Descriptions, impact, rationale, and notes are limited to ${PLANNER_ANSWER_LIMITS.textCharacters} characters. IDs are limited to ${PLANNER_ANSWER_LIMITS.idCharacters} characters. Supply at most ${PLANNER_ANSWER_LIMITS.tasks} tasks, ${PLANNER_ANSWER_LIMITS.remaining} remaining items, and ${PLANNER_ANSWER_LIMITS.acceptance} acceptance items per task. Answers over a limit are rejected outside the structured ask.` +
+          ` For ask, question and reason allow ${PLANNER_ANSWER_LIMITS.ask.questionCharacters} and ${PLANNER_ANSWER_LIMITS.ask.reasonCharacters} characters respectively, labels allow ${PLANNER_ANSWER_LIMITS.ask.labelCharacters}, option text allows ${PLANNER_ANSWER_LIMITS.ask.optionTextCharacters}, and criterionIds allows up to ${PLANNER_ANSWER_LIMITS.ask.criterionIds} IDs. An invalid structured ask is dropped.` +
           " The id of merged-pr evidence is a host record ID. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>." +
           retryPrompt
         : "") +
