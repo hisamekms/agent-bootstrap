@@ -32,6 +32,7 @@ export interface V2HostCheckRequest {
   pin: V2HostCheckPin;
   exposure: string;
   carryOverNotice?: string | undefined;
+  previousPinUnavailable?: true;
 }
 
 export type V2HostCheckAnswer = {
@@ -81,13 +82,21 @@ function requestAtRevision(db: Connection, taskId: string, revision: number) {
   return row ? (JSON.parse(row.data) as V2HostCheckRequest) : undefined;
 }
 
-function matchesCandidate(state: V2Task, binding: CheckApprovalBinding) {
+function matchesCandidate(
+  state: V2Task,
+  binding: CheckApprovalBinding,
+  requested: CheckApprovalBinding = binding,
+) {
   return (
     state.stage === "check" &&
     !!state.candidateDigest &&
     state.baseMainCommit === binding.base &&
     state.candidateCommit === binding.head &&
-    matchesCheckApprovalBinding(binding, binding)
+    matchesCheckApprovalBinding(requested, {
+      ...binding,
+      base: state.baseMainCommit,
+      head: state.candidateCommit,
+    })
   );
 }
 
@@ -176,10 +185,12 @@ function directApprovals(
       approvalId: string;
       requestRevision: number;
       requestDigest: string;
+      decisionData: string;
     }>(
       `SELECT a.id AS approvalId,
          json_extract(a.data, '$.requestRevision') AS requestRevision,
-         json_extract(a.data, '$.requestDigest') AS requestDigest
+         json_extract(a.data, '$.requestDigest') AS requestDigest,
+         a.data AS decisionData
        FROM events a
        WHERE a.kind = 'host-check.v2-decided' AND a.subject_kind = 'task' AND a.subject_id = ?1
          AND json_extract(a.data, '$.decision') = 'approve'
@@ -193,9 +204,16 @@ function directApprovals(
          AND NOT EXISTS (
            SELECT 1 FROM events b
            WHERE b.subject_kind = 'task' AND b.subject_id = ?1
-             AND b.kind = 'host-check.v2-settled'
-             AND json_extract(b.data, '$.approvalId') = a.id
-             AND json_extract(b.data, '$.status') IN ('interrupted', 'tampered', 'host-fault', 'credentials')
+             AND b.rowid > a.rowid
+             AND (
+               b.kind IN ('host-check.v2-cleared', 'task.scope-granted')
+               OR (b.kind = 'host-check.v2-settled'
+                 AND json_extract(b.data, '$.status') IN ('interrupted', 'tampered', 'host-fault', 'credentials'))
+               OR (b.kind = 'host-check.v2-decided'
+                 AND json_extract(b.data, '$.decision') = 'reject'
+                 AND json_extract(b.data, '$.base') = ?2
+                 AND json_extract(b.data, '$.journalAttempt') = ?3)
+             )
          )
        ORDER BY a.rowid DESC`,
     )
@@ -206,9 +224,12 @@ function directApprovals(
       binding.checkDefinitionVersion,
       binding.reviewRuleVersion,
     )
-    .flatMap(({ approvalId, requestRevision, requestDigest }) => {
+    .flatMap(({ approvalId, requestRevision, requestDigest, decisionData }) => {
       const request = requestAtRevision(db, state.taskId, requestRevision);
-      return request && contentDigest(request) === requestDigest
+      return request &&
+        !request.previousPinUnavailable &&
+        contentDigest(request) === requestDigest &&
+        matchesCheckApprovalBinding(request.binding, JSON.parse(decisionData))
         ? [{ approvalId, requestRevision, request }]
         : [];
     });
@@ -287,7 +308,7 @@ export function v2HostCheckAuthorization(
       latestDecision?.id === approvalId &&
       requestRevision < state.revision &&
       request.pin.digest === pin.digest &&
-      matchesCheckApprovalBinding(request.binding, binding) &&
+      matchesCandidate(state, binding, request.binding) &&
       !previouslyStarted(db, state, binding, pin, approvalId),
   );
   if (direct)
@@ -513,6 +534,8 @@ function settle(
   status: SettleStatus,
   fault?: V2HostCheckJob["fault"],
   signal?: NodeJS.Signals,
+  interruption?:
+    { interruptedRunId: string; name: string } | { beforeCheckIndex: number },
 ) {
   audit.append("host-check.v2-settled", "task", job.taskId, {
     proposalId: job.proposalId,
@@ -520,6 +543,7 @@ function settle(
     status,
     ...(fault && { fault }),
     ...(signal && { signal }),
+    ...interruption,
   });
 }
 
@@ -633,19 +657,24 @@ export function interruptV2HostCheck(
   audit: WorkflowAudit,
   job: Job,
 ) {
-  finishCheckRun(db, audit, { runId: job.runId, status: "interrupted" });
-  audit.append("host-check.v2-finished", "task", job.taskId, {
-    proposalId: job.proposalId,
-    runId: job.runId,
-    name: job.name,
-    role: "host-check",
-    interrupted: true,
-    exitStatus: null,
-    durationMs: null,
-    stdoutDigest: null,
-    stderrDigest: null,
-  });
-  settle(audit, job, "interrupted");
+  // The batch settlement is the audit for this update. Recovery must be
+  // independent of the normal finish audit that may have just failed.
+  const interrupted = db
+    .query(
+      `UPDATE check_runs SET status = 'interrupted', finished_at = ?
+       WHERE id = ? AND status = 'running' RETURNING id`,
+    )
+    .get(audit.at, job.runId);
+  settle(
+    audit,
+    job,
+    "interrupted",
+    undefined,
+    undefined,
+    interrupted
+      ? { interruptedRunId: job.runId, name: job.name }
+      : { beforeCheckIndex: job.index + 1 },
+  );
   hold(db, audit, job, "host-check-interrupted");
 }
 

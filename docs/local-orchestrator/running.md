@@ -2871,18 +2871,21 @@ spends one round trip.
 After approval, the conductor takes an exclusive job slot. It runs the
 verification-VM gates offline and, when those pass, runs the required host
 gates in private declaration order. Approval covers one batch for that pin.
+If approval inputs drift before or during the batch, the Task asks for fresh
+approval and reruns the VM gates on the next Check pass.
 Eligible checks that opt into `approvalCarryOver` can reuse a direct human
 approval on a revised candidate in the same Task attempt and on the same
 base. A host gate outside the triggers is skipped with `no-trigger`.
-Host advisory Checks are always skipped. Host Checks cannot use
-`flaky: "retry-once"`.
+In both v1 and v2 configurations, host advisory Checks are skipped with
+`host-check-advisory` and host Check definitions reject `flaky: "retry-once"`.
 
 When all required gates pass, the Task proceeds to AI review. A nonzero exit,
 signal or timeout returns screened feedback to implementation. A host setup
 fault, a tamper detection or an interruption holds at `host-check-fault`,
 `host-check-tampered` or `host-check-interrupted` and blocks other jobs.
 Inspect the host, clear the block in the Workplace warning banner, then
-resume the Task and approve the new request.
+resume the Task and approve the new request. A crash after launch requires
+the same clearance and fresh approval.
 
 Infrastructure retries count every `check-retry` transition across the Task
 against `budgets.maxRetries`, up to the system revision limit.

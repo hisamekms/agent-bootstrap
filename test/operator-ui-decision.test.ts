@@ -6764,7 +6764,7 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
-test("Workplace shows the pinned host Checks and requires exposure acknowledgement", async (t) => {
+test("Workplace shows pinned host Checks and requires exposure acknowledgement only for approval", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -6779,6 +6779,10 @@ test("Workplace shows the pinned host Checks and requires exposure acknowledgeme
     base: "a".repeat(40),
     candidate: "b".repeat(40),
     protectedPaths: ["grading/fixture.sh"],
+    carryOverDiff: {
+      changedPaths: ["docs/overview.md"],
+      truncated: true,
+    },
     checks: [
       {
         name: "host-smoke",
@@ -6788,16 +6792,30 @@ test("Workplace shows the pinned host Checks and requires exposure acknowledgeme
         keychainServices: ["vm-fixture"],
         vmCount: 1,
         matchedPaths: ["native/fixture.ts"],
+        carryOver: {
+          since: {
+            proposalId: "previous-check",
+            changedPaths: ["bun.lock"],
+            declarationChanged: false,
+            executableChanged: true,
+            keychainChanged: false,
+            environmentChanged: true,
+            protectedPathsChanged: false,
+          },
+        },
       },
     ],
     exposure: "Runs on the host",
   };
   const requests: unknown[] = [];
-  const render = (allowHostChecks: boolean) =>
+  const render = (allowHostChecks: boolean, previousPinUnavailable?: true) =>
     checkApprovalControls(
       {
         ...task,
-        hostCheckRequest,
+        hostCheckRequest: {
+          ...hostCheckRequest,
+          ...(previousPinUnavailable && { previousPinUnavailable }),
+        },
         workflow: {
           ...task.workflow!,
           stage: "check",
@@ -6815,28 +6833,58 @@ test("Workplace shows the pinned host Checks and requires exposure acknowledgeme
     ) as unknown as TestElement;
   const disabled = render(false);
   const key = `task-host-check:approve:${task.id}`;
+  const reject = `task-host-check:reject:${task.id}`;
+  const exposure = `task-host-check:exposure:${task.id}`;
   assert.match(disabled.visibleText, /--dev-bridge-host-checks/);
   assert.equal(findAction(key, disabled)?.disabled, true);
+  assert.equal(findAction(reject, disabled)?.disabled, false);
+  assert.equal(findAction(exposure, disabled)?.disabled, true);
+  click(reject, disabled);
+  await settle();
+  const unavailable = render(true, true);
+  assert.match(unavailable.visibleText, /承認内容を再確認/);
+  assert.equal(findAction(key, unavailable)?.disabled, true);
+  assert.equal(findAction(exposure, unavailable)?.disabled, true);
   const enabled = render(true);
   assert.match(enabled.visibleText, /host-smoke.*bun.*test/s);
   assert.match(enabled.visibleText, /Runs on the host/);
   assert.match(enabled.visibleText, /native\/fixture\.ts/);
+  assert.match(
+    enabled.visibleText,
+    /前回の承認からの変更ファイル.*docs\/overview\.md.*ほか省略/s,
+  );
+  assert.match(
+    enabled.visibleText,
+    /前回の承認から変わった入力.*bun\.lock.*検査の宣言.*変更なし/s,
+  );
+  assert.match(
+    enabled.visibleText,
+    /argv\[0\] の実パス・SHA-256.*変更あり.*キーチェーン項目.*変更なし/s,
+  );
+  assert.match(
+    enabled.visibleText,
+    /依存パッケージの環境.*変更あり.*保護パス.*変更なし/s,
+  );
   assert.match(enabled.visibleText, new RegExp(approvalDigest));
   assert.equal(findAction(key, enabled)?.disabled, true);
-  assert.equal(
-    findAction(`task-host-check:reject:${task.id}`, enabled)?.disabled,
-    true,
-  );
-  const acknowledge = findAction(
-    `task-host-check:exposure:${task.id}`,
-    enabled,
-  );
+  assert.equal(findAction(reject, enabled)?.disabled, false);
+  const acknowledge = findAction(exposure, enabled);
   assert.ok(acknowledge);
   acknowledge.checked = true;
   acknowledge.dispatchEvent(new Event("change"));
   click(key, enabled);
   await settle();
   assert.deepEqual(requests, [
+    [
+      "task.answerHostCheck",
+      {
+        taskId: task.id,
+        revision,
+        decision: "reject",
+        approvalDigest,
+        acknowledgeExposure: false,
+      },
+    ],
     [
       "task.answerHostCheck",
       {

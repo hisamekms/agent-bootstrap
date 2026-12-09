@@ -2528,6 +2528,9 @@ export class OrchestratorStore {
           }
           connection.exec(checkEvidenceSchema);
           connection.exec(goalPlannerAskSchema);
+          connection.exec(
+            "CREATE INDEX IF NOT EXISTS check_runs_host ON check_runs(location) WHERE location = 'host' AND status <> 'skipped'",
+          );
           connection.exec(taskPacingProposalSchema);
           // This constraint also applies to workflow rows created by the
           // original v26 schema. Install it under the schema write lock.
@@ -3648,6 +3651,7 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("retry-note-credential");
     } else if (note !== undefined) throw new ContractError();
     return this.workflowWrite((db, audit) => {
+      this.#assertNoRunningV2HostCheck();
       const task = taskRecord(required(this.#task(identifier(taskId))));
       const state = v2Task(db, task.id);
       if (
@@ -4893,9 +4897,14 @@ export class OrchestratorStore {
 
   // allowBusyAtStart is only for record-only writes. Never pass it for a
   // privileged write or for an audit write that a side effect depends on.
-  #write<T>(write: (at: string) => T, allowBusyAtStart = false): T {
+  #write<T>(
+    write: (at: string) => T,
+    allowBusyAtStart = false,
+    settlingHostCheck = false,
+  ): T {
     if (this.#closed) throw new OrchestratorStoreError("closed");
-    if (this.#writeFailed) throw new OrchestratorStoreError("write-failed");
+    if (this.#writeFailed && !settlingHostCheck)
+      throw new OrchestratorStoreError("write-failed");
     if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
     let started = false;
     try {
@@ -9946,7 +9955,8 @@ export class OrchestratorStore {
       throw new OrchestratorStoreError("approval-forbidden");
     if (
       (input.decision !== "approve" && input.decision !== "reject") ||
-      input.acknowledgeExposure !== true
+      typeof input.acknowledgeExposure !== "boolean" ||
+      (input.decision === "approve" && input.acknowledgeExposure !== true)
     )
       throw new OrchestratorStoreError("invalid-params");
     return this.workflowWrite((db, audit) => {
@@ -9965,6 +9975,7 @@ export class OrchestratorStore {
       const request = readV2HostCheckRequest(db, state);
       if (
         !request ||
+        (input.decision === "approve" && request.previousPinUnavailable) ||
         !matchesCheckApprovalBinding(request.binding, input.binding) ||
         this.#v2ReviewRulesVersion() !== request.binding.reviewRuleVersion ||
         input.digest !== request.pin.digest ||
@@ -10108,29 +10119,51 @@ export class OrchestratorStore {
     });
   }
 
+  interruptV2HostChecks(state: V2Task, batchId: string) {
+    // A finish audit failure quarantines normal writes. Allow this one
+    // transaction to record the interruption without lifting quarantine.
+    return this.#write(
+      (at) => {
+        const job = this.#hostCheckJob();
+        if (
+          job &&
+          "workflow" in job &&
+          job.status === "running" &&
+          job.proposalId === batchId &&
+          job.taskId === state.taskId &&
+          job.pid === process.pid
+        )
+          interruptV2HostCheck(this.#db, this.#workflowAudit(at), job);
+      },
+      false,
+      true,
+    );
+  }
+
   v2HostCheckTamperDigest(taskId: string) {
     return this.workflowRead((db) =>
       db
         .transaction(() =>
           contentDigest([
-            this.hostCheckTamperDigest("", taskId),
+            db.query("SELECT * FROM delegation_rules ORDER BY id").all(),
+            db.query("SELECT * FROM goal_policy ORDER BY goal_id, gate").all(),
             db
               .query(
                 `SELECT rowid, * FROM events
            WHERE subject_kind = 'task' AND subject_id = ?
-             AND (kind LIKE 'host-check.v2-%' OR kind LIKE 'task.%')
+             AND (kind LIKE 'host-check.v2-%' OR kind = 'task.scope-granted')
            ORDER BY rowid`,
               )
               .all(taskId),
-            db.query("SELECT * FROM task_stages WHERE task_id = ?").all(taskId),
             db
               .query(
-                "SELECT * FROM v2_check_evidence WHERE task_id = ? ORDER BY revision, kind",
+                `SELECT * FROM v2_check_evidence WHERE task_id = ? AND kind = 'approval'
+                 AND json_extract(data, '$.type') = 'host-check' ORDER BY revision`,
               )
               .all(taskId),
             db
               .query(
-                "SELECT * FROM check_runs WHERE task_id = ? ORDER BY rowid",
+                "SELECT * FROM check_runs WHERE task_id = ? AND location = 'host' ORDER BY rowid",
               )
               .all(taskId),
           ]),
@@ -10165,6 +10198,12 @@ export class OrchestratorStore {
 
   #hostCheckJob() {
     return OrchestratorStore.#readHostCheckJob(this.#db);
+  }
+
+  #assertNoRunningV2HostCheck() {
+    const job = this.#hostCheckJob();
+    if (job?.status === "running" && "workflow" in job)
+      throw new OrchestratorStoreError("host-check-blocked");
   }
 
   static #readHostCheckJob(db: Connection, hasV2 = true) {
@@ -10230,7 +10269,7 @@ export class OrchestratorStore {
     if (tryRecoverySlot && !release) return;
     try {
       const v2 = "workflow" in job;
-      if (!release || v2) {
+      if (!release) {
         try {
           process.kill(job.pid, 0);
           return;
@@ -14602,6 +14641,7 @@ ${result.tail}`,
     if (channel !== "operator-ui" && channel !== "cli")
       throw new OrchestratorStoreError("approval-forbidden");
     return this.workflowWrite((db, audit) => {
+      this.#assertNoRunningV2HostCheck();
       const { id, ref, status } = required(this.#goal(identifier(goalKey)));
       if (goalWorkflow(db, id) !== "v2")
         throw new OrchestratorStoreError("invalid-params");

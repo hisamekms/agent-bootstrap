@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import {
   conciergeTerminalSize,
   createConciergeTerminalHub,
@@ -26,6 +27,7 @@ import {
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import {
   dispatchPolicy,
+  hostCheckRequestDisplay,
   listenOperatorApi,
   operatorAction,
   readOperatorGoal,
@@ -34,7 +36,11 @@ import {
   taskHostCheckAction,
   type TaskSupersedePreview,
 } from "../src/local-orchestrator/operator-api.ts";
-import type { V2HostCheckRequest } from "../src/local-orchestrator/v2-host-check-store.ts";
+import {
+  saveV2HostCheckRequest,
+  type V2HostCheckRequest,
+} from "../src/local-orchestrator/v2-host-check-store.ts";
+import { transitionV2Task } from "../src/local-orchestrator/workflow-store.ts";
 import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
@@ -127,6 +133,23 @@ test("operator host Check answers require the current revision, digest, and expo
   await check({ revision: revision - 1 }, "stale-task-stage");
   await check({ approvalDigest: "b".repeat(64) }, "stale-digest");
   assert.deepEqual(
+    await taskHostCheckAction(
+      {
+        ...store,
+        v2HostCheckRequest: () => ({
+          ...request,
+          previousPinUnavailable: true,
+        }),
+      },
+      params,
+      {
+        refreshV2HostCheckRequest: async () =>
+          assert.fail("Unexpected refresh"),
+      },
+    ),
+    { error: { code: "approval-inputs-unavailable" } },
+  );
+  assert.deepEqual(
     await taskHostCheckAction(store, params, {
       refreshV2HostCheckRequest: async () => ({
         ...request,
@@ -135,6 +158,119 @@ test("operator host Check answers require the current revision, digest, and expo
     }),
     { error: { code: "stale-digest" } },
   );
+});
+
+test("operator Task details bound and screen host Check carry-over evidence and allow rejection", async () => {
+  using fixture = orchestratorFixture("lo-op-host-check-");
+  const { store } = fixture;
+  store.configureWorkflow("v2");
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
+  const proposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const digest = "c".repeat(64);
+  const next = store.nextStartableV2Task()!;
+  const { taskId } = next;
+  const task = store.transitionV2Task(taskId, next.revision, {
+    stage: "check",
+    reason: "fixture-candidate",
+    baseMainCommit: base,
+    candidateCommit: head,
+    candidateDigest: digest,
+  });
+  assert.ok(task);
+  const pathList = [
+    "bun.lock",
+    ...Array.from(
+      { length: 6 },
+      (_, index) => `src/${index}-${"a".repeat(3500)}.ts`,
+    ),
+  ];
+  const since = {
+    changedPaths: pathList,
+    proposalId: "previous-check",
+    declarationChanged: false,
+    executableChanged: true,
+    keychainChanged: false,
+    environmentChanged: true,
+    protectedPathsChanged: false,
+  };
+  const request: V2HostCheckRequest = {
+    type: "host-check",
+    attempt: task.journalAttempt,
+    binding: {
+      base,
+      head,
+      checkDefinitionVersion: digest,
+      reviewRuleVersion: store.v2ReviewRulesVersion(goalId),
+    },
+    pin: {
+      digest,
+      protectedPaths: [],
+      carryOverDiff: { changedPaths: pathList },
+      checks: [
+        {
+          name: "host",
+          declarationDigest: digest,
+          argv: ["/bin/true"],
+          envNames: [],
+          keychainServices: [],
+          vmCount: 0,
+          timeoutMs: 1000,
+          matchedPaths: [],
+          carryOver: {
+            pathsDigest: digest,
+            executableSha256: digest,
+            executablePath: "/private/fixture",
+            since,
+          },
+        },
+      ],
+    },
+    exposure: "Host access",
+  };
+  store.workflowWrite((db, audit) => {
+    saveV2HostCheckRequest(db, audit, task, request);
+    transitionV2Task(db, audit, taskId, task.revision, {
+      stage: "check",
+      reason: "host-check-required",
+      holdReason: "host-check-required",
+    });
+  });
+  const stored = store.v2HostCheckRequest(taskId);
+  assert.ok(stored);
+  const display = await hostCheckRequestDisplay(stored);
+  const preview = { changedPaths: pathList.slice(0, 5), truncated: true };
+  assert.deepEqual(display.carryOverDiff, preview);
+  assert.deepEqual(display.checks[0]?.carryOver, {
+    since: { ...since, ...preview },
+  });
+  await assert.rejects(
+    hostCheckRequestDisplay(stored, async (...sources) => {
+      if (sources.includes(pathList.at(-1)!))
+        throw new Error("credential-leak");
+    }),
+    /credential-leak/,
+  );
+  const rejected = await taskHostCheckAction(
+    store,
+    {
+      taskId,
+      revision: display.revision,
+      decision: "reject",
+      approvalDigest: digest,
+      acknowledgeExposure: false,
+    },
+    { refreshV2HostCheckRequest: async () => request },
+  );
+  assert.deepEqual(rejected, { result: store.v2Task(taskId) });
+  assert.equal(store.v2Task(taskId)?.stage, "implement");
 });
 
 test("operator closed-PR discard requires a publisher observation on confirmation", async () => {

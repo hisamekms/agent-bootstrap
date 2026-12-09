@@ -1,10 +1,6 @@
 import { refreshV2HostCheckRequest } from "../../src/local-orchestrator/v2-host-checks.ts";
-import {
-  hostCheckArchiveDigest,
-  type TaskEnvironmentOptions,
-} from "../../src/local-orchestrator/task-environment.ts";
+import type { TaskEnvironmentOptions } from "../../src/local-orchestrator/task-environment.ts";
 import { DEFAULT_TASK_RECOVERY_BUDGET } from "../../src/local-orchestrator/stop-reasons.ts";
-import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
 import { readInvocationTrace } from "../../src/task-trace.ts";
 import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
 import {
@@ -96,8 +92,11 @@ import {
   storeOptionsFromConfig,
 } from "../../src/local-orchestrator/store.ts";
 import {
+  createV2HostCheckInputs,
   localGit,
   localMainCommit,
+  v2VerificationDigest,
+  type TaskHostCheckInputOptions,
 } from "../../src/local-orchestrator/tasks.ts";
 import {
   bootstrapCheckout,
@@ -918,6 +917,9 @@ async function launchConcierge(
     const readHostChecks = () =>
       loadConfig({ ...process.env, MSB_HOME: home }, configDirectory).config
         .hostChecks ?? [];
+    const hostCheckOptions: TaskHostCheckInputOptions = taskEnvironment
+      ? { environment: taskEnvironment }
+      : {};
     const apiOptions = {
       store,
       publisher,
@@ -929,18 +931,17 @@ async function launchConcierge(
       refreshV2HostCheckRequest: async (taskId: string) => {
         const branch = store?.v2Task(taskId)?.branch;
         if (!store || !branch) return;
-        return refreshV2HostCheckRequest(store, taskId, checkConfiguration, {
-          readDeclarations: readHostChecks,
-          git: localGit(directory, branch),
-          readProtectedPaths: () => [],
-          archiveDigest: (commit, profile) =>
-            hostCheckArchiveDigest(
-              taskEnvironment,
-              checkConfiguration.gitDir,
-              commit,
-              profile,
-            ),
-        });
+        return refreshV2HostCheckRequest(
+          store,
+          taskId,
+          checkConfiguration,
+          createV2HostCheckInputs(
+            localGit(directory, branch),
+            checkConfiguration.gitDir,
+            readHostChecks,
+            hostCheckOptions,
+          ),
+        );
       },
       wakeV2HostCheck: () => wakeConductor?.(),
       repository: {
@@ -1028,12 +1029,17 @@ async function launchConcierge(
           },
           checkConfiguration,
           readHostChecks,
+          ...(hostCheckOptions.protectedPaths && {
+            protectedPaths: hostCheckOptions.protectedPaths,
+          }),
           ...(!volumeShell && {
             readVerification,
           }),
           baseImage,
           conciergeProfile,
-          ...(taskEnvironment && { taskEnvironment }),
+          ...(hostCheckOptions.environment && {
+            taskEnvironment: hostCheckOptions.environment,
+          }),
           note: (message) => console.error(message),
           ...(verificationConfig
             ? { verification: configuredVerification(verificationConfig) }

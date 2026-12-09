@@ -122,6 +122,8 @@ export interface VerificationCheckRunner {
 export type VerificationCheckResult = Awaited<
   ReturnType<SandboxRuntime["exec"]>
 > & {
+  /** Digest of the environment bytes supplied to the VM, or null for no archive. */
+  readonly environmentArchiveDigest?: string | null;
   readonly environmentFailure?: Extract<
     EnvironmentFailure,
     "env-lock-mismatch" | "env-output-collision"
@@ -204,6 +206,7 @@ type CheckResultSummary = {
   exitCode: number | null;
   durationMs: number;
   lastLines: string[];
+  environmentArchiveDigest?: string | null;
   environmentFailure?: EnvironmentFailure;
   gradingInputDigest: string;
 };
@@ -514,6 +517,7 @@ export class CheckRunner {
     };
     let outcome: Outcome;
     let output: CheckOutput | undefined;
+    let environmentArchiveDigest: string | null | undefined;
     let environmentFailure: EnvironmentFailure | undefined;
     let exitCode: number | null = null;
     let lastLines: string[] = [];
@@ -526,6 +530,7 @@ export class CheckRunner {
       });
       outcome = signal.aborted ? runnerTimeout : runnerOutcome(result);
       exitCode = result.exitCode;
+      environmentArchiveDigest = result.environmentArchiveDigest;
       environmentFailure = result.environmentFailure;
       output = result;
     } catch (error) {
@@ -588,6 +593,9 @@ export class CheckRunner {
         exitCode,
         durationMs: Math.round(performance.now() - started),
         lastLines,
+        ...(environmentArchiveDigest !== undefined && {
+          environmentArchiveDigest,
+        }),
         ...(environmentFailure && { environmentFailure }),
         gradingInputDigest: inputDigest,
       }),

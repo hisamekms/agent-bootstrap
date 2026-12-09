@@ -6312,6 +6312,49 @@ function taskReviseControls(
   ]);
 }
 
+function hostCheckInputDelta(
+  since: NonNullable<
+    NonNullable<HostCheckProposal["checks"][number]["carryOver"]>["since"]
+  >,
+) {
+  return group(
+    "div",
+    "stack",
+    textElement("h5", "前回の承認から変わった入力", "section-title"),
+    facts([
+      [
+        "トリガー・既定の監視対象などのパス",
+        proposalList([
+          ...since.changedPaths.map(escapeTerminalControls),
+          ...(since.truncated ? ["ほか省略"] : []),
+        ]),
+      ],
+      ["検査の宣言", since.declarationChanged ? "変更あり" : "変更なし"],
+      [
+        "argv[0] の実パス・SHA-256",
+        since.executableChanged ? "変更あり" : "変更なし",
+      ],
+      ["キーチェーン項目", since.keychainChanged ? "変更あり" : "変更なし"],
+      ...(since.environmentChanged === undefined
+        ? []
+        : [
+            [
+              "依存パッケージの環境",
+              since.environmentChanged ? "変更あり" : "変更なし",
+            ] as const,
+          ]),
+      ...(since.protectedPathsChanged === undefined
+        ? []
+        : [
+            [
+              "保護パス",
+              since.protectedPathsChanged ? "変更あり" : "変更なし",
+            ] as const,
+          ]),
+    ]),
+  );
+}
+
 function taskHostCheckControls(
   task: TaskDetail,
   channel: OperatorRequest,
@@ -6327,16 +6370,20 @@ function taskHostCheckControls(
     checks,
     revision,
     exposure,
+    carryOverDiff,
     carryOverNotice,
+    previousPinUnavailable,
     protectedPaths,
   } = request;
   const acknowledge = textElement("input", "", "check");
   acknowledge.type = "checkbox";
   acknowledge.dataset.focusKey = `task-host-check:exposure:${task.id}`;
-  acknowledge.disabled = channel.allowHostChecks !== true;
+  const canApprove =
+    channel.allowHostChecks === true && !previousPinUnavailable;
   const feedback = textElement("p", "", "meta");
   feedback.setAttribute("role", "status");
   let sending = false;
+  let stale = false;
   const approve = action(
     "承認して実行",
     `task-host-check:approve:${task.id}`,
@@ -6350,14 +6397,15 @@ function taskHostCheckControls(
     "btn danger",
   );
   const update = () => {
-    approve.disabled = reject.disabled =
-      acknowledge.disabled || !acknowledge.checked || sending;
+    reject.disabled = sending || stale;
+    acknowledge.disabled = reject.disabled || !canApprove;
+    approve.disabled = acknowledge.disabled || !acknowledge.checked;
   };
   acknowledge.addEventListener("change", update);
   update();
 
   async function send(decision: "approve" | "reject") {
-    if (approve.disabled) return;
+    if ((decision === "approve" ? approve : reject).disabled) return;
     sending = true;
     feedback.textContent = "";
     update();
@@ -6367,7 +6415,7 @@ function taskHostCheckControls(
         revision,
         decision,
         approvalDigest,
-        acknowledgeExposure: true,
+        acknowledgeExposure: decision === "approve",
       });
       refresh();
     } catch (error) {
@@ -6376,8 +6424,7 @@ function taskHostCheckControls(
         code === "stale-task-stage"
           ? "Task の状態が変わりました。最新の内容を確認してください。"
           : answerError(code);
-      if (code === "stale-task-stage" || code === "stale-digest")
-        acknowledge.checked = false;
+      stale = code === "stale-task-stage" || code === "stale-digest";
       sending = false;
       update();
     }
@@ -6415,6 +6462,9 @@ function taskHostCheckControls(
             proposalList(check.matchedPaths.map(escapeTerminalControls)),
           ],
         ]),
+        ...(check.carryOver?.since
+          ? [hostCheckInputDelta(check.carryOver.since)]
+          : []),
       ),
     ),
     textElement("p", escapeTerminalControls(exposure), "warning"),
@@ -6424,6 +6474,17 @@ function taskHostCheckControls(
     facts([
       ["基点", textElement("code", base)],
       ["候補", textElement("code", candidate)],
+      ...(carryOverDiff
+        ? [
+            [
+              "前回の承認からの変更ファイル",
+              proposalList([
+                ...carryOverDiff.changedPaths.map(escapeTerminalControls),
+                ...(carryOverDiff.truncated ? ["ほか省略"] : []),
+              ]),
+            ] as const,
+          ]
+        : []),
       [
         "変更された保護パス",
         proposalList(protectedPaths.map(escapeTerminalControls)),
@@ -6437,11 +6498,20 @@ function taskHostCheckControls(
       textElement("span", "ホストでの実行範囲を確認しました"),
     ),
     group("div", "rowline", approve, reject),
-    ...(acknowledge.disabled
+    ...(channel.allowHostChecks !== true
       ? [
           textElement(
             "p",
             answerError("bridge-host-checks-disabled"),
+            "warning",
+          ),
+        ]
+      : []),
+    ...(previousPinUnavailable
+      ? [
+          textElement(
+            "p",
+            "現在の実行ファイルを確認できません。修復してから「承認内容を再確認」を選んでください。",
             "warning",
           ),
         ]
@@ -7683,47 +7753,6 @@ function hostCheckDecision(
     }
   }
 
-  const inputDelta = (
-    since: NonNullable<
-      NonNullable<HostCheckProposal["checks"][number]["carryOver"]>["since"]
-    >,
-  ) =>
-    group(
-      "div",
-      "stack",
-      textElement("h5", "前回の承認から変わった入力", "section-title"),
-      facts([
-        [
-          "トリガー・既定の監視対象などのパス",
-          proposalList([
-            ...since.changedPaths.map(escapeTerminalControls),
-            ...(since.truncated ? ["ほか省略"] : []),
-          ]),
-        ],
-        ["検査の宣言", since.declarationChanged ? "変更あり" : "変更なし"],
-        [
-          "argv[0] の実パス・SHA-256",
-          since.executableChanged ? "変更あり" : "変更なし",
-        ],
-        ["キーチェーン項目", since.keychainChanged ? "変更あり" : "変更なし"],
-        ...(since.environmentChanged === undefined
-          ? []
-          : [
-              [
-                "依存パッケージの環境",
-                since.environmentChanged ? "変更あり" : "変更なし",
-              ] as const,
-            ]),
-        ...(since.protectedPathsChanged === undefined
-          ? []
-          : [
-              [
-                "保護パス",
-                since.protectedPathsChanged ? "変更あり" : "変更なし",
-              ] as const,
-            ]),
-      ]),
-    );
   const checkEvidence = proposal.checks.map((check) =>
     group(
       "section",
@@ -7748,7 +7777,9 @@ function hostCheckDecision(
         ["キーチェーンのサービス名", proposalList(check.keychainServices)],
         ["VM の数", String(check.vmCount)],
       ]),
-      ...(check.carryOver?.since ? [inputDelta(check.carryOver.since)] : []),
+      ...(check.carryOver?.since
+        ? [hostCheckInputDelta(check.carryOver.since)]
+        : []),
     ),
   );
   return {

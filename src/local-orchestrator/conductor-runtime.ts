@@ -554,6 +554,7 @@ export class Conductor {
         )
           throw error;
         const current = store.v2Task(taskId);
+        if (current?.holdReason === "host-check-interrupted") throw error;
         if (
           current?.stage === "done" ||
           current?.stage === "withdrawn" ||
@@ -2263,6 +2264,7 @@ export class Conductor {
     const skipBlocked = await recordV2HostSkips(
       store,
       state,
+      binding,
       gitDir,
       hostPlan,
       scan,
@@ -2541,19 +2543,25 @@ export class Conductor {
           return false;
         }
       };
-      const host = await runV2HostChecks({
-        store,
-        state,
-        binding,
-        gitDir,
-        checks,
-        plan: hostPlan,
-        ...hostInputs,
-        authorization: hostAuthorization,
-        execution,
-        scan,
-        current: bindingCurrent,
-      });
+      const archiveMismatch = lastGate.some(
+        ({ result }) =>
+          (result.environmentArchiveDigest ?? null) !== hostInputs.archive,
+      );
+      const host = archiveMismatch
+        ? { status: "drift" as const }
+        : await runV2HostChecks({
+            store,
+            state,
+            binding,
+            gitDir,
+            checks,
+            plan: hostPlan,
+            ...hostInputs,
+            authorization: hostAuthorization,
+            execution,
+            scan,
+            current: bindingCurrent,
+          });
       if (host.status === "blocked" || !current()) return;
       if (host.status === "boundary") {
         this.#holdFeedback(task, state, host.reason, host.reason);
@@ -2574,18 +2582,20 @@ export class Conductor {
           binding,
           checks,
           execution,
-        );
-        if (latest.required.length && latest.pin) {
-          const updated = await latest.pin().catch(() => undefined);
-          if (updated)
-            await this.#requestHostCheck(task, state, updated.request);
-          else
-            this.#advance(
-              task,
-              state,
-              actorFailed("approval-inputs-unavailable"),
-            );
-        } else this.#advance(task, state, { type: "check-approved" });
+        ).catch(() => undefined);
+        if (latest && !latest.required.length) {
+          this.#advance(task, state, { type: "check-approved" });
+        } else {
+          const updated = await latest?.pin?.().catch(() => undefined);
+          await this.#requestHostCheck(
+            task,
+            state,
+            updated?.request ?? {
+              ...hostInputs.request,
+              previousPinUnavailable: true,
+            },
+          );
+        }
         return;
       }
       hostGates = host.gates;

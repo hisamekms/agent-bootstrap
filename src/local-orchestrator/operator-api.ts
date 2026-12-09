@@ -72,6 +72,10 @@ import {
   type InboxSource,
 } from "./inbox.ts";
 import {
+  validateHostCheckCarryOverDiff,
+  type HostCheckCarryOverDiff,
+} from "./host-checks.ts";
+import {
   allowsPath,
   array,
   ContractError,
@@ -1153,7 +1157,8 @@ export async function taskHostCheckAction(
     const expected = integer(revision, 0, Number.MAX_SAFE_INTEGER);
     const choice = oneOf(decision, ["approve", "reject"] as const);
     if (
-      acknowledgeExposure !== true ||
+      typeof acknowledgeExposure !== "boolean" ||
+      (choice === "approve" && !acknowledgeExposure) ||
       typeof approvalDigest !== "string" ||
       !/^[a-f0-9]{64}$/.test(approvalDigest)
     )
@@ -1163,6 +1168,8 @@ export async function taskHostCheckAction(
       return failure(store.v2Task(id) ? "invalid-transition" : "not-found");
     if (request.revision !== expected) return failure("stale-task-stage");
     if (request.pin.digest !== approvalDigest) return failure("stale-digest");
+    if (choice === "approve" && request.previousPinUnavailable)
+      return failure("approval-inputs-unavailable");
     const fresh = await options
       .refreshV2HostCheckRequest?.(id)
       .catch(() => null);
@@ -1190,11 +1197,36 @@ export async function taskHostCheckAction(
   }
 }
 
-export function hostCheckRequestDisplay(
-  request: V2HostCheckRequest & { revision: number },
-) {
-  const { binding, pin, revision, exposure, carryOverNotice } = request;
+function previewHostCheckCarryOverDiff(diff: HostCheckCarryOverDiff) {
+  const { changedPaths, truncated } = validateHostCheckCarryOverDiff(diff);
+  const shown: string[] = [];
+  let remainingBytes = 16 * 1024 - 2;
+  for (const path of changedPaths) {
+    remainingBytes -= Buffer.byteLength(JSON.stringify(path)) + 1;
+    if (remainingBytes < 0) break;
+    shown.push(path);
+  }
   return {
+    changedPaths: shown,
+    ...((truncated || shown.length < changedPaths.length) && {
+      truncated: true as const,
+    }),
+  };
+}
+
+export async function hostCheckRequestDisplay(
+  request: V2HostCheckRequest & { revision: number },
+  scan?: CredentialScanner,
+) {
+  const {
+    binding,
+    pin,
+    revision,
+    exposure,
+    carryOverNotice,
+    previousPinUnavailable,
+  } = request;
+  const display = {
     revision,
     base: binding.base,
     candidate: binding.head,
@@ -1209,19 +1241,54 @@ export function hostCheckRequestDisplay(
         vmCount,
         timeoutMs,
         matchedPaths,
-      }) => ({
-        name,
-        argv,
-        envNames,
-        keychainServices,
-        vmCount,
-        timeoutMs,
-        matchedPaths,
-      }),
+        carryOver,
+      }) => {
+        const since = carryOver?.since;
+        return {
+          name,
+          argv,
+          envNames,
+          keychainServices,
+          vmCount,
+          timeoutMs,
+          matchedPaths,
+          ...(since && {
+            carryOver: {
+              since: {
+                proposalId: since.proposalId,
+                declarationChanged: since.declarationChanged,
+                executableChanged: since.executableChanged,
+                keychainChanged: since.keychainChanged,
+                ...(since.environmentChanged !== undefined && {
+                  environmentChanged: since.environmentChanged,
+                }),
+                ...(since.protectedPathsChanged !== undefined && {
+                  protectedPathsChanged: since.protectedPathsChanged,
+                }),
+                ...previewHostCheckCarryOverDiff({
+                  changedPaths: since.changedPaths,
+                  ...(since.truncated && { truncated: true }),
+                }),
+              },
+            },
+          }),
+        };
+      },
     ),
     exposure,
     ...(carryOverNotice && { carryOverNotice }),
+    ...(previousPinUnavailable && { previousPinUnavailable }),
+    ...(pin.carryOverDiff && {
+      carryOverDiff: previewHostCheckCarryOverDiff(pin.carryOverDiff),
+    }),
   };
+  await checkWorkplaceText(
+    scan,
+    ...strictSources(display),
+    ...strictSources(pin.carryOverDiff),
+    ...pin.checks.flatMap(({ carryOver }) => strictSources(carryOver?.since)),
+  );
+  return display;
 }
 
 export function taskMergeAction(
@@ -2319,8 +2386,10 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             hostCheckRequest.revision === result.workflow?.revision
           ) {
             try {
-              const display = hostCheckRequestDisplay(hostCheckRequest);
-              await checkWorkplaceText(scan, ...strictSources(display));
+              const display = await hostCheckRequestDisplay(
+                hostCheckRequest,
+                scan,
+              );
               return { result: { ...result, hostCheckRequest: display } };
             } catch {
               // Keep the Task readable without exposing an unscreened request.

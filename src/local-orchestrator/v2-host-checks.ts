@@ -33,6 +33,7 @@ import {
   validateHostCheckHome,
   type HostCheckDeclaration,
 } from "./host-checks.ts";
+import { contentDigest } from "./model.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
 import {
@@ -141,6 +142,7 @@ export async function planV2HostChecks(
         {
           git: inputs.git,
           source: () => store.v2HostCheckCarryOverSource(state, binding),
+          compareAllChecks: true,
         },
       );
       const request: V2HostCheckRequest = {
@@ -207,20 +209,23 @@ function runStart(gate: HostCheckRequest, digest: string): CheckRunStart {
 export async function recordV2HostSkips(
   store: OrchestratorStore,
   state: V2Task,
+  binding: CheckApprovalBinding,
   gitDir: string,
   plan: Awaited<ReturnType<typeof planV2HostChecks>>,
   scan: CredentialScanner,
   current: () => boolean,
 ) {
+  const bindingDigest = contentDigest(binding);
   const skipped = [
     ...plan.advisory.map((gate) => ({
       gate,
-      result: { code: "host-check-advisory" },
+      result: { code: "host-check-advisory", bindingDigest },
     })),
     ...plan.skipped.map((gate) => ({
       gate,
       result: {
         code: "no-trigger",
+        bindingDigest,
         changedPaths: boundedPaths(plan.changedPaths ?? []),
       },
     })),
@@ -239,6 +244,25 @@ export async function recordV2HostSkips(
     );
     if (!current()) return;
     store.workflowWrite((db, audit) => {
+      if (
+        db
+          .query(
+            `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = ?
+           AND location = 'host' AND status = 'skipped' AND commit_oid = ?
+           AND check_digest = ? AND point = ? AND mode = ?
+           AND json_extract(result_json, '$.bindingDigest') = ? LIMIT 1`,
+          )
+          .get(
+            state.taskId,
+            gate.name,
+            gate.commit,
+            digest,
+            gate.point,
+            gate.mode,
+            bindingDigest,
+          )
+      )
+        return;
       const id = beginCheckRun(db, audit, {
         ...runStart(gate, digest),
         taskId: state.taskId,
@@ -346,164 +370,169 @@ export async function runV2HostChecks({
     if (batchId) store.lapseV2HostChecks(state, batchId);
     return { status, gates };
   };
-  for (const [index, { declaration, gate }] of plan.required.entries()) {
-    if (!current()) return lapse("stale");
-    const { base, head: candidate } = binding;
-    const digest = await gradingInputDigest(
-      gitDir,
-      candidate,
-      gate.inputs,
-      gate.digest,
-    ).catch((error: unknown) => {
-      lapse("stale");
-      throw error;
-    });
-    const configAtStart = await hostConfigSnapshot(execution);
-    const refreshed = await (async () => {
-      const latest = await planV2HostChecks(
-        store,
-        state,
-        binding,
-        checks,
-        execution,
+  try {
+    for (const [index, { declaration, gate }] of plan.required.entries()) {
+      if (!current()) return lapse("stale");
+      const { base, head: candidate } = binding;
+      const digest = await gradingInputDigest(
+        gitDir,
+        candidate,
+        gate.inputs,
+        gate.digest,
       );
-      if (!latest.required.length || !latest.pinInputs) return null;
-      const { archive, protectedPaths } = await latest.pinInputs();
-      return readHostCheckPin(
-        { base, candidate },
-        latest.required.map((item) => item.declaration),
-        archive,
-        protectedPaths,
-      );
-    })().catch(() => undefined);
-    const configBefore = await hostConfigSnapshot(execution);
-    if (!current()) return lapse("stale");
-    if (
-      refreshed === null ||
-      (refreshed && refreshed.digest !== request.pin.digest) ||
-      (configAtStart !== null &&
-        configBefore !== null &&
-        configAtStart !== configBefore)
-    )
-      return lapse("drift");
-    const msbHome = declaration.env?.MSB_HOME ?? null;
-    let fault: HostCheckOutcome["failure"];
-    try {
-      validateHostCheckHome(
-        declaration,
-        execution.agentHome,
-        "Edit the target's host-check declaration.",
-      );
-      if (!execution.runner || !refreshed || configBefore === null)
-        fault = "setup";
-    } catch {
-      fault = "setup";
-    }
-    let runId;
-    try {
-      runId = store.beginV2HostCheck(
-        state,
-        binding,
-        request.pin,
-        runStart(gate, digest),
-        {
-          index,
-          msbHome,
-          ...(batchId && { batchId }),
-          authorization,
-          declarationName: declaration.name,
-        },
-      );
-    } catch (error) {
+      const configAtStart = await hostConfigSnapshot(execution);
+      const refreshed = await (async () => {
+        const latest = await planV2HostChecks(
+          store,
+          state,
+          binding,
+          checks,
+          execution,
+        );
+        if (!latest.required.length || !latest.pinInputs) return null;
+        const { archive, protectedPaths } = await latest.pinInputs();
+        return readHostCheckPin(
+          { base, candidate },
+          latest.required.map((item) => item.declaration),
+          archive,
+          protectedPaths,
+        );
+      })().catch(() => undefined);
+      const configBefore = await hostConfigSnapshot(execution);
+      if (!current()) return lapse("stale");
       if (
-        error instanceof OrchestratorStoreError &&
-        (error.code === "stale-task-stage" ||
-          error.code === "approval-forbidden")
+        !refreshed ||
+        refreshed.digest !== request.pin.digest ||
+        (configAtStart !== null &&
+          configBefore !== null &&
+          configAtStart !== configBefore)
       )
-        return lapse("stale");
-      throw error;
+        return lapse("drift");
+      const msbHome = declaration.env?.MSB_HOME ?? null;
+      let fault: HostCheckOutcome["failure"];
+      try {
+        validateHostCheckHome(
+          declaration,
+          execution.agentHome,
+          "Edit the target's host-check declaration.",
+        );
+        if (!execution.runner || configBefore === null) fault = "setup";
+      } catch {
+        fault = "setup";
+      }
+      let runId;
+      try {
+        runId = store.beginV2HostCheck(
+          state,
+          binding,
+          request.pin,
+          runStart(gate, digest),
+          {
+            index,
+            msbHome,
+            ...(batchId && { batchId }),
+            authorization,
+            declarationName: declaration.name,
+          },
+        );
+      } catch (error) {
+        if (
+          error instanceof OrchestratorStoreError &&
+          (error.code === "goal-discarding" ||
+            (!batchId &&
+              (error.code === "stale-task-stage" ||
+                error.code === "approval-forbidden")))
+        )
+          return lapse("stale");
+        throw error;
+      }
+      batchId ??= runId;
+      const before = hostStateSnapshot(store, state.taskId);
+      const outcome =
+        fault || before === null
+          ? emptyHostCheckOutcome(fault ?? "setup")
+          : await execution
+              .runner!.run({
+                check: declaration,
+                executable: refreshed.executables[index]!,
+                pack: (path) => execution.pack(candidate, path),
+                archiveDigest: archive,
+                archive: () => execution.archive(candidate, checks.profile),
+              })
+              .catch(() => emptyHostCheckOutcome("setup"));
+      const { lastLines, boundary } = await readTail(outcome, scan);
+      const tampered =
+        !fault &&
+        before !== null &&
+        (configBefore !== (await hostConfigSnapshot(execution)) ||
+          before !== hostStateSnapshot(store, state.taskId));
+      const drift =
+        !tampered &&
+        !outcome.cleanupFailed &&
+        (outcome.failure === "executable-changed" ||
+          outcome.failure === "archive-changed");
+      const hostFault =
+        !drift &&
+        (outcome.cleanupFailed ||
+          outcome.failure ||
+          (outcome.exitStatus === null &&
+            !outcome.signal &&
+            !outcome.timedOut));
+      const { code, status } = tampered
+        ? ({ code: "tampered", status: "error" } as const)
+        : hostFault
+          ? ({ code: "host-fault", status: "error" } as const)
+          : boundary
+            ? ({ code: boundary, status: "error" } as const)
+            : drift
+              ? ({ code: "approval-inputs-changed", status: "error" } as const)
+              : outcome.timedOut
+                ? ({ code: "check-timeout", status: "timed-out" } as const)
+                : outcome.signal || outcome.exitStatus !== 0
+                  ? ({ code: "check-failed", status: "failed" } as const)
+                  : ({ code: "passed", status: "passed" } as const);
+      const result = boundedResult({
+        code,
+        exitCode: outcome.exitStatus,
+        ...(outcome.signal && { signal: outcome.signal }),
+        timedOut: outcome.timedOut,
+        durationMs: outcome.durationMs,
+        lastLines,
+        stdoutDigest: outcome.stdoutDigest,
+        stderrDigest: outcome.stderrDigest,
+        gradingInputDigest: digest,
+        hostCheckDigest: request.pin.checks[index]!.declarationDigest,
+        pinDigest: request.pin.digest,
+        ...(code === boundary && { classification: "boundary-violation" }),
+      });
+      const block = store.finishV2HostCheck(state, runId, outcome, tampered, {
+        status,
+        result,
+        last: index === plan.required.length - 1,
+        ...(drift && { approvalInputsChanged: true }),
+      });
+      if (block) return { status: "blocked", gates };
+      if (boundary) return { status: "boundary", reason: boundary, gates };
+      if (drift) return { status: "drift", gates };
+      if (status !== "passed")
+        return {
+          status: "fail",
+          gates,
+          feedback: {
+            name: gate.name,
+            location: "host",
+            exitCode: result.exitCode,
+            tail: [
+              ...(outcome.signal ? [outcome.signal] : []),
+              ...lastLines,
+            ].join("\n"),
+          },
+        };
+      gates.push({ name: gate.name, runId });
     }
-    batchId ??= runId;
-    const before = hostStateSnapshot(store, state.taskId);
-    const outcome =
-      fault || before === null
-        ? emptyHostCheckOutcome(fault ?? "setup")
-        : await execution
-            .runner!.run({
-              check: declaration,
-              executable: refreshed!.executables[index]!,
-              pack: (path) => execution.pack(candidate, path),
-              archiveDigest: archive,
-              archive: () => execution.archive(candidate, checks.profile),
-            })
-            .catch(() => emptyHostCheckOutcome("setup"));
-    const { lastLines, boundary } = await readTail(outcome, scan);
-    const tampered =
-      !fault &&
-      before !== null &&
-      (configBefore !== (await hostConfigSnapshot(execution)) ||
-        before !== hostStateSnapshot(store, state.taskId));
-    const drift =
-      !tampered &&
-      !outcome.cleanupFailed &&
-      (outcome.failure === "executable-changed" ||
-        outcome.failure === "archive-changed");
-    const hostFault =
-      !drift &&
-      (outcome.cleanupFailed ||
-        outcome.failure ||
-        (outcome.exitStatus === null && !outcome.signal && !outcome.timedOut));
-    const { code, status } = tampered
-      ? ({ code: "tampered", status: "error" } as const)
-      : hostFault
-        ? ({ code: "host-fault", status: "error" } as const)
-        : boundary
-          ? ({ code: boundary, status: "error" } as const)
-          : drift
-            ? ({ code: "approval-inputs-changed", status: "error" } as const)
-            : outcome.timedOut
-              ? ({ code: "check-timeout", status: "timed-out" } as const)
-              : outcome.signal || outcome.exitStatus !== 0
-                ? ({ code: "check-failed", status: "failed" } as const)
-                : ({ code: "passed", status: "passed" } as const);
-    const result = boundedResult({
-      code,
-      exitCode: outcome.exitStatus,
-      ...(outcome.signal && { signal: outcome.signal }),
-      timedOut: outcome.timedOut,
-      durationMs: outcome.durationMs,
-      lastLines,
-      stdoutDigest: outcome.stdoutDigest,
-      stderrDigest: outcome.stderrDigest,
-      gradingInputDigest: digest,
-      hostCheckDigest: request.pin.checks[index]!.declarationDigest,
-      pinDigest: request.pin.digest,
-      ...(code === boundary && { classification: "boundary-violation" }),
-    });
-    const block = store.finishV2HostCheck(state, runId, outcome, tampered, {
-      status,
-      result,
-      last: index === plan.required.length - 1,
-      ...(drift && { approvalInputsChanged: true }),
-    });
-    if (block) return { status: "blocked", gates };
-    if (boundary) return { status: "boundary", reason: boundary, gates };
-    if (drift) return { status: "drift", gates };
-    if (status !== "passed")
-      return {
-        status: "fail",
-        gates,
-        feedback: {
-          name: gate.name,
-          location: "host",
-          exitCode: result.exitCode,
-          tail: [
-            ...(outcome.signal ? [outcome.signal] : []),
-            ...lastLines,
-          ].join("\n"),
-        },
-      };
-    gates.push({ name: gate.name, runId });
+    return { status: "pass", gates };
+  } catch (error) {
+    if (batchId) store.interruptV2HostChecks(state, batchId);
+    throw error;
   }
-  return { status: "pass", gates };
 }

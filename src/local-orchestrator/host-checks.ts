@@ -463,6 +463,7 @@ export interface HostCheckCarryOverDiff {
 export interface HostCheckCarryOver {
   readonly pathsDigest: string;
   readonly executableSha256: string;
+  readonly comparisonOnly?: true;
   // Optional for proposals stored before these pin inputs were recorded.
   readonly environmentArchiveDigest?: string | null;
   readonly protectedPathsDigest?: string;

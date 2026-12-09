@@ -32,6 +32,7 @@ type CarryOverSource = {
 type CarryOverContext = {
   git: Pick<LocalGitIntegration, "commitTreeEntries" | "commitTreeChanges">;
   source: () => CarryOverSource | undefined;
+  compareAllChecks?: true;
 };
 
 export function hostCheckPathsDigest(
@@ -85,7 +86,8 @@ async function carryOverEvidence(
   const evidence = new Map<string, HostCheckCarryOver>();
   if (
     !context ||
-    !required.some(({ declaration }) => declaration.approvalCarryOver)
+    (!context.compareAllChecks &&
+      !required.some(({ declaration }) => declaration.approvalCarryOver))
   )
     return { evidence };
   const { git } = context;
@@ -111,6 +113,7 @@ async function carryOverEvidence(
       tree,
       source,
       changes,
+      context.compareAllChecks,
     );
   } catch {
     // Missing evidence leaves every check subject to a new human approval.
@@ -126,6 +129,7 @@ function summarizeEvidence(
   tree: CommitTree,
   source: CarryOverSource | undefined,
   changes: Awaited<ReturnType<LocalGitIntegration["commitTreeChanges"]>>,
+  compareAllChecks?: true,
 ) {
   const evidence = new Map<string, HostCheckCarryOver>();
   const fullDiff =
@@ -134,7 +138,7 @@ function summarizeEvidence(
     [...new Set(protectedPaths)].sort(),
   );
   for (const [index, { declaration }] of required.entries()) {
-    if (!declaration.approvalCarryOver) continue;
+    if (!declaration.approvalCarryOver && !compareAllChecks) continue;
     const { triggers, name } = declaration;
     const { path: executablePath, sha256: executableSha256 } =
       executables[index]!;
@@ -144,6 +148,7 @@ function summarizeEvidence(
       executableSha256,
       environmentArchiveDigest,
       protectedPathsDigest,
+      ...(!declaration.approvalCarryOver && { comparisonOnly: true as const }),
     };
     if (!source) {
       evidence.set(name, inputs);
@@ -252,6 +257,7 @@ export function matchesHostCheckCarryOver(
     const previous = source.checks[index];
     return (
       carryOver !== undefined &&
+      !carryOver.comparisonOnly &&
       since !== undefined &&
       since.proposalId === source.proposalId &&
       since.changedPaths.length === 0 &&
@@ -262,6 +268,7 @@ export function matchesHostCheckCarryOver(
       since.environmentChanged === false &&
       since.protectedPathsChanged === false &&
       previous?.carryOver !== undefined &&
+      !previous.carryOver.comparisonOnly &&
       previous.name === check.name &&
       previous.declarationDigest === check.declarationDigest &&
       carryOver.environmentArchiveDigest !== undefined &&

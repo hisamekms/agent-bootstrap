@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CheckRunStart } from "../src/local-orchestrator/check-runner.ts";
 import type { HostCheckOutcome } from "../src/local-orchestrator/host-check-run.ts";
+import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import {
@@ -121,10 +122,11 @@ function fixture() {
     approval: V2HostCheckRequest,
     origin = "operator-ui",
     acknowledgeExposure = true,
+    decision: "approve" | "reject" = "approve",
   ) {
     store.answerV2HostCheck(taskId, state().revision, {
       origin,
-      decision: "approve",
+      decision,
       digest: approval.pin.digest,
       binding: approval.binding,
       pin: approval.pin,
@@ -206,20 +208,21 @@ test("v2 host approval is human-only, survives a stage retry, and is consumed at
   reopened.store.recoverHostCheck();
   reopened.store.recoverHostCheck(() => undefined);
   assert.equal(reopened.store.hostCheckJob()?.status, "running");
+  const kill = t.mock.method(process, "kill", (pid: number, signal: number) => {
+    assert.equal(pid, process.pid);
+    assert.equal(signal, 0);
+    throw Object.assign(new Error("Permission denied"), { code: "EPERM" });
+  });
+  reopened.store.recoverHostCheck();
+  assert.equal(reopened.store.hostCheckJob()?.status, "running");
+  assert.equal(kill.mock.callCount(), 1);
   let releases = 0;
   const recoverySlot = () => () => {
     releases++;
   };
   reopened.store.recoverHostCheck(recoverySlot);
-  assert.equal(reopened.store.hostCheckJob()?.status, "running");
   assert.equal(releases, 1);
-  t.mock.method(process, "kill", (pid: number, signal: number) => {
-    assert.equal(pid, process.pid);
-    assert.equal(signal, 0);
-    throw Object.assign(new Error("No such process"), { code: "ESRCH" });
-  });
-  reopened.store.recoverHostCheck(recoverySlot);
-  assert.equal(releases, 2);
+  assert.equal(kill.mock.callCount(), 1);
   reopened.store.recoverHostCheck(() => assert.fail("Already interrupted"));
   assert.partialDeepStrictEqual(reopened.store.blockedHostCheck(), {
     proposalId: batchId,
@@ -253,6 +256,212 @@ test("v2 host approval is human-only, survives a stage retry, and is consumed at
   );
   assert.equal(
     reopened.store.v2HostCheckCarryOverSource(resumed, binding),
+    undefined,
+  );
+});
+
+test("running v2 host jobs refuse Goal discard and operator Task mutations", () => {
+  using env = fixture();
+  const { store, state, taskId } = env;
+  const approval = env.request();
+  env.open(approval);
+  env.answer(approval);
+  const current = state();
+  const goal = store.getGoal(current.goalId)!;
+  const { binding, pin } = approval;
+  const authorization = store.v2HostCheckAuthorization(current, binding, pin)!;
+  store.beginV2HostCheck(current, binding, pin, run(approval), {
+    index: 0,
+    msbHome: null,
+    authorization,
+  });
+  assert.throws(() => store.discardV2Goal(goal.id, goal.ref, "operator-ui"), {
+    code: "host-check-blocked",
+  });
+  for (const action of ["withdraw", "resume", "approve-checks"] as const)
+    assert.throws(
+      () =>
+        store.operatorV2TaskAction(
+          taskId,
+          current.revision,
+          action,
+          "operator-ui",
+        ),
+      { code: "host-check-blocked" },
+    );
+  assert.deepEqual(state(), current);
+  assert.equal(store.v2GoalDiscardRequested(goal.id), false);
+});
+
+test("v2 host job lookup installs its partial index on an existing store", () => {
+  using env = fixture();
+  const version = env.store.workflowWrite((db) => {
+    db.exec("DROP INDEX check_runs_host");
+    return db.query("PRAGMA user_version").get();
+  });
+  using reopened = openTestStore(env.filename);
+  const plan = reopened.store.workflowRead((db) => {
+    assert.deepEqual(db.query("PRAGMA user_version").get(), version);
+    return db
+      .query<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT id FROM check_runs
+       WHERE location = 'host' AND status <> 'skipped' ORDER BY rowid DESC LIMIT 1`,
+      )
+      .all();
+  });
+  assert.ok(plan.some(({ detail }) => detail.includes("check_runs_host")));
+  assert.equal(reopened.store.hostCheckJob(), null);
+});
+
+test("v2 host crash recovery between checks preserves the passed run", () => {
+  using env = fixture();
+  const { store, state, taskId } = env;
+  const approval = env.request(first, ["prepare", "host"]);
+  env.open(approval);
+  env.answer(approval);
+  const current = state();
+  const { binding, pin } = approval;
+  const authorization = store.v2HostCheckAuthorization(current, binding, pin)!;
+  const batchId = store.beginV2HostCheck(current, binding, pin, run(approval), {
+    index: 0,
+    msbHome: null,
+    authorization,
+  });
+  store.finishV2HostCheck(current, batchId, pass, false, {
+    status: "passed",
+    result: { code: "passed" },
+    last: false,
+  });
+  using reopened = openTestStore(env.filename);
+  reopened.store.recoverHostCheck(() => () => {});
+  const row = reopened.store.workflowRead((db) =>
+    db.query("SELECT status FROM check_runs WHERE id = ?").get(batchId),
+  );
+  assert.deepEqual(row, { status: "passed" });
+  const events = reopened.store.listEvents({ subjectId: taskId, limit: 30 });
+  assert.equal(
+    events.filter(({ kind }) => kind === "host-check.v2-finished").length,
+    1,
+  );
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "host-check.v2-settled")?.data,
+    { status: "interrupted", beforeCheckIndex: 1 },
+  );
+});
+
+test("v2 host tamper snapshots ignore Task progress and track host authorization evidence", () => {
+  using env = fixture();
+  const { store, taskId, state } = env;
+  const original = store.v2HostCheckTamperDigest(taskId);
+  store.transitionV2Task(taskId, state().revision, {
+    stage: "check",
+    reason: "verification-retry",
+  });
+  store.workflowWrite((_db, audit) =>
+    audit.append("task.question-answered", "task", taskId, {}),
+  );
+  assert.equal(store.v2HostCheckTamperDigest(taskId), original);
+  env.open(env.request());
+  const requested = store.v2HostCheckTamperDigest(taskId);
+  assert.notEqual(requested, original);
+  store.workflowWrite((db) =>
+    db
+      .query("UPDATE v2_check_evidence SET data = '{}' WHERE task_id = ?")
+      .run(taskId),
+  );
+  assert.notEqual(store.v2HostCheckTamperDigest(taskId), requested);
+});
+
+for (const boundary of [
+  "reject",
+  "clear",
+  "blocking settle",
+  "scope grant",
+] as const) {
+  test(`v2 host carry-over excludes approvals before a later ${boundary}`, () => {
+    using env = fixture();
+    const { store, state, taskId } = env;
+    const approval = env.request();
+    env.open(approval);
+    env.answer(approval);
+    store.transitionV2Task(taskId, state().revision, {
+      stage: "check",
+      reason: "fixture-revision",
+      candidateCommit: revised,
+    });
+    const revision = env.request(revised);
+    const source = store.v2HostCheckCarryOverSource(state(), revision.binding)!;
+    assert.ok(source);
+    if (boundary === "reject") {
+      env.open(revision);
+      env.answer(revision, "operator-ui", false, "reject");
+      store.transitionV2Task(taskId, state().revision, {
+        stage: "check",
+        reason: "fixture-revision",
+      });
+    } else if (boundary === "scope grant") {
+      store.workflowWrite((db, audit) =>
+        db
+          .query(
+            `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+         VALUES (?, ?, 'task.scope-granted', 'task', ?, '{}')`,
+          )
+          .run(crypto.randomUUID(), audit.at, taskId),
+      );
+    } else {
+      const event = (
+        {
+          clear: "host-check.v2-cleared",
+          "blocking settle": "host-check.v2-settled",
+        } as const
+      )[boundary];
+      store.workflowWrite((_db, audit) =>
+        audit.append(event, "task", taskId, {
+          approvalId: "another-batch-approval",
+          status: "interrupted",
+        }),
+      );
+    }
+    assert.equal(
+      store.v2HostCheckCarryOverSource(state(), revision.binding),
+      undefined,
+    );
+    env.open(revision);
+    env.answer(revision);
+    assert.equal(
+      store.v2HostCheckCarryOverSource(state(), revision.binding)?.candidate,
+      revised,
+    );
+  });
+}
+
+test("v2 host authorization checks the decision binding against the stored request", () => {
+  using env = fixture();
+  const { store, state, taskId } = env;
+  const approval = env.request();
+  env.open(approval);
+  store.workflowWrite((db, audit) => {
+    audit.append("host-check.v2-decided", "task", taskId, {
+      decision: "approve",
+      origin: "operator-ui",
+      answerer: { kind: "human" },
+      acknowledgeExposure: true,
+      journalAttempt: state().journalAttempt,
+      requestRevision: state().revision,
+      requestDigest: contentDigest(approval),
+      ...approval.binding,
+      head: revised,
+    });
+    transitionV2Task(db, audit, taskId, state().revision, {
+      stage: "check",
+      holdReason: null,
+      reason: "fixture-approval",
+    });
+  });
+  const { binding, pin } = approval;
+  assert.equal(store.v2HostCheckCarryOverSource(state(), binding), undefined);
+  assert.equal(
+    store.v2HostCheckAuthorization(state(), binding, pin),
     undefined,
   );
 });

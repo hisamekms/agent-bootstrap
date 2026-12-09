@@ -160,7 +160,7 @@ export type TaskSummary = NonNullable<
 export type TaskDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorTask>>
 > & {
-  hostCheckRequest?: ReturnType<typeof hostCheckRequestDisplay>;
+  hostCheckRequest?: Awaited<ReturnType<typeof hostCheckRequestDisplay>>;
 };
 export type VerificationRound = TaskDetail["verificationRounds"][number];
 export type TaskTimelineAttempt = TaskDetail["timeline"]["attempts"][number];
@@ -534,7 +534,7 @@ export interface Methods extends GoalPublishMethods {
       revision: number;
       decision: "approve" | "reject";
       approvalDigest: string;
-      acknowledgeExposure: true;
+      acknowledgeExposure: boolean;
     };
     result: ReturnType<OrchestratorStore["answerV2HostCheck"]>;
   };
@@ -1772,6 +1772,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
             typeof value.attention === "string")) &&
         (!Object.hasOwn(value, "hostCheckCarryOvers") ||
           validHostCheckCarryOverEvents(value.hostCheckCarryOvers)) &&
+        (!Object.hasOwn(value, "hostCheckRequest") ||
+          validTaskHostCheckRequest(value.hostCheckRequest)) &&
         (value.scopeGrants === undefined
           ? value.scopeGrantsOmitted === undefined
           : Array.isArray(value.scopeGrants) &&
@@ -2298,7 +2300,10 @@ function isHostCheckCarryOver(value: unknown) {
   )
     return false;
   if (!Object.hasOwn(value, "since")) return true;
-  const since = value.since;
+  return validHostCheckCarryOverSince(value.since);
+}
+
+function validHostCheckCarryOverSince(since: unknown) {
   return (
     record(since) &&
     keys(since, [
@@ -2320,6 +2325,27 @@ function isHostCheckCarryOver(value: unknown) {
       typeof since.environmentChanged === "boolean") &&
     (!Object.hasOwn(since, "protectedPathsChanged") ||
       typeof since.protectedPathsChanged === "boolean")
+  );
+}
+
+function validTaskHostCheckRequest(value: unknown) {
+  return (
+    record(value) &&
+    (!Object.hasOwn(value, "previousPinUnavailable") ||
+      value.previousPinUnavailable === true) &&
+    (!Object.hasOwn(value, "carryOverDiff") ||
+      (record(value.carryOverDiff) &&
+        keys(value.carryOverDiff, ["changedPaths", "truncated"]) &&
+        validCarryOverPaths(value.carryOverDiff))) &&
+    Array.isArray(value.checks) &&
+    value.checks.every(
+      (check: unknown) =>
+        record(check) &&
+        (!Object.hasOwn(check, "carryOver") ||
+          (record(check.carryOver) &&
+            keys(check.carryOver, ["since"]) &&
+            validHostCheckCarryOverSince(check.carryOver.since))),
+    )
   );
 }
 
