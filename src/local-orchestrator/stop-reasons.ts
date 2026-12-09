@@ -135,6 +135,7 @@ const fixedStops = {
   "merged-unbound": "human-only",
   "missing-goal-note": "human-only",
   "no-gates": "human-only",
+  "gates-skipped": "human-only",
   "planner-input-too-large": "human-only",
   "pr-closed": "human-only",
   "publish-close-unconfirmed": "human-only",

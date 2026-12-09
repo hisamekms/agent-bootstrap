@@ -62,6 +62,7 @@ import {
   CheckRunner,
   CheckSkipEvidenceError,
   CheckSlots,
+  CheckStartCancelled,
   type CheckRunStart,
 } from "./check-runner.ts";
 import {
@@ -159,7 +160,6 @@ type PacingResolution = PacingInput & {
 
 const NO_VERIFICATION = contentDigest(null);
 
-class CheckStartCancelled extends Error {}
 class CheckRecoveryExhausted extends Error {}
 
 type StageFailure = {
@@ -2333,6 +2333,7 @@ export class Conductor {
         commit: head,
         point: "before-ai-review",
         changes,
+        bindingDigest: contentDigest(binding),
         scan,
         serial: true,
         recorder: {
@@ -2389,7 +2390,7 @@ export class Conductor {
                 !!db
                   .query(
                     `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = ?
-            AND point = ? AND commit_oid = ? LIMIT 1`,
+            AND point = ? AND commit_oid = ? AND status <> 'skipped' LIMIT 1`,
                   )
                   .get(task.id, run.name, run.point, head);
               const id = beginCheckRun(db, audit, {
@@ -2417,9 +2418,9 @@ export class Conductor {
             return runId;
           },
           finish: (id, status, result) => {
-            store.workflowWrite((db, audit) => {
+            const finished = store.workflowWrite((db, audit) => {
               if (!finishCheckRun(db, audit, { runId: id, status, result }))
-                return;
+                return false;
               if (flakyRecovery?.id === id) {
                 const durationMs = Math.floor(
                   this.#durationNow() - flakyRecovery.startedAt,
@@ -2428,8 +2429,11 @@ export class Conductor {
                   recordV2RecoveryDuration(db, audit, state, durationMs);
                 flakyRecovery = undefined;
               }
+              return true;
             });
+            if (!finished && status === "skipped") return false;
             activeRunId = undefined;
+            return finished;
           },
         },
       });
@@ -2562,7 +2566,8 @@ export class Conductor {
         return (
           store.v2ReviewRulesVersion(state.goalId) === reviewRuleVersion &&
           pinnedCheckConfiguration(checkConfiguration!, base, head)
-            .configVersion === config.configVersion
+            .configVersion === config.configVersion &&
+          hostPlan.skipsCurrent()
         );
       } catch {
         // The next Check pass handles an invalid or unreadable configuration.
@@ -2643,9 +2648,16 @@ export class Conductor {
       ),
       ...hostPlan.skipped,
     ].map(({ name }) => name);
-    if (skippedGates.length && !bindingCurrent()) return;
-    if (result.status !== "pass" && !hostGates.length && !skippedGates.length) {
-      this.#advance(task, state, actorFailed("no-gates"));
+    if (!bindingCurrent()) {
+      if (current()) this.#advance(task, state, { type: "check-approved" });
+      return;
+    }
+    if (!lastGate.length && !hostGates.length) {
+      this.#advance(
+        task,
+        state,
+        actorFailed(skippedGates.length ? "gates-skipped" : "no-gates"),
+      );
       return;
     }
     this.#advance(

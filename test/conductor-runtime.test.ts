@@ -1,4 +1,5 @@
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
+import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { taskHostCheckAction } from "../src/local-orchestrator/operator-api.ts";
 import {
   emptyHostCheckOutcome,
@@ -1345,6 +1346,7 @@ function checkRepository(
   change:
     | "none"
     | "definition"
+    | "remove-gate"
     | "input"
     | "invalid"
     | "invalid-base"
@@ -1391,6 +1393,7 @@ function checkRepository(
   const base = commit();
   if (change === "definition")
     declaration({ ...vmGate, argv: ["changed-check"] });
+  if (change === "remove-gate") declaration({ ...vmGate, mode: "advisory" });
   if (change === "input") write("grading/launch.sh", "echo changed");
   if (change === "invalid") declaration({ ...vmGate, inputs: [] });
   if (change === "large-patch")
@@ -1948,6 +1951,48 @@ test("an invalid candidate Check declaration is audited and fed back to the Work
   );
   assert.ok(f.calls.includes("revise"));
 });
+
+for (const layer of ["base", "candidate"] as const)
+  test(`v2 surfaces a missing trigger-free VM gate on the pinned ${layer}`, async () => {
+    using repo = checkRepository(layer === "base" ? "none" : "remove-gate");
+    const checks = parseChecksConfig(
+      {
+        definitions: [{ ...vmGate, name: "conditional", triggers: ["src/"] }],
+      },
+      "local",
+    );
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks }),
+      },
+      async runCheck() {
+        assert.fail("Invalid configuration started a Check");
+      },
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    const hint =
+      /At least one verification VM gate at each point must omit triggers/;
+    if (layer === "base") {
+      assert.equal(f.stage().holdReason, "check-config-invalid");
+      const problem = f.store
+        .listEvents({ subjectId: f.taskId, limit: 20 })
+        .find(({ kind }) => kind === "task.check-config-invalid");
+      assert.match(JSON.stringify(problem), hint);
+    } else {
+      assert.equal(f.stage().stage, "check");
+      await conductor.tick();
+      assert.equal(f.stage().stage, "implement");
+      await conductor.tick();
+      assert.match(f.feedback[0]!, hint);
+    }
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(recordedChecks(f), []);
+  });
 
 for (const stage of ["human-review", "merge-queue"] as const)
   test(`restarting Check from ${stage} restores the pin for invalid candidate feedback`, async () => {
@@ -5061,6 +5106,7 @@ function hostGateFixture(
   return {
     ...f,
     order,
+    checks,
     configFile,
     execution,
     async answer(
@@ -5385,8 +5431,13 @@ for (const advisory of [false, true]) {
   });
 }
 
-for (const scenario of ["vm-advisory", "vm-gate", "host-gate"] as const) {
-  test(`v2 advances to AI review with a non-matching ${scenario} trigger`, async () => {
+for (const scenario of [
+  "vm-advisory",
+  "vm-gate",
+  "host-gate",
+  "host-only",
+] as const) {
+  test(`v2 requires an executed gate with a non-matching ${scenario} trigger`, async () => {
     using repo = checkRepository();
     const triggeredVm = {
       ...vmGate,
@@ -5396,20 +5447,22 @@ for (const scenario of ["vm-advisory", "vm-gate", "host-gate"] as const) {
     };
     using f = hostGateFixture(repo, {
       vmDefinitions:
-        scenario === "host-gate"
+        scenario === "host-only"
           ? []
-          : scenario === "vm-advisory"
-            ? [triggeredVm, vmGate]
-            : [triggeredVm],
-      advisory: scenario !== "host-gate",
+          : scenario === "host-gate"
+            ? [vmGate]
+            : [triggeredVm, vmGate],
+      advisory: scenario === "vm-advisory" || scenario === "vm-gate",
       triggers: ["native/"],
     });
     const conductor = await implement(f);
     await conductor.tick();
-    assert.equal(f.stage().stage, "ai-review");
-    assert.deepEqual(f.order, scenario === "vm-advisory" ? ["vm"] : []);
-    const location = scenario === "host-gate" ? "host" : "verification-vm";
-    const name = scenario === "host-gate" ? nativeGate.name : triggeredVm.name;
+    const hostOnly = scenario === "host-only";
+    assert.equal(f.stage().stage, hostOnly ? "check" : "ai-review");
+    assert.equal(f.stage().holdReason, hostOnly ? "gates-skipped" : null);
+    assert.deepEqual(f.order, hostOnly ? [] : ["vm"]);
+    const location = scenario.startsWith("host-") ? "host" : "verification-vm";
+    const name = location === "host" ? nativeGate.name : triggeredVm.name;
     assert.partialDeepStrictEqual(
       recordedChecks(f).find((run) => run.name === name),
       {
@@ -5419,20 +5472,61 @@ for (const scenario of ["vm-advisory", "vm-gate", "host-gate"] as const) {
       },
     );
     const events = f.store.listEvents({ subjectId: f.taskId, limit: 40 });
+    const finish = events.find(
+      ({ kind, data }) =>
+        kind === "check.run-finished" &&
+        (data as { name?: string }).name === name,
+    );
+    assert.partialDeepStrictEqual(finish?.data, {
+      status: "skipped",
+      code: "no-trigger",
+    });
+    assert.ok(!Object.hasOwn(finish?.data as object, "changedPaths"));
     const passed = events.find(({ kind }) => kind === "task.checks-passed");
-    assert.ok(passed);
-    if (scenario === "vm-advisory")
-      assert.ok(!Object.hasOwn(passed.data as object, "skippedGates"));
-    else {
-      assert.partialDeepStrictEqual(passed.data, {
-        gates: [],
-        skippedGates: [name],
-      });
-      const state = f.stage();
-      assert.deepEqual(
-        f.store.workflowRead((db) => v2TaskPullRequestCheck(db, state)),
-        { status: "passed", result: `- ${name}: skipped (no-trigger)` },
+    if (hostOnly) {
+      assert.equal(passed, undefined);
+    } else {
+      assert.ok(passed);
+      const { base, head, checkDefinitionVersion, reviewRuleVersion } =
+        passed.data as {
+          base: string;
+          head: string;
+          checkDefinitionVersion: string;
+          reviewRuleVersion: string;
+        };
+      const skipBinding = f.store.workflowRead(
+        (db) =>
+          db
+            .query<{ digest: string }>(
+              `SELECT json_extract(result_json, '$.bindingDigest') AS digest
+          FROM check_runs WHERE task_id = ? AND check_name = ? AND status = 'skipped'`,
+            )
+            .get(f.taskId, name)?.digest,
       );
+      assert.equal(
+        skipBinding,
+        contentDigest({
+          base,
+          head,
+          checkDefinitionVersion,
+          reviewRuleVersion,
+        }),
+      );
+      if (scenario === "vm-advisory") {
+        assert.ok(!Object.hasOwn(passed.data as object, "skippedGates"));
+      } else {
+        assert.partialDeepStrictEqual(passed.data, {
+          gates: [vmGate.name],
+          skippedGates: [name],
+        });
+        assert.deepEqual(
+          f.store.workflowRead((db) => v2TaskPullRequestCheck(db, f.stage())),
+          {
+            status: "passed",
+            result: `- ${vmGate.name}: passed\n- ${name}: skipped (no-trigger)`,
+          },
+        );
+      }
     }
     assert.equal(
       events.filter(({ kind }) => kind === "check.vm-authorized").length,
@@ -5440,6 +5534,80 @@ for (const scenario of ["vm-advisory", "vm-gate", "host-gate"] as const) {
     );
   });
 }
+
+test("v2 rechecks a stale skip binding and treats the first execution as a first run", async () => {
+  using repo = checkRepository();
+  const triggeredVm = { ...vmGate, name: "triggered-vm", triggers: ["src/"] };
+  using f = hostGateFixture(repo, {
+    vmDefinitions: [triggeredVm, vmGate],
+    advisory: true,
+    runVm() {
+      if (f.order.length === 1)
+        f.checks.definitions.find(
+          ({ name }) => name === triggeredVm.name,
+        )!.triggers = ["docs/"];
+    },
+  });
+  const conductor = await implement(f);
+  const firstRevision = f.stage().revision;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().holdReason, null);
+  assert.equal(f.stage().revision, firstRevision + 1);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(
+    recordedChecks(f)
+      .filter(({ name }) => name === triggeredVm.name)
+      .map(({ status, rerun }) => [status, rerun]),
+    [
+      ["skipped", 0],
+      ["passed", 0],
+    ],
+  );
+});
+
+test("v2 rechecks a skipped host gate when its declaration changes during the VM gate", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, { triggers: ["native/"] });
+  const readDeclarations = f.execution.readDeclarations;
+  f.execution.readDeclarations = () =>
+    readDeclarations().map((declaration) =>
+      f.order.length ? { ...declaration, triggers: ["docs/"] } : declaration,
+    );
+  const conductor = await implement(f);
+  const firstRevision = f.stage().revision;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().holdReason, null);
+  assert.equal(f.stage().revision, firstRevision + 1);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "host-check-required");
+  await f.answer();
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(f.order, ["vm", "vm", "native"]);
+});
+
+test("v2 keeps triggered host and VM gates eligible when the diff is unavailable", async () => {
+  using repo = checkRepository();
+  const triggeredVm = { ...vmGate, name: "triggered-vm", triggers: ["src/"] };
+  using f = hostGateFixture(repo, {
+    vmDefinitions: [triggeredVm, vmGate],
+    triggers: ["native/"],
+  });
+  f.execution.git.candidateChanges = async () => {
+    throw new Error("Fixture diff unavailable");
+  };
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "host-check-required");
+  assert.deepEqual(f.order, []);
+  await f.answer();
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(f.order, ["vm", "vm", "native"]);
+});
 
 test("v2 carries host approval across an Executor revision outside triggers", async () => {
   using repo = checkRepository();

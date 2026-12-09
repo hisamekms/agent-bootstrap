@@ -392,6 +392,25 @@ export function resolveChecks(
     definitions: [...definitions.values()],
   });
   const { v: _, ...checks } = resolved;
+  const vmGates = checks.definitions.filter(
+    ({ where, mode }) => where === "verification-vm" && mode === "gate",
+  );
+  const unconditionalPoints = new Set(
+    vmGates
+      .filter(({ triggers }) => triggers === undefined)
+      .flatMap(({ when }) => when),
+  );
+  if (
+    vmGates.some(
+      ({ triggers, when }) =>
+        triggers !== undefined &&
+        when.some((point) => !unconditionalPoints.has(point)),
+    )
+  )
+    throw new VerificationConfigError(
+      "checks.definitions",
+      "At least one verification VM gate at each point must omit triggers.",
+    );
   verificationField(
     "checks.definitions",
     "The merged Check configuration must fit in 64 KiB.",

@@ -21,7 +21,9 @@ import {
 } from "../src/local-orchestrator/check-inputs.ts";
 import {
   CheckRunner,
+  CheckSkipEvidenceError,
   CheckSlots,
+  CheckStartCancelled,
   planChecks,
   VerificationCheckError,
   type CheckRunStart,
@@ -491,6 +493,11 @@ test("Verification VM triggers use changed paths and run when the diff is unavai
   for (const [triggers, changes, expected] of [
     [["src/"], outsideTriggers, "skipped"],
     [["src/"], [{ path: "src/main.ts", newMode: "100644" }], "passed"],
+    [
+      ["src/"],
+      [{ path: "GRADING/nested/Run-ci.sh", newMode: "100644" }],
+      "passed",
+    ],
     [undefined, outsideTriggers, "passed"],
     [["src/"], undefined, "passed"],
   ] as const) {
@@ -508,10 +515,19 @@ test("Verification VM triggers use changed paths and run when the diff is unavai
     ).run({
       taskId: "task",
       gitDir: repo.gitDir,
-      checks: localChecks({ ...check, ...(triggers && { triggers }) }),
+      checks: localChecks(
+        { ...check, name: "baseline" },
+        {
+          ...check,
+          inputs: ["grading/**/run-*.sh"],
+          ...(triggers && { triggers }),
+        },
+      ),
       commit,
       point: "before-ai-review",
       changes,
+      bindingDigest: "a".repeat(64),
+      serial: true,
       recorder: {
         start(run) {
           starts.push(run);
@@ -523,36 +539,104 @@ test("Verification VM triggers use changed paths and run when the diff is unavai
       },
     });
     assert.equal(result.status, "pass");
-    assert.equal(runs, expected === "passed" ? 1 : 0);
+    assert.equal(runs, expected === "passed" ? 2 : 1);
     if (expected === "skipped") {
-      assert.deepEqual(result.gateRuns, []);
+      assert.deepEqual(
+        result.gateRuns.map(({ name }) => name),
+        ["baseline"],
+      );
       assert.deepEqual(result.skippedRuns, [
         { name: "unit", mode: "gate", code: "no-trigger" },
       ]);
-      assert.partialDeepStrictEqual(starts, [
-        {
-          name: "unit",
-          mode: "gate",
-          location: "verification-vm",
-          skipped: true,
-          rerun: false,
-        },
-      ]);
-      const { digest } = starts[0]!;
-      assert.deepEqual(finishes, [
+      assert.partialDeepStrictEqual(starts.at(-1), {
+        name: "unit",
+        mode: "gate",
+        location: "verification-vm",
+        skipped: true,
+        rerun: false,
+      });
+      const { digest } = starts.at(-1)!;
+      assert.deepEqual(finishes.slice(1), [
         {
           id: "unit",
           status: "skipped",
           result: {
             code: "no-trigger",
             changedPaths: ["docs/example.md"],
+            bindingDigest: "a".repeat(64),
             gradingInputDigest: digest,
           },
         },
       ]);
     } else {
-      assert.equal(result.gateRuns[0]?.status, "passed");
+      assert.equal(
+        result.gateRuns.find(({ name }) => name === "unit")?.status,
+        "passed",
+      );
       assert.deepEqual(result.skippedRuns, []);
+    }
+  }
+});
+
+test("VM skip evidence is screened once before execution and requires a durable finish", async (t) => {
+  const repo = repository(t);
+  const commit = repo.commit();
+  const conditional = { ...check, mode: "advisory", triggers: ["src/"] };
+  for (const scenario of [
+    "success",
+    "scan-refused",
+    "finish-refused",
+  ] as const) {
+    const events: string[] = [];
+    const runner = new CheckRunner(
+      {
+        async run() {
+          events.push("run");
+          return exits();
+        },
+      },
+      new CheckSlots(1),
+    );
+    const result = runner.run({
+      taskId: "task",
+      gitDir: repo.gitDir,
+      checks: localChecks(
+        check,
+        { ...conditional, name: "first" },
+        { ...conditional, name: "second" },
+      ),
+      commit,
+      point: "before-ai-review",
+      serial: true,
+      changes: [{ path: "docs/example.md", newMode: "100644" }],
+      async scan(...sources) {
+        if (
+          sources.some((source) => String(source).includes("docs/example.md"))
+        ) {
+          events.push("scan");
+          if (scenario === "scan-refused") throw new Error("scan refused");
+        }
+      },
+      recorder: {
+        start(run) {
+          return run.name;
+        },
+        finish(id, status) {
+          if (status !== "skipped") return;
+          events.push(id);
+          return scenario !== "finish-refused";
+        },
+      },
+    });
+    if (scenario === "scan-refused") {
+      await assert.rejects(result, CheckSkipEvidenceError);
+      assert.deepEqual(events, ["scan"]);
+    } else if (scenario === "finish-refused") {
+      await assert.rejects(result, CheckStartCancelled);
+      assert.deepEqual(events, ["scan", "run", "first"]);
+    } else {
+      assert.equal((await result).skippedRuns.length, 2);
+      assert.deepEqual(events, ["scan", "run", "first", "second"]);
     }
   }
 });
@@ -960,6 +1044,8 @@ test("a credential match or incomplete scan hard-stops even an advisory Check", 
   ] as const;
   for (const [code, result] of cases) {
     const started: string[] = [];
+    const skipped: unknown[] = [];
+    const serial = code === "credential-leak";
     const runner = new CheckRunner(
       {
         async run({ command }) {
@@ -975,14 +1061,32 @@ test("a credential match or incomplete scan hard-stops even an advisory Check", 
       checks: localChecks(
         { ...check, argv: ["leak"], mode: "advisory", flaky: "retry-once" },
         { ...check, name: "gate", argv: ["gate"] },
-        { ...check, name: "z-queued", argv: ["queued"], mode: "advisory" },
+        {
+          ...check,
+          name: "z-queued",
+          argv: ["queued"],
+          mode: "advisory",
+          ...(serial && { triggers: ["src/"] }),
+        },
       ),
       commit,
       point: "before-ai-review",
+      changes: [{ path: "docs/example.md", newMode: "100644" }],
+      serial,
+      recorder: {
+        start: (run) => run.name,
+        finish(id, status, result) {
+          if (status === "skipped") skipped.push({ id, result });
+        },
+      },
     });
     assert.equal(batch.status, "fail");
     assert.equal(batch.hardStop, true);
     assert.deepEqual(started, ["gate", "leak"]);
+    assert.deepEqual(batch.skippedRuns, []);
+    assert.deepEqual(skipped, [
+      { id: "z-queued", result: { code: "hard-stop" } },
+    ]);
     assert.equal(batch.gateRuns[0]?.status, "passed");
     assert.deepEqual(
       batch.advisoryRuns.map(({ classification, status, rerun, result }) => [

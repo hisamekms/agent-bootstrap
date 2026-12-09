@@ -2745,7 +2745,8 @@ export class OrchestratorStore {
           current.definitionChanged
         ) {
           const checkVersion =
-            evidence?.configVersion === current.configVersion &&
+            evidence?.gates.length &&
+            evidence.configVersion === current.configVersion &&
             evidence.reviewRuleVersion === reviewRulesVersion
               ? state.checkDigest
               : null;

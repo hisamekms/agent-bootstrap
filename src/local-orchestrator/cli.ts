@@ -54,6 +54,7 @@ import {
   targetVerificationProfile,
 } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
+import { loadClaudeConfig } from "./claude-config.ts";
 import {
   checkWorkplaceText,
   configuredCredentialScanner,
@@ -603,7 +604,9 @@ async function execute(
       const config =
         command.kind === "verification-set" ? command.config : null;
       const preview = () => {
-        const layers = loadConfig(env, configDirectory);
+        const layers = loadConfig(env, configDirectory, undefined, {
+          allowProfileConflict: true,
+        });
         const { verification: localVerification, ...local } = layers.local;
         return {
           current: layers.config.verification ?? null,
@@ -1574,7 +1577,12 @@ export async function runCli(
     }
     if (db === undefined)
       await prepareTargetDirectory(bootstrapRoot, directory, env);
-    const { config, sources } = loadConfig(env, target?.configDirectory);
+    const layers = loadConfig(env, target?.configDirectory, undefined, {
+      allowProfileConflict:
+        command.kind === "verification-set" ||
+        command.kind === "verification-clear",
+    });
+    const { config, sources } = layers;
     const store: OrchestratorStore = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {
@@ -1594,6 +1602,7 @@ export async function runCli(
         env,
         undefined,
         target?.configDirectory,
+        loadClaudeConfig(env, target?.configDirectory, undefined, layers),
       );
       const dbScan =
         db && dirname(resolve(db)) !== directory

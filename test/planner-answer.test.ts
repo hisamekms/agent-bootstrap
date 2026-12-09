@@ -197,6 +197,40 @@ test("Planner accepts criterion tokens named by the ask and drops foreign tokens
   }
 });
 
+test("Planner rejects an unlisted context criterion with a custom ID in ask text", () => {
+  const structured = {
+    ...ask,
+    question: "Should we keep release-readiness?",
+    criterionIds: ["acceptance"],
+  };
+  const decision = envelope({ ...askText, ask: structured });
+  assert.deepEqual(
+    parsePlannerAnswer(decision, {
+      ...parseContext,
+      criterionIds: ["acceptance", "release-readiness"],
+    }),
+    {
+      ok: true,
+      answer: {
+        ...context,
+        ...askText,
+        ask: null,
+        askDropped: { field: "question", rule: "foreign-criterion" },
+      },
+    },
+  );
+  assert.deepEqual(
+    parsePlannerAnswer(decision, {
+      ...parseContext,
+      criterionIds: ["acceptance"],
+    }),
+    {
+      ok: true,
+      answer: { ...context, ...askText, ask: structured },
+    },
+  );
+});
+
 test("Planner reads an omitted recommendation as null", () => {
   const decision = { ...askText, ask: withoutRecommendation };
   assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {

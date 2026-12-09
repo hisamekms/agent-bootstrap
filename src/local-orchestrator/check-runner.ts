@@ -27,6 +27,7 @@ import {
   matchTriggers,
   type ChangedPath,
 } from "./host-checks.ts";
+import { humanReviewMatcher } from "./human-review-paths.ts";
 import { contentDigest } from "./model.ts";
 
 type Check = ResolvedChecks["definitions"][number];
@@ -176,8 +177,10 @@ interface CheckRunRecorder {
     id: string,
     status: CheckRun["status"] | "skipped",
     result: unknown,
-  ): void;
+  ): boolean | void;
 }
+
+export class CheckStartCancelled extends Error {}
 
 type Outcome =
   | { classification: "check"; status: "passed"; code: "passed" }
@@ -361,6 +364,7 @@ export class CheckRunner {
     commit,
     point,
     changes,
+    bindingDigest,
     recorder,
     scan = builtInCredentialScanner,
     serial = false,
@@ -371,6 +375,7 @@ export class CheckRunner {
     commit: string;
     point: CheckWhen;
     changes?: readonly ChangedPath[] | undefined;
+    bindingDigest?: string;
     recorder?: CheckRunRecorder;
     scan?: CredentialScanner;
     serial?: boolean;
@@ -405,6 +410,36 @@ export class CheckRunner {
         ),
       })),
     );
+    const changedPaths = changes?.map(({ path }) => path);
+    const noTrigger = new Set(
+      changes && changedPaths
+        ? verification.filter(
+            ({ triggers, inputs }) =>
+              triggers !== undefined &&
+              !matchTriggers(triggers, changes).required &&
+              !humanReviewMatcher(inputs)(changedPaths).length,
+          )
+        : [],
+    );
+    const skipEvidence = {
+      changedPaths: noTrigger.size
+        ? boundedChangedPaths(changedPaths ?? [])
+        : [],
+      ...(bindingDigest !== undefined && { bindingDigest }),
+    };
+    if (recorder && skipEvidence.changedPaths.length) {
+      try {
+        const evidence = JSON.stringify(skipEvidence);
+        await builtInCredentialScanner(evidence);
+        if (scan !== builtInCredentialScanner) await scan(evidence);
+      } catch (error) {
+        throw new CheckSkipEvidenceError(error);
+      }
+    }
+    const finishSkipped = (id: string, result: unknown) => {
+      if (recorder?.finish(id, "skipped", result) === false)
+        throw new CheckStartCancelled();
+    };
     let hardStop = false;
     let failedGate = false;
     const skippedRuns: CheckBatchResult["skippedRuns"][number][] = [];
@@ -415,34 +450,15 @@ export class CheckRunner {
       [CheckRun, ...CheckRun[]] | undefined
     > => {
       const { name, mode } = check.pin;
-      const skip =
-        serial && failedGate && mode === "advisory"
-          ? { code: "gate-not-passed" as const }
-          : changes !== undefined &&
-              check.triggers !== undefined &&
-              !matchTriggers(check.triggers, changes).required
-            ? {
-                code: "no-trigger" as const,
-                changedPaths: boundedChangedPaths(
-                  changes.map(({ path }) => path),
-                ),
-              }
+      const code = hardStop
+        ? "hard-stop"
+        : serial && failedGate && mode === "advisory"
+          ? "gate-not-passed"
+          : noTrigger.has(check)
+            ? "no-trigger"
             : undefined;
-      if (skip) {
-        const result = {
-          ...skip,
-          gradingInputDigest: inputDigest,
-        };
+      if (code) {
         if (recorder) {
-          if (result.changedPaths?.length) {
-            try {
-              const evidence = JSON.stringify(result);
-              await builtInCredentialScanner(evidence);
-              if (scan !== builtInCredentialScanner) await scan(evidence);
-            } catch (error) {
-              throw new CheckSkipEvidenceError(error);
-            }
-          }
           const id = recorder.start({
             ...check.pin,
             digest: inputDigest,
@@ -450,9 +466,13 @@ export class CheckRunner {
             rerun: false,
             skipped: true,
           });
-          recorder.finish(id, "skipped", result);
+          finishSkipped(id, {
+            code,
+            ...(code !== "hard-stop" && { gradingInputDigest: inputDigest }),
+            ...(code === "no-trigger" && skipEvidence),
+          });
         }
-        skippedRuns.push({ name, mode, code: skip.code });
+        if (code !== "hard-stop") skippedRuns.push({ name, mode, code });
         return;
       }
       const run = (retryOf?: CheckRun) =>
@@ -473,7 +493,7 @@ export class CheckRunner {
             hardStop ? { ...pin, skipped: true } : pin,
           );
           if (hardStop) {
-            if (id) recorder!.finish(id, "skipped", { code: "hard-stop" });
+            if (id) finishSkipped(id, { code: "hard-stop" });
             return;
           }
           const attempt = await this.#attempt(
@@ -524,18 +544,16 @@ export class CheckRunner {
     for (const { inputs: _, hostCheck: __, ...pin } of hosts) {
       const id = recorder?.start({ ...pin, rerun: false, skipped: true });
       if (id)
-        recorder!.finish(id, "skipped", {
-          code:
-            pin.mode === "advisory"
+        finishSkipped(id, {
+          code: hardStop
+            ? "hard-stop"
+            : pin.mode === "advisory"
               ? "host-check-advisory"
-              : hardStop
-                ? "hard-stop"
-                : "host-check-required",
+              : "host-check-required",
         });
     }
-    // Follow legacy verification: allow and record inapplicable gates. The
-    // operator owns private triggers, the host diffs pinned commits, and the
-    // matcher forces runs for baseline/toolchain files, symlinks and mode changes.
+    // Resolved configs require a trigger-free VM gate at each point with a
+    // triggered VM gate. The Conductor also requires an executed gate to pass.
     const status =
       hardStop || failedGate
         ? "fail"

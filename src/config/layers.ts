@@ -1664,6 +1664,11 @@ export function validateLocalHostChecks(
   );
 }
 
+interface ConfigLoadOptions {
+  /** Read the current layers so the Verification CLI can repair a conflict. */
+  allowProfileConflict?: boolean;
+}
+
 export function mergeConfig(
   user: Config,
   approved: Config | undefined,
@@ -1671,6 +1676,7 @@ export function mergeConfig(
   env = process.env,
   directory?: string,
   harnesses = localActorHarnesses,
+  options: ConfigLoadOptions = {},
 ) {
   const config: Omit<Config, "checks"> = { version: 1 };
   const sources: Record<string, Layer | Layer[]> = Object.create(null);
@@ -2038,16 +2044,25 @@ export function mergeConfig(
   );
   const checksProfile = local.checks?.profile ?? approved?.checks?.profile;
   const verificationProfile = config.verification?.profile;
+  const verificationSource = sources.verification;
   if (
+    !options.allowProfileConflict &&
+    typeof verificationSource === "string" &&
     verificationProfile &&
     checksProfile &&
     verificationProfile !== checksProfile
-  )
+  ) {
+    const checksSource = local.checks?.profile ? "local" : "approved";
+    const verificationFile = layerFile(verificationSource, env, directory);
+    const checksFile = layerFile(checksSource, env, directory);
+    const fixVerification =
+      verificationSource === "local" && checksSource !== "local";
     invalid(
-      "checks.profile",
-      "verification.profile and checks.profile name different profiles. Use one profile for both, or remove one of them.",
-      layerFile(local.checks?.profile ? "local" : "approved", env, directory),
+      fixVerification ? "verification.profile" : "checks.profile",
+      `verification.profile (in ${verificationFile.path}) and checks.profile (in ${checksFile.path}) name different profiles. Use one profile for both, or remove one of them.`,
+      fixVerification ? verificationFile : checksFile,
     );
+  }
   let checks: ResolvedChecks | null;
   try {
     checks = resolveChecks(
@@ -2257,6 +2272,7 @@ export function loadConfig(
   env = process.env,
   directory?: string,
   harnesses = localActorHarnesses,
+  options: ConfigLoadOptions = {},
 ) {
   const user = readLayer("user", undefined, env);
   const local = directory
@@ -2270,6 +2286,7 @@ export function loadConfig(
     env,
     directory,
     harnesses,
+    options,
   );
   if (directory && Object.keys(merged.config.mounts ?? {}).length) {
     const conciergeSecret = hasConciergeSecret(merged.config);

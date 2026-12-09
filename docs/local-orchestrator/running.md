@@ -2766,8 +2766,9 @@ detail.
 
 The target uses one Bun toolchain profile for Executor and Verification.
 The toolchain comes from `verification.profile`, or from `checks.profile`
-when no Verification profile is set. Configuration and `verification set`
-reject differing values when both profiles are set. Use `bun-glibc` for native glibc
+when no Verification profile is set. The host configuration requires the
+profiles to match when both are set. A project's Check declaration is checked
+when loaded as the approved layer. Use `bun-glibc` for native glibc
 dependencies. An unset or non-Bun profile defaults the Bun toolchain to `bun`.
 When a Goal omits `scope.profiles`, the list starts with the target's Bun
 toolchain profile, followed by `base`, `db`, and `browser`. v2 Planner Tasks
@@ -2880,10 +2881,17 @@ candidate. The host reads Check definitions from the Task's base declaration
 and private `local.json`. Projects without configured Checks use legacy
 verification. A project with configured Checks and no gate at this point
 holds at `no-gates`.
-Verification-VM Checks match `triggers` against the candidate diff from the
-pinned base and record a non-match as `skipped` with `no-trigger`. Gates run
-before advisories, which are skipped if a VM gate still fails after any retry,
-and a gate skipped by triggers still counts as configured.
+Each point with a triggered Verification-VM gate must also have a
+trigger-free Verification-VM gate. Verification-VM Checks match `triggers`
+against the candidate diff from the pinned base. A VM Check runs if any of its
+grading inputs changed. A VM Check outside its triggers and grading inputs is
+recorded as `skipped` with `no-trigger`. If the diff is unavailable, triggers
+skip no Checks. Host gates still require pinned inputs and approval. Gates
+run before advisories, which are skipped if a VM gate still fails after any
+retry.
+A Task passes Check only after at least one gate ran and all executed gates
+passed. If the only gates are host gates and triggers skip all of them,
+the Task holds at `gates-skipped`.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show

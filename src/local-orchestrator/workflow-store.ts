@@ -914,6 +914,12 @@ export function finishCheckRun(
   audit.append("check.run-finished", "task", taskId, {
     ...checkRunEvidence(run),
     status,
+    ...(status === "skipped" &&
+      result !== null &&
+      typeof result === "object" &&
+      Object.hasOwn(result, "code") &&
+      "code" in result &&
+      typeof result.code === "string" && { code: result.code }),
   });
   return true;
 }
@@ -1529,7 +1535,7 @@ export function v2TaskPullRequestCheck(
   state: V2Task,
 ): TaskPullRequestCheck | null {
   const evidence = v2CheckGateEvidence(db, state);
-  if (evidence && (evidence.gates.length || evidence.skippedGates?.length))
+  if (evidence?.gates.length)
     return {
       status: "passed",
       result: [

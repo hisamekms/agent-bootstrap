@@ -321,6 +321,48 @@ test("Check layers merge by name, preserve source, and use the effective Verific
   );
 });
 
+test("triggered VM gates need an unconditional VM gate at every point after merging", () => {
+  const triggered = {
+    ...check,
+    name: "triggered",
+    when: ["before-ai-review", "before-pr"],
+    triggers: ["src/"],
+  };
+  const fallback = { ...check, name: "fallback", when: ["before-pr"] };
+  const approved = parseChecksConfig(
+    { definitions: [check, fallback] },
+    "approved",
+  );
+  const local = (...definitions: object[]) =>
+    parseChecksConfig({ definitions: [triggered, ...definitions] }, "local");
+  assert.ok(resolveChecks(approved, local()));
+  for (const definition of [
+    host,
+    { ...fallback, mode: "advisory" },
+    { ...fallback, triggers: ["other/"] },
+  ]) {
+    assert.throws(
+      () =>
+        resolveChecks(approved, local({ ...definition, name: "fallback" }), [
+          { name: host.hostCheck },
+        ]),
+      {
+        key: "checks.definitions",
+        hint: "At least one verification VM gate at each point must omit triggers.",
+      },
+    );
+  }
+  assert.ok(
+    resolveChecks(
+      undefined,
+      parseChecksConfig(
+        { definitions: [{ ...triggered, mode: "advisory" }] },
+        "local",
+      ),
+    ),
+  );
+});
+
 test("the Check digest is independent of set and definition order and covers every field", () => {
   const main = {
     ...check,
@@ -328,7 +370,7 @@ test("the Check digest is independent of set and definition order and covers eve
     needs: ["browser", "db"],
     triggers: ["b/", "a/"],
   };
-  const other = { ...check, name: "other" };
+  const other = { ...check, name: "other", when: main.when };
   function resolve(
     overrides: object = {},
     profile = "bun",

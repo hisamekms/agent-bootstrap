@@ -2019,9 +2019,9 @@ test("Checks supply the target profile when Verification is absent", () => {
     "bun-glibc",
   );
   const verification = { profile: "bun", argv: ["bun", "verify"] } as const;
-  for (const [local, profile, file] of [
-    [checks, "bun", "local.json"],
-    [base, "bun-glibc", "approved.json"],
+  for (const [local, profile, checksFile, repairKey] of [
+    [checks, "bun", "local.json", "checks.profile"],
+    [base, "bun-glibc", "approved.json", "verification.profile"],
   ] as const) {
     assert.throws(
       () =>
@@ -2032,13 +2032,14 @@ test("Checks supply the target profile when Verification is absent", () => {
             { ...local, verification: { ...verification, profile } },
             "local",
           ),
+          undefined,
+          "/fixture/project",
         ),
       (error: unknown) => {
         assert.ok(error instanceof ConfigError);
-        assert.ok(error.message.includes(file), error.message);
-        assert.match(
+        assert.equal(
           error.message,
-          /checks\.profile\. verification\.profile and checks\.profile name different profiles\. Use one profile for both, or remove one of them\./,
+          `Invalid local configuration (/fixture/project/local.json): ${repairKey}. verification.profile (in /fixture/project/local.json) and checks.profile (in /fixture/project/${checksFile}) name different profiles. Use one profile for both, or remove one of them.`,
         );
         return true;
       },
@@ -2051,6 +2052,25 @@ test("Checks supply the target profile when Verification is absent", () => {
   const both = mergeConfig(base, approvedChecks, equal);
   assert.equal(targetVerificationProfile(both.config), "bun-glibc");
   assert.equal(resolvedChecks(both)?.profile, "bun-glibc");
+  assert.throws(
+    () =>
+      mergeConfig(base, approvedChecks, {
+        ...checks,
+        checks: parseConfig(
+          {
+            ...checks,
+            checks: {
+              ...checks.checks,
+              definitions: [
+                { ...checks.checks!.definitions[0], triggers: ["src/"] },
+              ],
+            },
+          },
+          "local",
+        ).checks!,
+      }),
+    /local configuration .*checks\.definitions\. At least one verification VM gate at each point must omit triggers/,
+  );
 });
 
 test("loaded Checks come from approved main and local settings, with their sources", async (t) => {

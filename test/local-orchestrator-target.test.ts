@@ -340,7 +340,7 @@ test("external snapshots pin local main and limit Planner context to the target'
     assert.equal(existsSync(join(target, ".local")), false);
   }));
 
-test("verification set refuses a conflicting Checks profile before confirmation", () =>
+test("verification set and clear can repair a profile conflict and refuse a conflicting result", () =>
   fixture(async (root) => {
     const bootstrap = await repo(join(root, "bootstrap"));
     const target = await repo(join(root, "target"));
@@ -348,7 +348,7 @@ test("verification set refuses a conflicting Checks profile before confirmation"
     addProject(target, undefined, env);
     const { configDirectory } = await resolveTarget(target, bootstrap, env);
     const path = join(configDirectory, "local.json");
-    const local = JSON.stringify({
+    const settings = {
       version: 1,
       checks: {
         profile: "bun",
@@ -363,28 +363,47 @@ test("verification set refuses a conflicting Checks profile before confirmation"
           },
         ],
       },
+    };
+    const local = JSON.stringify({
+      ...settings,
+      verification: { profile: "base", argv: ["old-check"] },
     });
     await writeFile(path, local, { mode: 0o600 });
-    const result = await cli(
-      bootstrap,
-      [
-        "--target",
-        target,
-        "verification",
-        "set",
-        "--profile",
-        "base",
-        "--",
-        "true",
-      ],
-      () => assert.fail("Asked for confirmation before checking the profile"),
+    const command = ["--target", target, "verification"];
+    const set = (profile: string) => [
+      ...command,
+      "set",
+      "--profile",
+      profile,
+      "--",
+      "true",
+    ];
+    const result = await cli(bootstrap, set("base"), () =>
+      assert.fail("Asked for confirmation before checking the profile"),
     );
     assert.equal(result.code, 1);
     assert.match(
       result.stderr,
-      /verification\.profile and checks\.profile name different profiles/,
+      /verification\.profile \(in .*local\.json\) and checks\.profile \(in .*local\.json\) name different profiles/,
     );
     assert.equal(await readFile(path, "utf8"), local);
+    const accept = (prompt: string) => /^Type "([^"]+)"/.exec(prompt)![1]!;
+    const repaired = await cli(bootstrap, set("bun"), accept);
+    assert.equal(repaired.code, 0, repaired.stderr);
+    const { verification, ...repairedSettings } = JSON.parse(
+      await readFile(path, "utf8"),
+    );
+    assert.deepEqual(verification, {
+      profile: "bun",
+      argv: ["true"],
+    });
+    await writeFile(path, local);
+    const cleared = await cli(bootstrap, [...command, "clear"], accept);
+    assert.equal(cleared.code, 0, cleared.stderr);
+    assert.deepEqual(
+      JSON.parse(await readFile(path, "utf8")),
+      repairedSettings,
+    );
   }));
 
 test("verification CLI scopes audited config to each target and requires a typed terminal answer", () =>

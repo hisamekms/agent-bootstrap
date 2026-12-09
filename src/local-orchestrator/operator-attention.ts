@@ -337,6 +337,24 @@ const guides = new Map<string, FailureGuide>([
     }),
   ],
   [
+    "no-gates",
+    guide({
+      label: "ゲートが未設定",
+      fix: "investigate",
+      summary: "この段階にゲートが設定されていない",
+      why: "この段階で実行するゲートを Check の設定に追加してください。",
+    }),
+  ],
+  [
+    "gates-skipped",
+    guide({
+      label: "すべてのゲートを省略",
+      fix: "investigate",
+      summary: "実行されたゲートがない",
+      why: "変更に該当するトリガーがなく、ホストのゲートがすべて省略されました。Check の設定を確認してください。",
+    }),
+  ],
+  [
     "invalid-commit-subject",
     guide({
       label: "コミット件名が規約に従っていません",

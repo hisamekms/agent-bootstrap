@@ -151,7 +151,10 @@ export function plannerStructuredAskMismatch(
     return { field: "criterionIds", rule: "unknown-criterion" };
   for (const [field, value] of fields)
     for (const token of decisionTokens(value))
-      if (criterionIdPattern.test(token) && !ask.criterionIds.includes(token))
+      if (
+        (criterionIdPattern.test(token) || criterionIds?.includes(token)) &&
+        !ask.criterionIds.includes(token)
+      )
         return { field, rule: "foreign-criterion" };
   if (ask.recommended && !labels.has(ask.recommended.label))
     return { field: "recommended.label", rule: "recommended-not-an-option" };
