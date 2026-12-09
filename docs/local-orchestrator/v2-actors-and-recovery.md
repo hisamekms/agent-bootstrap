@@ -415,7 +415,14 @@ Task には関わらない。
   実装に戻す。基盤障害の再試行には `budgets.maxRetries` に代わって、段階実行ごとの
   上限と Task の総予算を使う。段階の上限に達すると `stage-retry-limit` で保留する。
   host ゲートは `host-check-required`、設定済みの Check にゲートがない場合は `no-gates`
-  で保留する。
+  で保留する。`triggers` を持つ検証 VM ゲートには、同じ実行時点で `triggers` を省いた
+  検証 VM ゲートが必要。検証 VM は固定した base から候補への差分を `triggers` と照合し、
+  対象外の Check を `no-trigger` で記録する。採点入力が変わった Check は実行する。
+  差分を取得できない場合、`triggers` では Check を省略しない。host ゲートには引き続き
+  固定した入力と承認が必要。ゲートを先に
+  実行し、再試行後も失敗なら advisory を省く。少なくとも一つのゲートを実行し、実行した
+  ゲートがすべて成功すると Check を通過する。host ゲートだけが設定され、すべて省略された
+  場合は `gates-skipped` で保留する。
   CheckApproval は定義または採点入力の変更を検査前に止める。
 - **往復に数えるもの。** 検査の失敗、AI レビューの `revise`、人のレビューの差し戻し、
   CheckApproval の却下、Investigator の `executor-fix` は往復に数える。Collision は別に数える。

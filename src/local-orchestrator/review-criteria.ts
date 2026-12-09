@@ -15,7 +15,7 @@ const criterionLimit = 32;
 export const REVIEW_ASSESSMENT_LIMIT_BYTES =
   REVIEW_ANSWER_LIMIT_BYTES + criterionLimit * ',"assigned":false'.length;
 const evidenceLimit = 300;
-const criterionIdPattern = /^criterion-[0-9]+(?:-[0-9]+)*$/;
+export const criterionIdPattern = /^criterion-[0-9]+(?:-[0-9]+)*$/;
 const outcomes = ["met", "unmet", "unclear"] as const;
 
 type Criterion = {

@@ -914,6 +914,11 @@ export function finishCheckRun(
   audit.append("check.run-finished", "task", taskId, {
     ...checkRunEvidence(run),
     status,
+    ...(status === "skipped" &&
+      result !== null &&
+      typeof result === "object" &&
+      "code" in result &&
+      typeof result.code === "string" && { code: result.code }),
   });
   return true;
 }
@@ -1519,6 +1524,7 @@ export function v2CheckGateEvidence(db: Connection, state: V2Task) {
         configVersion: string;
         approvalRequired: boolean;
         gates: string[];
+        skippedGates?: string[];
       })
     : null;
 }
@@ -1527,11 +1533,16 @@ export function v2TaskPullRequestCheck(
   db: Connection,
   state: V2Task,
 ): TaskPullRequestCheck | null {
-  const gates = v2CheckGateEvidence(db, state)?.gates;
-  if (gates?.length)
+  const evidence = v2CheckGateEvidence(db, state);
+  if (evidence?.gates.length)
     return {
       status: "passed",
-      result: gates.map((name) => `- ${name}: passed`).join("\n"),
+      result: [
+        ...evidence.gates.map((name) => `- ${name}: passed`),
+        ...(evidence.skippedGates ?? []).map(
+          (name) => `- ${name}: skipped (no-trigger)`,
+        ),
+      ].join("\n"),
     };
   return db
     .query<TaskPullRequestCheck>(

@@ -70,6 +70,7 @@ import {
   v2BaseFenced,
   v2CleanRebaseReruns,
   v2RecordedRecoveryUsage,
+  v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
   normalizePublishMergedAt,
@@ -6303,11 +6304,13 @@ test("publication binds the Check batch version and uses its passed gate names",
       configVersion: digest,
       approvalRequired: false,
       gates: ["unit", "acceptance"],
+      skippedGates: ["lint-extra"],
     }),
   );
   const publisher = f.publisher();
   await publisher.tick();
   assert.match(f.body(), /unit: passed/);
+  assert.match(f.body(), /lint-extra: skipped \(no-trigger\)/);
   assert.match(f.body(), new RegExp(`Check version: .${checkVersion}`));
   f.action("approve");
   assert.partialDeepStrictEqual(
@@ -6317,6 +6320,28 @@ test("publication binds the Check batch version and uses its passed gate names",
       head: candidate,
       base: main,
     },
+  );
+});
+
+test("a previous batch of only skipped gates provides no PR pass evidence", () => {
+  using f = fixture();
+  f.ready(main, candidate, digest, checkVersion, false);
+  const state = f.stage();
+  f.store.workflowWrite((_, audit) =>
+    audit.append("task.checks-passed", "task", f.taskId, {
+      base: main,
+      head: candidate,
+      checkDefinitionVersion: checkVersion,
+      reviewRuleVersion: f.store.v2ReviewRulesVersion(f.goalId),
+      configVersion: digest,
+      approvalRequired: false,
+      gates: [],
+      skippedGates: ["lint-extra"],
+    }),
+  );
+  assert.equal(
+    f.store.workflowRead((db) => v2TaskPullRequestCheck(db, state)),
+    null,
   );
 });
 

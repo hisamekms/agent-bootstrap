@@ -10,7 +10,7 @@ import {
   type GoalNoteProvenance,
   type GoalNoteSections,
 } from "./goal-note.ts";
-import type { PlannerAnswer } from "./planner-answer.ts";
+import { decisionTokens, type PlannerAnswer } from "./planner-answer.ts";
 import {
   builtInCredentialMatch,
   builtInCredentialScanner,
@@ -548,7 +548,7 @@ export function plannerRejectionForTrigger(
 }
 
 export function namedDecisionCriteria(note: GoalNote, text: string) {
-  const tokens = new Set(text.split(/[^a-zA-Z0-9_-]+/));
+  const tokens = decisionTokens(text);
   return note.sections["purpose-acceptance"]
     [0]!.acceptance.filter(({ id }) => tokens.has(id))
     .map(({ id }) => id);

@@ -1,3 +1,4 @@
+import { criterionIdPattern } from "./review-criteria.ts";
 import {
   arrayField,
   containsCredential,
@@ -107,6 +108,10 @@ export type PlannerStructuredAsk = AnswerValue<
 
 type AskMismatch = { field?: string; rule: string };
 
+export function decisionTokens(text: string) {
+  return new Set(text.split(/[^a-zA-Z0-9_-]+/));
+}
+
 export function plannerStructuredAskMismatch(
   ask: PlannerStructuredAsk,
   criterionIds?: readonly string[],
@@ -131,13 +136,12 @@ export function plannerStructuredAskMismatch(
           ["recommended.reason", ask.recommended.reason, prose],
         ] as [string, string, RegExp][])
       : []),
-    ...ask.criterionIds.map(
-      (id, index) =>
-        [`criterionIds[${index}]`, id, singleLine] as [string, string, RegExp],
-    ),
   ];
   for (const [field, value, forbidden] of fields)
     if (forbidden.test(value)) return { field, rule: "control-character" };
+  const invalidId = ask.criterionIds.findIndex((id) => singleLine.test(id));
+  if (invalidId !== -1)
+    return { field: `criterionIds[${invalidId}]`, rule: "control-character" };
   const labels = new Set(ask.options.map(({ label }) => label));
   if (labels.size !== ask.options.length)
     return { field: "options", rule: "duplicate-option-label" };
@@ -145,6 +149,13 @@ export function plannerStructuredAskMismatch(
     return { field: "criterionIds", rule: "duplicate-criterion" };
   if (criterionIds && ask.criterionIds.some((id) => !criterionIds.includes(id)))
     return { field: "criterionIds", rule: "unknown-criterion" };
+  for (const [field, value] of fields)
+    for (const token of decisionTokens(value))
+      if (
+        (criterionIdPattern.test(token) || criterionIds?.includes(token)) &&
+        !ask.criterionIds.includes(token)
+      )
+        return { field, rule: "foreign-criterion" };
   if (ask.recommended && !labels.has(ask.recommended.label))
     return { field: "recommended.label", rule: "recommended-not-an-option" };
 }

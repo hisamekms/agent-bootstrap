@@ -355,7 +355,10 @@ The Provisioner uses the consuming profile's image. Cache keys for Bun
 dependencies, mise tools, and artifacts keep Alpine and Debian builds
 separate. Each target has one Bun toolchain profile. The host reads
 `verification.profile` first and uses `checks.profile` when that field is
-absent. An unset or non-Bun profile selects the default toolchain, `bun`.
+absent. If both are set in the host configuration, they must name the same
+profile. The host validates a project's Check declaration when it loads
+the approved layer. An unset or non-Bun
+profile selects the default toolchain, `bun`.
 When a Goal omits `scope.profiles`, the list starts with the selected toolchain
 profile, followed by `base`, `db`, and `browser`. v2 Planner Tasks use the
 first profile in the Goal scope.

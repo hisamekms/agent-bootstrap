@@ -16,11 +16,18 @@ import {
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   builtInCredentialScanner,
+  credentialHoldReason,
   CredentialScanIncomplete,
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import type { HostCheckRunner } from "./host-check-run.ts";
+import {
+  boundedChangedPaths,
+  matchTriggers,
+  type ChangedPath,
+} from "./host-checks.ts";
+import { humanReviewMatcher } from "./human-review-paths.ts";
 import { contentDigest } from "./model.ts";
 
 type Check = ResolvedChecks["definitions"][number];
@@ -35,7 +42,7 @@ export interface CheckPin {
 
 interface PlannedVerification extends Pick<
   Check,
-  "slots" | "flaky" | "timeoutMs"
+  "slots" | "flaky" | "timeoutMs" | "triggers"
 > {
   readonly pin: CheckPin;
   readonly argv: readonly string[];
@@ -75,6 +82,7 @@ export function planChecks(
         inputs: [...(check.inputs ?? [])],
         slots: check.slots,
         flaky: check.flaky,
+        ...(check.triggers !== undefined && { triggers: check.triggers }),
         ...(check.timeoutMs !== undefined && { timeoutMs: check.timeoutMs }),
       });
     } else if (check.where === "host") {
@@ -169,8 +177,10 @@ interface CheckRunRecorder {
     id: string,
     status: CheckRun["status"] | "skipped",
     result: unknown,
-  ): void;
+  ): boolean | void;
 }
+
+export class CheckStartCancelled extends Error {}
 
 type Outcome =
   | { classification: "check"; status: "passed"; code: "passed" }
@@ -229,6 +239,21 @@ export interface CheckBatchResult {
   readonly gateRuns: readonly CheckRun[];
   readonly advisoryRuns: readonly CheckRun[];
   readonly hostRequests: readonly HostCheckRequest[];
+  readonly skippedRuns: readonly {
+    name: string;
+    mode: Check["mode"];
+    code: "no-trigger" | "gate-not-passed";
+  }[];
+}
+
+export class CheckSkipEvidenceError extends Error {
+  readonly code: ReturnType<typeof credentialHoldReason>;
+
+  constructor(cause: unknown) {
+    const code = credentialHoldReason(cause);
+    super(code, { cause });
+    this.code = code;
+  }
 }
 
 const maxResultBytes = 4096;
@@ -338,6 +363,8 @@ export class CheckRunner {
     checks,
     commit,
     point,
+    changes,
+    bindingDigest,
     recorder,
     scan = builtInCredentialScanner,
     serial = false,
@@ -347,11 +374,16 @@ export class CheckRunner {
     checks: Pick<ResolvedChecks, "definitions" | "profile">;
     commit: string;
     point: CheckWhen;
+    changes?: readonly ChangedPath[] | undefined;
+    bindingDigest?: string;
     recorder?: CheckRunRecorder;
     scan?: CredentialScanner;
     serial?: boolean;
   }): Promise<CheckBatchResult> {
     const { verification, hostRequests } = planChecks(checks, point, commit);
+    verification.sort(
+      (a, b) => Number(b.pin.mode === "gate") - Number(a.pin.mode === "gate"),
+    );
     const profile = checks.profile ?? "base";
     if (verification.length && !ROLE_PROFILES.Verification.includes(profile))
       throw new Error("Check profile is outside the Verification allowlist");
@@ -378,13 +410,71 @@ export class CheckRunner {
         ),
       })),
     );
+    const changedPaths = changes?.map(({ path }) => path);
+    const noTrigger = new Set(
+      changes && changedPaths
+        ? verification.filter(
+            ({ triggers, inputs }) =>
+              triggers !== undefined &&
+              !matchTriggers(triggers, changes).required &&
+              !humanReviewMatcher(inputs)(changedPaths).length,
+          )
+        : [],
+    );
+    const skipEvidence = {
+      changedPaths: noTrigger.size
+        ? boundedChangedPaths(changedPaths ?? [])
+        : [],
+      ...(bindingDigest !== undefined && { bindingDigest }),
+    };
+    if (recorder && skipEvidence.changedPaths.length) {
+      try {
+        const evidence = JSON.stringify(skipEvidence);
+        await builtInCredentialScanner(evidence);
+        if (scan !== builtInCredentialScanner) await scan(evidence);
+      } catch (error) {
+        throw new CheckSkipEvidenceError(error);
+      }
+    }
+    const finishSkipped = (id: string, result: unknown) => {
+      if (recorder?.finish(id, "skipped", result) === false)
+        throw new CheckStartCancelled();
+    };
     let hardStop = false;
+    let failedGate = false;
+    const skippedRuns: CheckBatchResult["skippedRuns"][number][] = [];
     const runCheck = async ({
       check,
       inputDigest,
     }: (typeof prepared)[number]): Promise<
       [CheckRun, ...CheckRun[]] | undefined
     > => {
+      const { name, mode } = check.pin;
+      const code = hardStop
+        ? "hard-stop"
+        : serial && failedGate && mode === "advisory"
+          ? "gate-not-passed"
+          : noTrigger.has(check)
+            ? "no-trigger"
+            : undefined;
+      if (code) {
+        if (recorder) {
+          const id = recorder.start({
+            ...check.pin,
+            digest: inputDigest,
+            location: "verification-vm",
+            rerun: false,
+            skipped: true,
+          });
+          finishSkipped(id, {
+            code,
+            ...(code !== "hard-stop" && { gradingInputDigest: inputDigest }),
+            ...(code === "no-trigger" && skipEvidence),
+          });
+        }
+        if (code !== "hard-stop") skippedRuns.push({ name, mode, code });
+        return;
+      }
       const run = (retryOf?: CheckRun) =>
         this.#slots.run(check.slots, async () => {
           const pin = {
@@ -403,7 +493,7 @@ export class CheckRunner {
             hardStop ? { ...pin, skipped: true } : pin,
           );
           if (hardStop) {
-            if (id) recorder!.finish(id, "skipped", { code: "hard-stop" });
+            if (id) finishSkipped(id, { code: "hard-stop" });
             return;
           }
           const attempt = await this.#attempt(
@@ -434,6 +524,8 @@ export class CheckRunner {
         first.classification === "check" &&
         first.status !== "passed";
       const second = retry ? await run(first) : undefined;
+      if (mode === "gate" && (second ?? first).status !== "passed")
+        failedGate = true;
       return second ? [first, second] : [first];
     };
     const completed = [];
@@ -452,21 +544,22 @@ export class CheckRunner {
     for (const { inputs: _, hostCheck: __, ...pin } of hosts) {
       const id = recorder?.start({ ...pin, rerun: false, skipped: true });
       if (id)
-        recorder!.finish(id, "skipped", {
-          code:
-            pin.mode === "advisory"
+        finishSkipped(id, {
+          code: hardStop
+            ? "hard-stop"
+            : pin.mode === "advisory"
               ? "host-check-advisory"
-              : hardStop
-                ? "hard-stop"
-                : "host-check-required",
+              : "host-check-required",
         });
     }
+    // Resolved configs require a trigger-free VM gate at each point with a
+    // triggered VM gate. The Conductor also requires an executed gate to pass.
     const status =
-      hardStop || gateRuns.some((runs) => runs.at(-1)!.status !== "passed")
+      hardStop || failedGate
         ? "fail"
         : hostRequests.some(({ mode }) => mode === "gate")
           ? "pending-host"
-          : gateRuns.length
+          : gateRuns.length || skippedRuns.some(({ mode }) => mode === "gate")
             ? "pass"
             : "no-gates";
     return {
@@ -475,6 +568,7 @@ export class CheckRunner {
       gateRuns: gateRuns.flat(),
       advisoryRuns: advisoryRuns.flat(),
       hostRequests: hardStop ? [] : hosts,
+      skippedRuns,
     };
   }
 

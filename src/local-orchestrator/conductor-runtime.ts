@@ -58,13 +58,20 @@ import {
   type CheckApprovalBinding,
   type CheckConfiguration,
 } from "./check-approval.ts";
-import { CheckRunner, CheckSlots, type CheckRunStart } from "./check-runner.ts";
+import {
+  CheckRunner,
+  CheckSkipEvidenceError,
+  CheckSlots,
+  CheckStartCancelled,
+  type CheckRunStart,
+} from "./check-runner.ts";
 import {
   builtInCredentialScanner,
   credentialHoldReason,
 } from "./credential-scan.ts";
 import { contentDigest } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
+import type { ChangedPath } from "./host-checks.ts";
 import { ConfigError } from "../config/messages.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import { VerificationConfigError } from "./verification.ts";
@@ -153,7 +160,6 @@ type PacingResolution = PacingInput & {
 
 const NO_VERIFICATION = contentDigest(null);
 
-class CheckStartCancelled extends Error {}
 class CheckRecoveryExhausted extends Error {}
 
 type StageFailure = {
@@ -2303,6 +2309,18 @@ export class Conductor {
     let activeRunId: string | undefined;
     let result;
     try {
+      let changes: readonly ChangedPath[] | undefined;
+      if (
+        checks.definitions.some(
+          ({ where, triggers }) => where !== "host" && triggers !== undefined,
+        )
+      ) {
+        try {
+          changes = await execution?.git.candidateChanges(base, head);
+        } catch {
+          // An unavailable diff leaves every VM Check eligible to run.
+        }
+      }
       result = await new CheckRunner(runner, this.#checkSlots).run({
         taskId: task.id,
         gitDir,
@@ -2314,6 +2332,8 @@ export class Conductor {
         },
         commit: head,
         point: "before-ai-review",
+        changes,
+        bindingDigest: contentDigest(binding),
         scan,
         serial: true,
         recorder: {
@@ -2370,7 +2390,7 @@ export class Conductor {
                 !!db
                   .query(
                     `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = ?
-            AND point = ? AND commit_oid = ? LIMIT 1`,
+            AND point = ? AND commit_oid = ? AND status <> 'skipped' LIMIT 1`,
                   )
                   .get(task.id, run.name, run.point, head);
               const id = beginCheckRun(db, audit, {
@@ -2398,9 +2418,9 @@ export class Conductor {
             return runId;
           },
           finish: (id, status, result) => {
-            store.workflowWrite((db, audit) => {
+            const finished = store.workflowWrite((db, audit) => {
               if (!finishCheckRun(db, audit, { runId: id, status, result }))
-                return;
+                return false;
               if (flakyRecovery?.id === id) {
                 const durationMs = Math.floor(
                   this.#durationNow() - flakyRecovery.startedAt,
@@ -2409,14 +2429,21 @@ export class Conductor {
                   recordV2RecoveryDuration(db, audit, state, durationMs);
                 flakyRecovery = undefined;
               }
+              return true;
             });
+            if (!finished && status === "skipped") return false;
             activeRunId = undefined;
+            return finished;
           },
         },
       });
     } catch (error) {
       if (activeRunId) this.#interruptStaleCheck(state, activeRunId);
       if (error instanceof CheckRecoveryExhausted) return;
+      if (error instanceof CheckSkipEvidenceError) {
+        this.#holdFeedback(task, state, error.code, error.code);
+        return;
+      }
       if (error instanceof CandidateCheckDeclarationError) {
         await this.#recordCheckFeedback(task, state, [
           `Invalid candidate Check declaration. ${error.message}`,
@@ -2533,20 +2560,21 @@ export class Conductor {
       return;
     }
     let hostGates: { name: string; runId: string }[] = [];
+    const bindingCurrent = () => {
+      if (!current()) return false;
+      try {
+        return (
+          store.v2ReviewRulesVersion(state.goalId) === reviewRuleVersion &&
+          pinnedCheckConfiguration(checkConfiguration!, base, head)
+            .configVersion === config.configVersion &&
+          hostPlan.skipsCurrent()
+        );
+      } catch {
+        // The next Check pass handles an invalid or unreadable configuration.
+        return false;
+      }
+    };
     if (hostInputs && hostAuthorization && execution) {
-      const bindingCurrent = () => {
-        if (!current()) return false;
-        try {
-          return (
-            store.v2ReviewRulesVersion(state.goalId) === reviewRuleVersion &&
-            pinnedCheckConfiguration(checkConfiguration!, base, head)
-              .configVersion === config.configVersion
-          );
-        } catch {
-          // The next Check pass handles an invalid or unreadable configuration.
-          return false;
-        }
-      };
       const archiveMismatch = lastGate.some(
         ({ status, result }) =>
           status === "passed" &&
@@ -2614,8 +2642,22 @@ export class Conductor {
       }
       hostGates = host.gates;
     }
-    if (result.status !== "pass" && !hostGates.length) {
-      this.#advance(task, state, actorFailed("no-gates"));
+    const skippedGates = [
+      ...result.skippedRuns.filter(
+        ({ mode, code }) => mode === "gate" && code === "no-trigger",
+      ),
+      ...hostPlan.skipped,
+    ].map(({ name }) => name);
+    if (!bindingCurrent()) {
+      if (current()) this.#advance(task, state, { type: "check-approved" });
+      return;
+    }
+    if (!lastGate.length && !hostGates.length) {
+      this.#advance(
+        task,
+        state,
+        actorFailed(skippedGates.length ? "gates-skipped" : "no-gates"),
+      );
       return;
     }
     this.#advance(
@@ -2635,6 +2677,7 @@ export class Conductor {
           configVersion: config.configVersion,
           approvalRequired: approval.required,
           gates: [...lastGate, ...hostGates].map(({ name }) => name),
+          ...(skippedGates.length && { skippedGates }),
           ...(hostGates.length && {
             hostCheckRuns: hostGates.map(({ runId }) => runId),
           }),

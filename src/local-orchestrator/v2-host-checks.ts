@@ -27,6 +27,8 @@ import {
   type HostCheckRunner,
 } from "./host-check-run.ts";
 import {
+  boundedChangedPaths,
+  hostCheckDigest,
   hostCheckExposure,
   hostCheckRequirement,
   readHostCheckPin,
@@ -68,17 +70,6 @@ export interface V2HostCheckExecution extends V2HostCheckInputs {
 
 const point = "before-ai-review";
 
-function boundedPaths(paths: readonly string[]) {
-  const kept = [];
-  let size = 2;
-  for (const path of paths) {
-    size += Buffer.byteLength(JSON.stringify(path)) + 1;
-    if (size > 2048) break;
-    kept.push(path);
-  }
-  return kept;
-}
-
 export async function screenHostCheckEvidence(
   scan: CredentialScanner,
   json: string,
@@ -98,7 +89,13 @@ export async function planV2HostChecks(
   const { hostRequests } = planChecks(checks, point, head);
   const gates = hostRequests.filter(({ mode }) => mode === "gate");
   const advisory = hostRequests.filter(({ mode }) => mode === "advisory");
-  if (!gates.length) return { advisory, skipped: [], required: [] } as const;
+  if (!gates.length)
+    return {
+      advisory,
+      skipped: [],
+      required: [],
+      skipsCurrent: () => true,
+    } as const;
   if (!inputs) throw new Error("missing-v2-host-check-inputs");
   const declarations = inputs.readDeclarations();
   if (
@@ -107,18 +104,33 @@ export async function planV2HostChecks(
     )
   )
     throw new Error("missing-v2-host-check-declaration");
-  const changes = await inputs.git.candidateChanges(base, head);
-  const { required, skipped } = hostCheckRequirement(
-    declarations.filter(({ name }) =>
-      gates.some((gate) => gate.hostCheck === name),
-    ),
-    changes,
+  const gateDeclarations = declarations.filter(({ name }) =>
+    gates.some((gate) => gate.hostCheck === name),
   );
+  const changes = await inputs.git
+    .candidateChanges(base, head)
+    .catch(() => undefined);
+  const { required, skipped } =
+    changes === undefined
+      ? {
+          required: gateDeclarations.map((declaration) => ({
+            declaration,
+            matched: [],
+          })),
+          skipped: [],
+        }
+      : hostCheckRequirement(gateDeclarations, changes);
   const ordered = required.flatMap((item) =>
     gates
       .filter((gate) => gate.hostCheck === item.declaration.name)
       .map((gate) => ({ ...item, gate })),
   );
+  const skippedDigests = gateDeclarations
+    .filter(({ name }) => skipped.includes(name))
+    .map((declaration) => ({
+      name: declaration.name,
+      digest: hostCheckDigest(declaration),
+    }));
   const pinInputs = async () => ({
     archive: await inputs.archiveDigest(head, checks.profile),
     protectedPaths: await inputs.git.protectedPaths(base, head, [
@@ -129,9 +141,20 @@ export async function planV2HostChecks(
   return {
     advisory,
     skipped: gates.filter((gate) => skipped.includes(gate.hostCheck)),
-    changedPaths: changes.map(({ path }) => path),
+    changedPaths: changes?.map(({ path }) => path),
     required: ordered,
     pinInputs,
+    skipsCurrent() {
+      if (!skippedDigests.length) return true;
+      const latest = inputs.readDeclarations();
+      return skippedDigests.every(({ name, digest }) =>
+        latest.some(
+          (declaration) =>
+            declaration.name === name &&
+            hostCheckDigest(declaration) === digest,
+        ),
+      );
+    },
     async pin() {
       const { archive, protectedPaths } = await pinInputs();
       const pin = await hostCheckApproval(
@@ -139,11 +162,13 @@ export async function planV2HostChecks(
         ordered,
         protectedPaths,
         archive,
-        {
-          git: inputs.git,
-          source: () => store.v2HostCheckCarryOverSource(state, binding),
-          compareAllChecks: true,
-        },
+        changes === undefined
+          ? undefined
+          : {
+              git: inputs.git,
+              source: () => store.v2HostCheckCarryOverSource(state, binding),
+              compareAllChecks: true,
+            },
       );
       const request: V2HostCheckRequest = {
         type: "host-check",
@@ -226,7 +251,7 @@ export async function recordV2HostSkips(
       result: {
         code: "no-trigger",
         bindingDigest,
-        changedPaths: boundedPaths(plan.changedPaths ?? []),
+        changedPaths: boundedChangedPaths(plan.changedPaths ?? []),
       },
     })),
   ];

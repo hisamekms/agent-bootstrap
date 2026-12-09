@@ -124,6 +124,113 @@ test("Planner accepts null and valid structured asks", () => {
 });
 
 const { recommended: _recommendation, ...withoutRecommendation } = ask;
+
+test("Planner accepts criterion tokens named by the ask and drops foreign tokens", () => {
+  const listed = {
+    ...ask,
+    criterionIds: ["criterion-2"],
+    options: [
+      { ...ask.options[0]!, text: "Keep criterion-2." },
+      ask.options[1]!,
+    ],
+  };
+  const hostContext = {
+    ...parseContext,
+    criterionIds: ["criterion-2", "criterion-9"],
+  };
+  assert.deepEqual(
+    parsePlannerAnswer(envelope({ ...askText, ask: listed }), hostContext),
+    { ok: true, answer: { ...context, ...askText, ask: listed } },
+  );
+  for (const [field, structured] of [
+    [
+      "options[0].text",
+      {
+        ...listed,
+        options: [
+          { ...listed.options[0]!, text: "See criterion-9." },
+          listed.options[1],
+        ],
+      },
+    ],
+    [
+      "options[0].label",
+      {
+        ...listed,
+        options: [
+          { ...listed.options[0]!, label: "criterion-9" },
+          listed.options[1],
+        ],
+      },
+    ],
+    ["question", { ...listed, question: "Change criterion-9?" }],
+    [
+      "recommended.reason",
+      {
+        ...listed,
+        recommended: { ...listed.recommended, reason: "See criterion-9." },
+      },
+    ],
+    [
+      "recommended.label",
+      {
+        ...listed,
+        recommended: { ...listed.recommended, label: "criterion-9" },
+      },
+    ],
+  ] as const) {
+    assert.deepEqual(
+      parsePlannerAnswer(
+        envelope({ ...askText, ask: structured }),
+        hostContext,
+      ),
+      {
+        ok: true,
+        answer: {
+          ...context,
+          ...askText,
+          ask: null,
+          askDropped: { field, rule: "foreign-criterion" },
+        },
+      },
+    );
+  }
+});
+
+test("Planner rejects an unlisted context criterion with a custom ID in ask text", () => {
+  const structured = {
+    ...ask,
+    question: "Should we keep release-readiness?",
+    criterionIds: ["acceptance"],
+  };
+  const decision = envelope({ ...askText, ask: structured });
+  assert.deepEqual(
+    parsePlannerAnswer(decision, {
+      ...parseContext,
+      criterionIds: ["acceptance", "release-readiness"],
+    }),
+    {
+      ok: true,
+      answer: {
+        ...context,
+        ...askText,
+        ask: null,
+        askDropped: { field: "question", rule: "foreign-criterion" },
+      },
+    },
+  );
+  assert.deepEqual(
+    parsePlannerAnswer(decision, {
+      ...parseContext,
+      criterionIds: ["acceptance"],
+    }),
+    {
+      ok: true,
+      answer: { ...context, ...askText, ask: structured },
+    },
+  );
+});
+
 test("Planner reads an omitted recommendation as null", () => {
   const decision = { ...askText, ask: withoutRecommendation };
   assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
