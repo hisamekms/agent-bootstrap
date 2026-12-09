@@ -1461,7 +1461,10 @@ export class ActorRunner {
     ) => {
       if (reason === "scan-incomplete") return new GoalPlannerFailure(reason);
       store.workflowWrite((db, audit) => {
-        if (!goalNoteBoundaryHold(db, input.goalId))
+        if (
+          !store.v2GoalDiscardRequested(input.goalId) &&
+          !goalNoteBoundaryHold(db, input.goalId)
+        )
           audit.append("goal.v2-held", "goal", input.goalId, {
             executionId,
             reason,
@@ -1639,6 +1642,8 @@ export class ActorRunner {
         ? this.#plan("Planner", bounded, undefined, prompt, "goal-turn", launch)
         : fresh;
       const authorized = store.workflowWrite((db, audit) => {
+        if (store.v2GoalDiscardRequested(input.goalId))
+          return "goal-discarding";
         const hold = goalNoteBoundaryHold(db, input.goalId);
         if (hold) return hold;
         if (
@@ -1870,9 +1875,16 @@ export class ActorRunner {
         error instanceof OrchestratorStoreError &&
         error.code === "invalid-transition"
       ) {
+        const execution = store.getExecution(job.id);
+        if (
+          execution?.status === "cancelled" &&
+          execution.goalId &&
+          store.v2GoalDiscardRequested(execution.goalId)
+        )
+          return;
         if (job.kind === "approval" && store.approvalSuperseded(job.id)) return;
         if (job.kind === "planner" && job.input.sessionId === undefined) {
-          if (store.getExecution(job.id)?.status !== "cancelled")
+          if (execution?.status !== "cancelled")
             console.error("goal-decomposition-start-invalid-transition");
           return;
         }

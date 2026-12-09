@@ -10607,3 +10607,62 @@ test("Goal note shows canonical provenance, completion evidence and operator con
   ]);
   assert.equal(clears, 1);
 });
+
+test("v2 Goal discard requires the typed ref and shows pending withdrawal", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const goal: GoalDetail = {
+    ...fixtureGoal("v2-discard", "G14"),
+    turn: { owner: "human", reason: { kind: "approvals", count: 1 } },
+    v2Discard: { tasks: 2 },
+  };
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  const requests: unknown[] = [];
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "goal.discard") {
+      requests.push(params);
+      goal.status = "discarding";
+      goal.turn = { owner: "ai", reason: { kind: "discarding" } };
+      delete goal.v2Discard;
+      return {
+        id: goal.id,
+        ref: goal.ref,
+        status: "discarding",
+      } as Methods[M]["result"];
+    }
+    if (method === "inbox.list" && goal.status === "discarding")
+      return [] as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const root = elements.get("goal-content")!;
+  click(goal.id, root);
+  await settle();
+  const discard = `discard-v2:${goal.id}`;
+  click(discard, root);
+  await settle();
+  assert.match(root.visibleText, /Task 2 件/);
+  assert.match(root.visibleText, /PR を閉じます/);
+  const field = root.querySelector(".confirm")?.querySelector("input");
+  assert.ok(field);
+  const confirm = findAction(`${discard}:confirm`, root)!;
+  assert.equal(confirm.disabled, true);
+  field.value = "g14";
+  field.dispatchEvent(new Event("input"));
+  assert.equal(confirm.disabled, true);
+  assert.deepEqual(requests, []);
+  field.value = goal.ref;
+  field.dispatchEvent(new Event("input"));
+  assert.equal(confirm.disabled, false);
+  click(`${discard}:confirm`, root);
+  await settle();
+  assert.deepEqual(requests, [{ id: goal.id, confirm: goal.ref }]);
+  assert.equal(findAction(discard, root), undefined);
+  assert.match(root.visibleText, /取り消し中/);
+});

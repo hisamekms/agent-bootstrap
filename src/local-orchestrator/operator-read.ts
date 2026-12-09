@@ -1259,7 +1259,12 @@ export function operatorActivityRevision(
   return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}`;
 }
 
-export const goalStatuses = ["active", "done", "cancelled"] as const;
+export const goalStatuses = [
+  "active",
+  "done",
+  "cancelled",
+  "discarding",
+] as const;
 type GoalStatus = (typeof goalStatuses)[number];
 type Goal = NonNullable<ReturnType<OrchestratorStore["getGoal"]>>;
 type Task = NonNullable<ReturnType<OrchestratorStore["getTask"]>>;
@@ -1340,6 +1345,22 @@ export function operatorGoalTurn(
     } as const;
   if (goal.status === "cancelled")
     return { owner: "stopped", reason: { kind: "cancelled" } } as const;
+  if (v2 && store.v2GoalDiscardRequested(goal.id)) {
+    const task = store.workflowRead((db) =>
+      db
+        .query<{ id: string; ref: string; holdReason: string }>(
+          `SELECT t.id, t.ref, s.hold_reason AS holdReason FROM task_stages s
+         JOIN tasks t ON t.id = s.task_id WHERE s.goal_id = ?
+           AND s.stage NOT IN ('done', 'withdrawn')
+           AND s.hold_reason <> 'withdraw-pending' ORDER BY s.rowid LIMIT 1`,
+        )
+        .get(goal.id),
+    );
+    return {
+      owner: task ? ("human" as const) : ("ai" as const),
+      reason: { kind: "discarding", ...(task && { task }) },
+    } as const;
+  }
   if (v2 && goal.status === "active" && heldTasks > 0)
     return {
       owner: "human",
@@ -1634,6 +1655,10 @@ function goalNextAction(
   dependencies: GoalDependencies,
 ) {
   if (goal.status === "cancelled") return;
+  if (turn.reason.kind === "discarding")
+    return turn.reason.task
+      ? { kind: "discard-task-held" as const, task: turn.reason.task }
+      : undefined;
   if (facts.hostCheck)
     return { kind: "host-check" as const, proposal: facts.hostCheck };
   const { taskPullRequests } = publish;
@@ -1790,7 +1815,16 @@ function goalSummary(
     id,
     ref,
     title: content.title,
-    status,
+    status:
+      turn.reason.kind === "discarding" ? ("discarding" as const) : status,
+    ...(status === "cancelled" &&
+      publish.taskPullRequests &&
+      store.v2GoalDiscardRequested(id) && { discarded: true as const }),
+    ...(status === "active" &&
+      publish.taskPullRequests &&
+      turn.reason.kind !== "discarding" && {
+        v2Discard: { tasks: store.v2GoalDiscardTaskCount(id) },
+      }),
     createdAt,
     decomposition: decomposition && {
       ...decomposition,
@@ -1832,7 +1866,7 @@ function goalList(
   now: number,
   cautions?: ReadonlyMap<string, GoalCaution>,
 ) {
-  const goals = store.listGoals(status, inboxLimit);
+  const goals = store.listGoals(status, inboxLimit, true);
   if (!goals.length) return [];
   const ids = goals.map(({ id }) => id);
   const byGoal =
@@ -2112,7 +2146,9 @@ export function operatorGoal(
   const blocked = store.blockedHostCheck();
   const blockedTask = blocked && store.getTask(blocked.taskId);
   const rejection =
-    store.goalWorkflow(id) === "v2" ? currentPlannerRejection(store, id) : null;
+    summary.status === "active" && store.goalWorkflow(id) === "v2"
+      ? currentPlannerRejection(store, id)
+      : null;
   return {
     ...summary,
     publish: goalPublishView(store, goal, paths),

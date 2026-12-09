@@ -38,6 +38,12 @@ const callerTimeResult = {
   message: "The calling invocation has too little time remaining for research.",
 } as const;
 
+const goalDiscardingResult = {
+  status: "refused",
+  code: "goal-discarding",
+  message: "The operator is discarding this Goal.",
+} as const;
+
 export interface ResearchCallerContext {
   readonly executionId: string;
   readonly actor: ResearchRequest["callerActor"];
@@ -441,7 +447,10 @@ export class ResearchService {
         ...screening,
         ...(verdict.kind === "suspicious" && { suspiciousRule: verdict.rule }),
       });
-      if (requested.status === "refused") return researchLimit();
+      if (requested.status === "refused")
+        return requested.code === "goal-discarding"
+          ? goalDiscardingResult
+          : researchLimit();
       const { id } = requested;
       const executionId = randomUUID();
       let closed = false;
@@ -502,11 +511,12 @@ export class ResearchService {
         }
         // Both standalone Concierge calls and calls from an actor's VM job
         // reserve only a Researcher pool slot. Commit the wait audit first.
-        if (
-          store.startResearch(id, executionId, queueWaitMs).status === "refused"
-        ) {
-          await fail("research-limit");
-          return researchLimit();
+        const start = store.startResearch(id, executionId, queueWaitMs);
+        if (start.status === "refused") {
+          await fail(start.code);
+          return start.code === "goal-discarding"
+            ? goalDiscardingResult
+            : researchLimit();
         }
         started = true;
         queueWaitMs = undefined;

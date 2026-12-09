@@ -1,3 +1,9 @@
+import {
+  discardIdle,
+  runningTerminalTaskChecks,
+  v2GoalDiscardOrigin,
+  v2GoalDiscardAuthorized,
+} from "./goal-discard-store.ts";
 import type { ReviewAutoMerge, ReviewTier } from "./review-tier.ts";
 import {
   isTaskMergeMethod,
@@ -262,6 +268,8 @@ export const workflowSchema = `
 
 type WorkflowEvent =
   | "goal.workflow-set"
+  | "goal.discard-authorized"
+  | "goal.status"
   | "goal.v2-completed"
   | "goal.v2-held"
   | "goal.boundary-hold-clear-authorized"
@@ -1077,6 +1085,7 @@ export function waitingV2TaskIds(db: Connection) {
       `SELECT s.task_id AS taskId FROM task_stages s
       JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
       WHERE s.hold_reason IN ('transient-stage-retry', 'rate-limit', 'rate-limited', 'host-network-outage')
+        AND NOT ${v2GoalDiscardAuthorized("g.id")}
       ORDER BY s.updated_at, s.task_id`,
     )
     .all();
@@ -1833,6 +1842,12 @@ const latestMergeResult = `LEFT JOIN events r ON r.rowid = (
 )`;
 const unresolvedMergeResult = `(r.rowid IS NULL OR json_extract(r.data, '$.accepted') = 1)`;
 
+export const hasV2UnresolvedMergeIntent = (taskId: string) => `EXISTS (
+  SELECT 1 FROM events e ${latestMergeResult}
+  WHERE e.subject_id = ${taskId} AND e.kind = 'task.publish-authorized'
+    AND json_extract(e.data, '$.step') = 'merge' AND ${unresolvedMergeResult}
+)`;
+
 export function v2UnresolvedMergeIntents(db: Connection, taskId: string) {
   const rows = db
     .query<{ data: string; at: string; acceptedAt: string | null }>(
@@ -2072,6 +2087,7 @@ function firstV2Tasks() {
     JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.status = 'active' AND t.status = 'registered'
+      AND NOT ${v2GoalDiscardAuthorized("g.id")}
       AND (s.base_main_commit IS NOT NULL OR (
         SELECT COUNT(*) FROM task_stages AS sibling
         JOIN tasks AS other ON other.id = sibling.task_id
@@ -2236,6 +2252,50 @@ export function restartV2CheckChange(state: V2Task): V2TaskChange {
   };
 }
 
+export function deferV2GoalWithdrawal(db: Connection, state: V2Task) {
+  return (
+    state.holdReason === "merged-unbound" ||
+    v2UnresolvedMergeIntents(db, state.taskId).length > 0
+  );
+}
+
+export function finalizeV2GoalDiscard(
+  db: Connection,
+  audit: WorkflowAudit,
+  goalId: string,
+) {
+  const origin = v2GoalDiscardOrigin(db, goalId);
+  if (!origin) return;
+  for (const { id: runId } of runningTerminalTaskChecks(db, goalId))
+    finishCheckRun(db, audit, { runId, status: "interrupted" });
+  const { changes } = db
+    .query(
+      `UPDATE goals AS g SET status = 'cancelled'
+      WHERE g.id = ? AND g.status = 'active' AND ${discardIdle}`,
+    )
+    .run(goalId);
+  if (changes)
+    audit.append("goal.status", "goal", goalId, {
+      status: "cancelled",
+      workflow: "v2",
+      discarded: true,
+      origin: JSON.parse(origin),
+    });
+}
+
+export function requestV2TaskWithdrawal(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  reason: "operator-withdraw" | "goal-discard",
+) {
+  return transitionV2Task(db, audit, state.taskId, state.revision, {
+    stage: state.stage,
+    reason,
+    holdReason: "withdraw-pending",
+  });
+}
+
 export function transitionV2Task(
   db: Connection,
   audit: WorkflowAudit,
@@ -2384,8 +2444,10 @@ export function transitionV2Task(
       taskId,
       status,
     );
-    if (terminalStages.includes(stage))
+    if (terminalStages.includes(stage)) {
       appendTerminalTaskNotes(db, audit, task.goalId, taskId);
+      finalizeV2GoalDiscard(db, audit, task.goalId);
+    }
   }
   return task;
 }

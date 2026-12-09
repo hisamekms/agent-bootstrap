@@ -1,3 +1,4 @@
+import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import type { Connection } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
 import { createHash } from "node:crypto";
@@ -342,7 +343,7 @@ export function readCompletionEvidence(
 }
 
 const idleGoal = `
-  g.status = 'active'
+  g.status = 'active' AND NOT ${v2GoalDiscardAuthorized("g.id")}
   AND NOT EXISTS (SELECT 1 FROM tasks t LEFT JOIN task_stages s ON s.task_id = t.id
     WHERE t.goal_id = g.id AND (s.stage NOT IN ('done', 'withdrawn')
       OR (s.stage IS NULL AND t.status NOT IN ('succeeded', 'cancelled'))))

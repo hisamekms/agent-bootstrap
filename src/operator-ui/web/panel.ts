@@ -2753,6 +2753,10 @@ function turnReason(goal: GoalSummary, prSeparator = " · "): string {
       return `判断 ${reason.count} 件`;
     case "task-held":
       return `Task の保留 ${reason.count} 件`;
+    case "discarding":
+      return reason.task
+        ? `取り消し中 · ${reason.task.ref} が保留`
+        : "取り消し中";
     case "cancelled":
       return "取り消し済み";
     case "waiting-for-goals":
@@ -4474,6 +4478,8 @@ function goalDetail(
     attention.length + Number(decisions.length > 0) + otherCount;
   const tasks = goalTaskStates(goal, running, human);
   const header = goalProgressHeader(goal, tasks);
+  if (goal.status === "discarding" || goal.discarded)
+    header.append(textElement("p", turnReason(goal), "work-note"));
   const main = group(
     "div",
     "work-main",
@@ -7536,6 +7542,7 @@ function confirmedAction(
     lines: string[];
     controls?: HTMLElement[];
     phrase?: string;
+    typedRef?: string;
     titleInput?: boolean;
     submitLabel?: string;
     danger?: boolean;
@@ -7579,6 +7586,7 @@ function confirmedAction(
             lines,
             controls,
             phrase,
+            typedRef,
             titleInput,
             submitLabel,
             danger,
@@ -7594,6 +7602,12 @@ function confirmedAction(
             title.autocomplete = "off";
             title.maxLength = commitSubjectLimit * 2;
           }
+          const ref = typedRef ? document.createElement("input") : undefined;
+          if (ref) {
+            ref.type = "text";
+            ref.autocomplete = "off";
+            ref.spellcheck = false;
+          }
           const cancel = action("戻る", `${key}:cancel`, () => {
             if (cancelPending()) start.focus();
           });
@@ -7601,10 +7615,14 @@ function confirmedAction(
             submitLabel ?? label,
             `${key}:confirm`,
             () => {
-              if (submit.disabled) return;
+              if (submit.disabled || (ref && ref.value !== typedRef)) return;
               applying = true;
               submit.disabled = cancel.disabled = true;
-              void apply(phrase ?? label, title?.value || undefined)
+              if (ref) ref.disabled = true;
+              void apply(
+                ref?.value ?? phrase ?? label,
+                title?.value || undefined,
+              )
                 .then(() => {
                   reset();
                   refresh();
@@ -7613,12 +7631,28 @@ function confirmedAction(
             },
             danger ? "btn danger" : "btn primary",
           );
+          if (ref) {
+            submit.disabled = true;
+            ref.addEventListener("input", () => {
+              submit.disabled = applying || ref.value !== typedRef;
+            });
+          }
           labelGoalNextConfirmation(start, cancel, submit);
           confirmation.className = danger ? "confirm reject" : "confirm";
           confirmation.hidden = false;
           confirmation.append(
             ...lines.map((line) => textElement("p", line)),
             ...(controls ?? []),
+            ...(ref
+              ? [
+                  group(
+                    "label",
+                    "stack",
+                    textElement("span", `確認のため ${typedRef} を入力`),
+                    ref,
+                  ),
+                ]
+              : []),
             ...(title
               ? [
                   group(
@@ -7631,7 +7665,7 @@ function confirmedAction(
               : []),
             group("div", "actions", cancel, submit),
           );
-          (title ?? cancel).focus();
+          (ref ?? title ?? cancel).focus();
         })
         .catch((error: unknown) => {
           if (cancelPendingAction.get(panel) === cancelPending) failed(error);
@@ -8587,6 +8621,40 @@ function goalClosedDiscardAction(
             expectedHead: current.head,
             expectedClosedPrNumber,
           }),
+      };
+    },
+    refresh,
+    undefined,
+    "btn danger",
+  );
+}
+
+function v2GoalDiscardAction(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id" | "ref">,
+  refresh: ActionRefresh,
+) {
+  const { id, ref } = goal;
+  return confirmedAction(
+    "Goal を取り消す",
+    `discard-v2:${id}`,
+    async () => {
+      const current = await channel.request("goal.get", { id });
+      if (
+        current.ref !== ref ||
+        current.status !== "active" ||
+        !current.v2Discard
+      )
+        throw new Error("stale-confirmation");
+      return {
+        lines: [
+          `${ref} を取り消し、Task ${current.v2Discard.tasks} 件の取り下げを開始します。`,
+          "開いている Task の PR を閉じます。",
+        ],
+        typedRef: ref,
+        submitLabel: "取り消す",
+        danger: true,
+        apply: (confirm) => channel.request("goal.discard", { id, confirm }),
       };
     },
     refresh,
@@ -11756,6 +11824,10 @@ export function createHostPanel(
           ),
         );
         break;
+      case "discard-task-held":
+        guidance = `Goal の取り消しを進めるには、${next.task.ref} の保留を確認してください。`;
+        controls.append(openTask(next.task.id, next.task.ref));
+        break;
       case "waiting-for-work":
         guidance =
           "現在進められる Task がなく、新しい作業が登録されるのを待っています。";
@@ -13530,6 +13602,11 @@ export function createHostPanel(
                     detail,
                     () => void refresh(),
                   ),
+                );
+
+              if (detail.v2Discard)
+                otherActions.push(
+                  v2GoalDiscardAction(channel, detail, goalRefresh()),
                 );
 
               return goalDetail(

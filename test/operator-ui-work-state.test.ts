@@ -105,6 +105,13 @@ test("every Goal next action maps to a work state before the turn fallback", () 
     idle: [{ kind: "idle", tasks: [{ id: "task", ref: "G1-1" }] }, "yours"],
     decomposing: [{ kind: "decomposing" }, "ai"],
     "waiting-for-pr": [{ kind: "waiting-for-pr" }, "waiting"],
+    "discard-task-held": [
+      {
+        kind: "discard-task-held",
+        task: { id: "task-id", ref: "T1", holdReason: "foreign-head" },
+      },
+      "yours",
+    ],
     "waiting-for-work": [{ kind: "waiting-for-work" }, "waiting"],
   } satisfies {
     [K in Next["kind"]]: [Next & { kind: K }, WorkState];
@@ -140,6 +147,7 @@ test("every Goal turn reason maps an active Goal without a next action", () => {
   type Turn = GoalSummary["turn"];
   type Reason = Turn["reason"];
   const turns = {
+    discarding: [{ owner: "ai", reason: { kind: "discarding" } }, "waiting"],
     cancelled: [{ owner: "stopped", reason: { kind: "cancelled" } }, "done"],
     approvals: [
       { owner: "human", reason: { kind: "approvals", count: 1 } },

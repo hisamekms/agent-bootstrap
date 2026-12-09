@@ -554,10 +554,12 @@ export async function readOperatorGoal(
     stoppedTask?.status === "failed"
       ? readWorkerNote(stateDirectory, stoppedTask, destination?.scan)
       : undefined;
-  const head = await readGoalBranchHead(stateDirectory, summary.id).then(
-    (head) => ({ head, headAvailable: true }),
-    () => ({ head: null, headAvailable: false }),
-  );
+  const head = summary.publish.taskPullRequests
+    ? { head: null, headAvailable: false }
+    : await readGoalBranchHead(stateDirectory, summary.id).then(
+        (head) => ({ head, headAvailable: true }),
+        () => ({ head: null, headAvailable: false }),
+      );
   const [reviewFindings, workerNote, record] = await Promise.all([
     findings,
     note,
@@ -590,7 +592,10 @@ export async function readOperatorGoal(
       goalNote = null;
     }
   }
-  const goalBoundaryHoldReason = store.goalBoundaryHoldReason(summary.id);
+  const goalBoundaryHoldReason =
+    summary.status === "active"
+      ? store.goalBoundaryHoldReason(summary.id)
+      : undefined;
   const goal = {
     ...detail,
     record,
@@ -700,7 +705,7 @@ export async function operatorAction(
     | "goal.retryDecomposition"
     | "goal.releaseDependency",
   params: unknown,
-  destination?: GoalExportTarget,
+  destination?: GoalExportTarget & Pick<OperatorApiOptions, "taskPublisher">,
 ): Promise<Reply> {
   try {
     if (method === "goal.retryDecomposition") {
@@ -917,6 +922,16 @@ export async function operatorAction(
     ]);
     const { id, confirm, expectedHead, expectedClosedPrNumber, withoutPr } =
       input;
+    if (method === "goal.discard" && typeof id === "string") {
+      const goal = store.getGoal(identifier(id));
+      if (goal && store.goalWorkflow(goal.id) === "v2") {
+        fields(params, ["id", "confirm"]);
+        if (typeof confirm !== "string") throw new ContractError();
+        const result = store.discardV2Goal(goal.id, confirm, "operator-ui");
+        destination?.taskPublisher?.wake();
+        return { result };
+      }
+    }
     let discardBinding: GoalDiscardBinding | undefined;
     if (method === "goal.discard") {
       if (withoutPr === true && !("expectedClosedPrNumber" in input))

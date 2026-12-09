@@ -12,6 +12,8 @@ import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import { Readable } from "node:stream";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { configEnv } from "./config-fixture.ts";
+import { githubGh } from "../src/publish/github-gh.ts";
+import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
 
 import { HostAuditError } from "../src/trusted-host.ts";
 import { taskQuestionAction } from "../src/local-orchestrator/operator-api.ts";
@@ -102,6 +104,8 @@ type Options = {
   workerError?: Error;
   workerObservation?: (id: string, observed: ActorResult) => void;
   verifyObservation?: (id: string, observed: ActorResult) => void;
+  onJournalRead?: () => void;
+  onJournalNoteRead?: () => Promise<void>;
   readRecoverySettings?: NonNullable<
     ConstructorParameters<
       typeof Conductor
@@ -243,10 +247,14 @@ function fixture(options: Options = {}) {
           return {
             patchId: async () => patchId,
             journal: {
-              read: async () => [...events],
+              read: async () => {
+                options.onJournalRead?.();
+                return [...events];
+              },
               ...(options.rejectionEvidence && {
                 readNote: async (hash) => {
                   assert.equal(hash, digest);
+                  await options.onJournalNoteRead?.();
                   return options.rejectionEvidence!;
                 },
               }),
@@ -2177,6 +2185,193 @@ test("failed Check feedback omits whole lines while preserving JSON and Unicode"
   });
   assert.ok(lines.some(({ tailTruncated }) => tailTruncated));
   assert.match(notes, /\[Feedback truncated\]/);
+});
+
+test("v2 legacy verification recovers its result after a transient journal read failure", async () => {
+  let failRead = false;
+  using f = fixture({
+    verifyObservation() {
+      failRead = true;
+    },
+    onJournalRead() {
+      if (!failRead) return;
+      failRead = false;
+      throw new Error("transient journal read failure");
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const held = f.stage();
+  assert.equal(held.holdReason, "conductor-error");
+  assert.deepEqual(
+    recordedChecks(f).map(({ status }) => status),
+    ["running"],
+  );
+  assert.equal(f.journal().at(-1)?.kind, "verification.finished");
+
+  // Retry result recording in the same journal attempt.
+  f.store.transitionV2Task(f.taskId, held.revision, {
+    stage: "check",
+    reason: "operator-resume",
+    holdReason: null,
+  });
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(
+    recordedChecks(f).map(({ status }) => status),
+    ["passed"],
+  );
+  assert.equal(f.calls.filter((call) => call === "verify").length, 1);
+});
+
+test("v2 Goal discard waits for a live candidate Check without an execution row", async () => {
+  using repo = checkRepository("definition");
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    async runCheck() {
+      entered.resolve();
+      await finish.promise;
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    f.stage().revision,
+    "approve-checks",
+    "cli",
+  );
+  const publisher = new TaskPublisher({
+    store: f.store,
+    directory: f.root,
+    config: { enabled: false },
+    git: taskPublishGit(f.root, f.root),
+    provider: githubGh(f.root, {}, async () => assert.fail("remote command")),
+  });
+  const checking = conductor.tick();
+  try {
+    await Promise.race([
+      entered.promise,
+      checking.then(() => assert.fail("Check did not enter the runner")),
+    ]);
+    assert.deepEqual(f.store.reconciliationPreview().executions, []);
+    const { id, ref } = f.store.getGoal(f.goalId)!;
+    const discard = () => f.store.discardV2Goal(id, ref, "operator-ui");
+    assert.equal(discard().status, "discarding");
+    await publisher.tick();
+    assert.equal(discard().status, "discarding");
+    assert.equal(f.stage().holdReason, "withdraw-pending");
+    assert.deepEqual(
+      recordedChecks(f).map(({ status }) => status),
+      ["running"],
+    );
+  } finally {
+    finish.resolve();
+    await checking;
+  }
+  assert.deepEqual(
+    recordedChecks(f).map(({ status }) => status),
+    ["passed"],
+  );
+  await publisher.tick();
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "cancelled");
+});
+
+test("v2 Goal discard interrupts legacy verification while recovery reads its result", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  using f = fixture({
+    rejectionEvidence: Buffer.from("Verification failed."),
+    async onJournalNoteRead() {
+      entered.resolve();
+      await finish.promise;
+    },
+  });
+  await implement(f);
+  const runId = f.store.beginCheckRun({
+    taskId: f.taskId,
+    name: "verification",
+    commit: candidate,
+    digest: checkDigest,
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+  });
+  const run = interruptedActor(f, "verification");
+  f.journal().push(
+    { kind: "verification.authorized", ...pin, at },
+    {
+      kind: "verification.finished",
+      run,
+      digest,
+      review: "revise",
+      notes: digest,
+      at,
+    },
+  );
+  f.store.finishExecution(run, "failed", { code: "verification-failed" });
+  const publisher = new TaskPublisher({
+    store: f.store,
+    directory: f.root,
+    config: { enabled: false },
+    git: taskPublishGit(f.root, f.root),
+    provider: githubGh(f.root, {}, async () => assert.fail("remote command")),
+  });
+  const recovering = f.conductor().tick();
+  try {
+    await Promise.race([
+      entered.promise,
+      recovering.then(() => assert.fail("Recovery did not read the note")),
+    ]);
+    const { id, ref } = f.store.getGoal(f.goalId)!;
+    assert.equal(
+      f.store.discardV2Goal(id, ref, "operator-ui").status,
+      "discarding",
+    );
+    await publisher.tick();
+    assert.equal(f.stage().holdReason, "withdraw-pending");
+  } finally {
+    finish.resolve();
+    await recovering;
+  }
+  assert.deepEqual(
+    recordedChecks(f).map(({ status }) => status),
+    ["interrupted"],
+  );
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 10 })
+      .find(({ kind }) => kind === "check.run-finished")?.data,
+    { runId, status: "interrupted" },
+  );
+  await publisher.tick();
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "cancelled");
+});
+
+test("v2 legacy verification interrupts a stale run after operator withdrawal", async () => {
+  using f = fixture({
+    verifyObservation() {
+      f.store.operatorV2TaskAction(
+        f.taskId,
+        f.stage().revision,
+        "withdraw",
+        "cli",
+      );
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "withdraw-pending");
+  assert.deepEqual(
+    recordedChecks(f).map(({ status }) => status),
+    ["interrupted"],
+  );
 });
 
 test("v2 legacy verification reruns after review-rule drift before AI review", async () => {

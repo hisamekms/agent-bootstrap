@@ -1,4 +1,13 @@
 import {
+  deferredV2GoalWithdrawals,
+  goalExecution,
+  interruptedV2GoalChecks,
+  recoverableV2GoalDiscards,
+  v2GoalDiscardAuthorized,
+  v2GoalDiscardOrigin,
+  v2GoalDiscardTasks,
+} from "./goal-discard-store.ts";
+import {
   defaultReviewAutoMerge,
   reviewDiff,
   type ReviewAutoMerge,
@@ -63,7 +72,11 @@ import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
   beginCheckRun,
+  deferV2GoalWithdrawal,
+  finalizeV2GoalDiscard,
+  requestV2TaskWithdrawal,
   beginV2Stage,
+  finishCheckRun,
   finishV2RecoveryWait,
   resetV2RecoveryBudget,
   v2RecoveryWait,
@@ -410,6 +423,7 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
 };
 
 export type StoreErrorCode =
+  | "goal-discarding"
   | InstructionLayerCode
   | "unexpected-pacing-decision"
   | "open-failed"
@@ -851,6 +865,12 @@ export type ResearchLimitRefusal = {
   readonly status: "refused";
   readonly code: "research-limit";
 };
+type ResearchAdmissionRefusal =
+  | ResearchLimitRefusal
+  | {
+      readonly status: "refused";
+      readonly code: "goal-discarding";
+    };
 interface ResearchScreening {
   readonly suspiciousRule?: string;
   readonly skippedKnownSecrets?: number;
@@ -1787,6 +1807,7 @@ type Reconciliation = {
   sessions: string[];
   executions: { id: string; status: "queued" | "running" }[];
   tasks: string[];
+  checkRuns?: string[];
 };
 
 type GoalBaseUpdateKind = "branch" | "legacy" | "branchless";
@@ -3483,6 +3504,7 @@ export class OrchestratorStore {
       throw new OrchestratorStoreError("merge-method-unsupported");
     return this.workflowWrite((db, audit) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
+      if (state) this.#assertGoalNotDiscarding(state.goalId);
       if (
         !state ||
         state.revision !== revision ||
@@ -3579,6 +3601,13 @@ export class OrchestratorStore {
     return this.workflowWrite((db, audit) => {
       const task = taskRecord(required(this.#task(identifier(taskId))));
       const state = v2Task(db, task.id);
+      if (
+        action !== "withdraw" &&
+        action !== "resume" &&
+        action !== "accept-merged" &&
+        action !== "close-as-withdrawn"
+      )
+        this.#assertGoalNotDiscarding(task.goalId);
       if (
         !state ||
         state.revision !== revision ||
@@ -3731,11 +3760,7 @@ export class OrchestratorStore {
         });
       }
       if (action === "withdraw")
-        return transitionV2Task(db, audit, task.id, revision, {
-          stage: state.stage,
-          reason: "operator-withdraw",
-          holdReason: "withdraw-pending",
-        });
+        return requestV2TaskWithdrawal(db, audit, state, "operator-withdraw");
       const result = decide(
         state,
         { type: action === "approve" ? "operator-approve" : "operator-revise" },
@@ -3889,7 +3914,9 @@ export class OrchestratorStore {
     current: NonNullable<ReturnType<typeof v2Task>>,
   ) {
     const { stage, taskId, revision } = current;
+    const discarding = v2GoalDiscardOrigin(db, current.goalId);
     if (
+      discarding ||
       v2AlreadyApplied(db, taskId) ||
       db
         .query(
@@ -3901,7 +3928,10 @@ export class OrchestratorStore {
       return transitionV2Task(db, audit, taskId, revision, {
         stage,
         reason: "operator-resume",
-        holdReason: "withdraw-pending",
+        holdReason:
+          discarding && v2UnresolvedMergeIntents(db, taskId).length
+            ? null
+            : "withdraw-pending",
       });
     if (stage === "merge-queue" && current.holdReason === "approval-stale")
       return this.#restartV2MergeReview(
@@ -4123,6 +4153,7 @@ export class OrchestratorStore {
     oneOf(channel, ["cli", "operator-ui"]);
     return this.workflowWrite((db, audit) => {
       const id = this.#goalId(goalKey);
+      this.#assertGoalNotDiscarding(id);
       const goal = this.#goal(id);
       if (!goal || goal.status !== "active")
         throw new OrchestratorStoreError("invalid-transition");
@@ -4220,6 +4251,7 @@ export class OrchestratorStore {
     oneOf(channel, ["cli", "operator-ui"]);
     const authorization = this.workflowWrite((db, audit) => {
       const id = this.#goalId(goalKey);
+      this.#assertGoalNotDiscarding(id);
       const hold = goalBoundaryHoldRecord(db, id);
       if (
         this.#goal(id)?.status !== "active" ||
@@ -4301,6 +4333,7 @@ export class OrchestratorStore {
 
   prepareGoalHandoffs(goalId: string) {
     return this.workflowWrite((db, audit) => {
+      if (v2GoalDiscardOrigin(db, goalId)) return false;
       const tasks = db
         .query<{ id: string }>(
           "SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN ('done', 'withdrawn') ORDER BY updated_at, task_id",
@@ -4326,6 +4359,7 @@ export class OrchestratorStore {
   // The Conductor calls this only after it verifies every reference against main.
   completeV2Goal(goalId: string, evidence: GoalCompletionEvidence): boolean {
     return this.workflowWrite((db, audit) => {
+      if (v2GoalDiscardOrigin(db, goalId)) return false;
       if (
         goalWorkflow(db, goalId) !== "v2" ||
         planningTrigger(db, goalId) !== evidence.triggerEventId ||
@@ -4363,6 +4397,7 @@ export class OrchestratorStore {
     answer: Extract<PlannerAnswer, { kind: "propose-decision" }>,
   ) {
     return this.workflowWrite((db, audit) => {
+      if (v2GoalDiscardOrigin(db, goalId)) return "goal-discarding";
       const note = readGoalNote(db, goalId);
       if (
         !note ||
@@ -4434,6 +4469,7 @@ export class OrchestratorStore {
     if (validated.some((task) => task.goalId !== goalId))
       throw new OrchestratorStoreError("context-mismatch");
     return this.workflowWrite((db, audit) => {
+      if (v2GoalDiscardOrigin(db, goalId)) return "goal-discarding";
       const note = readGoalNote(db, goalId);
       if (
         !note ||
@@ -6361,7 +6397,9 @@ export class OrchestratorStore {
 
   assertGoalPlanningReady(goalKey: string): void {
     this.#read(() => {
-      if (this.#goalWaiting(this.#goalId(identifier(goalKey))))
+      const goalId = this.#goalId(identifier(goalKey));
+      this.#assertGoalNotDiscarding(goalId);
+      if (this.#goalWaiting(goalId))
         throw new OrchestratorStoreError("goal-waiting");
     });
   }
@@ -6511,6 +6549,7 @@ export class OrchestratorStore {
   }
 
   #taskApprovalError(task: TaskContent, goal: ReturnType<typeof goalRecord>) {
+    if (v2GoalDiscardOrigin(this.#db, goal.id)) return "goal-discarding";
     if (this.#goalWaiting(goal.id)) return "goal-waiting";
     const publishing = this.goalPublishRecord(goal.id);
     if (
@@ -7444,7 +7483,7 @@ export class OrchestratorStore {
   requestResearch(
     request: ResearchRequest,
     screening?: ResearchScreening,
-  ): { status: "requested"; id: string } | ResearchLimitRefusal {
+  ): { status: "requested"; id: string } | ResearchAdmissionRefusal {
     return this.#recordResearchRequest(request, "requested", null, screening);
   }
 
@@ -7453,7 +7492,7 @@ export class OrchestratorStore {
     status: "requested",
     failureCode: null,
     screening?: ResearchScreening,
-  ): { status: "requested"; id: string } | ResearchLimitRefusal;
+  ): { status: "requested"; id: string } | ResearchAdmissionRefusal;
   #recordResearchRequest(
     request: ResearchRequest,
     status: "refused",
@@ -7465,7 +7504,8 @@ export class OrchestratorStore {
     status: "requested" | "refused",
     failureCode: string | null,
     screening?: ResearchScreening,
-  ): { status: "requested" | "refused"; id: string } | ResearchLimitRefusal {
+  ):
+    { status: "requested" | "refused"; id: string } | ResearchAdmissionRefusal {
     const callerExecutionId = identifier(request.callerExecutionId);
     const question = validateResearchQuestion(request.question);
     return this.#write((at) => {
@@ -7484,6 +7524,8 @@ export class OrchestratorStore {
       const goalId = caller?.goalId ?? null;
       const taskId = caller?.taskId ?? null;
       if (status === "requested") {
+        if (goalId && v2GoalDiscardOrigin(this.#db, goalId))
+          return { status: "refused", code: "goal-discarding" };
         const { calls, active } = this.#researchCounts(callerExecutionId);
         if (
           calls >= this.#researchLimits.maxCalls ||
@@ -7592,13 +7634,15 @@ export class OrchestratorStore {
     id: string,
     researcherExecutionId: string,
     queueWaitMs = 0,
-  ): { status: "running" } | ResearchLimitRefusal {
+  ): { status: "running" } | ResearchAdmissionRefusal {
     const callId = identifier(id);
     const runId = identifier(researcherExecutionId);
     return this.#write((at) => {
       const call = required(this.#researchCall(callId));
       if (call.status !== "requested")
         throw new OrchestratorStoreError("invalid-transition");
+      if (call.goalId && v2GoalDiscardOrigin(this.#db, call.goalId))
+        return { status: "refused", code: "goal-discarding" };
       if (
         runId === call.callerExecutionId ||
         this.#isResearcherExecution(runId) ||
@@ -10612,9 +10656,14 @@ ${result.tail}`,
       .get(taskId)?.id;
   }
 
-  assertGoalScheduling(goalId: string) {
+  assertGoalScheduling(
+    goalId: string,
+    work: "schedule" | "withdraw" = "schedule",
+  ) {
     this.#read(() => {
-      if (this.#goalIntegrationInProgress(this.#goalId(identifier(goalId))))
+      const id = this.#goalId(identifier(goalId));
+      if (work === "schedule") this.#assertGoalNotDiscarding(id);
+      if (this.#goalIntegrationInProgress(id))
         throw new OrchestratorStoreError("integration-uncertain");
     });
   }
@@ -12607,6 +12656,7 @@ ${result.tail}`,
   }
 
   #assertGoalNotClosing(id: string) {
+    this.#assertGoalNotDiscarding(id);
     if (this.goalPublishRecord(id)?.closeDiscard)
       throw new OrchestratorStoreError("goal-busy");
   }
@@ -13144,6 +13194,7 @@ ${result.tail}`,
       if (task && suppliedGoalId !== null && suppliedGoalId !== task.goalId)
         throw new OrchestratorStoreError("context-mismatch");
       const goalId = task?.goalId ?? suppliedGoalId;
+      if (goalId !== null) this.#assertGoalNotDiscarding(goalId);
       if (
         goalId !== null &&
         required(this.#goal(goalId)).status === "cancelled"
@@ -13621,7 +13672,10 @@ ${result.tail}`,
       const row = required(this.#execution(id));
       const superseded =
         row.mode === "approval" && this.#approvalSuperseded(id);
-      const next = superseded ? "cancelled" : requested;
+      const goalId =
+        row.goalId ?? (row.taskId && this.#task(row.taskId)?.goalId);
+      const discarded = goalId && v2GoalDiscardOrigin(this.#db, goalId);
+      const next = superseded || discarded ? "cancelled" : requested;
       if (
         row.status !== "running" &&
         !(row.status === "queued" && next === "cancelled")
@@ -13700,9 +13754,11 @@ ${result.tail}`,
         "execution.finished",
         "execution",
         id,
-        { status: next },
+        { status: next, ...(discarded && { code: "goal-discarding" }) },
         correlation,
       );
+      if (discarded && goalId)
+        finalizeV2GoalDiscard(this.#db, this.#workflowAudit(at), goalId);
 
       if (
         taskId !== null &&
@@ -14176,7 +14232,11 @@ ${result.tail}`,
     });
   }
 
-  #lapseGoalTaskProposals(goalId: string, at: string) {
+  #lapseGoalTaskProposals(
+    goalId: string,
+    at: string,
+    reason = "goal-base-updated",
+  ) {
     const lapsed = this.#db
       .query<{ id: string }>(
         `UPDATE proposals SET status = 'lapsed', decided_at = ?
@@ -14188,8 +14248,140 @@ ${result.tail}`,
     for (const { id } of lapsed)
       this.#event(at, "proposal.lapsed", "proposal", id, {
         goalId,
-        reason: "goal-base-updated",
+        reason,
       });
+  }
+
+  v2GoalDiscardRequested(goalId: string): boolean {
+    return this.#read(() => Boolean(v2GoalDiscardOrigin(this.#db, goalId)));
+  }
+
+  #assertGoalNotDiscarding(goalId: string) {
+    if (v2GoalDiscardOrigin(this.#db, goalId))
+      throw new OrchestratorStoreError("goal-discarding");
+  }
+
+  v2GoalDiscardTaskCount(goalId: string): number {
+    return this.#read(
+      () =>
+        v2GoalDiscardTasks(this.#db, goalId).filter(({ id }) => {
+          const state = v2Task(this.#db, id)!;
+          return (
+            state.holdReason !== "withdraw-pending" &&
+            !deferV2GoalWithdrawal(this.#db, state)
+          );
+        }).length,
+    );
+  }
+
+  discardV2Goal(goalKey: string, confirm: string, channel: unknown) {
+    if (channel !== "operator-ui" && channel !== "cli")
+      throw new OrchestratorStoreError("approval-forbidden");
+    return this.workflowWrite((db, audit) => {
+      const { id, ref, status } = required(this.#goal(identifier(goalKey)));
+      if (goalWorkflow(db, id) !== "v2")
+        throw new OrchestratorStoreError("invalid-params");
+      if (confirm !== ref)
+        throw new OrchestratorStoreError("confirmation-mismatch");
+      if (!v2GoalDiscardOrigin(db, id)) {
+        if (status !== "active")
+          throw new OrchestratorStoreError("goal-inactive");
+        const tasks: string[] = [];
+        const deferred: string[] = [];
+        for (const { id: taskId } of v2GoalDiscardTasks(db, id)) {
+          const state = v2Task(db, taskId)!;
+          if (deferV2GoalWithdrawal(db, state)) deferred.push(taskId);
+          else if (state.holdReason !== "withdraw-pending") tasks.push(taskId);
+        }
+        // Leave room in the 4 KiB event for the origin and the other list's digest.
+        const maxInlineIds = 96;
+        audit.append("goal.discard-authorized", "goal", id, {
+          workflow: "v2",
+          origin: { kind: "operator", channel },
+          ...(tasks.length + deferred.length > maxInlineIds
+            ? {
+                taskCount: tasks.length,
+                taskDigest: contentDigest(tasks.toSorted()),
+              }
+            : { tasks }),
+          ...(deferred.length > maxInlineIds
+            ? {
+                deferredCount: deferred.length,
+                deferredDigest: contentDigest(deferred.toSorted()),
+              }
+            : { deferred }),
+        });
+        for (const taskId of tasks)
+          requestV2TaskWithdrawal(
+            db,
+            audit,
+            v2Task(db, taskId)!,
+            "goal-discard",
+          );
+
+        const executions = db
+          .query<{ id: string }>(
+            `UPDATE executions SET status = 'cancelled', finished_at = ?2
+              WHERE status = 'queued' AND ${goalExecution("?1")} RETURNING id`,
+          )
+          .all(id, audit.at);
+        for (const { id: executionId } of executions)
+          this.#event(
+            audit.at,
+            "execution.finished",
+            "execution",
+            executionId,
+            {
+              status: "cancelled",
+            },
+            { executionId },
+          );
+        this.#lapseGoalTaskProposals(id, audit.at, "goal-discard");
+        const legacyTasks = db
+          .query<{ id: string }>(
+            `SELECT id FROM tasks WHERE goal_id = ? AND status = 'registered'
+              AND NOT EXISTS (SELECT 1 FROM task_stages WHERE task_id = tasks.id)
+              ORDER BY rowid`,
+          )
+          .all(id);
+        for (const task of legacyTasks)
+          this.#setTaskStatus(task.id, "cancelled", null, audit.at);
+      }
+      finalizeV2GoalDiscard(db, audit, id);
+      return {
+        id,
+        ref,
+        status:
+          this.#goal(id)?.status === "cancelled"
+            ? ("cancelled" as const)
+            : ("discarding" as const),
+      };
+    });
+  }
+
+  recoverV2GoalDiscards() {
+    if (
+      this.#read(
+        () =>
+          recoverableV2GoalDiscards(this.#db).length ||
+          this.#readyDeferredV2Withdrawals().length,
+      )
+    )
+      this.#write((at) => this.#finalizeReadyV2GoalDiscards(at));
+  }
+
+  #readyDeferredV2Withdrawals() {
+    return deferredV2GoalWithdrawals(this.#db)
+      .map(({ id }) => v2Task(this.#db, id)!)
+      .filter((state) => !deferV2GoalWithdrawal(this.#db, state));
+  }
+
+  #finalizeReadyV2GoalDiscards(at: string) {
+    const audit = this.#workflowAudit(at);
+    for (const state of this.#readyDeferredV2Withdrawals())
+      requestV2TaskWithdrawal(this.#db, audit, state, "goal-discard");
+    for (const { id } of recoverableV2GoalDiscards(this.#db))
+      finalizeV2GoalDiscard(this.#db, audit, id);
   }
 
   #eligibleGoalDiscard(
@@ -14714,6 +14906,7 @@ ${result.tail}`,
         .query<{ id: string }>(sql)
         .all()
         .map(({ id }) => id);
+    const checkRuns = interruptedV2GoalChecks(this.#db).map(({ id }) => id);
     return {
       sessions: ids(
         "SELECT id FROM actor_sessions WHERE status = 'active' ORDER BY id",
@@ -14724,6 +14917,7 @@ ${result.tail}`,
         )
         .all(),
       tasks: ids("SELECT id FROM tasks WHERE status = 'running' ORDER BY id"),
+      ...(checkRuns.length && { checkRuns }),
     };
   }
 
@@ -14865,6 +15059,14 @@ ${result.tail}`,
           { executionId: id },
         );
       }
+      const audit = this.#workflowAudit(at);
+      for (const runId of rows.checkRuns ?? [])
+        finishCheckRun(this.#db, audit, {
+          runId,
+          status: "interrupted",
+          result: { code: "goal-discarding" },
+        });
+      this.#finalizeReadyV2GoalDiscards(at);
       const integrating = this.interruptedIntegrations(rows.tasks);
       for (const { id, content } of integrating) {
         const head = integrationHeads.get(id);
@@ -15476,17 +15678,24 @@ ${result.tail}`,
     });
   }
 
-  listGoals(status: GoalRow["status"] | null = null, limit = -1) {
+  listGoals(
+    status: GoalRow["status"] | "discarding" | null = null,
+    limit = -1,
+    operatorStatus = false,
+  ) {
     return this.#read(() =>
       freeze(
         this.#db
           .query<GoalRow>(
             `SELECT ${goalColumns} FROM goals
-             WHERE (? IS NULL OR status = ?)
-             ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END * ?, rowid
-             LIMIT ?`,
+             WHERE (?1 IS NULL OR (?1 = 'discarding' AND status = 'active'
+                   AND ${v2GoalDiscardAuthorized("goals.id")})
+               OR (status = ?1 AND (NOT ?2 OR ?1 <> 'active'
+                   OR NOT ${v2GoalDiscardAuthorized("goals.id")})))
+             ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END * ?3, rowid
+             LIMIT ?4`,
           )
-          .all(status, status, Number(limit > 0), limit)
+          .all(status, Number(operatorStatus), Number(limit > 0), limit)
           .map(goalRecord),
       ),
     );
@@ -16880,6 +17089,7 @@ ${result.tail}`,
           FROM task_stages s JOIN tasks t ON t.id = s.task_id
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+            AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
           UNION ALL
           SELECT CASE s.stage WHEN 'human-review' THEN 'task-v2-review' ELSE 'task-v2-merge' END,
                  CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
@@ -16965,7 +17175,7 @@ ${result.tail}`,
           END AS resolved
           FROM history LEFT JOIN goals AS g ON history.goalId = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
-          WHERE NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held')
+          WHERE (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))
         ), ranked AS (
           SELECT *, ${
             problemsOnly
@@ -16977,6 +17187,7 @@ ${result.tail}`,
               : "1"
           } AS rank
           FROM items WHERE (?1 OR NOT resolved)
+            AND (resolved OR kind = 'task-v2-held' OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
         SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running',
