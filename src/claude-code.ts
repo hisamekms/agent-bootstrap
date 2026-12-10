@@ -1009,6 +1009,10 @@ function buildClaudeCodeCommand(
 ${workerScopeRequestInstruction}'`
           : promptAssignment;
   const worker = task.role === "Worker";
+  const readOnlyCheckout =
+    task.role === "Reviewer" ||
+    (task.role === "Planner" &&
+      (schema === "goal-turn" || schema === "executor-question"));
   const requestedSession =
     task.workSession &&
     (worker
@@ -1100,7 +1104,7 @@ ${
       : `${bootstrap}
 ${
   secretFile
-    ? secretFileSetup(cwd, worker, task.role === "Reviewer")
+    ? secretFileSetup(cwd, worker, readOnlyCheckout)
     : `
     claude_home=$(mktemp -d)
     ${session ? `claude_config=${claudeSessionRoot}; mkdir -m 700 "$claude_config"` : 'claude_config="${LO_MOUNT_CONFIG_DIR:-$(mktemp -d)}"'}
@@ -1158,9 +1162,13 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
     fi`
     }
     ${
+      readOnlyCheckout
+        ? `if test -d /workspace; then set -- "$@" --add-dir /workspace; fi`
+        : ""
+    }
+    ${
       task.role === "Reviewer"
-        ? `if test -d /workspace; then set -- "$@" --add-dir /workspace; fi
-    if test -d /workspace-base; then set -- "$@" --add-dir /workspace-base; fi`
+        ? `if test -d /workspace-base; then set -- "$@" --add-dir /workspace-base; fi`
         : ""
     }
     claude_status=0

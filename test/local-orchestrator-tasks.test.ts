@@ -157,6 +157,7 @@ import {
   mkdtempDisposableSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -167,7 +168,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
@@ -18411,6 +18412,78 @@ test("an environment failure links its guest output to Task detail and get_task_
   assert.equal(store.taskGuestOutput(taskId), undefined);
 });
 
+test("Planner workspace imports the pinned main tree before any Task and cleans it up", async () => {
+  using fixture = orchestratorFixture("planner-source-");
+  const repoRoot = join(fixture.root, "checkout");
+  const directory = join(fixture.root, "state");
+  mkdirSync(join(repoRoot, "src"), { recursive: true });
+  mkdirSync(directory, { mode: 0o700 });
+  const git = (...args: string[]) =>
+    String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+  git("init", "--template=", "--initial-branch=main");
+  writeFileSync(join(repoRoot, "README.md"), "pinned README");
+  writeFileSync(join(repoRoot, "src", "example.ts"), "pinned source");
+  git("add", ".");
+  git("commit", "-m", "pinned main");
+  const pinned = git("rev-parse", "HEAD");
+  writeFileSync(join(repoRoot, "src", "example.ts"), "later source");
+  writeFileSync(join(repoRoot, "later.txt"), "added later");
+  git("add", ".");
+  git("commit", "-m", "advance main");
+  const unused = () => assert.fail("unexpected actor invocation");
+  const executor = createTaskExecutor({
+    repoRoot,
+    directory,
+    store: fixture.store,
+    worker: unused,
+    reviewer: harness,
+    host: { runWorker: unused, runReviewer: unused, runVerification: unused },
+  });
+  const { repository, cleanup } = await executor.preparePlannerWorkspace!(
+    pinned,
+    async () => true,
+  );
+  try {
+    assert.equal(
+      git(
+        `--git-dir=${repository.gitDir}`,
+        "cat-file",
+        "--batch-all-objects",
+        "--batch-check",
+      ),
+      "",
+    );
+    const tree = readTar(readFileSync(repository.tree), undefined, true);
+    assert.deepEqual(
+      tree
+        .filter(({ type }) => type === "file")
+        .map(({ path, data }) => [path, Buffer.from(data).toString()]),
+      [
+        ["README.md", "pinned README"],
+        ["src/example.ts", "pinned source"],
+      ],
+    );
+  } finally {
+    await cleanup();
+  }
+  assert.equal(existsSync(dirname(repository.tree)), false);
+
+  const worktrees = dirname(dirname(repository.tree));
+  const failure = new Error("checkout screening failed");
+  const screened: string[] = [];
+  await assert.rejects(
+    executor.preparePlannerWorkspace!(pinned, async (path) => {
+      screened.push(path);
+      assert.equal(readdirSync(worktrees).length, 1);
+      if (path === "src/example.ts") throw failure;
+      return true;
+    }),
+    (error) => error === failure,
+  );
+  assert.deepEqual(screened, ["README.md", "src/example.ts"]);
+  assert.deepEqual(readdirSync(worktrees), []);
+});
+
 for (const scenario of [
   "resume",
   "missing",
@@ -18434,6 +18507,8 @@ for (const scenario of [
   "progress-credential",
   "progress-secret-screen",
   "question-answer",
+  "question-checkout-fallback",
+  "question-run-failure",
   "question-credential",
   "question-scan-incomplete",
   "progress-scan-incomplete",
@@ -18640,6 +18715,17 @@ for (const scenario of [
       const errors: string[] = [];
       let slotHeld = false;
       let plannerCalls = 0;
+      const questionFallback = scenario === "question-checkout-fallback";
+      const questionRepository = {
+        gitDir: "/fixture/git",
+        tree: "/fixture/tree.tar",
+      };
+      const checkoutAudit = {
+        delivery: "checkout",
+        treeDigest: "f".repeat(64),
+        withheld: 0,
+      } as const;
+      let plannerCheckoutCleaned = false;
       const makeConductor = (database: OrchestratorStore) =>
         new Conductor({
           store: database,
@@ -18649,7 +18735,30 @@ for (const scenario of [
                 store: database,
                 model,
                 harness: role,
-                context: async () => [],
+                tasks: {
+                  open: async () => assert.fail("unexpected Task"),
+                  diff: async () => assert.fail("unexpected diff"),
+                  async preparePlannerWorkspace(commit) {
+                    assert.equal(commit, base);
+                    if (questionFallback)
+                      throw new GitIntegrationError("unsupported-entry");
+                    return {
+                      repository: questionRepository,
+                      treeDigest: checkoutAudit.treeDigest,
+                      withheld: checkoutAudit.withheld,
+                      cleanup: async () => {
+                        plannerCheckoutCleaned = true;
+                      },
+                    };
+                  },
+                },
+                context: async () => {
+                  assert.ok(questionFallback);
+                  return [
+                    { path: "README.md", bytes: Buffer.from("fixture README") },
+                    { path: "files.txt", bytes: Buffer.from("docs/a.md") },
+                  ];
+                },
                 instructionLayers: (commit, plannerRole) =>
                   readInstructionLayers(
                     { instructionFile: async () => ({ state: "absent" }) },
@@ -18665,6 +18774,45 @@ for (const scenario of [
                   assert.equal(workers.length, 1);
                   assert.equal(id, input.executionId);
                   assert.equal(plan.command.workSession, undefined);
+                  assert.equal(plannerCheckoutCleaned, false);
+                  assert.deepEqual(
+                    plan.sandbox.repository,
+                    questionFallback ? undefined : questionRepository,
+                  );
+                  assert.deepEqual(
+                    plan.sandbox.readOnlyFiles
+                      ?.map(({ path }) => path)
+                      .filter((path) => path.startsWith("repo/")),
+                    questionFallback
+                      ? ["repo/README.md", "repo/files.txt"]
+                      : [],
+                  );
+                  const prompt = plan.command.argv.join(" ");
+                  if (questionFallback)
+                    assert.ok(
+                      prompt.includes("The source checkout is unavailable.") &&
+                        prompt.includes("/review/repo/"),
+                    );
+                  else
+                    assert.ok(
+                      prompt.includes(base) &&
+                        prompt.includes("read-only at /workspace"),
+                    );
+                  assert.partialDeepStrictEqual(
+                    database
+                      .listEvents({ subjectId: taskId, limit: 30 })
+                      .find(({ kind }) => kind === "goal.note-delivered")?.data,
+                    {
+                      executionId: id,
+                      source: questionFallback
+                        ? {
+                            commit: base,
+                            delivery: "context",
+                            reason: "unsupported-entry",
+                          }
+                        : { commit: base, ...checkoutAudit },
+                    },
+                  );
                   const question = plan.sandbox.readOnlyFiles?.find(
                     ({ path }) => path === "executor-question.txt",
                   )?.bytes;
@@ -18676,6 +18824,8 @@ for (const scenario of [
                     plan.command.argv.join(" ").includes("--json-schema"),
                   );
                   plannerCalls++;
+                  if (scenario === "question-run-failure")
+                    throw new Error("fixture Planner run failure");
                   const answer = {
                     kind: "answer",
                     text: "Write the first example.",
@@ -19100,6 +19250,14 @@ for (const scenario of [
           return;
         }
         assert.equal(plannerCalls, 1);
+        assert.equal(plannerCheckoutCleaned, !questionFallback);
+        if (scenario === "question-run-failure") {
+          assert.equal(
+            store.v2TaskOperatorView(taskId)?.question?.reason,
+            "planner-failed",
+          );
+          return;
+        }
         await resumed.tick();
         assert.equal(workers.length, 2);
         assert.equal(workers[1]?.restored, true);

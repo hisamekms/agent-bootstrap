@@ -141,6 +141,7 @@ import {
   GitIntegrationError,
   LocalGitIntegration,
   gitInstructionCommitExists,
+  type CheckoutScreen,
 } from "../git-integration.ts";
 import {
   IntegrationJournal,
@@ -301,6 +302,13 @@ export interface ReviewWorkspace {
   cleanup(): Promise<void>;
 }
 
+export interface PlannerWorkspace {
+  readonly repository: { gitDir: string; tree: string };
+  readonly treeDigest: string;
+  readonly withheld: number;
+  cleanup(): Promise<void>;
+}
+
 export interface TaskExecutor {
   open(task: Task): Promise<TaskFlow>;
   initializeV2?: V2TaskExecutor["initializeV2"];
@@ -311,6 +319,10 @@ export interface TaskExecutor {
   prepareReviewWorkspace?(
     content: IntegrationContent,
   ): Promise<ReviewWorkspace>;
+  preparePlannerWorkspace?(
+    commit: string,
+    include: CheckoutScreen,
+  ): Promise<PlannerWorkspace>;
   integrate?(proposalId: string): Promise<void | "deferred">;
   resumeHostChecks?(): Promise<void>;
 }
@@ -2455,6 +2467,31 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       const diff = await pinnedDiff(git, content);
       if (scan) await scan(diff, await git.candidateMessage(content.candidate));
       return diff;
+    },
+    async preparePlannerWorkspace(commit, include) {
+      if (!/^[a-f0-9]{40}$/.test(commit))
+        throw new GitIntegrationError("invalid-input");
+      await ensurePrivateRepository(directory);
+      const git = localGit(directory, "main");
+      await git.targetId();
+      try {
+        await importGoalBase(repoRoot, repository, commit);
+      } catch (cause) {
+        throw new GitIntegrationError("import-failed", false, { cause });
+      }
+      const {
+        gitDir,
+        tree,
+        directory: workspace,
+        treeDigest,
+        withheld,
+      } = await git.preparePlannerWorkspace(commit, include);
+      return {
+        repository: { gitDir, tree },
+        treeDigest,
+        withheld,
+        cleanup: () => git.cleanupWorkspace(workspace),
+      };
     },
     async prepareReviewWorkspace(content) {
       const git = localGit(directory, content.branch);

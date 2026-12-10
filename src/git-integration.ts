@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, lstatSync } from "node:fs";
+import { constants, createReadStream, lstatSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -42,6 +42,7 @@ export type GitIntegrationCode =
   | "git-failed"
   | "output-limit"
   | "unsupported-entry"
+  | "import-failed"
   | "cleanup-failed"
   | "branch-collision"
   | "export-head-mismatch"
@@ -490,6 +491,11 @@ interface TreeEntry {
   readonly size: number;
   readonly path: string;
 }
+
+export type CheckoutScreen = (
+  path: string,
+  bytes: Uint8Array,
+) => Promise<boolean>;
 
 function octal(value: number, width: number): Buffer {
   const field = Buffer.alloc(width);
@@ -2130,7 +2136,8 @@ export class LocalGitIntegration {
     cwd: string,
     output: string,
     entries: readonly TreeEntry[],
-  ): Promise<void> {
+    include?: CheckoutScreen,
+  ): Promise<number> {
     if (
       entries.length > workspaceFileLimit ||
       entries.reduce((total, entry) => total + entry.size, 0) >
@@ -2142,10 +2149,57 @@ export class LocalGitIntegration {
       if (!["100644", "100755", "120000"].includes(entry.mode))
         throw new GitIntegrationError("unsupported-entry");
     }
-    await this.#checkInputSymlinks(
-      entries.filter(({ mode }) => mode === "120000"),
+    // The screened Planner archive validates the links that survive screening.
+    if (!include)
+      await this.#checkInputSymlinks(
+        entries.filter(({ mode }) => mode === "120000"),
+      );
+    return this.#tar(gitDir, cwd, output, entries, include);
+  }
+
+  async preparePlannerWorkspace(commit: string, include: CheckoutScreen) {
+    await this.#repository();
+    await this.#commit(commit);
+    const source = this.#config.repository;
+    const entries = (await this.#entries(source, source, commit)).filter(
+      ({ path }) => !/^\.local(?:\/|$)/i.test(path),
     );
-    await this.#tar(gitDir, cwd, output, entries);
+    const directory = await this.#stage("planner-");
+    try {
+      const gitDir = join(directory, "git");
+      const tree = join(directory, "tree.tar");
+      await this.#run(["init", "--bare", "--quiet", "--template=", gitDir], {
+        cwd: directory,
+      });
+      const withheld = await this.#packFullTree(
+        source,
+        source,
+        tree,
+        entries,
+        include,
+      );
+      try {
+        await checkSecretWorkspaceArchive(tree);
+      } catch (cause) {
+        throw new GitIntegrationError("unsupported-entry", false, { cause });
+      }
+      const hash = createHash("sha256");
+      for await (const bytes of createReadStream(tree)) hash.update(bytes);
+      return {
+        directory,
+        gitDir,
+        tree,
+        treeDigest: hash.digest("hex"),
+        withheld,
+      };
+    } catch (error) {
+      try {
+        await this.cleanupWorkspace(directory);
+      } catch (cause) {
+        throw new GitIntegrationError("cleanup-failed", true, { cause });
+      }
+      throw error;
+    }
   }
 
   /** Keep both archives in the same private directory for cleanup. */
@@ -2400,7 +2454,8 @@ export class LocalGitIntegration {
     cwd: string,
     output: string,
     entries: readonly TreeEntry[],
-  ): Promise<void> {
+    include?: CheckoutScreen,
+  ): Promise<number> {
     const total = entries.reduce((sum, entry) => sum + entry.size, 0);
     const batch = await this.#run(["cat-file", "--batch"], {
       gitDir,
@@ -2419,6 +2474,7 @@ export class LocalGitIntegration {
     );
     try {
       let offset = 0;
+      let withheld = 0;
       for (const entry of entries) {
         const newline = batch.indexOf(10, offset);
         if (
@@ -2439,10 +2495,13 @@ export class LocalGitIntegration {
             !Buffer.from(content.toString("utf8"), "utf8").equals(content))
         )
           throw new GitIntegrationError("unsupported-entry");
-        for (const chunk of tarEntry(entry, content)) await file.write(chunk);
+        if (include && !(await include(entry.path, content))) withheld++;
+        else
+          for (const chunk of tarEntry(entry, content)) await file.write(chunk);
         offset = end + 1;
       }
       await file.write(Buffer.alloc(1024));
+      return withheld;
     } finally {
       await file.close();
     }
