@@ -3845,8 +3845,8 @@ test("idle terminal replays startup at the attached size and tolerates a failed 
   assert.deepEqual(sizes, [[90, 30]]);
   assert.equal(ready, true);
   assert.equal(hub.lifecycleSignalBlock, "dialog-visible");
-  // The new viewport has enough rows to draw the complete box here.
-  hub.data(Buffer.from("\x1b[2J" + inputBox(27)));
+  // A failed PTY resize keeps the screen at the attached size.
+  hub.data(Buffer.from("\x1b[2J" + inputBox(attachedSize.rows - 2)));
   assert.equal(hub.canPasteLifecycleSignal, true);
 });
 

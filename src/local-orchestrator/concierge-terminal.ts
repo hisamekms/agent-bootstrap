@@ -725,7 +725,6 @@ export function createConciergeTerminalHub({
         screen.write(readReplay(startupBytes).toString());
       const sizeChanged =
         cols !== attachedSize.cols || rows !== attachedSize.rows;
-      if (sizeChanged) screen.resize(cols, rows);
       startupBytes = undefined;
       pendingDraft = submittedDraft = inPaste = false;
       inputFragment = "";
@@ -743,8 +742,10 @@ export function createConciergeTerminalHub({
       if (sizeChanged) {
         try {
           attachment.terminal.resize(cols, rows);
+          screen.resize(cols, rows);
         } catch {
-          // The remembered size is best effort during startup.
+          // The remembered size is best effort during startup. Keep the
+          // screen at the size the PTY still renders.
         }
       }
       try {
