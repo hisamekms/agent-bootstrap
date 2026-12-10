@@ -30,11 +30,12 @@ check records the selected profile in its evidence.
 Tree-mode Reviewers use the `base` profile with a staged candidate checkout
 under `/workspace`. The checkout is read-only by instruction. The host collects
 the review JSON and never collects changes to that checkout. The v2 Planner
-uses the `base` profile to read the tracked files at the pinned main commit
-under `/workspace` without Git history. The host applies the same credential
-screen as for the README and file index, withholds credential-like files, and
-audits their path digests. If checkout preparation falls back, the Planner
-reads the README and file index under `/review/repo/`.
+uses the `base` profile to read a screened checkout of the pinned main commit
+under `/workspace` without Git history. The host excludes root `.local` paths
+case-insensitively. It withholds files that match the credential screen or
+cannot be fully scanned and audits their path digests. If checkout
+preparation falls back, the Planner reads the README and file index under
+`/review/repo/`.
 
 ## Private resource overrides
 

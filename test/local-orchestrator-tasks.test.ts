@@ -157,6 +157,7 @@ import {
   mkdtempDisposableSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -18466,6 +18467,21 @@ test("Planner workspace imports the pinned main tree before any Task and cleans 
     await cleanup();
   }
   assert.equal(existsSync(dirname(repository.tree)), false);
+
+  const worktrees = dirname(dirname(repository.tree));
+  const failure = new Error("checkout screening failed");
+  const screened: string[] = [];
+  await assert.rejects(
+    executor.preparePlannerWorkspace!(pinned, async (path) => {
+      screened.push(path);
+      assert.equal(readdirSync(worktrees).length, 1);
+      if (path === "src/example.ts") throw failure;
+      return true;
+    }),
+    (error) => error === failure,
+  );
+  assert.deepEqual(screened, ["README.md", "src/example.ts"]);
+  assert.deepEqual(readdirSync(worktrees), []);
 });
 
 for (const scenario of [

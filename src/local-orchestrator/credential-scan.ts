@@ -22,6 +22,10 @@ export type CredentialScanner = ((
     signal: AbortSignal,
     ...sources: CredentialSources
   ) => Promise<void>;
+  withDisplayDigest?: (
+    displayDigest: string,
+    ...sources: CredentialSources
+  ) => Promise<void>;
 };
 
 // Preserve the refusal code for callers that only handle credential-leak.
@@ -598,8 +602,9 @@ export function createCredentialScanner(
     } catch {}
     return written;
   }
-  const scanWithSignal = async (
+  const scanSources = async (
     signal: AbortSignal | undefined,
+    displayDigest: string | undefined,
     ...sources: CredentialSources
   ) => {
     try {
@@ -621,13 +626,19 @@ export function createCredentialScanner(
         !signal ||
         (!signal.aborted && !(failure instanceof CredentialScanIncomplete))
       )
-        evidence();
+        evidence(displayDigest);
       throw failure;
     }
   };
   const scan: CredentialScanner = Object.assign(
-    (...sources: CredentialSources) => scanWithSignal(undefined, ...sources),
-    { withSignal: scanWithSignal },
+    (...sources: CredentialSources) =>
+      scanSources(undefined, undefined, ...sources),
+    {
+      withSignal: (signal: AbortSignal, ...sources: CredentialSources) =>
+        scanSources(signal, undefined, ...sources),
+      withDisplayDigest: (digest: string, ...sources: CredentialSources) =>
+        scanSources(undefined, digest, ...sources),
+    },
   );
   scannerOptions.set(scan, { patterns, evidence });
   return scan;

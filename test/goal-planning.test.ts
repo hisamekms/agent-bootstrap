@@ -32,6 +32,7 @@ import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import { readInstructionLayers } from "../src/instruction-layers.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import {
+  createCredentialScanner,
   CredentialScanIncomplete,
   type CredentialScanner,
 } from "../src/local-orchestrator/credential-scan.ts";
@@ -1601,14 +1602,16 @@ for (const scenario of ["checkout", "run-failure", "fallback"] as const) {
 
 for (const scenario of [
   "checkout",
+  "custom-pattern",
   "unsafe-link",
   "import-failed",
-  "scan-incomplete",
+  "fallback-scan-incomplete",
 ] as const) {
   test(`Planner prepares a screened pinned source (${scenario})`, async () => {
     using f = fixture();
-    const goalId = register(f.store);
-    const request = f.store.nextGoalPlanningTurn()!;
+    let goalId = register(f.store);
+    let request = f.store.nextGoalPlanningTurn()!;
+    const checkout = scenario === "checkout" || scenario === "custom-pattern";
     const repoRoot = join(f.root, "checkout");
     const directory = join(f.root, "state");
     mkdirSync(repoRoot);
@@ -1630,8 +1633,14 @@ for (const scenario of [
       }).trim();
     git("init", "--quiet", "--template=", "--initial-branch=main");
     writeFileSync(join(repoRoot, "README.md"), "fixture README");
-    if (scenario === "checkout")
+    if (scenario === "checkout") {
       writeFileSync(join(repoRoot, "withheld.txt"), "Bearer " + "a".repeat(30));
+      writeFileSync(join(repoRoot, "incomplete.txt"), "fixture source");
+      mkdirSync(join(repoRoot, ".LoCaL"));
+      writeFileSync(join(repoRoot, ".LoCaL", "x"), "local fixture");
+    }
+    if (scenario === "custom-pattern")
+      writeFileSync(join(repoRoot, "withheld.txt"), "fixture-custom-match");
     if (scenario === "unsafe-link")
       symlinkSync("/fixture/absolute", join(repoRoot, "unsafe"));
     git("add", ".");
@@ -1640,7 +1649,9 @@ for (const scenario of [
     const unused = () => assert.fail("unexpected actor invocation");
     const executor = createTaskExecutor({
       repoRoot:
-        scenario === "import-failed" ? join(repoRoot, "missing") : repoRoot,
+        scenario === "import-failed" || scenario === "fallback-scan-incomplete"
+          ? join(repoRoot, "missing")
+          : repoRoot,
       directory,
       store: f.store,
       worker: unused,
@@ -1664,7 +1675,7 @@ for (const scenario of [
           ({ kind }) => kind === "goal.note-delivered",
         )?.data;
         const repository = plan.sandbox.repository;
-        if (scenario === "checkout") {
+        if (checkout) {
           assert.ok(repository);
           const archive = readFileSync(repository.tree);
           assert.deepEqual(
@@ -1692,7 +1703,7 @@ for (const scenario of [
               commit: pinned,
               delivery: "checkout",
               treeDigest: createHash("sha256").update(archive).digest("hex"),
-              withheld: 1,
+              withheld: scenario === "checkout" ? 2 : 1,
             },
           });
           assert.deepEqual(
@@ -1707,11 +1718,22 @@ for (const scenario of [
                   .update("withheld.txt")
                   .digest("hex"),
               },
+              ...(scenario === "checkout"
+                ? [
+                    {
+                      executionId: id,
+                      reason: "scan-incomplete",
+                      digest: createHash("sha256")
+                        .update("incomplete.txt")
+                        .digest("hex"),
+                    },
+                  ]
+                : []),
             ],
           );
           assert.match(
             plan.command.argv.join(" "),
-            /There is no Git history.*Files that looked like credentials were withheld.*Never quote secret or credential-like values/,
+            /There is no Git history.*Files that failed credential screening were withheld.*Never quote secret or credential-like values/,
           );
         } else {
           assert.equal(repository, undefined);
@@ -1744,15 +1766,23 @@ for (const scenario of [
           ),
         };
       },
-      async (...sources) => {
-        if (
-          scenario === "scan-incomplete" &&
-          sources.includes("repo/README.md")
-        )
-          throw new CredentialScanIncomplete();
-      },
+      scenario === "custom-pattern"
+        ? createCredentialScanner(
+            { leakPatterns: ["fixture-custom-match"] },
+            directory,
+            () => {},
+          )
+        : async (...sources) => {
+            if (
+              (scenario === "checkout" &&
+                sources.includes("repo/incomplete.txt")) ||
+              (scenario === "fallback-scan-incomplete" &&
+                sources.includes("repo/README.md"))
+            )
+              throw new CredentialScanIncomplete();
+          },
       (commit, goalRepository, options) => {
-        assert.ok(scenario === "unsafe-link" || scenario === "import-failed");
+        assert.ok(!checkout);
         assert.equal(commit, pinned);
         assert.equal(goalRepository, false);
         assert.equal(options?.screenedFallback, true);
@@ -1766,27 +1796,47 @@ for (const scenario of [
       },
       executor.preparePlannerWorkspace,
     );
-    await planGoal(
-      f.store,
-      async () => pinned,
-      {
-        contains: async () => false,
-        run: (input) => {
-          const result = actor.runGoalPlanner(input, f.root, () => false);
-          if (scenario !== "scan-incomplete") return result;
-          return assert
-            .rejects(result, { code: "scan-incomplete" })
-            .then(() => {
-              throw new GoalPlannerFailure("scan-incomplete");
-            });
+    const plan = () =>
+      planGoal(
+        f.store,
+        async () => pinned,
+        {
+          contains: async () => false,
+          run: (input) => {
+            const result = actor.runGoalPlanner(input, f.root, () => false);
+            if (scenario !== "fallback-scan-incomplete") return result;
+            return assert
+              .rejects(result, { code: "scan-incomplete" })
+              .then(() => {
+                throw new GoalPlannerFailure("scan-incomplete");
+              });
+          },
         },
-      },
-      request,
-      () => true,
-    );
-    assert.equal(calls, scenario === "scan-incomplete" ? 0 : 1);
-    assert.equal(checked, scenario !== "scan-incomplete");
+        request,
+        () => true,
+      );
+    await plan();
+    assert.equal(calls, scenario === "fallback-scan-incomplete" ? 0 : 1);
+    assert.equal(checked, scenario !== "fallback-scan-incomplete");
     assert.equal(f.store.listTasks(goalId).length, calls);
+    if (scenario === "custom-pattern") {
+      const evidence = () =>
+        readdirSync(directory).filter((path) =>
+          path.startsWith("credential-leak-"),
+        );
+      const firstEvidence = evidence();
+      assert.equal(firstEvidence.length, 1);
+      goalId = register(f.store, {
+        ...goalContent,
+        title: "Plan another fixture",
+      });
+      request = f.store.nextGoalPlanningTurn()!;
+      assert.equal(request.note.goalId, goalId);
+      await plan();
+      assert.equal(calls, 2);
+      assert.equal(f.store.listTasks(goalId).length, 1);
+      assert.deepEqual(evidence(), firstEvidence);
+    }
     const worktrees = join(directory, "worktrees");
     if (existsSync(worktrees)) assert.deepEqual(readdirSync(worktrees), []);
   });

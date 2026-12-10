@@ -2161,7 +2161,9 @@ export class LocalGitIntegration {
     await this.#repository();
     await this.#commit(commit);
     const source = this.#config.repository;
-    const entries = await this.#entries(source, source, commit);
+    const entries = (await this.#entries(source, source, commit)).filter(
+      ({ path }) => !/^\.local(?:\/|$)/i.test(path),
+    );
     const directory = await this.#stage("planner-");
     try {
       const gitDir = join(directory, "git");
