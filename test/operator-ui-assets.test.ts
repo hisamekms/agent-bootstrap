@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
@@ -159,7 +160,10 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     assert.ok(padding);
     assert.match(padding.trim(), /^0(?:px)?(?:\s+0(?:px)?){0,3}$/);
   }
-  assert.match(css, /#conversation-content\s*\{[^}]*padding:\s*8px/);
+  assert.match(
+    css,
+    /#conversation-content\s*\{[^}]*padding:\s*var\(--space-group\)/,
+  );
   const mobileDrawer = css.match(
     /@media\s*\(max-width:\s*840px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/,
   );
@@ -183,10 +187,124 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
       css,
       new RegExp(`${selector.source}\\s*\\{[^}]*min-height:\\s*45px`),
     );
-  assert.match(
-    css,
-    /#settings-back\s*\{[^}]*height:\s*44px[^}]*padding:\s*0 10px/,
+  const settingsBack = css.match(/#settings-back\s*\{([^}]*)\}/)?.[1];
+  assert.ok(settingsBack);
+  assert.match(settingsBack, /\bheight:\s*44px\b/);
+  assert.match(settingsBack, /\bpadding:\s*0 var\(--space-group\)(?:;|$)/);
+});
+
+test("Workplace CSS uses the design tokens and their documented exceptions", async () => {
+  const css = await readFile(
+    new URL("../src/operator-ui/web/app.css", import.meta.url),
+    "utf8",
   );
+  // Read declaration blocks, including rules inside media queries. Check the
+  // source so the imported xterm stylesheet is outside the token contract.
+  const rules = [
+    ...css
+      .replace(/\/\*[\s\S]*?\*\/|@import[^;]*;/g, "")
+      .matchAll(/([^{}]+)\{([^{}]*)\}/g),
+  ].map(([, selector, body]) => ({
+    selector: selector!.trim(),
+    declarations: [
+      ...body!.matchAll(/(?:^|(?<=;))\s*([\w-]+):\s*([^;]+)/g),
+    ].map(
+      ([, property, value]) =>
+        [property!, value!.trim().replace(/\s+/g, " ")] as const,
+    ),
+  }));
+  const tokens = {
+    "--space-hairline": "2px",
+    "--space-part": "4px",
+    "--space-group": "8px",
+    "--space-inline": "12px",
+    "--space-card": "16px",
+    "--space-section": "32px",
+    "--type-screen": "600 20px/1.4 var(--font)",
+    "--type-heading": "600 16px/1.4 var(--font)",
+    "--type-body": "400 14px/1.6 var(--font)",
+    "--type-body-strong": "600 14px/1.5 var(--font)",
+    "--type-meta": "400 12px/1.5 var(--font)",
+    "--type-meta-strong": "600 12px/1.5 var(--font)",
+    "--type-code": "400 12px/1.5 var(--mono)",
+    "--radius-part": "4px",
+    "--radius-control": "8px",
+    "--radius-sheet": "12px",
+    "--radius-round": "999px",
+    "--size-row": "56px",
+    "--size-primary-button": "120px",
+  };
+  const root = rules[0];
+  assert.equal(root?.selector, ":root");
+  assert.deepEqual(
+    Object.fromEntries(
+      root.declarations.filter(([property]) =>
+        /^--(?:space|type|radius|size)-/.test(property),
+      ),
+    ),
+    tokens,
+  );
+  assert.doesNotMatch(
+    css,
+    /--work-(?:space-|card-padding\b|row-height\b|primary-width\b)/,
+  );
+
+  const reference = (kind: string) =>
+    String.raw`var\((?:${Object.keys(tokens)
+      .filter((token) => token.startsWith(`--${kind}-`))
+      .join("|")})\)`;
+  const spacing = reference("space");
+  const radius = reference("radius");
+  const dimension = (token: string) => {
+    const calc = String.raw`calc\((?:-1 \* )?${token}(?: [+-] ${token})*\)`;
+    const part = `(?:0|auto|inherit|50%|${token}|${calc})`;
+    return new RegExp(String.raw`^${part}(?:\s+${part}){0,3}$`);
+  };
+  const spacingValue = dimension(spacing);
+  const radiusValue = dimension(radius);
+  const fontValue = new RegExp(`^(?:inherit|${reference("type")})$`);
+
+  // See 例外 in docs/operator-ui/design-system.md.
+  const exceptions = new Set([
+    ".record-event .record-time { padding-top: 1px }",
+    ".pairing-code { font: 600 24px/1.4 var(--mono) }",
+    "#pairing input { font: 400 16px/1.4 var(--font) }",
+    ".rail-pip { line-height: 16px }",
+    '.seg button[aria-pressed="true"] { box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.15) }',
+    "#conversation-content { background: #101419 }",
+    "#terminal-notice:not(:empty) { border-bottom: 1px solid #2a323c }",
+    "#terminal-notice:not(:empty) { background: #1b222b }",
+    "#terminal-notice:not(:empty) { color: #aab4c0 }",
+  ]);
+  for (const { selector, declarations } of rules) {
+    for (const [property, value] of declarations) {
+      const declaration = `${selector} { ${property}: ${value} }`;
+      if (exceptions.delete(declaration)) continue;
+      if (
+        /^(?:(?:padding|margin)(?:-[\w-]+)?|(?:row-|column-)?gap)$/.test(
+          property,
+        )
+      )
+        assert.match(value, spacingValue, declaration);
+      if (/^border(?:-[\w-]+)?-radius$/.test(property))
+        assert.match(value, radiusValue, declaration);
+      if (
+        property === "font" ||
+        property === "font-size" ||
+        property === "font-weight"
+      )
+        assert.match(
+          value,
+          property === "font" ? fontValue : /^inherit$/,
+          declaration,
+        );
+      if (property === "line-height")
+        assert.doesNotMatch(value, /px\b/, declaration);
+      if (!(selector.startsWith(":root") && property.startsWith("--")))
+        assert.doesNotMatch(value, /#[\da-f]{3,8}\b|\brgba?\(/i, declaration);
+    }
+  }
+  assert.deepEqual([...exceptions], [], "documented exceptions still in use");
 });
 
 test("the Home Screen manifest, icons, and service worker are self-contained", async () => {
