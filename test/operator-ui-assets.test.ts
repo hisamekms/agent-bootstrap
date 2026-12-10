@@ -160,6 +160,24 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     assert.match(padding.trim(), /^0(?:px)?(?:\s+0(?:px)?){0,3}$/);
   }
   assert.match(css, /#conversation-content\s*\{[^}]*padding:\s*8px/);
+  const mobileDrawer = css.match(
+    /@media\s*\(max-width:\s*840px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/,
+  );
+  assert.ok(mobileDrawer?.[1]);
+  const desktopDrawer = css.replace(mobileDrawer[0], "");
+  assert.match(
+    desktopDrawer,
+    /#workplace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*auto\s*[;}]/,
+  );
+  assert.doesNotMatch(
+    desktopDrawer,
+    /#conversation(?::not\(\[data-collapsed=["']?true["']?\]\))?\s*\{[^}]*position:\s*absolute/,
+  );
+  assert.match(
+    mobileDrawer[1],
+    /#workplace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*var\(--conversation-rail\)\s*[;}]/,
+  );
+  assert.match(mobileDrawer[1], /#conversation\s*\{[^}]*position:\s*absolute/);
   for (const selector of [/\.tabbar/, /#conversation\s*>\s*header/])
     assert.match(
       css,
