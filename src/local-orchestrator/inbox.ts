@@ -172,7 +172,6 @@ async function conciergePlannerAsk(
   const bytes = Buffer.byteLength(JSON.stringify(summary));
   if (bytes > Math.min(budget.remaining, inboxPlannerAskBytes))
     return { unavailable: true } as const;
-  budget.remaining -= bytes;
   const sources = new Set([
     ...strictSources(source),
     ...strictSources(summary),
@@ -180,6 +179,7 @@ async function conciergePlannerAsk(
   try {
     await builtInCredentialScanner(...sources);
     await scan?.(...sources);
+    budget.remaining -= bytes;
     return summary;
   } catch {
     return withheldField;

@@ -9856,7 +9856,7 @@ function hasPlannerDecision(problem: Problem | RetryFailureContext) {
   return (
     problem.kind === "goal-v2-held" &&
     problem.code === "needs-human" &&
-    Boolean(problem.holdInboxId)
+    Boolean(problem.holdInboxId && problem.plannerAsk)
   );
 }
 
@@ -11607,7 +11607,7 @@ function problemCard(
       : textElement("h3", taskId ?? goalId ?? "問題", "title"),
     ...goalLink(goalId, first.goalRef),
     ...rows
-      .filter((row) => isV2Hold(row) && row !== actionProblem)
+      .filter((row) => !onlyHolds && isV2Hold(row) && row !== actionProblem)
       .map((row) => {
         const status = textElement("p", "", "meta decision-event");
         status.setAttribute("role", "status");

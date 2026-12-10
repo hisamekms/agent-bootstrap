@@ -10953,6 +10953,7 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
     kind: "goal-v2-held",
     code: "needs-human",
     holdInboxId: "goal-v2-held:planner",
+    plannerAsk: { withheld: true },
   } as const;
   const taskHold = {
     ...base,
