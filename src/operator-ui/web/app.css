@@ -653,8 +653,8 @@ ol {
   --conversation-rail: 48px;
   position: relative;
   display: grid;
-  /* The open drawer overlays the right column; the main column keeps its width. */
-  grid-template-columns: minmax(0, 1fr) var(--conversation-rail);
+  /* On desktop, the drawer takes its own column and the main column fills the rest. */
+  grid-template-columns: minmax(0, 1fr) auto;
   grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
@@ -665,16 +665,10 @@ ol {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   inline-size: var(--conversation-width, clamp(340px, 27vw, 380px));
+  /* Keep the main column at least 560px wide; drawer.ts clamps the same way. */
+  max-inline-size: max(280px, calc(100vw - 560px));
   background: var(--surface);
   border-inline-start: 1px solid var(--line);
-}
-#conversation:not([data-collapsed="true"]) {
-  position: absolute;
-  z-index: 10;
-  inset-block: 0;
-  inset-inline-end: 0;
-  max-inline-size: calc(100% - var(--conversation-rail));
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.18);
 }
 #conversation[data-collapsed="true"] {
   inline-size: var(--conversation-rail);
