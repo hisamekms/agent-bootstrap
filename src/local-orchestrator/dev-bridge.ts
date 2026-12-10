@@ -140,6 +140,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "problem.list",
   "concierge.attach",
   "concierge.restart",
+  "concierge.newSession",
   "concierge.input",
   "concierge.draft",
   "concierge.resize",

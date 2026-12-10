@@ -213,7 +213,8 @@ function setTerminalState(state: TerminalState) {
 
 function fitTerminal() {
   if (!conversation.hidden && !drawer.collapsed) fit.fit();
-  if (!channel || terminalState !== "interactive") return;
+  if (!channel || (terminalState !== "interactive" && terminalState !== "idle"))
+    return;
   const size = clampSize(term.cols, term.rows);
   if (size.cols === lastSize?.cols && size.rows === lastSize.rows) return;
   lastSize = size;
@@ -395,8 +396,12 @@ function openChannel() {
           case "input-discarded": {
             const message =
               params.code === "draft-failed"
-                ? "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。"
-                : "Concierge の準備ができなかったため、入力を捨てました。もう一度入力してください。";
+                ? params.reason === "new-session"
+                  ? "新しい会話を始めたため、送信待ちの下書きを破棄しました。"
+                  : "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。"
+                : params.reason === "new-session"
+                  ? "新しい会話を始めたため、送信待ちの入力を破棄しました。"
+                  : "Concierge の準備ができなかったため、入力を捨てました。もう一度入力してください。";
             if (terminalState === "read-only") showTerminalTakeover(message);
             else terminalNotice.textContent = message;
             break;

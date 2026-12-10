@@ -11840,7 +11840,11 @@ export function createHostPanel(
         textElement(
           "p",
           concierge.errorCode === "concierge-idle"
-            ? "入力すると Concierge を起動します。"
+            ? concierge.nextStart === "resume"
+              ? "入力すると前回の会話の続きから Concierge を起動します。"
+              : concierge.nextStart === "fresh"
+                ? "入力すると新しい会話で Concierge を起動します。"
+                : "入力すると Concierge を起動します。"
             : exited
               ? "Concierge を終了しました。再開できます。"
               : `Concierge が停止しました（${concierge.errorCode ?? "concierge-exited"}）。`,
@@ -11896,6 +11900,26 @@ export function createHostPanel(
         lifecycleNotice.append(button, result);
       }
     }
+    if (
+      concierge?.nextStart &&
+      concierge.errorCode !== "concierge-cleanup-required"
+    )
+      lifecycleNotice.append(
+        confirmedAction(
+          "新しい会話",
+          "concierge-new-session",
+          async () => ({
+            lines: [
+              "今の会話を終えて新しい会話を始めます。応答中なら止めます。送信待ちの下書きは破棄します。会話の内容は記録しません。",
+            ],
+            submitLabel: "新しい会話を始める",
+            apply: () => channel.request("concierge.newSession", {}),
+          }),
+          (message, _unseen, reload, cancelled) => {
+            if (!message && !cancelled && reload !== false) void refresh(true);
+          },
+        ),
+      );
     if (concierge?.staleCode)
       lifecycleNotice.append(
         textElement(

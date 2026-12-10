@@ -3763,7 +3763,6 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   assert.equal(hub.status, "terminal-restarting");
   assert.equal(hub.ownsInput(owner), true);
   assert.throws(() => hub.write(Buffer.from("hi")), /terminal-restarting/);
-  assert.throws(() => hub.resize(80, 24), /terminal-restarting/);
   hub.start({ terminal, finished: after.promise });
   before.resolve({ exitCode: null });
   await before.promise;
@@ -3796,13 +3795,29 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   });
 });
 
+test("idle terminal applies the last requested size when the PTY attaches", () => {
+  const hub = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  const sizes: number[][] = [];
+  assert.equal(hub.status, "terminal-idle");
+  hub.resize(80, 25);
+  hub.prepareOnDemand();
+  hub.resize(90, 30);
+  assert.deepEqual(hub.terminalSize, { cols: 90, rows: 30 });
+  hub.start({
+    terminal: { write() {}, resize: (cols, rows) => sizes.push([cols, rows]) },
+    finished: new Promise(() => {}),
+  });
+  assert.deepEqual(sizes, [[90, 30]]);
+});
+
 test(
-  "operator concierge.restart validates parameters, publishes state and respects write stop",
+  "operator Concierge lifecycle methods validate parameters and respect write stop",
   { timeout: 5000 },
   async () => {
     const { state, options, path } = socketFixture();
     using _fixture = state;
     let attempts = 0;
+    let resets = 0;
     const concierge = {
       state: "stopped",
       automaticSignalEnabled: true,
@@ -3814,6 +3829,10 @@ test(
       conciergeLifecycle: () => concierge,
       restartConcierge: () => {
         attempts++;
+        return undefined;
+      },
+      newConciergeSession: () => {
+        resets++;
         return undefined;
       },
     });
@@ -3832,15 +3851,82 @@ test(
           (await client.request("concierge.restart")).result,
           {},
         );
+        assert.deepEqual(
+          (await client.request("concierge.newSession", { force: true })).error,
+          { code: "invalid-params" },
+        );
+        assert.deepEqual(
+          (await client.request("concierge.newSession")).result,
+          {},
+        );
         await api.stopWrites();
         assert.deepEqual((await client.request("concierge.restart")).error, {
           code: "workplace-stopping",
         });
         assert.equal(attempts, 1);
+        assert.deepEqual((await client.request("concierge.newSession")).error, {
+          code: "workplace-stopping",
+        });
+        assert.equal(resets, 1);
         assert.deepEqual(
           (await client.request("activity.get")).result.concierge,
           concierge,
         );
+      } finally {
+        client.socket.destroy();
+      }
+    } finally {
+      await api.close();
+    }
+  },
+);
+
+test(
+  "operator can resize an owned idle terminal and newSession requires a callback",
+  { timeout: 5000 },
+  async () => {
+    const { state, options, path } = socketFixture();
+    using _fixture = state;
+    const terminal = createConciergeTerminalHub({
+      managed: true,
+      onDemand() {},
+    });
+    const sizes: number[][] = [];
+    const api = await listenOperatorApi({ ...options, terminal });
+    try {
+      const client = await operatorClient(path, "");
+      try {
+        assert.deepEqual((await client.request("concierge.newSession")).error, {
+          code: "concierge-new-session-unsupported",
+        });
+        const size = { cols: 93, rows: 31 };
+        assert.deepEqual(
+          (await client.request("concierge.resize", size)).error,
+          {
+            code: "terminal-read-only",
+          },
+        );
+        assert.equal(
+          (await client.request("concierge.attach")).result.status,
+          "terminal-idle",
+        );
+        assert.deepEqual(
+          (await client.request("concierge.resize", { ...size, rows: 0 }))
+            .error,
+          { code: "invalid-params" },
+        );
+        assert.deepEqual(
+          (await client.request("concierge.resize", size)).result,
+          {},
+        );
+        terminal.start({
+          terminal: {
+            write() {},
+            resize: (cols, rows) => sizes.push([cols, rows]),
+          },
+          finished: new Promise(() => {}),
+        });
+        assert.deepEqual(sizes, [[size.cols, size.rows]]);
       } finally {
         client.socket.destroy();
       }

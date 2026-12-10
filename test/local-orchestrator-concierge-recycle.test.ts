@@ -1319,6 +1319,7 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
   assert.ok(!sessions[0]?.signal.aborted);
   clock.advance(minute / 2);
   assert.equal(sessions[0]?.signal.reason, CONCIERGE_RECYCLE_ABORT);
+  assert.equal(controller.newSession(), "concierge-not-stopped");
   assert.equal(terminal.status, "terminal-idle");
   terminal.write(Buffer.from("Continue with "));
   await setImmediate();
@@ -1358,4 +1359,107 @@ test("v2 Concierge start fails closed if the lifecycle audit fails", () => {
   });
   assert.equal(controller.start(), "write-failed");
   assert.equal(controller.status().state, "stopped");
+});
+
+test("v2 Concierge can reset history while stopped or running and resumes after the fresh session is ready", async () => {
+  using f = orchestratorFixture("concierge-new-session-");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("concierge.on-demand-ready", "project", "project", {}),
+  );
+  const signal = new AbortController().signal;
+  const terminal = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  const sessions: ConciergeSessionOptions[] = [];
+  let finish: (result: ConciergeSessionResult) => void;
+  const options = {
+    terminal,
+    store: f.store,
+    signal,
+    idleMs: minute,
+    launch(session: ConciergeSessionOptions) {
+      sessions.push(session);
+      session.onSession(`session-${sessions.length}`);
+      const ended = Promise.withResolvers<ConciergeSessionResult>();
+      finish = ended.resolve;
+      return ended.promise;
+    },
+  };
+  const controller = createOnDemandConcierge(options);
+  assert.equal(controller.status().nextStart, "resume");
+  assert.equal(controller.start(), undefined);
+  await setImmediate();
+  assert.equal(sessions[0]?.resume, true);
+  finish!({ outcome: "ok", exitCode: 0 });
+  await controller.close();
+
+  assert.equal(controller.newSession(), undefined);
+  assert.equal(controller.status().nextStart, "fresh");
+  assert.equal(createOnDemandConcierge(options).status().nextStart, "fresh");
+  await setImmediate();
+  assert.deepEqual(
+    sessions.map(({ resume }) => resume),
+    [true, false],
+  );
+  assert.deepEqual(
+    f.store.listEvents({ limit: 2 }).map(({ kind, data }) => [kind, data]),
+    [
+      ["concierge.on-demand-start", { resume: false }],
+      [
+        "concierge.new-session",
+        {
+          origin: { kind: "operator", channel: "operator-ui" },
+          previousSessionId: null,
+          wasRunning: false,
+          discardedDrafts: 0,
+        },
+      ],
+    ],
+  );
+  sessions[1]!.onTerminalReady();
+  assert.equal(controller.status().nextStart, "resume");
+
+  assert.equal(controller.newSession(), undefined);
+  assert.equal(sessions[1]!.signal.reason, CONCIERGE_RECYCLE_ABORT);
+  assert.equal(controller.newSession(), "concierge-not-stopped");
+  assert.equal(controller.status().nextStart, "fresh");
+  assert.deepEqual(f.store.listEvents({ limit: 1 })[0]?.data, {
+    origin: { kind: "operator", channel: "operator-ui" },
+    previousSessionId: "session-2",
+    wasRunning: true,
+    discardedDrafts: 0,
+  });
+  await setImmediate();
+  assert.equal(sessions.length, 2);
+  finish!({ outcome: "failed", exitCode: 1 });
+  await setImmediate();
+  assert.deepEqual(
+    sessions.map(({ resume }) => resume),
+    [true, false, false],
+  );
+  assert.equal(controller.status().nextStart, "fresh");
+  sessions[2]!.onTerminalReady();
+  finish!({ outcome: "ok", exitCode: 0 });
+  await controller.close();
+  assert.equal(controller.status().nextStart, "resume");
+  assert.equal(controller.start(), undefined);
+  await setImmediate();
+  assert.equal(sessions[3]?.resume, true);
+  sessions[3]!.onTerminalReady();
+  f.store.workflowWrite((db) =>
+    db.exec(`
+      CREATE TEMP TRIGGER refuse_new_session BEFORE INSERT ON events
+      WHEN NEW.kind = 'concierge.new-session'
+      BEGIN SELECT RAISE(ABORT, 'write fault'); END
+    `),
+  );
+  const running = controller.status();
+  assert.equal(controller.newSession(), "write-failed");
+  assert.equal(sessions[3]!.signal.aborted, false);
+  assert.deepEqual(controller.status(), running);
+  await setImmediate();
+  assert.equal(sessions.length, 4);
+  finish!({ outcome: "ok", exitCode: 0 });
+  await controller.close();
+  assert.equal(controller.newSession(), "write-failed");
+  await setImmediate();
+  assert.equal(sessions.length, 4);
 });

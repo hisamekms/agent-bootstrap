@@ -9449,6 +9449,90 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
   assert.equal(findAction("memory:handoff-draft", notice), undefined);
 });
 
+test("Workplace shows the next Concierge start and confirms a new conversation", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const activity = methods["activity.get"]({});
+  let concierge: NonNullable<Activity["concierge"]> = {
+    state: "stopped",
+    automaticSignalEnabled: false,
+    errorCode: "concierge-idle",
+  };
+  let requests = 0;
+  let fail = true;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method === "activity.get") return { ...activity, concierge };
+      if (method === "concierge.newSession") {
+        assert.deepEqual(params, {});
+        requests++;
+        if (fail) throw new Error("write-failed");
+        concierge = {
+          state: "recycling",
+          automaticSignalEnabled: false,
+          nextStart: "fresh",
+        };
+        return {};
+      }
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const notice = elements.get("concierge-lifecycle-notice")!;
+  host.connect();
+  await settle();
+  assert.equal(findAction("concierge-new-session", notice), undefined);
+  concierge = { ...concierge, nextStart: "resume" };
+  await host.refresh();
+  assert.match(
+    notice.visibleText,
+    /入力すると前回の会話の続きから Concierge を起動します。/,
+  );
+  concierge = { ...concierge, nextStart: "fresh" };
+  await host.refresh();
+  assert.match(
+    notice.visibleText,
+    /入力すると新しい会話で Concierge を起動します。/,
+  );
+
+  click("concierge-new-session", notice);
+  await settle();
+  assert.equal(requests, 0);
+  assert.match(
+    notice.visibleText,
+    /応答中なら止めます。送信待ちの下書きは破棄します。会話の内容は記録しません。/,
+  );
+  assert.match(notice.visibleText, /新しい会話を始める/);
+  click("concierge-new-session:confirm", notice);
+  await settle();
+  assert.match(notice.visibleText, /操作を完了できませんでした。/);
+  fail = false;
+  click("concierge-new-session", notice);
+  await settle();
+  click("concierge-new-session:confirm", notice);
+  await settle();
+  assert.equal(requests, 2);
+  assert.doesNotMatch(
+    notice.visibleText,
+    /入力すると|操作を完了できませんでした/,
+  );
+  assert.ok(findAction("concierge-new-session", notice));
+
+  concierge = {
+    ...concierge,
+    state: "stopped",
+    errorCode: "concierge-cleanup-required",
+  };
+  await host.refresh();
+  assert.equal(findAction("concierge-new-session", notice), undefined);
+});
+
 test("Workplace shows the managed recycle banner and persistent results", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(

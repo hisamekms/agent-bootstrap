@@ -11965,11 +11965,13 @@ ${result.tail}`,
   hasOnDemandConciergeHistory() {
     return this.#read(
       () =>
-        !!this.#db
-          .query(
-            "SELECT 1 FROM events WHERE kind = 'concierge.on-demand-ready' LIMIT 1",
+        this.#db
+          .query<{ kind: string }>(
+            `SELECT kind FROM events
+              WHERE kind IN ('concierge.on-demand-ready', 'concierge.new-session')
+              ORDER BY rowid DESC LIMIT 1`,
           )
-          .get(),
+          .get()?.kind === "concierge.on-demand-ready",
     );
   }
 

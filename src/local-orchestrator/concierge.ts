@@ -109,7 +109,6 @@ import type {
 } from "./concierge-actions.ts";
 import {
   attachConciergeConsole,
-  conciergeTerminalSize,
   type ConciergeTerminalHub,
 } from "./concierge-terminal.ts";
 import { gitCommit } from "./model.ts";
@@ -1859,7 +1858,7 @@ export async function startConcierge(
         if (options.terminal) {
           try {
             const attachment = await attach({
-              ...conciergeTerminalSize,
+              ...options.terminal.terminalSize,
               data(chunk) {
                 if (!options.signal?.aborted) options.terminal?.data(chunk);
               },

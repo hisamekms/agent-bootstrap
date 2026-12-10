@@ -418,6 +418,7 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "settings.setOutputLanguage",
     "concierge.actions",
     "concierge.stopActions",
+    "concierge.newSession",
     "memory.search",
     "memory.get",
     "memory.put",

@@ -232,6 +232,10 @@ export function runRecyclingWorkplace(
           : controller
             ? controller.restart()
             : "concierge-not-stopped",
+      ...(onDemand && {
+        newConciergeSession: () =>
+          interactive ? interactive.newSession() : "concierge-not-stopped",
+      }),
     },
     async (
       _terminal,

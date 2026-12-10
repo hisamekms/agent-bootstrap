@@ -248,6 +248,7 @@ TTY confirmations.
 | `goal.discard`            | `{"id":"g12","confirm":"G12","expectedHead":null,"withoutPr":true}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
 | `goal.closePrAndDiscard`  | `{"id":"g12","confirm":"<prActions.closeAndDiscard>"}`              | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
 | `concierge.draft`         | `{"text":"Review the failed check"}`                                | `{"characters":23}`                                               |
+| `concierge.newSession`    | `{}`                                                                | `{}`                                                              |
 
 Decomposition retry requires an active Goal whose `decomposition.retryable`
 is true. It resets the decomposition intent for the scheduler and requests
@@ -369,7 +370,16 @@ Once authorized, the launcher starts its graceful shutdown. The loopback
 connection closes with an application code that tells the page the session
 ended.
 
-Draft requires a ready terminal and the client's input ownership. It strips
+For the on-demand Concierge, `activity.get` includes
+`concierge.nextStart` as `"resume"` or `"fresh"`. The resident Concierge
+omits this field. The operator can call `concierge.newSession` to stop any
+active turn, discard queued drafts with reason `new-session`, and start a
+fresh conversation. The host records `concierge.new-session` before changing
+the session, with no conversation or draft content. The resident Concierge
+returns `concierge-new-session-unsupported`. An input owner can call
+`concierge.resize` while the terminal is idle to set its size for the next start.
+
+Draft requires input ownership and a ready or idle terminal. It strips
 controls, format characters, and Unicode line separators, then takes up to
 2,000 Unicode code points. An empty sanitized draft returns
 `invalid-params`. The host commits `concierge.draft-authorized` with

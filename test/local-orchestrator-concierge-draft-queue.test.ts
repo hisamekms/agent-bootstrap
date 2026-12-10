@@ -556,6 +556,63 @@ test("a failed authorization audit queues nothing and never starts Concierge", (
   assert.deepEqual(f.writes, []);
 });
 
+test("a new Concierge conversation discards drafts and keys queued before the reset", async () => {
+  using state = orchestratorFixture("concierge-draft-new-session-");
+  const f = fixture();
+  const starting = Promise.withResolvers<AbortSignal>();
+  const cleaned = Promise.withResolvers<void>();
+  const fresh = Promise.withResolvers<void>();
+  let launches = 0;
+  const controller = createOnDemandConcierge({
+    terminal: f.hub,
+    store: state.store,
+    signal: new AbortController().signal,
+    idleMs: 60_000,
+    async launch(session) {
+      if (++launches === 1) {
+        starting.resolve(session.signal);
+        await cleaned.promise;
+        return { outcome: "cancelled", exitCode: null };
+      }
+      f.start(session.onTerminalReady);
+      f.data();
+      session.onTerminalEnded();
+      fresh.resolve();
+      return { outcome: "ok", exitCode: 0 };
+    },
+  });
+  assert.equal(controller.start(), undefined);
+  const oldSignal = await starting.promise;
+  assert.deepEqual(
+    draftToConcierge(state.store, f.hub, f.client, { text: "draft" }),
+    { result: { characters: 5, queued: true } },
+  );
+  f.hub.write(enter);
+  f.setTime(100);
+  assert.equal(controller.newSession(), undefined);
+  assert.equal(oldSignal.aborted, true);
+  assert.equal(f.hub.hasOnDemandInput, false);
+  assert.deepEqual(f.writes, []);
+  const nextInput = Buffer.from("For the new conversation");
+  f.hub.write(nextInput);
+  cleaned.resolve();
+  await fresh.promise;
+  await controller.close();
+
+  assert.deepEqual(f.writes, [nextInput]);
+  assert.equal(f.hub.hasOnDemandInput, false);
+  assert.ok(f.notices.includes("draft-failed"));
+  const events = state.store.listEvents({ limit: 10 });
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "concierge.new-session")?.data,
+    { discardedDrafts: 1 },
+  );
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "concierge.draft-failed")?.data,
+    { reason: "new-session" },
+  );
+});
+
 test("outcome audit failure does not interrupt terminal output or failure notices", async () => {
   using state = orchestratorFixture("concierge-draft-outcome-refused-");
   state.store.workflowWrite((db) =>
