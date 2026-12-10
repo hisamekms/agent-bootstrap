@@ -1,6 +1,8 @@
 const key = "workplace-concierge-collapsed";
 const widthKey = "workplace-concierge-width";
 const minWidth = 280;
+// Keep in step with the #conversation max-inline-size in app.css.
+const mainMinWidth = 560;
 
 export function createConciergeDrawer(
   drawer: HTMLElement,
@@ -139,7 +141,15 @@ export function createDrawerResizer(
   let drag:
     | { id: number; startX: number; startWidth: number; changed: boolean }
     | undefined;
-  const maxWidth = () => Math.max(minWidth, Math.round(viewportWidth() * 0.6));
+  // Side by side, the main column keeps at least mainMinWidth beside the drawer.
+  const maxWidth = () => {
+    const viewport = viewportWidth();
+    const share = Math.round(viewport * 0.6);
+    return Math.max(
+      minWidth,
+      overlay.matches ? share : Math.min(share, viewport - mainMinWidth),
+    );
+  };
   const clamp = (width: number) =>
     Math.min(maxWidth(), Math.max(minWidth, Math.round(width)));
   const currentWidth = () =>

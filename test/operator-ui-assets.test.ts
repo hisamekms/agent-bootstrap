@@ -418,7 +418,7 @@ function setupResizer(savedWidth?: string, overlayMode = false) {
       media.matches = matches;
       media.dispatchEvent(new Event("change"));
     },
-    check(width: number | undefined, now: number, max = 601) {
+    check(width: number | undefined, now: number, max = 441) {
       assert.equal(
         drawer.properties.get("--conversation-width"),
         width === undefined ? undefined : `${width}px`,
@@ -446,7 +446,7 @@ test("the Concierge separator supports keyboard sizing and persists changed widt
   resizer.check(280, 280);
   assert.ok(resizer.key("ArrowRight"));
   assert.ok(resizer.key("End"));
-  resizer.check(601, 601);
+  resizer.check(441, 441);
   resizer.drawer.dataset.collapsed = "true";
   assert.equal(resizer.key("Home"), false);
   resizer.drawer.dataset.collapsed = "false";
@@ -455,7 +455,7 @@ test("the Concierge separator supports keyboard sizing and persists changed widt
   assert.equal(resizer.fits, 4);
   assert.deepEqual(
     resizer.writes,
-    ["356", "292", "280", "601"].map((width) => [
+    ["356", "292", "280", "441"].map((width) => [
       "workplace-concierge-width",
       width,
     ]),
@@ -474,21 +474,29 @@ test("the Concierge separator restores and clamps saved widths only on desktop",
   ])
     setupResizer(invalid).check(undefined, 340);
   setupResizer("200").check(280, 280);
-  setupResizer("750").check(601, 601);
+  // Side by side, the drawer leaves the main column at least 560px.
+  setupResizer("750").check(441, 441);
+  const wide = setupResizer("900");
+  wide.check(441, 441);
+  wide.resizeViewport(1600);
+  wide.check(900, 900, 960);
+  wide.resizeViewport(841);
+  wide.check(281, 281, 281);
+  assert.deepEqual(wide.writes, []);
   const resizer = setupResizer("550", true);
-  resizer.check(undefined, 340);
+  resizer.check(undefined, 340, 601);
   assert.equal(resizer.key("End"), false);
   assert.equal(resizer.fits, 0);
   resizer.overlay(false);
-  resizer.check(550, 550);
+  resizer.check(441, 441);
   resizer.resizeViewport(901);
-  resizer.check(541, 541, 541);
+  resizer.check(341, 341, 341);
   resizer.overlay(true);
   resizer.resizeViewport(400);
   resizer.check(undefined, 280, 280);
   resizer.resizeViewport(1001);
   resizer.overlay(false);
-  resizer.check(550, 550);
+  resizer.check(441, 441);
   assert.equal(resizer.fits, 4);
   assert.deepEqual(resizer.writes, []);
 });
@@ -515,26 +523,26 @@ test("the Concierge separator tracks a captured primary pointer and saves on dra
 
   resizer.pointer("pointerdown", { clientX: 721 });
   resizer.pointer("pointermove", { clientX: 100 });
-  resizer.check(601, 601);
+  resizer.check(441, 441);
   resizer.separator.releasePointerCapture();
   resizer.pointer("lostpointercapture");
   assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
   assert.equal(resizer.fits, 3);
   assert.deepEqual(resizer.writes, [
     ["workplace-concierge-width", "280"],
-    ["workplace-concierge-width", "601"],
+    ["workplace-concierge-width", "441"],
   ]);
 
   resizer.pointer("pointerdown", { clientX: 400 });
   resizer.pointer("pointermove", { clientX: 450 });
-  resizer.check(551, 551);
+  resizer.check(391, 391);
   resizer.drawer.dataset.collapsed = "true";
   resizer.resizeViewport(1001);
   assert.equal(resizer.separator.capturedPointer, undefined);
   assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
   resizer.pointer("pointermove", { clientX: 300 });
-  assert.equal(resizer.drawer.properties.get("--conversation-width"), "551px");
-  assert.deepEqual(resizer.writes.at(-1), ["workplace-concierge-width", "551"]);
+  assert.equal(resizer.drawer.properties.get("--conversation-width"), "391px");
+  assert.deepEqual(resizer.writes.at(-1), ["workplace-concierge-width", "391"]);
 });
 
 test("Concierge drawer restores the saved choice only on desktop and persists user actions", () => {
