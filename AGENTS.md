@@ -11,9 +11,9 @@
   as protected and commit only on a work branch. Push a work branch or open
   a pull request only when the human asks.
 - Use Bun and the checked-in lockfile. Run `bun fmt` before review,
-  `bun lint` (Oxlint), `bun typecheck`, `bun run build`, and `bun test`.
-  `bun verify` runs acceptance checks without rewriting source. Tests use local
-  fixtures and require no provider credentials.
+  `bun lint` (Oxlint and Stylelint), `bun typecheck`, `bun run build`,
+  and `bun test`. `bun verify` runs acceptance checks without rewriting
+  source. Tests use local fixtures and require no provider credentials.
 - Use `agent-bootstrap sandbox shell --json` to plan a VM experiment and
   `agent-bootstrap sandbox shell --run` from a TTY to start it. Use
   `--allow <host:port>` for explicitly authorized destinations. Do not run

@@ -710,6 +710,7 @@ ol {
   background: var(--action-bg);
   color: var(--on-action);
   font: var(--type-meta-strong);
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list -- 例外: 高さ 16px のバッジで文字を縦に中央へ置く（docs/operator-ui/design-system.md） */
   line-height: 16px;
   text-align: center;
 }
@@ -2283,9 +2284,11 @@ code.diff-viewer-path,
   border-radius: var(--radius-control);
   background: var(--raised);
   color: var(--text);
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list -- 例外: iPhone の Safari で入力欄に触れたときの拡大を防ぐ（docs/operator-ui/design-system.md） */
   font: 400 16px/1.4 var(--font);
 }
 .pairing-code {
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list -- 例外: 入力先に写すコードを大きく見せる（docs/operator-ui/design-system.md） */
   font: 600 24px/1.4 var(--mono);
   letter-spacing: 0.08em;
   user-select: all;
@@ -2895,6 +2898,7 @@ code.diff-viewer-path,
   font: var(--type-body);
 }
 .record-event .record-time {
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list -- 例外: 時刻と記録本文の文字の位置をそろえる（docs/operator-ui/design-system.md） */
   padding-top: 1px;
 }
 .record-event:not(:last-child)::after {
