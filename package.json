@@ -11,13 +11,14 @@
     "lo": "bun run src/local-orchestrator/cli.ts",
     "concierge": "bun run spike/local-orchestrator/concierge.ts",
     "build": "tsc -p tsconfig.build.json",
-    "lint": "oxlint src test",
+    "lint": "oxlint src test && bun --bun stylelint 'src/**/*.css'",
     "typecheck": "bun check -p tsconfig.json",
     "verify": "bun fmt --check && bun lint && bun typecheck && bun run build && bun test"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "oxlint": "^1.67.0",
+    "stylelint": "^18.2.0",
     "typescript": "~5.9.3"
   },
   "packageManager": "bun@1.4.5",
