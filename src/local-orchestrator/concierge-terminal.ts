@@ -142,6 +142,7 @@ export type ConciergeNoticeCode =
   | "recycle-finished"
   | "task-failure-signal-stuck"
   | "concierge-idle"
+  | "concierge-new-session"
   | "concierge-stopped";
 
 type TerminalEvent =
@@ -311,6 +312,24 @@ export function createConciergeTerminalHub({
   function notice(code: ConciergeNoticeCode) {
     for (const client of clients)
       client({ method: "concierge.notice", params: { code } });
+  }
+
+  function publishOutput(bytes: Uint8Array) {
+    const tail = bytes.subarray(Math.max(0, bytes.length - replayLimit));
+    const first = Math.min(tail.length, replayLimit - cursor);
+    replay.set(tail.subarray(0, first), cursor);
+    replay.set(tail.subarray(first), 0);
+    cursor = (cursor + tail.length) % replayLimit;
+    size = Math.min(size + tail.length, replayLimit);
+    if (clients.size) {
+      const data = Buffer.from(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      ).toString("base64");
+      for (const client of clients)
+        client({ method: "concierge.output", params: { data } });
+    }
   }
 
   function dialogVisible(rows: string[], box: { top: number; bottom: number }) {
@@ -545,6 +564,13 @@ export function createConciergeTerminalHub({
       startupBytes = 0;
       screen.reset();
     },
+    announceNewSession() {
+      // The host banner belongs in client replay, outside the guest screen.
+      publishOutput(
+        Buffer.from("\r\n\x1b[0m--- Concierge の新しい会話 ---\r\n"),
+      );
+      notice("concierge-new-session");
+    },
     disableOnDemand() {
       onDemand = undefined;
     },
@@ -570,7 +596,7 @@ export function createConciergeTerminalHub({
       restarting = false;
       notice("recycle-finished");
     },
-    stopSession(preserveOnDemandInput = false) {
+    stopSession(preserveOnDemandInput = false, notify = true) {
       attached = undefined;
       restarting = false;
       idling = false;
@@ -578,7 +604,7 @@ export function createConciergeTerminalHub({
       if (!preserveOnDemandInput) discardInput("terminal-stopped");
       if (stopped) return;
       stopped = true;
-      notice(onDemand ? "concierge-idle" : "concierge-stopped");
+      if (notify) notice(onDemand ? "concierge-idle" : "concierge-stopped");
     },
     get screenUntrustedReason() {
       return screen.untrustedReason;
@@ -679,19 +705,27 @@ export function createConciergeTerminalHub({
         // A disconnected client cannot change the result of the PTY write.
       }
     },
-    start(attachment: TerminalAttachment, onReady?: () => void) {
+    start(
+      attachment: TerminalAttachment,
+      onReady?: () => void,
+      attachedSize: { cols: number; rows: number } = requestedSize ??
+        conciergeTerminalSize,
+    ) {
       if (attached || exited)
         throw new Error("Concierge terminal already started");
       stopped = false;
       inputSeenUsable = false;
       attached = attachment;
       const { cols, rows } = hub.terminalSize;
-      screen.resize(cols, rows);
+      screen.resize(attachedSize.cols, attachedSize.rows);
       screen.reset();
       // The PTY sink can receive startup bytes before its attachment resolves.
       // Only replay a complete startup, beginning at this session's boundary.
       if (startupBytes && startupBytes <= replayLimit)
         screen.write(readReplay(startupBytes).toString());
+      const sizeChanged =
+        cols !== attachedSize.cols || rows !== attachedSize.rows;
+      if (sizeChanged) screen.resize(cols, rows);
       startupBytes = undefined;
       pendingDraft = submittedDraft = inPaste = false;
       inputFragment = "";
@@ -706,8 +740,14 @@ export function createConciergeTerminalHub({
       void attachment.finished.then(finished, () =>
         finished({ exitCode: null }),
       );
+      if (sizeChanged) {
+        try {
+          attachment.terminal.resize(cols, rows);
+        } catch {
+          // The remembered size is best effort during startup.
+        }
+      }
       try {
-        if (requestedSize) attachment.terminal.resize(cols, rows);
         onReady?.();
       } catch (error) {
         attached = undefined;
@@ -759,23 +799,7 @@ export function createConciergeTerminalHub({
               }
             : undefined,
         );
-      const tail = filtered.subarray(
-        Math.max(0, filtered.length - replayLimit),
-      );
-      const first = Math.min(tail.length, replayLimit - cursor);
-      replay.set(tail.subarray(0, first), cursor);
-      replay.set(tail.subarray(first), 0);
-      cursor = (cursor + tail.length) % replayLimit;
-      size = Math.min(size + tail.length, replayLimit);
-      if (clients.size) {
-        const data = Buffer.from(
-          filtered.buffer,
-          filtered.byteOffset,
-          filtered.byteLength,
-        ).toString("base64");
-        for (const client of clients)
-          client({ method: "concierge.output", params: { data } });
-      }
+      publishOutput(filtered);
       tryFlushInput();
     },
     attach(client: TerminalClient) {

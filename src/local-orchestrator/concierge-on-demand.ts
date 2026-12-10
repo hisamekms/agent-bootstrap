@@ -49,15 +49,20 @@ export function createOnDemandConcierge(options: {
     | undefined;
 
   function startFresh() {
-    terminal.data(Buffer.from("\r\n\x1b[0m--- Concierge の新しい会話 ---\r\n"));
-    return start();
+    const error = start();
+    if (error) {
+      status = { ...status, errorCode: error };
+      return false;
+    }
+    terminal.announceNewSession();
+    return true;
   }
 
   function newSession(): RestartError | undefined {
     if (signal.aborted) return "workplace-stopping";
     if (status.errorCode === "concierge-cleanup-required")
       return "concierge-cleanup-required";
-    if (active?.stop.signal.aborted) return "concierge-not-stopped";
+    if (active?.newSession) return "concierge-not-stopped";
     try {
       store.workflowWrite((_db, audit) =>
         audit.append("concierge.new-session", "project", "project", {
@@ -73,11 +78,14 @@ export function createOnDemandConcierge(options: {
 
     resume = false;
     terminal.discardQueuedInput("new-session");
-    if (!active) return startFresh();
+    if (!active) {
+      startFresh();
+      return undefined;
+    }
     active.newSession = true;
     status = { state: "recycling", automaticSignalEnabled: false };
     terminal.beginIdleShutdown();
-    active.stop.abort(CONCIERGE_RECYCLE_ABORT);
+    if (!active.stop.signal.aborted) active.stop.abort(CONCIERGE_RECYCLE_ABORT);
     return undefined;
   }
 
@@ -199,11 +207,14 @@ export function createOnDemandConcierge(options: {
           ...(retryFresh && { retryFresh: true }),
         };
         const canRestart = !cleanupFailed && !signal.aborted;
+        const restartFresh = newSession && canRestart;
         // The reset already discarded the old queue. Keep any input sent since.
-        terminal.stopSession(canRestart && (idled || newSession));
-        if (newSession && canRestart) {
-          const error = startFresh();
-          if (error) status = { ...status, errorCode: error };
+        terminal.stopSession(
+          canRestart && (idled || newSession),
+          !restartFresh,
+        );
+        if (restartFresh) {
+          if (!startFresh()) terminal.notice("concierge-idle");
         } else if (idled && canRestart && terminal.hasOnDemandInput) start();
         return result;
       });

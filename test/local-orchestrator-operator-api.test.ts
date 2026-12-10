@@ -3710,11 +3710,14 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   const received: { method: string; params: { code?: string } | object }[] = [];
   const owner = (event: (typeof received)[number]) => received.push(event);
   const writes: string[] = [];
+  const sizes: number[][] = [];
   const terminal = {
     write(input: Uint8Array) {
       writes.push(Buffer.from(input).toString());
     },
-    resize() {},
+    resize(cols: number, rows: number) {
+      sizes.push([cols, rows]);
+    },
   };
   const border = "─".repeat(conciergeTerminalSize.cols);
   const inputBox = (text = "") =>
@@ -3764,11 +3767,17 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   assert.equal(hub.ownsInput(owner), true);
   assert.throws(() => hub.write(Buffer.from("hi")), /terminal-restarting/);
   hub.start({ terminal, finished: after.promise });
+  hub.resize(80, 24);
+  assert.deepEqual(hub.terminalSize, { cols: 80, rows: 24 });
+  assert.deepEqual(sizes, []);
+  // The replacement PTY is attached, and its original viewport still fits this box.
+  hub.data(Buffer.from("\x1b[2J" + inputBox()));
   before.resolve({ exitCode: null });
   await before.promise;
   hub.finishRecycle();
   assert.equal(hub.status, "ready");
   assert.equal(hub.ownsInput(owner), true);
+  assert.equal(hub.canPasteLifecycleSignal, true);
   hub.data(Buffer.from("new output"));
   assert.match(
     Buffer.from(hub.attach(owner), "base64").toString(),
@@ -3795,19 +3804,71 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   });
 });
 
-test("idle terminal applies the last requested size when the PTY attaches", () => {
+test("idle terminal replays startup at the attached size and tolerates a failed resize", () => {
   const hub = createConciergeTerminalHub({ managed: true, onDemand() {} });
   const sizes: number[][] = [];
   assert.equal(hub.status, "terminal-idle");
   hub.resize(80, 25);
   hub.prepareOnDemand();
+  const attachedSize = hub.terminalSize;
   hub.resize(90, 30);
   assert.deepEqual(hub.terminalSize, { cols: 90, rows: 30 });
-  hub.start({
-    terminal: { write() {}, resize: (cols, rows) => sizes.push([cols, rows]) },
-    finished: new Promise(() => {}),
-  });
+  const border = "─".repeat(attachedSize.cols);
+  const inputBox = (row: number) =>
+    `\x1b[${row};1H${border}\r\n❯\u00a0\x1b[7m \x1b[27m\r\n${border}\x1b[${row + 1};3H`;
+  // At 80 columns the menu marker wraps to row 22 and survives erasing row 21.
+  hub.data(
+    Buffer.from(
+      "\x1b[21;1H" +
+        " ".repeat(80) +
+        "❯ 1. Confirm\x1b[21;1H\x1b[2K" +
+        inputBox(23),
+    ),
+  );
+  let ready = false;
+  hub.start(
+    {
+      terminal: {
+        write() {},
+        resize(cols, rows) {
+          sizes.push([cols, rows]);
+          throw new Error("PTY closed");
+        },
+      },
+      finished: new Promise(() => {}),
+    },
+    () => {
+      ready = true;
+    },
+    attachedSize,
+  );
   assert.deepEqual(sizes, [[90, 30]]);
+  assert.equal(ready, true);
+  assert.equal(hub.lifecycleSignalBlock, "dialog-visible");
+  // The new viewport has enough rows to draw the complete box here.
+  hub.data(Buffer.from("\x1b[2J" + inputBox(27)));
+  assert.equal(hub.canPasteLifecycleSignal, true);
+});
+
+test("idle terminal skips startup resize when attached at the requested size", () => {
+  const hub = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  let resizeCalls = 0;
+  hub.resize(90, 30);
+  hub.start(
+    {
+      terminal: {
+        write() {},
+        resize() {
+          resizeCalls++;
+        },
+      },
+      finished: new Promise(() => {}),
+    },
+    undefined,
+    hub.terminalSize,
+  );
+  assert.equal(resizeCalls, 0);
+  assert.equal(hub.status, "ready");
 });
 
 test(
@@ -3882,7 +3943,7 @@ test(
 );
 
 test(
-  "operator can resize an owned idle terminal and newSession requires a callback",
+  "operator can resize an owned idle terminal but rejects resize while restarting",
   { timeout: 5000 },
   async () => {
     const { state, options, path } = socketFixture();
@@ -3926,7 +3987,21 @@ test(
           },
           finished: new Promise(() => {}),
         });
-        assert.deepEqual(sizes, [[size.cols, size.rows]]);
+        assert.deepEqual(terminal.terminalSize, size);
+        assert.deepEqual(sizes, []);
+        terminal.beginRecycle();
+        assert.equal((await client.next()).method, "concierge.output");
+        assert.deepEqual(await client.next(), {
+          method: "concierge.notice",
+          params: { code: "recycle-started" },
+        });
+        assert.deepEqual(
+          (await client.request("concierge.resize", { cols: 80, rows: 24 }))
+            .error,
+          { code: "terminal-restarting" },
+        );
+        assert.deepEqual(terminal.terminalSize, size);
+        assert.deepEqual(sizes, []);
       } finally {
         client.socket.destroy();
       }

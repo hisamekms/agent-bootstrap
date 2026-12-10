@@ -613,6 +613,60 @@ test("a new Concierge conversation discards drafts and keys queued before the re
   );
 });
 
+test("a rejected fresh launch discards input queued after a Concierge reset", async () => {
+  using state = orchestratorFixture("concierge-draft-reset-launch-failure-");
+  const f = fixture();
+  const firstLaunched = Promise.withResolvers<void>();
+  const cleanup = Promise.withResolvers<void>();
+  const freshLaunched = Promise.withResolvers<void>();
+  const fresh = Promise.withResolvers<never>();
+  let launches = 0;
+  const controller = createOnDemandConcierge({
+    terminal: f.hub,
+    store: state.store,
+    signal: new AbortController().signal,
+    idleMs: 60_000,
+    async launch() {
+      if (++launches === 1) {
+        firstLaunched.resolve();
+        await cleanup.promise;
+        return { outcome: "cancelled", exitCode: null };
+      }
+      freshLaunched.resolve();
+      return fresh.promise;
+    },
+  });
+  assert.equal(controller.start(), undefined);
+  await firstLaunched.promise;
+  assert.equal(controller.newSession(), undefined);
+  assert.deepEqual(
+    draftToConcierge(state.store, f.hub, f.client, { text: "draft" }),
+    { result: { characters: 5, queued: true } },
+  );
+  f.hub.write(enter);
+  cleanup.resolve();
+  await freshLaunched.promise;
+  assert.equal(f.hub.hasOnDemandInput, true);
+  fresh.reject(new Error("launch failed"));
+  await controller.close();
+
+  assert.deepEqual(f.writes, []);
+  assert.equal(launches, 2);
+  assert.equal(f.hub.hasOnDemandInput, false);
+  assert.equal(controller.status().errorCode, "concierge-start-failed");
+  assert.deepEqual(f.notices, [
+    "concierge-new-session",
+    "concierge-idle",
+    "draft-failed",
+  ]);
+  assert.partialDeepStrictEqual(
+    state.store
+      .listEvents({ limit: 10 })
+      .find(({ kind }) => kind === "concierge.draft-failed")?.data,
+    { reason: "terminal-stopped" },
+  );
+});
+
 test("outcome audit failure does not interrupt terminal output or failure notices", async () => {
   using state = orchestratorFixture("concierge-draft-outcome-refused-");
   state.store.workflowWrite((db) =>

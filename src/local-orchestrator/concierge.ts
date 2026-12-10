@@ -1857,14 +1857,17 @@ export async function startConcierge(
         };
         if (options.terminal) {
           try {
+            const attachedSize = options.terminal.terminalSize;
             const attachment = await attach({
-              ...options.terminal.terminalSize,
+              ...attachedSize,
               data(chunk) {
                 if (!options.signal?.aborted) options.terminal?.data(chunk);
               },
             });
-            options.terminal.start(attachment, () =>
-              options.onTerminalReady?.(),
+            options.terminal.start(
+              attachment,
+              () => options.onTerminalReady?.(),
+              attachedSize,
             );
             ({ exitCode } = await attachment.finished);
           } finally {
