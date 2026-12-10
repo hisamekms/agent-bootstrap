@@ -44,3 +44,15 @@ feat(coordinator): モデルの提案をルーターに渡すアダプターを�
   モデルアダプター。
 - 実機スモークはローカルの VM が必要なので必須にしない。アダプターや実行環境を
   変えたときに実行し、結果を [docs/milestones.md](docs/milestones.md) に記録する。
+
+## UI を変えるとき
+
+Workplace の画面（`src/operator-ui/web/`）を変える PR は、
+[docs/operator-ui/design-system.md](docs/operator-ui/design-system.md) に沿っているかを
+レビューで確かめる。
+
+- 色、間隔、文字、角はトークンだけを使う。表にない生の値は文書の例外の節に載せる。
+- 文字は決めた段と 2 つの太さに収める。
+- 色は役割で選ぶ（青は押せるもの、赤は問題）。
+- light と dark の両方で崩れない。
+- 390px と 1440px のスクリーンショットを PR に付ける。
