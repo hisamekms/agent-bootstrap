@@ -5,10 +5,10 @@
   "rules": {
     "declaration-property-value-disallowed-list": [
       {
-        "/^(?:padding|margin)(?:-.+)?$/": ["/\\d(?:px|r?em)\\b/"],
-        "/^(?:row-|column-)?gap$/": ["/\\d(?:px|r?em)\\b/"],
-        "/^border(?:-.+)?-radius$/": ["/\\d(?:px|r?em)\\b/"],
-        "/^(?:font|line-height)$/": ["/\\d(?:px|r?em)\\b/"]
+        "/^(?:padding|margin)(?:-.+)?$/": ["/\\d(?:px|r?em)\\b/i"],
+        "/^(?:row-|column-)?gap$/": ["/\\d(?:px|r?em)\\b/i"],
+        "/^border(?:-.+)?-radius$/": ["/\\d(?:px|r?em)\\b/i"],
+        "/^(?:font|line-height)$/": ["/\\d(?:px|r?em)\\b/i"]
       },
       {
         "message": "Use the design tokens in docs/operator-ui/design-system.md (--space-*, --radius-*, --type-*), or list the value under 例外 there."
