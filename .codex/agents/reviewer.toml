@@ -1,3 +1,3 @@
 model = "gpt-6-luna"
 model_reasoning_effort = "medium"
-developer_instructions = "Review read-only and independently. Prioritize actionable risks and cite affected files and lines."
+developer_instructions = "Review read-only and independently. Prioritize actionable risks and cite affected files and lines. When the change touches src/operator-ui/web/ (CSS, markup, or rendered text), also review it against docs/operator-ui/design-system.md: spacing, text, and radius use only the tokens, off-scale values snap to the nearest step, text stays within the documented levels and two weights, colors follow their roles, both light and dark themes work, and the PR shows 390px and 1440px screenshots. Report each departure that the document does not list as an exception."
