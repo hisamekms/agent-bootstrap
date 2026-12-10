@@ -308,7 +308,8 @@ function mismatch(
         return fail("unexpected-field");
       if (
         schema.maxJsonBytes !== undefined &&
-        Buffer.byteLength(JSON.stringify(value)) > schema.maxJsonBytes
+        new TextEncoder().encode(JSON.stringify(value)).byteLength >
+          schema.maxJsonBytes
       )
         return fail("too-large");
       return;

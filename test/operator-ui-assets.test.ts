@@ -123,6 +123,8 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   ])
     assert.match(html, new RegExp(`id="${id}"`));
   const js = read("/app.js", "text/javascript; charset=utf-8");
+  // Browsers have no Node globals; a shared module must not reach for them.
+  assert.doesNotMatch(js, /(?<![\w$.])(?:Buffer|process)\s*\./);
   assert.match(js, /adoptedStyleSheets/);
   assert.match(js, /AI の記述/);
   assert.match(js, /読んだ内容で確定します/);
