@@ -32,6 +32,7 @@ import {
 import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
 import {
   failureGuide,
+  holdReason,
   knownFailureCode,
   replacementRequest,
   failureReason as sharedFailureReason,
@@ -9845,24 +9846,49 @@ function handoffDraft(channel: OperatorRequest, focusConcierge: () => void) {
   );
 }
 
+function isV2Hold(
+  problem: Problem | RetryFailureContext,
+): problem is Extract<Problem, { kind: "goal-v2-held" | "task-v2-held" }> {
+  return problem.kind === "goal-v2-held" || problem.kind === "task-v2-held";
+}
+
+function hasPlannerDecision(problem: Problem | RetryFailureContext) {
+  return (
+    problem.kind === "goal-v2-held" &&
+    problem.code === "needs-human" &&
+    Boolean(problem.holdInboxId)
+  );
+}
+
 function consultation(
   channel: OperatorRequest,
   problem: Problem | RetryFailureContext,
   status: HTMLElement,
   focus: () => void,
+  additionalHold = false,
 ) {
   const ref = problem.ref ?? "";
-  const reason =
-    "code" in problem
-      ? failureReason(problem.code)
-      : problem.kind === "execution-over-budget"
-        ? "予算超過"
-        : "対象範囲外の変更";
+  const subject = `${ref}「${problem.title}」`;
+  let text: string;
+  if (isV2Hold(problem)) {
+    const reason = holdReason(problem.code);
+    text = hasPlannerDecision(problem)
+      ? `${subject}は Planner の質問への人の判断を待って止まっています（${reason}）。質問と選択肢を整理して、判断の材料を教えてください。`
+      : `${subject}が止まっています（${reason}）。理由を調べて、次にどうするか提案してください。`;
+  } else {
+    const reason =
+      "code" in problem
+        ? failureReason(problem.code)
+        : problem.kind === "execution-over-budget"
+          ? "予算超過"
+          : "対象範囲外の変更";
+    text = `${subject}が${reason}で失敗しました。原因を調べて、次にどうするか提案してください。`;
+  }
   return draftButton(
     channel,
-    "Concierge に相談",
-    `consult:${problem.taskId ?? problem.goalId}`,
-    `${ref}「${problem.title}」が${reason}で失敗しました。原因を調べて、次にどうするか提案してください。`,
+    additionalHold ? "保留について Concierge に相談" : "Concierge に相談",
+    `consult:${problem.taskId ?? problem.goalId}${additionalHold ? ":hold" : ""}`,
+    text,
     status,
     focus,
     "Concierge に下書きを入れました。送るまで何も起きません。",
@@ -11520,10 +11546,13 @@ function problemReceipt(
 function problemReason(rows: Problem[]) {
   if (rows.some(({ kind }) => kind === "execution-over-budget"))
     return "予算超過";
-  const failure = rows.find((row) => "code" in row);
+  const failure = rows.find((row) => !isV2Hold(row) && "code" in row);
   if (failure && "actorFailure" in failure && failure.actorFailure)
     return failure.actorFailure.label;
-  return failure ? failureReason(failure.code) : "パス違反";
+  if (failure && "code" in failure) return failureReason(failure.code);
+  if (rows.some(({ kind }) => kind === "path-violation")) return "パス違反";
+  const hold = rows.find(isV2Hold);
+  return hold ? `保留 · ${holdReason(hold.code)}` : "パス違反";
 }
 
 function problemCard(
@@ -11543,8 +11572,12 @@ function problemCard(
   const first = rows[0]!;
   const { goalId, taskId } = first;
   const model = rows.find(({ title }) => title)?.title;
-  const failed =
-    rows.find(canRetryProblem) ?? rows.find((row) => "canRetry" in row);
+  const actionProblem =
+    rows.find(canRetryProblem) ??
+    rows.find((row) => "canRetry" in row) ??
+    rows.find((row) => !isV2Hold(row)) ??
+    first;
+  const onlyHolds = rows.every(isV2Hold);
   const over = rows.filter(({ kind }) => kind === "execution-over-budget");
   const matching = items.filter(
     (item) =>
@@ -11565,7 +11598,7 @@ function problemCard(
     group(
       "div",
       "card-top",
-      chip(problemReason(rows), "danger"),
+      chip(problemReason(rows), onlyHolds ? "attention" : "danger"),
       ...refNodes(first.ref),
       time(first.at),
     ),
@@ -11573,6 +11606,18 @@ function problemCard(
       ? modelTitle("h3", model)
       : textElement("h3", taskId ?? goalId ?? "問題", "title"),
     ...goalLink(goalId, first.goalRef),
+    ...rows
+      .filter((row) => isV2Hold(row) && row !== actionProblem)
+      .map((row) => {
+        const status = textElement("p", "", "meta decision-event");
+        status.setAttribute("role", "status");
+        return group(
+          "div",
+          "actions",
+          consultation(channel, row, status, focusConcierge, true),
+          status,
+        );
+      }),
     ...rows.map((row) =>
       group(
         "div",
@@ -11588,7 +11633,14 @@ function problemCard(
               ...actorFailureOutput(row.actorFailure),
             ]
           : []),
-        document.createTextNode(guidanceWording(row.detail)),
+        ...(isV2Hold(row)
+          ? onlyHolds && row === first
+            ? []
+            : [document.createTextNode(`保留 · ${holdReason(row.code)}`)]
+          : [document.createTextNode(guidanceWording(row.detail))]),
+        ...(hasPlannerDecision(row)
+          ? [textElement("p", "判断待ちで答えてください。")]
+          : []),
         ...("guidance" in row && row.guidance
           ? [textElement("p", row.guidance)]
           : []),
@@ -11628,11 +11680,11 @@ function problemCard(
       : textElement("span", ""),
     problemActions(
       channel,
-      failed ?? first,
+      actionProblem,
       title,
       goalLink,
       focusConcierge,
-      (receipt) => accepted(failed ?? first, receipt),
+      (receipt) => accepted(actionProblem, receipt),
       undefined,
       taskChange,
       failureView,

@@ -645,7 +645,7 @@ test("Task publication audits each mutation, includes review evidence, and compl
     assert.equal(classify(item), "decision");
   }
   assert.ok(
-    conciergeInbox(source).some(
+    (await conciergeInbox(source)).some(
       (item) =>
         item.id === mergeWait.id &&
         "prNumber" in item &&

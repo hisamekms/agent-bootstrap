@@ -882,7 +882,7 @@ test("legacy Researcher Tasks surface for human withdrawal or replacement withou
   }
   const source = { store, target: state.root };
   const label = "Researcher は未対応（取り下げるか置き換えてください）";
-  for (const inbox of [projectInbox(source), conciergeInbox(source)]) {
+  for (const inbox of [projectInbox(source), await conciergeInbox(source)]) {
     assert.partialDeepStrictEqual(
       inbox.find((item) => item.subject.taskId === researcher),
       {

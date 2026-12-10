@@ -2869,6 +2869,10 @@ Claude CLI receives nullable fields as optional properties. Codex receives
 them as required properties that accept `null`. Workplace screens both parts for credentials and
 withholds the entire ask if either part fails screening. Available asks
 appear in the held inbox row and in Goal detail next to the decision editor.
+The Concierge's `get_inbox` keeps the held row until the decision is
+recorded and attaches the question, options and recommendation after the
+same screening, within a fixed byte budget. The Concierge cannot answer the
+ask. The 問題 tab shows v2 holds as 保留, not as failures.
 Workplace prefills an empty editor with a `criterion-N: ` line for each
 included criterion ID. The option buttons only fill draft text. Text that
 the operator inserts from an option and submits is recorded as the human

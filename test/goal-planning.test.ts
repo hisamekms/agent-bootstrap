@@ -633,11 +633,13 @@ test("the current Planner ask is read from its held note version and screened fo
     status: "available",
   });
   const project = { store, target: root };
-  const concierge = conciergeInbox(project);
-  assert.ok(concierge.some((row) => row.id === hold.id));
-  assert.doesNotMatch(
-    JSON.stringify(concierge),
-    /criterion-7|既存の利用者のみ/,
+  const concierge = await conciergeInbox(project);
+  assert.partialDeepStrictEqual(
+    concierge.find(({ id }) => id === hold.id),
+    {
+      title: "Goal G1 は Planner の質問への人の判断待ちです",
+      plannerAsk: { text: text.replaceAll("\n", "\\u000a") },
+    },
   );
   assert.equal(store.nextGoalPlanningTurn(), undefined);
 

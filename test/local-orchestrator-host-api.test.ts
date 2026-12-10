@@ -37,6 +37,7 @@ import {
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { builtInCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import { declarationFailureNote } from "../src/environments/declarations.ts";
+import { planGoal } from "../src/local-orchestrator/goal-planning.ts";
 import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
 import {
   failureGuide,
@@ -3185,6 +3186,125 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
           (data as { tool?: string }).tool === "get_inbox",
       ),
   );
+});
+
+test("get_inbox shows a pending Planner question even after Workplace marks it seen", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  store.configureWorkflow("v2");
+  const { id, digest } = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(id, {
+    digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  const turn = store.nextGoalPlanningTurn();
+  assert.ok(turn);
+  const ask = {
+    question: "変更範囲について\n設定を加えますか？",
+    options: [
+      { label: "A", text: "設定を加える" },
+      { label: "B", text: "今の範囲を保つ" },
+    ],
+    recommended: { label: "B", reason: "影響が小さいため" },
+    criterionIds: [],
+  };
+  await planGoal(
+    store,
+    async () => "a".repeat(40),
+    {
+      contains: async () => false,
+      async run({ executionId, request }) {
+        return {
+          invocationId: executionId,
+          answer: JSON.stringify({
+            triggerEventId: request.triggerEventId,
+            readNoteVersion: request.readNoteVersion,
+            decision: { kind: "propose-decision", text: "変更範囲の確認", ask },
+          }),
+        };
+      },
+    },
+    turn,
+    () => true,
+  );
+  const client = connectInMemory({});
+  const read = async () => {
+    const { isError, data } = await client.call("get_inbox");
+    assert.equal(isError, false);
+    return data.items;
+  };
+  const items = await read();
+  assert.partialDeepStrictEqual(items, [
+    {
+      kind: "goal-v2-held",
+      title: "Goal G1 は Planner の質問への人の判断待ちです",
+      state: "open",
+      weight: "action",
+      subject: { goalId, goalRef: "G1" },
+      plannerAsk: {
+        question: "変更範囲について\\u000a設定を加えますか？",
+        options: ask.options,
+        recommended: ask.recommended,
+      },
+    },
+  ]);
+  const [item] = items;
+  assert.match(item.next, /オペレーター.*判断待ち.*判断をメモに書く/);
+  store.markInboxSeen([item.id]);
+  assert.deepEqual(await read(), [{ ...item, state: "seen" }]);
+
+  const screened = connectInMemory({
+    scan: async (...sources) => {
+      if (sources.includes(ask.question))
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const withheld = await screened.call("get_inbox");
+  assert.equal(withheld.isError, false);
+  assert.deepEqual(withheld.data.items, [
+    { ...item, state: "seen", plannerAsk: { withheld: true } },
+  ]);
+
+  const note = store.getGoalNote(goalId)!;
+  assert.equal(
+    store.editHumanGoalNote(
+      goalId,
+      note.version,
+      { text: "今の範囲を保つ。", change: "scope" },
+      "operator-ui",
+    ),
+    null,
+  );
+  assert.deepEqual(await read(), []);
+
+  // Seed a stored ask directly to exercise read-time screening.
+  const next = store.nextGoalPlanningTurn();
+  assert.ok(next);
+  const executionId = randomUUID();
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.planner-authorized", "goal", goalId, {
+      executionId,
+      triggerEventId: next.event,
+    }),
+  );
+  assert.equal(
+    store.recordPlannerDecisionRequest(goalId, executionId, executionId, {
+      kind: "propose-decision",
+      triggerEventId: next.event,
+      readNoteVersion: next.note.version,
+      text: "変更範囲の確認",
+      ask: { ...ask, question: `Bearer\n${"x".repeat(32)}` },
+    }),
+    null,
+  );
+  assert.partialDeepStrictEqual(await read(), [
+    {
+      kind: "goal-v2-held",
+      subject: { goalId },
+      plannerAsk: { withheld: true },
+    },
+  ]);
 });
 
 test("Concierge MCP cannot read or write Workplace settings", async (t) => {
