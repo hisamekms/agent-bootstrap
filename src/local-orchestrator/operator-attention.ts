@@ -1,3 +1,4 @@
+import { escapeTerminalControls } from "./display-text.ts";
 import type { InboxItem } from "./inbox.ts";
 
 type DecisionItem = InboxItem & {
@@ -1075,6 +1076,30 @@ export function failureLabel(code: string | null) {
 export function failureReason(code: string | null) {
   return (
     failureLabel(code) ?? (code ? `失敗（コード: ${code}）` : "実行エラー")
+  );
+}
+
+const holdLabels: ReadonlyMap<string, string> = new Map([
+  ["needs-human", "人の判断待ち"],
+  ["executor-question", "Executor の質問"],
+  ["question-session-unavailable", "Executor の会話を再開できない"],
+  ["merged-unbound", "ホストの承認に結びついていないマージ"],
+  ["merge-method-not-allowed", "マージ方式が許可されていない"],
+  ["merge-unconfirmed", "マージ結果を確認できない"],
+  ["pending-task-proposal", "Task 提案の承認待ち"],
+  ["invalid-answer", "Planner の回答形式が不正"],
+  ["invalid-json", "Planner の回答形式が不正"],
+  ["task-constraints", "Task が制約を満たしていない"],
+  ["task-too-large", "Task の提案が大きすぎる"],
+]);
+
+export function holdReason(code: string | null) {
+  const reason = escapeTerminalControls(code ?? "unknown");
+  return (
+    holdLabels.get(reason) ??
+    (knownFailureCode(reason)
+      ? failureGuide(reason).summary
+      : `理由コード ${reason}`)
   );
 }
 

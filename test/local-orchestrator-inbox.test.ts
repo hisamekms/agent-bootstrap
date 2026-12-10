@@ -117,6 +117,17 @@ test("v2 holds provide Workplace instructions alongside the legacy CLI command",
     workplaceNext: "Goal 詳細で理由を確認してください。",
   });
   assert.ok(held?.next.endsWith(` show ${goalId}`));
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.v2-held", "goal", goalId, {
+      reason: "needs-human",
+    }),
+  );
+  assert.equal(
+    projectInbox({ store, target: f.root }).find(
+      ({ kind }) => kind === "goal-v2-held",
+    )?.title,
+    "Goal G1 が止まっています（人の判断待ち）",
+  );
 });
 
 test("inbox recommends replacement or retry according to the failure guide", () => {

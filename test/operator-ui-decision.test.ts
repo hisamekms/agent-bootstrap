@@ -10932,6 +10932,110 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
   assert.ok(goals.querySelector(".task-record"));
 });
 
+test("Problems shows v2 holds and drafts hold-specific Concierge consultations", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const goal = fixtureGoal("held-goal", "G22");
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  const drafts: string[] = [];
+  const base = {
+    at: failure.at,
+    goalId: goal.id,
+    goalRef: goal.ref,
+  };
+  const goalHold = {
+    ...base,
+    ref: goal.ref,
+    taskId: null,
+    taskRef: null,
+    title: "範囲を決める",
+    detail: "ワークフロー v2 の保留 (needs-human)",
+    kind: "goal-v2-held",
+    code: "needs-human",
+    holdInboxId: "goal-v2-held:planner",
+    plannerAsk: { withheld: true },
+  } as const;
+  const taskHold = {
+    ...base,
+    taskId: "held-task",
+    taskRef: "G22-1",
+    ref: "G22-1",
+    title: "依存を調べる",
+    kind: "task-v2-held",
+    code: "env-missing",
+    detail: "ワークフロー v2 の保留 (env-missing)",
+  } as const;
+  const problems: Problem[] = [
+    goalHold,
+    taskHold,
+    { ...failure, code: "old-failure-code", canRetry: false },
+  ];
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "problem.list") return problems as Methods[M]["result"];
+    if (method === "concierge.draft") {
+      drafts.push((params as Methods["concierge.draft"]["params"]).text);
+      return { queued: false } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  const content = elements.get("problem-content")!;
+  const [goalCard, taskCard, failureCard] = content.querySelectorAll("article");
+  assert.equal(
+    goalCard?.querySelector(".chip.attention")?.title,
+    "保留 · 人の判断待ち",
+  );
+  assert.match(goalCard!.visibleText, /判断待ちで答えてください/);
+  const taskLabel = failureGuide(taskHold.code).summary;
+  assert.equal(
+    taskCard?.querySelector(".chip.attention")?.title,
+    `保留 · ${taskLabel}`,
+  );
+  assert.doesNotMatch(
+    goalCard!.visibleText + taskCard!.visibleText,
+    /✕|失敗|needs-human/,
+  );
+  assert.equal(
+    failureCard?.querySelector(".chip.danger")?.title,
+    "失敗（コード: old-failure-code）",
+  );
+
+  click(`consult:${goal.id}`, content);
+  click(`consult:${taskHold.taskId}`, content);
+  click(`consult:${failure.taskId}`, content);
+  await settle();
+  assert.deepEqual(drafts, [
+    "G22「範囲を決める」は Planner の質問への人の判断を待って止まっています（人の判断待ち）。質問と選択肢を整理して、判断の材料を教えてください。",
+    `G22-1「依存を調べる」が止まっています（${taskLabel}）。理由を調べて、次にどうするか提案してください。`,
+    "G10-1「README の例を直す」が失敗（コード: old-failure-code）で失敗しました。原因を調べて、次にどうするか提案してください。",
+  ]);
+
+  problems.push({
+    ...base,
+    kind: "path-violation",
+    taskId: taskHold.taskId,
+    taskRef: taskHold.taskRef,
+    ref: taskHold.ref,
+    title: taskHold.title,
+    detail: "パス違反で実行が拒否されました。",
+    canSupersede: false,
+    canWithdraw: false,
+  });
+  await host.refresh();
+  const mixed = content.querySelectorAll("article")[1]!;
+  assert.equal(mixed.querySelector(".chip.danger")?.title, "パス違反");
+  assert.ok(mixed.visibleText.includes(`保留 · ${taskLabel}`));
+  click(`consult:${taskHold.taskId}:hold`, mixed);
+  await settle();
+  assert.equal(drafts.at(-1), drafts[1]);
+});
+
 test("a held Goal shows the Planner question and opens the decision editor", async (t) => {
   const { inbox, elements, click, findAction } = hostDocument(t);
   const text = `criterion-7 はどの案にしますか？\nA. 現状維持\nB. 新仕様\nC. 保留\n\n推奨: A\n${"互換性を維持します。".repeat(25)}`;
@@ -10978,7 +11082,7 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
     state: "open",
     at: "2026-11-26T00:00:00Z",
     subject: { goalId: goal.id, goalRef: goal.ref },
-    title: "Goal G22 が止まっています（理由コード needs-human）",
+    title: "Goal G22 が止まっています（人の判断待ち）",
     next: "Goal 詳細で理由を確認してください。",
   } satisfies PanelInboxItem;
   const problem = {

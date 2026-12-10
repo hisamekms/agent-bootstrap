@@ -1252,7 +1252,8 @@ function prepareTool(
           throw new ContractError();
         prepared.taskFailureSignal = input.taskFailureSignal;
       }
-      return () => conciergeInbox({ store, target: "", ...options.inbox });
+      return () =>
+        conciergeInbox({ store, target: "", ...options.inbox }, options.scan);
     case "get_instruction_layers":
       return () => currentInstructionLayers(options);
     case "memory_search":
@@ -2001,7 +2002,7 @@ async function screenInboxReply(
 
 async function inboxReply(
   options: HostApiOptions,
-  items: ReturnType<typeof conciergeInbox>,
+  items: Awaited<ReturnType<typeof conciergeInbox>>,
   {
     monitorReady,
     taskFailureSignal,
@@ -2329,7 +2330,7 @@ async function callTool(
         } else if (tool === "get_inbox") {
           serialized = await inboxReply(
             options,
-            value as ReturnType<typeof conciergeInbox>,
+            value as Awaited<ReturnType<typeof conciergeInbox>>,
             prepared,
           );
         } else {

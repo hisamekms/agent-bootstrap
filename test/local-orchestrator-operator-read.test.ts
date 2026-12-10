@@ -311,12 +311,12 @@ test("Goal waiting stays idle with a legacy pending Task and a cancelled depende
     weight: "action",
     state: "open",
   });
-  assert.equal(conciergeInbox(source).find(alert)?.id, item.id);
+  assert.equal((await conciergeInbox(source)).find(alert)?.id, item.id);
   assert.equal(countYourTurn([summary()], projectInbox(source), []), 1);
 
   store.releaseGoalDependency(second.id, first.id);
   assert.equal(summary().turn.reason.kind, "approvals");
-  assert.equal(conciergeInbox(source).find(alert), undefined);
+  assert.equal((await conciergeInbox(source)).find(alert), undefined);
   assert.partialDeepStrictEqual(
     projectInbox(source, { includeResolved: true }).find(alert),
     { id: item.id, state: "resolved" },
@@ -371,7 +371,7 @@ test("registration details screen live overlap text without blocking the proposa
     ],
   });
   assert.partialDeepStrictEqual(
-    conciergeInbox({ store, target: root }).find(
+    (await conciergeInbox({ store, target: root })).find(
       ({ subject }) => subject.proposalId === pending.id,
     ),
     { overlaps: [{ goalRef: other.ref, paths: ["src/"] }] },
@@ -402,7 +402,7 @@ test("registration details screen live overlap text without blocking the proposa
     origin,
   );
   assert.partialDeepStrictEqual(
-    conciergeInbox({ store, target: root }).find(
+    (await conciergeInbox({ store, target: root })).find(
       ({ subject }) => subject.proposalId === verbose.id,
     ),
     { overlaps: [{ goalRef: other.ref, paths: ["src/"], omitted: 1 }] },

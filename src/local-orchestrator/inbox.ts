@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
+import { strictSources, withheldField } from "./proposal-screening.ts";
+import {
   conciergeSecretTestMissing,
   conciergeSecretTestNext,
   secretTestCommand,
@@ -9,7 +14,7 @@ import {
 } from "./secret-test-record.ts";
 import {
   failureGuide,
-  knownFailureCode,
+  holdReason,
   researcherUnavailable,
   workplaceStep,
 } from "./operator-attention.ts";
@@ -19,6 +24,8 @@ export const inboxLimit = 200;
 const week = 7 * 24 * 60 * 60 * 1000;
 const inboxOverlapBytes = 32 * 1024;
 const inboxItemOverlapBytes = 4 * 1024;
+const inboxPlannerAsksBytes = 32 * 1024;
+const inboxPlannerAskBytes = 16 * 1024;
 
 type Kind =
   | "goal-registration"
@@ -109,19 +116,6 @@ export interface InboxTaskMerge {
   actions: { squash?: true; merge?: true };
 }
 
-const holdLabels: ReadonlyMap<string, string> = new Map([
-  ["executor-question", "Executor の質問"],
-  ["question-session-unavailable", "Executor の会話を再開できない"],
-  ["merged-unbound", "ホストの承認に結びついていないマージ"],
-  ["merge-method-not-allowed", "マージ方式が許可されていない"],
-  ["merge-unconfirmed", "マージ結果を確認できない"],
-  ["pending-task-proposal", "Task 提案の承認待ち"],
-  ["invalid-answer", "Planner の回答形式が不正"],
-  ["invalid-json", "Planner の回答形式が不正"],
-  ["task-constraints", "Task が制約を満たしていない"],
-  ["task-too-large", "Task の提案が大きすぎる"],
-]);
-
 export function isAgentTaskProposalHold(
   store: OrchestratorStore,
   row: InboxRow,
@@ -135,11 +129,76 @@ export function isAgentTaskProposalHold(
   return store.proposalAwaitsAgentApproval(row.proposalId);
 }
 
+function pendingPlannerAsk(store: OrchestratorStore, entry: InboxItem) {
+  if (
+    entry.kind !== "goal-v2-held" ||
+    entry.state === "resolved" ||
+    !entry.subject.goalId
+  )
+    return undefined;
+  const ask = store.v2GoalPlannerAsk(entry.subject.goalId);
+  if (ask && entry.id === `goal-v2-held:${ask.holdEventId}`) return ask;
+}
+
+async function conciergePlannerAsk(
+  ask: NonNullable<ReturnType<typeof pendingPlannerAsk>>,
+  budget: { remaining: number },
+  scan?: CredentialScanner,
+) {
+  if (ask.status === "unavailable" || budget.remaining <= 0)
+    return { unavailable: true } as const;
+  const { structured } = ask;
+  const source = structured
+    ? {
+        question: structured.question,
+        options: structured.options,
+        recommended: structured.recommended,
+      }
+    : { text: ask.text };
+  const clean = (text: string) => escapeTerminalControls(text.toWellFormed());
+  const summary = structured
+    ? {
+        question: clean(structured.question),
+        options: structured.options.map(({ label, text }) => ({
+          label: clean(label),
+          text: clean(text),
+        })),
+        recommended: structured.recommended && {
+          label: clean(structured.recommended.label),
+          reason: clean(structured.recommended.reason),
+        },
+      }
+    : { text: clean(ask.text) };
+  const bytes = Buffer.byteLength(JSON.stringify(summary));
+  if (bytes > Math.min(budget.remaining, inboxPlannerAskBytes))
+    return { unavailable: true } as const;
+  const sources = new Set([
+    ...strictSources(source),
+    ...strictSources(summary),
+  ]);
+  try {
+    await builtInCredentialScanner(...sources);
+    await scan?.(...sources);
+    budget.remaining -= bytes;
+    return summary;
+  } catch {
+    return withheldField;
+  }
+}
+
 /** The Concierge receives host summaries without operator-only diagnostics. */
-export function conciergeInbox(source: InboxSource) {
+export async function conciergeInbox(
+  source: InboxSource,
+  scan?: CredentialScanner,
+) {
   let availableOverlapBytes = inboxOverlapBytes;
-  const open = projectInbox(source).filter(({ state }) => state === "open");
-  const proposals = open.flatMap(({ kind, subject }) => {
+  const pending = projectInbox(source)
+    .map((entry) => ({
+      entry,
+      plannerAsk: pendingPlannerAsk(source.store, entry),
+    }))
+    .filter(({ entry, plannerAsk }) => entry.state === "open" || plannerAsk);
+  const proposals = pending.flatMap(({ entry: { kind, subject } }) => {
     if (
       !subject.proposalId ||
       (kind !== "goal-registration" && kind !== "task-registration")
@@ -151,7 +210,20 @@ export function conciergeInbox(source: InboxSource) {
       : [];
   });
   const overlapsByProposal = source.store.scopeOverlapsMany(proposals);
-  return open.map((entry) => {
+  const plannerAsks = new Map<
+    string,
+    Awaited<ReturnType<typeof conciergePlannerAsk>>
+  >();
+  const plannerAskBudget = { remaining: inboxPlannerAsksBytes };
+  // Screen one ask at a time. Configured scans can start a subprocess.
+  for (const { entry, plannerAsk } of pending) {
+    if (!plannerAsk) continue;
+    plannerAsks.set(
+      entry.id,
+      await conciergePlannerAsk(plannerAsk, plannerAskBudget, scan),
+    );
+  }
+  return pending.map(({ entry }) => {
     const { id, kind, weight, subject, title, state, next } = entry;
     const item = {
       // Self-test item IDs derive from variable names.
@@ -166,6 +238,14 @@ export function conciergeInbox(source: InboxSource) {
       state,
       ...(entry.workplace && { workplace: entry.workplace }),
     };
+    const plannerAsk = plannerAsks.get(id);
+    if (plannerAsk)
+      return {
+        ...item,
+        title: `Goal ${subject.goalRef ?? subject.goalId?.slice(0, 8)} は Planner の質問への人の判断待ちです`,
+        next: "オペレーターが Workplace の「判断待ち」で「判断をメモに書く」を選んで回答してください。",
+        plannerAsk,
+      };
     if (kind === "goal-dependency-cancelled") return { ...item, next };
     if (
       kind === "task-v2-review" ||
@@ -322,13 +402,9 @@ export function projectInbox(
         const subject = isTask
           ? `Task ${task}`
           : `Goal ${goalRef ?? goalId?.slice(0, 8)}`;
-        const code = escapeTerminalControls(row.code ?? "unknown");
+        const code = row.code;
         const agentApproval = isAgentTaskProposalHold(store, row);
-        const label =
-          holdLabels.get(code) ??
-          (knownFailureCode(code)
-            ? failureGuide(code).summary
-            : `理由コード ${code}`);
+        const label = holdReason(code);
         title = agentApproval
           ? `${subject} は AI による Task 提案の承認待ちです`
           : `${subject} が止まっています（${label}）`;
