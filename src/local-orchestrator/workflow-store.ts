@@ -313,6 +313,7 @@ type WorkflowEvent =
   | "concierge.on-demand-start"
   | "concierge.on-demand-ready"
   | "concierge.on-demand-idle"
+  | "concierge.new-session"
   | "task.question-asked"
   | "task.question-planner-started"
   | "task.question-escalated"

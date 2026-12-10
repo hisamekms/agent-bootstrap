@@ -88,10 +88,12 @@ export interface ConciergeLifecycleStatus {
   waitingFor?: "tasks";
   freshConversation?: boolean;
   retryFresh?: boolean;
+  nextStart?: "resume" | "fresh";
 }
 
 export type RestartError =
   | "concierge-not-stopped"
+  | "concierge-new-session-unsupported"
   | "concierge-retry-later"
   | "concierge-cleanup-required"
   | "concierge-drain-pending"

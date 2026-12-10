@@ -2491,7 +2491,11 @@ next time a session starts, including after a Workplace recycle.
 In Workflow v2, Workplace runs the Conductor while Concierge is idle.
 Typing into the Concierge terminal or sending it a draft starts the
 Concierge VM. After 10 minutes with no input or output, Workplace stops
-the VM. The next input resumes the conversation with `continue`.
+the VM. The next input resumes the previous conversation, including after
+a Workplace restart. Choose 「新しい会話」 to start fresh. It stops an
+active turn and discards queued drafts with reason `new-session`. Workplace
+records `concierge.new-session` without conversation or draft content.
+Terminal size changes made while idle are applied at the next start.
 Set `concierge.idleMinutes` to an integer from 1 to 120 in private
 `local.json` and restart Workplace to change the timeout. Automatic
 failure signals and Concierge recovery actions remain available in v1.

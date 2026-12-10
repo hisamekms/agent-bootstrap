@@ -1,5 +1,8 @@
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
-import type { ConciergeNoticeCode } from "../../local-orchestrator/concierge-terminal.ts";
+import type {
+  ConciergeDraftFailureReason,
+  ConciergeNoticeCode,
+} from "../../local-orchestrator/concierge-terminal.ts";
 import {
   isConciergeRefusalReason,
   type ConciergeRefusalReason,
@@ -661,6 +664,7 @@ export interface Methods extends GoalPublishMethods {
   };
   "problem.list": { params: { includeResolved?: boolean }; result: Problem[] };
   "concierge.restart": { params: Record<string, never>; result: object };
+  "concierge.newSession": { params: Record<string, never>; result: object };
   "concierge.attach": {
     params: Record<string, never>;
     result: {
@@ -684,7 +688,13 @@ export type Push =
   | { method: "inbox.changed"; params: { ids: string[] } }
   | { method: "concierge.output"; params: { data: string } }
   | { method: "concierge.exit"; params: { exitCode: number | null } }
-  | { method: "concierge.notice"; params: { code: ConciergeNoticeCode } };
+  | {
+      method: "concierge.notice";
+      params: {
+        code: ConciergeNoticeCode;
+        reason?: ConciergeDraftFailureReason;
+      };
+    };
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);

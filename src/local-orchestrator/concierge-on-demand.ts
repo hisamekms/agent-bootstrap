@@ -39,7 +39,55 @@ export function createOnDemandConcierge(options: {
     automaticSignalEnabled: false,
     errorCode: "concierge-idle",
   };
-  let active: Promise<ConciergeSessionResult> | undefined;
+  let active:
+    | {
+        stop: AbortController;
+        sessionId?: string;
+        newSession: boolean;
+        finished: Promise<ConciergeSessionResult>;
+      }
+    | undefined;
+
+  function startFresh() {
+    const error = start();
+    if (error) {
+      status = { ...status, errorCode: error };
+      return false;
+    }
+    terminal.announceNewSession();
+    return true;
+  }
+
+  function newSession(): RestartError | undefined {
+    if (signal.aborted) return "workplace-stopping";
+    if (status.errorCode === "concierge-cleanup-required")
+      return "concierge-cleanup-required";
+    if (active?.newSession) return "concierge-not-stopped";
+    try {
+      store.workflowWrite((_db, audit) =>
+        audit.append("concierge.new-session", "project", "project", {
+          origin: { kind: "operator", channel: "operator-ui" },
+          previousSessionId: active?.sessionId ?? null,
+          wasRunning: status.state === "running",
+          discardedDrafts: terminal.queuedDraftCount,
+        }),
+      );
+    } catch {
+      return "write-failed";
+    }
+
+    resume = false;
+    terminal.discardQueuedInput("new-session");
+    if (!active) {
+      startFresh();
+      return undefined;
+    }
+    active.newSession = true;
+    status = { state: "recycling", automaticSignalEnabled: false };
+    terminal.beginIdleShutdown();
+    if (!active.stop.signal.aborted) active.stop.abort(CONCIERGE_RECYCLE_ABORT);
+    return undefined;
+  }
 
   function start(): RestartError | undefined {
     if (signal.aborted) return "workplace-stopping";
@@ -58,10 +106,9 @@ export function createOnDemandConcierge(options: {
 
     status = { state: "recycling", automaticSignalEnabled: false };
     terminal.prepareOnDemand();
-    const idleStop = new AbortController();
-    const sessionSignal = AbortSignal.any([signal, idleStop.signal]);
+    const stop = new AbortController();
+    const sessionSignal = AbortSignal.any([signal, stop.signal]);
     let cancelIdle: (() => void) | undefined;
-    let sessionId: string | undefined;
     let idled = false;
     let readyAt: number | undefined;
     const requestedResume = resume;
@@ -76,7 +123,7 @@ export function createOnDemandConcierge(options: {
       try {
         store.workflowWrite((_db, audit) =>
           audit.append("concierge.on-demand-idle", "project", "project", {
-            sessionId: sessionId ?? null,
+            sessionId: active?.sessionId ?? null,
             idleMs,
           }),
         );
@@ -87,17 +134,18 @@ export function createOnDemandConcierge(options: {
       idled = true;
       status = { state: "recycling", automaticSignalEnabled: false };
       terminal.beginIdleShutdown();
-      idleStop.abort(CONCIERGE_RECYCLE_ABORT);
+      stop.abort(CONCIERGE_RECYCLE_ABORT);
     }
 
-    active = Promise.resolve()
-      .then(() =>
-        launch({
+    const finished = Promise.resolve()
+      .then(() => {
+        sessionSignal.throwIfAborted();
+        return launch({
           signal: sessionSignal,
           resume: requestedResume,
           recycleHandoffDue: () => undefined,
           onSession(id) {
-            sessionId = id;
+            if (active?.stop === stop) active.sessionId = id;
           },
           onSandboxStarted() {},
           onEventChannel() {},
@@ -106,7 +154,7 @@ export function createOnDemandConcierge(options: {
             sessionSignal.throwIfAborted();
             store.workflowWrite((_db, audit) =>
               audit.append("concierge.on-demand-ready", "project", "project", {
-                sessionId: sessionId ?? null,
+                sessionId: active?.sessionId ?? null,
               }),
             );
             resume = true;
@@ -118,8 +166,8 @@ export function createOnDemandConcierge(options: {
           onTerminalEnded() {
             cancelIdle?.();
           },
-        }),
-      )
+        });
+      })
       .catch((error: unknown): ConciergeSessionResult => ({
         outcome: "failed",
         exitCode: null,
@@ -131,6 +179,7 @@ export function createOnDemandConcierge(options: {
               : "concierge-start-failed",
       }))
       .then((result) => {
+        const newSession = active?.newSession === true;
         active = undefined;
         cancelIdle?.();
         const cleanupFailed =
@@ -138,6 +187,7 @@ export function createOnDemandConcierge(options: {
           result.code === "concierge-cleanup-required";
         if (cleanupFailed) terminal.disableOnDemand();
         const retryFresh =
+          !newSession &&
           requestedResume &&
           !sessionSignal.aborted &&
           result.exitCode !== null &&
@@ -149,26 +199,38 @@ export function createOnDemandConcierge(options: {
           automaticSignalEnabled: false,
           errorCode: cleanupFailed
             ? "concierge-cleanup-required"
-            : idled
+            : idled || newSession
               ? "concierge-idle"
               : retryFresh
                 ? "concierge-resume-failed"
                 : (result.code ?? "concierge-idle"),
           ...(retryFresh && { retryFresh: true }),
         };
-        const restart = idled && !cleanupFailed && !signal.aborted;
-        terminal.stopSession(restart);
-        if (restart && terminal.hasOnDemandInput) start();
+        const canRestart = !cleanupFailed && !signal.aborted;
+        const restartFresh = newSession && canRestart;
+        // The reset already discarded the old queue. Keep any input sent since.
+        terminal.stopSession(
+          canRestart && (idled || newSession),
+          !restartFresh,
+        );
+        if (restartFresh) {
+          if (!startFresh()) terminal.notice("concierge-idle");
+        } else if (idled && canRestart && terminal.hasOnDemandInput) start();
         return result;
       });
+    active = { stop, finished, newSession: false };
     return undefined;
   }
 
   return {
-    status: () => status,
+    status: (): ConciergeLifecycleStatus => ({
+      ...status,
+      nextStart: resume ? "resume" : "fresh",
+    }),
     start,
+    newSession,
     async close() {
-      return await active;
+      return await active?.finished;
     },
   };
 }

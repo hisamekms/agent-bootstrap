@@ -310,6 +310,20 @@ test("action tools are listed and run only while recovery is on", async (t) => {
     assert.equal(tool.inputSchema.additionalProperties, false);
 });
 
+test("the Concierge cannot start a new conversation with elevated actions", async (t) => {
+  const { store, connect } = fixture(t);
+  store.recordConciergeActionsSetting(["recovery", "planning"]);
+  const client = connect();
+  const method = "concierge.newSession";
+  assert.ok(!(await client.tools()).includes(method));
+  assert.deepEqual(await client.call(method, {}), {
+    isError: true,
+    data: { code: "unknown-tool" },
+  });
+  const { error } = await client.request(method, {});
+  assert.deepEqual(error, { code: -32601, message: "Method not found" });
+});
+
 test("retry_task records the authorization before the retry and refuses notes", async (t) => {
   const { store, connect, failed, filename, sessionId } = fixture(t);
   const taskId = failed();

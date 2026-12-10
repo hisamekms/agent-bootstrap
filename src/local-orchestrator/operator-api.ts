@@ -171,6 +171,7 @@ interface OperatorApiOptions extends InboxSource {
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
   conciergeLifecycle?: () => ConciergeLifecycleStatus | undefined;
   restartConcierge?: () => RestartError | undefined;
+  newConciergeSession?: () => RestartError | undefined;
   memoryLifetimeHandoffDue?: () => HandoffDue | undefined;
   environment?: WorkplaceEnvironment;
   taskPublisher?: { wake(): void };
@@ -521,6 +522,7 @@ const shutdownBlockedMethods = new Set([
   "environment.build",
   "workplace.stop",
   "concierge.restart",
+  "concierge.newSession",
   "inbox.markSeen",
   "goal.setPolicy",
   "goal.editNote",
@@ -2168,10 +2170,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           },
         };
       }
-      if (
-        status !== "ready" &&
-        !(method === "concierge.input" && status === "terminal-idle")
-      )
+      if (status !== "ready" && status !== "terminal-idle")
         return failure(status);
       if (!terminal.ownsInput(client.send))
         return failure("terminal-read-only");
@@ -2294,6 +2293,13 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           fields(params, []);
           if (!options.restartConcierge) return failure("terminal-unavailable");
           const error = options.restartConcierge();
+          return error ? failure(error) : { result: {} };
+        }
+        case "concierge.newSession": {
+          fields(params, []);
+          if (!options.newConciergeSession)
+            return failure("concierge-new-session-unsupported");
+          const error = options.newConciergeSession();
           return error ? failure(error) : { result: {} };
         }
         case "environment.status":
@@ -2575,6 +2581,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "goal.releaseDependency" &&
                   message.method !== "workplace.stop" &&
                   message.method !== "concierge.restart" &&
+                  message.method !== "concierge.newSession" &&
                   message.method !== "environment.build"
                 ) {
                   const serialized = JSON.stringify(reply.result);

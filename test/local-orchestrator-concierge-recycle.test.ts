@@ -1252,7 +1252,7 @@ test("the cutoff still stops a busy runner when Workplace stop suppresses the si
   }
 });
 
-test("v2 Concierge starts on human input, idles out, and continues on the next message", async () => {
+test("v2 Concierge starts on human input and accepts a reset during idle shutdown", async () => {
   using f = orchestratorFixture("concierge-on-demand-");
   const clock = fakeClock();
   const stop = new AbortController();
@@ -1319,10 +1319,13 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
   assert.ok(!sessions[0]?.signal.aborted);
   clock.advance(minute / 2);
   assert.equal(sessions[0]?.signal.reason, CONCIERGE_RECYCLE_ABORT);
+  terminal.write(Buffer.from("This belongs to the old conversation"));
+  assert.equal(controller.newSession(), undefined);
+  assert.equal(terminal.hasOnDemandInput, false);
   assert.equal(terminal.status, "terminal-idle");
-  terminal.write(Buffer.from("Continue with "));
+  terminal.write(Buffer.from("Start with "));
   await setImmediate();
-  terminal.write(Buffer.from("the same Goal\r"));
+  terminal.write(Buffer.from("a new Goal\r"));
   assert.deepEqual(writes, ["Help shape this Goal\r"]);
   assert.equal(sessions.length, 1);
   assert.ok(
@@ -1332,14 +1335,17 @@ test("v2 Concierge starts on human input, idles out, and continues on the next m
   );
   firstShutdown.resolve();
   await setImmediate();
-  assert.equal(sessions[1]?.resume, true);
-  assert.equal(writes.slice(1).join(""), "Continue with the same Goal\r");
+  assert.equal(sessions[1]?.resume, false);
+  assert.equal(writes.slice(1).join(""), "Start with a new Goal\r");
   stop.abort();
   await controller.close();
 });
 
-test("v2 Concierge start fails closed if the lifecycle audit fails", () => {
+test("v2 Concierge start audit failure leaves a committed reset fresh", () => {
   using f = orchestratorFixture("concierge-on-demand-audit-");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("concierge.on-demand-ready", "project", "project", {}),
+  );
   f.store.workflowWrite((db) =>
     db.exec(`
     CREATE TEMP TRIGGER refuse_start BEFORE INSERT ON events
@@ -1347,8 +1353,11 @@ test("v2 Concierge start fails closed if the lifecycle audit fails", () => {
     BEGIN SELECT RAISE(ABORT, 'write fault'); END
   `),
   );
+  const terminal = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  const events: unknown[] = [];
+  terminal.attach((event) => events.push(event));
   const controller = createOnDemandConcierge({
-    terminal: createConciergeTerminalHub({ managed: true }),
+    terminal,
     store: f.store,
     signal: new AbortController().signal,
     idleMs: minute,
@@ -1356,6 +1365,177 @@ test("v2 Concierge start fails closed if the lifecycle audit fails", () => {
       assert.fail("unexpected VM start");
     },
   });
-  assert.equal(controller.start(), "write-failed");
-  assert.equal(controller.status().state, "stopped");
+  assert.equal(controller.status().nextStart, "resume");
+  assert.equal(controller.newSession(), undefined);
+  assert.deepEqual(controller.status(), {
+    state: "stopped",
+    automaticSignalEnabled: false,
+    nextStart: "fresh",
+    errorCode: "write-failed",
+  });
+  assert.equal(
+    f.store.listEvents({ limit: 1 })[0]?.kind,
+    "concierge.new-session",
+  );
+  assert.deepEqual(events, []);
+});
+
+test("v2 Concierge can reset history while stopped or running and resumes after the fresh session is ready", async () => {
+  using f = orchestratorFixture("concierge-new-session-");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("concierge.on-demand-ready", "project", "project", {}),
+  );
+  const signal = new AbortController().signal;
+  const terminal = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  const clientEvents: Parameters<Parameters<typeof terminal.attach>[0]>[0][] =
+    [];
+  terminal.attach((event) => clientEvents.push(event));
+  function assertFreshStartNotice() {
+    assert.deepEqual(
+      clientEvents.map((event) =>
+        event.method === "concierge.output"
+          ? Buffer.from(event.params.data, "base64").toString()
+          : event.params,
+      ),
+      [
+        "\r\n\x1b[0m--- Concierge の新しい会話 ---\r\n",
+        { code: "concierge-new-session" },
+      ],
+    );
+    clientEvents.length = 0;
+  }
+  const sessions: ConciergeSessionOptions[] = [];
+  let finish: (result: ConciergeSessionResult) => void;
+  const options = {
+    terminal,
+    store: f.store,
+    signal,
+    idleMs: minute,
+    launch(session: ConciergeSessionOptions) {
+      sessions.push(session);
+      session.onSession(`session-${sessions.length}`);
+      const ended = Promise.withResolvers<ConciergeSessionResult>();
+      finish = ended.resolve;
+      return ended.promise;
+    },
+  };
+  const controller = createOnDemandConcierge(options);
+  assert.equal(controller.status().nextStart, "resume");
+  assert.equal(controller.start(), undefined);
+  await setImmediate();
+  assert.equal(sessions[0]?.resume, true);
+  finish!({ outcome: "ok", exitCode: 0 });
+  await controller.close();
+  clientEvents.length = 0;
+
+  terminal.data(Buffer.from("\x1b]unfinished OSC"));
+  assert.equal(controller.newSession(), undefined);
+  assertFreshStartNotice();
+  assert.equal(controller.status().nextStart, "fresh");
+  assert.equal(createOnDemandConcierge(options).status().nextStart, "fresh");
+  await setImmediate();
+  assert.deepEqual(
+    sessions.map(({ resume }) => resume),
+    [true, false],
+  );
+  assert.deepEqual(
+    f.store.listEvents({ limit: 2 }).map(({ kind, data }) => [kind, data]),
+    [
+      ["concierge.on-demand-start", { resume: false }],
+      [
+        "concierge.new-session",
+        {
+          origin: { kind: "operator", channel: "operator-ui" },
+          previousSessionId: null,
+          wasRunning: false,
+          discardedDrafts: 0,
+        },
+      ],
+    ],
+  );
+  sessions[1]!.onTerminalReady();
+  assert.equal(controller.status().nextStart, "resume");
+  clientEvents.length = 0;
+
+  terminal.data(Buffer.from("\x1b]unfinished OSC"));
+  assert.equal(controller.newSession(), undefined);
+  assert.equal(sessions[1]!.signal.reason, CONCIERGE_RECYCLE_ABORT);
+  assert.equal(controller.newSession(), "concierge-not-stopped");
+  assert.equal(controller.status().nextStart, "fresh");
+  assert.deepEqual(f.store.listEvents({ limit: 1 })[0]?.data, {
+    origin: { kind: "operator", channel: "operator-ui" },
+    previousSessionId: "session-2",
+    wasRunning: true,
+    discardedDrafts: 0,
+  });
+  await setImmediate();
+  assert.equal(sessions.length, 2);
+  finish!({ outcome: "failed", exitCode: 1 });
+  await setImmediate();
+  assertFreshStartNotice();
+  assert.deepEqual(
+    sessions.map(({ resume }) => resume),
+    [true, false, false],
+  );
+  assert.equal(controller.status().nextStart, "fresh");
+  sessions[2]!.onTerminalReady();
+  finish!({ outcome: "ok", exitCode: 0 });
+  await controller.close();
+  assert.equal(controller.status().nextStart, "resume");
+  assert.equal(controller.start(), undefined);
+  await setImmediate();
+  assert.equal(sessions[3]?.resume, true);
+  sessions[3]!.onTerminalReady();
+  f.store.workflowWrite((db) =>
+    db.exec(`
+      CREATE TEMP TRIGGER refuse_new_session BEFORE INSERT ON events
+      WHEN NEW.kind = 'concierge.new-session'
+      BEGIN SELECT RAISE(ABORT, 'write fault'); END
+    `),
+  );
+  const running = controller.status();
+  assert.equal(controller.newSession(), "write-failed");
+  assert.equal(sessions[3]!.signal.aborted, false);
+  assert.deepEqual(controller.status(), running);
+  await setImmediate();
+  assert.equal(sessions.length, 4);
+  finish!({ outcome: "ok", exitCode: 0 });
+  await controller.close();
+  assert.equal(controller.newSession(), "write-failed");
+  await setImmediate();
+  assert.equal(sessions.length, 4);
+});
+
+test("v2 Concierge refuses a second pending reset and skips the fresh launch when Workplace stops", async () => {
+  using f = orchestratorFixture("concierge-reset-workplace-stop-");
+  const workplace = new AbortController();
+  const finishing = Promise.withResolvers<ConciergeSessionResult>();
+  const terminal = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  const sessions: ConciergeSessionOptions[] = [];
+  const controller = createOnDemandConcierge({
+    terminal,
+    store: f.store,
+    signal: workplace.signal,
+    idleMs: minute,
+    launch(session) {
+      sessions.push(session);
+      return finishing.promise;
+    },
+  });
+  assert.equal(controller.start(), undefined);
+  await setImmediate();
+  assert.equal(controller.newSession(), undefined);
+  assert.equal(sessions[0]?.signal.aborted, true);
+  assert.equal(controller.newSession(), "concierge-not-stopped");
+  assert.equal(
+    f.store
+      .listEvents({ limit: 10 })
+      .filter(({ kind }) => kind === "concierge.new-session").length,
+    1,
+  );
+  workplace.abort();
+  finishing.resolve({ outcome: "cancelled", exitCode: null });
+  await controller.close();
+  await setImmediate();
+  assert.equal(sessions.length, 1);
 });

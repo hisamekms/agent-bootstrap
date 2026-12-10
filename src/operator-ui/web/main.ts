@@ -181,6 +181,7 @@ type TerminalState =
   | "attaching"
   | "interactive"
   | "idle"
+  | "starting"
   | "read-only"
   | "ended"
   | "unavailable"
@@ -198,6 +199,7 @@ const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
   interactive: "入力できます",
   idle: "入力すると Concierge を起動します",
+  starting: "新しい会話で Concierge を起動しています。",
   "read-only": "別の画面で入力中",
   ended: "終了",
   unavailable: "未接続",
@@ -205,15 +207,23 @@ const terminalLabels: Record<TerminalState, string> = {
 };
 let lastSize: ReturnType<typeof clampSize> | undefined;
 
+function terminalAcceptsInput() {
+  return (
+    terminalState === "interactive" ||
+    terminalState === "idle" ||
+    terminalState === "starting"
+  );
+}
+
 function setTerminalState(state: TerminalState) {
   terminalState = state;
-  term.options.disableStdin = state !== "interactive" && state !== "idle";
+  term.options.disableStdin = !terminalAcceptsInput();
   element("connection-terminal").textContent = terminalLabels[state];
 }
 
 function fitTerminal() {
   if (!conversation.hidden && !drawer.collapsed) fit.fit();
-  if (!channel || terminalState !== "interactive") return;
+  if (!channel || !terminalAcceptsInput()) return;
   const size = clampSize(term.cols, term.rows);
   if (size.cols === lastSize?.cols && size.rows === lastSize.rows) return;
   lastSize = size;
@@ -292,8 +302,7 @@ function showTerminalTakeover(message: string) {
 function transferInput() {
   terminalOwner = false;
   if (
-    terminalState !== "interactive" &&
-    terminalState !== "idle" &&
+    !terminalAcceptsInput() &&
     terminalState !== "attaching" &&
     terminalState !== "read-only"
   )
@@ -311,8 +320,7 @@ function terminalError(error: Error) {
 }
 
 function sendInput(bytes: Uint8Array) {
-  if (!channel || (terminalState !== "interactive" && terminalState !== "idle"))
-    return;
+  if (!channel || !terminalAcceptsInput()) return;
   for (const chunk of chunkInput(bytes)) {
     void channel
       .request("concierge.input", { data: encodeBase64(chunk) })
@@ -324,9 +332,7 @@ const encoder = new TextEncoder();
 const resetTerminalTouch = installTerminalTouch(
   terminal,
   term,
-  () =>
-    (terminalState === "interactive" || terminalState === "idle") &&
-    !term.options.disableStdin,
+  () => terminalAcceptsInput() && !term.options.disableStdin,
   (text) => sendInput(encoder.encode(text)),
 );
 term.onData((text) => sendInput(encoder.encode(text)));
@@ -395,8 +401,12 @@ function openChannel() {
           case "input-discarded": {
             const message =
               params.code === "draft-failed"
-                ? "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。"
-                : "Concierge の準備ができなかったため、入力を捨てました。もう一度入力してください。";
+                ? params.reason === "new-session"
+                  ? "新しい会話を始めたため、送信待ちの下書きを破棄しました。"
+                  : "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。"
+                : params.reason === "new-session"
+                  ? "新しい会話を始めたため、送信待ちの入力を破棄しました。"
+                  : "Concierge の準備ができなかったため、入力を捨てました。もう一度入力してください。";
             if (terminalState === "read-only") showTerminalTakeover(message);
             else terminalNotice.textContent = message;
             break;
@@ -408,6 +418,12 @@ function openChannel() {
           case "concierge-idle":
             setTerminalState(terminalOwner ? "idle" : "read-only");
             terminalNotice.textContent = terminalLabels.idle;
+            break;
+          case "concierge-new-session":
+            setTerminalState(terminalOwner ? "starting" : "read-only");
+            if (terminalOwner)
+              terminalNotice.textContent = terminalLabels.starting;
+            else showTerminalTakeover(terminalLabels.starting);
             break;
           case "concierge-stopped":
             setTerminalState("unavailable");

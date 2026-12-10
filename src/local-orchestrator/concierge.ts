@@ -109,7 +109,6 @@ import type {
 } from "./concierge-actions.ts";
 import {
   attachConciergeConsole,
-  conciergeTerminalSize,
   type ConciergeTerminalHub,
 } from "./concierge-terminal.ts";
 import { gitCommit } from "./model.ts";
@@ -1858,14 +1857,17 @@ export async function startConcierge(
         };
         if (options.terminal) {
           try {
+            const attachedSize = options.terminal.terminalSize;
             const attachment = await attach({
-              ...conciergeTerminalSize,
+              ...attachedSize,
               data(chunk) {
                 if (!options.signal?.aborted) options.terminal?.data(chunk);
               },
             });
-            options.terminal.start(attachment, () =>
-              options.onTerminalReady?.(),
+            options.terminal.start(
+              attachment,
+              () => options.onTerminalReady?.(),
+              attachedSize,
             );
             ({ exitCode } = await attachment.finished);
           } finally {

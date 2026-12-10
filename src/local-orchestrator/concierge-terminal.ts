@@ -142,12 +142,19 @@ export type ConciergeNoticeCode =
   | "recycle-finished"
   | "task-failure-signal-stuck"
   | "concierge-idle"
+  | "concierge-new-session"
   | "concierge-stopped";
 
 type TerminalEvent =
   | { method: "concierge.output"; params: { data: string } }
   | { method: "concierge.exit"; params: TerminalExit }
-  | { method: "concierge.notice"; params: { code: ConciergeNoticeCode } };
+  | {
+      method: "concierge.notice";
+      params: {
+        code: ConciergeNoticeCode;
+        reason?: ConciergeDraftFailureReason;
+      };
+    };
 
 type TerminalClient = (event: TerminalEvent) => void;
 
@@ -160,6 +167,7 @@ export const CONCIERGE_DRAFT_FAILURE_REASONS = [
   "terminal-stopped",
   "terminal-exited",
   "terminal-restarting",
+  "new-session",
 ] as const;
 
 export type ConciergeDraftFailureReason =
@@ -205,6 +213,7 @@ export function createConciergeTerminalHub({
   let startupBytes: number | undefined = 0;
   let owner: TerminalClient | undefined;
   let attached: TerminalAttachment | undefined;
+  let requestedSize: { cols: number; rows: number } | undefined;
   let inputQueue: InputSegment[] = [];
   let queuedBytes = 0;
   let cancelInputTimeout: (() => void) | undefined;
@@ -305,6 +314,24 @@ export function createConciergeTerminalHub({
       client({ method: "concierge.notice", params: { code } });
   }
 
+  function publishOutput(bytes: Uint8Array) {
+    const tail = bytes.subarray(Math.max(0, bytes.length - replayLimit));
+    const first = Math.min(tail.length, replayLimit - cursor);
+    replay.set(tail.subarray(0, first), cursor);
+    replay.set(tail.subarray(first), 0);
+    cursor = (cursor + tail.length) % replayLimit;
+    size = Math.min(size + tail.length, replayLimit);
+    if (clients.size) {
+      const data = Buffer.from(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      ).toString("base64");
+      for (const client of clients)
+        client({ method: "concierge.output", params: { data } });
+    }
+  }
+
   function dialogVisible(rows: string[], box: { top: number; bottom: number }) {
     return (
       menuOptionAboveInput(rows, box.top) ||
@@ -359,13 +386,16 @@ export function createConciergeTerminalHub({
     });
   }
 
-  function notifyInputDiscarded(code: "draft-failed" | "input-discarded") {
+  function notifyInputDiscarded(
+    code: "draft-failed" | "input-discarded",
+    reason: ConciergeDraftFailureReason,
+  ) {
     // Let the terminal's lifecycle notice arrive before the discard notice.
     const recipients = [...clients];
     queueMicrotask(() => {
       for (const client of recipients) {
         try {
-          client({ method: "concierge.notice", params: { code } });
+          client({ method: "concierge.notice", params: { code, reason } });
         } catch {
           // Continue notifying other clients after a disconnect.
         }
@@ -389,6 +419,7 @@ export function createConciergeTerminalHub({
         discarded.some((segment) => segment.kind === "draft")
           ? "draft-failed"
           : "input-discarded",
+        reason,
       );
   }
 
@@ -515,6 +546,13 @@ export function createConciergeTerminalHub({
     exit,
     managed,
     notice,
+    discardQueuedInput: discardInput,
+    get queuedDraftCount() {
+      return inputQueue.filter((segment) => segment.kind === "draft").length;
+    },
+    get terminalSize() {
+      return requestedSize ?? conciergeTerminalSize;
+    },
     get activity() {
       return { lastInputAt, lastOutputAt, pendingDraft };
     },
@@ -525,6 +563,13 @@ export function createConciergeTerminalHub({
       filter = createTerminalFilter();
       startupBytes = 0;
       screen.reset();
+    },
+    announceNewSession() {
+      // The host banner belongs in client replay, outside the guest screen.
+      publishOutput(
+        Buffer.from("\r\n\x1b[0m--- Concierge の新しい会話 ---\r\n"),
+      );
+      notice("concierge-new-session");
     },
     disableOnDemand() {
       onDemand = undefined;
@@ -551,7 +596,7 @@ export function createConciergeTerminalHub({
       restarting = false;
       notice("recycle-finished");
     },
-    stopSession(preserveOnDemandInput = false) {
+    stopSession(preserveOnDemandInput = false, notify = true) {
       attached = undefined;
       restarting = false;
       idling = false;
@@ -559,7 +604,7 @@ export function createConciergeTerminalHub({
       if (!preserveOnDemandInput) discardInput("terminal-stopped");
       if (stopped) return;
       stopped = true;
-      notice(onDemand ? "concierge-idle" : "concierge-stopped");
+      if (notify) notice(onDemand ? "concierge-idle" : "concierge-stopped");
     },
     get screenUntrustedReason() {
       return screen.untrustedReason;
@@ -660,18 +705,26 @@ export function createConciergeTerminalHub({
         // A disconnected client cannot change the result of the PTY write.
       }
     },
-    start(attachment: TerminalAttachment, onReady?: () => void) {
+    start(
+      attachment: TerminalAttachment,
+      onReady?: () => void,
+      attachedSize: { cols: number; rows: number } = requestedSize ??
+        conciergeTerminalSize,
+    ) {
       if (attached || exited)
         throw new Error("Concierge terminal already started");
       stopped = false;
       inputSeenUsable = false;
       attached = attachment;
-      screen.resize(conciergeTerminalSize.cols, conciergeTerminalSize.rows);
+      const { cols, rows } = hub.terminalSize;
+      screen.resize(attachedSize.cols, attachedSize.rows);
       screen.reset();
       // The PTY sink can receive startup bytes before its attachment resolves.
       // Only replay a complete startup, beginning at this session's boundary.
       if (startupBytes && startupBytes <= replayLimit)
         screen.write(readReplay(startupBytes).toString());
+      const sizeChanged =
+        cols !== attachedSize.cols || rows !== attachedSize.rows;
       startupBytes = undefined;
       pendingDraft = submittedDraft = inPaste = false;
       inputFragment = "";
@@ -686,6 +739,15 @@ export function createConciergeTerminalHub({
       void attachment.finished.then(finished, () =>
         finished({ exitCode: null }),
       );
+      if (sizeChanged) {
+        try {
+          attachment.terminal.resize(cols, rows);
+          screen.resize(cols, rows);
+        } catch {
+          // The remembered size is best effort during startup. Keep the
+          // screen at the size the PTY still renders.
+        }
+      }
       try {
         onReady?.();
       } catch (error) {
@@ -738,23 +800,7 @@ export function createConciergeTerminalHub({
               }
             : undefined,
         );
-      const tail = filtered.subarray(
-        Math.max(0, filtered.length - replayLimit),
-      );
-      const first = Math.min(tail.length, replayLimit - cursor);
-      replay.set(tail.subarray(0, first), cursor);
-      replay.set(tail.subarray(first), 0);
-      cursor = (cursor + tail.length) % replayLimit;
-      size = Math.min(size + tail.length, replayLimit);
-      if (clients.size) {
-        const data = Buffer.from(
-          filtered.buffer,
-          filtered.byteOffset,
-          filtered.byteLength,
-        ).toString("base64");
-        for (const client of clients)
-          client({ method: "concierge.output", params: { data } });
-      }
+      publishOutput(filtered);
       tryFlushInput();
     },
     attach(client: TerminalClient) {
@@ -810,7 +856,8 @@ export function createConciergeTerminalHub({
       return true;
     },
     resize(cols: number, rows: number) {
-      if (hub.status !== "ready") throw new Error(hub.status);
+      requestedSize = { cols, rows };
+      if (hub.status !== "ready") return;
       if (signalPaste) signalPaste.resized = true;
       attached!.terminal.resize(cols, rows);
       screen.resize(cols, rows);
