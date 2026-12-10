@@ -51,7 +51,7 @@ Workplace の画面（`src/operator-ui/web/`）を変える PR は、
 [docs/operator-ui/design-system.md](docs/operator-ui/design-system.md) に沿っているかを
 レビューで確かめる。
 
-- 間隔、文字、角丸はトークンだけを使う。生の px は文書の例外に載せる。
+- 色、間隔、文字、角はトークンだけを使う。表にない生の値は文書の例外の節に載せる。
 - 文字は決めた段と 2 つの太さに収める。
 - 色は役割で選ぶ（青は押せるもの、赤は問題）。
 - light と dark の両方で崩れない。
