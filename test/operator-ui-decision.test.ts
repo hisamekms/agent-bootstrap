@@ -11036,6 +11036,80 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
   assert.equal(drafts.at(-1), drafts[1]);
 });
 
+test("Problems shows one Task card for a failure and a v2 hold with separate consultations", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const taskFailure = { ...failure, code: "old-failure-code" };
+  const { at, goalId, goalRef, taskId, taskRef, ref, title } = taskFailure;
+  assert.ok(goalId && goalRef && taskId);
+  const goal = fixtureGoal(goalId, goalRef);
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  const taskHold = {
+    at,
+    goalId,
+    goalRef,
+    taskId,
+    taskRef,
+    ref,
+    title,
+    kind: "task-v2-held",
+    code: "env-missing",
+    detail: "ワークフロー v2 の保留 (env-missing)",
+  } as const;
+  const problems: Problem[] = [taskHold, taskFailure];
+  const drafts: string[] = [];
+  const retries: Methods["task.retry"]["params"][] = [];
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "problem.list") return problems as Methods[M]["result"];
+    if (method === "concierge.draft") {
+      drafts.push((params as Methods["concierge.draft"]["params"]).text);
+      return { queued: false } as Methods[M]["result"];
+    }
+    if (method === "task.retry") {
+      retries.push(params as Methods["task.retry"]["params"]);
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+
+  const cards = elements.get("problem-content")!.querySelectorAll("article");
+  assert.equal(cards.length, 1);
+  const card = cards[0]!;
+  const reasonChip = card.querySelector(".card-top")?.querySelector(".chip");
+  assert.equal(reasonChip?.title, "失敗（コード: old-failure-code）");
+  assert.equal(reasonChip?.className, "chip danger");
+  const holdLabel = failureGuide(taskHold.code).summary;
+  assert.ok(
+    card
+      .querySelectorAll(".reason")
+      .some(({ visibleText }) => visibleText.includes(`保留 · ${holdLabel}`)),
+  );
+
+  const holdAction = `consult:${taskId}:hold`;
+  assert.equal(
+    findAction(holdAction, card)?.textContent,
+    "保留について Concierge に相談",
+  );
+  click(`consult:${taskId}`, card);
+  click(holdAction, card);
+  await settle();
+  assert.equal(drafts.length, 2);
+  assert.match(drafts[0]!, /old-failure-code）で失敗しました/);
+  assert.match(drafts[1]!, /止まっています/);
+  assert.doesNotMatch(drafts[1]!, /失敗/);
+
+  click(`retry:${taskId}`, card);
+  click(`confirm:${taskId}`, card);
+  await settle();
+  assert.deepEqual(retries, [{ id: taskId, expectedRetries: 2 }]);
+});
+
 test("a held Goal shows the Planner question and opens the decision editor", async (t) => {
   const { inbox, elements, click, findAction } = hostDocument(t);
   const text = `criterion-7 はどの案にしますか？\nA. 現状維持\nB. 新仕様\nC. 保留\n\n推奨: A\n${"互換性を維持します。".repeat(25)}`;
