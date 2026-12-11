@@ -654,7 +654,8 @@ export async function readOperatorGoal(
   let goalNote = store.getGoalNote(summary.id);
   const completionEvidence = store.getGoalCompletionEvidence(summary.id);
   const ask = store.v2GoalPlannerAsk(summary.id);
-  const plannerAsk = ask && (await screenPlannerAsk(ask, destination?.scan));
+  const plannerAsk =
+    ask && (await screenPlannerAsk(store, ask, destination?.scan));
   if (
     goalNote &&
     ask?.status === "available" &&

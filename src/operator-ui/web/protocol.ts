@@ -28,6 +28,11 @@ import type {
 import type { PushResult } from "../push/send.ts";
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { PlannerAskReference } from "../../local-orchestrator/store.ts";
+import {
+  decisionAskCardMismatch,
+  decisionAskCardSchema,
+  type DecisionAskCard,
+} from "../../local-orchestrator/decision-ask-card.ts";
 import type { GoalPublishMethods } from "../../publish/protocol.ts";
 import {
   plannerStructuredAskMismatch,
@@ -2109,6 +2114,37 @@ function validPlannerAskCriteria(value: unknown, ids: readonly string[]) {
   );
 }
 
+function validScopeAskReviewPaths(
+  value: Record<string, unknown>,
+  card?: DecisionAskCard,
+) {
+  if (!Object.hasOwn(value, "humanReviewPaths")) return true;
+  const paths = card?.type === "scope-add" ? card.paths : undefined;
+  return (
+    !!paths &&
+    textList(
+      value.humanReviewPaths,
+      paths.length,
+      1,
+      (path): path is string =>
+        typeof path === "string" && paths.includes(path),
+    )
+  );
+}
+
+function validTaskScopeAsk(workflow: unknown) {
+  if (!record(workflow) || !record(workflow.question)) return true;
+  const { question } = workflow;
+  const { card } = question;
+  if (!record(card) || card.type !== "scope-add")
+    return validScopeAskReviewPaths(question);
+  return (
+    matchesAnswer(decisionAskCardSchema, card) &&
+    !decisionAskCardMismatch(card, ["scope-add"]) &&
+    validScopeAskReviewPaths(question, card)
+  );
+}
+
 function validPlannerAskField(
   value: Record<string, unknown>,
   eligible: boolean,
@@ -2127,6 +2163,7 @@ function validPlannerAskField(
             "noteVersion",
             "structured",
             "criteria",
+            "humanReviewPaths",
           ]) &&
             typeof ask.text === "string" &&
             ask.text.length > 0 &&
@@ -2138,11 +2175,13 @@ function validPlannerAskField(
             (Object.hasOwn(ask, "structured")
               ? matchesAnswer(plannerStructuredAskSchema, ask.structured) &&
                 !plannerStructuredAskMismatch(ask.structured) &&
+                validScopeAskReviewPaths(ask, ask.structured.card) &&
                 validPlannerAskCriteria(
                   ask.criteria,
                   ask.structured.criterionIds,
                 )
-              : !Object.hasOwn(ask, "criteria"))))))
+              : !Object.hasOwn(ask, "criteria") &&
+                validScopeAskReviewPaths(ask))))))
   );
 }
 
@@ -2184,6 +2223,7 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
     case "task.get":
       return (
         record(value) &&
+        validTaskScopeAsk(value.workflow) &&
         validFields(value) &&
         validFields(
           value.failure,
