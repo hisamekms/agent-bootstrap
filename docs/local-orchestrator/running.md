@@ -1044,6 +1044,11 @@ invalid Planner answer, an interrupted Planner turn and an incomplete
 question or answer screen also go to the Operator. Credential hits hold the
 Task as `credential-leak`.
 
+新しい質問は、詳しい根拠（`evidence`）と本文（`text`）に加えて
+`card` を持ちます。形式違反があると、ホストは作業をチェックポイントに
+保存し、欄と規則を記録して Executor に 1 回差し戻します。
+再提出も違反したときは、利用できる本文と根拠を Operator に渡します。
+
 In the Workplace inbox, choose **Task <ref> を開く** on the
 **Executor の質問** card. Enter the answer in Task detail, or run
 `task-answer <taskId>` in an operator TTY. The question view shows the wait
@@ -2857,13 +2862,17 @@ evidence and main commit after completion.
 The host re-asks once when a reply is stale, invalid, or has insufficient
 evidence. If the second answer fails, Workplace shows the reason for the
 Operator. Specification and scope decisions requested by the Planner appear
-as `needs-human`. The Planner can attach a structured ask with a question,
-two to four labeled options, an optional recommendation with a reason, and
-criterion IDs from the pinned acceptance list. Workplace labels the
-recommendation “Planner のおすすめ” and presents it as advice for the human
-decision. The host drops and audits an invalid structured ask while keeping
-the free-text question. Labels and criterion IDs must be single-line, and
-no part may contain format or bidi control characters. The
+as `needs-human`. Planner は `ask.card` と、選択肢の詳しい説明、推奨理由、
+固定した受け入れ条件の ID を返します。Planner と Executor の `card` は
+共通で、1 行 30 字以内の問い、結果を付けた選択肢 3 件以内、決め手 3 行以内を
+持ちます。推奨があれば選択肢のラベルで示します。`scope-add` には追加する
+パスを列挙します。Workplace labels the recommendation “Planner のおすすめ”
+and presents it as advice for the human decision.
+ホストは形式違反の欄と規則を記録し、既存の再試行で Planner に差し戻します。
+再提出も違反したときは自由記述と、検査を通った従来の選択肢を表示します。
+保存済みの `card` がない問いも従来どおり読めます。
+Labels and criterion IDs must be single-line, and no part may contain
+format or bidi control characters. The
 `goal.planner-settled` event records a SHA-256 digest of the stored ask. The
 Claude CLI receives nullable fields as optional properties. Codex receives
 them as required properties that accept `null`. Workplace screens both parts for credentials and

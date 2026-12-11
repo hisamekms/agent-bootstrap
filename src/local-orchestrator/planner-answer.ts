@@ -1,9 +1,14 @@
 import { criterionIdPattern } from "./review-criteria.ts";
 import {
+  decisionAskCardMismatch,
+  decisionAskCardSchema,
+} from "./decision-ask-card.ts";
+import {
   arrayField,
   containsCredential,
   enumField,
   explainMismatch,
+  matchesAnswer,
   objectField,
   stringField,
   toTransportSchema,
@@ -78,28 +83,38 @@ const evidence = objectField({
 const nullable = { type: "null" } as const;
 const askLimits = PLANNER_ANSWER_LIMITS.ask;
 const optionLabel = stringField(askLimits.labelCharacters);
-export const plannerStructuredAskSchema = {
-  ...objectField({
-    question: stringField(askLimits.questionCharacters),
-    options: arrayField(
+const plannerAskFields = {
+  question: stringField(askLimits.questionCharacters),
+  options: arrayField(
+    objectField({
+      label: optionLabel,
+      text: stringField(askLimits.optionTextCharacters),
+    }),
+    askLimits.maxOptions,
+    askLimits.minOptions,
+  ),
+  recommended: {
+    anyOf: [
       objectField({
         label: optionLabel,
-        text: stringField(askLimits.optionTextCharacters),
+        reason: stringField(askLimits.reasonCharacters),
       }),
-      askLimits.maxOptions,
-      askLimits.minOptions,
-    ),
-    recommended: {
-      anyOf: [
-        objectField({
-          label: optionLabel,
-          reason: stringField(askLimits.reasonCharacters),
-        }),
-        nullable,
-      ],
-    },
-    criterionIds: arrayField(id, askLimits.criterionIds),
-  }),
+      nullable,
+    ],
+  },
+  criterionIds: arrayField(id, askLimits.criterionIds),
+} as const;
+const plannerAskWithCard = {
+  ...plannerAskFields,
+  card: decisionAskCardSchema,
+};
+// Stored asks predate the card and remain readable.
+export const plannerStructuredAskSchema = {
+  ...objectField(plannerAskWithCard, "card"),
+  maxJsonBytes: askLimits.jsonBytes,
+} as const;
+const livePlannerAskSchema = {
+  ...objectField(plannerAskWithCard),
   maxJsonBytes: askLimits.jsonBytes,
 } as const;
 export type PlannerStructuredAsk = AnswerValue<
@@ -116,6 +131,13 @@ export function plannerStructuredAskMismatch(
   ask: PlannerStructuredAsk,
   criterionIds?: readonly string[],
 ): AskMismatch | undefined {
+  if (ask.card) {
+    const mismatch = decisionAskCardMismatch(ask.card, [
+      "scope-add",
+      "spec-choice",
+    ]);
+    if (mismatch) return { ...mismatch, field: `card.${mismatch.field}` };
+  }
   // Labels and IDs are single-line. Prose may break lines. Neither may carry
   // format or bidi controls that could disguise host-authored text.
   const singleLine = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
@@ -176,7 +198,7 @@ export const plannerAnswerSchema = objectField({
       objectField({
         kind: enumField("propose-decision"),
         text,
-        ask: { anyOf: [plannerStructuredAskSchema, nullable] },
+        ask: { anyOf: [livePlannerAskSchema, nullable] },
       }),
       objectField({ kind: enumField("answer"), questionId: id, answer: text }),
       objectField({
@@ -211,12 +233,11 @@ type PlannerAnswerEnvelope = AnswerValue<typeof plannerAnswerSchema>;
 export type PlannerAnswer = Omit<PlannerAnswerEnvelope, "decision"> &
   (
     | Exclude<PlannerAnswerEnvelope["decision"], { kind: "propose-decision" }>
-    | (Extract<
-        PlannerAnswerEnvelope["decision"],
-        { kind: "propose-decision" }
-      > & {
-        readonly askDropped?: AskMismatch;
-      })
+    | {
+        readonly kind: "propose-decision";
+        readonly text: string;
+        readonly ask: PlannerStructuredAsk | null;
+      }
   );
 export type PacingAnswer = AnswerValue<typeof pacing>;
 export type PlannerAnswerError =
@@ -254,6 +275,7 @@ export function parsePlannerAnswer(
       readonly error: PlannerAnswerError;
       readonly field?: string;
       readonly rule?: string;
+      readonly fallback?: Extract<PlannerAnswer, { kind: "propose-decision" }>;
     } {
   const { scan } = context;
   let value = input;
@@ -309,7 +331,7 @@ export function parsePlannerAnswer(
       rule: mismatch.rule,
     };
   const { decision, ...metadata } = value as PlannerAnswerEnvelope;
-  if (decision.kind === "propose-decision" && ask !== null) {
+  if (decision.kind === "propose-decision") {
     // Transport schemas express a nullable field by omission.
     if (
       ask &&
@@ -321,8 +343,8 @@ export function parsePlannerAnswer(
         ...Object.getOwnPropertyDescriptors(ask),
         recommended: { value: null, enumerable: true },
       });
-    const schemaMismatch = explainMismatch(plannerStructuredAskSchema, ask);
-    const askDropped = schemaMismatch
+    const schemaMismatch = explainMismatch(livePlannerAskSchema, ask);
+    const askRejection = schemaMismatch
       ? {
           field: schemaMismatch.path || "ask",
           rule: schemaMismatch.rule,
@@ -331,13 +353,31 @@ export function parsePlannerAnswer(
           ask as PlannerStructuredAsk,
           context.criterionIds,
         );
+    if (askRejection) {
+      let fallback: PlannerStructuredAsk | null = null;
+      if (ask && typeof ask === "object" && !Array.isArray(ask)) {
+        const descriptors = Object.getOwnPropertyDescriptors(ask);
+        delete descriptors.card;
+        const legacy: unknown = Object.create(
+          Object.getPrototypeOf(ask),
+          descriptors,
+        );
+        if (
+          matchesAnswer(plannerStructuredAskSchema, legacy) &&
+          !plannerStructuredAskMismatch(legacy, context.criterionIds)
+        )
+          fallback = legacy;
+      }
+      return {
+        ok: false,
+        error: "invalid-answer",
+        ...askRejection,
+        fallback: { ...metadata, ...decision, ask: fallback },
+      };
+    }
     return {
       ok: true,
-      answer: {
-        ...metadata,
-        ...decision,
-        ...(askDropped ? { askDropped } : { ask: ask as PlannerStructuredAsk }),
-      },
+      answer: { ...metadata, ...decision, ask: ask as PlannerStructuredAsk },
     };
   }
   if (decision.kind === "complete") {

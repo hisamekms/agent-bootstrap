@@ -212,9 +212,11 @@ export async function planGoal(
     store.getGoalNote(goal.id)?.version !== note.version
   )
     return fail("stale-planner-answer");
-  if (!parsed.ok) return fail(parsed.error, parsed);
-  const { answer } = parsed;
+  if (!parsed.ok && (!parsed.fallback || turn.attempts === 0))
+    return fail(parsed.error, parsed);
+  const answer = parsed.ok ? parsed.answer : parsed.fallback;
   if (
+    !answer ||
     answer.readNoteVersion !== note.version ||
     answer.triggerEventId !== event
   )
@@ -273,6 +275,7 @@ export async function planGoal(
       executionId,
       result.invocationId,
       answer,
+      parsed.ok ? undefined : parsed,
     );
     return reason ? fail(reason) : true;
   }

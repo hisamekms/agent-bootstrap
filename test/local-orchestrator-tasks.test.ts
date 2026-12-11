@@ -18507,6 +18507,8 @@ for (const scenario of [
   "progress-credential",
   "progress-secret-screen",
   "question-answer",
+  "question-card-repaired",
+  "question-card-exhausted",
   "question-checkout-fallback",
   "question-run-failure",
   "question-credential",
@@ -18653,6 +18655,18 @@ for (const scenario of [
       const stage = () => store.v2Task(taskId)!;
       const progress = scenario.startsWith("progress");
       const asksQuestion = scenario.startsWith("question-");
+      const repairsQuestion =
+        scenario === "question-card-repaired" ||
+        scenario === "question-card-exhausted";
+      const questionCard = {
+        type: repairsQuestion ? "spec-choice" : "executor-pick",
+        question: "どの例を書きますか？",
+        options: [
+          { label: "最初の例", outcome: "変更 小" },
+          { label: "二番目の例", outcome: "対象 拡大" },
+        ],
+        points: ["既存の例を使えるか"],
+      };
       const checkpointFeedback =
         scenario === "checkpoint-feedback" ||
         scenario === "checkpoint-feedback-fresh" ||
@@ -18935,7 +18949,22 @@ for (const scenario of [
                   file("goal-note.txt")?.toString() ?? "",
                   /"actor":"executor"/,
                 );
-                if (asksQuestion && workers.length) {
+                if (repairsQuestion && workers.length === 1) {
+                  assert.match(
+                    plan.command.argv.join(" "),
+                    /question\.card\.question \(too-long\)/,
+                  );
+                  assert.ok(plan.command.workSession?.restore);
+                  assert.match(
+                    git(
+                      `--git-dir=${plan.sandbox.repository!.gitDir}`,
+                      "show",
+                      "HEAD:docs/a.md",
+                    ),
+                    /Working text 1/,
+                  );
+                }
+                if (asksQuestion && !repairsQuestion && workers.length) {
                   assert.equal(slotHeld, true);
                   assert.equal(plannerCalls, 1);
                   assert.match(
@@ -19042,10 +19071,20 @@ for (const scenario of [
                     throw new HostAuditError(id!);
                   }
                 }
-                if (asksQuestion && workers.length === 1) {
+                if (
+                  asksQuestion &&
+                  (workers.length === 1 ||
+                    (repairsQuestion && workers.length === 2))
+                ) {
                   workspace[EXECUTOR_PROGRESS_PATH] = JSON.stringify({
                     question: {
-                      kind: "routine",
+                      kind: repairsQuestion ? "specification" : "routine",
+                      card:
+                        repairsQuestion &&
+                        (workers.length === 1 ||
+                          scenario === "question-card-exhausted")
+                          ? { ...questionCard, question: "字".repeat(31) }
+                          : questionCard,
                       target: "examples",
                       evidence: "Two valid examples in the base.",
                       text:
@@ -19241,6 +19280,45 @@ for (const scenario of [
         const resumed = makeConductor(reopened.store);
         await resumed.tick();
         assert.equal(slotHeld, false);
+        if (repairsQuestion) {
+          const corrected = scenario === "question-card-repaired";
+          assert.equal(workers.length, 2);
+          assert.equal(plannerCalls, 0);
+          await resumed.tick();
+          assert.equal(workers.length, 2);
+          const view = store.v2TaskOperatorView(taskId)!;
+          assert.equal(view.holdReason, "executor-question");
+          assert.equal(
+            view.question?.reason,
+            corrected ? "specification" : "invalid-question",
+          );
+          assert.equal(view.question?.text, "Which example should I write?");
+          assert.deepEqual(
+            view.question?.card,
+            corrected ? questionCard : undefined,
+          );
+          const rejected = store
+            .listEvents({ subjectId: taskId, limit: 100 })
+            .filter(({ kind }) => kind === "task.question-rejected");
+          assert.equal(rejected.length, corrected ? 1 : 2);
+          for (const { data } of rejected)
+            assert.partialDeepStrictEqual(data, {
+              field: "question.card.question",
+              rule: "too-long",
+            });
+          assert.ok(view.question);
+          assert.ok(
+            store.operatorAnswerExecutorQuestion(
+              taskId,
+              stage().revision,
+              view.question.id,
+              "最初の例を採用",
+              "cli",
+            ),
+          );
+          assert.equal(stage().holdReason, null);
+          return;
+        }
         if (scenario === "question-scan-incomplete") {
           assert.equal(plannerCalls, 0);
           const view = store.v2TaskOperatorView(taskId)!;
