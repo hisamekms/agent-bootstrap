@@ -2443,6 +2443,7 @@ test("Goal badge counts failed Goals and Goals with operator actions, and clears
 });
 
 test("the popover links to decisions and groups goal-less problems while the inbox tracks approved Goal planning", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { inbox, click, elements, findAction } = hostDocument(t);
   const pill = elements.get("now-toggle")!;
   const popover = elements.get("now-popover")!;
@@ -2597,6 +2598,7 @@ test("the popover links to decisions and groups goal-less problems while the inb
   activity.running = [];
   await host.refresh();
   click("approve:goal-registration:proposal", inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   pill.dispatchEvent(new Event("click"));
   assert.doesNotMatch(
@@ -4735,6 +4737,7 @@ for (const status of ["tampered", "interrupted", "host-fault"] as const)
   });
 
 test("host-check decisions require a single-item read and both acknowledgements", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -4847,6 +4850,7 @@ test("host-check decisions require a single-item read and both acknowledgements"
   combined.dispatchEvent(new Event("click"));
   assert.deepEqual(requests, []);
   click(`host-check:approve:${proposal.id}`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   assert.deepEqual(requests, [
     {
@@ -4858,7 +4862,10 @@ test("host-check decisions require a single-item read and both acknowledgements"
     },
   ]);
   assert.equal(detail.hidden, true);
-  assert.match(inbox.visibleText, /回答済み.*検査を承認.*ホストで検査を実行/);
+  assert.match(
+    openWorkFold(inbox, "answered-decisions").visibleText,
+    /回答済み.*検査を承認.*ホストで検査を実行/,
+  );
 });
 
 test("host-check cards scope focus keys to each proposal", async (t) => {
@@ -5683,6 +5690,7 @@ test("Goal overview shows PR facts, confirms its project method, and limits link
 });
 
 test("Workplace PR cards use a split menu, confirm the choice, and move armed PRs out of the counts", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { inbox, elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -5739,6 +5747,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
     new Event("change"),
   );
   click(`${destination}:send`, mergeCard);
+  t.mock.timers.tick(10_000);
   await settle();
   await host.refresh();
   assert.ok(sent.includes("concierge.draft"));
@@ -5800,6 +5809,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
     /チェックが通ったら、PR #17 を merge で自動マージします。/,
   );
   click(`pr-auto:${pending}:confirm`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   assert.equal(badge.textContent, "●13");
   assert.match(pill.title, /あなたの番 20 件/);
@@ -11671,7 +11681,152 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
   assert.match(root.visibleText, /取り消し中/);
 });
 
-test("decision queue answers scope cards in place and opens only one evidence panel", async (t) => {
+test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const goals = [
+    fixtureGoal("few", "G1"),
+    fixtureGoal("recent", "G2"),
+    fixtureGoal("old", "G3"),
+  ];
+  goals[0]!.progress.total = 1;
+  goals[1]!.progress.total = 4;
+  goals[2]!.progress.total = 5;
+  goals[2]!.progress.done = 1;
+  const entries = goals.map(({ id, ref }, index) => {
+    const item = row(first, id);
+    assert.ok("answer" in item);
+    return {
+      ...item,
+      at: ["2026-11-20", "2026-11-25", "2026-11-23"][index]!,
+      subject: { ...item.subject, goalId: id, goalRef: ref },
+      answer: { ...item.answer, humanReviewRequired: true },
+    };
+  });
+  const calls: Methods["proposal.answer"]["params"][] = [];
+  const channel = goalChannel(goals);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.get")
+      return details(first) as Methods[M]["result"];
+    if (method === "proposal.answer") {
+      const answer = params as Methods["proposal.answer"]["params"];
+      calls.push(answer);
+      return { id: answer.id, ok: true } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  const tab = elements.get("tab-decisions")!;
+  const root = elements.get("decisions")!;
+  const badge = elements.get("badge-decisions")!;
+  tab.click();
+  await settle();
+
+  const [few, recent, old] = entries.map(({ id }) => id);
+  const order = () =>
+    inbox
+      .querySelectorAll("[data-decision-id]")
+      .map(({ dataset }) => dataset.decisionId);
+  const card = (id: string | undefined) => findAction(`card:${id}`, inbox)!;
+  function key(key: string, modifiers: KeyboardEventInit = {}, surface = root) {
+    const event = Object.assign(new Event("keydown", { cancelable: true }), {
+      key,
+      ...modifiers,
+    });
+    Object.defineProperty(event, "target", { value: document.activeElement });
+    return surface.dispatchEvent(event);
+  }
+
+  assert.match(inbox.visibleText, /待っている作業が多い順.*j \/ k.*Enter.*Esc/);
+  assert.deepEqual(order(), [old, recent, few]);
+  assert.equal(badge.textContent, "●3");
+  assert.equal(key("j", {}, tab), false);
+  assert.equal(document.activeElement, card(old));
+  assert.equal(card(old).tabIndex, -1);
+  key("j");
+  assert.equal(document.activeElement, card(recent));
+  key("k");
+  assert.equal(document.activeElement, card(old));
+  const points = card(old).querySelector(".decision-points")!;
+  key("Enter");
+  assert.equal(points.open, true);
+  key("Enter");
+  assert.equal(points.open, false);
+  click(`detail:${old}`, inbox);
+  const evidence = root.querySelector(".decision-evidence")!;
+  assert.equal(evidence.hidden, false);
+  assert.equal(key("Escape", { shiftKey: true }), true);
+  assert.equal(evidence.hidden, false);
+  key("Escape");
+  assert.equal(evidence.hidden, true);
+
+  for (const modifiers of [
+    { altKey: true },
+    { ctrlKey: true },
+    { metaKey: true },
+    { shiftKey: true },
+    { isComposing: true },
+  ])
+    assert.equal(key("y", modifiers), true);
+  assert.equal(key("y"), false);
+  assert.equal(findAction("submit-answer", inbox), undefined);
+  assert.match(inbox.visibleText, /受け付けました.*取り消す/);
+  assert.deepEqual(order(), [recent, few]);
+  assert.equal(document.activeElement, card(recent));
+  assert.equal(badge.textContent, "●2");
+  t.mock.timers.tick(9_999);
+  await settle();
+  assert.deepEqual(calls, []);
+  click(`undo-answer:${old}`, inbox);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(order(), [old, recent, few]);
+  assert.equal(document.activeElement, card(old));
+  assert.equal(badge.textContent, "●3");
+
+  assert.equal(key("n"), false);
+  const decline = findAction(`reject:${old}`, inbox)!;
+  assert.equal(decline.getAttribute("aria-expanded"), "true");
+  const destination = `destination:${old}`;
+  findAction(`${destination}:option:3`, inbox)!.dispatchEvent(
+    new Event("change"),
+  );
+  const input = findAction(`${destination}:other`, inbox)!;
+  for (const shortcut of ["j", "k", "y", "n", "Enter", "Escape"])
+    assert.equal(key(shortcut), true);
+  assert.equal(document.activeElement, input);
+  findAction(`${destination}:option:2`, inbox)!.dispatchEvent(
+    new Event("change"),
+  );
+  click(`${destination}:send`, inbox);
+  t.mock.timers.tick(9_999);
+  await settle();
+  assert.deepEqual(calls, []);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(calls, [{ id: "old", digest: first, decision: "reject" }]);
+  assert.equal(badge.textContent, "●2");
+  assert.deepEqual(order(), [recent, few]);
+  const answered = inbox.lastElementChild!;
+  assert.equal(answered.tag, "details");
+  assert.equal(answered.open, false);
+  assert.equal(answered.visibleText, "回答済み（1 件）");
+  assert.equal(findAction(`undo-answer:${old}`, inbox), undefined);
+  assert.match(
+    openWorkFold(inbox, "answered-decisions").visibleText,
+    /却下 · 止めておく.*作業は保留/,
+  );
+});
+
+test("decision queue answers scope cards and opens only one evidence panel", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
   const goal = fixtureGoal("goal-24", "G24");
   const base = row(first, "scope-1");
@@ -11754,6 +11909,7 @@ test("decision queue answers scope cards in place and opens only one evidence pa
   other.value = "入力の前提を調べる";
   other.dispatchEvent(new Event("input"));
   click(`${route}:send`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   assert.deepEqual(calls[0], [
     "proposal.answer",
@@ -11761,13 +11917,14 @@ test("decision queue answers scope cards in place and opens only one evidence pa
   ]);
   assert.equal(calls[1]?.[0], "concierge.draft");
   assert.match(
-    inbox.visibleText,
+    openWorkFold(inbox, "answered-decisions").visibleText,
     /回答済み.*却下 · 入力の前提を調べる.*下書き/,
   );
   assert.match(inbox.visibleText, /前回 · 却下 · 入力の前提を調べる/);
   click(`detail:${secondId}`, inbox);
   assert.match(evidence.visibleText, /同じ型の前回の回答.*入力の前提を調べる/);
   click(`approve:${secondId}`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   assert.deepEqual(calls[2], [
     "proposal.answer",
@@ -11777,6 +11934,7 @@ test("decision queue answers scope cards in place and opens only one evidence pa
 });
 
 test("decision queue submits the bound Planner choice and the Executor pill", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
   const goal = fixtureGoal("goal-24", "G24");
   const ask = {
@@ -11939,8 +12097,10 @@ test("decision queue submits the bound Planner choice and the Executor pill", as
   );
   assert.deepEqual(calls, []);
   click(`answer:${plannerId}:send`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   click(`answer:${executorId}:send`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   assert.deepEqual(calls, [
     [
@@ -11967,16 +12127,17 @@ test("decision queue submits the bound Planner choice and the Executor pill", as
     ],
   ]);
   assert.match(
-    inbox.visibleText,
+    openWorkFold(inbox, "answered-decisions").visibleText,
     /回答済み.*A: 既存仕様.*判断を Goal のメモに記録/,
   );
   assert.match(
-    inbox.visibleText,
+    openWorkFold(inbox, "answered-decisions").visibleText,
     /回答済み.*B\. \\u2066先に実装する.*Executor の再開/,
   );
 });
 
 test("decision queue merges a Task with the current revision and review digest", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
   const preview = createPreviewMethods(
     () => {},
@@ -12063,6 +12224,7 @@ test("decision queue merges a Task with the current revision and review digest",
     new Event("change"),
   );
   click(`${destination}:send`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   await host.refresh();
   assert.deepEqual(calls, []);
@@ -12072,9 +12234,13 @@ test("decision queue merges a Task with the current revision and review digest",
   assert.match(inbox.visibleText, /あなたが答える（1 件）/);
   assert.equal(elements.get("badge-decisions")!.textContent, "●1");
   click(`approve:${item.id}`, inbox);
+  t.mock.timers.tick(10_000);
   await settle();
   assert.deepEqual(calls, [
     { id, revision, method: "merge", reviewDigest: first },
   ]);
-  assert.match(inbox.visibleText, /回答済み.*マージの処理に進みます/);
+  assert.match(
+    openWorkFold(inbox, "answered-decisions").visibleText,
+    /回答済み.*マージの処理に進みます/,
+  );
 });

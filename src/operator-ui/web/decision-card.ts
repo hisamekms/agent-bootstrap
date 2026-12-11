@@ -2,6 +2,20 @@ import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts
 import { action, group, textElement } from "./dom.ts";
 import type { PanelInboxItem } from "./protocol.ts";
 
+export function ignoreDecisionKey(event: KeyboardEvent) {
+  return (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    (event.target instanceof HTMLElement &&
+      (event.target.isContentEditable ||
+        event.target.closest("input, textarea, select")))
+  );
+}
+
 export function decisionEvidence(root: HTMLElement) {
   const body = group("div", "decision-evidence-body stack");
   const title = textElement("h3", "", "title");
@@ -31,7 +45,8 @@ export function decisionEvidence(root: HTMLElement) {
   }
 
   root.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !source || event.defaultPrevented) return;
+    if (event.key !== "Escape" || !source || ignoreDecisionKey(event)) return;
+    event.preventDefault();
     event.stopPropagation();
     close();
   });
