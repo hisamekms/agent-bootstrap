@@ -68,7 +68,7 @@ import {
   type InboxTaskMerge,
 } from "./inbox.ts";
 import type { EffectivePolicy, RuleGate } from "./delegation.ts";
-import { GATES, goalBranch, type Policy } from "./model.ts";
+import { allowsPath, GATES, goalBranch, type Policy } from "./model.ts";
 import type { VerificationStepResult } from "./verification-steps.ts";
 import {
   countYourTurn,
@@ -1176,6 +1176,7 @@ export async function screenOperatorProposal(
     budgets: proposal.content.budgets,
     paths,
     pathViolations,
+    ...(proposal.pathsAreAdvisory && { pathsAreAdvisory: true as const }),
     actor: proposal.content.actor,
     profile: proposal.content.profile,
   });
@@ -2318,6 +2319,11 @@ export function operatorTask(
   const taskIntegrationProposal = task.content.policies?.integration;
   const retryBeyondLimit = taskRetryOverride(store, task, goal);
   const workflow = store.v2TaskOperatorView(id);
+  const outsideGoalPaths = workflow
+    ? paths
+        .filter((path) => !allowsPath(goal.content.scope.paths, path))
+        .map(escapeTerminalControls)
+    : [];
   const canChange =
     !workflow &&
     (task.status === "registered" || task.status === "failed") &&
@@ -2342,6 +2348,7 @@ export function operatorTask(
     ...(environment && { environment }),
     ...(packageDiff && { packageDiff }),
     paths,
+    ...(outsideGoalPaths.length > 0 && { outsideGoalPaths }),
     budgets,
     integrationPolicy: store.taskPolicyOverride(id),
     effectiveIntegrationPolicy: policyDisplay(

@@ -35,6 +35,7 @@ import {
   type CapturedQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
 import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
+import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
 import { saveExecutorCheckpoint } from "../src/local-orchestrator/workflow-store.ts";
 import { WorkerCheckpointSaved } from "../src/reviewed-integration.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
@@ -4303,24 +4304,48 @@ test("Replan refuses a human-registered Task before asking Planner", async () =>
   assert.equal(routing(env, taskId)?.reason, "replacement-requires-human");
 });
 
-test("Out-of-scope replacement preserves the original Task and Goal note", async () => {
+test("Planner can register a replacement outside Goal paths and its matching diff needs human review", async () => {
+  using repo = checkRepository();
+  const path = "docs/example.md";
   using env = fixture({
+    paths: ["guide/"],
+    changes: [{ path, newMode: "100644" }],
+    candidatePin: repo.candidatePin,
     investigator: {
       async investigate() {
         return diagnose("replan");
       },
-      goalPlanner: replacementPlanner(["src/off-limits.ts"]),
+      goalPlanner: replacementPlanner([path]),
     },
   });
+  env.store.configureHumanReview(goalHumanReviewReader(env.root, () => [path]));
   markPlannerTask(env);
   holdForDiagnosis(env);
-  const note = env.store.getGoalNote(env.goalId);
   const conductor = env.conductor();
   await conductor.tick();
   await conductor.tick();
-  assert.equal(env.stage().holdReason, "investigator-human");
-  assert.equal(env.store.listTasks(env.goalId).length, 1);
-  assert.deepEqual(env.store.getGoalNote(env.goalId), note);
+  assert.equal(env.stage().stage, "withdrawn");
+  const replacement = env.store
+    .listTasks(env.goalId)
+    .find(({ id }) => id !== env.taskId);
+  assert.ok(replacement);
+  assert.deepEqual(replacement.content.paths, [path]);
+  assert.equal(
+    env.store.getProposal(replacement.proposalId)?.status,
+    "registered",
+  );
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  const reviewed = env.store.v2Task(replacement.id)!;
+  assert.equal(reviewed.stage, "human-review");
+  const tier = await env.store.evaluateV2ReviewTier(
+    reviewed,
+    repo.gitDir,
+    env.store.v2MergeVersions(reviewed),
+    env.store.workflowRead((db) => env.store.v2ReviewRun(db, reviewed)),
+  );
+  assert.equal(tier.tier, "human");
+  assert.ok(tier.reasons.includes("human-review-paths"));
+  assert.deepEqual(tier.paths, [path]);
 });
 
 test("Investigator launch audit failure prevents the actor call", async () => {

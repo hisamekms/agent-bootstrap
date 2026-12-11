@@ -2672,6 +2672,7 @@ test("decision cards load key facts for each kind and show only present exceptio
   const previews = new Map<string, Proposal>([
     ["goal", goal],
     ["task", task],
+    ["advisory-task", { ...task, pathsAreAdvisory: true, loosening: [] }],
     ["integration", integration],
     [
       "neutral",
@@ -2710,9 +2711,15 @@ test("decision cards load key facts for each kind and show only present exceptio
     () => {},
   );
   panel.render(
-    ["goal", "task", "integration", "neutral", "withheld", "unavailable"].map(
-      (key) => row(first, key),
-    ),
+    [
+      "goal",
+      "task",
+      "advisory-task",
+      "integration",
+      "neutral",
+      "withheld",
+      "unavailable",
+    ].map((key) => row(first, key)),
     () => [],
     () => undefined,
   );
@@ -2778,6 +2785,16 @@ test("decision cards load key facts for each kind and show only present exceptio
     /範囲外のパスextra\/example\.md.*提案では/,
   );
   assert.doesNotMatch(card("task").visibleText, /人の判断が必要/);
+  assert.equal(
+    card("advisory-task").querySelector(".decision-warnings")!
+      .childElementCount,
+    0,
+  );
+  click("detail:goal-registration:advisory-task");
+  assert.match(
+    card("advisory-task").visibleText,
+    /Goal の範囲外の計画パスextra\/example\.md/,
+  );
   const taskConditions = card("task").querySelector(".execution-conditions")!;
   taskConditions.open = true;
   assert.match(taskConditions.visibleText, /人の判断が必要/);

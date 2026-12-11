@@ -1874,7 +1874,7 @@ type RegisteredReceipt = Omit<ProposalReceipt, "loosening"> &
     taskId: string;
     ref: string;
     autoRegistered: true;
-    reason: "in-scope";
+    reason: "in-scope" | "goal-paths-advisory";
   }>;
 
 type Reconciliation = {
@@ -4840,6 +4840,7 @@ export class OrchestratorStore {
             this.#activeGoal(goalId),
             validated[0]!,
             this.#taskCount(goalId) - 1,
+            { pathsAreAdvisory: true },
           ).ok)
       )
         return "replacement-requires-human";
@@ -7045,10 +7046,8 @@ export class OrchestratorStore {
       baseCommit,
       planningCommit,
     } = required(this.#goal(input.goalId));
-    if (
-      goalWorkflow(this.#db, goalId) === "v2" &&
-      (input.actor !== "Executor" || input.dependsOn.length > 0)
-    )
+    const v2 = goalWorkflow(this.#db, goalId) === "v2";
+    if (v2 && (input.actor !== "Executor" || input.dependsOn.length > 0))
       throw new OrchestratorStoreError("task-constraints");
     if (!options.initialV2Task && this.#goalWaiting(goalId))
       throw new OrchestratorStoreError("goal-waiting");
@@ -7069,7 +7068,11 @@ export class OrchestratorStore {
       goal,
       task,
       this.#taskCount(task.goalId) - Number(!!options.diagnosisReplacement),
+      { pathsAreAdvisory: v2 },
     );
+    const outsideGoalPaths = v2
+      ? task.paths.filter((path) => !allowsPath(goal.scope.paths, path))
+      : [];
     const { gate, loosening, ...policy } = this.#taskPolicy(
       task,
       goal,
@@ -7101,6 +7104,7 @@ export class OrchestratorStore {
           goalId: task.goalId,
           digest: row.digest,
           size: taskSizeRecord(task),
+          ...(outsideGoalPaths.length > 0 && { outsideGoalPaths }),
         },
         source.kind === "actor" ? source : {},
       );
@@ -7111,7 +7115,7 @@ export class OrchestratorStore {
         taskId,
         ref: required(this.#task(taskId)).ref,
         autoRegistered: true,
-        reason: "in-scope",
+        reason: outsideGoalPaths.length ? "goal-paths-advisory" : "in-scope",
       });
     }
     const row = this.#newProposal("task", task, source, "pending", at);
@@ -7120,7 +7124,14 @@ export class OrchestratorStore {
       "task.proposed",
       "proposal",
       row.id,
-      { digest: row.digest, gate, ...policy, loosening, reasons },
+      {
+        digest: row.digest,
+        gate,
+        ...policy,
+        loosening,
+        reasons,
+        ...(outsideGoalPaths.length > 0 && { outsideGoalPaths }),
+      },
       source.kind === "actor" ? source : {},
     );
     return freeze({
@@ -15842,7 +15853,9 @@ ${result.tail}`,
     // Resolve pending Tasks against current scope, including at decision time.
     const inScope =
       proposal.status !== "pending" ||
-      fitsScope(goal.content, proposal.content, this.#taskCount(goal.id)).ok;
+      fitsScope(goal.content, proposal.content, this.#taskCount(goal.id), {
+        pathsAreAdvisory: goalWorkflow(this.#db, goal.id) === "v2",
+      }).ok;
     return this.#taskPolicy(
       proposal.content,
       goal.content,
@@ -16221,6 +16234,9 @@ ${result.tail}`,
           }),
         ...(includeEvidence &&
           proposal.kind === "task" && {
+            ...(goalWorkflow(this.#db, proposal.content.goalId) === "v2" && {
+              pathsAreAdvisory: true as const,
+            }),
             pathViolations: proposal.content.paths.filter(
               (path) =>
                 !allowsPath(
