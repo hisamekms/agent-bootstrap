@@ -30,6 +30,15 @@ import {
 } from "./executor-question.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
 import {
+  classifyDecision,
+  decisionHistoryIndex,
+  decisionSnapshot,
+  recordHumanDecision,
+  reviewDecisionCandidate,
+  validDecisionDestination,
+  type ScopeDecisionTarget,
+} from "./decision-history.ts";
+import {
   adoptHandoff,
   classifyPlannerDecision,
   handoffSource,
@@ -2537,6 +2546,7 @@ export class OrchestratorStore {
           }
           connection.exec(checkEvidenceSchema);
           connection.exec(goalPlannerAskSchema);
+          connection.exec(decisionHistoryIndex);
           connection.exec(
             "CREATE INDEX IF NOT EXISTS check_runs_host ON check_runs(location) WHERE location = 'host' AND status <> 'skipped'",
           );
@@ -3440,6 +3450,7 @@ export class OrchestratorStore {
     text: string,
     origin: "cli" | "operator-ui",
     credentialHit = false,
+    selectedLabel?: string | null,
   ) {
     oneOf(origin, ["cli", "operator-ui"]);
     if (!credentialHit && !validQuestionAnswerText(text))
@@ -3475,6 +3486,15 @@ export class OrchestratorStore {
         origin,
       });
       if (!result.ok) throw new OrchestratorStoreError("invalid-transition");
+      const card = question.question?.card;
+      if (card)
+        recordHumanDecision(
+          db,
+          audit,
+          { kind: "task", id: state.taskId, questionId, origin },
+          card.type,
+          classifyDecision(card, text, undefined, selectedLabel),
+        );
       return result.next;
     });
   }
@@ -4205,6 +4225,60 @@ export class OrchestratorStore {
     return this.#read(() => this.#v2GoalPlannerAsk(this.#goalId(goalKey)));
   }
 
+  humanDecisionSnapshot() {
+    return this.workflowRead(decisionSnapshot);
+  }
+
+  reviewHumanDecisionCandidate(id: string, decision: "adopt" | "reject") {
+    return this.workflowWrite((db, audit) =>
+      reviewDecisionCandidate(db, audit, id, decision),
+    );
+  }
+
+  recordScopeDecline(target: ScopeDecisionTarget, destination: string) {
+    if (!validDecisionDestination(destination)) throw new ContractError();
+    assertNoBuiltInCredential(destination);
+    return this.workflowWrite((db, audit) => {
+      let id;
+      let questionId;
+      if (target.kind === "goal") {
+        id = this.#goalId(target.id);
+        const ask = this.#v2GoalPlannerAsk(id);
+        if (
+          ask?.status !== "available" ||
+          ask.structured?.card?.type !== "scope-add" ||
+          ask.invocationId !== target.invocationId ||
+          ask.holdEventId !== target.holdEventId ||
+          ask.noteVersion !== target.noteVersion
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        questionId = ask.holdEventId;
+      } else {
+        id = this.#taskId(target.id);
+        const state = v2Task(db, id);
+        const question = state && executorQuestion(db, state);
+        if (
+          !state ||
+          state.revision !== target.revision ||
+          !question?.pending ||
+          question.id !== target.questionId ||
+          question.question?.card?.type !== "scope-add" ||
+          (state.holdReason !== "executor-question" &&
+            state.holdReason !== "task-budget")
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        questionId = question.id;
+      }
+      recordHumanDecision(
+        db,
+        audit,
+        { kind: target.kind, id, questionId, origin: "operator-ui" },
+        "scope-add",
+        { kind: "N", destination },
+      );
+    });
+  }
+
   #v2GoalPlannerAsk(goalId: string) {
     const hold = this.#db
       .query<{
@@ -4284,6 +4358,7 @@ export class OrchestratorStore {
     channel: SettingsOrigin,
     refusal?: "credential-leak" | "scan-incomplete",
     answeredAsk?: PlannerAskReference,
+    selectedLabel?: string | null,
   ) {
     oneOf(channel, ["cli", "operator-ui"]);
     if (answeredAsk && !("text" in edit)) throw new ContractError();
@@ -4389,6 +4464,22 @@ export class OrchestratorStore {
         sourceRecordId,
         ...evidence,
       });
+      const card = ask?.structured?.card;
+      if (ask && card && "text" in edit)
+        recordHumanDecision(
+          db,
+          audit,
+          { kind: "goal", id, questionId: ask.holdEventId, origin: channel },
+          card.type,
+          card.type === "scope-add" && edit.change !== "scope"
+            ? { kind: "other" }
+            : classifyDecision(
+                card,
+                edit.text,
+                ask.structured?.options,
+                selectedLabel,
+              ),
+        );
       return null;
     });
   }
