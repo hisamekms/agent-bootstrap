@@ -30,6 +30,14 @@ export function configEnv(
 const noMaintenance = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 
 export function fixtureGit(dir: string, ...args: string[]) {
+  return fixtureGitWithInput(dir, undefined, ...args);
+}
+
+export function fixtureGitWithInput(
+  dir: string,
+  input: string | undefined,
+  ...args: string[]
+) {
   return execFileSync("/usr/bin/git", [...noMaintenance, ...args], {
     cwd: dir,
     env: {
@@ -41,8 +49,9 @@ export function fixtureGit(dir: string, ...args: string[]) {
       GIT_COMMITTER_NAME: "Fixture",
       GIT_COMMITTER_EMAIL: "fixture@localhost",
     },
+    input,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   }).trimEnd();
 }
 
