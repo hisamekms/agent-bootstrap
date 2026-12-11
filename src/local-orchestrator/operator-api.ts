@@ -5,6 +5,8 @@ import {
 } from "./decision-ask-back.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
+import { validDecisionDestination } from "./decision-history.ts";
+import { decisionAskCardSchema } from "./decision-ask-card.ts";
 import {
   localConfigFingerprint,
   type LocalConfigFingerprint,
@@ -552,6 +554,8 @@ const shutdownBlockedMethods = new Set([
   "inbox.markSeen",
   "goal.setPolicy",
   "goal.editNote",
+  "decision.declineScope",
+  "decision.reviewCandidate",
   "goal.clearBoundaryHold",
   "task.setIntegrationPolicy",
   "policy.setDefault",
@@ -680,7 +684,8 @@ export async function readOperatorGoal(
   let goalNote = store.getGoalNote(summary.id);
   const completionEvidence = store.getGoalCompletionEvidence(summary.id);
   const ask = store.v2GoalPlannerAsk(summary.id);
-  const plannerAsk = ask && (await screenPlannerAsk(ask, destination?.scan));
+  const plannerAsk =
+    ask && (await screenPlannerAsk(store, ask, destination?.scan));
   if (
     goalNote &&
     ask?.status === "available" &&
@@ -1143,16 +1148,18 @@ export async function taskQuestionAction(
   if (channel !== "cli" && channel !== "operator-ui")
     return failure("approval-forbidden");
   try {
-    const { id, revision, questionId, text } = fields(params, [
+    const { id, revision, questionId, text, selectedLabel } = fields(params, [
       "id",
       "revision",
       "questionId",
       "text",
+      "selectedLabel",
     ]);
     const taskId = identifier(id);
     const expected = integer(revision, 0, Number.MAX_SAFE_INTEGER);
     const pendingId = identifier(questionId);
     if (!validQuestionAnswerText(text)) throw new ContractError();
+    const label = optionalDecisionLabel(selectedLabel);
     let hit = false;
     try {
       await builtInCredentialScanner(text);
@@ -1168,6 +1175,7 @@ export async function taskQuestionAction(
       hit ? "" : text,
       channel,
       hit,
+      label,
     );
     return result ? { result } : failure("credential-leak");
   } catch (error) {
@@ -1176,6 +1184,14 @@ export async function taskQuestionAction(
       error instanceof ContractError ? "invalid-params" : "write-failed",
     );
   }
+}
+
+function optionalDecisionLabel(value: unknown) {
+  const max =
+    decisionAskCardSchema.properties.options.items.properties.label.maxLength;
+  return value === undefined || value === null
+    ? value
+    : string(value, 1, max * 2);
 }
 
 export async function decisionAskBackAction(
@@ -1916,6 +1932,107 @@ export async function dispatchPolicy(
         );
         return { result: history };
       }
+      case "decision.humanHistory": {
+        fields(params, []);
+        const { previous, candidates } = store.humanDecisionSnapshot();
+        const screened = async <T extends (typeof previous)[number]>(
+          rows: T[],
+        ) => {
+          try {
+            await checkWorkplaceText(
+              scan,
+              ...rows.flatMap(({ answer }) => strictSources(answer)),
+            );
+            return rows;
+          } catch (error) {
+            if (credentialHoldReason(error) !== "credential-leak") throw error;
+          }
+          const visible: T[] = [];
+          for (const row of rows) {
+            try {
+              await checkWorkplaceText(scan, ...strictSources(row.answer));
+              visible.push(row);
+            } catch (error) {
+              if (credentialHoldReason(error) !== "credential-leak")
+                throw error;
+            }
+          }
+          return visible;
+        };
+        const [visiblePrevious, visibleCandidates] = await Promise.all([
+          screened(previous),
+          screened(candidates),
+        ]);
+        return {
+          result: { previous: visiblePrevious, candidates: visibleCandidates },
+        };
+      }
+      case "decision.reviewCandidate": {
+        const { id, decision } = fields(params, ["id", "decision"]);
+        if (
+          !store.reviewHumanDecisionCandidate(
+            identifier(id),
+            oneOf(decision, ["adopt", "reject"]),
+          )
+        )
+          return failure("invalid-transition");
+        return { result: {} };
+      }
+      case "decision.declineScope": {
+        const { target, destination } = fields(params, [
+          "target",
+          "destination",
+        ]);
+        if (!validDecisionDestination(destination)) throw new ContractError();
+        const reference = fields(target, [
+          "kind",
+          "id",
+          "invocationId",
+          "holdEventId",
+          "noteVersion",
+          "questionId",
+          "revision",
+        ]);
+        const targetKind = oneOf(reference.kind, ["goal", "task"]);
+        try {
+          await checkWorkplaceText(scan, destination);
+        } catch (error) {
+          return failure(credentialHoldReason(error));
+        }
+        if (targetKind === "goal") {
+          const { id, invocationId, holdEventId, noteVersion } = fields(
+            reference,
+            ["kind", "id", "invocationId", "holdEventId", "noteVersion"],
+          );
+          store.recordScopeDecline(
+            {
+              kind: targetKind,
+              id: identifier(id),
+              invocationId: identifier(invocationId),
+              holdEventId: identifier(holdEventId),
+              noteVersion: integer(noteVersion, 1, Number.MAX_SAFE_INTEGER),
+            },
+            destination,
+          );
+        } else {
+          const { id, questionId, revision } = fields(reference, [
+            "kind",
+            "id",
+            "questionId",
+            "revision",
+          ]);
+          store.recordScopeDecline(
+            {
+              kind: targetKind,
+              id: identifier(id),
+              questionId: identifier(questionId),
+              revision: integer(revision, 0, Number.MAX_SAFE_INTEGER),
+            },
+            destination,
+          );
+        }
+        return { result: {} };
+      }
       case "policy.setDefault": {
         const { gate, policy, bindsScopeGrowth } = fields(params, [
           "gate",
@@ -1967,14 +2084,15 @@ export async function dispatchPolicy(
         break;
       }
       case "goal.editNote": {
-        const { id, version, edit, answeredAsk } = fields(params, [
-          "id",
-          "version",
-          "edit",
-          "answeredAsk",
-        ]);
+        const { id, version, edit, answeredAsk, selectedLabel } = fields(
+          params,
+          ["id", "version", "edit", "answeredAsk", "selectedLabel"],
+        );
         const goalId = identifier(id);
         const expected = integer(version, 1, Number.MAX_SAFE_INTEGER);
+        const label = optionalDecisionLabel(selectedLabel);
+        if (label !== undefined && answeredAsk === undefined)
+          throw new ContractError();
         const body = fields(edit, ["purpose", "acceptance", "text", "change"]);
         const validated = Object.hasOwn(body, "purpose")
           ? {
@@ -2022,6 +2140,7 @@ export async function dispatchPolicy(
           origin,
           refusal,
           askReference,
+          label,
         );
         if (reason)
           return {
@@ -2098,6 +2217,7 @@ export async function dispatchPolicy(
     return failure(
       method === "policy.get" ||
         method === "decision.history" ||
+        method === "decision.humanHistory" ||
         method === "concierge.actions" ||
         method === "settings.getProjectInstructions" ||
         method === "settings.getOutputLanguage" ||

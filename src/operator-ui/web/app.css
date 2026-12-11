@@ -3048,3 +3048,28 @@ code.diff-viewer-path,
 .decision-scope {
   padding-inline-start: var(--space-card);
 }
+.scope-path-choices,
+.scope-path-entry {
+  flex-wrap: wrap;
+}
+.scope-path-entry code {
+  overflow-wrap: anywhere;
+}
+.scope-path-choice {
+  max-width: 100%;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.scope-path-choice[aria-pressed="true"] {
+  border-color: var(--action);
+  background: var(--action-soft);
+  color: var(--action);
+}
+.scope-path-omitted {
+  color: var(--text-2);
+  text-decoration: line-through;
+}

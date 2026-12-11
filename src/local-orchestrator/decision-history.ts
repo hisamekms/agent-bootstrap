@@ -1,0 +1,202 @@
+import { contentDigest } from "./model.ts";
+import type { Connection, PlannerAskReference } from "./store.ts";
+import type { WorkflowAudit } from "./workflow-store.ts";
+import {
+  decisionAskCardSchema,
+  type DecisionAskCard,
+} from "./decision-ask-card.ts";
+
+export const decisionTypes = decisionAskCardSchema.properties.type.enum;
+export type DecisionType = DecisionAskCard["type"];
+export type HumanDecision =
+  | { kind: "Y" }
+  | { kind: "N"; destination: string }
+  | { kind: "choice"; label: string }
+  | { kind: "other" };
+export type DecisionStreak = {
+  type: DecisionType;
+  answer: HumanDecision;
+  count: number;
+};
+export type DecisionCandidate = DecisionStreak & { id: string };
+export type DecisionSnapshot = {
+  previous: DecisionStreak[];
+  candidates: DecisionCandidate[];
+};
+export type ScopeDecisionTarget =
+  | ({ kind: "goal"; id: string } & PlannerAskReference)
+  | { kind: "task"; id: string; questionId: string; revision: number };
+
+export function validDecisionDestination(value: unknown): value is string {
+  // Leave room for the question reference and metadata in the journal event.
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value) &&
+    Buffer.byteLength(JSON.stringify(value)) <= 3000
+  );
+}
+
+const candidateCategory = "human-decision-repeat";
+
+export const decisionHistoryIndex = `
+  CREATE INDEX IF NOT EXISTS events_human_decision_type
+    ON events(json_extract(data, '$.type')) WHERE kind = 'decision.human-answered';
+  CREATE INDEX IF NOT EXISTS events_human_decision_candidate
+    ON events(json_extract(data, '$.category')) WHERE kind = 'policy.gray-allowed';
+`;
+
+function latestDecision(db: Connection, type: DecisionType) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE kind = 'decision.human-answered'
+       AND json_extract(data, '$.type') = ? ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(type);
+  return row ? (JSON.parse(row.data) as DecisionStreak) : null;
+}
+
+export function classifyDecision(
+  card: DecisionAskCard,
+  text: string,
+  plannerOptions?: readonly { label: string; text: string }[],
+  selectedLabel?: string | null,
+): HumanDecision {
+  if (card.type === "scope-add") {
+    const [heading, ...paths] = text.split("\n");
+    if (
+      heading === "追加するパス" &&
+      paths.length > 0 &&
+      paths.every((path) => card.paths?.includes(path))
+    )
+      return { kind: "Y" };
+  } else if (selectedLabel !== null) {
+    const options = card.options.filter(
+      ({ label, outcome }) =>
+        (selectedLabel === undefined || selectedLabel === label) &&
+        (plannerOptions
+          ? plannerOptions.some(
+              (option) =>
+                option.label === label && text === `${label}: ${option.text}`,
+            )
+          : text === label || text === `${label}: ${outcome}`),
+    );
+    if (options.length === 1)
+      return { kind: "choice", label: options[0]!.label };
+  }
+  return { kind: "other" };
+}
+
+type DecisionSource = {
+  kind: "goal" | "task";
+  id: string;
+  questionId: string;
+  origin: "cli" | "operator-ui";
+};
+
+export function recordHumanDecision(
+  db: Connection,
+  audit: WorkflowAudit,
+  source: DecisionSource,
+  type: DecisionType,
+  answer: HumanDecision,
+) {
+  // A scope refusal leaves the question open. Repeated submissions of that
+  // question must not create evidence of several independent decisions.
+  if (answer.kind === "N") {
+    const prior = db
+      .query<{ destination: string }>(
+        `SELECT json_extract(data, '$.answer.destination') AS destination
+       FROM events WHERE subject_id = ? AND kind = 'decision.human-answered'
+         AND json_extract(data, '$.questionId') = ?
+         AND json_extract(data, '$.answer.kind') = 'N'
+       ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(source.id, source.questionId);
+    if (prior?.destination === answer.destination) return;
+  }
+  const previous = latestDecision(db, type);
+  const count =
+    answer.kind !== "other" &&
+    previous &&
+    contentDigest(previous.answer) === contentDigest(answer)
+      ? previous.count + 1
+      : 1;
+  const streak = { type, answer, count };
+  const eventId = audit.append(
+    "decision.human-answered",
+    source.kind,
+    source.id,
+    {
+      ...streak,
+      questionId: source.questionId,
+      origin: source.origin,
+    },
+  );
+  if (count !== 3) return;
+  const id = contentDigest({ type, answer });
+  if (
+    db
+      .query(
+        `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'policy.gray-allowed'
+         AND json_extract(data, '$.category') = ?`,
+      )
+      .get(id, candidateCategory)
+  )
+    return;
+  audit.append("policy.gray-allowed", "project", id, {
+    ...streak,
+    category: candidateCategory,
+    reason:
+      "The same answer was recorded three times in a row for this question type.",
+    subject: { kind: source.kind, id: source.id },
+    answerEventId: eventId,
+  });
+}
+
+export function decisionSnapshot(db: Connection): DecisionSnapshot {
+  return {
+    previous: decisionTypes.flatMap((type) => {
+      const row = latestDecision(db, type);
+      return row ? [{ type, answer: row.answer, count: row.count }] : [];
+    }),
+    candidates: db
+      .query<{ id: string; data: string }>(
+        `SELECT c.subject_id AS id, c.data FROM events c
+         WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM events r WHERE r.subject_id = c.subject_id
+             AND r.kind = 'decision.candidate-reviewed'
+         ) ORDER BY c.rowid LIMIT 50`,
+      )
+      .all(candidateCategory)
+      .map(({ id, data }) => {
+        const { type, answer, count } = JSON.parse(data) as DecisionStreak;
+        return { id, type, answer, count };
+      }),
+  };
+}
+
+export function reviewDecisionCandidate(
+  db: Connection,
+  audit: WorkflowAudit,
+  id: string,
+  decision: "adopt" | "reject",
+) {
+  const candidate = db
+    .query<{ kind: string; data: string }>(
+      `SELECT kind, data FROM events WHERE subject_id = ?
+       AND (kind = 'decision.candidate-reviewed'
+         OR (kind = 'policy.gray-allowed' AND json_extract(data, '$.category') = ?))
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(id, candidateCategory);
+  if (!candidate) return false;
+  if (candidate.kind === "decision.candidate-reviewed")
+    return JSON.parse(candidate.data).decision === decision;
+  audit.append("decision.candidate-reviewed", "project", id, {
+    decision,
+    origin: "operator-ui",
+  });
+  return true;
+}

@@ -3312,7 +3312,18 @@ for (const [outcome, reason] of [
 
 test("human answer survives reopening the store and resumes only the pending Executor", async () => {
   using f = fixture({
-    questions: [{ ...routineQuestion, kind: "specification" }],
+    questions: [
+      {
+        ...routineQuestion,
+        kind: "specification",
+        card: {
+          type: "spec-choice",
+          question: "Which order?",
+          options: [{ label: "Ascending", outcome: "Use ascending order" }],
+          points: [],
+        },
+      },
+    ],
   });
   const conductor = f.conductor();
   for (let index = 0; index < 3; index++) await conductor.tick();
@@ -3325,7 +3336,8 @@ test("human answer survives reopening the store and resumes only the pending Exe
     id: f.taskId,
     revision: prior.revision,
     questionId: prior.question!.id,
-    text: "Use ascending order.",
+    text: "Ascending: Use ascending order",
+    selectedLabel: "Ascending",
   };
   assert.deepEqual(await taskQuestionAction(store, input, "automation"), {
     error: { code: "approval-forbidden" },
@@ -3347,6 +3359,16 @@ test("human answer survives reopening the store and resumes only the pending Exe
   );
   assert.ok("error" in (await taskQuestionAction(store, input, "operator-ui")));
   assert.equal(store.v2TaskOperatorView(f.taskId)?.question?.writer, "human");
+  assert.deepEqual(store.humanDecisionSnapshot(), {
+    previous: [
+      {
+        type: "spec-choice",
+        answer: { kind: "choice", label: "Ascending" },
+        count: 1,
+      },
+    ],
+    candidates: [],
+  });
   const note = store.getGoalNote(f.goalId)!;
   assert.equal(note.sections.decisions.at(-1)?.change, "specification");
   assert.equal(

@@ -15,6 +15,7 @@ import {
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
+import type { DecisionAskCard } from "./decision-ask-card.ts";
 import { reviewerCaptureLimit } from "./reviewer-answer.ts";
 import { hostCheckExposure } from "./host-checks.ts";
 import {
@@ -2735,6 +2736,8 @@ export async function readOperatorTask(
     scan,
   );
   const { failure, ...detail } = task;
+  const question = detail.workflow?.question;
+  const questionReviewPaths = scopeAskHumanReviewPaths(store, question?.card);
   const tier = detail.workflow?.reviewTier;
   if (tier) {
     try {
@@ -2923,6 +2926,14 @@ export async function readOperatorTask(
   });
   return {
     ...detail,
+    ...(detail.workflow &&
+      question &&
+      questionReviewPaths && {
+        workflow: {
+          ...detail.workflow,
+          question: { ...question, humanReviewPaths: questionReviewPaths },
+        },
+      }),
     ...(heldCheckRun && { heldCheckRun }),
     retryHistory,
     timeline,
@@ -2961,7 +2972,7 @@ type StoredPlannerAsk = NonNullable<
   ReturnType<OrchestratorStore["v2GoalPlannerAsk"]>
 >;
 export type PlannerAsk =
-  | Pick<
+  | (Pick<
       Extract<StoredPlannerAsk, { status: "available" }>,
       | "text"
       | "invocationId"
@@ -2969,23 +2980,26 @@ export type PlannerAsk =
       | "noteVersion"
       | "structured"
       | "criteria"
-    >
+    > & { humanReviewPaths?: readonly string[] })
   | typeof withheldField
   | { unavailable: true };
 
 export async function screenPlannerAsk(
+  store: OrchestratorStore,
   ask: StoredPlannerAsk,
   scan?: CredentialScanner,
 ): Promise<PlannerAsk> {
   if (ask.status === "unavailable") return { unavailable: true };
   const { text, invocationId, holdEventId, noteVersion, structured, criteria } =
     ask;
+  const humanReviewPaths = scopeAskHumanReviewPaths(store, structured?.card);
   const field = {
     text,
     invocationId,
     holdEventId,
     noteVersion,
     ...(structured && { structured, criteria }),
+    ...(humanReviewPaths && { humanReviewPaths }),
   };
   try {
     await checkWorkplaceText(scan, ...strictSources(field));
@@ -2993,6 +3007,15 @@ export async function screenPlannerAsk(
   } catch {
     return withheldField;
   }
+}
+
+function scopeAskHumanReviewPaths(
+  store: OrchestratorStore,
+  card: DecisionAskCard | undefined,
+) {
+  if (card?.type !== "scope-add" || !card.paths) return;
+  const paths = [...new Set(store.matchHumanReviewPaths(card.paths))];
+  return paths.length ? paths : undefined;
 }
 
 export function operatorProblems(
@@ -3249,7 +3272,7 @@ export async function readOperatorProblems(
           if (ask && problem.holdInboxId === `goal-v2-held:${ask.holdEventId}`)
             return {
               ...problem,
-              plannerAsk: await screenPlannerAsk(ask, scan),
+              plannerAsk: await screenPlannerAsk(store, ask, scan),
             };
         }
         const journal = journals[index];

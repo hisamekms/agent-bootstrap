@@ -41,6 +41,7 @@ import {
   countYourTurn,
   isProposal,
   pendingDecisions,
+  validReviewFindings,
   type Activity,
   type AgentDecision,
   type GoalDetail,
@@ -2369,6 +2370,7 @@ function hostDocument(t: TestContext) {
     "decision-history-open",
     "decision-history-back",
     "decision-history",
+    "decision-candidates",
   ]);
 }
 
@@ -2951,6 +2953,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
     async request<M extends keyof Methods>(method: M) {
       const result = {
         "inbox.list": rows,
+        "decision.humanHistory": { previous: [], candidates: [] },
         "goal.list": [goal],
         "activity.get": {
           running: [],
@@ -12050,6 +12053,300 @@ test("decision queue asks each author for an explanation and submits the human c
     inbox.visibleText,
     /回答済み.*B\. \\u2066先に実装する.*Executor の再開/,
   );
+});
+
+for (const actor of ["Planner", "Executor"] as const) {
+  test(`decision queue submits only the checked scope paths for ${actor}`, async (t) => {
+    const { elements, inbox, click, findAction } = hostDocument(t);
+    const goal = fixtureGoal("goal-24", "G24");
+    const preview = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const original = preview["task.get"]({ id: "task-G1-8" });
+    const card = {
+      type: "scope-add" as const,
+      question: "作業範囲を追加しますか？",
+      options: [
+        { label: "Y", outcome: "追加する" },
+        { label: "N", outcome: "追加しない" },
+      ],
+      points: ["変更が必要なファイル"],
+      paths: ["src/index.ts", "docs/index.ts", ".claude/settings.json"],
+    };
+    const humanReviewPaths = [".claude/settings.json"];
+    const answeredAsk = {
+      invocationId: "planner-invocation",
+      holdEventId: "hold-1",
+      noteVersion: 2,
+    };
+    const ask = {
+      ...answeredAsk,
+      text: "範囲の追加が必要です。",
+      structured: {
+        question: card.question,
+        options: card.options.map(({ label, outcome }) => ({
+          label,
+          text: outcome,
+        })),
+        recommended: null,
+        criterionIds: [],
+        card,
+      },
+      criteria: [],
+      humanReviewPaths,
+    };
+    goal.plannerAsk = ask;
+    goal.goalNote = {
+      goalId: goal.id,
+      version: 3,
+      digest: first,
+      sections: {
+        "purpose-acceptance": [],
+        decisions: [],
+        qa: [],
+        "plan-rationale": [],
+        "findings-handoff": [],
+        "settled-review-findings": [],
+      },
+    };
+    const revision = 42;
+    const questionId = "q-executor";
+    const task: TaskDetail = {
+      ...original,
+      goalId: goal.id,
+      goalRef: goal.ref,
+      workflow: {
+        ...original.workflow!,
+        stage: "implement",
+        revision,
+        holdReason: "executor-question",
+        question: {
+          id: questionId,
+          text: ask.text,
+          evidence: "変更が必要です。",
+          escalation: null,
+          reason: "scope",
+          response: null,
+          writer: null,
+          pending: true,
+          canAnswer: true,
+          card,
+          humanReviewPaths,
+        },
+      },
+    };
+    const planner = actor === "Planner";
+    const id = planner
+      ? `goal-v2-held:${answeredAsk.holdEventId}`
+      : `task-v2-held:${task.id}:${revision}`;
+    const at = "2026-12-10T00:00:00Z";
+    const entry = {
+      id,
+      kind: planner ? "goal-v2-held" : "task-v2-held",
+      subject: {
+        goalId: goal.id,
+        goalRef: goal.ref,
+        ...(!planner && { taskId: task.id, taskRef: task.ref }),
+      },
+      title: "範囲の追加を判断",
+      next: "質問を確認",
+      at,
+      state: "open",
+      weight: "action",
+    } satisfies PanelInboxItem;
+    const problem = {
+      at,
+      goalId: goal.id,
+      goalRef: goal.ref,
+      ref: goal.ref,
+      taskId: null,
+      taskRef: null,
+      title: goal.title,
+      detail: "人の判断待ち",
+      kind: "goal-v2-held",
+      code: "needs-human",
+      holdInboxId: `goal-v2-held:${answeredAsk.holdEventId}`,
+      plannerAsk: ask,
+    } satisfies Problem;
+    assert.equal(validReviewFindings("problem.list", [problem]), true);
+    assert.equal(validReviewFindings("task.get", task), true);
+    assert.equal(
+      validReviewFindings("problem.list", [
+        { ...problem, plannerAsk: { ...ask, humanReviewPaths: ["other.txt"] } },
+      ]),
+      false,
+    );
+    const calls: [string, unknown][] = [];
+    const channel = goalChannel([goal]);
+    const request = channel.request.bind(channel);
+    channel.request = async <M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) => {
+      if (method === "inbox.list") return [entry] as Methods[M]["result"];
+      if (method === "decision.humanHistory")
+        return {
+          previous: [
+            {
+              type: "spec-choice",
+              answer: { kind: "choice", label: "B" },
+              count: 4,
+            },
+            { type: "scope-add", answer: { kind: "Y" }, count: 2 },
+          ],
+          candidates: [],
+        } as Methods[M]["result"];
+      if (method === "problem.list")
+        return (planner ? [problem] : []) as Methods[M]["result"];
+      if (method === "task.get") return task as Methods[M]["result"];
+      if (
+        method === "goal.editNote" ||
+        method === "task.answerQuestion" ||
+        method === "decision.declineScope"
+      ) {
+        calls.push([method, params]);
+        return {} as Methods[M]["result"];
+      }
+      return request(method, params);
+    };
+    createHostPanel(channel).connect();
+    elements.get("tab-decisions")!.click();
+    await settle();
+
+    const yes = findAction(`approve:${id}`, inbox)!;
+    assert.equal(
+      inbox.querySelector(".decision-previous")?.visibleText,
+      "前回：Y ×2",
+    );
+    const chips = inbox.querySelectorAll(".scope-path-choice");
+    assert.equal(yes.textContent, "3 件足す");
+    assert.equal(yes.disabled, false);
+    assert.deepEqual(
+      chips.map((chip) => chip.textContent),
+      ["index.ts", "index.ts", "settings.json"],
+    );
+    assert.deepEqual(
+      chips.map((chip) => chip.title),
+      card.paths,
+    );
+    assert.ok(
+      chips.every((chip) => chip.getAttribute("aria-pressed") === "true"),
+    );
+    assert.doesNotMatch(inbox.visibleText, /人の確認/);
+    openWorkFold(inbox, `points:${id}`);
+    assert.match(inbox.visibleText, /\.claude\/settings\.json人の確認/);
+
+    click(`reject:${id}`, inbox);
+    const destination = findAction(`destination:${id}:option:0`, inbox)!;
+    assert.match(destination.parent!.visibleText, /やり直す/);
+    assert.match(destination.parent!.parent!.visibleText, /分ける.*止めておく/);
+    findAction(`destination:${id}:option:2`, inbox)!.dispatchEvent(
+      new Event("change"),
+    );
+    click(`destination:${id}:send`, inbox);
+    await settle();
+    assert.deepEqual(calls.splice(0), [
+      [
+        "decision.declineScope",
+        {
+          destination: "止めておく",
+          target: planner
+            ? { kind: "goal", id: goal.id, ...answeredAsk }
+            : { kind: "task", id: task.id, revision, questionId },
+        },
+      ],
+    ]);
+    click(`reject:${id}`, inbox);
+
+    chips[2]!.click();
+    assert.equal(chips[2]!.getAttribute("aria-pressed"), "false");
+    assert.equal(yes.textContent, "2 件足す");
+    assert.equal(
+      inbox.querySelector(".scope-path-omitted")?.textContent,
+      "settings.json",
+    );
+    chips[2]!.click();
+    assert.equal(chips[2]!.getAttribute("aria-pressed"), "true");
+    assert.equal(yes.textContent, "3 件足す");
+    assert.equal(inbox.querySelector(".scope-path-omitted"), undefined);
+    for (const chip of chips) chip.click();
+    assert.equal(yes.textContent, "1 件以上選ぶ");
+    assert.equal(yes.disabled, true);
+    yes.click();
+    assert.deepEqual(calls, []);
+
+    chips[1]!.click();
+    assert.equal(yes.textContent, "1 件足す");
+    yes.click();
+    await settle();
+    const text = "追加するパス\ndocs/index.ts";
+    assert.deepEqual(calls, [
+      planner
+        ? [
+            "goal.editNote",
+            {
+              id: goal.id,
+              version: 3,
+              edit: { text, change: "scope" },
+              answeredAsk,
+            },
+          ]
+        : ["task.answerQuestion", { id: task.id, revision, questionId, text }],
+    ]);
+  });
+}
+
+test("decision queue lets the operator adopt or reject durable rule candidates", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const scopeId = "a".repeat(64);
+  const choiceId = "b".repeat(64);
+  let candidates: Methods["decision.humanHistory"]["result"]["candidates"] = [
+    {
+      id: scopeId,
+      type: "scope-add",
+      answer: { kind: "N", destination: "分ける" },
+      count: 3,
+    },
+    {
+      id: choiceId,
+      type: "spec-choice",
+      answer: { kind: "choice", label: "A" },
+      count: 3,
+    },
+  ];
+  const calls: Methods["decision.reviewCandidate"]["params"][] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "decision.humanHistory")
+      return { previous: [], candidates } as Methods[M]["result"];
+    if (method === "decision.reviewCandidate") {
+      const review = params as Methods["decision.reviewCandidate"]["params"];
+      calls.push(review);
+      candidates = candidates.filter(({ id }) => id !== review.id);
+      return {} as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  const panel = elements.get("decision-candidates")!;
+  assert.match(panel.visibleText, /ルール候補.*N · 分ける ×3.*A ×3/);
+  click(`candidate-adopt:${scopeId}`, panel);
+  await settle();
+  assert.doesNotMatch(panel.visibleText, /分ける/);
+  click(`candidate-reject:${choiceId}`, panel);
+  await settle();
+  assert.equal(panel.hidden, true);
+  assert.deepEqual(calls, [
+    { id: scopeId, decision: "adopt" },
+    { id: choiceId, decision: "reject" },
+  ]);
 });
 
 test("decision queue merges a Task with the current revision and review digest", async (t) => {

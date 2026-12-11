@@ -1,4 +1,8 @@
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
+import type {
+  DecisionCandidate,
+  HumanDecision,
+} from "../../local-orchestrator/decision-history.ts";
 import { action, group, textElement } from "./dom.ts";
 import type { PanelInboxItem } from "./protocol.ts";
 import type { WorkplaceChannel } from "./channel.ts";
@@ -149,6 +153,63 @@ export function decisionAskBack(
       }
     },
   };
+}
+
+export function humanDecisionLabel(answer: HumanDecision) {
+  if (answer.kind === "choice") return answer.label;
+  if (answer.kind === "other") return "その他";
+  return answer.kind;
+}
+
+export function humanDecisionDetail(answer: HumanDecision) {
+  return answer.kind === "N"
+    ? `N · ${answer.destination}`
+    : humanDecisionLabel(answer);
+}
+
+export function decisionCandidateCard(
+  candidate: DecisionCandidate,
+  review: (id: string, decision: "adopt" | "reject") => Promise<void>,
+) {
+  const name = {
+    "scope-add": "範囲の追加",
+    "spec-choice": "仕様の選択",
+    "executor-pick": "Executor の質問",
+  }[candidate.type];
+  const feedback = textElement("p", "", "status-error decision-event");
+  feedback.setAttribute("role", "status");
+  async function submit(decision: "adopt" | "reject") {
+    if (adopt.disabled) return;
+    adopt.disabled = reject.disabled = true;
+    feedback.textContent = "";
+    try {
+      await review(candidate.id, decision);
+    } catch {
+      feedback.textContent = "ルール候補の判断を保存できませんでした。";
+      adopt.disabled = reject.disabled = false;
+    }
+  }
+  const adopt = action(
+    "採用",
+    `candidate-adopt:${candidate.id}`,
+    () => void submit("adopt"),
+  );
+  const reject = action(
+    "却下",
+    `candidate-reject:${candidate.id}`,
+    () => void submit("reject"),
+  );
+  return group(
+    "li",
+    "card stack",
+    textElement("h4", name, "title"),
+    textElement(
+      "p",
+      `${humanDecisionDetail(candidate.answer)} ×${candidate.count}`,
+    ),
+    group("div", "actions", adopt, reject),
+    feedback,
+  );
 }
 
 export function decisionEvidence(root: HTMLElement) {
@@ -379,8 +440,12 @@ export function decisionQuestion(
   }
 }
 
-export function decisionScope(paths: readonly string[]) {
-  type Tree = Map<string, { leaf: boolean; children: Tree }>;
+export function decisionScope(
+  paths: readonly string[],
+  renderPath?: (segment: string, path: string) => HTMLElement,
+) {
+  type Entry = { paths: string[]; children: Tree };
+  type Tree = Map<string, Entry>;
   const tree: Tree = new Map();
   for (const path of paths) {
     const segments = path.split("/").filter(Boolean);
@@ -388,12 +453,11 @@ export function decisionScope(paths: readonly string[]) {
     if (segments.length > 8) directories.push(segments.slice(8).join("/"));
     let level = tree;
     for (const [index, segment] of directories.entries()) {
-      const entry = level.get(segment) ?? {
-        leaf: false,
+      const entry: Entry = level.get(segment) ?? {
+        paths: [],
         children: new Map(),
       };
-      if (index === directories.length - 1 && !path.endsWith("/"))
-        entry.leaf = true;
+      if (index === directories.length - 1) entry.paths.push(path);
       level.set(segment, entry);
       level = entry.children;
     }
@@ -402,17 +466,90 @@ export function decisionScope(paths: readonly string[]) {
     return group(
       "ul",
       "decision-scope",
-      ...Array.from(level, ([segment, { leaf, children }]) =>
+      ...Array.from(level, ([segment, { paths, children }]) =>
         group(
           "li",
           "",
-          textElement("code", leaf ? segment : `${segment}/`),
+          ...(renderPath && paths.length
+            ? paths.map((path) =>
+                renderPath(path.endsWith("/") ? `${segment}/` : segment, path),
+              )
+            : [
+                textElement(
+                  "code",
+                  paths.some((path) => !path.endsWith("/"))
+                    ? segment
+                    : `${segment}/`,
+                ),
+              ]),
           ...(children.size ? [list(children)] : []),
         ),
       ),
     );
   }
   return list(tree);
+}
+
+export function scopePathChoices(
+  key: string,
+  candidates: readonly string[],
+  humanReviewPaths: readonly string[],
+  onChange: () => void,
+) {
+  const paths = [...new Set(candidates)];
+  const selected = new Set(paths);
+  const review = new Set(humanReviewPaths);
+  const treePaths = new Map<string, HTMLElement>();
+  const tree = decisionScope(paths, (segment, path) => {
+    const label = textElement("code", escapeTerminalControls(segment));
+    treePaths.set(path, label);
+    return group(
+      "div",
+      "rowline scope-path-entry",
+      label,
+      ...(review.has(path)
+        ? [textElement("span", "人の確認", "chip caution")]
+        : []),
+    );
+  });
+  const buttons = paths.map((path, index) => {
+    const full = escapeTerminalControls(path);
+    const name = full.replace(/\/$/, "").split("/").at(-1) || full;
+    const button = action(
+      name,
+      `scope-path:${key}:${index}`,
+      () => {
+        if (button.disabled) return;
+        const checked = !selected.delete(path);
+        if (checked) selected.add(path);
+        button.setAttribute("aria-pressed", String(checked));
+        const label = treePaths.get(path);
+        if (label) label.className = checked ? "" : "scope-path-omitted";
+        onChange();
+      },
+      "chip scope-path-choice",
+    );
+    button.title = full;
+    button.setAttribute("aria-label", full);
+    button.setAttribute("aria-pressed", "true");
+    return button;
+  });
+  const chips = group("div", "rowline scope-path-choices", ...buttons);
+  chips.setAttribute("role", "group");
+  chips.setAttribute("aria-label", "追加するパス");
+  return {
+    chips,
+    tree,
+    get count() {
+      return selected.size;
+    },
+    answer() {
+      return `追加するパス\n${paths.filter((path) => selected.has(path)).join("\n")}`;
+    },
+    setDisabled(disabled: boolean) {
+      for (const button of buttons) button.disabled = disabled;
+    },
+  };
 }
 
 export function decisionPoints(item: PanelInboxItem, ...points: Node[]) {

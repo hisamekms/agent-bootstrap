@@ -268,6 +268,9 @@ export const workflowSchema = `
 `;
 
 type WorkflowEvent =
+  | "decision.human-answered"
+  | "decision.candidate-reviewed"
+  | "policy.gray-allowed"
   | "goal.workflow-set"
   | "goal.discard-authorized"
   | "goal.status"

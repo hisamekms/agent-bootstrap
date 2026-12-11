@@ -2778,6 +2778,9 @@ export function createPreviewMethods(
       return settingsReceipt;
     },
     "decision.history": ({ limit = 20 }) => history.slice(0, limit),
+    "decision.humanHistory": () => ({ previous: [], candidates: [] }),
+    "decision.reviewCandidate": () => ({}),
+    "decision.declineScope": () => ({}),
     "inbox.list": ({ includeResolved }) => [
       ...pullRequestRows(),
       ...tasks.flatMap((entry): PanelInboxItem[] => {
