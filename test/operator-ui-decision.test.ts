@@ -168,10 +168,15 @@ class TestElement extends EventTarget {
     return this.querySelectorAll(selector)[0];
   }
 
-  private matches(selector: string) {
+  private matches(selector: string): boolean {
     return selector.split(", ").some((part) => {
       if (part === "*") return true;
       if (part === "[hidden]") return this.hidden;
+      if (part === ".decision-decline[aria-expanded=true]")
+        return (
+          this.matches(".decision-decline") &&
+          this.getAttribute("aria-expanded") === "true"
+        );
       if (part === "details[open]") return this.tag === "details" && this.open;
       if (part === "details:not([open])")
         return this.tag === "details" && !this.open;
@@ -2578,18 +2583,20 @@ test("the popover links to decisions and groups goal-less problems while the inb
   assert.equal(popover.hidden, true);
   await settle();
 
-  click("reject:goal-registration:proposal", inbox);
-  assert.ok(inbox.querySelector(".confirm"));
-  click("cancel-answer", inbox);
-  assert.equal(inbox.querySelector(".confirm"), undefined);
-  click("approve:goal-registration:proposal", inbox);
-  await settle();
-  const originalConfirm = inbox.querySelector(".confirm");
-  assert.ok(originalConfirm);
+  const reject = "reject:goal-registration:proposal";
+  click(reject, inbox);
+  assert.equal(
+    findAction(reject, inbox)?.getAttribute("aria-expanded"),
+    "true",
+  );
+  click(reject, inbox);
+  assert.equal(
+    findAction(reject, inbox)?.getAttribute("aria-expanded"),
+    "false",
+  );
   activity.running = [];
   await host.refresh();
-  assert.equal(inbox.querySelector(".confirm"), originalConfirm);
-  click("submit-answer", inbox);
+  click("approve:goal-registration:proposal", inbox);
   await settle();
   pill.dispatchEvent(new Event("click"));
   assert.doesNotMatch(
@@ -2627,15 +2634,9 @@ test("the popover links to decisions and groups goal-less problems while the inb
   assert.doesNotMatch(popover.textContent, /受け付けました/);
   assert.ok(byName(popover, /^G12 Task の登録を判断 判断 /));
   assert.doesNotMatch(inbox.textContent, /受け付けました/);
-  const kind = byName(inbox, "Task の提案")!;
-  assert.equal(kind.title, "Task の提案");
-  assert.equal(
-    kind.querySelector(".status-glyph")?.attributes.get("aria-hidden"),
-    "true",
-  );
-  const goal = byName(inbox, "Goal G12 Title")!;
-  assert.equal(goal.title, "Title");
-  assert.equal(goal.visibleText, "G12");
+  const kind = byName(inbox, "Goal の登録")!;
+  assert.equal(kind.title, "Goal の登録");
+  assert.match(inbox.visibleText, /回答済み/);
 });
 
 test("decision cards load key facts for each kind and show only present exceptions", async (t) => {
@@ -4762,15 +4763,14 @@ test("host-check decisions require a single-item read and both acknowledgements"
   await settle();
   assert.equal(findAction(`approve:${card}`, inbox), undefined);
   assert.equal(findAction(`choose:${card}`, inbox), undefined);
-  assert.equal(
-    findAction(`detail:${card}`, inbox)?.textContent,
-    "ホスト検査の詳細",
-  );
+  assert.equal(findAction(`detail:${card}`, inbox)?.textContent, "根拠");
   assert.ok(findAction(`reject:${card}`, inbox));
   click(`detail:${card}`, inbox);
   await settle();
-  const detail = elements.get("host-check-detail")!;
-  assert.equal(elements.get("decision-queue")!.hidden, true);
+  const detail = elements
+    .get("decisions")!
+    .querySelector(".decision-evidence")!;
+  assert.equal(detail.hidden, false);
   assert.match(detail.visibleText, /この承認だけが歯止めです/);
   assert.match(
     detail.visibleText,
@@ -4810,7 +4810,7 @@ test("host-check decisions require a single-item read and both acknowledgements"
       Object.defineProperty(navigator, "clipboard", previousClipboard);
     else Reflect.deleteProperty(navigator, "clipboard");
   });
-  click("host-check:copy", detail);
+  click(`host-check:copy:${proposal.id}`, detail);
   await settle();
   assert.deepEqual(copied, [proposal.approvalDigest]);
   assert.doesNotMatch(
@@ -4828,10 +4828,10 @@ test("host-check decisions require a single-item read and both acknowledgements"
   sourceFile.click();
   await settle();
   assert.match(viewer.visibleText, /export const trim = true;/);
-  const approve = findAction("host-check:approve", detail)!;
-  const combined = findAction("host-check:integrate", detail)!;
-  const exposure = findAction("host-check:exposure", detail)!;
-  const paths = findAction("host-check:paths", detail)!;
+  const approve = findAction(`host-check:approve:${proposal.id}`, inbox)!;
+  const combined = findAction(`host-check:integrate:${proposal.id}`, inbox)!;
+  const exposure = findAction(`host-check:exposure:${proposal.id}`, inbox)!;
+  const paths = findAction(`host-check:paths:${proposal.id}`, inbox)!;
   paths.checked = true;
   paths.dispatchEvent(new Event("change"));
   assert.equal(approve.disabled, true);
@@ -4846,7 +4846,7 @@ test("host-check decisions require a single-item read and both acknowledgements"
   assert.equal(combined.disabled, true);
   combined.dispatchEvent(new Event("click"));
   assert.deepEqual(requests, []);
-  click("host-check:approve", detail);
+  click(`host-check:approve:${proposal.id}`, inbox);
   await settle();
   assert.deepEqual(requests, [
     {
@@ -4858,6 +4858,75 @@ test("host-check decisions require a single-item read and both acknowledgements"
     },
   ]);
   assert.equal(detail.hidden, true);
+  assert.match(inbox.visibleText, /回答済み.*検査を承認.*ホストで検査を実行/);
+});
+
+test("host-check cards scope focus keys to each proposal", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const source = methods["inbox.list"]({}).find(
+    ({ kind }) => kind === "host-check",
+  )!;
+  assert.ok("answer" in source);
+  const firstId = source.answer.id;
+  const secondId = "another-host-check";
+  const second = {
+    ...source,
+    id: `inbox-${secondId}`,
+    subject: { ...source.subject, proposalId: secondId },
+    answer: { ...source.answer, id: secondId },
+  } satisfies PanelInboxItem;
+  const proposal = methods["proposal.get"]({ id: firstId });
+  assert.equal(proposal.kind, "host-check");
+  let rows = [source, second];
+  methods["inbox.list"] = () => rows;
+  methods["proposal.get"] = ({ id }) => ({ ...proposal, id });
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    allowHostChecks: true,
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+
+  const cards = inbox.querySelectorAll(".decision-card");
+  assert.equal(cards.length, 2);
+  for (const [index, id] of [firstId, secondId].entries()) {
+    const card = cards[index]!;
+    for (const key of ["exposure", "paths", "approve", "integrate"])
+      assert.ok(findAction(`host-check:${key}:${id}`, card), key);
+    click(`detail:${rows[index]!.id}`, card);
+    const detail = elements
+      .get("decisions")!
+      .querySelector(".decision-evidence")!;
+    assert.ok(findAction(`host-check:copy:${id}`, detail));
+    click("close-decision-evidence", detail);
+  }
+  const keys = inbox
+    .querySelectorAll("[data-focus-key]")
+    .map(({ dataset }) => dataset.focusKey)
+    .filter((key) => key?.startsWith("host-check:"));
+  assert.equal(keys.length, new Set(keys).size);
+
+  const selected = findAction(`host-check:exposure:${secondId}`, inbox)!;
+  selected.focus();
+  const replace = inbox.replaceChildren.bind(inbox);
+  inbox.replaceChildren = (...nodes) => {
+    replace(...nodes);
+    Object.assign(document, { activeElement: null });
+  };
+  rows = [{ ...source, at: "2026-12-11T00:00:00Z" }, second];
+  await host.refresh();
+  assert.equal(document.activeElement, selected);
 });
 
 test("Goal list opens its host-check proposal and explains when approval is disabled", async (t) => {
@@ -4923,8 +4992,12 @@ test("Goal list opens its host-check proposal and explains when approval is disa
     /承認を受け付けない設定.*--dev-bridge-host-checks/,
   );
   for (const key of ["exposure", "paths", "approve", "integrate"])
-    assert.equal(findAction(`host-check:${key}`, detail)?.disabled, true, key);
-  click("host-check:reject", detail);
+    assert.equal(
+      findAction(`host-check:${key}:${next.proposal.id}`, detail)?.disabled,
+      true,
+      key,
+    );
+  click(`host-check:reject:${next.proposal.id}`, detail);
   await settle();
   assert.deepEqual(
     requests.filter(([name]) => name === "proposal.answer"),
@@ -5048,12 +5121,15 @@ test("Task detail opens the host-check decision and sends protected paths for co
     detail.visibleText,
     /この承認は、同じ Task の同じ試行かつ同じベースで.*トリガーに含まれないファイルの変更は確認されません。/,
   );
-  for (const key of ["host-check:exposure", "host-check:paths"]) {
+  for (const key of [
+    `host-check:exposure:${proposal.id}`,
+    `host-check:paths:${proposal.id}`,
+  ]) {
     const box = findAction(key, detail)!;
     box.checked = true;
     box.dispatchEvent(new Event("change"));
   }
-  click("host-check:integrate", detail);
+  click(`host-check:integrate:${proposal.id}`, detail);
   await settle();
   assert.deepEqual(requests, [
     {
@@ -5119,29 +5195,31 @@ test("an open host-check detail disables answers when a revision replaces the pr
   await settle();
   click(`detail:inbox-${id}`, inbox);
   await settle();
-  const detail = elements.get("host-check-detail")!;
+  const detail = elements
+    .get("decisions")!
+    .querySelector(".decision-evidence")!;
   assert.match(detail.visibleText, /\+ 12 件/);
   assert.match(detail.visibleText, /承認は表示されていない変更にも及びます/);
   assert.match(
     detail.visibleText,
     /変更全体は CLI の git diff でも確認できます。/,
   );
-  for (const key of ["host-check:exposure", "host-check:paths"]) {
-    const box = findAction(key, detail)!;
+  for (const key of [`host-check:exposure:${id}`, `host-check:paths:${id}`]) {
+    const box = findAction(key, inbox)!;
     box.checked = true;
     box.dispatchEvent(new Event("change"));
   }
-  const approve = findAction("host-check:approve", detail)!;
-  const combined = findAction("host-check:integrate", detail)!;
-  const reject = findAction("host-check:reject", detail)!;
+  const approve = findAction(`host-check:approve:${id}`, inbox)!;
+  const combined = findAction(`host-check:integrate:${id}`, inbox)!;
+  const reject = findAction(`reject:inbox-${id}`, inbox)!;
   assert.equal(approve.disabled, false);
   assert.equal(combined.disabled, true);
   assert.equal(reject.disabled, false);
   revised = true;
   await host.refresh();
-  assert.equal(detail.hidden, false);
-  assert.equal(approve.disabled, true);
-  assert.equal(reject.disabled, true);
+  assert.equal(detail.hidden, true);
+  assert.equal(inbox.contains(approve), false);
+  assert.equal(inbox.contains(reject), false);
   approve.dispatchEvent(new Event("click"));
   reject.dispatchEvent(new Event("click"));
 });
@@ -5614,12 +5692,14 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
     code: "publish-merge-failed",
     at: "2026-11-28T00:00:00.000Z",
   };
+  const sent: (keyof Methods)[] = [];
   const host = createHostPanel({
     socket: { readyState: 1 },
     async request<M extends keyof Methods>(
       method: M,
       params: Methods[M]["params"],
     ) {
+      sent.push(method);
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel);
@@ -5635,7 +5715,9 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   await settle();
   assert.equal(badge.textContent, "●14");
   assert.match(pill.title, /あなたの番 21 件/);
-  assert.ok(byName(inbox, "PR のマージ"));
+  assert.ok(byName(inbox, "マージの承認"));
+  for (const fold of inbox.querySelectorAll("details.decision-points"))
+    fold.open = true;
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
   assert.match(inbox.visibleText, /3 ファイル\+57−4/);
@@ -5645,6 +5727,26 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
     "マージ（squash）",
   );
   assert.equal(findAction(`pr-close:${ready}`, inbox), undefined);
+  const prItem = methods["inbox.list"]({}).find(
+    (item) => item.kind === "pr-merge" && item.subject.goalId === ready,
+  )!;
+  const mergeCard = findAction(`pr-merge:${ready}`, inbox)!.closest(
+    ".decision-card",
+  )!;
+  click(`reject:${prItem.id}`, mergeCard);
+  const destination = `destination:${prItem.id}`;
+  findAction(`${destination}:option:1`, mergeCard)!.dispatchEvent(
+    new Event("change"),
+  );
+  click(`${destination}:send`, mergeCard);
+  await settle();
+  await host.refresh();
+  assert.ok(sent.includes("concierge.draft"));
+  assert.ok(!sent.includes("goal.merge"));
+  assert.equal(mergeCard.closest(".answered"), undefined);
+  assert.match(mergeCard.visibleText, /分ける.*下書き.*引き続き判断待ち/);
+  assert.match(inbox.visibleText, /あなたが答える（14 件）/);
+  assert.equal(badge.textContent, "●14");
   click(`pr-method:${ready}`, inbox);
   const menu = byName(inbox, "マージの方式")!;
   assert.equal(menu.attributes.get("role"), "menu");
@@ -10125,57 +10227,38 @@ test("browser back cancels a pending confirmation without answering it", async (
   assert.equal(findAction("discard-nopr:goal-G3:confirm", goals), undefined);
   assert.equal(goals.querySelector("[data-operator-confirming]"), undefined);
 
-  // A decision being confirmed in the queue is closed, not answered.
   elements.get("decisions")!.append(inbox);
   elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
   await settle();
   const card = methods["inbox.list"]({}).find(
     (item) => "answer" in item && item.answer.kind !== "host-check",
   )!;
+  const decline = `reject:${card.id}`;
   const confirming = () =>
-    inbox
-      .querySelectorAll(".confirm")
-      .some((node) => !node.hidden && node.isConnected);
-  click(`reject:${card.id}`, inbox);
-  await settle();
+    findAction(decline, inbox)?.getAttribute("aria-expanded") === "true";
+  click(decline, inbox);
   assert.ok(confirming());
   session.back(host);
   await settle();
   assert.equal(confirming(), false);
-  assert.equal(inbox.querySelector("[data-operator-confirming]"), undefined);
   session.forward(host);
   await settle();
   assert.equal(confirming(), false);
 
-  // A host check returns from history, read again from the host.
-  const check = "inbox-proposal-host-check-1";
-  click(`detail:${check}`, inbox);
-  await settle();
+  const check = methods["inbox.list"]({}).find(
+    (item) => "answer" in item && item.answer.kind === "host-check",
+  )!;
+  assert.ok("answer" in check);
+  const entry = {
+    tab: "decisions" as const,
+    hostCheck: {
+      id: check.answer.id,
+      digest: check.answer.digest,
+      back: { tab: "decisions" as const },
+    },
+  };
   const detail = elements.get("host-check-detail")!;
-  assert.equal(detail.hidden, false);
-  const entry = session.screens().at(-1)!;
-  assert.equal(entry.hostCheck?.id, "proposal-host-check-1");
-  assert.deepEqual(entry.hostCheck?.back, { tab: "decisions" });
-  session.back(host);
-  await settle();
-  assert.equal(detail.hidden, true);
-  const reads = requests.filter((method) => method === "proposal.get").length;
-  session.forward(host);
-  await settle();
-  assert.equal(detail.hidden, false);
-  assert.ok(findAction("host-check:approve", detail));
-  assert.equal(
-    requests.filter((method) => method === "proposal.get").length,
-    reads + 1,
-  );
-  click("host-check:back", detail);
-  await settle();
-  assert.deepEqual(session.screens().at(-1), { tab: "decisions" });
-  assert.ok(
-    !requests.some((method) =>
-      ["goal.discard", "proposal.answer", "inbox.answer"].includes(method),
-    ),
-  );
+  assert.ok(!requests.includes("proposal.answer"));
 
   // A check that changed since its entry was made offers no approval.
   session.back(host);
@@ -10188,15 +10271,19 @@ test("browser back cancels a pending confirmation without answering it", async (
   });
   await settle();
   assert.equal(detail.hidden, false);
-  assert.equal(findAction("host-check:approve", detail), undefined);
+  assert.equal(
+    findAction(`host-check:approve:${check.answer.id}`, detail),
+    undefined,
+  );
   assert.match(detail.visibleText, /内容が変わりました/);
 
   // An answered check replaces its own entry instead of adding another.
+  session.history.push({ workplaceView: entry }, "/");
   host.restore({ workplaceView: entry });
   await settle();
   assert.deepEqual(session.screens().at(session.index), entry);
   const before = session.screens().length;
-  click("host-check:reject", detail);
+  click(`host-check:reject:${check.answer.id}`, detail);
   await settle();
   assert.ok(requests.includes("proposal.answer"));
   assert.equal(session.screens().length, before);
@@ -11035,13 +11122,16 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
   const mixed = content.querySelectorAll("article")[1]!;
   assert.equal(mixed.querySelector(".chip.danger")?.title, "パス違反");
   assert.ok(mixed.visibleText.includes(`保留 · ${taskLabel}`));
-  click(`consult:${taskHold.taskId}:hold`, mixed);
+  const hold = mixed
+    .querySelector(".hold-consultation")!
+    .querySelector("button")!;
+  click(hold.dataset.focusKey!, mixed);
   await settle();
   assert.equal(drafts.at(-1), drafts[1]);
 });
 
 test("Problems shows one Task card for a failure and a v2 hold with separate consultations", async (t) => {
-  const { elements, click, findAction } = hostDocument(t);
+  const { elements, click } = hostDocument(t);
   const taskFailure = { ...failure, code: "old-failure-code" };
   const { at, goalId, goalRef, taskId, taskRef, ref, title } = taskFailure;
   assert.ok(goalId && goalRef && taskId);
@@ -11060,7 +11150,12 @@ test("Problems shows one Task card for a failure and a v2 hold with separate con
     code: "env-missing",
     detail: "ワークフロー v2 の保留 (env-missing)",
   } as const;
-  const problems: Problem[] = [taskHold, taskFailure];
+  const secondHold = {
+    ...taskHold,
+    code: "executor-question",
+    detail: "Executor の質問",
+  };
+  const problems: Problem[] = [taskHold, taskFailure, secondHold];
   const drafts: string[] = [];
   const retries: Methods["task.retry"]["params"][] = [];
   channel.request = async <M extends keyof Methods>(
@@ -11095,18 +11190,23 @@ test("Problems shows one Task card for a failure and a v2 hold with separate con
       .some(({ visibleText }) => visibleText.includes(`保留 · ${holdLabel}`)),
   );
 
-  const holdAction = `consult:${taskId}:hold`;
-  assert.equal(
-    findAction(holdAction, card)?.textContent,
-    "保留について Concierge に相談",
-  );
+  const holdButtons = card
+    .querySelectorAll(".hold-consultation")
+    .map((row) => row.querySelector("button")!);
+  const keys = holdButtons.map((button) => button.dataset.focusKey!);
+  assert.equal(new Set(keys).size, 2);
+  for (const button of holdButtons) {
+    assert.equal(button.textContent, "保留について Concierge に相談");
+    assert.ok(button.closest(".reason"));
+  }
   click(`consult:${taskId}`, card);
-  click(holdAction, card);
+  for (const key of keys) click(key, card);
   await settle();
-  assert.equal(drafts.length, 2);
+  assert.equal(drafts.length, 3);
   assert.match(drafts[0]!, /old-failure-code）で失敗しました/);
   assert.match(drafts[1]!, /止まっています/);
-  assert.doesNotMatch(drafts[1]!, /失敗/);
+  assert.match(drafts[2]!, /Executor の質問/);
+  assert.notEqual(drafts[1], drafts[2]);
 
   click(`retry:${taskId}`, card);
   click(`confirm:${taskId}`, card);
@@ -11196,16 +11296,12 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
 
   problems = [{ ...problem, holdInboxId: item.id }];
   await host.refresh();
-  assert.match(inbox.visibleText, /Planner からの質問/);
-  assert.equal(
-    inbox.querySelector(".planner-ask-text")?.textContent,
-    text.slice(0, 200) + "…",
-  );
+  assert.match(inbox.visibleText, /仕様の選択.*criterion-7 はどの案/);
   assert.ok(!inbox.visibleText.includes(text));
-  const full = findAction(`planner-ask:${item.id}`)!.parent!;
-  full.open = true;
+  click(`detail:${item.id}`, inbox);
+  const full = elements.get("decisions")!.querySelector(".decision-evidence")!;
   assert.equal(full.querySelector(".planner-ask-text")?.textContent, text);
-  assert.ok(inbox.visibleText.includes(text));
+  assert.ok(full.visibleText.includes(text));
 
   problems = [
     { ...problem, holdInboxId: item.id, plannerAsk: { withheld: true } },
@@ -11573,4 +11669,412 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
   assert.deepEqual(requests, [{ id: goal.id, confirm: goal.ref }]);
   assert.equal(findAction(discard, root), undefined);
   assert.match(root.visibleText, /取り消し中/);
+});
+
+test("decision queue answers scope cards in place and opens only one evidence panel", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const goal = fixtureGoal("goal-24", "G24");
+  const base = row(first, "scope-1");
+  assert.ok("answer" in base);
+  const entries = ["scope-1", "scope-2"].map((id): PanelInboxItem => ({
+    ...base,
+    id: `task-registration:${id}`,
+    kind: "task-registration",
+    subject: { proposalId: id, goalId: goal.id, goalRef: goal.ref },
+    answer: { ...base.answer, id, kind: "task" },
+  }));
+  const proposal: Extract<Proposal, { kind: "task" }> = {
+    ...details(first),
+    kind: "task",
+    gate: "task-registration",
+    actor: "Executor",
+    profile: "base",
+    paths: ["docs/ops/index.md", "docs/ops/start.md"],
+    modelText: { description: "移行手順の全文", acceptance: ["確認できる"] },
+  };
+  const calls: [string, unknown][] = [];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.get") return proposal as Methods[M]["result"];
+    if (method === "proposal.answer") {
+      calls.push([method, params]);
+      const { id } = params as Methods["proposal.answer"]["params"];
+      return { id, ok: true } as Methods[M]["result"];
+    }
+    if (method === "concierge.draft") {
+      calls.push([method, params]);
+      return { queued: false } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  const root = elements.get("decisions")!;
+  elements.get("tab-decisions")!.click();
+  await settle();
+  const firstId = entries[0]!.id;
+  const secondId = entries[1]!.id;
+  assert.equal(inbox.querySelectorAll(".decision-card").length, 2);
+  assert.match(inbox.visibleText, /範囲の追加.*G24.*待ち 1 件.*作業範囲に追加/);
+  const heading = inbox.querySelector(".decision-question")!;
+  assert.equal(heading.querySelector("bdi")?.textContent, base.answer.title);
+  assert.equal(heading.querySelector(".sr-only")?.textContent, "AI の記述 ");
+  assert.doesNotMatch(inbox.visibleText, /移行手順の全文/);
+  openWorkFold(inbox, `points:${firstId}`);
+  assert.ok(inbox.querySelector(".decision-scope"));
+  assert.match(inbox.visibleText, /docs\/ops\/index\.mdstart\.md/);
+  click(`detail:${firstId}`, inbox);
+  const evidence = root.querySelector(".decision-evidence")!;
+  assert.match(evidence.visibleText, /移行手順の全文/);
+  click(`detail:${secondId}`, inbox);
+  assert.equal(root.querySelectorAll(".decision-evidence").length, 1);
+  assert.equal(
+    findAction(`detail:${firstId}`, inbox)?.getAttribute("aria-expanded"),
+    "false",
+  );
+  root.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  assert.equal(evidence.hidden, true);
+  assert.equal(document.activeElement, findAction(`detail:${secondId}`, inbox));
+  click(`detail:${secondId}`, inbox);
+  click("close-decision-evidence", evidence);
+  assert.equal(evidence.hidden, true);
+
+  click(`reject:${firstId}`, inbox);
+  const route = `destination:${firstId}`;
+  assert.equal(findAction(`${route}:send`, inbox)?.disabled, true);
+  findAction(`${route}:option:3`, inbox)!.dispatchEvent(new Event("change"));
+  const other = findAction(`${route}:other`, inbox)!;
+  assert.equal(other.hidden, false);
+  assert.deepEqual(calls, []);
+  other.value = "入力の前提を調べる";
+  other.dispatchEvent(new Event("input"));
+  click(`${route}:send`, inbox);
+  await settle();
+  assert.deepEqual(calls[0], [
+    "proposal.answer",
+    { id: "scope-1", digest: first, decision: "reject" },
+  ]);
+  assert.equal(calls[1]?.[0], "concierge.draft");
+  assert.match(
+    inbox.visibleText,
+    /回答済み.*却下 · 入力の前提を調べる.*下書き/,
+  );
+  assert.match(inbox.visibleText, /前回 · 却下 · 入力の前提を調べる/);
+  click(`detail:${secondId}`, inbox);
+  assert.match(evidence.visibleText, /同じ型の前回の回答.*入力の前提を調べる/);
+  click(`approve:${secondId}`, inbox);
+  await settle();
+  assert.deepEqual(calls[2], [
+    "proposal.answer",
+    { id: "scope-2", digest: first, decision: "approve" },
+  ]);
+  assert.equal(inbox.querySelectorAll(".decision-receipt").length, 2);
+});
+
+test("decision queue submits the bound Planner choice and the Executor pill", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const goal = fixtureGoal("goal-24", "G24");
+  const ask = {
+    text: "選択肢の背景です。",
+    invocationId: "planner-invocation",
+    holdEventId: "hold-1",
+    noteVersion: 2,
+    criteria: [{ id: "criterion-1", text: "既存データを使う" }],
+    structured: {
+      question: "どの仕様にしますか？",
+      options: [
+        { label: "A", text: "既存仕様" },
+        { label: "B", text: "新仕様" },
+      ],
+      recommended: { label: "A", reason: "互換性を維持できます。" },
+      criterionIds: ["criterion-1"],
+    },
+  };
+  goal.plannerAsk = ask;
+  goal.goalNote = {
+    goalId: goal.id,
+    version: 3,
+    digest: first,
+    sections: {
+      "purpose-acceptance": [],
+      decisions: [],
+      qa: [],
+      "plan-rationale": [],
+      "findings-handoff": [],
+      "settled-review-findings": [],
+    },
+  };
+  const preview = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const original = preview["task.get"]({ id: "task-G1-8" });
+  const task: TaskDetail = {
+    ...original,
+    goalId: goal.id,
+    goalRef: goal.ref,
+    workflow: {
+      ...original.workflow!,
+      stage: "implement",
+      revision: 42,
+      holdReason: "executor-question",
+      question: {
+        id: "q-executor",
+        text: "どちらを\u202e先にしますか？\nA. 先に確認する\nB. \u2066先に実装する",
+        evidence: "以前の確認では差がありました。",
+        escalation: null,
+        reason: "planner-escalated",
+        response: null,
+        writer: null,
+        pending: true,
+        canAnswer: true,
+      },
+    },
+  };
+  const plannerId = "goal-v2-held:hold-1";
+  const executorId = `task-v2-held:${task.id}:42`;
+  const at = "2026-12-10T00:00:00Z";
+  const entries = [
+    {
+      id: plannerId,
+      kind: "goal-v2-held",
+      subject: { goalId: goal.id, goalRef: goal.ref },
+      title: "仕様の判断待ち",
+      next: "Goal を確認",
+      at,
+      state: "open",
+      weight: "action",
+    },
+    {
+      id: executorId,
+      kind: "task-v2-held",
+      subject: {
+        goalId: goal.id,
+        goalRef: goal.ref,
+        taskId: task.id,
+        taskRef: task.ref,
+      },
+      title: "Executor の質問",
+      next: "Task を確認",
+      at,
+      state: "open",
+      weight: "action",
+    },
+  ] satisfies PanelInboxItem[];
+  const problems = [
+    {
+      at,
+      goalId: goal.id,
+      goalRef: goal.ref,
+      ref: goal.ref,
+      taskId: null,
+      taskRef: null,
+      title: goal.title,
+      detail: "人の判断待ち",
+      kind: "goal-v2-held",
+      code: "needs-human",
+      holdInboxId: plannerId,
+      plannerAsk: ask,
+    },
+  ] satisfies Problem[];
+  const calls: [string, unknown][] = [];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "problem.list") return problems as Methods[M]["result"];
+    if (method === "task.get") return task as Methods[M]["result"];
+    if (method === "goal.editNote" || method === "task.answerQuestion") {
+      calls.push([method, params]);
+      return {} as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  assert.match(
+    inbox.visibleText,
+    /どの仕様にしますか？.*✦ おすすめ · A.*既存仕様/,
+  );
+  assert.match(
+    inbox.visibleText,
+    /Executor の質問.*どちらを\\u202e先にしますか？.*先に確認する/,
+  );
+  const question = inbox.find(
+    (node) => node.tag === "h3" && node.visibleText.startsWith("どちらを"),
+  )!;
+  assert.equal(
+    question.querySelector("bdi")?.textContent,
+    "どちらを\\u202e先にしますか？",
+  );
+  assert.equal(question.querySelector(".sr-only")?.textContent, "AI の記述 ");
+  const pills = inbox.querySelector(".pills")!;
+  assert.ok(pills.visibleText.includes("B. \\u2066先に実装する"));
+  for (const control of ["\u202e", "\u2066"])
+    assert.ok(!inbox.textContent.includes(control));
+  assert.doesNotMatch(inbox.visibleText, /以前の確認では/);
+  openWorkFold(inbox, `points:${plannerId}`);
+  assert.match(inbox.visibleText, /互換性を維持できます/);
+  click(`detail:${executorId}`, inbox);
+  assert.match(
+    elements.get("decisions")!.querySelector(".decision-evidence")!.visibleText,
+    /以前の確認では差がありました/,
+  );
+
+  findAction(`answer:${plannerId}:option:0`, inbox)!.dispatchEvent(
+    new Event("change"),
+  );
+  findAction(`answer:${executorId}:option:1`, inbox)!.dispatchEvent(
+    new Event("change"),
+  );
+  assert.deepEqual(calls, []);
+  click(`answer:${plannerId}:send`, inbox);
+  await settle();
+  click(`answer:${executorId}:send`, inbox);
+  await settle();
+  assert.deepEqual(calls, [
+    [
+      "goal.editNote",
+      {
+        id: goal.id,
+        version: 3,
+        edit: { text: "A: 既存仕様", change: "specification" },
+        answeredAsk: {
+          invocationId: ask.invocationId,
+          holdEventId: ask.holdEventId,
+          noteVersion: 2,
+        },
+      },
+    ],
+    [
+      "task.answerQuestion",
+      {
+        id: task.id,
+        revision: 42,
+        questionId: "q-executor",
+        text: "B. \\u2066先に実装する",
+      },
+    ],
+  ]);
+  assert.match(
+    inbox.visibleText,
+    /回答済み.*A: 既存仕様.*判断を Goal のメモに記録/,
+  );
+  assert.match(
+    inbox.visibleText,
+    /回答済み.*B\. \\u2066先に実装する.*Executor の再開/,
+  );
+});
+
+test("decision queue merges a Task with the current revision and review digest", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const preview = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const original = preview["task.get"]({ id: "task-G1-8" });
+  const { id, goalId, goalRef, ref } = original;
+  const revision = 42;
+  const at = "2026-12-10T00:00:00Z";
+  const task: TaskDetail = {
+    ...original,
+    workflow: {
+      ...original.workflow!,
+      revision,
+      stage: "merge-queue",
+      holdReason: null,
+      merge: {
+        authorized: false,
+        defaultMethod: "merge",
+        actions: { squash: true, merge: true },
+        reviewDigest: first,
+        humanReviewPaths: ["docs/decision.md"],
+        protectedPaths: ["AGENTS.md"],
+      },
+    },
+  };
+  const item = {
+    id: `task-v2-merge:${id}:${revision}`,
+    kind: "task-v2-merge",
+    state: "open",
+    weight: "action",
+    at,
+    title: "Task のマージ待ち",
+    next: "マージを承認してください。",
+    subject: { taskId: id, taskRef: ref, goalId, goalRef },
+    prNumber: 17,
+    prUrl: "https://github.com/example/project/pull/17",
+    taskMerge: { revision, actions: { squash: true, merge: true } },
+  } satisfies PanelInboxItem;
+  const calls: Methods["task.merge"]["params"][] = [];
+  const unexpected: (keyof Methods)[] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return [item] as Methods[M]["result"];
+    if (method === "task.get") return task as Methods[M]["result"];
+    if (method === "task.merge") {
+      calls.push(params as Methods["task.merge"]["params"]);
+      return { queued: true, revision: revision + 1 } as Methods[M]["result"];
+    }
+    if (method === "task.review" || method === "concierge.draft")
+      unexpected.push(method);
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  assert.match(
+    inbox.visibleText,
+    /マージの承認.*docs\/decision\.md.*AGENTS\.md/,
+  );
+  openWorkFold(inbox, `points:${item.id}`);
+  assert.match(inbox.visibleText, /CI.*レビュー.*マージ待ち/);
+  click(`detail:${item.id}`, inbox);
+  const detail = elements
+    .get("decisions")!
+    .querySelector(".decision-evidence")!;
+  const diff = detail.find(
+    ({ tag, textContent }) =>
+      tag === "a" && textContent === "GitHub で差分を開く",
+  );
+  assert.equal(diff?.getAttribute("href"), `${item.prUrl}/files`);
+  assert.equal(
+    findAction(`approve:${item.id}`, inbox)?.textContent,
+    "マージする",
+  );
+  const destination = `destination:${item.id}`;
+  click(`reject:${item.id}`, inbox);
+  findAction(`${destination}:option:2`, inbox)!.dispatchEvent(
+    new Event("change"),
+  );
+  click(`${destination}:send`, inbox);
+  await settle();
+  await host.refresh();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(unexpected, []);
+  assert.match(inbox.visibleText, /止めておく.*引き続き判断待ち/);
+  assert.doesNotMatch(inbox.visibleText, /回答済み/);
+  assert.match(inbox.visibleText, /あなたが答える（1 件）/);
+  assert.equal(elements.get("badge-decisions")!.textContent, "●1");
+  click(`approve:${item.id}`, inbox);
+  await settle();
+  assert.deepEqual(calls, [
+    { id, revision, method: "merge", reviewDigest: first },
+  ]);
+  assert.match(inbox.visibleText, /回答済み.*マージの処理に進みます/);
 });

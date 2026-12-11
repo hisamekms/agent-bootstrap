@@ -1,0 +1,286 @@
+import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
+import { action, group, textElement } from "./dom.ts";
+import type { PanelInboxItem } from "./protocol.ts";
+
+export function decisionEvidence(root: HTMLElement) {
+  const body = group("div", "decision-evidence-body stack");
+  const title = textElement("h3", "", "title");
+  title.id = "decision-evidence-title";
+  const closeButton = action("×", "close-decision-evidence", () => close());
+  closeButton.setAttribute("aria-label", "根拠を閉じる");
+  const panel = group(
+    "aside",
+    "decision-evidence",
+    group("div", "rowline decision-evidence-header", title, closeButton),
+    body,
+  );
+  panel.id = "decision-evidence";
+  panel.hidden = true;
+  panel.setAttribute("aria-labelledby", title.id);
+  root.append(panel);
+  let source: HTMLButtonElement | undefined;
+
+  function close(focus = true) {
+    if (!source) return;
+    const trigger = source;
+    source = undefined;
+    trigger.setAttribute("aria-expanded", "false");
+    panel.hidden = true;
+    body.replaceChildren();
+    if (focus && trigger.isConnected) trigger.focus({ preventScroll: true });
+  }
+
+  root.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !source || event.defaultPrevented) return;
+    event.stopPropagation();
+    close();
+  });
+
+  return {
+    close,
+    reconcile(inbox: HTMLElement) {
+      if (source && !inbox.contains(source)) close(false);
+    },
+    toggle(
+      trigger: HTMLButtonElement,
+      heading: Node[],
+      content: HTMLElement,
+      answers: HTMLElement,
+    ) {
+      const wasOpen = source === trigger;
+      close(false);
+      if (wasOpen) return;
+      source = trigger;
+      trigger.setAttribute("aria-expanded", "true");
+      title.replaceChildren(...heading);
+      body.replaceChildren(content);
+      panel.hidden = false;
+      body.scrollTop = 0;
+      // The sheet takes its own grid row on narrow containers. Scroll the
+      // resized queue so the selected question and its controls stay reachable.
+      closeButton.focus({ preventScroll: true });
+      answers.scrollIntoView?.({ block: "start" });
+    },
+  };
+}
+
+export type DecisionOption = {
+  text: string;
+  result?: string;
+  recommended?: boolean;
+};
+
+export function decisionChoices(
+  key: string,
+  label: string,
+  options: DecisionOption[],
+  submitLabel: string,
+  submit: (text: string, index: number) => Promise<void>,
+  pills = false,
+) {
+  const field = textElement("input", "", "decision-other");
+  field.type = "text";
+  field.maxLength = 2000;
+  field.placeholder = "1 行で入力";
+  field.setAttribute("aria-label", "その他の内容");
+  field.dataset.focusKey = `${key}:other`;
+  const status = textElement("p", "", "status-error decision-event");
+  status.setAttribute("role", "status");
+  let selected = options.length ? -1 : 0;
+  let sending = false;
+  const radios = [...options, { text: "その他" }].map((option, index) => {
+    const radio = textElement("input", "", "check");
+    radio.type = "radio";
+    radio.name = key;
+    radio.dataset.focusKey = `${key}:option:${index}`;
+    radio.addEventListener("change", () => {
+      if (sending) return;
+      selected = index;
+      update();
+      if (index === options.length) field.focus();
+    });
+    return {
+      radio,
+      row: group(
+        "label",
+        "decision-option",
+        radio,
+        textElement(
+          "span",
+          `${option.recommended ? "✦ " : ""}${option.text}`,
+          option.recommended ? "muted" : "",
+        ),
+        ...(option.result ? [textElement("span", option.result, "meta")] : []),
+      ),
+    };
+  });
+  const send = action(
+    submitLabel,
+    `${key}:send`,
+    () => {
+      if (send.disabled) return;
+      sending = true;
+      status.textContent = "";
+      update();
+      void submit(options[selected]?.text ?? field.value.trim(), selected)
+        .catch((error: unknown) => {
+          status.textContent =
+            error instanceof Error
+              ? error.message
+              : "回答を保存できませんでした。";
+        })
+        .finally(() => {
+          sending = false;
+          update();
+        });
+    },
+    "btn primary",
+  );
+  function update() {
+    field.hidden = selected !== options.length;
+    field.disabled = sending;
+    for (const [index, { radio }] of radios.entries()) {
+      radio.checked = index === selected;
+      radio.disabled = sending;
+    }
+    send.disabled =
+      sending || selected < 0 || (!field.hidden && !field.value.trim());
+  }
+  field.addEventListener("input", update);
+  const choices = group(
+    "div",
+    pills ? "decision-options pills" : "decision-options",
+    ...radios.map(({ row }) => row),
+  );
+  choices.setAttribute("role", "radiogroup");
+  choices.setAttribute("aria-label", label);
+  update();
+  return group("div", "stack", choices, field, send, status);
+}
+
+export function decisionKind(item: PanelInboxItem) {
+  const proposal = "answer" in item ? item.answer.kind : undefined;
+  if (proposal === "task") return "範囲の追加";
+  if (proposal === "integration") return "マージの承認";
+  if (proposal === "host-check") return "ホスト検査";
+  switch (item.kind) {
+    case "task-registration":
+      return "範囲の追加";
+    case "integration":
+    case "pr-merge":
+    case "task-v2-review":
+    case "task-v2-merge":
+      return "マージの承認";
+    case "host-check":
+      return "ホスト検査";
+    case "goal-registration":
+      return "Goal の登録";
+    case "secret-test-required":
+      return "シークレットの動作確認";
+    case "goal-dependency-cancelled":
+      return "Goal の依存関係";
+    default:
+      return "人の判断";
+  }
+}
+
+export type DecisionQuestion =
+  | string
+  | {
+      model: string;
+      before: string;
+      after: string;
+    };
+
+export function modelQuestion(model: string, before = "", after = "") {
+  return { model: escapeTerminalControls(model), before, after };
+}
+
+export function decisionQuestionText(question: DecisionQuestion) {
+  return typeof question === "string"
+    ? question
+    : `${question.before}${question.model}${question.after}`;
+}
+
+export function decisionQuestion(
+  item: PanelInboxItem,
+  kind: string,
+): DecisionQuestion {
+  const subject =
+    ("answer" in item ? item.answer.title : null) ?? item.modelText;
+  switch (kind) {
+    case "範囲の追加":
+      return subject
+        ? modelQuestion(subject, "「", "」を作業範囲に追加しますか？")
+        : "作業範囲を追加しますか？";
+    case "マージの承認":
+      return subject
+        ? modelQuestion(subject, "「", "」の変更を承認しますか？")
+        : "変更を承認しますか？";
+    case "ホスト検査":
+      return subject
+        ? modelQuestion(subject, "「", "」のホスト検査を実行しますか？")
+        : "ホスト検査を実行しますか？";
+    case "Goal の登録":
+      return subject
+        ? modelQuestion(subject, "「", "」を Goal に登録しますか？")
+        : "Goal を登録しますか？";
+    default:
+      return subject ? modelQuestion(subject) : item.title;
+  }
+}
+
+export function decisionScope(paths: readonly string[]) {
+  type Tree = Map<string, { leaf: boolean; children: Tree }>;
+  const tree: Tree = new Map();
+  for (const path of paths) {
+    const segments = path.split("/").filter(Boolean);
+    const directories = segments.slice(0, 8);
+    if (segments.length > 8) directories.push(segments.slice(8).join("/"));
+    let level = tree;
+    for (const [index, segment] of directories.entries()) {
+      const entry = level.get(segment) ?? {
+        leaf: false,
+        children: new Map(),
+      };
+      if (index === directories.length - 1 && !path.endsWith("/"))
+        entry.leaf = true;
+      level.set(segment, entry);
+      level = entry.children;
+    }
+  }
+  function list(level: Tree): HTMLElement {
+    return group(
+      "ul",
+      "decision-scope",
+      ...Array.from(level, ([segment, { leaf, children }]) =>
+        group(
+          "li",
+          "",
+          textElement("code", leaf ? segment : `${segment}/`),
+          ...(children.size ? [list(children)] : []),
+        ),
+      ),
+    );
+  }
+  return list(tree);
+}
+
+export function decisionPoints(item: PanelInboxItem, ...points: Node[]) {
+  const summary = textElement("summary", "決め手");
+  summary.dataset.focusKey = `points:${item.id}`;
+  return group(
+    "details",
+    "decision-points",
+    summary,
+    group("div", "stack", ...points),
+  );
+}
+
+export function legacyDecisionOptions(text: string) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^(?:[A-Z]|\d+)[.．、)]\s*\S/.test(line))
+    .map((text) => ({ text: escapeTerminalControls(text) }));
+}
