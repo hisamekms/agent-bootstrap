@@ -34,7 +34,7 @@ export function workplaceIcon(size: 180 | 512): Uint8Array {
           ((column >= 0.23 && column < 0.34) ||
             (column >= 0.445 && column < 0.555 && row >= 0.4) ||
             (column >= 0.66 && column < 0.77)));
-      pixels.writeUIntBE(mark ? 0x7cb0fc : 0x0e1116, y * stride + 1 + x * 3, 3);
+      pixels.writeUIntBE(mark ? 0x90b7ea : 0x101317, y * stride + 1 + x * 3, 3);
     }
   }
   return Buffer.concat([

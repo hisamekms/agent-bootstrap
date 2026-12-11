@@ -52,7 +52,7 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     html,
     /<meta name="apple-mobile-web-app-title" content="Workplace" \/>/,
   );
-  assert.match(html, /<meta name="theme-color" content="#0e1116" \/>/);
+  assert.match(html, /<meta name="theme-color" content="#101317" \/>/);
   assert.match(html, /id="pairing"[^>]*hidden/);
   assert.match(html, /id="settings-notifications"[^>]*>通知/);
   assert.match(html, /id="notification-settings"[^>]*hidden/);
@@ -270,11 +270,10 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
     ".pairing-code { font: 600 24px/1.4 var(--mono) }",
     "#pairing input { font: 400 16px/1.4 var(--font) }",
     ".rail-pip { line-height: 16px }",
-    '.seg button[aria-pressed="true"] { box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.15) }',
-    "#conversation-content { background: #101419 }",
-    "#terminal-notice:not(:empty) { border-bottom: 1px solid #2a323c }",
-    "#terminal-notice:not(:empty) { background: #1b222b }",
-    "#terminal-notice:not(:empty) { color: #aab4c0 }",
+    "#conversation-content { background: #101317 }",
+    "#terminal-notice:not(:empty) { border-bottom: 1px solid #2c3136 }",
+    "#terminal-notice:not(:empty) { background: #1d2126 }",
+    "#terminal-notice:not(:empty) { color: #a5abb4 }",
   ]);
   for (const { selector, declarations } of rules) {
     for (const [property, value] of declarations) {
@@ -321,8 +320,8 @@ test("the Home Screen manifest, icons, and service worker are self-contained", a
     start_url: "/",
     scope: "/",
     display: "standalone",
-    background_color: "#0e1116",
-    theme_color: "#0e1116",
+    background_color: "#101317",
+    theme_color: "#101317",
     icons: sizes.map((size) => ({
       src: `/icon-${size}.png`,
       sizes: `${size}x${size}`,
