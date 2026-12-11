@@ -2370,6 +2370,7 @@ function hostDocument(t: TestContext) {
     "decision-history-open",
     "decision-history-back",
     "decision-history",
+    "decision-candidates",
   ]);
 }
 
@@ -2952,6 +2953,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
     async request<M extends keyof Methods>(method: M) {
       const result = {
         "inbox.list": rows,
+        "decision.humanHistory": { previous: [], candidates: [] },
         "goal.list": [goal],
         "activity.get": {
           running: [],
@@ -12107,10 +12109,26 @@ for (const actor of ["Planner", "Executor"] as const) {
       params: Methods[M]["params"],
     ) => {
       if (method === "inbox.list") return [entry] as Methods[M]["result"];
+      if (method === "decision.humanHistory")
+        return {
+          previous: [
+            {
+              type: "spec-choice",
+              answer: { kind: "choice", label: "B" },
+              count: 4,
+            },
+            { type: "scope-add", answer: { kind: "Y" }, count: 2 },
+          ],
+          candidates: [],
+        } as Methods[M]["result"];
       if (method === "problem.list")
         return (planner ? [problem] : []) as Methods[M]["result"];
       if (method === "task.get") return task as Methods[M]["result"];
-      if (method === "goal.editNote" || method === "task.answerQuestion") {
+      if (
+        method === "goal.editNote" ||
+        method === "task.answerQuestion" ||
+        method === "decision.declineScope"
+      ) {
         calls.push([method, params]);
         return {} as Methods[M]["result"];
       }
@@ -12121,6 +12139,10 @@ for (const actor of ["Planner", "Executor"] as const) {
     await settle();
 
     const yes = findAction(`approve:${id}`, inbox)!;
+    assert.equal(
+      inbox.querySelector(".decision-previous")?.visibleText,
+      "前回：Y ×2",
+    );
     const chips = inbox.querySelectorAll(".scope-path-choice");
     assert.equal(yes.textContent, "3 件足す");
     assert.equal(yes.disabled, false);
@@ -12143,6 +12165,22 @@ for (const actor of ["Planner", "Executor"] as const) {
     const destination = findAction(`destination:${id}:option:0`, inbox)!;
     assert.match(destination.parent!.visibleText, /やり直す/);
     assert.match(destination.parent!.parent!.visibleText, /分ける.*止めておく/);
+    findAction(`destination:${id}:option:2`, inbox)!.dispatchEvent(
+      new Event("change"),
+    );
+    click(`destination:${id}:send`, inbox);
+    await settle();
+    assert.deepEqual(calls.splice(0), [
+      [
+        "decision.declineScope",
+        {
+          destination: "止めておく",
+          target: planner
+            ? { kind: "goal", id: goal.id, ...answeredAsk }
+            : { kind: "task", id: task.id, revision, questionId },
+        },
+      ],
+    ]);
     click(`reject:${id}`, inbox);
 
     chips[2]!.click();
@@ -12182,6 +12220,58 @@ for (const actor of ["Planner", "Executor"] as const) {
     ]);
   });
 }
+
+test("decision queue lets the operator adopt or reject durable rule candidates", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const scopeId = "a".repeat(64);
+  const choiceId = "b".repeat(64);
+  let candidates: Methods["decision.humanHistory"]["result"]["candidates"] = [
+    {
+      id: scopeId,
+      type: "scope-add",
+      answer: { kind: "N", destination: "分ける" },
+      count: 3,
+    },
+    {
+      id: choiceId,
+      type: "spec-choice",
+      answer: { kind: "choice", label: "A" },
+      count: 3,
+    },
+  ];
+  const calls: Methods["decision.reviewCandidate"]["params"][] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "decision.humanHistory")
+      return { previous: [], candidates } as Methods[M]["result"];
+    if (method === "decision.reviewCandidate") {
+      const review = params as Methods["decision.reviewCandidate"]["params"];
+      calls.push(review);
+      candidates = candidates.filter(({ id }) => id !== review.id);
+      return {} as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  const panel = elements.get("decision-candidates")!;
+  assert.match(panel.visibleText, /ルール候補.*N · 分ける ×3.*A ×3/);
+  click(`candidate-adopt:${scopeId}`, panel);
+  await settle();
+  assert.doesNotMatch(panel.visibleText, /分ける/);
+  click(`candidate-reject:${choiceId}`, panel);
+  await settle();
+  assert.equal(panel.hidden, true);
+  assert.deepEqual(calls, [
+    { id: scopeId, decision: "adopt" },
+    { id: choiceId, decision: "reject" },
+  ]);
+});
 
 test("decision queue merges a Task with the current revision and review digest", async (t) => {
   const { elements, inbox, click, findAction } = hostDocument(t);

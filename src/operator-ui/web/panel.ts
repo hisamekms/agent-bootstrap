@@ -8,6 +8,12 @@ import {
 } from "../../local-orchestrator/display-text.ts";
 import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
+import type {
+  DecisionSnapshot,
+  DecisionStreak,
+  DecisionType,
+  ScopeDecisionTarget,
+} from "../../local-orchestrator/decision-history.ts";
 import {
   proposalWithheldFields,
   type ProposalScreenedField,
@@ -22,6 +28,7 @@ import {
   textElement,
 } from "./dom.ts";
 import {
+  decisionCandidateCard,
   decisionChoices,
   decisionEvidence,
   decisionKind,
@@ -29,6 +36,8 @@ import {
   decisionQuestion,
   decisionQuestionText,
   decisionScope,
+  humanDecisionDetail,
+  humanDecisionLabel,
   legacyDecisionOptions,
   modelQuestion,
   scopePathChoices,
@@ -1366,6 +1375,7 @@ export function createInboxPanel(
     }
   >();
   let order: string[] = [];
+  let humanHistory = new Map<string, DecisionStreak>();
   const chosen = new Map<string, string>();
   const cards = new Map<
     string,
@@ -1902,14 +1912,22 @@ export function createInboxPanel(
     content: HTMLElement,
     answers: HTMLElement,
     load?: () => void,
+    decisionType?: DecisionType,
   ) {
     const button = action(
       label,
       `detail:${item.id}`,
       () => {
         load?.();
-        const previous = previousDecision(kind);
+        const previous = decisionType ? undefined : previousDecision(kind);
+        const typedPrevious = decisionType && humanHistory.get(decisionType);
         const full = group("div", "stack", content);
+        if (typedPrevious)
+          full.append(
+            facts([
+              ["同じ型の前回の回答", humanDecisionDetail(typedPrevious.answer)],
+            ]),
+          );
         if (previous)
           full.append(
             facts([
@@ -1955,7 +1973,22 @@ export function createInboxPanel(
     );
   }
 
-  function previousDecisionChip(kind: string) {
+  function updateHumanDecisionChip(node: HTMLElement) {
+    const previous = humanHistory.get(node.dataset.decisionType ?? "");
+    node.hidden = !previous;
+    node.textContent = previous
+      ? `前回：${humanDecisionLabel(previous.answer)} ×${previous.count}`
+      : "";
+    node.title = previous ? humanDecisionDetail(previous.answer) : "";
+  }
+
+  function previousDecisionChip(kind: string, decisionType?: DecisionType) {
+    if (decisionType) {
+      const node = textElement("span", "", "chip neutral decision-previous");
+      node.dataset.decisionType = decisionType;
+      updateHumanDecisionChip(node);
+      return node;
+    }
     const previous = previousDecision(kind);
     const node = textElement(
       "span",
@@ -2023,6 +2056,8 @@ export function createInboxPanel(
   ) {
     const { goalId, goalRef, taskId } = item.subject;
     let kind = ask ? "仕様の選択" : decisionKind(item);
+    let decisionType =
+      ask && "text" in ask ? ask.structured?.card?.type : undefined;
     let question =
       ask && "text" in ask
         ? modelQuestion(
@@ -2061,11 +2096,13 @@ export function createInboxPanel(
         kind === "マージの承認" ? "差分" : "根拠",
         full,
         row,
+        undefined,
+        decisionType,
       );
       heading.replaceChildren(
         decisionHeading(item, kind),
         decisionTitle(question),
-        previousDecisionChip(kind),
+        previousDecisionChip(kind, decisionType),
       );
       footer.replaceChildren(decisionFooter(item, question, open));
       evidence?.reconcile(inbox);
@@ -2166,6 +2203,7 @@ export function createInboxPanel(
       humanReviewPaths: readonly string[],
       points: readonly string[],
       submit: (text: string) => Promise<void>,
+      target: ScopeDecisionTarget,
     ) {
       kind = "範囲の追加";
       question = modelQuestion(cardQuestion);
@@ -2186,7 +2224,14 @@ export function createInboxPanel(
         scope,
         "追加しない…",
         () => submit(scope.answer()),
-        keepWaiting,
+        async (destination) => {
+          await channel.request("decision.declineScope", {
+            target,
+            destination,
+          });
+          await keepWaiting(destination);
+          refresh();
+        },
       );
     }
 
@@ -2264,6 +2309,7 @@ export function createInboxPanel(
         const submit = async (
           text: string,
           change: "specification" | "scope",
+          selectedLabel?: string | null,
         ) => {
           if (change === "scope" && text.length > 8192)
             throw new Error("scope-answer-too-large");
@@ -2288,6 +2334,7 @@ export function createInboxPanel(
             ...(structured && {
               answeredAsk: { invocationId, holdEventId, noteVersion },
             }),
+            ...(selectedLabel !== undefined && { selectedLabel }),
           });
           accepted(text, "判断を Goal のメモに記録しました。");
         };
@@ -2298,13 +2345,25 @@ export function createInboxPanel(
             ask.humanReviewPaths ?? [],
             card.points,
             (text) => submit(text, "scope"),
+            {
+              kind: "goal",
+              id: goalId,
+              invocationId,
+              holdEventId,
+              noteVersion,
+            },
           );
           return row;
+        }
+        if (card) {
+          question = modelQuestion(card.question);
+          updateHeading();
         }
         const suggested = structured?.recommended;
         if (suggested)
           heading.append(chip(`✦ おすすめ · ${suggested.label}`, "neutral"));
         const points = [
+          ...(card?.points.map((point) => textElement("p", point)) ?? []),
           ...(suggested ? [textElement("p", suggested.reason, "muted")] : []),
           ...(ask.criteria?.map(({ id, text }) =>
             textElement("p", `${id} · ${text}`),
@@ -2315,7 +2374,9 @@ export function createInboxPanel(
           structured?.options.map(({ label, text }) => ({
             text: `${label}: ${text}`,
             recommended: label === suggested?.label,
-            result: label,
+            result:
+              card?.options.find((option) => option.label === label)?.outcome ??
+              label,
           })) ?? legacyDecisionOptions(ask.text);
         l0.append(
           decisionChoices(
@@ -2323,7 +2384,12 @@ export function createInboxPanel(
             "仕様の答え",
             options,
             "この答えで送る",
-            (text) => submit(text, "specification"),
+            (text, index) =>
+              submit(
+                text,
+                "specification",
+                card ? (structured?.options[index]?.label ?? null) : undefined,
+              ),
           ),
         );
       }
@@ -2480,11 +2546,19 @@ export function createInboxPanel(
           pending.canAnswer
         ) {
           kind = "Executor の質問";
-          question = pending.text
-            ? modelQuestion(
-                firstQuestionLine(pending.text, "Executor にどう答えますか？"),
-              )
-            : "Executor にどう答えますか？";
+          const card = pending.card;
+          decisionType = card?.type;
+          if (card?.type === "spec-choice") kind = "仕様の選択";
+          question = card
+            ? modelQuestion(card.question)
+            : pending.text
+              ? modelQuestion(
+                  firstQuestionLine(
+                    pending.text,
+                    "Executor にどう答えますか？",
+                  ),
+                )
+              : "Executor にどう答えますか？";
           updateHeading();
           full.replaceChildren(
             textElement(
@@ -2520,16 +2594,19 @@ export function createInboxPanel(
                 ]
               : []),
           );
-          const submit = async (text: string) => {
+          const submit = async (
+            text: string,
+            selectedLabel?: string | null,
+          ) => {
             await channel.request("task.answerQuestion", {
               id: task.id,
               revision,
               questionId: pending.id,
               text,
+              ...(selectedLabel !== undefined && { selectedLabel }),
             });
             accepted(text, "Executor の再開に進みます。");
           };
-          const card = pending.card;
           if (card?.type === "scope-add" && card.paths) {
             scopeDecision(
               card.question,
@@ -2539,18 +2616,36 @@ export function createInboxPanel(
                 : [],
               card.points,
               submit,
+              { kind: "task", id: task.id, revision, questionId: pending.id },
             );
             return;
           }
-          if (pending.reason)
-            l1.append(decisionPoints(item, textElement("p", pending.reason)));
+          const points =
+            card?.points ?? (pending.reason ? [pending.reason] : []);
+          if (points.length)
+            l1.append(
+              decisionPoints(
+                item,
+                ...points.map((point) => textElement("p", point)),
+              ),
+            );
           l0.replaceChildren(
             decisionChoices(
               `answer:${item.id}`,
               "Executor への回答",
-              legacyDecisionOptions(pending.text ?? ""),
+              card?.options.map(({ label, outcome }) => ({
+                text: label,
+                result: outcome,
+                recommended: label === card.recommended,
+              })) ?? legacyDecisionOptions(pending.text ?? ""),
               "この答えで再開",
-              submit,
+              (text, index) => {
+                const option = card?.options[index];
+                return submit(
+                  option ? `${text}: ${option.outcome}` : text,
+                  card ? (option?.label ?? null) : undefined,
+                );
+              },
               true,
             ),
           );
@@ -3576,6 +3671,13 @@ export function createInboxPanel(
   return {
     card,
     openedSections,
+    setHumanHistory(previous: DecisionStreak[]) {
+      humanHistory = new Map(previous.map((entry) => [entry.type, entry]));
+      for (const node of inbox.querySelectorAll<HTMLElement>(
+        "[data-decision-type]",
+      ))
+        updateHumanDecisionChip(node);
+    },
     setQueueVisible(visible: boolean) {
       queueVisible = visible;
       if (!visible) {
@@ -13391,6 +13493,7 @@ export function createHostPanel(
     channel && conciergeActionsPanel(channel, formatTimestamp);
   let previousWorkplace = "";
   let previousHistory = "";
+  let previousCandidates = "";
   let pendingFocus: string | undefined;
   let focusGoalSwitcher = false;
   let updateHostCheck: (() => void) | undefined;
@@ -15159,6 +15262,7 @@ export function createHostPanel(
           activityResult,
           environmentResult,
           projectStatus,
+          humanHistory,
         ] = await Promise.allSettled([
           refreshBadges || loadWork || loadActivityCards
             ? channel.request("inbox.list", {})
@@ -15186,6 +15290,9 @@ export function createHostPanel(
           channel.request("activity.get", {}),
           channel.request("environment.status", {}),
           section === "connection" ? channel.request("status", {}) : undefined,
+          decisionTab
+            ? channel.request("decision.humanHistory", {})
+            : undefined,
           section === "delegation" ? outputLanguage?.load() : undefined,
           section === "delegation" ? conciergeActions?.load() : undefined,
         ] as const);
@@ -15221,6 +15328,53 @@ export function createHostPanel(
         }
         if (environmentResult.status === "fulfilled")
           environment = environmentResult.value;
+        if (decisionTab) {
+          const snapshot: DecisionSnapshot | undefined =
+            humanHistory.status === "fulfilled"
+              ? humanHistory.value
+              : undefined;
+          inbox?.setHumanHistory(snapshot?.previous ?? []);
+          const candidates = snapshot?.candidates ?? [];
+          const signature = JSON.stringify(candidates);
+          if (signature !== previousCandidates) {
+            previousCandidates = signature;
+            const panel = element("decision-candidates");
+            panel.hidden = candidates.length === 0;
+            restoreFocus(
+              panel,
+              () =>
+                panel.replaceChildren(
+                  ...(candidates.length
+                    ? [
+                        sectionTitle("ルール候補"),
+                        textElement(
+                          "p",
+                          "採用・却下の結果を記録します。回答は引き続き人が行います。",
+                          "meta",
+                        ),
+                        group(
+                          "ul",
+                          "stack",
+                          ...candidates.map((candidate) =>
+                            decisionCandidateCard(
+                              candidate,
+                              async (id, decision) => {
+                                await channel.request(
+                                  "decision.reviewCandidate",
+                                  { id, decision },
+                                );
+                                void refresh();
+                              },
+                            ),
+                          ),
+                        ),
+                      ]
+                    : []),
+                ),
+              element("decision-history-open"),
+            );
+          }
+        }
         const pending = workplaceDecisions(items);
         for (const [id, track] of tracks) {
           const { ref } = track;
@@ -15293,6 +15447,7 @@ export function createHostPanel(
           policy,
           projectInstructionsResult,
           history,
+          humanHistory,
           activityResult,
         ];
         if (

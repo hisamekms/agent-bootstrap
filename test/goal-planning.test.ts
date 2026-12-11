@@ -811,6 +811,154 @@ const structuredPlannerAsk = {
   },
 };
 
+test("repeated human scope answers create a reviewable candidate at three", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  const settings = store.policySettings();
+  const askDecision = async (ask: unknown = structuredPlannerAsk) => {
+    await turn(store, async (input) =>
+      answer(input, {
+        kind: "propose-decision",
+        text: "Confirm the scope for the fixtures.",
+        ask,
+      }),
+    );
+    const pending = store.v2GoalPlannerAsk(id);
+    assert.ok(pending?.status === "available");
+    const { invocationId, holdEventId, noteVersion } = pending;
+    return { invocationId, holdEventId, noteVersion };
+  };
+  const accept = async (
+    answeredAsk: Awaited<ReturnType<typeof askDecision>>,
+  ) => {
+    assert.deepEqual(
+      await dispatchPolicy(store, "goal.editNote", {
+        id,
+        version: store.getGoalNote(id)!.version,
+        answeredAsk,
+        edit: { change: "scope", text: "追加するパス\ntest/fixtures/" },
+      }),
+      { result: { ok: true } },
+    );
+  };
+  const chooseSpecification = async () => {
+    const answeredAsk = await askDecision({
+      ...structuredPlannerAsk,
+      card: { ...structuredPlannerAsk.card, type: "spec-choice", paths: null },
+    });
+    assert.deepEqual(
+      await dispatchPolicy(store, "goal.editNote", {
+        id,
+        version: store.getGoalNote(id)!.version,
+        answeredAsk,
+        selectedLabel: "A",
+        edit: {
+          change: "specification",
+          text: "A: Document the offline fixture.",
+        },
+      }),
+      { result: { ok: true } },
+    );
+  };
+  const previous = (answer: object, count: number) => {
+    assert.deepEqual(
+      store
+        .humanDecisionSnapshot()
+        .previous.find(({ type }) => type === "scope-add"),
+      { type: "scope-add", answer, count },
+    );
+  };
+  await accept(await askDecision());
+  await chooseSpecification();
+  await accept(await askDecision());
+  previous({ kind: "Y" }, 2);
+  assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+
+  const third = await askDecision();
+  const target = { kind: "goal", id, ...third };
+  const decline = (destination: string) =>
+    dispatchPolicy(store, "decision.declineScope", { target, destination });
+  assert.deepEqual(await decline("分ける"), { result: {} });
+  assert.deepEqual(await decline("分ける"), { result: {} });
+  previous({ kind: "N", destination: "分ける" }, 1);
+  assert.deepEqual(await decline("止めておく"), { result: {} });
+  previous({ kind: "N", destination: "止めておく" }, 1);
+  assert.equal(store.v2GoalPlannerAsk(id)?.status, "available");
+
+  await accept(third);
+  previous({ kind: "Y" }, 1);
+  await accept(await askDecision());
+  previous({ kind: "Y" }, 2);
+  assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+  await accept(await askDecision());
+  previous({ kind: "Y" }, 3);
+
+  using reopened = openTestStore(f.filename);
+  const [candidate] = reopened.store.humanDecisionSnapshot().candidates;
+  assert.ok(candidate);
+  assert.partialDeepStrictEqual(candidate, {
+    type: "scope-add",
+    answer: { kind: "Y" },
+    count: 3,
+  });
+  const [gray] = reopened.store.listEvents({
+    subjectId: candidate.id,
+    limit: 5,
+  });
+  assert.partialDeepStrictEqual(gray, {
+    kind: "policy.gray-allowed",
+    data: { category: "human-decision-repeat" },
+  });
+  assert.deepEqual(
+    await dispatchPolicy(reopened.store, "decision.humanHistory", {}),
+    { result: reopened.store.humanDecisionSnapshot() },
+  );
+  assert.deepEqual(
+    await dispatchPolicy(reopened.store, "decision.reviewCandidate", {
+      id: candidate.id,
+      decision: "adopt",
+    }),
+    { result: {} },
+  );
+  assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+  assert.deepEqual(store.policySettings(), settings);
+  assert.deepEqual(
+    await dispatchPolicy(store, "decision.reviewCandidate", {
+      id: candidate.id,
+      decision: "reject",
+    }),
+    { error: { code: "invalid-transition" } },
+  );
+  const stillNeedsHuman = await askDecision();
+  assert.equal(store.v2GoalPlannerAsk(id)?.status, "available");
+  await accept(stillNeedsHuman);
+  previous({ kind: "Y" }, 4);
+  assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+
+  await chooseSpecification();
+  await chooseSpecification();
+  const [specification] = store.humanDecisionSnapshot().candidates;
+  assert.ok(specification);
+  assert.partialDeepStrictEqual(specification, {
+    type: "spec-choice",
+    answer: { kind: "choice", label: "A" },
+    count: 3,
+  });
+  assert.deepEqual(
+    await dispatchPolicy(store, "decision.reviewCandidate", {
+      id: specification.id,
+      decision: "reject",
+    }),
+    { result: {} },
+  );
+  assert.equal(
+    store.listEvents({ subjectId: specification.id, limit: 1 })[0]?.kind,
+    "decision.candidate-reviewed",
+  );
+  assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+});
+
 test("structured and legacy asks surface together and screening withholds the whole structured ask", async () => {
   using f = fixture();
   const { store, root } = f;
