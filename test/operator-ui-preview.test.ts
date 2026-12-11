@@ -39,8 +39,8 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   const pending = pendingDecisions(methods["inbox.list"]({}));
   const approvals: PanelAnswer[] = [];
   const withheldId = "proposal-withheld";
-  for (const row of pending.filter(({ kind }) => kind !== "pr-merge")) {
-    assert.ok("answer" in row);
+  for (const row of pending) {
+    if (!("answer" in row)) continue;
     const { id, digest, takeover } = row.answer;
     const evidence = methods["proposal.get"]({ id });
     assert.ok(isProposal(evidence), id);
@@ -99,7 +99,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     pending.filter((row) => "answer" in row && row.answer.takeover).length,
     2,
   );
-  assert.equal(pending.length, 16);
+  assert.equal(pending.length, 20);
   assert.equal(pending.filter(({ kind }) => kind === "pr-merge").length, 4);
   assert.equal(
     methods["inbox.list"]({}).filter(({ kind }) => kind === "pr-auto-merge")
@@ -132,12 +132,13 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     const count = pending.filter(
       (row) =>
         row.subject.goalId === id &&
-        "answer" in row &&
-        (row.answer.approve || row.answer.reject),
+        (row.kind === "goal-v2-held" ||
+          ("answer" in row && (row.answer.approve || row.answer.reject))),
     ).length;
     assert.equal(
       turn.owner === "human",
       count > 0 ||
+        turn.reason.kind === "task-held" ||
         turn.reason.kind === "retry-decomposition" ||
         (turn.reason.kind === "pr-open" &&
           !publish.autoMergeEnabled &&
@@ -177,8 +178,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     slowRuns[0]?.slow,
   );
   assert.equal(detailed.slowCount, 1);
-  // Includes the five replacement and failure examples.
-  assert.equal(activity.yourTurn, 21);
+  assert.equal(activity.yourTurn, 25);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");
   assert.ok(exportable.exportPreview);
@@ -346,6 +346,76 @@ test("preview shows matching review findings until the failed task is retried", 
     ({ taskId }) => taskId === id,
   );
   assert.ok(resolved && !Object.hasOwn(resolved, "reviewFindings"));
+});
+
+test("preview exposes Planner clarification states and the Executor question", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const inbox = () => methods["inbox.list"]({});
+  const items = pendingDecisions(inbox());
+  const planner = items.filter((item) => item.kind === "goal-v2-held");
+  assert.equal(planner.length, 3);
+  assert.deepEqual(
+    planner.map((item) =>
+      "askBack" in item ? item.askBack?.state : undefined,
+    ),
+    ["idle", "asking", "finished"],
+  );
+  assert.ok(validReviewFindings("inbox.list", inbox()));
+  const problems = methods["problem.list"]({});
+  assert.ok(validReviewFindings("problem.list", problems));
+  for (const item of planner) {
+    const goal = methods["goal.get"]({ id: item.subject.goalId! });
+    const problem = problems.find(
+      (entry) => "holdInboxId" in entry && entry.holdInboxId === item.id,
+    );
+    assert.ok(problem && "plannerAsk" in problem);
+    const ask = problem.plannerAsk;
+    assert.deepEqual(goal.plannerAsk, ask);
+    assert.ok(validReviewFindings("goal.get", goal));
+    assert.ok(ask && "text" in ask && ask.structured);
+    assert.deepEqual(
+      ask.structured.options.map(({ label }) => label),
+      ["A", "B", "C"],
+    );
+    assert.equal(ask.structured.recommended?.label, "A");
+    assert.equal(ask.criteria?.[0]?.text, goal.acceptance[0]);
+  }
+  const executor = items.find((item) => item.kind === "task-v2-held");
+  assert.ok(executor && "askBack" in executor && executor.askBack);
+  const task = methods["task.get"]({ id: executor.subject.taskId! });
+  assert.ok(validReviewFindings("task.get", task));
+  assert.equal(task.workflow?.question?.id, executor.askBack.questionId);
+  assert.equal(
+    executor.id,
+    `task-v2-held:${task.id}:${task.workflow?.revision}`,
+  );
+  assert.equal(task.workflow?.question?.canAnswer, true);
+
+  const [initial] = planner;
+  assert.ok(initial && "askBack" in initial && initial.askBack);
+  assert.deepEqual(
+    methods["decision.askBack"]({
+      kind: "goal",
+      id: initial.subject.goalId!,
+      questionId: initial.askBack.questionId,
+      note: "違いを教えてください。",
+    }),
+    { queued: true },
+  );
+  assert.equal(initial.askBack.state, "asking");
+  t.mock.timers.tick(1_500);
+  const updated = inbox().find(({ id }) => id === initial.id);
+  assert.ok(
+    updated && "askBack" in updated && updated.askBack?.state === "finished",
+  );
+  assert.ok(
+    "answer" in updated.askBack &&
+      updated.askBack.answer.includes("テンプレート"),
+  );
 });
 
 async function loopbackBlocked() {

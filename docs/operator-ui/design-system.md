@@ -39,6 +39,9 @@
 | `--diff-removed-soft` | `#3d2324`                                                           | `#fdebec`                                                | 差分の削除行の背景                        |
 | `--shadow`            | `0 0 0 1px rgba(255, 255, 255, .035), 0 2px 8px rgba(0, 0, 0, .22)` | `0 0 0 1px var(--line), 0 1px 2px rgba(20, 20, 20, .04)` | カードや浮いた面の影                      |
 
+Concierge の端末と通知は Workplace のテーマに合わせる。xterm の背景、前景、カーソル、ANSI 色には適用中のテーマのトークンを渡す。
+ANSI のマゼンタには `--terminal-magenta`（dark `#c3b4d6`、light `#734f8c`）、シアンには `--terminal-cyan`（dark `#8fc4c8`、light `#286975`）を使う。
+
 ### 文字
 
 | トークン             | 値                         | 使いどころ                 |
@@ -95,16 +98,12 @@
 
 `bun lint` は Stylelint（`.stylelintrc.json`）で、余白、間隔、角、文字に生の長さを書くと止める。`font-size` と `font-weight` は使わず、`font` に `--type-*` を渡す。下の表の値を書くときは、その行の前に `/* stylelint-disable-next-line <ルール> -- 例外: <理由> */` を置く。理由のない無効化や、要らなくなった無効化も `bun lint` が止める。色は `test/operator-ui-assets.test.ts` が確かめる。ローカルのカスタムプロパティに入れた生の長さ、ファイル全体の無効化、px・em・rem 以外の単位は lint では見ないので、レビューで確かめる。
 
-| セレクター                     | 値                                                                          | 理由                                                                |
-| ------------------------------ | --------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `.record-event .record-time`   | `padding-top: 1px`                                                          | 時刻と記録本文の文字の位置をそろえる                                |
-| `.pairing-code`                | `font: 600 24px/1.4 var(--mono)`                                            | 入力先に写すコードを大きく見せる                                    |
-| `#pairing input`               | `font: 400 16px/1.4 var(--font)`                                            | iPhone の Safari で入力欄に触れたとき、画面が拡大されないようにする |
-| `.rail-pip`                    | `line-height: 16px`                                                         | 高さ 16px のバッジで文字を縦に中央へ置く                            |
-| `#conversation-content`        | `background: #101317`                                                       | light でも端末は暗い背景で表示する                                  |
-| `#terminal-notice:not(:empty)` | `border-bottom: 1px solid #2c3136`、`background: #1d2126`、`color: #a5abb4` | 常に暗い端末に合わせて通知を表示する                                |
-
-Concierge の端末はどちらのテーマでも暗いパレット A を使う。xterm の背景、前景、ANSI 16 色は `src/operator-ui/web/main.ts` で指定する。
+| セレクター                   | 値                               | 理由                                                                |
+| ---------------------------- | -------------------------------- | ------------------------------------------------------------------- |
+| `.record-event .record-time` | `padding-top: 1px`               | 時刻と記録本文の文字の位置をそろえる                                |
+| `.pairing-code`              | `font: 600 24px/1.4 var(--mono)` | 入力先に写すコードを大きく見せる                                    |
+| `#pairing input`             | `font: 400 16px/1.4 var(--font)` | iPhone の Safari で入力欄に触れたとき、画面が拡大されないようにする |
+| `.rail-pip`                  | `line-height: 16px`              | 高さ 16px のバッジで文字を縦に中央へ置く                            |
 
 ## 変更の確かめ方
 

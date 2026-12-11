@@ -283,10 +283,6 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
     ".pairing-code { font: 600 24px/1.4 var(--mono) }",
     "#pairing input { font: 400 16px/1.4 var(--font) }",
     ".rail-pip { line-height: 16px }",
-    "#conversation-content { background: #101317 }",
-    "#terminal-notice:not(:empty) { border-bottom: 1px solid #2c3136 }",
-    "#terminal-notice:not(:empty) { background: #1d2126 }",
-    "#terminal-notice:not(:empty) { color: #a5abb4 }",
   ]);
   for (const { selector, declarations } of rules) {
     for (const [property, value] of declarations) {
@@ -317,6 +313,62 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
     }
   }
   assert.deepEqual([...exceptions], [], "documented exceptions still in use");
+});
+
+test("Concierge uses readable terminal colors from both Workplace themes", async () => {
+  const css = await readFile(
+    new URL("../src/operator-ui/web/app.css", import.meta.url),
+    "utf8",
+  );
+  const main = await readFile(
+    new URL("../src/operator-ui/web/main.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(css, /#conversation-content \{[^}]+background: var\(--bg\)/);
+  assert.match(
+    css,
+    /#terminal-notice:not\(:empty\) \{[^}]+color: var\(--text-2\)/,
+  );
+  assert.match(
+    main,
+    /function applyTheme\(\)[\s\S]+getComputedStyle\(terminal\)[\s\S]+term\.options\.theme/,
+  );
+  const theme = /term\.options\.theme = \{([^}]+)\}/.exec(main)?.[1] ?? "";
+  const palette = Object.fromEntries(
+    [...theme.matchAll(/(\w+): color\("(--[\w-]+)"\)/g)].map(
+      ([, name, token]) => [name!, token!],
+    ),
+  );
+  assert.equal(palette.background, "--bg");
+  assert.equal(palette.foreground, "--text");
+  assert.equal(Object.keys(palette).length, 20);
+
+  function luminance(hex: string) {
+    const [r, g, b] = hex.match(/../g)!.map((component) => {
+      const value = parseInt(component, 16) / 255;
+      return value <= 0.04045
+        ? value / 12.92
+        : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  }
+  for (const scheme of ["dark", "light"]) {
+    const declarations = css.split(`:root.${scheme}`)[1]!.split("}")[0]!;
+    const colors = Object.fromEntries(
+      [...declarations.matchAll(/(--[\w-]+): #([\da-f]{6});/g)].map(
+        ([, token, hex]) => [token!, luminance(hex!)],
+      ),
+    );
+    const background = colors[palette.background]!;
+    for (const [name, token] of Object.entries(palette)) {
+      if (name === "background" || name === "cursorAccent") continue;
+      const foreground = colors[token]!;
+      const contrast =
+        (Math.max(background, foreground) + 0.05) /
+        (Math.min(background, foreground) + 0.05);
+      assert.ok(contrast >= 4.5, `${scheme} ${name} (${token}): ${contrast}`);
+    }
+  }
 });
 
 test("the Home Screen manifest, icons, and service worker are self-contained", async () => {

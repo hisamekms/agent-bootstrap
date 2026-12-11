@@ -3944,10 +3944,11 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
   click("plan:G3", goals);
   await settle();
   assert.match(JSON.stringify(calls("concierge.draft")), /G3.*Task/);
+  const previousReads = calls("task.get").length;
   click("expand-goal:goal-G21", goals);
   click(`next-task:${idle.id}`, goals);
   await settle();
-  assert.deepEqual(calls("task.get"), [{ id: idle.id }]);
+  assert.deepEqual(calls("task.get").slice(previousReads), [{ id: idle.id }]);
 });
 
 test("Workplace preview fixtures render refs, turns, and Goal detail disclosures", async (t) => {
@@ -3984,6 +3985,16 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
     return card.querySelectorAll(".ref").map(({ textContent }) => textContent);
   };
   assert.deepEqual(taskCardRefs(inbox), ["G1"]);
+  assert.match(
+    inbox.visibleText,
+    /領収書の CSV はどの形式で出力しますか？.*A: 従来の列順.*B: 日付.*C: 出力時/,
+  );
+  assert.match(inbox.visibleText, /Planner に聞き返しています（質問中）/);
+  assert.match(inbox.visibleText, /✦ Planner の答え.*今のテンプレート/);
+  assert.match(
+    inbox.visibleText,
+    /金額が空欄の行をどう扱いますか？.*A\. 空欄の行を読み飛ばす/,
+  );
   elements.get("now-toggle")!.dispatchEvent(new Event("click"));
   await settle();
   const activity = methods["activity.get"]({});
@@ -5724,8 +5735,8 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   elements.get("now-popover")!.hidden = true;
   host.connect();
   await settle();
-  assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 21 件/);
+  assert.equal(badge.textContent, "●18");
+  assert.match(pill.title, /あなたの番 25 件/);
   assert.ok(byName(inbox, "マージの承認"));
   for (const fold of inbox.querySelectorAll("details.decision-points"))
     fold.open = true;
@@ -5757,8 +5768,8 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   assert.ok(!sent.includes("goal.merge"));
   assert.equal(mergeCard.closest(".answered"), undefined);
   assert.match(mergeCard.visibleText, /分ける.*下書き.*引き続き判断待ち/);
-  assert.match(inbox.visibleText, /あなたが答える（14 件）/);
-  assert.equal(badge.textContent, "●14");
+  assert.match(inbox.visibleText, /あなたが答える（18 件）/);
+  assert.equal(badge.textContent, "●18");
   click(`pr-method:${ready}`, inbox);
   const menu = byName(inbox, "マージの方式")!;
   assert.equal(menu.attributes.get("role"), "menu");
@@ -5814,16 +5825,16 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-auto:${pending}:confirm`, inbox);
   t.mock.timers.tick(10_000);
   await settle();
-  assert.equal(badge.textContent, "●13");
-  assert.match(pill.title, /あなたの番 20 件/);
+  assert.equal(badge.textContent, "●17");
+  assert.match(pill.title, /あなたの番 24 件/);
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
   assert.match(inbox.visibleText, /PR #19 の自動マージを解除します。/);
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
-  assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 21 件/);
+  assert.equal(badge.textContent, "●18");
+  assert.match(pill.title, /あなたの番 25 件/);
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -9618,6 +9629,9 @@ test("Workplace shows the next Concierge start and confirms a new conversation",
     notice.visibleText,
     /入力すると新しい会話で Concierge を起動します。/,
   );
+  const actions = notice.querySelector(".concierge-lifecycle-actions")!;
+  assert.ok(findAction("concierge-restart", actions));
+  assert.ok(findAction("concierge-new-session", actions));
 
   click("concierge-new-session", notice);
   await settle();
@@ -10079,7 +10093,7 @@ test("a deep link keeps its screen before connecting and resolves refs and ids i
     task.title,
   );
   await host.refresh();
-  assert.deepEqual(reads, ["goal-G1", "G1-7", task.id]);
+  assert.deepEqual(reads, ["goal-G1", "task-G94-1", "G1-7", task.id]);
 });
 
 test("a host-check deep link keeps its path while deferring the proposal read", async (t) => {
@@ -10912,19 +10926,20 @@ test("Goal detail renders record events, screened reasons, and a Task link", asy
   assert.equal(link.textContent, task.ref);
   assert.equal(link.getAttribute("href"), `/tasks/${task.ref}`);
   const hrefView = viewFromPath(link.getAttribute("href")!);
+  const previousReads = taskReads.length;
   assert.equal(
     link.dispatchEvent(
       Object.assign(new Event("click", { cancelable: true }), { button: 1 }),
     ),
     true,
   );
-  assert.deepEqual(taskReads, []);
+  assert.equal(taskReads.length, previousReads);
   assert.equal(
     link.dispatchEvent(new Event("click", { cancelable: true })),
     false,
   );
   await settle();
-  assert.deepEqual(taskReads, [task.id]);
+  assert.deepEqual(taskReads.slice(previousReads), [task.id]);
   const clicked = session.screens().at(-1);
   assert.deepEqual(clicked, { tab: "goals", goalId: goal.id, taskId: task.id });
   assert.equal(
@@ -11696,6 +11711,14 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
   assert.match(root.visibleText, /取り消し中/);
 });
 
+test("an empty decision queue omits keyboard help", async (t) => {
+  const { elements, inbox } = hostDocument(t);
+  createHostPanel(goalChannel([])).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  assert.equal(inbox.querySelector(".decision-key-help"), undefined);
+});
+
 test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
@@ -12150,6 +12173,31 @@ test("decision queue asks each author for an explanation and submits the human c
   assert.equal(question.querySelector(".sr-only")?.textContent, "AI の記述 ");
   const pills = inbox.querySelector(".pills")!;
   assert.ok(pills.visibleText.includes("B. \\u2066先に実装する"));
+  for (const [id, submitLabel] of [
+    [plannerId, "Goal のメモに記録して計画を続ける"],
+    [executorId, "回答を送って Executor を再開"],
+  ]) {
+    const unsure = findAction(`unsure:${id}`, inbox)!;
+    const option = findAction(`answer:${id}:option:0`, inbox)!;
+    const choices = option.closest(".decision-options")!;
+    const card = choices.closest(".decision-card")!;
+    assert.match(
+      card.visibleText,
+      /選択肢を選んで送ります。 分からなければ「分からない」で AI に聞き返せます。.*分からない/,
+    );
+    assert.equal(unsure.parent, choices);
+    assert.equal(unsure.tag, "button");
+    assert.ok(unsure.className.split(" ").includes("decision-option"));
+    assert.equal(unsure.getAttribute("aria-expanded"), "false");
+    assert.ok(!choices.contains(findAction(`decision-consult:${id}`, card)!));
+    assert.equal(
+      findAction(`answer:${id}:send`, card)?.textContent,
+      submitLabel,
+    );
+    const note = findAction(`ask-back-note:${id}`, card)!;
+    assert.equal(note.parent?.hidden, true);
+    assert.equal(note.getAttribute("aria-label"), "AI に伝える補足（任意）");
+  }
   for (const control of ["\u202e", "\u2066"])
     assert.ok(!inbox.textContent.includes(control));
   assert.doesNotMatch(inbox.visibleText, /以前の確認では/);
@@ -12171,6 +12219,18 @@ test("decision queue asks each author for an explanation and submits the human c
   assert.ok(findAction(`decision-consult:${plannerId}`, inbox));
   assert.ok(findAction(`decision-consult:${executorId}`, inbox));
   click(`unsure:${plannerId}`, inbox);
+  assert.equal(
+    findAction(`unsure:${plannerId}`, inbox)?.getAttribute("aria-expanded"),
+    "true",
+  );
+  assert.equal(
+    document.activeElement,
+    findAction(`ask-back-note:${plannerId}`, inbox),
+  );
+  assert.equal(
+    findAction(`ask-back-send:${plannerId}`, inbox)?.visibleText,
+    "聞き返す",
+  );
   findAction(`ask-back-note:${plannerId}`, inbox)!.value =
     "切り替えると何が変わりますか？";
   click(`ask-back-send:${plannerId}`, inbox);
