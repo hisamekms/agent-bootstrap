@@ -1,3 +1,4 @@
+import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import {
   deferredV2GoalWithdrawals,
   goalExecution,
@@ -4203,6 +4204,53 @@ export class OrchestratorStore {
 
   v2GoalPlannerAsk(goalKey: string) {
     return this.#read(() => this.#v2GoalPlannerAsk(this.#goalId(goalKey)));
+  }
+
+  decisionAskBackTarget(
+    kind: "goal" | "task",
+    id: string,
+  ): DecisionAskBackTarget | undefined {
+    return this.workflowRead((db) => {
+      if (kind === "goal") {
+        const ask = this.#v2GoalPlannerAsk(id);
+        if (ask?.status !== "available") return;
+        const authorized = db
+          .query<{ main: string }>(
+            `SELECT json_extract(a.data, '$.main') AS main
+           FROM events h JOIN events a ON a.subject_kind = 'goal'
+             AND a.subject_id = h.subject_id AND a.kind = 'goal.planner-authorized'
+             AND json_extract(a.data, '$.executionId') = json_extract(h.data, '$.executionId')
+           WHERE h.id = ? ORDER BY a.rowid DESC LIMIT 1`,
+          )
+          .get(ask.holdEventId);
+        return {
+          kind,
+          id,
+          questionId: ask.holdEventId,
+          main: authorized?.main ?? this.#goal(id)?.baseCommit ?? null,
+          question: { text: ask.text, ask: ask.structured ?? null },
+        };
+      }
+      const state = v2Task(db, id);
+      if (
+        !state ||
+        (state.holdReason !== "executor-question" &&
+          state.holdReason !== "task-budget") ||
+        this.#goal(state.goalId)?.status !== "active" ||
+        v2GoalDiscardOrigin(db, state.goalId) ||
+        goalNoteBoundaryHold(db, state.goalId)
+      )
+        return;
+      const pending = executorQuestion(db, state);
+      if (!pending?.pending || !pending.question) return;
+      return {
+        kind,
+        id,
+        questionId: pending.id,
+        main: state.baseMainCommit,
+        question: pending.question,
+      };
+    });
   }
 
   #v2GoalPlannerAsk(goalId: string) {

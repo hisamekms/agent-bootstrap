@@ -483,6 +483,15 @@ export interface Methods extends GoalPublishMethods {
     result: SettingsReceipt;
   };
   "decision.history": { params: { limit?: number }; result: AgentDecision[] };
+  "decision.askBack": {
+    params: {
+      kind: "goal" | "task";
+      id: string;
+      questionId: string;
+      note?: string;
+    };
+    result: { queued: true };
+  };
   "inbox.list": {
     params: { includeResolved?: boolean };
     result: PanelInboxItem[];
@@ -1743,6 +1752,8 @@ function validReviewTier(value: unknown) {
 
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
+    case "decision.askBack":
+      return record(value) && keys(value, ["queued"]) && value.queued === true;
     case "goal.setAutoMerge":
       return (
         record(value) &&
@@ -1763,6 +1774,12 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         value.every(
           (item: unknown) =>
             record(item) &&
+            (item.askBack === undefined ||
+              ((item.kind === "goal-v2-held" || item.kind === "task-v2-held") &&
+                validDecisionAskBack(
+                  item.askBack,
+                  item.kind === "goal-v2-held",
+                ))) &&
             (item.taskMerge === undefined ||
               (item.kind === "task-v2-merge" &&
                 record(item.taskMerge) &&
@@ -2004,6 +2021,44 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
     default:
       return true;
   }
+}
+
+function validDecisionAskBack(value: unknown, goal: boolean) {
+  if (
+    !record(value) ||
+    !keys(value, [
+      "questionId",
+      "actor",
+      "round",
+      "remaining",
+      "state",
+      "answer",
+      "failure",
+    ]) ||
+    typeof value.questionId !== "string" ||
+    !value.questionId ||
+    value.actor !== (goal ? "Planner" : "Executor") ||
+    !count(value.round) ||
+    !count(value.remaining)
+  )
+    return false;
+  if (value.state === "idle" || value.state === "asking")
+    return value.answer === undefined && value.failure === undefined;
+  return (
+    value.state === "finished" &&
+    (value.failure === undefined
+      ? multilineText(value.answer) &&
+        new TextEncoder().encode(value.answer).length <= 2048
+      : value.answer === undefined &&
+        choice(value.failure, [
+          "timed-out",
+          "failed",
+          "session-unavailable",
+          "invalid-answer",
+          "credential-leak",
+          "scan-incomplete",
+        ]))
+  );
 }
 
 function validModelNoteField(

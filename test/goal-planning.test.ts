@@ -6,6 +6,11 @@ import {
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import {
+  decisionAskBackFile,
+  tickDecisionAskBack,
+} from "../src/local-orchestrator/decision-ask-back.ts";
+import { saveExecutorQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { GitIntegrationError } from "../src/git-integration.ts";
 import { codexRoleCommand } from "../src/codex-exec.ts";
 import { plannerAnswerStrictTransportSchema } from "../src/local-orchestrator/planner-answer.ts";
@@ -24,7 +29,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { conciergeContextFromCommit } from "../src/local-orchestrator/concierge.ts";
-import { createTaskExecutor } from "../src/local-orchestrator/tasks.ts";
+import {
+  createTaskExecutor,
+  taskBranch,
+} from "../src/local-orchestrator/tasks.ts";
 import { readTar } from "../src/oci-image.ts";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
@@ -49,6 +57,7 @@ import {
   type GoalPlannerInput,
 } from "../src/local-orchestrator/goal-planning.ts";
 import {
+  decisionAskBackAction,
   dispatchPolicy,
   operatorAction,
   readOperatorGoal,
@@ -60,6 +69,7 @@ import {
   readOperatorProblems,
   operatorTask,
   operatorTaskList,
+  projectOperatorInbox,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   conciergeInbox,
@@ -71,7 +81,11 @@ import {
   saveV2CheckEvidence,
   transitionV2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
-import { plannerWorkSessionId, WorkSessionStore } from "../src/work-session.ts";
+import {
+  executorWorkSessionId,
+  plannerWorkSessionId,
+  WorkSessionStore,
+} from "../src/work-session.ts";
 import {
   claudeResult,
   openTestStore,
@@ -2050,6 +2064,422 @@ const frame = (text = "prior Planner turn") =>
     `projects/-review/${session}.jsonl\n${JSON.stringify({ text })}\n`,
   );
 
+test("asking the Planner resumes its session and leaves the decision open", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  await turn(store, async (input) =>
+    answer(input, {
+      kind: "propose-decision",
+      text: "Choose which fixtures to document.",
+      ask: structuredPlannerAsk,
+    }),
+  );
+  const hold = store.v2GoalPlannerAsk(id)!;
+  const subject = { kind: "goal", id, questionId: hold.holdEventId };
+  const noteBefore = store.getGoalNote(id);
+  const sessionId = store.goalPlannerSessionId(id);
+  const sessions = new WorkSessionStore(f.root);
+  const original = {
+    status: "exited" as const,
+    exitCode: 0,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    workSession: frame(),
+  };
+  await sessions.capture(sessionId, "claude", original);
+  const snapshot = await sessions.load(sessionId, "claude");
+  const inbox = () =>
+    projectOperatorInbox({ store, target: "fixture" }).find(
+      (item) => item.id === `goal-v2-held:${hold.holdEventId}`,
+    );
+  assert.deepEqual(
+    await decisionAskBackAction(store, { ...subject, note: "利点を教えて" }),
+    {
+      result: { queued: true },
+    },
+  );
+  assert.partialDeepStrictEqual(inbox(), {
+    askBack: { actor: "Planner", state: "asking", round: 1, remaining: 2 },
+  });
+  assert.deepEqual(await decisionAskBackAction(store, subject), {
+    error: { code: "ask-back-pending" },
+  });
+  const modelStarted = Promise.withResolvers<void>();
+  const modelFinished = Promise.withResolvers<void>();
+  const actor = runner(store, async (plan, executionId, _context, options) => {
+    assert.ok(plan.command.workSession?.restore);
+    assert.equal(options?.decisionClarification, true);
+    assert.equal(options?.plannerQuestion, true);
+    const file = plan.sandbox.readOnlyFiles?.find(
+      ({ path }) => path === "decision-question.json",
+    );
+    assert.ok(file);
+    assert.partialDeepStrictEqual(
+      JSON.parse(Buffer.from(file.bytes).toString()),
+      {
+        question: { text: "Choose which fixtures to document." },
+        note: "利点を教えて",
+      },
+    );
+    assert.ok(
+      store
+        .listEvents({ subjectId: id, limit: 30 })
+        .some(({ kind }) => kind === "decision.ask-back-authorized"),
+    );
+    modelStarted.resolve();
+    await modelFinished.promise;
+    return {
+      id: executionId,
+      outcome: "ok",
+      workSession: frame("clarification turn"),
+      response: Buffer.from(
+        claudeResult({
+          result: JSON.stringify({
+            kind: "answer",
+            text: "既存の fixture なら再現しやすいです。",
+          }),
+        }),
+      ),
+    };
+  });
+  let released = false;
+  const work = tickDecisionAskBack(
+    store,
+    (input) => actor.explainPlannerDecision(input, f.root, true),
+    () => () => {
+      released = true;
+    },
+    () => true,
+  );
+  await Promise.race([
+    modelStarted.promise,
+    work.then(() => assert.fail("Planner did not start")),
+  ]);
+  assert.equal(released, false);
+  assert.partialDeepStrictEqual(inbox(), { askBack: { state: "asking" } });
+  assert.deepEqual(store.v2GoalPlannerAsk(id), hold);
+  modelFinished.resolve();
+  assert.equal(await work, true);
+  assert.equal(released, true);
+  assert.partialDeepStrictEqual(inbox(), {
+    askBack: {
+      state: "finished",
+      answer: "既存の fixture なら再現しやすいです。",
+    },
+  });
+  assert.deepEqual(store.getGoalNote(id), noteBefore);
+  assert.deepEqual(await sessions.load(sessionId, "claude"), snapshot);
+  const refreshed = projectOperatorInbox({ store, target: "fixture" });
+  await screenOperatorReadReply(
+    "inbox.list",
+    refreshed,
+    JSON.stringify(refreshed),
+    async (...sources) => {
+      if (sources.some((source) => String(source).includes("再現しやすい")))
+        throw new ClaudeRunError("credential-leak");
+    },
+  );
+  assert.partialDeepStrictEqual(
+    refreshed.find((item) => item.id === inbox()?.id),
+    {
+      askBack: { state: "finished", failure: "credential-leak" },
+    },
+  );
+  assert.doesNotMatch(JSON.stringify(refreshed), /再現しやすい/);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: id, limit: 30 })
+      .find(({ kind }) => kind === "decision.ask-back-finished")?.data,
+    {
+      answer: "既存の fixture なら再現しやすいです。",
+      trust: "untrusted-data",
+    },
+  );
+});
+
+test("an Executor clarification collects only its explanation and lets the human answer during the turn", async () => {
+  using f = fixture();
+  const { store } = f;
+  const goal = register(store);
+  const taskId = addTask(store, goal);
+  const repo = join(f.root, "source");
+  mkdirSync(repo);
+  const git = (...args: string[]) =>
+    execFileSync(
+      "/usr/bin/git",
+      [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@localhost",
+        ...args,
+      ],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          PATH: "/usr/bin:/bin",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    ).trim();
+  git("init", "--quiet", "--template=", "--initial-branch=main");
+  git("commit", "--quiet", "--allow-empty", "-m", "Fixture");
+  const base = git("rev-parse", "HEAD");
+  const harness = claudeRoleHarness({
+    tools: [],
+    auth: { mode: "external" },
+    model: "haiku",
+  });
+  const question = {
+    kind: "specification",
+    target: "order",
+    evidence: "Existing fixtures sort by name.",
+    text: "Which order should the fixtures use?",
+  } as const;
+  const exec = createTaskExecutor({
+    directory: f.root,
+    store,
+    repoRoot: repo,
+    worker: () => harness,
+    reviewer: harness,
+    host: {
+      async runWorker(plan, executionId, _context, options) {
+        assert.ok(executionId);
+        assert.ok(plan.command.workSession?.restore);
+        assert.equal(options?.decisionClarification, true);
+        assert.deepEqual(plan.collectPaths, [decisionAskBackFile]);
+        assert.equal(plan.collectTree, undefined);
+        assert.equal(plan.sandbox.repository, undefined);
+        const fields = plan.sandbox.readOnlyFiles?.find(
+          ({ path }) => path === "task-fields.txt",
+        );
+        assert.ok(fields);
+        assert.deepEqual(JSON.parse(Buffer.from(fields.bytes).toString()), {
+          question,
+          note: "",
+        });
+        const state = store.v2Task(taskId)!;
+        const pending = store.v2TaskOperatorView(taskId)?.question;
+        assert.ok(pending?.canAnswer);
+        assert.ok(
+          store.operatorAnswerExecutorQuestion(
+            taskId,
+            state.revision,
+            pending.id,
+            "名前順にする。",
+            "operator-ui",
+          ),
+        );
+        return {
+          id: executionId,
+          outcome: "ok",
+          artifacts: {
+            files: [
+              {
+                path: decisionAskBackFile,
+                bytes: Buffer.from("名前順なら既存の並びを保てます。"),
+              },
+            ],
+          },
+        };
+      },
+      runReviewer: async () => assert.fail("unexpected Reviewer"),
+      runVerification: async () => assert.fail("unexpected Verification"),
+    },
+  });
+  assert.equal(
+    await exec.initializeV2(store.getTask(taskId)!, {
+      branch: taskBranch(taskId),
+      base,
+    }),
+    true,
+  );
+  const state = store.transitionV2Task(taskId, 0, {
+    stage: "implement",
+    baseMainCommit: base,
+    holdReason: "executor-question",
+    reason: "executor-question",
+  })!;
+  store.workflowWrite((db, audit) =>
+    saveExecutorQuestion(db, audit, state, question, randomUUID()),
+  );
+  const pending = store.decisionAskBackTarget("task", taskId)!;
+  const sessionId = executorWorkSessionId(taskId);
+  const sessions = new WorkSessionStore(f.root);
+  await sessions.capture(sessionId, "claude", {
+    status: "exited",
+    exitCode: 0,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    workSession: Buffer.from(`projects/-workspace/${session}.jsonl\n{}\n`),
+  });
+  const snapshot = await sessions.load(sessionId, "claude");
+  assert.deepEqual(
+    await decisionAskBackAction(store, {
+      kind: "task",
+      id: taskId,
+      questionId: pending.questionId,
+    }),
+    {
+      result: { queued: true },
+    },
+  );
+  let actorError: unknown;
+  const conductor = new Conductor({
+    store,
+    tasks: { ...exec, readV2VerificationDigest: () => main },
+    currentMain: async () => base,
+    async askDecisionAuthor(input) {
+      try {
+        return await exec.explainExecutorDecision(input);
+      } catch (error) {
+        actorError = error;
+        throw error;
+      }
+    },
+    tryVmJobSlot: () => () => {},
+  });
+  assert.equal(await conductor.tick(), true);
+  assert.ifError(actorError);
+  assert.equal(store.v2Task(taskId)?.holdReason, null);
+  assert.equal(
+    store.v2TaskOperatorView(taskId)?.question?.response,
+    "名前順にする。",
+  );
+  assert.equal(store.decisionAskBackTarget("task", taskId), undefined);
+  assert.deepEqual(await sessions.load(sessionId, "claude"), snapshot);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: taskId, limit: 30 })
+      .find(({ kind }) => kind === "decision.ask-back-finished")?.data,
+    { answer: "名前順なら既存の並びを保てます。" },
+  );
+});
+
+test("invalid explanations, credential hits and actor failures use the per-question limit", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  await turn(store, async (input) =>
+    answer(input, {
+      kind: "propose-decision",
+      text: "Which fixture?",
+      ask: structuredPlannerAsk,
+    }),
+  );
+  const hold = store.v2GoalPlannerAsk(id)!;
+  const subject = { kind: "goal", id, questionId: hold.holdEventId };
+  assert.deepEqual(
+    await decisionAskBackAction(store, { ...subject, note: "複数\n行" }),
+    {
+      error: { code: "invalid-params" },
+    },
+  );
+  const token = "Bearer " + "x".repeat(32);
+  assert.deepEqual(
+    await decisionAskBackAction(store, { ...subject, note: token }),
+    {
+      error: { code: "credential-leak" },
+    },
+  );
+  for (const [value, failure] of [
+    ["\u001b[2JUnsafe", "invalid-answer"],
+    [token, "credential-leak"],
+    [new Error("sensitive model diagnostic"), "failed"],
+  ] as const) {
+    assert.deepEqual(await decisionAskBackAction(store, subject), {
+      result: { queued: true },
+    });
+    assert.equal(
+      await tickDecisionAskBack(
+        store,
+        async (input) => {
+          input.authorize({ mode: "fresh" });
+          if (value instanceof Error) throw value;
+          return value;
+        },
+        () => () => {},
+        () => true,
+      ),
+      true,
+    );
+    assert.partialDeepStrictEqual(
+      projectOperatorInbox({ store, target: "fixture" }).find(
+        ({ id }) => id === `goal-v2-held:${hold.holdEventId}`,
+      ),
+      { askBack: { state: "finished", failure } },
+    );
+  }
+  assert.deepEqual(await decisionAskBackAction(store, subject), {
+    error: { code: "ask-back-limit" },
+  });
+  assert.deepEqual(store.v2GoalPlannerAsk(id), hold);
+  const log = JSON.stringify(store.listEvents({ subjectId: id, limit: 40 }));
+  for (const forbidden of [token, "Unsafe", "sensitive model diagnostic"])
+    assert.ok(!log.includes(forbidden));
+});
+
+test("expired clarifications settle without a VM slot and do not answer the question", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  await turn(store, async (input) =>
+    answer(input, {
+      kind: "propose-decision",
+      text: "Which fixture?",
+      ask: structuredPlannerAsk,
+    }),
+  );
+  const hold = store.v2GoalPlannerAsk(id)!;
+  const executionId = randomUUID();
+  store.workflowWrite((_db, audit) => {
+    const record = { questionId: hold.holdEventId, executionId };
+    audit.append("decision.ask-back-requested", "goal", id, {
+      ...record,
+      deadline: "2000-01-01T00:00:00.000Z",
+      round: 1,
+      note: "",
+    });
+    audit.append("decision.ask-back-started", "goal", id, record);
+  });
+  assert.equal(
+    await tickDecisionAskBack(
+      store,
+      async () => assert.fail("expired request launched"),
+      () => assert.fail("expired request acquired a VM slot"),
+      () => true,
+    ),
+    true,
+  );
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: id, limit: 30 })
+      .find(({ kind }) => kind === "decision.ask-back-finished")?.data,
+    { failure: "timed-out", executionId },
+  );
+  assert.deepEqual(store.v2GoalPlannerAsk(id), hold);
+  const subject = { kind: "goal", id, questionId: hold.holdEventId };
+  assert.deepEqual(await decisionAskBackAction(store, subject), {
+    result: { queued: true },
+  });
+  await tickDecisionAskBack(
+    store,
+    async () => "字".repeat(700),
+    () => () => {},
+    () => true,
+  );
+  assert.partialDeepStrictEqual(
+    projectOperatorInbox({ store, target: "fixture" }).find(
+      ({ id }) => id === `goal-v2-held:${hold.holdEventId}`,
+    ),
+    { askBack: { state: "finished", failure: "invalid-answer" } },
+  );
+});
+
 for (const scenario of [
   "resume",
   "resume-retry",
@@ -2733,20 +3163,19 @@ test("Planner omits a credential-bearing repository file and still receives clea
   );
 });
 
-test("Codex question Planner uses a one-shot read-only schema and preserves the complete JSON envelope", () => {
-  const command = codexRoleCommand(
-    {
-      role: "Planner",
-      answer: "executor-question",
-      prompt: "Answer the Executor question",
-      timeoutMs: 1000,
-    },
-    {
-      endpoint: { kind: "host-port", port: 8080 },
-      model: "gpt-6.2-sol",
-      workSessionEnabled: true,
-    },
-  );
+test("Codex question Planner supports both one-shot and read-only resumed runs", async () => {
+  const task = {
+    role: "Planner",
+    answer: "executor-question",
+    prompt: "Answer the Executor question",
+    timeoutMs: 1000,
+  } as const;
+  const options = {
+    endpoint: { kind: "host-port", port: 8080 },
+    model: "gpt-6.2-sol",
+    workSessionEnabled: true,
+  } as const;
+  const command = codexRoleCommand(task, options);
   assert.equal(command.workSession, undefined);
   assert.match(command.argv[2]!, /--ephemeral/);
   assert.match(
@@ -2754,6 +3183,33 @@ test("Codex question Planner uses a one-shot read-only schema and preserves the 
     /-s read-only .* --output-schema \/review\/planner-answer-schema.json/,
   );
   assert.match(command.argv[2]!, /head -c 65536 \/tmp\/plan.txt/);
+  const owner = plannerWorkSessionId(randomUUID());
+  const captured = await workSessionAdapter("codex").captureSessionState(
+    owner,
+    {
+      status: "exited",
+      exitCode: 0,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      workSession: Buffer.from(
+        `sessions/2026/12/06/rollout-2026-12-06T11-22-33-${session}.jsonl\n{}\n`,
+      ),
+    },
+  );
+  assert.ok("state" in captured);
+  const resumed = codexRoleCommand(
+    { ...task, workSession: { workSessionId: owner, resume: captured.state } },
+    options,
+  );
+  assert.ok(resumed.workSession?.restore);
+  assert.match(
+    resumed.argv[2]!,
+    /-C \/review resume .*sandbox_mode="read-only"/,
+  );
+  assert.doesNotMatch(
+    resumed.argv[2]!,
+    /--dangerously-bypass-approvals-and-sandbox/,
+  );
 });
 
 function batchDecision(count: number) {

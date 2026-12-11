@@ -1864,6 +1864,12 @@ pre,
 .decision-event:empty {
   display: none;
 }
+.decision-ask-back-answer {
+  padding: var(--space-group) var(--space-inline);
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  color: var(--text-2);
+}
 
 .visual,
 .decision-key-fact,

@@ -1,4 +1,8 @@
 import { screenGoalNoteWrite } from "./goal-planning-store.ts";
+import {
+  DecisionAskBackError,
+  queueDecisionAskBack,
+} from "./decision-ask-back.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
 import {
@@ -161,6 +165,7 @@ interface OperatorApiOptions extends InboxSource {
     taskId: string,
   ) => Promise<V2HostCheckRequest | null | undefined>;
   wakeV2HostCheck?: () => void;
+  wakeDecisionAskBack?: () => void;
   repository?: { project: string; repositoryPath: string };
   scan?: CredentialScanner;
   maxLineBytes?: number;
@@ -259,6 +264,8 @@ type ErrorCode =
   | "already-exported"
   | "credential-leak"
   | "scan-incomplete"
+  | "ask-back-limit"
+  | "ask-back-pending"
   | "workplace-unavailable"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
@@ -439,6 +446,24 @@ export async function screenOperatorReadReply(
   try {
     await check?.(serialized);
   } catch (error) {
+    if (method === "inbox.list") {
+      const items = result as ReturnType<typeof operatorInbox>;
+      let withheld = false;
+      for (const item of items) {
+        if (
+          !("askBack" in item) ||
+          item.askBack.state !== "finished" ||
+          !("answer" in item.askBack)
+        )
+          continue;
+        const { answer: _answer, ...progress } = item.askBack;
+        item.askBack = { ...progress, failure: credentialHoldReason(error) };
+        withheld = true;
+      }
+      if (!withheld) throw error;
+      await check?.(JSON.stringify(items));
+      return;
+    }
     // A credential pattern can span model text and adjacent response fields.
     if (method === "goal.get") {
       if (withholdReplyModelNotes(method, result)) {
@@ -502,6 +527,7 @@ const shutdownBlockedMethods = new Set([
   "task.review",
   "task.merge",
   "task.answerQuestion",
+  "decision.askBack",
   "task.answerHostCheck",
   "task.withdraw",
   "task.supersede",
@@ -1149,6 +1175,36 @@ export async function taskQuestionAction(
     return failure(
       error instanceof ContractError ? "invalid-params" : "write-failed",
     );
+  }
+}
+
+export async function decisionAskBackAction(
+  store: OrchestratorStore,
+  params: unknown,
+  scan?: CredentialScanner,
+): Promise<Reply> {
+  try {
+    const {
+      kind,
+      id,
+      questionId,
+      note = "",
+    } = fields(params, ["kind", "id", "questionId", "note"]);
+    const subject = {
+      kind: oneOf(kind, ["goal", "task"] as const),
+      id: identifier(id),
+      questionId: identifier(questionId),
+    };
+    const error = await queueDecisionAskBack(store, subject, note, scan);
+    return error ? failure(error) : { result: { queued: true } };
+  } catch (error) {
+    if (error instanceof ContractError) return failure("invalid-params");
+    if (error instanceof DecisionAskBackError)
+      return failure(
+        error.code === "credential-leak" ? error.code : "scan-incomplete",
+      );
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
+    return failure("write-failed");
   }
 }
 
@@ -2253,6 +2309,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           return operatorAction(store, stateDirectory, method, params, options);
         case "task.answerQuestion":
           return taskQuestionAction(store, params, "operator-ui", scan);
+        case "decision.askBack": {
+          const reply = await decisionAskBackAction(store, params, scan);
+          if ("result" in reply) options.wakeDecisionAskBack?.();
+          return reply;
+        }
         case "task.answerHostCheck":
           return taskHostCheckAction(store, params, options);
         case "task.merge": {
@@ -2569,6 +2630,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "inbox.markSeen" &&
                   message.method !== "proposal.answer" &&
                   message.method !== "proposal.answerMany" &&
+                  message.method !== "decision.askBack" &&
                   message.method !== "task.retry" &&
                   message.method !== "task.withdraw" &&
                   message.method !== "task.supersede" &&

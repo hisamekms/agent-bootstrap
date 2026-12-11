@@ -946,6 +946,7 @@ async function launchConcierge(
         );
       },
       wakeV2HostCheck: () => wakeConductor?.(),
+      wakeDecisionAskBack: () => wakeConductor?.(),
       repository: {
         project: target.project.name,
         repositoryPath: target.repositoryPath,

@@ -406,7 +406,8 @@ export function codexRoleCommand(
     task.workSession &&
     options.workSessionEnabled === true &&
     (task.role === "Worker" ||
-      (task.role === "Planner" && task.answer === "goal-turn"))
+      (task.role === "Planner" &&
+        (task.answer === "goal-turn" || task.answer === "executor-question")))
       ? guestWorkSession("codex", task.workSession, codexSessionRoot)
       : undefined;
   const session =
@@ -431,7 +432,7 @@ export function codexRoleCommand(
       ? "planner-answer-schema.json"
       : undefined;
   const plannerExec =
-    goalTurn && session?.sessionId
+    task.role === "Planner" && session?.sessionId
       ? `${CODEX.guestPath} exec --color never -C /review resume ${isolation} --skip-git-repo-check ${optionsFlags} -c 'sandbox_mode="read-only"' -o /tmp/plan.txt -- '${session.sessionId}'`
       : `${exec} -s read-only -C /review ${plannerSchema ? `--output-schema /review/${plannerSchema} ` : ""}-o /tmp/plan.txt`;
   const toolsInstruction =

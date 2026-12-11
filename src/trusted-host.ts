@@ -515,6 +515,8 @@ export interface TrustedHostRunOptions {
   readonly hostServices?: readonly HostService[];
   /** Executor questions may use only the Planner's read-only grants. */
   readonly plannerQuestion?: true;
+  /** An operator-requested explanation uses role credentials without Research. */
+  readonly decisionClarification?: true;
   /** Host-owned research capability for scheduled Planner, Worker and Reviewer runs. */
   readonly research?: Pick<ResearchService, "research"> & {
     /** Screens probe HTTP request data. Undefined indicates an incomplete body. */
@@ -1801,11 +1803,14 @@ export class TrustedHost {
     const validated =
       context === undefined ? undefined : parseExecutionContext(context);
     const invocationId = id ?? validated?.executionId ?? randomUUID();
+    if (options?.decisionClarification)
+      this.requireTaskEnvironmentAudit(invocationId);
     const secretRun =
       options?.secretFile || plan.command.claudeSecretVariable !== undefined;
     const research =
       role === "Investigator" ||
       options?.plannerQuestion ||
+      options?.decisionClarification ||
       (secretRun && options?.secretResearch !== true)
         ? undefined
         : options?.research;
