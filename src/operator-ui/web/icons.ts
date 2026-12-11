@@ -20,7 +20,6 @@ const paths = {
   tasks: "M6 3h14v14M3 7h14v14H3zM6 12l2 2 4-4",
   folder: "M3 6h7l2 3h9v11H3z",
   warning: "M12 3 2 21h20zM12 9v5m0 3h.01",
-  robot: "M4 8h16v12H4zM12 4v4m-2-4h4M1 13h3m16 0h3M8 12v2m8-2v2m-6 3h4",
   hourglass: "M5 3h14M5 21h14M7 3v5l10 8v5m0-18v5L7 16v5",
   person: "M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM4 21v-2a8 6 0 0 1 16 0v2",
   stop: "M8 3h8l5 5v8l-5 5H8l-5-5V8zM8 8l8 8m0-8-8 8",

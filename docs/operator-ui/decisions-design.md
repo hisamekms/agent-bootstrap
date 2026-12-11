@@ -62,15 +62,17 @@ drawer header to close it.
   and why, the problem with its log when it failed, acceptance criteria,
   and recent events.
 
-Tab badges surface counts from the other work views. The interface uses
-status colors and shapes together in both themes: danger (✕) for errors
-or blocks, attention (●) for your turn, caution (▲) for warnings, AI (◆)
-for active or queued work, done (✓) for completion, and neutral (○) for
-external waits and other neutral states. The **diff** role uses
-`diff-added` and `diff-removed` for added and deleted line counts, with
-matching soft backgrounds for the diff blocks. Interactive controls and
-focus use the action color. Project-wide delegation defaults and rules are in
-**設定** under **任せ方**.
+Tab badges surface counts from the other work views. Both themes use four
+color roles. Blue accent marks links and selection and fills primary
+buttons and enabled switches. Amber attention marks your turn (person
+icon) and warnings (▲). Red danger marks errors or blocks (✕) and removed
+diff lines. Green success marks completion (✓) and added diff lines.
+AI uses gray text and a ✦, and external waits use a neutral gray indicator.
+Status and diff backgrounds use soft colors. Secondary buttons use the
+default text color and a strong border. Focus outlines use the default
+text color. See the [Workplace design system](design-system.md).
+
+Project-wide delegation defaults and rules are in **設定** under **任せ方**.
 
 ## Decisions
 
