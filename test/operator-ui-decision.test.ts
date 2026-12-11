@@ -2985,6 +2985,9 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   const ai = inbox.querySelector("details.fold")!;
   assert.equal(ai.open, false);
   assert.equal(ai.querySelectorAll(".ai-pending-card").length, 2);
+  const aiMark = ai.querySelector(".chip.ai")!.querySelector(".status-glyph")!;
+  assert.equal(aiMark.textContent, "✦");
+  assert.equal(aiMark.getAttribute("aria-hidden"), "true");
   assert.match(ai.textContent, /AI が回答予定.*自分で答える/);
   assert.equal(
     ai
@@ -10792,6 +10795,7 @@ test("Goal detail renders record events, screened reasons, and a Task link", asy
   assert.match(failed!.querySelector("time")!.textContent, /^\d\d:\d\d$/);
   assert.equal(concierge!.querySelector("time")!.textContent, "11/28 14:52");
   assert.equal(failed!.querySelector(".record-dot")!.dataset.tone, "failed");
+  assert.equal(concierge!.querySelector(".record-dot")!.textContent, "✦");
   assert.match(failed!.querySelector("p.strong")!.textContent, /失敗: /);
   assert.match(failed!.visibleText, /作業範囲を超過/);
   const reasons = concierge!.querySelector("details.record-details")!;

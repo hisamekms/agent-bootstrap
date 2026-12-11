@@ -236,7 +236,7 @@ function gapRow(
   const reveal = textElement("div", "", "diff-viewer-reveal");
   const expand = button(
     gap.end === undefined ? "残りを表示" : `${gap.end - gap.start} 行を表示`,
-    "btn quiet",
+    "btn secondary",
     () => void show(),
   );
   reveal.append(expand);
@@ -480,10 +480,10 @@ export function diffViewer(
   const tabs = group(
     "div",
     "diff-viewer-tabs",
-    button("差分", "btn quiet", () => void show("proposal.fileDiff")),
+    button("差分", "btn secondary", () => void show("proposal.fileDiff")),
     button(
       "ファイル全体",
-      "btn quiet",
+      "btn secondary",
       () => void show("proposal.fileContent"),
     ),
   );
