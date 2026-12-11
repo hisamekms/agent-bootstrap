@@ -396,6 +396,7 @@ export const workerHumanPathRulesPrompt = `if test -f /review/human-path-rules.j
 Human path rules from the host (human-path-rules.json, JSON data):
 $(cat /review/human-path-rules.json)"
     fi`;
+/** Legacy Worker instruction for harness commands with scopeRequest enabled. */
 export const workerScopeRequestInstruction = `Use /review/human-path-rules.json to decide when an edit outside the planned Task paths requires needs-scope. If scopeGrowthOff or taskRegistrationHuman is true, request scope for any file outside Task paths instead of editing it. Also request scope for human-review and protected paths. For each delegation gate, apply the Task override first, then the Goal override, then the first matching rule in order, then the fallback. Match rule conditions against the individual path, Task category and token budget. A human decision requires a request if it comes from the Task override, a rule with path conditions, or a rule, Goal override or fallback marked as binding scope growth. Write a UTF-8 JSON request to ${WORKER_SCOPE_REQUEST_PATH} (at most ${WORKER_SCOPE_REQUEST_LIMIT} bytes). Use {"outcome":"needs-scope","paths":["exact/file"],"reason":"..."} with 1 to 8 exact repository-relative file paths and a reason of at most 500 characters. Make no other changes and stop. The host validates the request against its rules. Leave the request absent for other changes.`;
 // Whole Worker message budget in UTF-8 bytes. Leave room for the host marker
 // and run trailer within Git integration's 4096-byte candidate limit.

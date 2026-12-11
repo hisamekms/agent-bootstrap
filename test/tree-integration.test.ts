@@ -29,6 +29,7 @@ import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
   ReviewedIntegration,
+  type TreePlan,
   workerCommitCandidateMessage,
   workerCommitMessage,
 } from "../src/reviewed-integration.ts";
@@ -184,7 +185,12 @@ type Edit = (dir: string) => Promise<void>;
 
 async function fixture(
   t: { after(fn: () => Promise<void>): void },
-  tree: object,
+  {
+    advisoryTaskPaths,
+    ...tree
+  }: TreePlan & {
+    advisoryTaskPaths?: readonly string[];
+  },
   reviews: string[] = ['{"review":"pass"}'],
   message?: Uint8Array,
   workerHostServices?: readonly {
@@ -332,6 +338,7 @@ async function fixture(
     journal,
     {
       tree,
+      ...(advisoryTaskPaths && { advisoryTaskPaths }),
       ...(commits && { commits }),
       worker: { argv: ["worker"], timeoutMs: 123 },
       reviewer: { argv: ["reviewer"], timeoutMs: 123 },
@@ -1036,6 +1043,23 @@ test("invalid and unavailable Worker scope evidence preserve no-changes", async 
       cause,
     });
   }
+});
+
+test("advisory Task paths ignore a collected scope signal from a zero-change Worker", async (t) => {
+  const f = await fixture(t, { advisoryTaskPaths: ["src/"] });
+  f.edits.push(async () => {});
+  f.signal(
+    Buffer.from(
+      '{"outcome":"needs-scope","paths":["README.md"],"reason":"Update the docs"}',
+    ),
+  );
+  await assert.rejects(f.flow.prepareCandidate(), { code: "no-changes" });
+  const events = await f.journal.read();
+  assert.partialDeepStrictEqual(events.at(-1), {
+    kind: "denied",
+    reason: "no-changes",
+  });
+  assert.ok(!events.some(({ kind }) => kind === "scope.requested"));
 });
 
 test("missing, invalid UTF-8, empty and oversized Worker proposals get a host subject", async (t) => {

@@ -488,8 +488,10 @@ type Plan = {
   readonly path?: string;
   /** Tree mode: the Worker edits a whole repository workspace. */
   readonly tree?: TreePlan;
-  /** Task paths when the caller checks scope on the complete candidate tree. */
+  /** Task paths when the legacy caller checks scope on the candidate tree. */
   readonly scopeRequestPaths?: readonly string[];
+  /** Report changes outside the Task plan and ignore legacy scope requests. */
+  readonly advisoryTaskPaths?: readonly string[];
   readonly scopeRequestHumanPaths?: (
     paths: readonly string[],
   ) => readonly string[];
@@ -1015,6 +1017,9 @@ export class ReviewedIntegration {
       ...(plan.scopeRequestPaths && {
         scopeRequestPaths: [...plan.scopeRequestPaths],
       }),
+      ...(plan.advisoryTaskPaths && {
+        advisoryTaskPaths: [...plan.advisoryTaskPaths],
+      }),
       ...(plan.commits && { commits: plan.commits }),
       ...(plan.readProtectedPaths && {
         readProtectedPaths: plan.readProtectedPaths,
@@ -1160,7 +1165,10 @@ export class ReviewedIntegration {
     base: string,
     artifacts: WorkerRun["artifacts"],
   ): Promise<WorkerNoChangesError> {
-    if (!artifacts?.scopeRequest && !artifacts?.scopeRequestUnavailable)
+    if (
+      this.#plan.advisoryTaskPaths ||
+      (!artifacts?.scopeRequest && !artifacts?.scopeRequestUnavailable)
+    )
       return new WorkerNoChangesError();
     try {
       const signal = artifacts.scopeRequest
@@ -1266,22 +1274,28 @@ export class ReviewedIntegration {
     const files = tree ? [] : await this.#candidateFiles(pin, diff);
     if (instructions) files.push(...instructions.files);
     const goalPaths = this.#plan.scopeGrowthGoalPaths;
+    const taskPaths = this.#plan.advisoryTaskPaths;
     const changes =
-      tree || goalPaths
+      tree || goalPaths || taskPaths
         ? await this.#git.candidateChanges(pin.base, pin.candidate)
         : [];
-    if (goalPaths) {
+    for (const [file, plannedPaths] of [
+      ["outside-goal.json", goalPaths],
+      ["outside-task.json", taskPaths],
+    ] as const) {
+      if (!plannedPaths) continue;
       const paths = changes
         .map(({ path }) => path)
-        .filter((path) => !allowsPath(goalPaths, path));
+        .filter((path) => !allowsPath(plannedPaths, path));
+      const json = JSON.stringify(paths);
       await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
         ...paths,
-        JSON.stringify(paths),
+        json,
       );
       if (paths.length)
         files.push({
-          path: "outside-goal.json",
-          bytes: Buffer.from(JSON.stringify(paths)),
+          path: file,
+          bytes: Buffer.from(json),
         });
     }
     const grants = this.#plan.scopeGrants?.(pin);
@@ -1657,6 +1671,8 @@ export class ReviewedIntegration {
       ...(scope ? { sparsePaths: scope.map((p) => p.replace(/\/$/, "")) } : {}),
     });
     let held: Awaited<ReturnType<EnsureTaskEnvironment>> | undefined;
+    const taskPaths =
+      this.#plan.advisoryTaskPaths ?? this.#plan.scopeRequestPaths ?? [];
     const readChanges = async (tree: Uint8Array) => {
       const tarBlockBytes = 512;
       if (tree.byteLength < tarBlockBytes || tree.byteLength % tarBlockBytes)
@@ -1669,7 +1685,7 @@ export class ReviewedIntegration {
         if (
           !(error instanceof WorkspaceSpecialFileError) ||
           !this.#plan.scopeGrowthGoalPaths ||
-          (allowsPath(this.#plan.scopeRequestPaths ?? [], error.path) &&
+          (allowsPath(taskPaths, error.path) &&
             allowsPath(this.#plan.scopeGrowthGoalPaths, error.path))
         )
           throw error;
@@ -1727,7 +1743,6 @@ export class ReviewedIntegration {
       }
       const goalPaths = this.#plan.scopeGrowthGoalPaths;
       if (goalPaths) {
-        const taskPaths = this.#plan.scopeRequestPaths ?? [];
         const changes: ScopeChange[] = [];
         for (const [path, file] of workspace) {
           const old = baseFiles.get(path);
@@ -1985,8 +2000,7 @@ export class ReviewedIntegration {
         const reason =
           failure ?? (collected ? "no-changes" : "collection-failed");
         await this.#denyWorker(append, reason);
-        // Only a successful Worker with zero changes can supply scope evidence.
-        // A failed Worker or any changed path follows the existing flow.
+        // A successful legacy Worker with zero changes can supply scope evidence.
         if (reason === "no-changes")
           throw await this.#recordScopeRequest(append, base, worker.artifacts);
         throw new Error("Worker did not produce an eligible change");

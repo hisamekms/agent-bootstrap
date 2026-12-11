@@ -8926,13 +8926,12 @@ export class OrchestratorStore {
       reasonBytes,
       humanReviewPaths,
     }: TaskScopeRequest,
-    options?: { v2: true },
   ): boolean {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const execution = required(this.#execution(identifier(executionId)));
       if (
-        !this.#taskImplementing(task, options) ||
+        !this.#taskImplementing(task) ||
         task.retries !== attempt ||
         execution.taskId !== task.id ||
         execution.actor !== "Executor" ||
