@@ -19,6 +19,7 @@ import {
 import {
   parseExecutorQuestion,
   QUESTION_MAX_BYTES,
+  validateExecutorQuestion,
 } from "../src/local-orchestrator/question-schema.ts";
 import {
   SandboxRuntimeError,
@@ -1307,6 +1308,51 @@ test("Executor question schema accepts an envelope exactly at the UTF-8 limit", 
     parseExecutorQuestion({ ...question, text: question.text + "字" }),
     undefined,
   );
+});
+
+test("Executor accepts old stored questions and requires a matching card in new output", () => {
+  const legacy = {
+    kind: "scope",
+    target: "表示順",
+    evidence: "一覧の調整も必要です。",
+    text: "一覧も変更してよいですか？",
+  };
+  const card = {
+    type: "scope-add",
+    question: "一覧も変更しますか？",
+    options: [{ label: "変更する", outcome: "範囲 拡大" }],
+    points: ["表示がそろう"],
+    paths: ["src/list.ts"],
+  };
+  const validate = (question: object) => {
+    const file = { question };
+    return validateExecutorQuestion(
+      file,
+      Buffer.byteLength(JSON.stringify(file)),
+    );
+  };
+  assert.deepEqual(parseExecutorQuestion(legacy), legacy);
+  assert.deepEqual(validate({ ...legacy, card }), {
+    question: { ...legacy, card },
+  });
+  for (const [question, field, rule] of [
+    [legacy, "question.card", "missing-field"],
+    [
+      { ...legacy, card: { ...card, type: "executor-pick" } },
+      "question.card.type",
+      "question-type-mismatch",
+    ],
+    [
+      { ...legacy, card: { ...card, paths: undefined } },
+      "question.card.paths",
+      "not-array",
+    ],
+  ] as const) {
+    assert.deepEqual(validate(question), {
+      question: legacy,
+      rejection: { field, rule },
+    });
+  }
 });
 
 for (const [variant, reason] of [

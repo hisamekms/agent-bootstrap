@@ -15,7 +15,7 @@ import {
   goalHumanReviewReader,
   humanReviewMatcher,
 } from "../src/local-orchestrator/human-review-paths.ts";
-import { fixtureGit } from "./config-fixture.ts";
+import { fixtureGit, fixtureGitWithInput } from "./config-fixture.ts";
 
 test("human review path patterns use scope folding and bounded glob semantics", () => {
   const matches = humanReviewMatcher([
@@ -131,18 +131,28 @@ test("the cumulative Goal diff fails closed above the path limit", () => {
   const { path } = fixture;
   const bare = join(path, "repository.git");
   fixtureGit(path, "init", "--bare", "--template=", bare);
-  const git = (...args: string[]) =>
-    fixtureGit(path, `--git-dir=${bare}`, `--work-tree=${path}`, ...args);
-  git("commit", "--allow-empty", "-m", "base fixture");
-  const base = git("rev-parse", "HEAD");
-  const changes = join(path, "changes");
-  mkdirSync(changes);
-  for (let index = 0; index < 10_001; index++)
-    writeFileSync(join(changes, `file-${index}`), "");
-  git("add", "changes");
-  git("commit", "-m", "many changes");
+  const tree = (entries: string) =>
+    fixtureGitWithInput(bare, entries, "mktree");
+  const base = fixtureGit(bare, "commit-tree", tree(""), "-m", "base fixture");
+  // The reader compares trees. Reuse one blob without materializing 10,001 files.
+  const blob = fixtureGitWithInput(bare, "", "hash-object", "-w", "--stdin");
+  const changes = tree(
+    Array.from(
+      { length: 10_001 },
+      (_, index) => `100644 blob ${blob}\tfile-${index}\n`,
+    ).join(""),
+  );
+  const head = fixtureGit(
+    bare,
+    "commit-tree",
+    tree(`040000 tree ${changes}\tchanges\n`),
+    "-p",
+    base,
+    "-m",
+    "many changes",
+  );
   const reader = goalHumanReviewReader(path, () => ["unrelated"]);
-  assert.throws(() => reader(base, git("rev-parse", "HEAD")), {
+  assert.throws(() => reader(base, head), {
     code: "invalid-candidate",
   });
 });

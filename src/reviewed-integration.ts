@@ -16,8 +16,8 @@ import type { CapturedQuestion } from "./local-orchestrator/executor-question.ts
 import { containsCredentialToken } from "./outbound-screen.ts";
 import { stripVTControlCharacters } from "node:util";
 import {
-  parseExecutorQuestion,
-  QUESTION_MAX_BYTES,
+  validateExecutorQuestion,
+  type ExecutorQuestionRejection,
 } from "./local-orchestrator/question-schema.ts";
 import {
   EXECUTOR_PROGRESS_PATH,
@@ -442,6 +442,7 @@ type Plan = {
       commit: string,
       note: string | undefined,
       question?: CapturedQuestion,
+      rejection?: ExecutorQuestionRejection,
     ) => void;
   };
   readonly operatorInstruction?: Uint8Array;
@@ -1815,13 +1816,10 @@ export class ReviewedIntegration {
         )
           return {
             value,
-            question:
-              bytes.byteLength <= QUESTION_MAX_BYTES &&
-              Object.keys(value).length === 1
-                ? parseExecutorQuestion(
-                    (value as { question: unknown }).question,
-                  )
-                : undefined,
+            ...validateExecutorQuestion(
+              value as { question: unknown },
+              bytes.byteLength,
+            ),
           };
       } catch {}
     };
@@ -1944,6 +1942,7 @@ export class ReviewedIntegration {
             : frameExecutorProgress(bytes);
         let captured: CapturedQuestion | undefined =
           question && (question.question ?? "invalid-question");
+        let rejection = question?.rejection;
         try {
           const fields = question
             ? strictSources(question.value)
@@ -1962,6 +1961,7 @@ export class ReviewedIntegration {
             throw new ClaudeRunError(reason);
           }
           captured = "scan-incomplete";
+          rejection = undefined;
         }
         const savedNote = captured === "scan-incomplete" ? undefined : note;
         checkpoint.authorize(
@@ -1978,7 +1978,7 @@ export class ReviewedIntegration {
               "checkpoint",
             )
           : base;
-        checkpoint.save(commit, savedNote, captured);
+        checkpoint.save(commit, savedNote, captured, rejection);
         throw new WorkerCheckpointSaved();
       }
       if (!collected?.changes?.length) {

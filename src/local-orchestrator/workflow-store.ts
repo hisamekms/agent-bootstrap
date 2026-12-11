@@ -284,7 +284,6 @@ type WorkflowEvent =
   | "goal.planner-authorized"
   | "goal.planner-session"
   | "goal.planner-rejected"
-  | "goal.planner-ask-dropped"
   | "goal.planner-settled"
   | "checks.configured"
   | "footprint.recorded"
@@ -315,6 +314,7 @@ type WorkflowEvent =
   | "concierge.on-demand-idle"
   | "concierge.new-session"
   | "task.question-asked"
+  | "task.question-rejected"
   | "task.question-planner-started"
   | "task.question-escalated"
   | "task.question-answered"
@@ -1287,7 +1287,7 @@ export function v2ExecutorCheckpoint(db: Connection, state: V2Task) {
       `SELECT c.attempt, c.commit_oid AS "commit", c.note,
          count(*) FILTER (WHERE NOT EXISTS (
            SELECT 1 FROM events q WHERE q.subject_kind = 'task' AND q.subject_id = c.task_id
-             AND q.kind = 'task.question-asked'
+             AND q.kind IN ('task.question-asked', 'task.question-rejected')
              AND json_extract(q.data, '$.attempt') = c.attempt
          )) OVER () AS count
        FROM v2_executor_checkpoints c

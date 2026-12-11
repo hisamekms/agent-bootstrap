@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { readGoalNote, writeGoalNote } from "./goal-planning-store.ts";
 import type { GoalNoteProvenance } from "./goal-note.ts";
 import { contentDigest } from "./model.ts";
-import type { ExecutorQuestion } from "./question-schema.ts";
+import type {
+  ExecutorQuestion,
+  ExecutorQuestionRejection,
+} from "./question-schema.ts";
 import type { RecoveryCause } from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
 import {
@@ -51,6 +54,7 @@ export function saveExecutorQuestion(
   state: V2Task,
   captured: CapturedQuestion,
   executionId?: string,
+  rejected = false,
 ) {
   const question = typeof captured === "string" ? null : captured;
   const cause = question && {
@@ -68,8 +72,9 @@ export function saveExecutorQuestion(
        AND json_extract(data, '$.cause.target') = ?`,
       )
       .all(state.taskId, cause.stage, cause.target);
-  const reason =
-    typeof captured === "string"
+  const reason = rejected
+    ? "invalid-question"
+    : typeof captured === "string"
       ? captured
       : captured.kind !== "routine"
         ? captured.kind
@@ -88,6 +93,24 @@ export function saveExecutorQuestion(
     ...record,
     reask: !!related?.length,
   });
+}
+
+export function executorQuestionRejection(
+  db: Connection,
+  taskId: string,
+  attempt: number,
+) {
+  return db
+    .query<ExecutorQuestionRejection>(
+      `SELECT json_extract(data, '$.field') AS field,
+              json_extract(data, '$.rule') AS rule
+       FROM events WHERE subject_kind = 'task' AND subject_id = ?
+         AND kind = 'task.question-rejected'
+         AND json_extract(data, '$.attempt') = ?
+         AND json_extract(data, '$.retry') = 1
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId, attempt);
 }
 
 export function executorQuestion(db: Connection, state: V2Task) {

@@ -611,9 +611,10 @@ test("the current Planner ask is read from its held note version and screened fo
     "",
     "推奨: A（互換性を維持できます）",
   ].join("\n");
-  await turn(store, async (input) =>
-    answer(input, { kind: "propose-decision", text }),
-  );
+  for (let i = 0; i < 2; i++)
+    await turn(store, async (input) =>
+      answer(input, { kind: "propose-decision", text }),
+    );
   const note = store.getGoalNote(id)!;
   assert.deepEqual(note.sections.decisions, []);
   const heldEntry = note.sections["plan-rationale"][0]!;
@@ -797,6 +798,17 @@ const structuredPlannerAsk = {
   ],
   recommended: { label: "A", reason: "Keep the approved scope." },
   criterionIds: ["criterion-1"],
+  card: {
+    type: "scope-add",
+    question: "全 fixture を対象にしますか？",
+    options: [
+      { label: "A", outcome: "範囲 維持" },
+      { label: "B", outcome: "範囲 拡大" },
+    ],
+    recommended: "A",
+    points: ["承認済みの範囲で足りるか"],
+    paths: ["test/fixtures/"],
+  },
 };
 
 test("structured and legacy asks surface together and screening withholds the whole structured ask", async () => {
@@ -804,9 +816,10 @@ test("structured and legacy asks surface together and screening withholds the wh
   const { store, root } = f;
   const text = "Choose which fixtures to document.";
   const legacyId = register(store);
-  await turn(store, async (input) =>
-    answer(input, { kind: "propose-decision", text }),
-  );
+  for (let i = 0; i < 2; i++)
+    await turn(store, async (input) =>
+      answer(input, { kind: "propose-decision", text }),
+    );
   const structuredId = register(store, {
     ...goalContent,
     title: "Document offline fixtures",
@@ -913,36 +926,62 @@ test("structured and legacy asks surface together and screening withholds the wh
   );
 });
 
-test("a dropped Planner ask retains the free text and audits only validation metadata", async () => {
-  using f = fixture();
-  const { store, root } = f;
-  const id = register(store);
-  const text = "Choose which fixtures to document.";
-  const ask = {
-    ...structuredPlannerAsk,
-    criterionIds: ["unapproved-criterion"],
-  };
-  await turn(store, async (input) =>
-    answer(input, { kind: "propose-decision", text, ask }),
-  );
-  const available = (await readOperatorGoal(store, root, id))?.plannerAsk;
-  assert.ok(available && "text" in available);
-  assert.equal(available.text, text);
-  assert.equal(Object.hasOwn(available, "structured"), false);
-  const event = store.workflowRead((db) =>
-    db
-      .query<{ data: string }>(
-        "SELECT data FROM events WHERE kind = 'goal.planner-ask-dropped'",
-      )
-      .get(),
-  );
-  assert.ok(event);
-  assert.deepEqual(JSON.parse(event.data), {
-    invocationId: available.invocationId,
-    field: "criterionIds",
-    rule: "unknown-criterion",
+for (const repair of [true, false]) {
+  test(`invalid Planner ask is returned for repair (corrected: ${repair})`, async () => {
+    using f = fixture();
+    const { store, root } = f;
+    const id = register(store);
+    const text = "Choose which fixtures to document.";
+    const { card: _card, ...legacy } = structuredPlannerAsk;
+    const invalid = {
+      ...legacy,
+      card: { ...structuredPlannerAsk.card, question: "字".repeat(31) },
+    };
+    const decision = {
+      kind: "propose-decision",
+      text,
+      ask: invalid,
+    };
+    await turn(store, async (input) => answer(input, decision));
+    assert.equal(store.v2GoalPlannerAsk(id), null);
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: id, limit: 10 })
+        .find(({ kind }) => kind === "goal.planner-rejected")?.data,
+      { reason: "invalid-answer", field: "card.question", rule: "too-long" },
+    );
+    await turn(store, async (input) => {
+      assert.equal(input.request.previousFailure, "invalid-answer");
+      const actor = runner(store, async (plan, id) => {
+        assert.match(
+          plan.command.argv.join(" "),
+          /card\.question \(too-long\)/,
+        );
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(
+            claudeResult({
+              result: answer(input, {
+                ...decision,
+                ask: repair ? structuredPlannerAsk : invalid,
+              }).answer,
+            }),
+          ),
+        };
+      });
+      return actor.runGoalPlanner(input, root, () => false);
+    });
+    const available = (await readOperatorGoal(store, root, id))?.plannerAsk;
+    assert.ok(available && "text" in available);
+    assert.equal(available.text, text);
+    assert.deepEqual(
+      available.structured,
+      repair ? structuredPlannerAsk : legacy,
+    );
+    assert.equal(store.nextGoalPlanningTurn(), undefined);
   });
-});
+}
 
 test("a structured string that fails the write screen prevents the ask and note from being stored", async () => {
   using f = fixture();
@@ -1891,7 +1930,12 @@ test("A Codex Planner reads the strict answer schema with nullable fields requir
 test("A Claude Planner answer that omits the recommendation stores it as null", async () => {
   using f = fixture();
   const id = register(f.store);
-  const { recommended: _recommended, ...ask } = structuredPlannerAsk;
+  const {
+    recommended: _recommended,
+    card: { recommended: _cardRecommended, ...card },
+    ...details
+  } = structuredPlannerAsk;
+  const ask = { ...details, card };
   await turn(f.store, (input) => {
     const actor = runner(f.store, async (_plan, id) => ({
       id,
@@ -2343,7 +2387,8 @@ test("v2 Planner gets answer limits, labeled PR evidence and same-trigger retry 
       prompt,
       /at most 16 tasks, 64 remaining items, and 32 acceptance items per task/,
     );
-    assert.match(prompt, /Answers over a limit are rejected/);
+    assert.match(prompt, /The host returns invalid asks with a field and rule/);
+    assert.match(prompt, /question \(up to 30 characters\)/);
     assert.match(prompt, /host record ID.*PR #<prNumber>/);
     assert.ok(!prompt.includes(privateText));
   }
@@ -2476,6 +2521,7 @@ test("a successful Planner turn resets the Goal scan failure count", async () =>
       answer(input, {
         kind: "propose-decision",
         text: "Confirm the example.",
+        ask: structuredPlannerAsk,
       }),
     undefined,
     Infinity,
