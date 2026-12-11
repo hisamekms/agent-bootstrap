@@ -2528,6 +2528,7 @@ export function createPreviewMethods(
   const memoryVersions = new Map([["preference/review", 1]]);
   const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
+    "decision.askBack": unavailable,
     "task.answerQuestion": unavailable,
     "task.answerHostCheck": unavailable,
     "goal.editNote": unavailable,

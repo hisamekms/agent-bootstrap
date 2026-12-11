@@ -1018,7 +1018,9 @@ ${workerScopeRequestInstruction}'`
     (worker
       ? !task.secretFileProbe || !task.workSession.resume
       : // Secret-file Planner runs keep no persistent state.
-        task.role === "Planner" && schema === "goal-turn" && !secretFile)
+        task.role === "Planner" &&
+        (schema === "goal-turn" || schema === "executor-question") &&
+        !secretFile)
       ? guestWorkSession(
           "claude",
           task.workSession,

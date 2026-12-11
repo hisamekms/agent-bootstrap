@@ -1,4 +1,8 @@
 import {
+  tickDecisionAskBack,
+  type RunDecisionAskBack,
+} from "./decision-ask-back.ts";
+import {
   planV2HostChecks,
   recordV2HostSkips,
   runV2HostChecks,
@@ -249,6 +253,7 @@ interface ConductorOptions extends InvestigatorOptions {
     note: GoalNote;
     question: ExecutorQuestion;
   }) => Promise<unknown>;
+  askDecisionAuthor?: RunDecisionAskBack;
   finishRetryDelay?: (ms: number) => Promise<unknown>;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
@@ -444,6 +449,17 @@ export class Conductor {
     }
     if (!this.#canContinue()) return false;
     const observation = this.#options.observeHostRecovery?.();
+    if (
+      this.#options.askDecisionAuthor &&
+      (await tickDecisionAskBack(
+        store,
+        this.#options.askDecisionAuthor,
+        tryVmJobSlot,
+        () => this.#canContinue() && !observation?.outage,
+        this.#options.scan,
+      ))
+    )
+      return true;
     for (const { state, wait } of store.waitingV2Tasks()) {
       const now = this.#now();
       const result = evaluateResume(

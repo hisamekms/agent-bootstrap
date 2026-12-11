@@ -1,6 +1,7 @@
 import type { CheckRun } from "./check-runner.ts";
 import type { ConciergeRefusalReason } from "./concierge-refusals.ts";
 import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
+import { decisionAskBackProgress } from "./decision-ask-back.ts";
 import {
   GUEST_OUTPUT_DISPLAY_LINES,
   guestOutputForOperator,
@@ -543,6 +544,26 @@ export function operatorInbox(
   taskMerges?: ReadonlyMap<string, InboxTaskMerge | null>,
 ) {
   return items.map((item) => {
+    if (item.state !== "resolved") {
+      const target =
+        item.kind === "goal-v2-held" && item.subject.goalId
+          ? store.decisionAskBackTarget("goal", item.subject.goalId)
+          : item.kind === "task-v2-held" && item.subject.taskId
+            ? store.decisionAskBackTarget("task", item.subject.taskId)
+            : undefined;
+      if (
+        target &&
+        (target.kind === "task" ||
+          item.id === `goal-v2-held:${target.questionId}`)
+      ) {
+        return {
+          ...item,
+          askBack: store.workflowRead((db) =>
+            decisionAskBackProgress(db, target),
+          ),
+        };
+      }
+    }
     if (
       item.kind === "task-v2-merge" &&
       item.state !== "resolved" &&

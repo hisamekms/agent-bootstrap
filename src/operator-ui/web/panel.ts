@@ -28,6 +28,7 @@ import {
   textElement,
 } from "./dom.ts";
 import {
+  decisionAskBack,
   decisionCandidateCard,
   decisionChoices,
   decisionEvidence,
@@ -1386,6 +1387,7 @@ export function createInboxPanel(
         node: HTMLElement;
         updateButtons: () => void;
         updateSelection?: () => void;
+        askBack?: ReturnType<typeof decisionAskBack>;
       }
     >
   >();
@@ -1947,12 +1949,11 @@ export function createInboxPanel(
   function decisionFooter(
     item: PanelInboxItem,
     question: DecisionQuestion,
+    askBack: ReturnType<typeof decisionAskBack>,
     ...links: HTMLElement[]
   ) {
     const status = textElement("p", "", "meta decision-event");
     status.setAttribute("role", "status");
-    const unknown = action("分からない", `unsure:${item.id}`, () => {}, "link");
-    unknown.disabled = true;
     const consult = draftButton(
       channel,
       "Concierge に相談",
@@ -1968,7 +1969,14 @@ export function createInboxPanel(
     return group(
       "div",
       "stack",
-      group("div", "actions", ...links, unknown, consult),
+      group(
+        "div",
+        "actions",
+        ...links,
+        ...(askBack ? [askBack.trigger] : []),
+        consult,
+      ),
+      ...(askBack ? [askBack.content] : []),
       status,
     );
   }
@@ -2053,6 +2061,7 @@ export function createInboxPanel(
     item: PanelInboxItem,
     goalLink: GoalLink,
     ask: GoalDetail["plannerAsk"],
+    askBack: ReturnType<typeof decisionAskBack>,
   ) {
     const { goalId, goalRef, taskId } = item.subject;
     let kind = ask ? "仕様の選択" : decisionKind(item);
@@ -2104,7 +2113,7 @@ export function createInboxPanel(
         decisionTitle(question),
         previousDecisionChip(kind, decisionType),
       );
-      footer.replaceChildren(decisionFooter(item, question, open));
+      footer.replaceChildren(decisionFooter(item, question, askBack, open));
       evidence?.reconcile(inbox);
     }
     updateHeading();
@@ -2902,8 +2911,14 @@ export function createInboxPanel(
       item.kind === "goal-v2-held" && options.surface === "decisions"
         ? planner?.askFor(item)
         : undefined;
+    const progress = "askBack" in item ? item.askBack : undefined;
+    const identity = {
+      ...item,
+      state: undefined,
+      askBack: progress?.questionId,
+    };
     const signature = JSON.stringify([
-      decisionSnapshot([item]),
+      identity,
       { ...cacheOptions, compact: Boolean(compact) },
       id && stale.get(id),
       stalePolicy.has(item.id),
@@ -2913,6 +2928,7 @@ export function createInboxPanel(
     ]);
     const cached = options.surface && cards.get(item.id)?.get(options.surface);
     if (cached && signature === cached.signature) {
+      if (progress) cached.askBack?.update(progress);
       if (options.batch) {
         controls.push(cached.updateButtons);
         if (cached.updateSelection) controls.push(cached.updateSelection);
@@ -2920,13 +2936,15 @@ export function createInboxPanel(
       watch(cached.node, item.state === "open" ? [item.id] : []);
       return cached.node;
     }
+    const askBack = decisionAskBack(item, channel, refresh);
     if (modern && (hostCheck || !answer)) {
-      const row = workflowDecision(item, goalLink, ask);
+      const row = workflowDecision(item, goalLink, ask, askBack);
       const surfaces = cards.get(item.id) ?? new Map();
       surfaces.set("decisions", {
         signature,
         node: row,
         updateButtons: () => {},
+        askBack,
       });
       cards.set(item.id, surfaces);
       watch(row, item.state === "open" ? [item.id] : []);
@@ -3002,14 +3020,16 @@ export function createInboxPanel(
               ]
             : []),
         ),
+        ...(askBack ? [decisionFooter(item, question, askBack)] : []),
       );
       watch(row, item.state === "open" ? [item.id] : []);
-      if (ask && options.surface) {
+      if ((ask || askBack) && options.surface) {
         const surfaces = cards.get(item.id) ?? new Map();
         surfaces.set(options.surface, {
           signature,
           node: row,
           updateButtons: () => {},
+          askBack,
         });
         cards.set(item.id, surfaces);
       }
@@ -3537,7 +3557,7 @@ export function createInboxPanel(
         answerArea,
         ...(destination ? [destination] : []),
         decisionPoints(item, keyFact, scope),
-        decisionFooter(item, question, toggle),
+        decisionFooter(item, question, undefined, toggle),
       );
       if (item.workplaceNext) info.append(textElement("p", item.workplaceNext));
     } else
@@ -3806,7 +3826,7 @@ export function createInboxPanel(
                 status.setAttribute("role", "status");
                 row.append(
                   status,
-                  decisionFooter(receipt.item, receipt.question),
+                  decisionFooter(receipt.item, receipt.question, undefined),
                   ...(track ? [track] : []),
                 );
                 return row;

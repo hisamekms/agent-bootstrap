@@ -1,5 +1,12 @@
 import { replanAuthorized, v2InvestigatorRun } from "./investigator-store.ts";
 import { executorQuestion } from "./executor-question.ts";
+import {
+  DecisionAskBackError,
+  decisionAskBackInput,
+  decisionAskBackPrompt,
+  decisionAskBackTimeoutMs,
+  type RunDecisionAskBack,
+} from "./decision-ask-back.ts";
 import { decisionAskCardPrompt } from "./decision-ask-card.ts";
 import {
   investigatorAnswerTransportSchema,
@@ -9,6 +16,7 @@ import { v2Task } from "./workflow-store.ts";
 import type { GoalNote } from "./goal-note.ts";
 import {
   plannerQuestionTransportSchema,
+  parsePlannerQuestionAnswer,
   type ExecutorQuestion,
 } from "./question-schema.ts";
 import {
@@ -1269,6 +1277,96 @@ export class ActorRunner {
       input.executionId,
       (source) => this.#answerExecutorQuestion(input, source),
     );
+  }
+
+  async explainPlannerDecision(
+    input: Parameters<RunDecisionAskBack>[0],
+    directory: string,
+    allowsWorkSession: boolean,
+  ) {
+    const { store, harness, plannerHarness, runPlanner, scan } = this.#deps;
+    const selected = plannerHarness ?? harness;
+    const file = await decisionAskBackInput(input.question, input.note, scan);
+    const layers = await this.#instructionLayers(
+      input.main,
+      "Planner",
+      "target",
+    );
+    try {
+      await builtInCredentialScanner(layers.bytes);
+      await scan?.(layers.bytes);
+    } catch (error) {
+      throw new DecisionAskBackError(credentialHoldReason(error));
+    }
+    const sessionId = store.goalPlannerSessionId(input.id);
+    const sessions = new WorkSessionStore(directory, scan);
+    const restored =
+      allowsWorkSession && selected.workSessionEnabled
+        ? workSessionAdapter(selected.harness, scan).restoreArgs(
+            sessionId,
+            await sessions.load(sessionId, selected.harness),
+          )
+        : undefined;
+    if (restored && "detail" in restored)
+      throw new DecisionAskBackError(
+        restored.detail === "credential-hit"
+          ? "credential-leak"
+          : "scan-incomplete",
+      );
+    const plan = this.#plan(
+      "Planner",
+      [
+        file,
+        {
+          path: "planner-answer-schema.json",
+          bytes: Buffer.from(JSON.stringify(plannerQuestionTransportSchema)),
+        },
+        ...instructionLayerFiles(layers, selected.harness, "target"),
+      ],
+      undefined,
+      decisionAskBackPrompt +
+        ' Read /review/decision-question.json. Reply with JSON {"kind":"answer","text":"..."}.' +
+        outputLanguageInstruction(store.outputLanguageChoice()?.language),
+      "executor-question",
+      restored?.launch.resume ? restored.launch : undefined,
+    );
+    input.authorize({
+      mode: plan.command.workSession?.restore ? "resume" : "fresh",
+      instructionLayers: instructionLayersRecord(layers),
+    });
+    const id = input.executionId;
+    const result = await runPlanner(
+      {
+        ...plan,
+        command: { ...plan.command, timeoutMs: decisionAskBackTimeoutMs },
+      },
+      id,
+      { executionId: id },
+      { plannerQuestion: true, decisionClarification: true },
+    );
+    if (result.outcome === "timed-out")
+      throw new DecisionAskBackError("timed-out");
+    if (result.code === "credential-leak")
+      throw new DecisionAskBackError("credential-leak");
+    if (result.outcome !== "ok" || result.code || result.id !== id)
+      throw new DecisionAskBackError("failed");
+    try {
+      if (result.response) {
+        await builtInCredentialScanner(result.response);
+        await scan?.(result.response);
+      }
+    } catch (error) {
+      throw new DecisionAskBackError(credentialHoldReason(error));
+    }
+    try {
+      const answer = parsePlannerQuestionAnswer(
+        parseAnswer(selected, result.response),
+      );
+      if (answer?.kind === "answer") return answer.text;
+    } catch {
+      // Treat malformed model output as a failed explanation.
+    }
+    throw new DecisionAskBackError("invalid-answer");
   }
 
   async #answerExecutorQuestion(
