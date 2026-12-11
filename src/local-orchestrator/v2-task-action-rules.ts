@@ -1,0 +1,123 @@
+import type { V2HostCheckJob } from "./v2-host-check-store.ts";
+import type {
+  V2CheckApprovalRequest,
+  V2Task,
+  v2LatestReviewDecision,
+} from "./workflow-store.ts";
+
+export type V2TaskAction =
+  | "approve"
+  | "revise"
+  | "withdraw"
+  | "resume"
+  | "accept-merged"
+  | "close-as-withdrawn"
+  | "approve-checks"
+  | "reject-checks";
+
+export function runningV2HostCheckError(
+  job: (Pick<V2HostCheckJob, "status"> & { workflow?: "v2" }) | null,
+) {
+  return job?.status === "running" && "workflow" in job
+    ? "host-check-blocked"
+    : null;
+}
+
+type ActionState = Pick<V2Task, "stage" | "holdReason" | "revision">;
+
+export function v2TaskActionBlockedByGoalDiscard(action: V2TaskAction) {
+  return (
+    action !== "withdraw" &&
+    action !== "resume" &&
+    action !== "accept-merged" &&
+    action !== "close-as-withdrawn"
+  );
+}
+
+export function v2TaskActionStateError(
+  action: V2TaskAction,
+  facts: {
+    state: ActionState | null;
+    revision: number;
+    goalDiscarding: boolean;
+    hostCheckPresent: boolean;
+  },
+) {
+  if (facts.goalDiscarding && v2TaskActionBlockedByGoalDiscard(action))
+    return "goal-discarding";
+  const { state } = facts;
+  if (
+    !state ||
+    state.revision !== facts.revision ||
+    state.stage === "done" ||
+    state.stage === "withdrawn" ||
+    state.holdReason === "withdraw-pending" ||
+    facts.hostCheckPresent
+  )
+    return "invalid-transition";
+  return null;
+}
+
+export function v2TaskCheckRequestMatches(
+  state: Pick<V2Task, "stage" | "candidateCommit" | "baseMainCommit">,
+  request: Pick<V2CheckApprovalRequest, "head" | "base"> | null,
+  configured: boolean,
+) {
+  return (
+    request !== null &&
+    state.stage === "check" &&
+    configured &&
+    request.head === state.candidateCommit &&
+    request.base === state.baseMainCommit
+  );
+}
+
+type ActionFacts = {
+  state: Pick<V2Task, "stage" | "holdReason" | "prNumber">;
+  publishReady: boolean;
+  latestReviewKind:
+    NonNullable<ReturnType<typeof v2LatestReviewDecision>>["kind"] | undefined;
+  unresolvedMerge: boolean;
+  checkRequestMatches: boolean;
+  checkConfigurationCurrent: boolean;
+  heldMergeObserved: boolean;
+};
+
+export function v2TaskActionDecision(action: V2TaskAction, facts: ActionFacts) {
+  const { stage, holdReason, prNumber } = facts.state;
+  if (
+    (action === "approve" || action === "revise") &&
+    (holdReason ||
+      !prNumber ||
+      !(
+        (stage === "human-review" && facts.publishReady) ||
+        (action === "revise" &&
+          stage === "merge-queue" &&
+          facts.latestReviewKind === "rule" &&
+          !facts.unresolvedMerge)
+      ))
+  )
+    return "invalid-transition";
+  if (
+    (action === "approve-checks" || action === "reject-checks") &&
+    (!facts.checkRequestMatches ||
+      (action === "approve-checks" && !facts.checkConfigurationCurrent))
+  )
+    return "invalid-transition";
+  if (
+    action === "resume" &&
+    (!holdReason ||
+      holdReason === "executor-question" ||
+      (stage === "check" &&
+        (holdReason === "credential-leak" || holdReason === "scan-incomplete")))
+  )
+    return "invalid-transition";
+  const resolvingMerge =
+    action === "accept-merged" || action === "close-as-withdrawn";
+  if (
+    resolvingMerge !== (holdReason === "merged-unbound") ||
+    (resolvingMerge && !facts.heldMergeObserved)
+  )
+    return "invalid-transition";
+  return null;
+}

@@ -144,6 +144,14 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
 import {
+  runningV2HostCheckError,
+  v2TaskActionBlockedByGoalDiscard,
+  v2TaskActionDecision,
+  v2TaskActionStateError,
+  v2TaskCheckRequestMatches,
+  type V2TaskAction,
+} from "./v2-task-action-rules.ts";
+import {
   classifyScopeGrowth,
   scopeStop,
   scopeGrowthReasons,
@@ -3646,15 +3654,7 @@ export class OrchestratorStore {
   operatorV2TaskAction(
     taskId: string,
     revision: number,
-    action:
-      | "approve"
-      | "revise"
-      | "withdraw"
-      | "resume"
-      | "accept-merged"
-      | "close-as-withdrawn"
-      | "approve-checks"
-      | "reject-checks",
+    action: V2TaskAction,
     channel: unknown,
     note?: string,
     merge?: TaskMergeMethod,
@@ -3685,83 +3685,80 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("retry-note-credential");
     } else if (note !== undefined) throw new ContractError();
     return this.workflowWrite((db, audit) => {
-      this.#assertNoRunningV2HostCheck();
+      // A running v2 host Check takes precedence over Task lookup errors.
+      const hostCheck = this.#hostCheckJob();
+      const hostCheckError = runningV2HostCheckError(hostCheck);
+      if (hostCheckError) throw new OrchestratorStoreError(hostCheckError);
       const task = taskRecord(required(this.#task(identifier(taskId))));
       const state = v2Task(db, task.id);
-      if (
-        action !== "withdraw" &&
-        action !== "resume" &&
-        action !== "accept-merged" &&
-        action !== "close-as-withdrawn"
-      )
-        this.#assertGoalNotDiscarding(task.goalId);
-      if (
-        !state ||
-        state.revision !== revision ||
-        state.stage === "done" ||
-        state.stage === "withdrawn" ||
-        state.holdReason === "withdraw-pending" ||
-        this.#hostCheckJob()
-      )
-        throw new OrchestratorStoreError("invalid-transition");
-      if (
+      const stateError = v2TaskActionStateError(action, {
+        state,
+        revision,
+        goalDiscarding:
+          v2TaskActionBlockedByGoalDiscard(action) &&
+          Boolean(v2GoalDiscardOrigin(db, task.goalId)),
+        hostCheckPresent: hostCheck !== null,
+      });
+      if (stateError || !state)
+        throw new OrchestratorStoreError(stateError ?? "invalid-transition");
+      const reviewable =
         (action === "approve" || action === "revise") &&
-        (state.holdReason ||
-          !state.prNumber ||
-          (!(state.stage === "human-review" && v2PublishReady(db, state)) &&
-            !(
-              action === "revise" &&
-              state.stage === "merge-queue" &&
-              v2LatestReviewDecision(db, state.taskId)?.kind === "rule" &&
-              !v2UnresolvedMergeIntents(db, state.taskId).length
-            )))
-      )
-        throw new OrchestratorStoreError("invalid-transition");
+        !state.holdReason &&
+        !!state.prNumber;
+      const publishReady =
+        reviewable &&
+        state.stage === "human-review" &&
+        v2PublishReady(db, state);
+      const latestReviewKind =
+        reviewable && action === "revise" && state.stage === "merge-queue"
+          ? v2LatestReviewDecision(db, state.taskId)?.kind
+          : undefined;
+      const unresolvedMerge =
+        latestReviewKind === "rule" &&
+        v2UnresolvedMergeIntents(db, state.taskId).length > 0;
       const decidingChecks =
         action === "approve-checks" || action === "reject-checks";
       const checkApproval = decidingChecks
         ? v2CheckApprovalRequest(db, state)
         : null;
+      const checkConfiguration = this.#v2CheckConfiguration;
+      const checkRequestMatches = v2TaskCheckRequestMatches(
+        state,
+        checkApproval,
+        Boolean(checkConfiguration),
+      );
+      let checkConfigurationCurrent = false;
       if (
-        decidingChecks &&
-        (!checkApproval ||
-          state.stage !== "check" ||
-          !this.#v2CheckConfiguration ||
-          checkApproval.head !== state.candidateCommit ||
-          checkApproval.base !== state.baseMainCommit)
+        action === "approve-checks" &&
+        checkRequestMatches &&
+        checkApproval &&
+        checkConfiguration
       ) {
-        throw new OrchestratorStoreError("invalid-transition");
-      }
-      if (action === "approve-checks" && checkApproval) {
-        let current = false;
         try {
-          current =
+          checkConfigurationCurrent =
             checkApproval.reviewRuleVersion === this.#v2ReviewRulesVersion() &&
             pinnedCheckConfiguration(
-              this.#v2CheckConfiguration!,
+              checkConfiguration,
               checkApproval.base,
               checkApproval.head,
             ).configVersion === checkApproval.configVersion;
         } catch {
           // A changed or unreadable configuration makes the displayed request stale.
         }
-        if (!current) throw new OrchestratorStoreError("invalid-transition");
       }
-      if (
-        action === "resume" &&
-        (!state.holdReason ||
-          state.holdReason === "executor-question" ||
-          (state.stage === "check" &&
-            ["credential-leak", "scan-incomplete"].includes(state.holdReason)))
-      )
-        throw new OrchestratorStoreError("invalid-transition");
       const resolvingMerge =
         action === "accept-merged" || action === "close-as-withdrawn";
-      if (resolvingMerge !== (state.holdReason === "merged-unbound"))
-        throw new OrchestratorStoreError("invalid-transition");
       const observed = resolvingMerge ? v2HeldMerge(db, state) : null;
-      if (resolvingMerge && !observed)
-        throw new OrchestratorStoreError("invalid-transition");
+      const decisionError = v2TaskActionDecision(action, {
+        state,
+        publishReady,
+        latestReviewKind,
+        unresolvedMerge,
+        checkRequestMatches,
+        checkConfigurationCurrent,
+        heldMergeObserved: Boolean(observed),
+      });
+      if (decisionError) throw new OrchestratorStoreError(decisionError);
       const approvalVersions =
         action === "approve" ? this.v2MergeVersions(state) : undefined;
       const approvalTier = approvalVersions
