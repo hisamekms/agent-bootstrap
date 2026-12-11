@@ -3118,14 +3118,20 @@ function operatorProblemRows(
         (row.code === "invalid-answer" || row.code === "invalid-json")
           ? lastPlannerRejection(store, goalId)
           : null;
+      const hasQuestion =
+        row.kind === "goal-v2-held"
+          ? row.code === "needs-human"
+          : !row.resolved &&
+            taskId !== null &&
+            (row.code === "executor-question" || row.code === "task-budget") &&
+            store.decisionAskBackTarget("task", taskId) !== undefined;
       return {
         ...problem,
         kind: row.kind,
         code: row.code ?? "unknown",
         detail: `ワークフロー v2 の保留 (${row.code})`,
         ...(guidance && { guidance }),
-        ...(row.kind === "goal-v2-held" &&
-          row.code === "needs-human" && { holdInboxId: row.id }),
+        ...(hasQuestion && { holdInboxId: row.id }),
         ...(rejection &&
           rejection.reason === row.code && { lastPlannerRejection: rejection }),
       };
@@ -3267,7 +3273,11 @@ export async function readOperatorProblems(
         { resolved: _resolved, ...problem },
         index,
       ): Promise<OperatorProblem> => {
-        if ("holdInboxId" in problem && problem.goalId) {
+        if (
+          problem.kind === "goal-v2-held" &&
+          "holdInboxId" in problem &&
+          problem.goalId
+        ) {
           const ask = store.v2GoalPlannerAsk(problem.goalId);
           if (ask && problem.holdInboxId === `goal-v2-held:${ask.holdEventId}`)
             return {

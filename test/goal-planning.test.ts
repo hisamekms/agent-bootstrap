@@ -4,6 +4,7 @@ import {
   contentDigest,
 } from "../src/local-orchestrator/model.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
+import { classify } from "../src/operator-ui/push/notifier.ts";
 import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import {
@@ -649,12 +650,22 @@ test("the current Planner ask is read from its held note version and screened fo
   });
   const project = { store, target: root };
   const concierge = await conciergeInbox(project);
-  assert.partialDeepStrictEqual(
-    concierge.find(({ id }) => id === hold.id),
-    {
-      title: "Goal G1 は Planner の質問への人の判断待ちです",
-      plannerAsk: { text: text.replaceAll("\n", "\\u000a") },
-    },
+  const conciergeHolds = concierge.filter(
+    ({ kind }) => kind === "goal-v2-held",
+  );
+  assert.deepEqual(
+    conciergeHolds.map(({ id }) => id),
+    [hold.id],
+  );
+  assert.partialDeepStrictEqual(conciergeHolds[0], {
+    title: "Goal G1 は Planner の質問への人の判断待ちです",
+    plannerAsk: { text: text.replaceAll("\n", "\\u000a") },
+  });
+  assert.deepEqual(
+    projectOperatorInbox(project)
+      .filter(({ kind }) => kind === "goal-v2-held")
+      .map((item) => [item.id, classify(item)]),
+    [[hold.id, "decision"]],
   );
   assert.equal(store.nextGoalPlanningTurn(), undefined);
 
@@ -2453,8 +2464,41 @@ test("an Executor clarification collects only its explanation and lets the human
     holdReason: "executor-question",
     reason: "executor-question",
   })!;
+  const holdInboxId = `task-v2-held:${taskId}:${state.revision}`;
+  const taskHold = async () =>
+    (await readOperatorProblems(store, f.root)).find(
+      (problem) => problem.kind === "task-v2-held" && problem.taskId === taskId,
+    );
+  const holdWithoutQuestion = await taskHold();
+  assert.ok(holdWithoutQuestion);
+  assert.ok(!Object.hasOwn(holdWithoutQuestion, "holdInboxId"));
   store.workflowWrite((db, audit) =>
     saveExecutorQuestion(db, audit, state, question, randomUUID()),
+  );
+  assert.partialDeepStrictEqual(await taskHold(), { holdInboxId });
+  const source = { store, target: f.root };
+  assert.deepEqual(
+    projectOperatorInbox(source)
+      .filter(
+        ({ kind, subject }) =>
+          kind === "task-v2-held" && subject.taskId === taskId,
+      )
+      .map((item) => [item.id, classify(item)]),
+    [[holdInboxId, "decision"]],
+  );
+  assert.deepEqual(
+    (await conciergeInbox(source))
+      .filter(
+        ({ kind, subject }) =>
+          kind === "task-v2-held" && subject.taskId === taskId,
+      )
+      .map(({ id, title }) => [id, title]),
+    [
+      [
+        holdInboxId,
+        `Task ${store.getTask(taskId)!.ref} が止まっています（Executor の質問）`,
+      ],
+    ],
   );
   const pending = store.decisionAskBackTarget("task", taskId)!;
   const sessionId = executorWorkSessionId(taskId);

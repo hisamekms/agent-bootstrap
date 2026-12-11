@@ -11619,14 +11619,6 @@ function isV2Hold(
   return problem.kind === "goal-v2-held" || problem.kind === "task-v2-held";
 }
 
-function hasPlannerDecision(problem: Problem | RetryFailureContext) {
-  return (
-    problem.kind === "goal-v2-held" &&
-    problem.code === "needs-human" &&
-    Boolean(problem.holdInboxId && problem.plannerAsk)
-  );
-}
-
 function consultation(
   channel: OperatorRequest,
   problem: Problem | RetryFailureContext,
@@ -11638,10 +11630,7 @@ function consultation(
   const subject = `${ref}「${problem.title}」`;
   let text: string;
   if (isV2Hold(problem)) {
-    const reason = holdReason(problem.code);
-    text = hasPlannerDecision(problem)
-      ? `${subject}は Planner の質問への人の判断を待って止まっています（${reason}）。質問と選択肢を整理して、判断の材料を教えてください。`
-      : `${subject}が止まっています（${reason}）。理由を調べて、次にどうするか提案してください。`;
+    text = `${subject}が止まっています（${holdReason(problem.code)}）。理由を調べて、次にどうするか提案してください。`;
   } else {
     const reason =
       "code" in problem
@@ -13396,9 +13385,6 @@ function problemCard(
             ? []
             : [document.createTextNode(`保留 · ${holdReason(row.code)}`)]
           : [document.createTextNode(guidanceWording(row.detail))]),
-        ...(hasPlannerDecision(row)
-          ? [textElement("p", "判断待ちで答えてください。")]
-          : []),
         ...(isV2Hold(row)
           ? [
               group(
@@ -13827,6 +13813,10 @@ export function createHostPanel(
   let goals: GoalSummary[] = [];
   let goalRecent: RecentGoalEvents = { entries: [] };
   let problems: Problem[][] = [];
+  const plannerAsks = new Map<
+    string,
+    { goalId: string | null; ask: NonNullable<GoalDetail["plannerAsk"]> }
+  >();
   let lastGoal: GoalDetail | undefined;
   let lastTask: Methods["task.get"]["result"] | undefined;
   const exportMessages = new Map<string, string>();
@@ -14948,15 +14938,8 @@ export function createHostPanel(
       (goalId, taskId) => navigate({ tab: "goals", goalId, taskId }),
       {
         askFor: (item) => {
-          for (const group of problems)
-            for (const problem of group)
-              if (
-                problem.goalId === item.subject.goalId &&
-                problem.kind === "goal-v2-held" &&
-                problem.code === "needs-human" &&
-                problem.holdInboxId === item.id
-              )
-                return problem.plannerAsk;
+          const entry = plannerAsks.get(item.id);
+          if (entry && entry.goalId === item.subject.goalId) return entry.ask;
         },
         openEditor: (goalId) => {
           navigate({ tab: "goals", goalId });
@@ -15633,8 +15616,26 @@ export function createHostPanel(
           const activeIds = new Set(items.map(({ id }) => id));
           for (const id of marked) if (!activeIds.has(id)) marked.delete(id);
         }
-        if (problemResult.status === "fulfilled" && problemResult.value)
-          problems = groupProblems(problemResult.value);
+        if (problemResult.status === "fulfilled" && problemResult.value) {
+          // problem.list still carries the screened Planner ask for its inbox card.
+          plannerAsks.clear();
+          const visibleProblems: Problem[] = [];
+          for (const problem of problemResult.value) {
+            if (!isV2Hold(problem) || !problem.holdInboxId) {
+              visibleProblems.push(problem);
+            } else if (
+              problem.kind === "goal-v2-held" &&
+              problem.code === "needs-human" &&
+              problem.plannerAsk
+            ) {
+              plannerAsks.set(problem.holdInboxId, {
+                goalId: problem.goalId,
+                ask: problem.plannerAsk,
+              });
+            }
+          }
+          problems = groupProblems(visibleProblems);
+        }
         if (goalResult.status === "fulfilled" && goalResult.value) {
           const previouslyCancelled = new Set(
             goals

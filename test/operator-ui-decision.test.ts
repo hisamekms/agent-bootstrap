@@ -11036,7 +11036,7 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
   assert.ok(goals.querySelector(".task-record"));
 });
 
-test("Problems shows v2 holds and drafts hold-specific Concierge consultations", async (t) => {
+test("Problems counts only failures and holds without a question", async (t) => {
   const { elements, click } = hostDocument(t);
   const goal = fixtureGoal("held-goal", "G22");
   const channel = goalChannel([goal]);
@@ -11057,7 +11057,6 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
     kind: "goal-v2-held",
     code: "needs-human",
     holdInboxId: "goal-v2-held:planner",
-    plannerAsk: { withheld: true },
   } as const;
   const taskHold = {
     ...base,
@@ -11090,32 +11089,26 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
   elements.get("tab-problems")!.dispatchEvent(new Event("click"));
   await settle();
   const content = elements.get("problem-content")!;
-  const [goalCard, taskCard, failureCard] = content.querySelectorAll("article");
-  assert.equal(
-    goalCard?.querySelector(".chip.attention")?.title,
-    "保留 · 人の判断待ち",
-  );
-  assert.match(goalCard!.visibleText, /判断待ちで答えてください/);
+  const cards = content.querySelectorAll("article");
+  assert.equal(cards.length, 2);
+  assert.equal(elements.get("badge-problems")!.textContent, "✕2");
+  assert.doesNotMatch(content.visibleText, /範囲を決める/);
+  const [taskCard, failureCard] = cards;
   const taskLabel = failureGuide(taskHold.code).summary;
   assert.equal(
     taskCard?.querySelector(".chip.attention")?.title,
     `保留 · ${taskLabel}`,
   );
-  assert.doesNotMatch(
-    goalCard!.visibleText + taskCard!.visibleText,
-    /✕|失敗|needs-human/,
-  );
+  assert.doesNotMatch(taskCard!.visibleText, /✕|失敗|needs-human/);
   assert.equal(
     failureCard?.querySelector(".chip.danger")?.title,
     "失敗（コード: old-failure-code）",
   );
 
-  click(`consult:${goal.id}`, content);
   click(`consult:${taskHold.taskId}`, content);
   click(`consult:${failure.taskId}`, content);
   await settle();
   assert.deepEqual(drafts, [
-    "G22「範囲を決める」は Planner の質問への人の判断を待って止まっています（人の判断待ち）。質問と選択肢を整理して、判断の材料を教えてください。",
     `G22-1「依存を調べる」が止まっています（${taskLabel}）。理由を調べて、次にどうするか提案してください。`,
     "G10-1「README の例を直す」が失敗（コード: old-failure-code）で失敗しました。原因を調べて、次にどうするか提案してください。",
   ]);
@@ -11132,7 +11125,7 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
     canWithdraw: false,
   });
   await host.refresh();
-  const mixed = content.querySelectorAll("article")[1]!;
+  const mixed = content.querySelectorAll("article")[0]!;
   assert.equal(mixed.querySelector(".chip.danger")?.title, "パス違反");
   assert.ok(mixed.visibleText.includes(`保留 · ${taskLabel}`));
   const hold = mixed
@@ -11140,7 +11133,7 @@ test("Problems shows v2 holds and drafts hold-specific Concierge consultations",
     .querySelector("button")!;
   click(hold.dataset.focusKey!, mixed);
   await settle();
-  assert.equal(drafts.at(-1), drafts[1]);
+  assert.equal(drafts.at(-1), drafts[0]);
 });
 
 test("Problems shows one Task card for a failure and a v2 hold with separate consultations", async (t) => {
@@ -11221,8 +11214,25 @@ test("Problems shows one Task card for a failure and a v2 hold with separate con
   assert.match(drafts[2]!, /Executor の質問/);
   assert.notEqual(drafts[1], drafts[2]);
 
-  click(`retry:${taskId}`, card);
-  click(`confirm:${taskId}`, card);
+  problems.splice(0, problems.length, taskFailure, {
+    ...secondHold,
+    holdInboxId: `task-v2-held:${taskId}:42`,
+  });
+  await host.refresh();
+  const failureOnly = elements
+    .get("problem-content")!
+    .querySelectorAll("article");
+  assert.equal(failureOnly.length, 1);
+  assert.equal(elements.get("badge-problems")!.textContent, "✕1");
+  assert.equal(
+    failureOnly[0]!.querySelector(".chip.danger")?.title,
+    reasonChip.title,
+  );
+  assert.doesNotMatch(failureOnly[0]!.visibleText, /保留|Executor の質問/);
+  assert.ok(!failureOnly[0]!.querySelector(".hold-consultation"));
+
+  click(`retry:${taskId}`, failureOnly[0]!);
+  click(`confirm:${taskId}`, failureOnly[0]!);
   await settle();
   assert.deepEqual(retries, [{ id: taskId, expectedRetries: 2 }]);
 });
@@ -11310,6 +11320,8 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
   problems = [{ ...problem, holdInboxId: item.id }];
   await host.refresh();
   assert.match(inbox.visibleText, /仕様の選択.*criterion-7 はどの案/);
+  assert.equal(elements.get("badge-decisions")!.textContent, "●1");
+  assert.equal(elements.get("badge-problems")!.textContent, "");
   assert.ok(!inbox.visibleText.includes(text));
   click(`detail:${item.id}`, inbox);
   const full = elements.get("decisions")!.querySelector(".decision-evidence")!;
@@ -12059,6 +12071,19 @@ test("decision queue asks each author for an explanation and submits the human c
       holdInboxId: plannerId,
       plannerAsk: ask,
     },
+    {
+      at,
+      goalId: goal.id,
+      goalRef: goal.ref,
+      ref: task.ref,
+      taskId: task.id,
+      taskRef: task.ref,
+      title: task.title,
+      detail: "Executor の質問",
+      kind: "task-v2-held",
+      code: "executor-question",
+      holdInboxId: executorId,
+    },
   ] satisfies Problem[];
   const calls: [string, unknown][] = [];
   const channel = goalChannel([goal]);
@@ -12113,6 +12138,8 @@ test("decision queue asks each author for an explanation and submits the human c
     inbox.visibleText,
     /Executor の質問.*どちらを\\u202e先にしますか？.*先に確認する/,
   );
+  assert.equal(elements.get("badge-decisions")!.textContent, "●2");
+  assert.equal(elements.get("badge-problems")!.textContent, "");
   const question = inbox.find(
     (node) => node.tag === "h3" && node.visibleText.startsWith("どちらを"),
   )!;
