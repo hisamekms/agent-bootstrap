@@ -155,6 +155,20 @@ export function decisionAskBack(
   };
 }
 
+export function ignoreDecisionKey(event: KeyboardEvent) {
+  return (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    (event.target instanceof HTMLElement &&
+      (event.target.isContentEditable ||
+        event.target.closest("input, textarea, select")))
+  );
+}
+
 export function humanDecisionLabel(answer: HumanDecision) {
   if (answer.kind === "choice") return answer.label;
   if (answer.kind === "other") return "その他";
@@ -241,7 +255,8 @@ export function decisionEvidence(root: HTMLElement) {
   }
 
   root.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !source || event.defaultPrevented) return;
+    if (event.key !== "Escape" || !source || ignoreDecisionKey(event)) return;
+    event.preventDefault();
     event.stopPropagation();
     close();
   });

@@ -951,6 +951,14 @@ ol {
   background: var(--done-soft);
   border-radius: var(--radius-control);
 }
+.decision-pending {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+.decision-card[data-decision-id]:focus-within {
+  border-color: var(--action);
+}
 .hold-consultation {
   margin-block-start: var(--space-group);
 }
