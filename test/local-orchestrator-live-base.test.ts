@@ -20,8 +20,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { test as nodeTest } from "node:test";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import {
   conciergeContext,
   extractConciergeTree,
@@ -45,6 +45,11 @@ import {
 } from "../src/local-orchestrator/tasks.ts";
 import { githubGh } from "../src/publish/github-gh.ts";
 import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
+
+// Git, tar, and fixture filesystem operations can queue behind other tests.
+function test(name: string, run: () => Promise<void>) {
+  nodeTest(name, { timeout: 30_000 }, run);
+}
 
 const proposal = {
   title: "Goal",
@@ -72,26 +77,6 @@ async function commitTrees(mount: string) {
     .sort();
 }
 
-async function waitForRemoval(path: string) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (!lstatSync(path, { throwIfNoEntry: false })) return;
-    await delay(10);
-  }
-  await assert.rejects(lstat(path), { code: "ENOENT" });
-}
-
-async function assertNoCleanupLeftovers(mount: string) {
-  const commits = join(mount, ".commits");
-  const leftovers = async () =>
-    (await readdir(commits)).filter(
-      (name) => name.startsWith(".tmp-") || name.startsWith(".discard-"),
-    );
-  await Promise.all(
-    (await leftovers()).map((name) => waitForRemoval(join(commits, name))),
-  );
-  assert.deepEqual(await leftovers(), []);
-}
-
 async function fixture(
   run: (fixture: {
     root: string;
@@ -102,6 +87,8 @@ async function fixture(
     mountLink: () => Promise<string>;
     events: (kind: string) => unknown[];
     setTime: (time: number) => void;
+    assertRemoved: (path: string) => Promise<void>;
+    assertNoCleanupLeftovers: () => Promise<void>;
     start: (overrides?: Partial<LiveBaseOptions>) => Promise<LiveBase>;
   }) => Promise<void>,
 ) {
@@ -120,6 +107,24 @@ async function fixture(
     );
     const mount = join(root, "target-state", "snapshots", sessionId);
     await mkdir(mount, { recursive: true, mode: 0o700 });
+    const removals = new Map<string, PromiseWithResolvers<void>>();
+    function removal(path: string) {
+      let completion = removals.get(path);
+      if (!completion) {
+        completion = Promise.withResolvers<void>();
+        removals.set(path, completion);
+      }
+      return completion;
+    }
+    async function assertRemoved(path: string) {
+      await removal(path).promise;
+      await assert.rejects(lstat(path), { code: "ENOENT" });
+    }
+    const commits = join(mount, ".commits");
+    const leftovers = async () =>
+      (await readdir(commits)).filter(
+        (name) => name.startsWith(".tmp-") || name.startsWith(".discard-"),
+      );
     await run({
       root,
       repo,
@@ -135,13 +140,26 @@ async function fixture(
       setTime: (time) => {
         now = time;
       },
-      async start(overrides) {
+      assertRemoved,
+      async assertNoCleanupLeftovers() {
+        await Promise.all(
+          (await leftovers()).map((name) => assertRemoved(join(commits, name))),
+        );
+        assert.deepEqual(await leftovers(), []);
+      },
+      async start({ remove = rm, ...overrides } = {}) {
         const base = new LiveBase({
           sessionId,
           targetDir: root,
           mountDir: mount,
           store,
           clock: () => now,
+          // The polling test supplies its own tick, and other tests refresh explicitly.
+          poll: () => () => {},
+          async remove(path, options) {
+            await remove(path, options);
+            removal(String(path)).resolve();
+          },
           readLocal: () => localMainCommit(repo),
           extract: (dir, commit, goalRepository) =>
             extractConciergeTree(repo, root, dir, commit, goalRepository),
@@ -352,7 +370,16 @@ test("a failed fresh local read reports unavailability and leaves the cached bas
 });
 
 test("read, unsafe snapshot, and snapshot audit failures preserve the last good base", async () => {
-  await fixture(async ({ repo, store, mount, mountLink, events, start }) => {
+  await fixture(async (setup) => {
+    const {
+      repo,
+      store,
+      mount,
+      mountLink,
+      events,
+      assertNoCleanupLeftovers,
+      start,
+    } = setup;
     const first = await advance(repo, "safe");
     let failRead = false;
     const base = await start({
@@ -368,7 +395,7 @@ test("read, unsafe snapshot, and snapshot audit failures preserve the last good 
     await advance(repo, "unsafe");
     await base.refresh();
     assert.deepEqual(await commitTrees(mount), [first]);
-    await assertNoCleanupLeftovers(mount);
+    await assertNoCleanupLeftovers();
     await rm(join(repo, "unsafe"));
     const next = await advance(repo, "safe again");
     const write = store.recordSessionSnapshot.bind(store);
@@ -433,7 +460,8 @@ test("stop waits for an in-flight refresh and prevents it from swapping the base
 });
 
 test("failed context backs off by commit and records one failure per attempt", async () => {
-  await fixture(async ({ repo, mount, events, setTime, start }) => {
+  await fixture(async (setup) => {
+    const { repo, events, setTime, assertNoCleanupLeftovers, start } = setup;
     const first = await advance(repo, "first");
     let bad: string | undefined;
     let attempts = 0;
@@ -449,7 +477,7 @@ test("failed context backs off by commit and records one failure per attempt", a
     bad = await advance(repo, "bad");
     await base.refresh();
     assert.equal(await base.current(), first);
-    await assertNoCleanupLeftovers(mount);
+    await assertNoCleanupLeftovers();
     const good = await advance(repo, "good");
     await base.refresh();
     assert.equal(await base.current(), good);
@@ -464,7 +492,7 @@ test("failed context backs off by commit and records one failure per attempt", a
     assert.equal(attempts, 2);
     assert.deepEqual(events("session.base-refresh-failed"), [failure, failure]);
     assert.equal(await base.current(), good);
-    await assertNoCleanupLeftovers(mount);
+    await assertNoCleanupLeftovers();
   });
 });
 
@@ -504,7 +532,8 @@ test("snapshot archiving ignores export attributes and accepts gitlinks", async 
 });
 
 test("snapshot preflight rejects oversized blob totals and entry counts", async () => {
-  await fixture(async ({ root, repo, mount, events, start }) => {
+  await fixture(async (setup) => {
+    const { root, repo, events, assertNoCleanupLeftovers, start } = setup;
     const first = await advance(repo, "first");
     // Small limits keep the fixture fast; production uses the exported caps.
     const limits = { bytes: 64 * 16, files: 100 };
@@ -555,7 +584,7 @@ test("snapshot preflight rejects oversized blob totals and entry counts", async 
       assert.deepEqual(await readdir(output), []);
       await base.refresh();
       assert.equal(await base.current(), first);
-      await assertNoCleanupLeftovers(mount);
+      await assertNoCleanupLeftovers();
     }
     const failure = { source: "local-main", code: "snapshot-too-large" };
     assert.deepEqual(events("session.base-refresh-failed"), [failure, failure]);
@@ -1196,7 +1225,16 @@ test("the cap evicts non-pending trees first and protects the current and latest
 
 test("retired trees survive audit failure and recursive removal leaves external symlink targets intact", async () => {
   await fixture(
-    async ({ root, repo, store, mount, events, setTime, start }) => {
+    async ({
+      root,
+      repo,
+      store,
+      mount,
+      events,
+      setTime,
+      assertNoCleanupLeftovers,
+      start,
+    }) => {
       const outside = join(root, "outside");
       await mkdir(outside);
       await writeFile(join(outside, "file"), "keep");
@@ -1236,6 +1274,7 @@ test("retired trees survive audit failure and recursive removal leaves external 
       };
       await base.refresh();
       await assert.rejects(lstat(firstTree), { code: "ENOENT" });
+      await assertNoCleanupLeftovers();
       assert.equal(await readFile(join(outside, "file"), "utf8"), "keep");
       assert.deepEqual(events("session.base-tree-removed"), [
         { reason: "retired", commit: first, bytes: 5 },
@@ -1248,8 +1287,9 @@ test("a retired tree replaced with a symlink is dropped without removal", async 
   await fixture(async ({ root, repo, mount, events, setTime, start }) => {
     const first = await advance(repo, "first");
     const base = await start();
-    await advance(repo, "second");
-    await base.refresh();
+    const second = await advance(repo, "second");
+    assert.equal(await base.refresh(), second);
+    assert.ok(base.context(first));
     const path = join(mount, ".commits", first);
     await rm(path, { recursive: true });
     await symlink(root, path);
@@ -1263,7 +1303,7 @@ test("a retired tree replaced with a symlink is dropped without removal", async 
 
 for (const guestReadable of [false, true]) {
   test(`startup and refresh sweep stale snapshots with guest-readable export ${guestReadable}`, async () => {
-    await fixture(async ({ mount, store, events, start }) => {
+    await fixture(async ({ mount, store, events, assertRemoved, start }) => {
       const parent = dirname(mount);
       const ended = store.startSession("Concierge", randomUUID()).id;
       store.endSession(ended);
@@ -1320,7 +1360,7 @@ for (const guestReadable of [false, true]) {
       );
       await assert.rejects(lstat(join(parent, ended)), { code: "ENOENT" });
       await assert.rejects(lstat(join(parent, orphan)), { code: "ENOENT" });
-      await waitForRemoval(join(parent, discard));
+      await assertRemoved(join(parent, discard));
       assert.ok((await lstat(mount)).isDirectory());
       for (const dir of [
         active,
@@ -1366,7 +1406,7 @@ for (const guestReadable of [false, true]) {
 }
 
 test("prune retries owned temporary and discarded leftovers without auditing them", async () => {
-  await fixture(async ({ mount, events, start }) => {
+  await fixture(async ({ mount, events, assertRemoved, start }) => {
     const commits = join(mount, ".commits");
     const temp = join(commits, ".tmp-leftover");
     const discard = join(commits, ".discard-leftover");
@@ -1389,8 +1429,8 @@ test("prune retries owned temporary and discarded leftovers without auditing the
     await firstAttempt.promise;
     assert.ok((await lstat(temp)).isDirectory());
     await base.refresh();
-    await waitForRemoval(temp);
-    await waitForRemoval(discard);
+    await assertRemoved(temp);
+    await assertRemoved(discard);
     assert.equal(attempts, 2);
     assert.ok((await lstat(link)).isSymbolicLink());
     assert.deepEqual(events("session.base-tree-removed"), []);
@@ -1407,7 +1447,12 @@ test("start, current, and refresh proceed during removal while stop waits for th
     const releaseParent = Promise.withResolvers<void>();
     const releaseTemp = Promise.withResolvers<void>();
     const tempStarted = Promise.withResolvers<void>();
-    const deadline = delay(3000, undefined, { ref: false }).then(() => {
+    // Leave time to release both gates before the test runner times out.
+    const abortDeadline = new AbortController();
+    const deadline = delay(20_000, undefined, {
+      ref: false,
+      signal: abortDeadline.signal,
+    }).then(() => {
       throw new Error("Timed out while a background remove was stalled");
     });
     try {
@@ -1442,7 +1487,7 @@ test("start, current, and refresh proceed during removal while stop waits for th
       assert.equal(
         await Promise.race([
           stopping.then(() => "stopped"),
-          delay(0, "waiting"),
+          setImmediate("waiting"),
         ]),
         "waiting",
       );
@@ -1452,6 +1497,7 @@ test("start, current, and refresh proceed during removal while stop waits for th
       assert.deepEqual(paths, [parentDiscard, temp]);
       assert.ok((await lstat(queued)).isDirectory());
     } finally {
+      abortDeadline.abort();
       releaseParent.resolve();
       releaseTemp.resolve();
     }
