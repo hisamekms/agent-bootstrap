@@ -720,7 +720,15 @@ export async function extractConciergeTree(
       );
       const extract = spawn(
         "/usr/bin/tar",
-        ["-xf", "-", "--no-same-owner", "--no-same-permissions"],
+        // Read through Git's end-of-archive padding to EOF. Otherwise tar can
+        // close stdin while the pipeline is still finishing the write.
+        [
+          "-xf",
+          "-",
+          "--ignore-zeros",
+          "--no-same-owner",
+          "--no-same-permissions",
+        ],
         {
           cwd: dir,
           env: { PATH: "/usr/bin:/bin" },
