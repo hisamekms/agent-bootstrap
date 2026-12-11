@@ -37,6 +37,7 @@ import {
   decisionQuestion,
   decisionQuestionText,
   decisionScope,
+  type DecisionOption,
   humanDecisionDetail,
   humanDecisionLabel,
   ignoreDecisionKey,
@@ -2134,7 +2135,6 @@ export function createInboxPanel(
   function decisionFooter(
     item: PanelInboxItem,
     question: DecisionQuestion,
-    askBack: ReturnType<typeof decisionAskBack>,
     ...links: HTMLElement[]
   ) {
     const status = textElement("p", "", "meta decision-event");
@@ -2154,14 +2154,7 @@ export function createInboxPanel(
     return group(
       "div",
       "stack",
-      group(
-        "div",
-        "actions",
-        ...links,
-        ...(askBack ? [askBack.trigger] : []),
-        consult,
-      ),
-      ...(askBack ? [askBack.content] : []),
+      group("div", "actions", ...links, consult),
       status,
     );
   }
@@ -2261,6 +2254,11 @@ export function createInboxPanel(
     const row = group("li", "card stack decision-card");
     const heading = group("div", "stack decision-heading");
     const l0 = group("div", "stack");
+    const askBackFallback = group(
+      "div",
+      "stack decision-ask-back-fallback",
+      ...(askBack ? [askBack.trigger, askBack.content] : []),
+    );
     const destinationStatus = textElement("p", "", "meta decision-event");
     destinationStatus.setAttribute("role", "status");
     const l1 = group("div", "stack");
@@ -2281,7 +2279,15 @@ export function createInboxPanel(
       links.append(taskLink);
     }
     if (prLink) links.append(prLink);
-    row.append(heading, l0, destinationStatus, l1, links, footer);
+    row.append(
+      heading,
+      l0,
+      askBackFallback,
+      destinationStatus,
+      l1,
+      links,
+      footer,
+    );
     function updateHeading() {
       const open = evidenceButton(
         item,
@@ -2298,7 +2304,7 @@ export function createInboxPanel(
         decisionTitle(question),
         previousDecisionChip(kind, decisionType),
       );
-      footer.replaceChildren(decisionFooter(item, question, askBack, open));
+      footer.replaceChildren(decisionFooter(item, question, open));
       evidence?.reconcile(inbox);
     }
     updateHeading();
@@ -2323,6 +2329,38 @@ export function createInboxPanel(
 
     function firstQuestionLine(text: string, fallback: string) {
       return text.split(/\r?\n/).find((line) => line.trim()) ?? fallback;
+    }
+    function questionGuidance(next: string) {
+      return textElement(
+        "p",
+        askBack
+          ? `${next} 分からなければ「分からない」で AI に聞き返せます。`
+          : next,
+      );
+    }
+    function answerQuestion(
+      label: string,
+      options: DecisionOption[],
+      submitLabel: string,
+      send: (text: string, index: number) => Promise<void>,
+      pills = false,
+    ) {
+      l0.replaceChildren(
+        questionGuidance(
+          options.length
+            ? "選択肢を選んで送ります。"
+            : "答えを入力して送ります。",
+        ),
+        decisionChoices(
+          `answer:${item.id}`,
+          label,
+          options,
+          submitLabel,
+          send,
+          pills,
+          askBack,
+        ),
+      );
     }
     function yesNo(
       yes: string | ReturnType<typeof scopePathChoices>,
@@ -2385,15 +2423,25 @@ export function createInboxPanel(
       const decline = declineDecision(item, no, (destination) =>
         send(() => reject(destination)),
       );
+      if (scope && askBack) askBack.trigger.className = "btn secondary";
       l0.replaceChildren(
-        ...(scope ? [scope.chips] : []),
+        ...(scope
+          ? [
+              questionGuidance(
+                "追加するパスを選び、追加するかどうかを決めます。",
+              ),
+              scope.chips,
+            ]
+          : []),
         group(
           "div",
           "actions",
           yesButton,
           decline.button,
           ...(alternative ? [alternative] : []),
+          ...(scope && askBack ? [askBack.trigger] : []),
         ),
+        ...(scope && askBack ? [askBack.content] : []),
         decline.choices,
         ...(blocked ? [textElement("p", blocked, "meta")] : []),
         feedback,
@@ -2574,30 +2622,28 @@ export function createInboxPanel(
         ];
         if (points.length) l1.append(decisionPoints(item, ...points));
         const options =
-          structured?.options.map(({ label, text }) => ({
-            text: `${label}: ${text}`,
-            recommended: label === suggested?.label,
-            result:
-              card?.options.find((option) => option.label === label)?.outcome ??
-              label,
-          })) ?? legacyDecisionOptions(ask.text);
-        l0.append(
-          decisionChoices(
-            `answer:${item.id}`,
-            "仕様の答え",
-            options,
-            "この答えで送る",
-            (text, index) =>
-              submit(text, () =>
-                save(
-                  text,
-                  "specification",
-                  card
-                    ? (structured?.options[index]?.label ?? null)
-                    : undefined,
-                ),
+          structured?.options.map(({ label, text }) => {
+            const result = card?.options.find(
+              (option) => option.label === label,
+            )?.outcome;
+            return {
+              text: `${label}: ${text}`,
+              recommended: label === suggested?.label,
+              ...(result && { result }),
+            };
+          }) ?? legacyDecisionOptions(ask.text);
+        answerQuestion(
+          "仕様の答え",
+          options,
+          "Goal のメモに記録して計画を続ける",
+          (text, index) =>
+            submit(text, () =>
+              save(
+                text,
+                "specification",
+                card ? (structured?.options[index]?.label ?? null) : undefined,
               ),
-          ),
+            ),
         );
       }
       return row;
@@ -2835,25 +2881,22 @@ export function createInboxPanel(
                 ...points.map((point) => textElement("p", point)),
               ),
             );
-          l0.replaceChildren(
-            decisionChoices(
-              `answer:${item.id}`,
-              "Executor への回答",
-              card?.options.map(({ label, outcome }) => ({
-                text: label,
-                result: outcome,
-                recommended: label === card.recommended,
-              })) ?? legacyDecisionOptions(pending.text ?? ""),
-              "この答えで再開",
-              (text, index) => {
-                const option = card?.options[index];
-                const response = option ? `${text}: ${option.outcome}` : text;
-                return submit(response, () =>
-                  save(response, card ? (option?.label ?? null) : undefined),
-                );
-              },
-              true,
-            ),
+          answerQuestion(
+            "Executor への回答",
+            card?.options.map(({ label, outcome }) => ({
+              text: label,
+              result: outcome,
+              recommended: label === card.recommended,
+            })) ?? legacyDecisionOptions(pending.text ?? ""),
+            "回答を送って Executor を再開",
+            (text, index) => {
+              const option = card?.options[index];
+              const response = option ? `${text}: ${option.outcome}` : text;
+              return submit(response, () =>
+                save(response, card ? (option?.label ?? null) : undefined),
+              );
+            },
+            true,
           );
         } else if (
           item.kind === "task-v2-merge" ||
@@ -3136,7 +3179,12 @@ export function createInboxPanel(
       watch(cached.node, item.state === "open" ? [item.id] : []);
       return cached.node;
     }
-    const askBack = decisionAskBack(item, channel, refresh);
+    const askBack = decisionAskBack(
+      item,
+      channel,
+      refresh,
+      options.surface ?? "standalone",
+    );
     if (modern && (hostCheck || !answer)) {
       const row = workflowDecision(item, goalLink, ask, askBack);
       const surfaces = cards.get(item.id) ?? new Map();
@@ -3220,7 +3268,12 @@ export function createInboxPanel(
               ]
             : []),
         ),
-        ...(askBack ? [decisionFooter(item, question, askBack)] : []),
+        ...(askBack
+          ? [
+              group("div", "stack", askBack.trigger, askBack.content),
+              decisionFooter(item, question),
+            ]
+          : []),
       );
       watch(row, item.state === "open" ? [item.id] : []);
       if ((ask || askBack) && options.surface) {
@@ -3758,7 +3811,7 @@ export function createInboxPanel(
         answerArea,
         ...(destination ? [destination] : []),
         decisionPoints(item, keyFact, scope),
-        decisionFooter(item, question, undefined, toggle),
+        decisionFooter(item, question, toggle),
       );
       if (item.workplaceNext) info.append(textElement("p", item.workplaceNext));
     } else
@@ -3934,7 +3987,7 @@ export function createInboxPanel(
       decisionHeading(receipt.item, receipt.kind, true),
       decisionTitle(receipt.question),
       status,
-      decisionFooter(receipt.item, receipt.question, undefined),
+      decisionFooter(receipt.item, receipt.question),
     );
   }
 
@@ -4083,7 +4136,7 @@ export function createInboxPanel(
           keyboardCards = queue ? humanCards.slice(0, human.length) : [];
           const pending = [...new Set(pendingAnswers.values())];
           inbox.replaceChildren(
-            ...(queue
+            ...(keyboardCards.length
               ? [
                   group(
                     "div",
@@ -13620,6 +13673,8 @@ export function createHostPanel(
     if (key === lifecycleView) return;
     lifecycleView = key;
     lifecycleNotice.replaceChildren();
+    const actions = group("div", "concierge-lifecycle-actions");
+    let restartStatus: HTMLElement | undefined;
     if (concierge?.lastRecycle) {
       const { at, result } = concierge.lastRecycle;
       lifecycleNotice.append(
@@ -13729,14 +13784,15 @@ export function createHostPanel(
             : "",
         );
         result.setAttribute("role", "status");
-        lifecycleNotice.append(button, result);
+        actions.append(button);
+        restartStatus = result;
       }
     }
     if (
       concierge?.nextStart &&
       concierge.errorCode !== "concierge-cleanup-required"
     )
-      lifecycleNotice.append(
+      actions.append(
         confirmedAction(
           "新しい会話",
           "concierge-new-session",
@@ -13752,6 +13808,8 @@ export function createHostPanel(
           },
         ),
       );
+    if (actions.childElementCount) lifecycleNotice.append(actions);
+    if (restartStatus) lifecycleNotice.append(restartStatus);
     if (concierge?.staleCode)
       lifecycleNotice.append(
         textElement(

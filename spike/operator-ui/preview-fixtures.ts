@@ -99,6 +99,10 @@ const minutesAgo = (minutes: number) =>
   new Date(now - minutes * 60_000).toISOString();
 const estimate = (remainingMs: number | null) =>
   ({ remainingMs, basis: "current-plan" }) as const;
+const plannerPreviewExplanation =
+  "A なら今のテンプレートをそのまま使えます。B では列の参照先を変える必要があり、C では出力のたびに形式を選べます。";
+const executorPreviewExplanation =
+  "読み飛ばすと残りの行を取り込めます。エラーにすると、空欄の行を修正するまで取り込みを止めます。";
 
 function progress(tasks: TaskSummary[]): GoalSummary["progress"] {
   const retired = tasks.filter((task) => task.retired).length;
@@ -853,6 +857,83 @@ export function createPreviewMethods(
     reason: { kind: "idle" },
   });
   v2Goal.publish.taskPullRequests = true;
+  const plannerExamples = (["idle", "asking", "finished"] as const).map(
+    (state, index) => {
+      const parent = goal(`G${91 + index}`, "領収書の CSV 出力形式を決める", {
+        owner: "human",
+        reason: { kind: "approvals", count: 1 },
+      });
+      const holdEventId = `preview-planner-question-${parent.ref}`;
+      const at = minutesAgo(1);
+      const criterion = {
+        id: "criterion-1",
+        text: "既存の表計算テンプレートで領収書の CSV を開ける。",
+      };
+      const plannerAsk = {
+        text: "利用中の表計算テンプレートによって、必要な出力形式が変わります。",
+        invocationId: `preview-planner-${parent.ref}`,
+        holdEventId,
+        noteVersion: 1,
+        structured: {
+          question: "領収書の CSV はどの形式で出力しますか？",
+          options: [
+            { label: "A", text: "従来の列順を維持する" },
+            { label: "B", text: "日付を先頭の列に移す" },
+            { label: "C", text: "出力時に列順を選べるようにする" },
+          ],
+          recommended: {
+            label: "A",
+            reason: "既存の表計算テンプレートを変更せずに使えます。",
+          },
+          criterionIds: [criterion.id],
+        },
+        criteria: [criterion],
+      } satisfies GoalDetail["plannerAsk"];
+      parent.acceptance = [criterion.text];
+      parent.plannerAsk = plannerAsk;
+      const row = {
+        id: `goal-v2-held:${holdEventId}`,
+        kind: "goal-v2-held",
+        weight: "action",
+        title: "Planner の質問",
+        next: "出力形式を選んでください。",
+        at,
+        state: "open",
+        subject: { goalId: parent.id, goalRef: parent.ref, ref: parent.ref },
+        askBack: {
+          actor: "Planner",
+          questionId: holdEventId,
+          ...(state === "finished"
+            ? {
+                state,
+                round: 1,
+                remaining: 2,
+                answer: plannerPreviewExplanation,
+              }
+            : { state, round: index, remaining: 3 - index }),
+        },
+      } satisfies PanelInboxItem;
+      const problem = {
+        kind: row.kind,
+        code: "needs-human",
+        goalId: parent.id,
+        goalRef: parent.ref,
+        ref: parent.ref,
+        taskId: null,
+        taskRef: null,
+        title: parent.title,
+        detail: "Planner の質問への回答を待っています。",
+        at,
+        holdInboxId: row.id,
+        plannerAsk,
+      } satisfies Problem;
+      return { parent, row, problem };
+    },
+  );
+  const executorExample = goal("G94", "領収書 CSV の空欄を扱う", {
+    owner: "human",
+    reason: { kind: "task-held", count: 1 },
+  });
   const goals = [
     main,
     active,
@@ -880,6 +961,8 @@ export function createPreviewMethods(
     }),
     processing,
     v2Goal,
+    ...plannerExamples.map(({ parent }) => parent),
+    executorExample,
     publishGoal(
       "G10",
       "レシートを月ごとにまとめる",
@@ -1206,7 +1289,68 @@ export function createPreviewMethods(
   };
   delete mergedUnboundTask.workflow.wait;
   delete mergedUnboundTask.workflow.merge;
+  const executorQuestionTask = task(
+    executorExample,
+    1,
+    "金額が空欄の行を取り込む",
+    "running",
+  );
+  executorQuestionTask.workflow = {
+    taskId: executorQuestionTask.id,
+    goalId: executorExample.id,
+    stage: "implement",
+    holdReason: "executor-question",
+    branch: "lo/task-g94-1",
+    baseMainCommit: baseCommit,
+    candidateCommit: null,
+    candidateDigest: null,
+    patchId: null,
+    journalAttempt: 0,
+    prNumber: null,
+    roundTrips: 0,
+    collisions: 0,
+    workSessionId: null,
+    checkDigest: null,
+    revision: 1,
+    updatedAt: minutesAgo(1),
+    question: {
+      id: "preview-executor-question",
+      text: "金額が空欄の行をどう扱いますか？\nA. 空欄の行を読み飛ばす\nB. 空欄の行をエラーとして報告する",
+      evidence:
+        "既存の CSV の一部では、集計対象外の行は金額が空欄になっています。",
+      escalation: null,
+      reason: "planner-escalated",
+      response: null,
+      writer: null,
+      pending: true,
+      canAnswer: true,
+    },
+  };
+  const executorQuestionRow = {
+    id: `task-v2-held:${executorQuestionTask.id}:${executorQuestionTask.workflow.revision}`,
+    kind: "task-v2-held",
+    weight: "action",
+    title: "Executor の質問",
+    next: "空欄の扱いを選んでください。",
+    at: executorQuestionTask.workflow.updatedAt,
+    state: "open",
+    subject: {
+      goalId: executorExample.id,
+      goalRef: executorExample.ref,
+      taskId: executorQuestionTask.id,
+      taskRef: executorQuestionTask.ref,
+      ref: executorQuestionTask.ref,
+    },
+    askBack: {
+      actor: "Executor",
+      questionId: "preview-executor-question",
+      state: "idle",
+      round: 0,
+      remaining: 3,
+    },
+  } satisfies PanelInboxItem;
   const tasks = [
+    executorQuestionTask,
     stoppedTask,
     scopeStoppedTask,
     reviewStoppedTask,
@@ -1675,6 +1819,8 @@ export function createPreviewMethods(
     };
   });
   rows.push(
+    ...plannerExamples.map(({ row }) => row),
+    executorQuestionRow,
     {
       id: "inbox-path-violation",
       kind: "task-failed",
@@ -2337,6 +2483,16 @@ export function createPreviewMethods(
           },
         ];
       }),
+      ...plannerExamples.map(({ problem }) => problem),
+      {
+        kind: executorQuestionRow.kind,
+        code: "executor-question",
+        ...executorQuestionRow.subject,
+        title: executorQuestionTask.title,
+        detail: "Executor の質問への回答を待っています。",
+        at: executorQuestionRow.at,
+        holdInboxId: executorQuestionRow.id,
+      } satisfies Problem,
     ];
   }
 
@@ -2528,7 +2684,45 @@ export function createPreviewMethods(
   const memoryVersions = new Map([["preference/review", 1]]);
   const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
-    "decision.askBack": unavailable,
+    "decision.askBack": ({ kind, id, questionId }) => {
+      const row = rows.find(
+        (item) =>
+          (kind === "goal" ? item.subject.goalId : item.subject.taskId) ===
+            id &&
+          "askBack" in item &&
+          item.askBack?.questionId === questionId,
+      );
+      if (
+        !row ||
+        !("askBack" in row) ||
+        !row.askBack ||
+        row.state === "resolved"
+      )
+        throw new PreviewError("invalid-transition");
+      const { actor, state, round, remaining } = row.askBack;
+      if (state === "asking") throw new PreviewError("ask-back-pending");
+      if (!remaining) throw new PreviewError("ask-back-limit");
+      const asking = {
+        actor,
+        questionId,
+        round: round + 1,
+        remaining: remaining - 1,
+      };
+      row.askBack = { ...asking, state: "asking" };
+      changed([row.id]);
+      setTimeout(() => {
+        row.askBack = {
+          ...asking,
+          state: "finished",
+          answer:
+            actor === "Planner"
+              ? plannerPreviewExplanation
+              : executorPreviewExplanation,
+        };
+        changed([row.id]);
+      }, 1_500).unref();
+      return { queued: true };
+    },
     "task.answerQuestion": unavailable,
     "task.answerHostCheck": unavailable,
     "goal.editNote": unavailable,
