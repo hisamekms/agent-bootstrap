@@ -807,7 +807,7 @@ const structuredPlannerAsk = {
     ],
     recommended: "A",
     points: ["承認済みの範囲で足りるか"],
-    paths: ["test/fixtures/"],
+    paths: ["test/fixtures/", "AGENTS.md"],
   },
 };
 
@@ -838,6 +838,7 @@ test("structured and legacy asks surface together and screening withholds the wh
   assert.equal(Object.hasOwn(legacy, "structured"), false);
   assert.ok(available && "text" in available);
   assert.deepEqual(available.structured, structuredPlannerAsk);
+  assert.deepEqual(available.humanReviewPaths, ["AGENTS.md"]);
   assert.deepEqual(available.criteria, [
     { id: "criterion-1", text: goalContent.acceptance[0] },
   ]);
