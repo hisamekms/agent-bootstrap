@@ -147,8 +147,8 @@ export async function loadWorkplaceAssets(): Promise<
     start_url: "/",
     scope: "/",
     display: "standalone",
-    background_color: "#0e1116",
-    theme_color: "#0e1116",
+    background_color: "#101317",
+    theme_color: "#101317",
     icons: iconSizes.map((size) => ({
       src: `/icon-${size}.png`,
       sizes: `${size}x${size}`,

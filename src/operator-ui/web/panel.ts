@@ -151,7 +151,7 @@ const statusGlyphs = {
   danger: "✕",
   attention: "●",
   caution: "▲",
-  ai: "◆",
+  ai: "✦",
   done: "✓",
   neutral: "○",
 } as const;
@@ -2962,7 +2962,7 @@ export function goalProgress(goal: GoalSummary) {
   const waiting = total - done - running - failed - cancelled;
   const segments = [
     ["done", "check", done, "完了"],
-    ["running", "start", running, "実行中"],
+    ["running", "sparkle", running, "実行中"],
     ["waiting", "hourglass", waiting, "待機"],
     ["failed", "cross", failed, "失敗"],
     ["cancelled", "rejected", retired, "取り下げまたは置き換え"],
@@ -3407,7 +3407,7 @@ function runningLine(run: ActivityRow, open: () => void, local?: string) {
   const row = group(
     "div",
     "running-line",
-    textElement("span", "", "now-dot"),
+    statusGlyph("ai"),
     ...refNodes(run.taskRef ?? run.goalRef, local),
     modelTitle("span", run.taskTitle ?? run.goalTitle ?? "", "grow"),
     textElement("span", runningState(run), "meta"),
@@ -5612,7 +5612,11 @@ function recordEvent(
   body: Node,
   format = recordTime,
 ) {
-  const dot = textElement("span", "", "record-dot");
+  const dot = textElement(
+    "span",
+    tone === "concierge" ? statusGlyphs.ai : "",
+    "record-dot",
+  );
   dot.dataset.tone = tone;
   dot.setAttribute("aria-hidden", "true");
   return group("li", "record-event", recordClock(at, format), dot, body);
@@ -8882,7 +8886,7 @@ function prControls(
       "",
       `pr-method:${id}`,
       () => setOpen(Boolean(menu.hidden)),
-      noChecks && mainAction === merge ? "btn secondary" : "btn primary",
+      "btn secondary",
     );
     toggle.append(icon("chevron"));
     toggle.setAttribute("aria-label", "マージの方式を選ぶ");
@@ -11343,7 +11347,7 @@ export function problemActions(
             restore("Goal のブランチを確認できないため、取り消せません。"),
           );
       },
-      review ? "link" : "btn quiet",
+      review ? "link" : "btn secondary",
     );
     if (review) links.append(discard);
     else buttons.prepend(discard);
@@ -12981,13 +12985,12 @@ export function createHostPanel(
           : "";
     const label = `いま。 ${workLabel}、${queueLabel}、${turnLabel}${status}`;
     nowButton.replaceChildren(
-      visual("robot", workLabel + status, "now-working", String(working)),
+      visual("sparkle", workLabel + status, "now-working", String(working)),
       visual("hourglass", queueLabel, "", String(activity.queuedCount)),
-      visual("person", turnLabel, "", String(activity.yourTurn)),
+      visual("person", turnLabel, "now-yours", String(activity.yourTurn)),
     );
     nowButton.setAttribute("aria-label", label);
     nowButton.title = label;
-    nowButton.dataset.running = String(working > 0);
     if (nowPopover.hidden) return;
     const { human } = splitDecisions(pending);
     const attentionGoals = goals.filter(
@@ -13021,7 +13024,7 @@ export function createHostPanel(
       () =>
         nowPopover.replaceChildren(
           nowSection(
-            "robot",
+            "sparkle",
             "AI が作業中",
             "ai",
             working,
