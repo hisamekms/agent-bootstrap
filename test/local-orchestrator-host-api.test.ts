@@ -3208,6 +3208,17 @@ test("get_inbox shows a pending Planner question even after Workplace marks it s
     ],
     recommended: { label: "B", reason: "影響が小さいため" },
     criterionIds: [],
+    card: {
+      type: "scope-add" as const,
+      question: "設定を追加しますか？",
+      options: [
+        { label: "A", outcome: "範囲 拡大" },
+        { label: "B", outcome: "範囲 維持" },
+      ],
+      recommended: "B",
+      points: ["設定追加の影響範囲"],
+      paths: ["config/settings.json"],
+    },
   };
   await planGoal(
     store,
