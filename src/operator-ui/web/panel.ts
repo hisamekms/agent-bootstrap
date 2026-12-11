@@ -32,6 +32,7 @@ import {
   ignoreDecisionKey,
   legacyDecisionOptions,
   modelQuestion,
+  scopePathChoices,
   type DecisionQuestion,
 } from "./decision-card.ts";
 import { diffViewer } from "./diff-viewer.ts";
@@ -539,6 +540,8 @@ function answerError(code: string) {
       return "依存先の Goal が見つからないか、取り消されています。依存先の指定を確認してください。";
     case "goal-text-too-large":
       return "Goal の説明・完了条件・範囲のパスがサイズ上限を超えています。この提案を却下し、Concierge に内容を短くするか、複数の Goal に分けるよう頼んでください。";
+    case "scope-answer-too-large":
+      return "選んだパスが回答の上限を超えています。選択を減らしてください。";
     case "goal-waiting":
       return "依存先の Goal が完了すると Task の計画を始められます。";
     case "not-found":
@@ -2264,9 +2267,9 @@ export function createInboxPanel(
       return text.split(/\r?\n/).find((line) => line.trim()) ?? fallback;
     }
     function yesNo(
-      yes: string,
+      yes: string | ReturnType<typeof scopePathChoices>,
       no: string,
-      approve: () => Promise<void>,
+      approve: (text: string) => Promise<void>,
       reject: (destination: string) => Promise<void>,
       blocked?: string,
       alternate?: { label: string; key: string; send: () => Promise<void> },
@@ -2274,17 +2277,29 @@ export function createInboxPanel(
       const feedback = textElement("p", "", "status-error decision-event");
       feedback.setAttribute("role", "status");
       let sending = false;
+      const scope = typeof yes === "string" ? undefined : yes;
+      function update() {
+        yesButton.textContent =
+          typeof yes === "string"
+            ? yes
+            : yes.count
+              ? `${yes.count} 件足す`
+              : "1 件以上選ぶ";
+        yesButton.disabled = sending || Boolean(blocked) || scope?.count === 0;
+        decline.button.disabled = sending;
+        if (alternative) alternative.disabled = sending;
+        scope?.setDisabled(sending);
+      }
       const send = async (apply: () => Promise<void>) => {
         if (sending) return;
-        sending = yesButton.disabled = decline.button.disabled = true;
-        if (alternative) alternative.disabled = true;
+        sending = true;
+        update();
         feedback.textContent = "";
         try {
           await apply();
         } finally {
-          sending = decline.button.disabled = false;
-          yesButton.disabled = Boolean(blocked);
-          if (alternative) alternative.disabled = false;
+          sending = false;
+          update();
         }
       };
       function apply(operation: () => Promise<void>) {
@@ -2295,15 +2310,15 @@ export function createInboxPanel(
         });
       }
       const yesButton = action(
-        yes,
+        "",
         `approve:${item.id}`,
         () => {
           if (yesButton.disabled) return;
-          apply(() => submit(yes, approve));
+          const text = scope?.answer() ?? yesButton.textContent;
+          apply(() => submit(text, () => approve(text)));
         },
         "btn primary",
       );
-      yesButton.disabled = Boolean(blocked);
       const alternative =
         alternate &&
         action(alternate.label, alternate.key, () =>
@@ -2313,6 +2328,7 @@ export function createInboxPanel(
         send(() => reject(destination)),
       );
       l0.replaceChildren(
+        ...(scope ? [scope.chips] : []),
         group(
           "div",
           "actions",
@@ -2324,6 +2340,33 @@ export function createInboxPanel(
         ...(blocked ? [textElement("p", blocked, "meta")] : []),
         feedback,
       );
+      update();
+      return update;
+    }
+
+    function scopeDecision(
+      cardQuestion: string,
+      paths: readonly string[],
+      humanReviewPaths: readonly string[],
+      points: readonly string[],
+      save: (text: string) => Promise<void>,
+    ) {
+      kind = "範囲の追加";
+      question = modelQuestion(cardQuestion);
+      updateHeading();
+      const scope = scopePathChoices(item.id, paths, humanReviewPaths, () =>
+        update(),
+      );
+      l1.append(
+        decisionPoints(
+          item,
+          scope.tree,
+          ...points.map((point) =>
+            textElement("p", escapeTerminalControls(point)),
+          ),
+        ),
+      );
+      const update = yesNo(scope, "追加しない…", save, keepWaiting);
     }
 
     if ("pullRequest" in item) {
@@ -2396,7 +2439,48 @@ export function createInboxPanel(
           ),
         );
       if (goalId && "text" in ask) {
-        const { structured } = ask;
+        const { structured, invocationId, holdEventId, noteVersion } = ask;
+        const card = structured?.card;
+        const save = async (
+          text: string,
+          change: "specification" | "scope",
+        ) => {
+          if (change === "scope" && text.length > 8192)
+            throw new Error("scope-answer-too-large");
+          const goal = await channel.request("goal.get", { id: goalId });
+          if (goal.status !== "active" || !goal.goalNote)
+            throw new Error("Goal のメモを取得できませんでした。");
+          const current = goal.plannerAsk;
+          if (
+            !current ||
+            !("text" in current) ||
+            current.invocationId !== invocationId ||
+            current.holdEventId !== holdEventId ||
+            current.noteVersion !== noteVersion
+          )
+            throw new Error(
+              "質問が更新されました。最新の質問を確認してください。",
+            );
+          await channel.request("goal.editNote", {
+            id: goalId,
+            version: goal.goalNote.version,
+            edit: { text, change },
+            ...(structured && {
+              answeredAsk: { invocationId, holdEventId, noteVersion },
+            }),
+          });
+          accepted(text, "判断を Goal のメモに記録しました。");
+        };
+        if (card?.type === "scope-add" && card.paths) {
+          scopeDecision(
+            card.question,
+            card.paths,
+            ask.humanReviewPaths ?? [],
+            card.points,
+            (text) => save(text, "scope"),
+          );
+          return row;
+        }
         const suggested = structured?.recommended;
         if (suggested)
           heading.append(chip(`✦ おすすめ · ${suggested.label}`, "neutral"));
@@ -2419,36 +2503,7 @@ export function createInboxPanel(
             "仕様の答え",
             options,
             "この答えで送る",
-            (text) =>
-              submit(text, async () => {
-                const goal = await channel.request("goal.get", { id: goalId });
-                if (goal.status !== "active" || !goal.goalNote)
-                  throw new Error("Goal のメモを取得できませんでした。");
-                const current = goal.plannerAsk;
-                if (
-                  !current ||
-                  !("text" in current) ||
-                  current.invocationId !== ask.invocationId ||
-                  current.holdEventId !== ask.holdEventId ||
-                  current.noteVersion !== ask.noteVersion
-                )
-                  throw new Error(
-                    "質問が更新されました。最新の質問を確認してください。",
-                  );
-                await channel.request("goal.editNote", {
-                  id: goalId,
-                  version: goal.goalNote.version,
-                  edit: { text, change: "specification" },
-                  ...(structured && {
-                    answeredAsk: {
-                      invocationId: ask.invocationId,
-                      holdEventId: ask.holdEventId,
-                      noteVersion: ask.noteVersion,
-                    },
-                  }),
-                });
-                accepted(text, "判断を Goal のメモに記録しました。");
-              }),
+            (text) => submit(text, () => save(text, "specification")),
           ),
         );
       }
@@ -2647,6 +2702,28 @@ export function createInboxPanel(
                 ]
               : []),
           );
+          const save = async (text: string) => {
+            await channel.request("task.answerQuestion", {
+              id: task.id,
+              revision,
+              questionId: pending.id,
+              text,
+            });
+            accepted(text, "Executor の再開に進みます。");
+          };
+          const card = pending.card;
+          if (card?.type === "scope-add" && card.paths) {
+            scopeDecision(
+              card.question,
+              card.paths,
+              "humanReviewPaths" in pending
+                ? (pending.humanReviewPaths ?? [])
+                : [],
+              card.points,
+              save,
+            );
+            return;
+          }
           if (pending.reason)
             l1.append(decisionPoints(item, textElement("p", pending.reason)));
           l0.replaceChildren(
@@ -2655,16 +2732,7 @@ export function createInboxPanel(
               "Executor への回答",
               legacyDecisionOptions(pending.text ?? ""),
               "この答えで再開",
-              (text) =>
-                submit(text, async () => {
-                  await channel.request("task.answerQuestion", {
-                    id: task.id,
-                    revision,
-                    questionId: pending.id,
-                    text,
-                  });
-                  accepted(text, "Executor の再開に進みます。");
-                }),
+              (text) => submit(text, () => save(text)),
               true,
             ),
           );
