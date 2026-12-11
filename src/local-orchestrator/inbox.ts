@@ -3,6 +3,7 @@ import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
   builtInCredentialScanner,
+  credentialHoldReason,
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { strictSources, withheldField } from "./proposal-screening.ts";
@@ -26,6 +27,11 @@ const inboxOverlapBytes = 32 * 1024;
 const inboxItemOverlapBytes = 4 * 1024;
 const inboxPlannerAsksBytes = 32 * 1024;
 const inboxPlannerAskBytes = 16 * 1024;
+
+export type ConciergePlannerAskUnavailable = {
+  unavailable: true;
+  reason: "scan-incomplete" | "response-budget";
+};
 
 type Kind =
   | "goal-registration"
@@ -181,8 +187,13 @@ async function conciergePlannerAsk(
     await scan?.(...sources);
     budget.remaining -= bytes;
     return summary;
-  } catch {
-    return withheldField;
+  } catch (error) {
+    const reason = credentialHoldReason(error);
+    if (reason === "credential-leak") return withheldField;
+    return {
+      unavailable: true,
+      reason,
+    } satisfies ConciergePlannerAskUnavailable;
   }
 }
 
