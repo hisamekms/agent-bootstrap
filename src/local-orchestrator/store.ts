@@ -3360,6 +3360,7 @@ export class OrchestratorStore {
               id: question.id,
               text: question.question?.text ?? null,
               evidence: question.question?.evidence ?? null,
+              ...(question.question?.card && { card: question.question.card }),
               escalation: question.escalation,
               reason: question.reason,
               response: question.response,
@@ -4571,6 +4572,7 @@ export class OrchestratorStore {
     executionId: string,
     invocationId: string,
     answer: Extract<PlannerAnswer, { kind: "propose-decision" }>,
+    rejection?: { field?: string; rule?: string },
   ) {
     return this.workflowWrite((db, audit) => {
       if (v2GoalDiscardOrigin(db, goalId)) return "goal-discarding";
@@ -4621,11 +4623,14 @@ export class OrchestratorStore {
           result.note.version,
           askJson,
         );
-      if (answer.askDropped)
-        audit.append("goal.planner-ask-dropped", "goal", goalId, {
+      if (rejection)
+        audit.append("goal.planner-rejected", "goal", goalId, {
+          triggerEventId: answer.triggerEventId,
+          executionId,
           invocationId,
-          ...(answer.askDropped.field && { field: answer.askDropped.field }),
-          rule: answer.askDropped.rule,
+          reason: "invalid-answer",
+          ...(rejection.field !== undefined && { field: rejection.field }),
+          ...(rejection.rule !== undefined && { rule: rejection.rule }),
         });
       const event = {
         triggerEventId: answer.triggerEventId,

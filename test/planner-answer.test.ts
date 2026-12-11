@@ -79,7 +79,6 @@ for (const decision of [
     ],
   },
   complete,
-  { kind: "propose-decision", text: "検証対象を決めてください。" },
   answer,
   escalation,
   { ...next, kind: "withdraw-and-next", taskId: "old-task" },
@@ -94,7 +93,6 @@ for (const decision of [
         answer: {
           ...context,
           ...decision,
-          ...(decision.kind === "propose-decision" && { ask: null }),
         },
       },
     );
@@ -111,10 +109,24 @@ const ask = {
   ],
   recommended: { label: "A", reason: "Keep compatibility." },
   criterionIds: ["a"],
+  card: {
+    type: "spec-choice",
+    question: "どの仕様にしますか？",
+    options: [
+      { label: "A", outcome: "変更 小" },
+      { label: "B", outcome: "仕様 更新" },
+    ],
+    recommended: "A",
+    points: ["互換性を保つか"],
+  },
 };
 
-test("Planner accepts null and valid structured asks", () => {
-  for (const structured of [null, ask, { ...ask, recommended: null }]) {
+test("Planner accepts valid structured asks", () => {
+  for (const structured of [
+    ask,
+    { ...ask, recommended: null, card: { ...ask.card, recommended: null } },
+    { ...ask, card: { ...ask.card, options: ask.card.options.toReversed() } },
+  ]) {
     const decision = { ...askText, ask: structured };
     assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
       ok: true,
@@ -123,9 +135,175 @@ test("Planner accepts null and valid structured asks", () => {
   }
 });
 
-const { recommended: _recommendation, ...withoutRecommendation } = ask;
+const {
+  recommended: _recommendation,
+  card: { recommended: _cardRecommendation, ...cardWithoutRecommendation },
+  ...askDetails
+} = ask;
+const withoutRecommendation = {
+  ...askDetails,
+  card: cardWithoutRecommendation,
+};
 
-test("Planner accepts criterion tokens named by the ask and drops foreign tokens", () => {
+test("Planner rejects inconsistent option labels and preserves four legacy options at fallback", () => {
+  const { card, ...legacy } = ask;
+  const fourOptions = {
+    ...legacy,
+    options: [
+      ...legacy.options,
+      { label: "C", text: "Defer the change." },
+      { label: "D", text: "Ask for details." },
+    ],
+  };
+  for (const [askFields, options, field, rule] of [
+    [
+      legacy,
+      card.options.slice(0, 1),
+      "card.options",
+      "option-labels-mismatch",
+    ],
+    [
+      legacy,
+      [card.options[0]!, { label: "C", outcome: "延期" }],
+      "card.options",
+      "option-labels-mismatch",
+    ],
+    [fourOptions, card.options, "options", "too-many-items"],
+  ] as const) {
+    const result = parsePlannerAnswer(
+      envelope({
+        ...askText,
+        ask: { ...askFields, card: { ...card, options } },
+      }),
+      parseContext,
+    );
+    assert.deepEqual(result, {
+      ok: false,
+      error: "invalid-answer",
+      field,
+      rule,
+      fallback: { ...context, ...askText, ask: askFields },
+    });
+  }
+});
+
+test("Planner rejects different recommendations or a recommendation on only one part", () => {
+  for (const structured of [
+    { ...ask, card: { ...ask.card, recommended: "B" } },
+    { ...ask, card: cardWithoutRecommendation },
+    { ...withoutRecommendation, card: ask.card },
+  ]) {
+    assert.partialDeepStrictEqual(
+      parsePlannerAnswer(
+        envelope({ ...askText, ask: structured }),
+        parseContext,
+      ),
+      {
+        ok: false,
+        error: "invalid-answer",
+        field: "card.recommended",
+        rule: "recommendation-mismatch",
+      },
+    );
+  }
+});
+
+test("Planner returns free text for omitted asks and preserves legacy details for a missing card", () => {
+  const { card: _card, ...legacy } = ask;
+  for (const [structured, field, rule, fallback] of [
+    [null, "ask", "not-object", null],
+    [legacy, "card", "missing-field", legacy],
+  ] as const) {
+    assert.deepEqual(
+      parsePlannerAnswer(
+        envelope({ ...askText, ask: structured }),
+        parseContext,
+      ),
+      {
+        ok: false,
+        error: "invalid-answer",
+        field,
+        rule,
+        fallback: { ...context, ...askText, ask: fallback },
+      },
+    );
+  }
+});
+
+for (const [change, field, rule] of [
+  [{ type: "executor-pick" }, "type", "question-type-mismatch"],
+  [{ question: "字".repeat(31) }, "question", "too-long"],
+  [{ question: "どれに\nしますか？" }, "question", "not-single-line"],
+  [{ options: [] }, "options", "too-few-items"],
+  [
+    { options: Array(4).fill(ask.card.options[0]) },
+    "options",
+    "too-many-items",
+  ],
+  [
+    { options: [{ label: "字".repeat(21), outcome: "変更 小" }] },
+    "options[0].label",
+    "too-long",
+  ],
+  [
+    { options: [{ label: "A", outcome: "字".repeat(31) }] },
+    "options[0].outcome",
+    "too-long",
+  ],
+  [
+    { options: [{ label: "A", outcome: "変更\n小" }] },
+    "options[0].outcome",
+    "not-single-line",
+  ],
+  [{ options: [{ label: "A" }] }, "options[0].outcome", "missing-field"],
+  [{ points: Array(4).fill("互換性") }, "points", "too-many-items"],
+  [{ points: ["変更\u2028小"] }, "points[0]", "not-single-line"],
+  [{ points: ["字".repeat(61)] }, "points[0]", "too-long"],
+  [{ recommended: "Unknown" }, "recommended", "recommended-not-an-option"],
+  [{ type: "scope-add" }, "paths", "scope-paths-required"],
+  [{ type: "scope-add", paths: [] }, "paths", "too-few-items"],
+  [
+    { type: "scope-add", paths: ["src/\nfile.ts"] },
+    "paths[0]",
+    "not-single-line",
+  ],
+] as const) {
+  test(`Planner returns card.${field} (${rule}) for repair`, () => {
+    const result = parsePlannerAnswer(
+      envelope({
+        ...askText,
+        ask: { ...ask, card: { ...ask.card, ...change } },
+      }),
+      parseContext,
+    );
+    assert.partialDeepStrictEqual(result, {
+      ok: false,
+      field: `card.${field}`,
+      rule,
+    });
+  });
+}
+
+test("Planner accepts the card's character boundary and scope paths", () => {
+  const result = parsePlannerAnswer(
+    envelope({
+      ...askText,
+      ask: {
+        ...ask,
+        card: {
+          ...ask.card,
+          type: "scope-add",
+          question: "𠮷".repeat(30),
+          paths: ["src/new.ts"],
+        },
+      },
+    }),
+    parseContext,
+  );
+  assert.equal(result.ok, true);
+});
+
+test("Planner accepts criterion tokens named by the ask and rejects foreign tokens", () => {
   const listed = {
     ...ask,
     criterionIds: ["criterion-2"],
@@ -185,13 +363,11 @@ test("Planner accepts criterion tokens named by the ask and drops foreign tokens
         hostContext,
       ),
       {
-        ok: true,
-        answer: {
-          ...context,
-          ...askText,
-          ask: null,
-          askDropped: { field, rule: "foreign-criterion" },
-        },
+        ok: false,
+        error: "invalid-answer",
+        field,
+        rule: "foreign-criterion",
+        fallback: { ...context, ...askText, ask: null },
       },
     );
   }
@@ -210,13 +386,11 @@ test("Planner rejects an unlisted context criterion with a custom ID in ask text
       criterionIds: ["acceptance", "release-readiness"],
     }),
     {
-      ok: true,
-      answer: {
-        ...context,
-        ...askText,
-        ask: null,
-        askDropped: { field: "question", rule: "foreign-criterion" },
-      },
+      ok: false,
+      error: "invalid-answer",
+      field: "question",
+      rule: "foreign-criterion",
+      fallback: { ...context, ...askText, ask: null },
     },
   );
   assert.deepEqual(
@@ -235,7 +409,11 @@ test("Planner reads an omitted recommendation as null", () => {
   const decision = { ...askText, ask: withoutRecommendation };
   assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
     ok: true,
-    answer: { ...context, ...askText, ask: { ...ask, recommended: null } },
+    answer: {
+      ...context,
+      ...askText,
+      ask: { ...withoutRecommendation, recommended: null },
+    },
   });
 });
 
@@ -270,13 +448,11 @@ for (const [structured, field, rule] of [
         parseContext,
       ),
       {
-        ok: true,
-        answer: {
-          ...context,
-          ...askText,
-          ask: null,
-          askDropped: { field, rule },
-        },
+        ok: false,
+        error: "invalid-answer",
+        field,
+        rule,
+        fallback: { ...context, ...askText, ask: null },
       },
     );
   });
@@ -513,7 +689,7 @@ function assertClosedObjects(schema: TransportSchema): void {
       (name) => !schema.required.includes(name),
     );
     assert.ok(
-      optional.every((name) => name === "ask" || name === "recommended"),
+      optional.every((name) => ["ask", "recommended", "paths"].includes(name)),
     );
     for (const field of Object.values(schema.properties))
       assertClosedObjects(field);
@@ -597,6 +773,7 @@ test("transport schemas use only supported CLI keywords", () => {
     "question",
     "options",
     "criterionIds",
+    "card",
   ]);
   assertTransportShape(
     plannerAnswerTransportSchema,

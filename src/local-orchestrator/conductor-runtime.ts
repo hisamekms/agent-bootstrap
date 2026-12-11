@@ -22,6 +22,7 @@ import {
   answerExecutorQuestion,
   escalateQuestion,
   executorQuestion,
+  executorQuestionRejection,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
 import { readGoalNote } from "./goal-planning-store.ts";
@@ -3095,23 +3096,31 @@ export class Conductor {
   }
 
   #afterCheckpoint(task: Task, state: V2Task, recovered: boolean) {
-    const checkpoint = this.#options.store.workflowRead((db) =>
-      v2ExecutorCheckpoint(db, state),
-    );
-    if (!checkpoint || checkpoint.attempt !== state.journalAttempt)
-      throw new Error("missing-v2-checkpoint-evidence");
-    if (
-      this.#options.store.workflowRead(
-        (db) => executorQuestion(db, state)?.pending,
-      )
-    ) {
+    const { checkpoint, pending, retryQuestion } =
+      this.#options.store.workflowRead((db) => {
+        const checkpoint = v2ExecutorCheckpoint(db, state);
+        if (!checkpoint || checkpoint.attempt !== state.journalAttempt)
+          throw new Error("missing-v2-checkpoint-evidence");
+        const pending = executorQuestion(db, state)?.pending;
+        return {
+          checkpoint,
+          pending,
+          retryQuestion:
+            !pending &&
+            executorQuestionRejection(db, task.id, checkpoint.attempt),
+        };
+      });
+    if (pending) {
       this.#options.store.transitionV2Task(task.id, state.revision, {
         stage: state.stage,
         reason: "question-pending",
       });
-    } else if (checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND)
+    } else if (
+      !retryQuestion &&
+      checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND
+    )
       this.#advance(task, state, actorFailed("checkpoint-limit"));
-    else if (recovered) this.#restartInterrupted(task, state);
+    else if (!retryQuestion && recovered) this.#restartInterrupted(task, state);
     else
       this.#continueImplementation(task, state, { type: "checkpoint-saved" });
   }

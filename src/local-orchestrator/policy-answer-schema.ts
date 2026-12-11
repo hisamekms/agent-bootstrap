@@ -23,6 +23,7 @@ type AnswerSchema =
       readonly type: "object";
       readonly properties: Readonly<Record<string, AnswerSchema>>;
       readonly required: readonly string[];
+      readonly optional?: readonly string[];
       readonly additionalProperties: false;
       readonly maxJsonBytes?: number;
     }
@@ -39,7 +40,11 @@ type AnswerValue<S> = S extends { type: "null" }
         : S extends { type: "array"; items: infer I }
           ? readonly AnswerValue<I>[]
           : S extends { type: "object"; properties: infer P }
-            ? { readonly [K in keyof P]: AnswerValue<P[K]> }
+            ? S extends { optional: readonly (infer O)[] }
+              ? { readonly [K in Exclude<keyof P, O>]: AnswerValue<P[K]> } & {
+                  readonly [K in Extract<keyof P, O>]?: AnswerValue<P[K]>;
+                }
+              : { readonly [K in keyof P]: AnswerValue<P[K]> }
             : S extends { anyOf: readonly (infer V)[] }
               ? AnswerValue<V>
               : never;
@@ -62,11 +67,13 @@ export function arrayField<const T extends AnswerSchema>(
 
 export function objectField<
   const T extends Readonly<Record<string, AnswerSchema>>,
->(properties: T) {
+  const O extends readonly (keyof T & string)[],
+>(properties: T, ...optional: O) {
   return {
     type: "object",
     properties,
-    required: Object.keys(properties),
+    required: Object.keys(properties).filter((key) => !optional.includes(key)),
+    optional,
     additionalProperties: false,
   } as const;
 }
@@ -123,8 +130,8 @@ function transportObject(
     Object.entries(schema.properties).map(([name, field]) => {
       const alternatives = fieldVariants(field);
       if (
-        schema.required.includes(name) &&
-        (nullable === "null" || !alternatives.some(isNullVariant))
+        nullable === "null" ||
+        (schema.required.includes(name) && !alternatives.some(isNullVariant))
       )
         required.push(name);
       const value = transportField(alternatives, nullable);
@@ -225,6 +232,13 @@ function mismatch(
   const property = (key: string) => (path ? `${path}.${key}` : key);
   if ("anyOf" in schema) {
     const variants = schema.anyOf;
+    if (value !== null) {
+      const nonNull = variants.filter(
+        (variant) => !("type" in variant && variant.type === "null"),
+      );
+      if (nonNull.length === 1 && nonNull.length < variants.length)
+        return mismatch(nonNull[0]!, value, path);
+    }
     if (
       variants.length &&
       variants.every(
@@ -300,11 +314,21 @@ function mismatch(
       for (const [key, schemaField] of Object.entries(schema.properties)) {
         const fieldPath = property(key);
         const field = ownField(value, key);
+        if (
+          !field &&
+          schema.optional?.includes(key) &&
+          !Object.hasOwn(value, key)
+        )
+          continue;
         if (!field) return { path: fieldPath, rule: "missing-field" };
         const error = mismatch(schemaField, field.value, fieldPath);
         if (error) return error;
       }
-      if (Reflect.ownKeys(value).length !== schema.required.length)
+      if (
+        Reflect.ownKeys(value).some(
+          (key) => !Object.hasOwn(schema.properties, key),
+        )
+      )
         return fail("unexpected-field");
       if (
         schema.maxJsonBytes !== undefined &&
