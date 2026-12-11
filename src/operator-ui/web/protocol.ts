@@ -28,6 +28,10 @@ import type {
 import type { PushResult } from "../push/send.ts";
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { PlannerAskReference } from "../../local-orchestrator/store.ts";
+import type {
+  DecisionSnapshot,
+  ScopeDecisionTarget,
+} from "../../local-orchestrator/decision-history.ts";
 import {
   decisionAskCardMismatch,
   decisionAskCardSchema,
@@ -464,6 +468,7 @@ export interface Methods extends GoalPublishMethods {
       id: string;
       version: number;
       answeredAsk?: PlannerAskReference;
+      selectedLabel?: string | null;
       edit:
         | { purpose: string; acceptance: readonly string[] }
         | {
@@ -488,6 +493,18 @@ export interface Methods extends GoalPublishMethods {
     result: SettingsReceipt;
   };
   "decision.history": { params: { limit?: number }; result: AgentDecision[] };
+  "decision.humanHistory": {
+    params: Record<string, never>;
+    result: DecisionSnapshot;
+  };
+  "decision.reviewCandidate": {
+    params: { id: string; decision: "adopt" | "reject" };
+    result: Record<string, never>;
+  };
+  "decision.declineScope": {
+    params: { target: ScopeDecisionTarget; destination: string };
+    result: Record<string, never>;
+  };
   "inbox.list": {
     params: { includeResolved?: boolean };
     result: PanelInboxItem[];
@@ -533,7 +550,13 @@ export interface Methods extends GoalPublishMethods {
     result: { subscribed: true };
   };
   "task.answerQuestion": {
-    params: { id: string; revision: number; questionId: string; text: string };
+    params: {
+      id: string;
+      revision: number;
+      questionId: string;
+      text: string;
+      selectedLabel?: string | null;
+    };
     result: NonNullable<
       ReturnType<OrchestratorStore["operatorAnswerExecutorQuestion"]>
     >;
@@ -1748,6 +1771,15 @@ function validReviewTier(value: unknown) {
 
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
+    case "decision.humanHistory":
+      return (
+        record(value) &&
+        keys(value, ["previous", "candidates"]) &&
+        Array.isArray(value.previous) &&
+        value.previous.every((entry) => validDecisionStreak(entry, false)) &&
+        Array.isArray(value.candidates) &&
+        value.candidates.every((entry) => validDecisionStreak(entry, true))
+      );
     case "goal.setAutoMerge":
       return (
         record(value) &&
@@ -2132,15 +2164,51 @@ function validScopeAskReviewPaths(
   );
 }
 
-function validTaskScopeAsk(workflow: unknown) {
+function validDecisionStreak(value: unknown, candidate: boolean) {
+  if (
+    !record(value) ||
+    !keys(
+      value,
+      candidate
+        ? ["type", "answer", "count", "id"]
+        : ["type", "answer", "count"],
+    ) ||
+    !choice(value.type, decisionAskCardSchema.properties.type.enum) ||
+    !count(value.count, 1) ||
+    (candidate && (value.count !== 3 || !token(value.id, /^[a-f0-9]{64}$/))) ||
+    !record(value.answer)
+  )
+    return false;
+  const answer = value.answer;
+  if (answer.kind === "other")
+    return !candidate && value.count === 1 && keys(answer, ["kind"]);
+  if (value.type !== "scope-add")
+    return (
+      answer.kind === "choice" &&
+      keys(answer, ["kind", "label"]) &&
+      plainText(answer.label) &&
+      Boolean(answer.label.trim())
+    );
+  return (
+    (answer.kind === "Y" && keys(answer, ["kind"])) ||
+    (answer.kind === "N" &&
+      keys(answer, ["kind", "destination"]) &&
+      plainText(answer.destination) &&
+      Boolean(answer.destination.trim()))
+  );
+}
+
+function validTaskDecisionCard(workflow: unknown) {
   if (!record(workflow) || !record(workflow.question)) return true;
   const { question } = workflow;
   const { card } = question;
-  if (!record(card) || card.type !== "scope-add")
-    return validScopeAskReviewPaths(question);
+  if (card === undefined) return validScopeAskReviewPaths(question);
   return (
     matchesAnswer(decisionAskCardSchema, card) &&
-    !decisionAskCardMismatch(card, ["scope-add"]) &&
+    !decisionAskCardMismatch(
+      card,
+      decisionAskCardSchema.properties.type.enum,
+    ) &&
     validScopeAskReviewPaths(question, card)
   );
 }
@@ -2223,7 +2291,7 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
     case "task.get":
       return (
         record(value) &&
-        validTaskScopeAsk(value.workflow) &&
+        validTaskDecisionCard(value.workflow) &&
         validFields(value) &&
         validFields(
           value.failure,

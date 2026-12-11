@@ -1,4 +1,8 @@
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
+import type {
+  DecisionCandidate,
+  HumanDecision,
+} from "../../local-orchestrator/decision-history.ts";
 import { action, group, textElement } from "./dom.ts";
 import type { PanelInboxItem } from "./protocol.ts";
 
@@ -13,6 +17,63 @@ export function ignoreDecisionKey(event: KeyboardEvent) {
     (event.target instanceof HTMLElement &&
       (event.target.isContentEditable ||
         event.target.closest("input, textarea, select")))
+  );
+}
+
+export function humanDecisionLabel(answer: HumanDecision) {
+  if (answer.kind === "choice") return answer.label;
+  if (answer.kind === "other") return "その他";
+  return answer.kind;
+}
+
+export function humanDecisionDetail(answer: HumanDecision) {
+  return answer.kind === "N"
+    ? `N · ${answer.destination}`
+    : humanDecisionLabel(answer);
+}
+
+export function decisionCandidateCard(
+  candidate: DecisionCandidate,
+  review: (id: string, decision: "adopt" | "reject") => Promise<void>,
+) {
+  const name = {
+    "scope-add": "範囲の追加",
+    "spec-choice": "仕様の選択",
+    "executor-pick": "Executor の質問",
+  }[candidate.type];
+  const feedback = textElement("p", "", "status-error decision-event");
+  feedback.setAttribute("role", "status");
+  async function submit(decision: "adopt" | "reject") {
+    if (adopt.disabled) return;
+    adopt.disabled = reject.disabled = true;
+    feedback.textContent = "";
+    try {
+      await review(candidate.id, decision);
+    } catch {
+      feedback.textContent = "ルール候補の判断を保存できませんでした。";
+      adopt.disabled = reject.disabled = false;
+    }
+  }
+  const adopt = action(
+    "採用",
+    `candidate-adopt:${candidate.id}`,
+    () => void submit("adopt"),
+  );
+  const reject = action(
+    "却下",
+    `candidate-reject:${candidate.id}`,
+    () => void submit("reject"),
+  );
+  return group(
+    "li",
+    "card stack",
+    textElement("h4", name, "title"),
+    textElement(
+      "p",
+      `${humanDecisionDetail(candidate.answer)} ×${candidate.count}`,
+    ),
+    group("div", "actions", adopt, reject),
+    feedback,
   );
 }
 
