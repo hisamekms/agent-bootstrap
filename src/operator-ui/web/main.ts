@@ -113,26 +113,6 @@ const term = new Terminal({
   // wider than one cell on macOS, which breaks banners. Menlo keeps them
   // at one cell.
   fontFamily: 'Menlo, "DejaVu Sans Mono", Consolas, monospace',
-  theme: {
-    background: "#101317",
-    foreground: "#dce0e4",
-    black: "#22262c",
-    red: "#e49690",
-    green: "#92c5a6",
-    yellow: "#e0b580",
-    blue: "#90b7ea",
-    magenta: "#c3b4d6",
-    cyan: "#8fc4c8",
-    white: "#dce0e4",
-    brightBlack: "#858b93",
-    brightRed: "#e9a2a3",
-    brightGreen: "#95cdab",
-    brightYellow: "#e0b580",
-    brightBlue: "#90b7ea",
-    brightMagenta: "#c3b4d6",
-    brightCyan: "#8fc4c8",
-    brightWhite: "#f7f9fb",
-  },
 });
 for (const osc of [0, 1, 2, 4, 7, 8, 9, 10, 11, 12, 52, 104, 133, 777, 1337]) {
   term.parser.registerOscHandler(osc, () => true);
@@ -723,6 +703,30 @@ function applyTheme() {
     preference === "dark" || (preference === "system" && systemTheme.matches);
   document.documentElement.classList.toggle("dark", dark);
   document.documentElement.classList.toggle("light", !dark);
+  const colors = getComputedStyle(terminal);
+  const color = (token: string) => colors.getPropertyValue(token).trim();
+  term.options.theme = {
+    background: color("--bg"),
+    foreground: color("--text"),
+    cursor: color("--text"),
+    cursorAccent: color("--bg"),
+    black: color("--text-2"),
+    red: color("--danger"),
+    green: color("--done"),
+    yellow: color("--attention"),
+    blue: color("--action"),
+    magenta: color("--terminal-magenta"),
+    cyan: color("--terminal-cyan"),
+    white: color("--text"),
+    brightBlack: color("--text-3"),
+    brightRed: color("--diff-removed"),
+    brightGreen: color("--diff-added"),
+    brightYellow: color("--attention"),
+    brightBlue: color("--action"),
+    brightMagenta: color("--terminal-magenta"),
+    brightCyan: color("--terminal-cyan"),
+    brightWhite: color("--text"),
+  };
   for (const theme of themes)
     element(`theme-${theme}`).setAttribute(
       "aria-pressed",

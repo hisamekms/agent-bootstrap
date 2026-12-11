@@ -21,6 +21,7 @@ export function decisionAskBack(
   item: PanelInboxItem,
   channel: Pick<WorkplaceChannel, "request">,
   refresh: () => void,
+  surface: string,
 ) {
   if (!("askBack" in item) || !item.askBack || item.state === "resolved")
     return;
@@ -54,7 +55,7 @@ export function decisionAskBack(
       trigger.setAttribute("aria-expanded", String(!form.hidden));
       if (!form.hidden) field.focus();
     },
-    "link",
+    "decision-option decision-unsure",
   );
   const send = action("聞き返す", `ask-back-send:${item.id}`, () => {
     if (send.disabled) return;
@@ -107,7 +108,9 @@ export function decisionAskBack(
     }
   });
   const form = group("div", "stack", field, send);
+  form.id = `ask-back:${surface}:${item.id}`;
   form.hidden = true;
+  trigger.setAttribute("aria-controls", form.id);
   trigger.setAttribute("aria-expanded", "false");
   const content = group(
     "div",
@@ -302,6 +305,7 @@ export function decisionChoices(
   submitLabel: string,
   submit: (text: string, index: number) => Promise<void>,
   pills = false,
+  askBack?: ReturnType<typeof decisionAskBack>,
 ) {
   const field = textElement("input", "", "decision-other");
   field.type = "text";
@@ -374,13 +378,26 @@ export function decisionChoices(
   field.addEventListener("input", update);
   const choices = group(
     "div",
-    pills ? "decision-options pills" : "decision-options",
+    "decision-radios",
     ...radios.map(({ row }) => row),
   );
   choices.setAttribute("role", "radiogroup");
   choices.setAttribute("aria-label", label);
   update();
-  return group("div", "stack", choices, field, send, status);
+  return group(
+    "div",
+    "stack",
+    group(
+      "div",
+      pills ? "decision-options pills" : "decision-options",
+      choices,
+      ...(askBack ? [askBack.trigger] : []),
+    ),
+    ...(askBack ? [askBack.content] : []),
+    field,
+    send,
+    status,
+  );
 }
 
 export function decisionKind(item: PanelInboxItem) {

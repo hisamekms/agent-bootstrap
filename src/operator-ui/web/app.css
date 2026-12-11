@@ -52,6 +52,8 @@
   --diff-added-soft: #1c3125;
   --diff-removed: #e9a2a3;
   --diff-removed-soft: #3d2324;
+  --terminal-magenta: #c3b4d6;
+  --terminal-cyan: #8fc4c8;
   --shadow: 0 0 0 1px rgba(255, 255, 255, .035), 0 2px 8px rgba(0, 0, 0, .22);
   color-scheme: dark;
 }
@@ -80,6 +82,8 @@
   --diff-added-soft: #e0f5e7;
   --diff-removed: #923945;
   --diff-removed-soft: #fdebec;
+  --terminal-magenta: #734f8c;
+  --terminal-cyan: #286975;
   --shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(20, 20, 20, .04);
   color-scheme: light;
 }
@@ -741,8 +745,7 @@ ol {
   grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;
   padding: var(--space-group);
-  background: #101317;
-  color-scheme: dark;
+  background: var(--bg);
 }
 #terminal-notice:not(:empty) {
   display: flex;
@@ -753,9 +756,9 @@ ol {
   margin: calc(-1 * var(--space-group)) calc(-1 * var(--space-group))
     var(--space-group);
   padding: var(--space-group) var(--space-card);
-  border-bottom: 1px solid #2c3136;
-  background: #1d2126;
-  color: #a5abb4;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--text-2);
   font: var(--type-meta);
 }
 #terminal-notice button {
@@ -843,6 +846,19 @@ ol {
   padding: var(--space-part) var(--space-card);
   border-bottom: 1px solid var(--line);
 }
+.concierge-lifecycle-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-group);
+  padding: var(--space-part) var(--space-card);
+}
+.concierge-lifecycle-actions > .stack {
+  display: contents;
+}
+.concierge-lifecycle-actions > .stack > :not(button) {
+  flex-basis: 100%;
+}
 .dot[data-state="disconnected"] {
   background: var(--danger);
   box-shadow: 0 0 0 4px var(--danger-soft);
@@ -915,6 +931,9 @@ ol {
   display: flex;
   flex-wrap: wrap;
 }
+.decision-radios {
+  display: contents;
+}
 .decision-option {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -924,6 +943,20 @@ ol {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-control);
   cursor: pointer;
+}
+.decision-unsure {
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+}
+.decision-unsure:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--text-3);
+}
+.decision-ask-back-fallback:empty,
+.decision-ask-back:not(:has(> :not([hidden], :empty))) {
+  display: none;
 }
 .decision-options.pills .decision-option {
   border-radius: var(--radius-round);
