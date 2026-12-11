@@ -1818,8 +1818,10 @@ Tasks.
 The Host API checks the final serialized tool result after any applicable
 reply scan and Task failure evidence withholding. Results over 100,000 bytes
 return an audited `response-too-large` error with a `next` hint.
-`get_inbox` reserves space for lifecycle fields and fits inbox items in order
-within 64 KiB. A shortened list includes `itemsTruncated` and `itemsOmitted`.
+`get_inbox` reserves space for lifecycle fields within 64 KiB. When the
+reply exceeds that limit, the host replaces Planner question text with an
+`unavailable` marker and `reason: "response-budget"` before shortening the
+ordered item list. A shortened list includes `itemsTruncated` and `itemsOmitted`.
 A shortened Task failure notice includes `tasksOmitted`. The configured scanner
 checks the assembled inbox and withholds credential-bearing sections. The host
 records Task failure delivery after the notice passes these checks. Successful
@@ -2871,8 +2873,10 @@ withholds the entire ask if either part fails screening. Available asks
 appear in the held inbox row and in Goal detail next to the decision editor.
 The Concierge's `get_inbox` keeps the held row until the decision is
 recorded and attaches the question, options and recommendation after the
-same screening, within a fixed byte budget. The Concierge cannot answer the
-ask. The 問題 tab shows v2 holds as 保留, not as failures.
+credential screening, within a fixed byte budget. A detected credential
+returns `withheld: true`. A failed or incomplete check returns
+`unavailable: true` with `reason: "scan-incomplete"`. The Concierge cannot
+answer the ask. The 問題 tab shows v2 holds as 保留, not as failures.
 Workplace prefills an empty editor with a `criterion-N: ` line for each
 included criterion ID. The option buttons only fill draft text. Text that
 the operator inserts from an option and submits is recorded as the human
