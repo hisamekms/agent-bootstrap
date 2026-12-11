@@ -193,6 +193,20 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(settingsBack, /\bpadding:\s*0 var\(--space-group\)(?:;|$)/);
 });
 
+test("decision evidence shifts into a bottom sheet at the Workplace width", async () => {
+  const css = await readFile(
+    new URL("../src/operator-ui/web/app.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(css, /#host\s*\{[^}]*container: workplace \/ inline-size/);
+  assert.match(css, /\.decision-evidence\s*\{[^}]*grid-area: 1 \/ 2 \/ 3/);
+  assert.match(
+    css,
+    /@container workplace \(width <= 700px\)\s*\{[^]*?\.decision-evidence\s*\{[^}]*grid-area: 3 \/ 1/,
+  );
+  assert.match(css, /@container \(width < 720px\)\s*\{\s*\.diff-viewer-layout/);
+});
+
 test("Workplace CSS uses the design tokens and their documented exceptions", async () => {
   const css = await readFile(
     new URL("../src/operator-ui/web/app.css", import.meta.url),
