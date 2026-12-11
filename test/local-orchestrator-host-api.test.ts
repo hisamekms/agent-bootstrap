@@ -35,7 +35,10 @@ import {
   PRODUCT_INVARIANTS,
 } from "../src/instruction-layers.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
-import { builtInCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  CredentialScanIncomplete,
+} from "../src/local-orchestrator/credential-scan.ts";
 import { declarationFailureNote } from "../src/environments/declarations.ts";
 import { planGoal } from "../src/local-orchestrator/goal-planning.ts";
 import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
@@ -3277,6 +3280,27 @@ test("get_inbox shows a pending Planner question even after Workplace marks it s
     { ...item, state: "seen", plannerAsk: { withheld: true } },
   ]);
 
+  for (const error of [
+    new CredentialScanIncomplete(),
+    new Error("fixture scanner failed"),
+  ]) {
+    const failedScan = connectInMemory({
+      scan: async (...sources) => {
+        if (sources.includes(ask.question)) throw error;
+      },
+    });
+    const unavailable = await failedScan.call("get_inbox");
+    assert.equal(unavailable.isError, false);
+    assert.deepEqual(unavailable.data.items, [
+      {
+        ...item,
+        state: "seen",
+        plannerAsk: { unavailable: true, reason: "scan-incomplete" },
+      },
+    ]);
+    assert.doesNotMatch(JSON.stringify(unavailable.data), /設定を加えますか/);
+  }
+
   const note = store.getGoalNote(goalId)!;
   assert.equal(
     store.editHumanGoalNote(
@@ -3316,6 +3340,73 @@ test("get_inbox shows a pending Planner question even after Workplace marks it s
       plannerAsk: { withheld: true },
     },
   ]);
+});
+
+test("get_inbox omits an oversized reply's Planner question text before other items", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  store.configureWorkflow("v2");
+  const { id, digest } = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(id, {
+    digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  const turn = store.nextGoalPlanningTurn();
+  assert.ok(turn);
+  const executionId = randomUUID();
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.planner-authorized", "goal", goalId, {
+      executionId,
+      triggerEventId: turn.event,
+    }),
+  );
+  const text = "変更範囲の確認 " + "問".repeat(5_000);
+  assert.equal(
+    store.recordPlannerDecisionRequest(goalId, executionId, executionId, {
+      kind: "propose-decision",
+      triggerEventId: turn.event,
+      readNoteVersion: turn.note.version,
+      text,
+      ask: null,
+    }),
+    null,
+  );
+  const client = connectInMemory({});
+  const initial = await client.call("get_inbox");
+  assert.equal(initial.isError, false);
+  assert.equal(initial.data.items.length, 1);
+  const [item] = initial.data.items;
+  assert.deepEqual(item.plannerAsk, { text });
+
+  const [held] = store.inboxRows(false, "2020-01-01T00:00:00.000Z", false, 20);
+  assert.ok(held);
+  const rows = inboxRows(
+    store,
+    Array.from({ length: 40 }, () => "界".repeat(400)),
+  );
+  store.inboxRows = () => [held, ...rows];
+
+  const { isError, data } = await client.call("get_inbox");
+  assert.equal(isError, false);
+  assert.equal(Object.hasOwn(data, "itemsTruncated"), false);
+  assert.equal(Object.hasOwn(data, "itemsOmitted"), false);
+  assert.deepEqual(
+    data.items.map(({ id }: { id: string }) => id),
+    [item.id, ...rows.map(({ id }) => id)],
+  );
+  assert.deepEqual(data.items[0], {
+    ...item,
+    plannerAsk: { unavailable: true, reason: "response-budget" },
+  });
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(data)) <= CONCIERGE_RESPONSE_BUDGET_BYTES,
+  );
+  assert.ok(
+    Buffer.byteLength(
+      JSON.stringify({ ...data, items: [item, ...data.items.slice(1)] }),
+    ) > CONCIERGE_RESPONSE_BUDGET_BYTES,
+  );
 });
 
 test("Concierge MCP cannot read or write Workplace settings", async (t) => {

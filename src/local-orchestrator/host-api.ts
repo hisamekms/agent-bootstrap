@@ -39,7 +39,11 @@ import {
   type InstructionLayersRecord,
   type InstructionLayerCode,
 } from "../instruction-layers.ts";
-import { conciergeInbox, type InboxSource } from "./inbox.ts";
+import {
+  conciergeInbox,
+  type ConciergePlannerAskUnavailable,
+  type InboxSource,
+} from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import {
   builtInCredentialScanner,
@@ -1906,13 +1910,36 @@ function fitInboxItems(
   envelope: Record<string, unknown>,
   alreadyOmitted = 0,
 ) {
-  const included = inboxPrefix(items, (omitted) =>
+  const envelopeBytes = (omitted: number) =>
     jsonBytes({
       items: [],
       ...inboxItemsOmitted(alreadyOmitted + omitted),
       ...envelope,
-    }),
-  );
+    });
+  const candidates = items.slice();
+  let bytes = envelopeBytes(0) + jsonBytes(candidates) - 2;
+  const unavailable = {
+    unavailable: true,
+    reason: "response-budget",
+  } satisfies ConciergePlannerAskUnavailable;
+  const markerBytes = jsonBytes(unavailable);
+  // Keep the inbox rows and prefer earlier questions when their text fits.
+  for (
+    let index = candidates.length - 1;
+    bytes > CONCIERGE_RESPONSE_BUDGET_BYTES && index >= 0;
+    index--
+  ) {
+    const item = candidates[index];
+    if (!isObject(item) || !isObject(item.plannerAsk)) continue;
+    const ask = item.plannerAsk;
+    if (typeof ask.text !== "string" && typeof ask.question !== "string")
+      continue;
+    const saved = jsonBytes(ask) - markerBytes;
+    if (saved <= 0) continue;
+    candidates[index] = { ...item, plannerAsk: unavailable };
+    bytes -= saved;
+  }
+  const included = inboxPrefix(candidates, envelopeBytes);
   return {
     items: included,
     ...inboxItemsOmitted(alreadyOmitted + items.length - included.length),
