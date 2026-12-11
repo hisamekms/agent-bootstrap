@@ -204,7 +204,6 @@ test("decision evidence shifts into a bottom sheet at the Workplace width", asyn
     css,
     /@container workplace \(width <= 700px\)\s*\{[^]*?\.decision-evidence\s*\{[^}]*grid-area: 3 \/ 1/,
   );
-  assert.match(css, /@container \(width < 720px\)\s*\{\s*\.diff-viewer-layout/);
 });
 
 test("Workplace CSS uses the design tokens and their documented exceptions", async () => {

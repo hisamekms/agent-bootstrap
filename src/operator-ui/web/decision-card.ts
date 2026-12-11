@@ -1,3 +1,4 @@
+import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import { action, group, textElement } from "./dom.ts";
 import type { PanelInboxItem } from "./protocol.ts";
 
@@ -42,7 +43,7 @@ export function decisionEvidence(root: HTMLElement) {
     },
     toggle(
       trigger: HTMLButtonElement,
-      question: string,
+      heading: Node[],
       content: HTMLElement,
       answers: HTMLElement,
     ) {
@@ -51,7 +52,7 @@ export function decisionEvidence(root: HTMLElement) {
       if (wasOpen) return;
       source = trigger;
       trigger.setAttribute("aria-expanded", "true");
-      title.textContent = question;
+      title.replaceChildren(...heading);
       body.replaceChildren(content);
       panel.hidden = false;
       body.scrollTop = 0;
@@ -183,28 +184,49 @@ export function decisionKind(item: PanelInboxItem) {
   }
 }
 
-export function decisionQuestion(item: PanelInboxItem, kind: string) {
+export type DecisionQuestion =
+  | string
+  | {
+      model: string;
+      before: string;
+      after: string;
+    };
+
+export function modelQuestion(model: string, before = "", after = "") {
+  return { model: escapeTerminalControls(model), before, after };
+}
+
+export function decisionQuestionText(question: DecisionQuestion) {
+  return typeof question === "string"
+    ? question
+    : `${question.before}${question.model}${question.after}`;
+}
+
+export function decisionQuestion(
+  item: PanelInboxItem,
+  kind: string,
+): DecisionQuestion {
   const subject =
     ("answer" in item ? item.answer.title : null) ?? item.modelText;
   switch (kind) {
     case "範囲の追加":
       return subject
-        ? `「${subject}」を作業範囲に追加しますか？`
+        ? modelQuestion(subject, "「", "」を作業範囲に追加しますか？")
         : "作業範囲を追加しますか？";
     case "マージの承認":
       return subject
-        ? `「${subject}」の変更を承認しますか？`
+        ? modelQuestion(subject, "「", "」の変更を承認しますか？")
         : "変更を承認しますか？";
     case "ホスト検査":
       return subject
-        ? `「${subject}」のホスト検査を実行しますか？`
+        ? modelQuestion(subject, "「", "」のホスト検査を実行しますか？")
         : "ホスト検査を実行しますか？";
     case "Goal の登録":
       return subject
-        ? `「${subject}」を Goal に登録しますか？`
+        ? modelQuestion(subject, "「", "」を Goal に登録しますか？")
         : "Goal を登録しますか？";
     default:
-      return subject ?? item.title;
+      return subject ? modelQuestion(subject) : item.title;
   }
 }
 
@@ -260,5 +282,5 @@ export function legacyDecisionOptions(text: string) {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => /^(?:[A-Z]|\d+)[.．、)]\s*\S/.test(line))
-    .map((text) => ({ text }));
+    .map((text) => ({ text: escapeTerminalControls(text) }));
 }

@@ -488,17 +488,13 @@ export function diffViewer(
     ),
   );
   tabs.hidden = true;
-  const viewer = group(
-    "details",
-    "diff-viewer",
-    header,
-    group(
-      "div",
-      "diff-viewer-layout",
-      list,
-      group("div", "diff-viewer-detail", tabs, status, body),
-    ),
+  const layout = group(
+    "div",
+    "diff-viewer-layout",
+    list,
+    group("div", "diff-viewer-detail", tabs, status, body),
   );
+  const viewer = group("details", "diff-viewer", header, layout);
   let binding: ProposalFiles | undefined;
   let loading = false;
   let selected:
@@ -661,7 +657,12 @@ export function diffViewer(
           selected = { entry, path, row };
           row.setAttribute("aria-pressed", "true");
           void show("proposal.fileDiff");
-          if (globalThis.matchMedia?.("(max-width: 719.98px)").matches)
+          if (
+            globalThis
+              .getComputedStyle?.(layout)
+              .getPropertyValue("--diff-viewer-stacked")
+              .trim() === "1"
+          )
             tabs.scrollIntoView?.({ block: "nearest" });
         });
         list.append(row);

@@ -672,17 +672,27 @@ test("escaped paths and executable additions are marked in the row and both view
 });
 
 test("stacked file selection scrolls the tabs and labels symlinks", async (t) => {
-  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
-  Object.defineProperty(globalThis, "matchMedia", {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "getComputedStyle",
+  );
+  let stacked = false;
+  Object.defineProperty(globalThis, "getComputedStyle", {
     configurable: true,
-    value: (media: string) => {
-      assert.equal(media, "(max-width: 719.98px)");
-      return { matches: true };
+    value: (layout: TestElement) => {
+      assert.equal(layout.className, "diff-viewer-layout");
+      return {
+        getPropertyValue(name: string) {
+          assert.equal(name, "--diff-viewer-stacked");
+          return stacked ? "1" : "";
+        },
+      };
     },
   });
   t.after(() => {
-    if (descriptor) Object.defineProperty(globalThis, "matchMedia", descriptor);
-    else Reflect.deleteProperty(globalThis, "matchMedia");
+    if (descriptor)
+      Object.defineProperty(globalThis, "getComputedStyle", descriptor);
+    else Reflect.deleteProperty(globalThis, "getComputedStyle");
   });
   const link = { ...markedFile, symlink: true, newMode: "120000" };
   const { viewer } = setup(t, (method) =>
@@ -707,6 +717,10 @@ test("stacked file selection scrolls the tabs and labels symlinks", async (t) =>
   assert.match(row.textContent, /シンボリックリンク/);
   row.click();
   await settle();
+  assert.deepEqual(scrolls, []);
+  stacked = true;
+  row.click();
+  await settle();
   assert.deepEqual(scrolls, [{ block: "nearest" }]);
 });
 
@@ -729,6 +743,10 @@ test("diff styles isolate source direction and size both line-number layouts", a
   );
   assert.match(
     css,
-    /@media \(max-width: 719\.98px\)\s*\{\s*\.diff-viewer-layout\s*\{/,
+    /\.diff-viewer\s*\{[^}]*container: diff-viewer \/ inline-size;/,
+  );
+  assert.match(
+    css,
+    /@container diff-viewer \(width < 720px\)\s*\{\s*\.diff-viewer-layout\s*\{[^}]*--diff-viewer-stacked: 1;[^}]*grid-template-columns: minmax\(0, 1fr\);/,
   );
 });

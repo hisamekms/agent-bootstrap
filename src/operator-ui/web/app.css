@@ -887,7 +887,6 @@ ol {
   flex: 1;
 }
 .decision-evidence-body {
-  container: evidence / inline-size;
   align-content: start;
   overflow: auto;
   overscroll-behavior: contain;
@@ -2164,6 +2163,7 @@ pre,
   max-width: 100%;
 }
 .diff-viewer {
+  container: diff-viewer / inline-size;
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
 }
@@ -2313,8 +2313,9 @@ code.diff-viewer-path,
   outline: 2px solid var(--text);
   outline-offset: -2px;
 }
-@container (width < 720px) {
+@container diff-viewer (width < 720px) {
   .diff-viewer-layout {
+    --diff-viewer-stacked: 1;
     grid-template-columns: minmax(0, 1fr);
   }
 }

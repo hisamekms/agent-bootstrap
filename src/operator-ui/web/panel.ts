@@ -27,8 +27,11 @@ import {
   decisionKind,
   decisionPoints,
   decisionQuestion,
+  decisionQuestionText,
   decisionScope,
   legacyDecisionOptions,
+  modelQuestion,
+  type DecisionQuestion,
 } from "./decision-card.ts";
 import { diffViewer } from "./diff-viewer.ts";
 import { scopeGrantChips } from "./scope-grants.ts";
@@ -254,6 +257,20 @@ function modelTitle<K extends "h1" | "h2" | "h3" | "span">(
     modelAttribution(),
     textElement("bdi", value),
   );
+}
+
+function decisionTitleParts(question: DecisionQuestion) {
+  if (typeof question === "string") return [document.createTextNode(question)];
+  return [
+    modelAttribution(),
+    document.createTextNode(question.before),
+    textElement("bdi", question.model),
+    document.createTextNode(question.after),
+  ];
+}
+
+function decisionTitle(question: DecisionQuestion) {
+  return group("h3", "decision-question", ...decisionTitleParts(question));
 }
 
 function packageDiffLines(entries: readonly string[], total: number) {
@@ -1340,7 +1357,7 @@ export function createInboxPanel(
     {
       item: PanelInboxItem;
       kind: string;
-      question: string;
+      question: DecisionQuestion;
       text: string;
       next: string;
     }
@@ -1487,7 +1504,7 @@ export function createInboxPanel(
     compact?: GoalDecisionDisclosure,
     response?: {
       kind: string;
-      question: string;
+      question: DecisionQuestion;
       text: string;
       next: () => Promise<string> | string;
     },
@@ -1858,7 +1875,7 @@ export function createInboxPanel(
   function record(
     item: PanelInboxItem,
     kind: string,
-    question: string,
+    question: DecisionQuestion,
     text: string,
     next: string,
   ) {
@@ -1876,7 +1893,7 @@ export function createInboxPanel(
 
   function evidenceButton(
     item: PanelInboxItem,
-    question: string,
+    question: DecisionQuestion,
     kind: string,
     label: string,
     content: HTMLElement,
@@ -1897,7 +1914,7 @@ export function createInboxPanel(
               ["次の動き", previous.next],
             ]),
           );
-        evidence?.toggle(button, question, full, answers);
+        evidence?.toggle(button, decisionTitleParts(question), full, answers);
       },
       "link",
     );
@@ -1908,7 +1925,7 @@ export function createInboxPanel(
 
   function decisionFooter(
     item: PanelInboxItem,
-    question: string,
+    question: DecisionQuestion,
     ...links: HTMLElement[]
   ) {
     const status = textElement("p", "", "meta decision-event");
@@ -1919,7 +1936,7 @@ export function createInboxPanel(
       channel,
       "Concierge に相談",
       `decision-consult:${item.id}`,
-      `${item.subject.ref ?? ""}「${question}」の判断に必要な材料を整理してください。`,
+      `${item.subject.ref ?? ""}「${decisionQuestionText(question)}」の判断に必要な材料を整理してください。`,
       status,
       (queued) => {
         if (!queued) queue?.focusConcierge();
@@ -1948,11 +1965,14 @@ export function createInboxPanel(
     return node;
   }
 
-  async function draftDestination(question: string, destination: string) {
+  async function draftDestination(
+    question: DecisionQuestion,
+    destination: string,
+  ) {
     if (destination === "止めておく") return "作業は保留のままです。";
     try {
       const result = await channel.request("concierge.draft", {
-        text: `「${question}」への回答は「${destination}」です。次の作業案を整理してください。`,
+        text: `「${decisionQuestionText(question)}」への回答は「${destination}」です。次の作業案を整理してください。`,
       });
       return result?.queued
         ? "Concierge の起動後に下書きを入れます。"
@@ -2002,11 +2022,15 @@ export function createInboxPanel(
     let kind = ask ? "仕様の選択" : decisionKind(item);
     let question =
       ask && "text" in ask
-        ? (ask.structured?.question ?? firstQuestionLine(ask.text))
+        ? modelQuestion(
+            ask.structured?.question ?? firstQuestionLine(ask.text, item.title),
+          )
         : decisionQuestion(item, kind);
     const row = group("li", "card stack decision-card");
     const heading = group("div", "stack decision-heading");
     const l0 = group("div", "stack");
+    const destinationStatus = textElement("p", "", "meta decision-event");
+    destinationStatus.setAttribute("role", "status");
     const l1 = group("div", "stack");
     const full = group(
       "div",
@@ -2025,7 +2049,7 @@ export function createInboxPanel(
       links.append(taskLink);
     }
     if (prLink) links.append(prLink);
-    row.append(heading, l0, l1, links, footer);
+    row.append(heading, l0, destinationStatus, l1, links, footer);
     function updateHeading() {
       const open = evidenceButton(
         item,
@@ -2037,7 +2061,7 @@ export function createInboxPanel(
       );
       heading.replaceChildren(
         decisionHeading(item, kind),
-        textElement("h3", question, "decision-question"),
+        decisionTitle(question),
         previousDecisionChip(kind),
       );
       footer.replaceChildren(decisionFooter(item, question, open));
@@ -2050,8 +2074,13 @@ export function createInboxPanel(
       refresh();
     }
 
-    function firstQuestionLine(text: string) {
-      return text.split(/\r?\n/).find((line) => line.trim()) ?? item.title;
+    async function keepWaiting(destination: string) {
+      const next = await draftDestination(question, destination);
+      destinationStatus.textContent = `「${destination}」を受け付けました。 ${next} ホストでは引き続き判断待ちです。`;
+    }
+
+    function firstQuestionLine(text: string, fallback: string) {
+      return text.split(/\r?\n/).find((line) => line.trim()) ?? fallback;
     }
     function yesNo(
       yes: string,
@@ -2148,9 +2177,7 @@ export function createInboxPanel(
             ]
           : []),
       );
-      const no = declineDecision(item, "マージしない…", async (value) => {
-        accepted(value, await draftDestination(question, value));
-      });
+      const no = declineDecision(item, "マージしない…", keepWaiting);
       l0.append(
         group(
           "div",
@@ -2259,7 +2286,7 @@ export function createInboxPanel(
           const form = hostCheckDecision(
             channel,
             proposal,
-            proposal.title ?? question,
+            proposal.title ?? decisionQuestionText(question),
             () => inbox.contains(row),
             queue?.allowHostChecks() === true,
             async (params) => {
@@ -2393,9 +2420,11 @@ export function createInboxPanel(
           pending.canAnswer
         ) {
           kind = "Executor の質問";
-          question = firstQuestionLine(
-            pending.text ?? "Executor にどう答えますか？",
-          );
+          question = pending.text
+            ? modelQuestion(
+                firstQuestionLine(pending.text, "Executor にどう答えますか？"),
+              )
+            : "Executor にどう答えますか？";
           updateHeading();
           full.replaceChildren(
             textElement(
@@ -2541,7 +2570,7 @@ export function createInboxPanel(
                   note: "この変更を見直してください。",
                 });
                 accepted(value, "Task を修正します。");
-              } else accepted(value, await draftDestination(question, value));
+              } else await keepWaiting(value);
             },
             available
               ? undefined
@@ -3321,7 +3350,7 @@ export function createInboxPanel(
     } else if (modern) {
       row.append(
         top,
-        textElement("h3", question, "decision-question"),
+        decisionTitle(question),
         previousDecisionChip(type),
         ...(answer?.agentFailed
           ? [
@@ -3589,7 +3618,7 @@ export function createInboxPanel(
                   "li",
                   "card stack decision-card answered",
                   decisionHeading(receipt.item, receipt.kind, true),
-                  textElement("h3", receipt.question, "decision-question"),
+                  decisionTitle(receipt.question),
                 );
                 const status = group(
                   "div",
@@ -8883,7 +8912,7 @@ function hostCheckDecision(
   const digest = commandControls(
     approvalDigest,
     "ダイジェストをコピー",
-    "host-check:copy",
+    `host-check:copy:${proposal.id}`,
     false,
   );
   const shortDigest = textElement("code", approvalDigest.slice(0, 12));
@@ -8891,24 +8920,28 @@ function hostCheckDecision(
   const exposure = textElement("input", "", "check");
   const paths = textElement("input", "", "check");
   exposure.type = paths.type = "checkbox";
-  exposure.dataset.focusKey = "host-check:exposure";
-  paths.dataset.focusKey = "host-check:paths";
+  exposure.dataset.focusKey = `host-check:exposure:${proposal.id}`;
+  paths.dataset.focusKey = `host-check:paths:${proposal.id}`;
   const status = textElement("p", "", "status-error");
   status.setAttribute("role", "status");
   let sending = false;
   let stale = false;
   const approve = action(
     "承認",
-    "host-check:approve",
+    `host-check:approve:${proposal.id}`,
     () => void send("approve"),
     "btn primary",
   );
   const combined = action(
     "承認して、通ったら統合",
-    "host-check:integrate",
+    `host-check:integrate:${proposal.id}`,
     () => void send("approve", true),
   );
-  const reject = action("却下", "host-check:reject", () => void send("reject"));
+  const reject = action(
+    "却下",
+    `host-check:reject:${proposal.id}`,
+    () => void send("reject"),
+  );
   exposure.addEventListener("change", update);
   paths.addEventListener("change", update);
   update();
