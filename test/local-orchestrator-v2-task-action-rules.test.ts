@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  runningV2HostCheckError,
+  v2TaskActionDecision,
+  v2TaskActionStateError,
+  v2TaskCheckRequestMatches,
+  type V2TaskAction,
+} from "../src/local-orchestrator/v2-task-action-rules.ts";
+
+for (const [name, job, expected] of [
+  ["no job", null, null],
+  ["running legacy job", { status: "running" }, null],
+  [
+    "running v2 job",
+    { status: "running", workflow: "v2" },
+    "host-check-blocked",
+  ],
+  ["interrupted v2 job", { status: "interrupted", workflow: "v2" }, null],
+  ["tampered v2 job", { status: "tampered", workflow: "v2" }, null],
+  ["faulted v2 job", { status: "host-fault", workflow: "v2" }, null],
+] as const) {
+  test(`v2 Task action entry / ${name}`, () => {
+    assert.equal(runningV2HostCheckError(job), expected);
+  });
+}
+
+const invalid = "invalid-transition";
+const discarding = "goal-discarding";
+const currentState = {
+  stage: "human-review",
+  holdReason: null,
+  revision: 4,
+} as const;
+type StateFacts = Parameters<typeof v2TaskActionStateError>[1];
+const stateFacts: StateFacts = {
+  state: currentState,
+  revision: 4,
+  hostCheckPresent: false,
+  goalDiscarding: false,
+};
+const actions = {
+  approve: discarding,
+  revise: discarding,
+  withdraw: null,
+  resume: null,
+  "accept-merged": null,
+  "close-as-withdrawn": null,
+  "approve-checks": discarding,
+  "reject-checks": discarding,
+} satisfies Record<V2TaskAction, typeof discarding | null>;
+
+for (const action of Object.keys(actions) as V2TaskAction[]) {
+  const discardError = actions[action];
+  const cases: [
+    string,
+    Partial<StateFacts>,
+    typeof invalid | typeof discarding | null,
+  ][] = [
+    ["current Task", {}, null],
+    ["no v2 state", { state: null }, invalid],
+    ["stale revision", { revision: 3 }, invalid],
+    ["done", { state: { ...currentState, stage: "done" } }, invalid],
+    ["withdrawn", { state: { ...currentState, stage: "withdrawn" } }, invalid],
+    [
+      "withdrawal pending",
+      { state: { ...currentState, holdReason: "withdraw-pending" } },
+      invalid,
+    ],
+    ["host Check job exists", { hostCheckPresent: true }, invalid],
+    ["Goal discarding", { goalDiscarding: true }, discardError],
+    [
+      "Goal discarding with stale revision",
+      { goalDiscarding: true, revision: 3 },
+      discardError ?? invalid,
+    ],
+  ];
+  for (const [name, overrides, expected] of cases) {
+    test(`${action} / ${name}`, () => {
+      assert.equal(
+        v2TaskActionStateError(action, { ...stateFacts, ...overrides }),
+        expected,
+      );
+    });
+  }
+}
+
+type ActionFacts = Parameters<typeof v2TaskActionDecision>[1];
+const reviewState = {
+  stage: "human-review",
+  holdReason: null,
+  prNumber: 1,
+} as const;
+const actionFacts: ActionFacts = {
+  state: reviewState,
+  publishReady: true,
+  latestReviewKind: undefined,
+  unresolvedMerge: false,
+  checkRequestMatches: false,
+  checkConfigurationCurrent: false,
+  heldMergeObserved: false,
+};
+const queued = { ...reviewState, stage: "merge-queue" } as const;
+const heldForMerge = { ...queued, holdReason: "merged-unbound" } as const;
+const heldForCheck = {
+  ...reviewState,
+  stage: "check",
+  holdReason: "check-approval-required",
+} as const;
+const implement = { stage: "implement", prNumber: null } as const;
+
+type ActionCase = [string, Partial<ActionFacts>, typeof invalid | null];
+
+for (const action of ["approve", "revise"] as const) {
+  const cases: ActionCase[] = [
+    ["published human review", {}, null],
+    ["publication pending", { publishReady: false }, invalid],
+    ["no PR", { state: { ...reviewState, prNumber: null } }, invalid],
+    [
+      "held for review",
+      { state: { ...reviewState, holdReason: "review-concern" } },
+      invalid,
+    ],
+    [
+      "queued under a rule",
+      { state: queued, latestReviewKind: "rule", publishReady: false },
+      action === "revise" ? null : invalid,
+    ],
+    ["queued with no review decision", { state: queued }, invalid],
+    [
+      "queued after a human decision",
+      { state: queued, latestReviewKind: "human" },
+      invalid,
+    ],
+    [
+      "queued with merge in flight",
+      { state: queued, latestReviewKind: "rule", unresolvedMerge: true },
+      invalid,
+    ],
+    [
+      "queued under a rule, but held",
+      { state: heldForMerge, latestReviewKind: "rule" },
+      invalid,
+    ],
+  ];
+  for (const [name, overrides, expected] of cases) {
+    test(`${action} / ${name}`, () => {
+      assert.equal(
+        v2TaskActionDecision(action, { ...actionFacts, ...overrides }),
+        expected,
+      );
+    });
+  }
+}
+
+const withdrawalAndResume: [V2TaskAction, ...ActionCase][] = [
+  [
+    "withdraw",
+    "from plan with no PR",
+    { state: { stage: "plan", holdReason: null, prNumber: null } },
+    null,
+  ],
+  ["withdraw", "with an ordinary hold", { state: heldForCheck }, null],
+  [
+    "withdraw",
+    "with an unbound merge",
+    { state: heldForMerge, heldMergeObserved: true },
+    invalid,
+  ],
+  ["resume", "without a hold", {}, invalid],
+  [
+    "resume",
+    "waiting for an Executor answer",
+    { state: { ...implement, holdReason: "executor-question" } },
+    invalid,
+  ],
+  [
+    "resume",
+    "Check credential hold",
+    { state: { ...heldForCheck, holdReason: "credential-leak" } },
+    invalid,
+  ],
+  [
+    "resume",
+    "Check incomplete scan",
+    { state: { ...heldForCheck, holdReason: "scan-incomplete" } },
+    invalid,
+  ],
+  [
+    "resume",
+    "Check retry limit",
+    { state: { ...heldForCheck, holdReason: "stage-retry-limit" } },
+    null,
+  ],
+  [
+    "resume",
+    "AI review concern",
+    {
+      state: {
+        ...reviewState,
+        stage: "ai-review",
+        holdReason: "review-concern",
+      },
+    },
+    null,
+  ],
+  [
+    "resume",
+    "implement credential hold",
+    { state: { ...implement, holdReason: "credential-leak" } },
+    null,
+  ],
+  [
+    "resume",
+    "implement incomplete scan",
+    { state: { ...implement, holdReason: "scan-incomplete" } },
+    null,
+  ],
+  [
+    "resume",
+    "with an unbound merge",
+    { state: heldForMerge, heldMergeObserved: true },
+    invalid,
+  ],
+];
+for (const [action, name, overrides, expected] of withdrawalAndResume) {
+  test(`${action} / ${name}`, () => {
+    assert.equal(
+      v2TaskActionDecision(action, { ...actionFacts, ...overrides }),
+      expected,
+    );
+  });
+}
+
+for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
+  const cases: ActionCase[] = [
+    [
+      "held and observed",
+      { state: heldForMerge, heldMergeObserved: true },
+      null,
+    ],
+    ["held with no observation", { state: heldForMerge }, invalid],
+    [
+      "merge observation with no hold",
+      { state: queued, heldMergeObserved: true },
+      invalid,
+    ],
+  ];
+  for (const [name, overrides, expected] of cases) {
+    test(`${action} / ${name}`, () => {
+      assert.equal(
+        v2TaskActionDecision(action, { ...actionFacts, ...overrides }),
+        expected,
+      );
+    });
+  }
+}
+
+const checkState = {
+  ...heldForCheck,
+  candidateCommit: "head",
+  baseMainCommit: "base",
+};
+const checkRequest = { head: "head", base: "base" };
+
+for (const action of ["approve-checks", "reject-checks"] as const) {
+  for (const [name, state, request, configured, current, expected] of [
+    ["current Check request", checkState, checkRequest, true, true, null],
+    ["no Check request", checkState, null, true, true, invalid],
+    [
+      "incorrect stage",
+      { ...checkState, stage: "implement" },
+      checkRequest,
+      true,
+      true,
+      invalid,
+    ],
+    ["no Check configuration", checkState, checkRequest, false, true, invalid],
+    [
+      "stale Check head",
+      checkState,
+      { ...checkRequest, head: "other" },
+      true,
+      true,
+      invalid,
+    ],
+    [
+      "stale Check base",
+      checkState,
+      { ...checkRequest, base: "other" },
+      true,
+      true,
+      invalid,
+    ],
+    [
+      "changed or unreadable configuration",
+      checkState,
+      checkRequest,
+      true,
+      false,
+      action === "approve-checks" ? invalid : null,
+    ],
+  ] as const) {
+    test(`${action} / ${name}`, () => {
+      assert.equal(
+        v2TaskActionDecision(action, {
+          ...actionFacts,
+          state,
+          checkRequestMatches: v2TaskCheckRequestMatches(
+            state,
+            request,
+            configured,
+          ),
+          checkConfigurationCurrent: current,
+        }),
+        expected,
+      );
+    });
+  }
+}
