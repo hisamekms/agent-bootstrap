@@ -1561,6 +1561,16 @@ export async function startConcierge(
             tasks,
             currentMain,
             askPlanner: (input) => runner.answerExecutorQuestion(input),
+            askDecisionAuthor: (input) =>
+              input.kind === "goal"
+                ? runner.explainPlannerDecision(
+                    input,
+                    target.directory,
+                    !Object.values(config.mounts ?? {}).some(({ actors }) =>
+                      actors.includes("Planner"),
+                    ),
+                  )
+                : tasks.explainExecutorDecision(input),
             ...(runInvestigator && {
               investigate: (input: InvestigatorInput) =>
                 runner.investigate(input),

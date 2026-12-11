@@ -15,6 +15,15 @@ import {
 } from "./executor-question.ts";
 import { decisionAskCardPrompt } from "./decision-ask-card.ts";
 import {
+  DecisionAskBackError,
+  decisionAskBackFile,
+  decisionAskBackInput,
+  decisionAskBackPrompt,
+  decisionAskBackTimeoutMs,
+  type RunDecisionAskBack,
+} from "./decision-ask-back.ts";
+import {
+  QUESTION_ANSWER_MAX_BYTES,
   QUESTION_MAX_BYTES,
   type ExecutorQuestionRejection,
 } from "./question-schema.ts";
@@ -75,7 +84,13 @@ import {
 } from "./scope-growth.ts";
 import { matchesTreePaths } from "../workspace-tree.ts";
 import type { ActorFailure } from "../actor-failure.ts";
-import type { InstructionLayersRecord } from "../instruction-layers.ts";
+import {
+  instructionLayerFiles,
+  instructionLayersRecord,
+  readInstructionLayers,
+  readProjectInstructionLayer,
+  type InstructionLayersRecord,
+} from "../instruction-layers.ts";
 import {
   emptyHostCheckOutcome,
   hashHostCheckFile,
@@ -900,7 +915,8 @@ export function createTaskExecutor(
     /** The final host configuration may add Executor mounts. */
     allowsWorkSession?: () => boolean;
   },
-): TaskExecutor & V2TaskExecutor {
+): TaskExecutor &
+  V2TaskExecutor & { explainExecutorDecision: RunDecisionAskBack } {
   const { directory, repoRoot, store, host, scan, commits } = options;
   if (options.protectedPaths)
     store.configureIntegrationProtectedPaths(options.protectedPaths);
@@ -2014,6 +2030,109 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
     store.goalIntegrationBase(task.goalId);
 
   return {
+    async explainExecutorDecision(input) {
+      const task = store.getTask(input.id);
+      if (!task || !input.main) throw new DecisionAskBackError("failed");
+      const worker = options.worker(task.content.profile);
+      if (!worker.workSessionEnabled || options.allowsWorkSession?.() === false)
+        throw new DecisionAskBackError("session-unavailable");
+      const file = await decisionAskBackInput(input.question, input.note, scan);
+      const git = localGit(directory, taskBranch(task.id));
+      const repoLayers = await readInstructionLayers(
+        git,
+        input.main,
+        "Worker",
+        "goal-base",
+      );
+      const project = readProjectInstructionLayer(() =>
+        store.getProjectInstructions(),
+      );
+      const layers = project
+        ? { ...repoLayers, ...repoLayers.reassemble(project) }
+        : repoLayers;
+      try {
+        await builtInCredentialScanner(layers.bytes);
+        await scan?.(layers.bytes);
+      } catch (error) {
+        throw new DecisionAskBackError(credentialHoldReason(error));
+      }
+      const commandInput = {
+        role: "Worker" as const,
+        timeoutMs: Math.min(
+          decisionAskBackTimeoutMs,
+          taskCommandTimeoutMs(task.content.budgets.maxExecutionMs),
+        ),
+        taskFields: true as const,
+        prompt:
+          decisionAskBackPrompt +
+          ` The question data appears at the start of this prompt. Write the explanation as plain text to /workspace/${decisionAskBackFile} and end the turn. Create only that file.` +
+          outputLanguageInstruction(store.outputLanguageChoice()?.language),
+      };
+      const variable = worker.command(commandInput).claudeSecretVariable;
+      const sessionId = executorWorkSessionId(task.id);
+      const sessions = new WorkSessionStore(directory, scan);
+      const restored = workSessionAdapter(
+        worker.harness,
+        scan,
+        variable,
+      ).restoreArgs(
+        sessionId,
+        await sessions.load(sessionId, worker.harness, variable),
+      );
+      if ("detail" in restored)
+        throw new DecisionAskBackError(
+          restored.detail === "credential-hit"
+            ? "credential-leak"
+            : "scan-incomplete",
+        );
+      if (!restored.launch.resume)
+        throw new DecisionAskBackError("session-unavailable");
+      const command = worker.command({
+        ...commandInput,
+        workSession: restored.launch,
+      });
+      if (!command.workSession?.restore)
+        throw new DecisionAskBackError("session-unavailable");
+      input.authorize({
+        mode: "resume",
+        instructionLayers: instructionLayersRecord(layers),
+      });
+      // The restored transcript is a copy. Collect only the explanation from
+      // the disposable workspace and leave the Task checkpoint and session intact.
+      const id = input.executionId;
+      const run = await host.runWorker(
+        {
+          sandbox: {
+            ...worker.sandbox,
+            readOnlyFiles: [
+              { path: TASK_FIELDS_FILE, bytes: file.bytes },
+              ...instructionLayerFiles(layers, worker.harness, "goal-base"),
+            ],
+          },
+          command,
+          collectPaths: [decisionAskBackFile],
+        },
+        id,
+        { executionId: id, attributes: { "task.id": task.id } },
+        { decisionClarification: true },
+      );
+      if (run.outcome === "timed-out")
+        throw new DecisionAskBackError("timed-out");
+      if (run.code === "credential-leak" || run.workSessionBlocked)
+        throw new DecisionAskBackError("credential-leak");
+      if (run.outcome !== "ok" || run.code || run.id !== id)
+        throw new DecisionAskBackError("failed");
+      const answer = run.artifacts?.files.find(
+        ({ path }) => path === decisionAskBackFile,
+      )?.bytes;
+      if (!answer?.length || answer.length > QUESTION_ANSWER_MAX_BYTES)
+        throw new DecisionAskBackError("invalid-answer");
+      try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(answer);
+      } catch {
+        throw new DecisionAskBackError("invalid-answer");
+      }
+    },
     existingBase: (goalId) => readGoalBranchHead(directory, goalId),
     readV2VerificationDigest() {
       const verification = readVerification();

@@ -5,6 +5,155 @@ import type {
 } from "../../local-orchestrator/decision-history.ts";
 import { action, group, textElement } from "./dom.ts";
 import type { PanelInboxItem } from "./protocol.ts";
+import type { WorkplaceChannel } from "./channel.ts";
+import type { DecisionAskBackProgress } from "../../local-orchestrator/decision-ask-back.ts";
+
+const askBackFailures = {
+  "timed-out": "聞き返しが時間切れになりました。",
+  failed: "説明を取得できませんでした。",
+  "session-unavailable": "元の会話を再開できませんでした。",
+  "invalid-answer": "説明の形式が条件に合わず、表示できません。",
+  "credential-leak": "資格情報のような文字列を含むため、説明を表示できません。",
+  "scan-incomplete": "資格情報の検査を完了できず、説明を表示できません。",
+};
+
+export function decisionAskBack(
+  item: PanelInboxItem,
+  channel: Pick<WorkplaceChannel, "request">,
+  refresh: () => void,
+) {
+  if (!("askBack" in item) || !item.askBack || item.state === "resolved")
+    return;
+  const kind = item.askBack.actor === "Planner" ? "goal" : "task";
+  const id = kind === "goal" ? item.subject.goalId : item.subject.taskId;
+  if (!id) return;
+  let current = item.askBack;
+  let sentRound: number | undefined;
+  let error = "";
+  const field = textElement("input", "", "decision-other");
+  field.type = "text";
+  field.maxLength = 512;
+  field.placeholder = "補足（任意）";
+  field.setAttribute("aria-label", "AI に伝える補足（任意）");
+  field.dataset.focusKey = `ask-back-note:${item.id}`;
+  const status = textElement("p", "", "meta decision-event");
+  status.setAttribute("role", "status");
+  const explanation = textElement("p", "", "model-content proposal-text");
+  const response = group(
+    "div",
+    "stack decision-ask-back-answer",
+    textElement("p", `✦ ${current.actor} の答え`),
+    explanation,
+  );
+  const trigger = action(
+    "分からない",
+    `unsure:${item.id}`,
+    () => {
+      if (trigger.disabled) return;
+      form.hidden = !form.hidden;
+      trigger.setAttribute("aria-expanded", String(!form.hidden));
+      if (!form.hidden) field.focus();
+    },
+    "link",
+  );
+  const send = action("聞き返す", `ask-back-send:${item.id}`, () => {
+    if (send.disabled) return;
+    const note = field.value.trim();
+    if (new TextEncoder().encode(note).length > 512) {
+      error = "補足を短くしてください（512 バイトまで）。";
+      render();
+      return;
+    }
+    const expected = current.round + 1;
+    sentRound = expected;
+    error = "";
+    render();
+    void channel
+      .request("decision.askBack", {
+        kind,
+        id,
+        questionId: current.questionId,
+        ...(note && { note }),
+      })
+      .then(
+        () => {
+          field.value = "";
+          form.hidden = true;
+          trigger.setAttribute("aria-expanded", "false");
+          refresh();
+        },
+        (failure: unknown) => {
+          sentRound = undefined;
+          const code = failure instanceof Error ? failure.message : "";
+          error =
+            code === "credential-leak"
+              ? "資格情報のような文字列を含むため、補足を送れません。"
+              : code === "ask-back-limit"
+                ? "聞き返せる回数の上限に達しました。"
+                : code === "invalid-transition"
+                  ? "この質問はすでに判断待ちではありません。"
+                  : code === "ask-back-pending"
+                    ? "この質問は聞き返し中です。"
+                    : "聞き返しを送れませんでした。";
+          render();
+          refresh();
+        },
+      );
+  });
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      send.click();
+    }
+  });
+  const form = group("div", "stack", field, send);
+  form.hidden = true;
+  trigger.setAttribute("aria-expanded", "false");
+  const content = group(
+    "div",
+    "stack decision-ask-back",
+    form,
+    status,
+    response,
+  );
+  function render() {
+    const waiting = sentRound !== undefined || current.state === "asking";
+    const limit = current.remaining === 0;
+    trigger.disabled = send.disabled = field.disabled = waiting || limit;
+    const answer =
+      current.state === "finished" && "answer" in current ? current.answer : "";
+    response.hidden = !answer;
+    explanation.textContent = answer
+      .split("\n")
+      .map(escapeTerminalControls)
+      .join("\n");
+    const failed =
+      current.state === "finished" && "failure" in current
+        ? askBackFailures[current.failure]
+        : "";
+    status.textContent = waiting
+      ? `${current.actor} に聞き返しています（質問中）`
+      : [error || failed, limit ? "聞き返せる回数の上限に達しました。" : ""]
+          .filter(Boolean)
+          .join(" ");
+  }
+  render();
+  return {
+    trigger,
+    content,
+    update(next: DecisionAskBackProgress) {
+      if (
+        next.round >= current.round &&
+        next.questionId === current.questionId
+      ) {
+        if (next.round >= (sentRound ?? Infinity)) sentRound = undefined;
+        if (next.state === "asking" || next.round !== current.round) error = "";
+        current = next;
+        render();
+      }
+    },
+  };
+}
 
 export function ignoreDecisionKey(event: KeyboardEvent) {
   return (

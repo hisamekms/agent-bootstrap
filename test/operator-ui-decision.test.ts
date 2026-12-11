@@ -11936,7 +11936,7 @@ test("decision queue answers scope cards and opens only one evidence panel", asy
   assert.equal(inbox.querySelectorAll(".decision-receipt").length, 2);
 });
 
-test("decision queue submits the bound Planner choice and the Executor pill", async (t) => {
+test("decision queue asks each author for an explanation and submits the human choices separately", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
   const goal = fixtureGoal("goal-24", "G24");
@@ -11999,6 +11999,23 @@ test("decision queue submits the bound Planner choice and the Executor pill", as
   };
   const plannerId = "goal-v2-held:hold-1";
   const executorId = `task-v2-held:${task.id}:42`;
+  type AskBack = Extract<PanelInboxItem, { askBack: unknown }>["askBack"];
+  let plannerProgress: AskBack = {
+    actor: "Planner",
+    questionId: "hold-1",
+    state: "idle",
+    round: 0,
+    remaining: 3,
+  };
+  let executorProgress: AskBack = {
+    actor: "Executor",
+    questionId: "q-executor",
+    state: "idle",
+    round: 0,
+    remaining: 3,
+  };
+  const asked: unknown[] = [];
+  const sending = Promise.withResolvers<void>();
   const at = "2026-12-10T00:00:00Z";
   const entries = [
     {
@@ -12050,9 +12067,34 @@ test("decision queue submits the bound Planner choice and the Executor pill", as
     method: M,
     params: Methods[M]["params"],
   ) => {
-    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "inbox.list")
+      return entries.map((entry) => ({
+        ...entry,
+        askBack: entry.id === plannerId ? plannerProgress : executorProgress,
+      })) as Methods[M]["result"];
     if (method === "problem.list") return problems as Methods[M]["result"];
     if (method === "task.get") return task as Methods[M]["result"];
+    if (method === "decision.askBack") {
+      asked.push(params);
+      if ("kind" in params && params.kind === "goal") {
+        await sending.promise;
+        plannerProgress = {
+          ...plannerProgress,
+          state: "asking",
+          round: 1,
+          remaining: 2,
+        };
+      } else {
+        executorProgress = {
+          ...executorProgress,
+          state: "finished",
+          failure: "timed-out",
+          round: 1,
+          remaining: 2,
+        };
+      }
+      return { queued: true } as Methods[M]["result"];
+    }
     if (method === "goal.editNote" || method === "task.answerQuestion") {
       calls.push([method, params]);
       return {} as Methods[M]["result"];
@@ -12099,6 +12141,49 @@ test("decision queue submits the bound Planner choice and the Executor pill", as
     new Event("change"),
   );
   assert.deepEqual(calls, []);
+  assert.ok(findAction(`decision-consult:${plannerId}`, inbox));
+  assert.ok(findAction(`decision-consult:${executorId}`, inbox));
+  click(`unsure:${plannerId}`, inbox);
+  findAction(`ask-back-note:${plannerId}`, inbox)!.value =
+    "切り替えると何が変わりますか？";
+  click(`ask-back-send:${plannerId}`, inbox);
+  assert.match(inbox.visibleText, /Planner に聞き返しています（質問中）/);
+  assert.equal(findAction(`answer:${plannerId}:send`, inbox)!.disabled, false);
+  sending.resolve();
+  await settle();
+  assert.match(inbox.visibleText, /Planner に聞き返しています（質問中）/);
+  plannerProgress = {
+    ...plannerProgress,
+    state: "finished",
+    answer: "呼び出し方が変わります。\n既存仕様ならそのまま使えます。",
+  };
+  await host.refresh();
+  assert.match(inbox.visibleText, /✦ Planner の答え.*呼び出し方が変わります/);
+  assert.doesNotMatch(inbox.visibleText, /Planner に聞き返しています/);
+  click(`unsure:${executorId}`, inbox);
+  click(`ask-back-send:${executorId}`, inbox);
+  await settle();
+  assert.match(inbox.visibleText, /聞き返しが時間切れになりました/);
+  assert.deepEqual(asked, [
+    {
+      kind: "goal",
+      id: goal.id,
+      questionId: "hold-1",
+      note: "切り替えると何が変わりますか？",
+    },
+    { kind: "task", id: task.id, questionId: "q-executor" },
+  ]);
+  assert.deepEqual(calls, []);
+  assert.equal(findAction(`answer:${executorId}:send`, inbox)!.disabled, false);
+  click(`answer:${plannerId}:send`, inbox);
+  t.mock.timers.tick(9_999);
+  await settle();
+  assert.deepEqual(calls, []);
+  click(`undo-answer:${plannerId}`, inbox);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(calls, []);
+  assert.match(inbox.visibleText, /✦ Planner の答え.*呼び出し方が変わります/);
   click(`answer:${plannerId}:send`, inbox);
   t.mock.timers.tick(10_000);
   await settle();
@@ -12137,6 +12222,9 @@ test("decision queue submits the bound Planner choice and the Executor pill", as
     openWorkFold(inbox, "answered-decisions").visibleText,
     /回答済み.*B\. \\u2066先に実装する.*Executor の再開/,
   );
+  const answered = openWorkFold(inbox, "answered-decisions");
+  assert.equal(findAction(`unsure:${plannerId}`, answered), undefined);
+  assert.ok(findAction(`decision-consult:${plannerId}`, answered));
 });
 
 for (const actor of ["Planner", "Executor"] as const) {

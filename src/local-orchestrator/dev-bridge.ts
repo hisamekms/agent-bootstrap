@@ -109,6 +109,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "decision.humanHistory",
   "decision.reviewCandidate",
   "decision.declineScope",
+  "decision.askBack",
   "goal.list",
   "goal.recent",
   "goal.get",
