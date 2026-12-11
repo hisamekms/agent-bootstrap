@@ -1930,7 +1930,12 @@ test("A Codex Planner reads the strict answer schema with nullable fields requir
 test("A Claude Planner answer that omits the recommendation stores it as null", async () => {
   using f = fixture();
   const id = register(f.store);
-  const { recommended: _recommended, ...ask } = structuredPlannerAsk;
+  const {
+    recommended: _recommended,
+    card: { recommended: _cardRecommended, ...card },
+    ...details
+  } = structuredPlannerAsk;
+  const ask = { ...details, card };
   await turn(f.store, (input) => {
     const actor = runner(f.store, async (_plan, id) => ({
       id,

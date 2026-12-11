@@ -29,7 +29,7 @@ export const PLANNER_ANSWER_LIMITS = {
     optionTextCharacters: 512,
     reasonCharacters: 1024,
     minOptions: 2,
-    maxOptions: 4,
+    maxOptions: decisionAskCardSchema.properties.options.maxItems,
     criterionIds: 32,
     jsonBytes: 65536,
   },
@@ -108,9 +108,15 @@ const plannerAskWithCard = {
   ...plannerAskFields,
   card: decisionAskCardSchema,
 };
-// Stored asks predate the card and remain readable.
+// Stored asks could have four options before the card was introduced.
 export const plannerStructuredAskSchema = {
-  ...objectField(plannerAskWithCard, "card"),
+  ...objectField(
+    {
+      ...plannerAskWithCard,
+      options: { ...plannerAskFields.options, maxItems: 4 },
+    },
+    "card",
+  ),
   maxJsonBytes: askLimits.jsonBytes,
 } as const;
 const livePlannerAskSchema = {
@@ -180,6 +186,15 @@ export function plannerStructuredAskMismatch(
         return { field, rule: "foreign-criterion" };
   if (ask.recommended && !labels.has(ask.recommended.label))
     return { field: "recommended.label", rule: "recommended-not-an-option" };
+  if (ask.card) {
+    if (
+      ask.card.options.length !== labels.size ||
+      ask.card.options.some(({ label }) => !labels.has(label))
+    )
+      return { field: "card.options", rule: "option-labels-mismatch" };
+    if ((ask.card.recommended ?? null) !== (ask.recommended?.label ?? null))
+      return { field: "card.recommended", rule: "recommendation-mismatch" };
+  }
 }
 
 export const plannerAnswerSchema = objectField({

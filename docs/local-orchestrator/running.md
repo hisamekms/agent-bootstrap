@@ -2866,7 +2866,9 @@ as `needs-human`. Planner は `ask.card` と、選択肢の詳しい説明、推
 固定した受け入れ条件の ID を返します。Planner と Executor の `card` は
 共通で、1 行 30 字以内の問い、結果を付けた選択肢 3 件以内、決め手 3 行以内を
 持ちます。推奨があれば選択肢のラベルで示します。`scope-add` には追加する
-パスを列挙します。Workplace labels the recommendation “Planner のおすすめ”
+パスを列挙します。Planner のカードと詳しい説明では、2〜3 件の選択肢の
+ラベルと、推奨がある場合はそのラベルをそろえます。
+Workplace labels the recommendation “Planner のおすすめ”
 and presents it as advice for the human decision.
 ホストは形式違反の欄と規則を記録し、既存の再試行で Planner に差し戻します。
 再提出も違反したときは自由記述と、検査を通った従来の選択肢を表示します。

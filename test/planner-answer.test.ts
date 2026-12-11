@@ -122,7 +122,11 @@ const ask = {
 };
 
 test("Planner accepts valid structured asks", () => {
-  for (const structured of [ask, { ...ask, recommended: null }]) {
+  for (const structured of [
+    ask,
+    { ...ask, recommended: null, card: { ...ask.card, recommended: null } },
+    { ...ask, card: { ...ask.card, options: ask.card.options.toReversed() } },
+  ]) {
     const decision = { ...askText, ask: structured };
     assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
       ok: true,
@@ -131,7 +135,78 @@ test("Planner accepts valid structured asks", () => {
   }
 });
 
-const { recommended: _recommendation, ...withoutRecommendation } = ask;
+const {
+  recommended: _recommendation,
+  card: { recommended: _cardRecommendation, ...cardWithoutRecommendation },
+  ...askDetails
+} = ask;
+const withoutRecommendation = {
+  ...askDetails,
+  card: cardWithoutRecommendation,
+};
+
+test("Planner rejects inconsistent option labels and preserves four legacy options at fallback", () => {
+  const { card, ...legacy } = ask;
+  const fourOptions = {
+    ...legacy,
+    options: [
+      ...legacy.options,
+      { label: "C", text: "Defer the change." },
+      { label: "D", text: "Ask for details." },
+    ],
+  };
+  for (const [askFields, options, field, rule] of [
+    [
+      legacy,
+      card.options.slice(0, 1),
+      "card.options",
+      "option-labels-mismatch",
+    ],
+    [
+      legacy,
+      [card.options[0]!, { label: "C", outcome: "延期" }],
+      "card.options",
+      "option-labels-mismatch",
+    ],
+    [fourOptions, card.options, "options", "too-many-items"],
+  ] as const) {
+    const result = parsePlannerAnswer(
+      envelope({
+        ...askText,
+        ask: { ...askFields, card: { ...card, options } },
+      }),
+      parseContext,
+    );
+    assert.deepEqual(result, {
+      ok: false,
+      error: "invalid-answer",
+      field,
+      rule,
+      fallback: { ...context, ...askText, ask: askFields },
+    });
+  }
+});
+
+test("Planner rejects different recommendations or a recommendation on only one part", () => {
+  for (const structured of [
+    { ...ask, card: { ...ask.card, recommended: "B" } },
+    { ...ask, card: cardWithoutRecommendation },
+    { ...withoutRecommendation, card: ask.card },
+  ]) {
+    assert.partialDeepStrictEqual(
+      parsePlannerAnswer(
+        envelope({ ...askText, ask: structured }),
+        parseContext,
+      ),
+      {
+        ok: false,
+        error: "invalid-answer",
+        field: "card.recommended",
+        rule: "recommendation-mismatch",
+      },
+    );
+  }
+});
 
 test("Planner returns free text for omitted asks and preserves legacy details for a missing card", () => {
   const { card: _card, ...legacy } = ask;
@@ -334,7 +409,11 @@ test("Planner reads an omitted recommendation as null", () => {
   const decision = { ...askText, ask: withoutRecommendation };
   assert.deepEqual(parsePlannerAnswer(envelope(decision), parseContext), {
     ok: true,
-    answer: { ...context, ...askText, ask: { ...ask, recommended: null } },
+    answer: {
+      ...context,
+      ...askText,
+      ask: { ...withoutRecommendation, recommended: null },
+    },
   });
 });
 
