@@ -12,14 +12,16 @@ const digest = "a".repeat(64);
 
 test("history entries keep only the screen and read back unchanged", () => {
   for (const view of [
+    { tab: "now" },
     { tab: "goals" },
     { tab: "goals", goalId: "goal-G1" },
     { tab: "goals", goalId: "goal-G1", taskId: "task-G1-7" },
     { tab: "goals", taskId: "task-G1-7" },
     { tab: "decisions" },
     { tab: "decisions", history: true },
-    { tab: "problems" },
-    { tab: "problems", settings: "connection" },
+    { tab: "improvements" },
+    { tab: "improvements", problems: true },
+    { tab: "improvements", problems: true, settings: "connection" },
     { tab: "goals", goalId: "goal-G1", settings: "memory" },
     {
       tab: "decisions",
@@ -103,6 +105,8 @@ test("unexpected history state is rejected", () => {
     { workplaceView: { tab: "decisions", history: "yes" } },
     { workplaceView: { tab: "decisions", goalId: "goal-G1" } },
     { workplaceView: { tab: "problems", taskId: "task-1" } },
+    { workplaceView: { tab: "now", problems: true } },
+    { workplaceView: { tab: "improvements", problems: "yes" } },
     { workplaceView: { tab: "decisions", hostCheck: true } },
     { workplaceView: { tab: "goals", hostCheck: { id: "p", digest, back } } },
     {
@@ -168,4 +172,11 @@ test("browser history records each screen's path", () => {
     ],
     ["replace", { workplaceView: { tab: "goals" } }, "", "/goals"],
   ]);
+});
+
+test("history restores a legacy problems entry inside improvements", () => {
+  assert.deepEqual(viewFromState({ workplaceView: { tab: "problems" } }), {
+    tab: "improvements",
+    problems: true,
+  });
 });

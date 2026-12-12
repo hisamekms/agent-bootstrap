@@ -7,6 +7,7 @@ import {
 import {
   isWorkplaceAppPath,
   restoreView,
+  viewFromNotification,
   viewFromPath,
   viewPath,
 } from "../src/operator-ui/web/view-path.ts";
@@ -14,6 +15,7 @@ import {
 test("Workplace screen paths round-trip", () => {
   const digest = "a".repeat(64);
   for (const [path, view] of [
+    ["/now", { tab: "now" }],
     ["/goals", { tab: "goals" }],
     ["/goals/goal%3F", { tab: "goals", goalId: "goal?" }],
     ["/tasks/task%23", { tab: "goals", taskId: "task#" }],
@@ -26,7 +28,8 @@ test("Workplace screen paths round-trip", () => {
         hostCheck: { id: "proposal:1", digest, back: { tab: "decisions" } },
       },
     ],
-    ["/problems", { tab: "problems" }],
+    ["/improvements", { tab: "improvements" }],
+    ["/problems", { tab: "improvements", problems: true }],
     ...settingsSectionNames.map(
       (settings) =>
         [`/settings/${settings}`, { tab: "goals", settings }] as const,
@@ -38,7 +41,7 @@ test("Workplace screen paths round-trip", () => {
     assert.deepEqual(viewFromPath(`${path}/`), view);
     assert.ok(isWorkplaceAppPath(`${path}/`), path);
   }
-  assert.deepEqual(viewFromPath("/"), { tab: "goals" });
+  assert.deepEqual(viewFromPath("/"), { tab: "now" });
   assert.deepEqual(viewFromPath("/tasks/G20-2", "?view=decisions"), {
     tab: "decisions",
   });
@@ -78,6 +81,8 @@ test("Workplace paths reject unknown routes and unsafe or malformed segments", (
     "/index.html/x",
     "/goals//",
     "/goals//id",
+    "/now/history",
+    "/improvements/history",
     "/tasks",
     "/tasks/a/b",
     "/tasks/id//",
@@ -119,4 +124,17 @@ test("history restoration prefers valid state and otherwise reads the path", () 
     tab: "decisions",
   });
   assert.equal(restoreView(null, "/unrecognized"), undefined);
+});
+
+test("notifications open the same destinations as their saved URLs", () => {
+  for (const [notification, path] of [
+    ["decisions", "/decisions"],
+    ["goals", "/goals"],
+    ["problems", "/problems"],
+  ]) {
+    const expected = viewFromPath(path!);
+    assert.deepEqual(viewFromNotification(notification), expected);
+    assert.deepEqual(viewFromPath("/", `?view=${notification}`), expected);
+  }
+  assert.equal(viewFromNotification("improvements"), undefined);
 });
