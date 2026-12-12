@@ -45,6 +45,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   const revisit = methods["workplace.now"]({ since: current.at });
   assert.equal(revisit.sinceLastVisit?.since, current.at);
   assert.equal(revisit.sinceLastVisit?.truncated, false);
+  assert.equal(revisit.sinceLastVisit?.goalsCompleted.count, 0);
 
   const pending = pendingDecisions(methods["inbox.list"]({}));
   const approvals: PanelAnswer[] = [];

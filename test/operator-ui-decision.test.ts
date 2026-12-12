@@ -2533,7 +2533,7 @@ test("Now sorts all human waits and compact decisions keep full Task refs", asyn
     "G25-17",
   ]);
   assert.match(now.visibleText, /あなたの番 6/);
-  assert.doesNotMatch(now.visibleText, /動いている 0/);
+  assert.doesNotMatch(now.visibleText, /動いている|前回から|ペース/);
   elements.get("tab-decisions")!.click();
   const toggle = elements.get("decision-compact-toggle")!;
   const list = elements.get("decision-compact")!;
@@ -4054,16 +4054,11 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
 });
 
 test("Workplace preview fixtures render refs, turns, and Goal detail disclosures", async (t) => {
-  // The preview can open after the fixture module has been loaded for a while.
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 60_000 });
-  const { inbox, elements, click, findAction, storage } = hostDocument(t);
-  storage.set(
-    "workplace.now.last-visit",
-    new Date(Date.now() - 48 * 3_600_000).toISOString(),
-  );
+  const { inbox, elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
+    true,
   );
   methods["decision.humanHistory"] = () => ({
     previous: [],
@@ -4117,8 +4112,26 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   assert.ok(
     now
       .querySelectorAll(".workplace-row")
-      .every((row) => row.querySelector(".ref")),
+      .every((row) =>
+        /^(?:G\d+(?:-\d+)?|＋ Goal|ab)$/.test(
+          row.querySelector(".ref")?.textContent ?? "",
+        ),
+      ),
   );
+  const humanOnly = "preview-human-only";
+  for (const [id, target] of [
+    ["preview-technical-limit", "G25-1"],
+    ["preview-limit-approval", "G25"],
+    [humanOnly, "ab"],
+    ["inbox-proposal-filter-goal", "＋ Goal"],
+  ]) {
+    const row = findAction(`now-decision:${id}`, now);
+    assert.equal(row?.querySelector(".ref")?.textContent, target);
+    assert.doesNotMatch(
+      row!.visibleText,
+      /preview-technical-limit|preview-limit-approval|preview-human-only|proposal-filter-goal/,
+    );
+  }
   assert.match(now.visibleText, /前回から 48h.*ab の修理 1.*AI/);
   const past = () => now.querySelector(".now-history")!;
   assert.equal(past().open, false);
@@ -4150,7 +4163,20 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
     2,
   );
   assert.equal(now.querySelector(".now-human-wait")?.style.inlineSize, "25%");
+  assert.match(now.visibleText, /所要の中央値 24 分.*人待ち 6 分/);
   assert.match(now.visibleText, /改善 2/);
+  click(`now-decision:${humanOnly}`, now);
+  await settle();
+  assert.doesNotMatch(inbox.visibleText, /preview-human-only/);
+  click(`detail:${humanOnly}`, inbox);
+  assert.match(
+    elements.get("decisions")!.querySelector(".decision-evidence-body")!
+      .visibleText,
+    /内部 IDpreview-human-only/,
+  );
+  elements.get("tab-now")!.click();
+  await settle();
+  if (!past().open) click("now-last-visit", now);
   const recovery = past()
     .querySelectorAll(".now-history-row")
     .find((item) =>
