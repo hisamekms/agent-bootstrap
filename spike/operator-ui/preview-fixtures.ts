@@ -2271,6 +2271,102 @@ export function createPreviewMethods(
     };
   }
 
+  function workplaceNow({
+    since,
+  }: Methods["workplace.now"]["params"]): Methods["workplace.now"]["result"] {
+    const at = Date.now();
+    const dayMs = 86_400_000;
+    const elapsed = (start: string) => Math.max(0, at - Date.parse(start));
+    const pending = pendingDecisions([...pullRequestRows(), ...rows]);
+    const waits = pending.flatMap(({ at }) =>
+      at === null ? [] : [elapsed(at)],
+    );
+    const humanTasks = new Set(pending.map(({ subject }) => subject.taskId));
+    const running = new Map(
+      activity().running.map((row) => [row.taskId, row.startedAt]),
+    );
+    const entries = listGoals()
+      .filter(({ status }) => status === "active")
+      .map((goal) => {
+        const tasks = goal.tasks.map((task) => {
+          const subject = { id: task.id, ref: task.ref };
+          if (task.status === "succeeded" || task.status === "cancelled")
+            return { ...subject, state: "done" as const };
+          if (humanTasks.has(task.id))
+            return { ...subject, state: "human" as const };
+          const startedAt = running.get(task.id);
+          return startedAt
+            ? {
+                ...subject,
+                state: "running" as const,
+                stage: task.stage,
+                stageElapsedMs: elapsed(startedAt),
+              }
+            : { ...subject, state: "pending" as const };
+        });
+        const waitingFor = (goal.dependencies ?? [])
+          .filter(({ status, released }) => status !== "done" && !released)
+          .map(({ id, ref }) => ({ id, ref }));
+        return {
+          id: goal.id,
+          ref: goal.ref,
+          title: goal.title,
+          tasks,
+          runningTasks: tasks.filter((task) => task.state === "running"),
+          ...(waitingFor.length
+            ? { state: "dependency-wait" as const, waitingFor }
+            : goal.turn.reason.kind === "decomposing" ||
+                goal.turn.reason.kind === "planning"
+              ? {
+                  state: "planning" as const,
+                  planningElapsedMs: elapsed(goal.createdAt),
+                }
+              : { state: "active" as const }),
+        };
+      });
+    const emptyHistory = { count: 0, entries: [] };
+    const emptyPace = { completed: 0, straightThrough: 0, rate: null };
+    const today = Math.floor(at / dayMs) * dayMs;
+    const sinceMs = since === undefined ? undefined : Date.parse(since);
+    if (sinceMs !== undefined && !Number.isFinite(sinceMs))
+      throw new PreviewError("invalid-params");
+    const from =
+      sinceMs === undefined ? undefined : Math.max(sinceMs, at - 90 * dayMs);
+    return {
+      at: new Date(at).toISOString(),
+      yourTurn: {
+        count: pending.length,
+        longestWaitMs: waits.length ? Math.max(...waits) : null,
+        truncated: false,
+      },
+      goals: { entries, truncated: false },
+      sinceLastVisit:
+        sinceMs === undefined || from === undefined
+          ? null
+          : {
+              since: new Date(sinceMs).toISOString(),
+              from: new Date(from).toISOString(),
+              truncated: from > sinceMs,
+              goalsCompleted: emptyHistory,
+              merges: emptyHistory,
+              recoveries: emptyHistory,
+              resumes: emptyHistory,
+              goalsAdded: emptyHistory,
+            },
+      pace: {
+        daily: Array.from({ length: 7 }, (_, index) => ({
+          day: new Date(today - (6 - index) * dayMs).toISOString().slice(0, 10),
+          ...emptyPace,
+        })),
+        previousWeek: emptyPace,
+        medianDurationMs: null,
+        medianHumanWaitMs: null,
+        truncated: false,
+      },
+      repairCount: 0,
+    };
+  }
+
   function retryOffer(entry: TaskDetail | TaskSummary, parent: GoalDetail) {
     const retries = entry.retries;
     const overrides = retries - MAX_TASK_RETRIES;
@@ -3146,6 +3242,7 @@ export function createPreviewMethods(
       throw new PreviewError("invalid-transition");
     },
     "activity.get": activity,
+    "workplace.now": workplaceNow,
     "activity.subscribe": () => ({ subscribed: true }),
     "task.merge": (params) => {
       const input = fields(params, [

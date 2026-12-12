@@ -36,6 +36,16 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   );
   assert.throws(() => methods["device.list"]({}), /unknown-method/);
 
+  const current = methods["workplace.now"]({});
+  assert.equal(current.sinceLastVisit, null);
+  assert.equal(current.pace.daily.length, 7);
+  assert.ok(
+    current.goals.entries.some(({ runningTasks }) => runningTasks.length > 0),
+  );
+  const revisit = methods["workplace.now"]({ since: current.at });
+  assert.equal(revisit.sinceLastVisit?.since, current.at);
+  assert.equal(revisit.sinceLastVisit?.truncated, false);
+
   const pending = pendingDecisions(methods["inbox.list"]({}));
   const approvals: PanelAnswer[] = [];
   const withheldId = "proposal-withheld";

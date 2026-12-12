@@ -81,6 +81,7 @@ import type {
   operatorInbox,
   operatorProposal,
   operatorActivity,
+  operatorNow,
   operatorStatus,
   operatorTaskList,
   readOperatorProblems,
@@ -666,6 +667,10 @@ export interface Methods extends GoalPublishMethods {
   "goal.updateBase": {
     params: { id: string; confirm: string; from: string; to: string };
     result: { id: string; ref: string; from: string; to: string };
+  };
+  "workplace.now": {
+    params: { since?: string };
+    result: ReturnType<typeof operatorNow>;
   };
   "workplace.stopPreview": {
     params: Record<string, never>;
