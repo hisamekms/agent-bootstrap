@@ -2750,6 +2750,22 @@ for (const failure of [
 test("Concierge guest command admits only validated options and uses a fixed relay and guest state", () => {
   const alpine = conciergeCommand({ model }, auth);
   const [shell, flags, script] = alpine.argv;
+  for (const workflow of ["v1", "v2"] as const) {
+    const prompt = conciergeCommand({ model, workflow }, auth).argv[2]!;
+    assert.match(
+      prompt,
+      /For Goal drafts: Write each title as a short noun phrase describing what will change/,
+    );
+    assert.match(prompt, /configured output language/);
+    assert.match(
+      prompt,
+      /at most 20 characters in Japanese and about 40 characters in English/,
+    );
+    assert.match(
+      prompt,
+      /document numbers, line numbers and internal identifiers in the description/,
+    );
+  }
   assert.doesNotMatch(script!, /Keep JSON keys, enum values, identifiers/);
   for (const [language, name] of [
     ["ja", "Japanese"],
