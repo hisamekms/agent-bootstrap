@@ -80,6 +80,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "inbox.subscribe",
   "activity.get",
   "activity.subscribe",
+  "workplace.now",
   "status",
   "proposal.get",
   "proposal.files",
