@@ -638,9 +638,91 @@ function proposalFixtures(main: GoalDetail, active: GoalDetail) {
   ] satisfies { proposal: Proposal; title: string }[];
 }
 
+export function decisionCardFixtures(at: string): PanelInboxItem[] {
+  const sample = {
+    subject: {},
+    state: "open",
+    weight: "action",
+    at,
+  } as const;
+  return [
+    {
+      ...sample,
+      id: "preview-technical-limit",
+      kind: "task-v2-held",
+      title: "外部サービスへの接続をどう検査しますか？",
+      next: "ローカルの検証環境では外部サービスに接続できません。",
+      decisionCard: {
+        kind: "technical-limit",
+        stops: "Task の検証",
+        reason: "外部サービスへの接続をローカルの検証環境で再現できません。",
+        options: [
+          {
+            text: "A 外部の検査",
+            result: "接続できる環境で検査を 1 件追加します。",
+            chips: ["検査 +1"],
+            recommended: true,
+          },
+          {
+            text: "B 規則を緩める",
+            result: "接続確認を省いてほかの検査を続けます。",
+            chips: ["保証 −1"],
+          },
+          {
+            text: "C 待つ",
+            result: "検査環境が整うまで Task を保留します。",
+            chips: ["Task 保留"],
+          },
+        ],
+      },
+    },
+    {
+      ...sample,
+      id: "preview-limit-approval",
+      kind: "goal-v2-held",
+      title: "残りの作業をどう進めますか？",
+      next: "残りの作業は現行の Goal の上限に収まりません。",
+      decisionCard: {
+        kind: "limit-approval",
+        stops: "Goal への Task の追加",
+        reason: "現在の Goal に 12 件の Task を登録しました。",
+        limit: "Task 12 件",
+        options: [
+          {
+            text: "次の Goal を作る",
+            result: "残りを次の Goal に移します。",
+            recommended: true,
+          },
+          { text: "上限を上げる", result: "同じ Goal に Task を追加します。" },
+          {
+            text: "ここで止める",
+            result: "現在の Task までで作業を終えます。",
+          },
+        ],
+      },
+    },
+    {
+      ...sample,
+      id: "preview-human-only",
+      kind: "task-v2-held",
+      title: "モデルにログインし直してください",
+      next: "ログイン後に作業を再開できます。",
+      decisionCard: {
+        kind: "human-only",
+        stops: "モデルを使う作業の再開",
+        reason: "モデルのログイン期限が切れました。",
+        work: "モデルのログインを更新する",
+        instructions:
+          "モデル提供元のログイン画面を開き、ログインを完了します。\nログインが確認できたら「済んだ」を押します。",
+      },
+    },
+  ];
+}
+
 export function createPreviewMethods(
   publish: (push: Push) => void,
   stop: () => void,
+  showDecisionExamples = false,
 ): PreviewMethods {
   const publishConfig = { ...publishDefaults, enabled: true };
   let nextPr = 21;
@@ -1817,9 +1899,15 @@ export function createPreviewMethods(
         }),
         ...(takeover && { takeover: true }),
       },
+      ...(showDecisionExamples &&
+        proposal.kind === "host-check" &&
+        index === examples.length - 1 && {
+          hostCheckApprovalCount: 3,
+        }),
     };
   });
   rows.push(
+    ...(showDecisionExamples ? decisionCardFixtures(minutesAgo(3)) : []),
     ...plannerExamples.map(({ row }) => row),
     executorQuestionRow,
     {

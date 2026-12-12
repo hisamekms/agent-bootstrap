@@ -7,7 +7,10 @@ import { outputLanguageSetting } from "../src/operator-ui/web/output-language-se
 import { conciergeActionsPanel } from "../src/operator-ui/web/concierge-actions-panel.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
+import {
+  createPreviewMethods,
+  decisionCardFixtures,
+} from "../spike/operator-ui/preview-fixtures.ts";
 import { workerNoChangesReason } from "../src/local-orchestrator/operator-attention.ts";
 import { goalPublishConfirmation } from "../src/publish/protocol.ts";
 import {
@@ -42,6 +45,7 @@ import {
   isProposal,
   pendingDecisions,
   validReviewFindings,
+  validTaskChanges,
   type Activity,
   type AgentDecision,
   type GoalDetail,
@@ -2764,8 +2768,8 @@ test("Now opens a decision and the inbox tracks approved Goal planning", async (
   assert.ok(findAction("now-decision:goal-registration:next", now));
   assert.ok(findAction("now-goal:goal-id", now));
   assert.doesNotMatch(inbox.textContent, /受け付けました/);
-  const kind = byName(inbox, "Goal の登録")!;
-  assert.equal(kind.title, "Goal の登録");
+  const kind = byName(inbox, "承認 · 新しい Goal")!;
+  assert.equal(kind.title, "承認 · 新しい Goal");
   assert.match(inbox.visibleText, /回答済み/);
 });
 
@@ -4803,7 +4807,7 @@ test("host-check decisions require a single-item read and both acknowledgements"
   await settle();
   assert.equal(findAction(`approve:${card}`, inbox), undefined);
   assert.equal(findAction(`choose:${card}`, inbox), undefined);
-  assert.equal(findAction(`detail:${card}`, inbox)?.textContent, "根拠");
+  assert.equal(findAction(`detail:${card}`, inbox)?.textContent, "▸ 詳しく");
   assert.ok(findAction(`reject:${card}`, inbox));
   click(`detail:${card}`, inbox);
   await settle();
@@ -4903,6 +4907,131 @@ test("host-check decisions require a single-item read and both acknowledgements"
     openWorkFold(inbox, "answered-decisions").visibleText,
     /回答済み.*検査を承認.*ホストで検査を実行/,
   );
+});
+
+test("decision card examples use the common fields and expose human-only instructions", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const rows = decisionCardFixtures("2026-12-10T00:00:00Z");
+  assert.equal(validTaskChanges("inbox.list", rows), true);
+  assert.equal(
+    validTaskChanges("inbox.list", [
+      {
+        ...rows[0],
+        decisionCard: {
+          kind: "technical-limit",
+          stops: "Task",
+          reason: "制限",
+          options: [],
+        },
+      },
+    ]),
+    false,
+  );
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return rows as Methods[M]["result"];
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  for (const { id } of rows) {
+    const card = findAction(`card:${id}`, inbox)!;
+    assert.match(card.children[0]!.visibleText, /待ち.*最新/);
+    assert.match(card.children[1]!.visibleText, /^止まる.*理由/);
+    assert.equal(card.children[3]!.className, "rowline decision-links");
+    assert.equal(card.lastElementChild?.visibleText, "▸ 詳しく");
+    assert.equal(findAction(`example-answer:${id}:send`, card)?.disabled, true);
+  }
+  assert.match(
+    inbox.visibleText,
+    /技術上の制限.*✦ A 外部の検査.*検査 \+1.*保証 −1.*Task 保留/,
+  );
+  assert.match(
+    inbox.visibleText,
+    /上限 · AI の案を承認.*Task 12 件.*次の Goal を作る.*上限を上げる.*ここで止める/,
+  );
+  assert.match(
+    inbox.visibleText,
+    /あなたにしかできない.*何を.*モデルのログインを更新する.*済んだ.*手順を開く/,
+  );
+  click("instructions:preview-human-only", inbox);
+  const details = elements
+    .get("decisions")!
+    .querySelector(".decision-evidence")!;
+  assert.match(details.visibleText, /モデル提供元のログイン画面を開き/);
+});
+
+test("host-check history only counts accepted approvals of the same check definition", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const source = methods["inbox.list"]({}).find(
+    ({ kind }) => kind === "host-check",
+  )!;
+  assert.ok("answer" in source);
+  const proposal = methods["proposal.get"]({ id: source.answer.id });
+  assert.equal(proposal.kind, "host-check");
+  const row = (id: string, count?: number) => ({
+    ...source,
+    id: `inbox-${id}`,
+    subject: { ...source.subject, proposalId: id },
+    answer: { ...source.answer, id },
+    ...(count && { hostCheckApprovalCount: count }),
+  });
+  let rows = [row("first", 2), row("same"), row("changed")];
+  methods["inbox.list"] = () => rows;
+  methods["proposal.get"] = ({ id }) => ({
+    ...proposal,
+    id,
+    checks:
+      id === "changed"
+        ? proposal.checks.map((check) => ({
+            ...check,
+            declarationDigest: "b".repeat(64),
+          }))
+        : proposal.checks,
+  });
+  methods["proposal.answer"] = ({ id }) => {
+    rows = rows.filter(({ answer }) => answer.id !== id);
+    return { id, ok: true };
+  };
+  createHostPanel({
+    socket: { readyState: 1 },
+    allowHostChecks: true,
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  const card = (id: string) => findAction(`card:inbox-${id}`, inbox)!;
+  assert.match(
+    card("first").visibleText,
+    /前回同じ承認 2 回目 · ルールにすれば次から来ない/,
+  );
+  assert.doesNotMatch(card("same").visibleText, /同じ承認/);
+  for (const field of ["exposure", "paths"]) {
+    const checkbox = findAction(`host-check:${field}:first`, inbox)!;
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change"));
+  }
+  click("host-check:approve:first", inbox);
+  assert.doesNotMatch(card("same").visibleText, /同じ承認/);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.match(card("same").visibleText, /前回同じ承認 3 回目/);
+  assert.doesNotMatch(card("changed").visibleText, /同じ承認/);
 });
 
 test("host-check cards scope focus keys to each proposal", async (t) => {
@@ -5758,8 +5887,6 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   await settle();
   assert.equal(badge.textContent, "18");
   assert.ok(byName(inbox, "マージの承認"));
-  for (const fold of inbox.querySelectorAll("details.decision-points"))
-    fold.open = true;
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
   assert.match(inbox.visibleText, /3 ファイル\+57−4/);
@@ -11405,7 +11532,10 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
 
   problems = [{ ...problem, holdInboxId: item.id }];
   await host.refresh();
-  assert.match(inbox.visibleText, /仕様の選択.*criterion-7 はどの案/);
+  assert.match(
+    inbox.visibleText,
+    /質問 · Goal（Planner）.*criterion-7 はどの案/,
+  );
   assert.equal(elements.get("badge-decisions")!.textContent, "1");
   assert.equal(elements.get("problem-list-open")!.textContent, "問題を開く");
   assert.ok(!inbox.visibleText.includes(text));
@@ -11862,18 +11992,14 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   assert.equal(document.activeElement, card(recent));
   key("k");
   assert.equal(document.activeElement, card(old));
-  const points = card(old).querySelector(".decision-points")!;
-  key("Enter");
-  assert.equal(points.open, true);
-  key("Enter");
-  assert.equal(points.open, false);
-  click(`detail:${old}`, inbox);
   const evidence = root.querySelector(".decision-evidence")!;
+  key("Enter");
   assert.equal(evidence.hidden, false);
   assert.equal(key("Escape", { shiftKey: true }), true);
   assert.equal(evidence.hidden, false);
   key("Escape");
   assert.equal(evidence.hidden, true);
+  card(old).focus();
 
   for (const modifiers of [
     { altKey: true },
@@ -11989,11 +12115,10 @@ test("decision queue answers scope cards and opens only one evidence panel", asy
   assert.equal(heading.querySelector("bdi")?.textContent, base.answer.title);
   assert.equal(heading.querySelector(".sr-only")?.textContent, "AI の記述 ");
   assert.doesNotMatch(inbox.visibleText, /移行手順の全文/);
-  openWorkFold(inbox, `points:${firstId}`);
-  assert.ok(inbox.querySelector(".decision-scope"));
-  assert.match(inbox.visibleText, /docs\/ops\/index\.mdstart\.md/);
   click(`detail:${firstId}`, inbox);
   const evidence = root.querySelector(".decision-evidence")!;
+  assert.ok(evidence.querySelector(".decision-scope"));
+  assert.match(evidence.visibleText, /docs\/ops\/index\.mdstart\.md/);
   assert.match(evidence.visibleText, /移行手順の全文/);
   click(`detail:${secondId}`, inbox);
   assert.equal(root.querySelectorAll(".decision-evidence").length, 1);
@@ -12040,6 +12165,13 @@ test("decision queue answers scope cards and opens only one evidence panel", asy
     { id: "scope-2", digest: first, decision: "approve" },
   ]);
   assert.equal(inbox.querySelectorAll(".decision-receipt").length, 2);
+  assert.equal(findAction(`undo-answer:${secondId}`, inbox), undefined);
+  click(`decision-follow-up:${secondId}`, inbox);
+  await settle();
+  const followUp = calls[3];
+  assert.ok(followUp);
+  assert.equal(followUp[0], "concierge.draft");
+  assert.match((followUp[1] as { text: string }).text, /追加の指示/);
 });
 
 test("decision queue asks each author for an explanation and submits the human choices separately", async (t) => {
@@ -12230,7 +12362,7 @@ test("decision queue asks each author for an explanation and submits the human c
   );
   assert.match(
     inbox.visibleText,
-    /Executor の質問.*どちらを\\u202e先にしますか？.*先に確認する/,
+    /質問 · Task（Executor）.*どちらを\\u202e先にしますか？.*先に確認する/,
   );
   assert.equal(elements.get("badge-decisions")!.textContent, "2");
   assert.equal(elements.get("problem-list-open")!.textContent, "問題を開く");
@@ -12272,8 +12404,11 @@ test("decision queue asks each author for an explanation and submits the human c
   for (const control of ["\u202e", "\u2066"])
     assert.ok(!inbox.textContent.includes(control));
   assert.doesNotMatch(inbox.visibleText, /以前の確認では/);
-  openWorkFold(inbox, `points:${plannerId}`);
-  assert.match(inbox.visibleText, /互換性を維持できます/);
+  const evidence = elements
+    .get("decisions")!
+    .querySelector(".decision-evidence")!;
+  click(`detail:${plannerId}`, inbox);
+  assert.match(evidence.visibleText, /互換性を維持できます/);
   click(`detail:${executorId}`, inbox);
   assert.match(
     elements.get("decisions")!.querySelector(".decision-evidence")!.visibleText,
@@ -12382,7 +12517,7 @@ test("decision queue asks each author for an explanation and submits the human c
   );
   const answered = openWorkFold(inbox, "answered-decisions");
   assert.equal(findAction(`unsure:${plannerId}`, answered), undefined);
-  assert.ok(findAction(`decision-consult:${plannerId}`, answered));
+  assert.ok(findAction(`decision-follow-up:${plannerId}`, answered));
 });
 
 for (const actor of ["Planner", "Executor"] as const) {
@@ -12565,8 +12700,12 @@ for (const actor of ["Planner", "Executor"] as const) {
       chips.every((chip) => chip.getAttribute("aria-pressed") === "true"),
     );
     assert.doesNotMatch(inbox.visibleText, /人の確認/);
-    openWorkFold(inbox, `points:${id}`);
-    assert.match(inbox.visibleText, /\.claude\/settings\.json人の確認/);
+    click(`detail:${id}`, inbox);
+    const evidence = elements
+      .get("decisions")!
+      .querySelector(".decision-evidence")!;
+    assert.match(evidence.visibleText, /\.claude\/settings\.json人の確認/);
+    click("close-decision-evidence", evidence);
 
     click(`reject:${id}`, inbox);
     const destination = findAction(`destination:${id}:option:0`, inbox)!;
@@ -12602,14 +12741,18 @@ for (const actor of ["Planner", "Executor"] as const) {
     chips[2]!.click();
     assert.equal(chips[2]!.getAttribute("aria-pressed"), "false");
     assert.equal(yes.textContent, "2 件足す");
+    click(`detail:${id}`, inbox);
     assert.equal(
-      inbox.querySelector(".scope-path-omitted")?.textContent,
+      evidence.querySelector(".scope-path-omitted")?.textContent,
       "settings.json",
     );
+    click("close-decision-evidence", evidence);
     chips[2]!.click();
     assert.equal(chips[2]!.getAttribute("aria-pressed"), "true");
     assert.equal(yes.textContent, "3 件足す");
-    assert.equal(inbox.querySelector(".scope-path-omitted"), undefined);
+    click(`detail:${id}`, inbox);
+    assert.equal(evidence.querySelector(".scope-path-omitted"), undefined);
+    click("close-decision-evidence", evidence);
     for (const chip of chips) chip.click();
     assert.equal(yes.textContent, "1 件以上選ぶ");
     assert.equal(yes.disabled, true);
@@ -12770,12 +12913,20 @@ test("decision queue merges a Task with the current revision and review digest",
     inbox.visibleText,
     /マージの承認.*docs\/decision\.md.*AGENTS\.md/,
   );
-  openWorkFold(inbox, `points:${item.id}`);
-  assert.match(inbox.visibleText, /CI.*レビュー.*マージ待ち/);
   click(`detail:${item.id}`, inbox);
   const detail = elements
     .get("decisions")!
     .querySelector(".decision-evidence")!;
+  assert.match(detail.visibleText, /CI.*レビュー.*マージ待ち/);
+  assert.match(detail.visibleText, /PR #17/);
+  const card = findAction(`card:${item.id}`, inbox)!;
+  assert.doesNotMatch(card.visibleText, /PR #17/);
+  assert.deepEqual(
+    card
+      .querySelector(".decision-links")
+      ?.children.map(({ visibleText }) => visibleText),
+    ["⧉ Task", "◎ Goal", "± 差分", "↗ PR", "≡ 記録"],
+  );
   const diff = detail.find(
     ({ tag, textContent }) =>
       tag === "a" && textContent === "GitHub で差分を開く",

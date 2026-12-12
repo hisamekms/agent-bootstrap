@@ -182,7 +182,31 @@ export type TaskTimelineEntry = TaskTimelineAttempt["events"][number];
 export type ExecutorFailure = NonNullable<TaskDetail["executorFailure"]>;
 export type Problem = Awaited<ReturnType<typeof readOperatorProblems>>[number];
 export type { ReviewFindings } from "../../local-orchestrator/operator-read.ts";
-export type PanelInboxItem = ReturnType<typeof operatorInbox>[number];
+export type DecisionCardOption = {
+  text: string;
+  result: string;
+  chips?: readonly string[];
+  recommended?: boolean;
+};
+
+export type DecisionCardData = {
+  stops: string;
+  reason: string;
+} & (
+  | { kind: "technical-limit"; options: readonly DecisionCardOption[] }
+  | {
+      kind: "limit-approval";
+      limit: string;
+      options: readonly DecisionCardOption[];
+    }
+  | { kind: "human-only"; work: string; instructions: string }
+);
+
+export type PanelInboxItem = ReturnType<typeof operatorInbox>[number] & {
+  decisionCard?: DecisionCardData;
+  /** Ordinal for this request, based on previous approvals of the same check. */
+  hostCheckApprovalCount?: number;
+};
 export type AnswerableProposal = Extract<
   PanelInboxItem,
   { answer: unknown }
@@ -1816,6 +1840,12 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         value.every(
           (item: unknown) =>
             record(item) &&
+            (item.decisionCard === undefined ||
+              ((item.kind === "goal-v2-held" || item.kind === "task-v2-held") &&
+                validDecisionCardData(item.decisionCard))) &&
+            (item.hostCheckApprovalCount === undefined ||
+              ((item.kind === "host-check" || item.kind === "task-v2-held") &&
+                count(item.hostCheckApprovalCount, 1))) &&
             (item.askBack === undefined ||
               ((item.kind === "goal-v2-held" || item.kind === "task-v2-held") &&
                 validDecisionAskBack(
@@ -2539,6 +2569,28 @@ function validHostCheckCarryOverSince(since: unknown) {
       typeof since.environmentChanged === "boolean") &&
     (!Object.hasOwn(since, "protectedPathsChanged") ||
       typeof since.protectedPathsChanged === "boolean")
+  );
+}
+
+function validDecisionCardData(value: unknown) {
+  if (!record(value) || !plainText(value.stops) || !plainText(value.reason))
+    return false;
+  if (value.kind === "human-only")
+    return plainText(value.work) && multilineText(value.instructions);
+  return (
+    (value.kind === "technical-limit" ||
+      (value.kind === "limit-approval" && plainText(value.limit))) &&
+    Array.isArray(value.options) &&
+    count(value.options.length, 1, 8) &&
+    value.options.every(
+      (option: unknown) =>
+        record(option) &&
+        plainText(option.text) &&
+        plainText(option.result) &&
+        (option.chips === undefined || textList(option.chips, 8)) &&
+        (option.recommended === undefined ||
+          typeof option.recommended === "boolean"),
+    )
   );
 }
 
