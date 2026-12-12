@@ -966,6 +966,7 @@ async function launchConcierge(
       sessionOptions: Pick<
         ConciergeOptions,
         | "schedulerOnly"
+        | "workplaceRepair"
         | "terminal"
         | "signal"
         | "workplaceSignal"
@@ -1100,13 +1101,14 @@ async function launchConcierge(
               idleMs:
                 (effective.config.concierge?.idleMinutes ??
                   DEFAULT_CONCIERGE_IDLE_MINUTES) * 60_000,
-              async runScheduler(signal: AbortSignal) {
+              async runScheduler(signal, workplaceRepair) {
                 let runnerDrain: Promise<void> | undefined;
                 try {
                   return await launchSession({
                     signal,
                     workplaceSignal: signal,
                     schedulerOnly: true,
+                    workplaceRepair,
                     onRunnerDrain: (drain) => {
                       runnerDrain = drain;
                     },

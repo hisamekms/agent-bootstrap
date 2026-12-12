@@ -15,6 +15,7 @@ export type RecoveryAttemptKind =
   | "flaky-check-retry"
   | "transient-stage-retry"
   | "investigator-stage-retry"
+  | "investigator-repair-action"
   | "infrastructure-retry"
   | "investigator-call"
   | "planner-question"
@@ -189,6 +190,11 @@ const fixedStops = {
   "host-error": "diagnosable",
   "investigator-human": "human-only",
   "investigator-replan": "human-only",
+  "repair-failed": "human-only",
+  stalled: "diagnosable",
+  environment: "diagnosable",
+  infrastructure: "diagnosable",
+  flaky: "diagnosable",
   "integration-interrupted": "diagnosable",
   "integration-rejected": "diagnosable",
   interrupted: "diagnosable",

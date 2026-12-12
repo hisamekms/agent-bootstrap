@@ -20,6 +20,7 @@ import {
 } from "./concierge-terminal.ts";
 import { parseAllowedOrigin, startDevBridge } from "./dev-bridge.ts";
 import { listenOperatorApi } from "./operator-api.ts";
+import type { InvestigatorOptions } from "./investigator-runtime.ts";
 
 export function parseWorkplaceArgs(args: readonly string[]) {
   const flags = parseConciergeArgs(args, true);
@@ -188,7 +189,10 @@ export function runRecyclingWorkplace(
     initialResume?: boolean;
     onDemand?: {
       idleMs: number;
-      runScheduler: (signal: AbortSignal) => Promise<ConciergeSessionResult>;
+      runScheduler: (
+        signal: AbortSignal,
+        repair: NonNullable<InvestigatorOptions["workplaceRepair"]>,
+      ) => Promise<ConciergeSessionResult>;
     };
   },
   launch: (
@@ -262,7 +266,7 @@ export function runRecyclingWorkplace(
             }),
         });
         try {
-          return await onDemand.runScheduler(signal);
+          return await onDemand.runScheduler(signal, interactive.repair);
         } finally {
           shutdown.abort();
           await interactive.close();

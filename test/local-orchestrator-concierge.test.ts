@@ -3669,7 +3669,12 @@ for (const mode of [
           schedulerOnly: true,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]),
           wakeTaskPublisher() {
-            if (store.v2Task(task.id)?.holdReason === "investigator-human")
+            if (
+              store.v2Task(task.id)?.holdReason ===
+              (mode === "secret with a pass"
+                ? "repair-failed"
+                : "investigator-human")
+            )
               stop.abort();
           },
         },

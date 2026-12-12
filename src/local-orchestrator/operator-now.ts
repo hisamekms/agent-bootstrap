@@ -1,5 +1,6 @@
 import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
+import { readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
 import { readStalls } from "./stall-detection.ts";
 
@@ -217,7 +218,9 @@ function history(db: Connection, since: number | undefined, now: number) {
           WHEN subject_kind = 'task' AND (
             (kind = 'task.recovery-wait-finished' AND json_extract(data, '$.result') = 'resume')
             OR (kind = 'task.stage-changed' AND json_extract(data, '$.reason') IN
-              ('investigator-stage-retry', 'investigator-executor-fix', 'check-retry'))
+              ('investigator-stage-retry', 'investigator-executor-fix', 'check-retry',
+                'investigator-resume-task', 'investigator-restart-task-vm',
+                'investigator-release-slot'))
             OR (kind = 'task.retried' AND json_extract(data, '$.origin.kind') = 'actor')
           ) THEN 'recoveries'
           WHEN subject_kind = 'task' AND (
@@ -516,8 +519,8 @@ export function readNow(
       goals: activeGoals(store, db, humanTasks, stalls, now),
       sinceLastVisit: history(db, since, now),
       pace: pace(db, now),
-      repairCount: stalls.outage ? 1 : stalls.tasks.size,
-      ...(stalls.outage && { outage: stalls.outage }),
+      ...readRepairs(db, stalls.tasks.keys()),
+      ...(stalls.outage && { outage: stalls.outage, repairCount: 1 }),
     };
   });
 }
