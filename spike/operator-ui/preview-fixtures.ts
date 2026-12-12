@@ -1,4 +1,5 @@
 import {
+  aiPending,
   environmentMissingReason,
   failureGuide,
 } from "../../src/local-orchestrator/operator-attention.ts";
@@ -637,9 +638,91 @@ function proposalFixtures(main: GoalDetail, active: GoalDetail) {
   ] satisfies { proposal: Proposal; title: string }[];
 }
 
+export function decisionCardFixtures(at: string): PanelInboxItem[] {
+  const sample = {
+    subject: {},
+    state: "open",
+    weight: "action",
+    at,
+  } as const;
+  return [
+    {
+      ...sample,
+      id: "preview-technical-limit",
+      kind: "task-v2-held",
+      title: "外部サービスへの接続をどう検査しますか？",
+      next: "ローカルの検証環境では外部サービスに接続できません。",
+      decisionCard: {
+        kind: "technical-limit",
+        stops: "Task の検証",
+        reason: "外部サービスへの接続をローカルの検証環境で再現できません。",
+        options: [
+          {
+            text: "A 外部の検査",
+            result: "接続できる環境で検査を 1 件追加します。",
+            chips: ["検査 +1"],
+            recommended: true,
+          },
+          {
+            text: "B 規則を緩める",
+            result: "接続確認を省いてほかの検査を続けます。",
+            chips: ["保証 −1"],
+          },
+          {
+            text: "C 待つ",
+            result: "検査環境が整うまで Task を保留します。",
+            chips: ["Task 保留"],
+          },
+        ],
+      },
+    },
+    {
+      ...sample,
+      id: "preview-limit-approval",
+      kind: "goal-v2-held",
+      title: "残りの作業をどう進めますか？",
+      next: "残りの作業は現行の Goal の上限に収まりません。",
+      decisionCard: {
+        kind: "limit-approval",
+        stops: "Goal への Task の追加",
+        reason: "現在の Goal に 12 件の Task を登録しました。",
+        limit: "Task 12 件",
+        options: [
+          {
+            text: "次の Goal を作る",
+            result: "残りを次の Goal に移します。",
+            recommended: true,
+          },
+          { text: "上限を上げる", result: "同じ Goal に Task を追加します。" },
+          {
+            text: "ここで止める",
+            result: "現在の Task までで作業を終えます。",
+          },
+        ],
+      },
+    },
+    {
+      ...sample,
+      id: "preview-human-only",
+      kind: "task-v2-held",
+      title: "モデルにログインし直してください",
+      next: "ログイン後に作業を再開できます。",
+      decisionCard: {
+        kind: "human-only",
+        stops: "モデルを使う作業の再開",
+        reason: "モデルのログイン期限が切れました。",
+        work: "モデルのログインを更新する",
+        instructions:
+          "モデル提供元のログイン画面を開き、ログインを完了します。\nログインが確認できたら「済んだ」を押します。",
+      },
+    },
+  ];
+}
+
 export function createPreviewMethods(
   publish: (push: Push) => void,
   stop: () => void,
+  showDecisionExamples = false,
 ): PreviewMethods {
   const publishConfig = { ...publishDefaults, enabled: true };
   let nextPr = 21;
@@ -1816,9 +1899,15 @@ export function createPreviewMethods(
         }),
         ...(takeover && { takeover: true }),
       },
+      ...(showDecisionExamples &&
+        proposal.kind === "host-check" &&
+        index === examples.length - 1 && {
+          hostCheckApprovalCount: 3,
+        }),
     };
   });
   rows.push(
+    ...(showDecisionExamples ? decisionCardFixtures(minutesAgo(3)) : []),
     ...plannerExamples.map(({ row }) => row),
     executorQuestionRow,
     {
@@ -2271,13 +2360,29 @@ export function createPreviewMethods(
     };
   }
 
+  const nowHistory = {
+    goalsCompleted: [historyEntry(merged, minutesAgo(24 * 60))],
+    merges: [historyEntry(merged, minutesAgo(24 * 60 + 1))],
+    recoveries: [historyEntry(failed, minutesAgo(4))],
+    resumes: [historyEntry(earlierFailure, minutesAgo(36))],
+    goalsAdded: [historyEntry(hostCheckGoal, hostCheckGoal.createdAt)],
+  };
+  function historyEntry(
+    { id, ref, title }: Pick<GoalSummary, "id" | "ref" | "title">,
+    at: string,
+  ) {
+    return { id, ref, title, at };
+  }
+
   function workplaceNow({
     since,
   }: Methods["workplace.now"]["params"]): Methods["workplace.now"]["result"] {
     const at = Date.now();
     const dayMs = 86_400_000;
     const elapsed = (start: string) => Math.max(0, at - Date.parse(start));
-    const pending = pendingDecisions([...pullRequestRows(), ...rows]);
+    const pending = pendingDecisions(methods["inbox.list"]({})).filter(
+      (item) => !aiPending(item),
+    );
     const waits = pending.flatMap(({ at }) =>
       at === null ? [] : [elapsed(at)],
     );
@@ -2292,21 +2397,32 @@ export function createPreviewMethods(
           const subject = { id: task.id, ref: task.ref };
           if (task.status === "succeeded" || task.status === "cancelled")
             return { ...subject, state: "done" as const };
+          if (task.id === stoppedTask.id)
+            return { ...subject, state: "stalled" as const };
           if (humanTasks.has(task.id))
             return { ...subject, state: "human" as const };
-          const startedAt = running.get(task.id);
+          const startedAt =
+            task.id === mergedUnboundTask.id
+              ? minutesAgo(3)
+              : running.get(task.id);
           return startedAt
             ? {
                 ...subject,
                 state: "running" as const,
-                stage: task.stage,
+                stage:
+                  task.id === mergedUnboundTask.id ? "merge-queue" : task.stage,
                 stageElapsedMs: elapsed(startedAt),
               }
             : { ...subject, state: "pending" as const };
         });
-        const waitingFor = (goal.dependencies ?? [])
-          .filter(({ status, released }) => status !== "done" && !released)
-          .map(({ id, ref }) => ({ id, ref }));
+        const waitingFor =
+          goal.id === idleWithTask.id && hostCheckGoal.status === "active"
+            ? [{ id: hostCheckGoal.id, ref: hostCheckGoal.ref }]
+            : (goal.dependencies ?? [])
+                .filter(
+                  ({ status, released }) => status !== "done" && !released,
+                )
+                .map(({ id, ref }) => ({ id, ref }));
         return {
           id: goal.id,
           ref: goal.ref,
@@ -2316,7 +2432,8 @@ export function createPreviewMethods(
           ...(waitingFor.length
             ? { state: "dependency-wait" as const, waitingFor }
             : goal.turn.reason.kind === "decomposing" ||
-                goal.turn.reason.kind === "planning"
+                goal.turn.reason.kind === "planning" ||
+                !tasks.length
               ? {
                   state: "planning" as const,
                   planningElapsedMs: elapsed(goal.createdAt),
@@ -2324,14 +2441,21 @@ export function createPreviewMethods(
               : { state: "active" as const }),
         };
       });
-    const emptyHistory = { count: 0, entries: [] };
-    const emptyPace = { completed: 0, straightThrough: 0, rate: null };
+    const week = [3, 4, 2, 0, 4, 3, 4];
     const today = Math.floor(at / dayMs) * dayMs;
     const sinceMs = since === undefined ? undefined : Date.parse(since);
     if (sinceMs !== undefined && !Number.isFinite(sinceMs))
       throw new PreviewError("invalid-params");
     const from =
       sinceMs === undefined ? undefined : Math.max(sinceMs, at - 90 * dayMs);
+    function changes(kind: keyof typeof nowHistory) {
+      const entries = nowHistory[kind].flatMap(({ id, ref, title, at }) =>
+        from !== undefined && Date.parse(at) > from
+          ? [{ id, ref, title, at }]
+          : [],
+      );
+      return { count: entries.length, entries };
+    }
     return {
       at: new Date(at).toISOString(),
       yourTurn: {
@@ -2347,23 +2471,25 @@ export function createPreviewMethods(
               since: new Date(sinceMs).toISOString(),
               from: new Date(from).toISOString(),
               truncated: from > sinceMs,
-              goalsCompleted: emptyHistory,
-              merges: emptyHistory,
-              recoveries: emptyHistory,
-              resumes: emptyHistory,
-              goalsAdded: emptyHistory,
+              goalsCompleted: changes("goalsCompleted"),
+              merges: changes("merges"),
+              recoveries: changes("recoveries"),
+              resumes: changes("resumes"),
+              goalsAdded: changes("goalsAdded"),
             },
       pace: {
-        daily: Array.from({ length: 7 }, (_, index) => ({
+        daily: week.map((straightThrough, index) => ({
           day: new Date(today - (6 - index) * dayMs).toISOString().slice(0, 10),
-          ...emptyPace,
+          completed: index === 3 ? 0 : 4,
+          straightThrough,
+          rate: index === 3 ? null : straightThrough / 4,
         })),
-        previousWeek: emptyPace,
-        medianDurationMs: null,
-        medianHumanWaitMs: null,
+        previousWeek: { completed: 20, straightThrough: 13, rate: 0.65 },
+        medianDurationMs: 24 * 60_000,
+        medianHumanWaitMs: 6 * 60_000,
         truncated: false,
       },
-      repairCount: 0,
+      repairCount: 1,
     };
   }
 

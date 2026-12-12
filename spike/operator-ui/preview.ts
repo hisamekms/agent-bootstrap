@@ -90,14 +90,18 @@ export async function startWorkplacePreview(port = 0) {
     }
   }
 
-  const methods = createPreviewMethods(publish, () => {
-    // Send the stop receipt before closing authenticated connections.
-    setTimeout(() => {
-      for (const ws of clients)
-        ws.close(ws.data.authenticated ? workplaceEndedCode : 1001);
-      closing ??= server.stop();
-    }, 0);
-  });
+  const methods = createPreviewMethods(
+    publish,
+    () => {
+      // Send the stop receipt before closing authenticated connections.
+      setTimeout(() => {
+        for (const ws of clients)
+          ws.close(ws.data.authenticated ? workplaceEndedCode : 1001);
+        closing ??= server.stop();
+      }, 0);
+    },
+    true,
+  );
 
   function authenticate(message: string) {
     try {
