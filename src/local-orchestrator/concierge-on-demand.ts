@@ -89,7 +89,10 @@ export function createOnDemandConcierge(options: {
     return undefined;
   }
 
-  function start(): RestartError | undefined {
+  function start(repair?: {
+    executionId: string;
+    ready(ready: boolean): void;
+  }): RestartError | undefined {
     if (signal.aborted) return "workplace-stopping";
     if (active) return "concierge-not-stopped";
     if (status.errorCode === "concierge-cleanup-required")
@@ -98,6 +101,10 @@ export function createOnDemandConcierge(options: {
       store.workflowWrite((_db, audit) =>
         audit.append("concierge.on-demand-start", "project", "project", {
           resume,
+          ...(repair && {
+            origin: "repair",
+            repairExecutionId: repair.executionId,
+          }),
         }),
       );
     } catch {
@@ -109,6 +116,8 @@ export function createOnDemandConcierge(options: {
     const stop = new AbortController();
     const sessionSignal = AbortSignal.any([signal, stop.signal]);
     let cancelIdle: (() => void) | undefined;
+    const cancelRepairDeadline =
+      repair && schedule(() => stop.abort(CONCIERGE_RECYCLE_ABORT), 2 * 60_000);
     let idled = false;
     let readyAt: number | undefined;
     const requestedResume = resume;
@@ -155,12 +164,15 @@ export function createOnDemandConcierge(options: {
             store.workflowWrite((_db, audit) =>
               audit.append("concierge.on-demand-ready", "project", "project", {
                 sessionId: active?.sessionId ?? null,
+                ...(repair && { repairExecutionId: repair.executionId }),
               }),
             );
             resume = true;
             readyAt = now();
             status = { state: "running", automaticSignalEnabled: false };
             terminal.notice("terminal-ready");
+            cancelRepairDeadline?.();
+            repair?.ready(true);
             cancelIdle = schedule(checkIdle, idleMs);
           },
           onTerminalEnded() {
@@ -181,12 +193,14 @@ export function createOnDemandConcierge(options: {
       .then((result) => {
         const newSession = active?.newSession === true;
         active = undefined;
+        cancelRepairDeadline?.();
         cancelIdle?.();
         const cleanupFailed =
           result.code === "cleanup-failed" ||
           result.code === "concierge-cleanup-required";
         if (cleanupFailed) terminal.disableOnDemand();
         const retryFresh =
+          !repair &&
           !newSession &&
           requestedResume &&
           !sessionSignal.aborted &&
@@ -203,7 +217,13 @@ export function createOnDemandConcierge(options: {
               ? "concierge-idle"
               : retryFresh
                 ? "concierge-resume-failed"
-                : (result.code ?? "concierge-idle"),
+                : (result.code ??
+                  (result.outcome === "failed" ||
+                  (repair && readyAt === undefined)
+                    ? readyAt === undefined
+                      ? "concierge-start-failed"
+                      : "concierge-session-failed"
+                    : "concierge-idle")),
           ...(retryFresh && { retryFresh: true }),
         };
         const canRestart = !cleanupFailed && !signal.aborted;
@@ -216,18 +236,38 @@ export function createOnDemandConcierge(options: {
         if (restartFresh) {
           if (!startFresh()) terminal.notice("concierge-idle");
         } else if (idled && canRestart && terminal.hasOnDemandInput) start();
+        repair?.ready(false);
         return result;
       });
     active = { stop, finished, newSession: false };
     return undefined;
   }
 
+  const canRepair = () =>
+    !signal.aborted &&
+    !active &&
+    resume &&
+    status.state === "stopped" &&
+    status.errorCode !== undefined &&
+    !["concierge-idle", "concierge-cleanup-required"].includes(
+      status.errorCode,
+    );
+
   return {
     status: (): ConciergeLifecycleStatus => ({
       ...status,
       nextStart: resume ? "resume" : "fresh",
     }),
-    start,
+    start: () => start(),
+    repair: {
+      available: canRepair,
+      async restart(executionId: string) {
+        if (!canRepair()) return false;
+        const ready = Promise.withResolvers<boolean>();
+        if (start({ executionId, ready: ready.resolve })) return false;
+        return ready.promise;
+      },
+    },
     newSession,
     async close() {
       return await active?.finished;

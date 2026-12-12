@@ -147,6 +147,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
   v2LegacyVerificationReviewRules,
   v2Task,
+  v2SlotReleased,
   type TaskStageFields,
   type V2Task,
   type WorkflowAudit,
@@ -500,6 +501,16 @@ export class Conductor {
           readInvestigatorJournal: this.#options.tasks.readV2Journal?.bind(
             this.#options.tasks,
           ),
+          canResumeRepairAttempt: async (state) => {
+            if (state.stage === "plan") return true;
+            const events = await this.#options.tasks.readV2Journal?.(
+              state.taskId,
+              state.journalAttempt,
+            );
+            if (!events) return false;
+            const tail = workTail(events);
+            return !tail || !uncertain(tail);
+          },
         },
         this.#recoveryBudget,
         () => this.#now(),
@@ -556,6 +567,23 @@ export class Conductor {
             continue;
           }
         }
+        if (
+          store.workflowRead((db) => v2SlotReleased(db, taskId)) &&
+          !store.workflowWrite((db, audit) => {
+            if (
+              v2Task(db, taskId)?.revision !== revision ||
+              store.hostCheckJob() ||
+              !v2SlotReleased(db, taskId) ||
+              !isStartableV2Task(db, taskId, store.v2GoalConcurrency)
+            )
+              return false;
+            audit.append("task.repair-slot-acquired", "task", taskId, {
+              revision,
+            });
+            return true;
+          })
+        )
+          return transitioned;
         await this.#tickTask(
           task,
           scheduled,
@@ -838,6 +866,9 @@ export class Conductor {
       recoveryReason === "check-retry" ||
       recoveryReason === "recovery-resumed" ||
       recoveryReason === "investigator-stage-retry" ||
+      recoveryReason === "investigator-restart-task-vm" ||
+      recoveryReason === "investigator-resume-task" ||
+      recoveryReason === "investigator-release-slot" ||
       (rebasedCandidate &&
         rebase.stage === "merge-queue" &&
         (state.stage === "check" || state.stage === "ai-review"));
@@ -854,6 +885,9 @@ export class Conductor {
         "check-retry",
         "goal-note-scan-retry",
         "investigator-stage-retry",
+        "investigator-restart-task-vm",
+        "investigator-resume-task",
+        "investigator-release-slot",
       ].includes(lastStageReason ?? "");
     const implementationFeedback =
       state.stage === "implement"

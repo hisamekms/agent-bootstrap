@@ -1,6 +1,7 @@
 import type { CheckConfiguration } from "./check-approval.ts";
 import { stallPollMs } from "./stall-detection.ts";
 import type { InvestigatorInput } from "./investigator.ts";
+import type { InvestigatorOptions } from "./investigator-runtime.ts";
 import { readGuestOutputTail } from "../guest-output.ts";
 import { requireV2Publish } from "../publish/tasks.ts";
 import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
@@ -311,6 +312,7 @@ export interface ConciergeOptions {
   readonly mode?: PermissionMode;
   readonly continue?: boolean;
   readonly schedulerOnly?: true;
+  readonly workplaceRepair?: InvestigatorOptions["workplaceRepair"];
   readonly lifetimeMs?: number;
   /**
    * Concierge action groups from the target's private local.json, read at
@@ -1576,6 +1578,9 @@ export async function startConcierge(
             ...(runInvestigator && {
               investigate: (input: InvestigatorInput) =>
                 runner.investigate(input),
+              ...(options.workplaceRepair && {
+                workplaceRepair: options.workplaceRepair,
+              }),
               async readInvestigatorGuestOutput(taskId: string) {
                 const output = store.v2TaskGuestOutput(taskId);
                 if (!output) return null;

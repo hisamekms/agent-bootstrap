@@ -218,7 +218,9 @@ function history(db: Connection, since: number | undefined, now: number) {
           WHEN subject_kind = 'task' AND (
             (kind = 'task.recovery-wait-finished' AND json_extract(data, '$.result') = 'resume')
             OR (kind = 'task.stage-changed' AND json_extract(data, '$.reason') IN
-              ('investigator-stage-retry', 'investigator-executor-fix', 'check-retry'))
+              ('investigator-stage-retry', 'investigator-executor-fix', 'check-retry',
+                'investigator-resume-task', 'investigator-restart-task-vm',
+                'investigator-release-slot'))
             OR (kind = 'task.retried' AND json_extract(data, '$.origin.kind') = 'actor')
           ) THEN 'recoveries'
           WHEN subject_kind = 'task' AND (

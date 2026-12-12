@@ -15,6 +15,7 @@ export type RecoveryAttemptKind =
   | "flaky-check-retry"
   | "transient-stage-retry"
   | "investigator-stage-retry"
+  | "investigator-repair-action"
   | "infrastructure-retry"
   | "investigator-call"
   | "planner-question"

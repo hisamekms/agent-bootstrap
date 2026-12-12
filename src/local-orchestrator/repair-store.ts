@@ -1,5 +1,7 @@
 import {
   repairClasses,
+  repairActions,
+  type RepairAction,
   type RepairClass,
   type RepairDraft,
 } from "./investigator.ts";
@@ -8,6 +10,60 @@ import { classifyStop, type StopReason } from "./stop-reasons.ts";
 import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
 
 export const MAX_TASK_REPAIRS = 4;
+export const repairActionLimits: Record<RepairAction, number> = {
+  "retry-stage": MAX_TASK_REPAIRS,
+  "resume-task": 2,
+  "restart-task-vm": 2,
+  "release-slot": 2,
+  "restart-workplace-component": 2,
+};
+const repairActionLabels: Record<RepairAction, string> = {
+  "retry-stage": "段階のやり直し",
+  "resume-task": "Task の再開",
+  "restart-task-vm": "Task の VM の再起動",
+  "release-slot": "枠の返却",
+  "restart-workplace-component": "Workplace の再起動",
+};
+
+export function repairAction(value: string | undefined) {
+  return repairActions.find((action) => action === value);
+}
+
+export function repairActionUsage(
+  db: Connection,
+  taskId: string,
+  action: RepairAction,
+) {
+  return db
+    .query<{ attempts: number; failures: number }>(
+      `SELECT count(*) FILTER (WHERE kind = 'task.repair-action-authorized') AS attempts,
+         count(*) FILTER (WHERE kind = 'task.repair-action-finished'
+           AND json_extract(data, '$.status') = 'failed') AS failures
+       FROM events WHERE subject_kind = 'task'
+         AND (?1 IS NULL OR subject_id = ?1)
+         AND kind IN ('task.repair-action-authorized', 'task.repair-action-finished')
+         AND json_extract(data, '$.action') = ?2
+         AND (?1 IS NOT NULL OR rowid > coalesce((
+           SELECT max(rowid) FROM events WHERE kind = 'concierge.on-demand-ready'
+             AND subject_kind = 'project'
+         ), 0))`,
+    )
+    .get(action === "restart-workplace-component" ? null : taskId, action)!;
+}
+
+export function recordRepairActionOutcome(
+  audit: WorkflowAudit,
+  taskId: string,
+  executionId: string,
+  action: RepairAction,
+  status: "failed" | "fixed" | "superseded",
+) {
+  audit.append("task.repair-action-finished", "task", taskId, {
+    executionId,
+    action,
+    status,
+  });
+}
 export const repairableStages = new Set<V2Task["stage"]>([
   "plan",
   "implement",
@@ -44,7 +100,9 @@ export const repairOwnsHold = (s: string) => `(
   ${s}.hold_reason = 'repair-failed'
   OR coalesce((
     SELECT json_extract(e.data, '$.revision') = ${s}.revision
-      AND json_extract(e.data, '$.status') = 'investigating'
+      AND (json_extract(e.data, '$.status') = 'investigating'
+        OR (json_extract(e.data, '$.status') = 'repairing'
+          AND json_extract(e.data, '$.action') = 'restart-workplace-component'))
     FROM events e WHERE e.subject_kind = 'task'
       AND e.subject_id = ${s}.task_id AND e.kind = 'task.repair-state'
     ORDER BY e.rowid DESC LIMIT 1
@@ -68,11 +126,12 @@ export function humanRepairPrerequisite(code: string) {
 
 type RepairState =
   | { status: "investigating" }
-  | { status: "repairing"; action: "retry-stage" }
+  | { status: "repairing"; action: RepairAction }
   | { status: "fixed" }
   | {
       status: "failed";
       reason: string;
+      action?: RepairAction;
       draft?: RepairDraft & { suggestedIntegration: "pr-only" | "auto-merge" };
     };
 
@@ -97,7 +156,7 @@ export function recordRepair(
   });
 }
 
-function latestRepair(db: Connection, taskId: string) {
+export function latestRepair(db: Connection, taskId: string) {
   const row = db
     .query<{ data: string }>(
       `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
@@ -140,13 +199,24 @@ export function settleRepairOnTransition(
   const staysWithConductor =
     hold?.kind === "recoverable" ||
     (hold?.kind === "human-only" && hold.diagnosable);
-  let outcome: RepairState | undefined;
+  let outcome: Extract<RepairState, { status: "fixed" | "failed" }> | undefined;
   if (
     reason === "operator-resume" ||
     next.stage === "withdrawn" ||
     next.holdReason === "withdraw-pending"
   ) {
     outcome = { status: "failed", reason: "repair-superseded" };
+  } else if (
+    repair.status === "repairing" &&
+    repair.action !== "restart-workplace-component" &&
+    hold?.kind === "human-only" &&
+    hold.diagnosable
+  ) {
+    outcome = {
+      status: "failed",
+      action: repair.action,
+      reason: "repair-action-failed",
+    };
   } else if (
     repair.status === "repairing" &&
     next.stage !== previous.stage &&
@@ -168,8 +238,25 @@ export function settleRepairOnTransition(
   ) {
     outcome = { status: "failed", reason: "repair-superseded" };
   }
-  if (outcome)
+  if (outcome) {
+    if (
+      repair.status === "repairing" &&
+      repair.action !== "restart-workplace-component" &&
+      repair.executionId
+    )
+      recordRepairActionOutcome(
+        audit,
+        next.taskId,
+        repair.executionId,
+        repair.action,
+        outcome.status === "fixed"
+          ? "fixed"
+          : outcome.reason === "repair-action-failed"
+            ? "failed"
+            : "superseded",
+      );
     recordRepair(audit, next, repair.cause, outcome, repair.executionId);
+  }
 }
 
 // Reporting is derived from the same audited state the scheduler uses.
@@ -213,8 +300,41 @@ export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
      GROUP BY reason ORDER BY count DESC, reason LIMIT 20`,
     )
     .all();
-  const repairBanner = failures.length
-    ? { kind: "repair-failed" as const, title: "修理役が直せない", failures }
-    : null;
+  const exhausted = db
+    .query<{ taskId: string; action: RepairAction }>(
+      `SELECT t.id AS taskId, json_extract(e.data, '$.action') AS action ${latest}
+       AND g.status = 'active' AND s.hold_reason IS NOT NULL
+       AND json_extract(e.data, '$.revision') = s.revision
+       AND json_extract(e.data, '$.status') = 'failed'
+       AND json_extract(e.data, '$.action') IS NOT NULL`,
+    )
+    .all();
+  const actionFailures = repairActions.flatMap((action) => {
+    const taskIds =
+      action === "restart-workplace-component"
+        ? ["project"]
+        : exhausted
+            .filter((row) => row.action === action)
+            .map(({ taskId }) => taskId);
+    const count = taskIds.reduce((total, taskId) => {
+      const { failures } = repairActionUsage(db, taskId, action);
+      return total + (failures >= repairActionLimits[action] ? failures : 0);
+    }, 0);
+    return count ? [{ action, count, label: repairActionLabels[action] }] : [];
+  });
+  const title = "修理役が直せない";
+  const first = actionFailures[0];
+  const repairBanner =
+    failures.length || first
+      ? {
+          kind: "repair-failed" as const,
+          title,
+          failures,
+          ...(first && {
+            actionFailures,
+            message: `${title} · ${first.label}に失敗 ×${first.count}`,
+          }),
+        }
+      : null;
   return { repairCount, repairs, repairBanner };
 }
