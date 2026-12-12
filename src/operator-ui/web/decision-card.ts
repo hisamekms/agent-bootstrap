@@ -1,5 +1,6 @@
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import type {
+  AdoptedDecisionRule,
   DecisionCandidate,
   HumanDecision,
 } from "../../local-orchestrator/decision-history.ts";
@@ -188,15 +189,38 @@ export function humanDecisionDetail(answer: HumanDecision) {
     : humanDecisionLabel(answer);
 }
 
-export function decisionCandidateCard(
+const adoptionDate = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium" });
+
+export function decisionRuleAdoption({ adoptedAt }: AdoptedDecisionRule) {
+  return `ルールにした（${adoptionDate.format(new Date(adoptedAt))}）`;
+}
+
+function ruleCard(
   candidate: DecisionCandidate,
-  review: (id: string, decision: "adopt" | "reject") => Promise<void>,
+  description: string,
+  feedback: HTMLElement,
+  ...buttons: HTMLButtonElement[]
 ) {
   const name = {
     "scope-add": "範囲の追加",
     "spec-choice": "仕様の選択",
     "executor-pick": "Executor の質問",
   }[candidate.type];
+  return group(
+    "li",
+    "card stack rule-candidate",
+    textElement("span", candidate.id, "ref"),
+    textElement("h4", name, "title"),
+    textElement("p", description),
+    group("div", "actions", ...buttons),
+    feedback,
+  );
+}
+
+export function decisionCandidateCard(
+  candidate: DecisionCandidate,
+  review: (id: string, decision: "adopt" | "reject") => Promise<void>,
+) {
   const feedback = textElement("p", "", "status-error decision-event");
   feedback.setAttribute("role", "status");
   async function submit(decision: "adopt" | "reject") {
@@ -211,26 +235,44 @@ export function decisionCandidateCard(
     }
   }
   const adopt = action(
-    "採用",
+    "採る",
     `candidate-adopt:${candidate.id}`,
     () => void submit("adopt"),
   );
   const reject = action(
-    "却下",
+    "捨てる",
     `candidate-reject:${candidate.id}`,
     () => void submit("reject"),
   );
-  return group(
-    "li",
-    "card stack rule-candidate",
-    textElement("span", candidate.id, "ref"),
-    textElement("h4", name, "title"),
-    textElement(
-      "p",
-      `${humanDecisionDetail(candidate.answer)} ×${candidate.count}`,
-    ),
-    group("div", "actions", adopt, reject),
+  return ruleCard(
+    candidate,
+    `${humanDecisionDetail(candidate.answer)} ×${candidate.count}`,
     feedback,
+    adopt,
+    reject,
+  );
+}
+
+export function adoptedDecisionRuleCard(
+  rule: AdoptedDecisionRule,
+  remove: (id: string) => Promise<void>,
+) {
+  const feedback = textElement("p", "", "status-error decision-event");
+  feedback.setAttribute("role", "status");
+  const button = action("外す", `rule-remove:${rule.id}`, () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    feedback.textContent = "";
+    void remove(rule.id).catch(() => {
+      feedback.textContent = "ルールを外せませんでした。";
+      button.disabled = false;
+    });
+  });
+  return ruleCard(
+    rule,
+    `${humanDecisionDetail(rule.answer)} · ${decisionRuleAdoption(rule)}`,
+    feedback,
+    button,
   );
 }
 

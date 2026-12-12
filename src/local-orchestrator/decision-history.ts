@@ -19,6 +19,7 @@ export type DecisionStreak = {
   count: number;
 };
 export type DecisionCandidate = DecisionStreak & { id: string };
+export type AdoptedDecisionRule = DecisionCandidate & { adoptedAt: string };
 export type DecisionSnapshot = {
   previous: DecisionStreak[];
   candidates: DecisionCandidate[];
@@ -177,21 +178,54 @@ export function decisionSnapshot(db: Connection): DecisionSnapshot {
   };
 }
 
+export function adoptedDecisionRules(db: Connection): AdoptedDecisionRule[] {
+  return db
+    .query<{ id: string; data: string; adoptedAt: string }>(
+      `SELECT c.subject_id AS id, c.data, r.at AS adoptedAt
+       FROM events c JOIN events r ON r.subject_id = c.subject_id
+       WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
+         AND r.kind = 'decision.candidate-reviewed' AND json_extract(r.data, '$.decision') = 'adopt'
+         AND NOT EXISTS (
+           SELECT 1 FROM events x WHERE x.subject_id = c.subject_id
+             AND x.kind = 'decision.candidate-removed'
+         )
+       ORDER BY r.rowid DESC`,
+    )
+    .all(candidateCategory)
+    .map(({ id, data, adoptedAt }) => {
+      const { type, answer, count } = JSON.parse(data) as DecisionStreak;
+      return { id, type, answer, count, adoptedAt };
+    });
+}
+
 export function reviewDecisionCandidate(
   db: Connection,
   audit: WorkflowAudit,
   id: string,
-  decision: "adopt" | "reject",
+  decision: "adopt" | "reject" | "remove",
 ) {
   const candidate = db
     .query<{ kind: string; data: string }>(
       `SELECT kind, data FROM events WHERE subject_id = ?
-       AND (kind = 'decision.candidate-reviewed'
+       AND (kind IN ('decision.candidate-reviewed', 'decision.candidate-removed')
          OR (kind = 'policy.gray-allowed' AND json_extract(data, '$.category') = ?))
        ORDER BY rowid DESC LIMIT 1`,
     )
     .get(id, candidateCategory);
   if (!candidate) return false;
+  if (candidate.kind === "decision.candidate-removed")
+    return decision === "remove";
+  if (decision === "remove") {
+    if (
+      candidate.kind !== "decision.candidate-reviewed" ||
+      JSON.parse(candidate.data).decision !== "adopt"
+    )
+      return false;
+    audit.append("decision.candidate-removed", "project", id, {
+      origin: "operator-ui",
+    });
+    return true;
+  }
   if (candidate.kind === "decision.candidate-reviewed")
     return JSON.parse(candidate.data).decision === decision;
   audit.append("decision.candidate-reviewed", "project", id, {

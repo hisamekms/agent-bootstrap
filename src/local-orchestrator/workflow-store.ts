@@ -270,6 +270,7 @@ export const workflowSchema = `
 type WorkflowEvent =
   | "decision.human-answered"
   | "decision.candidate-reviewed"
+  | "decision.candidate-removed"
   | "policy.gray-allowed"
   | "goal.workflow-set"
   | "goal.discard-authorized"
@@ -369,6 +370,7 @@ type WorkflowEvent =
   | "task.rule-approval"
   | "task.approval-carried"
   | "task.auto-merge-sampled"
+  | "task.auto-merge-sample-returned"
   | "task.base-updated";
 
 export interface WorkflowAudit {

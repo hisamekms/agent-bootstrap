@@ -29,6 +29,7 @@ import {
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
+  dispatchPolicy,
   goalPublishAction,
   taskMergeAction,
   taskReviewAction,
@@ -4126,12 +4127,45 @@ for (const sampled of [false, true]) {
     const sample = projectInbox({ store: f.store, target: "test" }).find(
       ({ kind }) => kind === "task-v2-auto-merge-sample",
     );
-    if (sampled)
+    if (sampled) {
+      assert.ok(sample);
       assert.partialDeepStrictEqual(sample, {
         weight: "info",
         prUrl: prIdentity.url,
       });
-    else assert.equal(sample, undefined);
+      const params = { id: sample.id };
+      for (let attempt = 0; attempt < 2; attempt++)
+        assert.deepEqual(
+          await dispatchPolicy(f.store, "inbox.returnSample", params),
+          { result: {} },
+        );
+      const returned = f
+        .events()
+        .filter(({ kind }) => kind === "task.auto-merge-sample-returned");
+      assert.equal(returned.length, 1);
+      assert.deepEqual(returned[0]?.data, {
+        sampleEventId: sample.id.slice("task-v2-auto-merge-sample:".length),
+        origin: "operator-ui",
+      });
+      const source = { store: f.store, target: "test" };
+      assert.ok(!projectInbox(source).some(({ id }) => id === sample.id));
+      const archived = projectInbox(source, { includeResolved: true }).find(
+        ({ id }) => id === sample.id,
+      );
+      assert.equal(archived?.state, "resolved");
+      assert.match(archived!.title, /抜き取りを差し戻しました/);
+    } else {
+      assert.equal(sample, undefined);
+      const event = f
+        .events()
+        .find(({ kind }) => kind === "task.auto-merge-sampled")!;
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "inbox.returnSample", {
+          id: `task-v2-auto-merge-sample:${event.id}`,
+        }),
+        { error: { code: "invalid-transition" } },
+      );
+    }
   });
 }
 
