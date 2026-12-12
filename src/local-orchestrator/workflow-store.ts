@@ -25,6 +25,7 @@ import type {
 } from "./check-approval.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { classifyConductorHold, stages, type Stage } from "./conductor.ts";
+import { settleRepairOnTransition } from "./repair-store.ts";
 import {
   CHECK_CONFIG_BYTES,
   CHECK_MODES,
@@ -344,6 +345,7 @@ type WorkflowEvent =
   | "task.stage-started"
   | "task.investigator-started"
   | "task.investigator-finished"
+  | "task.repair-state"
   | "task.diagnosis-replan-authorized"
   | "task.diagnosis-replan-retry-scheduled"
   | "task.diagnosis-withdraw-authorized"
@@ -2483,6 +2485,14 @@ export function transitionV2Task(
     );
   if (changes !== 1)
     throw new Error("Stage revision changed during transaction");
+  settleRepairOnTransition(
+    db,
+    audit,
+    current,
+    task,
+    reason,
+    change.stop ?? change.recoveryWait?.stop,
+  );
   if (goalWorkflow(db, task.goalId) === "v2") {
     const status =
       stage === "done"

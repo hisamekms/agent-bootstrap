@@ -12,28 +12,49 @@ import type { GoalNote, GoalNoteCredentialScanner } from "./goal-note.ts";
 import { sameRecoveryCause } from "./stop-reasons.ts";
 import type { RecoveryCause, StopReason } from "./stop-reasons.ts";
 
-export const investigatorAnswerSchema = objectField({
-  class: enumField(
-    "task-content",
-    "environment",
-    "flaky",
-    "infrastructure",
-    "unknown",
-  ),
-  evidence: arrayField(
-    objectField({
-      kind: enumField("check-run", "trace", "log"),
-      ref: stringField(1024),
-    }),
-    32,
-    1,
-  ),
-  recommended: enumField("executor-fix", "replan", "retry-stage", "human"),
-});
+export const repairClasses = [
+  "environment",
+  "flaky",
+  "infrastructure",
+] as const;
+export type RepairClass = (typeof repairClasses)[number];
+export const repairActions = ["retry-stage"] as const;
+
+const repairDraftSchema = {
+  ...objectField({
+    title: stringField(200),
+    objective: stringField(2000),
+    acceptance: arrayField(stringField(1000), 12, 1),
+    trustBoundary: enumField("touches", "clear", "uncertain"),
+  }),
+  maxJsonBytes: 3000,
+};
+export type RepairDraft = AnswerValue<typeof repairDraftSchema>;
+
+export const investigatorAnswerSchema = objectField(
+  {
+    class: enumField("task-content", ...repairClasses, "ab-code", "unknown"),
+    evidence: arrayField(
+      objectField({
+        kind: enumField("check-run", "trace", "log"),
+        ref: stringField(1024),
+      }),
+      32,
+      1,
+    ),
+    recommended: enumField("executor-fix", "replan", ...repairActions, "human"),
+    repairDraft: { anyOf: [repairDraftSchema, { type: "null" }] },
+  },
+  "repairDraft",
+);
 
 /** Pass this schema to `--json-schema`. The host parser always enforces the full bounds. */
 export const investigatorAnswerTransportSchema = toTransportSchema(
   investigatorAnswerSchema,
+);
+export const codexInvestigatorAnswerTransportSchema = toTransportSchema(
+  investigatorAnswerSchema,
+  "null",
 );
 
 export type Diagnosis = AnswerValue<typeof investigatorAnswerSchema>;
@@ -62,7 +83,10 @@ export function parseDiagnosis(
   }
   if (containsCredential(value, scan))
     return { ok: false, error: "credential-leak" };
-  return matchesAnswer(investigatorAnswerSchema, value)
+  return matchesAnswer(investigatorAnswerSchema, value) &&
+    (value.class === "ab-code"
+      ? value.recommended === "human" && !!value.repairDraft
+      : !value.repairDraft)
     ? { ok: true, diagnosis: value }
     : { ok: false, error: "invalid-diagnosis" };
 }
@@ -113,7 +137,9 @@ export type DiagnosisDecision =
         | "replacement-requires-human"
         | "executor-session-unavailable"
         | "stage-not-retryable"
-        | "recommended-human";
+        | "recommended-human"
+        | "repair-action-rejected"
+        | "repair-attempt-limit";
     }
   | {
       readonly action: "use-resume-policy";
@@ -219,6 +245,7 @@ export interface InvestigatorInput {
   trace: unknown;
   checks: unknown;
   guestOutput: string | null;
+  repair?: "stalled" | RepairClass;
 }
 
 export const DIAGNOSIS_REPLAN_LIMIT = 2;

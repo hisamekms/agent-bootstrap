@@ -1,5 +1,6 @@
 import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
+import { readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
 
 const dayMs = 86_400_000;
@@ -496,6 +497,6 @@ export function readNow(
     goals: activeGoals(store, db, humanTasks, now),
     sinceLastVisit: history(db, since, now),
     pace: pace(db, now),
-    repairCount: 0,
+    ...readRepairs(db),
   }));
 }

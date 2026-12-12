@@ -6,6 +6,7 @@ import {
   type StopReason,
 } from "./stop-reasons.ts";
 import type { Diagnosis, DiagnosisDecision } from "./investigator.ts";
+import type { RepairCause } from "./repair-store.ts";
 import type { Connection } from "./store.ts";
 import type { V2Task } from "./workflow-store.ts";
 
@@ -15,6 +16,7 @@ export type InvestigatorRun = {
   executionId: string;
   cause: RecoveryCause;
   attachment: boolean;
+  repair?: RepairCause;
 };
 
 type RecordedDiagnosis = Omit<InvestigatorRun, "at" | "attachment"> & {

@@ -21,6 +21,7 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
+import { taskStageStalled } from "./repair-store.ts";
 import { randomUUID } from "node:crypto";
 import {
   answerExecutorQuestion,
@@ -29,7 +30,7 @@ import {
   executorQuestionRejection,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
-import { readGoalNote } from "./goal-planning-store.ts";
+import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { GoalPlannerFailure } from "./goal-planning.ts";
 import {
   parsePlannerQuestionAnswer,
@@ -119,6 +120,7 @@ import {
 } from "./tasks.ts";
 import {
   beginCheckRun,
+  isStartableV2Task,
   finishV2RecoveryWait,
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
@@ -711,6 +713,7 @@ export class Conductor {
         this.#waitForHostOutage(state, outage);
         return;
       }
+      if (this.#holdStalledTask(state)) return;
       await this.#plan(task, state);
       return;
     }
@@ -950,6 +953,7 @@ export class Conductor {
     const release = tryVmJobSlot();
     if (!release) return;
     try {
+      if (!recovering && this.#holdStalledTask(state)) return;
       if (!store.beginV2Stage(task.id, state.revision)) return;
       if (state.stage === "implement" && !this.#recordPacingStart(task, state))
         return;
@@ -977,6 +981,29 @@ export class Conductor {
 
   #durationNow() {
     return this.#options.clock?.() ?? performance.now();
+  }
+
+  #holdStalledTask(state: V2Task) {
+    const { store } = this.#options;
+    const { taskId, revision, goalId, stage } = state;
+    const now = this.#now();
+    if (!store.workflowRead((db) => taskStageStalled(db, state, now)))
+      return false;
+    return store.workflowWrite((db, audit) => {
+      if (
+        v2Task(db, taskId)?.revision !== revision ||
+        !isStartableV2Task(db, taskId, store.v2GoalConcurrency) ||
+        store.hostCheckJob() ||
+        goalNoteBoundaryHold(db, goalId) ||
+        !taskStageStalled(db, state, now)
+      )
+        return false;
+      return !!transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "stalled",
+        holdReason: "stalled",
+      });
+    });
   }
 
   #chargeRecovery() {
@@ -1478,6 +1505,14 @@ export class Conductor {
     store.workflowWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       before?.(db, audit);
+      if (this.#options.investigate) {
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason: "verification-infrastructure",
+          holdReason: "verification-infrastructure",
+        });
+        return;
+      }
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",

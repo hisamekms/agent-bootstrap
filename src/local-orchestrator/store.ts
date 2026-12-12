@@ -22,6 +22,7 @@ import {
   currentV2Diagnosis,
   v2InvestigatorRun,
 } from "./investigator-store.ts";
+import { repairOwnsHold } from "./repair-store.ts";
 import { DIAGNOSIS_REPLAN_LIMIT, type Diagnosis } from "./investigator.ts";
 import { plannerWorkSessionId, WorkSessionStore } from "../work-session.ts";
 import {
@@ -1679,6 +1680,7 @@ const eventColumns =
 // A v2 hold the host or the Investigator is still working on: a replan, a
 // recovery wait with an automatic retry, or an unattached Investigator run.
 const v2AiHold = (s: string) => `(${s}.hold_reason = 'investigator-replan'
+  OR ${repairOwnsHold(s)}
   OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
       WHERE e.subject_kind = 'task' AND e.subject_id = ${s}.task_id
         AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object'
@@ -17844,6 +17846,11 @@ ${result.tail}`,
           FROM task_stages s JOIN tasks t ON t.id = s.task_id
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+            AND NOT ${repairOwnsHold("s")}
+            AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_kind = 'task'
+              AND r.subject_id = s.task_id AND r.kind = 'task.repair-state'
+              AND json_extract(r.data, '$.revision') = s.revision
+              AND json_extract(r.data, '$.status') = 'investigating')
             AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
           UNION ALL
           SELECT CASE s.stage WHEN 'human-review' THEN 'task-v2-review' ELSE 'task-v2-merge' END,
