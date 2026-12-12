@@ -1333,6 +1333,11 @@ export class Conductor {
         .get(state.taskId, mode);
       if (!row || (row.status !== "failed" && row.status !== "timed-out"))
         return null;
+      const code =
+        mode === "task" &&
+        (row.code === "needs-scope" || row.code === "scope-request-unrecorded")
+          ? "no-changes"
+          : row.code;
       const paths = row.paths
         ? readPathViolations(JSON.parse(row.paths))
         : undefined;
@@ -1358,11 +1363,11 @@ export class Conductor {
         code: paths
           ? rejectedCode(paths)
           : row.failureClass === "auth" &&
-              (row.code === null ||
-                row.code === "actor-failed" ||
-                row.code === "host-error")
+              (code === null ||
+                code === "actor-failed" ||
+                code === "host-error")
             ? "authentication-failed"
-            : (row.code ?? "actor-failed"),
+            : (code ?? "actor-failed"),
         ...(!paths && row.status === "failed" && evidence && { evidence }),
         ...(!paths &&
           row.status === "failed" && {
@@ -3507,11 +3512,8 @@ export class Conductor {
       return true;
     }
     if (tail.kind === "scope.requested") {
-      this.#advance(
-        task,
-        state,
-        actorFailed(tail.status === "valid" ? "needs-scope" : "no-changes"),
-      );
+      // Older attempts may have journaled a request after collecting no changes.
+      this.#advance(task, state, actorFailed("no-changes"));
       return true;
     }
     if (
