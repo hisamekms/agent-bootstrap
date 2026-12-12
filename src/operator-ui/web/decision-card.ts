@@ -218,7 +218,8 @@ export function decisionCandidateCard(
   );
   return group(
     "li",
-    "card stack",
+    "card stack rule-candidate",
+    textElement("span", candidate.id, "ref"),
     textElement("h4", name, "title"),
     textElement(
       "p",

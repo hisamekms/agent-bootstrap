@@ -4,7 +4,7 @@
 
 import type { WorkplacePath } from "./view-path.ts";
 
-export const tabs = ["goals", "decisions", "problems"] as const;
+export const tabs = ["now", "decisions", "goals", "improvements"] as const;
 export type Tab = (typeof tabs)[number];
 
 export const settingsSectionNames = [
@@ -26,6 +26,7 @@ export type BaseView = {
   goalId?: string;
   taskId?: string;
   history?: true;
+  problems?: true;
   settings?: SettingsSection;
 };
 export type HostCheckView = {
@@ -68,21 +69,28 @@ function record(value: unknown) {
 
 function baseView(value: unknown): BaseView | undefined {
   const entry = record(value);
-  if (!entry || !tabs.includes(entry.tab as Tab)) return;
-  const tab = entry.tab as Tab;
+  if (!entry) return;
+  const legacyProblems = entry.tab === "problems";
+  const tab = legacyProblems ? "improvements" : (entry.tab as Tab);
+  if (!tabs.includes(tab)) return;
   const goalId = optionalId(entry, "goalId");
   const taskId = optionalId(entry, "taskId");
   if (!goalId.ok || !taskId.ok) return;
   if (entry.history !== undefined && entry.history !== true) return;
+  if (entry.problems !== undefined && entry.problems !== true) return;
   const settings = entry.settings;
   if (settings !== undefined && !isSettingsSection(settings)) return;
   if (tab !== "goals" && (goalId.value || taskId.value)) return;
   if (tab !== "decisions" && entry.history) return;
+  if (tab !== "improvements" && entry.problems) return;
   return normalize({
     tab,
     ...(goalId.value && { goalId: goalId.value }),
     ...(taskId.value && { taskId: taskId.value }),
     ...(entry.history === true && { history: true as const }),
+    ...((legacyProblems || entry.problems === true) && {
+      problems: true as const,
+    }),
     ...(settings && { settings }),
   });
 }
@@ -113,6 +121,7 @@ export function normalize(view: View): View {
     ...(view.goalId !== undefined && { goalId: view.goalId }),
     ...(view.taskId !== undefined && { taskId: view.taskId }),
     ...(view.history && { history: true as const }),
+    ...(view.problems && { problems: true as const }),
     ...(isSettingsSection(view.settings) && { settings: view.settings }),
     ...(host && {
       hostCheck: {
