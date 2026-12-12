@@ -146,6 +146,18 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   const css = read("/app.css", "text/css; charset=utf-8");
   assert.match(css, /\.proposal-text\s*\{[^}]*white-space:\s*pre-wrap/);
   assert.match(css, /\.xterm-helper-textarea\b/);
+  const narrowWorkplace = css.match(
+    /@container\s+workplace\s*\(width\s*<=\s*520px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/,
+  );
+  assert.ok(narrowWorkplace?.[1]);
+  assert.match(
+    narrowWorkplace[1],
+    /\.workplace-row\s*\{[^}]*grid-template-columns:\s*16px\s+var\(--workplace-ref-width\)\s*minmax\(0,\s*1fr\)/,
+  );
+  assert.match(
+    css,
+    /\.workplace-row\s*\{[^}]*grid-template-columns:\s*16px\s+minmax\(0,\s*10ch\)\s*var\(--workplace-ref-width\)\s*minmax\(0,\s*1fr\)/,
+  );
   const selectedTab = css.match(
     /\.tab\[aria-selected=["']?true["']?\]\s*\{([^}]*)\}/,
   )?.[1];

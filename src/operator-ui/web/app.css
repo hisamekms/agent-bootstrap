@@ -810,6 +810,7 @@ ol {
   }
 }
 #host {
+  --workplace-ref-width: calc(2 * var(--space-section));
   container: workplace / inline-size;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
@@ -1619,7 +1620,9 @@ pre,
 }
 .workplace-row {
   display: grid;
-  grid-template-columns: 16px minmax(0, 10ch) auto minmax(0, 1fr) auto auto;
+  grid-template-columns:
+    16px minmax(0, 10ch) var(--workplace-ref-width) minmax(0, 1fr)
+    auto auto;
   align-items: center;
   width: 100%;
   min-height: var(--size-row);
@@ -1634,7 +1637,9 @@ pre,
   cursor: pointer;
 }
 #decision-compact .workplace-row {
-  grid-template-columns: 16px auto minmax(0, 1fr) auto auto;
+  grid-template-columns:
+    16px var(--workplace-ref-width) minmax(0, 1fr)
+    auto auto;
 }
 #decision-compact .workplace-row-kind {
   display: none;
@@ -1642,7 +1647,6 @@ pre,
 .workplace-row:hover {
   background: var(--hover);
 }
-.workplace-row .ref,
 .rule-candidate .ref,
 .timeline .ref,
 .workplace-row-kind,
@@ -1679,7 +1683,9 @@ pre,
     justify-content: end;
   }
   .workplace-row {
-    grid-template-columns: 16px auto minmax(0, 1fr) auto auto;
+    grid-template-columns:
+      16px var(--workplace-ref-width) minmax(0, 1fr)
+      auto auto;
     gap: var(--space-part);
     padding-inline: var(--space-group);
   }
@@ -3183,7 +3189,7 @@ code.diff-viewer-path,
 }
 .now-goal-title {
   display: grid;
-  grid-template-columns: 16px auto minmax(0, 1fr);
+  grid-template-columns: 16px var(--workplace-ref-width) minmax(0, 1fr);
   align-items: center;
   gap: var(--space-group);
 }
@@ -3255,7 +3261,9 @@ code.diff-viewer-path,
 }
 .now-history-row {
   display: grid;
-  grid-template-columns: max-content auto minmax(0, 1fr) auto;
+  grid-template-columns:
+    max-content var(--workplace-ref-width) minmax(0, 1fr)
+    auto;
   align-items: center;
   gap: var(--space-group);
   width: 100%;
@@ -3267,6 +3275,12 @@ code.diff-viewer-path,
   font: var(--type-body);
   text-align: start;
   cursor: pointer;
+}
+.workplace-row > .ref,
+.now-goal-title > .ref,
+.now-history-row > .ref {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .now-pace {
   display: grid;

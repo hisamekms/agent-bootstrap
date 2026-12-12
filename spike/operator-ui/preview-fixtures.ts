@@ -643,16 +643,22 @@ function proposalFixtures(main: GoalDetail, active: GoalDetail) {
 
 export function decisionCardFixtures(at: string): PanelInboxItem[] {
   const sample = {
-    subject: {},
     state: "open",
     weight: "action",
     at,
   } as const;
+  const goal = { goalId: "goal-G25", goalRef: "G25" };
   return [
     {
       ...sample,
       id: "preview-technical-limit",
       kind: "task-v2-held",
+      subject: {
+        ...goal,
+        taskId: "task-G25-1",
+        taskRef: "G25-1",
+        ref: "G25-1",
+      },
       title: "外部サービスへの接続の検査方法",
       next: "ローカルの検証環境では外部サービスに接続できません。",
       decisionCard: {
@@ -683,6 +689,7 @@ export function decisionCardFixtures(at: string): PanelInboxItem[] {
       ...sample,
       id: "preview-limit-approval",
       kind: "goal-v2-held",
+      subject: { ...goal, ref: goal.goalRef },
       title: "残りの作業方針",
       next: "残りの作業は現行の Goal の上限に収まりません。",
       decisionCard: {
@@ -708,6 +715,7 @@ export function decisionCardFixtures(at: string): PanelInboxItem[] {
       ...sample,
       id: "preview-human-only",
       kind: "task-v2-held",
+      subject: {},
       title: "モデルの再ログイン",
       next: "ログイン後に作業を再開できます。",
       decisionCard: {
@@ -725,7 +733,7 @@ export function decisionCardFixtures(at: string): PanelInboxItem[] {
 export function createPreviewMethods(
   publish: (push: Push) => void,
   stop: () => void,
-  showDecisionExamples = false,
+  showScreenExamples = false,
 ): PreviewMethods {
   const openedAt = Date.now();
   const minutesAgo = (minutes: number) =>
@@ -1916,7 +1924,7 @@ export function createPreviewMethods(
         }),
         ...(takeover && { takeover: true }),
       },
-      ...(showDecisionExamples &&
+      ...(showScreenExamples &&
         proposal.kind === "host-check" &&
         index === examples.length - 1 && {
           hostCheckApprovalCount: 3,
@@ -1924,7 +1932,7 @@ export function createPreviewMethods(
     };
   });
   rows.push(
-    ...(showDecisionExamples ? decisionCardFixtures(minutesAgo(3)) : []),
+    ...(showScreenExamples ? decisionCardFixtures(minutesAgo(3)) : []),
     ...plannerExamples.map(({ row }) => row),
     executorQuestionRow,
     {
@@ -2436,7 +2444,7 @@ export function createPreviewMethods(
   }
 
   function workplaceNow({
-    since,
+    since = showScreenExamples ? minutesAgo(48 * 60) : undefined,
   }: Methods["workplace.now"]["params"]): Methods["workplace.now"]["result"] {
     const at = Date.now();
     const dayMs = 86_400_000;
