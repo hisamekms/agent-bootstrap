@@ -3139,3 +3139,177 @@ code.diff-viewer-path,
   color: var(--text-2);
   text-decoration: line-through;
 }
+
+.now-chips,
+.now-pace-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-group);
+}
+.now-chip-button {
+  border: 1px solid var(--line-strong);
+  color: var(--action);
+  cursor: pointer;
+}
+.now-chip-button:hover {
+  background: var(--hover);
+}
+.now-goal {
+  display: grid;
+  gap: var(--space-part);
+  width: 100%;
+  min-height: var(--size-row);
+  padding: var(--space-group) var(--space-inline);
+  border: 1px solid var(--text-3);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: var(--type-body);
+  text-align: start;
+  cursor: pointer;
+}
+.now-goal:hover,
+.now-history-row:hover {
+  background: var(--hover);
+}
+.now-goal-title {
+  display: grid;
+  grid-template-columns: 16px auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-group);
+}
+.now-goal-title .waiting {
+  width: 12px;
+  height: 12px;
+  border: 1px dashed var(--text-3);
+  border-radius: 50%;
+}
+.now-goal-title .waiting .visual-icon {
+  display: none;
+}
+.now-star {
+  color: var(--text-2);
+}
+.now-goal-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-part) var(--space-group);
+  min-width: 0;
+}
+.now-running-task,
+.now-task-cells {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-part);
+  min-width: 0;
+}
+.now-task-cell {
+  inline-size: var(--space-inline);
+  block-size: var(--space-inline);
+  border: 1px solid var(--text-3);
+  border-radius: var(--radius-part);
+}
+.now-task-cell.pending {
+  border-style: dashed;
+}
+.now-task-cell.done {
+  background: var(--done);
+  border-color: var(--done);
+}
+.now-task-cell.running {
+  background: var(--on-action);
+}
+.now-task-cell.stalled {
+  background: var(--attention);
+  border-color: var(--attention);
+}
+.now-task-cell.human {
+  background: var(--danger);
+  border-color: var(--danger);
+}
+.now-history {
+  padding: var(--space-group) var(--space-inline);
+}
+.now-history-summary {
+  color: var(--action);
+  font: var(--type-meta-strong);
+  cursor: pointer;
+}
+.now-history-summary span {
+  display: inline-block;
+  margin-inline-end: var(--space-group);
+}
+.now-history[open] > .stack {
+  margin-block-start: var(--space-group);
+}
+.now-history-row {
+  display: grid;
+  grid-template-columns: max-content auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-group);
+  width: 100%;
+  padding: var(--space-part) var(--space-group);
+  border: 0;
+  border-radius: var(--radius-part);
+  background: transparent;
+  color: var(--text);
+  font: var(--type-body);
+  text-align: start;
+  cursor: pointer;
+}
+.now-pace {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24ch), 1fr));
+  gap: var(--space-group);
+}
+.now-pace-card {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: var(--space-part);
+  padding: var(--space-group) var(--space-inline);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.now-metric {
+  font: var(--type-body-strong);
+}
+.now-sparkline {
+  width: 12ch;
+  height: var(--space-section);
+  color: var(--text-2);
+}
+.now-sparkline path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+.now-sparkline circle {
+  fill: currentColor;
+}
+.now-duration-bar {
+  display: block;
+  width: min(100%, 20ch);
+  height: var(--space-group);
+  overflow: hidden;
+  border-radius: var(--radius-part);
+  background: var(--neutral-soft);
+}
+.now-human-wait {
+  display: block;
+  height: 100%;
+  background: var(--attention);
+}
+@container workplace (width <= 520px) {
+  .now-history-row {
+    gap: var(--space-part);
+    padding-inline: 0;
+  }
+  .now-history-kind {
+    display: none;
+  }
+}
