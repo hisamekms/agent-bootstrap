@@ -937,7 +937,8 @@ function proposalWarnings(
           ),
         ]
       : []),
-    ...("withheld" in violations || violations.length
+    ...((proposal.kind !== "task" || !proposal.pathsAreAdvisory) &&
+    ("withheld" in violations || violations.length)
       ? [
           warningSummary(
             "withheld" in violations ? "範囲外" : `範囲外 ${violations.length}`,
@@ -1108,7 +1109,16 @@ function proposalEvidence(
     "div",
     "stack",
     ...("withheld" in pathViolations || pathViolations.length
-      ? [facts([["範囲外のパス", proposalList(pathViolations)]])]
+      ? [
+          facts([
+            [
+              proposal.kind === "task" && proposal.pathsAreAdvisory
+                ? "Goal の範囲外の計画パス"
+                : "範囲外のパス",
+              proposalList(pathViolations),
+            ],
+          ]),
+        ]
       : []),
     ...(gates.length
       ? [textElement("p", delegationExplanation(gates), "warning")]
@@ -3500,7 +3510,8 @@ export function createInboxPanel(
       const violations = viewed?.pathViolations;
       const labels = [
         reason.textContent && "内容が更新されました",
-        violations &&
+        !(viewed?.kind === "task" && viewed.pathsAreAdvisory) &&
+          violations &&
           ("withheld" in violations || violations.length) &&
           "範囲外",
         (answer?.agentGates.length || viewed?.loosening.length) && "委任拡大",
@@ -8782,6 +8793,14 @@ function taskDetail(
   const info = detailFold("情報", `task-info:${task.id}`, [
     facts([
       ["パス", task.paths.join(", ") || "—"],
+      ...(task.outsideGoalPaths
+        ? [
+            [
+              "Goal の範囲外の計画パス",
+              reviewPathList(task.outsideGoalPaths),
+            ] as [string, Node],
+          ]
+        : []),
       ["試行", `${task.attempt.current} / ${task.attempt.max}`],
       [
         "経過時間",

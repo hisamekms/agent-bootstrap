@@ -70,8 +70,14 @@ import {
   readOperatorProblems,
   operatorTask,
   operatorTaskList,
+  operatorProposal,
   projectOperatorInbox,
+  readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
+import {
+  isProposal,
+  validTaskChanges,
+} from "../src/operator-ui/web/protocol.ts";
 import {
   conciergeInbox,
   projectInbox,
@@ -253,6 +259,88 @@ function addTask(store: Store, goalId: string) {
   assert.equal(receipt.status, "registered");
   return receipt.taskId;
 }
+
+test("v2 Planner registers Goal-external paths and records them as plan evidence", async () => {
+  using f = fixture();
+  const { store } = f;
+  const goalId = register(store);
+  const decision = nextTask();
+  const outside = "support/example.ts";
+  decision.tasks[0]!.predictedPaths = ["docs/example.md", outside];
+  assert.equal(
+    await turn(store, async (input) => answer(input, decision)),
+    true,
+  );
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  const [task] = store.listTasks(goalId);
+  assert.ok(task);
+  assert.deepEqual(task.content.paths, decision.tasks[0]!.predictedPaths);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: task.id, limit: 20 })
+      .find(({ kind }) => kind === "task.auto-registered")?.data,
+    { proposalId: task.proposalId, outsideGoalPaths: [outside] },
+  );
+  const proposal = await operatorProposal(store, f.root, task.proposalId);
+  assert.ok(isProposal(proposal));
+  assert.partialDeepStrictEqual(proposal, {
+    status: "registered",
+    pathsAreAdvisory: true,
+    pathViolations: [outside],
+  });
+  const detail = await readOperatorTask(store, f.root, task.id);
+  assert.ok(validTaskChanges("task.get", detail));
+  assert.deepEqual(detail?.outsideGoalPaths, [outside]);
+});
+
+test("a v2 Planner Task outside Goal paths still needs approval under a token rule", async () => {
+  using f = fixture();
+  const { store } = f;
+  const goalId = register(store);
+  store.setRules(
+    [
+      {
+        id: "budget-review",
+        name: "Budget review",
+        gate: "task-registration",
+        action: "human",
+        enabled: true,
+        order: 0,
+        conditions: { maxTokens: budgets.maxTokens },
+      },
+    ],
+    "cli",
+  );
+  const decision = nextTask();
+  decision.tasks[0]!.predictedPaths = ["outside.md"];
+  assert.equal(
+    await turn(store, async (input) => answer(input, decision)),
+    true,
+  );
+  assert.deepEqual(store.listTasks(goalId), []);
+  const [proposal] = store.listProposals({ status: "pending" });
+  assert.ok(proposal);
+  assert.partialDeepStrictEqual(store.getProposalDetails(proposal.id), {
+    gate: "task-registration",
+    policy: "human",
+    source: "rule",
+    ruleId: "budget-review",
+  });
+  assert.deepEqual(store.pendingRegistrationApprovals(0, 10).ids, []);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: goalId, limit: 20 })
+      .find(({ kind }) => kind === "goal.planner-settled")?.data,
+    { reason: "needs-human" },
+  );
+  assert.ok(
+    store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    }).taskId,
+  );
+});
 
 for (const toolchain of ["bun", "bun-glibc"] as const) {
   test(`Planner's next Task uses ${toolchain} when the Goal omits profiles`, async () => {
@@ -3717,7 +3805,7 @@ test("the Planner registers two overlapping Tasks in answer order and the Conduc
       assert.ok(
         plan.command.argv.some((arg) =>
           arg.includes(
-            "Propose one to goalConcurrency in-scope Tasks that can proceed in parallel",
+            "Propose one to goalConcurrency Tasks that can proceed in parallel",
           ),
         ),
       );
@@ -3838,7 +3926,7 @@ for (const bound of ["row count", "file size"] as const) {
     const fake = runner(store, async (plan, id) => {
       assert.ok(
         plan.command.argv.some((arg) =>
-          arg.includes("Propose exactly one in-scope next Task"),
+          arg.includes("Propose exactly one next Task"),
         ),
       );
       assert.ok(
@@ -3957,6 +4045,7 @@ test("discarding a v2 Goal lapses pending Planner proposals and clears its inbox
   store.configureGoalPublishing({ enabled: true });
   const id = register(store);
   const { ref } = store.getGoal(id)!;
+  store.setGoalPolicy(id, "task-registration", "human", "operator-ui");
   const decision = nextTask();
   decision.tasks[0]!.predictedPaths = ["outside.md"];
   await turn(store, async (input) => answer(input, decision));
@@ -4217,6 +4306,7 @@ test("discard audit failure preserves the Goal, Tasks, executions and proposals"
     requestedBy: { kind: "host" },
     taskId,
   });
+  store.setGoalPolicy(id, "task-registration", "human", "operator-ui");
   const pending = store.proposeTask(
     { ...taskContent, goalId: id, paths: ["outside.md"] },
     { kind: "host" },

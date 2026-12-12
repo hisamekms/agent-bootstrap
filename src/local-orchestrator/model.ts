@@ -953,9 +953,13 @@ export function fitsScope(
   goal: GoalContent,
   task: TaskContent,
   registeredTaskCount: number,
+  { pathsAreAdvisory = false }: { pathsAreAdvisory?: boolean } = {},
 ): { ok: true } | { ok: false; reasons: string[] } {
   const reasons: string[] = [];
-  if (task.paths.some((path) => !allowsPath(goal.scope.paths, path)))
+  if (
+    !pathsAreAdvisory &&
+    task.paths.some((path) => !allowsPath(goal.scope.paths, path))
+  )
     reasons.push("paths");
   if (!goal.scope.profiles.includes(task.profile)) reasons.push("profile");
   if (!goal.scope.actors.includes(task.actor)) reasons.push("actor");
