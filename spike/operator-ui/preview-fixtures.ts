@@ -653,7 +653,7 @@ export function decisionCardFixtures(at: string): PanelInboxItem[] {
       ...sample,
       id: "preview-technical-limit",
       kind: "task-v2-held",
-      title: "外部サービスへの接続をどう検査しますか？",
+      title: "外部サービスへの接続の検査方法",
       next: "ローカルの検証環境では外部サービスに接続できません。",
       decisionCard: {
         kind: "technical-limit",
@@ -683,7 +683,7 @@ export function decisionCardFixtures(at: string): PanelInboxItem[] {
       ...sample,
       id: "preview-limit-approval",
       kind: "goal-v2-held",
-      title: "残りの作業をどう進めますか？",
+      title: "残りの作業方針",
       next: "残りの作業は現行の Goal の上限に収まりません。",
       decisionCard: {
         kind: "limit-approval",
@@ -708,7 +708,7 @@ export function decisionCardFixtures(at: string): PanelInboxItem[] {
       ...sample,
       id: "preview-human-only",
       kind: "task-v2-held",
-      title: "モデルにログインし直してください",
+      title: "モデルの再ログイン",
       next: "ログイン後に作業を再開できます。",
       decisionCard: {
         kind: "human-only",
@@ -966,7 +966,7 @@ export function createPreviewMethods(
         holdEventId,
         noteVersion: 1,
         structured: {
-          question: "領収書の CSV はどの形式で出力しますか？",
+          question: "領収書 CSV の出力形式",
           options: [
             { label: "A", text: "従来の列順を維持する" },
             { label: "B", text: "日付を先頭の列に移す" },
@@ -986,7 +986,7 @@ export function createPreviewMethods(
         id: `goal-v2-held:${holdEventId}`,
         kind: "goal-v2-held",
         weight: "action",
-        title: "Planner の質問",
+        title: "領収書 CSV の出力形式",
         next: "出力形式を選んでください。",
         at,
         state: "open",
@@ -1406,6 +1406,15 @@ export function createPreviewMethods(
     updatedAt: minutesAgo(1),
     question: {
       id: "preview-executor-question",
+      card: {
+        type: "executor-pick",
+        question: "金額が空欄の行の扱い",
+        options: [
+          { label: "行を読み飛ばす", outcome: "入力を続ける" },
+          { label: "エラーとして報告", outcome: "入力を止める" },
+        ],
+        points: [],
+      },
       text: "金額が空欄の行をどう扱いますか？\nA. 空欄の行を読み飛ばす\nB. 空欄の行をエラーとして報告する",
       evidence:
         "既存の CSV の一部では、集計対象外の行は金額が空欄になっています。",
@@ -1421,7 +1430,7 @@ export function createPreviewMethods(
     id: `task-v2-held:${executorQuestionTask.id}:${executorQuestionTask.workflow.revision}`,
     kind: "task-v2-held",
     weight: "action",
-    title: "Executor の質問",
+    title: "金額が空欄の行の扱い",
     next: "空欄の扱いを選んでください。",
     at: executorQuestionTask.workflow.updatedAt,
     state: "open",
@@ -3287,7 +3296,7 @@ export function createPreviewMethods(
             id: `task-v2-merge:${entry.id}:${workflow.revision}`,
             kind: "task-v2-merge",
             weight: "action",
-            title: `Task ${entry.ref} のマージを承認してください`,
+            title: entry.title,
             next: "GitHub でのマージも可能です。",
             subject: {
               taskId: entry.id,

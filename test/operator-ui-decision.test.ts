@@ -2550,6 +2550,87 @@ test("Now sorts all human waits and compact decisions keep full Task refs", asyn
   );
 });
 
+test("human decisions use the same short headings and kinds on all three surfaces", async (t) => {
+  const { elements, findAction, inbox } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+    true,
+  );
+  const rows = methods["inbox.list"]({});
+  const idFor = (actor: "Planner" | "Executor") =>
+    rows.find((row) => "askBack" in row && row.askBack.actor === actor)!.id;
+  const expected = [
+    ["inbox-proposal-host-check-2", "承認 · ホストの検査", "VM の起動の検査"],
+    ["inbox-proposal-import-integration", "レビュー", "インポートの列名の照合"],
+    [
+      "inbox-proposal-filter-task",
+      "承認 · 範囲",
+      "CSV の空欄のテストの作業範囲の追加",
+    ],
+    [idFor("Planner"), "質問 · Goal（Planner）", "領収書 CSV の出力形式"],
+    [idFor("Executor"), "質問 · Task（Executor）", "金額が空欄の行の扱い"],
+    [
+      "preview-technical-limit",
+      "技術上の制限",
+      "外部サービスへの接続の検査方法",
+    ],
+    ["preview-limit-approval", "上限 · AI の案を承認", "残りの作業方針"],
+    ["preview-human-only", "あなたにしかできない", "モデルの再ログイン"],
+  ];
+
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-now")!.click();
+  await settle();
+  const now = elements.get("now-content")!;
+  elements.get("tab-decisions")!.click();
+  await settle();
+  elements.get("decision-compact-toggle")!.click();
+  const compact = elements.get("decision-compact")!;
+
+  for (const [id, kind, title] of expected) {
+    for (const [prefix, root] of [
+      ["now-decision", now],
+      ["compact-decision", compact],
+    ] as const) {
+      const row = findAction(`${prefix}:${id}`, root);
+      assert.equal(
+        row?.querySelector(".workplace-row-title")?.textContent,
+        title,
+        id,
+      );
+      assert.equal(
+        row?.querySelector(".workplace-row-kind")?.textContent,
+        kind,
+        id,
+      );
+    }
+    const card = inbox.find(({ dataset }) => dataset.decisionId === id);
+    assert.equal(
+      card?.querySelector(".decision-question")?.visibleText,
+      title,
+      id,
+    );
+    assert.equal(card?.querySelector(".status-text")?.visibleText, kind, id);
+  }
+  for (const cardTitle of inbox.querySelectorAll(".decision-question")) {
+    assert.ok(
+      Array.from(cardTitle.visibleText).length <= 20,
+      cardTitle.visibleText,
+    );
+    assert.doesNotMatch(cardTitle.visibleText, /[？?…]/);
+  }
+});
+
 test("Now remembers a visit after ten visible seconds and keeps its history cutoff during polling", async (t) => {
   const { elements, storage } = hostDocument(t);
   const begin = Date.parse("2026-12-12T01:00:00Z");
@@ -4024,14 +4105,11 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   assert.deepEqual(taskCardRefs(inbox), ["G1"]);
   assert.match(
     inbox.visibleText,
-    /領収書の CSV はどの形式で出力しますか？.*A: 従来の列順.*B: 日付.*C: 出力時/,
+    /領収書 CSV の出力形式.*A: 従来の列順.*B: 日付.*C: 出力時/,
   );
   assert.match(inbox.visibleText, /Planner に聞き返しています（質問中）/);
   assert.match(inbox.visibleText, /✦ Planner の答え.*今のテンプレート/);
-  assert.match(
-    inbox.visibleText,
-    /金額が空欄の行をどう扱いますか？.*A\. 空欄の行を読み飛ばす/,
-  );
+  assert.match(inbox.visibleText, /金額が空欄の行の扱い.*行を読み飛ばす/);
   elements.get("tab-now")!.click();
   await settle();
   assert.match(now.visibleText, /あなたの番 \d+.*動いている \d+/);
@@ -5890,7 +5968,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   host.connect();
   await settle();
   assert.equal(badge.textContent, "18");
-  assert.ok(byName(inbox, "マージの承認"));
+  assert.ok(byName(inbox, "レビュー"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
   assert.match(inbox.visibleText, /3 ファイル\+57−4/);
@@ -11536,10 +11614,7 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
 
   problems = [{ ...problem, holdInboxId: item.id }];
   await host.refresh();
-  assert.match(
-    inbox.visibleText,
-    /質問 · Goal（Planner）.*criterion-7 はどの案/,
-  );
+  assert.match(inbox.visibleText, /質問 · Goal（Planner）.*仕様の選択/);
   assert.equal(elements.get("badge-decisions")!.textContent, "1");
   assert.equal(elements.get("problem-list-open")!.textContent, "問題を開く");
   assert.ok(!inbox.visibleText.includes(text));
@@ -12114,9 +12189,15 @@ test("decision queue answers scope cards and opens only one evidence panel", asy
   const firstId = entries[0]!.id;
   const secondId = entries[1]!.id;
   assert.equal(inbox.querySelectorAll(".decision-card").length, 2);
-  assert.match(inbox.visibleText, /範囲の追加.*G24.*待ち 1 件.*作業範囲に追加/);
+  assert.match(
+    inbox.visibleText,
+    /承認 · 範囲.*G24.*待ち 1 件.*作業範囲の追加/,
+  );
   const heading = inbox.querySelector(".decision-question")!;
-  assert.equal(heading.querySelector("bdi")?.textContent, base.answer.title);
+  assert.equal(
+    heading.querySelector("bdi")?.textContent,
+    "Titleの作業範囲の追加",
+  );
   assert.equal(heading.querySelector(".sr-only")?.textContent, "AI の記述 ");
   assert.doesNotMatch(inbox.visibleText, /移行手順の全文/);
   click(`detail:${firstId}`, inbox);
@@ -12189,7 +12270,7 @@ test("decision queue asks each author for an explanation and submits the human c
     noteVersion: 2,
     criteria: [{ id: "criterion-1", text: "既存データを使う" }],
     structured: {
-      question: "どの仕様にしますか？",
+      question: "既存仕様との互換性",
       options: [
         { label: "A", text: "既存仕様" },
         { label: "B", text: "新仕様" },
@@ -12219,6 +12300,7 @@ test("decision queue asks each author for an explanation and submits the human c
   const original = preview["task.get"]({ id: "task-G1-8" });
   const task: TaskDetail = {
     ...original,
+    title: "CSV の列順を確認する",
     goalId: goal.id,
     goalRef: goal.ref,
     workflow: {
@@ -12362,20 +12444,20 @@ test("decision queue asks each author for an explanation and submits the human c
   await settle();
   assert.match(
     inbox.visibleText,
-    /どの仕様にしますか？.*✦ おすすめ · A.*既存仕様/,
+    /既存仕様との互換性.*✦ おすすめ · A.*既存仕様/,
   );
   assert.match(
     inbox.visibleText,
-    /質問 · Task（Executor）.*どちらを\\u202e先にしますか？.*先に確認する/,
+    /質問 · Task（Executor）.*CSV の列順の確認の進め方.*先に確認する/,
   );
   assert.equal(elements.get("badge-decisions")!.textContent, "2");
   assert.equal(elements.get("problem-list-open")!.textContent, "問題を開く");
   const question = inbox.find(
-    (node) => node.tag === "h3" && node.visibleText.startsWith("どちらを"),
+    (node) => node.tag === "h3" && node.visibleText.startsWith("CSV の列順"),
   )!;
   assert.equal(
     question.querySelector("bdi")?.textContent,
-    "どちらを\\u202e先にしますか？",
+    "CSV の列順の確認の進め方",
   );
   assert.equal(question.querySelector(".sr-only")?.textContent, "AI の記述 ");
   const pills = inbox.querySelector(".pills")!;
@@ -12706,6 +12788,10 @@ for (const actor of ["Planner", "Executor"] as const) {
     host.connect();
     elements.get("tab-decisions")!.click();
     await settle();
+    assert.equal(
+      inbox.querySelector(".decision-question")?.visibleText,
+      "作業範囲の追加",
+    );
 
     const yes = findAction(`approve:${id}`, inbox)!;
     assert.equal(
@@ -13070,10 +13156,7 @@ test("decision queue merges a Task with the current revision and review digest",
   host.connect();
   elements.get("tab-decisions")!.click();
   await settle();
-  assert.match(
-    inbox.visibleText,
-    /マージの承認.*docs\/decision\.md.*AGENTS\.md/,
-  );
+  assert.match(inbox.visibleText, /レビュー.*docs\/decision\.md.*AGENTS\.md/);
   click(`detail:${item.id}`, inbox);
   const detail = elements
     .get("decisions")!

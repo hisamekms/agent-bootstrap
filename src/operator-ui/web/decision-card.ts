@@ -5,7 +5,7 @@ import type {
   HumanDecision,
 } from "../../local-orchestrator/decision-history.ts";
 import { action, group, textElement } from "./dom.ts";
-import type { PanelInboxItem } from "./protocol.ts";
+import type { GoalDetail, PanelInboxItem, TaskDetail } from "./protocol.ts";
 import type { WorkplaceChannel } from "./channel.ts";
 import type { DecisionAskBackProgress } from "../../local-orchestrator/decision-ask-back.ts";
 
@@ -471,88 +471,121 @@ export function decisionChoices(
   );
 }
 
-export function decisionKind(item: PanelInboxItem) {
+export function decisionPresentation(
+  item: PanelInboxItem,
+  context: {
+    ask?: GoalDetail["plannerAsk"];
+    task?: TaskDetail | undefined;
+    goalTitle?: string | undefined;
+  } = {},
+) {
+  const { ask, task, goalTitle } = context;
+  const proposal = "answer" in item ? item.answer : undefined;
+  const planner = ask && "text" in ask ? ask.structured : undefined;
+  const workflow = task?.workflow;
+  const executor = workflow?.question?.pending ? workflow.question : undefined;
+  const card = planner?.card ?? executor?.card;
+  const subject = proposal?.title ?? task?.title ?? item.modelText ?? goalTitle;
+  const topic = subject
+    ?.trim()
+    .replace(/を([^を]+)する$/u, "の$1")
+    .replace(/する$/u, "");
+  const subjectLabel = topic && (shortDecisionHeading(topic) ?? `「${topic}」`);
+  const heading = (kind: string, target: string, summary?: string) => {
+    const withTarget =
+      subjectLabel &&
+      (subjectLabel === target || subjectLabel.endsWith(`の${target}`)
+        ? subjectLabel
+        : `${subjectLabel}の${target}`);
+    const title = decisionSummary(summary) ?? shortDecisionHeading(withTarget);
+    return { kind, question: title ? modelQuestion(title) : target };
+  };
   switch (item.decisionCard?.kind) {
     case "technical-limit":
-      return "技術上の制限";
+      return heading("技術上の制限", "検査方法", item.title);
     case "limit-approval":
-      return "上限 · AI の案を承認";
+      return heading("上限 · AI の案を承認", "残りの作業方針", item.title);
     case "human-only":
-      return "あなたにしかできない";
+      return heading("あなたにしかできない", "作業の再開手順", item.title);
   }
-  const proposal = "answer" in item ? item.answer.kind : undefined;
-  if (proposal === "task") return "範囲の追加";
-  if (proposal === "integration") return "マージの承認";
-  if (proposal === "host-check") return "承認 · ホスト検査";
-  switch (item.kind) {
-    case "task-registration":
-      return "範囲の追加";
-    case "integration":
-      return "マージの承認";
-    case "pr-merge":
-    case "task-v2-review":
-      return "レビュー";
-    case "task-v2-merge":
-      return "マージの承認";
-    case "host-check":
-      return "承認 · ホスト検査";
-    case "goal-registration":
-      return "承認 · 新しい Goal";
-    case "secret-test-required":
-      return "機密 · シークレットの動作確認";
-    case "goal-dependency-cancelled":
-      return "Goal の依存関係";
-    default:
-      return "人の判断";
-  }
+  if (
+    card?.type === "scope-add" ||
+    proposal?.kind === "task" ||
+    item.kind === "task-registration"
+  )
+    return heading("承認 · 範囲", "作業範囲の追加", card?.question);
+  if (
+    proposal?.kind === "host-check" ||
+    item.kind === "host-check" ||
+    workflow?.holdReason === "host-check-required"
+  )
+    return heading("承認 · ホストの検査", "検査");
+  if (
+    proposal?.kind === "integration" ||
+    item.kind === "integration" ||
+    item.kind === "pr-merge" ||
+    item.kind === "task-v2-review" ||
+    item.kind === "task-v2-merge"
+  )
+    return heading("レビュー", "変更", topic);
+  if (proposal?.kind === "goal" || item.kind === "goal-registration")
+    return heading("承認 · 新しい Goal", "Goal の登録");
+  if (workflow?.checkApproval)
+    return heading("承認 · 検査定義", "検査定義の変更");
+  if (item.kind === "secret-test-required")
+    return heading("機密", "シークレットの動作確認");
+  if (
+    workflow?.holdReason === "credential-leak" ||
+    workflow?.holdReason === "scan-incomplete"
+  )
+    return heading("機密", "機密の取り扱い");
+  if (item.kind === "goal-dependency-cancelled")
+    return heading("承認 · 依存関係", "依存関係の解除");
+  const actor = "askBack" in item ? item.askBack.actor : undefined;
+  if (ask || actor === "Planner")
+    return heading(
+      "質問 · Goal（Planner）",
+      "仕様の選択",
+      decisionSummary(card?.question) ?? planner?.question,
+    );
+  if (
+    executor ||
+    actor === "Executor" ||
+    workflow?.holdReason === "executor-question"
+  )
+    return heading("質問 · Task（Executor）", "進め方", card?.question);
+  return heading("質問", "再開方針");
 }
 
-export type DecisionQuestion =
-  | string
-  | {
-      model: string;
-      before: string;
-      after: string;
-    };
+function decisionSummary(text?: string) {
+  const question = text?.trim();
+  const yesNo = question?.replace(
+    /を([\p{Script=Han}\p{Script=Katakana}ー]+)しますか[？?]?$/u,
+    "の$1",
+  );
+  return shortDecisionHeading(yesNo);
+}
 
-export function modelQuestion(model: string, before = "", after = "") {
-  return { model: escapeTerminalControls(model), before, after };
+function shortDecisionHeading(text?: string) {
+  const title = text?.trim();
+  if (
+    title &&
+    Array.from(escapeTerminalControls(title)).length <= 20 &&
+    !/[？?。！!…\r\n]|(?:ますか|ですか|でしょうか|ください|[うくぐすつぬぶむる])$|^(?:Planner|Executor) の質問$|(?:PR #\d+|criterion-\d+)/u.test(
+      title,
+    )
+  )
+    return title;
+}
+
+export type DecisionQuestion = string | { model: string };
+
+function modelQuestion(model: string) {
+  return { model: escapeTerminalControls(model) };
 }
 
 export function decisionQuestionText(question: DecisionQuestion) {
-  return typeof question === "string"
-    ? question
-    : `${question.before}${question.model}${question.after}`;
-}
-
-export function decisionQuestion(
-  item: PanelInboxItem,
-  kind: string,
-): DecisionQuestion {
-  const subject =
-    ("answer" in item ? item.answer.title : null) ?? item.modelText;
-  switch (kind) {
-    case "レビュー":
-      return "変更をレビューして承認しますか？";
-    case "範囲の追加":
-      return subject
-        ? modelQuestion(subject, "「", "」を作業範囲に追加しますか？")
-        : "作業範囲を追加しますか？";
-    case "マージの承認":
-      return subject
-        ? modelQuestion(subject, "「", "」の変更を承認しますか？")
-        : "変更を承認しますか？";
-    case "承認 · ホスト検査":
-      return subject
-        ? modelQuestion(subject, "「", "」のホスト検査を実行しますか？")
-        : "ホスト検査を実行しますか？";
-    case "承認 · 新しい Goal":
-      return subject
-        ? modelQuestion(subject, "「", "」を Goal に登録しますか？")
-        : "Goal を登録しますか？";
-    default:
-      return subject ? modelQuestion(subject) : item.title;
-  }
+  return typeof question === "string" ? question : question.model;
 }
 
 export function decisionScope(
