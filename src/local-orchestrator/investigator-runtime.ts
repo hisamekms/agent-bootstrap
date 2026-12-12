@@ -178,9 +178,7 @@ export async function tickInvestigator(
         const hostCause = hostRepairCause(state.holdReason);
         if (
           !run &&
-          ((!investigate &&
-            !hostCause &&
-            state.holdReason !== "investigator-replan") ||
+          ((!investigate && state.holdReason !== "investigator-replan") ||
             goalNoteBoundaryHold(db, state.goalId) ||
             goalWaiting(store, state.goalId) ||
             v2RecoveryWait(db, state) ||
@@ -358,7 +356,10 @@ export async function tickInvestigator(
             ? "ab-code"
             : repairClass(diagnosis?.class ?? null);
         const repair =
-          !attachment && retryableStages.has(state.stage)
+          investigate &&
+          !attachment &&
+          diagnosis?.class !== "task-content" &&
+          retryableStages.has(state.stage)
             ? (launch.repair ?? detectedRepair)
             : undefined;
         let decision = routeDiagnosis(result, routing);
@@ -475,6 +476,19 @@ export async function tickInvestigator(
         }
         const change = (fields: Parameters<typeof transitionV2Task>[4]) =>
           transitionV2Task(db, audit, state.taskId, state.revision, fields);
+        if (launch.repair && !investigate) {
+          recordRepair(
+            audit,
+            state,
+            launch.repair,
+            {
+              status: "failed",
+              reason: "investigator-interrupted",
+            },
+            launch.executionId,
+          );
+          return true;
+        }
         if (failure === "credential-leak" || failure === "scan-incomplete")
           return !!change({
             stage: state.stage,
@@ -626,18 +640,16 @@ export async function tickInvestigator(
       });
 
     if (run) return finish(run, "failed", 0, "investigator-interrupted");
-    if (!canLaunch()) continue;
+    if (!investigate || !canLaunch()) continue;
     const note = store.getGoalNote(state.goalId);
     const blockedRepair = !context.repair
       ? null
-      : !investigate
-        ? "investigator-unavailable"
-        : !note
-          ? "missing-goal-note"
-          : store.workflowRead((db) => repairAttempts(db, state.taskId)) >=
-              MAX_TASK_REPAIRS
-            ? "repair-attempt-limit"
-            : null;
+      : !note
+        ? "missing-goal-note"
+        : store.workflowRead((db) => repairAttempts(db, state.taskId)) >=
+            MAX_TASK_REPAIRS
+          ? "repair-attempt-limit"
+          : null;
     if (context.repair && blockedRepair) {
       const repair = context.repair;
       return store.workflowWrite((db, audit) => {
@@ -666,7 +678,7 @@ export async function tickInvestigator(
         });
       });
     }
-    if (!investigate || !note) continue;
+    if (!note) continue;
     const release = trySlot();
     if (!release) continue;
     try {

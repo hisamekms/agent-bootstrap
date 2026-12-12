@@ -4,6 +4,10 @@ import {
 } from "../local-orchestrator/review-tier.ts";
 import { MAX_PACING_WAIT_MS } from "../local-orchestrator/pacing.ts";
 import {
+  stallThresholdsMs,
+  type StallSettings,
+} from "../local-orchestrator/stall-settings.ts";
+import {
   parseChecksConfig,
   resolveChecks,
   type ChecksConfig,
@@ -186,6 +190,7 @@ export interface Config {
   workflow?: "v1" | "v2";
   recovery?: RecoverySettings;
   pacing?: PacingSettings;
+  stall?: StallSettings;
   checks?: ChecksConfig;
   actors?: { Executor?: Harness };
   codex?: { model?: string; auth?: "siwc"; workSession?: boolean };
@@ -922,6 +927,22 @@ function validatePacing(settings: object, layer: Layer, next: ConfigFix) {
   }
 }
 
+function validateStall(settings: object, layer: Layer, next: ConfigFix) {
+  if (!Object.hasOwn(settings, "stall")) return;
+  if (layer !== "local")
+    invalid("stall", "Allowed only in private local.json.", next);
+  const { stall } = settings as { stall: unknown };
+  const values = record(stall, "stall", next, Object.keys(stallThresholdsMs));
+  for (const [stage, value] of Object.entries(values)) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
+      invalid(
+        `stall.${stage}`,
+        "Expected a positive integer in milliseconds.",
+        next,
+      );
+  }
+}
+
 function privateReviewKey(value: unknown) {
   return value && typeof value === "object" && Object.hasOwn(value, "autoMerge")
     ? "review.autoMerge"
@@ -1011,6 +1032,7 @@ export function parseConfig(
       "workflow",
       "recovery",
       "pacing",
+      "stall",
     );
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
@@ -1045,6 +1067,7 @@ export function parseConfig(
   validateWorkflow(raw, layer, next);
   validateRecovery(raw, layer, next);
   validatePacing(raw, layer, next);
+  validateStall(raw, layer, next);
   let checks: ChecksConfig | undefined;
   if (Object.hasOwn(raw, "checks")) {
     try {
@@ -1717,6 +1740,7 @@ export function mergeConfig(
       validateWorkflow(settings, layer, next);
       validateRecovery(settings, layer, next);
       validatePacing(settings, layer, next);
+      validateStall(settings, layer, next);
     }
   }
   if (Object.hasOwn(user, "checks"))
@@ -1728,6 +1752,10 @@ export function mergeConfig(
   if (local.pacing) {
     config.pacing = local.pacing;
     sources.pacing = "local";
+  }
+  if (local.stall) {
+    config.stall = local.stall;
+    sources.stall = "local";
   }
   if (local.recovery) {
     config.recovery = local.recovery;

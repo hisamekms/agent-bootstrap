@@ -15,39 +15,6 @@ export const repairableStages = new Set<V2Task["stage"]>([
   "ai-review",
 ]);
 
-const stallMinutes: Partial<Record<V2Task["stage"], number>> = {
-  plan: 30,
-  implement: 90,
-  check: 60,
-  "ai-review": 45,
-};
-
-export function taskStageStalled(db: Connection, state: V2Task, now: number) {
-  const minutes = stallMinutes[state.stage];
-  if (minutes === undefined || state.holdReason) return false;
-  const evidence = db
-    .query<{ started: string | null; progress: string | null }>(
-      `SELECT min(CASE WHEN kind = 'task.stage-started'
-        AND json_extract(data, '$.revision') = ?2 THEN at END) AS started,
-        max(CASE WHEN kind IN ('task.checkpoint-saved', 'check.run-finished') THEN at END) AS progress
-     FROM events WHERE subject_kind = 'task' AND subject_id = ?1`,
-    )
-    .get(state.taskId, state.revision)!;
-  const started = Date.parse(evidence.started ?? "");
-  const progress = Math.max(
-    started,
-    Date.parse(evidence.progress ?? evidence.started ?? ""),
-  );
-  return (
-    now - progress >= minutes * 60_000 &&
-    !db
-      .query(
-        "SELECT 1 FROM check_runs WHERE task_id = ? AND status = 'running'",
-      )
-      .get(state.taskId)
-  );
-}
-
 export type RepairCause = RepairClass | "stalled" | "ab-code";
 
 export function repairClass(value: string | null): RepairClass | undefined {
@@ -73,21 +40,15 @@ export function hostRepairCause(hold: string | null) {
   return hold ? (knownRepairCauses.get(hold) ?? repairClass(hold)) : undefined;
 }
 
-const repairHoldsSql = [
-  ...knownRepairCauses.keys(),
-  ...repairClasses,
-  "repair-failed",
-]
-  .map((hold) => `'${hold}'`)
-  .join(", ");
-
 export const repairOwnsHold = (s: string) => `(
-  ${s}.stage IN (${[...repairableStages].map((stage) => `'${stage}'`).join(", ")})
-  AND ${s}.hold_reason IN (${repairHoldsSql})
-  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.subject_kind = 'task'
-    AND e.subject_id = ${s}.task_id AND e.kind = 'task.stage-changed'
-    AND json_extract(e.data, '$.revision') = ${s}.revision
-    AND json_extract(e.data, '$.stop.kind') = 'boundary-violation')
+  ${s}.hold_reason = 'repair-failed'
+  OR coalesce((
+    SELECT json_extract(e.data, '$.revision') = ${s}.revision
+      AND json_extract(e.data, '$.status') = 'investigating'
+    FROM events e WHERE e.subject_kind = 'task'
+      AND e.subject_id = ${s}.task_id AND e.kind = 'task.repair-state'
+    ORDER BY e.rowid DESC LIMIT 1
+  ), 0)
 )`;
 
 // These are host-observed codes, never a model's explanation or recommendation.
@@ -212,7 +173,7 @@ export function settleRepairOnTransition(
 }
 
 // Reporting is derived from the same audited state the scheduler uses.
-export function readRepairs(db: Connection) {
+export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
   const latest = `FROM events e JOIN tasks t ON t.id = e.subject_id
     JOIN task_stages s ON s.task_id = t.id JOIN goals g ON g.id = s.goal_id
     WHERE e.subject_kind = 'task' AND e.kind = 'task.repair-state'
@@ -220,8 +181,13 @@ export function readRepairs(db: Connection) {
         WHERE r.subject_kind = 'task' AND r.subject_id = t.id
           AND r.kind = 'task.repair-state')`;
   const repairCount = db
-    .query<{ count: number }>(`SELECT count(*) AS count ${latest}`)
-    .get()!.count;
+    .query<{ count: number }>(
+      `SELECT count(*) AS count FROM (
+        SELECT t.id ${latest}
+        UNION SELECT value FROM json_each(?)
+      )`,
+    )
+    .get(JSON.stringify([...stalledTaskIds]))!.count;
   const repairs = db
     .query<{ taskId: string; taskRef: string; at: string; data: string }>(
       `SELECT t.id AS taskId, t.ref AS taskRef, e.at, e.data ${latest}

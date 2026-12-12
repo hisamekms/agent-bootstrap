@@ -1572,7 +1572,7 @@ export class ActorRunner {
           (input.repair
             ? ` The host observed a repair trigger: ${input.repair}.`
             : "") +
-          ` For a host repair trigger or an environment, infrastructure, or flaky diagnosis, the host only accepts ${repairActions.join(", ")} for this Task. Recommend human when that action cannot fix the cause. If agent-bootstrap code needs a change, use class ab-code and recommendation human, and supply a local repairDraft with a title, objective, acceptance criteria, and trust boundary assessment. Use uncertain if trust boundary impact is unclear. A draft has no execution authority.` +
+          ` For an environment, infrastructure, or flaky diagnosis, the host only accepts ${repairActions.join(", ")}. Recommend human when that action cannot fix the cause. If the evidence points to Task content, use class task-content and recommend the existing executor-fix or replan path when appropriate, even if the host observed a repair trigger. If agent-bootstrap code needs a change, use class ab-code and recommendation human, and supply a local repairDraft with a title, objective, acceptance criteria, and trust boundary assessment. Use uncertain if trust boundary impact is unclear. A draft has no execution authority.` +
           outputLanguageInstruction(store.outputLanguageChoice()?.language),
         timeoutMs: this.#plannerTimeoutMs,
       }),

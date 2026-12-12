@@ -1,4 +1,6 @@
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
+import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
+import type { StallSettings } from "./stall-settings.ts";
 import {
   deferredV2GoalWithdrawals,
   goalExecution,
@@ -2417,6 +2419,7 @@ export class OrchestratorStore {
           connection.exec(executionTaskIndexSchema);
           connection.exec(goalTimelineIndexSchema);
           connection.exec(taskPublishIndexSchema);
+          connection.exec(stallAuditIndex);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
@@ -2641,6 +2644,62 @@ export class OrchestratorStore {
   /** Workflow records and their audit events share the journal transaction. */
   workflowWrite<T>(write: (db: Connection, audit: WorkflowAudit) => T): T {
     return this.#workflowWrite(write);
+  }
+
+  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
+    const dataVersion = () =>
+      this.#db.query<{ data_version: number }>("PRAGMA data_version").get()!
+        .data_version;
+    const { version, events } = this.workflowRead((db) => {
+      const version = dataVersion();
+      const events = db
+        .transaction(() => {
+          const waitingGoals = new Map<string, boolean>();
+          return planStallEvents(db, settings, clock(), (taskId) => {
+            const task = taskRecord(required(this.#task(taskId)));
+            if (!waitingGoals.has(task.goalId))
+              waitingGoals.set(task.goalId, this.#goalWaiting(task.goalId));
+            return (
+              waitingGoals.get(task.goalId) === true ||
+              task.content.dependsOn.some(
+                (id) =>
+                  this.#taskDependency(task.goalId, id)?.status !== "succeeded",
+              )
+            );
+          });
+        })
+        .deferred();
+      return { version, events };
+    });
+    if (!events.length) return;
+    this.#workflowWrite((_db, audit) => {
+      try {
+        // Discard stale observations if another connection committed meanwhile.
+        if (dataVersion() !== version) return;
+        for (const event of events) audit.append(...event);
+      } catch {
+        // A failed diagnostic append rolls back without quarantining the writer.
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
+  }
+
+  recordTaskCandidateCreated(taskId: string, commit: string): void {
+    const id = identifier(taskId);
+    const candidate = gitCommit(commit);
+    this.#workflowWrite((db, audit) => {
+      const recorded = db
+        .query(
+          `SELECT 1 FROM events
+        WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.candidate-created'
+          AND json_extract(data, '$.commit') = ? LIMIT 1`,
+        )
+        .get(id, candidate);
+      if (!recorded)
+        audit.append("task.candidate-created", "task", id, {
+          commit: candidate,
+        });
+    }, true);
   }
 
   #workflowAudit(at: string): WorkflowAudit {
@@ -17439,6 +17498,8 @@ ${result.tail}`,
           'publish.auto-merge-set', 'publish.auto-merge-unavailable', 'publish.failed', 'publish.polled',
           'publish.pr-merged', 'publish.pr-closed', 'publish.branch-deleted',
           'task.registered', 'task.auto-registered', 'task.status', 'task.integrated',
+          'task.stall-detected', 'task.stall-cleared',
+          'project.stall-outage-detected', 'project.stall-outage-cleared',
           'task.retried', 'task.scope-requested', 'task.scope-granted', 'task.scope-grant-revoked', 'task.budget-exceeded',
           'host-check.carried-over',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
@@ -17847,10 +17908,6 @@ ${result.tail}`,
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
             AND NOT ${repairOwnsHold("s")}
-            AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_kind = 'task'
-              AND r.subject_id = s.task_id AND r.kind = 'task.repair-state'
-              AND json_extract(r.data, '$.revision') = s.revision
-              AND json_extract(r.data, '$.status') = 'investigating')
             AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
           UNION ALL
           SELECT CASE s.stage WHEN 'human-review' THEN 'task-v2-review' ELSE 'task-v2-merge' END,

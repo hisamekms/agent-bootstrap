@@ -2,6 +2,7 @@ import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import { readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
+import { readStalls } from "./stall-detection.ts";
 
 const dayMs = 86_400_000;
 const goalLimit = 200;
@@ -33,15 +34,24 @@ function currentTask(
   row: TaskRow,
   human: boolean,
   waiting: boolean,
+  stalled: boolean,
+  outage: boolean,
   now: number,
 ) {
   const { id, ref, status, stage, hold, stageAt, started, legacyStage } = row;
   const subject = { id, ref };
   if (status === "succeeded" || status === "cancelled")
     return { ...subject, state: "done" as const };
-  if (status === "stalled" || stage === "stalled" || hold === "stalled")
-    return { ...subject, state: "stalled" as const };
   if (human) return { ...subject, state: "human" as const };
+  if (
+    !waiting &&
+    !outage &&
+    (stalled ||
+      status === "stalled" ||
+      stage === "stalled" ||
+      hold === "stalled")
+  )
+    return { ...subject, state: "stalled" as const };
   if (
     waiting ||
     (!stage &&
@@ -63,6 +73,7 @@ function activeGoals(
   store: OrchestratorStore,
   db: Connection,
   humanTasks: ReadonlySet<string>,
+  stalls: ReturnType<typeof readStalls>,
   now: number,
 ) {
   const goals = store.listGoals("active", goalLimit + 1);
@@ -119,7 +130,14 @@ function activeGoals(
     }
     remaining -= rows.length;
     const tasks = rows.map((row) =>
-      currentTask(row, humanTasks.has(row.id), waitingFor.length > 0, now),
+      currentTask(
+        row,
+        humanTasks.has(row.id),
+        waitingFor.length > 0,
+        stalls.tasks.has(row.id),
+        stalls.outage !== null,
+        now,
+      ),
     );
     const runningTasks = tasks.flatMap((task) =>
       task.state === "running" ? [task] : [],
@@ -487,16 +505,20 @@ export function readNow(
     if (at !== null)
       longestWaitMs = Math.max(longestWaitMs ?? 0, elapsed(at, now));
   }
-  return store.workflowRead((db) => ({
-    at: new Date(now).toISOString(),
-    yourTurn: {
-      count: humanItems.length,
-      longestWaitMs,
-      truncated: inboxTruncated,
-    },
-    goals: activeGoals(store, db, humanTasks, now),
-    sinceLastVisit: history(db, since, now),
-    pace: pace(db, now),
-    ...readRepairs(db),
-  }));
+  return store.workflowRead((db) => {
+    const stalls = readStalls(db);
+    return {
+      at: new Date(now).toISOString(),
+      yourTurn: {
+        count: humanItems.length,
+        longestWaitMs,
+        truncated: inboxTruncated,
+      },
+      goals: activeGoals(store, db, humanTasks, stalls, now),
+      sinceLastVisit: history(db, since, now),
+      pace: pace(db, now),
+      ...readRepairs(db, stalls.tasks.keys()),
+      ...(stalls.outage && { outage: stalls.outage, repairCount: 1 }),
+    };
+  });
 }

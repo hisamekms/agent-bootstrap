@@ -3975,6 +3975,8 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
 });
 
 test("Workplace preview fixtures render refs, turns, and Goal detail disclosures", async (t) => {
+  // The preview can open after the fixture module has been loaded for a while.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 60_000 });
   const { inbox, elements, click, findAction, storage } = hostDocument(t);
   storage.set(
     "workplace.now.last-visit",

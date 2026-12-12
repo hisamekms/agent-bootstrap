@@ -21,7 +21,7 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
-import { taskStageStalled } from "./repair-store.ts";
+import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
 import {
   answerExecutorQuestion,
@@ -508,7 +508,8 @@ export class Conductor {
         () =>
           this.#canContinue() &&
           !store.hostCheckJob() &&
-          !this.#options.observeHostRecovery?.().outage,
+          !this.#options.observeHostRecovery?.().outage &&
+          !store.workflowRead((db) => readStalls(db).outage),
       )
     )
       return true;
@@ -986,8 +987,10 @@ export class Conductor {
   #holdStalledTask(state: V2Task) {
     const { store } = this.#options;
     const { taskId, revision, goalId, stage } = state;
-    const now = this.#now();
-    if (!store.workflowRead((db) => taskStageStalled(db, state, now)))
+    if (
+      !this.#options.investigate ||
+      !store.workflowRead((db) => taskStageStalled(db, taskId, stage))
+    )
       return false;
     return store.workflowWrite((db, audit) => {
       if (
@@ -995,7 +998,8 @@ export class Conductor {
         !isStartableV2Task(db, taskId, store.v2GoalConcurrency) ||
         store.hostCheckJob() ||
         goalNoteBoundaryHold(db, goalId) ||
-        !taskStageStalled(db, state, now)
+        readStalls(db).outage ||
+        !taskStageStalled(db, taskId, stage)
       )
         return false;
       return !!transitionV2Task(db, audit, taskId, revision, {
@@ -1505,14 +1509,6 @@ export class Conductor {
     store.workflowWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       before?.(db, audit);
-      if (this.#options.investigate) {
-        transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          reason: "verification-infrastructure",
-          holdReason: "verification-infrastructure",
-        });
-        return;
-      }
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",

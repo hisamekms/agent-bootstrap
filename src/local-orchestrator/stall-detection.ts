@@ -1,0 +1,305 @@
+import type { Connection } from "./store.ts";
+import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
+import {
+  stallThresholdsMs,
+  type StallSettings,
+  type StallStage,
+} from "./stall-settings.ts";
+import type { WorkflowAudit } from "./workflow-store.ts";
+
+export const stallPollMs = 15_000;
+const faultWindowMs = 30 * 60_000;
+
+type OutageCause = "host-network" | "model-overloaded";
+type Outage = { cause: OutageCause; since: string };
+type TaskStall = { stage: StallStage; lastProgressAt: string };
+const stallEventKinds = `'task.stall-detected', 'task.stall-cleared',
+  'project.stall-outage-detected', 'project.stall-outage-cleared'`;
+
+export const stallAuditIndex = `
+  CREATE INDEX IF NOT EXISTS events_stall_state_v1 ON events(subject_kind, subject_id)
+  WHERE kind IN (${stallEventKinds})
+`;
+
+type Observation = {
+  taskId: string;
+  stage: StallStage | null;
+  admittedAt: string | null;
+  progressAt: string | null;
+  outageId: string | null;
+  fault: OutageCause | null;
+  faultSource: string | null;
+};
+
+function observations(db: Connection, now: number) {
+  // Admission is separate from stage entry. VM and host-check queues can
+  // leave a Task in the same stage long before its work actually begins.
+  return db
+    .query<Observation>(
+      `
+    WITH work AS MATERIALIZED (
+      SELECT t.id AS taskId, t.status, s.stage, s.hold_reason AS hold,
+        CASE WHEN s.hold_reason = 'host-network-outage'
+          THEN json_extract(change.data, '$.recoveryWait.stop.condition.outageEventId') END AS outageId,
+        (SELECT e.at FROM events e
+          WHERE e.subject_id = t.id AND e.subject_kind = 'task' AND e.kind = 'task.stage-started'
+            AND (json_extract(e.data, '$.revision') = s.revision OR (
+              json_extract(change.data, '$.reason') = 'base-pinned'
+                AND json_extract(e.data, '$.revision') = s.revision - 1))
+            AND json_extract(e.data, '$.stage') = s.stage
+          ORDER BY json_extract(e.data, '$.revision') DESC, e.rowid LIMIT 1) AS stageStart,
+        (SELECT c.started_at FROM check_runs c WHERE c.task_id = t.id
+          AND c.location = 'host' AND c.status = 'running' AND c.commit_oid = s.candidate_commit
+          ORDER BY c.rowid LIMIT 1) AS hostCheckStart,
+        (SELECT c.started_at FROM events e JOIN check_runs c ON c.id = json_extract(e.data, '$.runId')
+          WHERE e.subject_id = t.id AND e.subject_kind = 'task' AND e.kind = 'check.run-started'
+            AND e.rowid > change.rowid AND c.task_id = t.id AND c.status = 'running'
+            AND c.rerun = 1 AND c.commit_oid = s.candidate_commit
+          ORDER BY e.rowid DESC LIMIT 1) AS checkRetryStart,
+        EXISTS (SELECT 1 FROM events e WHERE e.subject_id = t.id AND e.kind = 'task.publish-ready'
+          AND json_extract(e.data, '$.head') = s.candidate_commit
+          AND json_extract(e.data, '$.base') = s.base_main_commit
+          AND json_extract(e.data, '$.number') = s.pr_number
+          AND json_extract(e.data, '$.journalAttempt') = s.journal_attempt
+          AND json_extract(e.data, '$.checkVersion') IS s.check_digest) AS publishReady,
+        (SELECT a.at FROM events a
+          WHERE a.subject_id = t.id AND a.subject_kind = 'task' AND a.kind = 'task.publish-authorized'
+            AND json_extract(a.data, '$.revision') = s.revision
+            AND json_extract(a.data, '$.step') IN ('export', 'push', 'create-pr', 'update-pr', 'rebase', 'merge')
+            AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
+              AND r.kind IN ('task.publish-result', 'task.publish-failed') AND r.rowid > a.rowid
+              AND json_extract(r.data, '$.operationId') = json_extract(a.data, '$.operationId'))
+          ORDER BY a.rowid DESC LIMIT 1) AS publishStart,
+        legacy.at AS legacyStart, json_extract(legacy.data, '$.code') AS legacyCode,
+        running.started_at AS executionStart, running.mode AS executionMode,
+        (SELECT max(e.at) FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
+          AND (e.kind IN ('task.candidate-created', 'task.checkpoint-saved', 'task.base-updated', 'check.run-finished',
+            'host-check.finished', 'host-check.v2-finished') OR (e.kind = 'task.stage-changed'
+              AND json_extract(e.data, '$.from') IS NOT json_extract(e.data, '$.to')))) AS progressAt,
+        (SELECT max(x.finished_at) FROM executions x WHERE x.task_id = t.id
+          AND x.mode = 'verification' AND x.status IN ('succeeded', 'failed', 'timed-out')) AS verificationAt,
+        fault.finished_at AS faultAt,
+        CASE WHEN fault.status = 'failed' AND (
+            json_extract(fault.result_json, '$.networkTransient.evidence.servfail') > 0
+            OR json_extract(fault.result_json, '$.networkTransient.evidence.connectFailed') > 0)
+            THEN 'host-network'
+          WHEN fault.status = 'failed' AND json_extract(fault.result_json, '$.failure.class') = 'overloaded'
+            THEN 'model-overloaded' END AS fault,
+        (SELECT json_array(json_extract(e.data, '$.harness'), json_extract(e.data, '$.model'))
+          FROM events e WHERE e.subject_id = fault.id AND e.subject_kind = 'execution'
+            AND e.kind = 'execution.started' AND json_extract(e.data, '$.harness') IN ('claude', 'codex')
+            AND json_type(e.data, '$.model') = 'text' LIMIT 1) AS modelSource
+      FROM tasks t JOIN goals g ON g.id = t.goal_id
+      LEFT JOIN task_stages s ON s.task_id = t.id
+      LEFT JOIN events change ON change.rowid = (
+        SELECT rowid FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
+          AND e.kind = 'task.stage-changed' ORDER BY rowid DESC LIMIT 1)
+      LEFT JOIN events legacy ON s.task_id IS NULL AND legacy.rowid = (
+        SELECT rowid FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
+          AND e.kind = 'task.status' AND json_extract(e.data, '$.status') = t.status
+          ORDER BY rowid DESC LIMIT 1)
+      LEFT JOIN executions running ON s.task_id IS NULL AND running.rowid = (
+        SELECT rowid FROM executions x WHERE x.task_id = t.id AND x.status = 'running'
+          AND x.mode IN ('task', 'review', 'verification') ORDER BY rowid DESC LIMIT 1)
+      LEFT JOIN executions fault ON fault.rowid = (
+        SELECT rowid FROM executions x WHERE x.task_id = t.id AND x.status IN ('succeeded', 'failed', 'timed-out')
+          AND x.mode IN ('task', 'review', 'verification') ORDER BY rowid DESC LIMIT 1)
+      WHERE g.status = 'active' AND NOT ${v2GoalDiscardAuthorized("g.id")}
+        AND (s.stage NOT IN ('done', 'withdrawn') OR t.status IN ('running', 'awaiting-host-check', 'failed'))
+        AND NOT EXISTS (SELECT 1 FROM events start
+          WHERE start.subject_id = t.id AND start.subject_kind = 'task'
+            AND start.kind = 'task.investigator-started' AND json_extract(start.data, '$.revision') = s.revision
+            AND NOT EXISTS (SELECT 1 FROM events finish WHERE finish.subject_id = t.id
+              AND finish.subject_kind = 'task' AND finish.kind = 'task.investigator-finished'
+              AND json_extract(finish.data, '$.revision') = s.revision))
+    ), admitted AS MATERIALIZED (
+      SELECT *, CASE
+        WHEN stage = 'check' AND hold IS 'host-check-required' THEN hostCheckStart
+        WHEN hold IS NOT NULL THEN NULL
+        WHEN stage = 'human-review' AND publishReady THEN NULL
+        WHEN stage = 'check' AND checkRetryStart IS NOT NULL THEN checkRetryStart
+        WHEN stage IS NOT NULL THEN coalesce(stageStart, hostCheckStart, publishStart)
+        WHEN status = 'running' AND legacyCode IS NOT 'integration-uncertain' THEN
+          CASE WHEN executionMode IS NOT NULL OR NOT EXISTS (
+            SELECT 1 FROM executions x WHERE x.task_id = taskId AND x.status = 'queued')
+          THEN coalesce(executionStart, legacyStart) END
+        WHEN status = 'awaiting-host-check' THEN (
+          SELECT e.at FROM host_check_runs r JOIN events e ON e.subject_id = r.task_id
+          WHERE r.task_id = taskId AND r.status = 'running' AND e.subject_kind = 'task'
+            AND e.kind = 'host-check.started' AND json_extract(e.data, '$.proposalId') = r.proposal_id
+          ORDER BY e.rowid DESC LIMIT 1)
+      END AS admittedAt, CASE WHEN faultAt BETWEEN ?1 AND ?2 AND faultAt >= coalesce(progressAt, '')
+        AND (hold IS NULL OR hold IN ('transient-stage-retry', 'host-error', 'actor-failed', 'conductor-error'))
+        THEN fault END AS currentFault
+      FROM work
+    )
+    SELECT taskId, coalesce(stage, CASE
+      WHEN status = 'awaiting-host-check' OR executionMode = 'verification' THEN 'check'
+      WHEN executionMode = 'review' THEN 'review'
+      WHEN legacyCode = 'integration-in-progress' THEN 'integration'
+      ELSE 'implement' END) AS stage,
+      admittedAt, max(coalesce(progressAt, ''), coalesce(verificationAt, '')) AS progressAt,
+      outageId, currentFault AS fault,
+      CASE currentFault WHEN 'host-network' THEN currentFault ELSE modelSource END AS faultSource
+    FROM admitted
+    WHERE admittedAt IS NOT NULL OR outageId IS NOT NULL OR currentFault IS NOT NULL
+  `,
+    )
+    .all(
+      new Date(now - faultWindowMs).toISOString(),
+      new Date(now).toISOString(),
+    );
+}
+
+type StallEvent = { id: string; kind: string; at: string; data: string };
+
+export function readStalls(db: Connection) {
+  const events = db
+    .query<StallEvent>(
+      `
+    SELECT e.subject_id AS id, e.kind, e.at, e.data FROM events e JOIN (
+      SELECT max(rowid) AS latest FROM events
+      WHERE kind IN (${stallEventKinds})
+      GROUP BY subject_kind, subject_id
+    ) state ON state.latest = e.rowid
+    WHERE e.kind <> 'task.stall-cleared'
+  `,
+    )
+    .all();
+  const tasks = new Map<string, TaskStall>();
+  let outage: Outage | null = null;
+  let outageClearedAt: string | null = null;
+  for (const { id, kind, at, data } of events) {
+    if (kind === "task.stall-detected") tasks.set(id, JSON.parse(data));
+    if (kind === "project.stall-outage-detected") {
+      const { cause, observedAt } = JSON.parse(data);
+      outage = { cause, since: observedAt ?? at };
+    }
+    if (kind === "project.stall-outage-cleared")
+      outageClearedAt = JSON.parse(data).observedAt ?? at;
+  }
+  return { tasks, outage, outageClearedAt };
+}
+
+/** A repair may only act on a stall that still belongs to this stage run. */
+export function taskStageStalled(
+  db: Connection,
+  taskId: string,
+  stage: string,
+) {
+  return !!db
+    .query(
+      `SELECT 1 FROM events e WHERE e.rowid = (
+        SELECT max(rowid) FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+          AND kind IN ('task.stall-detected', 'task.stall-cleared')
+      ) AND e.kind = 'task.stall-detected'
+      AND json_extract(e.data, '$.stage') = ?2
+      AND NOT EXISTS (SELECT 1 FROM events later WHERE later.subject_kind = 'task'
+        AND later.subject_id = ?1 AND later.rowid > e.rowid
+        AND later.kind IN ('task.stage-changed', 'task.stage-started', 'task.candidate-created',
+          'task.checkpoint-saved', 'task.base-updated', 'check.run-finished', 'check.run-started',
+          'host-check.finished', 'host-check.v2-finished'))
+      AND NOT EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running')`,
+    )
+    .get(taskId, stage);
+}
+
+function sharedOutage(rows: readonly Observation[]): OutageCause | null {
+  // The host's recorded outage already states its scope. Local evidence
+  // must agree across independent Tasks to establish a shared cause.
+  if (rows.some(({ outageId }) => outageId !== null)) return "host-network";
+  const first = rows[0];
+  if (!first?.fault || !first.faultSource || rows.length < 2) return null;
+  return rows.every(
+    ({ fault, faultSource }) =>
+      fault === first.fault && faultSource === first.faultSource,
+  )
+    ? first.fault
+    : null;
+}
+
+export function planStallEvents(
+  db: Connection,
+  settings: StallSettings,
+  now: number,
+  isWaitingForDependency: (taskId: string) => boolean,
+) {
+  const events: Parameters<WorkflowAudit["append"]>[] = [];
+  const current = readStalls(db);
+  const rows = observations(db, now).filter(
+    ({ taskId }) => !isWaitingForDependency(taskId),
+  );
+  const cause = sharedOutage(rows);
+  const observedAt = new Date(now).toISOString();
+  if (current.outage && current.outage.cause !== cause)
+    events.push([
+      "project.stall-outage-cleared",
+      "project",
+      "project",
+      {
+        cause: current.outage.cause,
+        observedAt,
+      },
+    ]);
+  if (cause && current.outage?.cause !== cause)
+    events.push([
+      "project.stall-outage-detected",
+      "project",
+      "project",
+      {
+        cause,
+        observedAt,
+      },
+    ]);
+  const resumedAt =
+    !cause && current.outage ? observedAt : current.outageClearedAt;
+  for (const { taskId, stage, admittedAt, progressAt } of rows) {
+    if (cause || !stage || !admittedAt) continue;
+    let lastProgressAt = admittedAt;
+    if (progressAt && progressAt > lastProgressAt) lastProgressAt = progressAt;
+    if (resumedAt && resumedAt > lastProgressAt) lastProgressAt = resumedAt;
+    const thresholdMs = settings[stage] ?? stallThresholdsMs[stage];
+    const previous = current.tasks.get(taskId);
+    current.tasks.delete(taskId);
+    const stalled = now - Date.parse(lastProgressAt) > thresholdMs;
+    const unchanged =
+      previous?.stage === stage && previous.lastProgressAt === lastProgressAt;
+    if (previous && (!unchanged || !stalled))
+      events.push([
+        "task.stall-cleared",
+        "task",
+        taskId,
+        {
+          stage: previous.stage,
+          reason:
+            previous.stage !== stage
+              ? "stage-changed"
+              : unchanged
+                ? "threshold"
+                : "progress",
+        },
+      ]);
+    if (stalled && !unchanged)
+      events.push([
+        "task.stall-detected",
+        "task",
+        taskId,
+        {
+          stage,
+          lastProgressAt,
+          thresholdMs,
+        },
+      ]);
+  }
+  for (const [taskId, { stage }] of current.tasks)
+    events.push([
+      "task.stall-cleared",
+      "task",
+      taskId,
+      {
+        stage,
+        reason: cause ? "project-outage" : "inactive",
+      },
+    ]);
+  return events;
+}

@@ -4472,25 +4472,135 @@ test("Investigator retries Check in place with the same candidate and a new jour
   assert.equal(env.calls.filter((call) => call === "verify").length, 1);
 });
 
-test("A verification infrastructure failure wakes Repair through the Conductor", async () => {
+test("The host retries Check infrastructure before the Investigator attaches at the limit", async () => {
   let calls = 0;
   using env = fixture({
     check: "infra",
     investigator: {
       investigate: async (input) => {
         calls++;
-        assert.equal(input.repair, "infrastructure");
+        assert.match(JSON.stringify(input.trace), /stage-retry-limit/);
         return diagnose("human", "infrastructure");
       },
     },
   });
   const conductor = env.conductor();
-  for (let i = 0; i < 3; i++) await conductor.tick();
-  assert.equal(env.stage().holdReason, "verification-infrastructure");
+  for (let i = 0; i < 5; i++) await conductor.tick();
+  assert.equal(env.calls.filter((call) => call === "verify").length, 3);
+  assert.equal(env.stage().holdReason, "stage-retry-limit");
+  assert.equal(calls, 0);
+  assert.deepEqual(
+    env.store.workflowRead((db) =>
+      v2RecoverySnapshot(db, env.taskId)?.attempts.map(({ kind }) => kind),
+    ),
+    ["infrastructure-retry", "infrastructure-retry"],
+  );
   await conductor.tick();
   assert.equal(calls, 1);
-  assert.equal(env.stage().holdReason, "repair-failed");
+  assert.equal(env.stage().holdReason, "stage-retry-limit");
+  assert.equal(
+    operatorNow({ store: env.store, target: "fixture" }).yourTurn.count,
+    1,
+  );
 });
+
+test("A successful host retry of Check infrastructure needs no Investigator turn", async () => {
+  const options: Options = {
+    check: "infra",
+    investigator: {
+      investigate: async () => assert.fail("unexpected investigation"),
+    },
+  };
+  using env = fixture(options);
+  const conductor = env.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  assert.equal(env.stage().holdReason, null);
+  assert.equal(env.stage().stage, "check");
+  options.check = "pass";
+  await conductor.tick();
+  assert.equal(env.stage().stage, "ai-review");
+  assert.equal(env.calls.filter((call) => call === "verify").length, 2);
+});
+
+test("Without an Investigator host-classified failures retain their operator cards", async () => {
+  using env = fixture();
+  const source = { store: env.store, target: "fixture" };
+  const conductor = env.conductor();
+  for (const hold of [
+    "env-missing",
+    "check-command-not-found",
+    "verification-infrastructure",
+  ]) {
+    const state = holdForDiagnosis(env, hold);
+    assert.equal(await conductor.tick(), false);
+    assert.deepEqual(env.stage(), state);
+    assert.ok(
+      projectOperatorInbox(source).some(
+        ({ kind, subject, weight }) =>
+          kind === "task-v2-held" &&
+          subject.taskId === env.taskId &&
+          weight === "action",
+      ),
+    );
+    const now = operatorNow(source);
+    assert.equal(now.yourTurn.count, 1);
+    assert.equal(now.repairCount, 0);
+    assert.equal(now.repairBanner, null);
+  }
+});
+
+test("An interrupted repair returns its original hold to the operator if Investigator is disabled", async () => {
+  using env = fixture();
+  const original = holdForDiagnosis(env, "env-missing");
+  await assert.rejects(
+    env
+      .conductor(env.store, {
+        investigate: async () => {
+          throw new HostAuditError("fixture");
+        },
+      })
+      .tick(),
+    HostAuditError,
+  );
+  const source = { store: env.store, target: "fixture" };
+  assert.equal(operatorNow(source).yourTurn.count, 0);
+  await env.conductor().tick();
+  assert.deepEqual(env.stage(), original);
+  assert.equal(operatorNow(source).yourTurn.count, 1);
+  assert.equal(operatorNow(source).repairBanner, null);
+});
+
+for (const action of ["executor-fix", "replan"] as const) {
+  test(`A task-content diagnosis takes the existing ${action} path after a host trigger`, async () => {
+    using env = fixture({
+      investigator: {
+        investigate: async (input) => {
+          assert.equal(input.repair, "environment");
+          return diagnose(action, "task-content");
+        },
+        goalPlanner: replacementPlanner(),
+      },
+    });
+    markPlannerTask(env);
+    const conductor = env.conductor();
+    await conductor.tick();
+    const held = holdForDiagnosis(env, "env-missing");
+    await conductor.tick();
+    assert.equal(routing(env)?.action, action);
+    if (action === "executor-fix") {
+      assert.equal(env.stage().holdReason, null);
+      assert.equal(env.stage().roundTrips, held.roundTrips + 1);
+      assert.equal(env.stage().workSessionId, held.workSessionId);
+      await conductor.tick();
+      assert.match(env.feedback[0] ?? "", /"type":"diagnosis"/);
+    } else {
+      assert.equal(env.stage().holdReason, "investigator-replan");
+      await conductor.tick();
+      assert.equal(env.stage().stage, "withdrawn");
+      assert.equal(env.store.listTasks(env.goalId).length, 2);
+    }
+  });
+}
 
 for (const [hold, cause] of [
   ["env-missing", "environment"],
@@ -4655,7 +4765,7 @@ test("Repair allows repeated failures up to a durable per-Task limit", async () 
   );
 });
 
-test("Conductor records a stall only after a started stage stops making progress", async () => {
+test("Conductor repairs a recorded stall and counts its Task only once", async () => {
   let clock = Date.now();
   let calls = 0;
   using env = fixture({
@@ -4664,6 +4774,10 @@ test("Conductor records a stall only after a started stage stops making progress
       investigate: async (input) => {
         calls++;
         assert.equal(input.repair, "stalled");
+        assert.equal(
+          operatorNow({ store: env.store, target: "fixture" }).repairCount,
+          1,
+        );
         return diagnose("retry-stage", "infrastructure");
       },
     },
@@ -4672,6 +4786,7 @@ test("Conductor records a stall only after a started stage stops making progress
   const initial = env.stage();
   assert.ok(env.store.beginV2Stage(env.taskId, initial.revision));
   clock += 31 * 60_000;
+  env.store.observeTaskStalls({}, () => clock);
   await conductor.tick();
   assert.equal(env.stage().holdReason, "stalled");
   await conductor.tick();
@@ -4683,6 +4798,30 @@ test("Conductor records a stall only after a started stage stops making progress
     operatorNow({ store: env.store, target: "fixture" }).repairs[0]?.status,
     "fixed",
   );
+});
+
+test("A stall from an older stage revision cannot hold the next run", async () => {
+  let clock = Date.now();
+  using env = fixture({
+    clock: () => clock,
+    investigator: { investigate: async () => assert.fail("stale stall") },
+  });
+  const initial = env.stage();
+  assert.ok(env.store.beginV2Stage(env.taskId, initial.revision));
+  clock += 31 * 60_000;
+  env.store.observeTaskStalls({}, () => clock);
+  const source = { store: env.store, target: "fixture" };
+  assert.equal(operatorNow(source).repairCount, 1);
+  assert.ok(
+    env.store.transitionV2Task(env.taskId, initial.revision, {
+      stage: "plan",
+      holdReason: null,
+      reason: "operator-resume",
+    }),
+  );
+  await env.conductor().tick();
+  assert.equal(env.stage().stage, "implement");
+  assert.equal(operatorNow(source).repairs.length, 0);
 });
 
 test("Conductor keeps a Task waiting for a slot out of stall detection", async () => {
@@ -4697,6 +4836,7 @@ test("Conductor keeps a Task waiting for a slot out of stall detection", async (
   assert.equal(env.stage().stage, "implement");
   options.noSlot = true;
   clock += 120 * 60_000;
+  env.store.observeTaskStalls({}, () => clock);
   await conductor.tick();
   assert.equal(env.stage().holdReason, null);
   assert.equal(
