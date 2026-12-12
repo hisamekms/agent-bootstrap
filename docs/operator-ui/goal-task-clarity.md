@@ -1,5 +1,7 @@
 # Goal と Task の見え方
 
+4 画面と共通の表示文言は [Workplace の 4 画面と言葉](workplace-screens.md) を参照。
+
 Workplace の Goal 一覧、Goal 詳細、Task 詳細の設計。2026-12-04 に人と合意した。
 デザインの元は Design キャンバス（共有のキャンバス）。
 

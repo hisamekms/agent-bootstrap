@@ -208,6 +208,49 @@ async function turn(
   );
 }
 
+test("the Conductor registers a Planner Task with a reference-only title and audits the advisory", async () => {
+  using f = fixture();
+  const { store, root } = f;
+  const goalId = register(store);
+  const title = "ADR 0014 L4";
+  await turn(store, async (input) => {
+    const actor = runner(store, async (plan, id) => {
+      const prompt = plan.command.argv.join(" ");
+      assert.match(
+        prompt,
+        /title as a short noun phrase describing what will change/,
+      );
+      assert.match(prompt, /configured output language/);
+      assert.match(
+        prompt,
+        /at most 20 characters in Japanese and about 40 characters in English/,
+      );
+      assert.match(
+        prompt,
+        /document numbers, line numbers and internal identifiers in the description/,
+      );
+      const decision = nextTask();
+      decision.tasks[0]!.title = title;
+      return {
+        id,
+        outcome: "ok",
+        response: Buffer.from(
+          claudeResult({ result: answer(input, decision).answer }),
+        ),
+      };
+    });
+    return actor.runGoalPlanner(input, root, () => false);
+  });
+  const [task] = store.listTasks(goalId);
+  assert.equal(task?.content.title, title);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: task!.id, limit: 20 })
+      .find(({ kind }) => kind === "task.auto-registered")?.data,
+    { titleIssues: ["reference-only"] },
+  );
+});
+
 function addTask(store: Store, goalId: string) {
   const receipt = store.proposeTask(
     { ...taskContent, goalId },

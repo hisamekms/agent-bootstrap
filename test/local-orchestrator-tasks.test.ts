@@ -4921,10 +4921,12 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     git("add", ".");
     git("commit", "-m", "original main");
     const original = git("rev-parse", "HEAD");
-    store.configureNextTaskSource({ next: goalAcceptanceTask });
+    store.configureNextTaskSource({
+      next: (goal) => ({ ...goalAcceptanceTask(goal), paths: ["docs/"] }),
+    });
     store.configureWorkflow("v2");
     store.setScopeGrowth("off", "cli");
-    const goalId = goal(store, undefined, "base", "Goal", undefined, {
+    const goalId = goal(store, undefined, "base", "Goal", "outside.txt", {
       ...budgets,
       maxRetries: 1,
     });
@@ -4946,6 +4948,12 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     }
     const taskId = store.nextStartableV2Task()!.taskId;
     const branch = taskBranch(taskId);
+    const plannedPaths = store.getTask(taskId)!.content.paths;
+    const outsideTaskPaths = ["outside.txt", "protected.md", "reviewed.md"];
+    store.configureHumanReview(
+      goalHumanReviewReader(directory, () => ["reviewed.md"]),
+    );
+    const protectedPaths = ["docs/*.md", "protected.md"];
 
     writeFileSync(join(repoRoot, AGENTS_INSTRUCTION_PATH), "Pinned rule\n");
     git("add", AGENTS_INSTRUCTION_PATH);
@@ -4994,10 +5002,32 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
       host: {
         async runWorker(plan, id) {
           checkLayers("Executor", plan.sandbox.readOnlyFiles ?? []);
+          const command = plan.command.argv.join("\n");
+          assert.match(command, /Treat Task paths as an estimate/);
+          assert.match(
+            command,
+            /edit them in the same Task, including human-review and protected paths/,
+          );
+          assert.match(
+            command,
+            /Write a commit message explaining why each change outside the Task or Goal paths is needed/,
+          );
+          assert.match(command, /"commitMessage":"\.\.\."/);
+          assert.doesNotMatch(
+            command,
+            /needs-scope|scopeGrowthOff|human-path-rules/,
+          );
+          assert.ok(
+            !plan.sandbox.readOnlyFiles?.some(
+              ({ path }) => path === "human-path-rules.json",
+            ),
+          );
           const files = Object.entries({
             [AGENTS_INSTRUCTION_PATH]: "Pinned rule\n",
             "docs/a.md": "Candidate docs\n",
             "outside.txt": "Needed for the Task\n",
+            "protected.md": "Protected Task change\n",
+            "reviewed.md": "Task change for human review\n",
             "docs/credentials.ts": "export const fixture = true;\n",
           });
           if (nearReviewerLimit)
@@ -5011,6 +5041,9 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
             outcome: "ok",
             artifacts: {
               files: [],
+              message: Buffer.from(
+                "Update the fixture docs\n\noutside.txt, protected.md and reviewed.md document the same Task.",
+              ),
               tree: writeWorkspaceTar([
                 {
                   path: "docs",
@@ -5077,6 +5110,22 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
         async runReviewer(plan, id) {
           reviewerFiles = plan.sandbox.readOnlyFiles ?? [];
           checkLayers("Reviewer", reviewerFiles);
+          assert.match(
+            plan.command.argv.join("\n"),
+            /outside-task\.json.*acceptance criteria.*unrelated changes/,
+          );
+          assert.deepEqual(
+            JSON.parse(readOnly(reviewerFiles, "outside-task.json")),
+            outsideTaskPaths,
+          );
+          assert.deepEqual(
+            JSON.parse(readOnly(reviewerFiles, "outside-goal.json")),
+            ["protected.md", "reviewed.md"],
+          );
+          assert.match(
+            readOnly(reviewerFiles, "candidate.message"),
+            /outside\.txt, protected\.md and reviewed\.md/,
+          );
           if (nearReviewerLimit) {
             const bytes = reviewerFiles.reduce(
               (total, file) => total + file.bytes.length,
@@ -5126,7 +5175,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
               readLocal: () => ({
                 checks: parseChecksConfig(
                   {
-                    protectedPaths: ["docs/*.md"],
+                    protectedPaths,
                     definitions: [
                       {
                         name: "fixture",
@@ -5146,7 +5195,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
         : {
             readChecks: () => ({
               digest: "d".repeat(64),
-              protectedPaths: ["docs/*.md"],
+              protectedPaths,
             }),
           }),
       async currentMain(options) {
@@ -5166,6 +5215,12 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     await conductor.tick();
     const implemented = store.v2Task(taskId)!;
     assert.equal(implemented.stage, "check");
+    assert.equal(implemented.holdReason, null);
+    const detail = await readOperatorTask(store, directory, taskId);
+    assert.deepEqual(detail?.paths, plannedPaths);
+    assert.deepEqual(detail?.outsideTaskPaths, outsideTaskPaths);
+    assert.equal(detail?.outsideTaskPathsOmitted, 0);
+    assert.ok(detail?.scopeGrants?.some(({ path }) => path === "docs/a.md"));
     assert.ok(
       store
         .listEvents({ subjectId: taskId, limit: 100 })
@@ -5246,13 +5301,31 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
         ],
       ),
     );
-    assert.ok(grants.get("outside.txt")?.includes("goal-scope-outside"));
+    assert.ok(grants.has("outside.txt"));
+    assert.ok(!grants.get("outside.txt")!.includes("goal-scope-outside"));
+    assert.ok(grants.get("reviewed.md")?.includes("goal-scope-outside"));
     assert.ok(grants.get("docs/a.md")?.includes("protected"));
+    assert.ok(grants.get("protected.md")?.includes("protected"));
+    assert.ok(grants.get("reviewed.md")?.includes("human-review"));
     assert.ok(grants.get("docs/credentials.ts")?.includes("human-review"));
     const { candidateCommit, patchId } = store.v2Task(taskId)!;
     assert.ok(candidateCommit);
     assert.match(patchId ?? "", /^[a-f0-9]{40}$/);
     const bare = join(directory, "repository.git");
+    if (configured) {
+      const state = store.v2Task(taskId)!;
+      const tier = await store.evaluateV2ReviewTier(
+        state,
+        bare,
+        store.v2MergeVersions(state),
+        "fixture-review",
+      );
+      assert.equal(tier.tier, "human");
+      assert.ok(tier.reasons.includes("human-review-paths"));
+      assert.ok(tier.reasons.includes("protected-paths"));
+      assert.ok(tier.paths.includes("reviewed.md"));
+      assert.ok(tier.paths.includes("protected.md"));
+    }
     assert.equal(
       git(`--git-dir=${bare}`, "rev-parse", `${candidateCommit}^`),
       base,

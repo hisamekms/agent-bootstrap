@@ -66,14 +66,15 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
       ),
     ].map(([, tab, panel]) => [tab, panel]),
     [
-      ["goals", "goals"],
+      ["now", "now"],
       ["decisions", "decisions"],
-      ["problems", "problems"],
+      ["goals", "goals"],
+      ["improvements", "improvements"],
     ],
   );
-  assert.match(html, /id="tab-goals"[^>]*aria-selected="true"/);
+  assert.match(html, /id="tab-now"[^>]*aria-selected="true"/);
   assert.match(html, /id="decisions"[^>]*hidden/);
-  assert.doesNotMatch(html, /id="goals"[^>]*hidden/);
+  assert.doesNotMatch(html, /id="now"[^>]*hidden/);
   assert.ok(html.indexOf('id="host"') < html.indexOf('id="conversation"'));
   assert.match(html, /id="drawer-backdrop" aria-hidden="true" hidden/);
   assert.match(html, /<aside id="conversation" aria-label="Concierge"/);
@@ -98,11 +99,11 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   );
   assert.match(
     html,
-    /id="now-toggle"[^>]*aria-controls="now-popover"[^>]*aria-expanded="false"[^>]*aria-haspopup="dialog"/,
+    /class="toolbar-actions">[\s\S]*?id="connection"[\s\S]*?id="workplace-stop"[\s\S]*?id="history-search-open"/,
   );
   assert.match(
     html,
-    /id="now-popover"[^>]*role="dialog"[^>]*tabindex="-1"[^>]*hidden/,
+    /id="history-search-open"[^>]*aria-controls="decision-history-view"/,
   );
   assert.ok(!html.includes('id="fullscreen"'));
   const connection = html.match(/<span\b[^>]*id="connection"[^>]*>/)?.[0];

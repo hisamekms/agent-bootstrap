@@ -33,6 +33,7 @@ export function viewPath(
     return "/decisions";
   }
   if (view.history) return "/decisions/history";
+  if (view.problems) return "/problems";
   if (view.taskId) {
     const key = pathId(refs.taskRef) ?? pathId(view.taskId);
     if (key) return `/tasks/${encodeURIComponent(key)}`;
@@ -60,7 +61,7 @@ export function viewFromPath(
   const [tab, key, proposal, digest, ...extra] = path.slice(1).split("/");
   let candidate: unknown;
   if (key === undefined) {
-    candidate = { tab: tab === "" ? "goals" : tab };
+    candidate = { tab: tab === "" ? "now" : tab };
   } else if (key && proposal === undefined) {
     if (tab === "goals" || tab === "tasks") {
       const id = decodeId(key);
@@ -91,9 +92,13 @@ export function viewFromPath(
     };
   }
   const view = viewFromState({ workplaceView: candidate });
-  const notified =
-    search && notificationView(new URLSearchParams(search).get("view"));
-  return view && notified ? { tab: notified } : view;
+  return view && search
+    ? (viewFromNotification(new URLSearchParams(search).get("view")) ?? view)
+    : view;
+}
+
+export function viewFromNotification(value: unknown): View | undefined {
+  return viewFromState({ workplaceView: { tab: notificationView(value) } });
 }
 
 export function restoreView(state: unknown, path?: string): View | undefined {

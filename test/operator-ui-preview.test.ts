@@ -457,7 +457,14 @@ test("preview serves the Workplace shell at app paths", async (t) => {
     const index = get("/");
     const detail = get("/tasks/G1-7/");
     assert.equal(detail.status, 200);
-    assert.equal(get("/goals/").status, 200);
+    for (const path of [
+      "/now",
+      "/decisions",
+      "/goals/",
+      "/improvements",
+      "/problems",
+    ])
+      assert.equal(get(path).status, 200, path);
     assert.equal(
       detail.headers.get("content-type"),
       index.headers.get("content-type"),

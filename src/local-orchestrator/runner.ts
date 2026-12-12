@@ -40,6 +40,7 @@ import { containsCredential } from "./policy-answer-schema.ts";
 import type { ActorFailure } from "../actor-failure.ts";
 import { candidateReviewFiles } from "../candidate-review-files.ts";
 import { outputLanguageInstruction } from "../output-language.ts";
+import { effectTitleInstruction } from "./effect-title.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
@@ -1878,6 +1879,7 @@ export class ActorRunner {
           " Cite a human-decision evidence ID only for a criterion listed in its criterionIds." +
           retryPrompt
         : "") +
+      effectTitleInstruction +
       outputLanguageInstruction(store.outputLanguageChoice()?.language) +
       plannerSourcePrompt(source);
     const bounded = boundedFiles(files);
@@ -2342,7 +2344,9 @@ export class ActorRunner {
       prompt +=
         " The Tasks listed in request.json are already registered. Do not duplicate them.";
     const outputLanguage = store.outputLanguageChoice();
-    prompt += outputLanguageInstruction(outputLanguage?.language);
+    prompt +=
+      effectTitleInstruction +
+      outputLanguageInstruction(outputLanguage?.language);
     const maxTasks = goal?.content.scope.maxTasks ?? 0;
     const planningGoal = mode === "goal-design" ? undefined : goal;
     const existingHead =

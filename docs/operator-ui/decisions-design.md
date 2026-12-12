@@ -1,5 +1,7 @@
 # Operator UI: answering and delegating decisions
 
+4 画面と共通の表示文言は [Workplace の 4 画面と言葉](workplace-screens.md) を参照。
+
 - Status: proposed
 - Date: 2026-11-25
 - Builds on: [ADR 0001](adr-0001-operator-ui.md),
@@ -48,6 +50,8 @@ drawer header to close it.
 | Goal     | Goals grouped by whose turn it is, with progress and available next actions.        |
 | 判断待ち | Waiting decisions, batch approval, and the decisions the AI made recently.          |
 | 問題     | Failed Tasks, out-of-scope changes, budget overruns, and actions for affected work. |
+
+この旧 3 タブ構成は workplace-screens.md で置き換え予定。
 
 - **Goal detail:** A list link and Goal selector sit above the Goal ref,
   title, progress counts, and an estimate of remaining time when available.

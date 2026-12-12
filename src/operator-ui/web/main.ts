@@ -4,7 +4,6 @@ import { Terminal } from "@xterm/xterm";
 import { resumeAction, WorkplaceChannel } from "./channel.ts";
 import { action, element, group, textElement } from "./dom.ts";
 import { createConciergeDrawer, createDrawerResizer } from "./drawer.ts";
-import { notificationView } from "./notification-text.ts";
 import {
   createNotificationSettings,
   readDeviceStatus,
@@ -22,13 +21,13 @@ import {
 import { installTerminalTouch } from "./terminal-touch.ts";
 import { clearSessionToken, readSessionToken } from "./session-token.ts";
 import { browserViewHistory, type View } from "./view-history.ts";
-import { viewFromPath, viewPath } from "./view-path.ts";
+import { viewFromNotification, viewFromPath, viewPath } from "./view-path.ts";
 
 const token = readSessionToken(location.hash);
 const url = new URL(location.href);
-const notified = notificationView(url.searchParams.get("view"));
-const initialView = notified ? { tab: notified } : viewFromPath(url.pathname);
-let pendingView: View | undefined = initialView?.hostCheck
+const initialView: View = viewFromNotification(url.searchParams.get("view")) ??
+  viewFromPath(url.pathname) ?? { tab: "now" };
+let pendingView: View | undefined = initialView.hostCheck
   ? initialView
   : undefined;
 if (url.hash || url.search) {
@@ -52,11 +51,11 @@ let checkConnection: (() => void) | undefined;
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", ({ data }) => {
     if (data?.type !== "workplace-open") return;
-    const view = notificationView(data.view);
+    const view = viewFromNotification(data.view);
     if (!view) return;
     if (connected) panel.show(view);
     else {
-      pendingView = { tab: view };
+      pendingView = view;
       checkConnection?.();
     }
   });
@@ -155,7 +154,7 @@ function focusOtherRegion(event: KeyboardEvent, fromTerminal: boolean) {
 }
 
 term.attachCustomKeyEventHandler((event) => {
-  if (event.key === "Escape" && event.type === "keydown" && panel.closeNow()) {
+  if (event.key === "Escape" && event.type === "keydown" && panel.closeStop()) {
     event.preventDefault();
     event.stopPropagation();
     return false;
@@ -671,7 +670,7 @@ if (channel) {
 
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing) return;
-  if (event.key === "Escape" && panel.closeNow()) {
+  if (event.key === "Escape" && panel.closeStop()) {
     event.preventDefault();
     event.stopPropagation();
     return;

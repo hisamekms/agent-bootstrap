@@ -573,6 +573,27 @@ test("a stage audit injection rolls back the row and fences the verification sid
   );
 });
 
+test("a scope grant audit failure prevents the candidate from reaching Check", async () => {
+  using f = fixture({
+    changes: [{ path: "elsewhere/explanation.md", newMode: "100644" }],
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_scope_grant_audit BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.scope-granted'
+    BEGIN SELECT RAISE(ABORT, 'injected scope grant audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick());
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().candidateCommit, null);
+  assert.deepEqual(f.store.taskScopeGrants(f.taskId, pin), []);
+  assert.ok(!f.journal().some(({ kind }) => kind === "scope.granted"));
+  assert.deepEqual(f.calls, ["current-main", "initialize", "worker"]);
+});
+
 test("stage start audit injection prevents Worker launch", async () => {
   using f = fixture();
   const conductor = f.conductor();
@@ -768,6 +789,13 @@ test("v2 records a forced scope grant and classifies human-review and protected 
   const conductor = allowed.conductor();
   for (let i = 0; i < 4; i++) await conductor.tick();
   assert.equal(allowed.stage().stage, "human-review");
+  assert.deepEqual(allowed.calls, [
+    "current-main",
+    "initialize",
+    "worker",
+    "verify",
+    "review",
+  ]);
   assert.ok(
     store.workflowRead((db) =>
       db
@@ -1315,7 +1343,7 @@ test("v2 Executor exhausts the branch-write retry budget and records a failed ex
   });
 });
 
-test("v2 holds when the scope request evidence cannot be recorded", async () => {
+test("v2 treats a legacy Worker scope result as no changes", async () => {
   using f = fixture({
     workerError: new WorkerNeedsScopeError({
       paths: ["docs/another.md"],
@@ -1325,13 +1353,49 @@ test("v2 holds when the scope request evidence cannot be recorded", async () => 
   });
   const conductor = f.conductor();
   await conductor.tick();
-  f.store.recordTaskScopeRequest = () => false;
   await conductor.tick();
-  assert.equal(f.stage().holdReason, "scope-request-unrecorded");
+  assert.equal(f.stage().holdReason, "no-changes");
+  assert.equal(f.store.taskScopeRequest(f.taskId), undefined);
   assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
     status: "failed",
-    result: { code: "scope-request-unrecorded" },
+    result: { code: "no-changes" },
   });
+});
+
+test("v2 recovers a legacy scope journal tail as no changes", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  f.journal().push(
+    { kind: "denied", reason: "no-changes", at },
+    {
+      kind: "scope.requested",
+      status: "valid",
+      paths: ["elsewhere/explanation.md"],
+      reasonDigest: digest,
+      reasonBytes: 30,
+      notes: digest,
+      at,
+    },
+  );
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "no-changes");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("v2 recovers a recorded legacy scope failure as no changes", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const { id } = f.store.createExecution({
+    actor: "Executor",
+    mode: "task",
+    taskId: f.taskId,
+    requestedBy: { kind: "host" },
+  });
+  f.store.startExecution(id);
+  f.store.finishExecution(id, "failed", { code: "needs-scope" });
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "no-changes");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
 });
 
 const vmGate = {
