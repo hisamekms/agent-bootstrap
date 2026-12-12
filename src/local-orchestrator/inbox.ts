@@ -457,7 +457,9 @@ export function projectInbox(
         break;
       case "task-v2-auto-merge-sample":
         weight = "info";
-        title = `Task ${task} の自動マージ抜き取り確認 (PR #${row.prNumber})`;
+        title = row.resolved
+          ? `Task ${task} の抜き取りを差し戻しました (PR #${row.prNumber})`
+          : `Task ${task} の自動マージ抜き取り確認 (PR #${row.prNumber})`;
         next = "PR を開いて変更を確認できます。";
         break;
       case "task-v2-merge": {

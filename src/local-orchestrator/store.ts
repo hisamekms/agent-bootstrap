@@ -33,6 +33,7 @@ import {
 } from "./executor-question.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
 import {
+  adoptedDecisionRules,
   classifyDecision,
   decisionHistoryIndex,
   decisionSnapshot,
@@ -4287,7 +4288,14 @@ export class OrchestratorStore {
     return this.workflowRead(decisionSnapshot);
   }
 
-  reviewHumanDecisionCandidate(id: string, decision: "adopt" | "reject") {
+  adoptedDecisionRules() {
+    return this.workflowRead(adoptedDecisionRules);
+  }
+
+  reviewHumanDecisionCandidate(
+    id: string,
+    decision: "adopt" | "reject" | "remove",
+  ) {
     return this.workflowWrite((db, audit) =>
       reviewDecisionCandidate(db, audit, id, decision),
     );
@@ -17495,6 +17503,7 @@ ${result.tail}`,
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
+          'decision.candidate-reviewed', 'decision.candidate-removed',
           'concierge.supersede-drafted')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
           OR (subject_kind = 'task'
@@ -17920,7 +17929,11 @@ ${result.tail}`,
           WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
           UNION ALL
           SELECT 'task-v2-auto-merge-sample', e.id, e.at, t.goal_id, t.id,
-                 NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL
+                 NULL, NULL, NULL, EXISTS (
+                   SELECT 1 FROM events r WHERE r.subject_id = t.id
+                     AND r.kind = 'task.auto-merge-sample-returned'
+                     AND json_extract(r.data, '$.sampleEventId') = e.id
+                 ), NULL, NULL, 1, 0, e.rowid, NULL
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.auto-merge-sampled' AND json_extract(e.data, '$.sampled') = 1
             AND e.at >= ?2
@@ -18052,6 +18065,30 @@ ${result.tail}`,
           "INSERT OR IGNORE INTO inbox_seen SELECT value FROM json_each(?)",
         )
         .run(JSON.stringify(ids));
+    });
+  }
+
+  returnAutoMergeSample(sampleEventId: string) {
+    return this.workflowWrite((db, audit) => {
+      const sample = db
+        .query<{ taskId: string; returned: number }>(
+          `SELECT t.id AS taskId, EXISTS (
+           SELECT 1 FROM events r WHERE r.subject_id = t.id
+             AND r.kind = 'task.auto-merge-sample-returned'
+             AND json_extract(r.data, '$.sampleEventId') = e.id
+         ) AS returned
+         FROM events e JOIN tasks t ON t.id = e.subject_id
+         WHERE e.id = ? AND e.kind = 'task.auto-merge-sampled'
+           AND json_extract(e.data, '$.sampled') = 1`,
+        )
+        .get(sampleEventId);
+      if (!sample) return false;
+      if (!sample.returned)
+        audit.append("task.auto-merge-sample-returned", "task", sample.taskId, {
+          sampleEventId,
+          origin: "operator-ui",
+        });
+      return true;
     });
   }
 

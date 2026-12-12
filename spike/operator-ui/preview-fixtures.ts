@@ -1973,6 +1973,50 @@ export function createPreviewMethods(
       })),
   );
 
+  const sampledTask = tasks.find(({ ref }) => ref === "G5-1")!;
+  rows.push({
+    id: "task-v2-auto-merge-sample:preview",
+    kind: "task-v2-auto-merge-sample",
+    weight: "info",
+    state: "open",
+    at: minutesAgo(24 * 60),
+    subject: {
+      goalId: sampledTask.goalId,
+      goalRef: sampledTask.goalRef,
+      taskId: sampledTask.id,
+      taskRef: sampledTask.ref,
+    },
+    title: `Task ${sampledTask.ref} の自動マージ抜き取り確認 (PR #16)`,
+    next: "PR を開いて変更を確認できます。",
+    ...pr(16),
+  });
+
+  let ruleCandidates: Methods["decision.humanHistory"]["result"]["candidates"] =
+    [
+      {
+        id: "a".repeat(64),
+        type: "scope-add",
+        answer: { kind: "N", destination: "分ける" },
+        count: 3,
+      },
+      {
+        id: "b".repeat(64),
+        type: "spec-choice",
+        answer: { kind: "choice", label: "A" },
+        count: 3,
+      },
+    ];
+  let adoptedRules: Methods["decision.adoptedRules"]["result"] = [
+    {
+      id: "c".repeat(64),
+      type: "executor-pick",
+      answer: { kind: "choice", label: "B" },
+      count: 3,
+      adoptedAt: minutesAgo(2 * 24 * 60),
+    },
+  ];
+  const removedRules = new Set<string>();
+
   const rules = [
     {
       id: "small-tests",
@@ -3202,8 +3246,34 @@ export function createPreviewMethods(
       return settingsReceipt;
     },
     "decision.history": ({ limit = 20 }) => history.slice(0, limit),
-    "decision.humanHistory": () => ({ previous: [], candidates: [] }),
-    "decision.reviewCandidate": () => ({}),
+    "decision.humanHistory": () => ({
+      previous: [],
+      candidates: ruleCandidates,
+    }),
+    "decision.reviewCandidate": ({ id, decision }) => {
+      const candidate = ruleCandidates.find((entry) => entry.id === id);
+      if (!candidate) throw new PreviewError("invalid-transition");
+      if (decision === "adopt")
+        adoptedRules = [
+          { ...candidate, adoptedAt: new Date().toISOString() },
+          ...adoptedRules,
+        ];
+      ruleCandidates = ruleCandidates.filter(
+        (candidate) => candidate.id !== id,
+      );
+      changed();
+      return {};
+    },
+    "decision.adoptedRules": () => adoptedRules,
+    "decision.removeRule": ({ id }) => {
+      if (removedRules.has(id)) return {};
+      if (!adoptedRules.some((entry) => entry.id === id))
+        throw new PreviewError("invalid-transition");
+      adoptedRules = adoptedRules.filter((entry) => entry.id !== id);
+      removedRules.add(id);
+      changed();
+      return {};
+    },
     "decision.declineScope": () => ({}),
     "inbox.list": ({ includeResolved }) => [
       ...pullRequestRows(),
@@ -3254,6 +3324,17 @@ export function createPreviewMethods(
           params: { ids: seen.map(({ id }) => id) },
         });
       return { marked: seen.length };
+    },
+    "inbox.returnSample": ({ id }) => {
+      const row = rows.find(
+        (row) => row.id === id && row.kind === "task-v2-auto-merge-sample",
+      );
+      if (!row) throw new PreviewError("invalid-transition");
+      if (row.state !== "resolved") {
+        row.state = "resolved";
+        changed([id]);
+      }
+      return {};
     },
     "proposal.get": ({ id }) => {
       const proposal = proposals.find((entry) => entry.id === id);

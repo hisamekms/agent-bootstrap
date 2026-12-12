@@ -29,6 +29,7 @@ import type { PushResult } from "../push/send.ts";
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { PlannerAskReference } from "../../local-orchestrator/store.ts";
 import type {
+  AdoptedDecisionRule,
   DecisionSnapshot,
   ScopeDecisionTarget,
 } from "../../local-orchestrator/decision-history.ts";
@@ -526,6 +527,14 @@ export interface Methods extends GoalPublishMethods {
     params: { id: string; decision: "adopt" | "reject" };
     result: Record<string, never>;
   };
+  "decision.adoptedRules": {
+    params: Record<string, never>;
+    result: AdoptedDecisionRule[];
+  };
+  "decision.removeRule": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
   "decision.declineScope": {
     params: { target: ScopeDecisionTarget; destination: string };
     result: Record<string, never>;
@@ -548,6 +557,10 @@ export interface Methods extends GoalPublishMethods {
     result: { subscribed: true };
   };
   "inbox.markSeen": { params: { ids: string[] }; result: { marked: number } };
+  "inbox.returnSample": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
   "proposal.get": { params: { id: string }; result: Proposal };
   "proposal.files": { params: { id: string }; result: ProposalFiles };
   "proposal.fileDiff": {
@@ -1818,6 +1831,20 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         Array.isArray(value.candidates) &&
         value.candidates.every((entry) => validDecisionStreak(entry, true))
       );
+    case "decision.adoptedRules":
+      return (
+        Array.isArray(value) &&
+        value.every((entry) => {
+          if (!record(entry)) return false;
+          const { adoptedAt, ...candidate } = entry;
+          return (
+            timelineTime(adoptedAt) && validDecisionStreak(candidate, true)
+          );
+        })
+      );
+    case "decision.removeRule":
+    case "inbox.returnSample":
+      return record(value) && keys(value, []);
     case "decision.askBack":
       return record(value) && keys(value, ["queued"]) && value.queued === true;
     case "goal.setAutoMerge":

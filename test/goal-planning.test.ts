@@ -1070,6 +1070,7 @@ test("repeated human scope answers create a reviewable candidate at three", asyn
     await dispatchPolicy(reopened.store, "decision.humanHistory", {}),
     { result: reopened.store.humanDecisionSnapshot() },
   );
+  const beforeAdoption = store.activityRevision();
   assert.deepEqual(
     await dispatchPolicy(reopened.store, "decision.reviewCandidate", {
       id: candidate.id,
@@ -1079,6 +1080,15 @@ test("repeated human scope answers create a reviewable candidate at three", asyn
   );
   assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
   assert.deepEqual(store.policySettings(), settings);
+  assert.notEqual(store.activityRevision(), beforeAdoption);
+  const [adopted] = store.adoptedDecisionRules();
+  assert.deepEqual(adopted, {
+    ...candidate,
+    adoptedAt: store.listEvents({ subjectId: candidate.id, limit: 1 })[0]?.at,
+  });
+  assert.deepEqual(await dispatchPolicy(store, "decision.adoptedRules", {}), {
+    result: [adopted],
+  });
   assert.deepEqual(
     await dispatchPolicy(store, "decision.reviewCandidate", {
       id: candidate.id,
@@ -1091,6 +1101,25 @@ test("repeated human scope answers create a reviewable candidate at three", asyn
   await accept(stillNeedsHuman);
   previous({ kind: "Y" }, 4);
   assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+  const beforeRemoval = store.activityRevision();
+  for (let attempt = 0; attempt < 2; attempt++)
+    assert.deepEqual(
+      await dispatchPolicy(reopened.store, "decision.removeRule", {
+        id: candidate.id,
+      }),
+      { result: {} },
+    );
+  const removals = store
+    .listEvents({ subjectId: candidate.id, limit: 10 })
+    .filter(({ kind }) => kind === "decision.candidate-removed");
+  assert.equal(removals.length, 1);
+  assert.deepEqual(removals[0]?.data, { origin: "operator-ui" });
+  assert.notEqual(store.activityRevision(), beforeRemoval);
+  assert.deepEqual(await dispatchPolicy(store, "decision.adoptedRules", {}), {
+    result: [],
+  });
+  assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
+  assert.deepEqual(store.policySettings(), settings);
 
   await chooseSpecification();
   await chooseSpecification();
@@ -1111,6 +1140,12 @@ test("repeated human scope answers create a reviewable candidate at three", asyn
   assert.equal(
     store.listEvents({ subjectId: specification.id, limit: 1 })[0]?.kind,
     "decision.candidate-reviewed",
+  );
+  assert.deepEqual(
+    await dispatchPolicy(store, "decision.removeRule", {
+      id: specification.id,
+    }),
+    { error: { code: "invalid-transition" } },
   );
   assert.deepEqual(store.humanDecisionSnapshot().candidates, []);
 });

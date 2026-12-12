@@ -34,6 +34,31 @@ import {
   type Problem,
 } from "../src/operator-ui/web/protocol.ts";
 
+test("Workplace validates adopted rules and improvement write receipts", () => {
+  const rule = {
+    id: "a".repeat(64),
+    type: "scope-add",
+    answer: { kind: "Y" },
+    count: 3,
+    adoptedAt: "2026-12-12T12:00:00.000Z",
+  };
+  assert.equal(validTaskChanges("decision.adoptedRules", [rule]), true);
+  assert.equal(
+    validTaskChanges("decision.adoptedRules", [{ ...rule, adoptedAt: "明日" }]),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("decision.adoptedRules", [
+      { ...rule, answer: { kind: "other" } },
+    ]),
+    false,
+  );
+  for (const method of ["decision.removeRule", "inbox.returnSample"] as const) {
+    assert.equal(validTaskChanges(method, {}), true);
+    assert.equal(validTaskChanges(method, { detail: "unexpected" }), false);
+  }
+});
+
 test("Workplace validates Goal records and their Task links", () => {
   const milestone = {
     at: "2026-12-01T08:00:00.000Z",

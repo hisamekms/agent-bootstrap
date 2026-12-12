@@ -9,6 +9,7 @@ import {
 import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import type {
+  AdoptedDecisionRule,
   DecisionSnapshot,
   DecisionStreak,
   DecisionType,
@@ -27,6 +28,7 @@ import {
   textElement,
 } from "./dom.ts";
 import {
+  adoptedDecisionRuleCard,
   decisionAskBack,
   decisionCandidateCard,
   decisionChoices,
@@ -34,6 +36,7 @@ import {
   decisionKind,
   decisionQuestion,
   decisionQuestionText,
+  decisionRuleAdoption,
   decisionScope,
   type DecisionOption,
   humanDecisionDetail,
@@ -598,6 +601,13 @@ function workplaceDecisions(items: readonly PanelInboxItem[]) {
       ({ kind, state }) => kind === "pr-auto-merge" && state !== "resolved",
     ),
   ];
+}
+
+function pendingReviewSamples(items: readonly PanelInboxItem[]) {
+  return items.filter(
+    ({ kind, state }) =>
+      kind === "task-v2-auto-merge-sample" && state === "open",
+  );
 }
 
 function splitDecisions(items: readonly PanelInboxItem[]) {
@@ -1395,6 +1405,7 @@ export function createInboxPanel(
   let submissions = Promise.resolve();
   let keyboardCards: HTMLElement[] = [];
   let humanHistory = new Map<string, DecisionStreak>();
+  const adoptedByType = new Map<string, AdoptedDecisionRule>();
   const chosen = new Map<string, string>();
   const cards = new Map<
     string,
@@ -2251,12 +2262,20 @@ export function createInboxPanel(
   }
 
   function updateHumanDecisionChip(node: HTMLElement) {
-    const previous = humanHistory.get(node.dataset.decisionType ?? "");
-    node.hidden = !previous;
-    node.textContent = previous
-      ? `前回：${humanDecisionLabel(previous.answer)} ×${previous.count}`
-      : "";
-    node.title = previous ? humanDecisionDetail(previous.answer) : "";
+    const type = node.dataset.decisionType ?? "";
+    const previous = humanHistory.get(type);
+    const rule = adoptedByType.get(type);
+    const entries = [
+      ...(previous
+        ? [`${humanDecisionLabel(previous.answer)} ×${previous.count}`]
+        : []),
+      ...(rule ? [decisionRuleAdoption(rule)] : []),
+    ];
+    node.hidden = !entries.length;
+    node.textContent = entries.length ? `前回：${entries.join(" · ")}` : "";
+    node.title = previous
+      ? humanDecisionDetail(previous.answer)
+      : node.textContent;
   }
 
   function previousDecisionChip(kind: string, decisionType?: DecisionType) {
@@ -4348,8 +4367,11 @@ export function createInboxPanel(
   const panel = {
     card,
     openedSections,
-    setHumanHistory(previous: DecisionStreak[]) {
+    setHumanHistory(previous: DecisionStreak[], rules: AdoptedDecisionRule[]) {
       humanHistory = new Map(previous.map((entry) => [entry.type, entry]));
+      adoptedByType.clear();
+      for (const rule of rules)
+        if (!adoptedByType.has(rule.type)) adoptedByType.set(rule.type, rule);
       for (const node of inbox.querySelectorAll<HTMLElement>(
         "[data-decision-type]",
       ))
@@ -6136,7 +6158,10 @@ function goalHistory(
       return {
         at: item.at,
         sentence,
-        unread: item.state === "open" ? [item.id] : [],
+        unread:
+          item.state === "open" && item.kind !== "task-v2-auto-merge-sample"
+            ? [item.id]
+            : [],
         pr: v2Task ? goalPrLink(item) : null,
         taskLink:
           v2Task && goalId && taskId
@@ -10391,6 +10416,69 @@ function prFilesLink(
   return link;
 }
 
+function reviewSampleCard(
+  item: PanelInboxItem,
+  confirm: () => Promise<void>,
+  returnSample: () => Promise<void>,
+) {
+  const { taskRef, taskId, ref } = item.subject;
+  const feedback = textElement("p", "", "status-error decision-event");
+  feedback.setAttribute("role", "status");
+  async function submit(operation: () => Promise<void>, error: string) {
+    if (okay.disabled) return;
+    okay.disabled = true;
+    if (revert) revert.disabled = true;
+    feedback.textContent = "";
+    try {
+      await operation();
+    } catch {
+      feedback.textContent = error;
+      okay.disabled = false;
+      if (revert) revert.disabled = false;
+    }
+  }
+  const okay = action(
+    "問題なし",
+    `sample-ok:${item.id}`,
+    () => void submit(confirm, "抜き取りの確認を保存できませんでした。"),
+  );
+  const diff = prFilesLink(item, "差分を見る");
+  const prUrl = goalPrLink(item)?.getAttribute("href");
+  const revert =
+    prUrl &&
+    action(
+      "差し戻す",
+      `sample-return:${item.id}`,
+      () =>
+        void submit(async () => {
+          window.open(prUrl, "_blank", "noopener,noreferrer");
+          await returnSample();
+        }, "抜き取りの差し戻しを保存できませんでした。"),
+    );
+  if (revert) revert.setAttribute("aria-label", "差し戻す（元の PR を開く）");
+  const stamp = time(item.at);
+  stamp.className = "meta";
+  return group(
+    "li",
+    "card stack",
+    group(
+      "div",
+      "rowline",
+      textElement("span", taskRef ?? ref ?? taskId ?? item.id, "ref"),
+      stamp,
+    ),
+    textElement("h4", "自動マージの確認", "title"),
+    group(
+      "div",
+      "actions",
+      ...(diff ? [diff] : []),
+      okay,
+      ...(revert ? [revert] : []),
+    ),
+    feedback,
+  );
+}
+
 type PullRequestItem = Extract<PanelInboxItem, { pullRequest: unknown }>;
 
 const reviewLabels = {
@@ -14184,7 +14272,7 @@ export function createHostPanel(
     channel && conciergeActionsPanel(channel, formatTimestamp);
   let previousWorkplace = "";
   let previousHistory = "";
-  let previousCandidates = "";
+  const improvementSignatures = new Map<string, string>();
   let pendingFocus: string | undefined;
   let focusGoalSwitcher = false;
   let focusTaskRecord = false;
@@ -15968,40 +16056,23 @@ export function createHostPanel(
     );
   }
 
-  function renderCandidates(
-    candidates: DecisionSnapshot["candidates"] | undefined,
+  function renderImprovementSection<T>(
+    id: string,
+    title: string,
+    rows: readonly T[],
+    card: (row: T) => HTMLElement,
   ) {
-    const signature = JSON.stringify(candidates ?? null);
-    if (!channel || signature === previousCandidates) return;
-    previousCandidates = signature;
-    const panel = element("decision-candidates");
-    const emptyState = element("empty-improvements");
-    panel.hidden = !candidates?.length;
-    emptyState.hidden = !panel.hidden;
-    emptyState.textContent = candidates
-      ? "ルール候補はありません。"
-      : "ルール候補を取得できませんでした。";
+    const signature = JSON.stringify(rows);
+    if (signature === improvementSignatures.get(id)) return;
+    improvementSignatures.set(id, signature);
+    const panel = element(id);
+    panel.hidden = !rows.length;
     restoreFocus(
       panel,
       () =>
         panel.replaceChildren(
-          ...(candidates?.length
-            ? [
-                sectionTitle("ルール候補"),
-                group(
-                  "ul",
-                  "stack",
-                  ...candidates.map((candidate) =>
-                    decisionCandidateCard(candidate, async (id, decision) => {
-                      await channel.request("decision.reviewCandidate", {
-                        id,
-                        decision,
-                      });
-                      void refresh();
-                    }),
-                  ),
-                ),
-              ]
+          ...(rows.length
+            ? [sectionTitle(title), group("ul", "stack", ...rows.map(card))]
             : []),
         ),
       element("problem-list-open"),
@@ -16052,6 +16123,7 @@ export function createHostPanel(
           environmentResult,
           projectStatus,
           humanHistory,
+          adoptedRules,
         ] = await Promise.allSettled([
           refreshBadges || loadWork
             ? channel.request("inbox.list", {})
@@ -16084,6 +16156,9 @@ export function createHostPanel(
           section === "connection" ? channel.request("status", {}) : undefined,
           decisionTab || improvementOverview || nowTab
             ? channel.request("decision.humanHistory", {})
+            : undefined,
+          decisionTab || improvementOverview
+            ? channel.request("decision.adoptedRules", {})
             : undefined,
           section === "delegation" ? outputLanguage?.load() : undefined,
           section === "delegation" ? conciergeActions?.load() : undefined,
@@ -16140,8 +16215,74 @@ export function createHostPanel(
           environment = environmentResult.value;
         const snapshot: DecisionSnapshot | undefined =
           humanHistory.status === "fulfilled" ? humanHistory.value : undefined;
-        if (decisionTab) inbox?.setHumanHistory(snapshot?.previous ?? []);
-        if (improvementOverview) renderCandidates(snapshot?.candidates);
+        const rules =
+          adoptedRules.status === "fulfilled" ? (adoptedRules.value ?? []) : [];
+        if (decisionTab)
+          inbox?.setHumanHistory(snapshot?.previous ?? [], rules);
+        const samples = pendingReviewSamples(items);
+        if (improvementOverview && current === view && section === settings) {
+          const candidates = snapshot?.candidates ?? [];
+          renderImprovementSection(
+            "decision-candidates",
+            "ルールの候補",
+            candidates,
+            (candidate) =>
+              decisionCandidateCard(candidate, async (id, decision) => {
+                await channel.request("decision.reviewCandidate", {
+                  id,
+                  decision,
+                });
+                void refresh();
+              }),
+          );
+          renderImprovementSection(
+            "review-samples",
+            "抜き取り",
+            samples,
+            (item) =>
+              reviewSampleCard(
+                item,
+                async () => {
+                  const result = await channel.request("inbox.markSeen", {
+                    ids: [item.id],
+                  });
+                  if (!result.marked) throw new Error("sample-unavailable");
+                  void refresh();
+                },
+                async () => {
+                  await channel.request("inbox.returnSample", { id: item.id });
+                  void refresh();
+                },
+              ),
+          );
+          renderImprovementSection(
+            "adopted-rules",
+            "採ったルール",
+            rules,
+            (rule) =>
+              adoptedDecisionRuleCard(rule, async (id) => {
+                await channel.request("decision.removeRule", { id });
+                void refresh();
+              }),
+          );
+          const status = element("empty-improvements");
+          const readErrors = [
+            ...(!snapshot ? ["ルールの候補を取得できませんでした。"] : []),
+            ...(itemResult.status === "rejected"
+              ? ["抜き取りを取得できませんでした。"]
+              : []),
+            ...(adoptedRules.status === "rejected"
+              ? ["採ったルールを取得できませんでした。"]
+              : []),
+          ].join(" ");
+          const message =
+            readErrors ||
+            (!candidates.length && !samples.length && !rules.length
+              ? "確認する改善項目はありません。"
+              : "");
+          if (status.textContent !== message) status.textContent = message;
+          status.hidden = !message;
+        }
         const pending = workplaceDecisions(items);
         for (const [id, track] of tracks) {
           const { ref } = track;
@@ -16203,6 +16344,7 @@ export function createHostPanel(
           projectInstructionsResult,
           history,
           humanHistory,
+          adoptedRules,
           activityResult,
         ];
         if (
@@ -16308,7 +16450,7 @@ export function createHostPanel(
             renderNow(
               nowResult.value,
               human,
-              snapshot?.candidates?.length ?? 0,
+              (snapshot?.candidates?.length ?? 0) + samples.length,
             );
           else
             renderWork(null, () => [
