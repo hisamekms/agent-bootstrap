@@ -5,7 +5,10 @@ import {
 } from "./decision-ask-back.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
-import { validDecisionDestination } from "./decision-history.ts";
+import {
+  validDecisionDestination,
+  type DecisionStreak,
+} from "./decision-history.ts";
 import { decisionAskCardSchema } from "./decision-ask-card.ts";
 import {
   localConfigFingerprint,
@@ -554,10 +557,12 @@ const shutdownBlockedMethods = new Set([
   "concierge.restart",
   "concierge.newSession",
   "inbox.markSeen",
+  "inbox.returnSample",
   "goal.setPolicy",
   "goal.editNote",
   "decision.declineScope",
   "decision.reviewCandidate",
+  "decision.removeRule",
   "goal.clearBoundaryHold",
   "task.setIntegrationPolicy",
   "policy.setDefault",
@@ -1802,6 +1807,31 @@ async function checkProjectInstructionFit(
 
 const withheldConciergeReason = "（認証情報らしい文字列を含むため伏せました）";
 
+async function screenDecisionRows<T extends DecisionStreak>(
+  rows: T[],
+  scan?: CredentialScanner,
+) {
+  try {
+    await checkWorkplaceText(
+      scan,
+      ...rows.flatMap(({ answer }) => strictSources(answer)),
+    );
+    return rows;
+  } catch (error) {
+    if (credentialHoldReason(error) !== "credential-leak") throw error;
+  }
+  const visible: T[] = [];
+  for (const row of rows) {
+    try {
+      await checkWorkplaceText(scan, ...strictSources(row.answer));
+      visible.push(row);
+    } catch (error) {
+      if (credentialHoldReason(error) !== "credential-leak") throw error;
+    }
+  }
+  return visible;
+}
+
 export async function dispatchPolicy(
   store: OrchestratorStore,
   method: string,
@@ -1949,33 +1979,9 @@ export async function dispatchPolicy(
       case "decision.humanHistory": {
         fields(params, []);
         const { previous, candidates } = store.humanDecisionSnapshot();
-        const screened = async <T extends (typeof previous)[number]>(
-          rows: T[],
-        ) => {
-          try {
-            await checkWorkplaceText(
-              scan,
-              ...rows.flatMap(({ answer }) => strictSources(answer)),
-            );
-            return rows;
-          } catch (error) {
-            if (credentialHoldReason(error) !== "credential-leak") throw error;
-          }
-          const visible: T[] = [];
-          for (const row of rows) {
-            try {
-              await checkWorkplaceText(scan, ...strictSources(row.answer));
-              visible.push(row);
-            } catch (error) {
-              if (credentialHoldReason(error) !== "credential-leak")
-                throw error;
-            }
-          }
-          return visible;
-        };
         const [visiblePrevious, visibleCandidates] = await Promise.all([
-          screened(previous),
-          screened(candidates),
+          screenDecisionRows(previous, scan),
+          screenDecisionRows(candidates, scan),
         ]);
         return {
           result: { previous: visiblePrevious, candidates: visibleCandidates },
@@ -1991,6 +1997,28 @@ export async function dispatchPolicy(
         )
           return failure("invalid-transition");
         return { result: {} };
+      }
+      case "decision.adoptedRules":
+        fields(params, []);
+        return {
+          result: await screenDecisionRows(store.adoptedDecisionRules(), scan),
+        };
+      case "decision.removeRule": {
+        const { id } = fields(params, ["id"]);
+        return store.reviewHumanDecisionCandidate(identifier(id), "remove")
+          ? { result: {} }
+          : failure("invalid-transition");
+      }
+      case "inbox.returnSample": {
+        const { id } = fields(params, ["id"]);
+        const itemId = identifier(id);
+        const prefix = "task-v2-auto-merge-sample:";
+        if (!itemId.startsWith(prefix)) throw new ContractError();
+        return store.returnAutoMergeSample(
+          identifier(itemId.slice(prefix.length)),
+        )
+          ? { result: {} }
+          : failure("invalid-transition");
       }
       case "decision.declineScope": {
         const { target, destination } = fields(params, [
@@ -2232,6 +2260,7 @@ export async function dispatchPolicy(
       method === "policy.get" ||
         method === "decision.history" ||
         method === "decision.humanHistory" ||
+        method === "decision.adoptedRules" ||
         method === "concierge.actions" ||
         method === "settings.getProjectInstructions" ||
         method === "settings.getOutputLanguage" ||

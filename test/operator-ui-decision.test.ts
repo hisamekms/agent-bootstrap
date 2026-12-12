@@ -379,7 +379,7 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
       observe() {}
       unobserve() {}
     },
-    window: Object.assign(new EventTarget(), { setInterval() {} }),
+    window: Object.assign(new EventTarget(), { setInterval() {}, open() {} }),
     WebSocket: { OPEN: 1 },
   })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -2390,6 +2390,8 @@ function hostDocument(t: TestContext) {
     "decision-compact-toggle",
     "decision-compact",
     "decision-candidates",
+    "review-samples",
+    "adopted-rules",
   ]);
 }
 
@@ -4068,7 +4070,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
     2,
   );
   assert.equal(now.querySelector(".now-human-wait")?.style.inlineSize, "25%");
-  assert.match(now.visibleText, /改善 1/);
+  assert.match(now.visibleText, /改善 2/);
   const recovery = past()
     .querySelectorAll(".now-history-row")
     .find((item) =>
@@ -12644,6 +12646,26 @@ for (const actor of ["Planner", "Executor"] as const) {
       false,
     );
     const calls: [string, unknown][] = [];
+    const adoptedAt = "2026-12-12T12:00:00Z";
+    const adoptionDate = new Intl.DateTimeFormat("ja-JP", {
+      dateStyle: "medium",
+    }).format(new Date(adoptedAt));
+    let adoptedRules: Methods["decision.adoptedRules"]["result"] = [
+      {
+        id: "a".repeat(64),
+        type: "spec-choice",
+        answer: { kind: "choice", label: "A" },
+        count: 3,
+        adoptedAt,
+      },
+      {
+        id: "b".repeat(64),
+        type: "scope-add",
+        answer: { kind: "Y" },
+        count: 3,
+        adoptedAt,
+      },
+    ];
     const channel = goalChannel([goal]);
     const request = channel.request.bind(channel);
     channel.request = async <M extends keyof Methods>(
@@ -12663,6 +12685,8 @@ for (const actor of ["Planner", "Executor"] as const) {
           ],
           candidates: [],
         } as Methods[M]["result"];
+      if (method === "decision.adoptedRules")
+        return adoptedRules as Methods[M]["result"];
       if (method === "problem.list")
         return (planner ? [problem] : []) as Methods[M]["result"];
       if (method === "task.get") return task as Methods[M]["result"];
@@ -12676,11 +12700,19 @@ for (const actor of ["Planner", "Executor"] as const) {
       }
       return request(method, params);
     };
-    createHostPanel(channel).connect();
+    const host = createHostPanel(channel);
+    host.connect();
     elements.get("tab-decisions")!.click();
     await settle();
 
     const yes = findAction(`approve:${id}`, inbox)!;
+    assert.equal(
+      inbox.querySelector(".decision-previous")?.visibleText,
+      `前回：Y ×2 · ルールにした（${adoptionDate}）`,
+    );
+    assert.deepEqual(calls, []);
+    adoptedRules = adoptedRules.filter(({ type }) => type !== "scope-add");
+    await host.refresh();
     assert.equal(
       inbox.querySelector(".decision-previous")?.visibleText,
       "前回：Y ×2",
@@ -12809,6 +12841,8 @@ test("the improvements screen lets the operator adopt or reject durable rule can
     },
   ];
   const calls: Methods["decision.reviewCandidate"]["params"][] = [];
+  let adopted: Methods["decision.adoptedRules"]["result"] = [];
+  const removed: string[] = [];
   const channel = goalChannel([]);
   const request = channel.request.bind(channel);
   channel.request = async <M extends keyof Methods>(
@@ -12817,10 +12851,25 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   ) => {
     if (method === "decision.humanHistory")
       return { previous: [], candidates } as Methods[M]["result"];
+    if (method === "decision.adoptedRules")
+      return adopted as Methods[M]["result"];
     if (method === "decision.reviewCandidate") {
       const review = params as Methods["decision.reviewCandidate"]["params"];
       calls.push(review);
+      if (review.decision === "adopt")
+        adopted = [
+          {
+            ...candidates.find(({ id }) => id === review.id)!,
+            adoptedAt: "2026-12-12T12:00:00Z",
+          },
+        ];
       candidates = candidates.filter(({ id }) => id !== review.id);
+      return {} as Methods[M]["result"];
+    }
+    if (method === "decision.removeRule") {
+      const { id } = params as Methods["decision.removeRule"]["params"];
+      removed.push(id);
+      adopted = adopted.filter((rule) => rule.id !== id);
       return {} as Methods[M]["result"];
     }
     return request(method, params);
@@ -12829,21 +12878,131 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   elements.get("tab-improvements")!.click();
   await settle();
   const panel = elements.get("decision-candidates")!;
-  assert.match(panel.visibleText, /ルール候補.*N · 分ける ×3.*A ×3/);
+  assert.match(panel.visibleText, /ルールの候補.*N · 分ける ×3.*A ×3/);
   click(`candidate-adopt:${scopeId}`, panel);
   await settle();
   assert.doesNotMatch(panel.visibleText, /分ける/);
   click(`candidate-reject:${choiceId}`, panel);
   await settle();
   assert.equal(panel.hidden, true);
+  const rules = elements.get("adopted-rules")!;
+  assert.match(rules.visibleText, /採ったルール.*N · 分ける.*ルールにした/);
+  click(`rule-remove:${scopeId}`, rules);
+  await settle();
+  assert.equal(rules.hidden, true);
+  assert.deepEqual(removed, [scopeId]);
   assert.match(
     elements.get("empty-improvements")!.visibleText,
-    /ルール候補はありません/,
+    /確認する改善項目はありません/,
   );
   assert.deepEqual(calls, [
     { id: scopeId, decision: "adopt" },
     { id: choiceId, decision: "reject" },
   ]);
+});
+
+test("Workplace reviews auto-merge samples only in Improvements", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const sample = methods["inbox.list"]({}).find(
+    ({ kind }) => kind === "task-v2-auto-merge-sample",
+  )!;
+  const calls: Methods["inbox.markSeen"]["params"][] = [];
+  const markSeen = methods["inbox.markSeen"];
+  methods["inbox.markSeen"] = (params) => {
+    calls.push(params);
+    if (calls.length === 1) throw new Error("offline");
+    return markSeen(params);
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  assert.doesNotMatch(inbox.visibleText, /抜き取り/);
+
+  elements.get("tab-improvements")!.click();
+  await settle();
+  const panel = elements.get("review-samples")!;
+  const okay = `sample-ok:${sample.id}`;
+  assert.equal(panel.hidden, false);
+  assert.match(panel.visibleText, /抜き取り.*G5-1.*自動マージの確認/);
+  assert.deepEqual(
+    panel
+      .querySelectorAll("a")
+      .map((link) => [link.textContent, link.getAttribute("href")]),
+    [["差分を見る", `${sample.prUrl}/files`]],
+  );
+  assert.deepEqual(calls, []);
+
+  click(okay, panel);
+  await settle();
+  assert.match(panel.visibleText, /抜き取りの確認を保存できませんでした/);
+  assert.equal(findAction(okay, panel)!.disabled, false);
+  click(okay, panel);
+  await settle();
+  assert.deepEqual(calls, [{ ids: [sample.id] }, { ids: [sample.id] }]);
+  assert.equal(panel.hidden, true);
+  assert.equal(elements.get("decision-candidates")!.hidden, false);
+  assert.equal(elements.get("empty-improvements")!.hidden, true);
+});
+
+test("returning a sample opens its PR and records the decision", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const sample = methods["inbox.list"]({}).find(
+    ({ kind }) => kind === "task-v2-auto-merge-sample",
+  )!;
+  const calls: unknown[] = [];
+  t.mock.method(window, "open", (...args: Parameters<typeof window.open>) => {
+    calls.push(args);
+    return null;
+  });
+  const returnSample = methods["inbox.returnSample"];
+  let returns = 0;
+  methods["inbox.returnSample"] = (params) => {
+    calls.push(params);
+    if (++returns === 1) throw new Error("offline");
+    return returnSample(params);
+  };
+  createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel).connect();
+  elements.get("tab-improvements")!.click();
+  await settle();
+  const panel = elements.get("review-samples")!;
+  const key = `sample-return:${sample.id}`;
+  click(key, panel);
+  await settle();
+  assert.match(panel.visibleText, /抜き取りの差し戻しを保存できませんでした/);
+  assert.equal(findAction(key, panel)!.disabled, false);
+  click(key, panel);
+  await settle();
+  const expected = [
+    [sample.prUrl, "_blank", "noopener,noreferrer"],
+    { id: sample.id },
+  ];
+  assert.deepEqual(calls, [...expected, ...expected]);
+  assert.equal(panel.hidden, true);
 });
 
 test("decision queue merges a Task with the current revision and review digest", async (t) => {
