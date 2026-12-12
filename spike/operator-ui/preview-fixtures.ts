@@ -95,9 +95,7 @@ const nextBase = "4".repeat(40);
 const environmentKey = "e".repeat(64);
 const environmentConfirmation = "b".repeat(64);
 const revision = "f".repeat(64);
-const now = Date.now();
-const minutesAgo = (minutes: number) =>
-  new Date(now - minutes * 60_000).toISOString();
+type MinutesAgo = (minutes: number) => string;
 const estimate = (remainingMs: number | null) =>
   ({ remainingMs, basis: "current-plan" }) as const;
 const plannerPreviewExplanation =
@@ -127,7 +125,8 @@ function renewAutoMergeConfirmations(entry: GoalDetail) {
       .digest("hex");
 }
 
-function goal(
+function fixtureGoal(
+  minutesAgo: MinutesAgo,
   ref: string,
   title: string,
   turn: GoalSummary["turn"],
@@ -202,7 +201,10 @@ function taskChangeFlags(status: TaskDetail["status"], parent: GoalDetail) {
   return { canWithdraw: allowed, canSupersede: allowed };
 }
 
-function fixtureTimeline(status: TaskDetail["status"]): TaskDetail["timeline"] {
+function fixtureTimeline(
+  minutesAgo: MinutesAgo,
+  status: TaskDetail["status"],
+): TaskDetail["timeline"] {
   const started = status !== "registered";
   return {
     attempts: [
@@ -362,7 +364,8 @@ function retriedTimeline(): TaskDetail["timeline"] {
   };
 }
 
-function task(
+function fixtureTask(
+  minutesAgo: MinutesAgo,
   parent: GoalDetail,
   number: number,
   title: string,
@@ -400,7 +403,7 @@ function task(
     tokensIncomplete: false,
     verificationRounds: [],
     retryHistory: [],
-    timeline: fixtureTimeline(status),
+    timeline: fixtureTimeline(minutesAgo, status),
     executions: [],
     events: [
       {
@@ -724,6 +727,11 @@ export function createPreviewMethods(
   stop: () => void,
   showDecisionExamples = false,
 ): PreviewMethods {
+  const openedAt = Date.now();
+  const minutesAgo = (minutes: number) =>
+    new Date(openedAt - minutes * 60_000).toISOString();
+  const goal = fixtureGoal.bind(null, minutesAgo);
+  const task = fixtureTask.bind(null, minutesAgo);
   const publishConfig = { ...publishDefaults, enabled: true };
   let nextPr = 21;
   function pr(number: number) {
