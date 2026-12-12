@@ -1845,6 +1845,9 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           validHostCheckCarryOverEvents(value.hostCheckCarryOvers)) &&
         (!Object.hasOwn(value, "hostCheckRequest") ||
           validTaskHostCheckRequest(value.hostCheckRequest)) &&
+        (!Object.hasOwn(value, "outsideGoalPaths") ||
+          (record(value.workflow) &&
+            textList(value.outsideGoalPaths, 64, 1))) &&
         (value.scopeGrants === undefined
           ? value.scopeGrantsOmitted === undefined
           : Array.isArray(value.scopeGrants) &&
@@ -2905,7 +2908,15 @@ export function isProposal(value: unknown): value is Proposal {
     );
   return (
     value.kind === "task" &&
-    keys(value, [...registration, "paths", "actor", "profile"]) &&
+    keys(value, [
+      ...registration,
+      "paths",
+      "actor",
+      "profile",
+      "pathsAreAdvisory",
+    ]) &&
+    (!Object.hasOwn(value, "pathsAreAdvisory") ||
+      value.pathsAreAdvisory === true) &&
     (textList(value.paths, 64) || withheld(value.paths)) &&
     (textList(pathViolations, 64) || withheld(pathViolations)) &&
     choice(value.actor, ["Executor", "Researcher"]) &&
