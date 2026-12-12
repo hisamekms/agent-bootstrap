@@ -7972,6 +7972,10 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "executor-fix": "Executor に差し戻す",
     replan: "Planner に計画し直しを依頼する",
     "retry-stage": "段階をやり直す",
+    "resume-task": "Task を再開する",
+    "restart-task-vm": "Task の VM を再起動する",
+    "release-slot": "Task の枠を返す",
+    "restart-workplace-component": "Concierge を再起動する",
     human: "Operator に引き継ぐ",
     "use-resume-policy": "自動再開の条件に従う",
   };

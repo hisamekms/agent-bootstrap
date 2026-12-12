@@ -18,7 +18,14 @@ export const repairClasses = [
   "infrastructure",
 ] as const;
 export type RepairClass = (typeof repairClasses)[number];
-export const repairActions = ["retry-stage"] as const;
+export const repairActions = [
+  "retry-stage",
+  "resume-task",
+  "restart-task-vm",
+  "release-slot",
+  "restart-workplace-component",
+] as const;
+export type RepairAction = (typeof repairActions)[number];
 
 const repairDraftSchema = {
   ...objectField({
@@ -139,7 +146,8 @@ export type DiagnosisDecision =
         | "stage-not-retryable"
         | "recommended-human"
         | "repair-action-rejected"
-        | "repair-attempt-limit";
+        | "repair-attempt-limit"
+        | "repair-action-limit";
     }
   | {
       readonly action: "use-resume-policy";
@@ -155,6 +163,10 @@ export type DiagnosisDecision =
       readonly action: "retry-stage";
       readonly reason: "recommended-retry-stage";
       readonly stageRetries: number;
+    }
+  | {
+      readonly action: Exclude<RepairAction, "retry-stage">;
+      readonly reason: "recommended-repair-action";
     };
 
 export function nextConsecutiveReplans(
@@ -235,6 +247,9 @@ export function routeDiagnosis(
       };
     case "human":
       return { action: "human", reason: "recommended-human" };
+    default:
+      // These operations require the host's repair-specific preconditions.
+      return { action: "human", reason: "repair-action-rejected" };
   }
 }
 
