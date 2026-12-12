@@ -1,5 +1,5 @@
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
-import { reconcileStalls, stallAuditIndex } from "./stall-detection.ts";
+import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
 import {
   deferredV2GoalWithdrawals,
@@ -2644,20 +2644,40 @@ export class OrchestratorStore {
   }
 
   observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
-    this.#workflowWrite((db, audit) => {
-      const waitingGoals = new Map<string, boolean>();
-      reconcileStalls(db, audit, settings, clock(), (taskId) => {
-        const task = taskRecord(required(this.#task(taskId)));
-        if (!waitingGoals.has(task.goalId))
-          waitingGoals.set(task.goalId, this.#goalWaiting(task.goalId));
-        return (
-          waitingGoals.get(task.goalId) === true ||
-          task.content.dependsOn.some(
-            (id) =>
-              this.#taskDependency(task.goalId, id)?.status !== "succeeded",
-          )
-        );
-      });
+    const dataVersion = () =>
+      this.#db.query<{ data_version: number }>("PRAGMA data_version").get()!
+        .data_version;
+    const { version, events } = this.workflowRead((db) => {
+      const version = dataVersion();
+      const events = db
+        .transaction(() => {
+          const waitingGoals = new Map<string, boolean>();
+          return planStallEvents(db, settings, clock(), (taskId) => {
+            const task = taskRecord(required(this.#task(taskId)));
+            if (!waitingGoals.has(task.goalId))
+              waitingGoals.set(task.goalId, this.#goalWaiting(task.goalId));
+            return (
+              waitingGoals.get(task.goalId) === true ||
+              task.content.dependsOn.some(
+                (id) =>
+                  this.#taskDependency(task.goalId, id)?.status !== "succeeded",
+              )
+            );
+          });
+        })
+        .deferred();
+      return { version, events };
+    });
+    if (!events.length) return;
+    this.#workflowWrite((_db, audit) => {
+      try {
+        // Discard stale observations if another connection committed meanwhile.
+        if (dataVersion() !== version) return;
+        for (const event of events) audit.append(...event);
+      } catch {
+        // A failed diagnostic append rolls back without quarantining the writer.
+        throw new OrchestratorStoreError("write-failed");
+      }
     }, true);
   }
 

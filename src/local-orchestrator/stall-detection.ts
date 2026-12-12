@@ -39,17 +39,6 @@ function observations(db: Connection, now: number) {
       `
     WITH work AS MATERIALIZED (
       SELECT t.id AS taskId, t.status, s.stage, s.hold_reason AS hold,
-        (SELECT json_extract(e.data, '$.reason') FROM events e
-          WHERE e.subject_id = t.id AND e.subject_kind = 'task' AND e.kind = 'task.stage-changed'
-            AND (json_extract(e.data, '$.reason') IS NOT 'interrupted'
-              OR json_extract(e.data, '$.hold') IS NOT NULL
-              OR json_extract(e.data, '$.from') IS NOT json_extract(e.data, '$.to'))
-          ORDER BY e.rowid DESC LIMIT 1) AS stageReason,
-        (SELECT json_extract(e.data, '$.stage') FROM events e
-          WHERE e.subject_id = t.id AND e.kind = 'task.base-updated'
-            AND json_extract(e.data, '$.head') = s.candidate_commit
-            AND json_extract(e.data, '$.base') = s.base_main_commit
-          ORDER BY e.rowid DESC LIMIT 1) AS rebaseStage,
         CASE WHEN s.hold_reason = 'host-network-outage'
           THEN json_extract(change.data, '$.recoveryWait.stop.condition.outageEventId') END AS outageId,
         (SELECT e.at FROM events e
@@ -62,8 +51,11 @@ function observations(db: Connection, now: number) {
         (SELECT c.started_at FROM check_runs c WHERE c.task_id = t.id
           AND c.location = 'host' AND c.status = 'running' AND c.commit_oid = s.candidate_commit
           ORDER BY c.rowid LIMIT 1) AS hostCheckStart,
-        EXISTS (SELECT 1 FROM check_runs c WHERE c.task_id = t.id AND c.status = 'running'
-          AND c.rerun = 1 AND c.commit_oid = s.candidate_commit) AS checkRetry,
+        (SELECT c.started_at FROM events e JOIN check_runs c ON c.id = json_extract(e.data, '$.runId')
+          WHERE e.subject_id = t.id AND e.subject_kind = 'task' AND e.kind = 'check.run-started'
+            AND e.rowid > change.rowid AND c.task_id = t.id AND c.status = 'running'
+            AND c.rerun = 1 AND c.commit_oid = s.candidate_commit
+          ORDER BY e.rowid DESC LIMIT 1) AS checkRetryStart,
         EXISTS (SELECT 1 FROM events e WHERE e.subject_id = t.id AND e.kind = 'task.publish-ready'
           AND json_extract(e.data, '$.head') = s.candidate_commit
           AND json_extract(e.data, '$.base') = s.base_main_commit
@@ -77,15 +69,8 @@ function observations(db: Connection, now: number) {
             AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
               AND r.kind IN ('task.publish-result', 'task.publish-failed') AND r.rowid > a.rowid
               AND json_extract(r.data, '$.operationId') = json_extract(a.data, '$.operationId'))
-            AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
-              AND r.kind = 'task.publish-failed' AND r.rowid BETWEEN change.rowid AND a.rowid
-              AND json_extract(r.data, '$.operationId') = json_extract(a.data, '$.operationId'))
-          ORDER BY a.rowid LIMIT 1) AS publishStart,
+          ORDER BY a.rowid DESC LIMIT 1) AS publishStart,
         legacy.at AS legacyStart, json_extract(legacy.data, '$.code') AS legacyCode,
-        EXISTS (SELECT 1 FROM executions x JOIN events e ON e.subject_id = x.id
-          AND e.subject_kind = 'execution' AND e.kind = 'execution.queued'
-          WHERE x.task_id = t.id AND x.mode = 'task' AND x.started_at IS NOT NULL
-            AND e.rowid > legacy.rowid ORDER BY e.rowid LIMIT 1 OFFSET 1) AS legacyRetry,
         running.started_at AS executionStart, running.mode AS executionMode,
         (SELECT max(e.at) FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
           AND (e.kind IN ('task.candidate-created', 'task.checkpoint-saved', 'task.base-updated', 'check.run-finished',
@@ -129,15 +114,12 @@ function observations(db: Connection, now: number) {
               AND json_extract(finish.data, '$.revision') = s.revision))
     ), admitted AS MATERIALIZED (
       SELECT *, CASE
-        WHEN stage = 'check' AND checkRetry THEN NULL
         WHEN stage = 'check' AND hold IS 'host-check-required' THEN hostCheckStart
         WHEN hold IS NOT NULL THEN NULL
-        WHEN stageReason IN ('base-retry', 'check-retry', 'recovery-resumed',
-          'investigator-stage-retry', 'investigator-executor-fix')
-          OR (rebaseStage = 'merge-queue' AND stage IN ('check', 'ai-review')) THEN NULL
         WHEN stage = 'human-review' AND publishReady THEN NULL
+        WHEN stage = 'check' AND checkRetryStart IS NOT NULL THEN checkRetryStart
         WHEN stage IS NOT NULL THEN coalesce(stageStart, hostCheckStart, publishStart)
-        WHEN status = 'running' AND NOT legacyRetry AND legacyCode IS NOT 'integration-uncertain' THEN
+        WHEN status = 'running' AND legacyCode IS NOT 'integration-uncertain' THEN
           CASE WHEN executionMode IS NOT NULL OR NOT EXISTS (
             SELECT 1 FROM executions x WHERE x.task_id = taskId AND x.status = 'queued')
           THEN coalesce(executionStart, legacyStart) END
@@ -213,13 +195,13 @@ function sharedOutage(rows: readonly Observation[]): OutageCause | null {
     : null;
 }
 
-export function reconcileStalls(
+export function planStallEvents(
   db: Connection,
-  audit: WorkflowAudit,
   settings: StallSettings,
   now: number,
   isWaitingForDependency: (taskId: string) => boolean,
 ) {
+  const events: Parameters<WorkflowAudit["append"]>[] = [];
   const current = readStalls(db);
   const rows = observations(db, now).filter(
     ({ taskId }) => !isWaitingForDependency(taskId),
@@ -227,15 +209,25 @@ export function reconcileStalls(
   const cause = sharedOutage(rows);
   const observedAt = new Date(now).toISOString();
   if (current.outage && current.outage.cause !== cause)
-    audit.append("project.stall-outage-cleared", "project", "project", {
-      cause: current.outage.cause,
-      observedAt,
-    });
+    events.push([
+      "project.stall-outage-cleared",
+      "project",
+      "project",
+      {
+        cause: current.outage.cause,
+        observedAt,
+      },
+    ]);
   if (cause && current.outage?.cause !== cause)
-    audit.append("project.stall-outage-detected", "project", "project", {
-      cause,
-      observedAt,
-    });
+    events.push([
+      "project.stall-outage-detected",
+      "project",
+      "project",
+      {
+        cause,
+        observedAt,
+      },
+    ]);
   const resumedAt =
     !cause && current.outage ? observedAt : current.outageClearedAt;
   for (const { taskId, stage, admittedAt, progressAt } of rows) {
@@ -250,25 +242,41 @@ export function reconcileStalls(
     const unchanged =
       previous?.stage === stage && previous.lastProgressAt === lastProgressAt;
     if (previous && (!unchanged || !stalled))
-      audit.append("task.stall-cleared", "task", taskId, {
-        stage: previous.stage,
-        reason:
-          previous.stage !== stage
-            ? "stage-changed"
-            : unchanged
-              ? "threshold"
-              : "progress",
-      });
+      events.push([
+        "task.stall-cleared",
+        "task",
+        taskId,
+        {
+          stage: previous.stage,
+          reason:
+            previous.stage !== stage
+              ? "stage-changed"
+              : unchanged
+                ? "threshold"
+                : "progress",
+        },
+      ]);
     if (stalled && !unchanged)
-      audit.append("task.stall-detected", "task", taskId, {
-        stage,
-        lastProgressAt,
-        thresholdMs,
-      });
+      events.push([
+        "task.stall-detected",
+        "task",
+        taskId,
+        {
+          stage,
+          lastProgressAt,
+          thresholdMs,
+        },
+      ]);
   }
   for (const [taskId, { stage }] of current.tasks)
-    audit.append("task.stall-cleared", "task", taskId, {
-      stage,
-      reason: cause ? "project-outage" : "inactive",
-    });
+    events.push([
+      "task.stall-cleared",
+      "task",
+      taskId,
+      {
+        stage,
+        reason: cause ? "project-outage" : "inactive",
+      },
+    ]);
+  return events;
 }

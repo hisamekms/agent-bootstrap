@@ -508,8 +508,12 @@ test("stall observation excludes dependency, VM slot, operator, retry and Invest
   f.add("Question for operator", "implement", true, "executor-question");
   f.add("Check approval wait", "check", true, "host-check-required");
   f.add("Human review wait", "human-review", false);
-  f.add("Timed retry wait", "implement", true, "transient-stage-retry");
-  f.add("Active retry", "implement", true, null, "recovery-resumed");
+  const retry = f.add(
+    "Active retry",
+    "implement",
+    true,
+    "transient-stage-retry",
+  );
   const investigating = f.add("Investigating", "implement");
   f.event(f.at, "task.investigator-started", investigating, { revision: 0 });
   const dependent = setup(f.store, undefined, {
@@ -527,6 +531,187 @@ test("stall observation excludes dependency, VM slot, operator, retry and Invest
   f.observe(60_000, { implement: 1_000, check: 1_000, "human-review": 1_000 });
   assert.equal(f.read().repairCount, 0);
   assert.deepEqual(f.events(), []);
+
+  const releasedAt = new Date(f.begin + 60_100).toISOString();
+  f.db
+    .query(
+      "UPDATE task_stages SET hold_reason = NULL, revision = 1, updated_at = ? WHERE task_id = ?",
+    )
+    .run(releasedAt, retry);
+  f.event(releasedAt, "task.stage-changed", retry, {
+    from: "implement",
+    to: "implement",
+    reason: "recovery-resumed",
+    revision: 1,
+  });
+  f.observe(70_000);
+  assert.deepEqual(f.events(retry), []);
+
+  const restartedAt = new Date(f.begin + 70_100).toISOString();
+  f.event(restartedAt, "task.stage-started", retry, {
+    stage: "implement",
+    revision: 1,
+  });
+  f.observe(71_100);
+  assert.equal(f.read().repairCount, 0);
+  f.observe(71_101);
+  const reading = f.read();
+  assert.equal(reading.repairCount, 1);
+  assert.equal(
+    reading.goals.entries
+      .find(({ id }) => id === f.goalId)
+      ?.tasks.find(({ id }) => id === retry)?.state,
+    "stalled",
+  );
+  assert.deepEqual(
+    f.events(retry).map(({ kind, data }) => ({ kind, data })),
+    [
+      {
+        kind: "task.stall-detected",
+        data: {
+          stage: "implement",
+          lastProgressAt: restartedAt,
+          thresholdMs: 1_000,
+        },
+      },
+    ],
+  );
+});
+
+test("a Check after rebase counts from its new stage start", () => {
+  using f = stallFixture();
+  const id = f.add("Rebased Task", "check", false, null, "clean-rebase");
+  f.event(f.at, "task.base-updated", id, {
+    stage: "merge-queue",
+    base,
+    head: "b".repeat(40),
+  });
+  const settings = { check: 1_000 };
+  f.observe(10_000, settings);
+  assert.deepEqual(f.events(id), []);
+  const restartedAt = new Date(f.begin + 11_000).toISOString();
+  f.event(restartedAt, "task.stage-started", id, {
+    stage: "check",
+    revision: 0,
+  });
+  f.observe(12_000, settings);
+  assert.deepEqual(f.events(id), []);
+  f.observe(12_001, settings);
+  assert.deepEqual(
+    f.events(id).map(({ data }) => data),
+    [{ stage: "check", lastProgressAt: restartedAt, thresholdMs: 1_000 }],
+  );
+});
+
+test("a Check rerun in the same stage restarts the stall clock at the run's start", () => {
+  using f = stallFixture();
+  const id = f.add("Rerunning Check", "check");
+  f.event(new Date(f.begin + 500).toISOString(), "check.run-finished", id, {
+    status: "failed",
+  });
+  const restartedAt = new Date(f.begin + 5_000).toISOString();
+  const runId = randomUUID();
+  f.db
+    .query(
+      `
+    INSERT INTO check_runs (id, task_id, check_name, location, mode, point, commit_oid, rerun, status, started_at)
+    VALUES (?, ?, 'unit', 'verification-vm', 'gate', 'before-ai-review', ?, 1, 'running', ?)
+  `,
+    )
+    .run(runId, id, "b".repeat(40), restartedAt);
+  f.event(restartedAt, "check.run-started", id, { runId, rerun: true });
+  f.observe(6_000, { check: 1_000 });
+  assert.deepEqual(f.events(id), []);
+  f.observe(6_001, { check: 1_000 });
+  assert.deepEqual(
+    f.events(id).map(({ data }) => data),
+    [{ stage: "check", lastProgressAt: restartedAt, thresholdMs: 1_000 }],
+  );
+});
+
+test("a publisher retry counts from its new authorization", () => {
+  using f = stallFixture();
+  const id = f.add("Publishing again", "merge-queue", false);
+  const operation = { revision: 0, operationId: "fixture", step: "merge" };
+  f.event(f.at, "task.publish-authorized", id, operation);
+  f.event(
+    new Date(f.begin + 500).toISOString(),
+    "task.publish-failed",
+    id,
+    operation,
+  );
+  const settings = { "merge-queue": 1_000 };
+  f.observe(4_000, settings);
+  assert.deepEqual(f.events(id), []);
+
+  const restartedAt = new Date(f.begin + 5_000).toISOString();
+  f.event(restartedAt, "task.publish-authorized", id, operation);
+  f.observe(6_000, settings);
+  assert.deepEqual(f.events(id), []);
+  f.observe(6_001, settings);
+  assert.deepEqual(
+    f.events(id).map(({ data }) => data),
+    [{ stage: "merge-queue", lastProgressAt: restartedAt, thresholdMs: 1_000 }],
+  );
+});
+
+test("stall observation lets another connection write and discards a stale snapshot", () => {
+  using f = stallFixture();
+  const id = f.add("Progress during observation", "implement");
+  const committedAt = new Date(f.begin + 990).toISOString();
+  f.observe(1_010, {
+    get implement() {
+      f.event(committedAt, "task.candidate-created", id, {
+        commit: "c".repeat(40),
+      });
+      return 1_000;
+    },
+  });
+  assert.deepEqual(f.events(id), []);
+  f.observe(1_020);
+  assert.deepEqual(f.events(id), []);
+  f.observe(1_991);
+  assert.deepEqual(
+    f.events(id).map(({ data }) => data),
+    [{ stage: "implement", lastProgressAt: committedAt, thresholdMs: 1_000 }],
+  );
+});
+
+test("an unexpected stall observation error leaves the store writable", () => {
+  using f = stallFixture();
+  const id = f.add("Unobservable Task", "implement");
+  assert.throws(
+    () =>
+      f.observe(1_010, {
+        get implement(): number {
+          throw new Error("unexpected observation failure");
+        },
+      }),
+    { code: "read-failed" },
+  );
+  assert.deepEqual(f.events(id), []);
+  assert.ok(f.task("Task registered after observation failed"));
+  f.observe(1_020);
+  assert.equal(f.read().repairCount, 1);
+});
+
+test("a failed stall audit append rolls back without quarantining the store", () => {
+  using f = stallFixture();
+  const first = f.add("First stalled Task", "implement");
+  const second = f.add("Second stalled Task", "implement");
+  f.db.exec(`
+    CREATE TRIGGER deny_second_stall BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.stall-detected'
+      AND EXISTS (SELECT 1 FROM events WHERE kind = 'task.stall-detected')
+    BEGIN SELECT RAISE(ABORT, 'fixture stall audit failure'); END;
+  `);
+  assert.throws(() => f.observe(1_010), { code: "write-failed" });
+  assert.deepEqual(f.events(first), []);
+  assert.deepEqual(f.events(second), []);
+  assert.ok(f.task("Task registered after append failed"));
+  f.db.exec("DROP TRIGGER deny_second_stall");
+  f.observe(1_020);
+  assert.equal(f.read().repairCount, 2);
 });
 
 test("shared overload is recorded once and clears when a Task completes a run", () => {
