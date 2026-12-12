@@ -102,6 +102,7 @@ import {
   operatorGoal,
   operatorGoalList,
   type operatorInbox,
+  operatorNow,
   projectOperatorInbox,
   operatorProposal,
   operatorStatus,
@@ -440,6 +441,7 @@ export async function screenOperatorReadReply(
   const check =
     method === "goal.get" ||
     method === "task.get" ||
+    method === "workplace.now" ||
     method === "task.withdrawPreview" ||
     (method === "problem.list" &&
       (hasPlannerAsk || replyHasModelNoteText(result)))
@@ -1656,6 +1658,18 @@ export function workplaceStopAction(
   }
 }
 
+export function readWorkplaceNow(source: InboxSource, params: unknown) {
+  const { since } = fields(params, ["since"]);
+  if (since === undefined) return operatorNow(source);
+  const value = string(since, 20, 24);
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) throw new ContractError();
+  const canonical = new Date(at).toISOString();
+  if (value !== canonical && value !== canonical.replace(".000Z", "Z"))
+    throw new ContractError();
+  return operatorNow(source, at);
+}
+
 export async function workplaceEnvironmentAction(
   environment: WorkplaceEnvironment | undefined,
   method:
@@ -2491,6 +2505,8 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             method,
             params,
           );
+        case "workplace.now":
+          return { result: readWorkplaceNow(options, params) };
         case "activity.get": {
           fields(params, []);
           const handoffDue = options.memoryLifetimeHandoffDue?.();

@@ -71,6 +71,7 @@ import type { EffectivePolicy, RuleGate } from "./delegation.ts";
 import { GATES, goalBranch, type Policy } from "./model.ts";
 import type { VerificationStepResult } from "./verification-steps.ts";
 import {
+  aiPending,
   countYourTurn,
   environmentMissingReason,
   environmentUpdateDisabledReason,
@@ -78,11 +79,13 @@ import {
   failureGuide,
   failureLabel,
   failureReason,
+  isPendingDecision,
   researcherUnavailable,
   verificationInfrastructureReason,
   workerNoChangesReason,
   workerNeedsScopeReason,
 } from "./operator-attention.ts";
+import { readNow } from "./operator-now.ts";
 import {
   goalEstimate,
   meanTaskWallTime,
@@ -1267,6 +1270,26 @@ export function operatorActivity(source: InboxSource, now = Date.now()) {
     operatorProblems(source.store),
   );
   return { running, queued, queuedCount: queued.length, yourTurn };
+}
+
+export function operatorNow(
+  source: InboxSource,
+  since?: number,
+  now = Date.now(),
+) {
+  const inbox = projectOperatorInbox(source, { now, limit: inboxLimit + 1 });
+  const items = inbox.slice(0, inboxLimit).filter((item) => {
+    if (!isPendingDecision(item) || aiPending(item)) return false;
+    if (item.kind !== "task-v2-held" || !item.subject.taskId) return true;
+    const { taskId } = item.subject;
+    return (
+      source.store.v2Task(taskId)?.holdReason !== "stalled" &&
+      !source.store.v2HoldOwnedByAi(taskId)
+    );
+  });
+  const truncated =
+    inbox.length > inboxLimit && inbox.at(-1)?.weight === "action";
+  return readNow(source.store, items, truncated, since, now);
 }
 
 export function operatorActivityRevision(

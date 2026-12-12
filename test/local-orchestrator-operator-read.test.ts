@@ -16,6 +16,7 @@ import {
 import {
   readOperatorGoal,
   readOperatorGoalList,
+  readWorkplaceNow,
   screenOperatorReadReply,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
@@ -38,6 +39,7 @@ import { rawAnswerLimit } from "../src/local-orchestrator/reviewer-answer.ts";
 import {
   operatorGoal,
   operatorGoalList,
+  operatorNow,
   operatorProblems,
   operatorProposal,
   operatorTask,
@@ -60,7 +62,7 @@ import { isProposal } from "../src/operator-ui/web/protocol.ts";
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
     exec(sql: string): unknown;
-    query(sql: string): { run(...params: string[]): unknown };
+    query(sql: string): { run(...params: (string | null)[]): unknown };
     [Symbol.dispose](): void;
     close(): void;
   };
@@ -232,6 +234,246 @@ function setup(
   };
   return { approve, goalId, task };
 }
+
+const nowFixtureTime = (day: number, minute = 0) =>
+  new Date(Date.UTC(2026, 9, day, 12, minute)).toISOString();
+
+function nowFixtureEvent(db: InstanceType<typeof Database>) {
+  const insert = db.query(
+    "INSERT INTO events (id, at, kind, subject_kind, subject_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  return (
+    at: string,
+    kind: string,
+    id: string,
+    data: object = {},
+    subject = "task",
+  ) => insert.run(randomUUID(), at, kind, subject, id, JSON.stringify(data));
+}
+
+test("workplace.now projects Goal dependencies, Task stages and the oldest human wait", () => {
+  using fixture = orchestratorFixture("lo-now-current-");
+  const { store } = fixture;
+  const { goalId, task, approve } = setup(store);
+  const running = task("Running");
+  const held = task("Human question");
+  const pending = task("Pending");
+  const stalled = task("Recorded stall");
+  const register = (title: string, dependsOn?: string[]) =>
+    approve(
+      store.proposeGoal(
+        { ...goal, title, ...(dependsOn && { dependsOn }) },
+        { kind: "operator" },
+      ),
+    ).goalId!;
+  const planning = register("Planning");
+  const dependency = register("Waiting", [store.getGoal(goalId)!.ref]);
+  using db = new Database(fixture.filename);
+  const event = nowFixtureEvent(db);
+  const at = nowFixtureTime(20);
+  db.query("UPDATE goals SET created_at = ? WHERE id = ?").run(at, planning);
+  db.query("INSERT INTO goal_workflows VALUES (?, 'v2', ?)").run(goalId, at);
+  const stage = db.query(
+    "INSERT INTO task_stages (task_id, goal_id, stage, hold_reason, base_main_commit, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  stage.run(running, goalId, "implement", null, base, nowFixtureTime(20, 8));
+  stage.run(
+    held,
+    goalId,
+    "implement",
+    "executor-question",
+    base,
+    nowFixtureTime(20, 5),
+  );
+  stage.run(
+    stalled,
+    goalId,
+    "implement",
+    "stalled",
+    base,
+    nowFixtureTime(20, 9),
+  );
+  stage.run(pending, goalId, "plan", null, base, at);
+  event(at, "task.stage-changed", running, { from: "plan", to: "implement" });
+  event(nowFixtureTime(20, 8), "task.stage-changed", running, {
+    from: "implement",
+    to: "implement",
+  });
+  const source = { store, target: "fixture" };
+  const result = operatorNow(
+    source,
+    undefined,
+    Date.parse(nowFixtureTime(20, 10)),
+  );
+  assert.deepEqual(result.yourTurn, {
+    count: 1,
+    longestWaitMs: 300_000,
+    truncated: false,
+  });
+  const current = result.goals.entries.find(({ id }) => id === goalId)!;
+  assert.equal(current.state, "active");
+  assert.deepEqual(
+    current.tasks.map(({ state }) => state),
+    ["running", "human", "pending", "stalled"],
+  );
+  assert.deepEqual(
+    current.runningTasks.map(({ id, stage, stageElapsedMs }) => ({
+      id,
+      stage,
+      stageElapsedMs,
+    })),
+    [{ id: running, stage: "implement", stageElapsedMs: 600_000 }],
+  );
+  const plan = result.goals.entries.find(({ id }) => id === planning);
+  assert.ok(plan?.state === "planning");
+  assert.equal(plan.planningElapsedMs, 600_000);
+  const waiting = result.goals.entries.find(({ id }) => id === dependency);
+  assert.ok(waiting?.state === "dependency-wait");
+  assert.deepEqual(waiting.waitingFor, [
+    { id: goalId, ref: store.getGoal(goalId)!.ref },
+  ]);
+  assert.equal(result.sinceLastVisit, null);
+  assert.equal(result.repairCount, 0);
+  assert.equal(readWorkplaceNow(source, {}).sinceLastVisit, null);
+  assert.equal(
+    readWorkplaceNow(source, { since: "2026-10-20T12:10:00Z" }).sinceLastVisit
+      ?.since,
+    "2026-10-20T12:10:00.000Z",
+  );
+  assert.throws(() =>
+    readWorkplaceNow(source, { since: "2026-02-31T00:00:00Z" }),
+  );
+  assert.throws(() => readWorkplaceNow(source, { since: 10 }));
+  assert.throws(() => readWorkplaceNow(source, { extra: true }));
+});
+
+test("workplace.now aggregates fixed completion, recovery and human-wait audit events", () => {
+  using fixture = orchestratorFixture("lo-now-history-");
+  const { store } = fixture;
+  const { goalId, task } = setup(store);
+  const previous = task("Previous week");
+  const direct = task("Direct");
+  const answered = task("Human answer");
+  const revised = task("AI review sent back");
+  using db = new Database(fixture.filename);
+  const event = nowFixtureEvent(db);
+  const complete = (id: string, day: number, minutes: number, v2 = true) => {
+    db.query(
+      "UPDATE tasks SET status = 'succeeded', created_at = ? WHERE id = ?",
+    ).run(nowFixtureTime(day), id);
+    if (v2)
+      event(nowFixtureTime(day, minutes), "task.stage-changed", id, {
+        from: "merge-queue",
+        to: "done",
+      });
+    else
+      event(nowFixtureTime(day, minutes), "task.status", id, {
+        status: "succeeded",
+      });
+  };
+  const merge = { step: "observe-merge", number: 7, state: "merged" };
+  event(nowFixtureTime(18, 10), "task.publish-result", direct, merge);
+  event(nowFixtureTime(19), "task.publish-result", direct, merge);
+  event(nowFixtureTime(18, 2), "task.recovery-wait-finished", direct, {
+    result: "resume",
+  });
+  event(nowFixtureTime(18, 2), "task.stage-changed", direct, {
+    from: "implement",
+    to: "implement",
+    reason: "recovery-resumed",
+  });
+  event(nowFixtureTime(18, 2), "task.stage-changed", answered, {
+    from: "plan",
+    to: "implement",
+    hold: "executor-question",
+    stop: { kind: "human-only" },
+  });
+  event(nowFixtureTime(18, 6), "task.question-answered", answered, {
+    writer: "human",
+  });
+  event(nowFixtureTime(18, 6), "task.stage-changed", answered, {
+    from: "implement",
+    to: "implement",
+  });
+  event(nowFixtureTime(18, 8), "task.stage-changed", answered, {
+    from: "check",
+    to: "human-review",
+  });
+  event(nowFixtureTime(18, 12), "task.publish-ready", answered);
+  event(nowFixtureTime(18, 18), "task.operator-action", answered, {
+    action: "approve",
+  });
+  event(nowFixtureTime(18, 18), "task.stage-changed", answered, {
+    from: "human-review",
+    to: "merge-queue",
+  });
+  event(nowFixtureTime(18, 19), "task.stage-changed", answered, {
+    from: "merge-queue",
+    to: "merge-queue",
+    reason: "operator-resume",
+  });
+  event(nowFixtureTime(20, 9), "task.stage-changed", revised, {
+    from: "ai-review",
+    to: "implement",
+    roundTrips: 1,
+  });
+  complete(previous, 13, 5, false);
+  complete(direct, 18, 10);
+  complete(answered, 18, 20);
+  complete(revised, 20, 30);
+  event(nowFixtureTime(17), "goal.registered", goalId, {}, "goal");
+  event(nowFixtureTime(20, 31), "goal.v2-completed", goalId, {}, "goal");
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
+  const source = { store, target: "fixture" };
+  const since = Date.parse(nowFixtureTime(16));
+  const now = Date.parse(nowFixtureTime(20, 40));
+  const before = store.activityRevision();
+  const result = operatorNow(source, since, now);
+  assert.deepEqual(result.goals.entries, []);
+  const history = result.sinceLastVisit!;
+  assert.deepEqual(history.goalsCompleted, {
+    count: 1,
+    entries: [
+      {
+        id: goalId,
+        ref: store.getGoal(goalId)!.ref,
+        title: "A Goal",
+        at: nowFixtureTime(20, 31),
+      },
+    ],
+  });
+  assert.deepEqual(
+    history.merges.entries.map(({ id, title, at }) => ({ id, title, at })),
+    [{ id: direct, title: "Direct", at: nowFixtureTime(18, 10) }],
+  );
+  assert.equal(history.recoveries.count, 1);
+  assert.equal(history.resumes.count, 1);
+  assert.equal(history.goalsAdded.count, 1);
+  assert.equal(
+    operatorNow(source, Date.parse(nowFixtureTime(18, 10)), now).sinceLastVisit
+      ?.merges.count,
+    0,
+  );
+  assert.deepEqual(result.pace.previousWeek, {
+    completed: 1,
+    straightThrough: 1,
+    rate: 1,
+  });
+  assert.deepEqual(
+    result.pace.daily.map(({ rate }) => rate),
+    [null, null, null, null, 0.5, null, 0],
+  );
+  assert.equal(result.pace.medianDurationMs, 1_200_000);
+  assert.equal(result.pace.medianHumanWaitMs, 0);
+  const firstTwo = operatorNow(
+    source,
+    since,
+    Date.parse(nowFixtureTime(20, 21)),
+  );
+  assert.equal(firstTwo.pace.medianDurationMs, 900_000);
+  assert.equal(firstTwo.pace.medianHumanWaitMs, 300_000);
+  assert.equal(store.activityRevision(), before);
+});
 
 test("Goal waiting stays idle with a legacy pending Task and a cancelled dependency counts once", async () => {
   using fixture = orchestratorFixture("lo-goal-dependency-read-");

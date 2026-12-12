@@ -439,6 +439,7 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "environment.buildPreview",
     "environment.build",
     "workplace.stopPreview",
+    "workplace.now",
     "workplace.stop",
   ])
     assert.equal(operatorBridgeMethods.has(method), true);
