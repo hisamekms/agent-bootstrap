@@ -1,4 +1,5 @@
 import {
+  aiPending,
   environmentMissingReason,
   failureGuide,
 } from "../../src/local-orchestrator/operator-attention.ts";
@@ -2271,13 +2272,29 @@ export function createPreviewMethods(
     };
   }
 
+  const nowHistory = {
+    goalsCompleted: [historyEntry(merged, minutesAgo(24 * 60))],
+    merges: [historyEntry(merged, minutesAgo(24 * 60 + 1))],
+    recoveries: [historyEntry(failed, minutesAgo(4))],
+    resumes: [historyEntry(earlierFailure, minutesAgo(36))],
+    goalsAdded: [historyEntry(hostCheckGoal, hostCheckGoal.createdAt)],
+  };
+  function historyEntry(
+    { id, ref, title }: Pick<GoalSummary, "id" | "ref" | "title">,
+    at: string,
+  ) {
+    return { id, ref, title, at };
+  }
+
   function workplaceNow({
     since,
   }: Methods["workplace.now"]["params"]): Methods["workplace.now"]["result"] {
     const at = Date.now();
     const dayMs = 86_400_000;
     const elapsed = (start: string) => Math.max(0, at - Date.parse(start));
-    const pending = pendingDecisions([...pullRequestRows(), ...rows]);
+    const pending = pendingDecisions(methods["inbox.list"]({})).filter(
+      (item) => !aiPending(item),
+    );
     const waits = pending.flatMap(({ at }) =>
       at === null ? [] : [elapsed(at)],
     );
@@ -2292,21 +2309,32 @@ export function createPreviewMethods(
           const subject = { id: task.id, ref: task.ref };
           if (task.status === "succeeded" || task.status === "cancelled")
             return { ...subject, state: "done" as const };
+          if (task.id === stoppedTask.id)
+            return { ...subject, state: "stalled" as const };
           if (humanTasks.has(task.id))
             return { ...subject, state: "human" as const };
-          const startedAt = running.get(task.id);
+          const startedAt =
+            task.id === mergedUnboundTask.id
+              ? minutesAgo(3)
+              : running.get(task.id);
           return startedAt
             ? {
                 ...subject,
                 state: "running" as const,
-                stage: task.stage,
+                stage:
+                  task.id === mergedUnboundTask.id ? "merge-queue" : task.stage,
                 stageElapsedMs: elapsed(startedAt),
               }
             : { ...subject, state: "pending" as const };
         });
-        const waitingFor = (goal.dependencies ?? [])
-          .filter(({ status, released }) => status !== "done" && !released)
-          .map(({ id, ref }) => ({ id, ref }));
+        const waitingFor =
+          goal.id === idleWithTask.id && hostCheckGoal.status === "active"
+            ? [{ id: hostCheckGoal.id, ref: hostCheckGoal.ref }]
+            : (goal.dependencies ?? [])
+                .filter(
+                  ({ status, released }) => status !== "done" && !released,
+                )
+                .map(({ id, ref }) => ({ id, ref }));
         return {
           id: goal.id,
           ref: goal.ref,
@@ -2316,7 +2344,8 @@ export function createPreviewMethods(
           ...(waitingFor.length
             ? { state: "dependency-wait" as const, waitingFor }
             : goal.turn.reason.kind === "decomposing" ||
-                goal.turn.reason.kind === "planning"
+                goal.turn.reason.kind === "planning" ||
+                !tasks.length
               ? {
                   state: "planning" as const,
                   planningElapsedMs: elapsed(goal.createdAt),
@@ -2324,14 +2353,21 @@ export function createPreviewMethods(
               : { state: "active" as const }),
         };
       });
-    const emptyHistory = { count: 0, entries: [] };
-    const emptyPace = { completed: 0, straightThrough: 0, rate: null };
+    const week = [3, 4, 2, 0, 4, 3, 4];
     const today = Math.floor(at / dayMs) * dayMs;
     const sinceMs = since === undefined ? undefined : Date.parse(since);
     if (sinceMs !== undefined && !Number.isFinite(sinceMs))
       throw new PreviewError("invalid-params");
     const from =
       sinceMs === undefined ? undefined : Math.max(sinceMs, at - 90 * dayMs);
+    function changes(kind: keyof typeof nowHistory) {
+      const entries = nowHistory[kind].flatMap(({ id, ref, title, at }) =>
+        from !== undefined && Date.parse(at) > from
+          ? [{ id, ref, title, at }]
+          : [],
+      );
+      return { count: entries.length, entries };
+    }
     return {
       at: new Date(at).toISOString(),
       yourTurn: {
@@ -2347,23 +2383,25 @@ export function createPreviewMethods(
               since: new Date(sinceMs).toISOString(),
               from: new Date(from).toISOString(),
               truncated: from > sinceMs,
-              goalsCompleted: emptyHistory,
-              merges: emptyHistory,
-              recoveries: emptyHistory,
-              resumes: emptyHistory,
-              goalsAdded: emptyHistory,
+              goalsCompleted: changes("goalsCompleted"),
+              merges: changes("merges"),
+              recoveries: changes("recoveries"),
+              resumes: changes("resumes"),
+              goalsAdded: changes("goalsAdded"),
             },
       pace: {
-        daily: Array.from({ length: 7 }, (_, index) => ({
+        daily: week.map((straightThrough, index) => ({
           day: new Date(today - (6 - index) * dayMs).toISOString().slice(0, 10),
-          ...emptyPace,
+          completed: index === 3 ? 0 : 4,
+          straightThrough,
+          rate: index === 3 ? null : straightThrough / 4,
         })),
-        previousWeek: emptyPace,
-        medianDurationMs: null,
-        medianHumanWaitMs: null,
+        previousWeek: { completed: 20, straightThrough: 13, rate: 0.65 },
+        medianDurationMs: 24 * 60_000,
+        medianHumanWaitMs: 6 * 60_000,
         truncated: false,
       },
-      repairCount: 0,
+      repairCount: 1,
     };
   }
 

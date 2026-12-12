@@ -46,6 +46,7 @@ import {
   type DecisionQuestion,
 } from "./decision-card.ts";
 import { diffViewer } from "./diff-viewer.ts";
+import { createNowVisit, nowContents, workplaceHeading } from "./now.ts";
 import { scopeGrantChips } from "./scope-grants.ts";
 import {
   delegationPanel,
@@ -5127,13 +5128,7 @@ function workplaceRow(
   open: () => void,
 ) {
   const row = action("", key, open, "workplace-row");
-  const characters = Array.from(title);
-  const heading = textElement(
-    "bdi",
-    characters.length > 20 ? characters.slice(0, 19).join("") + "…" : title,
-    "workplace-row-title",
-  );
-  heading.title = title;
+  const heading = workplaceHeading(title);
   const elapsed = textElement("span", "", "meta workplace-row-time");
   if (since && Number.isFinite(Date.parse(since))) {
     elapsed.className += " elapsed";
@@ -14721,58 +14716,52 @@ export function createHostPanel(
       });
   }
 
-  let humanDecisions: PanelInboxItem[] = [];
-  function renderNow() {
-    const yours = humanDecisions.toSorted(
-      (a, b) => decisionWaitingSince(a) - decisionWaitingSince(b),
+  const nowVisit = createNowVisit();
+  function updateNowVisibility() {
+    nowVisit.setVisible(view.tab === "now" && !settings && !document.hidden);
+  }
+
+  function renderNow(
+    now: Methods["workplace.now"]["result"],
+    human: PanelInboxItem[],
+    improvements: number,
+  ) {
+    const taskStates = new Map(
+      now.goals.entries.flatMap(({ tasks }) =>
+        tasks.map(({ id, state }) => [id, state] as const),
+      ),
     );
-    const active = goals.filter(({ status }) => status === "active");
-    const section = (title: string, count: number, rows: HTMLElement[]) =>
-      group(
-        "section",
-        "stack",
-        sectionTitle(`${title} ${count}`),
-        group("ul", "stack", ...rows),
+    const yours = human
+      .filter(({ kind, subject: { taskId } }) => {
+        if (kind !== "task-v2-held" || !taskId) return true;
+        const state = taskStates.get(taskId);
+        return state === undefined || state === "human";
+      })
+      .sort((a, b) => decisionWaitingSince(a) - decisionWaitingSince(b));
+    const aiActive = activity.running.length > 0;
+    renderWork([now, yours, aiActive, improvements], () => {
+      const contents = nowContents(
+        now,
+        yours.map((item) =>
+          decisionRow(
+            item,
+            () => navigate({ tab: "decisions" }, item.id),
+            "now-decision",
+          ),
+        ),
+        aiActive,
+        improvements,
+        (goalId) => navigate({ tab: "goals", goalId }),
+        ({ id, ref }) =>
+          navigate({
+            tab: "goals",
+            ...(/^G\d+-\d+$/.test(ref) ? { taskId: id } : { goalId: id }),
+          }),
+        () => navigate({ tab: "improvements" }),
       );
-    renderWork([yours, active], () => [
-      ...(yours.length
-        ? [
-            section(
-              "あなたの番",
-              yours.length,
-              yours
-                .slice(0, 5)
-                .map((item) =>
-                  decisionRow(
-                    item,
-                    () => navigate({ tab: "decisions" }, item.id),
-                    "now-decision",
-                  ),
-                ),
-            ),
-          ]
-        : []),
-      ...(active.length
-        ? [
-            section(
-              "動いている",
-              active.length,
-              active.map((goal) =>
-                workplaceRow(
-                  `now-goal:${goal.id}`,
-                  goalWorkState(goal),
-                  "Goal",
-                  goal.ref,
-                  goal.title,
-                  undefined,
-                  () => navigate({ tab: "goals", goalId: goal.id }),
-                ),
-              ),
-            ),
-          ]
-        : []),
-      ...(!yours.length && !active.length ? [empty("いまはありません。")] : []),
-    ]);
+      return contents.length ? contents : [empty("いまは動きがありません。")];
+    });
+    nowVisit.displayed();
   }
 
   const compactToggle = element("decision-compact-toggle");
@@ -14905,6 +14894,7 @@ export function createHostPanel(
   }
 
   function updateVisibility() {
+    updateNowVisibility();
     for (const tab of tabs) {
       const selected = tab === view.tab;
       const button = element(`tab-${tab}`);
@@ -15546,7 +15536,6 @@ export function createHostPanel(
   }
 
   function updateDecisionCounts(human: PanelInboxItem[], ai: number) {
-    humanDecisions = human;
     const count = human.length;
     element("badge-decisions").replaceChildren(
       ...(count ? [icon("person"), textElement("span", String(count))] : []),
@@ -15575,7 +15564,6 @@ export function createHostPanel(
         ),
       compactToggle,
     );
-    if (view.tab === "now" && !settings) renderNow();
   }
 
   function renderCandidates(
@@ -15644,12 +15632,14 @@ export function createHostPanel(
         const problemTab = improvementTab && current.problems;
         const improvementOverview = improvementTab && !current.problems;
         const nowTab = loadWork && current.tab === "now";
+        const since = nowVisit.since;
         const goalTab = loadWork && current.tab === "goals";
         const goalList = goalTab && !current.goalId && !current.taskId;
         const [
           itemResult,
           problemResult,
           goalResult,
+          nowResult,
           recentResult,
           goal,
           task,
@@ -15667,8 +15657,11 @@ export function createHostPanel(
           refreshBadges || loadWork
             ? channel.request("problem.list", {})
             : undefined,
-          refreshBadges || nowTab || current.hostCheck || goalList
+          refreshBadges || current.hostCheck || goalList
             ? channel.request("goal.list", {})
+            : undefined,
+          nowTab
+            ? channel.request("workplace.now", since ? { since } : {})
             : undefined,
           goalList ? channel.request("goal.recent", {}) : undefined,
           goalTab && current.goalId && !current.taskId
@@ -15687,7 +15680,7 @@ export function createHostPanel(
           channel.request("activity.get", {}),
           channel.request("environment.status", {}),
           section === "connection" ? channel.request("status", {}) : undefined,
-          decisionTab || improvementOverview
+          decisionTab || improvementOverview || nowTab
             ? channel.request("decision.humanHistory", {})
             : undefined,
           section === "delegation" ? outputLanguage?.load() : undefined,
@@ -15800,6 +15793,7 @@ export function createHostPanel(
           itemResult,
           problemResult,
           goalResult,
+          nowResult,
           recentResult,
           goal,
           task,
@@ -15907,10 +15901,16 @@ export function createHostPanel(
           decisionHistory = rows;
           renderDecisionHistory();
         } else if (nowTab) {
-          if (goalResult.status === "fulfilled") renderNow();
+          if (document.hidden || since !== nowVisit.since) continue;
+          if (nowResult.status === "fulfilled" && nowResult.value?.goals)
+            renderNow(
+              nowResult.value,
+              human,
+              snapshot?.candidates?.length ?? 0,
+            );
           else
             renderWork(null, () => [
-              empty("Goal の一覧を取得できませんでした。"),
+              empty("いまの状況を取得できませんでした。"),
             ]);
         } else if (goal.status === "fulfilled" && goal.value) {
           const detail = goal.value;
@@ -16377,7 +16377,17 @@ export function createHostPanel(
           );
       }
     }, 5000);
-    document.addEventListener("visibilitychange", () => void refresh());
+    document.addEventListener("visibilitychange", () => {
+      updateNowVisibility();
+      void refresh();
+    });
+    window.addEventListener("pagehide", () => nowVisit.setVisible(false));
+    window.addEventListener("pageshow", ({ persisted }) => {
+      if (persisted) {
+        updateNowVisibility();
+        void refresh();
+      }
+    });
   }
   // Shows the screen of a history entry that the browser moved to.
   function restore(state: unknown, path?: string) {

@@ -352,6 +352,7 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
   );
   const document = Object.assign(new EventTarget(), {
     activeElement: null,
+    hidden: false,
     getElementById: (id: string) => elements.get(id),
     createElement: (tag: string) => new TestElement(tag),
     createElementNS: (_ns: string, tag: string) => new TestElement(tag),
@@ -361,15 +362,20 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
       return node;
     },
   });
+  const storage = new Map<string, string>();
   for (const [key, value] of Object.entries({
     document,
+    localStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    },
     Node: TestElement,
     HTMLElement: TestElement,
     IntersectionObserver: class {
       observe() {}
       unobserve() {}
     },
-    window: { setInterval() {} },
+    window: Object.assign(new EventTarget(), { setInterval() {} }),
     WebSocket: { OPEN: 1 },
   })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -390,7 +396,7 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
     node.dispatchEvent(new Event("click"));
   }
   scope.append(inbox, batch, elements.get("tab-decisions")!);
-  return { inbox, batch, findAction, click, elements };
+  return { inbox, batch, findAction, click, elements, storage };
 }
 
 const id = "proposal";
@@ -2450,13 +2456,44 @@ test("Goal list groups failed Goals and Goals with operator actions", async (t) 
   assert.match(content.visibleText, /あなた · 0/);
 });
 
-test("Now shows the five longest human waits and compact decisions keep full Task refs", async (t) => {
+function fixtureNow(
+  humanCount: number,
+  goals: GoalDetail[] = [],
+): Methods["workplace.now"]["result"] {
+  return {
+    at: new Date().toISOString(),
+    yourTurn: { count: humanCount, longestWaitMs: null, truncated: false },
+    goals: {
+      entries: goals.map(({ id, ref, title }) => ({
+        id,
+        ref,
+        title,
+        state: "planning",
+        planningElapsedMs: 180_000,
+        tasks: [],
+        runningTasks: [],
+      })),
+      truncated: false,
+    },
+    sinceLastVisit: null,
+    pace: {
+      daily: [],
+      previousWeek: { completed: 0, straightThrough: 0, rate: null },
+      medianDurationMs: null,
+      medianHumanWaitMs: null,
+      truncated: false,
+    },
+    repairCount: 0,
+  };
+}
+
+test("Now sorts all human waits and compact decisions keep full Task refs", async (t) => {
   const { elements, findAction, click, inbox } = hostDocument(t);
   const rows = Array.from({ length: 6 }, (_, index): PanelInboxItem => {
     const item = row(first, `item-${index}`);
     return {
       ...item,
-      at: `2026-11-26T00:0${index}:00Z`,
+      at: index === 5 ? null : `2026-11-26T00:0${index}:00Z`,
       subject: { ...item.subject, ref: "G25", taskRef: `G25-${index + 12}` },
     };
   });
@@ -2468,6 +2505,8 @@ test("Now shows the five longest human waits and compact decisions keep full Tas
   ) => {
     if (method === "inbox.list")
       return rows.toReversed() as Methods[M]["result"];
+    if (method === "workplace.now")
+      return fixtureNow(rows.length) as Methods[M]["result"];
     if (method === "proposal.get")
       return details(first) as Methods[M]["result"];
     return request(method, params);
@@ -2485,6 +2524,7 @@ test("Now shows the five longest human waits and compact decisions keep full Tas
     "G25-14",
     "G25-15",
     "G25-16",
+    "G25-17",
   ]);
   assert.match(now.visibleText, /あなたの番 6/);
   assert.doesNotMatch(now.visibleText, /動いている 0/);
@@ -2494,7 +2534,7 @@ test("Now shows the five longest human waits and compact decisions keep full Tas
   toggle.click();
   assert.equal(inbox.hidden, true);
   assert.equal(list.hidden, false);
-  assert.deepEqual(refs(list), [...refs(now), "G25-17"]);
+  assert.deepEqual(refs(list), refs(now));
   click(`compact-decision:${rows[0]!.id}`, list);
   assert.equal(inbox.hidden, false);
   assert.equal(list.hidden, true);
@@ -2502,6 +2542,54 @@ test("Now shows the five longest human waits and compact decisions keep full Tas
     document.activeElement,
     findAction(`detail:${rows[0]!.id}`, inbox),
   );
+});
+
+test("Now remembers a visit after ten visible seconds and keeps its history cutoff during polling", async (t) => {
+  const { elements, storage } = hostDocument(t);
+  const begin = Date.parse("2026-12-12T01:00:00Z");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: begin });
+  const requests: unknown[] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "workplace.now") {
+      requests.push(params);
+      return fixtureNow(0) as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  host.show("now");
+  await settle();
+  assert.deepEqual(requests.at(-1), {});
+  t.mock.timers.tick(9_999);
+  assert.equal(storage.size, 0);
+  Object.assign(document, { hidden: true });
+  document.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.tick(10_001);
+  assert.equal(storage.size, 0);
+  assert.deepEqual(requests, [{}]);
+  Object.assign(document, { hidden: false });
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  assert.deepEqual(requests.at(-1), {});
+  t.mock.timers.tick(10_000);
+  assert.deepEqual([...storage.values()], ["2026-12-12T01:00:30.000Z"]);
+  await host.refresh();
+  assert.deepEqual(requests.at(-1), {});
+  t.mock.timers.tick(1_000);
+  elements.get("tab-decisions")!.click();
+  await settle();
+  host.show("now");
+  await settle();
+  assert.deepEqual(requests.at(-1), { since: "2026-12-12T01:00:31.000Z" });
+  const now = elements.get("now-content")!;
+  assert.match(now.visibleText, /いまは動きがありません/);
+  assert.equal(now.querySelector(".now-chips, section"), undefined);
 });
 
 test("Now opens a decision and the inbox tracks approved Goal planning", async (t) => {
@@ -2560,6 +2648,12 @@ test("Now opens a decision and the inbox tracks approved Goal planning", async (
                 executionId: "budget-run",
               },
             ];
+            break;
+          case "workplace.now":
+            result = fixtureNow(
+              rows.length,
+              approved ? [fixtureGoal("goal-id", "G12")] : [],
+            );
             break;
           case "goal.list":
             if (approved) await goalList.promise;
@@ -3006,6 +3100,10 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
         "inbox.list": rows,
         "decision.humanHistory": { previous: [], candidates: [] },
         "goal.list": [goal],
+        "workplace.now": fixtureNow(
+          pendingDecisions(rows).filter((item) => !aiPending(item)).length,
+          [goal],
+        ),
         "activity.get": {
           running: [],
           queued: [],
@@ -3051,7 +3149,8 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   elements.get("tab-now")!.click();
   await settle();
   assert.match(now.visibleText, /あなたの番 1/);
-  assert.equal(now.querySelectorAll(".workplace-row").length, 2);
+  assert.equal(now.querySelectorAll(".workplace-row").length, 1);
+  assert.equal(now.querySelectorAll(".now-goal").length, 1);
   assert.doesNotMatch(now.visibleText, /AI が答える予定|AI 例/);
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -3868,11 +3967,26 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
 });
 
 test("Workplace preview fixtures render refs, turns, and Goal detail disclosures", async (t) => {
-  const { inbox, elements, click, findAction } = hostDocument(t);
+  const { inbox, elements, click, findAction, storage } = hostDocument(t);
+  storage.set(
+    "workplace.now.last-visit",
+    new Date(Date.now() - 48 * 3_600_000).toISOString(),
+  );
   const methods = createPreviewMethods(
     () => {},
     () => {},
   );
+  methods["decision.humanHistory"] = () => ({
+    previous: [],
+    candidates: [
+      {
+        id: "sample-candidate",
+        type: "spec-choice",
+        answer: { kind: "Y" },
+        count: 2,
+      },
+    ],
+  });
   const getProposal = methods["proposal.get"];
   methods["proposal.get"] = (params) => {
     const proposal = getProposal(params);
@@ -3919,7 +4033,55 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
       .querySelectorAll(".workplace-row")
       .every((row) => row.querySelector(".ref")),
   );
-  assert.equal(now.querySelectorAll("section").length, 2);
+  assert.match(now.visibleText, /前回から 48h.*ab の修理 1.*AI/);
+  const past = () => now.querySelector(".now-history")!;
+  assert.equal(past().open, false);
+  assert.match(
+    past().visibleText,
+    /✓ Goal 完了 1⇡ マージ 1↻ 回復 1▶ 再開 1＋ Goal 1/,
+  );
+  click("now-last-visit", now);
+  assert.equal(past().open, true);
+  assert.equal(past().querySelectorAll(".now-history-row").length, 5);
+  assert.match(past().visibleText, /G7/);
+  await host.refresh(false);
+  assert.equal(past().open, true);
+  assert.match(now.visibleText, /計画中.*G25待ち/);
+  assert.match(now.visibleText, /G1-8✦マージ待ち 3 分/);
+  const cells = now.querySelectorAll(".now-task-cell");
+  for (const state of ["done", "running", "stalled", "human", "pending"])
+    assert.ok(
+      cells.some((cell) => cell.className.split(" ").includes(state)),
+      state,
+    );
+  assert.match(now.visibleText, /素通り率 83%.*前週 65%/);
+  assert.equal(
+    now
+      .find((node) => node.getAttribute("class") === "now-sparkline")
+      ?.querySelector("path")
+      ?.getAttribute("d")
+      ?.match(/M/g)?.length,
+    2,
+  );
+  assert.equal(now.querySelector(".now-human-wait")?.style.inlineSize, "25%");
+  assert.match(now.visibleText, /改善 1/);
+  const recovery = past()
+    .querySelectorAll(".now-history-row")
+    .find((item) =>
+      item.dataset.focusKey?.startsWith("now-history:recoveries:"),
+    )!;
+  recovery.click();
+  await settle();
+  assert.equal(
+    elements.get("tab-goals")!.getAttribute("aria-selected"),
+    "true",
+  );
+  assert.match(
+    elements.get("goal-content")!.visibleText,
+    new RegExp(recovery.querySelector(".ref")!.textContent),
+  );
+  elements.get("tab-now")!.click();
+  await settle();
   click("now-goal:goal-G1", now);
   await settle();
   assert.equal(elements.get("goals")!.hidden, false);
