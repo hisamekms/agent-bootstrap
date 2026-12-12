@@ -2047,7 +2047,7 @@ export function createInboxPanel(
         kind,
       ),
       ...(questionStatus ? [questionStatus] : []),
-      ...refNodes(decisionRef(item)),
+      ...refNodes(decisionTarget(item)),
       ...(answered
         ? []
         : [
@@ -2119,6 +2119,8 @@ export function createInboxPanel(
         const previous = decisionType ? undefined : previousDecision(kind);
         const typedPrevious = decisionType && humanHistory.get(decisionType);
         const full = group("div", "stack", content);
+        if (!decisionNumber(item.subject))
+          full.append(facts([["内部 ID", decisionRef(item)]]));
         if (typedPrevious)
           full.append(
             facts([
@@ -5495,6 +5497,21 @@ function decisionRef({ id, subject }: PanelInboxItem) {
   );
 }
 
+function decisionNumber({ taskRef, ref, goalRef }: PanelInboxItem["subject"]) {
+  const refs = [taskRef, ref, goalRef];
+  return (
+    refs.find((value) => value && /^G\d+-\d+$/.test(value)) ??
+    refs.find((value) => value && /^G\d+$/.test(value))
+  );
+}
+
+function decisionTarget(item: PanelInboxItem) {
+  return (
+    decisionNumber(item.subject) ??
+    (item.kind === "goal-registration" ? "＋ Goal" : "ab")
+  );
+}
+
 function decisionRow(
   item: PanelInboxItem,
   { kind, question }: ReturnType<typeof decisionPresentation>,
@@ -5506,7 +5523,7 @@ function decisionRow(
     `${prefix}:${item.id}`,
     "yours",
     kind,
-    decisionRef(item),
+    decisionTarget(item),
     title,
     item.at,
     open,
