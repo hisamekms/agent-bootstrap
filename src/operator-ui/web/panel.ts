@@ -32,7 +32,6 @@ import {
   decisionChoices,
   decisionEvidence,
   decisionKind,
-  decisionPoints,
   decisionQuestion,
   decisionQuestionText,
   decisionScope,
@@ -1253,7 +1252,11 @@ type Watch = (
   ids: readonly string[],
   load?: () => void,
 ) => void;
-type GoalLink = (id?: string | null, ref?: string | null) => Node[];
+type GoalLink = (
+  id?: string | null,
+  ref?: string | null,
+  label?: string,
+) => Node[];
 
 function plannerAskBlock(
   ask: NonNullable<GoalDetail["plannerAsk"]>,
@@ -1356,7 +1359,7 @@ export function createInboxPanel(
   unwatch: (root: HTMLElement) => void,
   onGoalApproved: (item: PanelInboxItem, ref: string) => void = () => {},
   openHostCheck?: (item: PanelInboxItem) => void,
-  openTask?: (goalId: string, taskId: string) => void,
+  openTask?: (goalId: string, taskId: string, section?: "record") => void,
   planner?: {
     askFor: (item: PanelInboxItem) => GoalDetail["plannerAsk"];
     openEditor: (goalId: string) => void;
@@ -1381,6 +1384,7 @@ export function createInboxPanel(
     next: string;
   };
   const receipts = new Map<string, Receipt>();
+  let lastHostCheckApproval: { identity: string; count: number } | undefined;
   type PendingAnswer = {
     rows: Receipt[];
     undo: () => void;
@@ -1478,10 +1482,11 @@ export function createInboxPanel(
     if (event.key === "Enter") {
       if (event.repeat) return;
       if (active !== card && active !== queue?.root) return;
-      const points = card.querySelector<HTMLDetailsElement>(".decision-points");
-      if (!points) return;
+      const details =
+        card.querySelector<HTMLButtonElement>(".decision-details");
+      if (!details) return;
       event.preventDefault();
-      points.open = !points.open;
+      details.click();
     } else if (event.key === "y" || event.key === "n") {
       if (event.repeat) return;
       const id = card.dataset.decisionId;
@@ -2000,15 +2005,16 @@ export function createInboxPanel(
     item: PanelInboxItem,
     kind: string,
     answered = false,
+    questionStatus?: HTMLElement,
   ) {
     const glyph =
       kind === "範囲の追加"
         ? "plus"
-        : kind === "仕様の選択" || kind === "Executor の質問"
+        : kind === "仕様の選択" || kind.startsWith("質問")
           ? "checklist"
           : kind === "マージの承認"
             ? "merge"
-            : kind === "ホスト検査"
+            : kind === "承認 · ホスト検査"
               ? "approved"
               : "person";
     const since = item.at ? Date.parse(item.at) : NaN;
@@ -2035,6 +2041,7 @@ export function createInboxPanel(
         answered ? "status-text done" : "status-text attention",
         kind,
       ),
+      ...(questionStatus ? [questionStatus] : []),
       ...refNodes(decisionRef(item)),
       ...(answered
         ? []
@@ -2046,6 +2053,9 @@ export function createInboxPanel(
             ),
             clock ?? textElement("span", "待ち時間 —", "meta"),
           ]),
+      ...(item.at
+        ? [textElement("span", `最新 ${formatTimestamp(item.at)}`, "meta")]
+        : []),
     );
   }
 
@@ -2094,10 +2104,11 @@ export function createInboxPanel(
     answers: HTMLElement,
     load?: () => void,
     decisionType?: DecisionType,
+    openDiff?: boolean,
   ) {
     const button = action(
       label,
-      `detail:${item.id}`,
+      `${openDiff ? "diff" : "detail"}:${item.id}`,
       () => {
         load?.();
         const previous = decisionType ? undefined : previousDecision(kind);
@@ -2117,8 +2128,16 @@ export function createInboxPanel(
             ]),
           );
         evidence?.toggle(button, decisionTitleParts(question), full, answers);
+        if (openDiff && button.getAttribute("aria-expanded") === "true") {
+          const viewer =
+            content.querySelector<HTMLDetailsElement>(".diff-viewer");
+          if (viewer) {
+            viewer.open = true;
+            viewer.scrollIntoView?.({ block: "start" });
+          }
+        }
       },
-      "link",
+      openDiff ? "link" : "link decision-details",
     );
     button.setAttribute("aria-controls", "decision-evidence");
     button.setAttribute("aria-expanded", "false");
@@ -2130,13 +2149,24 @@ export function createInboxPanel(
     question: DecisionQuestion,
     ...links: HTMLElement[]
   ) {
+    return decisionConsult(item, question, false, ...links);
+  }
+
+  function decisionConsult(
+    item: PanelInboxItem,
+    question: DecisionQuestion,
+    answered: boolean,
+    ...links: HTMLElement[]
+  ) {
     const status = textElement("p", "", "meta decision-event");
     status.setAttribute("role", "status");
     const consult = draftButton(
       channel,
-      "Concierge に相談",
-      `decision-consult:${item.id}`,
-      `${item.subject.ref ?? ""}「${decisionQuestionText(question)}」の判断に必要な材料を整理してください。`,
+      answered ? "指示を足す" : "Concierge に相談",
+      `${answered ? "decision-follow-up" : "decision-consult"}:${item.id}`,
+      answered
+        ? `${decisionRef(item)}「${decisionQuestionText(question)}」への追加の指示です。\n`
+        : `${item.subject.ref ?? ""}「${decisionQuestionText(question)}」の判断に必要な材料を整理してください。`,
       status,
       (queued) => {
         if (!queued) queue?.focusConcierge();
@@ -2144,12 +2174,80 @@ export function createInboxPanel(
       "Concierge に下書きを入れました。送るまで何も起きません。",
       true,
     );
+    if (answered) consult.className = "btn primary";
     return group(
       "div",
       "stack",
       group("div", "actions", ...links, consult),
       status,
     );
+  }
+
+  function decisionFields(item: PanelInboxItem, ...optional: Node[]) {
+    return group(
+      "div",
+      "stack decision-fields",
+      facts([
+        [
+          "止まる",
+          item.decisionCard?.stops ??
+            (item.subject.taskId
+              ? "Task の次の工程"
+              : item.subject.goalId
+                ? "Goal の次の工程"
+                : "承認後の処理"),
+        ],
+      ]),
+      ...optional,
+    );
+  }
+
+  function decisionLinks(
+    item: PanelInboxItem,
+    goalLink: GoalLink,
+    diff?: HTMLElement,
+    publish = "pullRequest" in item ? item.pullRequest.publish : item,
+  ) {
+    const { goalId, goalRef, taskId } = item.subject;
+    const task =
+      openTask && goalId && taskId
+        ? action(
+            "⧉ Task",
+            `decision-task:${item.id}`,
+            () => openTask(goalId, taskId),
+            "link",
+          )
+        : undefined;
+    const recordLink =
+      openTask && goalId && taskId
+        ? action(
+            "≡ 記録",
+            `decision-record:${item.id}`,
+            () => openTask(goalId, taskId, "record"),
+            "link",
+          )
+        : undefined;
+    const pr = goalPrLink(publish, "↗ PR");
+    return group(
+      "div",
+      "rowline decision-links",
+      ...(task ? [task] : []),
+      ...goalLink(goalId, goalRef, "◎ Goal"),
+      ...(diff ? [diff] : []),
+      ...(pr ? [pr] : []),
+      ...(recordLink ? [recordLink] : []),
+    );
+  }
+
+  function composeDecisionCard(
+    row: HTMLElement,
+    heading: HTMLElement,
+    fields: HTMLElement,
+    operations: HTMLElement,
+    links: HTMLElement,
+    details: HTMLElement,
+  ) {
+    row.replaceChildren(heading, fields, operations, links, details);
   }
 
   function updateHumanDecisionChip(node: HTMLElement) {
@@ -2178,6 +2276,24 @@ export function createInboxPanel(
     node.hidden = !previous;
     if (previous) node.title = node.textContent;
     return node;
+  }
+
+  function hostCheckPrevious(item: PanelInboxItem, identity?: string) {
+    const count = Math.max(
+      item.hostCheckApprovalCount ?? 1,
+      identity && lastHostCheckApproval?.identity === identity
+        ? lastHostCheckApproval.count + 1
+        : 1,
+    );
+    return {
+      count,
+      field:
+        count > 1
+          ? facts([
+              ["前回", `同じ承認 ${count} 回目 · ルールにすれば次から来ない`],
+            ])
+          : undefined,
+    };
   }
 
   async function draftDestination(
@@ -2234,8 +2350,8 @@ export function createInboxPanel(
     ask: GoalDetail["plannerAsk"],
     askBack: ReturnType<typeof decisionAskBack>,
   ) {
-    const { goalId, goalRef, taskId } = item.subject;
-    let kind = ask ? "仕様の選択" : decisionKind(item);
+    const { goalId, taskId } = item.subject;
+    let kind = ask ? "質問 · Goal（Planner）" : decisionKind(item);
     let decisionType =
       ask && "text" in ask ? ask.structured?.card?.type : undefined;
     let question =
@@ -2260,47 +2376,124 @@ export function createInboxPanel(
       "stack",
       textElement("p", item.workplaceNext ?? item.next),
     );
-    const footer = group("div", "stack");
-    const links = group("div", "rowline", ...goalLink(goalId, goalRef));
-    const taskLink =
-      openTask && goalId && taskId
-        ? inboxTaskLink(item, () => openTask(goalId, taskId))
-        : null;
-    const prLink = goalPrLink(item);
-    if (taskLink) {
-      taskLink.dataset.focusKey = `decision-task:${item.id}`;
-      links.append(taskLink);
-    }
-    if (prLink) links.append(prLink);
-    row.append(
-      heading,
+    const details = group("div", "stack");
+    const evidenceContent = group("div", "stack", l1, full);
+    const fields = decisionFields(item);
+    const summary = group("div", "stack");
+    const previousField = group("div", "stack");
+    fields.append(summary, previousField);
+    const other = group("div", "stack");
+    const plannerOperations = group("div", "actions decision-planner-actions");
+    const operations = group(
+      "div",
+      "stack",
       l0,
       askBackFallback,
       destinationStatus,
-      l1,
-      links,
-      footer,
+      plannerOperations,
+      other,
     );
+    const pr = "pullRequest" in item ? item.pullRequest.publish : item;
+    const diff = prFilesLink(pr, "± 差分");
+    const localDiff = group("div", "");
+    localDiff.hidden = true;
+    const links = decisionLinks(item, goalLink, diff ?? localDiff, pr);
+    composeDecisionCard(row, heading, fields, operations, links, details);
     function updateHeading() {
       const open = evidenceButton(
         item,
         question,
         kind,
-        kind === "マージの承認" ? "差分" : "根拠",
-        full,
+        "▸ 詳しく",
+        evidenceContent,
         row,
         undefined,
         decisionType,
       );
       heading.replaceChildren(
-        decisionHeading(item, kind),
+        decisionHeading(item, kind, false, askBack?.badge),
         decisionTitle(question),
-        previousDecisionChip(kind, decisionType),
       );
-      footer.replaceChildren(decisionFooter(item, question, open));
+      previousField.replaceChildren(
+        ...(kind === "承認 · ホスト検査" || item.decisionCard
+          ? []
+          : [previousDecisionChip(kind, decisionType)]),
+      );
+      if (!diff && full.querySelector(".diff-viewer")) {
+        localDiff.replaceChildren(
+          evidenceButton(
+            item,
+            question,
+            kind,
+            "± 差分",
+            evidenceContent,
+            row,
+            undefined,
+            decisionType,
+            true,
+          ),
+        );
+        localDiff.hidden = false;
+      }
+      other.replaceChildren(decisionConsult(item, question, false));
+      details.replaceChildren(open);
       evidence?.reconcile(inbox);
     }
     updateHeading();
+
+    const data = item.decisionCard;
+    if (data) {
+      const reason = escapeTerminalControls(data.reason);
+      summary.append(facts([["理由", reason]]));
+      const note = textElement("p", "操作は見本です。", "meta");
+      other.replaceChildren();
+      if (data.kind === "human-only") {
+        const done = action(
+          "済んだ",
+          `example-answer:${item.id}:send`,
+          () => {},
+          "btn primary",
+        );
+        done.disabled = true;
+        summary.append(facts([["何を", escapeTerminalControls(data.work)]]));
+        full.replaceChildren(
+          textElement(
+            "p",
+            data.instructions
+              .split("\n")
+              .map(escapeTerminalControls)
+              .join("\n"),
+            "proposal-text",
+          ),
+        );
+        l0.append(
+          group(
+            "div",
+            "actions",
+            done,
+            action("手順を開く", `instructions:${item.id}`, () =>
+              details.querySelector("button")?.click(),
+            ),
+          ),
+          note,
+        );
+      } else {
+        if (data.kind === "limit-approval")
+          summary.append(facts([["上限", escapeTerminalControls(data.limit)]]));
+        l0.append(
+          decisionChoices(
+            `example-answer:${item.id}`,
+            "作業の進め方",
+            data.options,
+            data.kind === "limit-approval" ? "この案を承認" : "この方法を選ぶ",
+            undefined,
+          ),
+          note,
+        );
+        full.replaceChildren(textElement("p", item.workplaceNext ?? item.next));
+      }
+      return row;
+    }
 
     function accepted(text: string, next: string) {
       record(item, kind, question, text, next);
@@ -2458,8 +2651,9 @@ export function createInboxPanel(
         update(),
       );
       l1.append(
-        decisionPoints(
-          item,
+        group(
+          "div",
+          "stack",
           scope.tree,
           ...points.map((point) =>
             textElement("p", escapeTerminalControls(point)),
@@ -2480,24 +2674,26 @@ export function createInboxPanel(
 
     if ("pullRequest" in item) {
       const { publish, actions } = item.pullRequest;
-      if (!prLink) links.append(prHeaderLink(publish));
-      question = `PR #${publish.prNumber} をマージしますか？`;
+      question = "変更をレビューしてマージしますか？";
       updateHeading();
-      l1.append(
-        decisionPoints(
-          item,
-          group(
-            "div",
-            "rowline pr-facts",
-            prCheckCounts(publish),
-            prDiff(publish),
-            prReview(publish),
-          ),
-          ...prWarnings(publish),
-        ),
+      summary.append(
+        facts([["変更", prDiff(publish)]]),
+        facts([
+          [
+            "理由",
+            group(
+              "div",
+              "rowline pr-facts",
+              prCheckCounts(publish),
+              prReview(publish),
+              ...prWarnings(publish),
+            ),
+          ],
+        ]),
       );
       const diffLink = prFilesLink(publish);
       full.append(
+        textElement("p", `PR #${publish.prNumber}`, "meta"),
         prDetailFacts(publish),
         ...(diffLink ? [diffLink] : []),
         ...prActionWarning(publish),
@@ -2539,7 +2735,7 @@ export function createInboxPanel(
       full.replaceChildren(plannerAskBlock(ask));
       if (!("text" in ask)) l0.append(plannerAskBlock(ask, item.id));
       if (planner && goalId)
-        links.append(
+        plannerOperations.append(
           action(
             "判断をメモに書く",
             `planner-decision:${item.id}`,
@@ -2550,6 +2746,12 @@ export function createInboxPanel(
       if (goalId && "text" in ask) {
         const { structured, invocationId, holdEventId, noteVersion } = ask;
         const card = structured?.card;
+        if (structured?.recommended)
+          summary.append(
+            facts([
+              ["推奨", escapeTerminalControls(structured.recommended.label)],
+            ]),
+          );
         const save = async (
           text: string,
           change: "specification" | "scope",
@@ -2613,7 +2815,7 @@ export function createInboxPanel(
             textElement("p", `${id} · ${text}`),
           ) ?? []),
         ];
-        if (points.length) l1.append(decisionPoints(item, ...points));
+        if (points.length) l1.append(group("div", "stack", ...points));
         const options =
           structured?.options.map(({ label, text }) => {
             const result = card?.options.find(
@@ -2644,6 +2846,9 @@ export function createInboxPanel(
 
     if ("answer" in item && item.answer.kind === "host-check") {
       const expected = item.answer;
+      summary.append(
+        facts([["理由", "ホストで検査を実行する前に承認が必要です。"]]),
+      );
       l0.append(textElement("p", "検査の内容を読み込み中…", "meta"));
       void channel
         .request("proposal.get", { id: expected.id })
@@ -2655,6 +2860,17 @@ export function createInboxPanel(
             proposal.status !== "pending"
           )
             throw new Error("stale-digest");
+          const identity = JSON.stringify(
+            proposal.checks
+              .map(({ name, declarationDigest }) => [name, declarationDigest])
+              .sort(),
+          );
+          const previous = hostCheckPrevious(item, identity);
+          summary.append(
+            facts([
+              ["何を", proposal.checks.map(({ name }) => name).join("、")],
+            ]),
+          );
           const form = hostCheckDecision(
             channel,
             proposal,
@@ -2664,6 +2880,7 @@ export function createInboxPanel(
             async (params) => {
               if (params.decision === "reject") {
                 await channel.request("proposal.answer", params);
+                lastHostCheckApproval = undefined;
                 return;
               }
               const text = params.integrateOnPass
@@ -2671,6 +2888,10 @@ export function createInboxPanel(
                 : "検査を承認";
               await submit(text, async () => {
                 await channel.request("proposal.answer", params);
+                lastHostCheckApproval = {
+                  identity,
+                  count: hostCheckPrevious(item, identity).count,
+                };
                 accepted(text, "ホストで検査を実行します。");
               });
             },
@@ -2688,9 +2909,12 @@ export function createInboxPanel(
           form.actions.append(decline.button);
           l0.replaceChildren(form.controls, decline.choices);
           full.replaceChildren(...form.contents);
+          updateHeading();
+          if (previous.field) previousField.replaceChildren(previous.field);
           l1.append(
-            decisionPoints(
-              item,
+            group(
+              "div",
+              "stack",
               facts([
                 ["検査", proposal.checks.map(({ name }) => name).join("、")],
                 ["変更規模", textElement("pre", proposal.diffStat.trim())],
@@ -2726,8 +2950,9 @@ export function createInboxPanel(
           );
           if (!dependency) return;
           l1.append(
-            decisionPoints(
-              item,
+            group(
+              "div",
+              "stack",
               textElement("p", `依存先 ${dependency.ref} は取り消されました。`),
             ),
           );
@@ -2768,6 +2993,8 @@ export function createInboxPanel(
           `copy:${item.id}`,
           true,
         );
+        if (item.kind === "secret-test-required")
+          command.copy.className = "btn primary";
         l0.append(command.text, command.copy, command.status);
       }
       return row;
@@ -2793,10 +3020,9 @@ export function createInboxPanel(
           pending?.pending &&
           pending.canAnswer
         ) {
-          kind = "Executor の質問";
+          kind = "質問 · Task（Executor）";
           const card = pending.card;
           decisionType = card?.type;
-          if (card?.type === "spec-choice") kind = "仕様の選択";
           question = card
             ? modelQuestion(card.question)
             : pending.text
@@ -2808,6 +3034,14 @@ export function createInboxPanel(
                 )
               : "Executor にどう答えますか？";
           updateHeading();
+          if (pending.escalation)
+            summary.append(
+              facts([["理由", escapeTerminalControls(pending.escalation)]]),
+            );
+          if (card?.recommended)
+            summary.append(
+              facts([["推奨", escapeTerminalControls(card.recommended)]]),
+            );
           full.replaceChildren(
             textElement(
               "pre",
@@ -2869,8 +3103,9 @@ export function createInboxPanel(
             card?.points ?? (pending.reason ? [pending.reason] : []);
           if (points.length)
             l1.append(
-              decisionPoints(
-                item,
+              group(
+                "div",
+                "stack",
                 ...points.map((point) => textElement("p", point)),
               ),
             );
@@ -2895,6 +3130,11 @@ export function createInboxPanel(
           item.kind === "task-v2-merge" ||
           item.kind === "task-v2-review"
         ) {
+          question =
+            item.kind === "task-v2-review"
+              ? "Task の変更を承認しますか？"
+              : "Task の変更をマージしますか？";
+          updateHeading();
           const canReview =
             item.kind === "task-v2-review" &&
             workflow.wait?.waitingFor === "human-review";
@@ -2915,6 +3155,8 @@ export function createInboxPanel(
             ? (merge?.defaultMethod ?? "squash")
             : undefined;
           if (merge && reviewDigest) full.append(taskMergeReviewPaths(merge));
+          if (item.prNumber)
+            full.append(textElement("p", `PR #${item.prNumber}`, "meta"));
           if (workflow.wait) full.append(taskWaitFacts(workflow.wait));
           const diffLink = prFilesLink(item);
           if (diffLink) full.append(diffLink);
@@ -2928,8 +3170,9 @@ export function createInboxPanel(
             .map((round) => round.verdict)
             .join("、");
           l1.append(
-            decisionPoints(
-              item,
+            group(
+              "div",
+              "stack",
               facts([
                 ["CI", ci || "状態を確認できません"],
                 ["レビュー", canReview ? "人の承認待ち" : "マージ待ち"],
@@ -3008,17 +3251,22 @@ export function createInboxPanel(
             reviewDigest &&
             (merge.humanReviewPaths?.length || merge.protectedPaths?.length)
           )
-            l0.prepend(taskMergeReviewPaths(merge));
+            summary.append(facts([["変更", taskMergeReviewPaths(merge)]]));
         } else if (workflow.checkApproval) {
           const check = workflow.checkApproval;
           kind = "検査定義の承認";
           question = "検査定義や採点入力の変更を承認しますか？";
           updateHeading();
+          if (check.inputsChanged.length)
+            summary.append(
+              facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
+            );
           full.replaceChildren(...checkDefinitionEvidence(check));
           if (check.inputsChanged.length)
             l1.append(
-              decisionPoints(
-                item,
+              group(
+                "div",
+                "stack",
                 decisionScope(check.inputsChanged.map(escapeTerminalControls)),
               ),
             );
@@ -3059,9 +3307,20 @@ export function createInboxPanel(
           task.hostCheckRequest &&
           !task.hostCheckJob
         ) {
-          kind = "ホスト検査";
+          kind = "承認 · ホスト検査";
           question = decisionQuestion(item, kind);
           updateHeading();
+          const previous = hostCheckPrevious(item);
+          if (previous.field) previousField.replaceChildren(previous.field);
+          summary.append(
+            facts([
+              ["理由", "ホストで検査を実行する前に承認が必要です。"],
+              [
+                "何を",
+                task.hostCheckRequest.checks.map(({ name }) => name).join("、"),
+              ],
+            ]),
+          );
           const form = taskHostCheckForm(
             task,
             {
@@ -3089,8 +3348,9 @@ export function createInboxPanel(
           l0.replaceChildren(form.controls);
           full.replaceChildren(form.evidence);
           l1.append(
-            decisionPoints(
-              item,
+            group(
+              "div",
+              "stack",
               facts([
                 [
                   "検査",
@@ -3102,6 +3362,15 @@ export function createInboxPanel(
             ),
           );
         } else {
+          if (
+            workflow.holdReason === "credential-leak" ||
+            workflow.holdReason === "scan-incomplete"
+          ) {
+            kind = "機密";
+            question = "機密の検査で停止した作業を確認してください";
+            updateHeading();
+            summary.append(facts([["原因", holdReason(workflow.holdReason)]]));
+          }
           const controls = taskWorkflowControls(
             task,
             {
@@ -3161,6 +3430,7 @@ export function createInboxPanel(
       ask,
       modern && queue?.allowHostChecks(),
       modern && queue?.waitingTasks(item),
+      modern && hostCheck && lastHostCheckApproval,
     ]);
     const cached = options.surface && cards.get(item.id)?.get(options.surface);
     if (cached && signature === cached.signature) {
@@ -3178,7 +3448,7 @@ export function createInboxPanel(
       refresh,
       options.surface ?? "standalone",
     );
-    if (modern && (hostCheck || !answer)) {
+    if (modern && (hostCheck || !answer || item.decisionCard)) {
       const row = workflowDecision(item, goalLink, ask, askBack);
       const surfaces = cards.get(item.id) ?? new Map();
       surfaces.set("decisions", {
@@ -3415,7 +3685,7 @@ export function createInboxPanel(
           item,
           question,
           type,
-          type === "マージの承認" ? "差分" : "根拠",
+          "▸ 詳しく",
           info,
           row,
           () => void load(),
@@ -3758,6 +4028,7 @@ export function createInboxPanel(
     if (options.batch) controls.push(updateButtons);
     updateDisclosure();
 
+    let modernFacts: { change: HTMLElement; diff: HTMLElement } | undefined;
     if (compact) {
       if (!detail.hidden) compact.close = closeCompact;
       detail.prepend(reason, warnings);
@@ -3784,28 +4055,59 @@ export function createInboxPanel(
         answerArea,
       );
     } else if (modern) {
-      row.append(
-        top,
-        decisionTitle(question),
-        previousDecisionChip(type),
-        ...(answer?.agentFailed
-          ? [
-              chip(
-                `AI が判断できませんでした（${failureReason(answer.agentFailed.code)}）`,
-                "attention",
-              ),
-            ]
-          : []),
-        reason,
-        warnings,
-        command.text,
-        inlineCopy,
-        command.status,
-        answerArea,
-        ...(destination ? [destination] : []),
-        decisionPoints(item, keyFact, scope),
-        decisionFooter(item, question, toggle),
+      const diff = document.createElement("div");
+      diff.hidden = true;
+      if (answer?.kind === "integration")
+        diff.append(
+          evidenceButton(
+            item,
+            question,
+            type,
+            "± 差分",
+            info,
+            row,
+            () => void load(),
+            undefined,
+            true,
+          ),
+        );
+      const change = facts([["変更", keyFact]]);
+      change.hidden = true;
+      keyFact.hidden = false;
+      composeDecisionCard(
+        row,
+        group("div", "stack decision-heading", top, decisionTitle(question)),
+        decisionFields(
+          item,
+          change,
+          previousDecisionChip(type),
+          ...(answer?.agentFailed
+            ? [
+                facts([
+                  [
+                    "理由",
+                    `AI が判断できませんでした（${failureReason(answer.agentFailed.code)}）`,
+                  ],
+                ]),
+              ]
+            : []),
+          reason,
+          warnings,
+        ),
+        group(
+          "div",
+          "stack",
+          command.text,
+          inlineCopy,
+          command.status,
+          answerArea,
+          ...(destination ? [destination] : []),
+          decisionConsult(item, question, false),
+        ),
+        decisionLinks(item, goalLink, diff),
+        toggle,
       );
+      modernFacts = { change, diff };
       if (item.workplaceNext) info.append(textElement("p", item.workplaceNext));
     } else
       row.append(
@@ -3838,7 +4140,7 @@ export function createInboxPanel(
           Boolean(compact),
         );
         rendered.className += " proposal-evidence";
-        info.replaceChildren(rendered);
+        info.replaceChildren(...(modern ? [scope] : []), rendered);
       }
     }
     async function load() {
@@ -3881,6 +4183,10 @@ export function createInboxPanel(
         } else {
           keyFact.replaceChildren(...proposalKeyFacts(proposal));
           keyFact.hidden = false;
+          if (modernFacts) {
+            modernFacts.change.hidden = false;
+            modernFacts.diff.hidden = proposal.kind !== "integration";
+          }
           if (modern) {
             const paths =
               proposal.kind === "integration"
@@ -3935,37 +4241,74 @@ export function createInboxPanel(
     return row;
   }
 
-  function renderPending(pending: PendingAnswer) {
+  function renderPending(pending: PendingAnswer, goalLink: GoalLink) {
     const [first] = pending.rows;
     if (!first) throw new Error("missing pending answer");
-    const message = group(
-      "span",
-      "",
-      textElement("span", pending.sending ? "送信中 · " : "受け付けました · "),
-      ...(pending.rows.length === 1
-        ? decisionTitleParts(first.question)
-        : [textElement("span", `${pending.rows.length} 件`)]),
-      textElement("span", ` · ${first.text}`),
+    const single = pending.rows.length === 1;
+    const status = textElement(
+      "p",
+      `${pending.sending ? "送信中" : "受け付けました"} · ${first.text}`,
+      "decision-receipt",
     );
-    message.setAttribute("role", "status");
-    return group(
-      "div",
-      "rowline decision-receipt",
-      message,
-      ...(pending.sending
-        ? []
-        : [
-            action(
-              "取り消す",
-              `undo-answer:${first.item.id}`,
-              pending.undo,
-              "link decision-undo",
-            ),
-          ]),
+    status.setAttribute("role", "status");
+    const row = group("article", "card stack decision-card answered");
+    const details = evidenceButton(
+      first.item,
+      first.question,
+      first.kind,
+      "▸ 詳しく",
+      group(
+        "ul",
+        "stack",
+        ...pending.rows.map(({ question, text }) =>
+          group(
+            "li",
+            "",
+            ...decisionTitleParts(question),
+            document.createTextNode(` · ${text}`),
+          ),
+        ),
+      ),
+      row,
     );
+    composeDecisionCard(
+      row,
+      group(
+        "div",
+        "stack decision-heading",
+        decisionHeading(first.item, first.kind, true),
+        decisionTitle(
+          single ? first.question : `${pending.rows.length} 件の回答`,
+        ),
+      ),
+      decisionFields(first.item, status),
+      group(
+        "div",
+        "actions",
+        ...(pending.sending
+          ? []
+          : [
+              action(
+                "取り消す",
+                `undo-answer:${first.item.id}`,
+                pending.undo,
+                "btn primary decision-undo",
+              ),
+            ]),
+      ),
+      single
+        ? decisionLinks(
+            first.item,
+            goalLink,
+            prFilesLink(first.item, "± 差分") ?? undefined,
+          )
+        : group("div", "decision-links"),
+      details,
+    );
+    return row;
   }
 
-  function renderReceipt(receipt: Receipt) {
+  function renderReceipt(receipt: Receipt, goalLink: GoalLink) {
     const status = group(
       "div",
       "rowline decision-receipt",
@@ -3974,14 +4317,32 @@ export function createInboxPanel(
       textElement("span", receipt.next, "meta"),
     );
     status.setAttribute("role", "status");
-    return group(
-      "li",
-      "card stack decision-card answered",
-      decisionHeading(receipt.item, receipt.kind, true),
-      decisionTitle(receipt.question),
-      status,
-      decisionFooter(receipt.item, receipt.question),
+    const { item, kind, question } = receipt;
+    const row = group("li", "card stack decision-card answered");
+    composeDecisionCard(
+      row,
+      group(
+        "div",
+        "stack decision-heading",
+        decisionHeading(item, kind, true),
+        decisionTitle(question),
+      ),
+      decisionFields(item, status),
+      decisionConsult(item, question, true),
+      decisionLinks(item, goalLink, prFilesLink(item, "± 差分") ?? undefined),
+      evidenceButton(
+        item,
+        question,
+        kind,
+        "▸ 詳しく",
+        facts([
+          ["回答", receipt.text],
+          ["次の動き", receipt.next],
+        ]),
+        row,
+      ),
     );
+    return row;
   }
 
   const panel = {
@@ -4133,7 +4494,7 @@ export function createInboxPanel(
                     textElement("span", "待っている作業が多い順"),
                     textElement(
                       "span",
-                      "j / k 移動 · y / n 回答 · Enter 決め手 · Esc 根拠を閉じる",
+                      "j / k 移動 · y / n 回答 · Enter 詳しく · Esc 詳細を閉じる",
                     ),
                   ),
                 ]
@@ -4143,7 +4504,7 @@ export function createInboxPanel(
                   group(
                     "div",
                     "stack decision-pending",
-                    ...pending.map(renderPending),
+                    ...pending.map((answer) => renderPending(answer, goalLink)),
                   ),
                 ]
               : []),
@@ -4189,7 +4550,9 @@ export function createInboxPanel(
                     group(
                       "ul",
                       "stack",
-                      ...[...receipts.values()].reverse().map(renderReceipt),
+                      ...[...receipts.values()]
+                        .reverse()
+                        .map((receipt) => renderReceipt(receipt, goalLink)),
                     ),
                   ),
                 ]
@@ -7469,6 +7832,7 @@ function taskRecord(task: TaskDetail) {
       : []),
   );
   const aside = group("section", "work-side task-record", heading);
+  aside.tabIndex = -1;
   aside.setAttribute("aria-label", "記録");
   // Results the record could not place in an attempt stay readable below it.
   const placed = attempts.flatMap(({ events }) => events);
@@ -8206,7 +8570,7 @@ function taskWorkflowControls(
     if (stageAnswer) await stageAnswer(label, apply);
     else await apply();
   }
-  const resumeControls = (label: string) => {
+  const resumeControls = (label: string, confidential = false) => {
     const feedback = textElement("p", "", "meta");
     feedback.setAttribute("role", "status");
     const resume = action(label, `recovery-resume:${task.id}`, () => {
@@ -8220,6 +8584,24 @@ function taskWorkflowControls(
           resume.disabled = false;
         });
     });
+    if (confidential) {
+      resume.className = "btn primary";
+      const override = action(
+        "誤検知として通す",
+        `false-positive:${task.id}`,
+        () => {},
+      );
+      override.disabled = true;
+      return [
+        group("div", "actions", resume, override),
+        textElement(
+          "p",
+          "誤検知の承認は Workplace から記録できません。",
+          "meta",
+        ),
+        feedback,
+      ];
+    }
     return [resume, feedback];
   };
   const displayWait = workflow.wait;
@@ -8445,7 +8827,9 @@ function taskWorkflowControls(
           "meta",
         ),
         ...(displayWait ? [taskWaitFacts(displayWait)] : []),
-        ...resumeControls("再開"),
+        ...(stageAnswer
+          ? resumeControls("捨ててやり直す", true)
+          : resumeControls("再開")),
       );
     if (!canResume)
       return displayWait
@@ -9998,8 +10382,11 @@ function goalPrLink(
   return link;
 }
 
-function prFilesLink(publish: Pick<GoalPublishView, "prNumber" | "prUrl">) {
-  const link = goalPrLink(publish, "GitHub で差分を開く");
+function prFilesLink(
+  publish: Pick<GoalPublishView, "prNumber" | "prUrl">,
+  label = "GitHub で差分を開く",
+) {
+  const link = goalPrLink(publish, label);
   if (link) link.setAttribute("href", `${link.getAttribute("href")}/files`);
   return link;
 }
@@ -10545,7 +10932,11 @@ function prControls(
       )
     : null;
   const mainAction = noChecks ? (auto ?? merge) : (merge ?? auto);
-  if (accepted && mainAction) mainAction.className = "btn primary";
+  if (accepted)
+    for (const control of [merge, auto])
+      if (control)
+        control.className =
+          control === mainAction ? "btn primary" : "btn secondary";
   const close = permissions.close
     ? button("PR を閉じる", "close", "btn danger")
     : null;
@@ -13796,6 +14187,7 @@ export function createHostPanel(
   let previousCandidates = "";
   let pendingFocus: string | undefined;
   let focusGoalSwitcher = false;
+  let focusTaskRecord = false;
   let updateHostCheck: (() => void) | undefined;
   let loading = false;
   let refreshNeeded = false;
@@ -14835,7 +15227,10 @@ export function createHostPanel(
         });
       },
       (item) => void openHostCheck(item),
-      (goalId, taskId) => navigate({ tab: "goals", goalId, taskId }),
+      (goalId, taskId, section) => {
+        navigate({ tab: "goals", goalId, taskId });
+        focusTaskRecord = section === "record";
+      },
       {
         askFor: (item) => {
           const entry = plannerAsks.get(item.id);
@@ -14866,18 +15261,18 @@ export function createHostPanel(
       : goals.find((goal) => goal.id === id)?.title;
   }
 
-  function goalLink(id?: string | null, ref?: string | null) {
+  function goalLink(id?: string | null, ref?: string | null, label?: string) {
     if (!id) return [];
     const title = goalTitle(id);
     ref ??= goals.find((goal) => goal.id === id)?.ref;
     if (!title && !ref) return [];
     const link = action(
-      "",
+      label ?? "",
       `goal:${id}`,
       () => navigate({ tab: "goals", goalId: id }),
       "link visual",
     );
-    link.append(icon("flag"), ...refNodes(ref));
+    if (!label) link.append(icon("flag"), ...refNodes(ref));
 
     link.setAttribute(
       "aria-label",
@@ -15204,6 +15599,7 @@ export function createHostPanel(
     const wasHistory = view.history;
     view = next;
     pendingTaskDraft = pendingGoalNoteDecision = undefined;
+    focusTaskRecord = false;
     clearFailureWake();
     previousView = "";
     pendingFocus = decisionId;
@@ -15526,6 +15922,12 @@ export function createHostPanel(
         panel
           .querySelector<HTMLSelectElement>("select")
           ?.focus({ preventScroll: true });
+    }
+    if (task && focusTaskRecord) {
+      focusTaskRecord = false;
+      const record = panel.querySelector<HTMLElement>(".task-record");
+      record?.focus({ preventScroll: true });
+      record?.scrollIntoView?.({ block: "start" });
     }
   }
 

@@ -910,18 +910,20 @@ ol {
 }
 .decision-question {
   min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font: var(--type-heading);
 }
-.decision-points {
-  border-top: 1px solid var(--line);
+.decision-card > .decision-links:empty,
+.decision-fields > div:empty,
+.decision-planner-actions:empty {
+  display: none;
 }
-.decision-points > summary {
-  color: var(--action);
-  cursor: pointer;
-  padding-block: var(--space-group);
+.decision-fields .detail {
+  grid-template-columns: auto minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.decision-details {
+  justify-self: start;
 }
 .decision-options {
   display: grid;
@@ -936,7 +938,7 @@ ol {
 }
 .decision-option {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: var(--space-group);
   padding: var(--space-group) var(--space-inline);

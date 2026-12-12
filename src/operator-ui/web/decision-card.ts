@@ -39,6 +39,7 @@ export function decisionAskBack(
   field.dataset.focusKey = `ask-back-note:${item.id}`;
   const status = textElement("p", "", "meta decision-event");
   status.setAttribute("role", "status");
+  const badge = textElement("span", "", "chip neutral");
   const explanation = textElement("p", "", "model-content proposal-text");
   const response = group(
     "div",
@@ -125,6 +126,8 @@ export function decisionAskBack(
     trigger.disabled = send.disabled = field.disabled = waiting || limit;
     const answer =
       current.state === "finished" && "answer" in current ? current.answer : "";
+    badge.textContent = waiting ? "聞き返し中" : answer ? "聞き返しの答え" : "";
+    badge.hidden = !badge.textContent;
     response.hidden = !answer;
     explanation.textContent = answer
       .split("\n")
@@ -142,6 +145,7 @@ export function decisionAskBack(
   }
   render();
   return {
+    badge,
     trigger,
     content,
     update(next: DecisionAskBackProgress) {
@@ -296,15 +300,45 @@ export function decisionEvidence(root: HTMLElement) {
 export type DecisionOption = {
   text: string;
   result?: string;
+  chips?: readonly string[];
   recommended?: boolean;
 };
+
+function decisionOptionText(option: DecisionOption) {
+  return group(
+    "span",
+    "stack",
+    textElement(
+      "span",
+      `${option.recommended ? "✦ " : ""}${escapeTerminalControls(option.text)}`,
+    ),
+    ...(option.result
+      ? [textElement("span", escapeTerminalControls(option.result), "meta")]
+      : []),
+    ...(option.chips?.length
+      ? [
+          group(
+            "span",
+            "rowline",
+            ...option.chips.map((label) =>
+              textElement(
+                "span",
+                escapeTerminalControls(label),
+                "chip neutral",
+              ),
+            ),
+          ),
+        ]
+      : []),
+  );
+}
 
 export function decisionChoices(
   key: string,
   label: string,
-  options: DecisionOption[],
+  options: readonly DecisionOption[],
   submitLabel: string,
-  submit: (text: string, index: number) => Promise<void>,
+  submit: ((text: string, index: number) => Promise<void>) | undefined,
   pills = false,
   askBack?: ReturnType<typeof decisionAskBack>,
 ) {
@@ -318,7 +352,8 @@ export function decisionChoices(
   status.setAttribute("role", "status");
   let selected = options.length ? -1 : 0;
   let sending = false;
-  const radios = [...options, { text: "その他" }].map((option, index) => {
+  const choicesWithOther = submit ? [...options, { text: "その他" }] : options;
+  const radios = choicesWithOther.map((option, index) => {
     const radio = textElement("input", "", "check");
     radio.type = "radio";
     radio.name = key;
@@ -331,24 +366,14 @@ export function decisionChoices(
     });
     return {
       radio,
-      row: group(
-        "label",
-        "decision-option",
-        radio,
-        textElement(
-          "span",
-          `${option.recommended ? "✦ " : ""}${option.text}`,
-          option.recommended ? "muted" : "",
-        ),
-        ...(option.result ? [textElement("span", option.result, "meta")] : []),
-      ),
+      row: group("label", "decision-option", radio, decisionOptionText(option)),
     };
   });
   const send = action(
     submitLabel,
     `${key}:send`,
     () => {
-      if (send.disabled) return;
+      if (!submit || send.disabled) return;
       sending = true;
       status.textContent = "";
       update();
@@ -374,7 +399,10 @@ export function decisionChoices(
       radio.disabled = sending;
     }
     send.disabled =
-      sending || selected < 0 || (!field.hidden && !field.value.trim());
+      !submit ||
+      sending ||
+      selected < 0 ||
+      (!field.hidden && !field.value.trim());
   }
   field.addEventListener("input", update);
   const choices = group(
@@ -402,24 +430,34 @@ export function decisionChoices(
 }
 
 export function decisionKind(item: PanelInboxItem) {
+  switch (item.decisionCard?.kind) {
+    case "technical-limit":
+      return "技術上の制限";
+    case "limit-approval":
+      return "上限 · AI の案を承認";
+    case "human-only":
+      return "あなたにしかできない";
+  }
   const proposal = "answer" in item ? item.answer.kind : undefined;
   if (proposal === "task") return "範囲の追加";
   if (proposal === "integration") return "マージの承認";
-  if (proposal === "host-check") return "ホスト検査";
+  if (proposal === "host-check") return "承認 · ホスト検査";
   switch (item.kind) {
     case "task-registration":
       return "範囲の追加";
     case "integration":
+      return "マージの承認";
     case "pr-merge":
     case "task-v2-review":
+      return "レビュー";
     case "task-v2-merge":
       return "マージの承認";
     case "host-check":
-      return "ホスト検査";
+      return "承認 · ホスト検査";
     case "goal-registration":
-      return "Goal の登録";
+      return "承認 · 新しい Goal";
     case "secret-test-required":
-      return "シークレットの動作確認";
+      return "機密 · シークレットの動作確認";
     case "goal-dependency-cancelled":
       return "Goal の依存関係";
     default:
@@ -452,6 +490,8 @@ export function decisionQuestion(
   const subject =
     ("answer" in item ? item.answer.title : null) ?? item.modelText;
   switch (kind) {
+    case "レビュー":
+      return "変更をレビューして承認しますか？";
     case "範囲の追加":
       return subject
         ? modelQuestion(subject, "「", "」を作業範囲に追加しますか？")
@@ -460,11 +500,11 @@ export function decisionQuestion(
       return subject
         ? modelQuestion(subject, "「", "」の変更を承認しますか？")
         : "変更を承認しますか？";
-    case "ホスト検査":
+    case "承認 · ホスト検査":
       return subject
         ? modelQuestion(subject, "「", "」のホスト検査を実行しますか？")
         : "ホスト検査を実行しますか？";
-    case "Goal の登録":
+    case "承認 · 新しい Goal":
       return subject
         ? modelQuestion(subject, "「", "」を Goal に登録しますか？")
         : "Goal を登録しますか？";
@@ -583,17 +623,6 @@ export function scopePathChoices(
       for (const button of buttons) button.disabled = disabled;
     },
   };
-}
-
-export function decisionPoints(item: PanelInboxItem, ...points: Node[]) {
-  const summary = textElement("summary", "決め手");
-  summary.dataset.focusKey = `points:${item.id}`;
-  return group(
-    "details",
-    "decision-points",
-    summary,
-    group("div", "stack", ...points),
-  );
 }
 
 export function legacyDecisionOptions(text: string) {
