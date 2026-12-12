@@ -28,6 +28,7 @@ import {
 import {
   INVESTIGATOR_STAGE_RETRY_LIMIT,
   parseDiagnosis,
+  repairActions,
   routeDiagnosis,
   type DiagnosisResult,
   type DiagnosisState,
@@ -50,6 +51,16 @@ import type { ReadCurrentMain } from "./live-base.ts";
 import { contentDigest, ContractError, type TaskContent } from "./model.ts";
 import { parsePlannerAnswer } from "./planner-answer.ts";
 import { strictSources } from "./proposal-screening.ts";
+import { executorQuestion } from "./executor-question.ts";
+import {
+  hostRepairCause,
+  humanRepairPrerequisite,
+  MAX_TASK_REPAIRS,
+  recordRepair,
+  repairableStages,
+  repairAttempts,
+  repairClass,
+} from "./repair-store.ts";
 import {
   assessRecoveryBudget,
   BASE_RETRY_MS,
@@ -58,6 +69,7 @@ import {
   type TaskRecoveryBudget,
 } from "./stop-reasons.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
+import type { Connection } from "./store.ts";
 import {
   plannerActiveTasks,
   MAX_V2_JOURNAL_ATTEMPT,
@@ -99,7 +111,23 @@ const hostRetryReasons = new Set([
   "host-recovery-resumed",
   "recovery-resumed",
 ]);
-const retryableStages = new Set(["plan", "implement", "check", "ai-review"]);
+const retryableStages = repairableStages;
+
+function goalWaiting(store: OrchestratorStore, goalId: string) {
+  return store
+    .goalDependencies(goalId)
+    .some(({ status, released }) => status !== "done" && !released);
+}
+
+function hasLiveWork(db: Connection, taskId: string) {
+  return !!db
+    .query(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM executions
+      WHERE task_id = ?1 AND status IN ('queued', 'running'))
+      OR EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running')`,
+    )
+    .get(taskId);
+}
 
 function mustPropagate(error: unknown) {
   return (
@@ -147,10 +175,12 @@ export async function tickInvestigator(
         const state = v2Task(db, taskId);
         if (!state) return [];
         const run = v2InvestigatorRun(db, state);
+        const hostCause = hostRepairCause(state.holdReason);
         if (
           !run &&
           ((!investigate && state.holdReason !== "investigator-replan") ||
             goalNoteBoundaryHold(db, state.goalId) ||
+            goalWaiting(store, state.goalId) ||
             v2RecoveryWait(db, state) ||
             (state.stage === "plan" &&
               state.holdReason === "base-unavailable") ||
@@ -158,6 +188,16 @@ export async function tickInvestigator(
         )
           return [];
         const held = heldDiagnosisContext(db, state, now());
+        const previous = held.prior.find((entry) =>
+          sameRecoveryCause(entry.cause, held.cause),
+        );
+        const repair =
+          run?.repair ??
+          (held.stop.kind === "human-only" &&
+          held.stop.diagnosable &&
+          retryableStages.has(state.stage)
+            ? (hostCause ?? repairClass(previous?.diagnosis?.class ?? null))
+            : undefined);
         const snapshot =
           v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
         return [
@@ -166,6 +206,7 @@ export async function tickInvestigator(
             context: {
               ...held,
               run,
+              repair,
               replacedTaskDiagnosis: diagnosisOrigin(db, state),
               mayReplaceTask:
                 state.prNumber === null &&
@@ -229,7 +270,7 @@ export async function tickInvestigator(
       const repeated = prior.find((entry) =>
         sameRecoveryCause(entry.cause, cause),
       );
-      if (repeated) {
+      if (repeated && !context.repair) {
         if (attachment) return [];
         const changed = store.workflowWrite((db, audit) => {
           if (v2Task(db, state.taskId)?.revision !== state.revision) return;
@@ -264,13 +305,18 @@ export async function tickInvestigator(
     }
     const { stop, cause, run } = context;
     const finish = (
-      launch: Pick<InvestigatorRun, "executionId" | "cause">,
+      launch: Pick<InvestigatorRun, "executionId" | "cause" | "repair">,
       result: DiagnosisResult | "failed",
       elapsedMs: number,
       failure?: string,
     ) =>
       store.workflowWrite((db, audit) => {
-        if (v2Task(db, state.taskId)?.revision !== state.revision) return false;
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          v2InvestigatorRun(db, state)?.executionId !== launch.executionId ||
+          store.v2GoalDiscardRequested(state.goalId)
+        )
+          return false;
         if (elapsedMs > 0)
           recordV2RecoveryDuration(db, audit, state, elapsedMs);
         const snapshot =
@@ -298,7 +344,73 @@ export async function tickInvestigator(
         };
         const diagnosis =
           result !== "failed" && result.ok ? result.diagnosis : undefined;
+        const draft = diagnosis?.repairDraft && {
+          ...diagnosis.repairDraft,
+          suggestedIntegration:
+            diagnosis.repairDraft.trustBoundary === "clear"
+              ? ("auto-merge" as const)
+              : ("pr-only" as const),
+        };
+        const detectedRepair =
+          diagnosis?.class === "ab-code"
+            ? "ab-code"
+            : repairClass(diagnosis?.class ?? null);
+        const repair =
+          investigate &&
+          !attachment &&
+          diagnosis?.class !== "task-content" &&
+          retryableStages.has(state.stage)
+            ? (launch.repair ?? detectedRepair)
+            : undefined;
         let decision = routeDiagnosis(result, routing);
+        const prerequisite = failure && humanRepairPrerequisite(failure);
+        const atRepairLimit =
+          !!repair &&
+          !launch.repair &&
+          repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS;
+        if (repair && !launch.repair && !atRepairLimit)
+          recordRepair(
+            audit,
+            state,
+            repair,
+            { status: "investigating" },
+            launch.executionId,
+          );
+        if (
+          repair &&
+          failure !== "credential-leak" &&
+          failure !== "scan-incomplete"
+        ) {
+          if (atRepairLimit)
+            decision = { action: "human", reason: "repair-attempt-limit" };
+          else if (
+            diagnosis &&
+            repairActions.some((action) => action === diagnosis.recommended) &&
+            canLaunch() &&
+            !store.hostCheckJob() &&
+            !goalWaiting(store, state.goalId) &&
+            !goalNoteBoundaryHold(db, state.goalId) &&
+            !hasLiveWork(db, state.taskId) &&
+            !executorQuestion(db, state)?.pending &&
+            stop.kind === "human-only" &&
+            stop.diagnosable &&
+            diagnosis.class !== "unknown" &&
+            !routing.taskBudgetExhausted &&
+            state.roundTrips < roundLimit &&
+            state.collisions < COLLISION_LIMIT
+          )
+            decision = {
+              action: "retry-stage",
+              reason: "recommended-retry-stage",
+              stageRetries: context.stageRetries + 1,
+            };
+          else if (
+            decision.action !== "human" ||
+            diagnosis?.recommended === "replan" ||
+            diagnosis?.recommended === "executor-fix"
+          )
+            decision = { action: "human", reason: "repair-action-rejected" };
+        }
         if (failure === "credential-leak" || failure === "scan-incomplete")
           decision = { action: "human", reason: "hard-stop" };
         if (
@@ -344,7 +456,8 @@ export async function tickInvestigator(
         }
         audit.append("task.investigator-finished", "task", state.taskId, {
           revision: state.revision,
-          ...launch,
+          executionId: launch.executionId,
+          cause: launch.cause,
           ...(diagnosis && {
             classification: diagnosis.class,
             recommended: diagnosis.recommended,
@@ -353,14 +466,29 @@ export async function tickInvestigator(
           decision,
           ...(failure && { failure }),
         });
-        if (diagnosis)
+        if (diagnosis) {
+          const { repairDraft: _draft, ...record } = diagnosis;
           db.query("INSERT INTO v2_diagnoses VALUES (?, ?, ?)").run(
             launch.executionId,
             state.taskId,
-            JSON.stringify(diagnosis),
+            JSON.stringify(record),
           );
+        }
         const change = (fields: Parameters<typeof transitionV2Task>[4]) =>
           transitionV2Task(db, audit, state.taskId, state.revision, fields);
+        if (launch.repair && !investigate) {
+          recordRepair(
+            audit,
+            state,
+            launch.repair,
+            {
+              status: "failed",
+              reason: "investigator-interrupted",
+            },
+            launch.executionId,
+          );
+          return true;
+        }
         if (failure === "credential-leak" || failure === "scan-incomplete")
           return !!change({
             stage: state.stage,
@@ -368,7 +496,74 @@ export async function tickInvestigator(
             holdReason: failure,
             investigatorOriginalHold: state.holdReason!,
           });
-        if (attachment) return true;
+        if (prerequisite && !attachment) {
+          if (repair)
+            recordRepair(
+              audit,
+              { ...state, revision: state.revision + 1 },
+              repair,
+              { status: "failed", reason: prerequisite },
+              launch.executionId,
+            );
+          return !!change({
+            stage: state.stage,
+            reason: prerequisite,
+            holdReason: prerequisite,
+          });
+        }
+        if (repair) {
+          const next = { ...state, revision: state.revision + 1 };
+          if (decision.action === "retry-stage") {
+            recordRepair(
+              audit,
+              next,
+              repair,
+              { status: "repairing", action: decision.action },
+              launch.executionId,
+            );
+          } else {
+            const reason = failure ?? decision.reason;
+            recordRepair(
+              audit,
+              next,
+              repair,
+              {
+                status: "failed",
+                reason,
+                ...(draft && { draft }),
+              },
+              launch.executionId,
+            );
+            const holdReason =
+              decision.reason === "task-budget" ||
+              decision.reason === "round-trip-limit" ||
+              decision.reason === "collision-limit" ||
+              decision.reason === "journal-attempt-limit"
+                ? decision.reason
+                : "repair-failed";
+            return !!change({
+              stage: state.stage,
+              reason: holdReason,
+              holdReason,
+              investigatorOriginalHold: state.holdReason!,
+            });
+          }
+        }
+        if (attachment) {
+          if (draft)
+            recordRepair(
+              audit,
+              state,
+              "ab-code",
+              {
+                status: "failed",
+                reason: decision.reason,
+                draft,
+              },
+              launch.executionId,
+            );
+          return true;
+        }
         if (decision.action === "executor-fix") {
           const notes = buildFeedbackBundle({
             round: decision.roundTrips,
@@ -444,15 +639,45 @@ export async function tickInvestigator(
         });
       });
 
-    if (run)
-      return finish(
-        { executionId: run.executionId, cause: run.cause },
-        "failed",
-        0,
-        "investigator-interrupted",
-      );
+    if (run) return finish(run, "failed", 0, "investigator-interrupted");
     if (!investigate || !canLaunch()) continue;
     const note = store.getGoalNote(state.goalId);
+    const blockedRepair = !context.repair
+      ? null
+      : !note
+        ? "missing-goal-note"
+        : store.workflowRead((db) => repairAttempts(db, state.taskId)) >=
+            MAX_TASK_REPAIRS
+          ? "repair-attempt-limit"
+          : null;
+    if (context.repair && blockedRepair) {
+      const repair = context.repair;
+      return store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          v2InvestigatorRun(db, state) ||
+          store.hostCheckJob() ||
+          goalWaiting(store, state.goalId) ||
+          goalNoteBoundaryHold(db, state.goalId) ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          hasLiveWork(db, state.taskId)
+        )
+          return false;
+        const reason = blockedRepair;
+        recordRepair(
+          audit,
+          { ...state, revision: state.revision + 1 },
+          repair,
+          { status: "failed", reason },
+        );
+        return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason,
+          holdReason: "repair-failed",
+          investigatorOriginalHold: state.holdReason!,
+        });
+      });
+    }
     if (!note) continue;
     const release = trySlot();
     if (!release) continue;
@@ -463,12 +688,19 @@ export async function tickInvestigator(
         executionId,
         cause,
         attachment,
+        ...(context.repair && !attachment && { repair: context.repair }),
       };
       const authorized = store.workflowWrite((db, audit) => {
         if (
           v2Task(db, state.taskId)?.revision !== state.revision ||
           v2InvestigatorRun(db, state) ||
-          goalNoteBoundaryHold(db, state.goalId)
+          store.hostCheckJob() ||
+          goalWaiting(store, state.goalId) ||
+          goalNoteBoundaryHold(db, state.goalId) ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          hasLiveWork(db, state.taskId) ||
+          (launch.repair &&
+            repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS)
         )
           return false;
         const result = recordV2RecoveryAttempt(
@@ -483,6 +715,14 @@ export async function tickInvestigator(
         );
         if (!result.ok) return false;
         audit.append("task.investigator-started", "task", state.taskId, launch);
+        if (launch.repair)
+          recordRepair(
+            audit,
+            state,
+            launch.repair,
+            { status: "investigating" },
+            executionId,
+          );
         return true;
       });
       if (!authorized) continue;
@@ -508,7 +748,9 @@ export async function tickInvestigator(
           .catch(() => undefined);
         const trace = {
           task: boundedRecords(
-            store.listEvents({ subjectId: state.taskId, limit: 32 }),
+            store
+              .listEvents({ subjectId: state.taskId, limit: 32 })
+              .filter(({ kind }) => kind !== "task.repair-state"),
             16 * 1024,
           ),
           journal: boundedRecords(journal?.slice(-32) ?? [], 8 * 1024),
@@ -550,6 +792,8 @@ export async function tickInvestigator(
           trace,
           checks,
           guestOutput,
+          ...(launch.repair &&
+            launch.repair !== "ab-code" && { repair: launch.repair }),
         };
         try {
           const sources = strictSources({ trace, checks, guestOutput });
@@ -588,12 +832,13 @@ export async function tickInvestigator(
         if (mustPropagate(error)) throw error;
         if (
           error instanceof GoalPlannerFailure &&
-          ["credential-leak", "scan-incomplete"].includes(error.code)
+          (["credential-leak", "scan-incomplete"].includes(error.code) ||
+            humanRepairPrerequisite(error.code))
         )
           failure = error.code;
       }
       return finish(
-        { executionId, cause },
+        launch,
         result,
         Math.max(0, Math.floor(durationNow() - started)),
         failure,

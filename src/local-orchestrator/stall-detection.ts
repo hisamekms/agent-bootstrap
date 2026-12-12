@@ -181,6 +181,29 @@ export function readStalls(db: Connection) {
   return { tasks, outage, outageClearedAt };
 }
 
+/** A repair may only act on a stall that still belongs to this stage run. */
+export function taskStageStalled(
+  db: Connection,
+  taskId: string,
+  stage: string,
+) {
+  return !!db
+    .query(
+      `SELECT 1 FROM events e WHERE e.rowid = (
+        SELECT max(rowid) FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+          AND kind IN ('task.stall-detected', 'task.stall-cleared')
+      ) AND e.kind = 'task.stall-detected'
+      AND json_extract(e.data, '$.stage') = ?2
+      AND NOT EXISTS (SELECT 1 FROM events later WHERE later.subject_kind = 'task'
+        AND later.subject_id = ?1 AND later.rowid > e.rowid
+        AND later.kind IN ('task.stage-changed', 'task.stage-started', 'task.candidate-created',
+          'task.checkpoint-saved', 'task.base-updated', 'check.run-finished', 'check.run-started',
+          'host-check.finished', 'host-check.v2-finished'))
+      AND NOT EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running')`,
+    )
+    .get(taskId, stage);
+}
+
 function sharedOutage(rows: readonly Observation[]): OutageCause | null {
   // The host's recorded outage already states its scope. Local evidence
   // must agree across independent Tasks to establish a shared cause.

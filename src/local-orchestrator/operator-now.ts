@@ -1,5 +1,6 @@
 import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
+import { readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
 import { readStalls } from "./stall-detection.ts";
 
@@ -516,8 +517,8 @@ export function readNow(
       goals: activeGoals(store, db, humanTasks, stalls, now),
       sinceLastVisit: history(db, since, now),
       pace: pace(db, now),
-      repairCount: stalls.outage ? 1 : stalls.tasks.size,
-      ...(stalls.outage && { outage: stalls.outage }),
+      ...readRepairs(db, stalls.tasks.keys()),
+      ...(stalls.outage && { outage: stalls.outage, repairCount: 1 }),
     };
   });
 }

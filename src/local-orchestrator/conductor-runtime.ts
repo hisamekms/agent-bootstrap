@@ -21,6 +21,7 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
+import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
 import {
   answerExecutorQuestion,
@@ -29,7 +30,7 @@ import {
   executorQuestionRejection,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
-import { readGoalNote } from "./goal-planning-store.ts";
+import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { GoalPlannerFailure } from "./goal-planning.ts";
 import {
   parsePlannerQuestionAnswer,
@@ -119,6 +120,7 @@ import {
 } from "./tasks.ts";
 import {
   beginCheckRun,
+  isStartableV2Task,
   finishV2RecoveryWait,
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
@@ -506,7 +508,8 @@ export class Conductor {
         () =>
           this.#canContinue() &&
           !store.hostCheckJob() &&
-          !this.#options.observeHostRecovery?.().outage,
+          !this.#options.observeHostRecovery?.().outage &&
+          !store.workflowRead((db) => readStalls(db).outage),
       )
     )
       return true;
@@ -711,6 +714,7 @@ export class Conductor {
         this.#waitForHostOutage(state, outage);
         return;
       }
+      if (this.#holdStalledTask(state)) return;
       await this.#plan(task, state);
       return;
     }
@@ -950,6 +954,7 @@ export class Conductor {
     const release = tryVmJobSlot();
     if (!release) return;
     try {
+      if (!recovering && this.#holdStalledTask(state)) return;
       if (!store.beginV2Stage(task.id, state.revision)) return;
       if (state.stage === "implement" && !this.#recordPacingStart(task, state))
         return;
@@ -977,6 +982,32 @@ export class Conductor {
 
   #durationNow() {
     return this.#options.clock?.() ?? performance.now();
+  }
+
+  #holdStalledTask(state: V2Task) {
+    const { store } = this.#options;
+    const { taskId, revision, goalId, stage } = state;
+    if (
+      !this.#options.investigate ||
+      !store.workflowRead((db) => taskStageStalled(db, taskId, stage))
+    )
+      return false;
+    return store.workflowWrite((db, audit) => {
+      if (
+        v2Task(db, taskId)?.revision !== revision ||
+        !isStartableV2Task(db, taskId, store.v2GoalConcurrency) ||
+        store.hostCheckJob() ||
+        goalNoteBoundaryHold(db, goalId) ||
+        readStalls(db).outage ||
+        !taskStageStalled(db, taskId, stage)
+      )
+        return false;
+      return !!transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "stalled",
+        holdReason: "stalled",
+      });
+    });
   }
 
   #chargeRecovery() {

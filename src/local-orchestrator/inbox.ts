@@ -414,6 +414,18 @@ export function projectInbox(
           ? `Task ${task}`
           : `Goal ${goalRef ?? goalId?.slice(0, 8)}`;
         const code = row.code;
+        if (isTask && (code === "auth-required" || code === "usage-limit")) {
+          title =
+            code === "auth-required"
+              ? `${subject} · モデルへのログインが必要です`
+              : `${subject} · モデルの使用量上限に達しました`;
+          workplaceNext =
+            code === "auth-required"
+              ? "モデルにログインして Task を再開してください。"
+              : "使用量が回復したら Task を再開してください。";
+          next = `show ${taskId}`;
+          break;
+        }
         const agentApproval = isAgentTaskProposalHold(store, row);
         const label = holdReason(code);
         title = agentApproval
