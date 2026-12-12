@@ -51,6 +51,7 @@ import {
   type ReviewFindings,
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
+import type { StallSettings } from "../src/local-orchestrator/stall-settings.ts";
 import {
   orchestratorFixture,
   seedLegacyTaskText,
@@ -196,6 +197,7 @@ function verificationFixture(directory: string, taskId: string, retry = 0) {
 function setup(
   store: ReturnType<typeof orchestratorFixture>["store"],
   policies?: GoalContent["policies"],
+  content = goal,
 ) {
   const approve = ({ id, digest }: { id: string; digest: string }) =>
     store.decide(id, {
@@ -205,7 +207,7 @@ function setup(
     });
   const goalId = approve(
     store.proposeGoal(
-      { ...goal, ...(policies && { policies }) },
+      { ...content, ...(policies && { policies }) },
       { kind: "operator" },
     ),
   ).goalId!;
@@ -345,6 +347,329 @@ test("workplace.now projects Goal dependencies, Task stages and the oldest human
   );
   assert.throws(() => readWorkplaceNow(source, { since: 10 }));
   assert.throws(() => readWorkplaceNow(source, { extra: true }));
+});
+
+function stallFixture() {
+  const fixture = orchestratorFixture("lo-stalls-");
+  const { store } = fixture;
+  const { goalId, task } = setup(store, undefined, {
+    ...goal,
+    scope: { ...goal.scope, maxTasks: 20 },
+  });
+  const db = new Database(fixture.filename);
+  const event = nowFixtureEvent(db);
+  const at = nowFixtureTime(20);
+  const begin = Date.parse(at);
+  let now = begin;
+  let configured = false;
+  const stage = db.query(`
+    INSERT INTO task_stages
+      (task_id, goal_id, stage, hold_reason, base_main_commit, candidate_commit, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  return {
+    store,
+    task,
+    goalId,
+    db,
+    at,
+    begin,
+    event,
+    add(
+      title: string,
+      name: string,
+      start = true,
+      hold: string | null = null,
+      reason = "fixture",
+      dependsOn: string[] = [],
+    ) {
+      const id = task(title, ["src/a.ts"], dependsOn);
+      stage.run(id, goalId, name, hold, base, "b".repeat(40), at);
+      event(at, "task.stage-changed", id, {
+        to: name,
+        reason,
+        revision: 0,
+        hold,
+      });
+      if (start)
+        event(at, "task.stage-started", id, { stage: name, revision: 0 });
+      return id;
+    },
+    observe(after: number, thresholds: StallSettings = { implement: 1_000 }) {
+      if (!configured) {
+        db.query("INSERT INTO goal_workflows VALUES (?, 'v2', ?)").run(
+          goalId,
+          at,
+        );
+        configured = true;
+      }
+      now = begin + after;
+      store.observeTaskStalls(thresholds, () => now);
+    },
+    read() {
+      return operatorNow({ store, target: "fixture" }, undefined, now);
+    },
+    events(id?: string) {
+      return store
+        .listEvents({ ...(id && { subjectId: id }), limit: 100 })
+        .filter(({ kind }) => kind.includes(".stall-"));
+    },
+    [Symbol.dispose]() {
+      db.close();
+      fixture[Symbol.dispose]();
+    },
+  };
+}
+
+for (const stage of [
+  "plan",
+  "implement",
+  "check",
+  "ai-review",
+  "human-review",
+  "merge-queue",
+] as const) {
+  test(`workplace.now detects and clears a stall in ${stage} from host evidence`, () => {
+    using f = stallFixture();
+    const publisher = stage === "human-review" || stage === "merge-queue";
+    const id = f.add("Observed Task", stage, !publisher);
+    if (publisher)
+      f.event(f.at, "task.publish-authorized", id, {
+        revision: 0,
+        operationId: "test",
+        step: stage === "merge-queue" ? "merge" : "push",
+      });
+    const settings = { [stage]: 1_000 };
+    f.observe(1_000, settings);
+    assert.deepEqual(f.events(id), []);
+    f.event(new Date(f.begin + 1_005).toISOString(), "task.heartbeat", id, {});
+    f.event(
+      new Date(f.begin + 1_007).toISOString(),
+      "task.progress-authorized",
+      id,
+      {},
+    );
+    const revision = f.store.activityRevision();
+    f.observe(1_010, settings);
+    assert.ok(f.store.activityRevision() > revision);
+    f.observe(1_020, settings);
+    const reading = f.read();
+    assert.equal(reading.goals.entries[0]?.tasks[0]?.state, "stalled");
+    assert.equal(reading.repairCount, 1);
+    assert.equal(reading.yourTurn.count, 0);
+    assert.deepEqual(
+      f.events(id).map(({ kind }) => kind),
+      ["task.stall-detected"],
+    );
+
+    const progressedAt = new Date(f.begin + 1_030).toISOString();
+    if (stage === "implement") {
+      f.event(progressedAt, "task.candidate-created", id, {
+        commit: "b".repeat(40),
+      });
+    } else if (stage === "check") {
+      f.event(progressedAt, "check.run-finished", id, { status: "passed" });
+    } else {
+      const next = stage === "merge-queue" ? "done" : "implement";
+      f.db
+        .query(
+          "UPDATE task_stages SET stage = ?, revision = 1, updated_at = ? WHERE task_id = ?",
+        )
+        .run(next, progressedAt, id);
+      f.event(progressedAt, "task.stage-changed", id, {
+        from: stage,
+        to: next,
+        revision: 1,
+      });
+      if (next !== "done")
+        f.event(progressedAt, "task.stage-started", id, {
+          stage: next,
+          revision: 1,
+        });
+      else
+        f.db
+          .query("UPDATE tasks SET status = 'succeeded' WHERE id = ?")
+          .run(id);
+    }
+    f.observe(1_040, settings);
+    assert.notEqual(f.read().goals.entries[0]?.tasks[0]?.state, "stalled");
+    assert.equal(f.read().repairCount, 0);
+    assert.deepEqual(
+      f.events(id).map(({ kind }) => kind),
+      ["task.stall-cleared", "task.stall-detected"],
+    );
+  });
+}
+
+test("stall observation excludes dependency, VM slot, operator, retry and Investigator waits", () => {
+  using f = stallFixture();
+  const queued = f.add("VM slot wait", "implement", false);
+  f.add("Task dependency wait", "implement", true, null, "fixture", [queued]);
+  f.add("Question for operator", "implement", true, "executor-question");
+  f.add("Check approval wait", "check", true, "host-check-required");
+  f.add("Human review wait", "human-review", false);
+  f.add("Timed retry wait", "implement", true, "transient-stage-retry");
+  f.add("Active retry", "implement", true, null, "recovery-resumed");
+  const investigating = f.add("Investigating", "implement");
+  f.event(f.at, "task.investigator-started", investigating, { revision: 0 });
+  const dependent = setup(f.store, undefined, {
+    ...goal,
+    title: "Dependency wait",
+  });
+  const busy = dependent.task("Task with blocked Goal dependency");
+  f.db.query("UPDATE tasks SET status = 'running' WHERE id = ?").run(busy);
+  f.event(f.at, "task.status", busy, { status: "running" });
+  f.db
+    .query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    )
+    .run(f.goalId, dependent.goalId);
+  f.observe(60_000, { implement: 1_000, check: 1_000, "human-review": 1_000 });
+  assert.equal(f.read().repairCount, 0);
+  assert.deepEqual(f.events(), []);
+});
+
+test("shared overload is recorded once and clears when a Task completes a run", () => {
+  using f = stallFixture();
+  const first = f.add("First model call", "implement");
+  const second = f.add("Second model call", "implement");
+  const finish = (
+    taskId: string,
+    status: "failed" | "succeeded",
+    after: number,
+  ) => {
+    const id = randomUUID();
+    const finishedAt = new Date(f.begin + after).toISOString();
+    f.db
+      .query(
+        `INSERT INTO executions
+        (id, actor, mode, requested_by_json, goal_id, task_id, status, result_json, started_at, finished_at)
+        VALUES (?, 'Executor', 'task', '{"kind":"host"}', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        f.goalId,
+        taskId,
+        status,
+        JSON.stringify(
+          status === "failed" ? { failure: { class: "overloaded" } } : {},
+        ),
+        f.at,
+        finishedAt,
+      );
+    f.event(
+      f.at,
+      "execution.started",
+      id,
+      { harness: "claude", model: "fixture" },
+      "execution",
+    );
+  };
+  finish(first, "failed", 1_002);
+  f.observe(1_010);
+  assert.equal(f.read().repairCount, 2);
+  finish(second, "failed", 1_015);
+  f.observe(1_020);
+  f.observe(1_021);
+  const reading = f.read();
+  assert.equal(reading.outage?.cause, "model-overloaded");
+  assert.equal(reading.repairCount, 1);
+  assert.equal(reading.yourTurn.count, 0);
+  assert.ok(
+    reading.goals.entries[0]?.tasks.every(({ state }) => state === "running"),
+  );
+  assert.deepEqual(
+    f.events("project").map(({ kind }) => kind),
+    ["project.stall-outage-detected"],
+  );
+  finish(first, "succeeded", 1_030);
+  f.observe(1_040);
+  assert.equal(f.read().outage, undefined);
+  assert.equal(f.read().repairCount, 0);
+  assert.deepEqual(
+    f.events("project").map(({ kind }) => kind),
+    ["project.stall-outage-cleared", "project.stall-outage-detected"],
+  );
+});
+
+test("a recorded host outage suppresses individual stalls until recovery", () => {
+  using f = stallFixture();
+  const active = f.add("Admitted Task", "implement");
+  const waiting = f.add(
+    "Host network wait",
+    "implement",
+    false,
+    "host-network-outage",
+  );
+  f.event(f.at, "task.stage-changed", waiting, {
+    from: "implement",
+    to: "implement",
+    hold: "host-network-outage",
+    revision: 0,
+    recoveryWait: {
+      stop: { condition: { outageEventId: "verified-network-fault" } },
+    },
+  });
+  f.observe(10_000);
+  assert.equal(f.read().outage?.cause, "host-network");
+  assert.equal(f.read().repairCount, 1);
+  assert.deepEqual(f.events(active), []);
+
+  const resumed = new Date(f.begin + 11_000).toISOString();
+  f.db
+    .query(
+      "UPDATE task_stages SET hold_reason = NULL, revision = 1, updated_at = ? WHERE task_id = ?",
+    )
+    .run(resumed, waiting);
+  f.event(resumed, "task.stage-changed", waiting, {
+    from: "implement",
+    to: "implement",
+    reason: "host-recovery-resumed",
+    revision: 1,
+  });
+  f.observe(11_000);
+  assert.equal(f.read().outage, undefined);
+  assert.equal(f.read().repairCount, 0);
+  f.observe(12_001);
+  assert.equal(f.read().repairCount, 1);
+  assert.deepEqual(
+    f.events(active).map(({ kind }) => kind),
+    ["task.stall-detected"],
+  );
+});
+
+test("legacy Task review and integration use their own thresholds", () => {
+  using f = stallFixture();
+  const review = f.task("Legacy review");
+  const integration = f.task("Legacy integration");
+  f.db
+    .query("UPDATE tasks SET status = 'running' WHERE id IN (?, ?)")
+    .run(review, integration);
+  f.event(f.at, "task.status", review, { status: "running" });
+  f.event(f.at, "task.status", integration, {
+    status: "running",
+    code: "integration-in-progress",
+  });
+  f.db
+    .query(
+      `
+    INSERT INTO executions (id, actor, mode, requested_by_json, goal_id, task_id, status, started_at)
+    VALUES (?, 'Reviewer', 'review', '{"kind":"host"}', ?, ?, 'running', ?)
+  `,
+    )
+    .run(randomUUID(), f.goalId, review, f.at);
+  const settings = { review: 1_000, integration: 2_000 };
+  f.store.observeTaskStalls(settings, () => f.begin + 1_001);
+  assert.deepEqual(
+    f.events(review).map(({ data }) => data),
+    [{ stage: "review", lastProgressAt: f.at, thresholdMs: 1_000 }],
+  );
+  assert.deepEqual(f.events(integration), []);
+  f.store.observeTaskStalls(settings, () => f.begin + 2_001);
+  assert.deepEqual(
+    f.events(integration).map(({ data }) => data),
+    [{ stage: "integration", lastProgressAt: f.at, thresholdMs: 2_000 }],
+  );
 });
 
 test("workplace.now aggregates fixed completion, recovery and human-wait audit events", () => {

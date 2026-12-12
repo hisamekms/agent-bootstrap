@@ -3180,9 +3180,19 @@ test(
         result: { review: "concern", notes, rawAnswer },
       });
       const journal = taskJournal(directory, taskId, index);
-      const noted = (await journal.read()).find(
-        (event) => event.kind === "review.noted",
-      );
+      const entries = await journal.read();
+      const created = entries.find(({ kind }) => kind === "candidate.created");
+      assert.ok(created?.kind === "candidate.created");
+      // The same commit may be reused across attempts.
+      const observations = store
+        .listEvents({ subjectId: taskId, limit: 100 })
+        .filter(
+          ({ kind, data }) =>
+            kind === "task.candidate-created" &&
+            (data as { commit?: string }).commit === created.candidate,
+        );
+      assert.equal(observations.length, 1);
+      const noted = entries.find((event) => event.kind === "review.noted");
       assert.ok(noted);
       assert.equal(noted.run, reviewerIds[index]);
       assert.equal(

@@ -2189,6 +2189,29 @@ test("v1 config layers parse Verification VM gates without grading inputs", () =
       );
 });
 
+test("stall thresholds are positive millisecond overrides in private project settings", () => {
+  const stall = { implement: 60_000, "merge-queue": 120_000 };
+  const settings = { version: 1, stall };
+  const local = parseConfig(settings, "local");
+  const merged = mergeConfig({ version: 1 }, undefined, local);
+  assert.deepEqual(merged.config.stall, stall);
+  assert.equal(merged.sources.stall, "local");
+  for (const layer of ["user", "approved"] as const)
+    assert.throws(
+      () => parseConfig(settings, layer),
+      /stall.*private local.json/,
+    );
+  for (const value of [0, -1, 0.5, "100", Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(
+      () => parseConfig({ version: 1, stall: { implement: value } }, "local"),
+      /stall.implement/,
+    );
+  assert.throws(
+    () => parseConfig({ version: 1, stall: { done: 1 } }, "local"),
+    /stall.*unknown/,
+  );
+});
+
 test("v2 recovery settings are validated and available only in private local configuration", () => {
   const recovery = {
     maxAttempts: 10,

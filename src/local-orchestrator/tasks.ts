@@ -1758,9 +1758,15 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             : state && diagnosisFeedback
               ? contentDigest([state.roundTrips, diagnosisFeedback])
               : undefined;
-        return revise
+        const pin = await (revise
           ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
-          : integration.prepareCandidate(id, diagnosisFeedback);
+          : integration.prepareCandidate(id, diagnosisFeedback));
+        try {
+          store.recordTaskCandidateCreated(task.id, pin.candidate);
+        } catch {
+          console.error("task-candidate-observation-failed");
+        }
+        return pin;
       },
       ...(v2 && {
         v2HostChecks: {

@@ -1,4 +1,5 @@
 import type { CheckConfiguration } from "./check-approval.ts";
+import { stallPollMs } from "./stall-detection.ts";
 import type { InvestigatorInput } from "./investigator.ts";
 import { readGuestOutputTail } from "../guest-output.ts";
 import { requireV2Publish } from "../publish/tasks.ts";
@@ -1244,6 +1245,7 @@ export async function startConcierge(
   let drain: Promise<void> | undefined;
   let drainFailed = false;
   let scheduler: ReturnType<typeof setInterval> | undefined;
+  let stallMonitor: ReturnType<typeof setInterval> | undefined;
   let releaseConciergeBoot: (() => void) | undefined;
   const hostCheckWaiter = interactiveOnly
     ? undefined
@@ -1682,6 +1684,19 @@ export async function startConcierge(
         nextConductorTick = 0;
         scheduleDrain();
       });
+    // A pending stage can hold the scheduler's drain open past its threshold.
+    if (!interactiveOnly) {
+      const observe = () => {
+        if (isStopping()) return;
+        try {
+          store.observeTaskStalls(config.stall);
+        } catch {
+          console.error("task-stall-observation-failed");
+        }
+      };
+      stallMonitor = setInterval(observe, stallPollMs).unref();
+      observe();
+    }
 
     if (schedulerOnly) {
       conciergeStarted = true;
@@ -1991,6 +2006,7 @@ export async function startConcierge(
     const stoppedBase = liveBase?.stop();
     releaseConciergeBoot?.();
     clearInterval(scheduler);
+    clearInterval(stallMonitor);
     const cleanup = async (code: string, effect: () => unknown) => {
       try {
         await effect();
