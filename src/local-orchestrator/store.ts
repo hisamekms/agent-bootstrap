@@ -169,6 +169,7 @@ import {
   OUTPUT_LANGUAGES,
   type OutputLanguage,
 } from "../output-language.ts";
+import { effectTitleIssues } from "./effect-title.ts";
 import {
   SIGNAL_ABORT_REASONS,
   TASK_FAILURE_WAIT_REASONS,
@@ -4907,7 +4908,10 @@ export class OrchestratorStore {
           audit.at,
           task,
           { kind: "host" },
-          replacement ? { diagnosisReplacement: true } : {},
+          {
+            plannerInvocationId: invocationId,
+            diagnosisReplacement: !!replacement,
+          },
         );
         recordTaskPacingProposal(
           db,
@@ -6711,6 +6715,11 @@ export class OrchestratorStore {
       const goal = this.#resolveGoalDependencies(parsed);
       const policy = this.#goalPolicy(goal, source);
       const row = this.#newProposal("goal", goal, source, "pending", at);
+      const titleIssues =
+        source.kind === "actor" &&
+        (source.actor === "Planner" || source.actor === "Concierge")
+          ? effectTitleIssues(goal.title, this.outputLanguage())
+          : [];
       const commit =
         snapshotCommit === undefined
           ? source.kind === "actor" && source.sessionId
@@ -6727,6 +6736,7 @@ export class OrchestratorStore {
         {
           digest: row.digest,
           ...policy,
+          ...(titleIssues.length > 0 && { titleIssues }),
           ...(commit && { snapshotCommit: commit }),
         },
         source.kind === "actor" ? source : {},
@@ -7038,6 +7048,7 @@ export class OrchestratorStore {
       expectedPlanningCommit?: string | undefined;
       initialV2Task?: boolean;
       diagnosisReplacement?: boolean;
+      plannerInvocationId?: string;
     },
   ): PendingReceipt | RegisteredReceipt {
     const {
@@ -7064,6 +7075,20 @@ export class OrchestratorStore {
     if (new Set(dependsOn).size !== dependsOn.length)
       throw new OrchestratorStoreError("task-constraints");
     const task = { ...input, goalId, dependsOn };
+    const titleIssues =
+      options.plannerInvocationId ||
+      (source.kind === "actor" && source.actor === "Planner")
+        ? effectTitleIssues(task.title, this.outputLanguage())
+        : [];
+    // Preserve the title and record only the advisory reasons with the receipt.
+    const titleAudit = titleIssues.length
+      ? {
+          titleIssues,
+          ...(options.plannerInvocationId && {
+            plannerInvocationId: options.plannerInvocationId,
+          }),
+        }
+      : {};
     const goal = this.#activeGoal(goalId);
     const scope = fitsScope(
       goal,
@@ -7101,6 +7126,7 @@ export class OrchestratorStore {
           goalId: task.goalId,
           digest: row.digest,
           size: taskSizeRecord(task),
+          ...titleAudit,
         },
         source.kind === "actor" ? source : {},
       );
@@ -7120,7 +7146,14 @@ export class OrchestratorStore {
       "task.proposed",
       "proposal",
       row.id,
-      { digest: row.digest, gate, ...policy, loosening, reasons },
+      {
+        digest: row.digest,
+        gate,
+        ...policy,
+        loosening,
+        reasons,
+        ...titleAudit,
+      },
       source.kind === "actor" ? source : {},
     );
     return freeze({
@@ -8923,13 +8956,12 @@ export class OrchestratorStore {
       reasonBytes,
       humanReviewPaths,
     }: TaskScopeRequest,
-    options?: { v2: true },
   ): boolean {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const execution = required(this.#execution(identifier(executionId)));
       if (
-        !this.#taskImplementing(task, options) ||
+        !this.#taskImplementing(task) ||
         task.retries !== attempt ||
         execution.taskId !== task.id ||
         execution.actor !== "Executor" ||

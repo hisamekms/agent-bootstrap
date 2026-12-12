@@ -20,13 +20,13 @@
           <div id="host-tabs" role="tablist" aria-label="作業の状況">
             <button
               type="button"
-              id="tab-goals"
+              id="tab-now"
               class="tab"
               role="tab"
               aria-selected="true"
-              aria-controls="goals"
+              aria-controls="now"
             >
-              Goal <span id="badge-goals" class="count neutral"></span>
+              いま
             </button>
             <button
               type="button"
@@ -37,19 +37,29 @@
               aria-controls="decisions"
               tabindex="-1"
             >
-              判断待ち
-              <span id="badge-decisions" class="count attention"></span>
+              判断 <span id="badge-decisions" class="count attention"></span>
             </button>
             <button
               type="button"
-              id="tab-problems"
+              id="tab-goals"
               class="tab"
               role="tab"
               aria-selected="false"
-              aria-controls="problems"
+              aria-controls="goals"
               tabindex="-1"
             >
-              問題 <span id="badge-problems" class="count danger"></span>
+              Goal
+            </button>
+            <button
+              type="button"
+              id="tab-improvements"
+              class="tab"
+              role="tab"
+              aria-selected="false"
+              aria-controls="improvements"
+              tabindex="-1"
+            >
+              改善
             </button>
           </div>
           <button
@@ -61,7 +71,6 @@
           >
             ← 設定
           </button>
-          <div class="spacer"></div>
           <div class="toolbar-actions">
             <span
               id="connection"
@@ -76,16 +85,14 @@
                 aria-hidden="true"
               ></span>
             </span>
+            <div id="workplace-stop" class="workplace-stop"></div>
             <button
               type="button"
-              id="now-toggle"
-              class="now-pill"
-              aria-label="いまの状況"
-              aria-controls="now-popover"
-              aria-expanded="false"
-              aria-haspopup="dialog"
+              id="history-search-open"
+              class="link toolbar-button"
+              aria-controls="decision-history-view"
             >
-              いま
+              履歴の検索
             </button>
             <button
               type="button"
@@ -115,19 +122,20 @@
               </svg>
             </button>
           </div>
-          <section
-            id="now-popover"
-            class="now-popover stack"
-            role="dialog"
-            aria-label="いまの状況"
-            tabindex="-1"
-            hidden
-          ></section>
         </div>
         <div class="notices">
           <p id="inbox-notice" role="status"></p>
           <div id="memory-handoff-notice" hidden></div>
           <div id="concierge-lifecycle-notice" hidden></div>
+        </div>
+        <div
+          id="now"
+          class="content"
+          role="tabpanel"
+          tabindex="0"
+          aria-labelledby="tab-now"
+        >
+          <div class="col" id="now-content"></div>
         </div>
         <div
           id="decisions"
@@ -143,12 +151,18 @@
                 <p id="empty-inbox" class="card empty" hidden>
                   判断待ちはありません。
                 </p>
-                <div id="inbox-items"></div>
-                <section
-                  id="decision-candidates"
-                  class="stack"
+                <button
+                  type="button"
+                  id="decision-compact-toggle"
+                  class="link self-start"
+                  aria-pressed="false"
+                  aria-controls="decision-compact"
                   hidden
-                ></section>
+                >
+                  詰めた一覧
+                </button>
+                <div id="inbox-items"></div>
+                <ul id="decision-compact" class="stack" hidden></ul>
                 <button type="button" id="decision-history-open" class="link">
                   AI が判断したもの ›
                 </button>
@@ -158,6 +172,14 @@
                 <button type="button" id="decision-history-back" class="link">
                   ← 判断待ち
                 </button>
+                <label class="stack">
+                  履歴の検索
+                  <input
+                    id="decision-history-search"
+                    type="search"
+                    autocomplete="off"
+                  />
+                </label>
                 <div id="decision-history" class="stack"></div>
               </section>
             </div>
@@ -165,14 +187,38 @@
           <div id="answer-batch" class="batchbar" hidden></div>
         </div>
         <div
-          id="problems"
+          id="improvements"
           class="content"
           role="tabpanel"
           tabindex="0"
-          aria-labelledby="tab-problems"
+          aria-labelledby="tab-improvements"
           hidden
         >
-          <div class="col" id="problem-content"></div>
+          <div class="col">
+            <section id="improvement-overview" class="stack">
+              <section id="decision-candidates" class="stack" hidden></section>
+              <p id="empty-improvements" class="card empty" hidden>
+                ルール候補はありません。
+              </p>
+              <button
+                type="button"
+                id="problem-list-open"
+                class="link self-start"
+              >
+                問題を開く
+              </button>
+            </section>
+            <section id="problem-list" class="stack" hidden>
+              <button
+                type="button"
+                id="problem-list-back"
+                class="link self-start"
+              >
+                ← 改善
+              </button>
+              <div id="problem-content" class="stack"></div>
+            </section>
+          </div>
         </div>
         <div
           id="goals"
@@ -180,6 +226,7 @@
           role="tabpanel"
           tabindex="0"
           aria-labelledby="tab-goals"
+          hidden
         >
           <div class="col" id="goal-content"></div>
         </div>

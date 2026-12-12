@@ -68,7 +68,7 @@ import {
   type InboxTaskMerge,
 } from "./inbox.ts";
 import type { EffectivePolicy, RuleGate } from "./delegation.ts";
-import { GATES, goalBranch, type Policy } from "./model.ts";
+import { allowsPath, GATES, goalBranch, type Policy } from "./model.ts";
 import type { VerificationStepResult } from "./verification-steps.ts";
 import {
   aiPending,
@@ -2908,7 +2908,17 @@ export async function readOperatorTask(
       supersedeDraft = undefined;
     }
   }
-  const rawGrants = store.taskScopeGrants(task.id);
+  const { baseMainCommit, candidateCommit, candidateDigest } =
+    detail.workflow ?? {};
+  const rawGrants = detail.workflow
+    ? baseMainCommit && candidateCommit && candidateDigest
+      ? store.taskScopeGrants(task.id, {
+          base: baseMainCommit,
+          candidate: candidateCommit,
+          digest: candidateDigest,
+        })
+      : []
+    : store.taskScopeGrants(task.id);
   const { shown: shownGrantPaths, omitted: scopeGrantsOmitted } =
     hostCheckPathPreview(rawGrants.map(({ path }) => path));
   const scopeGrants = rawGrants
@@ -2926,6 +2936,23 @@ export async function readOperatorTask(
       );
     } catch {
       scopeGrants.length = 0;
+    }
+  }
+  const outsideTask =
+    detail.workflow &&
+    hostCheckPathPreview(
+      rawGrants
+        .map(({ path }) => path)
+        .filter((path) => !allowsPath(task.paths, path)),
+    );
+  let outsideTaskPaths: string[] | undefined;
+  if (outsideTask && outsideTask.shown.length) {
+    try {
+      const paths = outsideTask.shown.map(escapeTerminalControls);
+      await checkWorkplaceText(scan, ...outsideTask.shown, ...paths);
+      outsideTaskPaths = paths;
+    } catch {
+      // Keep the Task readable without candidate paths that fail screening.
     }
   }
   const { verificationTimeline, ...verificationDetail } = verification;
@@ -2961,6 +2988,11 @@ export async function readOperatorTask(
     retryHistory,
     timeline,
     ...(scopeGrants.length && { scopeGrants, scopeGrantsOmitted }),
+    ...(outsideTask &&
+      outsideTaskPaths && {
+        outsideTaskPaths,
+        outsideTaskPathsOmitted: outsideTask.omitted,
+      }),
     ...(supersedeDraft && {
       supersedeDraft: {
         ...supersedeDraft,

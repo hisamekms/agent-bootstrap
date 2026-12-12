@@ -1569,6 +1569,18 @@ once it reaches the normal retry limit.
 
 ### Scope growth
 
+In v2, Task paths describe the expected edits. The Executor makes all
+changes needed for the acceptance criteria in the same Task and explains
+changes outside the plan in the commit message. The host records grants by
+candidate, shows changes outside the Task plan in Task detail and to the
+Reviewer, and requires human approval before merging changes to human-review
+or protected paths. v2 still reads the scope-growth settings and applies the
+existing Task registration rules. The v2 Executor continues editing when
+scope growth is off or a path calls for human review before merge.
+See [ADR 0002](adr-0002-task-scope-growth.md#改訂-2026-12-11v2).
+
+In the legacy workflow, the following scope-growth settings govern Worker edits.
+
 The host can grant a Worker candidate paths outside the Task plan. The
 Goal scope states the intended work. Workplace shows the granted paths and
 gray categories in Task detail and the integration diff. Grants outside the
@@ -1621,7 +1633,7 @@ The draft never changes the Task. Only the operator can confirm its
 replacement in Workplace. The host drops the draft when the Task changes
 state, including when it is superseded or withdrawn.
 
-A Worker that needs a file outside the Task plan covered by a human-review or
+A legacy Worker that needs a file outside the Task plan covered by a human-review or
 protected path rule can write
 `{"outcome":"needs-scope","paths":["exact/file"],"reason":"..."}` to
 `/tmp/agent-bootstrap/needs-scope.json` instead of editing that file, and stop.
