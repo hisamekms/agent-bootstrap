@@ -1633,6 +1633,12 @@ pre,
   text-align: start;
   cursor: pointer;
 }
+#decision-compact .workplace-row {
+  grid-template-columns: 16px auto minmax(0, 1fr) auto auto;
+}
+#decision-compact .workplace-row-kind {
+  display: none;
+}
 .workplace-row:hover {
   background: var(--hover);
 }
