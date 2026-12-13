@@ -54,6 +54,7 @@ import {
   goalPrRange,
   goalStatus,
   type GoalFilter,
+  type GoalListStatus,
   type GoalNow,
   type GoalRepair,
 } from "./goal-list.ts";
@@ -5625,7 +5626,14 @@ function workMenu(
   return anchor;
 }
 
-type GoalListStatus = ReturnType<typeof goalStatus> & { repair?: GoalRepair };
+function goalStatusMark({ mark, label }: GoalListStatus) {
+  if (mark !== "cancelled") return workStateMark(mark, label);
+  const dot = textElement("span", "", "work-state cancelled");
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", label);
+  dot.title = label;
+  return dot;
+}
 
 function goalProgressHeader(
   goal: GoalDetail,
@@ -5696,12 +5704,10 @@ function goalProgressHeader(
       group(
         "div",
         "goal-heading",
-        workStateMark(status.mark, status.label),
+        goalStatusMark(status),
         textElement("span", status.label, `goal-list-status ${status.mark}`),
         ...refNodes(goal.ref),
-        ...(status.repair
-          ? [textElement("span", `✦ ${status.repair}`, "meta")]
-          : []),
+        ...(status.note ? [textElement("span", status.note, "meta")] : []),
       ),
       modelTitle("h1", goal.title, "work-heading"),
       facts([
@@ -6499,10 +6505,18 @@ function goalDetail(
   const sections = group(
     "div",
     "goal-side",
+    ...(summary.status.note
+      ? [facts([["状態の内訳", summary.status.note]])]
+      : []),
     goalDescription(goal),
     ...(goal.tasks.length
       ? [
           goalSection("Task ごとの記録", [
+            textElement(
+              "p",
+              `${goal.progress.done}/${goal.progress.total} 完了`,
+              "meta",
+            ),
             group(
               "ul",
               "stack",
@@ -14226,8 +14240,8 @@ export function createHostPanel(
 
   function goalDetailBar(
     goal: GoalDetail,
-    human: PanelInboxItem[],
-    currentAbnormal: number,
+    status: GoalListStatus,
+    now: GoalNow | undefined,
   ) {
     const options = goals.some(({ id }) => id === goal.id)
       ? goals.map((entry) => (entry.id === goal.id ? goal : entry))
@@ -14236,31 +14250,10 @@ export function createHostPanel(
     switcher.id = "goal-switcher";
     switcher.dataset.focusKey = "goal-switcher";
     for (const entry of options) {
-      const abnormal =
-        entry.id === goal.id
-          ? currentAbnormal
-          : goalIssues(entry, problems).abnormal;
-      const decisions = human.filter(
-        ({ subject }) => subject.goalId === entry.id,
-      ).length;
-      const state =
-        [
-          ...(abnormal ? [`異常 ${abnormal}`] : []),
-          ...(entry.slowCount ? [`注意 ${entry.slowCount}`] : []),
-          ...(decisions ? [`判断待ち ${decisions}`] : []),
-          ...([
-            "decomposing",
-            "retry-decomposition",
-            "empty-decomposition",
-            "waiting-for-goals",
-            "dependency-cancelled",
-          ].includes(entry.turn.reason.kind)
-            ? [turnReason(entry)]
-            : []),
-        ].join("、") || turnReason(entry, "、");
+      const state = entry.id === goal.id ? status : goalCondition(entry, now);
       const option = textElement(
         "option",
-        `${entry.ref} ${entry.title}（${state}）`,
+        `${entry.ref} ${entry.title}（${state.label}）`,
       );
       option.value = entry.id;
       switcher.append(option);
@@ -14552,44 +14545,180 @@ export function createHostPanel(
   function goalCondition(
     goal: GoalSummary,
     now?: GoalNow,
-    tasks?: TaskSummary[],
+    tasks: readonly TaskSummary[] = [],
   ): GoalListStatus {
-    if (goal.status !== "active") return goalStatus(goal);
     const current = now?.goals?.entries.find(({ id }) => id === goal.id);
-    const stalled = current?.tasks.some(({ state }) => state === "stalled");
-    const holds = problems
-      .flat()
-      .filter(
-        (problem) =>
-          problem.goalId === goal.id && problem.kind === "task-v2-held",
+    const currentTasks = current?.tasks ?? [];
+    const stoppedHold = (code: string) =>
+      ![
+        "merged-unbound",
+        "auth-required",
+        "usage-limit",
+        "merge-method-not-allowed",
+        "credential-leak",
+        "scan-incomplete",
+        "task-budget",
+        "executor-question",
+      ].includes(code);
+    const related = ({
+      goalId,
+      goalRef,
+    }: {
+      goalId?: string | null;
+      goalRef?: string | null;
+    }) => goalId === goal.id || goalRef === goal.ref;
+    const goalProblems = problems.flat().filter(related);
+    const repairing = new Map<string, GoalRepair>();
+    const stopped = new Set<string>();
+    const failed = new Set<string>();
+    const abandoned = new Set<string>();
+    const terminal = new Set([
+      ...currentTasks
+        .filter(({ state }) => state === "done")
+        .map(({ ref }) => ref),
+      ...tasks
+        .filter(
+          ({ status }) => status === "succeeded" || status === "cancelled",
+        )
+        .map(({ ref }) => ref),
+    ]);
+    if (goal.status === "active") {
+      const activeRefs = new Set(
+        activity.running.filter(related).map(({ taskRef }) => taskRef),
       );
-    let repair: GoalRepair | undefined;
-    if (
-      holds.some(
-        (hold) => "code" in hold && hold.code === "investigator-replan",
-      ) ||
-      tasks?.some(
-        ({ workflowHoldReason }) =>
-          workflowHoldReason === "investigator-replan",
-      )
-    ) {
-      repair = "修理中";
-    } else if (
-      tasks?.some(({ workflowHoldOwner }) => workflowHoldOwner === "ai") ||
-      (!now?.yourTurn?.truncated &&
-        holds.some(({ taskId }) =>
-          current?.runningTasks.some(({ id }) => id === taskId),
-        ))
-    ) {
-      repair = "調査中";
+      for (const repair of now?.repairs ?? []) {
+        const { taskRef } = repair;
+        if (!taskRef.startsWith(`${goal.ref}-`) || terminal.has(taskRef))
+          continue;
+        if (repair.status === "repairing") repairing.set(taskRef, "修理中");
+        if (repair.status === "investigating") repairing.set(taskRef, "調査中");
+        if (repair.status === "failed") {
+          const detail = tasks.find(({ ref }) => ref === taskRef);
+          const task = currentTasks.find(({ ref }) => ref === taskRef);
+          // A repair record can outlive a hold after an operator resumes the Task.
+          if (
+            detail
+              ? detail.workflowHoldReason === "repair-failed"
+              : !activeRefs.has(taskRef) &&
+                (task?.state === "running" || task?.state === "stalled")
+          ) {
+            stopped.add(taskRef);
+            abandoned.add(taskRef);
+          }
+        }
+      }
+      for (const task of tasks) {
+        if (task.workflowHoldReason === "investigator-replan")
+          repairing.set(task.ref, "修理中");
+        else if (
+          task.workflowHoldReason !== "repair-failed" &&
+          task.workflowHoldOwner === "ai" &&
+          !repairing.has(task.ref)
+        )
+          repairing.set(task.ref, "調査中");
+        if (task.status === "failed") failed.add(task.ref);
+        if (task.workflowHoldReason === "repair-failed")
+          abandoned.add(task.ref);
+        if (task.workflowHoldReason && stoppedHold(task.workflowHoldReason))
+          stopped.add(task.ref);
+      }
+      for (const problem of goalProblems) {
+        const { taskRef, taskId } = problem;
+        if (!taskRef || terminal.has(taskRef)) continue;
+        if (problem.kind === "task-failed") failed.add(taskRef);
+        if (problem.kind !== "task-v2-held") continue;
+        if (problem.code === "investigator-replan")
+          repairing.set(taskRef, "修理中");
+        else if (
+          problem.code !== "repair-failed" &&
+          !repairing.has(taskRef) &&
+          !abandoned.has(taskRef) &&
+          !now?.yourTurn?.truncated &&
+          current?.runningTasks.some(({ id }) => id === taskId)
+        )
+          repairing.set(taskRef, "調査中");
+        else if (!problem.holdInboxId && stoppedHold(problem.code))
+          stopped.add(taskRef);
+        if (problem.code === "repair-failed") abandoned.add(taskRef);
+      }
+      if (goal.turn.reason.kind === "failed")
+        failed.add(goal.turn.reason.taskRef);
+      for (const { ref, state } of currentTasks) {
+        if (state === "stalled") stopped.add(ref);
+      }
     }
-    return {
-      ...goalStatus(goal, stalled, repair),
-      ...(repair && { repair }),
-    };
+    const human =
+      pendingDecisions(items).some((item) => {
+        const { kind, subject } = item;
+        const { taskRef } = subject;
+        return (
+          !aiPending(item) &&
+          related(subject) &&
+          (kind !== "task-v2-held" ||
+            (taskRef !== undefined &&
+              !terminal.has(taskRef) &&
+              !stopped.has(taskRef) &&
+              !repairing.has(taskRef)))
+        );
+      }) ||
+      currentTasks.some(
+        ({ ref, state }) =>
+          state === "human" && !stopped.has(ref) && !repairing.has(ref),
+      );
+    const stoppedTasks = new Set(
+      [...failed, ...stopped].filter((ref) => !repairing.has(ref)),
+    );
+    const unobservedFailures =
+      goal.status === "active" && goal.progress.failed > failed.size;
+    const running =
+      repairing.size > 0 ||
+      currentTasks.some(
+        ({ ref, state }) => state === "running" && !stoppedTasks.has(ref),
+      );
+    const status = goalStatus(goal, {
+      human,
+      stopped: stoppedTasks.size > 0 || unobservedFailures,
+      running,
+    });
+    if (status.label === "実行中") {
+      const repair = [...repairing.values()].includes("修理中")
+        ? "修理中"
+        : repairing.values().next().value;
+      if (repair) return { ...status, note: repair };
+      const retry = tasks.reduce(
+        (latest, task) =>
+          currentTasks.some(
+            ({ ref, state }) => ref === task.ref && state === "running",
+          )
+            ? Math.max(latest, task.retries)
+            : latest,
+        0,
+      );
+      if (retry) return { ...status, note: `再試行 ${retry}回目` };
+    }
+    if (
+      status.label === "停止中" &&
+      [...abandoned].some((ref) => stoppedTasks.has(ref))
+    )
+      return { ...status, note: "修理を諦めた" };
+    if (
+      status.label === "停止中" &&
+      currentTasks.some(
+        ({ ref, state }) => state === "stalled" && stoppedTasks.has(ref),
+      )
+    )
+      return { ...status, note: "動きなし" };
+    return status;
   }
 
-  function renderGoalList(now?: GoalNow) {
+  type GoalListEntry = {
+    goal: GoalSummary;
+    prs: number[];
+    status: GoalListStatus;
+  };
+  let goalListView: ReturnType<typeof createGoalListView> | undefined;
+
+  function createGoalListView() {
     const search = textElement("input", "");
     search.type = "search";
     search.placeholder = "G 番号・題名・PR";
@@ -14602,11 +14731,7 @@ export function createHostPanel(
     const rows = group("div", "goal-list-rows");
     const result = textElement("p", "", "card empty");
     result.setAttribute("role", "status");
-    const entries = goals.map((goal) => {
-      const prs = goalPrNumbers(goal, items);
-      const status = goalCondition(goal, now);
-      return { goal, prs, status };
-    });
+    let entries: GoalListEntry[] = [];
     const buttons = Object.keys(goalFilters).map((key) => {
       const filter = key as GoalFilter;
       const button = action(
@@ -14648,7 +14773,7 @@ export function createHostPanel(
           );
           const mergedAt = merge?.at ?? goal.publish.lastCheckedAt;
           const mergeDate =
-            status.label === "マージ" &&
+            status.note === "マージ" &&
             mergedAt &&
             Number.isFinite(Date.parse(mergedAt))
               ? goalHistoryDate.format(new Date(mergedAt))
@@ -14657,8 +14782,10 @@ export function createHostPanel(
             reason.kind === "waiting-for-goals" ||
             reason.kind === "dependency-cancelled"
               ? `← ${reason.goalRefs.join("、")}`
-              : status.label === "マージ"
-                ? [mergeDate, goalPrRange(prs)].filter(Boolean).join(" · ")
+              : status.note === "マージ"
+                ? [mergeDate, ...(prs.length ? [goalPrRange(prs)] : [])]
+                    .filter(Boolean)
+                    .join(" · ")
                 : `Task ${goal.progress.done}/${goal.progress.total}`;
           const at = recent?.at ?? goal.createdAt;
           const time = textElement(
@@ -14668,10 +14795,13 @@ export function createHostPanel(
           );
           time.dateTime = at;
           time.title = recent ? "最近の出来事" : "登録";
-          const progressLabel = textElement(
+          const progressLabel = group(
             "span",
-            progress,
             "meta goal-list-progress",
+            ...(status.note
+              ? [textElement("span", status.note, "goal-list-note")]
+              : []),
+            textElement("span", progress),
           );
           if (mergeDate && !merge) progressLabel.title = "マージの確認日";
           const row = action(
@@ -14682,21 +14812,14 @@ export function createHostPanel(
           );
           row.dataset.goalRef = goal.ref;
           row.append(
-            workStateMark(status.mark, status.label),
+            goalStatusMark(status),
             textElement(
               "span",
               status.label,
               `goal-list-status ${status.mark}`,
             ),
             ...refNodes(goal.ref),
-            group(
-              "span",
-              "goal-list-subject",
-              modelTitle("span", goal.title),
-              ...(status.repair
-                ? [textElement("span", `✦ ${status.repair}`, "meta")]
-                : []),
-            ),
+            modelTitle("span", goal.title, "goal-list-subject"),
             progressLabel,
             time,
           );
@@ -14713,8 +14836,13 @@ export function createHostPanel(
       goalSearch = search.value;
       update();
     });
-    update();
-    return [group("div", "goal-list", search, filters, rows, result)];
+    return {
+      root: group("div", "goal-list", search, filters, rows, result),
+      render(next: GoalListEntry[]) {
+        entries = next;
+        restoreFocus(rows, update, search);
+      },
+    };
   }
 
   function trackingData() {
@@ -16304,7 +16432,7 @@ export function createHostPanel(
 
               return goalDetail(
                 detail,
-                goalDetailBar(detail, human, issues.abnormal),
+                goalDetailBar(detail, goalSummary.status, now),
                 detailAttention(detail, issues, openTask),
                 running,
                 goalDecisions.human,
@@ -16587,22 +16715,36 @@ export function createHostPanel(
                   : [empty("問題はありません。")]),
             ],
           );
-        } else if (goalList && goalResult.status === "fulfilled") {
-          const now =
-            nowResult.status === "fulfilled" ? nowResult.value : undefined;
-          renderWork(
-            [
-              goals,
-              goalRecent,
-              now?.goals?.entries.map(({ id, tasks }) => [
-                id,
-                tasks.map(({ id, state }) => [id, state]),
-              ]),
-              items.map(({ subject, prNumber }) => [subject, prNumber]),
-              problems,
-            ],
-            () => renderGoalList(now),
-          );
+        } else if (goalList) {
+          const panel = workContent();
+          if (goalResult.status === "fulfilled") {
+            const now =
+              nowResult.status === "fulfilled" ? nowResult.value : undefined;
+            const entries = goals.map((goal) => ({
+              goal,
+              prs: goalPrNumbers(goal, items),
+              status: goalCondition(goal, now),
+            }));
+            const snapshot = JSON.stringify(
+              [entries, goalRecent],
+              cautionSnapshot,
+            );
+            if (
+              snapshot !== previousView ||
+              !goalListView ||
+              !panel.contains(goalListView.root)
+            ) {
+              previousView = snapshot;
+              goalListView ??= createGoalListView();
+              goalListView.render(entries);
+              if (!panel.contains(goalListView.root))
+                panel.replaceChildren(goalListView.root);
+            }
+          } else if (!goalListView || !panel.contains(goalListView.root)) {
+            renderWork(null, () => [
+              empty("Goal の一覧を取得できませんでした。"),
+            ]);
+          }
         } else if (
           goalTab &&
           current === restoredView &&

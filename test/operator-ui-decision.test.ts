@@ -2458,7 +2458,7 @@ test("Goal list groups failed Goals and Goals with operator actions", async (t) 
     .find(({ dataset }) => dataset.goalRef === "G2")!;
   assert.equal(
     failedRow.querySelector(".work-state")?.getAttribute("aria-label"),
-    "失敗",
+    "停止中",
   );
   assert.ok(failedRow.querySelector("svg"));
   assert.equal(failedRow.querySelector("button"), undefined);
@@ -3253,7 +3253,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   const goals = elements.get("goal-content")!;
   assert.match(goals.visibleText, /待ち 1/);
   assert.match(goals.visibleText, /Task 0\/0/);
-  assert.ok(byName(goals, "待ち"));
+  assert.ok(byName(goals, "あなたの番"));
   assert.equal(findAction(`inline:${goal.id}`, goals), undefined);
   click(goal.id, goals);
   await settle();
@@ -3455,7 +3455,7 @@ test("slow runs surface on the next poll without changing the Goal group", async
   assert.match(
     switcher.children.find(({ value }) => value === "goal-G1")?.textContent ??
       "",
-    /異常 \d+、注意 1/,
+    /あなたの番/,
   );
   click("task-G1-7", content);
   await settle();
@@ -3563,6 +3563,84 @@ test("Goal list filters completed Goals and keeps answers in detail", async (t) 
   assert.deepEqual(answers, [
     { id: "human-goal-1", digest: first, decision: "approve" },
   ]);
+});
+
+test("completed Goals stay in the completed filter after replacing a Task", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const completedTask = methods["goal.get"]({ id: "G7" }).tasks[0]!;
+  const completed = ["v2", "v1"].map((workflow, index): GoalDetail => {
+    const goal = fixtureGoal(`goal-${workflow}`, `G${index + 1}`);
+    const replacement = { id: `task-${workflow}-2`, ref: `${goal.ref}-2` };
+    return {
+      ...goal,
+      // A v1 Goal can be ready to export while its host status is active.
+      status: workflow === "v2" ? "done" : "active",
+      turn: {
+        owner: "done",
+        reason: { kind: workflow === "v2" ? "completed" : "exportable" },
+      },
+      publish:
+        workflow === "v2"
+          ? {
+              ...goal.publish,
+              enabled: true,
+              taskPullRequests: true,
+              state: "pending",
+            }
+          : goal.publish,
+      progress: {
+        ...goal.progress,
+        total: 2,
+        done: 1,
+        cancelled: 1,
+        retired: 1,
+      },
+      tasks: [
+        {
+          ...completedTask,
+          id: `task-${workflow}-1`,
+          ref: `${goal.ref}-1`,
+          status: "cancelled",
+          stage: "cancelled",
+          retired: { kind: "superseded", replacement },
+        },
+        { ...completedTask, ...replacement },
+      ],
+    };
+  });
+  const host = createHostPanel(goalChannel(completed));
+  host.connect();
+  await settle();
+
+  const goals = elements.get("goal-content")!;
+  const done = findAction("goal-filter:done", goals)!;
+  assert.equal(done.textContent, "完了 2");
+  click("goal-filter:done", goals);
+  for (const [goal, note] of [
+    [completed[0]!, "マージ"],
+    [completed[1]!, "コミットのみ"],
+  ] as const) {
+    const row = findAction(goal.id, goals)!;
+    assert.equal(row.querySelector(".goal-list-status")?.textContent, "完了");
+    assert.equal(row.querySelector(".goal-list-note")?.textContent, note);
+    click(goal.id, goals);
+    await settle();
+    assert.equal(
+      goals.querySelector(".goal-heading")?.querySelector(".goal-list-status")
+        ?.textContent,
+      "完了",
+    );
+    assert.match(
+      goals.querySelector(".work-header-main")!.visibleText,
+      /1\/2 完了/,
+    );
+    click("back-list", goals);
+    await settle();
+  }
 });
 
 test("Goal list preserves server order and shows all dependency refs", async (t) => {
@@ -3688,6 +3766,138 @@ test("exported Goals without a PR offer discard in Goal detail", async (t) => {
   assert.equal(findAction(detailAction, root), undefined);
 });
 
+test("Goal status prioritizes human decisions and stops over repairs on other Tasks", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.turn = {
+    owner: "stopped",
+    reason: { kind: "failed", taskRef: "G1-1", code: "host-error" },
+  };
+  goal.progress = { ...goal.progress, total: 3, done: 1, failed: 1 };
+  const now = fixtureNow(0);
+  const task = { id: "task-1", ref: "G1-1", state: "stalled" } as const;
+  const other = { id: "task-2", ref: "G1-2" } as const;
+  now.goals.entries = [
+    {
+      id: goal.id,
+      ref: goal.ref,
+      title: goal.title,
+      state: "active",
+      tasks: [
+        task,
+        { ...other, state: "pending" },
+        { id: "task-3", ref: "G1-3", state: "done" },
+      ],
+      runningTasks: [],
+    },
+  ];
+  now.repairs = [
+    {
+      taskId: task.id,
+      taskRef: task.ref,
+      revision: 1,
+      at: now.at,
+      cause: "stalled",
+      status: "repairing",
+      action: "retry-stage",
+    },
+  ];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "workplace.now" ? (now as never) : request(method, params);
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const state = () => goals.querySelector(".goal-list-status")?.textContent;
+  assert.equal(state(), "実行中");
+  assert.match(
+    findAction(goal.id, goals)!.querySelector(".goal-list-note")!.textContent,
+    /修理中/,
+  );
+  assert.equal(byName(goals, "実行中")?.className, "visual work-state ai");
+
+  now.goals.entries[0]!.tasks[1] = { ...other, state: "stalled" };
+  await host.refresh();
+  assert.equal(state(), "停止中");
+  now.goals.entries[0]!.tasks[2] = {
+    id: "task-3",
+    ref: "G1-3",
+    state: "human",
+  };
+  await host.refresh();
+  assert.equal(state(), "あなたの番");
+
+  now.goals.entries[0]!.tasks[2] = { id: "task-3", ref: "G1-3", state: "done" };
+  now.goals.entries[0]!.tasks[1] = { ...other, state: "pending" };
+  click(goal.id, goals);
+  await settle();
+  assert.equal(state(), "実行中");
+  const info = openWorkFold(goals, `goal-info:${goal.id}`);
+  assert.match(info.visibleText, /状態の内訳修理中/);
+  assert.match(
+    goals.querySelector(".work-header-main")!.visibleText,
+    /1\/3 完了/,
+  );
+  click("back-list", goals);
+  await settle();
+  now.repairs = [
+    {
+      taskId: task.id,
+      taskRef: task.ref,
+      revision: 1,
+      at: now.at,
+      cause: "stalled",
+      status: "failed",
+      reason: "budget-exhausted",
+    },
+  ];
+  await host.refresh();
+  assert.equal(state(), "停止中");
+  assert.match(
+    goals.querySelector(".goal-list-note")!.visibleText,
+    /修理を諦めた/,
+  );
+});
+
+test("Goal list refresh keeps an active Japanese search input mounted", async (t) => {
+  const { findAction, elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  let offline = false;
+  channel.request = async (method, params) => {
+    if (method === "goal.list" && offline) throw new Error("read-failed");
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const search = findAction("goal-search", goals)!;
+  search.focus();
+  search.dispatchEvent(new Event("compositionstart"));
+  search.value = "あん";
+  search.selectionStart = search.selectionEnd = 2;
+  search.dispatchEvent(new Event("input"));
+  goal.title = "案内と申請の手順";
+  await host.refresh();
+  offline = true;
+  await host.refresh();
+  assert.equal(findAction("goal-search", goals), search);
+  assert.equal(document.activeElement, search);
+  assert.equal(search.value, "あん");
+  assert.equal(search.selectionStart, 2);
+  search.value = "案内";
+  search.dispatchEvent(new Event("compositionend"));
+  search.dispatchEvent(new Event("input"));
+  assert.match(
+    goals.querySelector(".goal-list-rows")!.visibleText,
+    /案内と申請の手順/,
+  );
+});
+
 test("Goal list searches by ID, title and PR and exposes only detail navigation", async (t) => {
   const { click, findAction, elements } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -3732,12 +3942,25 @@ test("Goal list searches by ID, title and PR and exposes only detail navigation"
   search.dispatchEvent(new Event("input"));
   assert.match(
     findAction("goal-G95", goals)!.visibleText,
-    /止まり.*G95.*✦ 修理中/,
+    /実行中.*G95.*修理中/,
   );
   assert.match(findAction("goal-G21", goals)!.visibleText, /← G25/);
-  assert.match(findAction("goal-G7", goals)!.visibleText, /\d+\/\d+ · PR #1/);
+  assert.match(
+    findAction("goal-G7", goals)!.visibleText,
+    /完了.*マージ.*\d+\/\d+ · PR #1/,
+  );
+  assert.match(findAction("goal-G8", goals)!.visibleText, /完了.*コミットのみ/);
   click("goal-filter:done", goals);
   assert.ok(refs().includes("G23"));
+  const cancelled = findAction("goal-G23", goals)!;
+  assert.equal(
+    cancelled.querySelector(".work-state")?.className,
+    "work-state cancelled",
+  );
+  assert.equal(
+    cancelled.querySelector(".goal-list-status")?.textContent,
+    "取り消し",
+  );
   assert.doesNotMatch(
     goals.visibleText,
     /最近の出来事|再試行|置き換えを頼む|もう一度送る/,
@@ -3745,7 +3968,11 @@ test("Goal list searches by ID, title and PR and exposes only detail navigation"
   click("goal-G7", goals);
   await settle();
   assert.ok(goals.querySelector(".goal-detail"));
-  assert.match(goals.visibleText, /マージ.*PR #1/);
+  assert.match(goals.visibleText, /完了.*PR #1/);
+  assert.match(
+    openWorkFold(goals, "goal-info:goal-G7").visibleText,
+    /状態の内訳マージ/,
+  );
 });
 
 test("Goal detail actions reuse the existing confirmation payloads and navigation", async (t) => {
@@ -4088,12 +4315,12 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   assert.equal(
     findAction("goal-G11", goals)?.querySelector(".goal-list-status")
       ?.textContent,
-    "待ち",
+    "あなたの番",
   );
   assert.equal(
     findAction("goal-G20", goals)?.querySelector(".goal-list-status")
       ?.textContent,
-    "待ち",
+    "順番待ち",
   );
   assert.equal(findAction("inline:goal-G2", goals), undefined);
   click("goal-G1", goals);
@@ -4199,7 +4426,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
       .some((node) => node.querySelector("code")?.textContent === "null"),
   );
   for (const [id, reason] of [
-    ["goal-G4", /止まり.*G4-1/],
+    ["goal-G4", /停止中.*G4-1/],
     ["goal-G9", /実行中.*Task/],
     ["goal-G6", /完了/],
     ["goal-G7", /マージ.*PR #1/],
@@ -6219,6 +6446,7 @@ test("Goal detail retries automatic decomposition", async (t) => {
     method: M,
     params: Methods[M]["params"],
   ) => {
+    if (method === "inbox.list") return [] as Methods[M]["result"];
     if (method === "goal.retryDecomposition") {
       assert.deepEqual(params, { id: goal.id });
       retries++;
@@ -6257,7 +6485,7 @@ test("Goal detail retries automatic decomposition", async (t) => {
   assert.equal(findAction("plan:G1", goals), undefined);
   assert.match(goals.visibleText, /Task · 0Task に分けています長引いている/);
   const switcher = () => goals.find(({ id }) => id === "goal-switcher")!;
-  assert.match(switcher().textContent, /Task に分けています/);
+  assert.match(switcher().textContent, /実行中/);
   goal.decomposition = {
     executionId: null,
     blockedReason: "enqueue-failed",
@@ -6270,7 +6498,7 @@ test("Goal detail retries automatic decomposition", async (t) => {
     className.includes("goal-main"),
   )!;
   assert.match(attention.visibleText, /計画を待ち行列に追加できませんでした/);
-  assert.match(switcher().textContent, /Task 分割をやり直す/);
+  assert.match(switcher().textContent, /停止中/);
   click("retry-decomposition:goal-1", attention);
   await settle();
   assert.equal(retries, 2);
@@ -6369,7 +6597,7 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
   };
   goal.discardWithoutPr = true;
   await host.refresh();
-  assert.match(goals.visibleText, /依存先の Goal が取り消されました（G17）/);
+  assert.match(goals.visibleText, /あなたの番.*順番← G17/);
   assert.match(
     goals.visibleText,
     /依存先の GoalG17.*設定を整理する取り消し済み/,
@@ -6592,10 +6820,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.equal(detail.querySelector("label")?.textContent, "Goal");
   assert.deepEqual(
     switcher.children.map(({ textContent }) => textContent),
-    [
-      "G1 G1 の案内を整える（異常 1、判断待ち 1）",
-      "G2 G2 の案内を整える（待ち · 順番）",
-    ],
+    ["G1 G1 の案内を整える（あなたの番）", "G2 G2 の案内を整える（順番待ち）"],
   );
   assert.match(detail.querySelector("h1")!.visibleText, /G1 の案内を整える/);
   const header = detail.querySelector(".work-header-main")!;
@@ -8395,10 +8620,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   const currentOption = goals
     .querySelector("select")!
     .children.find(({ value }) => value === hostCheckGoal.id)!;
-  assert.match(
-    currentOption.textContent,
-    new RegExp(`異常 ${anomalies.length}[、）]`),
-  );
+  assert.match(currentOption.textContent, /あなたの番/);
   assert.equal(findAction(`attention-task:${block.taskId}`, goals), undefined);
   const blocked = findAction("attention-block:task-G25-6", goals)!;
   assert.match(blocked.closest("article")!.textContent, /ホスト検査が中断/);
@@ -10476,7 +10698,7 @@ test("failed Goal rows have status only and detail keeps the failure actions", a
     const row = findAction(`goal-${ref}`, goals)!;
     assert.match(
       row.querySelector(".goal-list-status")?.textContent ?? "",
-      /失敗|止まり/,
+      /停止中/,
     );
     assert.equal(row.querySelector("button, a"), undefined);
   }

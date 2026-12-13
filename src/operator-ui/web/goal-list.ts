@@ -1,5 +1,4 @@
 import type { GoalSummary, Methods, PanelInboxItem } from "./protocol.ts";
-import { goalWorkState } from "./work-state.ts";
 
 export const goalFilters = {
   all: "全部",
@@ -11,41 +10,79 @@ export const goalFilters = {
 export type GoalFilter = keyof typeof goalFilters;
 export type GoalNow = Methods["workplace.now"]["result"];
 export type GoalRepair = "修理中" | "調査中";
+export type GoalListStatus = {
+  label: "あなたの番" | "実行中" | "順番待ち" | "停止中" | "完了" | "取り消し";
+  mark: "yours" | "ai" | "waiting" | "failed" | "done" | "cancelled";
+  filter: Exclude<GoalFilter, "all">;
+  note?: string;
+};
 
 export function goalStatus(
   goal: GoalSummary,
-  stalled = false,
-  repair?: GoalRepair,
-) {
-  const { reason } = goal.turn;
-  const state = goalWorkState(goal);
+  { human = false, stopped = false, running = false } = {},
+): GoalListStatus {
+  const { owner, reason } = goal.turn;
+  const next = goal.nextAction?.kind;
+  const { publish, progress } = goal;
   if (goal.status === "cancelled")
-    return { label: "取り消し", mark: "waiting", filter: "done" } as const;
-  if (goal.publish.state === "merged")
-    return { label: "マージ", mark: "done", filter: "done" } as const;
-  if (stalled)
-    return { label: "止まり", mark: "failed", filter: "waiting" } as const;
+    return { label: "取り消し", mark: "cancelled", filter: "done" };
   if (
-    state === "failed" ||
-    goal.progress.failed > 0 ||
-    reason.kind === "failed"
+    human ||
+    (owner === "human" &&
+      ![
+        "failed",
+        "task-held",
+        "retry-decomposition",
+        "decomposition-input-too-large",
+      ].includes(reason.kind)) ||
+    next === "approvals" ||
+    next === "host-check" ||
+    next === "pr-review" ||
+    next === "not-planned" ||
+    next === "empty-decomposition" ||
+    next === "discard-task-held" ||
+    (goal.nextAction?.kind === "merged" && goal.nextAction.completion)
   )
-    return { label: "失敗", mark: "failed", filter: "waiting" } as const;
-  if (goal.nextAction?.kind === "idle" || reason.kind === "task-held" || repair)
-    return { label: "止まり", mark: "failed", filter: "waiting" } as const;
-  if (state === "done")
-    return { label: "完了", mark: "done", filter: "done" } as const;
+    return { label: "あなたの番", mark: "yours", filter: "waiting" };
   if (
-    state === "ai" &&
-    reason.kind !== "queued" &&
-    reason.kind !== "waiting-for-goals"
+    stopped ||
+    publish.state === "failed" ||
+    publish.state === "closed" ||
+    next === "publish-failed" ||
+    next === "pr-closed" ||
+    next === "retry-decomposition" ||
+    next === "decomposition-input-too-large" ||
+    publish.state === "merged-stale" ||
+    (!running &&
+      (reason.kind === "failed" ||
+        reason.kind === "task-held" ||
+        next === "idle"))
   )
-    return { label: "実行中", mark: "ai", filter: "running" } as const;
-  return {
-    label: "待ち",
-    mark: state === "yours" ? "yours" : "waiting",
-    filter: "waiting",
-  } as const;
+    return { label: "停止中", mark: "failed", filter: "waiting" };
+  if (running || (owner === "ai" && reason.kind !== "queued"))
+    return { label: "実行中", mark: "ai", filter: "running" };
+  const merged =
+    publish.state === "merged" ||
+    (publish.taskPullRequests && goal.status === "done" && publish.enabled);
+  if (
+    publish.state !== "pr-open" &&
+    progress.done + (progress.cancelled ?? 0) === progress.total &&
+    (goal.status === "done" ||
+      (progress.total > 0 && owner === "done") ||
+      merged)
+  )
+    return {
+      label: "完了",
+      mark: "done",
+      filter: "done",
+      note: merged ? "マージ" : "コミットのみ",
+    };
+  if (
+    reason.kind === "idle" ||
+    (owner === "stopped" && next !== "waiting-for-pr")
+  )
+    return { label: "停止中", mark: "failed", filter: "waiting" };
+  return { label: "順番待ち", mark: "waiting", filter: "waiting" };
 }
 
 export function goalMatches(

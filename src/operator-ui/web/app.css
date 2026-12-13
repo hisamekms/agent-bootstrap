@@ -1759,7 +1759,7 @@ pre,
 }
 .goal-list-row {
   display: grid;
-  grid-template-columns: 16px 7ch auto minmax(0, 1fr) auto 9ch;
+  grid-template-columns: 16px max-content auto minmax(0, 1fr) auto 9ch;
   align-items: center;
   width: 100%;
   min-height: var(--size-row);
@@ -1798,17 +1798,31 @@ pre,
   color: var(--attention);
 }
 .goal-list-status.done,
-.goal-list-row .work-state.done {
+.goal-list-row .work-state.done,
+.goal-heading .work-state.done {
   color: var(--done);
 }
-.goal-list-row .work-state.waiting {
+.goal-list-row .work-state:is(.waiting, .cancelled),
+.goal-heading .work-state:is(.waiting, .cancelled) {
   width: 12px;
   height: 12px;
   border: 1px dashed var(--text-3);
   border-radius: 50%;
 }
-.goal-list-row .waiting .visual-icon {
+.goal-list-row .work-state.cancelled,
+.goal-heading .work-state.cancelled {
+  border-style: solid;
+}
+.goal-list-row .waiting .visual-icon,
+.goal-heading .waiting .visual-icon {
   display: none;
+}
+.goal-list-progress {
+  display: grid;
+  gap: var(--space-part);
+}
+.goal-list-note {
+  font: var(--type-meta-strong);
 }
 .goal-list-time {
   text-align: end;
