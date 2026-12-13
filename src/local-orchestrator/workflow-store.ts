@@ -25,6 +25,7 @@ import type {
 } from "./check-approval.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { classifyConductorHold, stages, type Stage } from "./conductor.ts";
+import { settleRepairOnTransition } from "./repair-store.ts";
 import {
   CHECK_CONFIG_BYTES,
   CHECK_MODES,
@@ -349,6 +350,10 @@ type WorkflowEvent =
   | "project.stall-outage-cleared"
   | "task.investigator-started"
   | "task.investigator-finished"
+  | "task.repair-state"
+  | "task.repair-action-authorized"
+  | "task.repair-action-finished"
+  | "task.repair-slot-acquired"
   | "task.diagnosis-replan-authorized"
   | "task.diagnosis-replan-retry-scheduled"
   | "task.diagnosis-withdraw-authorized"
@@ -654,6 +659,24 @@ export function recordTaskPacingProposal(
   );
 }
 
+const releasedV2Slot = (taskId: string) => `(
+  SELECT CASE WHEN kind = 'task.stage-changed' THEN rowid END
+  FROM events WHERE subject_kind = 'task' AND subject_id = ${taskId}
+    AND (kind = 'task.repair-slot-acquired' OR (kind = 'task.stage-changed'
+      AND json_extract(data, '$.reason') = 'investigator-release-slot'))
+  ORDER BY rowid DESC LIMIT 1
+)`;
+
+export function v2SlotReleased(db: Connection, taskId: string) {
+  return (
+    db
+      .query<{ position: number | null }>(
+        `SELECT ${releasedV2Slot("?")} AS position`,
+      )
+      .get(taskId)!.position !== null
+  );
+}
+
 const runningV2Tasks = `
   FROM task_stages s
   JOIN tasks t ON t.id = s.task_id
@@ -661,6 +684,7 @@ const runningV2Tasks = `
   JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
   WHERE g.status = 'active' AND s.stage NOT IN (${terminalStageList})
     AND s.base_main_commit IS NOT NULL
+    AND ${releasedV2Slot("s.task_id")} IS NULL
 `;
 
 export function plannerActiveTasks(db: Connection, goalId: string) {
@@ -2138,19 +2162,27 @@ export function v2MergePrecheck(
 
 function firstV2Tasks() {
   return `
-    SELECT s.task_id AS taskId FROM task_stages AS s
+    WITH slots AS MATERIALIZED (
+      SELECT task_id, goal_id, stage, hold_reason, base_main_commit, updated_at,
+        ${releasedV2Slot("task_id")} AS released,
+        (SELECT min(rowid) FROM events WHERE subject_kind = 'task'
+          AND subject_id = task_id AND kind = 'task.stage-changed') AS registered
+      FROM task_stages WHERE stage NOT IN (${terminalStageList})
+    )
+    SELECT s.task_id AS taskId FROM slots AS s
     JOIN tasks AS t ON t.id = s.task_id
     JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.status = 'active' AND t.status = 'registered'
       AND NOT ${v2GoalDiscardAuthorized("g.id")}
-      AND (s.base_main_commit IS NOT NULL OR (
-        SELECT COUNT(*) FROM task_stages AS sibling
-        JOIN tasks AS other ON other.id = sibling.task_id
-        WHERE sibling.goal_id = s.goal_id AND sibling.stage NOT IN (${terminalStageList})
+      AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR (
+        SELECT COUNT(*) FROM slots AS sibling
+        WHERE sibling.goal_id = s.goal_id
           AND sibling.hold_reason IS NOT 'executor-question'
           AND sibling.task_id <> s.task_id
-          AND (sibling.base_main_commit IS NOT NULL OR other.rowid < t.rowid)
+          AND ((sibling.base_main_commit IS NOT NULL AND sibling.released IS NULL)
+            OR coalesce(sibling.released, sibling.registered) <
+               coalesce(s.released, s.registered))
       ) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
@@ -2166,7 +2198,8 @@ export function startableV2TaskIds(
 ) {
   return db
     .query<{ taskId: string }>(
-      `${firstV2Tasks()} AND ${runnableV2Stage} ORDER BY t.rowid`,
+      `${firstV2Tasks()} AND ${runnableV2Stage}
+        ORDER BY coalesce(s.released, s.registered), t.rowid`,
     )
     .all(maxActiveTasksPerGoal);
 }
@@ -2192,7 +2225,7 @@ export function retryableV2PlanIds(
     .query<{ taskId: string }>(
       `${firstV2Tasks()}
     AND s.stage = 'plan' AND s.hold_reason = 'base-unavailable' AND s.updated_at <= ?
-    ORDER BY t.rowid`,
+    ORDER BY coalesce(s.released, s.registered), t.rowid`,
     )
     .all(maxActiveTasksPerGoal, before);
 }
@@ -2488,6 +2521,14 @@ export function transitionV2Task(
     );
   if (changes !== 1)
     throw new Error("Stage revision changed during transaction");
+  settleRepairOnTransition(
+    db,
+    audit,
+    current,
+    task,
+    reason,
+    change.stop ?? change.recoveryWait?.stop,
+  );
   if (goalWorkflow(db, task.goalId) === "v2") {
     const status =
       stage === "done"

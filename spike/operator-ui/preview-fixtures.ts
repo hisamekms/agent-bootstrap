@@ -2607,6 +2607,8 @@ export function createPreviewMethods(
         truncated: false,
       },
       repairCount: 1,
+      repairs: [],
+      repairBanner: null,
     };
   }
 

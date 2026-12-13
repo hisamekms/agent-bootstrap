@@ -1380,6 +1380,73 @@ test("v2 Concierge start audit failure leaves a committed reset fresh", () => {
   assert.deepEqual(events, []);
 });
 
+test("v2 Concierge repair resumes a stopped session and waits for audited readiness", async () => {
+  using f = orchestratorFixture("concierge-repair-");
+  const terminal = createConciergeTerminalHub({ managed: true, onDemand() {} });
+  const stop = new AbortController();
+  const sessions: ConciergeSessionOptions[] = [];
+  const firstExit = Promise.withResolvers<ConciergeSessionResult>();
+  const controller = createOnDemandConcierge({
+    terminal,
+    store: f.store,
+    signal: stop.signal,
+    idleMs: minute,
+    async launch(session) {
+      sessions.push(session);
+      if (sessions.length === 1) {
+        session.onTerminalReady();
+        return firstExit.promise;
+      }
+      const exit = Promise.withResolvers<ConciergeSessionResult>();
+      session.signal.addEventListener(
+        "abort",
+        () => {
+          exit.resolve({ outcome: "cancelled", exitCode: null });
+        },
+        { once: true },
+      );
+      return exit.promise;
+    },
+  });
+  assert.equal(controller.repair.available(), false);
+  controller.start();
+  await setImmediate();
+  assert.equal(controller.repair.available(), false);
+  firstExit.resolve({ outcome: "failed", exitCode: null });
+  await controller.close();
+  assert.equal(controller.repair.available(), true);
+  let ready: boolean | undefined;
+  const restarted = controller.repair
+    .restart("repair-fixture")
+    .then((result) => {
+      ready = result;
+    });
+  await setImmediate();
+  assert.equal(sessions[1]?.resume, true);
+  assert.equal(ready, undefined);
+  assert.equal(controller.repair.available(), false);
+  assert.equal(await controller.repair.restart("another-repair"), false);
+  try {
+    sessions[1]!.onTerminalReady();
+    await restarted;
+    assert.equal(ready, true);
+    const events = f.store.listEvents({ limit: 5 });
+    assert.equal(events[0]?.kind, "concierge.on-demand-ready");
+    assert.equal(events[1]?.kind, "concierge.on-demand-start");
+    assert.partialDeepStrictEqual(events[0]?.data, {
+      repairExecutionId: "repair-fixture",
+    });
+    assert.deepEqual(events[1]?.data, {
+      origin: "repair",
+      resume: true,
+      repairExecutionId: "repair-fixture",
+    });
+  } finally {
+    stop.abort();
+    await controller.close();
+  }
+});
+
 test("v2 Concierge can reset history while stopped or running and resumes after the fresh session is ready", async () => {
   using f = orchestratorFixture("concierge-new-session-");
   f.store.workflowWrite((_db, audit) =>

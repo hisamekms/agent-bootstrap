@@ -2496,6 +2496,8 @@ function fixtureNow(
       truncated: false,
     },
     repairCount: 0,
+    repairs: [],
+    repairBanner: null,
   };
 }
 

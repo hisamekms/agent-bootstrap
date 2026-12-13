@@ -692,8 +692,8 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
   });
   store.transitionV2Task(held.first.id, 0, {
     stage: "plan",
-    holdReason: "check-command-not-found",
-    reason: "check-command-not-found",
+    holdReason: "stage-retry-limit",
+    reason: "stage-retry-limit",
   });
   store.transitionV2Task(withdrawn.first.id, 0, {
     stage: "withdrawn",
@@ -710,7 +710,7 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
     const byGoal = new Map(actual.map((row) => [row.goalId, row]));
     assert.partialDeepStrictEqual(byGoal.get(held.id), {
       kind: "task-v2-held",
-      code: "check-command-not-found",
+      code: "stage-retry-limit",
       taskId: held.first.id,
       resolved: 0,
       canRetry: 0,
@@ -734,15 +734,15 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
   assert.partialDeepStrictEqual(
     problems.find(({ taskId }) => taskId === held.first.id),
     {
-      code: "check-command-not-found",
-      detail: "ワークフロー v2 の保留 (check-command-not-found)",
+      code: "stage-retry-limit",
+      detail: "ワークフロー v2 の保留 (stage-retry-limit)",
     },
   );
   const taskProblem = problems.find(({ kind }) => kind === "task-v2-held");
   const goalProblem = problems.find(({ kind }) => kind === "goal-v2-held");
   assert.ok(taskProblem && "guidance" in taskProblem);
   assert.ok(goalProblem && "guidance" in goalProblem);
-  assert.match(taskProblem.guidance ?? "", /task\.get.*bun\.lock/);
+  assert.match(taskProblem.guidance ?? "", /再試行を使い切りました.*task\.get/);
   assert.match(
     goalProblem.guidance ?? "",
     /goal\.planner-rejected.*field.*rule.*goal\.editNote/,
