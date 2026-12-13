@@ -209,10 +209,12 @@ function ruleCard(
   return group(
     "li",
     "card stack rule-candidate",
-    textElement("span", candidate.id, "ref"),
-    textElement("h4", name, "title"),
-    textElement("p", description),
-    group("div", "actions", ...buttons),
+    group(
+      "div",
+      "rule-candidate-row",
+      textElement("p", `${name} → ${description}`),
+      group("div", "actions", ...buttons),
+    ),
     feedback,
   );
 }

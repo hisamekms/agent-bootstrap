@@ -433,6 +433,9 @@ function summary(details: TaskDetail): TaskSummary {
     retired,
     supersedes,
     slow,
+    workflowStage,
+    workflowHoldReason,
+    workflowHoldOwner,
   } = details;
   return {
     id,
@@ -441,6 +444,11 @@ function summary(details: TaskDetail): TaskSummary {
     status,
     stage,
     slow,
+    ...(workflowStage && {
+      workflowStage,
+      workflowHoldReason: workflowHoldReason ?? null,
+    }),
+    ...(workflowHoldOwner && { workflowHoldOwner }),
     ...(retired && { retired }),
     ...(supersedes && { supersedes }),
     ...(verification && { verification }),
@@ -1033,6 +1041,20 @@ export function createPreviewMethods(
     owner: "human",
     reason: { kind: "task-held", count: 1 },
   });
+  const repairing = goal("G95", "領収書の出力形式をそろえる", {
+    owner: "ai",
+    reason: { kind: "running", actor: "Planner", taskRef: "G95-1" },
+  });
+  repairing.publish.taskPullRequests = true;
+  const repairingTask = task(
+    repairing,
+    1,
+    "出力形式の計画を立て直す",
+    "running",
+  );
+  repairingTask.workflowStage = "plan";
+  repairingTask.workflowHoldReason = "investigator-replan";
+  repairingTask.workflowHoldOwner = "ai";
   const goals = [
     main,
     active,
@@ -1062,6 +1084,7 @@ export function createPreviewMethods(
     v2Goal,
     ...plannerExamples.map(({ parent }) => parent),
     executorExample,
+    ...(showScreenExamples ? [repairing] : []),
     publishGoal(
       "G10",
       "レシートを月ごとにまとめる",
@@ -1264,6 +1287,21 @@ export function createPreviewMethods(
     reason: { kind: "approvals", count: 2 },
   });
   goals.push(hostCheckGoal, reviewStopped);
+  if (showScreenExamples) {
+    idleWithTask.turn = {
+      owner: "idle",
+      reason: { kind: "waiting-for-goals", goalRefs: [hostCheckGoal.ref] },
+    };
+    idleWithTask.dependencies = [
+      {
+        id: hostCheckGoal.id,
+        ref: hostCheckGoal.ref,
+        title: hostCheckGoal.title,
+        status: "active",
+        released: false,
+      },
+    ];
+  }
   disarmFailed.status = "cancelled";
   updatePrActions(disarmFailed);
   main.baseUpdatePreview = { from: baseCommit, to: nextBase };
@@ -1483,6 +1521,7 @@ export function createPreviewMethods(
     earlierFailure,
     task(exportable, 3, "印刷幅の指定を見直す", "cancelled"),
     task(idleWithTask, 1, "書き出しファイルを確認する", "awaiting-host-check"),
+    ...(showScreenExamples ? [repairingTask] : []),
     task(cancelledWithTask, 1, "旧形式の出力を検証する", "failed"),
   ];
   const hostCheckName = "runtime";
@@ -2011,13 +2050,19 @@ export function createPreviewMethods(
   let ruleCandidates: Methods["decision.humanHistory"]["result"]["candidates"] =
     [
       {
-        id: "a".repeat(64),
+        id: contentDigest({
+          type: "scope-add",
+          answer: { kind: "N", destination: "分ける" },
+        }),
         type: "scope-add",
         answer: { kind: "N", destination: "分ける" },
         count: 3,
       },
       {
-        id: "b".repeat(64),
+        id: contentDigest({
+          type: "spec-choice",
+          answer: { kind: "choice", label: "A" },
+        }),
         type: "spec-choice",
         answer: { kind: "choice", label: "A" },
         count: 3,
@@ -2025,7 +2070,10 @@ export function createPreviewMethods(
     ];
   let adoptedRules: Methods["decision.adoptedRules"]["result"] = [
     {
-      id: "c".repeat(64),
+      id: contentDigest({
+        type: "executor-pick",
+        answer: { kind: "choice", label: "B" },
+      }),
       type: "executor-pick",
       answer: { kind: "choice", label: "B" },
       count: 3,
@@ -2776,6 +2824,22 @@ export function createPreviewMethods(
           },
         ];
       }),
+      ...(showScreenExamples
+        ? [
+            {
+              kind: "task-v2-held",
+              code: "investigator-replan",
+              goalId: repairing.id,
+              goalRef: repairing.ref,
+              taskId: repairingTask.id,
+              taskRef: repairingTask.ref,
+              ref: repairingTask.ref,
+              title: repairingTask.title,
+              detail: "修理役の判断を受けて計画を立て直しています。",
+              at: failureTime,
+            } satisfies Problem,
+          ]
+        : []),
       ...plannerExamples.map(({ problem }) => problem),
       {
         kind: executorQuestionRow.kind,
