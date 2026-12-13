@@ -58,9 +58,11 @@ import { loadClaudeConfig } from "./claude-config.ts";
 import {
   checkWorkplaceText,
   configuredCredentialScanner,
+  createCredentialScanner,
   recordedCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
+import type { RepairDraftQuery } from "./repair-store.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readFileSync } from "node:fs";
@@ -72,7 +74,7 @@ import {
   parseProfileLock,
 } from "../profile-lock.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
-import { userStateDirectory } from "../config/layers.ts";
+import { privatePath, userStateDirectory } from "../config/layers.ts";
 import { secretTestFacts } from "./secret-test-record.ts";
 import {
   operatorProposal,
@@ -193,7 +195,8 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   policy goal <goalId> <task-registration|integration> <inherit|human|agent> [--binds-scope-growth <true|false>]
   policy scope-growth <show|on|off> [--goal <goalId>]
   policy task <taskId> <rule|human|agent>
-  events [--subject <id>] [--limit <1-1000>]`;
+  events [--subject <id>] [--limit <1-1000>]
+  repair-drafts [--since <event-id|UTC-ISO-8601>] [--limit <1-1000>]`;
 
 type Command =
   | { kind: "status" | "policy-show" | "reconcile" | "watch" }
@@ -259,7 +262,26 @@ type Command =
       goalId?: string;
     }
   | { kind: "policy-task"; id: string; value: TaskPolicy }
-  | { kind: "events"; subjectId?: string; limit: number };
+  | { kind: "events"; subjectId?: string; limit: number }
+  | ({ kind: "repair-drafts" } & RepairDraftQuery);
+
+function parseRepairDraftSince(
+  value: string | undefined,
+): NonNullable<RepairDraftQuery["since"]> {
+  const input = identifier(value);
+  if (!/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(input)) return { id: input };
+  const timestamp =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|\+00:00)$/.exec(
+      input,
+    );
+  if (!timestamp) throw new ContractError();
+  const [, day] = timestamp;
+  const date = new Date(input);
+  if (!Number.isFinite(date.getTime())) throw new ContractError();
+  const at = date.toISOString();
+  if (at.slice(0, 10) !== day) throw new ContractError();
+  return { at };
+}
 
 function parseCommand([kind, ...args]: readonly string[]): Command {
   switch (kind) {
@@ -515,14 +537,26 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
           ...parseScopeGrowthBindingFlag(args.slice(3)),
         };
       break;
-    case "events": {
+    case "events":
+    case "repair-drafts": {
       let subjectId: string | undefined;
+      let since: RepairDraftQuery["since"];
       let limit: number | undefined;
       for (let i = 0; i < args.length; i += 2) {
         const option = args[i];
         const value = args[i + 1];
-        if (option === "--subject" && subjectId === undefined) {
+        if (
+          kind === "events" &&
+          option === "--subject" &&
+          subjectId === undefined
+        ) {
           subjectId = identifier(value);
+        } else if (
+          kind === "repair-drafts" &&
+          option === "--since" &&
+          since === undefined
+        ) {
+          since = parseRepairDraftSince(value);
         } else if (
           option === "--limit" &&
           limit === undefined &&
@@ -534,7 +568,9 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
           throw new ContractError();
         }
       }
-      return { kind, limit: limit ?? 50, ...(subjectId && { subjectId }) };
+      return kind === "events"
+        ? { kind, limit: limit ?? 50, ...(subjectId && { subjectId }) }
+        : { kind, limit: limit ?? 50, ...(since && { since }) };
     }
   }
   throw new ContractError();
@@ -574,7 +610,7 @@ function refuse(io: CliIo, message: string): 1 {
 async function execute(
   io: CliIo,
   store: OrchestratorStore,
-  command: Exclude<Command, AnalysisCommand>,
+  command: Exclude<Command, AnalysisCommand | { kind: "repair-drafts" }>,
   directory: string | undefined,
   repoRoot: string,
   scan?: CredentialScanner,
@@ -1575,7 +1611,7 @@ export async function runCli(
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
     }
-    if (db === undefined)
+    if (db === undefined && command.kind !== "repair-drafts")
       await prepareTargetDirectory(bootstrapRoot, directory, env);
     const layers = loadConfig(env, target?.configDirectory, undefined, {
       allowProfileConflict:
@@ -1583,6 +1619,21 @@ export async function runCli(
         command.kind === "verification-clear",
     });
     const { config, sources } = layers;
+    if (command.kind === "repair-drafts") {
+      if (db === undefined) privatePath(directory!, userStateDirectory(env));
+      const drafts = OrchestratorStore.readRepairDrafts(
+        resolve(db ?? join(directory!, "state.db")),
+        command,
+      );
+      const scan = createCredentialScanner(
+        loadClaudeConfig(env, target?.configDirectory, undefined, layers),
+        undefined,
+        () => {},
+      );
+      await scan(JSON.stringify(drafts));
+      writeJson(io, drafts, false);
+      return 0;
+    }
     const store: OrchestratorStore = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {
@@ -1697,6 +1748,12 @@ export async function runCli(
       store.close();
     }
   } catch (error) {
+    if (
+      command.kind === "repair-drafts" &&
+      error instanceof OrchestratorStoreError &&
+      error.code === "not-found"
+    )
+      return refuse(io, "Audit event specified by --since was not found.");
     if (error instanceof GoalTextTooLargeError)
       return refuse(
         io,

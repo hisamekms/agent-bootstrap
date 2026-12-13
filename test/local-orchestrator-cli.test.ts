@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import {
   configRoot,
   projectConfigDirectory,
+  userConfigPath,
   writePrivateConfig,
 } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
@@ -14,6 +15,10 @@ import {
   canonicalJson,
   contentDigest,
 } from "../src/local-orchestrator/model.ts";
+import {
+  prepareTargetDirectory,
+  resolveTarget,
+} from "../src/local-orchestrator/target.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
@@ -62,17 +67,23 @@ async function cli(
     isTTY = false,
     answer,
     target,
+    useTargetDb = false,
   }: {
     isTTY?: boolean;
     answer?: (question: string, stdout: string) => string | undefined;
     target?: string;
+    useTargetDb?: boolean;
   } = {},
 ) {
   let stdout = "";
   let stderr = "";
   const questions: string[] = [];
   const code = await runCli(
-    ["--db", filename, ...(target ? ["--target", target] : []), ...args],
+    [
+      ...(useTargetDb ? [] : ["--db", filename]),
+      ...(target ? ["--target", target] : []),
+      ...args,
+    ],
     {
       stdin: process.stdin,
       stdout: { write: (text) => (stdout += text) },
@@ -940,6 +951,213 @@ test("events filters by subject and limits the newest results", async () => {
   const invalid = await cli(state, ["events", "--limit", "1001"]);
   assert.equal(invalid.code, 2);
   assert.match(invalid.stderr, /^Usage:/);
+});
+
+test("repair-drafts reads failed drafts in audit order without changing state", async () => {
+  using state = orchestratorFixture("lo-cli-repair-drafts-");
+  const { store, root, filename } = state;
+  const proposal = store.proposeGoal(goal, origin);
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const task = store.proposeTask(
+    {
+      title: "Task",
+      description: "",
+      acceptance: ["Pass"],
+      goalId,
+      actor: "Executor",
+      profile: "base",
+      paths: goal.scope.paths,
+      budgets: goal.scope.budgets,
+      dependsOn: [],
+    },
+    { kind: "host" },
+  );
+  const taskId =
+    task.status === "registered"
+      ? task.taskId
+      : store.decide(task.id, {
+          digest: task.digest,
+          decision: "approve",
+          answerer: { kind: "human" },
+        }).taskId;
+  assert.ok(taskId);
+  const draft = {
+    title: "修理\x1b[31m",
+    objective: "調査\u009b",
+    acceptance: ["確認\r\u202e"],
+    trustBoundary: "touches",
+    suggestedIntegration: "pr-only",
+  };
+  const firstAt = "2026-12-13T01:00:00.123Z";
+  const lastAt = "2026-12-13T01:00:00.124Z";
+  const repair = "task.repair-state";
+  const failed = { status: "failed", reason: "ab-code" };
+  const withDraft = { ...failed, draft };
+  const db = new Database(filename);
+  try {
+    const insert = db.query(
+      "INSERT INTO events (id, at, kind, subject_kind, subject_id, data) VALUES (?, ?, ?, 'task', ?, ?)",
+    );
+    for (const [id, at, kind, data] of [
+      ["first-draft", firstAt, repair, withDraft],
+      ["no-draft", firstAt, repair, failed],
+      ["other-event", firstAt, "task.other", withDraft],
+      ["second-draft", firstAt, repair, withDraft],
+      ["third-draft", lastAt, repair, withDraft],
+      ["fixed", lastAt, repair, { ...withDraft, status: "fixed" }],
+    ] as const)
+      insert.run(id, at, kind, taskId, JSON.stringify(data));
+  } finally {
+    db.close();
+  }
+  const before = store.listEvents({ limit: 1000 });
+  const files = readdirSync(root).sort();
+  const database = readFileSync(filename);
+  const wal = readFileSync(filename + "-wal");
+  const read = async (...args: string[]) => {
+    const result = await cli(state, ["repair-drafts", ...args]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(result.questions, []);
+    for (const control of ["\x1b", "\x9b", "\r", "\u202e"])
+      assert.equal(result.stdout.includes(control), false);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(await read(), [
+    {
+      id: "first-draft",
+      at: firstAt,
+      goalId,
+      taskId,
+      draft,
+      reason: failed.reason,
+    },
+    {
+      id: "second-draft",
+      at: firstAt,
+      goalId,
+      taskId,
+      draft,
+      reason: failed.reason,
+    },
+    {
+      id: "third-draft",
+      at: lastAt,
+      goalId,
+      taskId,
+      draft,
+      reason: failed.reason,
+    },
+  ]);
+  for (const since of ["first-draft", "other-event"]) {
+    const rows = await read("--since", since, "--limit", "1");
+    assert.deepEqual(
+      rows.map(({ id }: { id: string }) => id),
+      ["second-draft"],
+    );
+  }
+  const rows = await read("--since", "2026-12-13T01:00:00.1239+00:00");
+  assert.deepEqual(
+    rows.map(({ id }: { id: string }) => id),
+    ["third-draft"],
+  );
+  assert.deepEqual(await read("--since", lastAt), []);
+  assert.deepEqual(await read("--since", "third-draft"), []);
+  assert.deepEqual(store.listEvents({ limit: 1000 }), before);
+  assert.deepEqual(readdirSync(root).sort(), files);
+  assert.deepEqual(readFileSync(filename), database);
+  assert.deepEqual(readFileSync(filename + "-wal"), wal);
+
+  const env = configEnv(root);
+  const privateText = "fixture-private-repair-text";
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    version: 1,
+    claude: { leakPatterns: [privateText] },
+  });
+  store.workflowWrite((_db, audit) => {
+    audit.append(repair, "task", taskId, {
+      ...failed,
+      draft: { ...draft, title: privateText },
+    });
+  });
+  const beforeRefusal = readdirSync(root, { recursive: true }).sort();
+  const refused = await cli(state, ["repair-drafts", "--since", "third-draft"]);
+  assert.equal(refused.code, 1);
+  assert.equal(refused.stdout, "");
+  assert.equal(refused.stderr, "credential-leak\n");
+  assert.deepEqual(
+    readdirSync(root, { recursive: true }).sort(),
+    beforeRefusal,
+  );
+});
+
+test("repair-drafts rejects invalid options and does not initialize missing state", async () => {
+  using state = orchestratorFixture("lo-cli-repair-drafts-");
+  const checkpointFiles = readdirSync(state.root).sort();
+  const empty = await cli(state, ["repair-drafts"]);
+  assert.equal(empty.code, 0, empty.stderr);
+  assert.deepEqual(JSON.parse(empty.stdout), []);
+  assert.deepEqual(readdirSync(state.root).sort(), checkpointFiles);
+  for (const args of [
+    ["extra"],
+    ["--subject", "task-id"],
+    ["--limit", "0"],
+    ["--limit", "1001"],
+    ["--limit", "1.5"],
+    ["--limit", "1", "--limit", "2"],
+    ["--since"],
+    ["--since", "id", "--since", "other-id"],
+    ["--since", "2026-02-30T01:00:00Z"],
+    ["--since", "2026-12-13T01:00:00+09:00"],
+  ]) {
+    const result = await cli(state, ["repair-drafts", ...args]);
+    assert.equal(result.code, 2, args.join(" "));
+    assert.match(result.stderr, /^Usage:/);
+  }
+  const unknown = await cli(state, [
+    "repair-drafts",
+    "--since",
+    "unknown-event",
+  ]);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /Audit event .* not found/);
+  const target = cliTarget(state.root);
+  const files = readdirSync(state.root, { recursive: true }).sort();
+  const missing = await cli(state, ["repair-drafts"], {
+    target,
+    useTargetDb: true,
+  });
+  assert.equal(missing.code, 1);
+  assert.deepEqual(readdirSync(state.root, { recursive: true }).sort(), files);
+});
+
+test("repair-drafts refuses a target state directory with loose permissions", async () => {
+  using state = orchestratorFixture("lo-cli-repair-drafts-");
+  const target = cliTarget(state.root);
+  const env = configEnv(state.root);
+  const { directory } = await resolveTarget(target, state.root, env);
+  await prepareTargetDirectory(state.root, directory, env);
+  const database = readFileSync(state.filename);
+  const filename = join(directory, "state.db");
+  writeFileSync(filename, database, { mode: 0o600 });
+
+  const args = ["repair-drafts"];
+  const options = { target, useTargetDb: true };
+  chmodSync(directory, 0o770);
+  const refused = await cli(state, args, options);
+  assert.equal(refused.code, 1);
+  assert.equal(refused.stdout, "");
+  assert.match(refused.stderr, /Use safe directories without links/);
+
+  chmodSync(directory, 0o700);
+  const allowed = await cli(state, args, options);
+  assert.equal(allowed.code, 0, allowed.stderr);
+  assert.deepEqual(JSON.parse(allowed.stdout), []);
+  assert.deepEqual(readdirSync(directory), ["state.db"]);
+  assert.deepEqual(readFileSync(filename), database);
 });
 
 test("reconcile requires typed confirmation, audits recovery and releases exclusive start", async () => {

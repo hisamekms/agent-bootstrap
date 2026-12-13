@@ -24,7 +24,11 @@ import {
   currentV2Diagnosis,
   v2InvestigatorRun,
 } from "./investigator-store.ts";
-import { repairOwnsHold } from "./repair-store.ts";
+import {
+  listRepairDrafts,
+  repairOwnsHold,
+  type RepairDraftQuery,
+} from "./repair-store.ts";
 import { DIAGNOSIS_REPLAN_LIMIT, type Diagnosis } from "./investigator.ts";
 import { plannerWorkSessionId, WorkSessionStore } from "../work-session.ts";
 import {
@@ -370,6 +374,7 @@ import {
 } from "./path-violations.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import {
   targetToolchainProfile,
@@ -18093,6 +18098,51 @@ ${result.tail}`,
         });
       return true;
     });
+  }
+
+  static readRepairDrafts(filename: string, options: RepairDraftQuery) {
+    const file = lstatSync(filename, { bigint: true });
+    if (!file.isFile() || (file.mode & 0o077n) !== 0n)
+      throw new OrchestratorStoreError("open-failed");
+    const walPath = `${filename}-wal`;
+    const wal = lstatSync(walPath, { throwIfNoEntry: false });
+    // A clean WAL-mode database can have no sidecars. Immutable mode can
+    // read that checkpoint without asking SQLite to create any sidecars.
+    const checkpoint = !wal || wal.size === 0;
+    if (!checkpoint && !lstatSync(`${filename}-shm`, { throwIfNoEntry: false }))
+      throw new OrchestratorStoreError("open-failed");
+    const path = checkpoint
+      ? `${pathToFileURL(filename)}?immutable=1`
+      : filename;
+    const db = new Database(path, { readonly: true, strict: true });
+    try {
+      db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
+      if (
+        db.query<{ application_id: number }>("PRAGMA application_id").get()
+          ?.application_id !== applicationId
+      )
+        throw new OrchestratorStoreError("open-failed");
+      const drafts = listRepairDrafts(db, options);
+      if (checkpoint) {
+        // Immutable mode takes no locks. Discard the result if a concurrent
+        // writer committed to the WAL or checkpointed during the read.
+        const currentWal = lstatSync(walPath, { throwIfNoEntry: false });
+        const current = lstatSync(filename, { bigint: true });
+        if (
+          (currentWal && currentWal.size !== 0) ||
+          current.dev !== file.dev ||
+          current.ino !== file.ino ||
+          current.size !== file.size ||
+          current.mtimeNs !== file.mtimeNs ||
+          current.ctimeNs !== file.ctimeNs
+        )
+          throw new OrchestratorStoreError("read-failed");
+      }
+      if (!drafts) throw new OrchestratorStoreError("not-found");
+      return drafts;
+    } finally {
+      db.close();
+    }
   }
 
   listEvents(options: { subjectId?: string; limit: number }) {
