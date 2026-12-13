@@ -124,6 +124,10 @@ export function humanRepairPrerequisite(code: string) {
   if (["usage-limit", "rate-limited"].includes(code)) return "usage-limit";
 }
 
+type StoredRepairDraft = RepairDraft & {
+  suggestedIntegration: "pr-only" | "auto-merge";
+};
+
 type RepairState =
   | { status: "investigating" }
   | { status: "repairing"; action: RepairAction }
@@ -132,7 +136,7 @@ type RepairState =
       status: "failed";
       reason: string;
       action?: RepairAction;
-      draft?: RepairDraft & { suggestedIntegration: "pr-only" | "auto-merge" };
+      draft?: StoredRepairDraft;
     };
 
 type RepairRecord = RepairState & {
@@ -144,6 +148,52 @@ type RepairRecord = RepairState & {
 export interface RepairDraftQuery {
   since?: { id: string } | { at: string };
   limit: number;
+}
+
+function parseRepairDraft(
+  data: string,
+): { draft: StoredRepairDraft; reason: string } | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(data);
+  } catch {
+    return;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return;
+  const { status, draft, reason } = value as Record<string, unknown>;
+  if (
+    status !== "failed" ||
+    draft === null ||
+    typeof draft !== "object" ||
+    Array.isArray(draft)
+  )
+    return;
+  const { title, objective, acceptance, trustBoundary, suggestedIntegration } =
+    draft as Record<string, unknown>;
+  if (
+    typeof title !== "string" ||
+    typeof objective !== "string" ||
+    !Array.isArray(acceptance) ||
+    !acceptance.every((entry): entry is string => typeof entry === "string") ||
+    (trustBoundary !== "touches" &&
+      trustBoundary !== "clear" &&
+      trustBoundary !== "uncertain") ||
+    (suggestedIntegration !== "auto-merge" &&
+      suggestedIntegration !== "pr-only") ||
+    typeof reason !== "string"
+  )
+    return;
+  return {
+    draft: {
+      title,
+      objective,
+      acceptance,
+      trustBoundary,
+      suggestedIntegration,
+    },
+    reason,
+  };
 }
 
 export function listRepairDrafts(
@@ -160,6 +210,8 @@ export function listRepairDrafts(
       : undefined;
   if (cursor === null) return;
   const at = since && "at" in since ? since.at : null;
+  // Keep malformed repair events in cursor order without feeding their data
+  // to SQLite's JSON extractors.
   return db
     .query<{
       id: string;
@@ -173,34 +225,18 @@ export function listRepairDrafts(
       WHERE e.rowid > ?
         AND (? IS NULL OR e.at > ?)
         AND e.subject_kind = 'task' AND e.kind = 'task.repair-state'
-        AND json_extract(e.data, '$.status') = 'failed'
-        AND json_type(e.data, '$.draft') = 'object'
+        AND CASE WHEN json_valid(e.data) THEN
+          json_extract(e.data, '$.status') = 'failed'
+          AND json_type(e.data, '$.draft') IS NOT NULL
+        ELSE 1 END
       ORDER BY e.rowid LIMIT ?`,
     )
     .all(cursor?.position ?? 0, at, at, limit)
     .map(({ data, ...event }) => {
-      const { draft, reason } = JSON.parse(data) as Extract<
-        RepairState,
-        { status: "failed" }
-      >;
-      const {
-        title,
-        objective,
-        acceptance,
-        trustBoundary,
-        suggestedIntegration,
-      } = draft!;
-      return {
-        ...event,
-        draft: {
-          title,
-          objective,
-          acceptance,
-          trustBoundary,
-          suggestedIntegration,
-        },
-        reason,
-      };
+      const body = parseRepairDraft(data);
+      return body
+        ? { ...event, ...body }
+        : { ...event, withheld: "invalid-draft" as const };
     });
 }
 

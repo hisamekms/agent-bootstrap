@@ -1612,27 +1612,44 @@ export async function runCli(
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
     }
-    if (db === undefined && command.kind !== "repair-drafts")
-      await prepareTargetDirectory(bootstrapRoot, directory, env);
-    const layers = loadConfig(env, target?.configDirectory, undefined, {
-      allowProfileConflict:
-        command.kind === "verification-set" ||
-        command.kind === "verification-clear",
-    });
-    const { config, sources } = layers;
     if (command.kind === "repair-drafts") {
       if (db === undefined) privatePath(directory!, userStateDirectory(env));
       const drafts = OrchestratorStore.readRepairDrafts(
         resolve(db ?? join(directory!, "state.db")),
         command,
       );
-      const scan = createCredentialScanner(
-        loadClaudeConfig(env, target?.configDirectory, undefined, layers),
-        undefined,
-        () => {},
-      );
+      let scan: CredentialScanner;
+      try {
+        scan = createCredentialScanner(
+          loadClaudeConfig(env, target?.configDirectory),
+          undefined,
+          () => {},
+        );
+      } catch {
+        return refuse(io, "scan-incomplete");
+      }
       const screened = [];
-      for (const { draft, reason, ...event } of drafts) {
+      for (const row of drafts) {
+        const { id, at, goalId, taskId } = row;
+        const incomplete = `scan-incomplete: ${escapeTerminalControls(id)}`;
+        try {
+          await scan(id, at, goalId, taskId);
+        } catch (error) {
+          if (credentialHoldReason(error) === "credential-leak")
+            return refuse(io, "credential-leak");
+          // Report the cursor only if it can itself be screened.
+          try {
+            await scan(id);
+          } catch (idError) {
+            return refuse(io, credentialHoldReason(idError));
+          }
+          return refuse(io, incomplete);
+        }
+        if ("withheld" in row) {
+          screened.push({ id, withheld: row.withheld });
+          continue;
+        }
+        const { draft, reason } = row;
         try {
           // Screen the raw fields and retain checks that depend on their
           // serialized representation.
@@ -1640,18 +1657,35 @@ export async function runCli(
             draft.title,
             draft.objective,
             ...draft.acceptance,
+            draft.trustBoundary,
+            draft.suggestedIntegration,
             reason,
             JSON.stringify({ draft, reason }),
           );
-          screened.push({ ...event, draft, reason });
+          screened.push(row);
         } catch (error) {
-          if (credentialHoldReason(error) !== "credential-leak") throw error;
-          screened.push({ ...event, withheld: "credential-leak" });
+          if (credentialHoldReason(error) !== "credential-leak")
+            return refuse(io, incomplete);
+          screened.push({
+            id,
+            at,
+            goalId,
+            taskId,
+            withheld: "credential-leak",
+          });
         }
       }
       writeJson(io, screened, false);
       return 0;
     }
+    if (db === undefined)
+      await prepareTargetDirectory(bootstrapRoot, directory, env);
+    const layers = loadConfig(env, target?.configDirectory, undefined, {
+      allowProfileConflict:
+        command.kind === "verification-set" ||
+        command.kind === "verification-clear",
+    });
+    const { config, sources } = layers;
     const store: OrchestratorStore = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {

@@ -195,7 +195,14 @@ in a host-controlled directory outside those workspaces and snapshots.
   イベント ID で重複を判定する。下書きの本文は信頼できないデータとして扱い、
   1 件ずつ資格情報を検査する。一致した件は `id`、`at`、`goalId`、`taskId`、
   `"withheld": "credential-leak"` だけを返す。この `id` も `--since` に渡せる。
-  検査に失敗した場合は出力全体を拒む。制御文字は JSON 出力でエスケープする。
+  壊れた行は `id` と `"withheld": "invalid-draft"` だけを返す。
+  `id`、`at`、`goalId`、`taskId` も検査し、一致すれば標準エラーに
+  `credential-leak` を出して出力全体を拒む。検査を完了できなかったときは
+  終了コード 1 で標準出力を空にし、標準エラーに `scan-incomplete: <イベント ID>`
+  を出す。設定の読み込みに失敗した場合や ID 自体の検査が完了しなかった場合は
+  `scan-incomplete` だけを出す。原因が残っている間は同じ `--since` では進めない。
+  問題の下書きを飛ばすと人が判断した場合は、標準エラーの ID を `--since` に渡す。
+  制御文字は JSON 出力でエスケープする。
   データベースは読み取り専用で開き、監査や状態を更新せず、検査の証拠ファイルも
   作らない。WAL が残っている場合、SQLite が空の `-wal`・`-shm` を
   作り直すことがある。Task の登録は窓口を経由する。
