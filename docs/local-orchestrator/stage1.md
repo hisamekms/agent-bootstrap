@@ -188,20 +188,24 @@ in a host-controlled directory outside those workspaces and snapshots.
   first. The limit defaults to 50 and accepts values from 1 to 1,000.
 - `repair-drafts [--since <イベント ID または UTC の ISO 8601 時刻>] [--limit <n>]`
   は `events` と同じ対象の監査を読み、下書き付きの失敗イベントを記録順に
-  JSON 配列で返す。各要素は `id`、`at`、`goalId`、`taskId`、`draft`、
+  JSON 配列で返す。検査を通った下書きは `id`、`at`、`goalId`、`taskId`、`draft`、
   `reason` を含む。`--since` の位置または時刻より後の下書きを最大
   `n` 件返す（1〜1,000、既定 50）。続きは最後に受け取った `id` を
   `--since` に渡す。同じ Task の下書きもイベントごとに返すため、窓口側では
   イベント ID で重複を判定する。下書きの本文は信頼できないデータとして扱い、
-  1 件ずつ資格情報を検査する。一致した件は `id`、`at`、`goalId`、`taskId`、
-  `"withheld": "credential-leak"` だけを返す。この `id` も `--since` に渡せる。
-  壊れた行は `id` と `"withheld": "invalid-draft"` だけを返す。
-  `id`、`at`、`goalId`、`taskId` も検査し、一致すれば標準エラーに
-  `credential-leak` を出して出力全体を拒む。検査を完了できなかったときは
-  終了コード 1 で標準出力を空にし、標準エラーに `scan-incomplete: <イベント ID>`
-  を出す。設定の読み込みに失敗した場合や ID 自体の検査が完了しなかった場合は
-  `scan-incomplete` だけを出す。原因が残っている間は同じ `--since` では進めない。
-  問題の下書きを飛ばすと人が判断した場合は、標準エラーの ID を `--since` に渡す。
+  1 件ずつ資格情報を検査する。先に `id`、`at`、`goalId`、`taskId` を検査し、
+  一致した行は `{"withheld": "credential-leak"}`、検査が完了しなかった行は
+  `{"withheld": "scan-incomplete"}` として、元の行の値をすべて伏せる。
+  これらの項目が検査を通り、本文で一致した場合や本文の検査が完了しなかった場合は、
+  検査済みの 4 項目とそれぞれの `withheld` だけを返す。この `id` も `--since` に渡せる。
+  壊れた下書きは、項目の検査が通れば `id` と `"withheld": "invalid-draft"` だけを返す。
+  伏せた行も `--limit` の件数に含め、同じページの後続の行も返す。
+  `id` のない印がページ末尾に残る場合は、同じ `--since` で `--limit` を増やして
+  後続の `id` を取得できる。人が問題の行を飛ばすと判断した場合は、信頼できる監査記録で
+  時刻を確認し、`--since 2026-12-13T01:00:00.123Z` のように UTC 時刻を指定する。
+  時刻を指定すると、同じ時刻の下書きも含めてその時刻以前の行を飛ばす。
+  資格情報の検査に使う設定を読み込めなかった場合は、終了コード 1 で標準出力を空にし、
+  標準エラーに `scan-incomplete` を出す。
   制御文字は JSON 出力でエスケープする。
   データベースは読み取り専用で開き、監査や状態を更新せず、検査の証拠ファイルも
   作らない。WAL が残っている場合、SQLite が空の `-wal`・`-shm` を
