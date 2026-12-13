@@ -33,22 +33,38 @@ const initialGoal = {
 } satisfies Parameters<typeof goalWorkState>[0];
 
 test("work states share labels, icons and a single sort order", () => {
-  const states: WorkState[] = ["waiting", "ai", "done", "failed", "yours"];
+  const states: WorkState[] = [
+    "waiting",
+    "ai",
+    "done",
+    "failed",
+    "yours",
+    "cancelled",
+  ];
   states.sort(compareWorkStates);
-  assert.deepEqual(states, ["failed", "yours", "ai", "waiting", "done"]);
+  assert.deepEqual(states, [
+    "yours",
+    "failed",
+    "ai",
+    "waiting",
+    "done",
+    "cancelled",
+  ]);
   assert.deepEqual(states.map(workStateLabel), [
-    "失敗",
     "あなたの番",
-    "AI が作業中",
-    "待ち",
+    "停止中",
+    "実行中",
+    "順番待ち",
     "完了",
+    "取り消し",
   ]);
   assert.deepEqual(states.map(workStateIcon), [
-    "failed",
     "person",
+    "failed",
     "sparkle",
-    "hourglass",
+    null,
     "check",
+    null,
   ]);
 });
 
@@ -129,7 +145,7 @@ test("every Goal next action maps to a work state before the turn fallback", () 
       status: "cancelled",
       nextAction: actions.failed[0],
     }),
-    "done",
+    "cancelled",
   );
   // A done Goal whose publish failed still needs the operator.
   assert.equal(
@@ -148,7 +164,10 @@ test("every Goal turn reason maps an active Goal without a next action", () => {
   type Reason = Turn["reason"];
   const turns = {
     discarding: [{ owner: "ai", reason: { kind: "discarding" } }, "waiting"],
-    cancelled: [{ owner: "stopped", reason: { kind: "cancelled" } }, "done"],
+    cancelled: [
+      { owner: "stopped", reason: { kind: "cancelled" } },
+      "cancelled",
+    ],
     approvals: [
       { owner: "human", reason: { kind: "approvals", count: 1 } },
       "yours",
@@ -295,7 +314,7 @@ test("Task stages distinguish runs, host blocks, and human decisions", () => {
     "awaiting-host-check": ["awaiting-host-check", "waiting"],
     "awaiting-integration": ["awaiting-integration", "waiting"],
     failed: ["failed", "failed"],
-    cancelled: ["cancelled", "done"],
+    cancelled: ["cancelled", "cancelled"],
     done: ["succeeded", "done"],
   } satisfies Record<TaskSummary["stage"], [TaskSummary["status"], WorkState]>;
   for (const stage of Object.keys(stages) as (keyof typeof stages)[]) {
@@ -312,6 +331,30 @@ test("Task stages distinguish runs, host blocks, and human decisions", () => {
       { ...taskFacts, running: true },
     ),
     "yours",
+  );
+  for (const [hold, expected] of [
+    ["stalled", "failed"],
+    ["repair-failed", "failed"],
+    ["investigator-replan", "ai"],
+  ] as const)
+    assert.equal(
+      taskWorkState(
+        { stage: "running", status: "running", workflowHoldReason: hold },
+        taskFacts,
+      ),
+      expected,
+    );
+  assert.equal(
+    taskWorkState(
+      {
+        stage: "running",
+        status: "running",
+        workflowHoldReason: "stalled",
+        workflowHoldOwner: "ai",
+      },
+      taskFacts,
+    ),
+    "ai",
   );
   for (const stage of ["awaiting-host-check", "awaiting-integration"] as const)
     assert.equal(
@@ -479,15 +522,15 @@ test("remaining wording selects one hint and rounds at minute, five-minute and h
     dependencyRef: "G2-1",
   } as const;
   assert.deepEqual(remainingWording({ ...waiting, slow, state: "done" }), {
-    text: "済み",
+    text: "完了",
     tone: "muted",
   });
   assert.deepEqual(remainingWording({ ...waiting, slow, state: "failed" }), {
-    text: "止まっている",
+    text: "停止中",
     tone: "danger",
   });
   assert.deepEqual(remainingWording({ ...waiting, slow, state: "yours" }), {
-    text: "あなた待ち",
+    text: "あなたの番",
     tone: "text",
   });
   assert.deepEqual(remainingWording({ ...waiting, slow }), {
@@ -503,7 +546,7 @@ test("remaining wording selects one hint and rounds at minute, five-minute and h
     tone: "muted",
   });
   assert.deepEqual(remainingWording({ state: "yours", remainingMs: null }), {
-    text: "あなた待ち",
+    text: "あなたの番",
     tone: "text",
   });
   assert.deepEqual(remainingWording({ state: "waiting", remainingMs: null }), {

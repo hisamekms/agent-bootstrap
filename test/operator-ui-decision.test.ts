@@ -3775,7 +3775,12 @@ test("Goal status prioritizes human decisions and stops over repairs on other Ta
   };
   goal.progress = { ...goal.progress, total: 3, done: 1, failed: 1 };
   const now = fixtureNow(0);
-  const task = { id: "task-1", ref: "G1-1", state: "stalled" } as const;
+  const task = {
+    id: "task-1",
+    ref: "G1-1",
+    state: "stalled",
+    inactiveMs: 25 * 60_000,
+  } as const;
   const other = { id: "task-2", ref: "G1-2" } as const;
   now.goals.entries = [
     {
@@ -3786,7 +3791,7 @@ test("Goal status prioritizes human decisions and stops over repairs on other Ta
       tasks: [
         task,
         { ...other, state: "pending" },
-        { id: "task-3", ref: "G1-3", state: "done" },
+        { id: "task-3", ref: "G1-3", state: "done", note: "コミットのみ" },
       ],
       runningTasks: [],
     },
@@ -3818,9 +3823,23 @@ test("Goal status prioritizes human decisions and stops over repairs on other Ta
   );
   assert.equal(byName(goals, "実行中")?.className, "visual work-state ai");
 
-  now.goals.entries[0]!.tasks[1] = { ...other, state: "stalled" };
+  now.goals.entries[0]!.tasks[1] = {
+    ...other,
+    state: "stalled",
+    inactiveMs: 25 * 60_000,
+  };
   await host.refresh();
   assert.equal(state(), "停止中");
+  now.goals.entries[0]!.tasks[0] = {
+    id: task.id,
+    ref: task.ref,
+    state: "human",
+    note: "段階の再試行上限に達した",
+  };
+  await host.refresh();
+  assert.equal(state(), "あなたの番");
+
+  now.goals.entries[0]!.tasks[0] = task;
   now.goals.entries[0]!.tasks[2] = {
     id: "task-3",
     ref: "G1-3",
@@ -3829,7 +3848,12 @@ test("Goal status prioritizes human decisions and stops over repairs on other Ta
   await host.refresh();
   assert.equal(state(), "あなたの番");
 
-  now.goals.entries[0]!.tasks[2] = { id: "task-3", ref: "G1-3", state: "done" };
+  now.goals.entries[0]!.tasks[2] = {
+    id: "task-3",
+    ref: "G1-3",
+    state: "done",
+    note: "コミットのみ",
+  };
   now.goals.entries[0]!.tasks[1] = { ...other, state: "pending" };
   click(goal.id, goals);
   await settle();
@@ -4257,14 +4281,35 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   assert.match(past().visibleText, /G7/);
   await host.refresh(false);
   assert.equal(past().open, true);
-  assert.match(now.visibleText, /計画中.*G25待ち/);
-  assert.match(now.visibleText, /G1-8✦マージ待ち 3 分/);
+  assert.match(now.visibleText, /計画中.*G25順番待ち/);
+  assert.match(now.visibleText, /G1-8マージ結果の確認/);
   const cells = now.querySelectorAll(".now-task-cell");
-  for (const state of ["done", "running", "stalled", "human", "pending"])
-    assert.ok(
-      cells.some((cell) => cell.className.split(" ").includes(state)),
-      state,
+  for (const [state, label] of [
+    ["done", "完了"],
+    ["running", "実行中"],
+    ["stalled", "停止中"],
+    ["failed", "停止中"],
+    ["human", "あなたの番"],
+    ["pending", "順番待ち"],
+    ["cancelled", "取り消し"],
+  ] as const) {
+    const cell = cells.find((cell) =>
+      cell.className.split(" ").includes(state),
     );
+    assert.ok(cell, state);
+    assert.ok(cell.getAttribute("aria-label")?.endsWith(` · ${label}`), state);
+  }
+  const repair = findAction("now-goal:goal-G95", now)!;
+  assert.match(repair.visibleText, /G95-1✦修理中/);
+  assert.equal(
+    repair.querySelector(".now-task-cell")?.getAttribute("aria-label"),
+    "G95-1 · 実行中",
+  );
+  assert.equal(
+    repair.querySelector(".work-state")?.getAttribute("aria-label"),
+    "実行中",
+  );
+  assert.doesNotMatch(now.visibleText, /止まり/);
   assert.match(now.visibleText, /素通り率 83%.*前週 65%/);
   assert.equal(
     now
@@ -6846,7 +6891,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.equal(cards.length, 1);
   const card = cards[0]!;
   assert.match(card.visibleText, /G1-1.*取り込みを検証する/);
-  assert.ok(byName(card, "失敗"));
+  assert.ok(byName(card, "停止中"));
   assert.equal(card.querySelector(".work-fold")!.open, false);
   click("open:goal-failure:G1-1", card);
   assert.match(card.visibleText, /失敗の出力/);
@@ -6854,7 +6899,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.equal(flow.children.length, 1);
   assert.match(
     flow.visibleText,
-    /G1-1.*取り込みを検証する.*検証で失敗.*止まっている/,
+    /G1-1.*取り込みを検証する.*検証で失敗.*停止中/,
   );
   assert.ok(findAction("failed-task", flow));
   assert.doesNotMatch(main.visibleText, /AI が答える予定/);
@@ -6907,7 +6952,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.ok(
     goals
       .querySelectorAll("h2")
-      .every(({ visibleText }) => !visibleText.includes("止まっている")),
+      .every(({ visibleText }) => !visibleText.includes("停止中")),
   );
   assert.equal(goals.querySelector(".attention-card"), undefined);
   assert.ok(!goals.querySelector(".goal-head")!.querySelector(".eta"));
@@ -8563,7 +8608,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   click("open:goal-failure:G1-5", card);
   click("attention-task:task-G1-5", card);
   await settle();
-  assert.match(goals.visibleText, /旧 CSV の日付表記を変換する.*止まっている/);
+  assert.match(goals.visibleText, /旧 CSV の日付表記を変換する.*停止中/);
   click("retry:task-G1-5", goals);
   assert.match(goals.visibleText, /次の試行への指示（任意）/);
   click("back:task-G1-5", goals);
@@ -9104,9 +9149,9 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   assert.equal(
     flow
       .querySelectorAll(".work-state")
-      .filter(({ className }) => className.includes("done")).length,
+      .filter(({ className }) => className.includes("cancelled")).length,
     methods["goal.get"]({ id: goalId }).tasks.filter(
-      ({ status }) => status === "cancelled" || status === "succeeded",
+      ({ status }) => status === "cancelled",
     ).length,
   );
   assert.equal(flow.querySelector("img"), undefined);

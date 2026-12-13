@@ -4501,9 +4501,13 @@ test("The host retries Check infrastructure before the Investigator attaches at 
   await conductor.tick();
   assert.equal(calls, 1);
   assert.equal(env.stage().holdReason, "stage-retry-limit");
-  assert.equal(
-    operatorNow({ store: env.store, target: "fixture" }).yourTurn.count,
-    1,
+  const now = operatorNow({ store: env.store, target: "fixture" });
+  assert.equal(now.yourTurn.count, 1);
+  assert.partialDeepStrictEqual(
+    now.goals.entries
+      .flatMap(({ tasks }) => tasks)
+      .find(({ id }) => id === env.taskId),
+    { state: "human", note: "段階の再試行上限に達した" },
   );
 });
 

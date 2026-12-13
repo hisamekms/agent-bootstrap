@@ -1,8 +1,10 @@
 import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
-import { readRepairs } from "./repair-store.ts";
+import { failureGuide, taskStopHold } from "./operator-attention.ts";
+import { latestRepair, readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
 import { readStalls } from "./stall-detection.ts";
+import { v2RecoverySnapshot } from "./workflow-store.ts";
 
 const dayMs = 86_400_000;
 const goalLimit = 200;
@@ -24,6 +26,11 @@ type TaskRow = {
   stageAt: string;
   started: number;
   legacyStage: string;
+  retries: number;
+  prNumber: number | null;
+  queued: number;
+  dependencyPending: number;
+  hostCheckRunning: number;
 };
 
 function elapsed(since: string, now: number) {
@@ -32,47 +39,88 @@ function elapsed(since: string, now: number) {
 
 function currentTask(
   row: TaskRow,
-  human: boolean,
+  human: InboxItem["kind"] | undefined,
   waiting: boolean,
-  stalled: boolean,
+  stall: { lastProgressAt: string } | undefined,
   outage: boolean,
+  repair: "repairing" | "investigating" | undefined,
+  aiHold: boolean,
   now: number,
 ) {
   const { id, ref, status, stage, hold, stageAt, started, legacyStage } = row;
   const subject = { id, ref };
-  if (status === "succeeded" || status === "cancelled")
-    return { ...subject, state: "done" as const };
-  if (human) return { ...subject, state: "human" as const };
-  if (
-    !waiting &&
-    !outage &&
-    (stalled ||
-      status === "stalled" ||
-      stage === "stalled" ||
-      hold === "stalled")
-  )
-    return { ...subject, state: "stalled" as const };
-  if (
-    waiting ||
-    (!stage &&
-      !["running", "awaiting-integration", "awaiting-host-check"].includes(
-        status,
-      )) ||
-    (stage === "plan" && !started && !hold)
-  )
-    return { ...subject, state: "pending" as const };
-  return {
+  if (stage === "withdrawn" || status === "cancelled")
+    return { ...subject, state: "cancelled" as const };
+  if (stage === "done" || status === "succeeded")
+    return {
+      ...subject,
+      state: "done" as const,
+      note: row.prNumber ? "マージ" : "コミットのみ",
+    };
+  if (human)
+    return {
+      ...subject,
+      state: "human" as const,
+      ...(human === "task-v2-merge" && { note: "マージ待ち" }),
+      ...(hold === "merged-unbound" && { note: "マージ結果の確認" }),
+      ...(hold && taskStopHold(hold) && { note: failureGuide(hold).summary }),
+    };
+  const running = () => ({
     ...subject,
     state: "running" as const,
     stage: stage ?? legacyStage,
     stageElapsedMs: elapsed(stageAt, now),
+  });
+  if (row.hostCheckRunning) return running();
+  if (hold === "repair-failed")
+    return { ...subject, state: "failed" as const, note: "修理を諦めた" };
+  if (repair || aiHold)
+    return {
+      ...running(),
+      note:
+        repair === "repairing" || hold === "investigator-replan"
+          ? "修理中"
+          : repair === "investigating"
+            ? "調査中"
+            : hold === "transient-stage-retry"
+              ? "再試行を待機中"
+              : "自動回復中",
+    };
+  if (
+    !waiting &&
+    !outage &&
+    (stall || status === "stalled" || hold === "stalled")
+  )
+    return {
+      ...subject,
+      state: "stalled" as const,
+      inactiveMs: elapsed(stall?.lastProgressAt ?? stageAt, now),
+    };
+  if (status === "failed" || (hold && taskStopHold(hold) && !outage))
+    return {
+      ...subject,
+      state: "failed" as const,
+      note: hold ? failureGuide(hold).summary : "失敗",
+    };
+  if (
+    waiting ||
+    row.dependencyPending ||
+    row.queued ||
+    hold === "host-check-required" ||
+    (!stage && status !== "running") ||
+    ((stage === "plan" || stage === "implement") && !started && !hold)
+  )
+    return { ...subject, state: "pending" as const };
+  return {
+    ...running(),
+    ...(row.retries > 0 && { note: `再試行 ${row.retries}回目` }),
   };
 }
 
 function activeGoals(
   store: OrchestratorStore,
   db: Connection,
-  humanTasks: ReadonlySet<string>,
+  humanTasks: ReadonlyMap<string, InboxItem["kind"]>,
   stalls: ReturnType<typeof readStalls>,
   now: number,
 ) {
@@ -87,7 +135,19 @@ function activeGoals(
       SELECT CASE WHEN json_extract(e.data, '$.status') = 'stalled' THEN 'stalled' END
       FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = t.id
         AND e.kind = 'task.status' ORDER BY e.rowid DESC LIMIT 1
-    ), t.status) AS status, s.stage, s.hold_reason AS hold,
+    ), t.status) AS status, s.stage, s.hold_reason AS hold, s.pr_number AS prNumber,
+      (SELECT count(*) FROM events e WHERE e.subject_kind = 'task'
+        AND e.subject_id = t.id AND e.kind = 'task.retried') AS retries,
+      EXISTS (SELECT 1 FROM executions q
+        WHERE q.task_id = t.id AND q.status = 'queued') AS queued,
+      EXISTS (SELECT 1 FROM json_each(t.content_json, '$.dependsOn') d
+        LEFT JOIN tasks prerequisite ON prerequisite.id = d.value
+        WHERE prerequisite.status IS NOT 'succeeded') AS dependencyPending,
+      EXISTS (SELECT 1 FROM check_runs c WHERE c.task_id = t.id
+        AND c.location = 'host' AND c.status = 'running'
+        AND c.commit_oid = s.candidate_commit)
+        OR EXISTS (SELECT 1 FROM host_check_runs c
+          WHERE c.task_id = t.id AND c.status = 'running') AS hostCheckRunning,
       coalesce((
         SELECT at FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = t.id
           AND e.kind = 'task.stage-changed' AND json_extract(e.data, '$.to') = s.stage
@@ -101,7 +161,7 @@ function activeGoals(
         ELSE 'implement'
       END AS legacyStage,
       EXISTS (SELECT 1 FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = t.id
-        AND e.kind = 'task.stage-started') AS started
+        AND e.kind = 'task.stage-started' AND json_extract(e.data, '$.stage') = s.stage) AS started
     FROM tasks t LEFT JOIN task_stages s ON s.task_id = t.id
     LEFT JOIN events e ON e.rowid = (
       SELECT rowid FROM events
@@ -129,16 +189,31 @@ function activeGoals(
       rows.pop();
     }
     remaining -= rows.length;
-    const tasks = rows.map((row) =>
-      currentTask(
-        row,
-        humanTasks.has(row.id),
+    const tasks = rows.map((row) => {
+      const repair = row.stage ? latestRepair(db, row.id) : undefined;
+      const retries = row.stage
+        ? v2RecoverySnapshot(db, row.id)?.attempts.filter(
+            ({ kind, cause }) =>
+              cause.stage === row.stage &&
+              (kind === "transient-stage-retry" ||
+                kind === "investigator-stage-retry" ||
+                kind === "flaky-check-retry" ||
+                kind === "infrastructure-retry"),
+          ).length
+        : undefined;
+      return currentTask(
+        retries ? { ...row, retries } : row,
+        humanTasks.get(row.id),
         waitingFor.length > 0,
-        stalls.tasks.has(row.id),
+        stalls.tasks.get(row.id),
         stalls.outage !== null,
+        repair?.status === "repairing" || repair?.status === "investigating"
+          ? repair.status
+          : undefined,
+        row.hold !== null && store.v2HoldOwnedByAi(row.id),
         now,
-      ),
-    );
+      );
+    });
     const runningTasks = tasks.flatMap((task) =>
       task.state === "running" ? [task] : [],
     );
@@ -499,8 +574,10 @@ export function readNow(
   since: number | undefined,
   now: number,
 ) {
-  const humanTasks = new Set(
-    humanItems.flatMap(({ subject: { taskId } }) => (taskId ? [taskId] : [])),
+  const humanTasks = new Map(
+    humanItems.flatMap(({ kind, subject: { taskId } }) =>
+      taskId ? [[taskId, kind] as const] : [],
+    ),
   );
   let longestWaitMs = null;
   for (const { at } of humanItems) {

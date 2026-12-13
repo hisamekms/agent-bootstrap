@@ -653,7 +653,7 @@ test("the activity pill reports waiting, queued work and human turns", () => {
   );
   assert.equal(
     activityLabel({ ...idle, queuedCount: 2 }),
-    "AI は待機中 · 待ち 2",
+    "AI は待機中 · 順番待ち 2",
   );
   assert.equal(
     activityLabel({
@@ -677,7 +677,7 @@ test("the activity pill reports waiting, queued work and human turns", () => {
         },
       ],
     }),
-    "AI が作業中 1 · 待ち 2 · あなたの番 3",
+    "実行中 1 · 順番待ち 2 · あなたの番 3",
   );
   assert.equal(
     planningDraft("G12", "ログを見やすくする"),

@@ -2,17 +2,19 @@ import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
 import type { Icon } from "./icons.ts";
 import type { GoalSummary, SlowExecution, TaskSummary } from "./protocol.ts";
 
-export type WorkState = "failed" | "yours" | "ai" | "waiting" | "done";
+export type WorkState =
+  "failed" | "yours" | "ai" | "waiting" | "done" | "cancelled";
 
 const workStates = {
-  failed: { label: "失敗", icon: "failed", order: 0 },
-  yours: { label: "あなたの番", icon: "person", order: 1 },
-  ai: { label: "AI が作業中", icon: "sparkle", order: 2 },
-  waiting: { label: "待ち", icon: "hourglass", order: 3 },
+  yours: { label: "あなたの番", icon: "person", order: 0 },
+  failed: { label: "停止中", icon: "failed", order: 1 },
+  ai: { label: "実行中", icon: "sparkle", order: 2 },
+  waiting: { label: "順番待ち", icon: null, order: 3 },
   done: { label: "完了", icon: "check", order: 4 },
+  cancelled: { label: "取り消し", icon: null, order: 5 },
 } as const satisfies Record<
   WorkState,
-  { label: string; icon: Icon; order: number }
+  { label: string; icon: Icon | null; order: number }
 >;
 
 export function workStateLabel(state: WorkState) {
@@ -67,7 +69,7 @@ export function goalWorkState({
   nextAction,
   publish,
 }: Pick<GoalSummary, "status" | "turn" | "nextAction" | "publish">): WorkState {
-  if (status === "cancelled") return "done";
+  if (status === "cancelled") return "cancelled";
   // A next action takes precedence when the turn and action expose different work.
   if (nextAction) return nextActionState(nextAction);
 
@@ -75,7 +77,7 @@ export function goalWorkState({
     case "discarding":
       return "waiting";
     case "cancelled":
-      return "done";
+      return "cancelled";
     case "pr-open":
       if (owner === "ai" || publish.closeDiscard) return "waiting";
       break;
@@ -135,19 +137,37 @@ export function taskWorkState(
     stage,
     workflowHoldReason,
     workflowHoldOwner,
-  }: Pick<TaskSummary, "status" | "stage" | "workflowHoldReason"> & {
-    workflowHoldOwner?: "ai";
-  },
+    workflowStage,
+    waitingFor,
+    waitingForGoals,
+  }: Pick<
+    TaskSummary,
+    | "status"
+    | "stage"
+    | "workflowHoldReason"
+    | "workflowHoldOwner"
+    | "workflowStage"
+    | "waitingFor"
+    | "waitingForGoals"
+  >,
   { needsDecision, blocked, running }: TaskStateFacts,
 ): WorkState {
-  if (status === "succeeded" || status === "cancelled") return "done";
-  if (workflowHoldReason != null)
-    return workflowHoldOwner === "ai" ? "ai" : "yours";
-  if (blocked || status === "failed") return "failed";
+  if (status === "cancelled" || stage === "cancelled") return "cancelled";
+  if (status === "succeeded" || stage === "done") return "done";
+  if (workflowHoldReason === "repair-failed") return "failed";
+  if (
+    workflowHoldOwner === "ai" ||
+    workflowHoldReason === "investigator-replan"
+  )
+    return "ai";
+  if (blocked || status === "failed" || workflowHoldReason === "stalled")
+    return "failed";
+  if (workflowHoldReason === "host-check-required")
+    return running ? "ai" : needsDecision ? "yours" : "waiting";
+  if (workflowHoldReason != null) return "yours";
+  if (waitingFor?.length || waitingForGoals?.length) return "waiting";
+  if (workflowStage === "plan" && !running) return "waiting";
   switch (stage) {
-    case "done":
-    case "cancelled":
-      return "done";
     case "failed":
       return "failed";
     case "running":
@@ -247,9 +267,11 @@ export function remainingWording({
 } {
   // Completion and actions the operator can take outrank timing. Overruns
   // outrank wait details, which are more informative than a time estimate.
-  if (state === "done") return { text: "済み", tone: "muted" };
-  if (state === "failed") return { text: "止まっている", tone: "danger" };
-  if (state === "yours") return { text: "あなた待ち", tone: "text" };
+  if (state === "done" || state === "cancelled")
+    return { text: workStateLabel(state), tone: "muted" };
+  if (state === "failed")
+    return { text: workStateLabel(state), tone: "danger" };
+  if (state === "yours") return { text: workStateLabel(state), tone: "text" };
   if (slow) return { text: "長引いている", tone: "slow" };
   if (dependencyRef) return { text: `${dependencyRef} のあと`, tone: "muted" };
   if (externalWait) return { text: "あと少し", tone: "muted" };

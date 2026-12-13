@@ -3105,9 +3105,10 @@ export function activityLabel({ running, queuedCount, yourTurn }: Activity) {
     : running.some(({ preparingEnvironment }) => preparingEnvironment)
       ? "環境を準備中"
       : running.length
-        ? `AI が作業中 ${running.length}`
+        ? `実行中 ${running.length}`
         : "AI は待機中";
-  const queue = running.length || queuedCount ? ` · 待ち ${queuedCount}` : "";
+  const queue =
+    running.length || queuedCount ? ` · 順番待ち ${queuedCount}` : "";
   return `${work}${queue}${yourTurn ? ` · あなたの番 ${yourTurn}` : ""}`;
 }
 

@@ -1521,7 +1521,12 @@ export function createPreviewMethods(
     earlierFailure,
     task(exportable, 3, "印刷幅の指定を見直す", "cancelled"),
     task(idleWithTask, 1, "書き出しファイルを確認する", "awaiting-host-check"),
-    ...(showScreenExamples ? [repairingTask] : []),
+    ...(showScreenExamples
+      ? [
+          repairingTask,
+          task(repairing, 2, "旧書式の案を取り下げる", "cancelled"),
+        ]
+      : []),
     task(cancelledWithTask, 1, "旧形式の出力を検証する", "failed"),
   ];
   const hostCheckName = "runtime";
@@ -2512,22 +2517,40 @@ export function createPreviewMethods(
       .map((goal) => {
         const tasks = goal.tasks.map((task) => {
           const subject = { id: task.id, ref: task.ref };
-          if (task.status === "succeeded" || task.status === "cancelled")
-            return { ...subject, state: "done" as const };
+          if (task.status === "cancelled")
+            return { ...subject, state: "cancelled" as const };
+          if (task.status === "succeeded")
+            return { ...subject, state: "done" as const, note: "コミットのみ" };
           if (task.id === stoppedTask.id)
-            return { ...subject, state: "stalled" as const };
+            return {
+              ...subject,
+              state: "stalled" as const,
+              inactiveMs: 25 * 60_000,
+            };
+          if (task.id === repairingTask.id)
+            return {
+              ...subject,
+              state: "running" as const,
+              stage: "plan",
+              stageElapsedMs: 0,
+              note: "修理中",
+            };
+          if (task.id === mergedUnboundTask.id)
+            return {
+              ...subject,
+              state: "human" as const,
+              note: "マージ結果の確認",
+            };
           if (humanTasks.has(task.id))
             return { ...subject, state: "human" as const };
-          const startedAt =
-            task.id === mergedUnboundTask.id
-              ? minutesAgo(3)
-              : running.get(task.id);
+          if (task.status === "failed")
+            return { ...subject, state: "failed" as const, note: "失敗" };
+          const startedAt = running.get(task.id);
           return startedAt
             ? {
                 ...subject,
                 state: "running" as const,
-                stage:
-                  task.id === mergedUnboundTask.id ? "merge-queue" : task.stage,
+                stage: task.stage,
                 stageElapsedMs: elapsed(startedAt),
               }
             : { ...subject, state: "pending" as const };

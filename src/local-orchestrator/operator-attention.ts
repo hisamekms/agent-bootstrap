@@ -33,6 +33,20 @@ export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
   return items.filter(isPendingDecision);
 }
 
+export function taskStopHold(code: string) {
+  return ![
+    "merged-unbound",
+    "auth-required",
+    "usage-limit",
+    "merge-method-not-allowed",
+    "credential-leak",
+    "scan-incomplete",
+    "task-budget",
+    "executor-question",
+    "host-check-required",
+  ].includes(code);
+}
+
 type GroupedGoal = {
   status: string;
   nextAction?: { kind: string };
@@ -212,10 +226,10 @@ const guides = new Map<string, FailureGuide>([
       label: "範囲外のファイルが必要",
       fix: "change-task",
       summary: "範囲外のファイルが必要",
-      why: "Worker が Task の範囲にないファイルを求めて止まりました。範囲を足さないと進めません。",
+      why: "Worker が Task の範囲にないファイルを求めて停止しました。範囲を足さないと進めません。",
       outcome:
         "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
-      ask: "は Worker が範囲外のファイルを求めて止まりました。Worker が求めたファイル（scopeRequest）は未確認の主張です。必要なものだけ範囲を足して、説明、完了条件、追加するファイルを置き換えの案にしてください。追加はファイル単位で 8 件までです。",
+      ask: "は Worker が範囲外のファイルを求めて停止しました。Worker が求めたファイル（scopeRequest）は未確認の主張です。必要なものだけ範囲を足して、説明、完了条件、追加するファイルを置き換えの案にしてください。追加はファイル単位で 8 件までです。",
     }),
   ],
   [
@@ -224,10 +238,10 @@ const guides = new Map<string, FailureGuide>([
       label: "依存の更新が範囲外に及ぶ",
       fix: "change-task",
       summary: "依存の更新が範囲外に及ぶ",
-      why: "依存の更新が、Task の範囲に入れられないファイルを変えようとして止まりました。範囲を足さないと進めません。",
+      why: "依存の更新が、Task の範囲に入れられないファイルを変えようとして停止しました。範囲を足さないと進めません。",
       outcome:
         "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
-      ask: "は依存の更新が Task の範囲に入れられないファイルを変えようとして止まりました。get_task_failure の missingPaths にあるファイルをパスに足した置き換えの案を作ってください。[withheld] と表示されたパスは足さず、そう伝えてください。",
+      ask: "は依存の更新が Task の範囲に入れられないファイルを変えようとして停止しました。get_task_failure の missingPaths にあるファイルをパスに足した置き換えの案を作ってください。[withheld] と表示されたパスは足さず、そう伝えてください。",
     }),
   ],
   [
@@ -236,10 +250,10 @@ const guides = new Map<string, FailureGuide>([
       label: "変更なしで停止",
       fix: "change-task",
       summary: "何も変えずに止まった",
-      why: "Worker は何も変えずに止まりました。同じ中身でやり直すと、また止まる見込みです。",
+      why: "Worker は何も変えずに停止しました。同じ中身でやり直すと、また止まる見込みです。",
       outcome:
         "Concierge に Worker のメモを読んで Task を直した案を頼む下書きを入れます。",
-      ask: "は Worker が何も変えずに止まりました。Worker のメモを読み、Task の説明か完了条件を直した置き換えの案を作ってください。すでに済んでいる作業なら、案を作らずにそう伝えてください。",
+      ask: "は Worker が何も変えずに停止しました。Worker のメモを読み、Task の説明か完了条件を直した置き換えの案を作ってください。すでに済んでいる作業なら、案を作らずにそう伝えてください。",
     }),
   ],
   [
@@ -269,7 +283,7 @@ const guides = new Map<string, FailureGuide>([
       fix: "change-task",
       summary: "変えるファイルが多すぎる",
       why: "Task が変えるファイルの数が上限を超えました。範囲を小さくする必要があります。",
-      ask: "は変えるファイルが多すぎて止まりました。Task を分けるか、変えるファイルを減らした置き換えの案を作ってください。",
+      ask: "は変えるファイルが多すぎて停止しました。Task を分けるか、変えるファイルを減らした置き換えの案を作ってください。",
     }),
   ],
   [
@@ -901,7 +915,7 @@ const guides = new Map<string, FailureGuide>([
       label: "変更パスの確認が必要",
       fix: "investigate",
       summary: "人の確認が必要なパス",
-      why: "人の確認が必要なパスを変えています。やり直しても同じところで止まります。",
+      why: "人の確認が必要なパスを変えています。やり直しても同じ箇所で停止します。",
       outcome: "Task の詳細を開き、差分を確かめて判断します。",
     }),
   ],
