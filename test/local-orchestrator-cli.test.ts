@@ -1160,27 +1160,111 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
     beforeScreening,
   );
 
+  const setLeakPatterns = (...leakPatterns: string[]) =>
+    writePrivateConfig(userConfigPath(env), configRoot(env), {
+      version: 1,
+      claude: { leakPatterns },
+    });
+  for (const field of ["id", "at", "goalId", "taskId"] as const) {
+    setLeakPatterns(`^${cleanRow[field]}$`);
+    const result = await cli(state, [
+      "repair-drafts",
+      "--since",
+      withheldIds[3]!,
+    ]);
+    assert.equal(result.code, 1, field);
+    assert.equal(result.stdout, "", field);
+    assert.equal(result.stderr, "credential-leak\n", field);
+  }
+  for (const value of [draft.trustBoundary, draft.suggestedIntegration]) {
+    setLeakPatterns(`^${value}$`);
+    assert.deepEqual(await read("--since", withheldIds[3]!), [
+      { id: cleanId, at, goalId, taskId, withheld: "credential-leak" },
+    ]);
+  }
+
+  setLeakPatterns("[");
+  const invalidConfig = await cli(state, ["repair-drafts", "--since", cleanId]);
+  assert.equal(invalidConfig.code, 1);
+  assert.equal(invalidConfig.stdout, "");
+  assert.equal(invalidConfig.stderr, "scan-incomplete\n");
+  setLeakPatterns();
+
+  const invalidRows = [
+    { ...privateFailure, draft: "fixture-invalid-draft" },
+    { ...privateFailure, draft: { ...privateDraft, title: false } },
+    { ...privateFailure, draft: { ...privateDraft, objective: [] } },
+    {
+      ...privateFailure,
+      draft: { ...privateDraft, acceptance: "fixture-invalid" },
+    },
+    { ...privateFailure, draft: { ...privateDraft, acceptance: [false] } },
+    {
+      ...privateFailure,
+      draft: { ...privateDraft, trustBoundary: "fixture-invalid-boundary" },
+    },
+    {
+      ...privateFailure,
+      draft: {
+        ...privateDraft,
+        suggestedIntegration: "fixture-invalid-integration",
+      },
+    },
+    { ...privateFailure, reason: { text: privateReason } },
+  ];
+  const invalidData = [
+    ...invalidRows.map((data) => JSON.stringify(data)),
+    '{"status":"failed","draft":"fixture-malformed-json"',
+  ];
+  const invalidIds = invalidData.map((_, index) => `invalid-draft-${index}`);
+
   // Bypass the event size limit in this fixture to exercise an incomplete scan.
+  // The same override allows the malformed JSON fixture.
   const legacyDb = new Database(filename);
   try {
     legacyDb.query("PRAGMA ignore_check_constraints=ON").run();
-    legacyDb
-      .query(
-        "INSERT INTO events (id, at, kind, subject_kind, subject_id, data) VALUES (?, ?, ?, 'task', ?, ?)",
-      )
-      .run(
-        "oversized-draft",
-        at,
-        repair,
-        taskId,
-        JSON.stringify({
-          ...withDraft,
-          draft: { ...draft, objective: "x".repeat(16 * 1024 * 1024 + 1) },
-        }),
-      );
+    const insert = legacyDb.query(
+      "INSERT INTO events (id, at, kind, subject_kind, subject_id, data) VALUES (?, ?, ?, 'task', ?, ?)",
+    );
+    for (const [index, data] of invalidData.entries())
+      insert.run(invalidIds[index]!, at, repair, taskId, data);
+    insert.run("after-invalid", at, repair, taskId, JSON.stringify(withDraft));
+    insert.run(
+      "oversized-draft",
+      at,
+      repair,
+      taskId,
+      JSON.stringify({
+        ...withDraft,
+        draft: { ...draft, objective: "x".repeat(16 * 1024 * 1024 + 1) },
+      }),
+    );
+    insert.run(
+      "after-oversized",
+      at,
+      repair,
+      taskId,
+      JSON.stringify(withDraft),
+    );
   } finally {
     legacyDb.close();
   }
+  const invalidPage = await cli(state, [
+    "repair-drafts",
+    "--since",
+    cleanId,
+    "--limit",
+    String(invalidIds.length + 1),
+  ]);
+  assert.equal(invalidPage.code, 0);
+  assert.equal(invalidPage.stderr, "");
+  assert.deepEqual(JSON.parse(invalidPage.stdout), [
+    ...invalidIds.map((id) => ({ id, withheld: "invalid-draft" })),
+    { ...cleanRow, id: "after-invalid" },
+  ]);
+  assert.deepEqual(await read("--since", invalidIds.at(-1)!, "--limit", "1"), [
+    { ...cleanRow, id: "after-invalid" },
+  ]);
   const incomplete = await cli(state, [
     "repair-drafts",
     "--since",
@@ -1188,7 +1272,10 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
   ]);
   assert.equal(incomplete.code, 1);
   assert.equal(incomplete.stdout, "");
-  assert.equal(incomplete.stderr, "credential-leak\n");
+  assert.equal(incomplete.stderr, "scan-incomplete: oversized-draft\n");
+  assert.deepEqual(await read("--since", "oversized-draft"), [
+    { ...cleanRow, id: "after-oversized" },
+  ]);
 });
 
 test("repair-drafts rejects invalid options and does not initialize missing state", async () => {
