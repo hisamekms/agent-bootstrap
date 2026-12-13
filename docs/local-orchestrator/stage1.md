@@ -193,8 +193,12 @@ in a host-controlled directory outside those workspaces and snapshots.
   `n` 件返す（1〜1,000、既定 50）。続きは最後に受け取った `id` を
   `--since` に渡す。同じ Task の下書きもイベントごとに返すため、窓口側では
   イベント ID で重複を判定する。下書きの本文は信頼できないデータとして扱い、
-  制御文字は JSON 出力でエスケープする。監査や状態を更新せず、Task の登録は
-  窓口を経由する。
+  1 件ずつ資格情報を検査する。一致した件は `id`、`at`、`goalId`、`taskId`、
+  `"withheld": "credential-leak"` だけを返す。この `id` も `--since` に渡せる。
+  検査に失敗した場合は出力全体を拒む。制御文字は JSON 出力でエスケープする。
+  データベースは読み取り専用で開き、監査や状態を更新せず、検査の証拠ファイルも
+  作らない。WAL が残っている場合、SQLite が空の `-wal`・`-shm` を
+  作り直すことがある。Task の登録は窓口を経由する。
 
 The CLI exits with 0 on success, 1 on refusal or failure, and 2 on usage errors.
 
