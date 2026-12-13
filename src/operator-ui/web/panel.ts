@@ -46,7 +46,13 @@ import {
   type DecisionQuestion,
 } from "./decision-card.ts";
 import { diffViewer } from "./diff-viewer.ts";
-import { createNowVisit, nowContents } from "./now.ts";
+import {
+  createNowVisit,
+  nowContents,
+  nowTaskNote,
+  nowTaskStates,
+  type NowTask,
+} from "./now.ts";
 import {
   goalFilters,
   goalMatches,
@@ -72,6 +78,7 @@ import {
   knownFailureCode,
   replacementRequest,
   failureReason as sharedFailureReason,
+  taskStopHold,
   workerNoChangesReason,
 } from "../../local-orchestrator/operator-attention.ts";
 import {
@@ -148,6 +155,7 @@ import {
   shortPrimaryLabel,
   taskProgressFraction,
   taskWorkState,
+  workStateLabel,
   type WorkState,
 } from "./work-state.ts";
 import {
@@ -157,14 +165,14 @@ import {
 } from "./model-markdown.ts";
 
 const labels = {
-  registered: "待ち · 順番",
-  running: "実行",
-  review: "レビュー",
-  "awaiting-integration": "統合待ち",
-  "awaiting-host-check": "ホスト検査待ち",
+  registered: "順番待ち",
+  running: "実行中",
+  review: "実行中",
+  "awaiting-integration": "順番待ち",
+  "awaiting-host-check": "順番待ち",
   done: "完了",
-  failed: "失敗",
-  cancelled: "取り下げ済み",
+  failed: "停止中",
+  cancelled: "取り消し",
   active: "進行中",
 } as const;
 
@@ -5050,6 +5058,16 @@ function taskFlowNote(
 ): string {
   if (blocked) return "ホスト検査で停止";
   const { workflowStage, workflowHoldReason } = task;
+  if (task.status === "succeeded") return task.completionNote ?? "コミットのみ";
+  if (task.status === "cancelled") return task.retired ? "取り下げ済み" : "";
+  if (workflowHoldReason === "repair-failed") return "修理を諦めた";
+  if (workflowHoldReason === "investigator-replan") return "修理中";
+  if (
+    workflowHoldReason === "transient-stage-retry" &&
+    task.workflowHoldOwner === "ai"
+  )
+    return "再試行を待機中";
+  if (task.workflowHoldOwner === "ai") return "調査中";
   if (
     !workflowHoldReason &&
     (task.stage === "registered" || workflowStage === "plan")
@@ -5076,13 +5094,14 @@ function taskFlowNote(
     if (workflowStage === "human-review")
       return needsDecision ? "人のレビュー待ち" : "PR を準備中";
     if (workflowStage === "done" || workflowStage === "withdrawn") return label;
+    if (task.retries > 0) return `再試行 ${task.retries}回目`;
     return run ? runningState(run) : `${label}中`;
   }
   switch (task.stage) {
     case "done":
-      return "完了";
+      return task.completionNote ?? "コミットのみ";
     case "cancelled":
-      return "完了 · 取り下げ済み";
+      return "";
     case "failed": {
       const stage = task.verification
         ? "検証"
@@ -5094,9 +5113,13 @@ function taskFlowNote(
       return stage === "レビュー" ? "レビューで指摘" : `${stage}で失敗`;
     }
     case "registered":
-      return "待ち · 順番";
+      return "";
     case "running":
-      return run ? runningState(run) : "AI が実行中";
+      return task.retries > 0
+        ? `再試行 ${task.retries}回目`
+        : run
+          ? runningState(run)
+          : "";
     case "review":
       return task.verification ? "検証中" : "レビュー中";
     case "awaiting-host-check":
@@ -5120,25 +5143,47 @@ function goalTaskStates(
   goal: GoalDetail,
   running: ActivityRow[],
   human: PanelInboxItem[],
+  current: readonly NowTask[],
 ) {
   const runs = new Map(running.map((row) => [row.taskId, row]));
   const needsDecision = new Set(human.map(({ subject }) => subject.taskId));
+  const currentTasks = new Map(current.map((task) => [task.id, task]));
   return goal.tasks.map((task) => {
     const run = runs.get(task.id);
     const blocked = goal.hostCheckBlock?.taskId === task.id;
     const yours = needsDecision.has(task.id);
+    const current = currentTasks.get(task.id);
+    const state = taskWorkState(task, {
+      blocked,
+      needsDecision: yours,
+      running: Boolean(run),
+    });
     return {
       task,
-      state: blocked
-        ? "failed"
-        : taskWorkState(task, {
-            blocked: false,
-            needsDecision: yours,
-            running: Boolean(run),
-          }),
-      note: taskFlowNote(task, run, blocked, yours),
+      state: blocked ? ("failed" as const) : currentTaskState(state, current),
+      note:
+        (!blocked && currentTaskNote(current)) ||
+        taskFlowNote(task, run, blocked, yours),
     };
   });
+}
+
+function currentTaskState(state: WorkState, current?: NowTask): WorkState {
+  if (state === "done" || state === "cancelled" || !current) return state;
+  if (
+    current.state === "stalled" ||
+    current.state === "failed" ||
+    (current.state === "pending" && state === "ai") ||
+    (current.state === "running" && nowTaskNote(current)) ||
+    (current.state === "human" && current.note)
+  )
+    return nowTaskStates[current.state];
+  return state;
+}
+
+function currentTaskNote(current?: NowTask) {
+  const note = current && nowTaskNote(current);
+  return note === "失敗" ? undefined : note;
 }
 
 function taskFlow(
@@ -5162,20 +5207,12 @@ function taskFlow(
         const remaining = taskRemaining(task, state);
         const timing = detailProgress(taskProgressFraction(task), remaining);
         if (task.slow) timing.title = slowComparedDuration(task.slow);
+        if (note) timing.prepend(textElement("span", note, "work-note"));
         return group(
           "li",
           "work-row detail",
           workStateMark(state),
-          group(
-            "div",
-            "work-row-main",
-            group("div", "work-row-title", ...refNodes(task.ref), link),
-            textElement(
-              "span",
-              note,
-              `work-note${state === "failed" ? " danger" : ""}`,
-            ),
-          ),
+          group("div", "work-row-title", ...refNodes(task.ref), link),
           timing,
           textElement("span", ""),
           group(
@@ -5627,12 +5664,7 @@ function workMenu(
 }
 
 function goalStatusMark({ mark, label }: GoalListStatus) {
-  if (mark !== "cancelled") return workStateMark(mark, label);
-  const dot = textElement("span", "", "work-state cancelled");
-  dot.setAttribute("role", "img");
-  dot.setAttribute("aria-label", label);
-  dot.title = label;
-  return dot;
+  return workStateMark(mark, label);
 }
 
 function goalProgressHeader(
@@ -6472,6 +6504,7 @@ function goalDetail(
     status: GoalListStatus;
     prs: number[];
     next: GoalSummary[];
+    currentTasks: readonly NowTask[];
   },
 ) {
   const otherCount = otherActions.filter(
@@ -6546,7 +6579,7 @@ function goalDetail(
   );
   const attentionCount =
     attention.length + Number(decisions.length > 0) + otherCount;
-  const tasks = goalTaskStates(goal, running, human);
+  const tasks = goalTaskStates(goal, running, human, summary.currentTasks);
   const header = goalProgressHeader(
     goal,
     tasks,
@@ -8820,6 +8853,7 @@ function taskDetail(
   renderFindings: ModelNoteRenderer,
   openTask: (id: string) => void,
   checkControls?: HTMLElement,
+  nowTask?: NowTask,
 ) {
   const needsDecision = Boolean(pending && !aiPending(pending));
   // A blocked host check stops all work, but only its own Task failed.
@@ -8829,34 +8863,42 @@ function taskDetail(
   const hold = task.workflow?.holdReason;
   const investigatorHandoff = investigatorOperatorHolds.has(hold ?? "");
   const replanning = hold === "investigator-replan";
-  const taskState = ownBlock
-    ? "failed"
-    : diagnosing || replanning
-      ? "ai"
-      : investigatorHandoff
-        ? "yours"
-        : taskWorkState(
-            {
-              ...task,
-              workflowHoldReason: hold ?? task.workflowHoldReason ?? null,
-            },
-            {
-              blocked: false,
-              needsDecision,
-              running: Boolean(task.runningHostCheck),
-            },
-          );
-  const current = ownBlock
+  const current =
+    ownBlock ||
+    (nowTask?.state === "human" && hold && hold !== "merged-unbound")
+      ? undefined
+      : nowTask;
+  const taskState = currentTaskState(
+    ownBlock
+      ? "failed"
+      : diagnosing || replanning
+        ? "ai"
+        : investigatorHandoff
+          ? "yours"
+          : taskWorkState(
+              {
+                ...task,
+                workflowHoldReason: hold ?? task.workflowHoldReason ?? null,
+              },
+              {
+                blocked: false,
+                needsDecision,
+                running: Boolean(task.runningHostCheck),
+              },
+            ),
+    current,
+  );
+  const currentStage = ownBlock
     ? "awaiting-host-check"
     : (task.failure?.stage ?? task.stage);
   const currentIndex =
-    current === "awaiting-host-check"
+    currentStage === "awaiting-host-check"
       ? taskStages.indexOf("review")
-      : current === "cancelled"
+      : currentStage === "cancelled"
         ? taskStages.indexOf("done")
         : Math.max(
             0,
-            taskStages.findIndex((stage) => stage === current),
+            taskStages.findIndex((stage) => stage === currentStage),
           );
   const stageLabels = ["順番", "実行", "検証・レビュー", "統合", "完了"];
   const stages = group(
@@ -8865,36 +8907,20 @@ function taskDetail(
     ...taskStages.map((stage, index) => {
       const active = index === currentIndex;
       const failed = active && taskState === "failed";
-      const owner = failed
-        ? "failed"
+      const owner = active
+        ? taskState
         : index < currentIndex || stage === "done"
           ? "done"
-          : active && task.workflowStage
-            ? taskState
-            : stage === "registered"
-              ? "waiting"
-              : stage === "awaiting-integration" &&
-                  task.effectiveIntegrationPolicy.policy === "human"
-                ? "yours"
-                : current === "awaiting-host-check" && active && needsDecision
-                  ? "yours"
-                  : "ai";
+          : stage === "registered"
+            ? "waiting"
+            : stage === "awaiting-integration" &&
+                task.effectiveIntegrationPolicy.policy === "human"
+              ? "yours"
+              : "ai";
       const item = group(
         "li",
         `work-stage${index <= currentIndex ? " passed" : ""}${failed ? " danger" : ""}`,
-        workStateMark(
-          owner,
-          // Name who acts at this step, not the step's progress.
-          owner === "yours"
-            ? "あなた"
-            : owner === "failed"
-              ? "失敗"
-              : owner === "done"
-                ? "済み"
-                : owner === "waiting"
-                  ? "待ち"
-                  : "AI",
-        ),
+        workStateMark(owner),
         textElement("span", stageLabels[index]!, "work-stage-label"),
       );
       if (active) item.setAttribute("aria-current", "step");
@@ -8903,18 +8929,20 @@ function taskDetail(
   );
   stages.setAttribute("role", "list");
   stages.setAttribute("aria-label", "工程");
-  const note = task.runningHostCheck
-    ? "ホスト検査中"
-    : ownClear
-      ? "ホスト検査で停止"
-      : diagnosing
-        ? "Investigator が診断中"
-        : investigatorHandoff || replanning
-          ? failureGuide(hold).summary
-          : taskFlowNote(task, undefined, false, needsDecision);
+  const note =
+    currentTaskNote(current) ??
+    (task.runningHostCheck
+      ? "ホスト検査中"
+      : ownClear
+        ? "ホスト検査で停止"
+        : diagnosing
+          ? "Investigator が診断中"
+          : investigatorHandoff || replanning
+            ? failureGuide(hold).summary
+            : taskFlowNote(task, undefined, false, needsDecision));
   const summary =
     taskState === "ai" || taskState === "waiting"
-      ? `${note === "AI が実行中" ? "実行中" : note} · あなたは待つだけ`
+      ? [note || workStateLabel(taskState), "あなたは待つだけ"].join(" · ")
       : note;
   const header = group(
     "header",
@@ -8925,6 +8953,7 @@ function taskDetail(
       group(
         "div",
         "goal-heading",
+        workStateMark(taskState),
         ...refNodes(task.ref),
         modelTitle("h1", task.title, "work-heading"),
       ),
@@ -8967,7 +8996,7 @@ function taskDetail(
   if (inspectFailure) inspectFailure.dataset.failurePrimary = "true";
   const needsAttention =
     taskState === "failed" ||
-    Boolean(task.failure) ||
+    (taskState !== "ai" && Boolean(task.failure)) ||
     needsDecision ||
     Boolean(task.attention);
   const attention = needsAttention
@@ -9019,6 +9048,7 @@ function taskDetail(
     : undefined;
   const info = detailFold("情報", `task-info:${task.id}`, [
     facts([
+      ...(note ? [["状態の内訳", note] as const] : []),
       ["パス", task.paths.join(", ") || "—"],
       ...(task.outsideGoalPaths
         ? [
@@ -9281,9 +9311,9 @@ function taskOperations(
       : task.stage === "awaiting-integration"
         ? "統合待ち"
         : task.stage === "running" || task.stage === "review"
-          ? "AI が作業中"
+          ? "実行中"
           : task.stage === "done" || task.stage === "cancelled"
-            ? "完了済み"
+            ? workStateLabel(task.stage)
             : undefined;
   const operation = (
     label: string,
@@ -14291,10 +14321,16 @@ export function createHostPanel(
       publishFailure,
     }: ReturnType<typeof goalIssues>,
     openTask: (id: string) => void,
+    currentTasks: readonly NowTask[],
   ) {
     if (!channel) return [];
     const operator = channel;
     const cards: HTMLElement[] = [];
+    const recovering = new Set(
+      currentTasks
+        .filter((task) => task.state === "running" && nowTaskNote(task))
+        .map(({ id }) => id),
+    );
     const open = (id: string, label: string, key = "attention-task") =>
       action(label, `${key}:${id}`, () => openTask(id), "link");
     const failureTaskLink = (id: string, code: string | null) =>
@@ -14392,6 +14428,7 @@ export function createHostPanel(
     }
     for (const rows of taskProblems) {
       const problem = rows[0]!;
+      if (problem.taskId && recovering.has(problem.taskId)) continue;
       const task = goal.tasks.find(({ id }) => id === problem.taskId);
       const retryable =
         rows.find(canRetryProblem) ?? rows.find((row) => "canRetry" in row);
@@ -14452,6 +14489,7 @@ export function createHostPanel(
       cards.push(card);
     }
     for (const task of failedTasks) {
+      if (recovering.has(task.id)) continue;
       const next = goal.nextAction;
       const failed =
         next?.kind === "failed" && next.task?.id === task.id ? next : undefined;
@@ -14549,17 +14587,6 @@ export function createHostPanel(
   ): GoalListStatus {
     const current = now?.goals?.entries.find(({ id }) => id === goal.id);
     const currentTasks = current?.tasks ?? [];
-    const stoppedHold = (code: string) =>
-      ![
-        "merged-unbound",
-        "auth-required",
-        "usage-limit",
-        "merge-method-not-allowed",
-        "credential-leak",
-        "scan-incomplete",
-        "task-budget",
-        "executor-question",
-      ].includes(code);
     const related = ({
       goalId,
       goalRef,
@@ -14574,7 +14601,7 @@ export function createHostPanel(
     const abandoned = new Set<string>();
     const terminal = new Set([
       ...currentTasks
-        .filter(({ state }) => state === "done")
+        .filter(({ state }) => state === "done" || state === "cancelled")
         .map(({ ref }) => ref),
       ...tasks
         .filter(
@@ -14619,7 +14646,7 @@ export function createHostPanel(
         if (task.status === "failed") failed.add(task.ref);
         if (task.workflowHoldReason === "repair-failed")
           abandoned.add(task.ref);
-        if (task.workflowHoldReason && stoppedHold(task.workflowHoldReason))
+        if (task.workflowHoldReason && taskStopHold(task.workflowHoldReason))
           stopped.add(task.ref);
       }
       for (const problem of goalProblems) {
@@ -14637,7 +14664,7 @@ export function createHostPanel(
           current?.runningTasks.some(({ id }) => id === taskId)
         )
           repairing.set(taskRef, "調査中");
-        else if (!problem.holdInboxId && stoppedHold(problem.code))
+        else if (!problem.holdInboxId && taskStopHold(problem.code))
           stopped.add(taskRef);
         if (problem.code === "repair-failed") abandoned.add(taskRef);
       }
@@ -14645,6 +14672,7 @@ export function createHostPanel(
         failed.add(goal.turn.reason.taskRef);
       for (const { ref, state } of currentTasks) {
         if (state === "stalled") stopped.add(ref);
+        if (state === "failed") failed.add(ref);
       }
     }
     const human =
@@ -14660,11 +14688,7 @@ export function createHostPanel(
               !stopped.has(taskRef) &&
               !repairing.has(taskRef)))
         );
-      }) ||
-      currentTasks.some(
-        ({ ref, state }) =>
-          state === "human" && !stopped.has(ref) && !repairing.has(ref),
-      );
+      }) || currentTasks.some(({ state }) => state === "human");
     const stoppedTasks = new Set(
       [...failed, ...stopped].filter((ref) => !repairing.has(ref)),
     );
@@ -15931,7 +15955,7 @@ export function createHostPanel(
           refreshBadges || current.hostCheck || (goalTab && !current.taskId)
             ? channel.request("goal.list", {})
             : undefined,
-          nowTab || goalList || (goalTab && !current.taskId)
+          nowTab || goalTab
             ? channel.request("workplace.now", nowTab && since ? { since } : {})
             : undefined,
           goalList ? channel.request("goal.recent", {}) : undefined,
@@ -16325,6 +16349,9 @@ export function createHostPanel(
           const goalSummary = {
             status: goalCondition(detail, now, detail.tasks),
             prs: goalPrNumbers(detail, items),
+            currentTasks:
+              now?.goals?.entries.find(({ id }) => id === detail.id)?.tasks ??
+              [],
             next: goals.filter(
               ({ id, turn: { reason } }) =>
                 id !== detail.id &&
@@ -16433,7 +16460,12 @@ export function createHostPanel(
               return goalDetail(
                 detail,
                 goalDetailBar(detail, goalSummary.status, now),
-                detailAttention(detail, issues, openTask),
+                detailAttention(
+                  detail,
+                  issues,
+                  openTask,
+                  goalSummary.currentTasks,
+                ),
                 running,
                 goalDecisions.human,
                 inbox
@@ -16536,6 +16568,12 @@ export function createHostPanel(
           }
         } else if (task.status === "fulfilled" && task.value) {
           const detail = task.value;
+          const nowTask =
+            nowResult.status === "fulfilled"
+              ? nowResult.value?.goals?.entries
+                  .find(({ id }) => id === detail.goalId)
+                  ?.tasks.find(({ id }) => id === detail.id)
+              : undefined;
           const decision = pending.find(
             (item) => item.subject.taskId === detail.id,
           );
@@ -16543,7 +16581,7 @@ export function createHostPanel(
             ? undefined
             : retryCommand(detail.id, items);
           renderWork(
-            [detail, decision?.id, command, goalTitle(detail.goalId)],
+            [detail, decision?.id, command, goalTitle(detail.goalId), nowTask],
             () =>
               taskDetail(
                 detail,
@@ -16619,6 +16657,7 @@ export function createHostPanel(
                 renderReviewFindings,
                 (taskId) => navigate({ tab: "goals", taskId }),
                 checkApprovalControls(detail, channel, () => void refresh()),
+                nowTask,
               ),
             detail,
           );

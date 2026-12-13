@@ -1662,15 +1662,6 @@ pre,
 .workplace-row-open {
   color: var(--action);
 }
-.workplace-row .work-state.waiting {
-  width: 12px;
-  height: 12px;
-  border: 1px dashed var(--text-3);
-  border-radius: 50%;
-}
-.workplace-row .waiting .visual-icon {
-  display: none;
-}
 @container workplace (width <= 520px) {
   .toolbar-actions {
     order: -1;
@@ -1797,25 +1788,8 @@ pre,
 .goal-list-status.yours {
   color: var(--attention);
 }
-.goal-list-status.done,
-.goal-list-row .work-state.done,
-.goal-heading .work-state.done {
+.goal-list-status.done {
   color: var(--done);
-}
-.goal-list-row .work-state:is(.waiting, .cancelled),
-.goal-heading .work-state:is(.waiting, .cancelled) {
-  width: 12px;
-  height: 12px;
-  border: 1px dashed var(--text-3);
-  border-radius: 50%;
-}
-.goal-list-row .work-state.cancelled,
-.goal-heading .work-state.cancelled {
-  border-style: solid;
-}
-.goal-list-row .waiting .visual-icon,
-.goal-heading .waiting .visual-icon {
-  display: none;
 }
 .goal-list-progress {
   display: grid;
@@ -2455,8 +2429,24 @@ code.diff-viewer-path,
 .work-state.yours {
   color: var(--attention);
 }
-.work-state.failed > .visual-icon {
+.work-state.failed {
   color: var(--danger);
+}
+.work-state.done {
+  color: var(--done);
+}
+.work-state.ai > .visual-icon {
+  fill: currentcolor;
+}
+.work-state:is(.waiting, .cancelled) {
+  display: inline-block;
+  width: var(--space-inline);
+  height: var(--space-inline);
+  border: 1px dashed var(--text-3);
+  border-radius: 50%;
+}
+.work-state.cancelled {
+  border-style: solid;
 }
 .owner.work-state {
   background: none;
@@ -3195,15 +3185,6 @@ code.diff-viewer-path,
   align-items: center;
   gap: var(--space-group);
 }
-.now-goal-title .waiting {
-  width: 12px;
-  height: 12px;
-  border: 1px dashed var(--text-3);
-  border-radius: 50%;
-}
-.now-goal-title .waiting .visual-icon {
-  display: none;
-}
 .now-star {
   color: var(--text-2);
 }
@@ -3223,6 +3204,8 @@ code.diff-viewer-path,
   min-width: 0;
 }
 .now-task-cell {
+  display: inline-grid;
+  place-items: center;
   inline-size: var(--space-inline);
   block-size: var(--space-inline);
   border: 1px solid var(--text-3);
@@ -3236,15 +3219,15 @@ code.diff-viewer-path,
   border-color: var(--done);
 }
 .now-task-cell.running {
-  background: var(--on-action);
+  border-color: transparent;
 }
-.now-task-cell.stalled {
-  background: var(--attention);
-  border-color: var(--attention);
-}
-.now-task-cell.human {
+.now-task-cell:is(.stalled, .failed) {
   background: var(--danger);
   border-color: var(--danger);
+}
+.now-task-cell.human {
+  background: var(--attention);
+  border-color: var(--attention);
 }
 .now-history {
   padding: var(--space-group) var(--space-inline);

@@ -1,9 +1,15 @@
 import { action, group, sectionTitle, textElement } from "./dom.ts";
 import { workStateMark } from "./icons.ts";
 import { formatDuration, type Methods } from "./protocol.ts";
+import {
+  compareWorkStates,
+  workStateLabel,
+  type WorkState,
+} from "./work-state.ts";
 
 type Now = Methods["workplace.now"]["result"];
 type NowGoal = Now["goals"]["entries"][number];
+export type NowTask = NowGoal["tasks"][number];
 type Pace = Now["pace"];
 type Recent = NonNullable<Now["sinceLastVisit"]>;
 type HistoryEntry = Recent["goalsAdded"]["entries"][number];
@@ -71,13 +77,21 @@ export function workplaceHeading(title: string) {
   return heading;
 }
 
-const taskStates = {
-  done: "完了",
-  running: "実行中",
-  stalled: "止まり",
-  human: "あなたの番",
-  pending: "待ち",
-};
+export const nowTaskStates = {
+  done: "done",
+  cancelled: "cancelled",
+  running: "ai",
+  stalled: "failed",
+  failed: "failed",
+  human: "yours",
+  pending: "waiting",
+} satisfies Record<NowTask["state"], WorkState>;
+
+export function nowTaskNote(task: NowTask) {
+  if (task.state === "stalled")
+    return `${formatDuration(task.inactiveMs)} 動きなし`;
+  return "note" in task ? task.note : undefined;
+}
 
 const stages: Readonly<Record<string, string>> = {
   plan: "計画中",
@@ -104,25 +118,24 @@ function ref(label: string) {
 
 function goalRow(goal: NowGoal, open: () => void) {
   const { tasks, runningTasks, state } = goal;
-  const mark =
-    state !== "active"
-      ? workStateMark("waiting", state === "planning" ? "計画中" : "依存待ち")
-      : tasks.some((task) => task.state === "stalled")
-        ? workStateMark("failed", "止まり")
-        : tasks.some((task) => task.state === "human")
-          ? workStateMark("yours")
-          : runningTasks.length
-            ? group("span", "work-state ai", star())
-            : workStateMark("waiting");
+  const goalState =
+    state === "active"
+      ? (tasks
+          .map(({ state }) => nowTaskStates[state])
+          .filter((state) => state !== "cancelled")
+          .sort(compareWorkStates)[0] ?? "waiting")
+      : "waiting";
   const cells = group(
     "span",
     "now-task-cells",
     ...tasks.map((task) => {
       const cell = textElement("span", "", `now-task-cell ${task.state}`);
-      const label = `${task.ref} · ${taskStates[task.state]}`;
+      const label = `${task.ref} · ${workStateLabel(nowTaskStates[task.state])}`;
       cell.setAttribute("role", "img");
       cell.setAttribute("aria-label", label);
-      cell.title = label;
+      const note = nowTaskNote(task);
+      cell.title = note ? `${label} · ${note}` : label;
+      if (task.state === "running") cell.append(star());
       return cell;
     }),
   );
@@ -143,7 +156,7 @@ function goalRow(goal: NowGoal, open: () => void) {
           "span",
           "now-running-task meta",
           ref(dependency.ref),
-          textElement("span", "待ち"),
+          textElement("span", "順番待ち"),
         ),
       );
   } else {
@@ -156,17 +169,31 @@ function goalRow(goal: NowGoal, open: () => void) {
           star(),
           textElement(
             "span",
-            `${stages[task.stage] ?? "実行中"} ${formatDuration(task.stageElapsedMs)}`,
+            nowTaskNote(task) ??
+              `${stages[task.stage] ?? "実行中"} ${formatDuration(task.stageElapsedMs)}`,
           ),
         ),
       );
+    for (const task of tasks) {
+      if (task.state === "running" || task.state === "done") continue;
+      const note = nowTaskNote(task);
+      if (note)
+        progress.append(
+          group(
+            "span",
+            "now-running-task meta",
+            ref(task.ref),
+            textElement("span", note),
+          ),
+        );
+    }
   }
   const button = action("", `now-goal:${goal.id}`, open, "now-goal");
   button.append(
     group(
       "span",
       "now-goal-title",
-      mark,
+      workStateMark(goalState),
       ref(goal.ref),
       workplaceHeading(goal.title),
     ),

@@ -2039,6 +2039,11 @@ function taskSummary(
     slow: slowByTask.get(id) ?? null,
     ...(verification && { verification: true as const }),
     ...(failureStage && { failureStage }),
+    ...(status === "succeeded" && {
+      completionNote: workflow?.prNumber
+        ? ("マージ" as const)
+        : ("コミットのみ" as const),
+    }),
     retries,
     ...(waitingFor.length ? { waitingFor } : {}),
     ...(waitingToStart && waitingForGoals.length > 0 && { waitingForGoals }),
@@ -3133,7 +3138,7 @@ export function v2HoldGuidance(
       return "依存の更新が Task のパスの外のファイルを変えます。task.get でそのファイルを確かめ、パスに足した Task に置き換えてください。";
   }
   if (code?.startsWith("env-"))
-    return `依存の環境の問題で止まりました（${code}）。environment 設定とキャッシュを確かめてから再開してください。`;
+    return `依存の環境の問題で停止しました（${code}）。environment 設定とキャッシュを確かめてから再開してください。`;
 }
 
 const v2CheckInfrastructureGuidance =

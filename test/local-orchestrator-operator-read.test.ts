@@ -297,6 +297,7 @@ test("workplace.now projects Goal dependencies, Task stages and the oldest human
   );
   stage.run(pending, goalId, "plan", null, base, at);
   event(at, "task.stage-changed", running, { from: "plan", to: "implement" });
+  event(at, "task.stage-started", running, { stage: "implement" });
   event(nowFixtureTime(20, 8), "task.stage-changed", running, {
     from: "implement",
     to: "implement",
@@ -347,6 +348,52 @@ test("workplace.now projects Goal dependencies, Task stages and the oldest human
   );
   assert.throws(() => readWorkplaceNow(source, { since: 10 }));
   assert.throws(() => readWorkplaceNow(source, { extra: true }));
+});
+
+test("workplace.now keeps an active repair running and separates Task outcomes", () => {
+  using f = stallFixture();
+  const repairing = f.add("Repairing a stall", "implement", true, "stalled");
+  const abandoned = f.add(
+    "Repair abandoned",
+    "implement",
+    true,
+    "repair-failed",
+  );
+  const cancelled = f.add("Withdrawn", "withdrawn", false);
+  const committed = f.add("Committed", "done", false);
+  const merged = f.task("Merged");
+  f.db
+    .query(
+      `
+    INSERT INTO task_stages (task_id, goal_id, stage, base_main_commit, candidate_commit, updated_at, pr_number)
+    VALUES (?, ?, 'done', ?, ?, ?, 42)
+  `,
+    )
+    .run(merged, f.goalId, base, "b".repeat(40), f.at);
+  const queued = f.add("Waiting for a slot", "implement", false);
+  f.event(f.at, "task.repair-state", repairing, {
+    revision: 0,
+    cause: "stall",
+    status: "repairing",
+    action: "retry-stage",
+  });
+  f.observe(25 * 60_000);
+  const { tasks } = f.read().goals.entries.find(({ id }) => id === f.goalId)!;
+  assert.deepEqual(
+    tasks.map((task) => [
+      task.id,
+      task.state,
+      "note" in task ? task.note : undefined,
+    ]),
+    [
+      [repairing, "running", "修理中"],
+      [abandoned, "failed", "修理を諦めた"],
+      [cancelled, "cancelled", undefined],
+      [committed, "done", "コミットのみ"],
+      [merged, "done", "マージ"],
+      [queued, "pending", undefined],
+    ],
+  );
 });
 
 function stallFixture() {

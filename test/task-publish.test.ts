@@ -47,6 +47,7 @@ import {
   operatorGoal,
   operatorGoalList,
   operatorInbox,
+  operatorNow,
   operatorProblems,
   operatorTask,
   operatorTaskList,
@@ -640,6 +641,12 @@ test("Task publication audits each mutation, includes review evidence, and compl
     prUrl: prIdentity.url,
     weight: "action",
   });
+  assert.partialDeepStrictEqual(
+    operatorNow(source)
+      .goals.entries.find(({ id }) => id === f.goalId)
+      ?.tasks.find(({ id }) => id === f.taskId),
+    { state: "human", note: "マージ待ち" },
+  );
   for (const item of [review, mergeWait]) {
     assert.equal(isPendingDecision(item), true);
     assert.equal(aiPending(item), false);

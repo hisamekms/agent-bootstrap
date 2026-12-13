@@ -1,4 +1,4 @@
-import { group } from "./dom.ts";
+import { group, textElement } from "./dom.ts";
 import { workStateIcon, workStateLabel, type WorkState } from "./work-state.ts";
 
 const paths = {
@@ -76,5 +76,12 @@ export function workStateMark(
   state: WorkState,
   label: string = workStateLabel(state),
 ) {
-  return visual(workStateIcon(state), label, `work-state ${state}`);
+  const name = workStateIcon(state);
+  const classes = `work-state ${state}`;
+  if (name) return visual(name, label, classes);
+  const mark = textElement("span", "", classes);
+  mark.setAttribute("role", "img");
+  mark.setAttribute("aria-label", label);
+  mark.title = label;
+  return mark;
 }
