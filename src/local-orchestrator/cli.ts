@@ -59,6 +59,7 @@ import {
   checkWorkplaceText,
   configuredCredentialScanner,
   createCredentialScanner,
+  credentialHoldReason,
   recordedCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
@@ -1630,8 +1631,25 @@ export async function runCli(
         undefined,
         () => {},
       );
-      await scan(JSON.stringify(drafts));
-      writeJson(io, drafts, false);
+      const screened = [];
+      for (const { draft, reason, ...event } of drafts) {
+        try {
+          // Screen the raw fields and retain checks that depend on their
+          // serialized representation.
+          await scan(
+            draft.title,
+            draft.objective,
+            ...draft.acceptance,
+            reason,
+            JSON.stringify({ draft, reason }),
+          );
+          screened.push({ ...event, draft, reason });
+        } catch (error) {
+          if (credentialHoldReason(error) !== "credential-leak") throw error;
+          screened.push({ ...event, withheld: "credential-leak" });
+        }
+      }
+      writeJson(io, screened, false);
       return 0;
     }
     const store: OrchestratorStore = OrchestratorStore.open(

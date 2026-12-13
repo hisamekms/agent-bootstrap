@@ -1072,26 +1072,123 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
   assert.deepEqual(readFileSync(filename + "-wal"), wal);
 
   const env = configEnv(root);
-  const privateText = "fixture-private-repair-text";
+  const privateTitle = "fixture-private-repair-title";
+  const privateObjective = "fixture-private-repair-objective";
+  const privateReason = "Bearer fixture_private_repair_reason";
+  const pem = [
+    "-----BEGIN PRIVATE KEY-----",
+    "fixture-private-key-body",
+    "-----END PRIVATE KEY-----",
+  ];
   writePrivateConfig(userConfigPath(env), configRoot(env), {
     version: 1,
-    claude: { leakPatterns: [privateText] },
+    claude: {
+      leakPatterns: [
+        `^${privateTitle}$`,
+        `^${privateObjective}$`,
+        String.raw`^-----BEGIN PRIVATE KEY-----\r?\n[\s\S]+\r?\n-----END PRIVATE KEY-----$`,
+      ],
+    },
   });
-  store.workflowWrite((_db, audit) => {
-    audit.append(repair, "task", taskId, {
-      ...failed,
-      draft: { ...draft, title: privateText },
-    });
+  const privateDraft = {
+    ...draft,
+    title: "fixture-withheld-draft-title",
+    objective: "fixture-withheld-draft-objective",
+    acceptance: ["fixture-withheld-draft-acceptance"],
+  };
+  const privateFailure = {
+    ...failed,
+    reason: "fixture-withheld-reason",
+    draft: privateDraft,
+  };
+  const { at, withheldIds, cleanId } = store.workflowWrite((_db, audit) => {
+    const withheldIds = [
+      { ...privateFailure, draft: { ...privateDraft, title: privateTitle } },
+      {
+        ...privateFailure,
+        draft: { ...privateDraft, objective: privateObjective },
+      },
+      {
+        ...privateFailure,
+        draft: {
+          ...privateDraft,
+          acceptance: [...privateDraft.acceptance, pem.join("\n")],
+        },
+      },
+      { ...privateFailure, reason: privateReason },
+    ].map((data) => audit.append(repair, "task", taskId, data));
+    const cleanId = audit.append(repair, "task", taskId, withDraft);
+    return { at: audit.at, withheldIds, cleanId };
   });
-  const beforeRefusal = readdirSync(root, { recursive: true }).sort();
-  const refused = await cli(state, ["repair-drafts", "--since", "third-draft"]);
-  assert.equal(refused.code, 1);
-  assert.equal(refused.stdout, "");
-  assert.equal(refused.stderr, "credential-leak\n");
+  const beforeScreening = readdirSync(root, { recursive: true }).sort();
+  const mixed = await cli(state, ["repair-drafts", "--since", "third-draft"]);
+  assert.equal(mixed.code, 0);
+  assert.equal(mixed.stderr, "");
+  for (const text of [
+    privateTitle,
+    privateObjective,
+    privateReason,
+    ...pem,
+    privateDraft.title,
+    privateDraft.objective,
+    ...privateDraft.acceptance,
+    privateFailure.reason,
+  ])
+    assert.equal(mixed.stdout.includes(text), false);
+  const withheldRows = withheldIds.map((id) => ({
+    id,
+    at,
+    goalId,
+    taskId,
+    withheld: "credential-leak",
+  }));
+  const cleanRow = {
+    id: cleanId,
+    at,
+    goalId,
+    taskId,
+    draft,
+    reason: failed.reason,
+  };
+  assert.deepEqual(JSON.parse(mixed.stdout), [...withheldRows, cleanRow]);
+  assert.deepEqual(await read("--since", "third-draft", "--limit", "1"), [
+    withheldRows[0],
+  ]);
+  assert.deepEqual(await read("--since", withheldIds[3]!), [cleanRow]);
   assert.deepEqual(
     readdirSync(root, { recursive: true }).sort(),
-    beforeRefusal,
+    beforeScreening,
   );
+
+  // Bypass the event size limit in this fixture to exercise an incomplete scan.
+  const legacyDb = new Database(filename);
+  try {
+    legacyDb.query("PRAGMA ignore_check_constraints=ON").run();
+    legacyDb
+      .query(
+        "INSERT INTO events (id, at, kind, subject_kind, subject_id, data) VALUES (?, ?, ?, 'task', ?, ?)",
+      )
+      .run(
+        "oversized-draft",
+        at,
+        repair,
+        taskId,
+        JSON.stringify({
+          ...withDraft,
+          draft: { ...draft, objective: "x".repeat(16 * 1024 * 1024 + 1) },
+        }),
+      );
+  } finally {
+    legacyDb.close();
+  }
+  const incomplete = await cli(state, [
+    "repair-drafts",
+    "--since",
+    withheldIds[3]!,
+  ]);
+  assert.equal(incomplete.code, 1);
+  assert.equal(incomplete.stdout, "");
+  assert.equal(incomplete.stderr, "credential-leak\n");
 });
 
 test("repair-drafts rejects invalid options and does not initialize missing state", async () => {
