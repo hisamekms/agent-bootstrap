@@ -186,6 +186,15 @@ in a host-controlled directory outside those workspaces and snapshots.
   `set <gate> <value>`. Setting a gate to `agent` displays a warning.
 - `events [--subject <id>] [--limit <n>]` lists recent audit events, newest
   first. The limit defaults to 50 and accepts values from 1 to 1,000.
+- `repair-drafts [--since <イベント ID または UTC の ISO 8601 時刻>] [--limit <n>]`
+  は `events` と同じ対象の監査を読み、下書き付きの失敗イベントを記録順に
+  JSON 配列で返す。各要素は `id`、`at`、`goalId`、`taskId`、`draft`、
+  `reason` を含む。`--since` の位置または時刻より後の下書きを最大
+  `n` 件返す（1〜1,000、既定 50）。続きは最後に受け取った `id` を
+  `--since` に渡す。同じ Task の下書きもイベントごとに返すため、窓口側では
+  イベント ID で重複を判定する。下書きの本文は信頼できないデータとして扱い、
+  制御文字は JSON 出力でエスケープする。監査や状態を更新せず、Task の登録は
+  窓口を経由する。
 
 The CLI exits with 0 on success, 1 on refusal or failure, and 2 on usage errors.
 

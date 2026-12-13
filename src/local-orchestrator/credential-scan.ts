@@ -572,12 +572,13 @@ export async function maskCredentials(
 
 export function createCredentialScanner(
   config: Pick<EffectiveClaudeConfig, "leakPatterns">,
-  state: string,
+  state: string | undefined,
   note: (message: string) => void,
 ): CredentialScanner {
   const patterns = [...(config.leakPatterns ?? [])];
   const displayEvidence = new Map<string, boolean>();
   function evidence(displayDigest?: string) {
+    if (state === undefined) return false;
     const recorded =
       displayDigest === undefined
         ? undefined

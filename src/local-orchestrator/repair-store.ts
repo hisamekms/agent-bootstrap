@@ -141,6 +141,69 @@ type RepairRecord = RepairState & {
   executionId?: string;
 };
 
+export interface RepairDraftQuery {
+  since?: { id: string } | { at: string };
+  limit: number;
+}
+
+export function listRepairDrafts(
+  db: Connection,
+  { since, limit }: RepairDraftQuery,
+) {
+  const cursor =
+    since && "id" in since
+      ? db
+          .query<{ position: number }>(
+            "SELECT rowid AS position FROM events WHERE id = ?",
+          )
+          .get(since.id)
+      : undefined;
+  if (cursor === null) return;
+  const at = since && "at" in since ? since.at : null;
+  return db
+    .query<{
+      id: string;
+      at: string;
+      goalId: string;
+      taskId: string;
+      data: string;
+    }>(
+      `SELECT e.id, e.at, t.goal_id AS goalId, e.subject_id AS taskId, e.data
+      FROM events e JOIN tasks t ON t.id = e.subject_id
+      WHERE e.rowid > ?
+        AND (? IS NULL OR e.at > ?)
+        AND e.subject_kind = 'task' AND e.kind = 'task.repair-state'
+        AND json_extract(e.data, '$.status') = 'failed'
+        AND json_type(e.data, '$.draft') = 'object'
+      ORDER BY e.rowid LIMIT ?`,
+    )
+    .all(cursor?.position ?? 0, at, at, limit)
+    .map(({ data, ...event }) => {
+      const { draft, reason } = JSON.parse(data) as Extract<
+        RepairState,
+        { status: "failed" }
+      >;
+      const {
+        title,
+        objective,
+        acceptance,
+        trustBoundary,
+        suggestedIntegration,
+      } = draft!;
+      return {
+        ...event,
+        draft: {
+          title,
+          objective,
+          acceptance,
+          trustBoundary,
+          suggestedIntegration,
+        },
+        reason,
+      };
+    });
+}
+
 export function recordRepair(
   audit: WorkflowAudit,
   state: V2Task,
