@@ -1096,11 +1096,17 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
 
 test("repair-drafts rejects invalid options and does not initialize missing state", async () => {
   using state = orchestratorFixture("lo-cli-repair-drafts-");
+  state.store.close();
+  const filename = join(state.root, "checkpoint #1?.db");
+  const database = readFileSync(state.filename);
+  writeFileSync(filename, database, { mode: 0o600 });
+  const checkpoint = { ...state, filename };
   const checkpointFiles = readdirSync(state.root).sort();
-  const empty = await cli(state, ["repair-drafts"]);
+  const empty = await cli(checkpoint, ["repair-drafts"]);
   assert.equal(empty.code, 0, empty.stderr);
   assert.deepEqual(JSON.parse(empty.stdout), []);
   assert.deepEqual(readdirSync(state.root).sort(), checkpointFiles);
+  assert.deepEqual(readFileSync(filename), database);
   for (const args of [
     ["extra"],
     ["--subject", "task-id"],
@@ -1117,7 +1123,7 @@ test("repair-drafts rejects invalid options and does not initialize missing stat
     assert.equal(result.code, 2, args.join(" "));
     assert.match(result.stderr, /^Usage:/);
   }
-  const unknown = await cli(state, [
+  const unknown = await cli(checkpoint, [
     "repair-drafts",
     "--since",
     "unknown-event",

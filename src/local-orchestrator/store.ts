@@ -472,11 +472,14 @@ export interface Connection {
   close(): void;
 }
 // Bun provides SQLite at runtime. The project has no downloaded Bun types.
-const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+const { Database, constants } = createRequire(import.meta.url)(
+  "bun:sqlite",
+) as {
   Database: new (
     filename: string,
-    options: { create?: boolean; strict: boolean; readonly?: boolean },
+    options: number | { create?: boolean; strict: boolean; readonly?: boolean },
   ) => Connection;
+  constants: { SQLITE_OPEN_READONLY: number; SQLITE_OPEN_URI: number };
 };
 
 export type StoreErrorCode =
@@ -18111,10 +18114,13 @@ ${result.tail}`,
     const checkpoint = !wal || wal.size === 0;
     if (!checkpoint && !lstatSync(`${filename}-shm`, { throwIfNoEntry: false }))
       throw new OrchestratorStoreError("open-failed");
-    const path = checkpoint
-      ? `${pathToFileURL(filename)}?immutable=1`
-      : filename;
-    const db = new Database(path, { readonly: true, strict: true });
+    // SQLite builds do not all recognize file: URIs by default.
+    const db = checkpoint
+      ? new Database(
+          `${pathToFileURL(filename)}?immutable=1`,
+          constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
+        )
+      : new Database(filename, { readonly: true, strict: true });
     try {
       db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
       if (
