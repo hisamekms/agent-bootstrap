@@ -280,6 +280,7 @@ function uncertain(event: IntegrationEvent) {
     event.kind === "requested" ||
     event.kind === "revision.requested" ||
     event.kind === "review.noted" ||
+    event.kind === "review.answer" ||
     event.kind === "environment.resolve-authorized" ||
     event.kind === "environment.outputs-excluded" ||
     event.kind === "environment.updated" ||
@@ -3136,8 +3137,6 @@ export class Conductor {
             pin: { base, candidate, digest },
             review,
             ...(review === "concern" && value.notes && { notes: value.notes }),
-            ...(review === "concern" &&
-              value.rawAnswer !== undefined && { rawAnswer: value.rawAnswer }),
           },
           ...(review === "concern" && { code: "review-concern" }),
         };

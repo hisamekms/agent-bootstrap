@@ -398,6 +398,45 @@ function fixture(options: Options = {}) {
                 if (observed.outcome === "failed")
                   throw new Error("fixture reviewer failure");
                 const review = options.review ?? "pass";
+                if (review === "concern") {
+                  events.push(
+                    {
+                      kind: "review.answer",
+                      run,
+                      digest,
+                      at,
+                      evidence: {
+                        attempt: 1,
+                        result: "invalid",
+                        reason: "notes-too-long",
+                        answerBytes: 3013,
+                      },
+                    },
+                    {
+                      kind: "review.answer",
+                      run,
+                      digest,
+                      at,
+                      evidence: {
+                        attempt: 2,
+                        result: "requested",
+                        retryRun: randomUUID(),
+                      },
+                    },
+                    {
+                      kind: "review.answer",
+                      run,
+                      digest,
+                      at,
+                      evidence: {
+                        attempt: 2,
+                        result: "invalid",
+                        reason: "bad-criteria",
+                        answerBytes: 135,
+                      },
+                    },
+                  );
+                }
                 events.push({
                   kind: "review.submitted",
                   run,
@@ -760,6 +799,41 @@ test("verification infrastructure failures and review concerns hold their own st
   for (let i = 0; i < 4; i++) await reviewing.tick();
   assert.equal(concern.stage().stage, "ai-review");
   assert.equal(concern.stage().holdReason, "review-concern");
+  let investigated = false;
+  const diagnosis = concern.conductor(concern.store, {
+    async investigate(input) {
+      investigated = true;
+      assert.partialDeepStrictEqual(input.trace, {
+        reviewAnswers: [
+          {
+            kind: "review.answer",
+            evidence: {
+              attempt: 1,
+              result: "invalid",
+              reason: "notes-too-long",
+              answerBytes: 3013,
+            },
+          },
+          {
+            kind: "review.answer",
+            evidence: { attempt: 2, result: "requested" },
+          },
+          {
+            kind: "review.answer",
+            evidence: {
+              attempt: 2,
+              result: "invalid",
+              reason: "bad-criteria",
+              answerBytes: 135,
+            },
+          },
+        ],
+      });
+      return diagnose("human");
+    },
+  });
+  await diagnosis.tick();
+  assert.equal(investigated, true);
 });
 
 for (const [path, newMode, reason] of [

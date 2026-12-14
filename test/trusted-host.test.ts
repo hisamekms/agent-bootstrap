@@ -6850,7 +6850,7 @@ test("a failed Claude Reviewer captures its result and separately screens the ne
   assert.deepEqual(callbacks, [new Uint8Array()]);
 });
 
-test("WorkSession frames cross the fake sandbox boundary only for an audited Worker", async (t) => {
+test("WorkSession frames cross the fake sandbox boundary for an audited Worker or authorized Task Reviewer", async (t) => {
   const frame = Buffer.from(
     'projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',
   );
@@ -6879,9 +6879,18 @@ test("WorkSession frames cross the fake sandbox boundary only for an audited Wor
   const starts = calls.filter((call) => call === "create").length;
   await assert.rejects(
     host.runReviewer({ sandbox: plan.sandbox, command }),
-    /Only Worker/,
+    /WorkSession is unavailable/,
   );
   assert.equal(calls.filter((call) => call === "create").length, starts);
+
+  const review = await host.runReviewer(
+    { sandbox: plan.sandbox, command },
+    undefined,
+    undefined,
+    { taskExecution: true, reviewerAnswerSession: true },
+  );
+  assert.equal(review.outcome, "ok");
+  assert.deepEqual(review.workSession, frame);
 
   const fault = observedFixture(
     t,

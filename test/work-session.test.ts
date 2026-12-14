@@ -519,7 +519,7 @@ test("host session selection refuses incompatible sandbox specs and commands", (
   assert.deepEqual(selectWorkSession(undefined, {}, {}), missing);
 });
 
-test("Codex WorkSession requires explicit opt-in and refuses non-Worker commands", () => {
+test("Codex WorkSession requires Worker opt-in and refuses Worker sessions for a Reviewer", () => {
   const options = {
     endpoint: { kind: "host-port", port: 8080 },
     model: "gpt-6.2-sol",
@@ -541,6 +541,39 @@ test("Codex WorkSession requires explicit opt-in and refuses non-Worker commands
     assert.equal(command.workSessionReason, "session-state-missing");
     assert.match(command.argv[2]!, /--ephemeral/);
   }
+});
+
+test("a Codex correction restores the Reviewer's own session in read-only mode", async () => {
+  const reviewer = codexRoleHarness(
+    {
+      endpoint: { kind: "host-port", port: 8080 },
+      model: "gpt-6.2-sol",
+    },
+    [],
+  );
+  const workSessionId = "reviewer-fixture";
+  const input = { ...task, role: "Reviewer" as const };
+  const first = reviewer.command({ ...input, workSession: { workSessionId } });
+  assert.ok(first.workSession);
+  assert.doesNotMatch(first.argv[2]!, /--ephemeral/);
+  const adapter = workSessionAdapter("codex");
+  const captured = await adapter.captureSessionState(
+    workSessionId,
+    result(paths.codex),
+  );
+  assert.ok("state" in captured);
+  const retry = reviewer.command({
+    ...input,
+    prompt: "Correct the review answer.",
+    workSession: { workSessionId, resume: captured.state },
+  });
+  assert.ok(retry.workSession?.restore);
+  assert.match(retry.argv[2]!, /-C \/review resume .*sandbox_mode="read-only"/);
+  assert.doesNotMatch(
+    retry.argv[2]!,
+    /--dangerously-bypass-approvals-and-sandbox/,
+  );
+  assert.equal(retry.argv[4], "Correct the review answer.");
 });
 
 test("Codex resumed capture accepts a single changed rollout path and refuses ambiguous matches", async (t) => {

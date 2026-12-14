@@ -5,6 +5,7 @@ import { containsCredentialToken } from "../outbound-screen.ts";
 import {
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ANSWER_LIMIT_BYTES,
+  type ReviewAnswerRejection,
 } from "./review-criteria.ts";
 
 export const rawAnswerLimit = LEGACY_REVIEW_ANSWER_LIMIT_BYTES;
@@ -50,6 +51,34 @@ export function rawReviewerAnswer(
     bytes.subarray(0, v2 ? REVIEW_ANSWER_LIMIT_BYTES : rawAnswerLimit),
     { stream: true },
   );
+}
+
+/** The CLI text helps explain a rejected transport without accepting or keeping it. */
+export function rejectedTaskReviewerOutput(
+  response: Uint8Array,
+  answerLimit: number,
+): { reason: ReviewAnswerRejection; answerBytes: number } {
+  const parsed = parseClaudeCodeResult(response);
+  const answerBytes = parsed
+    ? Buffer.byteLength(parsed.text)
+    : response.byteLength;
+  if (answerBytes > answerLimit)
+    return { reason: "answer-too-long", answerBytes };
+  let text: string;
+  try {
+    text =
+      parsed?.text ??
+      new TextDecoder("utf-8", { fatal: true }).decode(response);
+  } catch {
+    return { reason: "not-utf8", answerBytes };
+  }
+  if (!answerBytes) return { reason: "missing-answer", answerBytes };
+  try {
+    JSON.parse(text);
+  } catch {
+    return { reason: "not-json", answerBytes };
+  }
+  return { reason: "missing-structured-output", answerBytes };
 }
 
 export function taskReviewerOutput(

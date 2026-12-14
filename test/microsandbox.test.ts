@@ -1147,6 +1147,18 @@ test("WorkSession uses exec pipes and capture failure leaves the Worker result i
         reason && reason + "\n",
       );
     }
+    const accepted = await f.runtime.exec(handle, {
+      ...command,
+      workSession: {
+        ...command.workSession,
+        captureWhen(stdout) {
+          assert.deepEqual(stdout, restore);
+          return false;
+        },
+      },
+    });
+    assert.equal(accepted.exitCode, 0);
+    assert.equal(accepted.workSession, undefined);
     const events = await f.events();
     const create = events.find(({ args }) => args[0] === "create");
     assert.ok(create);
@@ -1162,7 +1174,7 @@ test("WorkSession uses exec pipes and capture failure leaves the Worker result i
     }
     assert.deepEqual(
       execs.map(({ args }) => args.includes("--no-stdin")),
-      [false, true, false, true, false, true],
+      [false, true, false, true, false, true, false],
     );
   } finally {
     await f.runtime.destroy(handle);

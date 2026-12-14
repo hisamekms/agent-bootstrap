@@ -6,6 +6,8 @@ import {
   REVIEW_ASSESSMENT_LIMIT_BYTES,
   validReviewCriteria,
   type AssessedCriterion,
+  type ReviewAnswerEvidence,
+  type ReviewAnswerRejection,
 } from "./local-orchestrator/review-criteria.ts";
 import {
   stripDefaultIgnorable,
@@ -41,7 +43,7 @@ import { summarizePackageDiff, type PackageDiff } from "./environments/lock.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import { containsRoot, foldedPath } from "./environments/archive.ts";
 import { bunAdapter } from "./environments/bun.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   CommitMessageError,
   commitMessageRevisionNote,
@@ -127,6 +129,7 @@ import {
 } from "./verification-output.ts";
 import {
   HostAuditError,
+  type ReviewerPlan,
   type ReviewerRun,
   type TrustedHost,
   type TrustedHostRunOptions,
@@ -536,6 +539,22 @@ type Plan = {
   readonly onWorkerStderr?: TrustedHostRunOptions["onWorkerStderr"];
   readonly workerReport?: () => Uint8Array | undefined;
   readonly reviewerHostServices?: readonly HostService[];
+  readonly reviewerSession?: {
+    start(runId: string): SandboxCommand;
+    resume(
+      run: ReviewerRun,
+      prompt: string,
+      timeoutMs: number,
+    ): Promise<SandboxCommand | undefined>;
+  };
+  readonly recordReviewAnswer?: (
+    event: Extract<Event, { kind: "review.answer" }>,
+  ) => void;
+  /** The harness rejected the transport envelope. Supply metadata only. */
+  readonly rejectedReviewerOutput?: (
+    response: Uint8Array,
+    answerLimit: number,
+  ) => { reason: ReviewAnswerRejection; answerBytes: number };
   /** Maps the Reviewer's raw stdout to the review JSON, for harnesses that
    * wrap their answer (for example a CLI result object). Verification output
    * is never transformed. */
@@ -815,62 +834,70 @@ export function verificationResult(run: VerificationRun): {
   }
 }
 
-/** `{"review": "pass" | "revise"}`, optionally with bounded `notes` text for
- * the next Worker; blank notes mean none. A successful run with a missing or
- * invalid answer adds a diagnostic note to the concern. */
-function reviewResult(
-  run: ReviewerRun,
-  assignedCriterionIds: readonly string[] | undefined,
-): {
+type ParsedReview = {
   review: Review;
   notes?: string;
   criteria?: AssessedCriterion[];
   criterionEvidence?: string[];
-} {
-  if (run.outcome !== "ok") return { review: "concern" };
-  const bytes = run.response;
-  if (!bytes?.length) return { review: "concern", notes: MISSING_ANSWER_NOTE };
-  const invalid = { review: "concern", notes: INVALID_ANSWER_NOTE } as const;
-  if (bytes.length > REVIEW_ANSWER_LIMIT_BYTES) return invalid;
+  invalid?: { reason: ReviewAnswerRejection; answerBytes: number };
+};
+
+function reviewResult(
+  bytes: Uint8Array | undefined,
+  assignedCriterionIds: readonly string[] | undefined,
+): ParsedReview {
+  const invalid = (reason: ReviewAnswerRejection): ParsedReview => ({
+    review: "concern",
+    notes:
+      reason === "missing-answer" ? MISSING_ANSWER_NOTE : INVALID_ANSWER_NOTE,
+    invalid: { reason, answerBytes: bytes?.byteLength ?? 0 },
+  });
+  if (!bytes?.length) return invalid("missing-answer");
+  if (bytes.length > REVIEW_ANSWER_LIMIT_BYTES)
+    return invalid("answer-too-long");
+  let text: string;
   try {
-    const result: unknown = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    );
-    if (!result || Array.isArray(result) || typeof result !== "object")
-      return invalid;
-    const { review, notes, criteria, ...extra } = result as Record<
-      string,
-      unknown
-    >;
-    if (Object.keys(extra).length) return invalid;
-    if (review !== "pass" && review !== "revise") return invalid;
-    if (
-      notes !== undefined &&
-      (typeof notes !== "string" ||
-        (notes.trim() &&
-          (Buffer.byteLength(notes) > NOTE_LIMIT_BYTES ||
-            notes.includes("\0"))))
-    )
-      return invalid;
-    if (
-      !assignedCriterionIds &&
-      (criteria === undefined
-        ? bytes.length
-        : Buffer.byteLength(JSON.stringify({ review, notes }))) >
-        LEGACY_REVIEW_ANSWER_LIMIT_BYTES
-    )
-      return invalid;
-    const answer = { review, ...(notes?.trim() && { notes }) } as const;
-    if (!assignedCriterionIds || criteria === undefined) return answer;
-    if (!validReviewCriteria(criteria)) return invalid;
-    return {
-      ...answer,
-      criteria: assessReviewCriteria(criteria, assignedCriterionIds),
-      criterionEvidence: criteria.map(({ evidence }) => evidence),
-    };
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    return invalid;
+    return invalid("not-utf8");
   }
+  let result: unknown;
+  try {
+    result = JSON.parse(text);
+  } catch {
+    return invalid("not-json");
+  }
+  if (!result || Array.isArray(result) || typeof result !== "object")
+    return invalid("bad-review");
+  const { review, notes, criteria, ...extra } = result as Record<
+    string,
+    unknown
+  >;
+  if (Object.keys(extra).length) return invalid("extra-keys");
+  if (review !== "pass" && review !== "revise") return invalid("bad-review");
+  if (
+    notes !== undefined &&
+    (typeof notes !== "string" || notes.includes("\0"))
+  )
+    return invalid("bad-notes");
+  if (notes !== undefined && Buffer.byteLength(notes) > NOTE_LIMIT_BYTES)
+    return invalid("notes-too-long");
+  if (
+    !assignedCriterionIds &&
+    (criteria === undefined
+      ? bytes.length
+      : Buffer.byteLength(JSON.stringify({ review, notes }))) >
+      LEGACY_REVIEW_ANSWER_LIMIT_BYTES
+  )
+    return invalid("answer-too-long");
+  const answer = { review, ...(notes?.trim() && { notes }) } as const;
+  if (!assignedCriterionIds || criteria === undefined) return answer;
+  if (!validReviewCriteria(criteria)) return invalid("bad-criteria");
+  return {
+    ...answer,
+    criteria: assessReviewCriteria(criteria, assignedCriterionIds),
+    criterionEvidence: criteria.map(({ evidence }) => evidence),
+  };
 }
 
 function samePin(a: PinnedCandidate, b: PinnedCandidate): boolean {
@@ -1072,7 +1099,14 @@ export class ReviewedIntegration {
             })),
           }
         : {}),
-      ...(plan.reviewerOutput ? { reviewerOutput: plan.reviewerOutput } : {}),
+      ...(plan.reviewerOutput && { reviewerOutput: plan.reviewerOutput }),
+      ...(plan.rejectedReviewerOutput && {
+        rejectedReviewerOutput: plan.rejectedReviewerOutput,
+      }),
+      ...(plan.reviewerSession && { reviewerSession: plan.reviewerSession }),
+      ...(plan.recordReviewAnswer && {
+        recordReviewAnswer: plan.recordReviewAnswer,
+      }),
     };
   }
 
@@ -1268,6 +1302,7 @@ export class ReviewedIntegration {
     instructions: RunInstructions | undefined,
     message: Uint8Array | undefined,
     prFile: SandboxFile | undefined,
+    append: (event: Event) => Promise<void>,
     id?: string,
   ) {
     const tree = this.#plan.tree;
@@ -1357,35 +1392,79 @@ export class ReviewedIntegration {
           undeterminable = paths.length;
       }
       await this.#recordInstructionLayers("Reviewer", instructions);
-      const run = await this.#host.runReviewer(
-        {
-          sandbox: {
-            ...this.#plan.reviewerSandbox,
-            maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
-            readOnlyFiles: files,
-            ...(prepared
-              ? {
-                  repository: {
-                    gitDir: prepared.gitDir,
-                    tree: prepared.tree,
-                    ...(prepared.baseTree && { baseTree: prepared.baseTree }),
-                  },
-                }
-              : {}),
-          },
-          command: this.#plan.reviewer,
+      const plan: ReviewerPlan = {
+        sandbox: {
+          ...this.#plan.reviewerSandbox,
+          maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
+          readOnlyFiles: files,
+          ...(prepared
+            ? {
+                repository: {
+                  gitDir: prepared.gitDir,
+                  tree: prepared.tree,
+                  ...(prepared.baseTree && { baseTree: prepared.baseTree }),
+                },
+              }
+            : {}),
         },
-        id,
+        command: this.#plan.reviewer,
+      };
+      const session =
+        !omitted && !undeterminable ? this.#plan.reviewerSession : undefined;
+      const runId = id ?? randomUUID();
+      const started = session?.start(runId) ?? plan.command;
+      const assigned = goalContext?.assignedCriterionIds;
+      const command = started.workSession
+        ? {
+            ...started,
+            workSession: {
+              ...started.workSession,
+              captureWhen: (stdout: Uint8Array) =>
+                this.#parseReviewAnswer(stdout, assigned).invalid !== undefined,
+            },
+          }
+        : started;
+      const options: TrustedHostRunOptions = {
+        ...(this.#plan.reviewerHostServices && {
+          hostServices: this.#plan.reviewerHostServices,
+        }),
+        ...(command.workSession && { reviewerAnswerSession: true }),
+      };
+      const deadline = performance.now() + command.timeoutMs;
+      const run = await this.#host.runReviewer(
+        { ...plan, command },
+        runId,
         undefined,
-        this.#plan.reviewerHostServices
-          ? { hostServices: this.#plan.reviewerHostServices }
-          : undefined,
+        options,
       );
+      if (omitted)
+        return {
+          run: run.id,
+          answer: {
+            review: "concern",
+            notes: `Review evidence omitted ${omitted} changed paths.`,
+          } satisfies ParsedReview,
+        };
+      if (undeterminable)
+        return {
+          run: run.id,
+          answer: {
+            review: "concern",
+            notes:
+              "Review evidence is incomplete: the base tree was unavailable and some changed paths had no delivered diff.",
+          } satisfies ParsedReview,
+        };
       return {
-        run,
-        omitted,
-        undeterminable,
-        assignedCriterionIds: goalContext?.assignedCriterionIds,
+        run: run.id,
+        answer: await this.#reviewAnswer(
+          plan,
+          run,
+          deadline,
+          assigned,
+          options,
+          pin.digest,
+          append,
+        ),
       };
     } finally {
       if (prepared)
@@ -1395,6 +1474,128 @@ export class ReviewedIntegration {
             id ?? this.#journal.id,
           ),
         );
+    }
+  }
+
+  #parseReviewAnswer(
+    response: Uint8Array | undefined,
+    assigned: readonly string[] | undefined,
+  ): ParsedReview {
+    const bytes = this.#plan.reviewerOutput
+      ? this.#plan.reviewerOutput(response)
+      : response;
+    const rejected =
+      !bytes && response?.length
+        ? this.#plan.rejectedReviewerOutput?.(
+            response,
+            assigned
+              ? REVIEW_ANSWER_LIMIT_BYTES
+              : LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
+          )
+        : undefined;
+    return rejected
+      ? {
+          review: "concern",
+          notes:
+            rejected.reason === "missing-answer"
+              ? MISSING_ANSWER_NOTE
+              : INVALID_ANSWER_NOTE,
+          invalid: rejected,
+        }
+      : reviewResult(bytes, assigned);
+  }
+
+  async #reviewAnswer(
+    plan: ReviewerPlan,
+    run: ReviewerRun,
+    deadline: number,
+    assigned: readonly string[] | undefined,
+    options: TrustedHostRunOptions,
+    digest: string,
+    append: (event: Event) => Promise<void>,
+  ): Promise<ParsedReview> {
+    const answerLimit = assigned
+      ? REVIEW_ANSWER_LIMIT_BYTES
+      : LEGACY_REVIEW_ANSWER_LIMIT_BYTES;
+    const record = async (evidence: ReviewAnswerEvidence) => {
+      const event = {
+        kind: "review.answer",
+        run: run.id,
+        digest,
+        evidence,
+      } as const;
+      await append(event);
+      this.#plan.recordReviewAnswer?.(event);
+    };
+    try {
+      const answer =
+        run.outcome === "ok"
+          ? this.#parseReviewAnswer(run.response, assigned)
+          : { review: "concern" as const };
+      if (!answer.invalid) return answer;
+      await record({ attempt: 1, result: "invalid", ...answer.invalid });
+      const prompt =
+        `The host rejected your review answer (${answer.invalid.reason}, ${answer.invalid.answerBytes} bytes). ` +
+        'Return one JSON object with no code fences or other text. Use only the keys review, notes, and criteria from the original review schema. Use "pass" or "revise" for review and a string without NUL characters for notes. ' +
+        `Keep the answer within ${answerLimit} UTF-8 bytes and notes within ${NOTE_LIMIT_BYTES} UTF-8 bytes. ` +
+        "If notes would exceed the limit, keep only essential findings." +
+        (assigned
+          ? " Use at most 32 criteria with an exact id, an outcome of met, unmet or unclear, and at most 300 UTF-8 bytes of evidence per entry."
+          : "");
+      const remaining = () => Math.floor(deadline - performance.now());
+      const resumeBudget = remaining();
+      const retry =
+        run.workSession && resumeBudget > 0
+          ? await this.#plan.reviewerSession?.resume(run, prompt, resumeBudget)
+          : undefined;
+      const workSession = retry?.workSession;
+      const restore = workSession?.restore;
+      try {
+        const timeoutMs = remaining();
+        if (!retry || !workSession || !restore || timeoutMs < 1) {
+          await record({ attempt: 2, result: "unavailable" });
+          return answer;
+        }
+        const retryRun = randomUUID();
+        await record({ attempt: 2, result: "requested", retryRun });
+        const retried = await this.#host
+          .runReviewer(
+            {
+              sandbox: plan.sandbox,
+              command: {
+                ...retry,
+                timeoutMs,
+                workSession: { ...workSession, captureWhen: () => false },
+              },
+            },
+            retryRun,
+            { executionId: retryRun, retryOfExecutionId: run.id },
+            options,
+          )
+          .catch(async (error: unknown) => {
+            if (!(error instanceof HostAuditError))
+              await record({ attempt: 2, result: "failed", retryRun });
+            throw error;
+          });
+        retried.workSession?.fill(0);
+        if (retried.id !== retryRun)
+          throw new Error("Reviewer correction invocation mismatch");
+        if (retried.outcome !== "ok") {
+          await record({ attempt: 2, result: "failed", retryRun });
+          if (retried.code === "credential-leak")
+            throw new ClaudeRunError("credential-leak");
+          return answer;
+        }
+        const corrected = this.#parseReviewAnswer(retried.response, assigned);
+        if (corrected.invalid)
+          await record({ attempt: 2, result: "invalid", ...corrected.invalid });
+        else await record({ attempt: 2, result: "accepted", retryRun });
+        return corrected;
+      } finally {
+        restore?.fill(0);
+      }
+    } finally {
+      run.workSession?.fill(0);
     }
   }
 
@@ -2571,37 +2772,15 @@ export class ReviewedIntegration {
         instructionLayers: { reviewer: instructionLayersRecord(instructions) },
       }),
     });
-    const {
-      run: reviewer,
-      omitted,
-      undeterminable,
-      assignedCriterionIds,
-    } = await this.#review(pin, diff, instructions, message, pr?.file, id);
-    const response =
-      omitted || undeterminable
-        ? undefined
-        : this.#plan.reviewerOutput
-          ? this.#plan.reviewerOutput(reviewer.response)
-          : reviewer.response;
-    const answer: ReturnType<typeof reviewResult> = omitted
-      ? {
-          review: "concern" as const,
-          notes: `Review evidence omitted ${omitted} changed paths.`,
-        }
-      : undeterminable
-        ? {
-            review: "concern" as const,
-            notes:
-              "Review evidence is incomplete: the base tree was unavailable and some changed paths had no delivered diff.",
-          }
-        : reviewResult(
-            {
-              id: reviewer.id,
-              outcome: reviewer.outcome,
-              ...(response ? { response } : {}),
-            },
-            assignedCriterionIds,
-          );
+    const { run, answer } = await this.#review(
+      pin,
+      diff,
+      instructions,
+      message,
+      pr?.file,
+      append,
+      id,
+    );
     const criteria = answer.criteria ?? [];
     const assessment = criteria.length ? JSON.stringify(criteria) : undefined;
     const unmet =
@@ -2654,13 +2833,13 @@ export class ReviewedIntegration {
     if (notes !== undefined) {
       await append({
         kind: "review.noted",
-        run: reviewer.id,
+        run,
         notes: await this.#journal.saveNote(notes),
       });
     }
     await append({
       kind: "review.submitted",
-      run: reviewer.id,
+      run,
       digest: pin.digest,
       review,
       ...prDigests,

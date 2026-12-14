@@ -1929,9 +1929,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         if (!state.verification) await this.#destroy(state);
       } else if (result.status !== "exited" || result.exitCode !== 0) {
         await this.#destroy(state);
-      } else if (workSession) {
-        // The Worker has already finished. Collection failure must not
-        // change its result or prevent collecting its workspace.
+      } else if (
+        workSession &&
+        workSession.captureWhen?.(result.stdout) !== false
+      ) {
+        // Collection failure must not change a finished command's result.
         try {
           const captured = await this.#execute(
             state,

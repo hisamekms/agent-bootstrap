@@ -314,6 +314,7 @@ type WorkflowEvent =
   | "task.feedback-authorized"
   | "task.feedback-withheld"
   | "task.feedback-carried"
+  | "task.review-answer"
   | "task.review-feedback"
   | "task.checkpoint-authorized"
   | "task.checkpoint-saved"

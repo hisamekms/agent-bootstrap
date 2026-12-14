@@ -9,6 +9,34 @@ import {
 
 export const REVIEW_ANSWER_LIMIT_BYTES = 16 * 1024;
 export const LEGACY_REVIEW_ANSWER_LIMIT_BYTES = 4096;
+export const reviewAnswerRejections = [
+  "missing-answer",
+  "missing-structured-output",
+  "not-utf8",
+  "not-json",
+  "extra-keys",
+  "bad-review",
+  "bad-notes",
+  "notes-too-long",
+  "answer-too-long",
+  "bad-criteria",
+] as const;
+
+export type ReviewAnswerRejection = (typeof reviewAnswerRejections)[number];
+export type ReviewAnswerEvidence =
+  | {
+      readonly attempt: 1 | 2;
+      readonly result: "invalid";
+      readonly reason: ReviewAnswerRejection;
+      readonly answerBytes: number;
+    }
+  | { readonly attempt: 2; readonly result: "unavailable" }
+  | {
+      readonly attempt: 2;
+      readonly result: "requested" | "accepted" | "failed";
+      readonly retryRun: string;
+    };
+
 const criterionIdLimit = 40;
 const criterionLimit = 32;
 // The stored assessment adds the host's assignment flag to each item.

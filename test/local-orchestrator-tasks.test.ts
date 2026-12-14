@@ -2853,7 +2853,7 @@ testActorOutputLanguage(
           );
           assert.equal(
             noteLimit,
-            "Keep revision notes within 2048 UTF-8 bytes.",
+            "Keep revision notes within 2048 UTF-8 bytes. If notes would exceed the limit, keep only essential findings.",
           );
           assert.equal(
             contract,
@@ -3072,7 +3072,7 @@ test("v2 raw Reviewer diagnostics screen the full answer before clipping", () =>
 });
 
 test(
-  "strict review concerns retain raw answers and operator retries start fresh journals",
+  "Task Reviewer corrects a malformed answer once in the same session and records only diagnostics",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-tasks-");
@@ -3105,10 +3105,23 @@ test(
       review: "revise",
       notes: "é".repeat(1100),
     };
-    const answers = [prose + "😀", longNotes, null, { review: "pass" }];
-    const proseAnswer =
-      'I found no problems in this change.\n\n{"review":"pass"}';
+    const repeatedAnswer = {
+      review: "pass",
+      private: "fixture-private-review-body",
+    };
+    const answers = [
+      prose + "😀",
+      repeatedAnswer,
+      longNotes,
+      null,
+      repeatedAnswer,
+      { review: "pass" },
+    ];
+    const retries: string[] = [];
+    const body = Buffer.from('{"message":"fixture-private-review-body"}\n');
+    const proseAnswer = 'fixture-private-review-body\n\n{"review":"pass"}';
     const reviewerIds: string[] = [];
+    const sessions: string[] = [];
     const actorFailure = {
       class: "overloaded" as const,
       subtype: "error_during_execution",
@@ -3140,9 +3153,49 @@ test(
           );
           return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
         },
-        async runReviewer(_plan, id) {
-          const answer = answers[reviewerIds.length]!;
+        async runReviewer({ command }, id, context) {
+          const answer = answers[reviewerIds.length];
+          assert.notEqual(
+            answer,
+            undefined,
+            "at most one correction per review",
+          );
+          const index = reviewerIds.length;
           reviewerIds.push(id!);
+          const sessionId = command.argv.at(-2)!;
+          if (context?.retryOfExecutionId) {
+            retries.push(context.retryOfExecutionId);
+            const audit = store.listEvents({ subjectId: taskId, limit: 30 });
+            assert.ok(
+              audit.some(
+                ({ kind, data }) =>
+                  kind === "task.review-answer" &&
+                  (data as { retryRun?: string }).retryRun === id,
+              ),
+            );
+            assert.match(command.argv[2]!, /--resume "\$id"/);
+            assert.deepEqual(
+              command.workSession?.restore,
+              new Uint8Array(body),
+            );
+            assert.equal(sessionId, sessions.at(-1));
+            const prompt = command.argv[4]!;
+            assert.match(
+              prompt,
+              index === 1 ? /answer-too-long, 4098 bytes/ : /extra-keys/,
+            );
+            assert.match(prompt, /4096 UTF-8 bytes.*2048 UTF-8 bytes/);
+            assert.doesNotMatch(
+              prompt,
+              /fixture-private-review-body|Here is the verdict/,
+            );
+          } else {
+            assert.match(
+              command.argv[4]!,
+              /2048 UTF-8 bytes.*keep only essential findings/,
+            );
+            sessions.push(sessionId);
+          }
           if (answer === null)
             return { id: id!, outcome: "failed", failure: actorFailure };
           return {
@@ -3153,6 +3206,12 @@ test(
                 ? cliResult(answer)
                 : cliResult(proseAnswer, answer),
             ),
+            ...((index === 0 || index === 4) && {
+              workSession: Buffer.concat([
+                Buffer.from(`projects/-review/${sessionId}.jsonl\n`),
+                body,
+              ]),
+            }),
           };
         },
         async runVerification() {
@@ -3161,24 +3220,25 @@ test(
       },
     });
     const work = runner(store, executor);
-    // Prose without structured output is no answer, even when it ends in
-    // valid review JSON; a schema-valid object can still break host limits.
-    const rawAnswers = [prose, proseAnswer];
-    const diagnostics = [
-      "Reviewer returned no answer.",
-      "Reviewer answer was not valid review JSON.",
-    ];
-    for (const [index, rawAnswer] of rawAnswers.entries()) {
+    for (const [index, originalRunIndex, reason, bytes] of [
+      [0, 0, "answer-too-long", 4098],
+      [1, 2, "notes-too-long", Buffer.byteLength(JSON.stringify(longNotes))],
+    ] as const) {
       await work.drain();
-      const notes = diagnostics[index]!;
+      const notes = "Reviewer answer was not valid review JSON.";
       assert.deepEqual(failure(store, taskId), {
         status: "failed",
         code: "review-concern",
       });
-      assert.partialDeepStrictEqual(store.getExecution(reviewerIds[index]!), {
+      const execution = store.getExecution(reviewerIds[originalRunIndex]!);
+      assert.partialDeepStrictEqual(execution, {
         status: "failed",
-        result: { review: "concern", notes, rawAnswer },
+        result: { review: "concern", notes },
       });
+      assert.doesNotMatch(
+        JSON.stringify(execution),
+        /rawAnswer|fixture-private-review-body|Here is the verdict/,
+      );
       const journal = taskJournal(directory, taskId, index);
       const entries = await journal.read();
       const created = entries.find(({ kind }) => kind === "candidate.created");
@@ -3194,7 +3254,41 @@ test(
       assert.equal(observations.length, 1);
       const noted = entries.find((event) => event.kind === "review.noted");
       assert.ok(noted);
-      assert.equal(noted.run, reviewerIds[index]);
+      assert.equal(noted.run, reviewerIds[originalRunIndex]);
+      const evidence = entries.flatMap((entry) =>
+        entry.kind === "review.answer" ? [entry.evidence] : [],
+      );
+      assert.deepEqual(evidence[0], {
+        attempt: 1,
+        result: "invalid",
+        reason,
+        answerBytes: bytes,
+      });
+      if (index === 0) {
+        assert.deepEqual(evidence[1], {
+          attempt: 2,
+          result: "requested",
+          retryRun: reviewerIds[1],
+        });
+        assert.deepEqual(evidence[2], {
+          attempt: 2,
+          result: "invalid",
+          reason: "extra-keys",
+          answerBytes: Buffer.byteLength(JSON.stringify(repeatedAnswer)),
+        });
+      } else
+        assert.deepEqual(evidence[1], { attempt: 2, result: "unavailable" });
+      assert.equal(evidence.length, index === 0 ? 3 : 2);
+      assert.doesNotMatch(
+        JSON.stringify(entries) +
+          JSON.stringify(
+            store.listEvents({
+              subjectId: taskId,
+              limit: 100,
+            }),
+          ),
+        /fixture-private-review-body|Here is the verdict/,
+      );
       assert.equal(
         Buffer.from(await journal.readNote(noted.notes)).toString(),
         notes,
@@ -3206,7 +3300,7 @@ test(
       status: "failed",
       code: "actor-failed",
     });
-    assert.partialDeepStrictEqual(store.getExecution(reviewerIds[2]!), {
+    assert.partialDeepStrictEqual(store.getExecution(reviewerIds[3]!), {
       status: "failed",
       result: { code: "actor-failed", failure: actorFailure },
     });
@@ -3235,11 +3329,11 @@ test(
     assert.partialDeepStrictEqual(
       historical.find(
         (problem) =>
-          "executionId" in problem && problem.executionId === reviewerIds[2],
+          "executionId" in problem && problem.executionId === reviewerIds[3],
       ),
       { actorFailure: display },
     );
-    const lastReview = store.getExecution(reviewerIds[3]!);
+    const lastReview = store.getExecution(reviewerIds[4]!);
     assert.partialDeepStrictEqual(lastReview, {
       status: "succeeded",
       result: { review: "pass" },
@@ -3248,7 +3342,19 @@ test(
       Object.hasOwn(lastReview?.result as object, "rawAnswer"),
       false,
     );
-    assert.equal(store.taskTokens(taskId), 14);
+    const finalEntries = await taskJournal(directory, taskId, 3).read();
+    const corrected = finalEntries.findLast(
+      ({ kind }) => kind === "review.answer",
+    );
+    assert.equal(corrected?.kind, "review.answer");
+    assert.deepEqual(corrected.evidence, {
+      attempt: 2,
+      result: "accepted",
+      retryRun: reviewerIds[5],
+    });
+    assert.deepEqual(retries, [reviewerIds[0], reviewerIds[4]]);
+    assert.equal(reviewerIds.length, 6);
+    assert.equal(store.taskTokens(taskId), 18);
     assert.equal(store.getExecution(reviewerIds[0]!)?.status, "failed");
   },
 );
@@ -19277,7 +19383,11 @@ for (const scenario of [
                 };
               },
               async runReviewer(plan, id) {
-                assert.ok(!plan.command.workSession);
+                assert.equal(plan.command.workSession?.restore, undefined);
+                assert.notEqual(
+                  plan.command.argv.at(-2),
+                  workers[0]?.sessionId,
+                );
                 const note = plan.sandbox.readOnlyFiles?.find(
                   ({ path }) => path === "goal-note.txt",
                 );
@@ -19297,18 +19407,19 @@ for (const scenario of [
                   /BEGIN PROGRESS DATA/,
                 );
                 reviews++;
-                return {
-                  id: id!,
-                  outcome: "ok",
-                  response: Buffer.from(
-                    claudeResult({
-                      result: JSON.stringify({
-                        review: "revise",
-                        notes: "Tighten the example",
-                      }),
+                const response = Buffer.from(
+                  claudeResult({
+                    result: JSON.stringify({
+                      review: "revise",
+                      notes: "Tighten the example",
                     }),
-                  ),
-                };
+                  }),
+                );
+                assert.equal(
+                  plan.command.workSession?.captureWhen?.(response),
+                  false,
+                );
+                return { id: id!, outcome: "ok", response };
               },
             },
           }),

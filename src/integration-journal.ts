@@ -1,5 +1,9 @@
 import { environmentPath } from "./environments/bun.ts";
-import { validReviewCriterionIds } from "./local-orchestrator/review-criteria.ts";
+import {
+  reviewAnswerRejections,
+  validReviewCriterionIds,
+  type ReviewAnswerEvidence,
+} from "./local-orchestrator/review-criteria.ts";
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -100,6 +104,7 @@ const eventFields = {
   "candidate.message-rejected": ["candidate", "digest", "notes"],
   "candidate.preflight-rejected": ["candidate", "digest", "notes"],
   "review.authorized": ["base", "candidate", "digest"],
+  "review.answer": ["run", "digest"],
   "review.noted": ["run", "notes"],
   "review.submitted": ["run", "digest", "review"],
   "revision.requested": ["round", "from", "notes"],
@@ -158,6 +163,7 @@ type EventDetails = {
   "review.authorized": ReviewPullRequestDigests & {
     readonly instructionLayers?: { readonly reviewer: InstructionLayersRecord };
   };
+  "review.answer": { readonly evidence: ReviewAnswerEvidence };
   "review.submitted": ReviewPullRequestDigests & {
     /** Digest of the screened, content-addressed criterion assessment. */
     readonly criteriaDigest?: string;
@@ -381,6 +387,32 @@ function validVerificationSteps(data: Record<string, unknown>): boolean {
   }
 }
 
+function validReviewAnswerEvidence(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { attempt, result, reason, answerBytes, retryRun } = value as Record<
+    string,
+    unknown
+  >;
+  const keys = Object.keys(value).length;
+  if (result === "invalid")
+    return (
+      keys === 4 &&
+      (attempt === 1 || attempt === 2) &&
+      reviewAnswerRejections.some((allowed) => allowed === reason) &&
+      typeof answerBytes === "number" &&
+      Number.isSafeInteger(answerBytes) &&
+      answerBytes >= 0
+    );
+  if (attempt !== 2) return false;
+  if (result === "unavailable") return keys === 2;
+  return (
+    keys === 3 &&
+    (result === "requested" || result === "accepted" || result === "failed") &&
+    typeof retryRun === "string" &&
+    uuidPattern.test(retryRun)
+  );
+}
+
 function decode(value: unknown): IntegrationEvent {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Invalid integration event");
@@ -411,6 +443,9 @@ function decode(value: unknown): IntegrationEvent {
   if (typeof kind !== "string" || !Object.hasOwn(eventFields, kind))
     throw new Error("Invalid integration event kind");
   const expected = eventFields[kind as Kind];
+  const hasReviewAnswer = kind === "review.answer";
+  if (hasReviewAnswer && !validReviewAnswerEvidence(data.evidence))
+    throw new Error("Invalid integration event fields");
   const hasInstructionLayers =
     (kind === "requested" ||
       kind === "revision.requested" ||
@@ -617,6 +652,7 @@ function decode(value: unknown): IntegrationEvent {
   )
     throw new Error("Invalid integration event fields");
   const optional = [
+    hasReviewAnswer,
     hasInstructionLayers,
     hasOperatorInstructionDigest,
     hasChangedPaths,
@@ -693,8 +729,9 @@ function decode(value: unknown): IntegrationEvent {
 }
 
 // Reserve space for the initial candidate, a host update or rebase, and
-// integration, plus a possible lock write-back in each revision.
-const eventLimit = 24 + 14 * MAX_REVISIONS;
+// integration, plus a possible lock write-back in each revision. A malformed
+// review can add three answer records per candidate.
+const eventLimit = 27 + 17 * MAX_REVISIONS;
 
 export class IntegrationJournalWriteError extends Error {
   readonly code = "journal-write-failed";

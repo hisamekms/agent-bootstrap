@@ -22,6 +22,7 @@ import {
   validateExecutorQuestion,
 } from "../src/local-orchestrator/question-schema.ts";
 import {
+  NOTE_LIMIT_BYTES,
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
   VERIFICATION_TAIL_PATH,
@@ -807,26 +808,76 @@ for (const scenario of [
   });
 }
 
-for (const [answer, notes] of [
-  [undefined, "Reviewer returned no answer."],
-  ['{"review":"unknown"}', "Reviewer answer was not valid review JSON."],
+const privateAnswer = "fixture-private-answer";
+
+for (const [reason, answer] of [
+  ["missing-answer", undefined],
+  ["not-json", Buffer.from(privateAnswer)],
+  [
+    "not-utf8",
+    Buffer.concat([Buffer.from(privateAnswer), Buffer.from([0xff])]),
+  ],
+  [
+    "extra-keys",
+    Buffer.from(JSON.stringify({ review: "pass", [privateAnswer]: true })),
+  ],
+  ["bad-review", Buffer.from(JSON.stringify({ review: privateAnswer }))],
+  [
+    "bad-notes",
+    Buffer.from(JSON.stringify({ review: "pass", notes: [privateAnswer] })),
+  ],
+  [
+    "notes-too-long",
+    Buffer.from(
+      JSON.stringify({
+        review: "revise",
+        notes: privateAnswer + "é".repeat(NOTE_LIMIT_BYTES / 2),
+      }),
+    ),
+  ],
+  [
+    "answer-too-long",
+    Buffer.from(privateAnswer.padEnd(REVIEW_ANSWER_LIMIT_BYTES + 1)),
+  ],
+  ["answer-too-long", Buffer.from('{"review":"pass"}'.padEnd(4097))],
 ] as const) {
-  test(`an ok Reviewer with ${answer ? "an invalid answer" : "no answer"} journals a concern`, async (t) => {
+  test(`Reviewer records only the metadata for ${reason} (${answer?.length ?? 0} bytes)`, async (t) => {
     const { plan, git, host, journal } = await fixture(t);
     const flow = new ReviewedIntegration(git, host, journal, {
       ...plan,
-      reviewerOutput: () =>
-        answer === undefined ? undefined : Buffer.from(answer),
+      reviewerOutput: () => answer,
     });
     await flow.prepareCandidate();
     assert.equal((await flow.reviewCandidate()).review, "concern");
-    const [noted, submitted] = (await journal.read()).slice(-2);
+    const entries = await journal.read();
+    const [invalid, unavailable, noted, submitted] = entries.slice(-4);
     assert.equal(noted?.kind, "review.noted");
     assert.equal(submitted?.kind, "review.submitted");
     assert.equal(noted.run, submitted.run);
+    assert.partialDeepStrictEqual(invalid, {
+      kind: "review.answer",
+      run: noted.run,
+      evidence: {
+        attempt: 1,
+        result: "invalid",
+        reason,
+        answerBytes: answer?.length ?? 0,
+      },
+    });
+    assert.partialDeepStrictEqual(unavailable, {
+      kind: "review.answer",
+      evidence: { attempt: 2, result: "unavailable" },
+    });
+    const notes = Buffer.from(await journal.readNote(noted.notes)).toString();
     assert.equal(
-      Buffer.from(await journal.readNote(noted.notes)).toString(),
       notes,
+      answer
+        ? "Reviewer answer was not valid review JSON."
+        : "Reviewer returned no answer.",
+    );
+    assert.doesNotMatch(
+      JSON.stringify(entries) + notes,
+      /fixture-private-answer/,
     );
   });
 }
@@ -898,7 +949,18 @@ for (const [name, criteria] of [
     });
     await flow.prepareCandidate();
     assert.equal((await flow.reviewCandidate()).review, "concern");
-    const [noted, submitted] = (await journal.read()).slice(-2);
+    const [invalid, , noted, submitted] = (await journal.read()).slice(-4);
+    assert.partialDeepStrictEqual(invalid, {
+      kind: "review.answer",
+      evidence: {
+        attempt: 1,
+        result: "invalid",
+        reason: "bad-criteria",
+        answerBytes: Buffer.byteLength(
+          JSON.stringify({ review: "pass", criteria }),
+        ),
+      },
+    });
     assert.equal(noted?.kind, "review.noted");
     assert.equal(
       Buffer.from(await journal.readNote(noted.notes)).toString(),
