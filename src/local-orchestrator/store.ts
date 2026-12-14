@@ -151,6 +151,7 @@ import {
   v2CheckFeedback,
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
+import { buildV2TaskOperatorView } from "./v2-task-operator-view.ts";
 import {
   runningV2HostCheckError,
   v2TaskActionBlockedByGoalDiscard,
@@ -3210,13 +3211,13 @@ export class OrchestratorStore {
     return this.workflowRead((db) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
       if (!state || goalWorkflow(db, state.goalId) !== "v2") return null;
-      const mergedObservation = state && v2HeldMerge(db, state);
+      const mergedObservation = v2HeldMerge(db, state);
       const carryPending = this.v2CarriedReviewPending(db, state);
-      const checkApproval = state && v2CheckApprovalRequest(db, state);
-      const recoveryWait = state && v2RecoveryWait(db, state);
-      const recoveryUsage = state && v2RecordedRecoveryUsage(db, state.taskId);
-      const question = state && executorQuestion(db, state);
-      const investigator = state && v2InvestigatorRun(db, state);
+      const checkApproval = v2CheckApprovalRequest(db, state);
+      const recoveryWait = v2RecoveryWait(db, state);
+      const recoveryUsage = v2RecordedRecoveryUsage(db, state.taskId);
+      const question = executorQuestion(db, state);
+      const investigator = v2InvestigatorRun(db, state);
       const diagnosis = currentV2Diagnosis(db, state);
       const versions =
         state.stage === "merge-queue" || state.stage === "human-review"
@@ -3228,252 +3229,100 @@ export class OrchestratorStore {
       const authorization =
         mergeVersions &&
         v2MergeAuthorization(db, state, mergeVersions, approval);
-      const rejectedMethod =
-        authorization &&
+      const mergeMethodRejected =
+        !!authorization &&
         v2RejectedMergeMethod(db, state.taskId, authorization.id);
       const precheck =
-        state.stage === "merge-queue" && v2MergePrecheck(db, state.taskId);
-      const remoteEnforcementUnverified =
-        !!authorization &&
-        authorization.trigger !== "human" &&
-        v2MergePrecheck(db, state.taskId, {
-          revision: state.revision,
-          authorizationId: authorization.id,
-        })?.reason === "remote-enforcement-unverified";
-      const hostAuthorized =
-        authorization && !rejectedMethod && !remoteEnforcementUnverified;
-      const remoteWait =
-        hostAuthorized && !state.holdReason && v2MergeWait(db, state);
+        state.stage === "merge-queue"
+          ? v2MergePrecheck(db, state.taskId)
+          : null;
+      const authorizationPrecheckReason =
+        authorization && authorization.trigger !== "human"
+          ? v2MergePrecheck(db, state.taskId, {
+              revision: state.revision,
+              authorizationId: authorization.id,
+            })?.reason
+          : undefined;
+      const recordedMergeWait =
+        authorization && !state.holdReason ? v2MergeWait(db, state) : null;
       const mergeCommitPending =
         state.stage !== "done" && state.stage !== "withdrawn"
           ? v2MergeCommitPending(db, state.taskId, state.prNumber)
           : undefined;
-      const mergeReady =
-        approval?.ready === 1 && !state.holdReason && !mergeCommitPending;
       const reviewTierEvidence =
         state.stage === "human-review" && versions
           ? v2ReviewTierEvidence(db, state, versions)
           : null;
-      const reviewTier = reviewTierEvidence && {
-        tier: reviewTierEvidence.tier,
-        reasons: reviewTierEvidence.reasons,
-        paths: includeMergeReview ? reviewTierEvidence.paths : [],
-      };
-      const humanWait =
-        state.stage === "human-review"
-          ? !state.holdReason &&
-            v2PublishReady(db, state) &&
-            reviewTier?.tier !== "ai"
-            ? "human-review"
-            : undefined
-          : mergeReady && !hostAuthorized
-            ? remoteEnforcementUnverified
-              ? "merge-authorization"
-              : "human-merge"
-            : undefined;
-      const prUrl = mergeReady
+      const publishReady =
+        state.stage === "human-review" &&
+        !state.holdReason &&
+        v2PublishReady(db, state);
+      const pullRequestUrl = (
+        mergeCommitPending ? mergeCommitPending.prUrl == null : !!approval
+      )
         ? this.#v2TaskPullRequestUrl(db, state)
         : undefined;
-      const merge =
-        state.stage === "human-review" || state.stage === "merge-queue"
-          ? {
-              authorized: !!authorization && !remoteEnforcementUnverified,
-              ...(approval?.kind === "human" &&
-                approval.data.carriedFrom && {
-                  approvalCarriedFrom: approval.data.carriedFrom,
-                }),
-              ...(authorization && {
-                trigger: authorization.trigger,
-                method: authorization.method,
-              }),
-              ...(mergeReady &&
-                (!hostAuthorized || authorization.trigger === "human") &&
-                !v2UnresolvedMergeIntents(db, state.taskId).length && {
-                  actions: rejectedMethod
-                    ? authorization.method === "squash"
-                      ? { merge: true as const }
-                      : { squash: true as const }
-                    : { squash: true as const, merge: true as const },
-                }),
-              defaultMethod: this.#v2DefaultMergeMethod(
-                versions!.goalAutoMerge.method,
-              ),
-              ...(includeMergeReview &&
-                (humanWait === "human-review" ||
-                  humanWait === "human-merge" ||
-                  humanWait === "merge-authorization" ||
-                  (authorization && !state.holdReason)) &&
-                this.#v2MergeReview(state, true)),
-              ...(precheck && {
-                lastPrecheck: {
-                  at: precheck.at,
-                  matched: !!precheck.matched,
-                  ...(precheck.reason && { reason: precheck.reason }),
-                },
-                ...(precheck.remoteEnforcement && {
-                  remoteEnforcement: precheck.remoteEnforcement,
-                }),
-              }),
-            }
-          : null;
-      const originalHoldReason =
-        state && investigatorOriginalHold(db, state, diagnosis ?? undefined);
-      const wait =
-        state &&
-        (() => {
-          const { stage, holdReason, updatedAt } = state;
-          if (mergeCommitPending) {
-            const { at, deadline, number, prUrl } = mergeCommitPending;
-            const url = prUrl ?? this.#v2TaskPullRequestUrl(db, state);
-            return {
-              since: at,
-              lastProgressAt: at,
-              waitingFor: "merge-commit-pending",
-              reason: "merge-commit-pending",
-              deadline: new Date(deadline).toISOString(),
-              nextAutomatic: "merge-queue-check",
-              prNumber: number,
-              ...(url && { prUrl: url }),
-            };
-          }
-          if (investigator && !investigator.attachment)
-            return {
-              since: investigator.at,
-              lastProgressAt: investigator.at,
-              waitingFor: "investigator",
-              nextAutomatic: "investigator-result",
-            };
-          const planner = question && question.pending && !holdReason;
-          const operator = holdReason === "executor-question";
-          const publish =
-            (stage === "human-review" || carryPending) &&
-            !holdReason &&
-            humanWait !== "human-review";
-          if (
-            !planner &&
-            !holdReason &&
-            !publish &&
-            stage !== "human-review" &&
-            stage !== "merge-queue"
-          )
-            return null;
-          const recovery = recoveryWait?.stop.condition;
-          return {
-            since: operator
-              ? (question?.lastProgressAt ?? updatedAt)
-              : planner
-                ? question.askedAt
-                : recoveryWait
-                  ? new Date(recoveryWait.startedAtMs).toISOString()
-                  : remoteWait
-                    ? remoteWait.at
-                    : updatedAt,
-            lastProgressAt: question?.pending
-              ? question.lastProgressAt
-              : (db
-                  .query<{ at: string }>(
-                    `SELECT at FROM events WHERE subject_kind = 'task' AND subject_id = ?
+      const originalHoldReason = investigatorOriginalHold(db, state, diagnosis);
+      const lastStageProgressAt =
+        !mergeCommitPending &&
+        (!investigator || investigator.attachment) &&
+        !question?.pending &&
+        (state.holdReason ||
+          carryPending ||
+          state.stage === "human-review" ||
+          state.stage === "merge-queue")
+          ? db
+              .query<{ at: string }>(
+                `SELECT at FROM events WHERE subject_kind = 'task' AND subject_id = ?
                AND kind = 'task.stage-changed' AND json_extract(data, '$.hold') IS NULL
                ORDER BY rowid DESC LIMIT 1`,
-                  )
-                  .get(state.taskId)?.at ?? updatedAt),
-            waitingFor:
-              recovery?.kind === "time"
-                ? "retry-time"
-                : recovery
-                  ? "network-recovery"
-                  : planner
-                    ? "planner"
-                    : operator
-                      ? "operator-answer"
-                      : publish
-                        ? "publisher"
-                        : (holdReason ??
-                          (remoteWait
-                            ? remoteWait.reason === "merge-fence"
-                              ? "merge-fence"
-                              : "remote-checks"
-                            : hostAuthorized
-                              ? authorization.trigger === "human"
-                                ? "host-merge"
-                                : "merge-queue"
-                              : humanWait) ??
-                          "merge-queue"),
-            ...(remoteWait && { deadline: remoteWait.deadline }),
-            ...(remoteEnforcementUnverified && {
-              reason: "remote-enforcement-unverified",
-            }),
-            nextAutomatic: recoveryWait
-              ? recovery?.kind === "time"
-                ? new Date(recovery.retryAtMs).toISOString()
-                : "host-network-check"
-              : planner
-                ? question.started
-                  ? "planner-result"
-                  : "planner-turn"
-                : publish
-                  ? "publish-task-pr"
-                  : !holdReason && hostAuthorized
-                    ? "host-merge"
-                    : stage === "merge-queue" && !holdReason && !mergeReady
-                      ? "merge-queue-check"
-                      : null,
-            ...(mergeReady &&
-              state.prNumber && {
-                prNumber: state.prNumber,
-                ...(prUrl && { prUrl }),
-              }),
-          };
-        })();
-      return (
-        state && {
-          ...state,
-          ...(mergedObservation && { mergedObservation }),
-          ...(originalHoldReason && { originalHoldReason }),
-          ...(checkApproval && { checkApproval }),
-          ...(recoveryWait && { recoveryWait }),
-          ...(wait && { wait }),
-          ...(investigator && {
-            investigator: {
-              since: investigator.at,
-              attachment: investigator.attachment,
-            },
-          }),
-          ...(diagnosis && {
-            diagnosis: {
-              ...(diagnosis.diagnosis && { diagnosis: diagnosis.diagnosis }),
-              decision: diagnosis.decision,
-            },
-          }),
-          ...(question && {
-            question: {
-              id: question.id,
-              text: question.question?.text ?? null,
-              evidence: question.question?.evidence ?? null,
-              ...(question.question?.card && { card: question.question.card }),
-              escalation: question.escalation,
-              reason: question.reason,
-              response: question.response,
-              writer: question.writer,
-              pending: question.pending,
-              canAnswer:
-                question.pending &&
-                (state.holdReason === "executor-question" ||
-                  state.holdReason === "task-budget"),
-            },
-          }),
-          ...(recoveryUsage && { recoveryUsage }),
-          ...(state.stage === "merge-queue" && { mergeReady }),
-          ...(state.stage === "merge-queue" &&
-            approval?.kind === "rule" &&
-            !state.holdReason &&
-            !v2UnresolvedMergeIntents(db, state.taskId).length && {
-              canRevise: true as const,
-            }),
-          ...(merge && { merge }),
-          ...(reviewTier && { reviewTier }),
-        }
-      );
+              )
+              .get(state.taskId)?.at
+          : undefined;
+      const unresolvedMerge =
+        !!approval &&
+        !state.holdReason &&
+        v2UnresolvedMergeIntents(db, state.taskId).length > 0;
+      const {
+        view: { merge, reviewTier, ...view },
+        needsMergeReview,
+      } = buildV2TaskOperatorView({
+        state,
+        includeMergeReview,
+        configuredMergeMethod: this.#publishConfig.mergeMethod,
+        goalMergeMethod: versions?.goalAutoMerge.method,
+        mergedObservation,
+        checkApproval,
+        recoveryWait,
+        recoveryUsage,
+        question,
+        investigator,
+        diagnosis,
+        originalHoldReason,
+        carryPending,
+        publishReady,
+        approval,
+        authorization,
+        mergeMethodRejected,
+        authorizationPrecheckReason,
+        precheck,
+        recordedMergeWait,
+        mergeCommitPending,
+        unresolvedMerge,
+        reviewTierEvidence,
+        pullRequestUrl,
+        lastStageProgressAt,
+      });
+      return {
+        ...view,
+        ...(merge && {
+          merge: {
+            ...merge,
+            ...(needsMergeReview && this.#v2MergeReview(state, true)),
+          },
+        }),
+        ...(reviewTier && { reviewTier }),
+      };
     });
   }
 
@@ -3577,13 +3426,6 @@ export class OrchestratorStore {
         );
       return result.next;
     });
-  }
-
-  #v2DefaultMergeMethod(goalMethod: AutoMerge): TaskMergeMethod {
-    if (isTaskMergeMethod(goalMethod)) return goalMethod;
-    return isTaskMergeMethod(this.#publishConfig.mergeMethod)
-      ? this.#publishConfig.mergeMethod
-      : "squash";
   }
 
   #v2MergeReview(state: V2Task, display = false) {
