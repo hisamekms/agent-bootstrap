@@ -23,11 +23,9 @@ import {
 import type { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
-  autoMergeMethods,
   mergeMethods,
   type MergeMethod,
   PublishError,
-  type AutoMerge,
   type PublishProvider,
 } from "../publish/port.ts";
 import {
@@ -227,7 +225,7 @@ type Command =
     }
   | { kind: "export-goal-branch"; id: string; checkout?: string }
   | { kind: "merge-goal"; id: string; method?: MergeMethod; noChecks?: true }
-  | { kind: "set-auto-merge"; id: string; method: AutoMerge }
+  | { kind: "set-auto-merge"; id: string; method: "off" | "squash" | "merge" }
   | {
       kind: "approve" | "reject";
       id: string;
@@ -421,7 +419,7 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         return {
           kind,
           id: identifier(args[0]),
-          method: oneOf(args[1], autoMergeMethods),
+          method: oneOf(args[1], ["off", "squash", "merge"] as const),
         };
       break;
     case "export-goal-branch": {
@@ -834,8 +832,6 @@ async function execute(
       if (!goal) return refuse(io, "not-found");
       store.assertCurrentGoal(goal.id);
       const v2 = store.goalWorkflow(goal.id) === "v2";
-      if (v2 && command.method === "rebase")
-        return refuse(io, "merge-method-unsupported");
       if (!v2 && command.method !== "off") {
         if (!directory)
           return refuse(

@@ -1677,9 +1677,8 @@ test("v2 Goal auto-merge requires a terminal and a revision-bound phrase", async
   });
   assert.equal(accepted.code, 0, accepted.stderr);
   assert.equal(store.goalAutoMerge(goalId).method, "squash");
-  const invalid = await cli(fixture, ["set-auto-merge", ref, "rebase"], {
-    isTTY: true,
-  });
-  assert.match(invalid.stderr, /merge-method-unsupported/);
+  const invalid = await cli(fixture, ["set-auto-merge", "G999", "rebase"]);
+  assert.equal(invalid.code, 2);
+  assert.match(invalid.stderr, /^Usage:/);
   assert.deepEqual(invalid.questions, []);
 });
