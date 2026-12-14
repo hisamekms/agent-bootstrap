@@ -1172,9 +1172,13 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
       "--since",
       withheldIds[3]!,
     ]);
-    assert.equal(result.code, 1, field);
-    assert.equal(result.stdout, "", field);
-    assert.equal(result.stderr, "credential-leak\n", field);
+    assert.equal(result.code, 0, field);
+    assert.equal(result.stderr, "", field);
+    assert.deepEqual(
+      JSON.parse(result.stdout),
+      [{ withheld: "credential-leak" }],
+      field,
+    );
   }
   for (const value of [draft.trustBoundary, draft.suggestedIntegration]) {
     setLeakPatterns(`^${value}$`);
@@ -1192,6 +1196,8 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
 
   const invalidRows = [
     { ...privateFailure, draft: "fixture-invalid-draft" },
+    { ...privateFailure, draft: null },
+    { ...privateFailure, draft: [privateDraft] },
     { ...privateFailure, draft: { ...privateDraft, title: false } },
     { ...privateFailure, draft: { ...privateDraft, objective: [] } },
     {
@@ -1217,6 +1223,9 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
     '{"status":"failed","draft":"fixture-malformed-json"',
   ];
   const invalidIds = invalidData.map((_, index) => `invalid-draft-${index}`);
+  const oversized = "x".repeat(16 * 1024 * 1024 + 1);
+  const idMarker = "fixture-oversized-metadata-id";
+  const afterMetadataAt = new Date(Date.parse(at) + 1).toISOString();
 
   // Bypass the event size limit in this fixture to exercise an incomplete scan.
   // The same override allows the malformed JSON fixture.
@@ -1235,13 +1244,31 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
       repair,
       taskId,
       JSON.stringify({
-        ...withDraft,
-        draft: { ...draft, objective: "x".repeat(16 * 1024 * 1024 + 1) },
+        ...privateFailure,
+        draft: {
+          ...privateDraft,
+          objective: privateDraft.objective + oversized,
+        },
       }),
     );
     insert.run(
       "after-oversized",
       at,
+      repair,
+      taskId,
+      JSON.stringify(withDraft),
+    );
+    // This ID exceeds the scan size limit even when screened on its own.
+    insert.run(
+      idMarker + oversized,
+      at,
+      repair,
+      taskId,
+      JSON.stringify(privateFailure),
+    );
+    insert.run(
+      "after-metadata",
+      afterMetadataAt,
       repair,
       taskId,
       JSON.stringify(withDraft),
@@ -1268,14 +1295,39 @@ test("repair-drafts reads failed drafts in audit order without changing state", 
   const incomplete = await cli(state, [
     "repair-drafts",
     "--since",
-    withheldIds[3]!,
+    invalidIds.at(-1)!,
   ]);
-  assert.equal(incomplete.code, 1);
-  assert.equal(incomplete.stdout, "");
-  assert.equal(incomplete.stderr, "scan-incomplete: oversized-draft\n");
+  assert.equal(incomplete.code, 0);
+  assert.equal(incomplete.stderr, "");
+  for (const text of [
+    privateDraft.title,
+    privateDraft.objective,
+    ...privateDraft.acceptance,
+    privateFailure.reason,
+    idMarker,
+  ])
+    assert.equal(incomplete.stdout.includes(text), false, text);
+  const afterMetadata = {
+    ...cleanRow,
+    id: "after-metadata",
+    at: afterMetadataAt,
+  };
+  assert.deepEqual(JSON.parse(incomplete.stdout), [
+    { ...cleanRow, id: "after-invalid" },
+    { id: "oversized-draft", at, goalId, taskId, withheld: "scan-incomplete" },
+    { ...cleanRow, id: "after-oversized" },
+    { withheld: "scan-incomplete" },
+    afterMetadata,
+  ]);
   assert.deepEqual(await read("--since", "oversized-draft"), [
     { ...cleanRow, id: "after-oversized" },
+    { withheld: "scan-incomplete" },
+    afterMetadata,
   ]);
+  assert.deepEqual(await read("--since", "after-oversized", "--limit", "1"), [
+    { withheld: "scan-incomplete" },
+  ]);
+  assert.deepEqual(await read("--since", at), [afterMetadata]);
 });
 
 test("repair-drafts rejects invalid options and does not initialize missing state", async () => {

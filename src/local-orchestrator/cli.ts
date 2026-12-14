@@ -1631,19 +1631,21 @@ export async function runCli(
       const screened = [];
       for (const row of drafts) {
         const { id, at, goalId, taskId } = row;
-        const incomplete = `scan-incomplete: ${escapeTerminalControls(id)}`;
         try {
           await scan(id, at, goalId, taskId);
         } catch (error) {
-          if (credentialHoldReason(error) === "credential-leak")
-            return refuse(io, "credential-leak");
-          // Report the cursor only if it can itself be screened.
-          try {
-            await scan(id);
-          } catch (idError) {
-            return refuse(io, credentialHoldReason(idError));
+          let withheld = credentialHoldReason(error);
+          if (withheld === "scan-incomplete") {
+            // A separate check can confirm a leak in the cursor. Even if
+            // it passes, the full metadata check did not complete.
+            try {
+              await scan(id);
+            } catch (idError) {
+              withheld = credentialHoldReason(idError);
+            }
           }
-          return refuse(io, incomplete);
+          screened.push({ withheld });
+          continue;
         }
         if ("withheld" in row) {
           screened.push({ id, withheld: row.withheld });
@@ -1664,14 +1666,12 @@ export async function runCli(
           );
           screened.push(row);
         } catch (error) {
-          if (credentialHoldReason(error) !== "credential-leak")
-            return refuse(io, incomplete);
           screened.push({
             id,
             at,
             goalId,
             taskId,
-            withheld: "credential-leak",
+            withheld: credentialHoldReason(error),
           });
         }
       }
