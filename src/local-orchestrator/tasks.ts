@@ -158,6 +158,7 @@ import { promisify } from "node:util";
 import type { RoleHarness } from "../actors.ts";
 import {
   parseClaudeCodeResult,
+  claudeStructuredOutputExhausted,
   parseClaudeWorkerResult,
   readClaudeRunMetrics,
 } from "../claude-code.ts";
@@ -1484,7 +1485,12 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             reviewer.harness === "claude"
               ? parseClaudeCodeResult(run.response, true)
               : null;
-          if (run.response !== undefined || !context?.retryOfExecutionId)
+          if (
+            !context?.retryOfExecutionId ||
+            (run.outcome === "ok" &&
+              run.response !== undefined &&
+              !cliResult?.isError)
+          )
             reviewerResponse = cliResult?.isError ? undefined : run.response;
           // The retry has a separate host invocation, but the Task's
           // review execution is still linked to the original journal run.
@@ -1526,7 +1532,11 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               run.claudeMetrics,
             );
             Object.assign(reviewerResult, firstReviewerMetrics);
-            if (cliResult?.isError) reviewerResult.isError = true;
+            if (
+              cliResult?.isError &&
+              !claudeStructuredOutputExhausted(cliResult)
+            )
+              reviewerResult.isError = true;
           }
           return run;
         },
@@ -1767,8 +1777,13 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         workerReport: () => workerResult.report,
         reviewerSandbox: reviewer.sandbox,
         reviewerOutput: (response) => taskReviewerOutput(reviewer, response),
-        rejectedReviewerOutput: (response, answerLimit) =>
-          rejectedTaskReviewerOutput(reviewer, response, answerLimit),
+        rejectedReviewerOutput: (response, answerLimit, allowErrorCorrection) =>
+          rejectedTaskReviewerOutput(
+            reviewer,
+            response,
+            answerLimit,
+            allowErrorCorrection,
+          ),
         recordReviewAnswer({ run, digest, evidence }) {
           store.workflowWrite((_db, audit) =>
             audit.append("task.review-answer", "task", task.id, {

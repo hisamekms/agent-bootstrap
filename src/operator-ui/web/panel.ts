@@ -16211,6 +16211,11 @@ export function createHostPanel(
         const samples = pendingReviewSamples(items);
         if (improvementOverview && current === view && section === settings) {
           const candidates = snapshot?.candidates ?? [];
+          const acceptedUnknownVerdictCount =
+            snapshot?.acceptedUnknownVerdictCount ?? 0;
+          element("review-corrections").hidden = !acceptedUnknownVerdictCount;
+          element("accepted-unknown-verdict-count").textContent =
+            `最初の判定を読み取れず、答え直しの合格を受理 ${acceptedUnknownVerdictCount} 件`;
           renderImprovementSection(
             "decision-candidates",
             "ルールの候補",
@@ -16269,6 +16274,7 @@ export function createHostPanel(
             (!candidates.length &&
             !samples.length &&
             !rules.length &&
+            !acceptedUnknownVerdictCount &&
             !problems.length
               ? "確認する改善項目はありません。"
               : "");

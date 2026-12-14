@@ -6896,6 +6896,73 @@ test("an exit-zero Claude Task Reviewer retains screened diagnostics for malform
   });
 });
 
+test("Claude Task Reviewer delivers screened structured output exhaustion after a nonzero exit", async (t) => {
+  const frame = Buffer.from(
+    'projects/-review/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture transcript"}\n',
+  );
+  const result = (subtype: string) =>
+    Buffer.from(
+      JSON.stringify({
+        type: "result",
+        is_error: true,
+        subtype,
+        errors: ["fixture diagnostic"],
+      }),
+    );
+  let stdout = result("error_max_structured_output_retries");
+  const { host, db } = observedFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 1,
+        stdout,
+        stderr: Buffer.alloc(0),
+        workSession: Buffer.from(frame),
+      };
+    },
+  });
+  const review = {
+    sandbox: { claude: true as const },
+    command: {
+      ...claudeCodeCommand(
+        {
+          role: "Reviewer",
+          model: "fixture-model",
+          prompt: "fixture",
+          maxTurns: 1,
+          timeoutMs: 500,
+        },
+        { mode: "external" },
+      ),
+      workSession: {
+        capture: "fixture capture",
+        captureOnNonzeroExit: () => true,
+      },
+    },
+  };
+  const run = () =>
+    host.runReviewer(review, undefined, undefined, {
+      taskExecution: true,
+      reviewerAnswerSession: true,
+    });
+  const exhausted = await run();
+  assert.equal(exhausted.outcome, "ok");
+  assert.deepEqual(exhausted.response, stdout);
+  assert.deepEqual(exhausted.workSession, frame);
+  assert.equal(exhausted.failure, undefined);
+  assert.equal(db.readExecution(exhausted.id).processResults[0]?.exitCode, 1);
+  assert.doesNotMatch(
+    JSON.stringify(db.read(exhausted.id)),
+    /fixture diagnostic|fixture transcript/,
+  );
+
+  stdout = result("error_max_turns");
+  const turns = await run();
+  assert.equal(turns.outcome, "failed");
+  assert.equal(turns.response, undefined);
+  assert.equal(turns.workSession, undefined);
+});
+
 test("WorkSession frames cross the fake sandbox boundary for an audited Worker or authorized Task Reviewer", async (t) => {
   const frame = Buffer.from(
     'projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',

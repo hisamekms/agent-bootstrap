@@ -1,6 +1,9 @@
 import type { RoleHarness } from "../actors.ts";
 import { stripDefaultIgnorable } from "../commit-convention.ts";
-import { parseClaudeCodeResult } from "../claude-code.ts";
+import {
+  claudeStructuredOutputExhausted,
+  parseClaudeCodeResult,
+} from "../claude-code.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import {
   incompleteReviewAnswerFacts,
@@ -60,16 +63,20 @@ export function rejectedTaskReviewerOutput(
   harness: RoleHarness,
   response: Uint8Array,
   answerLimit: number,
+  allowErrorCorrection: boolean,
 ):
   | {
       reason: ReviewAnswerRejection;
       answerBytes: number;
       facts?: ReturnType<typeof reviewAnswerFacts>;
+      recoverableError?: true;
     }
   | { executionFailed: true } {
   const parsed =
     harness.harness === "claude" ? parseClaudeCodeResult(response, true) : null;
-  if (parsed?.isError) return { executionFailed: true };
+  const recoverableError =
+    allowErrorCorrection && claudeStructuredOutputExhausted(parsed);
+  if (parsed?.isError && !recoverableError) return { executionFailed: true };
   const answerBytes = parsed
     ? Buffer.byteLength(parsed.text)
     : response.byteLength;
@@ -82,7 +89,9 @@ export function rejectedTaskReviewerOutput(
   } catch {
     return { reason: oversized ? "answer-too-long" : "not-utf8", answerBytes };
   }
-  if (!answerBytes) return { reason: "missing-answer", answerBytes };
+  const recovery = recoverableError ? { recoverableError: true as const } : {};
+  if (!answerBytes)
+    return { reason: "missing-answer", answerBytes, ...recovery };
   let result: unknown;
   let json = true;
   try {
@@ -105,6 +114,7 @@ export function rejectedTaskReviewerOutput(
         ? "missing-structured-output"
         : "not-json",
     answerBytes,
+    ...recovery,
     facts:
       result === undefined
         ? incompleteReviewAnswerFacts(text)

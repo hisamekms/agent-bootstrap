@@ -1295,6 +1295,16 @@ export interface ClaudeCodeResult {
   readonly cacheCreationInputTokens: number | null;
 }
 
+export function claudeStructuredOutputExhausted(
+  result: ClaudeCodeResult | null,
+): boolean {
+  return (
+    result?.isError === true &&
+    result.subtype === "error_max_structured_output_retries" &&
+    result.apiErrorStatus === undefined
+  );
+}
+
 // Keep new failure stderr separate from the existing Worker result report.
 const marker = "\nagent-bootstrap-actor-failure ";
 const maxEncodedLength = Math.ceil(8192 / 3) * 4;

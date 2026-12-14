@@ -1841,7 +1841,13 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
     case "decision.humanHistory":
       return (
         record(value) &&
-        keys(value, ["previous", "candidates"]) &&
+        keys(value, [
+          "previous",
+          "candidates",
+          "acceptedUnknownVerdictCount",
+        ]) &&
+        (value.acceptedUnknownVerdictCount === undefined ||
+          count(value.acceptedUnknownVerdictCount)) &&
         Array.isArray(value.previous) &&
         value.previous.every((entry) => validDecisionStreak(entry, false)) &&
         Array.isArray(value.candidates) &&

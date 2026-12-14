@@ -317,26 +317,32 @@ the audit and journal. It may request one
 correction for the same candidate by restoring the original conversation in
 another Reviewer VM with read-only candidate access. The host validates and
 screens the transcript using the existing WorkSession checks and holds it in
-memory for the correction. A Claude result marked `is_error` yields a
-concern without launching a correction VM. A correction to `pass` is
-rejected if the first answer says `revise`, contains an unrecognized
-verdict string, or weakens a readable criterion finding. An unrecognized
-criterion outcome is treated as `unmet`. For clipped JSON the host can
+memory for the correction. Claude Code's `error_max_structured_output_retries`
+is an invalid answer eligible for correction. Other `is_error` results end
+the review without launching a correction VM. A correction to `pass` is
+rejected if the first answer says `revise`, gives an unrecognized verdict
+or expresses `revise` in an unexpected shape, or weakens a criterion finding.
+An unrecognized criterion outcome is treated as `unmet`. A malformed
+criteria field or entry without an identifiable finding also blocks a
+correction to `pass`. For clipped JSON the host can
 recover `revise` as the first field. A correction to `pass` with no
-readable original verdict is recorded as `accepted-unknown-verdict`.
+readable original verdict is recorded as `accepted-unknown-verdict` and
+counted in Workplace's Improvements view for human review.
 These records contain only metadata about the answers. Secret-file runs use a
 separate one-shot delivery in each VM, with the Reviewer's config and transcript
 in tmpfs when a session is enabled. Reviewers with mounts, runs without time remaining, and runs without
 a restorable transcript record that correction was unavailable. Codex requires
 the WorkSession opt-in. The Investigator receives the answer metadata and
-correction outcome. The existing operator review findings use the last
-answer on a review concern and screen it for credentials before showing it.
+correction outcome. The existing operator review findings preserve the
+original answer and notes if the correction execution fails and screen
+answers for credentials before showing them.
 
-共有の secret-file セルフテストで VM 上の probe を実行するのは Worker のみ。
-Reviewer の新規起動・再開スクリプトは containment の指紋に含まれる。
-共有セルフテストによる Reviewer の実 VM 検証は未実施。Worker の probe は
-Bash と書き込み可能な作業ツリーに依存しているため、読み取り専用の Reviewer
-で新規起動と再開を検証するには、別の観測経路と、それぞれへのワンショット配送が必要になる。
+Only the Worker runs an in-VM probe in the shared secret-file self-test.
+The containment fingerprint includes the Reviewer start and resume scripts.
+The shared self-test has yet to verify the Reviewer in a real VM. The Worker
+probe depends on Bash and a writable worktree, so verifying start and resume
+for the read-only Reviewer requires a separate observation path and one-shot
+delivery for each invocation.
 
 ## Runtime observability
 

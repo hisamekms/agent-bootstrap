@@ -129,19 +129,23 @@ function validReviewCriterionId(id: unknown): id is string {
 
 /** Extract only the facts needed to prevent a correction from losing a finding. */
 export function reviewAnswerFacts(value: unknown) {
-  const { review, criteria } =
-    value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : {};
+  const answer = reviewObject(value) ?? {};
+  const { review, criteria } = answer;
   const verdict: ReviewVerdict | undefined =
     review === "pass" || review === "revise" ? review : undefined;
   const findings: {
     id: string | null;
     outcome: "unmet" | "unclear" | "unknown";
   }[] = [];
-  if (Array.isArray(criteria))
-    for (const item of criteria) {
-      if (!item || typeof item !== "object" || item.outcome === "met") continue;
+  if (Object.hasOwn(answer, "criteria")) {
+    const entries: unknown[] = Array.isArray(criteria) ? criteria : [null];
+    for (const entry of entries) {
+      const item = reviewObject(entry);
+      if (!item) {
+        findings.push({ id: null, outcome: "unknown" });
+        continue;
+      }
+      if (item.outcome === "met") continue;
       const id =
         typeof item.id === "string" ? normalizeCriterionId(item.id) : null;
       const { outcome } = item;
@@ -151,11 +155,40 @@ export function reviewAnswerFacts(value: unknown) {
           outcome === "unmet" || outcome === "unclear" ? outcome : "unknown",
       });
     }
+  }
   return {
     verdict,
-    unrecognizedVerdict: typeof review === "string" && verdict === undefined,
+    unrecognizedVerdict:
+      (Object.hasOwn(answer, "review") && verdict === undefined) ||
+      Object.entries(answer).some(
+        ([key, field]) =>
+          key !== "review" && isVerdictKey(key) && readsAsRevise(field),
+      ) ||
+      readsAsRevise(value) ||
+      (Array.isArray(value) &&
+        value.some(
+          (entry: unknown) =>
+            readsAsRevise(entry) ||
+            Object.entries(reviewObject(entry) ?? {}).some(
+              ([key, field]) => isVerdictKey(key) && readsAsRevise(field),
+            ),
+        )),
     findings,
   };
+}
+
+function reviewObject(value: unknown): Record<string, unknown> | undefined {
+  if (value !== null && typeof value === "object" && !Array.isArray(value))
+    return value as Record<string, unknown>;
+}
+
+function isVerdictKey(key: string): boolean {
+  const name = key.toLowerCase();
+  return name === "review" || name === "verdict";
+}
+
+function readsAsRevise(value: unknown): boolean {
+  return typeof value === "string" && value.trim().toLowerCase() === "revise";
 }
 
 /** Recover a negative first field from a clipped object, never infer a pass. */

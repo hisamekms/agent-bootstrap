@@ -23,6 +23,7 @@ export type AdoptedDecisionRule = DecisionCandidate & { adoptedAt: string };
 export type DecisionSnapshot = {
   previous: DecisionStreak[];
   candidates: DecisionCandidate[];
+  acceptedUnknownVerdictCount?: number;
 };
 export type ScopeDecisionTarget =
   | ({ kind: "goal"; id: string } & PlannerAskReference)
@@ -45,6 +46,8 @@ export const decisionHistoryIndex = `
     ON events(json_extract(data, '$.type')) WHERE kind = 'decision.human-answered';
   CREATE INDEX IF NOT EXISTS events_human_decision_candidate
     ON events(json_extract(data, '$.category')) WHERE kind = 'policy.gray-allowed';
+  CREATE INDEX IF NOT EXISTS events_review_answer_result
+    ON events(json_extract(data, '$.result')) WHERE kind = 'task.review-answer';
 `;
 
 function latestDecision(db: Connection, type: DecisionType) {
@@ -156,7 +159,15 @@ export function recordHumanDecision(
 }
 
 export function decisionSnapshot(db: Connection): DecisionSnapshot {
+  const acceptedUnknownVerdictCount = db
+    .query<{ count: number }>(
+      `SELECT count(*) AS count FROM events WHERE kind = 'task.review-answer'
+       AND subject_kind = 'task' AND json_extract(data, '$.attempt') = 2
+       AND json_extract(data, '$.result') = 'accepted-unknown-verdict'`,
+    )
+    .get()!.count;
   return {
+    ...(acceptedUnknownVerdictCount > 0 && { acceptedUnknownVerdictCount }),
     previous: decisionTypes.flatMap((type) => {
       const row = latestDecision(db, type);
       return row ? [{ type, answer: row.answer, count: row.count }] : [];

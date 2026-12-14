@@ -36,6 +36,7 @@ import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   assignedReviewCriteria,
+  incompleteReviewAnswerFacts,
   REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ASSESSMENT_LIMIT_BYTES,
 } from "../src/local-orchestrator/review-criteria.ts";
@@ -944,6 +945,21 @@ const unmetCriterion = {
   evidence: "Missing migration example",
 };
 
+test("clipped review recovery does not infer revise from other strings or fields", () => {
+  for (const text of [
+    '{"review":"revised","notes":"',
+    '{"nested":{"review":"revise"},"notes":"',
+    '[{"review":"revise"},',
+    '{"review":"pass","review":"revise","notes":"',
+  ]) {
+    assert.deepEqual(incompleteReviewAnswerFacts(text), {
+      verdict: undefined,
+      unrecognizedVerdict: false,
+      findings: [],
+    });
+  }
+});
+
 for (const scenario of [
   "verdict-changed",
   "unmet-removed",
@@ -1106,7 +1122,43 @@ for (const scenario of [
   });
 }
 
-for (const { name, input, invalid, final, reason, verdict } of [
+for (const scenario of [
+  ...[null, 0, true, ["revise"], {}].map((review) => ({
+    name: `review value ${JSON.stringify(review)}`,
+    input: JSON.stringify({ review, notes: privateAnswer }),
+    invalid: "bad-review",
+    final: "rejected",
+    reason: "unrecognized-verdict",
+    verdict: undefined,
+  })),
+  ...["revise", ["revise", privateAnswer], [{ review: "revise" }]].map(
+    (answer) => ({
+      name: `top-level ${JSON.stringify(answer)}`,
+      input: JSON.stringify(answer),
+      invalid: "bad-review",
+      final: "rejected",
+      reason: "unrecognized-verdict",
+      verdict: undefined,
+    }),
+  ),
+  ...["Review", "verdict"].map((key) => ({
+    name: `alternate key ${key}`,
+    input: JSON.stringify({ [key]: "Revise", notes: privateAnswer }),
+    invalid: "extra-keys",
+    final: "rejected",
+    reason: "unrecognized-verdict",
+    verdict: undefined,
+  })),
+  ...[null, false, {}, [null], [7], [privateAnswer], [[]]].map(
+    (criteria, index) => ({
+      name: `malformed criteria shape ${index}`,
+      input: JSON.stringify({ review: "pass", criteria }),
+      invalid: "bad-criteria",
+      final: "rejected",
+      reason: "unmet-removed",
+      verdict: "pass",
+    }),
+  ),
   {
     name: "unrecognized verdict",
     input: JSON.stringify({ review: "Revise", notes: privateAnswer }),
@@ -1139,6 +1191,19 @@ for (const { name, input, invalid, final, reason, verdict } of [
     reason: "unmet-removed",
     verdict: "pass",
   },
+  ...["unclear", "unknown"].map((outcome) => ({
+    name: `${outcome} corrected to unclear`,
+    input: JSON.stringify({
+      review: "pass",
+      notes: privateAnswer.padEnd(NOTE_LIMIT_BYTES + 1),
+      criteria: [{ ...unmetCriterion, outcome }],
+    }),
+    invalid: "notes-too-long",
+    final: outcome === "unclear" ? "accepted" : "rejected",
+    reason: outcome === "unclear" ? undefined : "unmet-removed",
+    verdict: "pass",
+    correctedOutcome: "unclear",
+  })),
   {
     name: "clipped revise first field",
     input:
@@ -1158,13 +1223,23 @@ for (const { name, input, invalid, final, reason, verdict } of [
     final: "accepted-unknown-verdict",
   },
 ] as const) {
+  const { name, input, invalid, final, reason, verdict } = scenario;
   test(`Task Reviewer correction to pass handles ${name}`, async (t) => {
     const { plan, git, host, journal } = await fixture(t);
     const response = Buffer.from(input);
     const corrected = Buffer.from(
       JSON.stringify({
         review: "pass",
-        criteria: [{ ...unmetCriterion, outcome: "met", evidence: "" }],
+        criteria: [
+          {
+            ...unmetCriterion,
+            outcome:
+              "correctedOutcome" in scenario
+                ? scenario.correctedOutcome
+                : "met",
+            evidence: "",
+          },
+        ],
       }),
     );
     const audited: unknown[] = [];

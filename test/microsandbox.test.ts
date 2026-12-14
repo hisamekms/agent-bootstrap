@@ -22,6 +22,7 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { symlink } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
@@ -103,10 +104,12 @@ type Event = {
 // This executable simulates only CLI responses and copied fixture directories.
 // It never starts a VM or executes caller-provided commands on the host. These
 // tests establish adapter behavior, not real guest isolation or network denial.
-async function fixture(t: TestContext) {
-  const fixtures = new URL("../.local/", import.meta.url);
-  await mkdir(fixtures, { recursive: true });
-  const root = await mkdtemp(join(fixtures.pathname, "runtime-test-"));
+async function fixture(
+  t: TestContext,
+  directory = new URL("../.local/", import.meta.url).pathname,
+) {
+  await mkdir(directory, { recursive: true });
+  const root = await mkdtemp(join(directory, "runtime-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, "home");
   const stagingRoot = join(root, "staging");
@@ -1179,6 +1182,34 @@ test("WorkSession uses exec pipes and capture failure leaves the Worker result i
   } finally {
     await f.runtime.destroy(handle);
   }
+});
+
+test("nonzero exec captures a WorkSession only when the host opts in", async (t) => {
+  const f = await fixture(t, await realpath(tmpdir()));
+  for (const capture of [false, true]) {
+    const handle = await f.runtime.create({});
+    try {
+      const result = await f.runtime.exec(handle, {
+        argv: ["fixture-fail"],
+        timeoutMs: 1000,
+        workSession: {
+          capture: "fixture-work-session",
+          captureOnNonzeroExit(stdout) {
+            assert.equal(stdout.byteLength, 0);
+            return capture;
+          },
+        },
+      });
+      assert.equal(result.exitCode, 7);
+      assert.equal(
+        result.workSession && text(result.workSession),
+        capture ? "session-state-missing\n" : undefined,
+      );
+    } finally {
+      await f.runtime.destroy(handle);
+    }
+  }
+  await assertCleanup(f, 2);
 });
 
 test("command timeout terminates its subprocess and cleans the sandbox", async (t) => {
