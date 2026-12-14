@@ -1457,12 +1457,13 @@ export function operatorGoalTurn(
         goalRefs: waiting.map(({ ref }) => ref),
       },
     } as const;
-  if (decomposition?.retryable)
+  if (!v2 && decomposition?.retryable)
     return {
       owner: "human",
       reason: { kind: "retry-decomposition" },
     } as const;
   if (
+    !v2 &&
     goal.status === "active" &&
     decomposition?.failureCode === "planner-input-too-large"
   )
@@ -1490,7 +1491,7 @@ export function operatorGoalTurn(
       reason: { kind: "failed", taskRef: failedRef, code: failedCode },
     } as const;
 
-  if (goal.status === "active" && decomposition) {
+  if (!v2 && goal.status === "active" && decomposition) {
     if (
       (!decomposition.executionId &&
         !decomposition.blockedReason &&
@@ -1532,12 +1533,13 @@ export function operatorGoalTurn(
     pendingTaskProposals
   )
     return { owner: "ai", reason: { kind: "queued" } } as const;
-  if (goal.status === "active" && progress.total === 0 && planned)
+  if (!v2 && goal.status === "active" && progress.total === 0 && planned)
     return {
       owner: "human",
       reason: { kind: "empty-decomposition" },
     } as const;
   if (
+    !v2 &&
     goal.status === "active" &&
     !decomposition &&
     progress.total === 0 &&
@@ -1569,14 +1571,15 @@ function goalPublishView(
   goal: Goal,
   humanReviewPaths: readonly string[] | null = [],
 ): ReturnType<typeof publishView> & { taskPullRequests?: true } {
+  const v2 = store.goalWorkflow(goal.id) === "v2";
   const view = publishView(
     store.goalPublishConfig,
     remoteGoalBranch(goal),
-    store.goalPublishRecord(goal.id),
+    v2 ? null : store.goalPublishRecord(goal.id),
     store.goalAutoMerge(goal.id),
-    store.goalIntegrationHead(goal.id) ?? goal.baseCommit,
+    v2 ? null : (store.goalIntegrationHead(goal.id) ?? goal.baseCommit),
   );
-  if (store.goalWorkflow(goal.id) === "v2")
+  if (v2)
     return {
       ...view,
       ...(goal.status === "cancelled" && { state: "cancelled" as const }),
@@ -1634,7 +1637,7 @@ export function goalDiscardBinding(
   goalId: string,
 ): GoalDiscardBinding | undefined {
   const goal = store.getGoal(goalId);
-  if (goal?.status !== "active") return;
+  if (goal?.status !== "active" || store.goalWorkflow(goal.id) === "v2") return;
   const pr = store.goalPublishRecord(goal.id)?.pr;
   if (pr?.state === "closed") {
     const binding = { expectedClosedPrNumber: pr.number };
@@ -1740,7 +1743,9 @@ function goalNextAction(
         dependencies: dependencies
           .filter(({ status, released }) => status === "cancelled" && !released)
           .map(({ id, ref }) => ({ id, ref })),
-        discard: goalDiscardable(store, goal.id, { withoutPr: true }),
+        ...(!taskPullRequests && {
+          discard: goalDiscardable(store, goal.id, { withoutPr: true }),
+        }),
       };
     case "approvals":
       return reason;
@@ -1762,20 +1767,24 @@ function goalNextAction(
     }
     case "failed": {
       const task = store.getTask(reason.taskRef);
-      const retryBeyondLimit = task && taskRetryOverride(store, task, goal);
+      const retryBeyondLimit =
+        !taskPullRequests && task && taskRetryOverride(store, task, goal);
       const missingEnvironmentRole =
         task && reason.code === "env-missing"
           ? taskTimings(store.operatorTaskTimeline(goal.id, task.id)).get(
               task.id,
             )?.missingEnvironmentRole
           : undefined;
-      const next = taskFailureNext(
-        store,
-        task?.id ?? null,
-        reason.code,
-        missingEnvironmentRole,
-      );
+      const next = !taskPullRequests
+        ? taskFailureNext(
+            store,
+            task?.id ?? null,
+            reason.code,
+            missingEnvironmentRole,
+          )
+        : undefined;
       const canChange =
+        !taskPullRequests &&
         (task?.status === "failed" || task?.status === "registered") &&
         taskChangeAllowed(store, goal);
       const failedAt = task && store.taskFailedAt(task.id);
@@ -1786,9 +1795,11 @@ function goalNextAction(
           id: task.id,
           title: task.content.title,
           status: task.status,
-          retry: canRetryTask(task) ? task.retries : null,
-          canWithdraw: canChange,
-          canSupersede: canChange,
+          ...(!taskPullRequests && {
+            retry: canRetryTask(task) ? task.retries : null,
+            canWithdraw: canChange,
+            canSupersede: canChange,
+          }),
           ...(canChange &&
             task.status === "failed" &&
             store.taskSupersedeDraft(task.id) && {
@@ -1829,7 +1840,10 @@ function goalSummary(
 ) {
   const { id, ref, status, createdAt, content } = goal;
   const { progress } = facts;
-  const decomposition = store.goalDecomposition(id);
+  const publish = goalPublishView(store, goal);
+  const decomposition = publish.taskPullRequests
+    ? null
+    : store.goalDecomposition(id);
   const decompositionResult =
     decomposition?.status === "failed" && decomposition.executionId
       ? store.getExecution(decomposition.executionId)?.result
@@ -1844,7 +1858,6 @@ function goalSummary(
     decomposition,
     dependencies,
   );
-  const publish = goalPublishView(store, goal);
   const nextAction = goalNextAction(
     store,
     goal,
@@ -1854,6 +1867,7 @@ function goalSummary(
     dependencies,
   );
   const discardWithoutPr =
+    !publish.taskPullRequests &&
     status === "active" &&
     (turn.owner === "done" ||
       turn.reason.kind === "decomposition-input-too-large") &&
@@ -1970,6 +1984,7 @@ function taskSummary(
     id: string,
   ) => ReturnType<OrchestratorStore["taskDependency"]>,
   waitingForGoals: readonly string[] = [],
+  v2 = false,
   workflow?: ReturnType<OrchestratorStore["v2Task"]>,
 ) {
   const { id, ref, content, attempts, retries } = task;
@@ -2019,6 +2034,7 @@ function taskSummary(
     title: content.title,
     status,
     stage,
+    ...(v2 && { workflowVersion: "v2" as const }),
     ...(workflowStage && {
       workflowStage,
       workflowHoldReason: workflow.holdReason,
@@ -2094,6 +2110,7 @@ function taskSummaries(
       context,
       (id) => store.taskDependency(goal.id, id),
       waitingForGoals,
+      v2,
       v2 ? store.v2Task(task.id) : undefined,
     ),
   );
@@ -2191,8 +2208,12 @@ export function operatorGoal(
     summary.nextAction?.kind === "merged"
       ? summary.nextAction.completion
       : null;
-  const pr = store.goalPublishRecord(id)?.pr;
-  const paths = store.goalReviewPathsIfAvailable(id, pr);
+  const pr = summary.publish.taskPullRequests
+    ? undefined
+    : store.goalPublishRecord(id)?.pr;
+  const paths = summary.publish.taskPullRequests
+    ? []
+    : store.goalReviewPathsIfAvailable(id, pr);
   const publishPreview = goalPublishPreview(store, goal, summary.publish);
   function effectivePolicy(gate: RuleGate) {
     return policyDisplay(
@@ -2307,6 +2328,7 @@ export function operatorTask(
     now,
   );
   const context = taskContext(store, goalId, now, byTask, id);
+  const v2 = store.goalWorkflow(goalId) === "v2";
   const timing = context.timings.get(id);
   const rejectedPaths = failureHasPaths(timing?.failureCode)
     ? store.taskPathViolations(id)
@@ -2315,12 +2337,18 @@ export function operatorTask(
   const packageDiff = store.taskPackageDiff(id);
   const executions = store
     .recentTaskExecutions(id)
-    .map(({ result, ...execution }) => ({
-      ...execution,
-      ...executionDisplay(result),
-    }));
+    .map(({ result, ...execution }) => {
+      const { next, ...display } = executionDisplay(result);
+      const legacyGuidance =
+        v2 && (display.code === "needs-scope" || display.code === "no-changes");
+      return {
+        ...execution,
+        ...display,
+        ...(next !== undefined && !legacyGuidance && { next }),
+      };
+    });
   const failureNext =
-    task.status === "failed"
+    !v2 && task.status === "failed"
       ? taskFailureNext(
           store,
           id,
@@ -2343,9 +2371,9 @@ export function operatorTask(
           ({ ref }) => ref,
         )
       : [];
-  const pr = store.goalPublishRecord(goalId)?.pr;
+  const pr = v2 ? undefined : store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
-  const retryBeyondLimit = taskRetryOverride(store, task, goal);
+  const retryBeyondLimit = !v2 && taskRetryOverride(store, task, goal);
   const workflow = store.v2TaskOperatorView(id);
   const outsideGoalPaths = workflow
     ? paths
@@ -2353,17 +2381,27 @@ export function operatorTask(
         .map(escapeTerminalControls)
     : [];
   const canChange =
-    !workflow &&
+    !v2 &&
     (task.status === "registered" || task.status === "failed") &&
     taskChangeAllowed(store, goal);
   return {
-    ...taskSummary(store, task, context, undefined, waitingForGoals, workflow),
+    ...taskSummary(
+      store,
+      task,
+      context,
+      undefined,
+      waitingForGoals,
+      v2,
+      workflow,
+    ),
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),
-    canRetry: canRetryTask(task) && goal.status !== "cancelled",
-    canWithdraw: canChange,
-    canSupersede: canChange,
+    ...(!v2 && {
+      canRetry: canRetryTask(task) && goal.status !== "cancelled",
+      canWithdraw: canChange,
+      canSupersede: canChange,
+    }),
     ...(actor === "Researcher" &&
       task.status === "registered" &&
       goal.status === "active" && { attention: researcherUnavailable }),
@@ -2905,7 +2943,10 @@ export async function readOperatorTask(
           ? null
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
-  let supersedeDraft = store.taskSupersedeDraft(task.id);
+  let supersedeDraft =
+    detail.workflowVersion === "v2"
+      ? undefined
+      : store.taskSupersedeDraft(task.id);
   let conciergeRefusal: ConciergeRefusalReason | undefined;
   try {
     if (supersedeDraft && store.conciergeActionsEnabled("recovery"))
@@ -2922,15 +2963,16 @@ export async function readOperatorTask(
   }
   const { baseMainCommit, candidateCommit, candidateDigest } =
     detail.workflow ?? {};
-  const rawGrants = detail.workflow
-    ? baseMainCommit && candidateCommit && candidateDigest
-      ? store.taskScopeGrants(task.id, {
-          base: baseMainCommit,
-          candidate: candidateCommit,
-          digest: candidateDigest,
-        })
-      : []
-    : store.taskScopeGrants(task.id);
+  const rawGrants =
+    detail.workflowVersion === "v2"
+      ? baseMainCommit && candidateCommit && candidateDigest
+        ? store.taskScopeGrants(task.id, {
+            base: baseMainCommit,
+            candidate: candidateCommit,
+            digest: candidateDigest,
+          })
+        : []
+      : store.taskScopeGrants(task.id);
   const { shown: shownGrantPaths, omitted: scopeGrantsOmitted } =
     hostCheckPathPreview(rawGrants.map(({ path }) => path));
   const scopeGrants = rawGrants
@@ -3135,7 +3177,7 @@ export function v2HoldGuidance(
     case "env-update-disabled":
       return "依存の更新が設定で許されていません。依存を更新するなら、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから再開してください。";
     case "env-update-out-of-scope":
-      return "依存の更新が Task のパスの外のファイルを変えます。task.get でそのファイルを確かめ、パスに足した Task に置き換えてください。";
+      return "依存の更新が Task のパスの外のファイルを変えます。Task 詳細で対象のファイルと保留理由を確認してください。";
   }
   if (code?.startsWith("env-"))
     return `依存の環境の問題で停止しました（${code}）。environment 設定とキャッシュを確かめてから再開してください。`;
@@ -3155,7 +3197,8 @@ function operatorProblemRows(
   return rows.map((row) => {
     const { at, goalId, taskId, goalRef, taskRef, executionId, modelText } =
       row;
-    if (goalId && !discardableByGoal.has(goalId))
+    const v2 = row.workflow === "v2";
+    if (!v2 && goalId && !discardableByGoal.has(goalId))
       discardableByGoal.set(goalId, Boolean(goalDiscardBinding(store, goalId)));
     const problem = {
       at,
@@ -3167,6 +3210,7 @@ function operatorProblemRows(
       ...(taskId && { expectedRetries: row.retries }),
       title: modelText ?? "",
       resolved: row.resolved,
+      ...(v2 && { workflowVersion: "v2" as const }),
       ...(executionId && { executionId }),
       ...(goalId &&
         discardableByGoal.get(goalId) && { goalDiscardable: true as const }),
@@ -3213,13 +3257,14 @@ function operatorProblemRows(
     const goal = !row.resolved && goalId ? store.getGoal(goalId) : null;
     const task = goal && taskId ? store.getTask(taskId) : null;
     const canChange = Boolean(
+      !v2 &&
       goal &&
       (task?.status === "failed" ||
         (row.code === "actor-unavailable" && task?.status === "registered")) &&
       task.retries === row.retries &&
       taskChangeAllowed(store, goal),
     );
-    const changeActions = {
+    const changeActions = !v2 && {
       canWithdraw: canChange,
       canSupersede: canChange,
       ...(canChange &&
@@ -3245,12 +3290,13 @@ function operatorProblemRows(
         ...problem,
         kind: "task-failed" as const,
         code,
-        canRetry: false,
+        ...(!v2 && { canRetry: false }),
         ...changeActions,
         detail: researcherUnavailable,
       };
     const canRetry = Boolean(row.canRetry && !row.resolved);
     const retryBeyondLimit =
+      !v2 &&
       !canRetry &&
       goal &&
       task &&
@@ -3258,12 +3304,9 @@ function operatorProblemRows(
       taskRetryOverride(store, task, goal);
     const kind = code === "path-violation" ? "path-violation" : "task-failed";
     const { fix, why } = failureGuide(code);
-    const next = taskFailureNext(
-      store,
-      taskId,
-      code,
-      row.missingEnvironmentRole,
-    );
+    const next = !v2
+      ? taskFailureNext(store, taskId, code, row.missingEnvironmentRole)
+      : undefined;
     const retryUnavailable =
       (fix === "retry" || fix === "retry-with-notes") &&
       !canRetry &&
@@ -3272,11 +3315,12 @@ function operatorProblemRows(
       ...problem,
       kind,
       code,
-      canRetry,
+      ...(!v2 && { canRetry }),
       ...changeActions,
       ...(retryBeyondLimit && { retryBeyondLimit }),
-      detail:
-        kind === "path-violation"
+      detail: v2
+        ? failureGuide(code).summary
+        : kind === "path-violation"
           ? `Task が${failureLabel(code)}で失敗しました。${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`
           : `${next ?? why}${retryUnavailable ? "再試行できません。" : ""}`,
       ...(rejectedPaths && { rejectedPaths }),

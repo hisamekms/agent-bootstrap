@@ -17548,6 +17548,13 @@ ${result.tail}`,
       const proposal = proposalRecord(row);
       if (
         !forPublish &&
+        proposal.kind === "integration" &&
+        goalId !== null &&
+        goalWorkflow(this.#db, goalId) === "v2"
+      )
+        continue;
+      if (
+        !forPublish &&
         proposal.kind === "host-check" &&
         this.#latestOpenHostCheckId(proposal.content.taskId) !== proposal.id
       )
@@ -17984,7 +17991,7 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
+          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
             WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
@@ -17993,6 +18000,7 @@ ${result.tail}`,
             ELSE wasResolved OR t.status IS NOT 'failed'
           END AS resolved
           FROM history LEFT JOIN goals AS g ON history.goalId = g.id
+            LEFT JOIN goal_workflows AS w ON w.goal_id = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
           WHERE (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))
         ), ranked AS (
@@ -18006,6 +18014,7 @@ ${result.tail}`,
               : "1"
           } AS rank
           FROM items WHERE (?1 OR NOT resolved)
+            AND (resolved OR kind <> 'integration' OR workflow IS NOT 'v2')
             AND (resolved OR kind = 'task-v2-held' OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
@@ -18013,7 +18022,7 @@ ${result.tail}`,
                                                  'task-v2-held', 'task-v2-review', 'task-v2-merge')
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code, info,
-               rejectedCount, canRetry, rejectedPathsJson,
+               rejectedCount, canRetry, rejectedPathsJson, workflow,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
                ) WHEN kind = 'task-v2-already-applied' THEN (

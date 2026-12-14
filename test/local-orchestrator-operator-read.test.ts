@@ -58,7 +58,11 @@ import {
 } from "./local-orchestrator-fixture.ts";
 import { expireFirstScanTimer } from "./scan-timer.ts";
 import { remoteGoalBranch } from "../src/publish/journal.ts";
-import { isProposal } from "../src/operator-ui/web/protocol.ts";
+import {
+  isProposal,
+  validRetryOffers,
+  validTaskChanges,
+} from "../src/operator-ui/web/protocol.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
@@ -239,6 +243,160 @@ function setup(
 
 const nowFixtureTime = (day: number, minute = 0) =>
   new Date(Date.UTC(2026, 9, day, 12, minute)).toISOString();
+
+test("Workplace offers legacy actions only for v1 tasks in a mixed store", async () => {
+  using fixture = orchestratorFixture("lo-read-mixed-workflow-");
+  const { store, filename, root: directory } = fixture;
+  const v1 = setup(store, undefined, { ...goal, title: "Legacy goal" });
+  const v2 = setup(store, undefined, { ...goal, title: "Current goal" });
+  const legacy = v1.task("Legacy failed task");
+  const missingView = v2.task("Task without a v2 stage");
+  const held = v2.task("Task held for scope");
+  for (const id of [legacy, missingView, held]) {
+    assert.ok(store.claimTask(id));
+    store.failTask(id, id === held ? "needs-scope" : "verification-failed");
+  }
+  const awaiting = v2.task("Task with a legacy integration proposal");
+  assert.ok(store.claimTask(awaiting));
+  const review = store.createExecution({
+    taskId: awaiting,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: host,
+  }).id;
+  const pin = { base, candidate: "b".repeat(40), digest: "c".repeat(64) };
+  store.startExecution(review);
+  store.finishExecution(review, "succeeded", { review: "pass", pin });
+  const integration = store.proposeIntegration(
+    {
+      taskId: awaiting,
+      goalId: v2.goalId,
+      branch: goalBranch(v2.goalId),
+      ...pin,
+      changedPaths: ["src/a.ts"],
+      review: { result: "pass" },
+    },
+    review,
+  );
+  store.recordGoalPublish(v2.goalId, "publish.polled", {
+    destination: {
+      remote: "origin",
+      repository: "fixture/example",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(v2.goalId)!),
+    },
+    head: base,
+    phase: "complete",
+    pr: {
+      number: 26,
+      url: "https://example.invalid/pr/26",
+      state: "open",
+      head: base,
+      autoMerge: "squash",
+    },
+  });
+  using db = new Database(filename);
+  db.query("INSERT INTO goal_workflows VALUES (?, 'v2', ?)").run(
+    v2.goalId,
+    nowFixtureTime(20),
+  );
+  const oldFlags = [
+    "canRetry",
+    "canWithdraw",
+    "canSupersede",
+    "retryBeyondLimit",
+  ];
+  const checkReply = (
+    method: "goal.get" | "goal.list" | "task.get" | "problem.list",
+    result: unknown,
+  ) => {
+    assert.ok(validTaskChanges(method, result), method);
+    assert.ok(validRetryOffers(method, result), method);
+  };
+
+  const list = await readOperatorGoalList(store, directory);
+  checkReply("goal.list", list);
+  for (const bundle of [v1, v2]) {
+    const detail = (await readOperatorGoal(store, directory, bundle.goalId))!;
+    checkReply("goal.get", detail);
+    for (const entry of [
+      detail,
+      list.find(({ id }) => id === bundle.goalId)!,
+    ]) {
+      assert.equal(entry.nextAction?.kind, "failed");
+      assert.ok(entry.nextAction?.task);
+      if (bundle === v1)
+        assert.partialDeepStrictEqual(entry.nextAction.task, {
+          retry: 0,
+          canWithdraw: true,
+          canSupersede: true,
+        });
+      else {
+        assert.equal(entry.publish.taskPullRequests, true);
+        assert.equal(entry.publish.prNumber, undefined);
+        assert.ok(!("retry" in entry.nextAction.task));
+        for (const flag of oldFlags)
+          assert.ok(!(flag in entry.nextAction.task));
+      }
+    }
+  }
+
+  db.query(
+    `INSERT INTO task_stages (task_id, goal_id, stage, hold_reason, base_main_commit, updated_at)
+     VALUES (?, ?, 'implement', 'needs-scope', ?, ?)`,
+  ).run(held, v2.goalId, base, nowFixtureTime(20));
+  const legacyDetail = await readOperatorTask(store, directory, legacy);
+  checkReply("task.get", legacyDetail);
+  assert.partialDeepStrictEqual(legacyDetail, {
+    canRetry: true,
+    canWithdraw: true,
+    canSupersede: true,
+  });
+  for (const id of [missingView, held]) {
+    const detail = (await readOperatorTask(store, directory, id))!;
+    checkReply("task.get", detail);
+    assert.equal(detail.workflowVersion, "v2");
+    assert.equal(
+      detail.workflow?.holdReason,
+      id === held ? "needs-scope" : undefined,
+    );
+    for (const flag of oldFlags) assert.ok(!(flag in detail));
+  }
+  const problems = await readOperatorProblems(store, directory);
+  checkReply("problem.list", problems);
+  assert.partialDeepStrictEqual(
+    problems.find((row) => row.taskId === legacy),
+    {
+      canRetry: true,
+      canWithdraw: true,
+      canSupersede: true,
+    },
+  );
+  for (const id of [missingView, held]) {
+    const rows = problems.filter((row) => row.taskId === id);
+    assert.ok(rows.some(({ kind }) => kind === "task-failed"));
+    for (const row of rows) {
+      assert.equal(row.workflowVersion, "v2");
+      for (const flag of oldFlags) assert.ok(!(flag in row));
+      assert.doesNotMatch(row.detail, /再試行|置き換え/);
+    }
+  }
+  const inbox = projectInbox({ store, target: "fixture" });
+  const failureItem = (id: string) =>
+    inbox.find(
+      (item) => item.subject.taskId === id && item.kind === "task-failed",
+    )!;
+  assert.match(failureItem(legacy).next, /retry-task/);
+  assert.match(failureItem(missingView).next, / show /);
+  assert.doesNotMatch(failureItem(missingView).workplace!, /やり直す|置き換え/);
+  assert.equal(store.getProposal(integration.id)?.status, "pending");
+  assert.ok(
+    !inbox.some(({ subject }) => subject.proposalId === integration.id),
+  );
+  assert.ok(
+    !inbox.some(({ kind }) => kind === "pr-merge" || kind === "pr-auto-merge"),
+  );
+});
 
 function nowFixtureEvent(db: InstanceType<typeof Database>) {
   const insert = db.query(

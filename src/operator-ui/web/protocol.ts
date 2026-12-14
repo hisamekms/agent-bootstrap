@@ -1042,20 +1042,25 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
     return (
       record(task) &&
       choice(task.status, taskStatuses) &&
-      typeof task.canWithdraw === "boolean" &&
-      typeof task.canSupersede === "boolean" &&
-      (!Object.hasOwn(task, "supersedeDraft") ||
-        (task.status === "failed" &&
-          task.canSupersede &&
-          task.supersedeDraft === true)) &&
+      (record(goal.publish) && goal.publish.taskPullRequests === true
+        ? !Object.hasOwn(task, "retry") && noLegacyTaskActions(task)
+        : typeof task.canWithdraw === "boolean" &&
+          typeof task.canSupersede === "boolean" &&
+          (!Object.hasOwn(task, "supersedeDraft") ||
+            (task.status === "failed" &&
+              task.canSupersede &&
+              task.supersedeDraft === true)) &&
+          validRetryOffer(
+            task,
+            task.retry === null && goal.status !== "cancelled",
+          )) &&
       (!Object.hasOwn(task, "failedAt") ||
         (typeof task.failedAt === "string" &&
           token(
             task.failedAt,
             /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
           ) &&
-          Number.isFinite(Date.parse(task.failedAt)))) &&
-      validRetryOffer(task, task.retry === null && goal.status !== "cancelled")
+          Number.isFinite(Date.parse(task.failedAt))))
     );
   };
   switch (method) {
@@ -1144,6 +1149,16 @@ function taskChangeFlags(value: Record<string, unknown>, eligible: boolean) {
     typeof value.canSupersede === "boolean" &&
     (eligible || (!value.canWithdraw && !value.canSupersede))
   );
+}
+
+function noLegacyTaskActions(value: Record<string, unknown>) {
+  return ![
+    "canRetry",
+    "canWithdraw",
+    "canSupersede",
+    "retryBeyondLimit",
+    "supersedeDraft",
+  ].some((key) => Object.hasOwn(value, key));
 }
 
 function retirementProgress(goal: unknown) {
@@ -1918,13 +1933,15 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
                 grant.path.length > 0 &&
                 validScopeCategories(grant.categories),
             )) &&
-        taskChangeFlags(
-          value,
-          value.status === "failed" || value.status === "registered",
-        ) &&
-        (!Object.hasOwn(value, "supersedeDraft") ||
-          (value.status === "failed" &&
-            validSupersedeDraft(value.supersedeDraft))) &&
+        (value.workflowVersion === "v2"
+          ? noLegacyTaskActions(value)
+          : taskChangeFlags(
+              value,
+              value.status === "failed" || value.status === "registered",
+            ) &&
+            (!Object.hasOwn(value, "supersedeDraft") ||
+              (value.status === "failed" &&
+                validSupersedeDraft(value.supersedeDraft)))) &&
         validTaskGuestOutput(value.failure) &&
         (!record(value.workflow) ||
           ((value.workflow.merge === undefined ||
@@ -1955,9 +1972,14 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
     case "problem.list":
       return (
         Array.isArray(value) &&
-        value.every(
-          (problem: unknown) =>
-            record(problem) &&
+        value.every((problem: unknown) => {
+          if (!record(problem)) return false;
+          if (problem.workflowVersion === "v2")
+            return (
+              !Object.hasOwn(problem, "goalDiscardable") &&
+              noLegacyTaskActions(problem)
+            );
+          return (
             (!Object.hasOwn(problem, "supersedeDraft") ||
               ((problem.kind === "task-failed" ||
                 problem.kind === "path-violation") &&
@@ -1969,8 +1991,9 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
                   !problem.resolved && taskId(problem.taskId),
                 )
               : !Object.hasOwn(problem, "canWithdraw") &&
-                !Object.hasOwn(problem, "canSupersede")),
-        )
+                !Object.hasOwn(problem, "canSupersede"))
+          );
+        })
       );
     case "task.withdrawPreview":
       return (

@@ -61,6 +61,7 @@ export interface InboxRow {
   kind: Exclude<Kind, "secret-test-required" | "pr-merge" | "pr-auto-merge">;
   at: string;
   goalId: string | null;
+  workflow: "v1" | "v2" | null;
   taskId: string | null;
   goalRef: string | null;
   taskRef: string | null;
@@ -347,6 +348,7 @@ export function projectInbox(
     } = row;
     const ref = taskRef ?? goalRef;
     const task = taskRef ?? taskId?.slice(0, 8);
+    const v2Failure = kind === "task-failed" && row.workflow === "v2";
     const taskReview = kind === "task-v2-review";
     const taskMerge =
       kind === "task-v2-merge" ||
@@ -396,6 +398,7 @@ export function projectInbox(
         const code = escapeTerminalControls(row.code ?? "unknown");
         const { fix } = failureGuide(row.code);
         const canRetry =
+          !v2Failure &&
           !row.resolved &&
           row.canRetry &&
           (fix === "retry" || fix === "retry-with-notes" || fix === "wait");
@@ -518,7 +521,9 @@ export function projectInbox(
       ...(row.prNumber && { prNumber: row.prNumber }),
       ...(row.prUrl && { prUrl: row.prUrl }),
       ...(kind === "task-failed" && {
-        workplace: `Workplace: ${goalRef ?? task} の行 — ${workplaceStep(row.code)}`,
+        workplace: v2Failure
+          ? "Workplace の Task 詳細で失敗と保留理由を確認してください。"
+          : `Workplace: ${goalRef ?? task} の行 — ${workplaceStep(row.code)}`,
       }),
       next:
         kind === "goal-dependency-cancelled" || taskReview || taskMerge
@@ -576,6 +581,7 @@ export function projectInbox(
   const pullRequests = store
     .openGoalPullRequests()
     .flatMap(({ id, ref, title, number, autoMerge, at }): InboxItem[] => {
+      if (store.goalWorkflow(id) === "v2") return [];
       const record = store.goalPublishRecord(id);
       const failure = publishFailure(record);
       const paths = store.goalReviewPathsIfAvailable(id);

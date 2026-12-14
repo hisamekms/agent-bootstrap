@@ -782,7 +782,8 @@ test("v2 hold guidance names the Check only at the check stage and covers every 
   assert.match(retry!, /retryHistory/);
   assert.doesNotMatch(retry!, /Check/);
   assert.match(disabled!, /environment\.autoBuild/);
-  assert.match(outside!, /パスに足した Task/);
+  assert.match(outside!, /Task 詳細で対象のファイルと保留理由/);
+  assert.doesNotMatch(outside!, /置き換え/);
   assert.match(unconfigured!, /env-unconfigured/);
   assert.equal(
     (await readOperatorTask(store, root, tasks[0]!))?.heldCheckRun,
