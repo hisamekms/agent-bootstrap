@@ -875,13 +875,14 @@ function reviewResult(
   >;
   if (Object.keys(extra).length) return invalid("extra-keys");
   if (review !== "pass" && review !== "revise") return invalid("bad-review");
-  if (
-    notes !== undefined &&
-    (typeof notes !== "string" || notes.includes("\0"))
-  )
+  if (notes !== undefined && typeof notes !== "string")
     return invalid("bad-notes");
-  if (notes !== undefined && Buffer.byteLength(notes) > NOTE_LIMIT_BYTES)
-    return invalid("notes-too-long");
+  const nonblankNotes = notes?.trim() ? notes : undefined;
+  if (nonblankNotes !== undefined) {
+    if (nonblankNotes.includes("\0")) return invalid("bad-notes");
+    if (Buffer.byteLength(nonblankNotes) > NOTE_LIMIT_BYTES)
+      return invalid("notes-too-long");
+  }
   if (
     !assignedCriterionIds &&
     (criteria === undefined
@@ -890,7 +891,10 @@ function reviewResult(
       LEGACY_REVIEW_ANSWER_LIMIT_BYTES
   )
     return invalid("answer-too-long");
-  const answer = { review, ...(notes?.trim() && { notes }) } as const;
+  const answer = {
+    review,
+    ...(nonblankNotes !== undefined && { notes: nonblankNotes }),
+  } as const;
   if (!assignedCriterionIds || criteria === undefined) return answer;
   if (!validReviewCriteria(criteria)) return invalid("bad-criteria");
   return {
@@ -1496,10 +1500,7 @@ export class ReviewedIntegration {
     return rejected
       ? {
           review: "concern",
-          notes:
-            rejected.reason === "missing-answer"
-              ? MISSING_ANSWER_NOTE
-              : INVALID_ANSWER_NOTE,
+          notes: MISSING_ANSWER_NOTE,
           invalid: rejected,
         }
       : reviewResult(bytes, assigned);

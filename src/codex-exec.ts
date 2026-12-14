@@ -408,12 +408,11 @@ export function codexRoleCommand(
     task.workSession?.workSessionId.startsWith("reviewer-");
   const requestedSession =
     task.workSession &&
+    options.workSessionEnabled === true &&
     (reviewSession ||
-      (options.workSessionEnabled === true &&
-        (task.role === "Worker" ||
-          (task.role === "Planner" &&
-            (task.answer === "goal-turn" ||
-              task.answer === "executor-question")))))
+      task.role === "Worker" ||
+      (task.role === "Planner" &&
+        (task.answer === "goal-turn" || task.answer === "executor-question")))
       ? guestWorkSession("codex", task.workSession, codexSessionRoot)
       : undefined;
   const session =

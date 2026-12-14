@@ -3137,6 +3137,8 @@ export class Conductor {
             pin: { base, candidate, digest },
             review,
             ...(review === "concern" && value.notes && { notes: value.notes }),
+            ...(review === "concern" &&
+              value.rawAnswer !== undefined && { rawAnswer: value.rawAnswer }),
           },
           ...(review === "concern" && { code: "review-concern" }),
         };

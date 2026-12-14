@@ -519,7 +519,7 @@ test("host session selection refuses incompatible sandbox specs and commands", (
   assert.deepEqual(selectWorkSession(undefined, {}, {}), missing);
 });
 
-test("Codex WorkSession requires Worker opt-in and refuses Worker sessions for a Reviewer", () => {
+test("Codex WorkSession requires opt-in and refuses Worker sessions for a Reviewer", () => {
   const options = {
     endpoint: { kind: "host-port", port: 8080 },
     model: "gpt-6.2-sol",
@@ -536,7 +536,12 @@ test("Codex WorkSession requires Worker opt-in and refuses Worker sessions for a
     role: "Reviewer",
     workSession: freshLaunch,
   });
-  for (const command of [disabled, reviewer]) {
+  const reviewerDisabled = codexRoleHarness(options, []).command({
+    ...task,
+    role: "Reviewer",
+    workSession: { workSessionId: "reviewer-fixture" },
+  });
+  for (const command of [disabled, reviewer, reviewerDisabled]) {
     assert.equal(command.workSession, undefined);
     assert.equal(command.workSessionReason, "session-state-missing");
     assert.match(command.argv[2]!, /--ephemeral/);
@@ -548,6 +553,7 @@ test("a Codex correction restores the Reviewer's own session in read-only mode",
     {
       endpoint: { kind: "host-port", port: 8080 },
       model: "gpt-6.2-sol",
+      workSessionEnabled: true,
     },
     [],
   );

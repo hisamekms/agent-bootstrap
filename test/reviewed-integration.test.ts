@@ -882,6 +882,25 @@ for (const [reason, answer] of [
   });
 }
 
+test("Reviewer treats long whitespace-only notes as absent", async (t) => {
+  const { plan, git, host, journal } = await fixture(t);
+  const notes = " ".repeat(NOTE_LIMIT_BYTES) + "\t\n";
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    reviewerOutput: () =>
+      Buffer.from(JSON.stringify({ review: "pass", notes })),
+  });
+  await flow.prepareCandidate();
+  assert.equal((await flow.reviewCandidate()).review, "pass");
+  const events = await journal.read();
+  assert.equal(events.at(-1)?.kind, "review.submitted");
+  assert.ok(
+    !events.some(
+      ({ kind }) => kind === "review.noted" || kind === "review.answer",
+    ),
+  );
+});
+
 test("assignment matches known criterion IDs with explicit boundaries", () => {
   const criteria = [
     "criterion-1",

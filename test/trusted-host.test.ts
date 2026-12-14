@@ -6850,6 +6850,52 @@ test("a failed Claude Reviewer captures its result and separately screens the ne
   assert.deepEqual(callbacks, [new Uint8Array()]);
 });
 
+test("an exit-zero Claude Task Reviewer retains screened diagnostics for malformed stdout", async (t) => {
+  let stdout = Buffer.from("API error: 529 (overloaded)");
+  const { host, db } = observedFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout,
+        stderr: Buffer.alloc(0),
+      };
+    },
+  });
+  const review = {
+    sandbox: { claude: true as const },
+    command: claudeCodeCommand(
+      {
+        role: "Reviewer",
+        model: "fixture-model",
+        prompt: "fixture",
+        maxTurns: 1,
+        timeoutMs: 500,
+      },
+      { mode: "external" },
+    ),
+  };
+  const run = () =>
+    host.runReviewer(review, undefined, undefined, { taskExecution: true });
+  const clean = await run();
+  assert.equal(clean.outcome, "ok");
+  assert.deepEqual(clean.response, stdout);
+  assert.deepEqual(clean.failure, {
+    class: "overloaded",
+    exitCode: 0,
+    tail: stdout.toString(),
+  });
+  assert.doesNotMatch(JSON.stringify(db.read(clean.id)), /API error: 529/);
+
+  stdout = Buffer.from("API error: 529 (overloaded) Bearer " + "a".repeat(40));
+  const redacted = await run();
+  assert.deepEqual(redacted.failure, {
+    class: "overloaded",
+    exitCode: 0,
+    redacted: true,
+  });
+});
+
 test("WorkSession frames cross the fake sandbox boundary for an audited Worker or authorized Task Reviewer", async (t) => {
   const frame = Buffer.from(
     'projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',

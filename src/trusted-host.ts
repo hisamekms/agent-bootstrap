@@ -4211,7 +4211,7 @@ export class TrustedHost {
                 guestRequest(result.stdout) === "unknown") ||
                 (selectedStepCount && !stepVerdict) ||
                 (sandbox.claude &&
-                  ((role === "Reviewer" && !options?.taskExecution) ||
+                  (role === "Reviewer" ||
                     role === "Planner" ||
                     role === "Investigator") &&
                   !parseClaudeCodeResult(result.stdout)))))

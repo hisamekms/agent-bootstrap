@@ -3072,7 +3072,7 @@ test("v2 raw Reviewer diagnostics screen the full answer before clipping", () =>
 });
 
 test(
-  "Task Reviewer corrects a malformed answer once in the same session and records only diagnostics",
+  "strict review concerns retain raw answers and operator retries start fresh journals",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-tasks-");
@@ -3105,6 +3105,184 @@ test(
       review: "revise",
       notes: "é".repeat(1100),
     };
+    const answers = [prose + "😀", longNotes, null, { review: "pass" }];
+    const proseAnswer =
+      'I found no problems in this change.\n\n{"review":"pass"}';
+    const reviewerIds: string[] = [];
+    const actorFailure = {
+      class: "overloaded" as const,
+      subtype: "error_during_execution",
+      exitCode: 1,
+      tail: "<error>API Error: 529</error>",
+    };
+    const cliResult = (result: string, structured_output?: unknown) =>
+      JSON.stringify({
+        result,
+        structured_output,
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      });
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        async runWorker(_plan, id, _context, options) {
+          options?.onWorkerStderr?.(
+            Buffer.from("\n" + CLAUDE_WORKER_USAGE_MARKER + cliResult("done")),
+            id!,
+          );
+          return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
+        },
+        async runReviewer(_plan, id) {
+          const answer = answers[reviewerIds.length]!;
+          reviewerIds.push(id!);
+          if (answer === null)
+            return { id: id!, outcome: "failed", failure: actorFailure };
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(
+              typeof answer === "string"
+                ? cliResult(answer)
+                : cliResult(proseAnswer, answer),
+            ),
+          };
+        },
+        async runVerification() {
+          throw new Error("unexpected verification");
+        },
+      },
+    });
+    const work = runner(store, executor);
+    // Prose without structured output is no answer, even when it ends in
+    // valid review JSON; a schema-valid object can still break host limits.
+    const rawAnswers = [prose, proseAnswer];
+    const diagnostics = [
+      "Reviewer returned no answer.",
+      "Reviewer answer was not valid review JSON.",
+    ];
+    for (const [index, rawAnswer] of rawAnswers.entries()) {
+      await work.drain();
+      const notes = diagnostics[index]!;
+      assert.deepEqual(failure(store, taskId), {
+        status: "failed",
+        code: "review-concern",
+      });
+      assert.partialDeepStrictEqual(store.getExecution(reviewerIds[index]!), {
+        status: "failed",
+        result: { review: "concern", notes, rawAnswer },
+      });
+      const journal = taskJournal(directory, taskId, index);
+      const entries = await journal.read();
+      const created = entries.find(({ kind }) => kind === "candidate.created");
+      assert.ok(created?.kind === "candidate.created");
+      // The same commit may be reused across attempts.
+      const observations = store
+        .listEvents({ subjectId: taskId, limit: 100 })
+        .filter(
+          ({ kind, data }) =>
+            kind === "task.candidate-created" &&
+            (data as { commit?: string }).commit === created.candidate,
+        );
+      assert.equal(observations.length, 1);
+      const noted = entries.find((event) => event.kind === "review.noted");
+      assert.ok(noted);
+      assert.equal(noted.run, reviewerIds[index]);
+      assert.equal(
+        Buffer.from(await journal.readNote(noted.notes)).toString(),
+        notes,
+      );
+      store.retryTask(taskId, index);
+    }
+    await work.drain();
+    assert.deepEqual(failure(store, taskId), {
+      status: "failed",
+      code: "actor-failed",
+    });
+    assert.partialDeepStrictEqual(store.getExecution(reviewerIds[2]!), {
+      status: "failed",
+      result: { code: "actor-failed", failure: actorFailure },
+    });
+    const display = { ...actorFailure, label: "Reviewer の実行に失敗（混雑）" };
+    assert.deepEqual(
+      (await readOperatorTask(store, directory, taskId))?.failure?.actorFailure,
+      display,
+    );
+    const problems = await readOperatorProblems(store, directory);
+    assert.partialDeepStrictEqual(
+      problems.find(
+        ({ kind, taskId: id }) => kind === "task-failed" && id === taskId,
+      ),
+      { actorFailure: display },
+    );
+    const concierge = await readTaskFailure({ store }, taskId);
+    assert.deepEqual(concierge?.failure?.actorFailure, {
+      class: "overloaded",
+      subtype: "error_during_execution",
+    });
+    assert.doesNotMatch(JSON.stringify(concierge), /API Error/);
+    store.retryTask(taskId, 2);
+    await work.drain();
+    assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+    const historical = await readOperatorProblems(store, directory, true);
+    assert.partialDeepStrictEqual(
+      historical.find(
+        (problem) =>
+          "executionId" in problem && problem.executionId === reviewerIds[2],
+      ),
+      { actorFailure: display },
+    );
+    const lastReview = store.getExecution(reviewerIds[3]!);
+    assert.partialDeepStrictEqual(lastReview, {
+      status: "succeeded",
+      result: { review: "pass" },
+    });
+    assert.equal(
+      Object.hasOwn(lastReview?.result as object, "rawAnswer"),
+      false,
+    );
+    assert.equal(store.taskTokens(taskId), 14);
+    assert.equal(store.getExecution(reviewerIds[0]!)?.status, "failed");
+  },
+);
+
+test(
+  "Task Reviewer keeps only the final malformed answer for screened operator findings",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-tasks-");
+    const { root, store } = state;
+    const repoRoot = join(root, "source");
+    const directory = join(root, "runtime");
+    mkdirSync(repoRoot);
+    mkdirSync(directory, { mode: 0o700 });
+    const git = (args: string[]) => command("/usr/bin/git", repoRoot, args);
+    git(["init", "--template=", "--initial-branch=main"]);
+    const docs = join(repoRoot, "docs");
+    mkdirSync(docs);
+    const file = join(docs, "a.md");
+    writeFileSync(file, "before\n");
+    git(["add", "."]);
+    git(["commit", "-m", "initial"]);
+    writeFileSync(file, "after\n");
+    const tree = Buffer.from(
+      command("/usr/bin/tar", repoRoot, [
+        "--format",
+        "ustar",
+        "-cf",
+        "-",
+        "docs",
+      ]),
+    );
+    const taskId = task(store, goal(store));
+    const prose = "Here is the verdict.".padEnd(4094, "x");
     const repeatedAnswer = {
       review: "pass",
       private: "fixture-private-review-body",
@@ -3112,22 +3290,14 @@ test(
     const answers = [
       prose + "😀",
       repeatedAnswer,
-      longNotes,
-      null,
       repeatedAnswer,
       { review: "pass" },
     ];
     const retries: string[] = [];
     const body = Buffer.from('{"message":"fixture-private-review-body"}\n');
-    const proseAnswer = 'fixture-private-review-body\n\n{"review":"pass"}';
+    const proseAnswer = "fixture-private-review-body";
     const reviewerIds: string[] = [];
     const sessions: string[] = [];
-    const actorFailure = {
-      class: "overloaded" as const,
-      subtype: "error_during_execution",
-      exitCode: 1,
-      tail: "<error>API Error: 529</error>",
-    };
     const cliResult = (result: string, structured_output?: unknown) =>
       JSON.stringify({
         result,
@@ -3196,8 +3366,6 @@ test(
             );
             sessions.push(sessionId);
           }
-          if (answer === null)
-            return { id: id!, outcome: "failed", failure: actorFailure };
           return {
             id: id!,
             outcome: "ok",
@@ -3206,7 +3374,7 @@ test(
                 ? cliResult(answer)
                 : cliResult(proseAnswer, answer),
             ),
-            ...((index === 0 || index === 4) && {
+            ...((index === 0 || index === 2) && {
               workSession: Buffer.concat([
                 Buffer.from(`projects/-review/${sessionId}.jsonl\n`),
                 body,
@@ -3220,120 +3388,89 @@ test(
       },
     });
     const work = runner(store, executor);
-    for (const [index, originalRunIndex, reason, bytes] of [
-      [0, 0, "answer-too-long", 4098],
-      [1, 2, "notes-too-long", Buffer.byteLength(JSON.stringify(longNotes))],
-    ] as const) {
-      await work.drain();
-      const notes = "Reviewer answer was not valid review JSON.";
-      assert.deepEqual(failure(store, taskId), {
-        status: "failed",
-        code: "review-concern",
-      });
-      const execution = store.getExecution(reviewerIds[originalRunIndex]!);
-      assert.partialDeepStrictEqual(execution, {
-        status: "failed",
-        result: { review: "concern", notes },
-      });
-      assert.doesNotMatch(
-        JSON.stringify(execution),
-        /rawAnswer|fixture-private-review-body|Here is the verdict/,
-      );
-      const journal = taskJournal(directory, taskId, index);
-      const entries = await journal.read();
-      const created = entries.find(({ kind }) => kind === "candidate.created");
-      assert.ok(created?.kind === "candidate.created");
-      // The same commit may be reused across attempts.
-      const observations = store
-        .listEvents({ subjectId: taskId, limit: 100 })
-        .filter(
-          ({ kind, data }) =>
-            kind === "task.candidate-created" &&
-            (data as { commit?: string }).commit === created.candidate,
-        );
-      assert.equal(observations.length, 1);
-      const noted = entries.find((event) => event.kind === "review.noted");
-      assert.ok(noted);
-      assert.equal(noted.run, reviewerIds[originalRunIndex]);
-      const evidence = entries.flatMap((entry) =>
-        entry.kind === "review.answer" ? [entry.evidence] : [],
-      );
-      assert.deepEqual(evidence[0], {
-        attempt: 1,
-        result: "invalid",
-        reason,
-        answerBytes: bytes,
-      });
-      if (index === 0) {
-        assert.deepEqual(evidence[1], {
-          attempt: 2,
-          result: "requested",
-          retryRun: reviewerIds[1],
-        });
-        assert.deepEqual(evidence[2], {
-          attempt: 2,
-          result: "invalid",
-          reason: "extra-keys",
-          answerBytes: Buffer.byteLength(JSON.stringify(repeatedAnswer)),
-        });
-      } else
-        assert.deepEqual(evidence[1], { attempt: 2, result: "unavailable" });
-      assert.equal(evidence.length, index === 0 ? 3 : 2);
-      assert.doesNotMatch(
-        JSON.stringify(entries) +
-          JSON.stringify(
-            store.listEvents({
-              subjectId: taskId,
-              limit: 100,
-            }),
-          ),
-        /fixture-private-review-body|Here is the verdict/,
-      );
-      assert.equal(
-        Buffer.from(await journal.readNote(noted.notes)).toString(),
-        notes,
-      );
-      store.retryTask(taskId, index);
-    }
     await work.drain();
     assert.deepEqual(failure(store, taskId), {
       status: "failed",
-      code: "actor-failed",
+      code: "review-concern",
     });
-    assert.partialDeepStrictEqual(store.getExecution(reviewerIds[3]!), {
+    const firstReview = store.getExecution(reviewerIds[0]!);
+    assert.partialDeepStrictEqual(firstReview, {
       status: "failed",
-      result: { code: "actor-failed", failure: actorFailure },
+      result: {
+        review: "concern",
+        notes: "Reviewer answer was not valid review JSON.",
+        rawAnswer: proseAnswer,
+      },
     });
-    const display = { ...actorFailure, label: "Reviewer の実行に失敗（混雑）" };
-    assert.deepEqual(
-      (await readOperatorTask(store, directory, taskId))?.failure?.actorFailure,
-      display,
-    );
-    const problems = await readOperatorProblems(store, directory);
-    assert.partialDeepStrictEqual(
-      problems.find(
-        ({ kind, taskId: id }) => kind === "task-failed" && id === taskId,
-      ),
-      { actorFailure: display },
-    );
-    const concierge = await readTaskFailure({ store }, taskId);
-    assert.deepEqual(concierge?.failure?.actorFailure, {
-      class: "overloaded",
-      subtype: "error_during_execution",
+    assert.doesNotMatch(JSON.stringify(firstReview), /Here is the verdict/);
+    const detail = await readOperatorTask(store, directory, taskId);
+    assert.partialDeepStrictEqual(detail?.failure, {
+      reviewFindings: { text: proseAnswer, masked: false },
     });
-    assert.doesNotMatch(JSON.stringify(concierge), /API Error/);
-    store.retryTask(taskId, 2);
+    assert.doesNotMatch(
+      JSON.stringify(detail),
+      /rawAnswer|Here is the verdict/,
+    );
+    const screened = await readOperatorTask(
+      store,
+      directory,
+      taskId,
+      async (...sources) => {
+        if (sources.some((source) => String(source).includes(proseAnswer)))
+          throw new Error("fixture display scan unavailable");
+      },
+    );
+    assert.partialDeepStrictEqual(screened?.failure, {
+      reviewFindings: { withheld: true },
+    });
+    assert.doesNotMatch(
+      JSON.stringify(screened),
+      /fixture-private-review-body/,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(await readTaskFailure({ store }, taskId)),
+      /fixture-private-review-body|Here is the verdict/,
+    );
+    const journal = await taskJournal(directory, taskId, 0).read();
+    const evidence = journal.flatMap((entry) =>
+      entry.kind === "review.answer" ? [entry.evidence] : [],
+    );
+    assert.deepEqual(evidence, [
+      {
+        attempt: 1,
+        result: "invalid",
+        reason: "answer-too-long",
+        answerBytes: 4098,
+      },
+      { attempt: 2, result: "requested", retryRun: reviewerIds[1] },
+      {
+        attempt: 2,
+        result: "invalid",
+        reason: "extra-keys",
+        answerBytes: Buffer.byteLength(JSON.stringify(repeatedAnswer)),
+      },
+    ]);
+    const audit = store
+      .listEvents({ subjectId: taskId, limit: 100 })
+      .filter(({ kind }) => kind === "task.review-answer");
+    assert.equal(audit.length, 3);
+    for (const expected of evidence) {
+      const found = audit.find(
+        ({ data }) =>
+          (data as { attempt?: number }).attempt === expected.attempt &&
+          (data as { result?: string }).result === expected.result,
+      );
+      assert.partialDeepStrictEqual(found?.data, expected);
+    }
+    assert.doesNotMatch(
+      JSON.stringify(journal) + JSON.stringify(audit),
+      /fixture-private-review-body|Here is the verdict|rawAnswer/,
+    );
+
+    store.retryTask(taskId, 0);
     await work.drain();
     assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
-    const historical = await readOperatorProblems(store, directory, true);
-    assert.partialDeepStrictEqual(
-      historical.find(
-        (problem) =>
-          "executionId" in problem && problem.executionId === reviewerIds[3],
-      ),
-      { actorFailure: display },
-    );
-    const lastReview = store.getExecution(reviewerIds[4]!);
+    const lastReview = store.getExecution(reviewerIds[2]!);
     assert.partialDeepStrictEqual(lastReview, {
       status: "succeeded",
       result: { review: "pass" },
@@ -3342,7 +3479,7 @@ test(
       Object.hasOwn(lastReview?.result as object, "rawAnswer"),
       false,
     );
-    const finalEntries = await taskJournal(directory, taskId, 3).read();
+    const finalEntries = await taskJournal(directory, taskId, 1).read();
     const corrected = finalEntries.findLast(
       ({ kind }) => kind === "review.answer",
     );
@@ -3350,12 +3487,10 @@ test(
     assert.deepEqual(corrected.evidence, {
       attempt: 2,
       result: "accepted",
-      retryRun: reviewerIds[5],
+      retryRun: reviewerIds[3],
     });
-    assert.deepEqual(retries, [reviewerIds[0], reviewerIds[4]]);
-    assert.equal(reviewerIds.length, 6);
-    assert.equal(store.taskTokens(taskId), 18);
-    assert.equal(store.getExecution(reviewerIds[0]!)?.status, "failed");
+    assert.deepEqual(retries, [reviewerIds[0], reviewerIds[2]]);
+    assert.equal(reviewerIds.length, 4);
   },
 );
 

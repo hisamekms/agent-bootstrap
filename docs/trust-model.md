@@ -309,17 +309,19 @@ the stored conversation before a fresh launch. An interim Git checkpoint
 stays under the private repository's checkpoint refs. The bounded progress note resumes only
 with the same Task and is delivered as untrusted data.
 
-## Task Reviewer の回答訂正
+## Task Reviewer answer correction
 
-形式検証に失敗した場合、ホストは決まりを示す固定コードと受け取った
-バイト数だけを監査とジャーナルに残す。同じ候補の訂正は 1 回までとし、
-候補を読み取り専用で提示する別の Reviewer VM で元のセッションを復元する。
-セッションの記録は既存の WorkSession と同じ検証と資格情報のスクリーニングを通し、
-ホストでは訂正のためにメモリでのみ扱う。secret-file を使う場合は、
-各 VM に独立した一度限りの配送を行う。復元可能なセッションがない場合は
-訂正できなかったことを記録する。マウントがある Reviewer や、実行時間の
-残りがない場合もこれに含まれる。Investigator は最終レビューの固定コード、
-バイト数、訂正の結果を読む。
+When a Task Reviewer returns an invalid answer, the host records the reason
+code and received byte count in the audit and journal. It may request one
+correction for the same candidate by restoring the original conversation in
+another Reviewer VM with read-only candidate access. The host validates and
+screens the transcript using the existing WorkSession checks and holds it in
+memory for the correction. Secret-file runs use a separate one-shot delivery
+in each VM. Reviewers with mounts, runs without time remaining, and runs without
+a restorable transcript record that correction was unavailable. Codex requires
+the WorkSession opt-in. The Investigator receives the reason codes, byte counts
+and correction outcome. The existing operator review findings use the last
+answer on a review concern and screen it for credentials before showing it.
 
 ## Runtime observability
 
