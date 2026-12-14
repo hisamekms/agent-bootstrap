@@ -947,6 +947,13 @@ test("secret-file Task Reviewer stores its own fresh and resumed session in conf
   );
   assert.equal(retry.argv.at(-2), id);
   assert.match(retry.argv[2]!, /--resume "\$id" --output-format json/);
+  const ownership = 'chown -hR agent:agent "$claude_config/projects"';
+  assert.ok(!fresh.argv[2]!.includes(ownership));
+  const script = retry.argv[2]!;
+  const restore = script.indexOf('/bin/sh -ec "$2"');
+  const chown = script.indexOf(ownership);
+  const launch = script.indexOf("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1");
+  assert.ok(restore >= 0 && restore < chown && chown < launch);
   assert.ok(
     retry.argv.at(-1)?.includes(`cat > '${SECRET_TOOL_DIRS.config}/${path}'`),
   );

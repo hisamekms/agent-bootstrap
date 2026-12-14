@@ -2831,6 +2831,8 @@ for (const scenario of [
   "screened-findings",
   "mounted",
   "audit-failed",
+  "max-turns",
+  "api-error",
 ] as const)
   test(
     {
@@ -2839,13 +2841,22 @@ for (const scenario of [
       mounted: "Task Reviewer with a mount runs once and keeps no WorkSession",
       "audit-failed":
         "Task Reviewer does not launch a correction when the requested audit write fails",
+      "max-turns":
+        "Task Reviewer does not capture or resume after a maximum turns error",
+      "api-error":
+        "Task Reviewer does not capture or resume after an API error",
     }[scenario],
     gitTestOptions,
     reviewerCorrectionTest(scenario),
   );
 
 function reviewerCorrectionTest(
-  scenario: "screened-findings" | "mounted" | "audit-failed",
+  scenario:
+    | "screened-findings"
+    | "mounted"
+    | "audit-failed"
+    | "max-turns"
+    | "api-error",
 ) {
   return async () => {
     const mounted = scenario === "mounted";
@@ -2894,6 +2905,12 @@ function reviewerCorrectionTest(
     const proseAnswer = "fixture-private-review-body";
     const reviewerIds: string[] = [];
     const sessions: string[] = [];
+    const executionError =
+      scenario === "max-turns"
+        ? { subtype: "error_max_turns", errors: [proseAnswer] }
+        : scenario === "api-error"
+          ? { subtype: "error_during_execution", result: proseAnswer }
+          : undefined;
     const cliResult = (result: string, structured_output?: unknown) =>
       JSON.stringify({
         result,
@@ -2930,6 +2947,20 @@ function reviewerCorrectionTest(
           return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
         },
         async runReviewer({ command }, id, context, options) {
+          if (executionError) {
+            assert.equal(reviewerIds.length, 0);
+            assert.equal(context, undefined);
+            reviewerIds.push(id!);
+            const response = Buffer.from(
+              JSON.stringify({
+                type: "result",
+                is_error: true,
+                ...executionError,
+              }),
+            );
+            assert.equal(command.workSession?.captureWhen?.(response), false);
+            return { id: id!, outcome: "ok", response };
+          }
           const answer = answers[reviewerIds.length];
           assert.notEqual(
             answer,
@@ -3028,6 +3059,30 @@ function reviewerCorrectionTest(
       return;
     }
     await work.drain();
+    if (executionError) {
+      assert.equal(reviewerIds.length, 1);
+      assert.deepEqual(failure(store, taskId), {
+        status: "failed",
+        code: "actor-failed",
+      });
+      const journal = await taskJournal(directory, taskId, 0).read();
+      assert.partialDeepStrictEqual(journal.at(-1), {
+        kind: "review.submitted",
+        review: "concern",
+      });
+      assert.ok(journal.every(({ kind }) => kind !== "review.answer"));
+      const audit = store.listEvents({ subjectId: taskId, limit: 100 });
+      assert.ok(audit.every(({ kind }) => kind !== "task.review-answer"));
+      assert.doesNotMatch(
+        JSON.stringify({
+          journal,
+          audit,
+          execution: store.getExecution(reviewerIds[0]!),
+        }),
+        /fixture-private-review-body|rawAnswer/,
+      );
+      return;
+    }
     assert.deepEqual(failure(store, taskId), {
       status: "failed",
       code: "review-concern",

@@ -1480,14 +1480,17 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               throw new CredentialScanIncomplete();
             }
           }
+          const cliResult =
+            reviewer.harness === "claude"
+              ? parseClaudeCodeResult(run.response, true)
+              : null;
           if (run.response !== undefined || !context?.retryOfExecutionId)
-            reviewerResponse = run.response;
+            reviewerResponse = cliResult?.isError ? undefined : run.response;
           // The retry has a separate host invocation, but the Task's
           // review execution is still linked to the original journal run.
           if (context?.retryOfExecutionId) {
             if (reviewer.harness === "claude") {
-              const result = parseClaudeCodeResult(run.response);
-              const usage = reportedUsage(result);
+              const usage = reportedUsage(cliResult);
               const first = reviewerResult.usage;
               if (first && usage) {
                 reviewerResult.tokens =
@@ -1505,7 +1508,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                   reviewerResult,
                   sumRunMetrics([
                     firstReviewerMetrics,
-                    actorRunMetrics(result, run.claudeMetrics),
+                    actorRunMetrics(cliResult, run.claudeMetrics),
                   ]),
                 );
             }
@@ -1517,11 +1520,13 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           if (run.code) reviewerResult.code = run.code;
           reviewerResult.invocationId = run.id;
           if (reviewer.harness === "claude") {
-            const result = parseClaudeCodeResult(run.response);
-            Object.assign(reviewerResult, reportedUsage(result));
-            firstReviewerMetrics = actorRunMetrics(result, run.claudeMetrics);
+            Object.assign(reviewerResult, reportedUsage(cliResult));
+            firstReviewerMetrics = actorRunMetrics(
+              cliResult,
+              run.claudeMetrics,
+            );
             Object.assign(reviewerResult, firstReviewerMetrics);
-            if (result?.isError) reviewerResult.isError = true;
+            if (cliResult?.isError) reviewerResult.isError = true;
           }
           return run;
         },

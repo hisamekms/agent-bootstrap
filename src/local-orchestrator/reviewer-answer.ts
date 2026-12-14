@@ -3,6 +3,7 @@ import { stripDefaultIgnorable } from "../commit-convention.ts";
 import { parseClaudeCodeResult } from "../claude-code.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import {
+  incompleteReviewAnswerFacts,
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ANSWER_LIMIT_BYTES,
   reviewAnswerFacts,
@@ -59,12 +60,16 @@ export function rejectedTaskReviewerOutput(
   harness: RoleHarness,
   response: Uint8Array,
   answerLimit: number,
-): {
-  reason: ReviewAnswerRejection;
-  answerBytes: number;
-  facts?: ReturnType<typeof reviewAnswerFacts>;
-} {
-  const parsed = parseClaudeCodeResult(response);
+):
+  | {
+      reason: ReviewAnswerRejection;
+      answerBytes: number;
+      facts?: ReturnType<typeof reviewAnswerFacts>;
+    }
+  | { executionFailed: true } {
+  const parsed =
+    harness.harness === "claude" ? parseClaudeCodeResult(response, true) : null;
+  if (parsed?.isError) return { executionFailed: true };
   const answerBytes = parsed
     ? Buffer.byteLength(parsed.text)
     : response.byteLength;
@@ -100,7 +105,10 @@ export function rejectedTaskReviewerOutput(
         ? "missing-structured-output"
         : "not-json",
     answerBytes,
-    facts: reviewAnswerFacts(result),
+    facts:
+      result === undefined
+        ? incompleteReviewAnswerFacts(text)
+        : reviewAnswerFacts(result),
   };
 }
 

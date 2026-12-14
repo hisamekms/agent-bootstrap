@@ -26,6 +26,7 @@ export type ReviewAnswerRejection = (typeof reviewAnswerRejections)[number];
 export type ReviewVerdict = "pass" | "revise";
 export const reviewCorrectionRejections = [
   "verdict-changed",
+  "unrecognized-verdict",
   "unmet-removed",
 ] as const;
 export type ReviewAnswerEvidence =
@@ -49,7 +50,8 @@ export type ReviewAnswerEvidence =
     }
   | {
       readonly attempt: 2;
-      readonly result: "requested" | "accepted" | "failed";
+      readonly result:
+        "requested" | "accepted" | "accepted-unknown-verdict" | "failed";
       readonly retryRun: string;
     };
 
@@ -127,20 +129,42 @@ function validReviewCriterionId(id: unknown): id is string {
 
 /** Extract only the facts needed to prevent a correction from losing a finding. */
 export function reviewAnswerFacts(value: unknown) {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return { verdict: undefined, unmetIds: [] as (string | null)[] };
-  const { review, criteria } = value as Record<string, unknown>;
+  const { review, criteria } =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
   const verdict: ReviewVerdict | undefined =
     review === "pass" || review === "revise" ? review : undefined;
-  const unmetIds = new Set<string | null>();
+  const findings: {
+    id: string | null;
+    outcome: "unmet" | "unclear" | "unknown";
+  }[] = [];
   if (Array.isArray(criteria))
     for (const item of criteria) {
-      if (item?.outcome !== "unmet") continue;
+      if (!item || typeof item !== "object" || item.outcome === "met") continue;
       const id =
         typeof item.id === "string" ? normalizeCriterionId(item.id) : null;
-      unmetIds.add(validReviewCriterionId(id) ? id : null);
+      const { outcome } = item;
+      findings.push({
+        id: validReviewCriterionId(id) ? id : null,
+        outcome:
+          outcome === "unmet" || outcome === "unclear" ? outcome : "unknown",
+      });
     }
-  return { verdict, unmetIds: [...unmetIds] };
+  return {
+    verdict,
+    unrecognizedVerdict: typeof review === "string" && verdict === undefined,
+    findings,
+  };
+}
+
+/** Recover a negative first field from a clipped object, never infer a pass. */
+export function incompleteReviewAnswerFacts(text: string) {
+  const match =
+    /^[ \t\r\n]*\{[ \t\r\n]*"review"[ \t\r\n]*:[ \t\r\n]*"revise"[ \t\r\n]*[,}]/.test(
+      text,
+    );
+  return reviewAnswerFacts(match ? { review: "revise" } : undefined);
 }
 
 export function validReviewCriterionIds(value: unknown): value is string[] {
