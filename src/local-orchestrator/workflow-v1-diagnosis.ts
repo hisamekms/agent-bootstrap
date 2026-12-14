@@ -88,6 +88,10 @@ function pullRequest(row: PublishRow) {
 const goalPublishRecordEvent = `e.subject_kind = 'goal' AND e.kind LIKE 'publish.%'
   AND json_type(e.data, '$.record') = 'object'`;
 
+function terminalPr(state: unknown) {
+  return state === "merged" || state === "closed";
+}
+
 export function v2GoalsWithLegacyRecords(
   db: Connection,
   openProblemsOnly = false,
@@ -243,12 +247,23 @@ export function projectWorkflowV1(db: Connection) {
         row,
       );
   }
+  const goalsWithUnsettledPr = new Set(
+    [...latestPr.values()]
+      .filter(({ prState }) => !terminalPr(prState))
+      .map(({ goalId }) => goalId),
+  );
   for (const row of latestPublish.values()) {
     const { goalId, pendingMutation, closeDiscard, actionUnknown, prNumber } =
       row;
     const pr = prNumber === null ? {} : { prNumber: pullRequest(row)!.number };
-    if (row.prPresent && prNumber === null)
+    const unidentifiedPr = row.prPresent && prNumber === null;
+    if (unidentifiedPr)
       sideEffects.push(onGoal(goalId, "goal-pr-state-unknown"));
+    const { status } = goal(goalId);
+    const settled =
+      (status === "done" || status === "cancelled") &&
+      !unidentifiedPr &&
+      !goalsWithUnsettledPr.has(goalId);
     if (pendingMutation !== null)
       sideEffects.push({
         ...onGoal(
@@ -261,7 +276,7 @@ export function projectWorkflowV1(db: Connection) {
         ),
         ...pr,
       });
-    else if (row.incomplete)
+    else if (row.incomplete && !settled)
       sideEffects.push({ ...onGoal(goalId, "publish-incomplete"), ...pr });
     if (closeDiscard)
       sideEffects.push({ ...onGoal(goalId, "close-discard"), ...pr });
@@ -272,20 +287,23 @@ export function projectWorkflowV1(db: Connection) {
   const goalPullRequests = [...latestPr.values()].map((row) => {
     const pr = pullRequest(row)!;
     const subject = { goal: reference(goal(row.goalId)), prNumber: pr.number };
-    if (pr.state === "open" || pr.state === "unknown")
+    // Auto-merge and queue observations have no effect on a terminal PR.
+    if (pr.state === "open" || pr.state === "unknown") {
       sideEffects.push({
         ...subject,
         code: pr.state === "open" ? "goal-pr-open" : "goal-pr-state-unknown",
       });
-    if (pr.autoMerge !== "off" || row.autoMergeUncertain)
-      sideEffects.push({
-        ...subject,
-        code:
-          row.autoMergeUncertain || pr.autoMerge === "unknown"
-            ? "remote-auto-merge-unknown"
-            : "remote-auto-merge-enabled",
-      });
-    if (row.queue) sideEffects.push({ ...subject, code: "remote-merge-queue" });
+      if (pr.autoMerge !== "off" || row.autoMergeUncertain)
+        sideEffects.push({
+          ...subject,
+          code:
+            row.autoMergeUncertain || pr.autoMerge === "unknown"
+              ? "remote-auto-merge-unknown"
+              : "remote-auto-merge-enabled",
+        });
+      if (row.queue)
+        sideEffects.push({ ...subject, code: "remote-merge-queue" });
+    }
     return { goalId: row.goalId, goal: subject.goal, ...pr };
   });
 

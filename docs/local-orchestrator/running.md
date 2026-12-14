@@ -1961,8 +1961,9 @@ Tasks are terminal and all executions and Checks have ended, the Goal becomes
 
 ### Workflow v1 の履歴
 
-旧 Goal は保存時のステータスとともに「v1 の履歴」として表示する。未解決の旧操作や
-切替時の設定は[廃止計画](workflow-v1-removal-plan.md#切替前の診断と照合)を参照する。
+旧 Goal は保存時のステータスとともに「v1 の履歴」として表示する。
+起動を止める未解決の旧操作は、旧版が動いているうちに照合・回復する。
+判定と切替時の設定は[廃止計画](workflow-v1-removal-plan.md#切替前の診断と照合)を参照する。
 
 切替前の版で照合するときは、以下の旧操作の記録と手順を参照する。
 

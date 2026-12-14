@@ -596,12 +596,13 @@ export async function doctor(
               "wrong",
               `Unresolved Workflow v1 operations (${report.sideEffects.length}): ${report.sideEffects
                 .slice(0, 20)
-                .map(({ code, goal, task, prNumber }) =>
+                .map(({ code, goal, task, prNumber, proposalId }) =>
                   [
                     code,
                     goal,
                     task,
                     prNumber === undefined ? undefined : `PR #${prNumber}`,
+                    proposalId,
                   ]
                     .filter(Boolean)
                     .join(" "),

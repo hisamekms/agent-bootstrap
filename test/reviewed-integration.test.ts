@@ -1243,6 +1243,8 @@ for (const scenario of [
       }),
     );
     const audited: unknown[] = [];
+    // Correction shares the first attempt's budget, including journal writes.
+    const command = { ...plan.reviewer, timeoutMs: 10_000 };
     const flow = new ReviewedIntegration(
       git,
       {
@@ -1267,10 +1269,10 @@ for (const scenario of [
           assignedCriterionIds: ["criterion-1"],
         }),
         reviewerSession: {
-          start: () => plan.reviewer,
+          start: () => command,
           async resume() {
             return {
-              ...plan.reviewer,
+              ...command,
               workSession: { capture: "", restore: Buffer.from("fixture") },
             };
           },

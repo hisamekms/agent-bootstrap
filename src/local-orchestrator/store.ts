@@ -17994,7 +17994,8 @@ ${result.tail}`,
           SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
             WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
-            WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
+            WHEN (history.goalId IS NOT NULL AND g.status IS NOT 'active')
+              OR t.status IN ('succeeded', 'cancelled') THEN 1
             WHEN kind = 'execution-over-budget' OR code = 'actor-unavailable' THEN wasResolved
             WHEN executionId IS NOT NULL THEN wasResolved
             ELSE wasResolved OR t.status IS NOT 'failed'
@@ -18003,7 +18004,7 @@ ${result.tail}`,
             LEFT JOIN goal_workflows AS w ON w.goal_id = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
           WHERE (NOT ?6 OR w.workflow = 'v2'
-            OR (history.goalId IS NULL AND kind = 'goal-registration'))
+            OR (history.goalId IS NULL AND kind IN ('goal-registration', 'execution-over-budget')))
             AND (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))
         ), ranked AS (
           SELECT *, ${

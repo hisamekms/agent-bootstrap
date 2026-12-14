@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { startConcierge } from "../src/local-orchestrator/concierge.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   dispatchPolicy,
@@ -24,6 +25,10 @@ import {
   requireWorkflowV2,
 } from "../src/local-orchestrator/workflow-runtime.ts";
 import { TaskPublisher } from "../src/publish/tasks.ts";
+import {
+  conciergeFailure,
+  prepareConciergeState,
+} from "../spike/local-orchestrator/concierge.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
@@ -267,13 +272,220 @@ test("v2 cutover blocks Task Publisher before an unresolved legacy operation can
     () => store.assertWorkflowV2Startup(),
     (error: Error) => {
       assert.match(error.message, /close-discard G1 PR #43/);
-      assert.match(error.message, /remote-auto-merge-unknown G1 PR #43/);
+      assert.doesNotMatch(error.message, /remote-auto-merge-unknown G1 PR #43/);
       return true;
     },
   );
   assert.deepEqual(store.listEvents({ limit: 100 }), before);
   assert.equal(store.getGoal(legacy.ref)?.status, "active");
 });
+
+test("v2 cutover judges publish phase and remote settings from the last observation of every Goal PR", () => {
+  const cases = [
+    { status: "active", prState: "merged", phase: "complete", codes: [] },
+    { status: "active", prState: "closed", phase: "complete", codes: [] },
+    {
+      status: "active",
+      prState: "open",
+      phase: "complete",
+      codes: [
+        "goal-pr-open",
+        "remote-auto-merge-enabled",
+        "remote-merge-queue",
+      ],
+    },
+    {
+      status: "active",
+      prState: "unknown",
+      phase: "complete",
+      codes: [
+        "goal-pr-state-unknown",
+        "remote-auto-merge-enabled",
+        "remote-merge-queue",
+      ],
+    },
+    { status: "done", prState: "merged", phase: "auto-merge", codes: [] },
+    { status: "cancelled", prState: "closed", phase: "pr", codes: [] },
+    { status: "done", prState: null, phase: "push", codes: [] },
+    {
+      status: "active",
+      prState: "merged",
+      phase: "pr",
+      codes: ["publish-incomplete"],
+    },
+    {
+      status: "done",
+      prState: "merged",
+      phase: "auto-merge",
+      earlierPr: 41,
+      codes: [
+        "publish-incomplete",
+        "goal-pr-open",
+        "remote-auto-merge-enabled",
+        "remote-merge-queue",
+      ],
+    },
+  ] as const;
+  for (const entry of cases) {
+    using state = orchestratorFixture("lo-cutover-pr-observation-");
+    const { store, filename } = state;
+    const legacy = register(store);
+    using db = new Database(filename);
+    db.query("UPDATE goals SET status = ? WHERE id = ?").run(
+      entry.status,
+      legacy.id,
+    );
+    const observe = (number: number | null, prState: string | null) =>
+      addEvent(
+        db,
+        legacy.id,
+        "publish.polled",
+        JSON.stringify({
+          record: {
+            phase: entry.phase,
+            pr:
+              number === null
+                ? null
+                : {
+                    number,
+                    state: prState,
+                    autoMerge: "squash",
+                    remoteMergeQueue: true,
+                  },
+          },
+        }),
+      );
+    if (entry.prState !== null)
+      observe("earlierPr" in entry ? entry.earlierPr : 42, "open");
+    observe(entry.prState === null ? null : 42, entry.prState);
+    const before = store.listEvents({ limit: 100 });
+    const report = OrchestratorStore.inspectWorkflowV1(filename)!;
+    assert.deepEqual(
+      report.sideEffects.map(({ code }) => code),
+      entry.codes,
+    );
+    if (entry.prState === "merged" || entry.prState === "closed")
+      assert.ok(
+        report.history.goalPullRequests.some(
+          ({ state, autoMerge }) =>
+            state === entry.prState && autoMerge === "squash",
+        ),
+      );
+    store.enableV2Runtime();
+    if (entry.codes.length)
+      assert.throws(
+        () => store.assertWorkflowV2Startup(),
+        /workflow-v1-cutover-blocked/,
+      );
+    else assert.doesNotThrow(() => store.assertWorkflowV2Startup());
+    assert.deepEqual(store.listEvents({ limit: 100 }), before);
+  }
+});
+
+test("v2 cutover retains unresolved mutations and approvals on terminal Goals and PRs", () => {
+  using state = orchestratorFixture("lo-cutover-terminal-mutations-");
+  const { store, filename } = state;
+  const legacy = register(store);
+  using db = new Database(filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(legacy.id);
+  addEvent(
+    db,
+    legacy.id,
+    "publish.polled",
+    JSON.stringify({
+      record: {
+        phase: "auto-merge",
+        pr: { number: 42, state: "merged", autoMerge: "squash" },
+        pendingMutation: { step: "auto-merge" },
+        closeDiscard: { stage: "delete-branch" },
+        prActionOutcome: "unknown",
+      },
+    }),
+  );
+  for (const step of ["merge-pr", "close-pr"])
+    addEvent(
+      db,
+      legacy.id,
+      "publish.authorized",
+      JSON.stringify({ step, prNumber: 42 }),
+    );
+  assert.deepEqual(
+    OrchestratorStore.inspectWorkflowV1(filename)?.sideEffects.map(
+      ({ code }) => code,
+    ),
+    [
+      "auto-merge",
+      "close-discard",
+      "pr-action-unknown",
+      "pr-action-without-result",
+      "pr-action-without-result",
+    ],
+  );
+  assert.throws(
+    () => store.assertWorkflowV2Startup(),
+    /workflow-v1-cutover-blocked/,
+  );
+});
+
+for (const readFailed of [false, true]) {
+  const code = readFailed
+    ? "workflow-v1-read-failed"
+    : "workflow-v1-cutover-blocked";
+  test(`Concierge startup and launcher stop at ${code}`, async (t) => {
+    using state = orchestratorFixture("lo-concierge-cutover-");
+    const { store, filename, root } = state;
+    const legacy = register(store);
+    using db = new Database(filename);
+    if (readFailed) db.exec("ALTER TABLE events RENAME TO unreadable_events");
+    else
+      addEvent(
+        db,
+        legacy.id,
+        "publish.authorized",
+        '{"step":"close-pr","prNumber":42}',
+      );
+    const before = readFileSync(`${filename}-wal`);
+    const unexpected = async () => assert.fail("unexpected actor launch");
+    const recovery = t.mock.method(
+      store,
+      "recoverInterruptedV2Executions",
+      () => {
+        assert.fail("unexpected recovery");
+      },
+    );
+    const expected = new RegExp(code);
+    await assert.rejects(
+      startConcierge(
+        {
+          store,
+          config: { version: 1 },
+          baseImage: "fixture",
+          auth: { mode: "external" },
+          install: { binary: "fixture", packageDir: "fixture" },
+          snapshot: unexpected,
+          host: {
+            prepareConciergeVolume: unexpected,
+            runConcierge: unexpected,
+            runPlanner: unexpected,
+            runReviewer: unexpected,
+          },
+        },
+        { repoRoot: root, model: "fixture" },
+      ),
+      expected,
+    );
+    assert.throws(
+      () => prepareConciergeState(store, undefined),
+      (error: Error) => {
+        assert.match(error.message, expected);
+        assert.match(conciergeFailure("open state", error), expected);
+        return true;
+      },
+    );
+    assert.equal(recovery.mock.callCount(), 0);
+    assert.deepEqual(readFileSync(`${filename}-wal`), before);
+  });
+}
 
 test("workflow settings permit the default and compatibility v2 and report where to repair v1", () => {
   requireWorkflowV2(undefined, "fixture");

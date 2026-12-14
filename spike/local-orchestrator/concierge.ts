@@ -360,6 +360,16 @@ async function main(args: readonly string[]) {
   }
 }
 
+export function prepareConciergeState(
+  store: OrchestratorStore,
+  publish: Parameters<OrchestratorStore["configureGoalPublishing"]>[0],
+) {
+  store.enableV2Runtime();
+  store.configureGoalPublishing(publish);
+  store.assertWorkflowV2Startup();
+  store.recoverInterruptedV2Executions();
+}
+
 async function launchConcierge(
   flags: ReturnType<typeof parseConciergeArgs>,
   setStage: (stage: string) => void,
@@ -625,10 +635,7 @@ async function launchConcierge(
         toolchainProfile,
         storeOptionsFromConfig(layers.config),
       );
-    store?.enableV2Runtime();
-    store?.configureGoalPublishing(effective.config.publish);
-    store?.assertWorkflowV2Startup();
-    store?.recoverInterruptedV2Executions();
+    if (store) prepareConciergeState(store, effective.config.publish);
     if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
