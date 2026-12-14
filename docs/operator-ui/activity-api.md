@@ -198,6 +198,26 @@ entries omit the legacy retry, withdrawal, and replacement eligibility and
 replacement draft fields. Use the v2 Task review actions for the current
 revision. The legacy fields remain available for v1 subjects.
 
+In `task.get`, v2 executions with code `needs-scope` or `no-changes` omit
+the per-execution `next` string. `goal.get` returns `decomposition: null`
+for v2, with no v1 decomposition details. On a v2 Goal with
+`nextAction.kind: "dependency-cancelled"`, `nextAction` omits `discard`,
+and the Goal omits `discardWithoutPr`. Use the v2 Goal and dependency
+actions for that state.
+
+`inbox.list` omits legacy `integration`, `pr-merge`, and `pr-auto-merge`
+items for v2 Goals. The [workflow v1 diagnostic][v1-diagnostic] shows any
+legacy records still stored under a v2 Goal.
+
+`problem.list` includes one `legacy-records-on-v2` row per v2 Goal with a
+legacy integration proposal, Goal publishing record, or Goal auto-merge
+setting. The row carries the Goal ref and the fixed text
+「v2 の Goal に旧い提案・PR の記録が残っている」. Workplace displays it in
+the problem list without actions. It contributes only to the count of
+records in that list.
+
+[v1-diagnostic]: ../local-orchestrator/workflow-v1-removal-plan.md#切替前の診断と照合
+
 In `task.get`, a merge-ready v2 Task reports `workflow.wait.waitingFor:
 "human-merge"` with `nextAutomatic: null`, the `prNumber`, and `prUrl`
 when available. While the host is still verifying approval and the current

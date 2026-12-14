@@ -446,8 +446,8 @@ export const onboardingOutputs = {
   },
   doctor: {
     usage:
-      "doctor [--target <path>] [--claude-auth <api-key|external>] [--json]",
-    json: "Array of checks with layer sources, actor harnesses, and Sign in with ChatGPT grant presence. Exit 3 also returns the array. The next action goes to stderr.",
+      "doctor [--target <path>] [--claude-auth <api-key|external>] [--json] | doctor --workflow-v1 [--json]",
+    json: "Array of checks with layer sources, actor harnesses, and Sign in with ChatGPT grant presence. Exit 3 also returns the array. The next action goes to stderr. With --workflow-v1, an array of registered projects with read-only history counts, local evidence to reconcile, and a read status.",
   },
   codex: {
     usage: "codex authorize | codex forget [--json]",

@@ -44,6 +44,7 @@ import {
   plannerStructuredAskSchema,
 } from "../../local-orchestrator/planner-answer.ts";
 import { matchesAnswer } from "../../local-orchestrator/policy-answer-schema.ts";
+import { legacyRecordsOnV2Message } from "../../local-orchestrator/operator-attention.ts";
 export {
   aiPending,
   countYourTurn,
@@ -1974,6 +1975,30 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         Array.isArray(value) &&
         value.every((problem: unknown) => {
           if (!record(problem)) return false;
+          if (problem.kind === "legacy-records-on-v2")
+            return (
+              keys(problem, [
+                "kind",
+                "workflowVersion",
+                "goalId",
+                "goalRef",
+                "ref",
+                "at",
+                "taskId",
+                "taskRef",
+                "title",
+                "detail",
+              ]) &&
+              problem.workflowVersion === "v2" &&
+              taskId(problem.goalId) &&
+              token(problem.goalRef, /^G[1-9][0-9]*$/) &&
+              problem.ref === problem.goalRef &&
+              timelineTime(problem.at) &&
+              problem.taskId === null &&
+              problem.taskRef === null &&
+              problem.title === "" &&
+              problem.detail === legacyRecordsOnV2Message
+            );
           if (problem.workflowVersion === "v2")
             return (
               !Object.hasOwn(problem, "goalDiscardable") &&

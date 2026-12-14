@@ -152,6 +152,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
 import { buildV2TaskOperatorView } from "./v2-task-operator-view.ts";
+import { projectWorkflowV1 } from "./workflow-v1-diagnosis.ts";
 import {
   runningV2HostCheckError,
   v2TaskActionBlockedByGoalDiscard,
@@ -17954,16 +17955,44 @@ ${result.tail}`,
     });
   }
 
+  static inspectWorkflowV1(filename: string) {
+    try {
+      if (!lstatSync(filename, { throwIfNoEntry: false })) return null;
+      return this.#inspectDatabase(filename, (db) => {
+        const version = db
+          .query<{ user_version: number }>("PRAGMA user_version")
+          .get()!;
+        if (version.user_version > schemaVersion)
+          throw new OrchestratorStoreError("read-failed");
+        return projectWorkflowV1(db);
+      });
+    } catch {
+      throw new OrchestratorStoreError("read-failed");
+    }
+  }
+
   static readRepairDrafts(filename: string, options: RepairDraftQuery) {
+    const drafts = this.#inspectDatabase(filename, (db) =>
+      listRepairDrafts(db, options),
+    );
+    if (!drafts) throw new OrchestratorStoreError("not-found");
+    return drafts;
+  }
+
+  static #inspectDatabase<T>(filename: string, read: (db: Connection) => T) {
     const file = lstatSync(filename, { bigint: true });
     if (!file.isFile() || (file.mode & 0o077n) !== 0n)
       throw new OrchestratorStoreError("open-failed");
     const walPath = `${filename}-wal`;
     const wal = lstatSync(walPath, { throwIfNoEntry: false });
+    if (wal && !wal.isFile()) throw new OrchestratorStoreError("open-failed");
     // A clean WAL-mode database can have no sidecars. Immutable mode can
     // read that checkpoint without asking SQLite to create any sidecars.
     const checkpoint = !wal || wal.size === 0;
-    if (!checkpoint && !lstatSync(`${filename}-shm`, { throwIfNoEntry: false }))
+    if (
+      !checkpoint &&
+      !lstatSync(`${filename}-shm`, { throwIfNoEntry: false })?.isFile()
+    )
       throw new OrchestratorStoreError("open-failed");
     // SQLite builds do not all recognize file: URIs by default.
     const db = checkpoint
@@ -17979,7 +18008,7 @@ ${result.tail}`,
           ?.application_id !== applicationId
       )
         throw new OrchestratorStoreError("open-failed");
-      const drafts = listRepairDrafts(db, options);
+      const result = db.transaction(() => read(db)).deferred();
       if (checkpoint) {
         // Immutable mode takes no locks. Discard the result if a concurrent
         // writer committed to the WAL or checkpointed during the read.
@@ -17995,8 +18024,7 @@ ${result.tail}`,
         )
           throw new OrchestratorStoreError("read-failed");
       }
-      if (!drafts) throw new OrchestratorStoreError("not-found");
-      return drafts;
+      return result;
     } finally {
       db.close();
     }

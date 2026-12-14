@@ -900,6 +900,8 @@ export async function operatorAction(
         throw new ContractError();
       const task = store.getTask(taskId);
       if (!task) return failure("not-found");
+      if (store.goalWorkflow(task.goalId) === "v2")
+        return failure("workflow-v2");
       const goal = store.getGoal(task.goalId)!;
       const grantPaths = [
         ...input.addedPaths,
