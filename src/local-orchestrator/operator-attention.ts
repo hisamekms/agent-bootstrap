@@ -1107,13 +1107,13 @@ const holdLabels: ReadonlyMap<string, string> = new Map([
   ["task-too-large", "Task の提案が大きすぎる"],
 ]);
 
-export function holdReason(code: string | null) {
+export function holdReason(code: string | null, fallback?: string) {
   const reason = escapeTerminalControls(code ?? "unknown");
   return (
     holdLabels.get(reason) ??
     (knownFailureCode(reason)
       ? failureGuide(reason).summary
-      : `理由コード ${reason}`)
+      : (fallback ?? `理由コード ${reason}`))
   );
 }
 
