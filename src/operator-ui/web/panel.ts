@@ -8,6 +8,7 @@ import {
 } from "../../local-orchestrator/display-text.ts";
 import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
+import { reviewCorrectionWindowDays } from "../../local-orchestrator/review-criteria.ts";
 import type {
   AdoptedDecisionRule,
   DecisionSnapshot,
@@ -16214,8 +16215,20 @@ export function createHostPanel(
           const acceptedUnknownVerdictCount =
             snapshot?.acceptedUnknownVerdictCount ?? 0;
           element("review-corrections").hidden = !acceptedUnknownVerdictCount;
+          const taskRefs = snapshot?.acceptedUnknownVerdictTaskRefs;
+          const correctionTasks = element("accepted-unknown-verdict-tasks");
+          correctionTasks.hidden = !taskRefs?.length;
+          correctionTasks.replaceChildren(
+            ...(taskRefs ?? []).map((ref) => {
+              const item = document.createElement("li");
+              item.append(
+                recordRefLink(ref, { tab: "goals", taskId: ref }, {}, navigate),
+              );
+              return item;
+            }),
+          );
           element("accepted-unknown-verdict-count").textContent =
-            `最初の判定を読み取れず、答え直しの合格を受理 ${acceptedUnknownVerdictCount} 件`;
+            `${taskRefs ? `直近${reviewCorrectionWindowDays}日間 · ` : ""}最初の判定を読み取れず、答え直しの合格を受理 ${acceptedUnknownVerdictCount} 件`;
           renderImprovementSection(
             "decision-candidates",
             "ルールの候補",

@@ -141,4 +141,17 @@ test("Workplace validates the optional review correction count alongside decisio
       { message: "invalid-response" },
     );
   }
+  const corrections = { ...history, acceptedUnknownVerdictCount: 2 };
+  const withRefs = { ...corrections, acceptedUnknownVerdictTaskRefs: ["G1-2"] };
+  assert.deepEqual(await exchange(withRefs), withRefs);
+  for (const refs of [
+    ["/tasks/G1-2"],
+    [{ ref: "G1-2", text: "body" }],
+    ["G1-2", "G1-3", "G1-4"],
+  ]) {
+    await assert.rejects(
+      exchange({ ...corrections, acceptedUnknownVerdictTaskRefs: refs }),
+      { message: "invalid-response" },
+    );
+  }
 });

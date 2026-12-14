@@ -2834,6 +2834,7 @@ for (const scenario of [
   "audit-failed",
   "max-turns",
   "api-error",
+  "structured-output-api-error",
   "unknown-error",
   "structured-output-exhausted",
   "correction-error",
@@ -2849,6 +2850,8 @@ for (const scenario of [
         "Task Reviewer does not capture or resume after a maximum turns error",
       "api-error":
         "Task Reviewer does not capture or resume after an API error",
+      "structured-output-api-error":
+        "Task Reviewer does not resume after structured output exhaustion with an API status",
       "unknown-error":
         "Task Reviewer does not resume after an unknown CLI error",
       "structured-output-exhausted":
@@ -2867,6 +2870,7 @@ function reviewerCorrectionTest(
     | "audit-failed"
     | "max-turns"
     | "api-error"
+    | "structured-output-api-error"
     | "unknown-error"
     | "structured-output-exhausted"
     | "correction-error",
@@ -2916,6 +2920,10 @@ function reviewerCorrectionTest(
     const retries: string[] = [];
     const body = Buffer.from('{"message":"fixture-private-review-body"}\n');
     const proseAnswer = "fixture-private-review-body";
+    const exhaustionDiagnostic = JSON.stringify({
+      review: "pass",
+      notes: proseAnswer,
+    });
     const reviewerIds: string[] = [];
     const sessions: string[] = [];
     const exhausted = scenario === "structured-output-exhausted";
@@ -2925,9 +2933,15 @@ function reviewerCorrectionTest(
         ? { subtype: "error_max_turns", errors: [proseAnswer] }
         : scenario === "api-error"
           ? { subtype: "error_during_execution", result: proseAnswer }
-          : scenario === "unknown-error"
-            ? { subtype: "error_unknown_fixture", errors: [proseAnswer] }
-            : undefined;
+          : scenario === "structured-output-api-error"
+            ? {
+                subtype: "error_max_structured_output_retries",
+                api_error_status: 529,
+                errors: [proseAnswer],
+              }
+            : scenario === "unknown-error"
+              ? { subtype: "error_unknown_fixture", errors: [proseAnswer] }
+              : undefined;
     const cliResult = (result: string, structured_output?: unknown) =>
       JSON.stringify({
         result,
@@ -3015,11 +3029,13 @@ function reviewerCorrectionTest(
             const prompt = command.argv[4]!;
             assert.match(
               prompt,
-              exhausted || correctionError
-                ? /not-json/
-                : index === 1
-                  ? new RegExp(`answer-too-long, ${answerBytes} bytes`)
-                  : /extra-keys/,
+              exhausted
+                ? /structured-output-exhausted/
+                : correctionError
+                  ? /not-json/
+                  : index === 1
+                    ? new RegExp(`answer-too-long, ${answerBytes} bytes`)
+                    : /extra-keys/,
             );
             assert.match(prompt, /4096 UTF-8 bytes.*2048 UTF-8 bytes/);
             assert.doesNotMatch(
@@ -3039,7 +3055,8 @@ function reviewerCorrectionTest(
                   type: "result",
                   is_error: true,
                   subtype: "error_max_structured_output_retries",
-                  errors: [proseAnswer],
+                  api_error_status: null,
+                  errors: [exhaustionDiagnostic],
                 })
               : exhausted
                 ? cliResult("", { review: "pass" })
@@ -3143,8 +3160,10 @@ function reviewerCorrectionTest(
           {
             attempt: 1,
             result: "invalid",
-            reason: "not-json",
-            answerBytes: Buffer.byteLength(proseAnswer),
+            reason: exhausted ? "structured-output-exhausted" : "not-json",
+            answerBytes: Buffer.byteLength(
+              exhausted ? exhaustionDiagnostic : proseAnswer,
+            ),
           },
           { attempt: 2, result: "requested", retryRun: reviewerIds[1] },
           {
@@ -3159,7 +3178,18 @@ function reviewerCorrectionTest(
         /fixture-private-review-body|fixture-correction-error/,
       );
       if (exhausted) {
-        assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+        const reviewedTask = store.getTask(taskId)!;
+        assert.equal(reviewedTask.status, "awaiting-integration");
+        using db = new Database(state.filename);
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+           VALUES (?, ?, 'task.review-answer', 'task', ?, ?)`,
+        ).run(
+          randomUUID(),
+          new Date(Date.now() - 8 * 86_400_000).toISOString(),
+          taskId,
+          JSON.stringify({ attempt: 2, result: "accepted-unknown-verdict" }),
+        );
         assert.deepEqual(
           await dispatchPolicy(store, "decision.humanHistory", {}),
           {
@@ -3167,6 +3197,7 @@ function reviewerCorrectionTest(
               previous: [],
               candidates: [],
               acceptedUnknownVerdictCount: 1,
+              acceptedUnknownVerdictTaskRefs: [reviewedTask.ref],
             },
           },
         );

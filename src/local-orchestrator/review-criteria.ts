@@ -9,9 +9,11 @@ import {
 
 export const REVIEW_ANSWER_LIMIT_BYTES = 16 * 1024;
 export const LEGACY_REVIEW_ANSWER_LIMIT_BYTES = 4096;
+export const reviewCorrectionWindowDays = 7;
 export const reviewAnswerRejections = [
   "missing-answer",
   "missing-structured-output",
+  "structured-output-exhausted",
   "not-utf8",
   "not-json",
   "extra-keys",
@@ -159,20 +161,9 @@ export function reviewAnswerFacts(value: unknown) {
   return {
     verdict,
     unrecognizedVerdict:
-      (Object.hasOwn(answer, "review") && verdict === undefined) ||
-      Object.entries(answer).some(
-        ([key, field]) =>
-          key !== "review" && isVerdictKey(key) && readsAsRevise(field),
-      ) ||
+      hasUnrecognizedVerdict(value) ||
       readsAsRevise(value) ||
-      (Array.isArray(value) &&
-        value.some(
-          (entry: unknown) =>
-            readsAsRevise(entry) ||
-            Object.entries(reviewObject(entry) ?? {}).some(
-              ([key, field]) => isVerdictKey(key) && readsAsRevise(field),
-            ),
-        )),
+      (Array.isArray(value) && value.some(readsAsRevise)),
     findings,
   };
 }
@@ -182,9 +173,27 @@ function reviewObject(value: unknown): Record<string, unknown> | undefined {
     return value as Record<string, unknown>;
 }
 
-function isVerdictKey(key: string): boolean {
-  const name = key.toLowerCase();
-  return name === "review" || name === "verdict";
+function hasUnrecognizedVerdict(value: unknown): boolean {
+  // Walk parsed JSON iteratively so nesting cannot exhaust the call stack.
+  const pending = [value];
+  while (pending.length) {
+    const entry = pending.pop();
+    if (Array.isArray(entry)) {
+      for (const item of entry) pending.push(item);
+    } else {
+      for (const [key, field] of Object.entries(reviewObject(entry) ?? {})) {
+        const name = key.toLowerCase();
+        if (
+          (name === "review" || name === "verdict") &&
+          field !== "pass" &&
+          !(entry === value && key === "review" && field === "revise")
+        )
+          return true;
+        if (field !== null && typeof field === "object") pending.push(field);
+      }
+    }
+  }
+  return false;
 }
 
 function readsAsRevise(value: unknown): boolean {

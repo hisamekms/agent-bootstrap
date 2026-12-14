@@ -1996,7 +1996,7 @@ export async function dispatchPolicy(
       }
       case "decision.humanHistory": {
         fields(params, []);
-        const { previous, candidates, acceptedUnknownVerdictCount } =
+        const { previous, candidates, ...corrections } =
           store.humanDecisionSnapshot();
         const [visiblePrevious, visibleCandidates] = await Promise.all([
           screenDecisionRows(previous, scan),
@@ -2006,7 +2006,7 @@ export async function dispatchPolicy(
           result: {
             previous: visiblePrevious,
             candidates: visibleCandidates,
-            ...(acceptedUnknownVerdictCount && { acceptedUnknownVerdictCount }),
+            ...corrections,
           },
         };
       }

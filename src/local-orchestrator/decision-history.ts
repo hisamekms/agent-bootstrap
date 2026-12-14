@@ -1,6 +1,7 @@
 import { contentDigest } from "./model.ts";
 import type { Connection, PlannerAskReference } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
+import { reviewCorrectionWindowDays } from "./review-criteria.ts";
 import {
   decisionAskCardSchema,
   type DecisionAskCard,
@@ -24,6 +25,7 @@ export type DecisionSnapshot = {
   previous: DecisionStreak[];
   candidates: DecisionCandidate[];
   acceptedUnknownVerdictCount?: number;
+  acceptedUnknownVerdictTaskRefs?: string[];
 };
 export type ScopeDecisionTarget =
   | ({ kind: "goal"; id: string } & PlannerAskReference)
@@ -159,15 +161,29 @@ export function recordHumanDecision(
 }
 
 export function decisionSnapshot(db: Connection): DecisionSnapshot {
-  const acceptedUnknownVerdictCount = db
-    .query<{ count: number }>(
-      `SELECT count(*) AS count FROM events WHERE kind = 'task.review-answer'
-       AND subject_kind = 'task' AND json_extract(data, '$.attempt') = 2
-       AND json_extract(data, '$.result') = 'accepted-unknown-verdict'`,
+  const now = Date.now();
+  const cutoff = new Date(now - reviewCorrectionWindowDays * 86_400_000);
+  const corrections = db
+    .query<{ ref: string; count: number }>(
+      `SELECT t.ref, count(*) AS count FROM events e
+       JOIN tasks t ON t.id = e.subject_id
+       WHERE e.kind = 'task.review-answer' AND e.subject_kind = 'task'
+         AND json_extract(e.data, '$.attempt') = 2
+         AND json_extract(e.data, '$.result') = 'accepted-unknown-verdict'
+         AND e.at BETWEEN ? AND ?
+       GROUP BY t.ref ORDER BY max(e.at) DESC, t.ref`,
     )
-    .get()!.count;
+    .all(cutoff.toISOString(), new Date(now).toISOString())
+    .filter(({ ref }) => /^G[1-9][0-9]*-[1-9][0-9]*$/u.test(ref));
+  const acceptedUnknownVerdictCount = corrections.reduce(
+    (total, { count }) => total + count,
+    0,
+  );
   return {
-    ...(acceptedUnknownVerdictCount > 0 && { acceptedUnknownVerdictCount }),
+    ...(acceptedUnknownVerdictCount > 0 && {
+      acceptedUnknownVerdictCount,
+      acceptedUnknownVerdictTaskRefs: corrections.map(({ ref }) => ref),
+    }),
     previous: decisionTypes.flatMap((type) => {
       const row = latestDecision(db, type);
       return row ? [{ type, answer: row.answer, count: row.count }] : [];

@@ -91,7 +91,13 @@ export function rejectedTaskReviewerOutput(
   }
   const recovery = recoverableError ? { recoverableError: true as const } : {};
   if (!answerBytes)
-    return { reason: "missing-answer", answerBytes, ...recovery };
+    return {
+      reason: recoverableError
+        ? "structured-output-exhausted"
+        : "missing-answer",
+      answerBytes,
+      ...recovery,
+    };
   let result: unknown;
   let json = true;
   try {
@@ -107,18 +113,23 @@ export function rejectedTaskReviewerOutput(
       }
     }
   }
+  const facts =
+    result === undefined
+      ? incompleteReviewAnswerFacts(text)
+      : reviewAnswerFacts(result);
+  // Error diagnostics can flag a weaker correction but cannot confirm a pass.
+  if (recoverableError && facts.verdict === "pass") facts.verdict = undefined;
   return {
-    reason: oversized
-      ? "answer-too-long"
-      : json
-        ? "missing-structured-output"
-        : "not-json",
+    reason: recoverableError
+      ? "structured-output-exhausted"
+      : oversized
+        ? "answer-too-long"
+        : json
+          ? "missing-structured-output"
+          : "not-json",
     answerBytes,
     ...recovery,
-    facts:
-      result === undefined
-        ? incompleteReviewAnswerFacts(text)
-        : reviewAnswerFacts(result),
+    facts,
   };
 }
 
