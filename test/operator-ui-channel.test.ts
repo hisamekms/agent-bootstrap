@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   resumeAction,
   WorkplaceChannel,
@@ -16,7 +16,7 @@ test("Workplace reconnects on resume when the socket has closed or stopped respo
   assert.equal(resumeAction(WebSocket.OPEN, 0, true, true), "reconnect");
 });
 
-test("Workplace times out only the bounded request and removes it from pending", async (t) => {
+function channelFixture(t: TestContext) {
   const { OPEN } = WebSocket;
   class FakeSocket extends EventTarget {
     static readonly OPEN = OPEN;
@@ -43,6 +43,11 @@ test("Workplace times out only the bounded request and removes it from pending",
     channel.socket.dispatchEvent(
       new MessageEvent("message", { data: JSON.stringify({ id, result }) }),
     );
+  return { channel, reply };
+}
+
+test("Workplace times out only the bounded request and removes it from pending", async (t) => {
+  const { channel, reply } = channelFixture(t);
   const bounded = channel.request("status", {}, 10);
   const unbounded = channel.request("status", {});
   assert.equal(channel["pending"].size, 2);
@@ -110,4 +115,30 @@ test("Workplace times out only the bounded request and removes it from pending",
   channel.socket.dispatchEvent(new Event("close"));
   await assert.rejects(interrupted, { message: "disconnected" });
   assert.equal(channel["pending"].size, 0);
+});
+
+test("Workplace validates the optional review correction count alongside decision history", async (t) => {
+  const { channel, reply } = channelFixture(t);
+  const previous = { type: "scope-add", answer: { kind: "Y" }, count: 3 };
+  const history = {
+    previous: [previous],
+    candidates: [{ ...previous, id: "a".repeat(64) }],
+  };
+  let id = 0;
+  const exchange = (result: unknown) => {
+    const pending = channel.request("decision.humanHistory", {});
+    reply(++id, result);
+    return pending;
+  };
+  assert.deepEqual(await exchange(history), history);
+  for (const count of [2, 0, Number.MAX_SAFE_INTEGER]) {
+    const result = { ...history, acceptedUnknownVerdictCount: count };
+    assert.deepEqual(await exchange(result), result);
+  }
+  for (const count of [-1, "2", 1.5, Number.MAX_SAFE_INTEGER + 1, null]) {
+    await assert.rejects(
+      exchange({ ...history, acceptedUnknownVerdictCount: count }),
+      { message: "invalid-response" },
+    );
+  }
 });
