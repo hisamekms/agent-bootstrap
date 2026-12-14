@@ -152,6 +152,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
 import { buildV2TaskOperatorView } from "./v2-task-operator-view.ts";
+import { workflowV1Removed } from "./workflow-runtime.ts";
 import { projectWorkflowV1 } from "./workflow-v1-diagnosis.ts";
 import {
   runningV2HostCheckError,
@@ -541,6 +542,7 @@ export type StoreErrorCode =
   | "goal-export-record-failed"
   | "export-head-mismatch"
   | "task-constraints"
+  | "workflow-v1-removed"
   | "workflow-v2"
   | "actor-unavailable"
   | "toolchain-profile"
@@ -1674,6 +1676,11 @@ const interruptedExecution = `status IN ('queued', 'running')
   AND (status = 'running' OR NOT EXISTS (
     SELECT 1 FROM goal_decompositions WHERE execution_id = executions.id
   ))`;
+const executionGoal =
+  "coalesce((SELECT goal_id FROM tasks t WHERE t.id = executions.task_id), executions.goal_id)";
+const currentGoalSql = (id: string) =>
+  `EXISTS (SELECT 1 FROM goal_workflows w WHERE w.goal_id = ${id} AND w.workflow = 'v2')`;
+const currentExecutionSql = `(${executionGoal} IS NULL OR ${currentGoalSql(executionGoal)})`;
 const interruptedV2Execution = `status IN ('queued', 'running')
   AND task_id IN (
     SELECT s.task_id FROM task_stages s
@@ -2195,6 +2202,7 @@ export class OrchestratorStore {
     | undefined;
   #publishConfig: PublishConfig = publishDefaults;
   #workflow: Workflow = "v1";
+  #v2Runtime = false;
   #nextTaskSource: NextTaskSource | undefined;
   #outputLanguageConfig: OutputLanguageConfig | null = null;
 
@@ -2665,18 +2673,25 @@ export class OrchestratorStore {
       const events = db
         .transaction(() => {
           const waitingGoals = new Map<string, boolean>();
-          return planStallEvents(db, settings, clock(), (taskId) => {
-            const task = taskRecord(required(this.#task(taskId)));
-            if (!waitingGoals.has(task.goalId))
-              waitingGoals.set(task.goalId, this.#goalWaiting(task.goalId));
-            return (
-              waitingGoals.get(task.goalId) === true ||
-              task.content.dependsOn.some(
-                (id) =>
-                  this.#taskDependency(task.goalId, id)?.status !== "succeeded",
-              )
-            );
-          });
+          return planStallEvents(
+            db,
+            settings,
+            clock(),
+            (taskId) => {
+              const task = taskRecord(required(this.#task(taskId)));
+              if (!waitingGoals.has(task.goalId))
+                waitingGoals.set(task.goalId, this.#goalWaiting(task.goalId));
+              return (
+                waitingGoals.get(task.goalId) === true ||
+                task.content.dependsOn.some(
+                  (id) =>
+                    this.#taskDependency(task.goalId, id)?.status !==
+                    "succeeded",
+                )
+              );
+            },
+            this.#v2Runtime,
+          );
         })
         .deferred();
       return { version, events };
@@ -2736,7 +2751,79 @@ export class OrchestratorStore {
   }
 
   configureWorkflow(mode: Workflow): void {
+    if (this.#v2Runtime && mode !== "v2")
+      throw new OrchestratorStoreError(workflowV1Removed);
     this.#workflow = mode;
+  }
+
+  enableV2Runtime(): void {
+    this.#workflow = "v2";
+    this.#v2Runtime = true;
+    this.#publishConfig = { ...this.#publishConfig, autoMerge: "off" };
+  }
+
+  get v2Runtime(): boolean {
+    return this.#v2Runtime;
+  }
+
+  assertWorkflowV2Startup(): void {
+    let report: ReturnType<typeof projectWorkflowV1>;
+    try {
+      report = this.workflowRead((db) =>
+        db.transaction(() => projectWorkflowV1(db)).deferred(),
+      );
+    } catch {
+      throw new Error(
+        "workflow-v1-read-failed. Run agent-bootstrap doctor --workflow-v1.",
+      );
+    }
+    if (report.sideEffects.length) {
+      const evidence = report.sideEffects
+        .slice(0, 20)
+        .map(({ code, goal, task, prNumber, proposalId }) =>
+          [
+            code,
+            goal,
+            task,
+            prNumber === undefined ? undefined : `PR #${prNumber}`,
+            proposalId,
+          ]
+            .filter(Boolean)
+            .join(" "),
+        );
+      throw new Error(
+        `workflow-v1-cutover-blocked (${report.sideEffects.length}). ${evidence.join(", ")}. Run agent-bootstrap doctor --workflow-v1.`,
+      );
+    }
+  }
+
+  isLegacyGoal(id: string): boolean {
+    return this.#v2Runtime && this.goalWorkflow(id) !== "v2";
+  }
+
+  assertCurrentGoal(id: string): void {
+    if (this.isLegacyGoal(id))
+      throw new OrchestratorStoreError(workflowV1Removed);
+  }
+
+  isCurrentProposal(proposal: ReturnType<typeof proposalRecord>): boolean {
+    if (!this.#v2Runtime) return true;
+    return (
+      proposal.kind === "goal" ||
+      (proposal.kind === "task" && !this.isLegacyGoal(proposal.content.goalId))
+    );
+  }
+
+  assertCurrentProposal(id: string): void {
+    if (!this.#v2Runtime) return;
+    this.#read(() => {
+      if (
+        !this.isCurrentProposal(
+          proposalRecord(required(this.#proposal(identifier(id)))),
+        )
+      )
+        throw new OrchestratorStoreError(workflowV1Removed);
+    });
   }
 
   configureNextTaskSource(source: NextTaskSource): void {
@@ -6048,6 +6135,7 @@ export class OrchestratorStore {
         return;
       }
       const { id } = required(this.#goal(identifier(goalId)));
+      this.assertCurrentGoal(id);
       const before = this.#scopeGrowthGoal(id);
       this.#run(
         "INSERT INTO scope_growth_goals VALUES (?, ?) ON CONFLICT (goal_id) DO UPDATE SET scope_growth = excluded.scope_growth",
@@ -6784,6 +6872,7 @@ export class OrchestratorStore {
     this.#write((at) => {
       this.#assertNoRunningV2HostCheck();
       const goal = this.#goal(key);
+      if (goal) this.assertCurrentGoal(goal.id);
       const dependencyId = this.#goalId(dependency);
       const entry =
         goal?.status === "active" &&
@@ -6946,6 +7035,7 @@ export class OrchestratorStore {
 
   #validateTaskProposal(content: unknown): TaskContent {
     const input = validateTaskContent(content);
+    this.assertCurrentGoal(input.goalId);
     if (
       input.actor === "Researcher" &&
       this.goalWorkflow(input.goalId) === "v2"
@@ -7107,6 +7197,7 @@ export class OrchestratorStore {
     expectedRule?: ExpectedDecisionRule,
     scan?: CredentialScanner,
   ): Promise<DecisionReceipt> {
+    this.assertCurrentProposal(proposalId);
     let localMain: string | undefined;
     if (answer.decision === "approve") {
       const proposal = this.#read(() => {
@@ -7243,6 +7334,8 @@ export class OrchestratorStore {
       if (row.status !== "pending")
         throw new OrchestratorStoreError("invalid-transition");
       const proposal = proposalRecord(row);
+      if (!this.isCurrentProposal(proposal))
+        throw new OrchestratorStoreError(workflowV1Removed);
       if (contentDigest(proposal.content) !== row.digest)
         throw new OrchestratorStoreError("stale-digest");
       if (proposal.kind === "task" && proposal.content.supersedes !== undefined)
@@ -10551,7 +10644,8 @@ export class OrchestratorStore {
 
   recoverHostCheck(tryRecoverySlot?: () => (() => void) | undefined) {
     const job = this.hostCheckJob();
-    if (job?.status !== "running") return;
+    if (job?.status !== "running" || (this.#v2Runtime && !("workflow" in job)))
+      return;
     const release = tryRecoverySlot?.();
     if (tryRecoverySlot && !release) return;
     try {
@@ -10612,6 +10706,8 @@ export class OrchestratorStore {
         current.status === "running"
       )
         throw new OrchestratorStoreError("invalid-transition");
+      if (this.#v2Runtime && !("workflow" in current))
+        throw new OrchestratorStoreError(workflowV1Removed);
       if ("workflow" in current) {
         clearV2HostCheck(this.#workflowAudit(at), current);
         return { id };
@@ -12057,7 +12153,11 @@ ${result.tail}`,
   }
 
   configureGoalPublishing(config: Partial<PublishConfig> | undefined) {
-    this.#publishConfig = { ...publishDefaults, ...config };
+    this.#publishConfig = {
+      ...publishDefaults,
+      ...config,
+      ...(this.#v2Runtime && { autoMerge: "off" as const }),
+    };
   }
 
   hasOnDemandConciergeHistory() {
@@ -12155,6 +12255,7 @@ ${result.tail}`,
           parseLocalConfigFingerprint(launch.file) === undefined))
     )
       throw new ContractError();
+    if (this.#v2Runtime) return this.conciergeActionsState();
     const wanted = normalizeConciergeActionGroups(groups);
     return this.#write((at) => {
       const current = this.#latestConciergeActionsGrant();
@@ -12442,6 +12543,7 @@ ${result.tail}`,
   }
 
   #assertV1Task(task: TaskRow) {
+    if (this.#v2Runtime) throw new OrchestratorStoreError(workflowV1Removed);
     if (goalWorkflow(this.#db, task.goalId) === "v2")
       throw new OrchestratorStoreError("workflow-v2");
   }
@@ -13320,6 +13422,7 @@ ${result.tail}`,
     > = {},
     authorization?: PublishAuthorization,
   ) {
+    if (this.#v2Runtime) throw new OrchestratorStoreError(workflowV1Removed);
     const reviewPr = authorization?.reviewPr;
     const target =
       authorization?.armAutoMerge || authorization?.mergeConfirmation
@@ -13466,6 +13569,7 @@ ${result.tail}`,
     confirm: string,
     origin: "cli" | "operator-ui",
   ) {
+    if (this.#v2Runtime) throw new OrchestratorStoreError(workflowV1Removed);
     return this.#write((at) => {
       this.#assertNoRunningV2HostCheck();
       const { id, ref } = required(this.#goal(identifier(key)));
@@ -13656,6 +13760,7 @@ ${result.tail}`,
 
   #permitsRegistrationAgentAnswer(row: RegistrationApprovalRow) {
     const proposal = proposalRecord(row);
+    if (!this.isCurrentProposal(proposal)) return false;
     const { policy, source, loosening } = this.#proposalGate(proposal);
     return permitsAgentAnswer(
       proposal.source,
@@ -13849,7 +13954,12 @@ ${result.tail}`,
       if (task && suppliedGoalId !== null && suppliedGoalId !== task.goalId)
         throw new OrchestratorStoreError("context-mismatch");
       const goalId = task?.goalId ?? suppliedGoalId;
-      if (goalId !== null) this.#assertGoalNotDiscarding(goalId);
+      if (goalId !== null) {
+        this.assertCurrentGoal(goalId);
+        this.#assertGoalNotDiscarding(goalId);
+      }
+      if (approvalProposalId !== null)
+        this.assertCurrentProposal(approvalProposalId);
       if (
         goalId !== null &&
         required(this.#goal(goalId)).status === "cancelled"
@@ -14211,6 +14321,8 @@ ${result.tail}`,
     const id = identifier(executionId);
     this.#write((at) => {
       const row = required(this.#execution(id));
+      const goalId = row.taskId ? this.#task(row.taskId)?.goalId : row.goalId;
+      if (goalId) this.assertCurrentGoal(goalId);
       if (row.status !== "queued")
         throw new OrchestratorStoreError("invalid-transition");
       this.#run(
@@ -14459,12 +14571,14 @@ ${result.tail}`,
           SELECT 1 FROM actor_sessions WHERE actor = ?1 AND status = 'active'
             AND (session_kind = 'resident' OR ?2 = 'resident' OR session_kind = ?2)
           ) OR (?3 AND (
-          EXISTS (SELECT 1 FROM executions WHERE ${interruptedExecution})
-          OR EXISTS (SELECT 1 FROM tasks WHERE status = 'running')
+          EXISTS (SELECT 1 FROM executions WHERE (${interruptedExecution})
+            AND (NOT ?4 OR ${currentExecutionSql}))
+          OR EXISTS (SELECT 1 FROM tasks WHERE status = 'running'
+            AND (NOT ?4 OR ${currentGoalSql("tasks.goal_id")}))
         ))
       `,
           )
-          .get(kind, sessionKind, Number(ownsWork))
+          .get(kind, sessionKind, Number(ownsWork), Number(this.#v2Runtime))
       )
         throw new OrchestratorStoreError("session-busy");
       const scrubbed =
@@ -15562,10 +15676,10 @@ ${result.tail}`,
   }
 
   #interrupted(): Reconciliation {
-    const ids = (sql: string) =>
+    const ids = (sql: string, ...params: number[]) =>
       this.#db
         .query<{ id: string }>(sql)
-        .all()
+        .all(...params)
         .map(({ id }) => id);
     const checkRuns = interruptedV2GoalChecks(this.#db).map(({ id }) => id);
     return {
@@ -15574,10 +15688,16 @@ ${result.tail}`,
       ),
       executions: this.#db
         .query<Reconciliation["executions"][number]>(
-          `SELECT id, status FROM executions WHERE ${interruptedExecution} ORDER BY id`,
+          `SELECT id, status FROM executions WHERE (${interruptedExecution})
+            AND (NOT ? OR ${currentExecutionSql}) ORDER BY id`,
         )
-        .all(),
-      tasks: ids("SELECT id FROM tasks WHERE status = 'running' ORDER BY id"),
+        .all(Number(this.#v2Runtime)),
+      tasks: ids(
+        `SELECT id FROM tasks WHERE status = 'running' AND (NOT ? OR EXISTS (
+          SELECT 1 FROM goal_workflows w WHERE w.goal_id = tasks.goal_id AND w.workflow = 'v2'
+        )) ORDER BY id`,
+        Number(this.#v2Runtime),
+      ),
       ...(checkRuns.length && { checkRuns }),
     };
   }
@@ -15729,6 +15849,8 @@ ${result.tail}`,
         });
       this.#finalizeReadyV2GoalDiscards(at);
       const integrating = this.interruptedIntegrations(rows.tasks);
+      if (this.#v2Runtime && integrating.length)
+        throw new OrchestratorStoreError(workflowV1Removed);
       for (const { id, content } of integrating) {
         const head = integrationHeads.get(id);
         if (head === content.candidate)
@@ -16255,16 +16377,27 @@ ${result.tail}`,
             Object.fromEntries(
               this.#db
                 .query<{ status: string; count: number }>(
-                  `SELECT status, count(*) AS count FROM ${table} GROUP BY status`,
+                  `SELECT status, count(*) AS count FROM ${table}
+                     ${
+                       table === "proposals" && this.#v2Runtime
+                         ? `WHERE status <> 'pending' OR kind = 'goal' OR (
+                       kind = 'task' AND ${currentGoalSql("json_extract(content_json, '$.goalId')")}
+                     )`
+                         : ""
+                     }
+                   GROUP BY status`,
                 )
                 .all()
                 .map(({ status, count }) => [status, count]),
             );
           const pendingProposals = this.#db
             .query<ProposalRow>(
-              `SELECT ${proposalColumns} FROM proposals WHERE status = 'pending' ORDER BY rowid DESC LIMIT 20`,
+              `SELECT ${proposalColumns} FROM proposals WHERE status = 'pending' AND (NOT ? OR kind = 'goal' OR (
+                 kind = 'task' AND EXISTS (SELECT 1 FROM goal_workflows w
+                   WHERE w.goal_id = json_extract(content_json, '$.goalId') AND w.workflow = 'v2')
+               )) ORDER BY rowid DESC LIMIT 20`,
             )
-            .all()
+            .all(Number(this.#v2Runtime))
             .map((row) => {
               const proposal = proposalRecord(row);
               const { gate, policy } = this.#proposalGate(proposal);
@@ -16348,6 +16481,7 @@ ${result.tail}`,
     status: GoalRow["status"] | "discarding" | null = null,
     limit = -1,
     operatorStatus = false,
+    currentOnly = false,
   ) {
     return this.#read(() =>
       freeze(
@@ -16358,10 +16492,19 @@ ${result.tail}`,
                    AND ${v2GoalDiscardAuthorized("goals.id")})
                OR (status = ?1 AND (NOT ?2 OR ?1 <> 'active'
                    OR NOT ${v2GoalDiscardAuthorized("goals.id")})))
-             ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END * ?3, rowid
+               AND (NOT ?5 OR EXISTS (
+                 SELECT 1 FROM goal_workflows w WHERE w.goal_id = goals.id AND w.workflow = 'v2'
+               ))
+             ORDER BY CASE status WHEN 'active'  THEN 0 ELSE 1 END * ?3, rowid
              LIMIT ?4`,
           )
-          .all(status, Number(operatorStatus), Number(limit > 0), limit)
+          .all(
+            status,
+            Number(operatorStatus),
+            Number(limit > 0),
+            limit,
+            Number(currentOnly),
+          )
           .map(goalRecord),
       ),
     );
@@ -17269,7 +17412,10 @@ ${result.tail}`,
              ORDER BY e.rowid DESC LIMIT 1) AS preparingEnvironment,
             0 AS sourceOrder, x.rowid AS position
           FROM active x LEFT JOIN tasks t ON t.id = x.task_id
-            LEFT JOIN goals g ON g.id = coalesce(x.goal_id, t.goal_id)
+            LEFT JOIN goals g ON g.id = coalesce(t.goal_id, x.goal_id)
+          WHERE NOT ?1 OR g.id IS NULL OR EXISTS (
+            SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
+          )
           UNION ALL
           SELECT t.id, json_extract(t.content_json, '$.actor'), 'task', t.status, g.id,
             g.ref, json_extract(g.content_json, '$.title'), t.id,
@@ -17283,6 +17429,7 @@ ${result.tail}`,
           LEFT JOIN goal_workflows w ON w.goal_id = g.id
           LEFT JOIN task_stages s ON s.task_id = t.id AND w.workflow = 'v2'
           WHERE t.status = 'registered' AND g.status = 'active'
+            AND (NOT ?1 OR w.workflow = 'v2')
             AND (w.workflow IS NOT 'v2' OR (
               s.stage IN ('plan', 'implement', 'check', 'ai-review') AND s.hold_reason IS NULL
             ))
@@ -17290,7 +17437,7 @@ ${result.tail}`,
         ) ORDER BY sourceOrder, position
       `,
         )
-        .all();
+        .all(Number(this.#v2Runtime));
       const goalIds = new Set(
         rows.flatMap(({ status, goalId }) =>
           status === "registered" && goalId ? [goalId] : [],
@@ -17692,7 +17839,7 @@ ${result.tail}`,
                  json_extract(p.content_json, '$.title'), p.status <> 'pending', NULL, NULL, 0, 0,
                  NULL, NULL
           FROM proposals AS p
-          WHERE p.status <> 'registered'
+          WHERE CASE WHEN json_valid(p.content_json) THEN p.status <> 'registered' END
           UNION ALL
           SELECT CASE json_extract(e.data, '$.status') WHEN 'failed' THEN 'task-failed'
                     WHEN 'succeeded' THEN 'task-succeeded' ELSE 'task-running' END,
@@ -17807,7 +17954,7 @@ ${result.tail}`,
           SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,
                  p.id, NULL, json_extract(g.content_json, '$.title'),
                  0, 'pending-task-proposal', NULL, 0, 0, NULL, NULL
-          FROM proposals p JOIN goals g ON g.id = json_extract(p.content_json, '$.goalId')
+          FROM proposals p JOIN goals g ON g.id = CASE WHEN json_valid(p.content_json) THEN json_extract(p.content_json, '$.goalId') END
           JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
           WHERE p.kind = 'task' AND p.status = 'pending' AND g.status = 'active'
           UNION ALL
@@ -17845,7 +17992,9 @@ ${result.tail}`,
           FROM history LEFT JOIN goals AS g ON history.goalId = g.id
             LEFT JOIN goal_workflows AS w ON w.goal_id = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
-          WHERE (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))
+          WHERE (NOT ?6 OR w.workflow = 'v2'
+            OR (history.goalId IS NULL AND kind = 'goal-registration'))
+            AND (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))
         ), ranked AS (
           SELECT *, ${
             problemsOnly
@@ -17902,6 +18051,7 @@ ${result.tail}`,
           Number(problemsOnly),
           limit,
           JSON.stringify(waits),
+          Number(this.#v2Runtime),
         );
     });
   }

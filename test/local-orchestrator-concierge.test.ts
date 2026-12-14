@@ -63,7 +63,6 @@ import {
   conciergeRecoveryGuide,
   conciergeV2Guide,
 } from "../src/local-orchestrator/concierge-command.ts";
-import { createConciergeEventChannel } from "../src/local-orchestrator/concierge-events.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
 import {
@@ -80,10 +79,7 @@ import {
   LiveBase,
   LIVE_BASE_ON_DEMAND_MS,
 } from "../src/local-orchestrator/live-base.ts";
-import {
-  goalBranch,
-  validateGoalContent,
-} from "../src/local-orchestrator/model.ts";
+import { validateGoalContent } from "../src/local-orchestrator/model.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import { ResearchService } from "../src/local-orchestrator/research.ts";
@@ -253,15 +249,64 @@ async function fixture<T>(
   }
 }
 
-test("input-less VM gates load and start Concierge in v1 but prevent v2 startup", async () => {
+function startFixtureConcierge(
+  deps: ConciergeDeps,
+  options: Parameters<typeof startConcierge>[1],
+) {
+  const unavailable = async () =>
+    assert.fail("unexpected Worker or Verification");
+  const directory = options.target!.directory;
+  return startConcierge(
+    {
+      ...deps,
+      config: {
+        ...deps.config,
+        publish: deps.config.publish ?? { enabled: true },
+      },
+      hostCheckPaths: deps.hostCheckPaths ?? {
+        agentHome: directory,
+        auditRoot: directory,
+        tryJobSlot: () => () => {},
+        tryRecoverySlot: () => () => {},
+      },
+      verification:
+        deps.verification ??
+        configuredVerification({ profile: "base", argv: ["fixture-check"] }),
+      host: {
+        prepareConciergeVolume: deps.host.prepareConciergeVolume.bind(
+          deps.host,
+        ),
+        runConcierge: deps.host.runConcierge.bind(deps.host),
+        runPlanner: deps.host.runPlanner.bind(deps.host),
+        runReviewer: deps.host.runReviewer.bind(deps.host),
+        runWorker: deps.host.runWorker?.bind(deps.host) ?? unavailable,
+        runVerification:
+          deps.host.runVerification?.bind(deps.host) ?? unavailable,
+        ...(deps.host.runInvestigator && {
+          runInvestigator: deps.host.runInvestigator.bind(deps.host),
+        }),
+      },
+      ...(!deps.config.publish && {
+        createLiveBase: ({
+          publish: _publish,
+          ...live
+        }: ConstructorParameters<typeof LiveBase>[0]) =>
+          deps.createLiveBase?.(live) ?? new LiveBase(live),
+      }),
+    },
+    options,
+  );
+}
+
+test("input-less VM gates fail before startup for both default and explicit v2", async () => {
   await fixture(async (repoRoot, store, target) => {
     const unavailable = async () => assert.fail("unexpected host operation");
     const file = join(target.configDirectory, "local.json");
     let launched = false;
-    for (const workflow of ["v1", "v2"] as const) {
+    for (const workflow of [undefined, "v2"] as const) {
       writePrivateConfig(file, configRoot(target.env), {
         version: 1,
-        workflow,
+        ...(workflow && { workflow }),
         publish: { enabled: true },
         checks: {
           definitions: [
@@ -280,10 +325,7 @@ test("input-less VM gates load and start Concierge in v1 but prevent v2 startup"
       const running = startConcierge(
         {
           store,
-          config:
-            workflow === "v1"
-              ? { ...config, publish: { enabled: false } }
-              : config,
+          config,
           baseImage: ALPINE_3_23.reference,
           auth,
           install,
@@ -316,17 +358,11 @@ test("input-less VM gates load and start Concierge in v1 but prevent v2 startup"
         },
         { repoRoot, target, model },
       );
-      if (workflow === "v1") {
-        await running;
-        assert.ok(launched);
-        launched = false;
-      } else {
-        await assert.rejects(
-          running,
-          /checks\.definitions\[0\]\.inputs.*at least one grading input/,
-        );
-        assert.equal(launched, false);
-      }
+      await assert.rejects(
+        running,
+        /checks\.definitions\[0\]\.inputs.*at least one grading input/,
+      );
+      assert.equal(launched, false);
     }
   });
 });
@@ -359,7 +395,12 @@ test("Concierge secret grants refuse launch before touching the host", async () 
     );
     for (const resume of [false, true])
       await assert.rejects(
-        startConcierge(deps, { repoRoot, target, model, continue: resume }),
+        startFixtureConcierge(deps, {
+          repoRoot,
+          target,
+          model,
+          continue: resume,
+        }),
         (error: Error) => {
           assert.match(
             error.message,
@@ -373,7 +414,7 @@ test("Concierge secret grants refuse launch before touching the host", async () 
         },
       );
     await assert.rejects(
-      startConcierge({ ...deps, auth }, { repoRoot, target, model }),
+      startFixtureConcierge({ ...deps, auth }, { repoRoot, target, model }),
       /Secret grants require claude.auth to be external/,
     );
   });
@@ -465,7 +506,7 @@ test("secret-file continuation needs a local conversation file for /repo", async
   });
 });
 
-test("secret-file launches gate Monitor on recovery and continue after Monitor setup fails", async () => {
+test("secret-file launches keep containment and ignore a recorded recovery grant", async () => {
   await fixture(async (repoRoot, store, target) => {
     const unavailable = async () =>
       assert.fail("Unexpected legacy or scheduled host call");
@@ -474,17 +515,8 @@ test("secret-file launches gate Monitor on recovery and continue after Monitor s
     fixtureGit(repoRoot, "commit", "-m", "Add fixture file");
     const state = userStateDirectory(target.env);
     const variable = "FIXTURE_TOKEN";
-    let hostMonitor: unknown;
-    let recovery = true;
-    let failMonitorSetup = false;
     let resumed = false;
-    let channelAttempts = 0;
-    const monitorAudits: object[] = [];
-    const recordMonitor = store.recordConciergeMonitor.bind(store);
-    store.recordConciergeMonitor = (sessionId, outcome, detail) => {
-      recordMonitor(sessionId, outcome, detail);
-      monitorAudits.push({ outcome, ...detail });
-    };
+    store.recordConciergeActionsSetting(["recovery"]);
     const config = conciergeSecretConfig;
     recordConciergeSecretTestPass(config, state, variable, conciergeProfile);
     for (const resources of [{ memoryMiB: 3072 }, { cpus: 3 }])
@@ -581,14 +613,11 @@ test("secret-file launches gate Monitor on recovery and continue after Monitor s
         return finished;
       },
       async scan() {},
-      createEventChannel(options) {
-        channelAttempts++;
-        if (failMonitorSetup) throw new Error("fixture events setup failure");
-        return createConciergeEventChannel(options);
+      createEventChannel() {
+        return assert.fail("legacy Monitor setup");
       },
       async listen({ secretFile, monitor }) {
-        assert.equal(Boolean(monitor), recovery && !failMonitorSetup);
-        hostMonitor = monitor;
+        assert.equal(monitor, undefined);
         assert.equal(secretFile?.research, false);
         assert.equal(secretFile?.delivery(), undefined);
         return {
@@ -608,15 +637,7 @@ test("secret-file launches gate Monitor on recovery and continue after Monitor s
           assert.ok(spec && "secretFile" in spec);
           assert.equal(spec.secretFile, true);
           assert.equal("stateVolume" in spec, false);
-          if (recovery && !failMonitorSetup) {
-            assert.equal(
-              spec.eventsDir,
-              join(dirname(spec.snapshotDir), "events"),
-            );
-            assert.equal((await lstat(spec.eventsDir)).mode & 0o777, 0o755);
-          } else {
-            assert.equal("eventsDir" in spec, false);
-          }
+          assert.equal("eventsDir" in spec, false);
           assert.equal((await lstat(spec.snapshotDir)).mode & 0o777, 0o755);
           assert.equal(
             (await lstat(dirname(spec.snapshotDir))).mode & 0o777,
@@ -652,13 +673,9 @@ test("secret-file launches gate Monitor on recovery and continue after Monitor s
                 /--tools Bash,Read,Grep,Glob,Monitor --model 'claude-model\.1' --permission-mode default/,
               );
               assert.equal(script.includes("--continue"), resumed);
-              assert.equal(
-                script.includes("Host events reach you through Monitor"),
-                recovery && !failMonitorSetup,
-              );
-              assert.equal(
-                script.includes("Concierge actions are on for Task recovery"),
-                recovery,
+              assert.doesNotMatch(
+                script,
+                /Host events reach you through Monitor|Concierge actions are on for Task recovery/,
               );
               assert.equal(script.includes("LO_MOUNT_RESTRICTED"), false);
               assert.equal(script.includes("synthetic-value-"), false);
@@ -675,43 +692,29 @@ test("secret-file launches gate Monitor on recovery and continue after Monitor s
     };
     for (const mode of ["auto", "plan", "acceptEdits"] as const)
       await assert.rejects(
-        startConcierge(deps, { repoRoot, target, model, mode }),
+        startFixtureConcierge(deps, { repoRoot, target, model, mode }),
         /requires permission mode default/,
       );
     assert.equal(reads, 0);
-    for (const launch of [
-      { recovery: true, resume: false, failSetup: false },
-      { recovery: true, resume: true, failSetup: false },
-      { recovery: false, resume: false, failSetup: false },
-      { recovery: true, resume: false, failSetup: true },
-    ]) {
-      recovery = launch.recovery;
-      failMonitorSetup = launch.failSetup;
-      resumed = launch.resume;
-      const eventChannels: unknown[] = [];
-      const result = await startConcierge(deps, {
+    for (const resume of [false, true]) {
+      resumed = resume;
+      const result = await startFixtureConcierge(deps, {
         repoRoot,
         target,
         model,
         continue: resumed,
-        conciergeActions: recovery ? ["recovery"] : [],
-        onEventChannel: (channel, setupFailed) =>
-          eventChannels.push({ channel, setupFailed }),
+        conciergeActions: ["recovery"],
       });
       assert.equal(result.exitCode, 0);
-      const cleanup = { channel: undefined, setupFailed: undefined };
-      assert.deepEqual(
-        eventChannels,
-        !recovery
-          ? [cleanup]
-          : [{ channel: hostMonitor, setupFailed: failMonitorSetup }, cleanup],
-      );
     }
-    assert.equal(channelAttempts, 3);
-    assert.deepEqual(monitorAudits, [
-      { outcome: "disabled", reason: "setup-failed" },
-    ]);
-    assert.equal(new Set(sockets).size, 4);
+    assert.equal(store.conciergeActionsEnabled("recovery"), false);
+    assert.equal(
+      store
+        .listEvents({ limit: 100 })
+        .filter(({ kind }) => kind === "concierge.actions-enabled").length,
+      1,
+    );
+    assert.equal(new Set(sockets).size, 2);
     assert.deepEqual(cleaned, sockets);
   });
 });
@@ -919,7 +922,7 @@ for (const [signal, exitCode] of [
           },
         };
         const options = { repoRoot, target, model };
-        const running = startConcierge(deps, {
+        const running = startFixtureConcierge(deps, {
           ...options,
           terminal: createConciergeTerminalHub(),
           signal: stop.signal,
@@ -944,7 +947,7 @@ for (const [signal, exitCode] of [
             audit.read(invocationId!).at(-1)?.kind,
             "invocation.finished",
           );
-          const next = await startConcierge(deps, {
+          const next = await startFixtureConcierge(deps, {
             ...options,
             terminal: createConciergeTerminalHub(),
           });
@@ -992,7 +995,7 @@ for (const ending of [
         const workplaceDue = { reason: "workplace-stop", deadline } as const;
         const exitCode = cancelled && ending !== "recycle-nonzero" ? null : 7;
         const finished = Promise.withResolvers<{ exitCode: number | null }>();
-        const started = startConcierge(
+        const started = startFixtureConcierge(
           {
             store,
             config: { version: 1 },
@@ -1242,7 +1245,11 @@ for (const failure of [undefined, ...failures]) {
                   assert.deepEqual(
                     command,
                     conciergeCommand(
-                      { model, outputLanguage: failure ? undefined : "ja" },
+                      {
+                        model,
+                        workflow: "v2",
+                        outputLanguage: failure ? undefined : "ja",
+                      },
                       auth,
                       {
                         text: command.argv[4]!,
@@ -1265,7 +1272,7 @@ for (const failure of [undefined, ...failures]) {
             },
           },
         };
-        const started = startConcierge(deps, {
+        const started = startFixtureConcierge(deps, {
           repoRoot,
           target,
           model,
@@ -1344,7 +1351,7 @@ for (const failure of [undefined, ...failures]) {
 }
 
 test(
-  "drafting after an on-demand refresh plans and runs against the pre-refresh snapshot",
+  "drafting after an on-demand refresh saves the pre-refresh snapshot with the proposal",
   { timeout: 15_000 },
   async () => {
     await fixture(async (repoRoot, store, target, bindLiveBase) => {
@@ -1355,10 +1362,6 @@ test(
       fixtureGit(repoRoot, "commit", "-m", "Add original README");
       const original = fixtureGit(repoRoot, "rev-parse", "HEAD");
       let api: Parameters<NonNullable<ConciergeDeps["listen"]>>[0];
-      let goalId: string;
-      let pinned: string;
-      let plannerFiles: Record<string, string> | undefined;
-      const workerBase = Promise.withResolvers<string | null | undefined>();
       const budgets = { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 };
       const task = {
         title: "Task",
@@ -1370,7 +1373,7 @@ test(
         dependsOn: [],
         budgets,
       };
-      await startConcierge(
+      await startFixtureConcierge(
         {
           store,
           config: { version: 1 },
@@ -1405,7 +1408,7 @@ test(
                   await writeFile(join(repoRoot, "src", "index.ts"), "");
                   fixtureGit(repoRoot, "add", ".");
                   fixtureGit(repoRoot, "commit", "-m", "Advance main");
-                  pinned = fixtureGit(repoRoot, "rev-parse", "HEAD");
+                  const pinned = fixtureGit(repoRoot, "rev-parse", "HEAD");
                   fixtureGit(repoRoot, "checkout", "-b", "work", original);
                   now += LIVE_BASE_ON_DEMAND_MS + 1;
                   const proposal = await draftConciergeGoal(
@@ -1467,60 +1470,15 @@ test(
                       source: "local-main",
                     })),
                   );
-                  goalId = receipt.goalId;
-                  const newer = fixtureGit(
-                    repoRoot,
-                    "commit-tree",
-                    `${pinned}^{tree}`,
-                    "-p",
-                    pinned,
-                    "-m",
-                    "Advance main again",
-                  );
-                  fixtureGit(
-                    repoRoot,
-                    "update-ref",
-                    "refs/heads/main",
-                    newer,
-                    pinned,
-                  );
-                  // The background drain timer is unref'ed, and the fake guest
-                  // has no active I/O to keep the event loop alive.
-                  const deadline = setTimeout(
-                    () => workerBase.reject(new Error("Worker did not start")),
-                    10_000,
-                  );
-                  try {
-                    await workerBase.promise;
-                  } finally {
-                    clearTimeout(deadline);
-                  }
-                  assert.equal(store.sessionSnapshotCommit(sessionId), pinned);
+                  assert.equal(store.goalWorkflow(receipt.goalId), "v2");
+                  assert.equal(store.goalDecomposition(receipt.goalId), null);
                   return { exitCode: 0 };
                 },
               });
               return { id, outcome: "ok" };
             },
-            async runPlanner(plan, id) {
-              plannerFiles = Object.fromEntries(
-                (plan.sandbox.readOnlyFiles ?? []).map(({ path, bytes }) => [
-                  path,
-                  Buffer.from(bytes).toString(),
-                ]),
-              );
-              return {
-                id: id!,
-                outcome: "ok",
-                response: Buffer.from(
-                  claudeResult({
-                    result: JSON.stringify({ tasks: [task] }),
-                  }),
-                ),
-              };
-            },
-            async runWorker(_plan, id) {
-              workerBase.resolve(store.getGoal(goalId)?.baseCommit);
-              return { id: id!, outcome: "failed" };
+            async runPlanner() {
+              return assert.fail("on-demand Concierge ran Planner");
             },
             async runVerification() {
               throw new Error("Unexpected Verification");
@@ -1530,44 +1488,20 @@ test(
             },
           },
         },
-        { repoRoot, target, model, onLiveBase: bindLiveBase },
-      );
-      assert.equal(store.getGoal(goalId!)?.planningCommit, original);
-      const registration = store
-        .listEvents({ subjectId: goalId!, limit: 20 })
-        .find(({ kind }) => kind === "goal.registered");
-      assert.partialDeepStrictEqual(registration?.data, {
-        planningCommit: original,
-        conciergeCommit: original,
-        baseAtApproval: pinned!,
-      });
-      const planningId = store.goalDecomposition(goalId!)?.executionId;
-      assert.ok(planningId);
-      assert.partialDeepStrictEqual(store.getExecution(planningId), {
-        status: "succeeded",
-        requestedBy: { kind: "host" },
-      });
-      assert.equal(
-        JSON.parse(plannerFiles!["request.json"]!).repositoryCommit,
-        original,
-      );
-      assert.equal(plannerFiles!["repo/README.md"], "Original main\n");
-      assert.match(plannerFiles!["repo/files.txt"]!, /README\.md/);
-      assert.equal(await workerBase.promise, original);
-      assert.equal(
-        fixtureGit(
-          join(target.directory, "repository.git"),
-          "rev-parse",
-          goalBranch(goalId!),
-        ),
-        original,
+        {
+          repoRoot,
+          target,
+          model,
+          onLiveBase: bindLiveBase,
+          workplaceSignal: new AbortController().signal,
+        },
       );
     });
   },
 );
 
 for (const autoBuild of [undefined, false, true]) {
-  test(`Concierge uses ${autoBuild === undefined ? "the default" : "the explicit"} automatic build setting (${autoBuild === true ? "enabled" : "disabled"}) for Tasks`, async (t) => {
+  test(`Concierge uses ${autoBuild === undefined ? "the default" : "the explicit"} automatic build setting (${autoBuild === true ? "enabled" : "disabled"}) for Tasks`, async () => {
     await fixture(async (repoRoot, store, target) => {
       await writeFile(join(repoRoot, "package.json"), '{"name":"fixture"}');
       await writeFile(
@@ -1577,6 +1511,8 @@ for (const autoBuild of [undefined, false, true]) {
       fixtureGit(repoRoot, "add", "package.json", "bun.lock");
       fixtureGit(repoRoot, "commit", "-m", "Add Bun inputs");
       const budgets = { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 };
+      store.configureWorkflow("v2");
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
       const goal = store.proposeGoal(
         {
           title: "Goal",
@@ -1598,31 +1534,8 @@ for (const autoBuild of [undefined, false, true]) {
         answerer: { kind: "human" },
       });
       assert.ok(goalId);
-      const task = store.proposeTask(
-        {
-          goalId,
-          title: "Task",
-          description: "",
-          acceptance: ["Pass"],
-          actor: "Executor",
-          profile: "bun",
-          paths: ["package.json"],
-          dependsOn: [],
-          budgets,
-        },
-        { kind: "host" },
-      );
-      assert.ok(task.status === "registered");
-      const failed = Promise.withResolvers<string>();
-      const failTask = store.failTask.bind(store);
-      t.mock.method(
-        store,
-        "failTask",
-        (...args: Parameters<typeof failTask>) => {
-          failTask(...args);
-          failed.resolve(args[1]);
-        },
-      );
+      const task = store.listTasks(goalId)[0]!;
+      const stop = new AbortController();
       let buildAttempts = 0;
       let workerRuns = 0;
       const digest = "a".repeat(64);
@@ -1649,7 +1562,7 @@ for (const autoBuild of [undefined, false, true]) {
           },
         },
       };
-      await startConcierge(
+      await startFixtureConcierge(
         {
           store,
           config: {
@@ -1671,14 +1584,8 @@ for (const autoBuild of [undefined, false, true]) {
             async prepareConciergeVolume() {
               return { reused: false };
             },
-            async runConcierge(_plan, id, use) {
-              await use({
-                async attach() {
-                  await failed.promise;
-                  return { exitCode: 0 };
-                },
-              });
-              return { id, outcome: "ok" };
+            async runConcierge() {
+              return assert.fail("unexpected Concierge");
             },
             async runWorker() {
               workerRuns++;
@@ -1695,10 +1602,19 @@ for (const autoBuild of [undefined, false, true]) {
             },
           },
         },
-        { repoRoot, target, model },
+        {
+          repoRoot,
+          target,
+          model,
+          schedulerOnly: true,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4000)]),
+          wakeTaskPublisher() {
+            if (store.v2Task(task.id)?.holdReason) stop.abort();
+          },
+        },
       );
       assert.equal(
-        await failed.promise,
+        store.v2Task(task.id)?.holdReason,
         autoBuild ? "env-build-failed" : "env-missing",
       );
       assert.equal(buildAttempts, autoBuild ? 1 : 0);
@@ -1739,7 +1655,7 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
     } finally {
       db.close();
     }
-    const result = await startConcierge(
+    const result = await startFixtureConcierge(
       {
         store,
         config: { version: 1 },
@@ -1756,12 +1672,11 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
           requester = options.requester;
           return {
             async close() {
-              assert.equal(store.getExecution(firstId)?.status, "running");
+              assert.equal(store.getExecution(firstId)?.status, "timed-out");
               assert.equal(
                 store.isActiveConciergeSession(options.sessionId),
                 false,
               );
-              finish.resolve();
             },
           };
         },
@@ -1782,39 +1697,19 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
                 await entered.promise;
                 secondId = await requester.requestPlanner(input);
                 assert.equal(store.getExecution(secondId)?.status, "queued");
-                const proposal = store.proposeGoal(
-                  {
-                    title: "Automatic plan",
-                    description: "",
-                    acceptance: ["Pass"],
-                    scope: {
-                      paths: ["README.md"],
-                      profiles: ["base"],
-                      actors: ["Executor"],
-                      maxTasks: 1,
-                      budgets: {
-                        maxExecutionMs: 1000,
-                        maxRetries: 0,
-                        maxTokens: 500,
-                      },
-                    },
-                  },
-                  { kind: "operator" },
+                await assert.rejects(
+                  requester.requestPlanner({
+                    ...input,
+                    mode: "task-decomposition",
+                    goalId: "G1",
+                  }),
+                  /workflow-v1-removed/,
                 );
-                const { goalId } = await store.decideAsync(proposal.id, {
-                  digest: proposal.digest,
-                  decision: "approve",
-                  answerer: { kind: "human" },
-                });
-                assert.ok(goalId);
-                const executionId = store.enqueueGoalDecomposition(goalId);
-                assert.ok(executionId);
-                hostId = await requester.requestPlanner({
-                  ...input,
-                  mode: "task-decomposition",
-                  goalId,
-                });
-                assert.equal(hostId, executionId);
+                hostId = store.createExecution({
+                  actor: "Planner",
+                  mode: "goal-design",
+                  requestedBy: { kind: "host" },
+                }).id;
                 return { exitCode: 17 };
               },
             });
@@ -1841,7 +1736,16 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
           },
         },
       },
-      { repoRoot, target, model, mode: "plan" },
+      {
+        repoRoot,
+        target,
+        model,
+        mode: "plan",
+        onRunnerDrain() {
+          assert.equal(store.getExecution(firstId)?.status, "running");
+          finish.resolve();
+        },
+      },
     );
     assert.equal(result.outcome, "failed");
     assert.equal(result.exitCode, 17);
@@ -1927,7 +1831,7 @@ for (const drainTimesOut of [false, true])
           resolvedChecks(layers),
         );
         const { checks: _checks, ...configWithoutChecks } = effective.config;
-        const running = startConcierge(
+        const running = startFixtureConcierge(
           {
             store,
             config: drainTimesOut ? configWithoutChecks : effective.config,
@@ -2154,7 +2058,7 @@ test("Concierge refuses further Planner work after a failed execution audit writ
       },
     };
     await assert.rejects(
-      startConcierge(deps, { repoRoot, target, model }),
+      startFixtureConcierge(deps, { repoRoot, target, model }),
       /concierge-drain-failed/,
     );
     assert.equal(plannerCalls, 0);
@@ -2263,7 +2167,7 @@ for (const scenario of [
                 if (scenario === "stop") holdTurn();
                 else assert.equal(hostCheck.pending, false);
                 if (scenario === "no host-check attempt")
-                  assert.ok(approvedRead > 0);
+                  assert.equal(approvedRead, 0);
                 return { exitCode: 0 };
               },
             });
@@ -2280,7 +2184,7 @@ for (const scenario of [
           blocker = tryStartVmJob(target.env);
           assert.ok(blocker);
         }
-        const running = startConcierge(deps, {
+        const running = startFixtureConcierge(deps, {
           repoRoot,
           target,
           model,
@@ -2360,7 +2264,12 @@ for (const status of ["interrupted", "tampered", "host-fault"] as const) {
         },
       };
       await assert.rejects(
-        startConcierge(deps, { repoRoot, target, model, signal: stop.signal }),
+        startFixtureConcierge(deps, {
+          repoRoot,
+          target,
+          model,
+          signal: stop.signal,
+        }),
         { name: "AbortError" },
       );
       assert.equal(notes.length, 1);
@@ -2450,7 +2359,7 @@ for (const failure of [
           throw new Error("layer audit failed");
         };
       }
-      const result = startConcierge(
+      const result = startFixtureConcierge(
         {
           store,
           config: { version: 1 },
@@ -3098,7 +3007,7 @@ test("Planner selection reserves space for request.json and instruction layers a
   });
 });
 
-test("Concierge starts with v1 configuration and holds a persisted v2 Task for the operator", async () => {
+test("Concierge refuses explicit v1 without replacing a persisted v2 Task hold", async () => {
   await fixture(async (repoRoot, store, target) => {
     store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
@@ -3124,50 +3033,30 @@ test("Concierge starts with v1 configuration and holds a persisted v2 Task for t
     });
     assert.ok(goalId);
     const task = store.listTasks(goalId)[0]!;
-    store.configureWorkflow("v1");
+    store.holdSuspendedV2Tasks("workflow-v1-configured");
+    const audit = store.listEvents({ limit: 100 });
     const unavailable = async () => assert.fail("unexpected actor");
-    let attached = false;
-    await startConcierge(
-      {
-        store,
-        config: { version: 1, workflow: "v1" },
-        baseImage: ALPINE_3_23.reference,
-        auth,
-        install,
-        snapshot: snapshotConciergeRepo,
-        async listen() {
-          return { async close() {} };
-        },
-        host: {
-          async prepareConciergeVolume() {
-            return { reused: false };
+    await assert.rejects(
+      startConcierge(
+        {
+          store,
+          config: { version: 1, workflow: "v1" },
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: unavailable,
+          host: {
+            prepareConciergeVolume: unavailable,
+            runConcierge: unavailable,
+            runPlanner: unavailable,
+            runReviewer: unavailable,
           },
-          async runConcierge(_plan, id, use) {
-            const value = await use({
-              async attach() {
-                attached = true;
-                assert.ok(
-                  store
-                    .inboxRows(false, "", true)
-                    .some(
-                      (row) =>
-                        row.kind === "task-v2-held" &&
-                        row.taskId === task.id &&
-                        row.code === "workflow-v1-configured",
-                    ),
-                );
-                return { exitCode: 0 };
-              },
-            });
-            return { id, outcome: "ok", value };
-          },
-          runPlanner: unavailable,
-          runReviewer: unavailable,
         },
-      },
-      { repoRoot, target, model, mode: "plan" },
+        { repoRoot, target, model },
+      ),
+      /workflow-v1-removed.*local.json/,
     );
-    assert.equal(attached, true);
+    assert.deepEqual(store.listEvents({ limit: 100 }), audit);
     assert.equal(store.goalWorkflow(goalId), "v2");
     const state = store.v2Task(task.id)!;
     assert.equal(state.holdReason, "workflow-v1-configured");
@@ -3428,7 +3317,6 @@ test(
         configRoot(target.env),
         {
           version: 1,
-          workflow: "v2",
           concierge: { idleMinutes: 15, actions: ["recovery"] },
           publish: { enabled: true },
           checks: {

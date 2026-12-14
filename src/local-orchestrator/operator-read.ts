@@ -495,7 +495,10 @@ export function operatorStatus(store: OrchestratorStore) {
   const proposals = store.listProposals();
   const goals = store.listGoals();
   const pending = proposals
-    .filter(({ status }) => status === "pending")
+    .filter(
+      (proposal) =>
+        proposal.status === "pending" && store.isCurrentProposal(proposal),
+    )
     .map((proposal) => ({
       id: proposal.id,
       kind: proposal.kind,
@@ -1382,6 +1385,8 @@ export function operatorGoalTurn(
     pendingTaskProposals,
     heldTasks,
   } = facts;
+  if (store.isLegacyGoal(goal.id))
+    return { owner: "stopped", reason: { kind: "v1-history" } } as const;
   const v2 = store.goalWorkflow(goal.id) === "v2";
   if (v2 && goal.status === "done")
     return { owner: "done", reason: { kind: "completed" } } as const;
@@ -1708,7 +1713,7 @@ function goalNextAction(
   publish: ReturnType<typeof goalPublishView>,
   dependencies: GoalDependencies,
 ) {
-  if (goal.status === "cancelled") return;
+  if (goal.status === "cancelled" || turn.reason.kind === "v1-history") return;
   if (turn.reason.kind === "discarding")
     return turn.reason.task
       ? { kind: "discard-task-held" as const, task: turn.reason.task }
@@ -1869,6 +1874,7 @@ function goalSummary(
     dependencies,
   );
   const discardWithoutPr =
+    turn.reason.kind !== "v1-history" &&
     !publish.taskPullRequests &&
     status === "active" &&
     (turn.owner === "done" ||
@@ -1908,7 +1914,7 @@ function goalSummary(
       }),
     progress,
     estimate:
-      status === "active"
+      status === "active" && turn.reason.kind !== "v1-history"
         ? goalEstimate(
             progress.total - progress.done - (progress.retired ?? 0),
             wallTime,
@@ -1969,7 +1975,7 @@ function taskContext(
 }
 
 function taskChangeAllowed(store: OrchestratorStore, goal: Goal) {
-  if (goal.status !== "active") return false;
+  if (store.isLegacyGoal(goal.id) || goal.status !== "active") return false;
   const publish = store.goalPublishRecord(goal.id);
   return (
     publish?.pr?.state !== "open" &&
@@ -2216,7 +2222,9 @@ export function operatorGoal(
   const paths = summary.publish.taskPullRequests
     ? []
     : store.goalReviewPathsIfAvailable(id, pr);
-  const publishPreview = goalPublishPreview(store, goal, summary.publish);
+  const publishPreview = store.isLegacyGoal(id)
+    ? undefined
+    : goalPublishPreview(store, goal, summary.publish);
   function effectivePolicy(gate: RuleGate) {
     return policyDisplay(
       store.effectivePolicy(gate, { goalId: id }),
@@ -2235,7 +2243,8 @@ export function operatorGoal(
     publish: goalPublishView(store, goal, paths),
     ...(publishPreview && { publishPreview }),
     ...(pr && { prState: pr.state }),
-    ...(pr?.state === "open" && { prActions: store.goalPrActions(id, paths) }),
+    ...(pr?.state === "open" &&
+      !store.isLegacyGoal(id) && { prActions: store.goalPrActions(id, paths) }),
     ...(mergeCompletion && { mergeCompletion }),
     description,
     acceptance,
@@ -2331,6 +2340,7 @@ export function operatorTask(
   );
   const context = taskContext(store, goalId, now, byTask, id);
   const v2 = store.goalWorkflow(goalId) === "v2";
+  const historical = store.isLegacyGoal(goalId);
   const timing = context.timings.get(id);
   const rejectedPaths = failureHasPaths(timing?.failureCode)
     ? store.taskPathViolations(id)
@@ -2342,7 +2352,9 @@ export function operatorTask(
     .map(({ result, ...execution }) => {
       const { next, ...display } = executionDisplay(result);
       const legacyGuidance =
-        v2 && (display.code === "needs-scope" || display.code === "no-changes");
+        historical ||
+        (v2 &&
+          (display.code === "needs-scope" || display.code === "no-changes"));
       return {
         ...execution,
         ...display,
@@ -2350,7 +2362,7 @@ export function operatorTask(
       };
     });
   const failureNext =
-    !v2 && task.status === "failed"
+    !v2 && !historical && task.status === "failed"
       ? taskFailureNext(
           store,
           id,
@@ -2375,7 +2387,8 @@ export function operatorTask(
       : [];
   const pr = v2 ? undefined : store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
-  const retryBeyondLimit = !v2 && taskRetryOverride(store, task, goal);
+  const retryBeyondLimit =
+    !v2 && !historical && taskRetryOverride(store, task, goal);
   const workflow = store.v2TaskOperatorView(id);
   const outsideGoalPaths = workflow
     ? paths
@@ -2399,12 +2412,14 @@ export function operatorTask(
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),
-    ...(!v2 && {
-      canRetry: canRetryTask(task) && goal.status !== "cancelled",
-      canWithdraw: canChange,
-      canSupersede: canChange,
-    }),
-    ...(actor === "Researcher" &&
+    ...(!v2 &&
+      !historical && {
+        canRetry: canRetryTask(task) && goal.status !== "cancelled",
+        canWithdraw: canChange,
+        canSupersede: canChange,
+      }),
+    ...(!historical &&
+      actor === "Researcher" &&
       task.status === "registered" &&
       goal.status === "active" && { attention: researcherUnavailable }),
     ...(retryBeyondLimit && { retryBeyondLimit }),
@@ -2946,7 +2961,7 @@ export async function readOperatorTask(
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
   let supersedeDraft =
-    detail.workflowVersion === "v2"
+    detail.workflowVersion === "v2" || store.isLegacyGoal(task.goalId)
       ? undefined
       : store.taskSupersedeDraft(task.id);
   let conciergeRefusal: ConciergeRefusalReason | undefined;
@@ -3154,20 +3169,29 @@ type LegacyWorkflowProblem = {
 function legacyWorkflowProblems(
   store: OrchestratorStore,
 ): LegacyWorkflowProblem[] {
-  return store
-    .workflowRead(v2GoalsWithLegacyRecords)
-    .map(({ id, ref, at }) => ({
-      kind: "legacy-records-on-v2",
-      workflowVersion: "v2",
-      goalId: id,
-      goalRef: ref,
-      ref,
-      at,
-      taskId: null,
-      taskRef: null,
-      title: "",
-      detail: legacyRecordsOnV2Message,
-    }));
+  let records: ReturnType<typeof v2GoalsWithLegacyRecords>;
+  try {
+    records = store.workflowRead((db) =>
+      db.transaction(() => v2GoalsWithLegacyRecords(db, true)).deferred(),
+    );
+  } catch {
+    console.warn("v2 の Goal の旧記録を読み取れませんでした。");
+    return [];
+  }
+  if (records.dropped)
+    console.warn(`形の合わない旧記録を ${records.dropped} 件省略しました。`);
+  return records.rows.map(({ id, ref, at }) => ({
+    kind: "legacy-records-on-v2",
+    workflowVersion: "v2",
+    goalId: id,
+    goalRef: ref,
+    ref,
+    at,
+    taskId: null,
+    taskRef: null,
+    title: "",
+    detail: legacyRecordsOnV2Message,
+  }));
 }
 
 export function operatorProblems(

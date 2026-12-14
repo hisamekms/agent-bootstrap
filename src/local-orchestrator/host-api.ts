@@ -745,18 +745,26 @@ const toolList = ({ store, secretFile, requester }: HostApiOptions) => {
             ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
             : description,
     inputSchema:
-      name === "draft_goal" || name === "draft_task"
+      store.v2Runtime && name === "request_planner"
         ? {
             ...schema,
             properties: {
-              content: (name === "draft_goal"
-                ? goalContentSchema
-                : taskContentSchema)(
-                targetTaskProfiles(store.toolchainProfile),
-              ),
+              ...schema.properties,
+              mode: { type: "string", enum: ["goal-design"] },
             },
           }
-        : schema,
+        : name === "draft_goal" || name === "draft_task"
+          ? {
+              ...schema,
+              properties: {
+                content: (name === "draft_goal"
+                  ? goalContentSchema
+                  : taskContentSchema)(
+                  targetTaskProfiles(store.toolchainProfile),
+                ),
+              },
+            }
+          : schema,
   }));
 };
 
@@ -1569,6 +1577,9 @@ function prepareTool(
       if (typeof brief !== "string" || brief.length > briefLimit)
         throw new ContractError();
       return async () => {
+        if (store.v2Runtime && mode !== "goal-design")
+          throw new OrchestratorStoreError("workflow-v1-removed");
+        if (goal.goalId !== undefined) store.assertCurrentGoal(goal.goalId);
         if (!requester)
           throw new OrchestratorStoreError("concierge-actions-disabled");
         const registered =
@@ -1666,6 +1677,7 @@ const reportedStoreCodes = [
   "scope-grant-invalid",
   "task-supersede-unchanged",
   "task-constraints",
+  "workflow-v1-removed",
   "workflow-v2",
   "session-busy",
   "host-check-blocked",
@@ -1703,6 +1715,7 @@ const actionCodes = [
   "task-has-dependents",
   "task-supersede-unchanged",
   "task-constraints",
+  "workflow-v1-removed",
   "workflow-v2",
   "toolchain-profile",
   "stale-digest",
@@ -2227,6 +2240,7 @@ async function callTool(
       (input.name !== "research" ||
         !options.secretFile ||
         options.secretFile.research === true) &&
+      (!store.v2Runtime || !v1OnlyTools.has(input.name)) &&
       (!isActionTool(input.name) || recoveryEnabled(store))
     ) {
       tool = input.name;
@@ -2503,7 +2517,8 @@ async function callTool(
                           reported === "goal-waiting") ||
                         ((tool === "request_planner" ||
                           tool === "draft_task") &&
-                          reported === "workflow-v2") ||
+                          (reported === "workflow-v2" ||
+                            reported === "workflow-v1-removed")) ||
                         tool.startsWith("memory_") ||
                         legacyStoreCodes.includes(reported)),
                   ) ?? "tool-failed")

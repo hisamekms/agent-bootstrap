@@ -1605,6 +1605,46 @@ function socketFixture() {
 }
 
 test(
+  "operator socket refuses old mutations and still answers current Goal proposals",
+  { timeout: 5000 },
+  async () => {
+    const { state, options, path } = socketFixture();
+    using fixture = state;
+    const { store } = fixture;
+    store.enableV2Runtime();
+    const proposal = store.proposeGoal(goal, { kind: "operator" });
+    const api = await listenOperatorApi(options);
+    try {
+      const client = await operatorClient(path, "");
+      const before = store.listEvents({ limit: 20 });
+      for (const method of [
+        "task.retry",
+        "goal.closePrAndDiscard",
+        "concierge.stopActions",
+      ]) {
+        assert.deepEqual((await client.request(method)).error, {
+          code: "workflow-v1-removed",
+        });
+      }
+      assert.deepEqual(store.listEvents({ limit: 20 }), before);
+      assert.deepEqual(
+        (
+          await client.request("proposal.answer", {
+            id: proposal.id,
+            decision: "approve",
+            digest: proposal.digest,
+          })
+        ).result,
+        { id: proposal.id, ok: true },
+      );
+      assert.equal(store.goalWorkflow(store.listGoals()[0]!.id), "v2");
+    } finally {
+      await api.close();
+    }
+  },
+);
+
+test(
   "operator API validates and screens retry instructions before saving the attempt",
   { timeout: 5000 },
   async () => {

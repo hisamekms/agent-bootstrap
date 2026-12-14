@@ -1,3 +1,8 @@
+import {
+  workflowConfigurationError,
+  workflowV1Removed,
+} from "../local-orchestrator/workflow-runtime.ts";
+import { requireV2Publish } from "../publish/tasks.ts";
 import { vmJobHeld } from "../local-orchestrator/vm-job.ts";
 import { OrchestratorStore } from "../local-orchestrator/store.ts";
 import { environmentDoctor, type EnvironmentStatus } from "./environment.ts";
@@ -507,6 +512,122 @@ export async function doctor(
       );
     }
     layers = loadConfig(host.env, target?.configDirectory, host.actorHarnesses);
+    if (target) {
+      const { config, local, approved } = layers;
+      const retired = workflowConfigurationError(
+        config.workflow,
+        target.project.name,
+      );
+      if (retired) {
+        add({
+          ...check(
+            "workflow",
+            "wrong",
+            retired.message,
+            [retired.next],
+            false,
+            true,
+          ),
+          code: workflowV1Removed,
+          key: "workflow",
+        });
+      } else {
+        add(
+          check(
+            "workflow",
+            "ok",
+            config.workflow === "v2"
+              ? "Workflow v2 (compatibility input in private local.json; the workflow key can be omitted)."
+              : "Workflow v2 (default).",
+          ),
+          false,
+        );
+        try {
+          requireV2Publish(
+            true,
+            config.verification,
+            config.publish,
+            approved?.config.checks,
+            local.checks,
+          );
+        } catch (error) {
+          if (!(error instanceof ConfigError)) throw error;
+          add(
+            check(
+              "workflow-v2-prerequisites",
+              "wrong",
+              error.message,
+              [error.next],
+              false,
+              true,
+            ),
+            concierge,
+          );
+        }
+      }
+      const ignored = [
+        ...(local.concierge && Object.hasOwn(local.concierge, "actions")
+          ? ["concierge.actions"]
+          : []),
+        ...(local.publish && Object.hasOwn(local.publish, "autoMerge")
+          ? ["publish.autoMerge"]
+          : []),
+      ];
+      if (ignored.length)
+        add(
+          check(
+            "workflow-compatibility",
+            "skipped",
+            `Workflow v2 ignores ${ignored.join(", ")} in private local.json.`,
+            [
+              `Remove the unused keys with agent-bootstrap config edit --project ${target.project.name}.`,
+            ],
+          ),
+          false,
+        );
+      try {
+        const report = OrchestratorStore.inspectWorkflowV1(
+          join(target.directory, "state.db"),
+        );
+        if (report?.sideEffects.length)
+          add(
+            check(
+              "workflow-v1-cutover-blocked",
+              "wrong",
+              `Unresolved Workflow v1 operations (${report.sideEffects.length}): ${report.sideEffects
+                .slice(0, 20)
+                .map(({ code, goal, task, prNumber }) =>
+                  [
+                    code,
+                    goal,
+                    task,
+                    prNumber === undefined ? undefined : `PR #${prNumber}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" "),
+                )
+                .join(", ")}.`,
+              ["Run agent-bootstrap doctor --workflow-v1 for the full list."],
+              false,
+              true,
+            ),
+          );
+      } catch {
+        add(
+          check(
+            "workflow-v1-read-failed",
+            "wrong",
+            "Workflow v1 evidence could not be read.",
+            [
+              "Close the database writer and run agent-bootstrap doctor --workflow-v1.",
+            ],
+            false,
+            true,
+          ),
+        );
+      }
+    }
+
     let vmJobs: ReturnType<typeof vmJobHeld> | undefined;
     try {
       vmJobs = vmJobHeld(host.env);
@@ -942,7 +1063,7 @@ export async function doctor(
       );
     if (
       effective.auth === "external" &&
-      effective.config.workflow === "v2" &&
+      effective.config.workflow !== "v1" &&
       !Object.values(effective.config.secretEnv ?? {}).some(({ actors }) =>
         actors.includes("Investigator"),
       )

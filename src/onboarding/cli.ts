@@ -146,7 +146,7 @@ async function diagnoseWorkflowV1(
       );
       if (legacyRecordsOnV2.goals)
         io.stdout.write(
-          `  v2 Goal の旧記録  統合提案 ${legacyRecordsOnV2.integrationProposals} / Goal PR ${legacyRecordsOnV2.goalPullRequests} / Goal 自動マージ設定 ${legacyRecordsOnV2.goalAutoMergeSettings}\n`,
+          `  v2 Goal の旧記録  統合提案 ${legacyRecordsOnV2.integrationProposals} / Goal 公開記録 ${legacyRecordsOnV2.goalPublishRecords} / Goal PR ${legacyRecordsOnV2.goalPullRequests} / Goal 自動マージ設定 ${legacyRecordsOnV2.goalAutoMergeSettings}\n`,
         );
       for (const issue of [...issues, ...sideEffects]) {
         const pr =

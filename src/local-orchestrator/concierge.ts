@@ -1,3 +1,4 @@
+import { requireWorkflowV2 } from "./workflow-runtime.ts";
 import type { CheckConfiguration } from "./check-approval.ts";
 import { stallPollMs } from "./stall-detection.ts";
 import type { InvestigatorInput } from "./investigator.ts";
@@ -1034,32 +1035,28 @@ export async function startConcierge(
 ) {
   const { host, store, auth, install } = deps;
   const { config, baseImage, conciergeProfile } = deps;
-  const v2 = config.workflow === "v2";
+  requireWorkflowV2(config.workflow, options.target?.project.name);
   const schedulerOnly = options.schedulerOnly === true;
-  const interactiveOnly = !schedulerOnly && v2 && !!options.workplaceSignal;
-  if (schedulerOnly && !v2)
-    throw new Error("Workplace scheduler requires workflow v2");
+  const interactiveOnly = !schedulerOnly && !!options.workplaceSignal;
+  store.enableV2Runtime();
+  if (!interactiveOnly) store.assertWorkflowV2Startup();
   const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
-  if (v2 && !tryVmJobSlot)
+  if (!tryVmJobSlot)
     throw new ConfigError(
       "workflow",
       "Workflow v2 requires a VM job slot provider.",
       "Start Concierge with a host that supplies a VM job slot.",
     );
-  if (v2) {
-    const verification = deps.readVerification
-      ? deps.readVerification()
-      : deps.verification;
-    requireV2Publish(
-      v2,
-      verification,
-      config.publish,
-      config.checks,
-      deps.checkConfiguration?.readLocal().checks,
-    );
-  }
-  store.configureWorkflow(config.workflow ?? "v1");
-  if (!v2) store.holdSuspendedV2Tasks("workflow-v1-configured");
+  const verification = deps.readVerification
+    ? deps.readVerification()
+    : deps.verification;
+  requireV2Publish(
+    true,
+    verification,
+    config.publish,
+    config.checks,
+    deps.checkConfiguration?.readLocal().checks,
+  );
   const state = userStateDirectory(options.target?.env ?? process.env);
   const conciergeVariable = schedulerOnly
     ? undefined
@@ -1258,10 +1255,9 @@ export async function startConcierge(
   const actorWaiter = interactiveOnly
     ? undefined
     : deps.hostCheckPaths?.exclusiveWaiter?.();
-  const conductorWaiter =
-    v2 && !interactiveOnly
-      ? deps.hostCheckPaths?.exclusiveWaiter?.()
-      : undefined;
+  const conductorWaiter = !interactiveOnly
+    ? deps.hostCheckPaths?.exclusiveWaiter?.()
+    : undefined;
   let stopping = false;
   const isStopping = () => stopping || options.signal?.aborted === true;
   let failure: { error: unknown } | undefined;
@@ -1552,14 +1548,14 @@ export async function startConcierge(
         }
       },
     });
-    if (v2 && !tasks)
+    if (!tasks)
       throw new ConfigError(
         "workflow",
         "Workflow v2 requires Executor and verification support.",
         "Start Concierge with a host that supports both.",
       );
     const conductor =
-      v2 && !interactiveOnly && tasks && tryVmJobSlot
+      !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
             pacingMaxWaitMs: config.pacing?.maxWaitMs,
             store,
@@ -1727,55 +1723,13 @@ export async function startConcierge(
       };
       let sandboxStartedAt: number | undefined;
       let researchCallerDeadline: number | undefined;
-      // Record the grant before the Host API can list or run an action tool.
-      // Workflow v2 grants no Concierge actions (ADR 0006 D10), even when an
-      // earlier v1 session recorded a grant.
-      const actions = v2
-        ? undefined
-        : store.recordConciergeActionsSetting(
-            options.conciergeActions ?? config.concierge?.actions ?? [],
-            options.conciergeActionsLaunch,
-          );
-      const recoveryActions =
-        actions?.enabled === true && actions.groups.includes("recovery");
-      let channel: ConciergeEventChannel | undefined;
-      let monitorSetupFailed = false;
-      if (conciergeVariable && recoveryActions) {
-        try {
-          channel = (deps.createEventChannel ?? createConciergeEventChannel)({
-            dir: join(snapshotDir, "events"),
-            sessionId,
-            store,
-          });
-        } catch {
-          monitorSetupFailed = true;
-          try {
-            store.recordConciergeMonitor(sessionId, "disabled", {
-              reason: "setup-failed",
-            });
-          } catch {}
-        }
-      }
-      if (!actions) {
-        if (
-          (options.conciergeActions ?? config.concierge?.actions ?? []).length >
-          0
-        )
-          deps.note?.(conciergeActionsIgnoredInV2);
-      } else if (actions.enabled)
-        deps.note?.(
-          `Concierge actions are on (${actions.groups.join(", ")}). Workplace lists each action and can stop them.`,
-        );
-      else if (actions.stoppedGroups)
-        deps.note?.(
-          "Concierge actions stay off after the Workplace stop. Rewrite local.json, then restart the Concierge from Workplace or start it again to turn them on.",
-        );
+      if ((options.conciergeActions ?? config.concierge?.actions ?? []).length)
+        deps.note?.(conciergeActionsIgnoredInV2);
       const secretResearch =
         conciergeVariable !== undefined &&
         config.secretEnv?.[conciergeVariable]?.research === true;
       server = await (deps.listen ?? HostApiServer.listen)({
         ...(scan ? { scan } : {}),
-        ...(channel && { monitor: channel }),
         ...(conciergeVariable && {
           secretFile: {
             delivery: () => secretDelivery,
@@ -1858,9 +1812,9 @@ export async function startConcierge(
           ...options,
           mode,
           outputLanguage: outputLanguage?.language,
-          workflow: v2 ? "v2" : "v1",
-          recoveryActions,
-          monitor: channel !== undefined,
+          workflow: "v2",
+          recoveryActions: false,
+          monitor: false,
           secretResearch,
         },
         conciergeAuth,
@@ -1934,8 +1888,6 @@ export async function startConcierge(
         researchCallerDeadline = performance.now() + lifetime;
         options.onSandboxStarted?.(sandboxStartedAt, lifetime);
         options.signal?.throwIfAborted();
-        if (channel || monitorSetupFailed)
-          options.onEventChannel?.(channel, monitorSetupFailed);
         return host.runConcierge(
           {
             sandbox: {
@@ -1952,7 +1904,6 @@ export async function startConcierge(
                 ...(conciergeVariable
                   ? {
                       secretFile: true,
-                      ...(channel && { eventsDir: channel.dir }),
                     }
                   : { stateVolume }),
               },
@@ -2064,8 +2015,7 @@ export async function startConcierge(
               ? { code }
               : {}),
       });
-    const v2DrainCleanup =
-      v2 && drain ? Promise.withResolvers<void>() : undefined;
+    const v2DrainCleanup = drain ? Promise.withResolvers<void>() : undefined;
     if (v2DrainCleanup && drain) {
       // The active session owns the execution until the drain and its closing audit settle.
       options.onRunnerDrain?.(
@@ -2100,12 +2050,6 @@ export async function startConcierge(
       for (const id of queued) cancelQueued(id);
     });
     await closing;
-    if (!v2 && drain) {
-      options.onRunnerDrain?.(drain, code === "lifetime-expired");
-      drainError = await waitForDrain(drain, options.workplaceSignal);
-      if (drainError && !options.workplaceSignal)
-        cleanupErrors.push(drainError);
-    }
     await cleanup(
       "concierge-remove-snapshot-failed",
       () => snapshotDir && rm(snapshotDir, { recursive: true, force: true }),
@@ -2123,7 +2067,7 @@ export async function startConcierge(
   if (
     drainError &&
     options.workplaceSignal &&
-    ((v2 && drainError === "concierge-drain-pending") ||
+    (drainError === "concierge-drain-pending" ||
       (code !== "cleanup-failed" && code !== "concierge-cleanup-required"))
   )
     return {

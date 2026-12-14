@@ -33,6 +33,7 @@ type PublishRow = {
   prNumber: number | null;
   prState: unknown;
   autoMerge: unknown;
+  prPresent: number;
   pendingMutation: unknown;
   incomplete: number;
   closeDiscard: number;
@@ -87,8 +88,11 @@ function pullRequest(row: PublishRow) {
 const goalPublishRecordEvent = `e.subject_kind = 'goal' AND e.kind LIKE 'publish.%'
   AND json_type(e.data, '$.record') = 'object'`;
 
-export function v2GoalsWithLegacyRecords(db: Connection) {
-  return db
+export function v2GoalsWithLegacyRecords(
+  db: Connection,
+  openProblemsOnly = false,
+) {
+  const rows = db
     .query<{
       id: string;
       ref: string;
@@ -97,23 +101,61 @@ export function v2GoalsWithLegacyRecords(db: Connection) {
       autoMerge: 0 | 1;
     }>(
       `
-    WITH v2_records AS (
-      SELECT g.id, g.ref, g.created_at AS at, g.rowid AS position,
-        g.id IN (SELECT json_extract(content_json, '$.goalId') FROM proposals
-          WHERE kind = 'integration') AS integration,
-        EXISTS (SELECT 1 FROM events e WHERE e.subject_id = g.id
-          AND ${goalPublishRecordEvent}) AS goalPublish,
-        EXISTS (SELECT 1 FROM events e WHERE e.subject_id = g.id AND e.subject_kind = 'goal' AND (
-          (e.kind = 'goal.auto-merge-set' AND json_extract(e.data, '$.workflow') IS NOT 'v2')
-          OR (e.kind = 'goal.registered' AND json_extract(e.data, '$.autoMerge') IN ('merge', 'squash', 'rebase'))
-        )) AS autoMerge
+    WITH legacy_publish AS (
+      SELECT e.subject_id, e.rowid,
+        json_extract(e.data, '$.record.destination.repository') AS repo,
+        json_extract(e.data, '$.record.pr.number') AS number,
+        json_extract(e.data, '$.record.pr.state') AS state
+      FROM events e WHERE e.subject_kind = 'goal' AND e.kind LIKE 'publish.%'
+        AND CASE WHEN json_valid(e.data) THEN json_type(e.data, '$.record') = 'object' END
+    ), latest_pr AS (
+      SELECT subject_id, state, row_number() OVER (
+        PARTITION BY subject_id, repo, number ORDER BY rowid DESC
+      ) AS observation
+      FROM legacy_publish WHERE number IS NOT NULL
+    ), v2_records AS (
+      SELECT g.id, g.ref, g.status, g.created_at AS at, g.rowid AS position,
+        EXISTS (SELECT 1 FROM proposals WHERE kind = 'integration' AND
+          CASE WHEN json_valid(content_json) THEN json_extract(content_json, '$.goalId') END = g.id
+        ) AS integration,
+        EXISTS (SELECT 1 FROM legacy_publish e WHERE e.subject_id = g.id) AS goalPublish,
+        EXISTS (SELECT 1 FROM events e WHERE e.subject_id = g.id AND e.subject_kind = 'goal' AND
+          CASE WHEN json_valid(e.data) THEN (
+            (e.kind = 'goal.auto-merge-set' AND json_extract(e.data, '$.workflow') IS NOT 'v2')
+            OR (e.kind = 'goal.registered' AND json_extract(e.data, '$.autoMerge') IN ('merge', 'squash', 'rebase'))
+          ) END
+        ) AS autoMerge
       FROM goal_workflows w JOIN goals g ON g.id = w.goal_id WHERE w.workflow = 'v2'
     )
-    SELECT id, ref, at, goalPublish, autoMerge FROM v2_records
-    WHERE integration OR goalPublish OR autoMerge ORDER BY position
+    SELECT id, ref, at, goalPublish, autoMerge FROM v2_records r
+    WHERE (integration OR goalPublish OR autoMerge) AND (
+      NOT ? OR status NOT IN ('done', 'cancelled') OR EXISTS (
+        SELECT 1 FROM latest_pr p WHERE p.subject_id = r.id AND p.observation = 1
+          AND p.state IS NOT 'closed' AND p.state IS NOT 'merged'
+      )
+    ) ORDER BY position
   `,
     )
-    .all();
+    .all(Number(openProblemsOnly));
+  if (!openProblemsOnly) return { rows, dropped: 0 };
+  const valid = rows.filter(
+    ({ ref, at }) =>
+      typeof ref === "string" &&
+      /^G[1-9][0-9]*$/.test(ref) &&
+      typeof at === "string" &&
+      Number.isFinite(Date.parse(at)),
+  );
+  const malformed = db
+    .query<{ count: number }>(
+      `
+    SELECT (SELECT count(*) FROM proposals WHERE kind = 'integration' AND NOT json_valid(content_json))
+      + (SELECT count(*) FROM events e JOIN goal_workflows w ON w.goal_id = e.subject_id
+        WHERE w.workflow = 'v2' AND e.subject_kind = 'goal' AND NOT json_valid(e.data)
+          AND (e.kind LIKE 'publish.%' OR e.kind IN ('goal.auto-merge-set', 'goal.registered'))) AS count
+  `,
+    )
+    .get()!.count;
+  return { rows: valid, dropped: malformed + rows.length - valid.length };
 }
 
 export function projectWorkflowV1(db: Connection) {
@@ -179,11 +221,12 @@ export function projectWorkflowV1(db: Connection) {
       json_extract(e.data, '$.record.pr.number') AS prNumber,
       json_extract(e.data, '$.record.pr.state') AS prState,
       json_extract(e.data, '$.record.pr.autoMerge') AS autoMerge,
-      CASE WHEN json_type(e.data, '$.record.pendingMutation') IS 'object'
+      coalesce(json_type(e.data, '$.record.pr') <> 'null', 0) AS prPresent,
+      CASE WHEN json_type(e.data, '$.record.pendingMutation') <> 'null'
         THEN coalesce(json_extract(e.data, '$.record.pendingMutation.step'), '')
       END AS pendingMutation,
       json_extract(e.data, '$.record.phase') IN ('push', 'pr', 'auto-merge') AS incomplete,
-      json_type(e.data, '$.record.closeDiscard') IS 'object' AS closeDiscard,
+      coalesce(json_type(e.data, '$.record.closeDiscard') <> 'null', 0) AS closeDiscard,
       json_extract(e.data, '$.record.prActionOutcome') IS 'unknown' AS actionUnknown,
       (json_extract(e.data, '$.record.pr.remoteMergeQueue') IS 1 OR
        json_extract(e.data, '$.record.pr.remoteMergeQueueUnknown') IS 1) AS queue,
@@ -204,6 +247,8 @@ export function projectWorkflowV1(db: Connection) {
     const { goalId, pendingMutation, closeDiscard, actionUnknown, prNumber } =
       row;
     const pr = prNumber === null ? {} : { prNumber: pullRequest(row)!.number };
+    if (row.prPresent && prNumber === null)
+      sideEffects.push(onGoal(goalId, "goal-pr-state-unknown"));
     if (pendingMutation !== null)
       sideEffects.push({
         ...onGoal(
@@ -257,8 +302,9 @@ export function projectWorkflowV1(db: Connection) {
           SELECT 1 FROM events later
           WHERE later.subject_kind = 'goal' AND later.subject_id = e.subject_id
             AND later.rowid > e.rowid AND later.kind LIKE 'publish.%'
+            AND later.kind <> 'publish.authorized'
             AND (json_extract(later.data, '$.record.pr.number') = json_extract(e.data, '$.prNumber')
-              OR (later.kind IN ('publish.authorized', 'publish.failed')
+              OR (later.kind = 'publish.failed'
                 AND json_extract(later.data, '$.prNumber') = json_extract(e.data, '$.prNumber')))
         ) ORDER BY rowid`,
     )
@@ -276,7 +322,7 @@ export function projectWorkflowV1(db: Connection) {
       goalId !== null && isV2(goalId) && kind === "integration",
   );
   const mixedGoals = tables.has("goal_workflows")
-    ? v2GoalsWithLegacyRecords(db)
+    ? v2GoalsWithLegacyRecords(db).rows
     : [];
   for (const { id } of mixedGoals)
     issues.push({

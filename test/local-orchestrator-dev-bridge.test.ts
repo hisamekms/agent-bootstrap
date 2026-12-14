@@ -407,7 +407,7 @@ test("the page uses wss: behind HTTPS and ws: on loopback", () => {
   );
 });
 
-test("delegation and Goal export methods are explicitly allowlisted on the bridge", () => {
+test("the bridge lists current methods and excludes retired mutations", () => {
   for (const method of [
     "policy.get",
     "policy.setDefault",
@@ -417,7 +417,6 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "settings.getOutputLanguage",
     "settings.setOutputLanguage",
     "concierge.actions",
-    "concierge.stopActions",
     "concierge.newSession",
     "memory.search",
     "memory.get",
@@ -427,7 +426,6 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "goal.setPolicy",
     "goal.editNote",
     "goal.clearBoundaryHold",
-    "task.setIntegrationPolicy",
     "decision.history",
     "decision.humanHistory",
     "decision.reviewCandidate",
@@ -435,9 +433,6 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "decision.removeRule",
     "inbox.returnSample",
     "decision.declineScope",
-    "goal.export",
-    "goal.updateBase",
-    "task.retry",
     "environment.status",
     "environment.buildPreview",
     "environment.build",
@@ -446,6 +441,11 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "workplace.stop",
   ])
     assert.equal(operatorBridgeMethods.has(method), true);
+  assert.equal(operatorBridgeMethods.has("concierge.stopActions"), false);
+  assert.equal(operatorBridgeMethods.has("task.setIntegrationPolicy"), false);
+  assert.equal(operatorBridgeMethods.has("goal.export"), false);
+  assert.equal(operatorBridgeMethods.has("goal.updateBase"), false);
+  assert.equal(operatorBridgeMethods.has("task.retry"), false);
   assert.equal(operatorBridgeMethods.has("policy.reset"), false);
   assert.equal(operatorBridgeMethods.has("memory_get"), false);
   assert.equal(operatorBridgeMethods.has("draft_task"), false);
@@ -805,54 +805,17 @@ test(
       try {
         const client = await openWebSocket(new URL(bridge.url));
         await client.authenticate();
-        const retry = {
-          id: "retry",
-          method: "task.retry",
-          params: {
-            id: "G1-1",
-            expectedRetries: 0,
-            note: "  line one\n\tline two  ",
-          },
-        };
-        client.ws.send(JSON.stringify(retry));
-        assert.deepEqual(await client.next(), {
-          id: retry.id,
-          result: JSON.stringify(retry),
-        });
-        const override = {
-          ...retry,
-          params: {
-            ...retry.params,
-            expectedRetries: 3,
-            beyondLimit: true,
-            confirm: "retry-beyond-limit G1-1 3",
-          },
-        };
-        client.ws.send(JSON.stringify(override));
-        assert.deepEqual(await client.next(), {
-          id: override.id,
-          result: JSON.stringify(override),
-        });
-        client.ws.send(
-          JSON.stringify({
-            ...override,
-            params: { ...override.params, extra: true },
-          }),
-        );
-        assert.deepEqual(await client.next(), {
-          id: override.id,
-          error: { code: "invalid-params" },
-        });
-        client.ws.send(
-          JSON.stringify({
-            ...retry,
-            params: { ...retry.params, note: "bad\r\nnote" },
-          }),
-        );
-        assert.deepEqual(await client.next(), {
-          id: retry.id,
-          error: { code: "retry-note-invalid" },
-        });
+        for (const method of [
+          "task.retry",
+          "goal.publish",
+          "concierge.stopActions",
+        ]) {
+          client.ws.send(JSON.stringify({ id: method, method, params: {} }));
+          assert.deepEqual(await client.next(), {
+            id: method,
+            error: { code: "workflow-v1-removed" },
+          });
+        }
         for (const method of ["gate.answer", "policy.set"]) {
           client.ws.send(JSON.stringify({ id: method, method, params: {} }));
           assert.deepEqual(await client.next(), {
@@ -943,7 +906,6 @@ test(
           "goal.setPolicy",
           "goal.editNote",
           "goal.clearBoundaryHold",
-          "task.setIntegrationPolicy",
           "decision.history",
           "goal.list",
           "goal.recent",

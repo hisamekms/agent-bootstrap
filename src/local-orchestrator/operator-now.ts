@@ -124,7 +124,12 @@ function activeGoals(
   stalls: ReturnType<typeof readStalls>,
   now: number,
 ) {
-  const goals = store.listGoals("active", goalLimit + 1);
+  const goals = store.listGoals(
+    "active",
+    goalLimit + 1,
+    false,
+    store.v2Runtime,
+  );
   const selected = goals.slice(0, goalLimit);
   const ids = selected.map(({ id }) => id);
   const dependencies = store.goalDependenciesByGoal(ids);
@@ -271,7 +276,12 @@ const historyKinds = [
 type HistoryKind = (typeof historyKinds)[number];
 type HistoryEntry = { id: string; ref: string; title: string; at: string };
 
-function history(db: Connection, since: number | undefined, now: number) {
+function history(
+  db: Connection,
+  since: number | undefined,
+  now: number,
+  currentOnly: boolean,
+) {
   if (since === undefined) return null;
   const cutoff = Math.max(since, now - historyDays * dayMs);
   const grouped = Object.fromEntries(
@@ -313,6 +323,9 @@ function history(db: Connection, since: number | undefined, now: number) {
       LEFT JOIN goals g ON c.subject_kind = 'goal' AND g.id = c.subject_id
       LEFT JOIN tasks t ON c.subject_kind = 'task' AND t.id = c.subject_id
       WHERE c.category IS NOT NULL AND (g.id IS NOT NULL OR t.id IS NOT NULL)
+        AND (NOT ?4 OR EXISTS (
+          SELECT 1 FROM goal_workflows w WHERE w.goal_id = coalesce(t.goal_id, g.id) AND w.workflow = 'v2'
+        ))
         AND (c.category <> 'merges' OR NOT EXISTS (
           SELECT 1 FROM events prior WHERE prior.subject_id = c.subject_id
             AND prior.subject_kind = c.subject_kind AND prior.rowid < c.position
@@ -326,6 +339,7 @@ function history(db: Connection, since: number | undefined, now: number) {
       new Date(cutoff).toISOString(),
       new Date(now).toISOString(),
       historyLimit,
+      Number(currentOnly),
     );
   for (const { category, count, title, ...entry } of rows) {
     grouped[category].count = count;
@@ -360,7 +374,12 @@ type PaceEvent = {
   requestedAt: string | null;
 };
 
-function completedTasks(db: Connection, from: string, through: string) {
+function completedTasks(
+  db: Connection,
+  from: string,
+  through: string,
+  currentOnly: boolean,
+) {
   return db
     .query<Completion>(
       `
@@ -373,10 +392,13 @@ function completedTasks(db: Connection, from: string, through: string) {
       ORDER BY rowid DESC LIMIT 1
     )
     WHERE t.status = 'succeeded' AND e.at >= ?1 AND e.at <= ?2
+      AND (NOT ?4 OR EXISTS (
+        SELECT 1 FROM goal_workflows w WHERE w.goal_id = t.goal_id AND w.workflow = 'v2'
+      ))
     ORDER BY e.at DESC, e.rowid DESC LIMIT ?3
   `,
     )
-    .all(from, through, paceLimit + 1);
+    .all(from, through, paceLimit + 1, Number(currentOnly));
 }
 
 function paceEvents(db: Connection, tasks: readonly Completion[]) {
@@ -518,12 +540,17 @@ function median(values: number[]) {
   return (values[middle]! + values[Math.floor((values.length - 1) / 2)]!) / 2;
 }
 
-function pace(db: Connection, now: number) {
+function pace(db: Connection, now: number, currentOnly: boolean) {
   const today = Math.floor(now / dayMs) * dayMs;
   const currentStart = today - 6 * dayMs;
   const previousStart = currentStart - 7 * dayMs;
   const date = (ms: number) => new Date(ms).toISOString();
-  const completions = completedTasks(db, date(previousStart), date(now));
+  const completions = completedTasks(
+    db,
+    date(previousStart),
+    date(now),
+    currentOnly,
+  );
   const truncated = completions.length > paceLimit;
   if (truncated) completions.pop();
   const byTask = new Map<string, PaceEvent[]>();
@@ -585,7 +612,7 @@ export function readNow(
       longestWaitMs = Math.max(longestWaitMs ?? 0, elapsed(at, now));
   }
   return store.workflowRead((db) => {
-    const stalls = readStalls(db);
+    const stalls = readStalls(db, store.v2Runtime);
     return {
       at: new Date(now).toISOString(),
       yourTurn: {
@@ -594,8 +621,8 @@ export function readNow(
         truncated: inboxTruncated,
       },
       goals: activeGoals(store, db, humanTasks, stalls, now),
-      sinceLastVisit: history(db, since, now),
-      pace: pace(db, now),
+      sinceLastVisit: history(db, since, now, store.v2Runtime),
+      pace: pace(db, now, store.v2Runtime),
       ...readRepairs(db, stalls.tasks.keys()),
       ...(stalls.outage && { outage: stalls.outage, repairCount: 1 }),
     };

@@ -31,7 +31,7 @@ type Observation = {
   faultSource: string | null;
 };
 
-function observations(db: Connection, now: number) {
+function observations(db: Connection, now: number, currentOnly: boolean) {
   // Admission is separate from stage entry. VM and host-check queues can
   // leave a Task in the same stage long before its work actually begins.
   return db
@@ -104,7 +104,9 @@ function observations(db: Connection, now: number) {
       LEFT JOIN executions fault ON fault.rowid = (
         SELECT rowid FROM executions x WHERE x.task_id = t.id AND x.status IN ('succeeded', 'failed', 'timed-out')
           AND x.mode IN ('task', 'review', 'verification') ORDER BY rowid DESC LIMIT 1)
-      WHERE g.status = 'active' AND NOT ${v2GoalDiscardAuthorized("g.id")}
+      WHERE g.status = 'active' AND (NOT ?3 OR EXISTS (
+        SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
+      )) AND NOT ${v2GoalDiscardAuthorized("g.id")}
         AND (s.stage NOT IN ('done', 'withdrawn') OR t.status IN ('running', 'awaiting-host-check', 'failed'))
         AND NOT EXISTS (SELECT 1 FROM events start
           WHERE start.subject_id = t.id AND start.subject_kind = 'task'
@@ -148,12 +150,13 @@ function observations(db: Connection, now: number) {
     .all(
       new Date(now - faultWindowMs).toISOString(),
       new Date(now).toISOString(),
+      Number(currentOnly),
     );
 }
 
 type StallEvent = { id: string; kind: string; at: string; data: string };
 
-export function readStalls(db: Connection) {
+export function readStalls(db: Connection, currentOnly = false) {
   const events = db
     .query<StallEvent>(
       `
@@ -163,9 +166,13 @@ export function readStalls(db: Connection) {
       GROUP BY subject_kind, subject_id
     ) state ON state.latest = e.rowid
     WHERE e.kind <> 'task.stall-cleared'
+      AND (NOT ? OR e.subject_kind <> 'task' OR EXISTS (
+        SELECT 1 FROM tasks t JOIN goal_workflows w ON w.goal_id = t.goal_id
+        WHERE t.id = e.subject_id AND w.workflow = 'v2'
+      ))
   `,
     )
-    .all();
+    .all(Number(currentOnly));
   const tasks = new Map<string, TaskStall>();
   let outage: Outage | null = null;
   let outageClearedAt: string | null = null;
@@ -223,10 +230,11 @@ export function planStallEvents(
   settings: StallSettings,
   now: number,
   isWaitingForDependency: (taskId: string) => boolean,
+  currentOnly = false,
 ) {
   const events: Parameters<WorkflowAudit["append"]>[] = [];
-  const current = readStalls(db);
-  const rows = observations(db, now).filter(
+  const current = readStalls(db, currentOnly);
+  const rows = observations(db, now, currentOnly).filter(
     ({ taskId }) => !isWaitingForDependency(taskId),
   );
   const cause = sharedOutage(rows);

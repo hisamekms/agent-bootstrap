@@ -229,6 +229,7 @@ export async function answerFromPanel(
   scan?: CredentialScanner,
 ): Promise<PanelAnswerResult> {
   try {
+    store.assertCurrentProposal(id);
     const proposal = store.getProposalDetails(id, {
       includeEvidence: decision === "approve",
     });

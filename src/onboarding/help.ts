@@ -8,7 +8,7 @@ export const exitCodes = {
 } as const;
 
 const humanRepo =
-  "The operator updates local main. In opted-in projects the trusted host publishes finished Goals.";
+  "The operator updates local main. In opted-in projects the trusted host publishes Task PRs.";
 const humanGate =
   "The operator answers human-policy gates unless they explicitly delegate a terminal answer.";
 const exampleTarget = "/path/to/project";
@@ -140,26 +140,20 @@ export const helpTopics = {
     human: humanGate,
   },
   approve: {
-    purpose:
-      "Review a pinned proposal, record an answer, and export the completed Goal branch locally.",
+    purpose: "Review a current Goal proposal and record a digest-bound answer.",
     prerequisites:
-      "A proposal ID from status or proposals and a host TTY for decisions or export.",
+      "A proposal ID from status or proposals and a host TTY for decisions.",
     commands: [
       `${target} policy show --json`,
       `${target} show "$proposal_id" --json`,
       `${target} approve "$proposal_id"`,
       `${target} reject "$proposal_id"`,
       `${target} approve "$proposal_id" --on-behalf --delegate-session "$session_id" --authorization "$authorization"`,
-      `${target} export-goal-branch "$goal_id"`,
-      `${target} publish-goal "$goal_id"`,
-      `${target} merge-goal "$goal_id"`,
-      `${target} close-goal-pr "$goal_id"`,
-      `${target} complete-goal "$goal_id"`,
       `${target} set-auto-merge "$goal_id" off`,
     ],
     output:
-      "Review the digest, effective policy and integration diff stat, choose approve or reject, and type the exact confirmation phrase. Export previews the destination and heads before confirmation.",
-    next: "Wait for integration in status. Publishing is automatic in opted-in projects.",
+      "Review the proposal and its digest and policy, then type the confirmation phrase.",
+    next: "Check the Goal and Task stages in Workplace.",
     human: `${humanGate} ${humanRepo}`,
   },
   audit: {
@@ -205,12 +199,11 @@ export const helpTopics = {
       `${target} verification set --profile bun -- bun test`,
       `${target} verification show --json`,
       `${target} verification clear`,
-      `${target} update-goal-base "$goal_id"`,
     ],
     output:
-      "Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 900,000 milliseconds, and the Task's `maxExecutionMs` can lower it. Base updates require an eligible, untouched Goal and preview both commits.",
-    next: "Launch with the same target. Keep verification configured until its integration proposals are resolved.",
-    human: `The operator confirms verification changes and eligible base updates from a host TTY. ${humanRepo}`,
+      "Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 900,000 milliseconds, and the Task's `maxExecutionMs` can lower it.",
+    next: "Launch with the same target and configure verification or Checks before running Tasks.",
+    human: `The operator confirms verification changes from a host TTY. ${humanRepo}`,
   },
   configuration: {
     purpose:
@@ -241,16 +234,16 @@ export const helpTopics = {
       "Use the same target and database as the launcher. Stop the launcher before reconciling.",
     commands: [
       `agent-bootstrap doctor --target ${exampleTarget}`,
+      "agent-bootstrap doctor --workflow-v1",
       `${target} reconcile`,
       `${target} show-execution "$execution_id" --json`,
-      `${target} retry-task "$task_id"`,
       `${launch} --continue --mode default`,
       "agent-bootstrap sandbox shell --json",
       "agent-bootstrap sandbox shell --profile base --run",
     ],
     output:
-      "Reconcile previews unfinished records before confirmation. Retry registers a failed Task with a new attempt. For path-violation, inspect the rejected paths with show or show-execution. For unsafe-input-symlink, use relative links inside the repository and retry with the corrected commit. For env-missing, use show or show-execution for guidance on building the environment. For secret-test-required, run the self-test command printed by doctor or the launcher. Launcher codes identify configuration, volume, runtime home or version, audit store, Git integration, state store, and gateway startup failures. Follow the displayed next action and keep the audit database for diagnosis.",
-    next: "Check status for the new attempt. If integration remains uncertain, inspect the private ref and integration journal before retrying.",
+      "Reconcile previews unfinished records before confirmation. Resume eligible v2 Tasks with task-resume. For path-violation, inspect the rejected paths with show or show-execution. For unsafe-input-symlink, use relative links inside the repository and retry with the corrected commit. For env-missing, use show or show-execution for guidance on building the environment. For secret-test-required, run the self-test command printed by doctor or the launcher. Launcher codes identify configuration, volume, runtime home or version, audit store, Git integration, state store, and gateway startup failures. Follow the displayed next action and keep the audit database for diagnosis.",
+    next: "Inspect the current stage with show. Resolve uncertain old operations using the pre-cutover version and its audit.",
     human: "The operator confirms reconciliation and retries from a host TTY.",
   },
   safety: {
@@ -341,7 +334,7 @@ export const operatorOutputs = {
   },
   policy: {
     usage:
-      "policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent> | policy task <taskId> <rule|human|agent>",
+      "policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent>",
     json: "Gate defaults, ordered rules with recent hits, and Goal and Task overrides for show.",
     next: "Check the effective answerer and its source on individual proposals.",
   },
@@ -373,8 +366,8 @@ export const operatorOutputs = {
   },
   "retry-task": {
     usage: "retry-task <taskId>",
-    json: "Updated Task record. Each Task allows up to six regular retries.",
-    next: "Check status during an active Concierge session.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   reconcile: {
     usage: "reconcile",
@@ -383,13 +376,13 @@ export const operatorOutputs = {
   },
   "update-goal-base": {
     usage: "update-goal-base <goalId>",
-    json: "{ preview, result } with old and new commits and updated Goal.",
-    next: "Check the Goal's base and retry eligible failed Tasks.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "discard-goal": {
     usage: "discard-goal <goalId>",
-    json: "{ goalId, branch, head, withoutPr?, expectedClosedPrNumber?, prCheck? } preview, followed by the cancelled Goal record on confirmation.",
-    next: "For goal-pr-open, close an open PR with close-goal-pr <goalId>, in Workplace, or on GitHub, then retry. For a merged PR, wait for Workplace to record the merge or run complete-goal <goalId>. If PR creation is pending, wait for Workplace to reconcile it. Retry transient goal-busy. For goal-pr-state-unavailable, restore GitHub access and gh authentication, then retry.",
+    json: "Goal ref and Task count before confirmation, followed by the discard authorization.",
+    next: "Watch the Goal until its Task withdrawals complete.",
   },
   verification: {
     usage:
@@ -399,33 +392,33 @@ export const operatorOutputs = {
   },
   "export-goal-branch": {
     usage: "export-goal-branch <goalId> [--target <checkout>]",
-    json: "{ goalId, checkout, branch, from, to } for the completed export.",
-    next: "Review the exported local branch in the launch checkout.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "publish-goal": {
     usage: "publish-goal <goalId>",
-    json: "Goal publish state and PR details.",
-    next: "Use events --subject <goalId> to inspect the publish audit.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "merge-goal": {
     usage: "merge-goal <goalId> [--method <squash|merge|rebase>] [--no-checks]",
-    json: "PR check state preview, followed by the Goal publish state and PR details on confirmation. The confirmation phrase includes the displayed check state.",
-    next: "Use set-auto-merge while checks are pending or unknown. Use events --subject <goalId> to inspect the merge and Goal status.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "close-goal-pr": {
     usage: "close-goal-pr <goalId>",
-    json: "Goal publish state and PR details after closing the PR.",
-    next: "Review the Goal or use publish-goal to send it again.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "complete-goal": {
     usage: "complete-goal <goalId>",
-    json: "PR number, merged head and Goal head, followed by the completion receipt on confirmation.",
-    next: "Use events --subject <goalId> to inspect the manual completion.",
+    json: "Refused with workflow-v1-removed.",
+    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "set-auto-merge": {
-    usage: "set-auto-merge <goalId> <off|squash|merge|rebase>",
+    usage: "set-auto-merge <goalId> <off|squash|merge>",
     json: "{ autoMerge, autoMergeSource }",
-    next: "The running host applies the setting to an open PR.",
+    next: "The running host applies the setting to eligible Task PRs under the Goal.",
   },
   analyze: {
     usage: "analyze [--audit <file>] [--out <dir>] [--sql <file>]",

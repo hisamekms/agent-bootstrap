@@ -1959,7 +1959,12 @@ The Goal links to a held Task when withdrawal needs the operator. When all
 Tasks are terminal and all executions and Checks have ended, the Goal becomes
 `cancelled`. A Goal with only pending proposals is cancelled immediately.
 
-### Workflow v1
+### Workflow v1 の履歴
+
+旧 Goal は保存時のステータスとともに「v1 の履歴」として表示する。未解決の旧操作や
+切替時の設定は[廃止計画](workflow-v1-removal-plan.md#切替前の診断と照合)を参照する。
+
+切替前の版で照合するときは、以下の旧操作の記録と手順を参照する。
 
 In Workplace, select **Goal を取り消す** on the Goal list card or in the
 Goal detail and confirm. An eligible active Goal with a closed PR can be
@@ -3017,5 +3022,7 @@ the same clearance and fresh approval.
 
 Infrastructure retries count every `check-retry` transition across the Task
 against `budgets.maxRetries`, up to the system revision limit.
-With workflow v1 configured, unfinished v2 Tasks eligible to run are held at
-`workflow-v1-configured`.
+A v2 Task held at `workflow-v1-configured` retains its recorded hold. Find its
+reference with `agent-bootstrap doctor --workflow-v1` and use the usual Task
+recovery flow to resume it with current settings, approvals, and candidate
+checks.

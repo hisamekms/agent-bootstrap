@@ -98,6 +98,7 @@ export function goalWorkState({
     case "publishing":
     case "exported":
     case "exportable":
+    case "v1-history":
     case "completed":
     case "merged":
     case "pr-closed":

@@ -84,7 +84,8 @@ ADR 0006 が廃止候補に挙げる `importGoalBase` と `pinnedDiff` は、現
    運用者が現行版の監査付きの照合や通常の PR 操作で決着を確かめる。旧 Publisher を
    外した時点で GitHub 上の auto-merge が解除されることはない。新版の起動処理に PR の
    マージ・閉鎖・ブランチ削除や、未確認のホスト検査のクリアを組み込まない。
-   読み取り・診断と設定の修正は続けられるようにする。
+   起動が止まっている間は `doctor --workflow-v1`、`show`、`events` で診断と履歴を読み、
+   `config edit --project <name>` で設定を修正できる。旧操作の照合・回復は切替前の版で済ませる。
    `src/publish/goals.ts:445,620,953,2028,2138`、`src/publish/journal.ts:61`、
    `lo/store.ts:10675,10709,15806`。
 3. 停止済みの旧 Goal は未完了でも「v1 の履歴」として表示する。永続ステータスと関連は
