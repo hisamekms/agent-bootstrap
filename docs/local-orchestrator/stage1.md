@@ -198,6 +198,10 @@ in a host-controlled directory outside those workspaces and snapshots.
   `{"withheld": "scan-incomplete"}` として、元の行の値をすべて伏せる。
   これらの項目が検査を通り、本文で一致した場合や本文の検査が完了しなかった場合は、
   検査済みの 4 項目とそれぞれの `withheld` だけを返す。この `id` も `--since` に渡せる。
+  `scan-incomplete` は評価の時間切れなど一時的な原因でも発生する。原因が解消したら、
+  読み直す行の直前にある行の `id` を `--since` に渡し、`--limit 1` を指定する。
+  `--since` のイベント ID はその行を含まず、それより後の rowid 順で読むため、
+  直前の `id` をカーソルにすると対象の行だけを読み直せる。
   壊れた下書きは、項目の検査が通れば `id` と `"withheld": "invalid-draft"` だけを返す。
   伏せた行も `--limit` の件数に含め、同じページの後続の行も返す。
   `id` のない印がページ末尾に残る場合は、同じ `--since` で `--limit` を増やして
