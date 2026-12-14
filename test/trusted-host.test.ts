@@ -6896,20 +6896,30 @@ test("an exit-zero Claude Task Reviewer retains screened diagnostics for malform
   });
 });
 
+const reviewerExhaustedSubtype = "error_max_structured_output_retries";
+const reviewerSessionHeader =
+  "projects/-review/12345678-1234-1234-1234-123456789abc.jsonl\n";
+
+function failedReviewerEnvelope(
+  subtype = reviewerExhaustedSubtype,
+  apiErrorStatus?: number | null,
+) {
+  return Buffer.from(
+    JSON.stringify({
+      type: "result",
+      is_error: true,
+      subtype,
+      errors: ["fixture diagnostic"],
+      ...(apiErrorStatus !== undefined && { api_error_status: apiErrorStatus }),
+    }),
+  );
+}
+
 test("Claude Task Reviewer delivers screened structured output exhaustion after a nonzero exit", async (t) => {
   const frame = Buffer.from(
-    'projects/-review/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture transcript"}\n',
+    reviewerSessionHeader + '{"text":"fixture transcript"}\n',
   );
-  const result = (subtype: string) =>
-    Buffer.from(
-      JSON.stringify({
-        type: "result",
-        is_error: true,
-        subtype,
-        errors: ["fixture diagnostic"],
-      }),
-    );
-  let stdout = result("error_max_structured_output_retries");
+  let stdout = failedReviewerEnvelope();
   const { host, db } = observedFixture(t, {
     async exec() {
       return {
@@ -6940,11 +6950,18 @@ test("Claude Task Reviewer delivers screened structured output exhaustion after 
       },
     },
   };
-  const run = () =>
-    host.runReviewer(review, undefined, undefined, {
-      taskExecution: true,
-      reviewerAnswerSession: true,
-    });
+  const run = (retryOfExecutionId?: string) => {
+    const executionId = randomUUID();
+    return host.runReviewer(
+      review,
+      executionId,
+      { executionId, ...(retryOfExecutionId && { retryOfExecutionId }) },
+      {
+        taskExecution: true,
+        reviewerAnswerSession: true,
+      },
+    );
+  };
   const exhausted = await run();
   assert.equal(exhausted.outcome, "ok");
   assert.deepEqual(exhausted.response, stdout);
@@ -6956,12 +6973,106 @@ test("Claude Task Reviewer delivers screened structured output exhaustion after 
     /fixture diagnostic|fixture transcript/,
   );
 
-  stdout = result("error_max_turns");
-  const turns = await run();
-  assert.equal(turns.outcome, "failed");
-  assert.equal(turns.response, undefined);
-  assert.equal(turns.workSession, undefined);
+  const retry = await run(exhausted.id);
+  assert.equal(retry.outcome, "failed");
+  assert.equal(retry.response, undefined);
+  assert.equal(retry.workSession, undefined);
+
+  stdout = failedReviewerEnvelope(reviewerExhaustedSubtype, null);
+  const withoutApiStatus = await run();
+  assert.equal(withoutApiStatus.outcome, "ok");
+  assert.deepEqual(withoutApiStatus.response, stdout);
+  assert.deepEqual(withoutApiStatus.workSession, frame);
+
+  for (const error of [
+    failedReviewerEnvelope("error_max_turns"),
+    failedReviewerEnvelope(reviewerExhaustedSubtype, 529),
+  ]) {
+    stdout = error;
+    const failed = await run();
+    assert.equal(failed.outcome, "failed");
+    assert.equal(failed.response, undefined);
+    assert.equal(failed.workSession, undefined);
+  }
 });
+
+for (const scenario of [
+  "unacknowledged delivery",
+  "transcript screen failure",
+] as const)
+  test(`Claude Task Reviewer exhaustion stays failed after ${scenario}`, async (t) => {
+    const secret = secretRunFixture(t);
+    const stdout = failedReviewerEnvelope();
+    const frame = Buffer.from(
+      reviewerSessionHeader + '{"text":"fixture transcript"}\n',
+    );
+    const screenFailure = scenario === "transcript screen failure";
+    let screened = false;
+    const { host, db } = observedFixture(
+      t,
+      {
+        async exec() {
+          if (screenFailure) await secret.deliver();
+          return {
+            status: "exited",
+            exitCode: 1,
+            stdout,
+            stderr: Buffer.alloc(0),
+            workSession: frame,
+          };
+        },
+      },
+      undefined,
+      {
+        claude: {
+          ...secret.policy,
+          async scan(...parts) {
+            if (
+              parts.some((part) =>
+                Buffer.from(part).includes("fixture transcript"),
+              )
+            ) {
+              screened = true;
+              if (screenFailure) throw new Error("fixture scan unavailable");
+            }
+          },
+        },
+      },
+    );
+    const run = await host.runReviewer(
+      {
+        sandbox: secret.plan.sandbox,
+        command: {
+          ...secret.plan.command,
+          workSession: {
+            capture: "fixture capture",
+            captureOnNonzeroExit: () => true,
+          },
+        },
+      },
+      undefined,
+      undefined,
+      {
+        taskExecution: true,
+        reviewerAnswerSession: true,
+        secretFile: secret.channel,
+        secretTest: "passed",
+      },
+    );
+    assert.equal(db.readExecution(run.id).processResults[0]?.exitCode, 1);
+    assert.equal(screened, true);
+    assert.equal(run.outcome, "failed");
+    assert.equal(run.response, undefined);
+    assert.equal(run.workSession, undefined);
+    if (screenFailure) {
+      assert.equal(run.code, "credential-leak");
+      assert.ok(frame.every((byte) => byte === 0));
+    }
+    assert.doesNotMatch(
+      JSON.stringify(db.read(run.id)),
+      /fixture transcript|fixture scan unavailable/,
+    );
+  });
 
 test("WorkSession frames cross the fake sandbox boundary for an audited Worker or authorized Task Reviewer", async (t) => {
   const frame = Buffer.from(

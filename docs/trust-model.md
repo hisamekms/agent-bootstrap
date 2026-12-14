@@ -318,10 +318,18 @@ correction for the same candidate by restoring the original conversation in
 another Reviewer VM with read-only candidate access. The host validates and
 screens the transcript using the existing WorkSession checks and holds it in
 memory for the correction. Claude Code's `error_max_structured_output_retries`
-is an invalid answer eligible for correction. Other `is_error` results end
-the review without launching a correction VM. A correction to `pass` is
+is an invalid answer eligible for correction when there is no integer
+`api_error_status`. A missing field or `null` indicates no API status.
+This is the only subtype eligible for transcript capture after a
+nonzero exit. With an API error status or another `is_error` result, the
+review ends without launching a correction VM. When structured output retries
+are exhausted, the first verdict is unreadable and a corrected `pass` is
+accepted as `accepted-unknown-verdict`, whose count is monitored in
+Workplace's Improvements view for the last seven days. A correction to `pass` is
 rejected if the first answer says `revise`, gives an unrecognized verdict
 or expresses `revise` in an unexpected shape, or weakens a criterion finding.
+In parsed JSON, nested and case-variant `review` and `verdict` keys with a
+value other than `pass` also block a correction to `pass`.
 An unrecognized criterion outcome is treated as `unmet`. A malformed
 criteria field or entry without an identifiable finding also blocks a
 correction to `pass`. For clipped JSON the host can

@@ -1845,9 +1845,16 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           "previous",
           "candidates",
           "acceptedUnknownVerdictCount",
+          "acceptedUnknownVerdictTaskRefs",
         ]) &&
         (value.acceptedUnknownVerdictCount === undefined ||
           count(value.acceptedUnknownVerdictCount)) &&
+        (value.acceptedUnknownVerdictTaskRefs === undefined ||
+          (typeof value.acceptedUnknownVerdictCount === "number" &&
+            Array.isArray(value.acceptedUnknownVerdictTaskRefs) &&
+            value.acceptedUnknownVerdictTaskRefs.length <=
+              value.acceptedUnknownVerdictCount &&
+            value.acceptedUnknownVerdictTaskRefs.every(taskRef))) &&
         Array.isArray(value.previous) &&
         value.previous.every((entry) => validDecisionStreak(entry, false)) &&
         Array.isArray(value.candidates) &&

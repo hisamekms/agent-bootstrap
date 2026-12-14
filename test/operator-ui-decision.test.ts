@@ -2371,6 +2371,7 @@ function hostDocument(t: TestContext) {
     "improvement-overview",
     "review-corrections",
     "accepted-unknown-verdict-count",
+    "accepted-unknown-verdict-tasks",
     "empty-improvements",
     "problem-list-open",
     "repair-records",
@@ -13195,30 +13196,58 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   ]);
 });
 
-test("the improvements screen shows the count of corrections accepted with no readable verdict", async (t) => {
+test("Improvements links to Tasks with recent corrections accepted with no readable verdict", async (t) => {
   const { elements } = hostDocument(t);
+  let recent = true;
+  const opened: string[] = [];
+  const tasksFixture = createPreviewMethods(
+    () => {},
+    () => {},
+  );
   const channel = goalChannel([]);
   const request = channel.request.bind(channel);
   channel.request = async <M extends keyof Methods>(
     method: M,
     params: Methods[M]["params"],
-  ) =>
-    method === "decision.humanHistory"
-      ? ({
-          previous: [],
-          candidates: [],
+  ) => {
+    if (method === "decision.humanHistory")
+      return {
+        previous: [],
+        candidates: [],
+        ...(recent && {
           acceptedUnknownVerdictCount: 2,
-        } as Methods[M]["result"])
-      : request(method, params);
+          acceptedUnknownVerdictTaskRefs: ["G1-2"],
+        }),
+      } as Methods[M]["result"];
+    if (method === "task.get") {
+      const { id } = params as Methods["task.get"]["params"];
+      opened.push(id);
+      return tasksFixture["task.get"]({ id }) as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
   createHostPanel(channel).connect();
   elements.get("tab-improvements")!.click();
   await settle();
   assert.equal(elements.get("review-corrections")!.hidden, false);
   assert.match(
     elements.get("accepted-unknown-verdict-count")!.visibleText,
-    /答え直しの合格を受理 2 件/,
+    /直近7日間.*答え直しの合格を受理 2 件/,
   );
   assert.equal(elements.get("empty-improvements")!.hidden, true);
+  const tasks = elements.get("accepted-unknown-verdict-tasks")!;
+  const link = tasks.children[0]!.children[0]!;
+  assert.equal(link.textContent, "G1-2");
+  assert.equal(link.getAttribute("href"), "/tasks/G1-2");
+  link.click();
+  await settle();
+  assert.deepEqual(opened, ["G1-2"]);
+  recent = false;
+  elements.get("tab-improvements")!.click();
+  await settle();
+  assert.equal(elements.get("review-corrections")!.hidden, true);
+  assert.equal(tasks.children.length, 0);
+  assert.equal(elements.get("empty-improvements")!.hidden, false);
 });
 
 test("Workplace reviews auto-merge samples only in Improvements", async (t) => {

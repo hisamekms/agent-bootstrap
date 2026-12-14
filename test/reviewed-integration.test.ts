@@ -1149,6 +1149,26 @@ for (const scenario of [
     reason: "unrecognized-verdict",
     verdict: undefined,
   })),
+  ...[
+    { verdict: "reject" },
+    { Review: "Revise." },
+    { review: "pass", VERDICT: null },
+    { result: { review: "revise" } },
+    { result: [{ details: { Verdict: false } }] },
+  ].map((answer) => ({
+    name: JSON.stringify(answer),
+    input: JSON.stringify({ ...answer, notes: privateAnswer }),
+    invalid: "extra-keys",
+    final: "rejected",
+    reason: "unrecognized-verdict",
+    verdict: "review" in answer ? "pass" : undefined,
+  })),
+  {
+    name: "pass under an alternate verdict key",
+    input: JSON.stringify({ verdict: "pass", notes: privateAnswer }),
+    invalid: "extra-keys",
+    final: "accepted-unknown-verdict",
+  },
   ...[null, false, {}, [null], [7], [privateAnswer], [[]]].map(
     (criteria, index) => ({
       name: `malformed criteria shape ${index}`,

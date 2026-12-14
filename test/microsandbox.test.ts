@@ -1185,6 +1185,7 @@ test("WorkSession uses exec pipes and capture failure leaves the Worker result i
 });
 
 test("nonzero exec captures a WorkSession only when the host opts in", async (t) => {
+  // Use the OS temporary directory so this fixture does not need repo-local state.
   const f = await fixture(t, await realpath(tmpdir()));
   for (const capture of [false, true]) {
     const handle = await f.runtime.create({});
