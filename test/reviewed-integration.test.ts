@@ -1279,6 +1279,8 @@ for (const scenario of [
       },
     );
     await flow.prepareCandidate();
+    // Journal writes must not consume the retry budget in these verdict tests.
+    t.mock.method(performance, "now", () => 1_000);
     assert.equal(
       (await flow.reviewCandidate()).review,
       final === "rejected" ? "concern" : "pass",
