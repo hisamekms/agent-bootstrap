@@ -1030,7 +1030,7 @@ for (const scenario of [
           async resume(_run, prompt) {
             assert.match(
               prompt,
-              /Keep the original review verdict and every unmet criterion outcome unchanged/,
+              /Keep the original review verdict and every unmet or unclear criterion outcome unchanged/,
             );
             assert.match(prompt, /Shorten notes and evidence/);
             return { ...command, workSession: { ...workSession, restore } };
@@ -1103,6 +1103,129 @@ for (const scenario of [
         ...(reason && { reason }),
       },
     ]);
+  });
+}
+
+for (const { name, input, invalid, final, reason, verdict } of [
+  {
+    name: "unrecognized verdict",
+    input: JSON.stringify({ review: "Revise", notes: privateAnswer }),
+    invalid: "bad-review",
+    final: "rejected",
+    reason: "unrecognized-verdict",
+  },
+  {
+    name: "unrecognized outcome",
+    input: JSON.stringify({
+      review: "pass",
+      criteria: [
+        { ...unmetCriterion, outcome: "not met", evidence: privateAnswer },
+      ],
+    }),
+    invalid: "bad-criteria",
+    final: "rejected",
+    reason: "unmet-removed",
+    verdict: "pass",
+  },
+  {
+    name: "unclear outcome",
+    input: JSON.stringify({
+      review: "pass",
+      notes: privateAnswer.padEnd(NOTE_LIMIT_BYTES + 1),
+      criteria: [{ ...unmetCriterion, outcome: "unclear" }],
+    }),
+    invalid: "notes-too-long",
+    final: "rejected",
+    reason: "unmet-removed",
+    verdict: "pass",
+  },
+  {
+    name: "clipped revise first field",
+    input:
+      `{ "review" : "revise", "notes": "${privateAnswer.padEnd(REVIEW_ANSWER_LIMIT_BYTES)}`.slice(
+        0,
+        REVIEW_ANSWER_LIMIT_BYTES + 1,
+      ),
+    invalid: "answer-too-long",
+    final: "rejected",
+    reason: "verdict-changed",
+    verdict: "revise",
+  },
+  {
+    name: "unreadable answer containing review text inside a string",
+    input: `{"notes": "${privateAnswer} \\"review\\":\\"revise\\"`,
+    invalid: "not-json",
+    final: "accepted-unknown-verdict",
+  },
+] as const) {
+  test(`Task Reviewer correction to pass handles ${name}`, async (t) => {
+    const { plan, git, host, journal } = await fixture(t);
+    const response = Buffer.from(input);
+    const corrected = Buffer.from(
+      JSON.stringify({
+        review: "pass",
+        criteria: [{ ...unmetCriterion, outcome: "met", evidence: "" }],
+      }),
+    );
+    const audited: unknown[] = [];
+    const flow = new ReviewedIntegration(
+      git,
+      {
+        runWorker: host.runWorker.bind(host),
+        runVerification: host.runVerification.bind(host),
+        async runReviewer(_plan, id, context) {
+          return context?.retryOfExecutionId
+            ? { id: id!, outcome: "ok", response: corrected }
+            : {
+                id: id!,
+                outcome: "ok",
+                response,
+                workSession: Buffer.from("fixture transcript"),
+              };
+        },
+      },
+      journal,
+      {
+        ...plan,
+        reviewerGoalContext: async () => ({
+          files: [],
+          assignedCriterionIds: ["criterion-1"],
+        }),
+        reviewerSession: {
+          start: () => plan.reviewer,
+          async resume() {
+            return {
+              ...plan.reviewer,
+              workSession: { capture: "", restore: Buffer.from("fixture") },
+            };
+          },
+        },
+        recordReviewAnswer: ({ evidence }) => audited.push(evidence),
+      },
+    );
+    await flow.prepareCandidate();
+    assert.equal(
+      (await flow.reviewCandidate()).review,
+      final === "rejected" ? "concern" : "pass",
+    );
+    const entries = (await journal.read()).flatMap((event) =>
+      event.kind === "review.answer" ? [event.evidence] : [],
+    );
+    assert.deepEqual(entries, audited);
+    const retryRun = (entries[1] as { retryRun?: string })?.retryRun;
+    assert.ok(retryRun);
+    assert.deepEqual(entries, [
+      {
+        attempt: 1,
+        result: "invalid",
+        reason: invalid,
+        answerBytes: response.byteLength,
+        ...(verdict && { verdict }),
+      },
+      { attempt: 2, result: "requested", retryRun },
+      { attempt: 2, result: final, retryRun, ...(reason && { reason }) },
+    ]);
+    assert.doesNotMatch(JSON.stringify(entries), /fixture-private-answer/);
   });
 }
 

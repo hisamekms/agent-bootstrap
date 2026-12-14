@@ -1,10 +1,12 @@
 import {
   assessReviewCriteria,
   criterionRevisionNotes,
+  incompleteReviewAnswerFacts,
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ASSESSMENT_LIMIT_BYTES,
   reviewAnswerFacts,
+  reviewCorrectionRejections,
   validReviewCriteria,
   type AssessedCriterion,
   type ReviewAnswerEvidence,
@@ -555,7 +557,9 @@ type Plan = {
   readonly rejectedReviewerOutput?: (
     response: Uint8Array,
     answerLimit: number,
-  ) => ReviewAnswerInvalid & { facts?: ReturnType<typeof reviewAnswerFacts> };
+  ) =>
+    | (ReviewAnswerInvalid & { facts?: ReturnType<typeof reviewAnswerFacts> })
+    | { executionFailed: true };
   /** Maps the Reviewer's raw stdout to the review JSON, for harnesses that
    * wrap their answer (for example a CLI result object). Verification output
    * is never transformed. */
@@ -846,6 +850,7 @@ type ReviewAnswerInvalid = {
 
 type ParsedReview = {
   review: Review;
+  executionFailed?: true;
   notes?: string;
   criteria?: AssessedCriterion[];
   criterionEvidence?: string[];
@@ -858,12 +863,13 @@ function reviewResult(
   assignedCriterionIds: readonly string[] | undefined,
 ): ParsedReview {
   let result: unknown;
+  let facts: ReturnType<typeof reviewAnswerFacts> | undefined;
   const invalid = (reason: ReviewAnswerRejection): ParsedReview => ({
     review: "concern",
     notes:
       reason === "missing-answer" ? MISSING_ANSWER_NOTE : INVALID_ANSWER_NOTE,
     invalid: { reason, answerBytes: bytes?.byteLength ?? 0 },
-    facts: reviewAnswerFacts(result),
+    facts: facts ?? reviewAnswerFacts(result),
   });
   if (!bytes?.length) return invalid("missing-answer");
   const oversized = bytes.length > REVIEW_ANSWER_LIMIT_BYTES;
@@ -873,11 +879,14 @@ function reviewResult(
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
+    if (oversized)
+      facts = incompleteReviewAnswerFacts(new TextDecoder().decode(bytes));
     return invalid(oversized ? "answer-too-long" : "not-utf8");
   }
   try {
     result = JSON.parse(text);
   } catch {
+    facts = incompleteReviewAnswerFacts(text);
     return invalid(oversized ? "answer-too-long" : "not-json");
   }
   if (oversized) return invalid("answer-too-long");
@@ -907,14 +916,16 @@ function reviewResult(
     return invalid("answer-too-long");
   const answer = {
     review,
-    facts: reviewAnswerFacts(result),
     ...(nonblankNotes !== undefined && { notes: nonblankNotes }),
   } as const;
-  if (!assignedCriterionIds || criteria === undefined) return answer;
+  if (!assignedCriterionIds || criteria === undefined)
+    return { ...answer, facts: reviewAnswerFacts(result) };
   if (!validReviewCriteria(criteria)) return invalid("bad-criteria");
+  const assessed = assessReviewCriteria(criteria, assignedCriterionIds);
   return {
     ...answer,
-    criteria: assessReviewCriteria(criteria, assignedCriterionIds),
+    facts: reviewAnswerFacts({ review, criteria: assessed }),
+    criteria: assessed,
     criterionEvidence: criteria.map(({ evidence }) => evidence),
   };
 }
@@ -1512,6 +1523,8 @@ export class ReviewedIntegration {
               : LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
           )
         : undefined;
+    if (rejected && "executionFailed" in rejected)
+      return { review: "concern", executionFailed: true };
     return rejected
       ? {
           review: "concern",
@@ -1554,7 +1567,6 @@ export class ReviewedIntegration {
           : { review: "concern" as const };
       if (!answer.invalid) return answer;
       const verdict = answer.facts?.verdict;
-      const unmetIds = answer.facts?.unmetIds ?? [];
       await record({
         attempt: 1,
         result: "invalid",
@@ -1565,7 +1577,7 @@ export class ReviewedIntegration {
         `The host rejected your review answer (${answer.invalid.reason}, ${answer.invalid.answerBytes} bytes). ` +
         'Return one JSON object with no code fences or other text. Use only the keys review, notes, and criteria from the original review schema. Use "pass" or "revise" for review and a string without NUL characters for notes. ' +
         `Keep the answer within ${answerLimit} UTF-8 bytes and notes within ${NOTE_LIMIT_BYTES} UTF-8 bytes. ` +
-        "Keep the original review verdict and every unmet criterion outcome unchanged. Shorten notes and evidence to fit their limits, keeping essential findings." +
+        "Keep the original review verdict and every unmet or unclear criterion outcome unchanged. Shorten notes and evidence to fit their limits, keeping essential findings." +
         (assigned
           ? " Use at most 32 criteria with an exact id, an outcome of met, unmet or unclear, and at most 300 UTF-8 bytes of evidence per entry."
           : "");
@@ -1626,6 +1638,10 @@ export class ReviewedIntegration {
           return answer;
         }
         const corrected = this.#parseReviewAnswer(retried.response, assigned);
+        if (corrected.executionFailed) {
+          await record({ attempt: 2, result: "failed", retryRun });
+          return corrected;
+        }
         if (corrected.invalid) {
           const verdict = corrected.facts?.verdict;
           await record({
@@ -1637,15 +1653,23 @@ export class ReviewedIntegration {
           return corrected;
         }
         if (corrected.review === "pass") {
-          const reason =
-            verdict === "revise"
-              ? "verdict-changed"
-              : unmetIds.some(
-                    (id) =>
-                      id === null || !corrected.facts?.unmetIds.includes(id),
-                  )
-                ? "unmet-removed"
-                : undefined;
+          let reason: (typeof reviewCorrectionRejections)[number] | undefined;
+          if (verdict === "revise") reason = "verdict-changed";
+          else if (answer.facts?.unrecognizedVerdict)
+            reason = "unrecognized-verdict";
+          else if (
+            answer.facts?.findings.some(
+              ({ id, outcome }) =>
+                id === null ||
+                !corrected.facts?.findings.some(
+                  (finding) =>
+                    finding.id === id &&
+                    (finding.outcome === "unmet" ||
+                      (outcome === "unclear" && finding.outcome === "unclear")),
+                ),
+            )
+          )
+            reason = "unmet-removed";
           if (reason) {
             await record({ attempt: 2, result: "rejected", reason, retryRun });
             return {
@@ -1654,7 +1678,14 @@ export class ReviewedIntegration {
             };
           }
         }
-        await record({ attempt: 2, result: "accepted", retryRun });
+        await record({
+          attempt: 2,
+          result:
+            corrected.review === "pass" && verdict === undefined
+              ? "accepted-unknown-verdict"
+              : "accepted",
+          retryRun,
+        });
         return corrected;
       } finally {
         restore?.fill(0);

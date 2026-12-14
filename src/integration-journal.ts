@@ -416,6 +416,7 @@ function validReviewAnswerEvidence(value: unknown): boolean {
     keys === 3 &&
     (result === "requested" ||
       result === "accepted" ||
+      result === "accepted-unknown-verdict" ||
       result === "failed" ||
       result === "unavailable")
   );
