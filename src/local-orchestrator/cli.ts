@@ -1831,7 +1831,10 @@ export async function runCli(
       return refuse(io, error.code);
     if (
       error instanceof OrchestratorStoreError &&
-      error.code === workflowV1Removed
+      (error.code === workflowV1Removed ||
+        (error.code === "not-found" &&
+          (command.kind === "policy-goal" ||
+            command.kind === "policy-scope-growth")))
     )
       return refuse(io, error.code);
     if (error instanceof ConfigError)

@@ -2797,20 +2797,30 @@ export class OrchestratorStore {
     }
   }
 
+  #existingGoalWorkflow(id: string): Workflow | undefined {
+    return this.workflowRead((db) => {
+      const goal = this.#goal(id);
+      if (goal) return goalWorkflow(db, goal.id);
+    });
+  }
+
   isLegacyGoal(id: string): boolean {
-    return this.#v2Runtime && this.goalWorkflow(id) !== "v2";
+    return this.#v2Runtime && this.#existingGoalWorkflow(id) === "v1";
   }
 
   assertCurrentGoal(id: string): void {
-    if (this.isLegacyGoal(id))
-      throw new OrchestratorStoreError(workflowV1Removed);
+    if (!this.#v2Runtime) return;
+    const workflow = this.#existingGoalWorkflow(id);
+    if (workflow === undefined) throw new OrchestratorStoreError("not-found");
+    if (workflow === "v1") throw new OrchestratorStoreError(workflowV1Removed);
   }
 
   isCurrentProposal(proposal: ReturnType<typeof proposalRecord>): boolean {
     if (!this.#v2Runtime) return true;
     return (
       proposal.kind === "goal" ||
-      (proposal.kind === "task" && !this.isLegacyGoal(proposal.content.goalId))
+      (proposal.kind === "task" &&
+        this.#existingGoalWorkflow(proposal.content.goalId) === "v2")
     );
   }
 

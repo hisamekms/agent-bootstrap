@@ -147,6 +147,24 @@ test("discard-goal refuses an old Goal before prompting and keeps history", asyn
   assert.deepEqual(store.listEvents({ limit: 50 }), before);
 });
 
+test("Goal policy commands return not-found for an unknown Goal before prompting", async () => {
+  using state = orchestratorFixture("lo-cli-missing-goal-");
+  const before = state.store.listEvents({ limit: 20 });
+  for (const args of [
+    ["policy", "goal", "missing-goal", "integration", "agent"],
+    ["policy", "scope-growth", "off", "--goal", "g999"],
+  ]) {
+    const result = await cli(state, args, { isTTY: true });
+    assert.deepEqual(result, {
+      code: 1,
+      stdout: "",
+      stderr: "not-found\n",
+      questions: [],
+    });
+  }
+  assert.deepEqual(state.store.listEvents({ limit: 20 }), before);
+});
+
 test("status reports counts and pending gates, and show and proposals include content and origin", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const { store } = state;

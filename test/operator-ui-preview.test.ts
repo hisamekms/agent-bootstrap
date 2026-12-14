@@ -4,6 +4,10 @@ import { test } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import { startWorkplacePreview } from "../spike/operator-ui/preview.ts";
 import { operatorBridgeMethods } from "../src/local-orchestrator/dev-bridge.ts";
+import {
+  legacyOperatorMethods,
+  workflowV1Removed,
+} from "../src/local-orchestrator/workflow-runtime.ts";
 import type { PanelAnswer } from "../src/local-orchestrator/proposal-answer.ts";
 import {
   isProposal,
@@ -30,9 +34,16 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   ];
   for (const method of deviceMethods)
     assert.equal(operatorBridgeMethods.has(method), false);
+  // Historical fixtures still exercise the old controls in memory.
+  for (const method of legacyOperatorMethods)
+    assert.equal(operatorBridgeMethods.has(method), false);
   assert.deepEqual(
     new Set(Object.keys(methods)),
-    new Set([...operatorBridgeMethods, ...deviceMethods]),
+    new Set([
+      ...operatorBridgeMethods,
+      ...legacyOperatorMethods,
+      ...deviceMethods,
+    ]),
   );
   assert.throws(() => methods["device.list"]({}), /unknown-method/);
 
@@ -620,6 +631,14 @@ test(
           client.send(JSON.stringify({ id, method, params }));
           return response;
         };
+        for (const method of [
+          "task.retry",
+          "goal.publish",
+          "concierge.stopActions",
+        ])
+          assert.deepEqual((await request(socket, 8, method)).error, {
+            code: workflowV1Removed,
+          });
         assert.ok((await request(socket, 2, "concierge.attach")).result);
         const other = new Client(`ws://${url.host}/ws`, {
           headers: { origin: url.origin },

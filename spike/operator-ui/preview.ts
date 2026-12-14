@@ -1,6 +1,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { operatorBridgeMethods } from "../../src/local-orchestrator/dev-bridge.ts";
 import {
+  legacyOperatorMethods,
+  workflowV1Removed,
+} from "../../src/local-orchestrator/workflow-runtime.ts";
+import {
   ContractError,
   fields,
   identifier,
@@ -208,6 +212,10 @@ export async function startWorkplacePreview(port = 0) {
           params = request.params;
         } catch {
           send(ws, { id: null, error: { code: "invalid-request" } });
+          return;
+        }
+        if (legacyOperatorMethods.has(method)) {
+          send(ws, { id, error: { code: workflowV1Removed } });
           return;
         }
         if (

@@ -69,6 +69,38 @@ function addEvent(
   ).run(randomUUID(), new Date().toISOString(), kind, goalId, data);
 }
 
+test("v2 operator actions return not-found for an unknown Goal", async () => {
+  using state = orchestratorFixture("lo-cutover-missing-goal-");
+  const { store, root } = state;
+  store.enableV2Runtime();
+  const before = store.listEvents({ limit: 20 });
+  const missing = { error: { code: "not-found" } };
+  for (const id of [randomUUID(), "g999"]) {
+    assert.equal(store.isLegacyGoal(id), false);
+    assert.deepEqual(
+      await operatorAction(store, root, "goal.discard", { id, confirm: id }),
+      missing,
+    );
+    assert.deepEqual(
+      await dispatchPolicy(store, "goal.setPolicy", {
+        goalId: id,
+        gate: "integration",
+        value: "human",
+      }),
+      missing,
+    );
+    assert.deepEqual(
+      await goalPublishAction(store, undefined, "goal.setAutoMerge", {
+        id,
+        method: "off",
+        confirm: "0".repeat(64),
+      }),
+      missing,
+    );
+  }
+  assert.deepEqual(store.listEvents({ limit: 20 }), before);
+});
+
 test("v2 cutover exposes stopped Goals as history and refuses old client mutations", async () => {
   using state = orchestratorFixture("lo-cutover-history-");
   const { store, root } = state;
