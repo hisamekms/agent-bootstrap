@@ -11,6 +11,7 @@ import {
   REVIEW_ASSESSMENT_LIMIT_BYTES,
 } from "../src/local-orchestrator/review-criteria.ts";
 import { rawReviewerAnswer } from "../src/local-orchestrator/reviewer-answer.ts";
+import { dispatchPolicy } from "../src/local-orchestrator/operator-api.ts";
 import { taskFieldsFile } from "../src/local-orchestrator/task-fields.ts";
 import {
   MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
@@ -3259,6 +3260,9 @@ for (const scenario of [
   "audit-failed",
   "max-turns",
   "api-error",
+  "unknown-error",
+  "structured-output-exhausted",
+  "correction-error",
 ] as const)
   test(
     {
@@ -3271,6 +3275,12 @@ for (const scenario of [
         "Task Reviewer does not capture or resume after a maximum turns error",
       "api-error":
         "Task Reviewer does not capture or resume after an API error",
+      "unknown-error":
+        "Task Reviewer does not resume after an unknown CLI error",
+      "structured-output-exhausted":
+        "Task Reviewer corrects structured output exhaustion",
+      "correction-error":
+        "Task Reviewer keeps the original findings when the correction CLI fails",
     }[scenario],
     gitTestOptions,
     reviewerCorrectionTest(scenario),
@@ -3282,7 +3292,10 @@ function reviewerCorrectionTest(
     | "mounted"
     | "audit-failed"
     | "max-turns"
-    | "api-error",
+    | "api-error"
+    | "unknown-error"
+    | "structured-output-exhausted"
+    | "correction-error",
 ) {
   return async () => {
     const mounted = scenario === "mounted";
@@ -3331,12 +3344,16 @@ function reviewerCorrectionTest(
     const proseAnswer = "fixture-private-review-body";
     const reviewerIds: string[] = [];
     const sessions: string[] = [];
+    const exhausted = scenario === "structured-output-exhausted";
+    const correctionError = scenario === "correction-error";
     const executionError =
       scenario === "max-turns"
         ? { subtype: "error_max_turns", errors: [proseAnswer] }
         : scenario === "api-error"
           ? { subtype: "error_during_execution", result: proseAnswer }
-          : undefined;
+          : scenario === "unknown-error"
+            ? { subtype: "error_unknown_fixture", errors: [proseAnswer] }
+            : undefined;
     const cliResult = (result: string, structured_output?: unknown) =>
       JSON.stringify({
         result,
@@ -3385,6 +3402,10 @@ function reviewerCorrectionTest(
               }),
             );
             assert.equal(command.workSession?.captureWhen?.(response), false);
+            assert.equal(
+              command.workSession?.captureOnNonzeroExit?.(response),
+              false,
+            );
             return { id: id!, outcome: "ok", response };
           }
           const answer = answers[reviewerIds.length];
@@ -3420,9 +3441,11 @@ function reviewerCorrectionTest(
             const prompt = command.argv[4]!;
             assert.match(
               prompt,
-              index === 1
-                ? new RegExp(`answer-too-long, ${answerBytes} bytes`)
-                : /extra-keys/,
+              exhausted || correctionError
+                ? /not-json/
+                : index === 1
+                  ? new RegExp(`answer-too-long, ${answerBytes} bytes`)
+                  : /extra-keys/,
             );
             assert.match(prompt, /4096 UTF-8 bytes.*2048 UTF-8 bytes/);
             assert.doesNotMatch(
@@ -3436,14 +3459,40 @@ function reviewerCorrectionTest(
             );
             sessions.push(sessionId);
           }
+          const response = Buffer.from(
+            exhausted && index === 0
+              ? JSON.stringify({
+                  type: "result",
+                  is_error: true,
+                  subtype: "error_max_structured_output_retries",
+                  errors: [proseAnswer],
+                })
+              : exhausted
+                ? cliResult("", { review: "pass" })
+                : correctionError
+                  ? index === 0
+                    ? cliResult(proseAnswer)
+                    : JSON.stringify({
+                        type: "result",
+                        is_error: true,
+                        subtype: "error_max_structured_output_retries",
+                        result: "fixture-correction-error",
+                      })
+                  : typeof answer === "string"
+                    ? cliResult(answer)
+                    : cliResult(proseAnswer, answer),
+          );
+          if (exhausted && index === 0) {
+            assert.equal(command.workSession?.captureWhen?.(response), true);
+            assert.equal(
+              command.workSession?.captureOnNonzeroExit?.(response),
+              true,
+            );
+          }
           return {
             id: id!,
             outcome: "ok",
-            response: Buffer.from(
-              typeof answer === "string"
-                ? cliResult(answer)
-                : cliResult(proseAnswer, answer),
-            ),
+            response,
             ...(!mounted &&
               (index === 0 || index === 2) && {
                 workSession: Buffer.concat([
@@ -3507,6 +3556,56 @@ function reviewerCorrectionTest(
         }),
         /fixture-private-review-body|rawAnswer/,
       );
+      return;
+    }
+    if (exhausted || correctionError) {
+      assert.equal(reviewerIds.length, 2);
+      const journal = await taskJournal(directory, taskId, 0).read();
+      assert.deepEqual(
+        journal.flatMap((event) =>
+          event.kind === "review.answer" ? [event.evidence] : [],
+        ),
+        [
+          {
+            attempt: 1,
+            result: "invalid",
+            reason: "not-json",
+            answerBytes: Buffer.byteLength(proseAnswer),
+          },
+          { attempt: 2, result: "requested", retryRun: reviewerIds[1] },
+          {
+            attempt: 2,
+            result: exhausted ? "accepted-unknown-verdict" : "failed",
+            retryRun: reviewerIds[1],
+          },
+        ],
+      );
+      assert.doesNotMatch(
+        JSON.stringify(journal),
+        /fixture-private-review-body|fixture-correction-error/,
+      );
+      if (exhausted) {
+        assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+        assert.deepEqual(
+          await dispatchPolicy(store, "decision.humanHistory", {}),
+          {
+            result: {
+              previous: [],
+              candidates: [],
+              acceptedUnknownVerdictCount: 1,
+            },
+          },
+        );
+      } else {
+        assert.partialDeepStrictEqual(store.getExecution(reviewerIds[0]!), {
+          status: "failed",
+          result: {
+            review: "concern",
+            notes: "Reviewer returned no answer.",
+            rawAnswer: proseAnswer,
+          },
+        });
+      }
       return;
     }
     assert.deepEqual(failure(store, taskId), {

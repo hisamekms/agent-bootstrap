@@ -557,8 +557,12 @@ type Plan = {
   readonly rejectedReviewerOutput?: (
     response: Uint8Array,
     answerLimit: number,
+    allowErrorCorrection: boolean,
   ) =>
-    | (ReviewAnswerInvalid & { facts?: ReturnType<typeof reviewAnswerFacts> })
+    | (ReviewAnswerInvalid & {
+        facts?: ReturnType<typeof reviewAnswerFacts>;
+        recoverableError?: true;
+      })
     | { executionFailed: true };
   /** Maps the Reviewer's raw stdout to the review JSON, for harnesses that
    * wrap their answer (for example a CLI result object). Verification output
@@ -851,6 +855,7 @@ type ReviewAnswerInvalid = {
 type ParsedReview = {
   review: Review;
   executionFailed?: true;
+  recoverableError?: true;
   notes?: string;
   criteria?: AssessedCriterion[];
   criterionEvidence?: string[];
@@ -1451,6 +1456,9 @@ export class ReviewedIntegration {
               ...started.workSession,
               captureWhen: (stdout: Uint8Array) =>
                 this.#parseReviewAnswer(stdout, assigned).invalid !== undefined,
+              captureOnNonzeroExit: (stdout: Uint8Array) =>
+                this.#parseReviewAnswer(stdout, assigned).recoverableError ===
+                true,
             },
           }
         : started;
@@ -1510,6 +1518,7 @@ export class ReviewedIntegration {
   #parseReviewAnswer(
     response: Uint8Array | undefined,
     assigned: readonly string[] | undefined,
+    allowErrorCorrection = true,
   ): ParsedReview {
     const bytes = this.#plan.reviewerOutput
       ? this.#plan.reviewerOutput(response)
@@ -1521,6 +1530,7 @@ export class ReviewedIntegration {
             assigned
               ? REVIEW_ANSWER_LIMIT_BYTES
               : LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
+            allowErrorCorrection,
           )
         : undefined;
     if (rejected && "executionFailed" in rejected)
@@ -1534,6 +1544,7 @@ export class ReviewedIntegration {
             answerBytes: rejected.answerBytes,
           },
           ...(rejected.facts && { facts: rejected.facts }),
+          ...(rejected.recoverableError && { recoverableError: true }),
         }
       : reviewResult(bytes, assigned);
   }
@@ -1608,7 +1619,11 @@ export class ReviewedIntegration {
               command: {
                 ...retry,
                 timeoutMs,
-                workSession: { ...workSession, captureWhen: () => false },
+                workSession: {
+                  capture: workSession.capture,
+                  restore,
+                  captureWhen: () => false,
+                },
               },
             },
             retryRun,
@@ -1637,10 +1652,14 @@ export class ReviewedIntegration {
             throw new ClaudeRunError("credential-leak");
           return answer;
         }
-        const corrected = this.#parseReviewAnswer(retried.response, assigned);
+        const corrected = this.#parseReviewAnswer(
+          retried.response,
+          assigned,
+          false,
+        );
         if (corrected.executionFailed) {
           await record({ attempt: 2, result: "failed", retryRun });
-          return corrected;
+          return answer;
         }
         if (corrected.invalid) {
           const verdict = corrected.facts?.verdict;

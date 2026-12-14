@@ -337,8 +337,10 @@ export interface SandboxCommand {
   readonly workSession?: {
     readonly restore?: Uint8Array;
     readonly capture: string;
-    /** Optional host decision based on the completed command's stdout. */
+    /** Optional host decision based on the successful command's stdout. */
     readonly captureWhen?: (stdout: Uint8Array) => boolean;
+    /** Optional host opt-in for a recognized nonzero exit. */
+    readonly captureOnNonzeroExit?: (stdout: Uint8Array) => boolean;
   };
 }
 

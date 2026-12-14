@@ -2369,6 +2369,8 @@ function hostDocument(t: TestContext) {
     "tab-improvements",
     "improvements",
     "improvement-overview",
+    "review-corrections",
+    "accepted-unknown-verdict-count",
     "empty-improvements",
     "problem-list-open",
     "repair-records",
@@ -13191,6 +13193,32 @@ test("the improvements screen lets the operator adopt or reject durable rule can
     { id: scopeId, decision: "adopt" },
     { id: choiceId, decision: "reject" },
   ]);
+});
+
+test("the improvements screen shows the count of corrections accepted with no readable verdict", async (t) => {
+  const { elements } = hostDocument(t);
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) =>
+    method === "decision.humanHistory"
+      ? ({
+          previous: [],
+          candidates: [],
+          acceptedUnknownVerdictCount: 2,
+        } as Methods[M]["result"])
+      : request(method, params);
+  createHostPanel(channel).connect();
+  elements.get("tab-improvements")!.click();
+  await settle();
+  assert.equal(elements.get("review-corrections")!.hidden, false);
+  assert.match(
+    elements.get("accepted-unknown-verdict-count")!.visibleText,
+    /答え直しの合格を受理 2 件/,
+  );
+  assert.equal(elements.get("empty-improvements")!.hidden, true);
 });
 
 test("Workplace reviews auto-merge samples only in Improvements", async (t) => {

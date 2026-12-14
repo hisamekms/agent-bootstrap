@@ -1927,11 +1927,16 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         state.timedOut = true;
         // The host may still authorize the fixed diagnostic collection.
         if (!state.verification) await this.#destroy(state);
-      } else if (result.status !== "exited" || result.exitCode !== 0) {
+      } else if (
+        result.status !== "exited" ||
+        (result.exitCode !== 0 &&
+          workSession?.captureOnNonzeroExit?.(result.stdout) !== true)
+      ) {
         await this.#destroy(state);
       } else if (
         workSession &&
-        workSession.captureWhen?.(result.stdout) !== false
+        (result.exitCode !== 0 ||
+          workSession.captureWhen?.(result.stdout) !== false)
       ) {
         // Collection failure must not change a finished command's result.
         try {

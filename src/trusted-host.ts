@@ -22,6 +22,7 @@ import {
   claudeMountArgv,
   CLAUDE_MANAGED_PATH,
   claudeWorkerMessage,
+  claudeStructuredOutputExhausted,
   parseClaudeCodeResult,
   type ClaudeActorMetrics,
   parseClaudeWorkerResult,
@@ -3849,6 +3850,13 @@ export class TrustedHost {
           exit.exitCode !== null &&
           exit.exitCode !== 0;
         let { result } = process;
+        const reviewerAnswerExhausted =
+          role === "Reviewer" &&
+          options?.taskExecution &&
+          !context?.retryOfExecutionId &&
+          sandbox.claude &&
+          result?.status === "exited" &&
+          claudeStructuredOutputExhausted(parseResult(result.stdout, true));
         if (
           role === "Verification" &&
           "plan" in input &&
@@ -3916,7 +3924,12 @@ export class TrustedHost {
           role === "Reviewer" &&
           "command" in input &&
           result?.workSession &&
-          input.command.workSession?.captureWhen?.(result.stdout) === false
+          (result.status === "exited" && result.exitCode !== 0
+            ? !reviewerAnswerExhausted ||
+              input.command.workSession?.captureOnNonzeroExit?.(
+                result.stdout,
+              ) !== true
+            : input.command.workSession?.captureWhen?.(result.stdout) === false)
         ) {
           result.workSession.fill(0);
           const { workSession: _, ...withoutSession } = result;
@@ -3927,7 +3940,7 @@ export class TrustedHost {
           "command" in input &&
           input.command.workSession &&
           result?.status === "exited" &&
-          result.exitCode === 0
+          (result.exitCode === 0 || reviewerAnswerExhausted)
         )
           try {
             const frame = result.workSession;
@@ -4145,7 +4158,12 @@ export class TrustedHost {
                 ? (parseClaudeWorkerResult(result.stderr) ??
                   parseResult(result.stdout, true))
                 : parseResult(result.stdout, true);
-            if (outcome === "failed" || parsed?.isError) {
+            if (reviewerAnswerExhausted) {
+              // Keep the actual process exit in the audit. After screening,
+              // deliver this envelope through the invalid-answer path.
+              if (!code && (!secretFile || secretFile.acknowledged))
+                outcome = "ok";
+            } else if (outcome === "failed" || parsed?.isError) {
               code = await classifyClaudeFailure(
                 result.stdout,
                 claude?.errors ?? [],
@@ -4211,6 +4229,7 @@ export class TrustedHost {
                 guestRequest(result.stdout) === "unknown") ||
                 (selectedStepCount && !stepVerdict) ||
                 (sandbox.claude &&
+                  !reviewerAnswerExhausted &&
                   (role === "Reviewer" ||
                     role === "Planner" ||
                     role === "Investigator") &&
