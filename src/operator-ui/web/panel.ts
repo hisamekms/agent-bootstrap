@@ -6713,15 +6713,15 @@ function goalOperations(root: HTMLElement, goal: GoalDetail): WorkOperation[] {
       run: true,
     },
     operation("任せ方を変える", `goal-delegation:${id}`),
-    operation(
-      "ベースを更新",
-      `goal-base:${id}`,
-      goal.baseUpdateBlocked
-        ? goalBaseBlockLabels[goal.baseUpdateBlocked.reason]
-        : "更新できるベースがありません",
-    ),
     ...(!publish.taskPullRequests
       ? [
+          operation(
+            "ベースを更新",
+            `goal-base:${id}`,
+            goal.baseUpdateBlocked
+              ? goalBaseBlockLabels[goal.baseUpdateBlocked.reason]
+              : "更新できるベースがありません",
+          ),
           goal.prState !== "open" && autoMergeBlock(goal)
             ? { label: "届け方を変える", reason: autoMergeBlock(goal) }
             : operation(
@@ -6750,11 +6750,11 @@ function goalOperations(root: HTMLElement, goal: GoalDetail): WorkOperation[] {
               ? "GitHub の設定を確認してください"
               : autoMergeBlock(goal) || prReason,
           ),
+          goal.exportBlockReason
+            ? { label: "書き出し", reason: exportReason }
+            : operation("書き出し", `export:${id}`, exportReason),
         ]
       : []),
-    goal.exportBlockReason
-      ? { label: "書き出し", reason: exportReason }
-      : operation("書き出し", `export:${id}`, exportReason),
   ];
   for (const button of controls) {
     const key = button.dataset.focusKey ?? "";
@@ -6790,7 +6790,8 @@ function goalOperations(root: HTMLElement, goal: GoalDetail): WorkOperation[] {
         run: key === "export-goal" || key === `open-pr:${id}`,
       });
   }
-  operations.push(operation("PR を閉じる", `pr-close:${id}`, prReason, true));
+  if (!publish.taskPullRequests)
+    operations.push(operation("PR を閉じる", `pr-close:${id}`, prReason, true));
   const combined = get(`pr-closeDiscard:${id}`);
   if (combined)
     operations.push({
@@ -7192,7 +7193,13 @@ function failureCard(
         "div",
         "rowline",
         chip("失敗", "danger"),
-        textElement("span", failureGuide(code).why, "grow"),
+        textElement(
+          "span",
+          task.workflowVersion === "v2"
+            ? failureGuide(code).summary
+            : failureGuide(code).why,
+          "grow",
+        ),
         ...(actorFailure
           ? [textElement("span", actorFailure.label, "meta")]
           : []),
@@ -8966,7 +8973,7 @@ function checkDefinitionEvidence(
 
 function taskDetail(
   task: TaskDetail,
-  delegation: HTMLElement,
+  delegation: HTMLElement | undefined,
   pending: PanelInboxItem | undefined,
   openDecisions: () => void,
   command: string | undefined,
@@ -9133,7 +9140,9 @@ function taskDetail(
         ownBlock && task.hostCheckJob
           ? hostCheckBlockLabels[task.hostCheckJob.status]
           : task.failure
-            ? failureGuide(task.failure.code).why
+            ? task.workflowVersion === "v2"
+              ? failureGuide(task.failure.code).summary
+              : failureGuide(task.failure.code).why
             : (task.attention ?? note),
         detailFold("対応の詳細", `task-attention:${task.id}`, [
           ...(ownClear ? [ownClear] : []),
@@ -9200,7 +9209,9 @@ function taskDetail(
       task.budgets.maxTokens,
       task.tokensIncomplete,
     ),
-    group("section", "stack", sectionTitle("統合の判断者"), delegation),
+    ...(delegation
+      ? [group("section", "stack", sectionTitle("統合の判断者"), delegation)]
+      : []),
     ...(pr ? [prLine] : []),
     ...(task.retired
       ? [
@@ -9415,16 +9426,16 @@ function taskDetail(
     main,
     taskRecord(task),
   );
-  header.append(
-    workMenu(root, "Task", task.id, taskOperations(task, root, delegation)),
-  );
+  const operations = taskOperations(task, root, delegation);
+  if (operations.length)
+    header.append(workMenu(root, "Task", task.id, operations));
   return [root];
 }
 
 function taskOperations(
   task: TaskDetail,
   root: HTMLElement,
-  delegation: HTMLElement,
+  delegation: HTMLElement | undefined,
 ): WorkOperation[] {
   const get = operationTargets(root);
   const { id } = task;
@@ -9448,34 +9459,37 @@ function taskOperations(
     const target = get(key);
     return { label, target, reason: target ? undefined : reason, run };
   };
-  const operations = [
-    operation(
-      "やり直す",
-      `retry:${id}`,
-      stopped ?? (task.status === "failed" ? "やり直し不可" : "失敗時に使用可"),
-    ),
-    operation(
-      "範囲を足して置き換える",
-      `task-supersede:${id}`,
-      stopped ?? "置き換え不可",
-    ),
-    {
-      label: "統合の判断者を変える",
-      target: delegation.querySelector("button") ?? undefined,
-    },
-    operation(
-      "置き換えを頼む",
-      `task-supersede:${id}:consult`,
-      stopped ?? "置き換え案が必要な失敗時に使用可",
-      true,
-    ),
-    operation(
-      "やり直すコマンドをコピー",
-      "copy-retry",
-      stopped ?? "コマンドがありません",
-      true,
-    ),
-  ];
+  const operations: WorkOperation[] = delegation
+    ? [
+        operation(
+          "やり直す",
+          `retry:${id}`,
+          stopped ??
+            (task.status === "failed" ? "やり直し不可" : "失敗時に使用可"),
+        ),
+        operation(
+          "範囲を足して置き換える",
+          `task-supersede:${id}`,
+          stopped ?? "置き換え不可",
+        ),
+        {
+          label: "統合の判断者を変える",
+          target: delegation.querySelector("button") ?? undefined,
+        },
+        operation(
+          "置き換えを頼む",
+          `task-supersede:${id}:consult`,
+          stopped ?? "置き換え案が必要な失敗時に使用可",
+          true,
+        ),
+        operation(
+          "やり直すコマンドをコピー",
+          "copy-retry",
+          stopped ?? "コマンドがありません",
+          true,
+        ),
+      ]
+    : [];
   for (const [label, key] of [
     ["この案で置き換える", `task-supersede:${id}:worker`],
     ["Concierge の案を開く", `task-supersede:${id}:draft`],
@@ -9485,15 +9499,16 @@ function taskOperations(
     const target = get(key);
     if (target) operations.push({ label, target });
   }
-  operations.push({
-    ...operation(
-      "取り下げる",
-      `task-withdraw:${id}`,
-      stopped ?? "取り下げ不可",
-      Boolean(task.workflow),
-    ),
-    danger: true,
-  });
+  if (delegation || get(`task-withdraw:${id}`))
+    operations.push({
+      ...operation(
+        "取り下げる",
+        `task-withdraw:${id}`,
+        stopped ?? "取り下げ不可",
+        Boolean(task.workflow),
+      ),
+      danger: true,
+    });
   return operations;
 }
 
@@ -12799,7 +12814,8 @@ function taskChangeResult(
 }
 
 type RetryProblem = Pick<Problem, "goalId" | "goalRef" | "taskId" | "title"> & {
-  canRetry: boolean;
+  workflowVersion?: "v2" | undefined;
+  canRetry?: boolean | undefined;
   expectedRetries?: number | undefined;
   retryBeyondLimit?: TaskDetail["retryBeyondLimit"];
   canWithdraw?: boolean | undefined;
@@ -13177,6 +13193,7 @@ export function problemActions(
   omitConsultation = false,
 ) {
   const { goalId, goalRef, taskId, expectedRetries } = problem;
+  const v2 = problem.workflowVersion === "v2";
   const fullProblem = "kind" in problem ? problem : undefined;
   const key = taskId ?? goalId ?? "problem";
   const draftKey = `${taskId}:${expectedRetries}`;
@@ -13188,6 +13205,7 @@ export function problemActions(
     ? group("div", "actions review-links", review.output)
     : buttons;
   const failure: RetryFailureContext | undefined =
+    !v2 &&
     failureView &&
     fullProblem &&
     "code" in fullProblem &&
@@ -13437,6 +13455,7 @@ export function problemActions(
   }
 
   if (
+    !v2 &&
     fullProblem &&
     "goalDiscardable" in fullProblem &&
     fullProblem.goalDiscardable === true &&
@@ -13507,9 +13526,9 @@ export function problemActions(
     if (review) links.append(discard);
     else buttons.prepend(discard);
   }
-  const canRetry = "canRetry" in problem && problem.canRetry;
+  const canRetry = !v2 && "canRetry" in problem && problem.canRetry;
   const offer =
-    !canRetry && "retryBeyondLimit" in problem
+    !v2 && !canRetry && "retryBeyondLimit" in problem
       ? problem.retryBeyondLimit
       : undefined;
   let retryControl: HTMLButtonElement | undefined;
@@ -13626,7 +13645,7 @@ export function problemActions(
         ),
       );
   }
-  if (taskId && taskChange)
+  if (!v2 && taskId && taskChange)
     taskChangeActions(
       channel,
       taskId,
@@ -14337,7 +14356,7 @@ export function createHostPanel(
   }
 
   function decompositionControls(goal: GoalSummary, soleAction = false) {
-    if (goal.status !== "active") return [];
+    if (goal.status !== "active" || goal.publish.taskPullRequests) return [];
     const { decomposition } = goal;
     if (decomposition?.retryable) {
       const status = textElement(
@@ -14469,7 +14488,9 @@ export function createHostPanel(
     ) =>
       problemActions(
         operator,
-        problem,
+        goal.publish.taskPullRequests
+          ? { ...problem, workflowVersion: "v2" }
+          : problem,
         goal.title,
         goalLink,
         focusConcierge,
@@ -14478,15 +14499,18 @@ export function createHostPanel(
         { accepted: refreshFailure },
         failureView("goal", openTask),
       );
-    const why = (code: string | null, next?: string | HTMLElement) =>
-      group(
+    const why = (code: string | null, next?: string | HTMLElement) => {
+      const guide = failureGuide(code);
+      const reason = goal.publish.taskPullRequests ? guide.summary : guide.why;
+      return group(
         "div",
         "stack",
-        textElement("p", failureGuide(code).why, "body-text"),
-        ...(next && next !== failureGuide(code).why
+        textElement("p", reason, "body-text"),
+        ...(next && next !== reason
           ? [typeof next === "string" ? textElement("p", next, "meta") : next]
           : []),
       );
+    };
     const reviewCard = (
       subject: Parameters<typeof goalAttentionCard>[1],
       problem: RetryFailureContext & { taskId: string },
@@ -15058,7 +15082,7 @@ export function createHostPanel(
           textElement("span", `${ref} を作りました`, "muted"),
           true,
         ),
-        ...(!decomposition && goal
+        ...(!decomposition && goal && !goal.publish.taskPullRequests
           ? [
               step(
                 "Concierge に知らせる",
@@ -16517,7 +16541,10 @@ export function createHostPanel(
               const soleAction = humanDecisions.length === 0;
               if (next?.kind === "retry-decomposition")
                 otherActions.push(...decompositionControls(detail, soleAction));
-              if (next?.kind === "decomposition-input-too-large")
+              if (
+                !detail.publish.taskPullRequests &&
+                next?.kind === "decomposition-input-too-large"
+              )
                 otherActions.push(
                   textElement(
                     "p",
@@ -16525,12 +16552,16 @@ export function createHostPanel(
                     "meta",
                   ),
                 );
-              if (next?.kind === "empty-decomposition")
+              if (
+                !detail.publish.taskPullRequests &&
+                next?.kind === "empty-decomposition"
+              )
                 otherActions.push(
                   textElement("p", emptyDecompositionMessage, "meta"),
                   planButton(detail.ref, detail.title, true, soleAction),
                 );
               if (
+                !detail.publish.taskPullRequests &&
                 detail.turn.reason.kind === "not-planned" &&
                 next?.kind !== "empty-decomposition"
               )
@@ -16702,15 +16733,18 @@ export function createHostPanel(
           const decision = pending.find(
             (item) => item.subject.taskId === detail.id,
           );
-          const command = detail.hostCheckJob
-            ? undefined
-            : retryCommand(detail.id, items);
+          const v2 =
+            detail.workflowVersion === "v2" || detail.workflow !== undefined;
+          const command =
+            v2 || detail.hostCheckJob
+              ? undefined
+              : retryCommand(detail.id, items);
           renderWork(
             [detail, decision?.id, command, goalTitle(detail.goalId), nowTask],
             () =>
               taskDetail(
                 detail,
-                taskDelegation(detail, channel, savedPolicy),
+                v2 ? undefined : taskDelegation(detail, channel, savedPolicy),
                 decision,
                 () => {
                   if (decision?.kind === "host-check")
@@ -16718,11 +16752,12 @@ export function createHostPanel(
                   else navigate({ tab: "decisions" }, decision?.id);
                 },
                 command,
-                (detail.canRetry ||
-                  detail.retryBeyondLimit ||
-                  detail.canWithdraw ||
-                  detail.canSupersede ||
-                  detail.failure) &&
+                !v2 &&
+                  (detail.canRetry ||
+                    detail.retryBeyondLimit ||
+                    detail.canWithdraw ||
+                    detail.canSupersede ||
+                    detail.failure) &&
                   !detail.hostCheckJob
                   ? problemActions(
                       channel,
