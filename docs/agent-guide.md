@@ -415,7 +415,7 @@ Provision the configured Keychain entry and authorize model API access before ru
 ## Command reference
 
 - `agent-bootstrap help [topic] [--json] | help --agent` → { topics, commands, exitCodes }
-- `agent-bootstrap doctor [--target <path>] [--claude-auth <api-key|external>] [--json]` → Array of checks with layer sources, actor harnesses, and Sign in with ChatGPT grant presence. Exit 3 also returns the array. The next action goes to stderr.
+- `agent-bootstrap doctor [--target <path>] [--claude-auth <api-key|external>] [--json] | doctor --workflow-v1 [--json]` → Array of checks with layer sources, actor harnesses, and Sign in with ChatGPT grant presence. Exit 3 also returns the array. The next action goes to stderr. With --workflow-v1, an array of registered projects with read-only history counts, local evidence to reconcile, and a read status.
 - `agent-bootstrap codex authorize | codex forget [--json]` → Grant management on the macOS host. Authorize requires a TTY and browser consent. JSON success is { status }.
 - `agent-bootstrap setup [--target <path>] [--allow-network] [--yes] [--profiles] [--json]` → { mode, artifacts, images, keychain, next } and result when applied. Output paths are relative to the bootstrap checkout.
 - `agent-bootstrap environment build --target <path> --allow-network | environment status --target <path> [--json] | environment prune --target <path> [--keep <count>] [--max-age-days <days>]` → Build reports key, cacheHit, size and any warning. Status reports key, state, hasLock and size. Prune reports removed keys.

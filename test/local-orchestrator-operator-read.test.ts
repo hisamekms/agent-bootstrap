@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,11 +9,13 @@ import {
   VERIFICATION_NOTE_LIMIT_BYTES,
 } from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import { readTaskFailure } from "../src/local-orchestrator/host-api.ts";
 import {
   conciergeInbox,
   projectInbox,
 } from "../src/local-orchestrator/inbox.ts";
 import {
+  operatorAction,
   readOperatorGoal,
   readOperatorGoalList,
   readWorkplaceNow,
@@ -34,11 +36,13 @@ import {
 import {
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
+  OrchestratorStore,
 } from "../src/local-orchestrator/store.ts";
 import { rawAnswerLimit } from "../src/local-orchestrator/reviewer-answer.ts";
 import {
   operatorGoal,
   operatorGoalList,
+  operatorActivity,
   operatorNow,
   operatorProblems,
   operatorProposal,
@@ -159,7 +163,7 @@ const goal = {
     maxTasks: 4,
     budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
   },
-};
+} satisfies GoalContent;
 const host = { kind: "host" } as const;
 const base = "a".repeat(40);
 
@@ -201,7 +205,7 @@ function verificationFixture(directory: string, taskId: string, retry = 0) {
 function setup(
   store: ReturnType<typeof orchestratorFixture>["store"],
   policies?: GoalContent["policies"],
-  content = goal,
+  content: GoalContent = goal,
 ) {
   const approve = ({ id, digest }: { id: string; digest: string }) =>
     store.decide(id, {
@@ -249,6 +253,19 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
   const { store, filename, root: directory } = fixture;
   const v1 = setup(store, undefined, { ...goal, title: "Legacy goal" });
   const v2 = setup(store, undefined, { ...goal, title: "Current goal" });
+  const stampedV1 = setup(store, undefined, {
+    ...goal,
+    title: "Stamped legacy goal",
+  });
+  const cleanV2 = setup(store, undefined, {
+    ...goal,
+    title: "Current goal with no legacy records",
+    dependsOn: ["G1", "G3"],
+  });
+  const autoMergeV2 = setup(store, undefined, {
+    ...goal,
+    title: "Current goal with only a legacy auto-merge setting",
+  });
   const legacy = v1.task("Legacy failed task");
   const missingView = v2.task("Task without a v2 stage");
   const held = v2.task("Task held for scope");
@@ -256,6 +273,9 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
     assert.ok(store.claimTask(id));
     store.failTask(id, id === held ? "needs-scope" : "verification-failed");
   }
+  const session = store.startSession("Concierge", "mixed-workflow");
+  for (const id of [legacy, held])
+    store.draftTaskSupersede(id, { addedPaths: ["docs/a.md"] }, session.id);
   const awaiting = v2.task("Task with a legacy integration proposal");
   assert.ok(store.claimTask(awaiting));
   const review = store.createExecution({
@@ -296,10 +316,32 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
     },
   });
   using db = new Database(filename);
-  db.query("INSERT INTO goal_workflows VALUES (?, 'v2', ?)").run(
-    v2.goalId,
+  db.query("INSERT INTO goal_workflows VALUES (?, 'v1', ?)").run(
+    stampedV1.goalId,
     nowFixtureTime(20),
   );
+  const event = nowFixtureEvent(db);
+  for (const bundle of [v2, cleanV2, autoMergeV2])
+    db.query("INSERT INTO goal_workflows VALUES (?, 'v2', ?)").run(
+      bundle.goalId,
+      nowFixtureTime(20),
+    );
+  store.releaseGoalDependency(cleanV2.goalId, stampedV1.goalId);
+  event(
+    nowFixtureTime(20),
+    "goal.auto-merge-set",
+    cleanV2.goalId,
+    { autoMerge: "squash", workflow: "v2" },
+    "goal",
+  );
+  for (const bundle of [v2, stampedV1])
+    event(
+      nowFixtureTime(20),
+      "goal.auto-merge-set",
+      bundle.goalId,
+      { autoMerge: "squash" },
+      "goal",
+    );
   const oldFlags = [
     "canRetry",
     "canWithdraw",
@@ -345,6 +387,27 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
     `INSERT INTO task_stages (task_id, goal_id, stage, hold_reason, base_main_commit, updated_at)
      VALUES (?, ?, 'implement', 'needs-scope', ?, ?)`,
   ).run(held, v2.goalId, base, nowFixtureTime(20));
+  const source = { store, target: "fixture" };
+  const now = Date.parse(nowFixtureTime(20));
+  const turn = operatorActivity(source, now).yourTurn;
+  const nowTurn = operatorNow(source, undefined, now).yourTurn;
+  event(
+    nowFixtureTime(20),
+    "goal.auto-merge-set",
+    autoMergeV2.goalId,
+    { autoMerge: "squash" },
+    "goal",
+  );
+  assert.equal(operatorActivity(source, now).yourTurn, turn);
+  assert.deepEqual(operatorNow(source, undefined, now).yourTurn, nowTurn);
+  const before = store.listEvents({ limit: 1000 });
+  const mainBeforeProblems = readFileSync(filename);
+  const walBeforeProblems = readFileSync(`${filename}-wal`);
+  assert.ok(store.taskSupersedeDraft(held));
+  const v1Failure = (await readTaskFailure({ store }, legacy))!;
+  assert.equal(v1Failure.canDraftSupersede, true);
+  assert.match(v1Failure.failure!.workplace, /指摘で直す|指示して直す/);
+  assert.ok(v1Failure.supersedeDraft);
   const legacyDetail = await readOperatorTask(store, directory, legacy);
   checkReply("task.get", legacyDetail);
   assert.partialDeepStrictEqual(legacyDetail, {
@@ -361,9 +424,54 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
       id === held ? "needs-scope" : undefined,
     );
     for (const flag of oldFlags) assert.ok(!(flag in detail));
+    const failure = (await readTaskFailure({ store }, id))!;
+    assert.equal(failure.canDraftSupersede, false);
+    assert.ok(failure.failure);
+    assert.match(failure.failure.workplace, /Task 詳細で失敗と保留理由/);
+    assert.ok(!("replacementHint" in failure.failure));
+    assert.ok(!("supersedeDraft" in failure));
+
+    const confirmation = { confirm: "fixture", revision: "fixture" };
+    for (const [method, params] of [
+      ["task.retry", { expectedRetries: 0 }],
+      ["task.withdrawPreview", {}],
+      ["task.withdraw", confirmation],
+      ["task.supersedePreview", { addedPaths: ["docs/a.md"] }],
+      ["task.supersede", { addedPaths: ["docs/a.md"], ...confirmation }],
+    ] as const) {
+      assert.deepEqual(
+        await operatorAction(store, directory, method, { id, ...params }),
+        { error: { code: "workflow-v2" } },
+        `${detail.ref}: ${method}`,
+      );
+    }
   }
   const problems = await readOperatorProblems(store, directory);
   checkReply("problem.list", problems);
+  const legacyRows = [v2, autoMergeV2].map(({ goalId }) => {
+    const { ref, createdAt } = store.getGoal(goalId)!;
+    return {
+      kind: "legacy-records-on-v2",
+      workflowVersion: "v2",
+      goalId,
+      goalRef: ref,
+      ref,
+      at: createdAt,
+      taskId: null,
+      taskRef: null,
+      title: "",
+      detail: "v2 の Goal に旧い提案・PR の記録が残っている",
+    };
+  });
+  for (const rows of [
+    operatorProblems(store),
+    problems,
+    await readOperatorProblems(store, directory, true),
+  ])
+    assert.deepEqual(
+      rows.filter(({ kind }) => kind === "legacy-records-on-v2"),
+      legacyRows,
+    );
   assert.partialDeepStrictEqual(
     problems.find((row) => row.taskId === legacy),
     {
@@ -381,7 +489,7 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
       assert.doesNotMatch(row.detail, /再試行|置き換え/);
     }
   }
-  const inbox = projectInbox({ store, target: "fixture" });
+  const inbox = projectInbox(source);
   const failureItem = (id: string) =>
     inbox.find(
       (item) => item.subject.taskId === id && item.kind === "task-failed",
@@ -396,6 +504,145 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
   assert.ok(
     !inbox.some(({ kind }) => kind === "pr-merge" || kind === "pr-auto-merge"),
   );
+  assert.deepEqual(readFileSync(filename), mainBeforeProblems);
+  assert.deepEqual(readFileSync(`${filename}-wal`), walBeforeProblems);
+  assert.deepEqual(store.listEvents({ limit: 1000 }), before);
+
+  // Keep the operator reads above free of the target-wide host check block.
+  const interrupted = stampedV1.task("Old in-flight integration");
+  assert.ok(store.claimTask(interrupted));
+  const interruptedReview = store.createExecution({
+    taskId: interrupted,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: host,
+  }).id;
+  store.startExecution(interruptedReview);
+  store.finishExecution(interruptedReview, "succeeded", {
+    review: "pass",
+    pin,
+  });
+  const interruptedIntegration = store.proposeIntegration(
+    {
+      taskId: interrupted,
+      goalId: stampedV1.goalId,
+      branch: goalBranch(stampedV1.goalId),
+      ...pin,
+      changedPaths: ["src/a.ts"],
+      review: { result: "pass" },
+    },
+    interruptedReview,
+  );
+  stampedV1.approve(interruptedIntegration);
+  const { approvalId } = store.approvedIntegration(interruptedIntegration.id);
+  store.beginIntegration(
+    interruptedIntegration.id,
+    interruptedIntegration.digest,
+    approvalId,
+  );
+  store.finishIntegration(interruptedIntegration.id, "uncertain", "fixture");
+  store.recordGoalPublish(v1.goalId, "publish.polled", {
+    destination: {
+      remote: "origin",
+      repository: "fixture/example",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(v1.goalId)!),
+    },
+    head: base,
+    phase: "complete",
+    pr: {
+      number: 17,
+      url: "https://example.invalid/pr/17",
+      state: "closed",
+      head: base,
+      autoMerge: "off",
+    },
+  });
+  store.recordGoalPublish(stampedV1.goalId, "publish.authorized", {
+    destination: {
+      remote: "origin",
+      repository: "fixture/example",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(stampedV1.goalId)!),
+    },
+    head: base,
+    phase: "pr",
+    pendingMutation: { step: "open-pr" },
+  });
+  store.recordGoalPublish(v2.goalId, "publish.authorized", null, {
+    step: "merge-pr",
+    prNumber: 26,
+  });
+  db.query(
+    `INSERT INTO host_check_runs (proposal_id, task_id, retries, status, check_name, pid)
+    SELECT proposal_id, id, 0, 'interrupted', 'fixture', 123 FROM tasks WHERE id = ?`,
+  ).run(legacy);
+  const auditBefore = store.listEvents({ limit: 1000 });
+  const mainBefore = readFileSync(filename);
+  const walBefore = readFileSync(`${filename}-wal`);
+  const diagnosis = OrchestratorStore.inspectWorkflowV1(filename)!;
+  assert.partialDeepStrictEqual(diagnosis.counts, {
+    goals: 2,
+    tasks: 2,
+    unfinishedTasks: 2,
+    proposals: 5,
+    goalPullRequests: 1,
+    v2Goals: 3,
+    v2Tasks: 3,
+  });
+  assert.deepEqual(diagnosis.history.goals, [
+    { ref: "G1", status: "active", stamp: "missing" },
+    { ref: "G3", status: "active", stamp: "v1" },
+  ]);
+  assert.deepEqual(diagnosis.history.goalPullRequests, [
+    { goal: "G1", number: 17, state: "closed", autoMerge: "off" },
+  ]);
+  assert.deepEqual(diagnosis.legacyRecordsOnV2, {
+    goals: 2,
+    integrationProposals: 1,
+    goalPublishRecords: 1,
+    goalPullRequests: 1,
+    goalAutoMergeSettings: 2,
+  });
+  assert.deepEqual(diagnosis.v2LegacyRecords.goalPullRequests, [
+    { goal: "G2", number: 26, state: "open", autoMerge: "squash" },
+  ]);
+  assert.deepEqual(diagnosis.issues, [
+    {
+      code: "legacy-records-on-v2",
+      goal: "G2",
+      message: "v2 の Goal に旧い提案・PR の記録が残っている",
+    },
+    {
+      code: "legacy-records-on-v2",
+      goal: "G5",
+      message: "v2 の Goal に旧い提案・PR の記録が残っている",
+    },
+    { code: "legacy-dependency-unfulfilled", goal: "G4", dependency: "G1" },
+    { code: "v2-task-stage-missing", goal: "G2", task: "G2-1" },
+    { code: "v2-task-stage-missing", goal: "G2", task: "G2-3" },
+  ]);
+  assert.deepEqual(diagnosis.sideEffects, [
+    { goal: "G3", code: "open-pr" },
+    { goal: "G2", prNumber: 26, code: "goal-pr-open" },
+    { goal: "G2", prNumber: 26, code: "remote-auto-merge-enabled" },
+    { goal: "G2", prNumber: 26, code: "pr-action-without-result" },
+    {
+      goal: "G3",
+      task: "G3-1",
+      code: "integration-uncertain",
+      proposalId: interruptedIntegration.id,
+    },
+    {
+      goal: "G1",
+      task: "G1-1",
+      code: "host-check-interrupted",
+      proposalId: store.getTask(legacy)!.proposalId,
+    },
+  ]);
+  assert.deepEqual(readFileSync(filename), mainBefore);
+  assert.deepEqual(readFileSync(`${filename}-wal`), walBefore);
+  assert.deepEqual(store.listEvents({ limit: 1000 }), auditBefore);
 });
 
 function nowFixtureEvent(db: InstanceType<typeof Database>) {

@@ -11556,6 +11556,71 @@ test("Problems counts only failures and holds without a question", async (t) => 
   assert.equal(drafts.at(-1), drafts[0]);
 });
 
+test("Problems shows legacy records on a v2 Goal without actions or failure indicators", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const goal = fixtureGoal("legacy-records", "G22");
+  goal.turn = { owner: "ai", reason: { kind: "planning" } };
+  goal.publish.taskPullRequests = true;
+  const problem = {
+    kind: "legacy-records-on-v2",
+    workflowVersion: "v2",
+    goalId: goal.id,
+    goalRef: goal.ref,
+    ref: goal.ref,
+    at: goal.createdAt,
+    taskId: null,
+    taskRef: null,
+    title: "",
+    detail: "v2 の Goal に旧い提案・PR の記録が残っている",
+  } as const satisfies Problem;
+  assert.ok(validTaskChanges("problem.list", [problem]));
+  assert.equal(
+    validTaskChanges("problem.list", [{ ...problem, canRetry: false }]),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("problem.list", [
+      { ...problem, title: "Legacy PR title" },
+    ]),
+    false,
+  );
+
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  const drafts: string[] = [];
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "problem.list") return [problem] as Methods[M]["result"];
+    if (method === "concierge.draft")
+      drafts.push((params as Methods["concierge.draft"]["params"]).text);
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(goal.id, goals);
+  await settle();
+  assert.ok(goals.querySelector(".goal-detail"));
+  assert.equal(goals.querySelector(".work-attention"), undefined);
+  assert.doesNotMatch(goals.visibleText, /失敗|停止中|あなたの番/);
+
+  elements.get("problem-list-open")!.click();
+  await settle();
+  const cards = elements.get("problem-content")!.querySelectorAll("article");
+  assert.equal(cards.length, 1);
+  const [card] = cards;
+  assert.equal(card!.querySelector(".ref")?.textContent, goal.ref);
+  assert.equal(card!.querySelector("p")?.visibleText, problem.detail);
+  assert.equal(card!.querySelectorAll("button").length, 0);
+  assert.equal(card!.querySelectorAll("a").length, 0);
+  assert.equal(card!.querySelector(".chip.danger"), undefined);
+  assert.doesNotMatch(card!.visibleText, /失敗|相談|再試行|取り下げ|置き換え/);
+  assert.deepEqual(drafts, []);
+});
+
 test("Problems shows one Task card for a failure and a v2 hold with separate consultations", async (t) => {
   const { elements, click } = hostDocument(t);
   const taskFailure = { ...failure, code: "old-failure-code" };

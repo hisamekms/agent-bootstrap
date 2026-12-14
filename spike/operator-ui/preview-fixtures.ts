@@ -1761,7 +1761,7 @@ export function createPreviewMethods(
     rejectedPaths,
     at: minutesAgo(1),
   };
-  const exportProblem: Problem = {
+  const exportProblem = {
     canWithdraw: false,
     canSupersede: false,
     kind: "task-failed",
@@ -1776,7 +1776,7 @@ export function createPreviewMethods(
     title: earlierFailure.title,
     detail: "旧形式の確認に失敗しました。",
     at: minutesAgo(8),
-  };
+  } satisfies Problem;
   const reviewProblem = {
     canWithdraw: false,
     canSupersede: false,

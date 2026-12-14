@@ -98,6 +98,44 @@ ADR 0006 が廃止候補に挙げる `importGoalBase` と `pinnedDiff` は、現
    現在の設定・承認・候補を再検査して解決する。必要な解除処理は新しい監査を伴う遷移に
    する。履歴の hold 理由は保存する。`lo/store.ts:3146,3960,4066`。
 
+### 切替前の診断と照合
+
+1. 各プロジェクトの旧ランチャーと処理の停止を確認し、`state.db` の整合したコピー、
+   private `repository.git`、必要な監査出力と非公開設定を保護された場所に退避する。
+   稼働中の SQLite に `-wal` があるときは、`state.db` 単体のファイルコピーで済ませない。
+2. 同じ登録情報で `agent-bootstrap doctor --workflow-v1` を実行する。
+   `--json` を付けると、全登録プロジェクトの参照付きの明細が得られる。
+   `read` は読み取り完了、`no-database` は DB なし、`read-failed` は診断不能を示す。
+   診断不能が一つでもあれば終了コードは `1`。書き込み側を閉じ、確定済みの状態を
+   読めることを確認してから再診断する。終了コード `0` は読み取りが完了したことを示す。
+3. `history` には明示 v1 と stamp なしの Goal、および所属する Task・提案・Goal PR が
+   保存時の状態で並ぶ。`counts` の未完了 Task には失敗を含む。未登録で所属 Goal が
+   決まらない申請は `unassignedPendingGoals` に数える。`v2LegacyRecords` は v2 Goal に
+   残った統合提案・旧 Goal 公開記録・PR・旧自動マージ設定を示す。同じ PR の複数の観測は
+   一件とし、PR ごとの最後の観測を表示する。Workplace の集計と旧操作は切替まで利用できる。
+   Workplace の問題一覧にも、該当の v2 Goal ごとに参照と「v2 の Goal に旧い提案・PR の記録が残っている」が出る。
+   記録の内訳は診断の JSON で照合する。
+4. `sideEffects` の Goal／Task 参照を `agent-bootstrap --target <path> show <ref>` で開く。
+   `agent-bootstrap --target <path> events --subject <ref>` と保存した監査で、
+   状態、承認、実行、旧公開の順を確かめる。一つの PR が開いていて
+   自動マージも有効であれば、要照合は二件になる。統合の結果不明は、承認に結び付いた base と
+   candidate を private Goal ref の実際の head と照合する。ホスト検査が走行中・中断・
+   tamper・host fault の場合は、実行の停止と検査・監査の記録を現行版の回復手順で確認する。
+   結果のない書き出し・基点更新・破棄の承認も、対応する ref と状態に照らして結果を確かめる。
+5. Goal PR は許可済みのホストで、監査に残るリポジトリ、PR 番号、head/base を GitHub の
+   現状と照合する。PR の開閉・マージ、自動マージ、merge queue、push／PR 作成／閉鎖後の
+   破棄の各途中段階を確認する。記録が `off` や閉鎖済みでも、最後のローカル観測から変化し得る。
+   結果の分からない操作は現行版の監査付きの照合・回復経路で解決し、再送する前に結果を確認する。
+   診断はローカルの記録から要照合箇所を報告する。
+6. `issues` の未充足依存を照合する。完了済みの旧 Goal と既に解除した依存は充足済み。
+   `workflow-v1-configured` 保留や Goal stamp とステージの不整合は Task 詳細を確認する。
+   実際の残作業があれば旧 Goal の参照と統合済みの作業を記録し、新しい v2 Goal として登録する。
+   残っている副作用が解決したら、停止状態で再診断して切替前の照合結果を保存する。
+
+診断の明細は参照、保存時の状態、件数に限る。本文は `show` など既存のスクリーニングを
+通る閲覧経路で確認する。SQLite は読み取り専用で開く。既存の private 設定の `workflow`、
+`concierge.actions`、`publish.autoMerge` の切替時の扱いは次節を参照する。
+
 ### 設定の互換期間
 
 | 入力                                                        | v2 一本化時の扱い                                                                                                                                                                                                                                                                                                                                                                        |

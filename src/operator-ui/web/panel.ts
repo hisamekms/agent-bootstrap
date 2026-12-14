@@ -5941,7 +5941,11 @@ function goalIssues(goal: GoalSummary | GoalDetail, problems: Problem[][]) {
   const block = detail?.hostCheckBlock;
   const taskProblems = problems.filter(([problem]) => {
     const isBlockTask = block && block.taskId === problem?.taskId;
-    return problem?.goalId === goal.id && !isBlockTask;
+    return (
+      problem?.goalId === goal.id &&
+      problem.kind !== "legacy-records-on-v2" &&
+      !isBlockTask
+    );
   });
   const problemTaskIds = new Set(
     taskProblems.map(([problem]) => problem?.taskId),
@@ -13742,6 +13746,13 @@ function problemCard(
   failureView: FailureView,
 ) {
   const first = rows[0]!;
+  if (first.kind === "legacy-records-on-v2")
+    return group(
+      "article",
+      "card",
+      group("div", "card-top", ...refNodes(first.goalRef)),
+      textElement("p", first.detail),
+    );
   const { goalId, taskId } = first;
   const model = rows.find(({ title }) => title)?.title;
   const actionProblem =

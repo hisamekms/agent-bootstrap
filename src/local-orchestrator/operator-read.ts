@@ -80,11 +80,13 @@ import {
   failureLabel,
   failureReason,
   isPendingDecision,
+  legacyRecordsOnV2Message,
   researcherUnavailable,
   verificationInfrastructureReason,
   workerNoChangesReason,
   workerNeedsScopeReason,
 } from "./operator-attention.ts";
+import { v2GoalsWithLegacyRecords } from "./workflow-v1-diagnosis.ts";
 import { readNow } from "./operator-now.ts";
 import {
   goalEstimate,
@@ -1268,7 +1270,7 @@ export function operatorActivity(source: InboxSource, now = Date.now()) {
   const yourTurn = countYourTurn(
     goalList(source.store, undefined, now, byGoal),
     projectOperatorInbox(source),
-    operatorProblems(source.store),
+    limitProblems(problemSummaries(source.store, false)),
   );
   return { running, queued, queuedCount: queued.length, yourTurn };
 }
@@ -3127,15 +3129,55 @@ function scopeAskHumanReviewPaths(
   return paths.length ? paths : undefined;
 }
 
+function problemSummaries(store: OrchestratorStore, includeResolved: boolean) {
+  return operatorProblemRows(store, includeResolved).map(
+    ({ resolved: _resolved, ...problem }) => problem,
+  );
+}
+
+type LegacyWorkflowProblem = {
+  kind: "legacy-records-on-v2";
+  workflowVersion: "v2";
+  goalId: string;
+  goalRef: string;
+  ref: string;
+  at: string;
+  taskId: null;
+  taskRef: null;
+  title: "";
+  detail: typeof legacyRecordsOnV2Message;
+  executionId?: never;
+  expectedRetries?: never;
+  goalDiscardable?: never;
+};
+
+function legacyWorkflowProblems(
+  store: OrchestratorStore,
+): LegacyWorkflowProblem[] {
+  return store
+    .workflowRead(v2GoalsWithLegacyRecords)
+    .map(({ id, ref, at }) => ({
+      kind: "legacy-records-on-v2",
+      workflowVersion: "v2",
+      goalId: id,
+      goalRef: ref,
+      ref,
+      at,
+      taskId: null,
+      taskRef: null,
+      title: "",
+      detail: legacyRecordsOnV2Message,
+    }));
+}
+
 export function operatorProblems(
   store: OrchestratorStore,
   includeResolved = false,
 ) {
-  return limitProblems(
-    operatorProblemRows(store, includeResolved).map(
-      ({ resolved: _resolved, ...problem }) => problem,
-    ),
-  );
+  return limitProblems([
+    ...problemSummaries(store, includeResolved),
+    ...legacyWorkflowProblems(store),
+  ]);
 }
 
 type ProblemSummary = ReturnType<typeof operatorProblems>[number];
@@ -3335,6 +3377,7 @@ export async function readOperatorProblems(
   scan?: CredentialScanner,
 ): Promise<OperatorProblem[]> {
   const rows = operatorProblemRows(store, includeResolved);
+  const legacy = legacyWorkflowProblems(store);
   const journals = rows.map((row) => {
     const { taskId, expectedRetries } = row;
     if (
@@ -3426,7 +3469,7 @@ export async function readOperatorProblems(
       },
     ),
   );
-  return limitProblems(problems);
+  return limitProblems([...problems, ...legacy]);
 }
 
 function limitProblems<T>(problems: T[]): T[] {
