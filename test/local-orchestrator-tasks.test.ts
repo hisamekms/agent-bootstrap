@@ -11882,7 +11882,14 @@ for (const scenario of [
           ),
           0,
         );
-        assert.equal(JSON.parse(output).next, message);
+        const historicalTask = JSON.parse(output);
+        assert.partialDeepStrictEqual(historicalTask, {
+          id: taskId,
+          ref: detail.ref,
+          status: "failed",
+          code: "env-missing",
+        });
+        assert.equal(Object.hasOwn(historicalTask, "next"), false);
         return;
       }
       if (
