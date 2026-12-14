@@ -37,6 +37,8 @@ import {
   writePrivateConfig,
   configRoot,
   projectConfigDirectory,
+  projectStateDirectory,
+  privatePath,
   userConfigPath,
 } from "../src/config/layers.ts";
 import { recordSecretTestPass } from "../src/local-orchestrator/secret-test-record.ts";
@@ -45,6 +47,7 @@ import {
   tryStartVmJob,
 } from "../src/local-orchestrator/vm-job.ts";
 import { secretSocketRoot } from "../src/secret-file.ts";
+import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const checkout = fileURLToPath(new URL("..", import.meta.url));
 const lockFile = "images/profiles.lock.json";
@@ -151,6 +154,51 @@ async function invoke(
   const code = await runBootstrap(args, root, result.io, host);
   return { code, stdout: result.stdout(), stderr: result.stderr() };
 }
+
+test("doctor --workflow-v1 lists all projects without opening a writable store or checking host prerequisites", async () => {
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "doctor-workflow-v1-"),
+  );
+  const root = temp.path;
+  const { host, calls } = fakeHost(root);
+  for (const name of ["ready", "absent", "unreadable"])
+    addProject(initConfigRepo(join(root, name)), name, host.env);
+  const stateDir = (name: string) => projectStateDirectory(name, host.env);
+  for (const name of ["ready", "unreadable"])
+    privatePath(stateDir(name), userStateDirectory(host.env), true);
+  const db = join(stateDir("ready"), "state.db");
+  using fixture = orchestratorFixture("doctor-workflow-checkpoint-", root);
+  fixture.store.close();
+  const before = await readFile(fixture.filename);
+  await writeFile(db, before, { mode: 0o600 });
+  const unreadable = join(stateDir("unreadable"), "state.db");
+  await writeFile(unreadable, "invalid fixture", { mode: 0o600 });
+  const result = await invoke(
+    ["doctor", "--workflow-v1", "--json"],
+    root,
+    host,
+  );
+  assert.equal(result.code, 1);
+  assert.partialDeepStrictEqual(JSON.parse(result.stdout), [
+    { project: "absent", status: "no-database" },
+    {
+      project: "ready",
+      status: "read",
+      counts: { goals: 0, tasks: 0, sideEffects: 0 },
+    },
+    { project: "unreadable", status: "read-failed" },
+  ]);
+  assert.doesNotMatch(result.stdout, /invalid fixture|state\.db/);
+  assert.deepEqual(await readdir(stateDir("ready")), ["state.db"]);
+  await assert.rejects(stat(stateDir("absent")), { code: "ENOENT" });
+  assert.deepEqual(await readFile(db), before);
+  assert.deepEqual(calls, []);
+  assert.equal(
+    (await invoke(["doctor", "--workflow-v1", "--target", root], root, host))
+      .code,
+    2,
+  );
+});
 
 test("doctor warns about a slot-zero-only launcher and summarizes unconfigured slots", async () => {
   using temp = mkdtempDisposableSync(

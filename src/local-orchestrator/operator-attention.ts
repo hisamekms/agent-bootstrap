@@ -1,6 +1,9 @@
 import { escapeTerminalControls } from "./display-text.ts";
 import type { InboxItem } from "./inbox.ts";
 
+export const legacyRecordsOnV2Message =
+  "v2 の Goal に旧い提案・PR の記録が残っている";
+
 type DecisionItem = InboxItem & {
   answer?: {
     takeover?: boolean;

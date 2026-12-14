@@ -7,6 +7,9 @@ import {
 import {
   configRoot,
   projectConfigDirectory,
+  projectStateDirectory,
+  privatePath,
+  missing,
   loadConfig,
   projectName,
   hasEditableConfig,
@@ -32,6 +35,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli, type CliIo } from "../local-orchestrator/cli.ts";
+import { checkWorkplaceText } from "../local-orchestrator/credential-scan.ts";
+import { OrchestratorStore } from "../local-orchestrator/store.ts";
 import { secretTestNotes } from "../local-orchestrator/concierge-secret-test.ts";
 import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
 import {
@@ -94,6 +99,72 @@ export interface BootstrapIo extends CliIo {
   confirmProject?(question: string): Promise<string | undefined>;
   launch?(root: string, args: string[], json: boolean): Promise<boolean>;
   launchWorkplace?(root: string, args: string[]): Promise<number>;
+}
+
+async function diagnoseWorkflowV1(
+  env: NodeJS.ProcessEnv,
+  io: BootstrapIo,
+  json: boolean,
+) {
+  const projects = [];
+  for (const { name } of listProjects(env)) {
+    let project: string | null = null;
+    try {
+      await checkWorkplaceText(undefined, name);
+      project = name;
+      const directory = projectStateDirectory(name, env);
+      privatePath(directory, userStateDirectory(env));
+      const report = OrchestratorStore.inspectWorkflowV1(
+        join(directory, "state.db"),
+      );
+      if (report) {
+        const entry = { project, status: "read" as const, ...report };
+        await checkWorkplaceText(undefined, escapedJson(entry));
+        projects.push(entry);
+      } else projects.push({ project, status: "no-database" as const });
+    } catch (error) {
+      projects.push({
+        project,
+        status: missing(error)
+          ? ("no-database" as const)
+          : ("read-failed" as const),
+      });
+    }
+  }
+  if (json) io.stdout.write(`${escapedJson(projects)}\n`);
+  else {
+    if (!projects.length)
+      io.stdout.write("登録済みのプロジェクトがありません。\n");
+    for (const entry of projects) {
+      if (entry.status !== "read") {
+        io.stdout.write(`${entry.project ?? "［伏せ字］"}  ${entry.status}\n`);
+        continue;
+      }
+      const { counts, legacyRecordsOnV2, issues, sideEffects } = entry;
+      io.stdout.write(
+        `${entry.project}  v1 Goal ${counts.goals} / Task ${counts.tasks}（未完了 ${counts.unfinishedTasks}） / 提案 ${counts.proposals}（未決 ${counts.pendingProposals}） / Goal PR ${counts.goalPullRequests} / 要照合 ${counts.sideEffects}\n`,
+      );
+      if (legacyRecordsOnV2.goals)
+        io.stdout.write(
+          `  v2 Goal の旧記録  統合提案 ${legacyRecordsOnV2.integrationProposals} / Goal PR ${legacyRecordsOnV2.goalPullRequests} / Goal 自動マージ設定 ${legacyRecordsOnV2.goalAutoMergeSettings}\n`,
+        );
+      for (const issue of [...issues, ...sideEffects]) {
+        const pr =
+          issue.prNumber === undefined ? undefined : `PR #${issue.prNumber}`;
+        const refs = [
+          issue.goal,
+          issue.task,
+          issue.dependency,
+          pr,
+          issue.proposalId,
+        ].filter(Boolean);
+        io.stdout.write(
+          `  ${refs.join(" ")}  ${issue.message ?? issue.code}\n`,
+        );
+      }
+    }
+  }
+  return projects.some(({ status }) => status === "read-failed") ? 1 : 0;
 }
 
 function launchSession(
@@ -485,6 +556,10 @@ export async function runBootstrap(
     }
 
     if (command === "doctor") {
+      if (rest.includes("--workflow-v1")) {
+        if (rest.length !== 1) return usage();
+        return await diagnoseWorkflowV1(host.env, io, json);
+      }
       let path: string | undefined;
       let override: ClaudeAuthMode | undefined;
       try {

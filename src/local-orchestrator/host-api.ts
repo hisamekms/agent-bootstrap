@@ -893,10 +893,11 @@ export async function readTaskFailure(
     paths,
     failure,
   } = task;
+  const v2 = task.workflowVersion === "v2";
   const goalScopePaths = store.getGoal(goalId)!.content.scope.paths;
-  const supersedeDraft = store.taskSupersedeDraft(id);
+  const supersedeDraft = v2 ? undefined : store.taskSupersedeDraft(id);
   const conciergeSupersedeRefusal =
-    status === "failed" && recoveryEnabled(store)
+    !v2 && status === "failed" && recoveryEnabled(store)
       ? store.conciergeSupersedeRefusal(id)
       : undefined;
   const code = failure?.code;
@@ -922,7 +923,8 @@ export async function readTaskFailure(
   const next =
     (showFailureNext ? failure?.next : undefined) ??
     (guide.fix === "host-setup" ? guide.steps : undefined);
-  const replacementHint = guide.fix === "change-task" ? guide.ask : undefined;
+  const replacementHint =
+    !v2 && guide.fix === "change-task" ? guide.ask : undefined;
   const missingPaths =
     code === "env-update-out-of-scope"
       ? (
@@ -959,7 +961,7 @@ export async function readTaskFailure(
     actor,
     paths,
     goalScopePaths,
-    canDraftSupersede: status === "failed" && task.canSupersede,
+    canDraftSupersede: !v2 && status === "failed" && task.canSupersede,
     ...(conciergeSupersedeRefusal && { conciergeSupersedeRefusal }),
     ...(failure && {
       failure: {
@@ -967,7 +969,9 @@ export async function readTaskFailure(
         stage: failure.stage,
         fix: guide.fix,
         why: guide.why,
-        workplace: workplaceStep(code),
+        workplace: v2
+          ? "Workplace の Task 詳細で失敗と保留理由を確認してください。"
+          : workplaceStep(code),
         ...(replacementHint && { replacementHint }),
         ...(actorFailure && {
           actorFailure: {
