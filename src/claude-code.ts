@@ -454,6 +454,7 @@ function secretFileSetup(
   cwd: string,
   worker: boolean,
   reviewer = false,
+  keepSession = false,
 ): string {
   return `
     ${secretManagedSetup}
@@ -461,7 +462,7 @@ function secretFileSetup(
     ${worker ? `chown -hR agent:agent ${cwd}` : `chmod -R a+rX ${cwd}`}
     ${secretDirectoryVariables}
     mkdir -p "$claude_home" "$claude_config" "$claude_tmp"
-    ${worker ? `mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=256m tmpfs "$claude_config"` : ""}
+    ${worker || keepSession ? `mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=256m tmpfs "$claude_config"` : ""}
     chmod 755 /home/agent /home/agent/run
     chown agent:agent "$claude_home" "$claude_config" "$claude_tmp"
     ${
@@ -803,6 +804,23 @@ export function secretFileLauncherTemplate(
     path: `projects/-workspace/${sessionId}.jsonl`,
     bytes: new Uint8Array(),
   });
+  const reviewer = {
+    role: "Reviewer",
+    answerSchema: "review",
+    model: "fixture",
+    prompt: "Fixture review",
+    maxTurns: 2,
+    timeoutMs: 1000,
+  } as const;
+  const reviewerSessionId = "reviewer-fixture";
+  const reviewResume = createWorkSessionState({
+    workSessionId: reviewerSessionId,
+    harness: "claude",
+    sessionId,
+    secretVariable,
+    path: `projects/-review/${sessionId}.jsonl`,
+    bytes: new Uint8Array(),
+  });
   const launches = [
     { ...worker, workSession: { workSessionId } },
     { ...worker, workSession: { workSessionId, resume } },
@@ -811,6 +829,11 @@ export function secretFileLauncherTemplate(
       ...worker,
       baseUrl: "https://fixture.example",
       workSession: { workSessionId, resume },
+    },
+    { ...reviewer, workSession: { workSessionId: reviewerSessionId } },
+    {
+      ...reviewer,
+      workSession: { workSessionId: reviewerSessionId, resume: reviewResume },
     },
   ] as const;
   return [
@@ -1013,14 +1036,19 @@ ${workerScopeRequestInstruction}'`
     task.role === "Reviewer" ||
     (task.role === "Planner" &&
       (schema === "goal-turn" || schema === "executor-question"));
+  const reviewSession =
+    task.role === "Reviewer" &&
+    schema === "review" &&
+    task.workSession?.workSessionId.startsWith("reviewer-");
   const requestedSession =
     task.workSession &&
     (worker
       ? !task.secretFileProbe || !task.workSession.resume
-      : // Secret-file Planner runs keep no persistent state.
-        task.role === "Planner" &&
-        (schema === "goal-turn" || schema === "executor-question") &&
-        !secretFile)
+      : reviewSession ||
+        // Secret-file Planner runs keep no persistent state.
+        (task.role === "Planner" &&
+          (schema === "goal-turn" || schema === "executor-question") &&
+          !secretFile))
       ? guestWorkSession(
           "claude",
           task.workSession,
@@ -1106,7 +1134,12 @@ ${
       : `${bootstrap}
 ${
   secretFile
-    ? secretFileSetup(cwd, worker, readOnlyCheckout)
+    ? secretFileSetup(
+        cwd,
+        worker,
+        readOnlyCheckout,
+        !!(reviewSession && session),
+      )
     : `
     claude_home=$(mktemp -d)
     ${session ? `claude_config=${claudeSessionRoot}; mkdir -m 700 "$claude_config"` : 'claude_config="${LO_MOUNT_CONFIG_DIR:-$(mktemp -d)}"'}
@@ -1184,7 +1217,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \\
       DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
-      ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher, worker && session !== undefined)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
+      ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher, (worker || reviewSession) && session !== undefined)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands ${sessionFlags} --output-format json \\
         --model '${task.model}' --max-turns ${maxTurns} ${schema ? '--json-schema "$answer_schema" ' : ""}\\
         --permission-mode "$permission_mode" \\

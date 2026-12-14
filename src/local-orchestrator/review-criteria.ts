@@ -9,6 +9,50 @@ import {
 
 export const REVIEW_ANSWER_LIMIT_BYTES = 16 * 1024;
 export const LEGACY_REVIEW_ANSWER_LIMIT_BYTES = 4096;
+export const reviewAnswerRejections = [
+  "missing-answer",
+  "missing-structured-output",
+  "not-utf8",
+  "not-json",
+  "extra-keys",
+  "bad-review",
+  "bad-notes",
+  "notes-too-long",
+  "answer-too-long",
+  "bad-criteria",
+] as const;
+
+export type ReviewAnswerRejection = (typeof reviewAnswerRejections)[number];
+export type ReviewVerdict = "pass" | "revise";
+export const reviewCorrectionRejections = [
+  "verdict-changed",
+  "unmet-removed",
+] as const;
+export type ReviewAnswerEvidence =
+  | {
+      readonly attempt: 1 | 2;
+      readonly result: "invalid";
+      readonly reason: ReviewAnswerRejection;
+      readonly answerBytes: number;
+      readonly verdict?: ReviewVerdict;
+    }
+  | {
+      readonly attempt: 2;
+      readonly result: "unavailable";
+      readonly retryRun?: string;
+    }
+  | {
+      readonly attempt: 2;
+      readonly result: "rejected";
+      readonly reason: (typeof reviewCorrectionRejections)[number];
+      readonly retryRun: string;
+    }
+  | {
+      readonly attempt: 2;
+      readonly result: "requested" | "accepted" | "failed";
+      readonly retryRun: string;
+    };
+
 const criterionIdLimit = 40;
 const criterionLimit = 32;
 // The stored assessment adds the host's assignment flag to each item.
@@ -79,6 +123,24 @@ function validReviewCriterionId(id: unknown): id is string {
     id.length <= criterionIdLimit &&
     criterionIdPattern.test(id)
   );
+}
+
+/** Extract only the facts needed to prevent a correction from losing a finding. */
+export function reviewAnswerFacts(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return { verdict: undefined, unmetIds: [] as (string | null)[] };
+  const { review, criteria } = value as Record<string, unknown>;
+  const verdict: ReviewVerdict | undefined =
+    review === "pass" || review === "revise" ? review : undefined;
+  const unmetIds = new Set<string | null>();
+  if (Array.isArray(criteria))
+    for (const item of criteria) {
+      if (item?.outcome !== "unmet") continue;
+      const id =
+        typeof item.id === "string" ? normalizeCriterionId(item.id) : null;
+      unmetIds.add(validReviewCriterionId(id) ? id : null);
+    }
+  return { verdict, unmetIds: [...unmetIds] };
 }
 
 export function validReviewCriterionIds(value: unknown): value is string[] {

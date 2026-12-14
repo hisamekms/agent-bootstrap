@@ -333,10 +333,12 @@ export interface SandboxCommand {
     | "session-state-missing"
     | "session-state-invalid"
     | "session-state-mode-mismatch";
-  /** Host-built Worker command with private stdin and a post-run capture. */
+  /** Host-built command with private stdin and a post-run capture. */
   readonly workSession?: {
     readonly restore?: Uint8Array;
     readonly capture: string;
+    /** Optional host decision based on the completed command's stdout. */
+    readonly captureWhen?: (stdout: Uint8Array) => boolean;
   };
 }
 

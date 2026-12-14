@@ -540,6 +540,8 @@ export interface TrustedHostRunOptions {
    * Task flow bounds by the approved Task budget. Other roles and runs keep
    * the adapter's model-role ceilings. */
   readonly taskExecution?: true;
+  /** A Task Reviewer may restore its own screened transcript for one answer correction. */
+  readonly reviewerAnswerSession?: true;
 }
 
 type Role = NonNullable<AuditInput["role"]>;
@@ -1837,7 +1839,9 @@ export class TrustedHost {
         this.requireTaskEnvironmentAudit(invocationId);
         const caller = {
           executionId:
-            (role === "Planner" && validated?.retryOfExecutionId) ||
+            ((role === "Planner" ||
+              (role === "Reviewer" && options?.reviewerAnswerSession)) &&
+              validated?.retryOfExecutionId) ||
             invocationId,
           actor: researchActor,
         } as const;
@@ -1967,8 +1971,16 @@ export class TrustedHost {
   }> {
     const { id, role, options } = input;
     if ("command" in input && input.command.workSession) {
-      if (role !== "Worker" && role !== "Planner")
-        throw new Error("Only Worker and Planner may use a WorkSession");
+      if (
+        role !== "Worker" &&
+        role !== "Planner" &&
+        !(
+          role === "Reviewer" &&
+          options?.taskExecution &&
+          options.reviewerAnswerSession
+        )
+      )
+        throw new Error("WorkSession is unavailable for this role");
       this.requireTaskEnvironmentAudit(id);
     }
     const preparation = input.researchPreparation;
@@ -3901,7 +3913,17 @@ export class TrustedHost {
             }),
           );
         if (
-          (role === "Worker" || role === "Planner") &&
+          role === "Reviewer" &&
+          "command" in input &&
+          result?.workSession &&
+          input.command.workSession?.captureWhen?.(result.stdout) === false
+        ) {
+          result.workSession.fill(0);
+          const { workSession: _, ...withoutSession } = result;
+          result = withoutSession;
+        }
+        if (
+          (role === "Worker" || role === "Planner" || role === "Reviewer") &&
           "command" in input &&
           input.command.workSession &&
           result?.status === "exited" &&

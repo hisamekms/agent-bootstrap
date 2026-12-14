@@ -5,6 +5,8 @@ import { containsCredentialToken } from "../outbound-screen.ts";
 import {
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ANSWER_LIMIT_BYTES,
+  reviewAnswerFacts,
+  type ReviewAnswerRejection,
 } from "./review-criteria.ts";
 
 export const rawAnswerLimit = LEGACY_REVIEW_ANSWER_LIMIT_BYTES;
@@ -50,6 +52,56 @@ export function rawReviewerAnswer(
     bytes.subarray(0, v2 ? REVIEW_ANSWER_LIMIT_BYTES : rawAnswerLimit),
     { stream: true },
   );
+}
+
+/** The CLI text helps explain a rejected transport without accepting or keeping it. */
+export function rejectedTaskReviewerOutput(
+  harness: RoleHarness,
+  response: Uint8Array,
+  answerLimit: number,
+): {
+  reason: ReviewAnswerRejection;
+  answerBytes: number;
+  facts?: ReturnType<typeof reviewAnswerFacts>;
+} {
+  const parsed = parseClaudeCodeResult(response);
+  const answerBytes = parsed
+    ? Buffer.byteLength(parsed.text)
+    : response.byteLength;
+  const oversized = answerBytes > answerLimit;
+  let text: string;
+  try {
+    text =
+      parsed?.text ??
+      new TextDecoder("utf-8", { fatal: true }).decode(response);
+  } catch {
+    return { reason: oversized ? "answer-too-long" : "not-utf8", answerBytes };
+  }
+  if (!answerBytes) return { reason: "missing-answer", answerBytes };
+  let result: unknown;
+  let json = true;
+  try {
+    result = JSON.parse(text);
+  } catch {
+    json = false;
+    const recovered = parsed && unfenceAnswer(harness, Buffer.from(text));
+    if (recovered) {
+      try {
+        result = JSON.parse(Buffer.from(recovered).toString());
+      } catch {
+        // No complete review object was recoverable.
+      }
+    }
+  }
+  return {
+    reason: oversized
+      ? "answer-too-long"
+      : json
+        ? "missing-structured-output"
+        : "not-json",
+    answerBytes,
+    facts: reviewAnswerFacts(result),
+  };
 }
 
 export function taskReviewerOutput(

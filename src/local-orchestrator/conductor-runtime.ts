@@ -280,6 +280,7 @@ function uncertain(event: IntegrationEvent) {
     event.kind === "requested" ||
     event.kind === "revision.requested" ||
     event.kind === "review.noted" ||
+    event.kind === "review.answer" ||
     event.kind === "environment.resolve-authorized" ||
     event.kind === "environment.outputs-excluded" ||
     event.kind === "environment.updated" ||

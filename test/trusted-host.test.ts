@@ -6850,7 +6850,53 @@ test("a failed Claude Reviewer captures its result and separately screens the ne
   assert.deepEqual(callbacks, [new Uint8Array()]);
 });
 
-test("WorkSession frames cross the fake sandbox boundary only for an audited Worker", async (t) => {
+test("an exit-zero Claude Task Reviewer retains screened diagnostics for malformed stdout", async (t) => {
+  let stdout = Buffer.from("API error: 529 (overloaded)");
+  const { host, db } = observedFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout,
+        stderr: Buffer.alloc(0),
+      };
+    },
+  });
+  const review = {
+    sandbox: { claude: true as const },
+    command: claudeCodeCommand(
+      {
+        role: "Reviewer",
+        model: "fixture-model",
+        prompt: "fixture",
+        maxTurns: 1,
+        timeoutMs: 500,
+      },
+      { mode: "external" },
+    ),
+  };
+  const run = () =>
+    host.runReviewer(review, undefined, undefined, { taskExecution: true });
+  const clean = await run();
+  assert.equal(clean.outcome, "ok");
+  assert.deepEqual(clean.response, stdout);
+  assert.deepEqual(clean.failure, {
+    class: "overloaded",
+    exitCode: 0,
+    tail: stdout.toString(),
+  });
+  assert.doesNotMatch(JSON.stringify(db.read(clean.id)), /API error: 529/);
+
+  stdout = Buffer.from("API error: 529 (overloaded) Bearer " + "a".repeat(40));
+  const redacted = await run();
+  assert.deepEqual(redacted.failure, {
+    class: "overloaded",
+    exitCode: 0,
+    redacted: true,
+  });
+});
+
+test("WorkSession frames cross the fake sandbox boundary for an audited Worker or authorized Task Reviewer", async (t) => {
   const frame = Buffer.from(
     'projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',
   );
@@ -6879,9 +6925,18 @@ test("WorkSession frames cross the fake sandbox boundary only for an audited Wor
   const starts = calls.filter((call) => call === "create").length;
   await assert.rejects(
     host.runReviewer({ sandbox: plan.sandbox, command }),
-    /Only Worker/,
+    /WorkSession is unavailable/,
   );
   assert.equal(calls.filter((call) => call === "create").length, starts);
+
+  const review = await host.runReviewer(
+    { sandbox: plan.sandbox, command },
+    undefined,
+    undefined,
+    { taskExecution: true, reviewerAnswerSession: true },
+  );
+  assert.equal(review.outcome, "ok");
+  assert.deepEqual(review.workSession, frame);
 
   const fault = observedFixture(
     t,
@@ -6893,6 +6948,46 @@ test("WorkSession frames cross the fake sandbox boundary only for an audited Wor
     HostAuditError,
   );
   assert.ok(!fault.calls.includes("create"));
+});
+
+test("TrustedHost discards a Reviewer frame when captureWhen returns false", async (t) => {
+  const frame = Buffer.from(
+    'projects/-review/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',
+  );
+  const stdout = Buffer.from('{"review":"pass"}');
+  const { host } = observedFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout,
+        stderr: Buffer.alloc(0),
+        workSession: frame,
+      };
+    },
+  });
+  const run = await host.runReviewer(
+    {
+      sandbox: plan.sandbox,
+      command: {
+        ...plan.command,
+        workSession: {
+          capture: "fixture capture",
+          captureWhen(response) {
+            assert.deepEqual(response, stdout);
+            return false;
+          },
+        },
+      },
+    },
+    undefined,
+    undefined,
+    { taskExecution: true, reviewerAnswerSession: true },
+  );
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.response, stdout);
+  assert.equal(run.workSession, undefined);
+  assert.ok(frame.every((byte) => byte === 0));
 });
 
 test("WorkSession feedback sources screen decoded Reviewer notes with the active matcher", async (t) => {

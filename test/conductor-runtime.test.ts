@@ -398,6 +398,47 @@ function fixture(options: Options = {}) {
                 if (observed.outcome === "failed")
                   throw new Error("fixture reviewer failure");
                 const review = options.review ?? "pass";
+                if (review === "concern") {
+                  const retryRun = randomUUID();
+                  events.push(
+                    {
+                      kind: "review.answer",
+                      run,
+                      digest,
+                      at,
+                      evidence: {
+                        attempt: 1,
+                        result: "invalid",
+                        reason: "notes-too-long",
+                        answerBytes: 3013,
+                        verdict: "revise",
+                      },
+                    },
+                    {
+                      kind: "review.answer",
+                      run,
+                      digest,
+                      at,
+                      evidence: {
+                        attempt: 2,
+                        result: "requested",
+                        retryRun,
+                      },
+                    },
+                    {
+                      kind: "review.answer",
+                      run,
+                      digest,
+                      at,
+                      evidence: {
+                        attempt: 2,
+                        result: "rejected",
+                        reason: "verdict-changed",
+                        retryRun,
+                      },
+                    },
+                  );
+                }
                 events.push({
                   kind: "review.submitted",
                   run,
@@ -760,6 +801,41 @@ test("verification infrastructure failures and review concerns hold their own st
   for (let i = 0; i < 4; i++) await reviewing.tick();
   assert.equal(concern.stage().stage, "ai-review");
   assert.equal(concern.stage().holdReason, "review-concern");
+  let investigated = false;
+  const diagnosis = concern.conductor(concern.store, {
+    async investigate(input) {
+      investigated = true;
+      assert.partialDeepStrictEqual(input.trace, {
+        reviewAnswers: [
+          {
+            kind: "review.answer",
+            evidence: {
+              attempt: 1,
+              result: "invalid",
+              reason: "notes-too-long",
+              answerBytes: 3013,
+              verdict: "revise",
+            },
+          },
+          {
+            kind: "review.answer",
+            evidence: { attempt: 2, result: "requested" },
+          },
+          {
+            kind: "review.answer",
+            evidence: {
+              attempt: 2,
+              result: "rejected",
+              reason: "verdict-changed",
+            },
+          },
+        ],
+      });
+      return diagnose("human");
+    },
+  });
+  await diagnosis.tick();
+  assert.equal(investigated, true);
 });
 
 for (const [path, newMode, reason] of [

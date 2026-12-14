@@ -20,6 +20,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import { claudeCodeCommand } from "../src/claude-code.ts";
+import { REVIEW_ANSWER_LIMIT_BYTES } from "../src/local-orchestrator/review-criteria.ts";
 import { guestWorkSession } from "../src/work-session-guest.ts";
 import {
   WORK_SESSION_MAX_BYTES,
@@ -519,7 +520,7 @@ test("host session selection refuses incompatible sandbox specs and commands", (
   assert.deepEqual(selectWorkSession(undefined, {}, {}), missing);
 });
 
-test("Codex WorkSession requires explicit opt-in and refuses non-Worker commands", () => {
+test("Codex WorkSession requires opt-in and refuses Worker sessions for a Reviewer", () => {
   const options = {
     endpoint: { kind: "host-port", port: 8080 },
     model: "gpt-6.2-sol",
@@ -536,11 +537,67 @@ test("Codex WorkSession requires explicit opt-in and refuses non-Worker commands
     role: "Reviewer",
     workSession: freshLaunch,
   });
-  for (const command of [disabled, reviewer]) {
+  const reviewerDisabled = codexRoleHarness(options, []).command({
+    ...task,
+    role: "Reviewer",
+    workSession: { workSessionId: "reviewer-fixture" },
+  });
+  for (const command of [disabled, reviewer, reviewerDisabled]) {
     assert.equal(command.workSession, undefined);
     assert.equal(command.workSessionReason, "session-state-missing");
     assert.match(command.argv[2]!, /--ephemeral/);
   }
+});
+
+test("a Codex correction restores the Reviewer's own session in read-only mode", async () => {
+  const reviewer = codexRoleHarness(
+    {
+      endpoint: { kind: "host-port", port: 8080 },
+      model: "gpt-6.2-sol",
+      workSessionEnabled: true,
+    },
+    [],
+  );
+  const workSessionId = "reviewer-fixture";
+  const input = { ...task, role: "Reviewer" as const };
+  const first = reviewer.command({ ...input, workSession: { workSessionId } });
+  assert.ok(first.workSession);
+  assert.doesNotMatch(first.argv[2]!, /--ephemeral/);
+  assert.doesNotMatch(first.argv[2]!, /-C \/review resume /);
+  const adapter = workSessionAdapter("codex");
+  const captured = await adapter.captureSessionState(
+    workSessionId,
+    result(paths.codex),
+  );
+  assert.ok("state" in captured);
+  const retry = reviewer.command({
+    ...input,
+    prompt: "Correct the review answer.",
+    workSession: { workSessionId, resume: captured.state },
+  });
+  assert.deepEqual(retry.workSession?.restore, new Uint8Array(transcript));
+  const script = retry.argv[2]!;
+  const launch = script.split("\n").find((line) => line.includes(" exec "));
+  assert.ok(launch);
+  assert.match(
+    launch,
+    /\/tmp\/codex exec --color never -C \/review resume --ignore-user-config --ignore-rules --skip-git-repo-check /,
+  );
+  assert.ok(
+    launch.includes(
+      `-c 'sandbox_mode="read-only"' -o /tmp/review.json -- '${sessionId}' "$prompt"`,
+    ),
+  );
+  assert.ok(
+    script.includes(
+      `head -c ${REVIEW_ANSWER_LIMIT_BYTES + 1} /tmp/review.json`,
+    ),
+  );
+  assert.doesNotMatch(
+    retry.argv[2]!,
+    /--ephemeral|--last|--dangerously-bypass-approvals-and-sandbox/,
+  );
+  assert.equal(retry.argv[4], "Correct the review answer.");
 });
 
 test("Codex resumed capture accepts a single changed rollout path and refuses ambiguous matches", async (t) => {

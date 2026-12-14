@@ -1002,6 +1002,14 @@ export async function tickInvestigator(
             }),
             12 * 1024,
           ),
+          reviewAnswers:
+            journal
+              ?.slice(
+                journal.findLastIndex(
+                  ({ kind }) => kind === "review.authorized",
+                ) + 1,
+              )
+              .filter(({ kind }) => kind === "review.answer") ?? [],
         };
         const checks = boundedRecords(
           context.checks.map(({ result, ...check }) => ({

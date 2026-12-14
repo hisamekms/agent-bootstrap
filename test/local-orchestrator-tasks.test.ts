@@ -2853,7 +2853,7 @@ testActorOutputLanguage(
           );
           assert.equal(
             noteLimit,
-            "Keep revision notes within 2048 UTF-8 bytes.",
+            "Keep revision notes within 2048 UTF-8 bytes. If notes would exceed the limit, keep only essential findings.",
           );
           assert.equal(
             contract,
@@ -3252,6 +3252,333 @@ test(
     assert.equal(store.getExecution(reviewerIds[0]!)?.status, "failed");
   },
 );
+
+for (const scenario of [
+  "screened-findings",
+  "mounted",
+  "audit-failed",
+] as const)
+  test(
+    {
+      "screened-findings":
+        "Task Reviewer keeps only the final malformed answer for screened operator findings",
+      mounted: "Task Reviewer with a mount runs once and keeps no WorkSession",
+      "audit-failed":
+        "Task Reviewer does not launch a correction when the requested audit write fails",
+    }[scenario],
+    gitTestOptions,
+    reviewerCorrectionTest(scenario),
+  );
+
+function reviewerCorrectionTest(
+  scenario: "screened-findings" | "mounted" | "audit-failed",
+) {
+  return async () => {
+    const mounted = scenario === "mounted";
+    using state = orchestratorFixture("lo-tasks-");
+    const { root, store } = state;
+    const repoRoot = join(root, "source");
+    const directory = join(root, "runtime");
+    mkdirSync(repoRoot);
+    mkdirSync(directory, { mode: 0o700 });
+    const git = (args: string[]) => command("/usr/bin/git", repoRoot, args);
+    git(["init", "--template=", "--initial-branch=main"]);
+    const docs = join(repoRoot, "docs");
+    mkdirSync(docs);
+    const file = join(docs, "a.md");
+    writeFileSync(file, "before\n");
+    git(["add", "."]);
+    git(["commit", "-m", "initial"]);
+    writeFileSync(file, "after\n");
+    const tree = Buffer.from(
+      command("/usr/bin/tar", repoRoot, [
+        "--format",
+        "ustar",
+        "-cf",
+        "-",
+        "docs",
+      ]),
+    );
+    const taskId = task(store, goal(store));
+    const repeatedAnswer = {
+      review: "pass",
+      private: "fixture-private-review-body",
+    };
+    const oversizedAnswer = JSON.stringify({
+      review: "revise",
+      notes: "Here is the verdict.".padEnd(4094, "x") + "😀",
+    });
+    const answerBytes = Buffer.byteLength(oversizedAnswer);
+    const answers = [
+      oversizedAnswer,
+      repeatedAnswer,
+      repeatedAnswer,
+      { review: "pass" },
+    ];
+    const retries: string[] = [];
+    const body = Buffer.from('{"message":"fixture-private-review-body"}\n');
+    const proseAnswer = "fixture-private-review-body";
+    const reviewerIds: string[] = [];
+    const sessions: string[] = [];
+    const cliResult = (result: string, structured_output?: unknown) =>
+      JSON.stringify({
+        result,
+        structured_output,
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      });
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      worker: () => harness,
+      reviewer: harness,
+      ...(mounted && {
+        reviewerMounts: {
+          fixture: {
+            volume: "fixture",
+            dir: "fixture",
+            path: "/mnt/fixture",
+            actors: ["Reviewer" as const],
+          },
+        },
+      }),
+      host: {
+        async runWorker(_plan, id, _context, options) {
+          options?.onWorkerStderr?.(
+            Buffer.from("\n" + CLAUDE_WORKER_USAGE_MARKER + cliResult("done")),
+            id!,
+          );
+          return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
+        },
+        async runReviewer({ command }, id, context, options) {
+          const answer = answers[reviewerIds.length];
+          assert.notEqual(
+            answer,
+            undefined,
+            "at most one correction per review",
+          );
+          const index = reviewerIds.length;
+          reviewerIds.push(id!);
+          if (mounted) {
+            assert.equal(command.workSession, undefined);
+            assert.equal(options?.reviewerAnswerSession, undefined);
+            assert.match(command.argv[2]!, /--no-session-persistence/);
+          }
+          const sessionId = command.argv.at(-2)!;
+          if (context?.retryOfExecutionId) {
+            retries.push(context.retryOfExecutionId);
+            const audit = store.listEvents({ subjectId: taskId, limit: 30 });
+            assert.ok(
+              audit.some(
+                ({ kind, data }) =>
+                  kind === "task.review-answer" &&
+                  (data as { retryRun?: string }).retryRun === id,
+              ),
+            );
+            assert.match(command.argv[2]!, /--resume "\$id"/);
+            assert.deepEqual(
+              command.workSession?.restore,
+              new Uint8Array(body),
+            );
+            assert.equal(sessionId, sessions.at(-1));
+            const prompt = command.argv[4]!;
+            assert.match(
+              prompt,
+              index === 1
+                ? new RegExp(`answer-too-long, ${answerBytes} bytes`)
+                : /extra-keys/,
+            );
+            assert.match(prompt, /4096 UTF-8 bytes.*2048 UTF-8 bytes/);
+            assert.doesNotMatch(
+              prompt,
+              /fixture-private-review-body|Here is the verdict/,
+            );
+          } else {
+            assert.match(
+              command.argv[4]!,
+              /2048 UTF-8 bytes.*keep only essential findings/,
+            );
+            sessions.push(sessionId);
+          }
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(
+              typeof answer === "string"
+                ? cliResult(answer)
+                : cliResult(proseAnswer, answer),
+            ),
+            ...(!mounted &&
+              (index === 0 || index === 2) && {
+                workSession: Buffer.concat([
+                  Buffer.from(`projects/-review/${sessionId}.jsonl\n`),
+                  body,
+                ]),
+              }),
+          };
+        },
+        async runVerification() {
+          throw new Error("unexpected verification");
+        },
+      },
+    });
+    const work = runner(store, executor);
+    if (scenario === "audit-failed") {
+      using db = new Database(state.filename);
+      db.exec(`CREATE TRIGGER fail_reviewer_correction_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'task.review-answer' AND json_extract(NEW.data, '$.result') = 'requested'
+      BEGIN SELECT RAISE(ABORT, 'fixture reviewer correction audit failure'); END;`);
+      await assert.rejects(work.drain(), { code: "write-failed" });
+      assert.equal(reviewerIds.length, 1);
+      const events = await taskJournal(directory, taskId, 0).read();
+      assert.equal(events.at(-1)?.kind, "review.answer");
+      assert.partialDeepStrictEqual(events.at(-1), {
+        evidence: { attempt: 2, result: "requested" },
+      });
+      assert.equal(
+        events.some(({ kind }) => kind === "review.submitted"),
+        false,
+      );
+      assert.deepEqual(
+        store
+          .listEvents({ subjectId: taskId, limit: 100 })
+          .filter(({ kind }) => kind === "task.review-answer")
+          .map(({ data }) => (data as { result: string }).result),
+        ["invalid"],
+      );
+      return;
+    }
+    await work.drain();
+    assert.deepEqual(failure(store, taskId), {
+      status: "failed",
+      code: "review-concern",
+    });
+    if (mounted) {
+      assert.equal(reviewerIds.length, 1);
+      assert.deepEqual(
+        (await taskJournal(directory, taskId, 0).read()).flatMap((entry) =>
+          entry.kind === "review.answer" ? [entry.evidence] : [],
+        ),
+        [
+          {
+            attempt: 1,
+            result: "invalid",
+            reason: "answer-too-long",
+            answerBytes,
+            verdict: "revise",
+          },
+          { attempt: 2, result: "unavailable" },
+        ],
+      );
+      return;
+    }
+    const firstReview = store.getExecution(reviewerIds[0]!);
+    assert.partialDeepStrictEqual(firstReview, {
+      status: "failed",
+      result: {
+        review: "concern",
+        notes: "Reviewer answer was not valid review JSON.",
+        rawAnswer: proseAnswer,
+      },
+    });
+    assert.doesNotMatch(JSON.stringify(firstReview), /Here is the verdict/);
+    const detail = await readOperatorTask(store, directory, taskId);
+    assert.partialDeepStrictEqual(detail?.failure, {
+      reviewFindings: { text: proseAnswer, masked: false },
+    });
+    assert.doesNotMatch(
+      JSON.stringify(detail),
+      /rawAnswer|Here is the verdict/,
+    );
+    const screened = await readOperatorTask(
+      store,
+      directory,
+      taskId,
+      async (...sources) => {
+        if (sources.some((source) => String(source).includes(proseAnswer)))
+          throw new Error("fixture display scan unavailable");
+      },
+    );
+    assert.partialDeepStrictEqual(screened?.failure, {
+      reviewFindings: { withheld: true },
+    });
+    assert.doesNotMatch(
+      JSON.stringify(screened),
+      /fixture-private-review-body/,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(await readTaskFailure({ store }, taskId)),
+      /fixture-private-review-body|Here is the verdict/,
+    );
+    const journal = await taskJournal(directory, taskId, 0).read();
+    const evidence = journal.flatMap((entry) =>
+      entry.kind === "review.answer" ? [entry.evidence] : [],
+    );
+    assert.deepEqual(evidence, [
+      {
+        attempt: 1,
+        result: "invalid",
+        reason: "answer-too-long",
+        answerBytes,
+        verdict: "revise",
+      },
+      { attempt: 2, result: "requested", retryRun: reviewerIds[1] },
+      {
+        attempt: 2,
+        result: "invalid",
+        reason: "extra-keys",
+        answerBytes: Buffer.byteLength(JSON.stringify(repeatedAnswer)),
+        verdict: "pass",
+      },
+    ]);
+    const audit = store
+      .listEvents({ subjectId: taskId, limit: 100 })
+      .filter(({ kind }) => kind === "task.review-answer");
+    assert.equal(audit.length, 3);
+    for (const expected of evidence) {
+      const found = audit.find(
+        ({ data }) =>
+          (data as { attempt?: number }).attempt === expected.attempt &&
+          (data as { result?: string }).result === expected.result,
+      );
+      assert.partialDeepStrictEqual(found?.data, expected);
+    }
+    assert.doesNotMatch(
+      JSON.stringify(journal) + JSON.stringify(audit),
+      /fixture-private-review-body|Here is the verdict|rawAnswer/,
+    );
+
+    store.retryTask(taskId, 0);
+    await work.drain();
+    assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+    const lastReview = store.getExecution(reviewerIds[2]!);
+    assert.partialDeepStrictEqual(lastReview, {
+      status: "succeeded",
+      result: { review: "pass" },
+    });
+    assert.equal(
+      Object.hasOwn(lastReview?.result as object, "rawAnswer"),
+      false,
+    );
+    const finalEntries = await taskJournal(directory, taskId, 1).read();
+    const corrected = finalEntries.findLast(
+      ({ kind }) => kind === "review.answer",
+    );
+    assert.equal(corrected?.kind, "review.answer");
+    assert.deepEqual(corrected.evidence, {
+      attempt: 2,
+      result: "accepted",
+      retryRun: reviewerIds[3],
+    });
+    assert.deepEqual(retries, [reviewerIds[0], reviewerIds[2]]);
+    assert.equal(reviewerIds.length, 4);
+  };
+}
 
 test(
   "Worker and Task Reviewer receive fresh instruction records from the pinned Goal base on every run",
@@ -19277,7 +19604,11 @@ for (const scenario of [
                 };
               },
               async runReviewer(plan, id) {
-                assert.ok(!plan.command.workSession);
+                assert.equal(plan.command.workSession?.restore, undefined);
+                assert.notEqual(
+                  plan.command.argv.at(-2),
+                  workers[0]?.sessionId,
+                );
                 const note = plan.sandbox.readOnlyFiles?.find(
                   ({ path }) => path === "goal-note.txt",
                 );
@@ -19297,18 +19628,19 @@ for (const scenario of [
                   /BEGIN PROGRESS DATA/,
                 );
                 reviews++;
-                return {
-                  id: id!,
-                  outcome: "ok",
-                  response: Buffer.from(
-                    claudeResult({
-                      result: JSON.stringify({
-                        review: "revise",
-                        notes: "Tighten the example",
-                      }),
+                const response = Buffer.from(
+                  claudeResult({
+                    result: JSON.stringify({
+                      review: "revise",
+                      notes: "Tighten the example",
                     }),
-                  ),
-                };
+                  }),
+                );
+                assert.equal(
+                  plan.command.workSession?.captureWhen?.(response),
+                  false,
+                );
+                return { id: id!, outcome: "ok", response };
               },
             },
           }),

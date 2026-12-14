@@ -22,13 +22,14 @@ import {
   validateExecutorQuestion,
 } from "../src/local-orchestrator/question-schema.ts";
 import {
+  NOTE_LIMIT_BYTES,
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
   VERIFICATION_TAIL_PATH,
   type SandboxRuntime,
 } from "../src/sandbox-runtime.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
-import { TrustedHost } from "../src/trusted-host.ts";
+import { HostAuditError, TrustedHost } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
@@ -807,29 +808,98 @@ for (const scenario of [
   });
 }
 
-for (const [answer, notes] of [
-  [undefined, "Reviewer returned no answer."],
-  ['{"review":"unknown"}', "Reviewer answer was not valid review JSON."],
+const privateAnswer = "fixture-private-answer";
+
+for (const [reason, answer] of [
+  ["missing-answer", undefined],
+  ["not-json", Buffer.from(privateAnswer)],
+  [
+    "not-utf8",
+    Buffer.concat([Buffer.from(privateAnswer), Buffer.from([0xff])]),
+  ],
+  [
+    "extra-keys",
+    Buffer.from(JSON.stringify({ review: "pass", [privateAnswer]: true })),
+  ],
+  ["bad-review", Buffer.from(JSON.stringify({ review: privateAnswer }))],
+  [
+    "bad-notes",
+    Buffer.from(JSON.stringify({ review: "pass", notes: [privateAnswer] })),
+  ],
+  [
+    "notes-too-long",
+    Buffer.from(
+      JSON.stringify({
+        review: "revise",
+        notes: privateAnswer + "é".repeat(NOTE_LIMIT_BYTES / 2),
+      }),
+    ),
+  ],
+  [
+    "answer-too-long",
+    Buffer.from(privateAnswer.padEnd(REVIEW_ANSWER_LIMIT_BYTES + 1)),
+  ],
+  ["answer-too-long", Buffer.from('{"review":"pass"}'.padEnd(4097))],
 ] as const) {
-  test(`an ok Reviewer with ${answer ? "an invalid answer" : "no answer"} journals a concern`, async (t) => {
+  test(`Reviewer records only the metadata for ${reason} (${answer?.length ?? 0} bytes)`, async (t) => {
     const { plan, git, host, journal } = await fixture(t);
     const flow = new ReviewedIntegration(git, host, journal, {
       ...plan,
-      reviewerOutput: () =>
-        answer === undefined ? undefined : Buffer.from(answer),
+      reviewerOutput: () => answer,
     });
     await flow.prepareCandidate();
     assert.equal((await flow.reviewCandidate()).review, "concern");
-    const [noted, submitted] = (await journal.read()).slice(-2);
+    const entries = await journal.read();
+    const [invalid, unavailable, noted, submitted] = entries.slice(-4);
     assert.equal(noted?.kind, "review.noted");
     assert.equal(submitted?.kind, "review.submitted");
     assert.equal(noted.run, submitted.run);
+    assert.partialDeepStrictEqual(invalid, {
+      kind: "review.answer",
+      run: noted.run,
+      evidence: {
+        attempt: 1,
+        result: "invalid",
+        reason,
+        answerBytes: answer?.length ?? 0,
+      },
+    });
+    assert.partialDeepStrictEqual(unavailable, {
+      kind: "review.answer",
+      evidence: { attempt: 2, result: "unavailable" },
+    });
+    const notes = Buffer.from(await journal.readNote(noted.notes)).toString();
     assert.equal(
-      Buffer.from(await journal.readNote(noted.notes)).toString(),
       notes,
+      answer
+        ? "Reviewer answer was not valid review JSON."
+        : "Reviewer returned no answer.",
+    );
+    assert.doesNotMatch(
+      JSON.stringify(entries) + notes,
+      /fixture-private-answer/,
     );
   });
 }
+
+test("Reviewer treats long whitespace-only notes as absent", async (t) => {
+  const { plan, git, host, journal } = await fixture(t);
+  const notes = " ".repeat(NOTE_LIMIT_BYTES) + "\t\n";
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    reviewerOutput: () =>
+      Buffer.from(JSON.stringify({ review: "pass", notes })),
+  });
+  await flow.prepareCandidate();
+  assert.equal((await flow.reviewCandidate()).review, "pass");
+  const events = await journal.read();
+  assert.equal(events.at(-1)?.kind, "review.submitted");
+  assert.ok(
+    !events.some(
+      ({ kind }) => kind === "review.noted" || kind === "review.answer",
+    ),
+  );
+});
 
 test("assignment matches known criterion IDs with explicit boundaries", () => {
   const criteria = [
@@ -874,6 +944,168 @@ const unmetCriterion = {
   evidence: "Missing migration example",
 };
 
+for (const scenario of [
+  "verdict-changed",
+  "unmet-removed",
+  "unmet-retained",
+  "expired-before-launch",
+  "timed-out",
+  "failed",
+  "credential-leak",
+  "audit-failed",
+] as const) {
+  test(`Task Reviewer correction handles ${scenario}`, async (t) => {
+    const { plan, git, host, journal } = await fixture(t);
+    const initialVerdict = scenario === "verdict-changed" ? "revise" : "pass";
+    const otherUnmet = { ...unmetCriterion, id: "criterion-2" };
+    const badCriteria = scenario === "unmet-removed";
+    const response = Buffer.from(
+      JSON.stringify({
+        review: initialVerdict,
+        notes: badCriteria
+          ? privateAnswer
+          : privateAnswer.padEnd(NOTE_LIMIT_BYTES + 1),
+        criteria:
+          scenario === "verdict-changed"
+            ? []
+            : [
+                {
+                  ...unmetCriterion,
+                  id: "ＣＲＩＴＥＲＩＯＮ−１",
+                  ...(badCriteria && { evidence: [privateAnswer] }),
+                },
+                otherUnmet,
+              ],
+      }),
+    );
+    const capture = Buffer.from("fixture transcript");
+    const restore = Buffer.from(capture);
+    const workSession = { capture: "fixture capture" };
+    const command = { ...plan.reviewer, timeoutMs: 10_000, workSession };
+    const corrected = Buffer.from(
+      JSON.stringify({
+        review: "pass",
+        criteria:
+          scenario === "unmet-retained"
+            ? [unmetCriterion, otherUnmet]
+            : [otherUnmet],
+      }),
+    );
+    const invocations: string[] = [];
+    const flow = new ReviewedIntegration(
+      git,
+      {
+        runWorker: host.runWorker.bind(host),
+        runVerification: host.runVerification.bind(host),
+        async runReviewer({ command }, id, context) {
+          invocations.push(id!);
+          if (!context) {
+            assert.equal(command.workSession?.captureWhen?.(response), true);
+            assert.equal(command.workSession?.captureWhen?.(corrected), false);
+            return { id: id!, outcome: "ok", response, workSession: capture };
+          }
+          assert.equal(context.retryOfExecutionId, invocations[0]);
+          assert.equal(command.workSession?.restore, restore);
+          assert.equal(command.workSession?.captureWhen?.(response), false);
+          if (scenario === "timed-out")
+            return { id: id!, outcome: "timed-out" };
+          if (scenario === "failed") return { id: id!, outcome: "failed" };
+          if (scenario === "credential-leak")
+            return { id: id!, outcome: "failed", code: "credential-leak" };
+          return { id: id!, outcome: "ok", response: corrected };
+        },
+      },
+      journal,
+      {
+        ...plan,
+        reviewerGoalContext: async () => ({
+          files: [],
+          assignedCriterionIds: ["criterion-1", "criterion-2"],
+        }),
+        reviewerSession: {
+          start: () =>
+            scenario === "expired-before-launch"
+              ? { ...command, timeoutMs: 0 }
+              : command,
+          async resume(_run, prompt) {
+            assert.match(
+              prompt,
+              /Keep the original review verdict and every unmet criterion outcome unchanged/,
+            );
+            assert.match(prompt, /Shorten notes and evidence/);
+            return { ...command, workSession: { ...workSession, restore } };
+          },
+        },
+        recordReviewAnswer({ run, evidence }) {
+          if (scenario === "audit-failed" && evidence.result === "requested")
+            throw new HostAuditError(run);
+        },
+      },
+    );
+    await flow.prepareCandidate();
+    if (scenario === "credential-leak")
+      await assert.rejects(flow.reviewCandidate(), { code: "credential-leak" });
+    else if (scenario === "audit-failed")
+      await assert.rejects(flow.reviewCandidate(), HostAuditError);
+    else
+      assert.equal(
+        (await flow.reviewCandidate()).review,
+        scenario === "unmet-retained" ? "revise" : "concern",
+      );
+
+    const evidence = (await journal.read()).flatMap((event) =>
+      event.kind === "review.answer" ? [event.evidence] : [],
+    );
+    assert.deepEqual(evidence[0], {
+      attempt: 1,
+      result: "invalid",
+      reason: badCriteria ? "bad-criteria" : "notes-too-long",
+      answerBytes: response.byteLength,
+      verdict: initialVerdict,
+    });
+    assert.doesNotMatch(
+      JSON.stringify(evidence),
+      /fixture-private-answer|criterion-[12]/,
+    );
+    assert.ok(capture.every((byte) => byte === 0));
+    if (scenario === "expired-before-launch") {
+      assert.deepEqual(evidence.slice(1), [
+        { attempt: 2, result: "unavailable" },
+      ]);
+      assert.equal(invocations.length, 1);
+      return;
+    }
+    assert.ok(restore.every((byte) => byte === 0));
+    if (scenario === "audit-failed") {
+      assert.equal(invocations.length, 1);
+      assert.equal(evidence.length, 2);
+      assert.equal(evidence[1]?.result, "requested");
+      return;
+    }
+    assert.equal(invocations.length, 2);
+    const retryRun = invocations[1];
+    const reason =
+      scenario === "verdict-changed" || scenario === "unmet-removed"
+        ? scenario
+        : undefined;
+    assert.deepEqual(evidence.slice(1), [
+      { attempt: 2, result: "requested", retryRun },
+      {
+        attempt: 2,
+        result: reason
+          ? "rejected"
+          : scenario === "unmet-retained"
+            ? "accepted"
+            : scenario === "timed-out"
+              ? "unavailable"
+              : "failed",
+        retryRun,
+        ...(reason && { reason }),
+      },
+    ]);
+  });
+}
+
 for (const [name, criteria] of [
   ["bad outcome", [{ ...unmetCriterion, outcome: "maybe" }]],
   ["malformed ID", [{ ...unmetCriterion, id: "criterion-1 " }]],
@@ -898,7 +1130,18 @@ for (const [name, criteria] of [
     });
     await flow.prepareCandidate();
     assert.equal((await flow.reviewCandidate()).review, "concern");
-    const [noted, submitted] = (await journal.read()).slice(-2);
+    const [invalid, , noted, submitted] = (await journal.read()).slice(-4);
+    assert.partialDeepStrictEqual(invalid, {
+      kind: "review.answer",
+      evidence: {
+        attempt: 1,
+        result: "invalid",
+        reason: "bad-criteria",
+        answerBytes: Buffer.byteLength(
+          JSON.stringify({ review: "pass", criteria }),
+        ),
+      },
+    });
     assert.equal(noted?.kind, "review.noted");
     assert.equal(
       Buffer.from(await journal.readNote(noted.notes)).toString(),

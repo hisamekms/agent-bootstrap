@@ -19,6 +19,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { SECRET_TOOL_DIRS } from "../src/secret-file.ts";
+import { createWorkSessionState } from "../src/work-session-state.ts";
 import {
   CLAUDE_ANSWER_SCHEMAS,
   CLAUDE_CODE,
@@ -901,6 +903,82 @@ test("secret-file Reviewer keeps the checkout readable and removes write access 
     script,
     /chmod 1777 \/workspace|chown [^\n]*agent:agent \/workspace/,
   );
+  assert.match(script, /CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 /);
+  assert.match(script, /--no-session-persistence/);
+  assert.doesNotMatch(script, /mount -t tmpfs .*"\$claude_config"/);
+});
+
+test("secret-file Task Reviewer stores its own fresh and resumed session in config tmpfs", () => {
+  const reviewer = {
+    ...task,
+    role: "Reviewer",
+    answerSchema: "review",
+  } as const;
+  const auth = { mode: "secret-file", variable: "FIXTURE_TOKEN" } as const;
+  const workSessionId = "reviewer-fixture";
+  const fresh = claudeCodeCommand(
+    { ...reviewer, workSession: { workSessionId } },
+    auth,
+  );
+  const another = claudeCodeCommand(
+    { ...reviewer, workSession: { workSessionId } },
+    auth,
+  );
+  const id = fresh.argv.at(-2)!;
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  assert.notEqual(another.argv.at(-2), id);
+  assert.match(fresh.argv[2]!, /--session-id "\$id" --output-format json/);
+  assert.match(another.argv[2]!, /--session-id "\$id" --output-format json/);
+  assert.equal(fresh.argv.at(-1), "");
+
+  const bytes = Buffer.from('{"type":"user","message":"Fixture review"}\n');
+  const path = `projects/-review/${id}.jsonl`;
+  const resume = createWorkSessionState({
+    workSessionId,
+    harness: "claude",
+    sessionId: id,
+    secretVariable: auth.variable,
+    path,
+    bytes,
+  });
+  const retry = claudeCodeCommand(
+    { ...reviewer, workSession: { workSessionId, resume } },
+    auth,
+  );
+  assert.equal(retry.argv.at(-2), id);
+  assert.match(retry.argv[2]!, /--resume "\$id" --output-format json/);
+  assert.ok(
+    retry.argv.at(-1)?.includes(`cat > '${SECRET_TOOL_DIRS.config}/${path}'`),
+  );
+  assert.deepEqual(retry.workSession?.restore, new Uint8Array(bytes));
+  for (const command of [fresh, retry]) {
+    const script = command.argv[2]!;
+    const tmpfs =
+      'mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=256m tmpfs "$claude_config"';
+    const launch = script.indexOf("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1");
+    assert.ok(script.includes(`claude_config=${SECRET_TOOL_DIRS.config}`));
+    assert.ok(script.includes(tmpfs) && script.indexOf(tmpfs) < launch);
+    assert.match(script, /CLAUDE_CONFIG_DIR="\$claude_config"/);
+    assert.doesNotMatch(
+      script,
+      /CLAUDE_CODE_SKIP_PROMPT_HISTORY|--no-session-persistence/,
+    );
+    assert.ok(command.workSession?.capture.includes(path));
+  }
+  const templates = secretFileLauncherTemplate();
+  for (const flag of ["--session-id", "--resume"])
+    assert.ok(
+      templates.some((entry) => {
+        if (!Array.isArray(entry)) return false;
+        const [argv, capture] = entry;
+        return (
+          Array.isArray(argv) &&
+          argv[2]?.includes(`${flag} "$id" --output-format json`) &&
+          typeof capture === "string" &&
+          capture.includes("projects/-review/")
+        );
+      }),
+    );
 });
 
 test("the managed Claude Worker reads the framed retry instruction without using file tools", () => {

@@ -56,7 +56,9 @@ export interface WorkSessionLaunch {
 export const invalidWorkSession = { reason: "session-state-invalid" } as const;
 
 export function claudeWorkSessionProject(id: string) {
-  return id.startsWith("planner-") ? "-review" : "-workspace";
+  return id.startsWith("planner-") || id.startsWith("reviewer-")
+    ? "-review"
+    : "-workspace";
 }
 
 export function validWorkSessionId(id: string) {
