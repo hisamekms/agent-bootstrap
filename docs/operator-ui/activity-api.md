@@ -176,6 +176,9 @@ these fields to show queue age and unmet dependencies.
 ## Workflow v2 read models
 
 For a v2 Goal, `goal.get` Task summaries, `task.list`, and `task.get`
+include `workflowVersion: "v2"` from the persisted Goal stamp, even when the
+Task has no stage record. `problem.list` uses the same stamp for Goal and
+Task problems. When a stage record is available, Task summaries and details
 include the current `workflowStage`. The display `status` is `running` in
 `plan`, `implement`, `check`, and `ai-review`, `awaiting-integration` in
 `human-review` and `merge-queue`, `succeeded` in `done`, and `cancelled` in
@@ -189,6 +192,11 @@ While an active v2 Goal is between batches and the Planner is due to
 replan, its turn is AI-owned with reason `planning`. Goal publishing in
 `goal.list` and `goal.get` reports `publish.taskPullRequests: true` and
 `publish.autoMerge: "off"` for v2.
+
+For v2 subjects, `task.get`, `problem.list`, and failed `nextAction.task`
+entries omit the legacy retry, withdrawal, and replacement eligibility and
+replacement draft fields. Use the v2 Task review actions for the current
+revision. The legacy fields remain available for v1 subjects.
 
 In `task.get`, a merge-ready v2 Task reports `workflow.wait.waitingFor:
 "human-merge"` with `nextAutomatic: null`, the `prNumber`, and `prUrl`

@@ -7193,8 +7193,8 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
         title: task.title,
         status: task.status,
         retry: null,
-        canWithdraw: task.canWithdraw,
-        canSupersede: task.canSupersede,
+        canWithdraw: task.canWithdraw!,
+        canSupersede: task.canSupersede!,
         retryBeyondLimit: offer,
       },
     },
@@ -7737,14 +7737,21 @@ for (const holdReason of ["needs-scope", "investigator-human"] as const) {
   });
 }
 
-test("the v2 Task menu sends a withdrawal review without a v1 preview", async (t) => {
+test("the v2 Task menu offers review withdrawal without legacy actions", async (t) => {
   const { elements, click } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
   );
   const task = methods["task.get"]({ id: "task-G1-4" });
-  const revision = task.workflow!.revision;
+  const workflow = {
+    ...task.workflow!,
+    stage: "implement" as const,
+    holdReason: "needs-scope",
+  };
+  const { revision } = workflow;
+  const legacy = methods["task.get"]({ id: "task-G29-1" });
+  let showWorkflow = true;
   const requests: Array<[string, unknown]> = [];
   const host = createHostPanel({
     socket: { readyState: 1 },
@@ -7756,6 +7763,21 @@ test("the v2 Task menu sends a withdrawal review without a v1 preview", async (t
         requests.push([method, params]);
         return {};
       }
+      if (
+        method === "task.get" &&
+        (params as Methods["task.get"]["params"]).id === task.id
+      ) {
+        // Simulate stale legacy flags alongside the persisted workflow stamp.
+        const { workflow: _workflow, ...detail } = task;
+        return {
+          ...detail,
+          workflowVersion: "v2",
+          ...(showWorkflow && { workflow }),
+          canRetry: true,
+          canSupersede: true,
+          canWithdraw: true,
+        };
+      }
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel);
@@ -7763,10 +7785,41 @@ test("the v2 Task menu sends a withdrawal review without a v1 preview", async (t
   host.show({ tab: "goals", taskId: task.id });
   await settle();
   const root = elements.get("goal-content")!;
+  openWorkFold(root, `task-record:${task.id}`);
+  const assertNoLegacyOptions = (menu: TestElement) =>
+    assert.doesNotMatch(menu.visibleText, /置き換え|やり直す|統合の判断者/);
+  const { menu, trigger } = operationsMenu(root, "Task");
+  assertNoLegacyOptions(menu);
+  assert.match(root.visibleText, /同じ Task で範囲外のファイルも編集できます/);
+  trigger.click();
   chooseOperation(root, "Task", "取り下げる");
   assert.deepEqual(requests, []);
   click(`task-withdraw:${task.id}:confirm`, root);
   await settle();
+  assert.deepEqual(requests, [
+    ["task.review", { id: task.id, revision, action: "withdraw" }],
+  ]);
+  host.show({ tab: "goals", taskId: legacy.id });
+  await settle();
+  const legacyMenu = operationsMenu(root, "Task").menu;
+  for (const label of ["範囲を足して置き換える", "取り下げる"])
+    assert.equal(
+      operationItem(legacyMenu, label).getAttribute("aria-disabled"),
+      null,
+    );
+  assert.ok(operationItem(legacyMenu, "やり直す"));
+
+  showWorkflow = false;
+  host.show({ tab: "goals", taskId: task.id });
+  await settle();
+  assert.equal(
+    root.find(({ dataset }) => dataset.focusKey === `task-withdraw:${task.id}`),
+    undefined,
+  );
+  assert.doesNotMatch(
+    root.visibleText,
+    /範囲を足して置き換える|やり直すコマンド/,
+  );
   assert.deepEqual(requests, [
     ["task.review", { id: task.id, revision, action: "withdraw" }],
   ]);
@@ -8200,8 +8253,8 @@ async function mountReviewFailure(
               title: task.title,
               status: task.status,
               retry: beyondLimit ? null : retries,
-              canWithdraw: task.canWithdraw,
-              canSupersede: task.canSupersede,
+              canWithdraw: task.canWithdraw!,
+              canSupersede: task.canSupersede!,
               ...note(),
               ...retryBeyondLimit(),
             },
@@ -12014,6 +12067,7 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
     turn: { owner: "human", reason: { kind: "approvals", count: 1 } },
     v2Discard: { tasks: 2 },
   };
+  goal.publish.taskPullRequests = true;
   const channel = goalChannel([goal]);
   const request = channel.request.bind(channel);
   const requests: unknown[] = [];
@@ -12043,6 +12097,12 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
   const root = elements.get("goal-content")!;
   click(goal.id, root);
   await settle();
+  const { menu, trigger } = operationsMenu(root, "Goal");
+  assert.doesNotMatch(
+    menu.visibleText,
+    /ベースを更新|書き出し|PR を作る|PR を閉じる/,
+  );
+  trigger.click();
   const discard = `discard-v2:${goal.id}`;
   click(discard, root);
   await settle();
