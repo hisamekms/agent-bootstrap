@@ -24,6 +24,14 @@ export function goalStatus(
   const { owner, reason } = goal.turn;
   const next = goal.nextAction?.kind;
   const { publish, progress } = goal;
+  if (reason.kind === "v1-history") {
+    const note = "v1 の履歴";
+    if (goal.status === "cancelled")
+      return { label: "取り消し", mark: "cancelled", filter: "done", note };
+    if (goal.status === "done")
+      return { label: "完了", mark: "done", filter: "done", note };
+    return { label: "停止中", mark: "waiting", filter: "waiting", note };
+  }
   if (goal.status === "cancelled")
     return { label: "取り消し", mark: "cancelled", filter: "done" };
   if (

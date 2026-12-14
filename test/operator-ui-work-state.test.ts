@@ -261,6 +261,10 @@ test("every Goal turn reason maps an active Goal without a next action", () => {
       },
       "waiting",
     ],
+    "v1-history": [
+      { owner: "stopped", reason: { kind: "v1-history" } },
+      "waiting",
+    ],
     idle: [{ owner: "idle", reason: { kind: "idle" } }, "waiting"],
   } satisfies {
     [K in Reason["kind"]]: [Turn & { reason: Reason & { kind: K } }, WorkState];

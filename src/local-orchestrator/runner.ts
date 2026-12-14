@@ -877,6 +877,9 @@ export class ActorRunner {
     if (mode !== "goal-design" && goalId === undefined)
       throw new ContractError();
     const { store } = this.#deps;
+    if (store.v2Runtime && mode !== "goal-design")
+      throw new OrchestratorStoreError("workflow-v1-removed");
+    if (goalId !== undefined) store.assertCurrentGoal(goalId);
     if (
       mode !== "goal-design" &&
       goalId !== undefined &&
@@ -907,6 +910,7 @@ export class ActorRunner {
   }
 
   async requestApproval(proposalId: string): Promise<string> {
+    this.#deps.store.assertCurrentProposal(proposalId);
     const { goalId, proposal } = this.#approvalSnapshot(proposalId);
     this.#checkQueue();
     const { id } = this.#deps.store.createExecution({
@@ -924,11 +928,13 @@ export class ActorRunner {
   }
 
   drain(): Promise<void> {
+    const legacy = !this.#deps.store.v2Runtime;
     this.#draining ??= Promise.resolve().then(async () => {
       const skippedIntegrations = new Set<string>();
       try {
         if (this.#deps.store.hostCheckJob()) return;
         if (
+          legacy &&
           this.#deps.tasks?.resumeHostChecks &&
           this.#deps.canScheduleTasks?.() !== false &&
           (performance.now() >= this.#nextHostCheckRefresh ||
@@ -939,17 +945,18 @@ export class ActorRunner {
         }
         for (;;) {
           if (this.#deps.store.hostCheckJob()) break;
-          await this.#scheduleGoalDecompositions();
+          if (legacy) await this.#scheduleGoalDecompositions();
           const next = this.#queue[0];
           if (!(
             next?.kind === "planner" && next.input.sessionId === undefined
           )) {
             if (this.#deps.autoApproveRegistrations)
               await this.#scheduleRegistrationApprovals();
-            await this.#scheduleTasks(skippedIntegrations);
+            if (legacy) await this.#scheduleTasks(skippedIntegrations);
           }
           const job = this.#queue[0];
-          if (!job) break;
+          if (!job || (!legacy && this.#deps.canScheduleTasks?.() === false))
+            break;
           const release = this.#deps.tryVmJobSlot?.();
           if (this.#deps.tryVmJobSlot && !release) break;
           try {

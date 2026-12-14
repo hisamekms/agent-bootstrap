@@ -1,3 +1,7 @@
+import {
+  legacyOperatorMethods,
+  workflowV1Removed,
+} from "./workflow-runtime.ts";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { boundedLines } from "../lines.ts";
@@ -16,7 +20,6 @@ import {
   isWorkplaceAppPath,
   workplaceRequestPath,
 } from "../operator-ui/web/view-path.ts";
-import { OrchestratorStoreError, validateRetryNote } from "./store.ts";
 
 const csp =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -106,7 +109,6 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "goal.setPolicy",
   "goal.editNote",
   "goal.clearBoundaryHold",
-  "task.setIntegrationPolicy",
   "decision.history",
   "decision.humanHistory",
   "decision.reviewCandidate",
@@ -118,19 +120,11 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "goal.recent",
   "goal.get",
   "goal.discard",
-  "goal.export",
-  "goal.publish",
   "task.review",
   "task.merge",
   "task.answerQuestion",
   "task.answerHostCheck",
-  "goal.completeAfterMerge",
   "goal.setAutoMerge",
-  "goal.merge",
-  "goal.closePr",
-  "goal.closePrAndDiscard",
-  "goal.updateBase",
-  "goal.retryDecomposition",
   "goal.releaseDependency",
   "environment.status",
   "environment.buildPreview",
@@ -139,11 +133,6 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "workplace.stop",
   "task.list",
   "task.get",
-  "task.retry",
-  "task.withdrawPreview",
-  "task.withdraw",
-  "task.supersedePreview",
-  "task.supersede",
   "hostCheck.clearInterrupted",
   "problem.list",
   "concierge.attach",
@@ -153,7 +142,6 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "concierge.draft",
   "concierge.resize",
   "concierge.actions",
-  "concierge.stopActions",
 ]);
 
 export function requiresHostCheckOptIn(method: string, params: unknown) {
@@ -473,36 +461,17 @@ export function startDevBridge(options: {
             else ws.sendText(JSON.stringify({ id, ...local }));
             return;
           }
+          if (legacyOperatorMethods.has(request.method)) {
+            ws.sendText(
+              JSON.stringify({ id, error: { code: workflowV1Removed } }),
+            );
+            return;
+          }
           if (!operatorBridgeMethods.has(request.method)) {
             ws.sendText(
               JSON.stringify({ id, error: { code: "unknown-method" } }),
             );
             return;
-          }
-          if (request.method === "task.retry") {
-            try {
-              const { note } = fields(request.params, [
-                "id",
-                "expectedRetries",
-                "note",
-                "beyondLimit",
-                "confirm",
-              ]);
-              validateRetryNote(note);
-            } catch (error) {
-              ws.sendText(
-                JSON.stringify({
-                  id,
-                  error: {
-                    code:
-                      error instanceof OrchestratorStoreError
-                        ? error.code
-                        : "invalid-params",
-                  },
-                }),
-              );
-              return;
-            }
           }
           if (
             options.allowHostChecks !== true &&

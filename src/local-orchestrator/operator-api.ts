@@ -1,3 +1,7 @@
+import {
+  legacyOperatorMethods,
+  workflowV1Removed,
+} from "./workflow-runtime.ts";
 import { screenGoalNoteWrite } from "./goal-planning-store.ts";
 import {
   DecisionAskBackError,
@@ -685,9 +689,10 @@ export async function readOperatorGoal(
             },
           }
         : next;
-  const discardBinding = head.headAvailable
-    ? goalDiscardBinding(store, summary.id)
-    : undefined;
+  const discardBinding =
+    head.headAvailable && summary.turn.reason.kind !== "v1-history"
+      ? goalDiscardBinding(store, summary.id)
+      : undefined;
   let goalNote = store.getGoalNote(summary.id);
   const completionEvidence = store.getGoalCompletionEvidence(summary.id);
   const ask = store.v2GoalPlannerAsk(summary.id);
@@ -727,7 +732,10 @@ export async function readOperatorGoal(
   if (discardBinding?.withoutPr) goal.discardWithoutPr = true;
   else delete goal.discardWithoutPr;
   const baseUpdate =
-    destination && goal.status === "active" && head.headAvailable
+    destination &&
+    goal.status === "active" &&
+    head.headAvailable &&
+    goal.turn.reason.kind !== "v1-history"
       ? await previewGoalBaseUpdate(
           store,
           destination.target,
@@ -823,6 +831,8 @@ export async function operatorAction(
   params: unknown,
   destination?: GoalExportTarget & Pick<OperatorApiOptions, "taskPublisher">,
 ): Promise<Reply> {
+  if (store.v2Runtime && legacyOperatorMethods.has(method))
+    return failure(workflowV1Removed);
   try {
     if (method === "goal.retryDecomposition") {
       const { id } = fields(params, ["id"]);
@@ -1041,6 +1051,7 @@ export async function operatorAction(
     const { id, confirm, expectedHead, expectedClosedPrNumber, withoutPr } =
       input;
     if (method === "goal.discard" && typeof id === "string") {
+      store.assertCurrentGoal(id);
       const goal = store.getGoal(identifier(id));
       if (goal && store.goalWorkflow(goal.id) === "v2") {
         fields(params, ["id", "confirm"]);
@@ -1505,6 +1516,8 @@ export async function goalPublishAction(
     | "goal.closePrAndDiscard",
   params: unknown,
 ): Promise<Reply> {
+  if (store.v2Runtime && legacyOperatorMethods.has(method))
+    return failure(workflowV1Removed);
   try {
     if (method === "goal.completeAfterMerge") {
       const { id, confirm } = fields(params, ["id", "confirm"]);
@@ -1595,6 +1608,7 @@ export async function goalPublishAction(
     }
     const input = fields(params, ["id", "method", "confirm"]);
     const id = identifier(input.id);
+    store.assertCurrentGoal(id);
     const requested = oneOf(input.method, autoMergeMethods);
     if (
       typeof input.confirm !== "string" ||
@@ -1845,6 +1859,8 @@ export async function dispatchPolicy(
   >,
 ): Promise<Reply | undefined> {
   const origin = "operator-ui";
+  if (store.v2Runtime && legacyOperatorMethods.has(method))
+    return failure(workflowV1Removed);
   try {
     switch (method) {
       case "memory.search":
@@ -2133,6 +2149,7 @@ export async function dispatchPolicy(
           ["id", "version", "edit", "answeredAsk", "selectedLabel"],
         );
         const goalId = identifier(id);
+        store.assertCurrentGoal(goalId);
         const expected = integer(version, 1, Number.MAX_SAFE_INTEGER);
         const label = optionalDecisionLabel(selectedLabel);
         if (label !== undefined && answeredAsk === undefined)
@@ -2210,6 +2227,7 @@ export async function dispatchPolicy(
           params,
           ["goalId", "gate", "value", "expected", "bindsScopeGrowth"],
         );
+        store.assertCurrentGoal(identifier(goalId));
         store.setGoalPolicy(
           identifier(goalId),
           oneOf(gate, RULE_GATES),
@@ -2449,6 +2467,8 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   }
 
   async function dispatch(method: string, params: unknown): Promise<Reply> {
+    if (store.v2Runtime && legacyOperatorMethods.has(method))
+      return failure(workflowV1Removed);
     try {
       switch (method) {
         case "hostCheck.clearInterrupted": {
@@ -2456,6 +2476,9 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           const proposalId = identifier(id);
           if (confirm !== `clear-interrupted-host-check ${proposalId}`)
             return failure("confirmation-mismatch");
+          const job = store.hostCheckJob();
+          if (store.v2Runtime && job && !("workflow" in job))
+            return failure(workflowV1Removed);
           store.recoverHostCheck(options.tryHostCheckRecoverySlot);
           return {
             result: store.clearInterruptedHostCheck(proposalId, "operator-ui"),

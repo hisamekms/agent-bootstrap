@@ -20,7 +20,7 @@ import {
   tryStartVmJob,
   withVmJob,
 } from "../../src/local-orchestrator/vm-job.ts";
-import { GoalPublisher } from "../../src/publish/goals.ts";
+import { requireWorkflowV2 } from "../../src/local-orchestrator/workflow-runtime.ts";
 import { githubGh } from "../../src/publish/github-gh.ts";
 import { EnvironmentStore } from "../../src/environments/store.ts";
 import { systemHost } from "../../src/onboarding/prerequisites.ts";
@@ -68,7 +68,6 @@ import {
   type ConciergeOptions,
 } from "../../src/local-orchestrator/concierge.ts";
 import type { RecycleReason } from "../../src/local-orchestrator/concierge-recycle.ts";
-import { localConfigFingerprint } from "../../src/local-orchestrator/concierge-actions.ts";
 import {
   openWorkplaceLifeline,
   parseWorkplaceArgs,
@@ -194,6 +193,16 @@ export function conciergeFailure(stage: string, error: unknown): string {
     `${message} (${code})\nnext: ${escapeTerminalControls(next)}`;
   if (error instanceof ConciergeSecretTestUnavailable)
     return `${message} (secret-test-required)\n${escapeTerminalControls(error.message)}\nnext: ${escapeTerminalControls(error.next)}`;
+  if (
+    error instanceof ConfigError &&
+    error.message.includes("workflow-v1-removed")
+  )
+    return `${message}. ${escapeTerminalControls(error.message)}\nnext: ${escapeTerminalControls(error.next)}`;
+  if (
+    error instanceof Error &&
+    /^workflow-v1-(cutover-blocked|read-failed)[ .(]/.test(error.message)
+  )
+    return `${message}. ${escapeTerminalControls(error.message)}`;
   if (error instanceof ConfigError)
     return withCause(
       error instanceof ActorConfigError
@@ -376,8 +385,10 @@ async function launchConcierge(
   );
   const volumeShell = flags.volumeShell;
   if (!volumeShell)
+    requireWorkflowV2(layers.config.workflow, target.project.name);
+  if (!volumeShell)
     requireV2Publish(
-      layers.config.workflow === "v2",
+      true,
       layers.config.verification,
       effective.config.publish,
       layers.approved?.config.checks,
@@ -476,7 +487,6 @@ async function launchConcierge(
     ? undefined
     : layers.config.verification;
   const toolchainProfile = targetVerificationProfile(layers.config);
-  let verificationStepsSeen = verificationConfig?.steps !== undefined;
   if (verificationConfig && !profiles.has(verificationConfig.profile))
     throw new Error(
       "The profile lock must include the configured Verification profile",
@@ -556,7 +566,6 @@ async function launchConcierge(
   let store: OrchestratorStore | undefined;
   let research: ResearchService | undefined;
   let readLiveBase: (() => Promise<string>) | undefined;
-  let publisher: GoalPublisher | undefined;
   let taskPublisher: TaskPublisher | undefined;
   let wakeConductor: (() => void) | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
@@ -616,10 +625,10 @@ async function launchConcierge(
         toolchainProfile,
         storeOptionsFromConfig(layers.config),
       );
+    store?.enableV2Runtime();
+    store?.configureGoalPublishing(effective.config.publish);
+    store?.assertWorkflowV2Startup();
     store?.recoverInterruptedV2Executions();
-    store?.configureWorkflow(layers.config.workflow ?? "v1");
-    if (store && layers.config.workflow !== "v2")
-      store.holdSuspendedV2Tasks("workflow-v1-configured");
     if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
@@ -789,16 +798,10 @@ async function launchConcierge(
       ),
     );
     function readVerification() {
-      const current = loadConfig(
+      const verification = loadConfig(
         { ...process.env, MSB_HOME: home },
         configDirectory,
       ).config.verification;
-      if (current?.steps) verificationStepsSeen = true;
-      // Legacy single-command sessions keep their startup command.
-      const verification =
-        layers.config.workflow === "v2" || verificationStepsSeen
-          ? current
-          : verificationConfig;
       if (!verification) return;
       if (!profiles.has(verification.profile))
         throw new Error(
@@ -820,8 +823,7 @@ async function launchConcierge(
         };
       },
     };
-    if (layers.config.workflow === "v2")
-      store.configureV2Checks(checkConfiguration);
+    store.configureV2Checks(checkConfiguration);
     store.configureV2MergeVersions(
       () => {
         const current = loadConfig(
@@ -843,15 +845,6 @@ async function launchConcierge(
           .review?.autoMerge,
     );
     const publishProvider = githubGh(repoRoot, target.env, undefined, scan);
-    publisher = new GoalPublisher(
-      store,
-      directory,
-      repoRoot,
-      publishProvider,
-      effective.config.publish,
-      scan,
-      effective.config.commits,
-    );
     taskPublisher = new TaskPublisher({
       store,
       directory,
@@ -924,7 +917,6 @@ async function launchConcierge(
       : {};
     const apiOptions = {
       store,
-      publisher,
       taskPublisher,
       stateDirectory: directory,
       localConfigFile: join(configDirectory, "local.json"),
@@ -1058,15 +1050,6 @@ async function launchConcierge(
           ...options,
           ...sessionOptions,
           lifetimeMs: lifetime * 60_000,
-          conciergeActions: localConcierge?.actions ?? [],
-          // Only an operator-started launch can lift a Workplace stop: the
-          // first launch or a Workplace restart, never a lifetime recycle.
-          conciergeActionsLaunch: {
-            operatorStarted:
-              sessionOptions.recycleReason === undefined ||
-              sessionOptions.recycleReason === "manual-retry",
-            file: localConfigFingerprint(join(configDirectory, "local.json")),
-          },
           repoRoot,
           target,
           registerConductorWake(wake) {
@@ -1088,7 +1071,6 @@ async function launchConcierge(
     let result: Awaited<ReturnType<typeof runRecyclingWorkplace>>;
     if (workplace) {
       workplace.signal.throwIfAborted();
-      publisher.start(workplace.signal);
       taskPublisher.start(workplace.signal);
       result = await runRecyclingWorkplace(
         {
@@ -1096,29 +1078,27 @@ async function launchConcierge(
           bootstrapRoot,
           mode,
           initialResume: flags.continue,
-          ...(effective.config.workflow === "v2" && {
-            onDemand: {
-              idleMs:
-                (effective.config.concierge?.idleMinutes ??
-                  DEFAULT_CONCIERGE_IDLE_MINUTES) * 60_000,
-              async runScheduler(signal, workplaceRepair) {
-                let runnerDrain: Promise<void> | undefined;
-                try {
-                  return await launchSession({
-                    signal,
-                    workplaceSignal: signal,
-                    schedulerOnly: true,
-                    workplaceRepair,
-                    onRunnerDrain: (drain) => {
-                      runnerDrain = drain;
-                    },
-                  });
-                } finally {
-                  await runnerDrain;
-                }
-              },
+          onDemand: {
+            idleMs:
+              (effective.config.concierge?.idleMinutes ??
+                DEFAULT_CONCIERGE_IDLE_MINUTES) * 60_000,
+            async runScheduler(signal, workplaceRepair) {
+              let runnerDrain: Promise<void> | undefined;
+              try {
+                return await launchSession({
+                  signal,
+                  workplaceSignal: signal,
+                  schedulerOnly: true,
+                  workplaceRepair,
+                  onRunnerDrain: (drain) => {
+                    runnerDrain = drain;
+                  },
+                });
+              } finally {
+                await runnerDrain;
+              }
             },
-          }),
+          },
           workplace,
           environment: createWorkplaceEnvironment({
             target,
@@ -1163,7 +1143,6 @@ async function launchConcierge(
       process.on("SIGINT", interrupt);
       process.on("SIGTERM", terminate);
       if (directStop) process.on("SIGHUP", hangup);
-      publisher.start();
       taskPublisher.start();
       result = await launchSession(
         directStop ? { signal: directStop.signal } : undefined,
@@ -1190,7 +1169,6 @@ async function launchConcierge(
     const continueClosing = researchClosed.catch(() => {});
     const closed = await Promise.allSettled([
       Promise.resolve().then(() => operator?.close()),
-      Promise.resolve().then(() => publisher?.stop()),
       Promise.resolve().then(() => taskPublisher?.stop()),
       researchClosed,
       continueClosing.then(() => observed?.close()),

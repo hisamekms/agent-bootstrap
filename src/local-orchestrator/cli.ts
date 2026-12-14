@@ -1,3 +1,4 @@
+import { requireWorkflowV2, workflowV1Removed } from "./workflow-runtime.ts";
 import { v2VerificationDigest } from "./tasks.ts";
 import { configuredVerification } from "./verification.ts";
 import { CHECK_DEFINITION_FILE } from "./checks.ts";
@@ -19,7 +20,7 @@ import {
   taskQuestionAction,
   taskReviewAction,
 } from "./operator-api.ts";
-import { GoalPublisher } from "../publish/goals.ts";
+import type { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
   autoMergeMethods,
@@ -125,7 +126,6 @@ import {
   previewGoalBaseUpdate,
   previewGoalDiscard,
   previewGoalBranchExport,
-  reconciliationIntegrationHeads,
   readGoalBranchHead,
 } from "./tasks.ts";
 import { displayProposal, proposalDecisionPreview } from "./proposal-answer.ts";
@@ -173,15 +173,8 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   task-resume <taskId>
   task-answer <taskId>
   goal-clear-boundary-hold <goalId>
-  retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
-  update-goal-base <goalId>
   discard-goal <goalId>
-  export-goal-branch <goalId> [--target <checkout>]
-  publish-goal <goalId>
-  merge-goal <goalId> [--method <squash|merge|rebase>] [--no-checks]
-  close-goal-pr <goalId>
-  complete-goal <goalId>
-  set-auto-merge <goalId> <off|squash|merge|rebase>
+  set-auto-merge <goalId> <off|squash|merge>
   show-execution <executionId>
   proposals [--status <pending|approved|rejected|registered>]
   show <proposalId|goalId|taskId>
@@ -195,7 +188,6 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   policy rules set --file <json>
   policy goal <goalId> <task-registration|integration> <inherit|human|agent> [--binds-scope-growth <true|false>]
   policy scope-growth <show|on|off> [--goal <goalId>]
-  policy task <taskId> <rule|human|agent>
   events [--subject <id>] [--limit <1-1000>]
   repair-drafts [--since <event-id|UTC-ISO-8601>] [--limit <1-1000>]`;
 
@@ -706,6 +698,7 @@ async function execute(
     }
     case "discard-goal": {
       const goal = store.getGoal(command.id);
+      if (goal) store.assertCurrentGoal(goal.id);
       if (goal && store.goalWorkflow(goal.id) === "v2") {
         await writeCheckedJson({
           id: goal.id,
@@ -839,6 +832,7 @@ async function execute(
     case "set-auto-merge": {
       const goal = store.getGoal(command.id);
       if (!goal) return refuse(io, "not-found");
+      store.assertCurrentGoal(goal.id);
       const v2 = store.goalWorkflow(goal.id) === "v2";
       if (v2 && command.method === "rebase")
         return refuse(io, "merge-method-unsupported");
@@ -1101,17 +1095,7 @@ async function execute(
           return refuse(io, "Confirmation did not match. Operation cancelled.");
       }
       const reconciled =
-        count === 0
-          ? rows
-          : store.reconcile(
-              rows,
-              await reconciliationIntegrationHeads(
-                store,
-                directory,
-                rows.tasks,
-              ),
-              recoverySlot,
-            );
+        count === 0 ? rows : store.reconcile(rows, undefined, recoverySlot);
       if (!count) {
         store.recoverHostCheck(recoverySlot);
         store.recoverV2GoalDiscards();
@@ -1224,6 +1208,7 @@ async function execute(
           const { progress } = store.goalTurnFacts([goal.id]).get(goal.id)!;
           await writeCheckedJson({
             ...goal,
+            ...(store.isLegacyGoal(goal.id) && { history: "v1 の履歴" }),
             ...(progress.retired && { progress }),
           });
           return 0;
@@ -1307,6 +1292,7 @@ async function execute(
           io,
           "Host checks require an answer through the operator UI.",
         );
+      if (command.kind !== "show") store.assertCurrentProposal(proposal.id);
       let scopeGrowthEnvironment;
       if (
         proposal.kind === "host-check" &&
@@ -1451,6 +1437,7 @@ async function execute(
     }
     case "policy-goal":
     case "policy-task": {
+      if (command.kind === "policy-goal") store.assertCurrentGoal(command.id);
       if (
         command.value !== "human" &&
         (await io.prompt(
@@ -1481,8 +1468,10 @@ async function execute(
       io.stdout.write("Project default updated.\n");
       return 0;
     case "policy-scope-growth":
-      if (command.value !== "show")
+      if (command.value !== "show") {
+        if (command.goalId) store.assertCurrentGoal(command.goalId);
         store.setScopeGrowth(command.value, "cli", command.goalId);
+      }
       await writeCheckedJson(store.scopeGrowthSettings(command.goalId));
       return 0;
     case "events": {
@@ -1502,7 +1491,7 @@ export async function runCli(
   io: CliIo,
   bootstrapRoot = bootstrapCheckout,
   env = process.env,
-  publisherProvider: (
+  _publisherProvider: (
     checkout: string,
     env: NodeJS.ProcessEnv,
     scan?: CredentialScanner,
@@ -1576,19 +1565,6 @@ export async function runCli(
     !io.isTTY
   )
     return refuse(io, "This command requires a terminal on stdin and stdout.");
-
-  if (
-    (command.kind === "export-goal-branch" ||
-      command.kind === "publish-goal" ||
-      command.kind === "merge-goal" ||
-      command.kind === "close-goal-pr") &&
-    db !== undefined &&
-    targetPath === undefined
-  )
-    return refuse(
-      io,
-      "With a custom --db, pass --target for the launcher target before the command.",
-    );
 
   if (db !== undefined && command.kind.startsWith("verification-"))
     return refuse(io, "Verification commands use the target's state database.");
@@ -1678,14 +1654,45 @@ export async function runCli(
       writeJson(io, screened, false);
       return 0;
     }
-    if (db === undefined)
-      await prepareTargetDirectory(bootstrapRoot, directory, env);
     const layers = loadConfig(env, target?.configDirectory, undefined, {
       allowProfileConflict:
         command.kind === "verification-set" ||
         command.kind === "verification-clear",
     });
     const { config, sources } = layers;
+    const readOrConfigure =
+      [
+        "show",
+        "show-execution",
+        "status",
+        "proposals",
+        "watch",
+        "inbox",
+        "events",
+        "policy-show",
+        "verification-show",
+        "verification-set",
+        "verification-clear",
+      ].includes(command.kind) ||
+      (command.kind === "policy-scope-growth" && command.value === "show");
+    if (!readOrConfigure)
+      requireWorkflowV2(config.workflow, target?.project.name);
+    if (
+      [
+        "update-goal-base",
+        "merge-goal",
+        "close-goal-pr",
+        "complete-goal",
+        "publish-goal",
+        "export-goal-branch",
+        "retry-task",
+        "policy-task",
+      ].includes(command.kind)
+    )
+      return refuse(io, workflowV1Removed);
+    if (db === undefined)
+      await prepareTargetDirectory(bootstrapRoot, directory, env);
+
     const store: OrchestratorStore = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {
@@ -1719,7 +1726,6 @@ export async function runCli(
             }
           : (targetScan ?? dbScan);
       const publishConfig = config.publish;
-      const { commits } = config;
       if (directory)
         store.configureHumanReview(
           goalHumanReviewReader(
@@ -1729,9 +1735,9 @@ export async function runCli(
                 ?.humanPaths ?? [],
           ),
         );
-      store.configureWorkflow(config.workflow ?? "v1");
+      store.enableV2Runtime();
       store.configureGoalPublishing(publishConfig);
-      if (directory && config.workflow === "v2")
+      if (directory)
         store.configureV2Checks({
           gitDir: join(directory, "repository.git"),
           readLocal() {
@@ -1767,23 +1773,6 @@ export async function runCli(
           ? { language, source }
           : undefined,
       );
-      const publisher =
-        [
-          "publish-goal",
-          "merge-goal",
-          "close-goal-pr",
-          "discard-goal",
-        ].includes(command.kind) && directory
-          ? new GoalPublisher(
-              store,
-              directory,
-              repoRoot,
-              publisherProvider(repoRoot, env, scan),
-              publishConfig,
-              scan,
-              commits,
-            )
-          : undefined;
       return await execute(
         io,
         store,
@@ -1794,7 +1783,6 @@ export async function runCli(
         target?.configDirectory,
         env,
         bootstrapRoot,
-        publisher,
       );
     } finally {
       store.close();
@@ -1839,6 +1827,14 @@ export async function runCli(
         "close-goal-pr",
       ].includes(command.kind) &&
       error instanceof OrchestratorStoreError
+    )
+      return refuse(io, error.code);
+    if (
+      error instanceof OrchestratorStoreError &&
+      (error.code === workflowV1Removed ||
+        (error.code === "not-found" &&
+          (command.kind === "policy-goal" ||
+            command.kind === "policy-scope-growth")))
     )
       return refuse(io, error.code);
     if (error instanceof ConfigError)

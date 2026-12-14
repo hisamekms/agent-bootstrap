@@ -408,6 +408,7 @@ export class TaskPublisher {
 
   start(signal?: AbortSignal) {
     if (this.#running || signal?.aborted) return;
+    if (this.#o.store.v2Runtime) this.#o.store.assertWorkflowV2Startup();
     this.#running = true;
     const stop = () => {
       void this.stop();

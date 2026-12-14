@@ -119,53 +119,50 @@ test("discard-goal requires a terminal and a target with a custom database", asy
   assert.deepEqual(untargeted.questions, []);
 });
 
-test("discard-goal previews the no-PR binding and refuses publishing started during confirmation", async () => {
+test("discard-goal refuses an old Goal before prompting and keeps history", async () => {
   using state = orchestratorFixture("lo-cli-discard-");
   const { store, root } = state;
   const target = cliTarget(root);
-  for (const publishDuringPreview of [false, true]) {
-    const proposal = store.proposeGoal(goal, { kind: "operator" });
-    const { goalId } = store.decide(proposal.id, {
-      digest: proposal.digest,
-      decision: "approve",
-      answerer: { kind: "human" },
+  const proposal = store.proposeGoal(goal, origin);
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const before = store.listEvents({ limit: 50 });
+  const result = await cli(state, ["discard-goal", "g1"], {
+    target,
+    isTTY: true,
+  });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /workflow-v1-removed/);
+  assert.deepEqual(result.questions, []);
+  const shown = await cli(state, ["show", "g1"]);
+  assert.equal(shown.code, 0);
+  assert.partialDeepStrictEqual(JSON.parse(shown.stdout), {
+    id: goalId,
+    status: "active",
+    history: "v1 の履歴",
+  });
+  assert.deepEqual(store.listEvents({ limit: 50 }), before);
+});
+
+test("Goal policy commands return not-found for an unknown Goal before prompting", async () => {
+  using state = orchestratorFixture("lo-cli-missing-goal-");
+  const before = state.store.listEvents({ limit: 20 });
+  for (const args of [
+    ["policy", "goal", "missing-goal", "integration", "agent"],
+    ["policy", "scope-growth", "off", "--goal", "g999"],
+  ]) {
+    const result = await cli(state, args, { isTTY: true });
+    assert.deepEqual(result, {
+      code: 1,
+      stdout: "",
+      stderr: "not-found\n",
+      questions: [],
     });
-    const { id, ref } = store.getGoal(goalId!)!;
-    const executionId = store.enqueueGoalDecomposition(id)!;
-    assert.equal(store.getExecution(executionId)?.status, "queued");
-    const result = await cli(state, ["discard-goal", ref.toLowerCase()], {
-      target,
-      isTTY: true,
-      answer(question, stdout) {
-        const phrase = `discard-goal ${ref.toLowerCase()} none`;
-        assert.equal(question, `Type "${phrase}" to confirm: `);
-        assert.partialDeepStrictEqual(JSON.parse(stdout), {
-          head: null,
-          withoutPr: true,
-        });
-        if (publishDuringPreview)
-          store.recordGoalPublish(id, "publish.authorized", null);
-        return phrase;
-      },
-    });
-    if (publishDuringPreview) {
-      assert.equal(result.code, 1);
-      assert.match(result.stderr, /stale-confirmation/);
-      assert.equal(store.getGoal(id)?.status, "active");
-      assert.equal(store.getExecution(executionId)?.status, "queued");
-    } else {
-      assert.equal(result.code, 0, result.stderr);
-      assert.equal(store.getGoal(id)?.status, "cancelled");
-      assert.equal(store.getExecution(executionId)?.status, "cancelled");
-      assert.partialDeepStrictEqual(
-        store.listEvents({ subjectId: id, limit: 1 })[0],
-        {
-          kind: "goal.status",
-          data: { withoutPr: true },
-        },
-      );
-    }
   }
+  assert.deepEqual(state.store.listEvents({ limit: 20 }), before);
 });
 
 test("status reports counts and pending gates, and show and proposals include content and origin", async () => {
@@ -273,15 +270,14 @@ test("CLI accepts case-insensitive Goal and Task refs and event subjects", async
     isTTY: true,
     answer: () => "retry-task G1-1",
   });
-  assert.equal(retried.code, 0);
-  assert.partialDeepStrictEqual(JSON.parse(retried.stdout), {
-    ref: "G1-1",
-    retries: 1,
-  });
+  assert.equal(retried.code, 1);
+  assert.match(retried.stderr, /workflow-v1-removed/);
+  assert.equal(retried.stdout, "");
+  assert.equal(state.store.getTask(taskId)?.retries, 0);
   assert.equal((await cli(state, ["show", "g2-1"])).code, 1);
 });
 
-test("proposal display identifies policy loosening and Task scope exceptions", async () => {
+test("proposal display identifies policy loosening and leaves old pending Tasks in history", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const { store } = state;
   store.setProjectDefaults(
@@ -310,7 +306,7 @@ test("proposal display identifies policy loosening and Task scope exceptions", a
     answerer: { kind: "human" },
   });
   assert.ok(goalId);
-  const task = store.proposeTask(
+  store.proposeTask(
     {
       goalId,
       title: "Out-of-scope task",
@@ -327,17 +323,8 @@ test("proposal display identifies policy loosening and Task scope exceptions", a
   const status = await cli(state, ["status"]);
   assert.equal(status.code, 0);
   assert.partialDeepStrictEqual(JSON.parse(status.stdout), {
-    counts: { goals: 1, tasks: 0, proposals: 2, pending: 1 },
-    pending: [
-      {
-        id: task.id,
-        gate: "task-registration",
-        effectivePolicy: "human",
-        policySource: "invariant",
-        invariant: "scope-exception",
-        humanAnswerRequired: true,
-      },
-    ],
+    counts: { goals: 1, tasks: 0, proposals: 2, pending: 0 },
+    pending: [],
   });
 });
 
@@ -408,7 +395,8 @@ test("a TTY approval shows the proposal first and records a human answer bound t
   assert.equal(result.code, 0);
   assert.doesNotMatch(result.stdout, /delegated/);
   assert.equal(store.getProposal(id)?.status, "approved");
-  assert.equal(store.listGoals()[0]?.planningCommit, nextMain);
+  assert.equal(store.listGoals()[0]?.planningCommit, null);
+  assert.equal(store.goalWorkflow(store.listGoals()[0]!.id), "v2");
   const event = store.listEvents({ subjectId: id, limit: 1 })[0];
   assert.ok(event);
   assert.partialDeepStrictEqual(event, {
@@ -472,7 +460,7 @@ test("CLI approval uses the checks-only Bun toolchain for Goals", async () => {
   );
 });
 
-test("an unreadable target main leaves Goal registration pending", async () => {
+test("v2 Goal registration leaves planning to the scheduler when main disappears during confirmation", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const { store } = state;
   const { id, digest } = store.proposeGoal(goal, origin);
@@ -485,14 +473,11 @@ test("an unreadable target main leaves Goal registration pending", async () => {
       return `approve ${digest.slice(0, 12)}`;
     },
   });
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /local-main-unavailable\nnext: Restore/);
-  assert.equal(store.getProposal(id)?.status, "pending");
-  assert.deepEqual(store.listGoals(), []);
-  assert.equal(
-    store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
-    "goal.proposed",
-  );
+  assert.equal(result.code, 0);
+  assert.equal(store.getProposal(id)?.status, "approved");
+  const registered = store.listGoals()[0]!;
+  assert.equal(store.goalWorkflow(registered.id), "v2");
+  assert.equal(registered.planningCommit, null);
 });
 
 test("delegated approvals and rejections use the normal confirmation and display attribution", async () => {
@@ -705,6 +690,7 @@ test("policy set warns about agent approval and requires a confirmed operator up
 
 test("operator CLI toggles scope growth for a project or one Goal and edits binding marks", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
+  state.store.configureWorkflow("v2");
   const proposal = state.store.proposeGoal(goal, origin);
   const { goalId } = state.store.decide(proposal.id, {
     digest: proposal.digest,
@@ -783,9 +769,10 @@ test("operator CLI toggles scope growth for a project or one Goal and edits bind
   assert.equal(state.store.policySettings().bindsScopeGrowth, true);
 });
 
-test("policy CLI edits ordered rules and per-Goal and per-Task overrides", async () => {
+test("policy CLI edits ordered rules and v2 Goal overrides", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const { store, root } = state;
+  store.configureWorkflow("v2");
   const proposal = store.proposeGoal(goal, origin);
   const { goalId } = store.decide(proposal.id, {
     digest: proposal.digest,
@@ -846,7 +833,7 @@ test("policy CLI edits ordered rules and per-Goal and per-Task overrides", async
         answer: () => "set policy",
       })
     ).code,
-    0,
+    1,
   );
   assert.equal(
     (
@@ -881,7 +868,7 @@ test("policy CLI edits ordered rules and per-Goal and per-Task overrides", async
       rules: [{ id: "docs", hitsLast7Days: 0 }],
       overrides: {
         goals: [{ goalId, gate: "integration", value: "human" }],
-        tasks: [{ taskId: task.taskId, value: "agent" }],
+        tasks: [],
       },
     },
   );
@@ -1452,7 +1439,7 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
     (
       await cli(state, ["reconcile"], {
         isTTY: true,
-        answer: () => "reconcile 3",
+        answer: () => "reconcile 4",
       })
     ).code,
     1,
@@ -1461,7 +1448,7 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
     isTTY: true,
     answer: () => {
       store.startExecution(queued.id);
-      return "reconcile 4";
+      return "reconcile 2";
     },
   });
   assert.match(changed.stderr, /list changed/);
@@ -1470,11 +1457,11 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
   const db = new Database(filename);
   try {
     db.query(
-      "CREATE TRIGGER deny_reconcile BEFORE INSERT ON events WHEN NEW.kind = 'task.status' BEGIN SELECT RAISE(ABORT, 'audit failure'); END",
+      "CREATE TRIGGER deny_reconcile BEFORE INSERT ON events WHEN NEW.kind = 'execution.finished' BEGIN SELECT RAISE(ABORT, 'audit failure'); END",
     ).run();
     const blocked = await cli(state, ["reconcile"], {
       isTTY: true,
-      answer: () => "reconcile 4",
+      answer: () => "reconcile 2",
     });
     assert.equal(blocked.code, 1);
     assert.equal(store.getExecution(running.id)?.status, "running");
@@ -1494,12 +1481,12 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
   });
   const recovered = await cli(state, ["reconcile"], {
     isTTY: true,
-    answer: () => "reconcile 5",
+    answer: () => "reconcile 3",
   });
   assert.equal(recovered.code, 0);
   assert.match(recovered.stdout, /"reconciled"/);
   assert.match(recovered.stdout, new RegExp(stillQueued.id));
-  for (const id of [running.id, queued.id, stillQueued.id]) {
+  for (const id of [queued.id, stillQueued.id]) {
     assert.partialDeepStrictEqual(store.getExecution(id), {
       status: "failed",
       result: { code: "interrupted" },
@@ -1520,13 +1507,8 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
       sessionId: session.id,
     },
   );
-  assert.deepEqual(
-    store.listEvents({ subjectId: task.taskId, limit: 1 })[0]?.data,
-    {
-      status: "failed",
-      code: "interrupted",
-    },
-  );
+  assert.equal(store.getExecution(running.id)?.status, "running");
+  assert.equal(store.getTask(task.taskId)?.status, "running");
   const empty = await cli(state, ["reconcile"], { isTTY: true });
   assert.equal(empty.code, 0);
   assert.deepEqual(JSON.parse(empty.stdout).reconciled, {
@@ -1534,106 +1516,18 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
     executions: [],
     tasks: [],
   });
+  store.enableV2Runtime();
   assert.ok(store.startSession("Concierge", "new", true));
 });
 
-test("retry-task confirms on a terminal, records retries and rejects ineligible states", async () => {
+test("retry-task refuses direct legacy calls without writing", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
-  const { store, filename } = state;
-  const proposal = store.proposeGoal(goal, origin);
-  const { goalId } = store.decide(proposal.id, {
-    digest: proposal.digest,
-    decision: "approve",
-    answerer: { kind: "human" },
-  });
-  const registered = store.proposeTask(
-    {
-      goalId,
-      title: "Task",
-      description: "",
-      acceptance: ["Done"],
-      actor: "Executor",
-      profile: "base",
-      paths: ["docs/"],
-      budgets: goal.scope.budgets,
-      dependsOn: [],
-    },
-    origin,
-  );
-  assert.equal(registered.status, "registered");
-  const id = registered.taskId;
-  const args = ["retry-task", id];
-  const phrase = `retry-task ${id}`;
-  const tty = { isTTY: true, answer: () => phrase };
-  assert.equal((await cli(state, args, tty)).code, 1);
-  assert.ok(store.claimTask(id));
-  assert.equal((await cli(state, args, tty)).code, 1);
-  store.failTask(id, "review-concern");
-  const nonTTY = await cli(state, args);
-  assert.match(nonTTY.stderr, /requires a terminal/);
-  assert.deepEqual(nonTTY.questions, []);
-  const wrong = await cli(state, args, { ...tty, answer: () => "yes" });
-  assert.equal(wrong.code, 1);
-  assert.equal(store.getTask(id)?.status, "failed");
-
-  const auditDb = new Database(filename);
-  try {
-    auditDb
-      .query(
-        "CREATE TRIGGER deny_retry BEFORE INSERT ON events WHEN NEW.kind = 'task.retried' BEGIN SELECT RAISE(ABORT, 'audit failure'); END",
-      )
-      .run();
-    assert.equal((await cli(state, args, tty)).code, 1);
-    assert.equal(store.getTask(id)?.status, "failed");
-    assert.equal(store.getTask(id)?.retries, 0);
-    auditDb.query("DROP TRIGGER deny_retry").run();
-  } finally {
-    auditDb.close();
-  }
-
-  for (let retries = 1; retries <= 6; retries++) {
-    const result = await cli(state, args, tty);
-    assert.equal(result.code, 0);
-    assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
-    assert.deepEqual(JSON.parse(result.stdout), {
-      id,
-      ref: "G1-1",
-      status: "registered",
-      retries,
-    });
-    assert.equal(store.readyTasks(1, [])[0]?.id, id);
-    assert.partialDeepStrictEqual(
-      store.listEvents({ subjectId: id, limit: 1 })[0],
-      {
-        kind: "task.retried",
-        data: {
-          retries,
-          origin: { kind: "operator", channel: "cli" },
-          budgetReset: true,
-        },
-      },
-    );
-    assert.ok(store.claimTask(id));
-    store.failTask(id, "review-concern");
-  }
-  assert.match((await cli(state, args, tty)).stderr, /retry limit/);
-  assert.throws(() => store.retryTask(id, 6), { code: "task-retry-limit" });
-  assert.equal(store.getTask(id)?.status, "failed");
-  assert.equal(store.getTask(id)?.retries, 6);
-
-  const db = new Database(filename);
-  try {
-    for (const status of ["awaiting-integration", "succeeded", "cancelled"]) {
-      db.query("UPDATE tasks SET status = ? WHERE id = ?").run(status, id);
-      assert.match((await cli(state, args, tty)).stderr, /Only failed Tasks/);
-      assert.throws(() => store.retryTask(id, 6), {
-        code: "invalid-transition",
-      });
-      assert.equal(store.getTask(id)?.status, status);
-    }
-  } finally {
-    db.close();
-  }
+  const before = state.store.listEvents({ limit: 100 });
+  const result = await cli(state, ["retry-task", "G1-1"], { isTTY: true });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /workflow-v1-removed/);
+  assert.deepEqual(result.questions, []);
+  assert.deepEqual(state.store.listEvents({ limit: 100 }), before);
 });
 
 test("show-execution escapes raw reviewer answers for the terminal", async () => {
@@ -1732,9 +1626,8 @@ test("CLI shows retirement progress, rejects forged supersedes, and has no retir
     answer: () => `approve ${digest.slice(0, 12)}`,
   });
   assert.equal(refused.code, 1);
-  assert.deepEqual(refused.questions, [
-    `Type "approve ${digest.slice(0, 12)}" to confirm: `,
-  ]);
+  assert.deepEqual(refused.questions, []);
+  assert.match(refused.stderr, /workflow-v1-removed/);
   assert.equal(store.getProposal(pending.id)?.status, "pending");
 });
 

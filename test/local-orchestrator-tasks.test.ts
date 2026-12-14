@@ -1475,8 +1475,13 @@ test(
     const f = goalBaseFixture(state);
     f.bareGit(["update-ref", "-d", f.ref, f.base]);
 
-    const result = await f.cli(f.args);
-    assert.equal(result.code, 0, result.stderr.join(""));
+    const preview = await previewGoalBaseUpdate(
+      store,
+      f.repoRoot,
+      f.directory,
+      f.goalId,
+    );
+    await preview.apply();
     assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
     assert.equal(store.getGoal(f.goalId)?.planningCommit, f.next);
     assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
@@ -1485,49 +1490,6 @@ test(
       to: f.next,
       branchless: true,
     });
-  },
-);
-
-test(
-  "update-goal-base confirms current local main, imports it and records the new base",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { store } = state;
-    const f = goalBaseFixture(state);
-    const taskId = task(store, f.goalId);
-    assert.ok(store.claimTask(taskId));
-    store.failTask(taskId, "review-concern");
-    const before = store.getTask(taskId);
-    const nonTTY = await f.cli(f.args, false);
-    assert.equal(nonTTY.code, 1);
-    assert.match(nonTTY.stderr.join(""), /requires a terminal/);
-    assert.deepEqual(nonTTY.questions, []);
-    const wrong = await f.cli(f.args, true, () => "yes");
-    assert.match(wrong.stderr.join(""), /Confirmation did not match/);
-    assert.equal(f.head(), f.base);
-    assert.deepEqual(f.events(), []);
-
-    const result = await f.cli(f.args);
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.deepEqual(result.questions, [`Type "${f.phrase}" to confirm: `]);
-    assert.equal(f.head(), f.next);
-    assert.equal(f.bareGit(["show", `${f.ref}:on-new-main`]), "new main");
-    assert.equal(store.getGoal(f.goalId)?.baseCommit, f.next);
-    assert.deepEqual(
-      f.events().map(({ data }) => data),
-      [{ from: f.base, to: f.next }],
-    );
-    const shown = await f.cli(["show", f.goalId], false);
-    assert.equal(JSON.parse(shown.stdout.join("")).baseCommit, f.next);
-    assert.deepEqual(store.getTask(taskId), before);
-    const retry = await f.cli(
-      ["retry-task", taskId],
-      true,
-      () => `retry-task ${taskId}`,
-    );
-    assert.equal(retry.code, 0, retry.stderr.join(""));
-    assert.equal(store.getTask(taskId)?.retries, 1);
   },
 );
 
@@ -1541,184 +1503,20 @@ test(
     assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
     assert.equal(store.getGoal(f.goalId)?.planningCommit, null);
 
-    const result = await f.cli(f.args);
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.deepEqual(JSON.parse(result.stdout[0]!), {
-      goalId: f.goalId,
-      from: f.base,
-      to: f.next,
-    });
+    const preview = await previewGoalBaseUpdate(
+      store,
+      f.repoRoot,
+      f.directory,
+      f.goalId,
+    );
+    await preview.apply();
+    assert.partialDeepStrictEqual(preview, { from: f.base, to: f.next });
     assert.equal(f.head(), f.next);
     assert.equal(store.getGoal(f.goalId)?.baseCommit, f.next);
     assert.deepEqual(
       f.events().map(({ data }) => data),
       [{ from: f.base, to: f.next, legacyBase: true }],
     );
-  },
-);
-
-test(
-  "update-goal-base refuses a legacy Goal with a rejected integration proposal",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { filename, store } = state;
-    const f = goalBaseFixture(state, false);
-    const taskId = task(store, f.goalId);
-    const content = {
-      ...pin,
-      goalId: f.goalId,
-      taskId,
-      branch: goalBranch(f.goalId),
-      changedPaths: ["docs/a.md"],
-      symlinks: [],
-      review: { result: "pass", notes: "Good" },
-    };
-    const db = new Database(filename);
-    try {
-      // Seed the proposal alone to exercise the proposal check independently
-      // of the Task status history normally recorded alongside it.
-      db.query(
-        `INSERT INTO proposals VALUES (?, 'integration', ?, ?, '{"kind":"host"}', 'rejected', ?, ?)`,
-      ).run(
-        randomUUID(),
-        JSON.stringify(content),
-        contentDigest(content),
-        new Date().toISOString(),
-        new Date().toISOString(),
-      );
-      const refused = await f.cli(f.args);
-      assert.equal(refused.code, 1);
-      assert.deepEqual(refused.stderr, [
-        "Goal base update refused (ineligible).\n",
-      ]);
-      assert.deepEqual(refused.questions, []);
-      assert.deepEqual(f.events(), []);
-      assert.equal(f.head(), f.base);
-      assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
-    } finally {
-      db.close();
-    }
-  },
-);
-
-test(
-  "update-goal-base rechecks legacy history after confirmation",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { filename, store } = state;
-    const f = goalBaseFixture(state, false);
-    const taskId = task(store, f.goalId);
-    const db = new Database(filename);
-    try {
-      const refused = await f.cli(f.args, true, () => {
-        db.query(
-          `INSERT INTO events VALUES (?, ?, 'task.status', 'task', ?, NULL, NULL, '{"status":"awaiting-integration","code":null}')`,
-        ).run(randomUUID(), new Date().toISOString(), taskId);
-        return f.phrase;
-      });
-      assert.equal(refused.code, 1);
-      assert.deepEqual(refused.stderr, [
-        "Goal base update refused (ineligible).\n",
-      ]);
-      assert.equal(f.head(), f.base);
-      assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
-      assert.deepEqual(f.events(), []);
-    } finally {
-      db.close();
-    }
-  },
-);
-
-test(
-  "update-goal-base refuses ineligible Goal and Task states with a fixed message",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { filename, store } = state;
-    const f = goalBaseFixture(state);
-    const taskId = task(store, f.goalId);
-    const db = new Database(filename);
-    async function refused(args = f.args) {
-      const result = await f.cli(args);
-      assert.equal(result.code, 1);
-      assert.deepEqual(result.stderr, [
-        "Goal base update refused (ineligible).\n",
-      ]);
-      assert.deepEqual(result.questions, []);
-    }
-    try {
-      await refused(["update-goal-base", randomUUID()]);
-      await refused(["update-goal-base", goal(store)]);
-      db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(f.goalId);
-      await refused();
-      db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(f.goalId);
-      for (const status of ["running", "awaiting-integration", "succeeded"]) {
-        db.query("UPDATE tasks SET status = ? WHERE id = ?").run(
-          status,
-          taskId,
-        );
-        await refused();
-      }
-      db.query("UPDATE tasks SET status = 'registered' WHERE id = ?").run(
-        taskId,
-      );
-      const { executor } = fixture();
-      await runner(store, executor).drain();
-      assert.equal(store.pendingIntegrations(f.goalId).length, 1);
-      db.query("UPDATE tasks SET status = 'failed' WHERE id = ?").run(taskId);
-      await refused();
-      assert.deepEqual(f.events(), []);
-      assert.equal(f.head(), f.base);
-    } finally {
-      db.close();
-    }
-  },
-);
-
-test(
-  "update-goal-base refuses a Task claim or ref change during confirmation",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { store } = state;
-    const f = goalBaseFixture(state);
-    const taskId = task(store, f.goalId);
-    const claimed = await f.cli(f.args, true, () => {
-      assert.ok(store.claimTask(taskId));
-      return f.phrase;
-    });
-    assert.deepEqual(claimed.stderr, [
-      "Goal base update refused (ineligible).\n",
-    ]);
-    assert.equal(f.head(), f.base);
-    store.failTask(taskId, "review-concern");
-    const changedMain = await f.cli(f.args, true, () => {
-      f.git(["update-ref", "refs/heads/main", f.base, f.next]);
-      return f.phrase;
-    });
-    assert.deepEqual(changedMain.stderr, [
-      "Goal base update refused (stale-base).\n",
-    ]);
-    assert.equal(f.head(), f.base);
-    f.git(["update-ref", "refs/heads/main", f.next, f.base]);
-    f.git(["push", f.bare, `${f.next}:refs/heads/next`]);
-    const changed = await f.cli(f.args, true, () => {
-      f.bareGit(["update-ref", f.ref, f.next, f.base]);
-      return f.phrase;
-    });
-    assert.deepEqual(changed.stderr, [
-      "Goal base update refused (stale-base).\n",
-    ]);
-    assert.equal(f.head(), f.next);
-    const stale = await f.cli(f.args);
-    assert.deepEqual(stale.stderr, [
-      "Goal base update refused (stale-base).\n",
-    ]);
-    assert.deepEqual(stale.questions, []);
-    assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
-    assert.deepEqual(f.events(), []);
   },
 );
 
@@ -1769,230 +1567,6 @@ exec /usr/bin/git "$@"
       { code: "stale-base" },
     );
     assert.equal(f.head(), winner);
-    assert.equal(store.getGoal(f.goalId)?.status, "active");
-  },
-);
-
-test(
-  "update-goal-base reports recording failure after a successful ref move",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { filename, store } = state;
-    const f = goalBaseFixture(state);
-    const db = new Database(filename);
-    try {
-      db.exec(`
-      CREATE TRIGGER deny_base_update BEFORE INSERT ON events
-      WHEN NEW.kind = 'goal.base-updated'
-      BEGIN SELECT RAISE(ABORT, 'audit failure'); END
-    `);
-      const result = await f.cli(f.args);
-      assert.equal(result.code, 1);
-      assert.match(
-        result.stderr.join(""),
-        /branch update completed.*recording.*failed/,
-      );
-      assert.equal(f.head(), f.next);
-      assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
-      assert.deepEqual(f.events(), []);
-    } finally {
-      db.close();
-    }
-  },
-);
-
-test(
-  "discard-goal confirms the private head, cancels registered tasks, and closes the goal",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { store } = state;
-    const f = goalBaseFixture(state);
-    f.git(["push", f.bare, `${f.next}:${f.ref}`]);
-    const taskId = task(store, f.goalId);
-    const failed = task(store, f.goalId);
-    assert.ok(store.claimTask(failed));
-    store.failTask(failed, "review-concern");
-    const key = store.getGoal(f.goalId)!.ref.toLowerCase();
-    const args = ["discard-goal", key];
-    const phrase = `discard-goal ${key} ${f.next.slice(0, 12)}`;
-    const mismatch = await f.cli(args, true, () => "wrong");
-    assert.equal(mismatch.code, 1);
-    assert.deepEqual(mismatch.stderr, [
-      "Confirmation did not match. Operation cancelled.\n",
-    ]);
-    assert.deepEqual(mismatch.questions, [`Type "${phrase}" to confirm: `]);
-    assert.deepEqual(JSON.parse(mismatch.stdout[0]!), {
-      goalId: key,
-      branch: goalBranch(f.goalId),
-      head: f.next,
-      withoutPr: true,
-    });
-    assert.equal(f.head(), f.next);
-    assert.equal(store.getGoal(f.goalId)?.status, "active");
-
-    const result = await f.cli(args, true, () => phrase);
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.equal(JSON.parse(result.stdout[1]!).status, "cancelled");
-    assert.equal(f.bareGit(["for-each-ref", "--format=%(refname)", f.ref]), "");
-    assert.equal(store.getTask(taskId)?.status, "cancelled");
-    assert.equal(store.getTask(failed)?.status, "failed");
-    assert.throws(() => store.retryTask(failed, 0), { code: "goal-inactive" });
-    assert.partialDeepStrictEqual(
-      store.listEvents({ subjectId: taskId, limit: 1 })[0],
-      { kind: "task.status", data: { status: "cancelled", code: null } },
-    );
-    assert.partialDeepStrictEqual(
-      store.listEvents({ subjectId: f.goalId, limit: 1 })[0],
-      {
-        kind: "goal.status",
-        data: { status: "cancelled", discardedHead: f.next },
-      },
-    );
-    for (const [command, message] of [
-      ["discard-goal", "Goal discard refused"],
-      ["update-goal-base", "Goal base update refused"],
-      ["export-goal-branch", "Goal branch export refused"],
-    ]) {
-      const refused = await f.cli([command!, f.goalId]);
-      assert.equal(refused.code, 1);
-      assert.deepEqual(refused.stderr, [`${message} (goal-inactive).\n`]);
-      assert.deepEqual(refused.questions, []);
-    }
-    const shown = await f.cli(["show", f.goalId], false);
-    assert.equal(JSON.parse(shown.stdout[0]!).status, "cancelled");
-  },
-);
-
-test(
-  "discard-goal refuses open or merged PRs and pending PR creation before confirmation",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-discard-");
-    const f = goalBaseFixture(state);
-    const record = {
-      destination: {
-        repository: "fixture/project",
-        remote: "origin",
-        base: "main",
-        branch: remoteGoalBranch(state.store.getGoal(f.goalId)!),
-      },
-      phase: "push",
-      head: f.base,
-    } as const;
-    const args = ["discard-goal", f.goalId];
-    const remote = fakePublishRemote();
-    const cli = () =>
-      f.cli(args, true, undefined, undefined, () => remote.provider);
-    const pr = {
-      number: 12,
-      url: "https://github.com/fixture/project/pull/12",
-      head: f.base,
-      autoMerge: "off",
-    } as const;
-    for (const publish of [
-      { pendingMutation: { step: "open-pr" } },
-      { pr: { ...pr, state: "open" } },
-      { pr: { ...pr, state: "merged" } },
-    ] as const) {
-      state.store.recordGoalPublish(f.goalId, "publish.polled", {
-        ...record,
-        ...publish,
-      });
-      const result = await cli();
-      assert.match(
-        result.stderr.join(""),
-        /goal-pr-open: .*close-goal-pr .*merged PR.*complete-goal .*PR creation is pending.*reconcile/,
-      );
-      assert.deepEqual(result.questions, []);
-    }
-    assert.deepEqual(remote.calls, []);
-    assert.equal(f.head(), f.base);
-    assert.equal(state.store.getGoal(f.goalId)?.status, "active");
-  },
-);
-
-test(
-  "discard-goal verifies an absent ref again after confirmation",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { store } = state;
-    const f = goalBaseFixture(state);
-    const args = ["discard-goal", f.goalId];
-    const phrase = `discard-goal ${f.goalId} none`;
-    f.bareGit(["update-ref", "-d", f.ref, f.base]);
-    const stale = await f.cli(args, true, () => {
-      f.bareGit(["update-ref", f.ref, f.base]);
-      return phrase;
-    });
-    assert.deepEqual(stale.stderr, ["Goal discard refused (stale-base).\n"]);
-    assert.equal(f.head(), f.base);
-    assert.equal(store.getGoal(f.goalId)?.status, "active");
-
-    f.bareGit(["update-ref", "-d", f.ref, f.base]);
-    const result = await f.cli(args, true, () => phrase);
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
-    assert.deepEqual(JSON.parse(result.stdout[0]!), {
-      goalId: f.goalId,
-      branch: goalBranch(f.goalId),
-      head: null,
-      withoutPr: true,
-    });
-    assert.partialDeepStrictEqual(
-      store.listEvents({ subjectId: f.goalId, limit: 1 })[0],
-      {
-        kind: "goal.status",
-        data: { status: "cancelled", discardedHead: null, withoutPr: true },
-      },
-    );
-  },
-);
-
-test(
-  "discard-goal refuses busy goals and changed heads without deleting the ref",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-tasks-");
-    const { store, filename } = state;
-    const f = goalBaseFixture(state);
-    const taskId = task(store, f.goalId);
-    const args = ["discard-goal", f.goalId];
-    const phrase = `discard-goal ${f.goalId} ${f.base.slice(0, 12)}`;
-    const busy = await f.cli(args, true, () => {
-      assert.ok(store.claimTask(taskId));
-      return phrase;
-    });
-    assert.deepEqual(busy.stderr, ["Goal discard refused (goal-busy).\n"]);
-    assert.equal(f.head(), f.base);
-    store.failTask(taskId, "review-concern");
-    store.retryTask(taskId, 0);
-
-    const { executor } = fixture();
-    await runner(store, executor).drain();
-    assert.equal(store.pendingIntegrations(f.goalId).length, 1);
-    const db = new Database(filename);
-    try {
-      db.query("UPDATE tasks SET status = 'failed' WHERE id = ?").run(taskId);
-      const pending = await f.cli(args);
-      assert.deepEqual(pending.stderr, ["Goal discard refused (goal-busy).\n"]);
-      assert.equal(f.head(), f.base);
-      db.query(
-        "UPDATE proposals SET status = 'rejected' WHERE kind = 'integration'",
-      ).run();
-    } finally {
-      db.close();
-    }
-
-    f.git(["push", f.bare, `${f.next}:refs/heads/next`]);
-    const stale = await f.cli(args, true, () => {
-      f.bareGit(["update-ref", f.ref, f.next, f.base]);
-      return phrase;
-    });
-    assert.deepEqual(stale.stderr, ["Goal discard refused (stale-base).\n"]);
-    assert.equal(f.head(), f.next);
     assert.equal(store.getGoal(f.goalId)?.status, "active");
   },
 );
@@ -3012,9 +2586,9 @@ testActorOutputLanguage(
         root,
         env,
       ),
-      0,
+      1,
     );
-    assert.equal(store.getProposal(proposal.id)?.status, "approved");
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
     assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
 
     assert.equal(
@@ -3027,9 +2601,9 @@ testActorOutputLanguage(
         root,
         env,
       ),
-      0,
+      1,
     );
-    assert.equal(git(["rev-parse", goalBranch(goalId)]), base);
+    assert.equal(git(["for-each-ref", `refs/heads/${goalBranch(goalId)}`]), "");
     assert.equal(existsSync(join(repoRoot, ".local")), false);
 
     command("/usr/bin/git", join(directory, "repository.git"), [
@@ -10219,8 +9793,17 @@ for (const updated of [false, true]) {
 
       if (updated)
         f.bareGit(["update-ref", f.ref, proposal.content.candidate, f.base]);
-      const result = await f.cli(["reconcile"], true, () => "reconcile 1");
-      assert.equal(result.code, 0, result.stderr.join(""));
+      const attempt = await f.cli(["reconcile"], true, () =>
+        assert.fail("legacy recovery prompt"),
+      );
+      assert.equal(attempt.code, 0, attempt.stderr.join(""));
+      assert.equal(store.getTask(f.taskId)?.code, "integration-uncertain");
+      // The old implementation is still available in this fixture for checking
+      // the pre-cutover recovery path.
+      store.reconcile(
+        store.reconciliationPreview(),
+        new Map([[proposal.id, updated ? proposal.content.candidate : f.base]]),
+      );
       assert.equal(
         store.getTask(f.taskId)?.status,
         updated ? "succeeded" : "failed",
@@ -10244,28 +9827,17 @@ test(
     f.git(["worktree", "add", "--detach", checkout, f.base]);
     const operator = (args: string[]) =>
       String(command("/usr/bin/git", checkout, args, "utf8")).trim();
-    const key = store.getGoal(f.goalId)!.ref.toLowerCase();
-    const args = ["export-goal-branch", key, "--repo", checkout];
-    const exportAt = (to: string) =>
-      f.cli(args, true, () => `export-goal-branch ${key} ${to.slice(0, 12)}`);
+    const previewExport = () =>
+      previewGoalBranchExport(store, checkout, f.directory, f.goalId);
+    const exportHead = async () => (await previewExport()).apply();
     const initialHead = operator(["rev-parse", "HEAD"]);
     const dirty = join(checkout, "operator.txt");
     writeFileSync(dirty, "preserve me\n");
-    assert.match(
-      (await f.cli(args, false)).stderr.join(""),
-      /requires a terminal/,
-    );
-    assert.match(
-      (await f.cli(args, true, () => "yes")).stderr.join(""),
-      /Confirmation did not match/,
-    );
 
     const hook = join(f.repoRoot, ".git", "reference-transaction");
     writeFileSync(hook, "#!/bin/sh\nexit 99\n", { mode: 0o700 });
     f.git(["config", "core.hooksPath", join(f.repoRoot, ".git")]);
-    const created = await exportAt(f.base);
-    assert.equal(created.code, 0, created.stderr.join(""));
-    assert.match(created.stdout.join(""), /into the operator checkout/);
+    await exportHead();
     assert.equal(operator(["rev-parse", f.ref]), f.base);
 
     approve(store, proposal);
@@ -10287,8 +9859,7 @@ test(
     );
     assert.equal(notes.length, 1);
     assert.equal(operator(["rev-parse", f.ref]), f.base);
-    const advanced = await exportAt(proposal.content.candidate);
-    assert.equal(advanced.code, 0, advanced.stderr.join(""));
+    await exportHead();
     assert.equal(operator(["show", `${branch}:docs/a.md`]), "Candidate 1");
     assert.equal(operator(["rev-parse", f.ref]), proposal.content.candidate);
     assert.equal(operator(["rev-parse", "HEAD"]), initialHead);
@@ -10306,26 +9877,16 @@ test(
     );
 
     operator(["-c", "core.hooksPath=/dev/null", "update-ref", f.ref, f.next]);
-    const refused = await exportAt(proposal.content.candidate);
-    assert.equal(refused.code, 1);
-    assert.match(refused.stderr.join(""), /non-fast-forward/);
+    await assert.rejects(exportHead(), { code: "non-fast-forward" });
     assert.equal(operator(["rev-parse", f.ref]), f.next);
-    assert.match(refused.stderr.join(""), /commits that are not in the Goal/);
     operator(["-c", "core.hooksPath=/dev/null", "switch", branch]);
-    const checkedOut = await exportAt(proposal.content.candidate);
-    assert.equal(checkedOut.code, 1);
-    assert.match(checkedOut.stderr.join(""), /branch-checked-out/);
-    assert.match(checkedOut.stderr.join(""), /Switch that worktree/);
+    await assert.rejects(exportHead(), { code: "branch-checked-out" });
 
     operator(["-c", "core.hooksPath=/dev/null", "switch", "--detach", f.base]);
     operator(["-c", "core.hooksPath=/dev/null", "update-ref", f.ref, f.base]);
-    const switched = await f.cli(args, true, () => {
-      operator(["-c", "core.hooksPath=/dev/null", "switch", branch]);
-      return `export-goal-branch ${key} ${proposal.content.candidate.slice(0, 12)}`;
-    });
-    assert.equal(switched.code, 1);
-    assert.equal(switched.questions.length, 1);
-    assert.match(switched.stderr.join(""), /branch-checked-out/);
+    const preview = await previewExport();
+    operator(["-c", "core.hooksPath=/dev/null", "switch", branch]);
+    await assert.rejects(preview.apply(), { code: "branch-checked-out" });
     assert.equal(operator(["rev-parse", f.ref]), f.base);
   },
 );
@@ -10378,7 +9939,7 @@ exec /usr/bin/git "$@"
 );
 
 test(
-  "operator export previews read-only, checks confirmation and scanning, and audits like the CLI",
+  "operator export previews read-only, checks confirmation and scanning, and audits the bound Git update",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-tasks-");
@@ -10599,12 +10160,12 @@ test(
     const noOp = await f.cli(["export-goal-branch", ref], true, () => confirm);
     assert.equal(noOp.code, 1);
     assert.deepEqual(noOp.questions, []);
-    assert.match(noOp.stderr.join(""), /already points to the Goal head/);
+    assert.match(noOp.stderr.join(""), /workflow-v1-removed/);
     assert.deepEqual(audit(), uiAudit);
 
     f.git(["update-ref", "-d", f.ref, to]);
-    const cli = await f.cli(["export-goal-branch", ref], true, () => confirm);
-    assert.equal(cli.code, 0);
+    const secondExport = await call(params);
+    assert.ok("result" in secondExport);
     assert.deepEqual(audit(), [...uiAudit, ...uiAudit]);
 
     f.git(["update-ref", "-d", f.ref, to]);
@@ -10653,50 +10214,21 @@ test(
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-tasks-");
-    const { root, store } = state;
+    const { store } = state;
     const f = stage3Fixture(state);
     const proposal = await f.proposal();
     approve(store, proposal);
     await f.work.drain();
-    const head = proposal.content.candidate;
-    const args = ["export-goal-branch", f.goalId];
     const setHead = (to: string) => f.bareGit(["update-ref", f.ref, to]);
-    const reply = () => `export-goal-branch ${f.goalId} ${head.slice(0, 12)}`;
-    const unusedDb = join(root, "unused-export.db");
-    const missingRepo = await f.cli(
-      [...args, "--repo", f.repoRoot],
-      true,
-      reply,
-      unusedDb,
-    );
-    assert.equal(missingRepo.code, 1);
-    assert.match(
-      missingRepo.stderr.join(""),
-      /custom --db, pass --target for the launcher target/,
-    );
-    assert.deepEqual(missingRepo.questions, []);
-    assert.equal(existsSync(unusedDb), false);
-
+    const preview = () =>
+      previewGoalBranchExport(store, f.repoRoot, f.directory, f.goalId);
     setHead(f.base);
-    const preview = await f.cli(args, true, reply);
-    assert.equal(preview.code, 1);
-    assert.match(preview.stderr.join(""), /export-head-mismatch/);
-    assert.deepEqual(preview.questions, []);
-
-    setHead(head);
-    const apply = await f.cli(args, true, () => {
-      setHead(f.base);
-      return reply();
-    });
-    assert.equal(apply.code, 1);
-    assert.match(apply.stderr.join(""), /export-head-mismatch/);
-    assert.equal(apply.questions.length, 1);
+    await assert.rejects(preview(), { code: "export-head-mismatch" });
+    setHead(proposal.content.candidate);
+    const ready = await preview();
+    setHead(f.base);
+    await assert.rejects(ready.apply(), { code: "export-head-mismatch" });
     assert.equal(f.git(["for-each-ref", f.ref]), "");
-    assert.ok(
-      store
-        .listEvents({ subjectId: f.goalId, limit: 50 })
-        .every(({ kind }) => !kind.startsWith("goal.export")),
-    );
   },
 );
 
@@ -12350,7 +11882,14 @@ for (const scenario of [
           ),
           0,
         );
-        assert.equal(JSON.parse(output).next, message);
+        const historicalTask = JSON.parse(output);
+        assert.partialDeepStrictEqual(historicalTask, {
+          id: taskId,
+          ref: detail.ref,
+          status: "failed",
+          code: "env-missing",
+        });
+        assert.equal(Object.hasOwn(historicalTask, "next"), false);
         return;
       }
       if (
@@ -13035,99 +12574,6 @@ async function integratedGoal(state: TaskState, title?: string) {
 }
 
 test(
-  "discard-goal waits for the publisher lock before discarding a Goal with publish activity",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-discard-lock-");
-    const { store } = state;
-    const f = goalBaseFixture(state);
-    const remote = fakePublishRemote();
-    store.recordGoalPublish(f.goalId, "publish.polled", {
-      destination: {
-        repository: "fixture/project",
-        remote: "origin",
-        base: "main",
-        branch: remoteGoalBranch(store.getGoal(f.goalId)!),
-      },
-      phase: "push",
-      head: f.base,
-    });
-    const lockPath = join(f.directory, "publish.lock.db");
-    writeFileSync(lockPath, "", { mode: 0o600 });
-    using lock = new Database(lockPath);
-    lock.exec("BEGIN IMMEDIATE");
-    const cli = () =>
-      f.cli(
-        ["discard-goal", f.goalId],
-        true,
-        () => `discard-goal ${f.goalId} ${f.base.slice(0, 12)}`,
-        undefined,
-        () => remote.provider,
-      );
-    const busy = await cli();
-    assert.deepEqual(busy.stderr, ["Goal discard refused (goal-busy).\n"]);
-    assert.equal(busy.questions.length, 1);
-    assert.equal(f.head(), f.base);
-    lock.exec("ROLLBACK");
-
-    const result = await cli();
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
-    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
-    assert.deepEqual(remote.calls, []);
-  },
-);
-
-test(
-  "discard-goal succeeds after a failed push leaves a pending mutation",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-discard-push-");
-    const { store } = state;
-    const f = await integratedGoal(state);
-    const remote = fakePublishRemote();
-    remote.controls.beforePush = async () => {
-      throw new PublishError("publish-push-failed");
-    };
-    const publisher = new GoalPublisher(
-      store,
-      f.directory,
-      f.repoRoot,
-      remote.provider,
-      { enabled: true },
-    );
-    await assert.rejects(publisher.publish(f.goalId, f.integratedHead), {
-      code: "publish-push-failed",
-    });
-    const record = store.goalPublishRecord(f.goalId);
-    assert.partialDeepStrictEqual(record, {
-      failure: "publish-push-failed",
-      pendingMutation: { step: "push" },
-    });
-    assert.equal(record?.pr, undefined);
-
-    const calls = [...remote.calls];
-    const result = await f.cli(
-      ["discard-goal", f.goalId],
-      true,
-      () => `discard-goal ${f.goalId} ${f.integratedHead.slice(0, 12)}`,
-      undefined,
-      () => remote.provider,
-    );
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
-    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
-    assert.deepEqual(remote.calls, calls);
-    assert.partialDeepStrictEqual(
-      store
-        .listEvents({ subjectId: f.goalId, limit: 20 })
-        .find(({ kind }) => kind === "goal.discard-authorized"),
-      { data: { pendingMutation: "push" } },
-    );
-  },
-);
-
-test(
   "closed PR discard refuses offline and reopened PRs, and succeeds once closed again",
   gitTestOptions,
   async () => {
@@ -13203,9 +12649,7 @@ test(
     ).run(taskId);
     await assert.rejects(preview.apply(), { code: "host-check-blocked" });
     const blocked = await cli();
-    assert.deepEqual(blocked.stderr, [
-      "Goal discard refused (host-check-blocked).\n",
-    ]);
+    assert.deepEqual(blocked.stderr, ["workflow-v1-removed\n"]);
     assert.deepEqual(remote.calls, []);
     db.query("DELETE FROM host_check_runs WHERE task_id = ?").run(taskId);
 
@@ -13217,10 +12661,7 @@ test(
     await holder;
     const offline = await cli();
     assert.equal(offline.code, 1);
-    assert.match(
-      offline.stderr.join(""),
-      /goal-pr-state-unavailable: .*gh auth/,
-    );
+    assert.match(offline.stderr.join(""), /workflow-v1-removed/);
     assert.deepEqual(events(), before);
     assert.equal(store.getGoal(f.goalId)?.status, "active");
     assert.equal(f.head(), f.base);
@@ -13248,16 +12689,7 @@ test(
 
     remote.controls.pr = pr;
     store.recordGoalPublish(f.goalId, "publish.pr-closed", record);
-    const result = await cli();
-    assert.equal(result.code, 0, result.stderr.join(""));
-    assert.deepEqual(JSON.parse(result.stdout[0]!), {
-      goalId: key,
-      branch: goalBranch(f.goalId),
-      head: f.base,
-      expectedClosedPrNumber: pr.number,
-      prCheck:
-        "The PR state is read again from the publish provider before the discard.",
-    });
+    await preview.apply();
     assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
     assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
   },
@@ -16015,167 +15447,6 @@ test(
   },
 );
 
-test(
-  "publish and auto-merge CLI commands require their typed confirmations",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-publish-");
-    const f = await integratedGoal(state);
-    const remote = fakePublishRemote("passed");
-    const env = configEnv(state.root);
-    writePrivateConfig(
-      join(projectConfigDirectory("source", env), "local.json"),
-      configRoot(env),
-      {
-        version: 1,
-        publish: { enabled: true, mergeMethod: "rebase" },
-      },
-    );
-    const output: string[] = [];
-    const errors: string[] = [];
-    const queued: string[] = [];
-    const run = (
-      args: string[],
-      isTTY: boolean,
-      prompt: (message: string) => string,
-    ) =>
-      runCli(
-        ["--db", state.filename, "--target", f.repoRoot, ...args],
-        {
-          stdin: new PassThrough(),
-          stdout: { write: (text) => output.push(text) },
-          stderr: { write: (text) => errors.push(text) },
-          isTTY,
-          prompt,
-        },
-        state.root,
-        env,
-        () => ({
-          ...remote.provider,
-          async mergePullRequest(_destination, _number, method) {
-            queued.push(method);
-          },
-        }),
-      );
-    for (const flags of [
-      ["--method"],
-      ["--method", "ff-only"],
-      ["--method", "merge", "--method", "squash"],
-      ["--no-checks", "--no-checks"],
-    ]) {
-      assert.equal(
-        await run(["merge-goal", "G1", ...flags], true, () => {
-          throw new Error("unexpected prompt");
-        }),
-        2,
-      );
-    }
-    for (const args of [
-      ["publish-goal", "G1"],
-      ["set-auto-merge", "G1", "rebase"],
-      ["complete-goal", "G1"],
-      ["merge-goal", "G1", "--method", "merge"],
-      ["close-goal-pr", "G1"],
-    ]) {
-      assert.equal(
-        await run(args, false, () => {
-          throw new Error("unexpected prompt");
-        }),
-        1,
-      );
-      assert.equal(await run(args, true, () => "yes"), 1);
-    }
-    assert.deepEqual(remote.mutations, []);
-    assert.equal(state.store.goalAutoMerge(f.goalId).method, "off");
-    const answer = (message: string) =>
-      /^Type "([^"]+)" to confirm: $/.exec(message)?.[1] ?? "";
-    assert.equal(
-      await run(["set-auto-merge", "G1", "rebase"], true, answer),
-      0,
-    );
-    assert.equal(await run(["publish-goal", "G1"], true, answer), 0);
-    assert.equal(remote.mutations.at(-1), "auto-merge rebase");
-    assert.equal(
-      await run(["close-goal-pr", "G1"], true, (message) => {
-        assert.equal(
-          answer(message),
-          `close-goal-pr G1 #12 ${f.integratedHead}`,
-        );
-        return answer(message);
-      }),
-      0,
-    );
-    assert.equal(remote.mutations.at(-1), "close-pr");
-    assert.equal(await run(["publish-goal", "G1"], true, answer), 0);
-    assert.equal(
-      await run(["merge-goal", "G1"], true, (message) => {
-        assert.equal(
-          answer(message),
-          `merge-goal G1 #13 ${f.integratedHead} rebase checks=passed`,
-        );
-        return "yes";
-      }),
-      1,
-    );
-    remote.controls.pr = { ...remote.controls.pr!, checks: "none" };
-    const record = state.store.goalPublishRecord(f.goalId)!;
-    state.store.recordGoalPublish(f.goalId, "publish.polled", {
-      ...record,
-      pr: remote.controls.pr,
-    });
-    const answerWithCheckPreview = (message: string) => {
-      assert.equal(JSON.parse(output.at(-1)!).checks, "none");
-      assert.match(answer(message), / checks=none$/);
-      return answer(message);
-    };
-    assert.equal(
-      await run(["merge-goal", "G1"], true, answerWithCheckPreview),
-      1,
-    );
-    assert.match(errors.at(-1)!, /publish-no-checks/);
-    const noChecks = remote.controls.pr;
-    for (const [checks, code] of [
-      ["pending", "publish-checks-pending"],
-      ["passed", "stale-confirmation"],
-    ] as const) {
-      assert.equal(
-        await run(["merge-goal", "G1", "--no-checks"], true, (message) => {
-          remote.controls.pr = { ...noChecks, checks };
-          return answerWithCheckPreview(message);
-        }),
-        1,
-      );
-      assert.ok(errors.at(-1)!.includes(code));
-    }
-    remote.controls.pr = noChecks;
-    assert.deepEqual(queued, []);
-    assert.equal(
-      await run(
-        ["merge-goal", "G1", "--no-checks", "--method", "merge"],
-        true,
-        answerWithCheckPreview,
-      ),
-      0,
-    );
-    assert.deepEqual(queued, ["merge"]);
-    const mergedHead = "a".repeat(40);
-    state.store.recordGoalPublish(f.goalId, "publish.polled", {
-      ...record,
-      pr: { ...record.pr!, state: "merged", head: mergedHead },
-    });
-    assert.equal(await run(["complete-goal", "G1"], true, () => "yes"), 1);
-    assert.equal(state.store.getGoal(f.goalId)?.status, "active");
-    assert.equal(
-      await run(["complete-goal", "G1"], true, (message) => {
-        assert.equal(answer(message), `complete-goal G1 #13 ${mergedHead}`);
-        return answer(message);
-      }),
-      0,
-    );
-    assert.equal(state.store.getGoal(f.goalId)?.status, "done");
-  },
-);
-
 for (const instructionPath of [undefined, AGENTS_INSTRUCTION_PATH]) {
   test(
     `publish with no private review patterns ${instructionPath ? "requires review for AGENTS.md" : "auto-merges without fetching the PR base"}`,
@@ -17385,7 +16656,7 @@ test(
     const cliApproval = await f.cli(["approve", proposal.id]);
     assert.equal(cliApproval.code, 1);
     assert.deepEqual(cliApproval.questions, []);
-    assert.match(cliApproval.stderr.join(""), /human-review-required/);
+    assert.match(cliApproval.stderr.join(""), /workflow-v1-removed/);
     const answer = parsePanelAnswer({
       id: proposal.id,
       ...input,
@@ -17457,45 +16728,9 @@ test(
     const cliMerge = await f.cli(["merge-goal", f.goalId]);
     assert.equal(cliMerge.code, 1);
     assert.deepEqual(cliMerge.questions, []);
-    assert.match(cliMerge.stderr.join(""), /human-review-required/);
-    assert.match(cliMerge.stdout.join(""), /docs\/a\.md/);
-    writeReviewConfig([]);
-    const staleCli = await f.cli(
-      ["merge-goal", f.goalId],
-      true,
-      (prompt) => {
-        writeReviewConfig(patterns);
-        return /^Type "([^"]+)" to confirm: $/.exec(prompt)?.[1] ?? "";
-      },
-      undefined,
-      () => remote.provider,
-    );
-    assert.equal(staleCli.code, 1);
-    assert.equal(staleCli.questions.length, 1);
-    assert.match(staleCli.stderr.join(""), /human-review-required/);
+    assert.match(cliMerge.stderr.join(""), /workflow-v1-removed/);
+    assert.deepEqual(cliMerge.stdout, []);
     assert.ok(!remote.mutations.includes("merge-pr squash"));
-    const other = initConfigRepo(join(state.root, "other-target"));
-    addProject(other, undefined, env);
-    const wrongTargetErrors: string[] = [];
-    assert.equal(
-      await runCli(
-        ["--db", state.filename, "--target", other, "merge-goal", f.goalId],
-        {
-          isTTY: true,
-          stdin: new PassThrough(),
-          stdout: { write() {} },
-          stderr: { write: (text) => wrongTargetErrors.push(text) },
-          prompt: () => {
-            throw new Error("Unexpected prompt");
-          },
-        },
-        state.root,
-        env,
-        () => remote.provider,
-      ),
-      1,
-    );
-    assert.match(wrongTargetErrors.join(""), /export-head-mismatch/);
     const detail = await readOperatorGoal(store, f.directory, f.goalId);
     assert.deepEqual(detail?.publish.humanReviewPaths, paths);
     const confirm = detail?.prActions?.merge?.squash;
@@ -18076,7 +17311,7 @@ test(
 );
 
 test(
-  "CLI can reject a proposal after the local Goal ref moves",
+  "CLI leaves a legacy integration proposal in history when its Goal ref moves",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-reject-moved-goal-");
@@ -18084,16 +17319,17 @@ test(
     const proposal = await f.proposal();
     f.bareGit(["update-ref", f.ref, proposal.content.candidate]);
     const approve = await f.cli(["approve", proposal.id]);
-    assert.match(approve.stderr.join(""), /export-head-mismatch/);
+    assert.match(approve.stderr.join(""), /workflow-v1-removed/);
     const reject = await f.cli(
       ["reject", proposal.id],
       true,
       (prompt) => /^Type "([^"]+)" to confirm: $/.exec(prompt)?.[1] ?? "",
     );
-    assert.equal(reject.code, 0, reject.stderr.join(""));
+    assert.equal(reject.code, 1);
+    assert.match(reject.stderr.join(""), /workflow-v1-removed/);
     assert.equal(
       state.store.getProposalDetails(proposal.id)?.status,
-      "rejected",
+      "pending",
     );
   },
 );

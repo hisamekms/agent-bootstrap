@@ -33,7 +33,7 @@ Doctor reports ok, missing, wrong, or skipped for each check and prints one next
 Run agent-bootstrap help setup, then repeat doctor after setup.
 
 **Human involvement**  
-The operator updates local main. In opted-in projects the trusted host publishes finished Goals.
+The operator updates local main. In opted-in projects the trusted host publishes Task PRs.
 
 ## setup
 
@@ -103,7 +103,7 @@ The launcher prints its session ID and audit database path and opens Claude Code
 Describe the desired Goal in the Concierge and inspect proposals from a second host terminal.
 
 **Human involvement**  
-The operator starts the session and reviews provider access and costs. The operator updates local main. In opted-in projects the trusted host publishes finished Goals.
+The operator starts the session and reviews provider access and costs. The operator updates local main. In opted-in projects the trusted host publishes Task PRs.
 
 ## workplace
 
@@ -194,10 +194,10 @@ The operator answers human-policy gates unless they explicitly delegate a termin
 
 ## approve
 
-Review a pinned proposal, record an answer, and export the completed Goal branch locally.
+Review a current Goal proposal and record a digest-bound answer.
 
 **Prerequisites**  
-A proposal ID from status or proposals and a host TTY for decisions or export.
+A proposal ID from status or proposals and a host TTY for decisions.
 
 ```sh
 agent-bootstrap --target /path/to/project policy show --json
@@ -205,22 +205,17 @@ agent-bootstrap --target /path/to/project show "$proposal_id" --json
 agent-bootstrap --target /path/to/project approve "$proposal_id"
 agent-bootstrap --target /path/to/project reject "$proposal_id"
 agent-bootstrap --target /path/to/project approve "$proposal_id" --on-behalf --delegate-session "$session_id" --authorization "$authorization"
-agent-bootstrap --target /path/to/project export-goal-branch "$goal_id"
-agent-bootstrap --target /path/to/project publish-goal "$goal_id"
-agent-bootstrap --target /path/to/project merge-goal "$goal_id"
-agent-bootstrap --target /path/to/project close-goal-pr "$goal_id"
-agent-bootstrap --target /path/to/project complete-goal "$goal_id"
 agent-bootstrap --target /path/to/project set-auto-merge "$goal_id" off
 ```
 
 **Expected output**  
-Review the digest, effective policy and integration diff stat, choose approve or reject, and type the exact confirmation phrase. Export previews the destination and heads before confirmation.
+Review the proposal and its digest and policy, then type the confirmation phrase.
 
 **Next action**  
-Wait for integration in status. Publishing is automatic in opted-in projects.
+Check the Goal and Task stages in Workplace.
 
 **Human involvement**  
-The operator answers human-policy gates unless they explicitly delegate a terminal answer. The operator updates local main. In opted-in projects the trusted host publishes finished Goals.
+The operator answers human-policy gates unless they explicitly delegate a terminal answer. The operator updates local main. In opted-in projects the trusted host publishes Task PRs.
 
 ## audit
 
@@ -280,17 +275,16 @@ agent-bootstrap doctor --target /path/to/project
 agent-bootstrap --target /path/to/project verification set --profile bun -- bun test
 agent-bootstrap --target /path/to/project verification show --json
 agent-bootstrap --target /path/to/project verification clear
-agent-bootstrap --target /path/to/project update-goal-base "$goal_id"
 ```
 
 **Expected output**  
-Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 900,000 milliseconds, and the Task's `maxExecutionMs` can lower it. Base updates require an eligible, untouched Goal and preview both commits.
+Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 900,000 milliseconds, and the Task's `maxExecutionMs` can lower it.
 
 **Next action**  
-Launch with the same target. Keep verification configured until its integration proposals are resolved.
+Launch with the same target and configure verification or Checks before running Tasks.
 
 **Human involvement**  
-The operator confirms verification changes and eligible base updates from a host TTY. The operator updates local main. In opted-in projects the trusted host publishes finished Goals.
+The operator confirms verification changes from a host TTY. The operator updates local main. In opted-in projects the trusted host publishes Task PRs.
 
 ## configuration
 
@@ -329,19 +323,19 @@ Use the same target and database as the launcher. Stop the launcher before recon
 
 ```sh
 agent-bootstrap doctor --target /path/to/project
+agent-bootstrap doctor --workflow-v1
 agent-bootstrap --target /path/to/project reconcile
 agent-bootstrap --target /path/to/project show-execution "$execution_id" --json
-agent-bootstrap --target /path/to/project retry-task "$task_id"
 agent-bootstrap concierge --target /path/to/project --continue --mode default
 agent-bootstrap sandbox shell --json
 agent-bootstrap sandbox shell --profile base --run
 ```
 
 **Expected output**  
-Reconcile previews unfinished records before confirmation. Retry registers a failed Task with a new attempt. For path-violation, inspect the rejected paths with show or show-execution. For unsafe-input-symlink, use relative links inside the repository and retry with the corrected commit. For env-missing, use show or show-execution for guidance on building the environment. For secret-test-required, run the self-test command printed by doctor or the launcher. Launcher codes identify configuration, volume, runtime home or version, audit store, Git integration, state store, and gateway startup failures. Follow the displayed next action and keep the audit database for diagnosis.
+Reconcile previews unfinished records before confirmation. Resume eligible v2 Tasks with task-resume. For path-violation, inspect the rejected paths with show or show-execution. For unsafe-input-symlink, use relative links inside the repository and retry with the corrected commit. For env-missing, use show or show-execution for guidance on building the environment. For secret-test-required, run the self-test command printed by doctor or the launcher. Launcher codes identify configuration, volume, runtime home or version, audit store, Git integration, state store, and gateway startup failures. Follow the displayed next action and keep the audit database for diagnosis.
 
 **Next action**  
-Check status for the new attempt. If integration remains uncertain, inspect the private ref and integration journal before retrying.
+Inspect the current stage with show. Resolve uncertain old operations using the pre-cutover version and its audit.
 
 **Human involvement**  
 The operator confirms reconciliation and retries from a host TTY.
@@ -367,7 +361,7 @@ Policy reports gate defaults, ordered rules, and Goal and Task overrides. Propos
 Review the proposed paths, verification result, digest, and policy before answering each gate.
 
 **Human involvement**  
-The operator updates local main. In opted-in projects the trusted host publishes finished Goals. The operator answers human-policy gates unless they explicitly delegate a terminal answer. Keep API keys in Keychain. Review mount and egress grants separately.
+The operator updates local main. In opted-in projects the trusted host publishes Task PRs. The operator answers human-policy gates unless they explicitly delegate a terminal answer. Keep API keys in Keychain. Review mount and egress grants separately.
 
 ## volume
 
@@ -434,22 +428,22 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap show <proposalId|goalId|taskId>` → One proposal, Goal, or Task object.
 - `agent-bootstrap approve <proposalId> [--on-behalf --delegate-session <id> --authorization <text>]` → { preview, result } with proposal preview and recorded decision.
 - `agent-bootstrap reject <proposalId> [--on-behalf --delegate-session <id> --authorization <text>]` → { preview, result } with proposal preview and recorded decision.
-- `agent-bootstrap policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent> | policy task <taskId> <rule|human|agent>` → Gate defaults, ordered rules with recent hits, and Goal and Task overrides for show.
+- `agent-bootstrap policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent>` → Gate defaults, ordered rules with recent hits, and Goal and Task overrides for show.
 - `agent-bootstrap events [--subject <id>] [--limit <1-1000>]` → Array of event records.
 - `agent-bootstrap show-execution <executionId>` → One execution record with available outcome and usage.
 - `agent-bootstrap task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path> | task-review <taskId> approve --merge <squash|merge>` → Task review preview followed by a separate result object after confirmation.
 - `agent-bootstrap task-merge <taskId> <squash|merge>` → Task merge review evidence followed by the authorization result after confirmation.
 - `agent-bootstrap task-resume <taskId>` → Held Task preview followed by a separate resume result object after confirmation.
-- `agent-bootstrap retry-task <taskId>` → Updated Task record. Each Task allows up to six regular retries.
+- `agent-bootstrap retry-task <taskId>` → Refused with workflow-v1-removed.
 - `agent-bootstrap reconcile` → { reconciled } with sessions, executions, and tasks.
-- `agent-bootstrap update-goal-base <goalId>` → { preview, result } with old and new commits and updated Goal.
-- `agent-bootstrap discard-goal <goalId>` → { goalId, branch, head, withoutPr?, expectedClosedPrNumber?, prCheck? } preview, followed by the cancelled Goal record on confirmation.
+- `agent-bootstrap update-goal-base <goalId>` → Refused with workflow-v1-removed.
+- `agent-bootstrap discard-goal <goalId>` → Goal ref and Task count before confirmation, followed by the discard authorization.
 - `agent-bootstrap verification show | verification clear | verification set --profile <name> [--timeout-ms <1..3600000>] -- <argv...>` → { profile, argv, timeoutMs? } or null for show. { target, current, verification } for set or clear.
-- `agent-bootstrap export-goal-branch <goalId> [--target <checkout>]` → { goalId, checkout, branch, from, to } for the completed export.
-- `agent-bootstrap publish-goal <goalId>` → Goal publish state and PR details.
-- `agent-bootstrap merge-goal <goalId> [--method <squash|merge|rebase>] [--no-checks]` → PR check state preview, followed by the Goal publish state and PR details on confirmation. The confirmation phrase includes the displayed check state.
-- `agent-bootstrap close-goal-pr <goalId>` → Goal publish state and PR details after closing the PR.
-- `agent-bootstrap complete-goal <goalId>` → PR number, merged head and Goal head, followed by the completion receipt on confirmation.
-- `agent-bootstrap set-auto-merge <goalId> <off|squash|merge|rebase>` → { autoMerge, autoMergeSource }
+- `agent-bootstrap export-goal-branch <goalId> [--target <checkout>]` → Refused with workflow-v1-removed.
+- `agent-bootstrap publish-goal <goalId>` → Refused with workflow-v1-removed.
+- `agent-bootstrap merge-goal <goalId> [--method <squash|merge|rebase>] [--no-checks]` → Refused with workflow-v1-removed.
+- `agent-bootstrap close-goal-pr <goalId>` → Refused with workflow-v1-removed.
+- `agent-bootstrap complete-goal <goalId>` → Refused with workflow-v1-removed.
+- `agent-bootstrap set-auto-merge <goalId> <off|squash|merge>` → { autoMerge, autoMergeSource }
 - `agent-bootstrap analyze [--audit <file>] [--out <dir>] [--sql <file>]` → { report } with human-readable tables, export path, and manual DuckDB command.
 - `agent-bootstrap denials [--since <iso>] [--limit <1-1000>]` → { report } with human-readable summary and export details.

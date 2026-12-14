@@ -270,10 +270,13 @@ test("instruction-layer failures and evidence are visible through operator and a
       detail: error.next,
     },
   );
-  assert.partialDeepStrictEqual(JSON.parse(await show("show", id)), {
+  const historicalTask = JSON.parse(await show("show", id));
+  assert.partialDeepStrictEqual(historicalTask, {
+    id,
+    status: "failed",
     code: error.code,
-    next: error.next,
   });
+  assert.equal(Object.hasOwn(historicalTask, "next"), false);
   assert.match(
     await show("show-execution", detail.executions[0]!.id, false),
     /next: Fix AGENTS\.md/,

@@ -196,7 +196,9 @@ replan, its turn is AI-owned with reason `planning`. Goal publishing in
 For v2 subjects, `task.get`, `problem.list`, and failed `nextAction.task`
 entries omit the legacy retry, withdrawal, and replacement eligibility and
 replacement draft fields. Use the v2 Task review actions for the current
-revision. The legacy fields remain available for v1 subjects.
+revision. The v1 records remain readable as history. A legacy Goal retains its saved status
+and reports `turn.reason.kind: "v1-history"`（v1 の履歴）. Its Tasks
+and proposals are excluded from current activity and decision counts.
 
 In `task.get`, v2 executions with code `needs-scope` or `no-changes` omit
 the per-execution `next` string. `goal.get` returns `decomposition: null`
@@ -214,7 +216,12 @@ legacy integration proposal, Goal publishing record, or Goal auto-merge
 setting. The row carries the Goal ref and the fixed text
 「v2 の Goal に旧い提案・PR の記録が残っている」. Workplace displays it in
 the problem list without actions. It contributes only to the count of
-records in that list.
+records in that list. For a `done` or `cancelled` Goal, the row is omitted
+when every recorded Goal PR is closed or merged, including when there are
+no recorded PRs. The diagnosis still lists the stored evidence. A malformed
+legacy record is skipped. The host logs 「形の合わない旧記録を N 件省略しました。」
+with the count. If the legacy projection fails, the host logs
+「v2 の Goal の旧記録を読み取れませんでした。」 and returns the ordinary problem rows.
 
 [v1-diagnostic]: ../local-orchestrator/workflow-v1-removal-plan.md#切替前の診断と照合
 

@@ -4933,6 +4933,8 @@ const emptyDecompositionMessage = "Task が登録されていません。";
 function turnReason(goal: GoalSummary, prSeparator = " · "): string {
   const { reason } = goal.turn;
   switch (reason.kind) {
+    case "v1-history":
+      return "v1 の履歴";
     case "approvals":
       return `判断 ${reason.count} 件`;
     case "task-held":
@@ -6196,6 +6198,7 @@ function goalDependencies(
               "meta",
             ),
             ...(goal.status === "active" &&
+            goal.turn.reason.kind !== "v1-history" &&
             status !== "done" &&
             !released &&
             !prominent.some((dependency) => dependency.id === id)
@@ -6669,6 +6672,7 @@ function goalDecisionRows(goal: GoalDetail, decisions: Node[]) {
 }
 
 function goalOperations(root: HTMLElement, goal: GoalDetail): WorkOperation[] {
+  if (goal.turn.reason.kind === "v1-history") return [];
   const { id, publish } = goal;
   const get = operationTargets(root);
   const controls = Array.from(
@@ -11537,6 +11541,7 @@ export function goalPublishPanel(
           visual(publishStateIcons[publish.state], stateLabel),
           textElement("span", stateLabel),
         );
+  if (goal.turn.reason.kind === "v1-history") return isPr ? [state] : [];
   const failure = publish.failure && publishFailures[publish.failure];
   const feedback = textElement("p", message, "meta decision-event");
   feedback.setAttribute("role", "status");

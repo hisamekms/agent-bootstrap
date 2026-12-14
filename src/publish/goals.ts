@@ -391,7 +391,13 @@ export class GoalPublisher {
     store.configureGoalPublishing(config);
   }
 
+  #requireLegacyWorkflow() {
+    if (this.#store.v2Runtime)
+      throw new OrchestratorStoreError("workflow-v1-removed");
+  }
+
   start(signal?: AbortSignal) {
+    this.#requireLegacyWorkflow();
     if (this.#schedule || this.#stopped || signal?.aborted) return;
     const schedule = (delay: number) => {
       if (this.#stopped || signal?.aborted) return;
@@ -427,6 +433,7 @@ export class GoalPublisher {
   }
 
   tick(now?: number): Promise<void> {
+    this.#requireLegacyWorkflow();
     if (this.#stopped) return Promise.resolve();
     this.#cycle ??= this.#runCycle(now).finally(() => {
       this.#cycle = undefined;
@@ -687,6 +694,7 @@ export class GoalPublisher {
     origin: "cli" | "operator-ui" = "cli",
     operatorTitle?: string,
   ) {
+    this.#requireLegacyWorkflow();
     if (origin !== "cli" && origin !== "operator-ui")
       throw new OrchestratorStoreError("approval-forbidden");
     if (operatorTitle !== undefined && origin !== "operator-ui")
@@ -839,6 +847,7 @@ export class GoalPublisher {
   }
 
   async closePrAndDiscard(id: string, confirm: string, origin: string) {
+    this.#requireLegacyWorkflow();
     if (origin !== "operator-ui")
       throw new OrchestratorStoreError("approval-forbidden");
     try {
@@ -1141,6 +1150,7 @@ export class GoalPublisher {
     origin: "cli" | "operator-ui",
     noChecks = false,
   ) {
+    this.#requireLegacyWorkflow();
     if (origin !== "cli" && origin !== "operator-ui")
       throw new OrchestratorStoreError("approval-forbidden");
     if (operation !== "close" && !mergeMethods.includes(operation))

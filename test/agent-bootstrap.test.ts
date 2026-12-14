@@ -200,6 +200,42 @@ test("doctor --workflow-v1 lists all projects without opening a writable store o
   );
 });
 
+test("doctor reports v1 compatibility errors and still returns target diagnostics", async () => {
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "doctor-v1-config-"),
+  );
+  const root = await prepareFixture(temp.path);
+  const { host } = fakeHost(root);
+  const repo = initConfigRepo(join(root, "fixture"));
+  addProject(repo, "fixture", host.env);
+  const local = join(projectConfigDirectory("fixture", host.env), "local.json");
+  writePrivateConfig(local, configRoot(host.env), {
+    version: 1,
+    workflow: "v1",
+    concierge: { actions: ["recovery"] },
+    publish: { autoMerge: "squash" },
+  });
+  const before = await readFile(local);
+  const result = await invoke(
+    ["doctor", "--target", repo, "--json"],
+    root,
+    host,
+  );
+  const checks = JSON.parse(result.stdout) as Check[];
+  const workflow = checks.find(({ id }) => id === "workflow");
+  assert.partialDeepStrictEqual(workflow, {
+    code: "workflow-v1-removed",
+    key: "workflow",
+    status: "wrong",
+  });
+  assert.match(workflow!.fix.join(" "), /config edit --project fixture/);
+  assert.match(
+    checks.find(({ id }) => id === "workflow-compatibility")!.detail,
+    /concierge.actions, publish.autoMerge/,
+  );
+  assert.deepEqual(await readFile(local), before);
+});
+
 test("doctor warns about a slot-zero-only launcher and summarizes unconfigured slots", async () => {
   using temp = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "doctor-vm-slots-"),

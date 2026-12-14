@@ -640,6 +640,19 @@ test("Workplace offers legacy actions only for v1 tasks in a mixed store", async
       proposalId: store.getTask(legacy)!.proposalId,
     },
   ]);
+  assert.throws(
+    () => store.assertWorkflowV2Startup(),
+    (error: Error) => {
+      for (const reason of [
+        "open-pr G3",
+        "remote-auto-merge-enabled G2 PR #26",
+        "integration-uncertain G3 G3-1",
+        "host-check-interrupted G1 G1-1",
+      ])
+        assert.ok(error.message.includes(reason), reason);
+      return /workflow-v1-cutover-blocked/.test(error.message);
+    },
+  );
   assert.deepEqual(readFileSync(filename), mainBefore);
   assert.deepEqual(readFileSync(`${filename}-wal`), walBefore);
   assert.deepEqual(store.listEvents({ limit: 1000 }), auditBefore);
