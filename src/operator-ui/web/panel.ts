@@ -81,6 +81,7 @@ import {
   taskStopHold,
   workerNoChangesReason,
 } from "../../local-orchestrator/operator-attention.ts";
+import { v2TaskActionStateError } from "../../local-orchestrator/v2-task-action-rules.ts";
 import {
   goalPublishConfirmation,
   goalPrOpenGuidance,
@@ -7875,6 +7876,41 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     human: "Operator に引き継ぐ",
     "use-resume-policy": "自動再開の条件に従う",
   };
+  const reasonLabels: Record<
+    NonNullable<typeof result>["decision"]["reason"],
+    string
+  > = {
+    "hard-stop": "安全上の停止",
+    "human-only-stop": "人の操作が必要",
+    "budget-exceeded": "実行予算を超過",
+    "checkpoint-limit": "中間保存の上限に到達",
+    "clean-rebase-limit": "rebase の上限に到達",
+    "collision-limit": "競合の上限に到達",
+    "interrupted-limit": "中断からの再試行上限に到達",
+    "journal-attempt-limit": "実行の試行上限に到達",
+    "replan-limit": "計画の見直し上限に到達",
+    "revision-limit": "修正回数の上限に到達",
+    "round-trip-limit": "差し戻し回数の上限に到達",
+    "task-budget": "Task の回復予算を使い切った",
+    "stage-retry-limit": "段階の再試行上限に到達",
+    "repeat-hold": "同じ理由で再度保留",
+    "investigator-failed": "調査を完了できなかった",
+    "invalid-diagnosis": "診断の形式が不正",
+    "unknown-class": "原因を分類できなかった",
+    "repeat-replacement-class": "計画の見直し後に同じ種類の問題が発生",
+    "replacement-requires-human": "計画の見直しに人の判断が必要",
+    "executor-session-unavailable": "Executor の会話を利用できない",
+    "stage-not-retryable": "段階をやり直せない",
+    "recommended-human": "調査役が人の判断を推奨",
+    "repair-action-rejected": "修理操作が拒否された",
+    "repair-attempt-limit": "修理の試行上限に到達",
+    "repair-action-limit": "同じ修理操作の上限に到達",
+    "recoverable-stop": "自動で回復できる停止",
+    "recommended-executor-fix": "調査役が Executor への差し戻しを推奨",
+    "recommended-replan": "調査役が計画の見直しを推奨",
+    "recommended-retry-stage": "調査役が段階の再試行を推奨",
+    "recommended-repair-action": "調査役が修理操作を推奨",
+  };
   const diagnosis = result?.diagnosis;
   const running = investigator
     ? textElement(
@@ -7899,17 +7935,14 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
             ...(diagnosis
               ? ([
                   ["分類", diagnosis.class],
-                  [
-                    "勧める対応",
-                    `${actionLabels[diagnosis.recommended]} (${diagnosis.recommended})`,
-                  ],
+                  ["勧める対応", actionLabels[diagnosis.recommended]],
                 ] as const)
               : []),
+            ["Conductor が決めた対応", actionLabels[result.decision.action]],
             [
-              "Conductor が決めた対応",
-              `${actionLabels[result.decision.action]} (${result.decision.action})`,
+              "振り分けの理由",
+              reasonLabels[result.decision.reason] ?? "理由を確認できません",
             ],
-            ["振り分けの理由", result.decision.reason],
           ]),
           ...(diagnosis
             ? [
@@ -8427,6 +8460,80 @@ function taskHostCheckForm(
   return { evidence, controls };
 }
 
+function v2TaskWithdrawalControls(
+  task: TaskDetail,
+  channel: OperatorRequest,
+  refresh: () => void,
+) {
+  const { id, workflow } = task;
+  if (
+    !workflow ||
+    workflow.holdReason === "merged-unbound" ||
+    v2TaskActionStateError("withdraw", {
+      state: workflow,
+      revision: workflow.revision,
+      goalDiscarding: false,
+      hostCheckPresent: Boolean(task.hostCheckJob),
+    })
+  )
+    return;
+  const { revision } = workflow;
+  const key = `task-withdraw:${id}`;
+  const feedback = textElement("p", "", "meta");
+  feedback.setAttribute("role", "status");
+  const open = action("取り下げる", key, () => {
+    if (open.hidden || open.disabled) return;
+    area.dataset.operatorConfirming = "true";
+    open.hidden = true;
+    confirmation.hidden = false;
+    feedback.textContent = "";
+    cancel.focus();
+  });
+  const cancel = action("戻る", `${key}:cancel`, () => {
+    closeConfirmation();
+    feedback.textContent = "";
+    open.focus();
+  });
+  const submit = action(
+    "取り下げる",
+    `${key}:confirm`,
+    () => {
+      if (submit.disabled) return;
+      submit.disabled = cancel.disabled = true;
+      feedback.textContent = "Task の取り下げを依頼しています。";
+      void channel
+        .request("task.review", { id, revision, action: "withdraw" })
+        .then((receipt) => {
+          if (!receipt) throw new Error("invalid-transition");
+          closeConfirmation();
+          open.disabled = true;
+          feedback.textContent = "Task の取り下げを依頼しました。";
+          refresh();
+        })
+        .catch((error: unknown) => {
+          feedback.textContent = taskChangeError(error);
+          submit.disabled = cancel.disabled = false;
+          submit.focus();
+        });
+    },
+    "btn primary",
+  );
+  const confirmation = group(
+    "div",
+    "confirm stack task-change-confirm",
+    textElement("p", "この Task を取り下げますか？"),
+    group("div", "actions", cancel, submit),
+  );
+  confirmation.hidden = true;
+  const area = group("div", "stack", open, confirmation, feedback);
+  function closeConfirmation() {
+    delete area.dataset.operatorConfirming;
+    confirmation.hidden = true;
+    open.hidden = false;
+  }
+  return area;
+}
+
 function taskWorkflowControls(
   task: TaskDetail,
   channel: OperatorRequest,
@@ -8657,6 +8764,10 @@ function taskWorkflowControls(
       return rows.length ? group("section", "card stack", ...rows) : undefined;
     }
     const guide = failureGuide(hold);
+    const scopeHold =
+      hold === "needs-scope" ||
+      (hold === "investigator-human" &&
+        workflow.originalHoldReason === "needs-scope");
     const message =
       hold === task.failure?.code
         ? []
@@ -8667,7 +8778,9 @@ function taskWorkflowControls(
                 ? `GitHub が選択したマージ方式を許可していません (${hold})。再開して、もう一方の方式を承認してください。`
                 : hold === "merge-unconfirmed"
                   ? `送ったマージの結果を確認できていません (${hold})。GitHub で PR を確認してください。マージ済みなら再開すると完了を記録します。マージをやめる場合は Task を取り下げるか PR を閉じてください。それまで同じ基点の他の Task はマージしません。`
-                  : `${guide.summary} (${hold})。 ${guide.why}`,
+                  : scopeHold
+                    ? guide.summary
+                    : `${guide.summary} (${hold})。 ${guide.why}`,
               "meta",
             ),
           ];
@@ -8675,13 +8788,22 @@ function taskWorkflowControls(
       message.push(
         textElement(
           "p",
-          `元の保留理由 (${workflow.originalHoldReason})`,
+          `元の保留理由 · ${holdReason(workflow.originalHoldReason, "理由を確認できません")}`,
+          "meta",
+        ),
+      );
+    if (scopeHold)
+      message.push(
+        textElement(
+          "p",
+          "「再開」すると、同じ Task で範囲外のファイルも編集できます。人のレビュー対象のファイルを変更した場合は、マージの前に人が確認します。",
           "meta",
         ),
       );
     const atBudgetLimit =
       hold === "task-budget" || hold === "stage-retry-limit";
     const canResume =
+      scopeHold ||
       investigatorOperatorHolds.has(hold) ||
       [
         "approval-stale",
@@ -8854,6 +8976,7 @@ function taskDetail(
   openTask: (id: string) => void,
   checkControls?: HTMLElement,
   nowTask?: NowTask,
+  v2Withdrawal?: HTMLElement,
 ) {
   const needsDecision = Boolean(pending && !aiPending(pending));
   // A blocked host check stops all work, but only its own Task failed.
@@ -9190,6 +9313,7 @@ function taskDetail(
   ]);
   const situationItems: Node[] = [
     ...(checkControls ? [checkControls] : []),
+    ...(v2Withdrawal ? [v2Withdrawal] : []),
     // Another Task's block still stops this one; keep its controls reachable.
     ...(hostCheckClear && !ownClear ? [hostCheckClear] : []),
     ...(!attention && decision ? [decision] : []),
@@ -9366,6 +9490,7 @@ function taskOperations(
       "取り下げる",
       `task-withdraw:${id}`,
       stopped ?? "取り下げ不可",
+      Boolean(task.workflow),
     ),
     danger: true,
   });
@@ -16658,6 +16783,7 @@ export function createHostPanel(
                 (taskId) => navigate({ tab: "goals", taskId }),
                 checkApprovalControls(detail, channel, () => void refresh()),
                 nowTask,
+                v2TaskWithdrawalControls(detail, channel, () => void refresh()),
               ),
             detail,
           );

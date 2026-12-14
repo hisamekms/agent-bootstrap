@@ -7659,15 +7659,15 @@ test("Workplace shows the Investigator wait, evidence as text and the actual rou
     },
   });
   assert.match(diagnosed.visibleText, /分類task-content/);
+  assert.match(diagnosed.visibleText, /勧める対応Executor に差し戻す/);
   assert.match(
     diagnosed.visibleText,
-    /勧める対応Executor に差し戻す \(executor-fix\)/,
+    /Conductor が決めた対応Operator に引き継ぐ/,
   );
   assert.match(
     diagnosed.visibleText,
-    /Conductor が決めた対応Operator に引き継ぐ \(human\)/,
+    /振り分けの理由Task の回復予算を使い切った/,
   );
-  assert.match(diagnosed.visibleText, /振り分けの理由task-budget/);
   assert.equal(
     diagnosed.find(({ tag }) => tag === "img"),
     undefined,
@@ -7676,6 +7676,100 @@ test("Workplace shows the Investigator wait, evidence as text and the actual rou
     diagnosed.find(({ tag }) => tag === "pre")?.textContent,
     "<img src=x onerror=alert(1)>\\u001b[31m",
   );
+});
+
+for (const holdReason of ["needs-scope", "investigator-human"] as const) {
+  test(`Workplace offers resume for the legacy v2 scope hold ${holdReason}`, async (t) => {
+    decisionDocument(t);
+    const methods = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const task = methods["task.get"]({ id: "task-G1-8" });
+    const workflow = {
+      ...task.workflow!,
+      stage: "implement" as const,
+      holdReason,
+      ...(holdReason === "investigator-human" && {
+        originalHoldReason: "needs-scope",
+        diagnosis: {
+          decision: { action: "human", reason: "recommended-human" },
+        } as const,
+      }),
+    };
+    const requests: Array<[string, unknown]> = [];
+    const panel = checkApprovalControls(
+      { ...task, workflow },
+      {
+        async request(method, params) {
+          requests.push([method, params]);
+          return {} as never;
+        },
+      },
+      () => {},
+    ) as unknown as TestElement;
+    assert.match(
+      panel.visibleText,
+      /同じ Task で範囲外のファイルも編集できます/,
+    );
+    assert.match(panel.visibleText, /マージの前に人が確認します/);
+    assert.doesNotMatch(
+      panel.visibleText,
+      /recommended-human|needs-scope|計画し直す|範囲を足さずに取り下げる/,
+    );
+    if (holdReason === "investigator-human") {
+      assert.match(panel.visibleText, /振り分けの理由調査役が人の判断を推奨/);
+      assert.match(panel.visibleText, /元の保留理由 · 範囲外のファイルが必要/);
+    }
+    const resume = panel.find(
+      ({ dataset }) => dataset.focusKey === `recovery-resume:${task.id}`,
+    );
+    assert.ok(resume);
+    assert.equal(resume.textContent, "再開");
+    resume.click();
+    await settle();
+    assert.deepEqual(requests, [
+      [
+        "task.review",
+        { id: task.id, revision: workflow.revision, action: "resume" },
+      ],
+    ]);
+  });
+}
+
+test("the v2 Task menu sends a withdrawal review without a v1 preview", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const revision = task.workflow!.revision;
+  const requests: Array<[string, unknown]> = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method === "task.review" || method === "task.withdrawPreview") {
+        requests.push([method, params]);
+        return {};
+      }
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  host.show({ tab: "goals", taskId: task.id });
+  await settle();
+  const root = elements.get("goal-content")!;
+  chooseOperation(root, "Task", "取り下げる");
+  assert.deepEqual(requests, []);
+  click(`task-withdraw:${task.id}:confirm`, root);
+  await settle();
+  assert.deepEqual(requests, [
+    ["task.review", { id: task.id, revision, action: "withdraw" }],
+  ]);
 });
 
 test("Workplace offers Resume while an Investigator replan is pending", async (t) => {
