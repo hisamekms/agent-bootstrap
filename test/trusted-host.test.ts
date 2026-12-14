@@ -6950,6 +6950,46 @@ test("WorkSession frames cross the fake sandbox boundary for an audited Worker o
   assert.ok(!fault.calls.includes("create"));
 });
 
+test("TrustedHost discards a Reviewer frame when captureWhen returns false", async (t) => {
+  const frame = Buffer.from(
+    'projects/-review/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',
+  );
+  const stdout = Buffer.from('{"review":"pass"}');
+  const { host } = observedFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout,
+        stderr: Buffer.alloc(0),
+        workSession: frame,
+      };
+    },
+  });
+  const run = await host.runReviewer(
+    {
+      sandbox: plan.sandbox,
+      command: {
+        ...plan.command,
+        workSession: {
+          capture: "fixture capture",
+          captureWhen(response) {
+            assert.deepEqual(response, stdout);
+            return false;
+          },
+        },
+      },
+    },
+    undefined,
+    undefined,
+    { taskExecution: true, reviewerAnswerSession: true },
+  );
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.response, stdout);
+  assert.equal(run.workSession, undefined);
+  assert.ok(frame.every((byte) => byte === 0));
+});
+
 test("WorkSession feedback sources screen decoded Reviewer notes with the active matcher", async (t) => {
   const secret = secretRunFixture(t);
   const escaped = Array.from(

@@ -1,6 +1,7 @@
 import { environmentPath } from "./environments/bun.ts";
 import {
   reviewAnswerRejections,
+  reviewCorrectionRejections,
   validReviewCriterionIds,
   type ReviewAnswerEvidence,
 } from "./local-orchestrator/review-criteria.ts";
@@ -389,14 +390,14 @@ function validVerificationSteps(data: Record<string, unknown>): boolean {
 
 function validReviewAnswerEvidence(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const { attempt, result, reason, answerBytes, retryRun } = value as Record<
-    string,
-    unknown
-  >;
+  const { attempt, result, reason, answerBytes, retryRun, verdict } =
+    value as Record<string, unknown>;
   const keys = Object.keys(value).length;
   if (result === "invalid")
     return (
-      keys === 4 &&
+      (Object.hasOwn(value, "verdict")
+        ? keys === 5 && (verdict === "pass" || verdict === "revise")
+        : keys === 4) &&
       (attempt === 1 || attempt === 2) &&
       reviewAnswerRejections.some((allowed) => allowed === reason) &&
       typeof answerBytes === "number" &&
@@ -404,12 +405,19 @@ function validReviewAnswerEvidence(value: unknown): boolean {
       answerBytes >= 0
     );
   if (attempt !== 2) return false;
-  if (result === "unavailable") return keys === 2;
+  if (result === "unavailable" && keys === 2) return true;
+  if (typeof retryRun !== "string" || !uuidPattern.test(retryRun)) return false;
+  if (result === "rejected")
+    return (
+      keys === 4 &&
+      reviewCorrectionRejections.some((allowed) => allowed === reason)
+    );
   return (
     keys === 3 &&
-    (result === "requested" || result === "accepted" || result === "failed") &&
-    typeof retryRun === "string" &&
-    uuidPattern.test(retryRun)
+    (result === "requested" ||
+      result === "accepted" ||
+      result === "failed" ||
+      result === "unavailable")
   );
 }
 

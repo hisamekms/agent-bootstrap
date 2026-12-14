@@ -23,14 +23,30 @@ export const reviewAnswerRejections = [
 ] as const;
 
 export type ReviewAnswerRejection = (typeof reviewAnswerRejections)[number];
+export type ReviewVerdict = "pass" | "revise";
+export const reviewCorrectionRejections = [
+  "verdict-changed",
+  "unmet-removed",
+] as const;
 export type ReviewAnswerEvidence =
   | {
       readonly attempt: 1 | 2;
       readonly result: "invalid";
       readonly reason: ReviewAnswerRejection;
       readonly answerBytes: number;
+      readonly verdict?: ReviewVerdict;
     }
-  | { readonly attempt: 2; readonly result: "unavailable" }
+  | {
+      readonly attempt: 2;
+      readonly result: "unavailable";
+      readonly retryRun?: string;
+    }
+  | {
+      readonly attempt: 2;
+      readonly result: "rejected";
+      readonly reason: (typeof reviewCorrectionRejections)[number];
+      readonly retryRun: string;
+    }
   | {
       readonly attempt: 2;
       readonly result: "requested" | "accepted" | "failed";
@@ -107,6 +123,24 @@ function validReviewCriterionId(id: unknown): id is string {
     id.length <= criterionIdLimit &&
     criterionIdPattern.test(id)
   );
+}
+
+/** Extract only the facts needed to prevent a correction from losing a finding. */
+export function reviewAnswerFacts(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return { verdict: undefined, unmetIds: [] as (string | null)[] };
+  const { review, criteria } = value as Record<string, unknown>;
+  const verdict: ReviewVerdict | undefined =
+    review === "pass" || review === "revise" ? review : undefined;
+  const unmetIds = new Set<string | null>();
+  if (Array.isArray(criteria))
+    for (const item of criteria) {
+      if (item?.outcome !== "unmet") continue;
+      const id =
+        typeof item.id === "string" ? normalizeCriterionId(item.id) : null;
+      unmetIds.add(validReviewCriterionId(id) ? id : null);
+    }
+  return { verdict, unmetIds: [...unmetIds] };
 }
 
 export function validReviewCriterionIds(value: unknown): value is string[] {

@@ -804,6 +804,23 @@ export function secretFileLauncherTemplate(
     path: `projects/-workspace/${sessionId}.jsonl`,
     bytes: new Uint8Array(),
   });
+  const reviewer = {
+    role: "Reviewer",
+    answerSchema: "review",
+    model: "fixture",
+    prompt: "Fixture review",
+    maxTurns: 2,
+    timeoutMs: 1000,
+  } as const;
+  const reviewerSessionId = "reviewer-fixture";
+  const reviewResume = createWorkSessionState({
+    workSessionId: reviewerSessionId,
+    harness: "claude",
+    sessionId,
+    secretVariable,
+    path: `projects/-review/${sessionId}.jsonl`,
+    bytes: new Uint8Array(),
+  });
   const launches = [
     { ...worker, workSession: { workSessionId } },
     { ...worker, workSession: { workSessionId, resume } },
@@ -812,6 +829,11 @@ export function secretFileLauncherTemplate(
       ...worker,
       baseUrl: "https://fixture.example",
       workSession: { workSessionId, resume },
+    },
+    { ...reviewer, workSession: { workSessionId: reviewerSessionId } },
+    {
+      ...reviewer,
+      workSession: { workSessionId: reviewerSessionId, resume: reviewResume },
     },
   ] as const;
   return [

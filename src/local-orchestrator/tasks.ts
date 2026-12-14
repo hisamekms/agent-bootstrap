@@ -38,7 +38,10 @@ import {
   renderGoalNote,
   sliceForActor,
 } from "./goal-note.ts";
-import { readProjectRecoverySettings } from "../config/layers.ts";
+import {
+  readProjectRecoverySettings,
+  type MountDeclaration,
+} from "../config/layers.ts";
 import { workSessionTranscript } from "../work-session-state.ts";
 import {
   WorkSessionStore,
@@ -920,7 +923,7 @@ export function createTaskExecutor(
     /** The final host configuration may add Executor mounts. */
     allowsWorkSession?: () => boolean;
     /** Mounted Reviewer sessions cannot be captured or restored. */
-    allowsReviewerSession?: () => boolean;
+    reviewerMounts?: Readonly<Record<string, MountDeclaration>>;
   },
 ): TaskExecutor &
   V2TaskExecutor & { explainExecutorDecision: RunDecisionAskBack } {
@@ -1759,7 +1762,8 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         workerReport: () => workerResult.report,
         reviewerSandbox: reviewer.sandbox,
         reviewerOutput: (response) => taskReviewerOutput(reviewer, response),
-        rejectedReviewerOutput: rejectedTaskReviewerOutput,
+        rejectedReviewerOutput: (response, answerLimit) =>
+          rejectedTaskReviewerOutput(reviewer, response, answerLimit),
         recordReviewAnswer({ run, digest, evidence }) {
           store.workflowWrite((_db, audit) =>
             audit.append("task.review-answer", "task", task.id, {
@@ -1769,7 +1773,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             }),
           );
         },
-        ...((options.allowsReviewerSession?.() ?? true) && {
+        ...(!Object.values(options.reviewerMounts ?? {}).some(({ actors }) =>
+          actors.includes("Reviewer"),
+        ) && {
           reviewerSession: {
             start(runId) {
               return reviewer.command({

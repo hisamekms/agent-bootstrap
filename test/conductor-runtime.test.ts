@@ -399,6 +399,7 @@ function fixture(options: Options = {}) {
                   throw new Error("fixture reviewer failure");
                 const review = options.review ?? "pass";
                 if (review === "concern") {
+                  const retryRun = randomUUID();
                   events.push(
                     {
                       kind: "review.answer",
@@ -410,6 +411,7 @@ function fixture(options: Options = {}) {
                         result: "invalid",
                         reason: "notes-too-long",
                         answerBytes: 3013,
+                        verdict: "revise",
                       },
                     },
                     {
@@ -420,7 +422,7 @@ function fixture(options: Options = {}) {
                       evidence: {
                         attempt: 2,
                         result: "requested",
-                        retryRun: randomUUID(),
+                        retryRun,
                       },
                     },
                     {
@@ -430,9 +432,9 @@ function fixture(options: Options = {}) {
                       at,
                       evidence: {
                         attempt: 2,
-                        result: "invalid",
-                        reason: "bad-criteria",
-                        answerBytes: 135,
+                        result: "rejected",
+                        reason: "verdict-changed",
+                        retryRun,
                       },
                     },
                   );
@@ -812,6 +814,7 @@ test("verification infrastructure failures and review concerns hold their own st
               result: "invalid",
               reason: "notes-too-long",
               answerBytes: 3013,
+              verdict: "revise",
             },
           },
           {
@@ -822,9 +825,8 @@ test("verification infrastructure failures and review concerns hold their own st
             kind: "review.answer",
             evidence: {
               attempt: 2,
-              result: "invalid",
-              reason: "bad-criteria",
-              answerBytes: 135,
+              result: "rejected",
+              reason: "verdict-changed",
             },
           },
         ],

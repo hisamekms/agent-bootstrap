@@ -29,7 +29,7 @@ import {
   type SandboxRuntime,
 } from "../src/sandbox-runtime.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
-import { TrustedHost } from "../src/trusted-host.ts";
+import { HostAuditError, TrustedHost } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
@@ -943,6 +943,168 @@ const unmetCriterion = {
   outcome: "unmet",
   evidence: "Missing migration example",
 };
+
+for (const scenario of [
+  "verdict-changed",
+  "unmet-removed",
+  "unmet-retained",
+  "expired-before-launch",
+  "timed-out",
+  "failed",
+  "credential-leak",
+  "audit-failed",
+] as const) {
+  test(`Task Reviewer correction handles ${scenario}`, async (t) => {
+    const { plan, git, host, journal } = await fixture(t);
+    const initialVerdict = scenario === "verdict-changed" ? "revise" : "pass";
+    const otherUnmet = { ...unmetCriterion, id: "criterion-2" };
+    const badCriteria = scenario === "unmet-removed";
+    const response = Buffer.from(
+      JSON.stringify({
+        review: initialVerdict,
+        notes: badCriteria
+          ? privateAnswer
+          : privateAnswer.padEnd(NOTE_LIMIT_BYTES + 1),
+        criteria:
+          scenario === "verdict-changed"
+            ? []
+            : [
+                {
+                  ...unmetCriterion,
+                  id: "ＣＲＩＴＥＲＩＯＮ−１",
+                  ...(badCriteria && { evidence: [privateAnswer] }),
+                },
+                otherUnmet,
+              ],
+      }),
+    );
+    const capture = Buffer.from("fixture transcript");
+    const restore = Buffer.from(capture);
+    const workSession = { capture: "fixture capture" };
+    const command = { ...plan.reviewer, timeoutMs: 10_000, workSession };
+    const corrected = Buffer.from(
+      JSON.stringify({
+        review: "pass",
+        criteria:
+          scenario === "unmet-retained"
+            ? [unmetCriterion, otherUnmet]
+            : [otherUnmet],
+      }),
+    );
+    const invocations: string[] = [];
+    const flow = new ReviewedIntegration(
+      git,
+      {
+        runWorker: host.runWorker.bind(host),
+        runVerification: host.runVerification.bind(host),
+        async runReviewer({ command }, id, context) {
+          invocations.push(id!);
+          if (!context) {
+            assert.equal(command.workSession?.captureWhen?.(response), true);
+            assert.equal(command.workSession?.captureWhen?.(corrected), false);
+            return { id: id!, outcome: "ok", response, workSession: capture };
+          }
+          assert.equal(context.retryOfExecutionId, invocations[0]);
+          assert.equal(command.workSession?.restore, restore);
+          assert.equal(command.workSession?.captureWhen?.(response), false);
+          if (scenario === "timed-out")
+            return { id: id!, outcome: "timed-out" };
+          if (scenario === "failed") return { id: id!, outcome: "failed" };
+          if (scenario === "credential-leak")
+            return { id: id!, outcome: "failed", code: "credential-leak" };
+          return { id: id!, outcome: "ok", response: corrected };
+        },
+      },
+      journal,
+      {
+        ...plan,
+        reviewerGoalContext: async () => ({
+          files: [],
+          assignedCriterionIds: ["criterion-1", "criterion-2"],
+        }),
+        reviewerSession: {
+          start: () =>
+            scenario === "expired-before-launch"
+              ? { ...command, timeoutMs: 0 }
+              : command,
+          async resume(_run, prompt) {
+            assert.match(
+              prompt,
+              /Keep the original review verdict and every unmet criterion outcome unchanged/,
+            );
+            assert.match(prompt, /Shorten notes and evidence/);
+            return { ...command, workSession: { ...workSession, restore } };
+          },
+        },
+        recordReviewAnswer({ run, evidence }) {
+          if (scenario === "audit-failed" && evidence.result === "requested")
+            throw new HostAuditError(run);
+        },
+      },
+    );
+    await flow.prepareCandidate();
+    if (scenario === "credential-leak")
+      await assert.rejects(flow.reviewCandidate(), { code: "credential-leak" });
+    else if (scenario === "audit-failed")
+      await assert.rejects(flow.reviewCandidate(), HostAuditError);
+    else
+      assert.equal(
+        (await flow.reviewCandidate()).review,
+        scenario === "unmet-retained" ? "revise" : "concern",
+      );
+
+    const evidence = (await journal.read()).flatMap((event) =>
+      event.kind === "review.answer" ? [event.evidence] : [],
+    );
+    assert.deepEqual(evidence[0], {
+      attempt: 1,
+      result: "invalid",
+      reason: badCriteria ? "bad-criteria" : "notes-too-long",
+      answerBytes: response.byteLength,
+      verdict: initialVerdict,
+    });
+    assert.doesNotMatch(
+      JSON.stringify(evidence),
+      /fixture-private-answer|criterion-[12]/,
+    );
+    assert.ok(capture.every((byte) => byte === 0));
+    if (scenario === "expired-before-launch") {
+      assert.deepEqual(evidence.slice(1), [
+        { attempt: 2, result: "unavailable" },
+      ]);
+      assert.equal(invocations.length, 1);
+      return;
+    }
+    assert.ok(restore.every((byte) => byte === 0));
+    if (scenario === "audit-failed") {
+      assert.equal(invocations.length, 1);
+      assert.equal(evidence.length, 2);
+      assert.equal(evidence[1]?.result, "requested");
+      return;
+    }
+    assert.equal(invocations.length, 2);
+    const retryRun = invocations[1];
+    const reason =
+      scenario === "verdict-changed" || scenario === "unmet-removed"
+        ? scenario
+        : undefined;
+    assert.deepEqual(evidence.slice(1), [
+      { attempt: 2, result: "requested", retryRun },
+      {
+        attempt: 2,
+        result: reason
+          ? "rejected"
+          : scenario === "unmet-retained"
+            ? "accepted"
+            : scenario === "timed-out"
+              ? "unavailable"
+              : "failed",
+        retryRun,
+        ...(reason && { reason }),
+      },
+    ]);
+  });
+}
 
 for (const [name, criteria] of [
   ["bad outcome", [{ ...unmetCriterion, outcome: "maybe" }]],

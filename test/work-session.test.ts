@@ -20,6 +20,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import { claudeCodeCommand } from "../src/claude-code.ts";
+import { REVIEW_ANSWER_LIMIT_BYTES } from "../src/local-orchestrator/review-criteria.ts";
 import { guestWorkSession } from "../src/work-session-guest.ts";
 import {
   WORK_SESSION_MAX_BYTES,
@@ -562,6 +563,7 @@ test("a Codex correction restores the Reviewer's own session in read-only mode",
   const first = reviewer.command({ ...input, workSession: { workSessionId } });
   assert.ok(first.workSession);
   assert.doesNotMatch(first.argv[2]!, /--ephemeral/);
+  assert.doesNotMatch(first.argv[2]!, /-C \/review resume /);
   const adapter = workSessionAdapter("codex");
   const captured = await adapter.captureSessionState(
     workSessionId,
@@ -573,11 +575,27 @@ test("a Codex correction restores the Reviewer's own session in read-only mode",
     prompt: "Correct the review answer.",
     workSession: { workSessionId, resume: captured.state },
   });
-  assert.ok(retry.workSession?.restore);
-  assert.match(retry.argv[2]!, /-C \/review resume .*sandbox_mode="read-only"/);
+  assert.deepEqual(retry.workSession?.restore, new Uint8Array(transcript));
+  const script = retry.argv[2]!;
+  const launch = script.split("\n").find((line) => line.includes(" exec "));
+  assert.ok(launch);
+  assert.match(
+    launch,
+    /\/tmp\/codex exec --color never -C \/review resume --ignore-user-config --ignore-rules --skip-git-repo-check /,
+  );
+  assert.ok(
+    launch.includes(
+      `-c 'sandbox_mode="read-only"' -o /tmp/review.json -- '${sessionId}' "$prompt"`,
+    ),
+  );
+  assert.ok(
+    script.includes(
+      `head -c ${REVIEW_ANSWER_LIMIT_BYTES + 1} /tmp/review.json`,
+    ),
+  );
   assert.doesNotMatch(
     retry.argv[2]!,
-    /--dangerously-bypass-approvals-and-sandbox/,
+    /--ephemeral|--last|--dangerously-bypass-approvals-and-sandbox/,
   );
   assert.equal(retry.argv[4], "Correct the review answer.");
 });

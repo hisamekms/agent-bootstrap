@@ -4,6 +4,7 @@ import {
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ANSWER_LIMIT_BYTES,
   REVIEW_ASSESSMENT_LIMIT_BYTES,
+  reviewAnswerFacts,
   validReviewCriteria,
   type AssessedCriterion,
   type ReviewAnswerEvidence,
@@ -554,7 +555,7 @@ type Plan = {
   readonly rejectedReviewerOutput?: (
     response: Uint8Array,
     answerLimit: number,
-  ) => { reason: ReviewAnswerRejection; answerBytes: number };
+  ) => ReviewAnswerInvalid & { facts?: ReturnType<typeof reviewAnswerFacts> };
   /** Maps the Reviewer's raw stdout to the review JSON, for harnesses that
    * wrap their answer (for example a CLI result object). Verification output
    * is never transformed. */
@@ -639,9 +640,13 @@ const sha256 = (data: Uint8Array | string) =>
 const NO_NOTES = sha256("");
 const MISSING_ANSWER_NOTE = "Reviewer returned no answer.";
 const INVALID_ANSWER_NOTE = "Reviewer answer was not valid review JSON.";
+const WEAKENED_ANSWER_NOTE =
+  "Reviewer correction weakened the original review.";
 // Diagnostics for the operator. A revision does not forward them to the Worker.
 const DIAGNOSTIC_NOTES = new Set(
-  [MISSING_ANSWER_NOTE, INVALID_ANSWER_NOTE].map((note) => sha256(note)),
+  [MISSING_ANSWER_NOTE, INVALID_ANSWER_NOTE, WEAKENED_ANSWER_NOTE].map((note) =>
+    sha256(note),
+  ),
 );
 const verificationOutputHeading = "Untrusted Verification output";
 const verificationHeadings = new Set([
@@ -834,39 +839,48 @@ export function verificationResult(run: VerificationRun): {
   }
 }
 
+type ReviewAnswerInvalid = {
+  reason: ReviewAnswerRejection;
+  answerBytes: number;
+};
+
 type ParsedReview = {
   review: Review;
   notes?: string;
   criteria?: AssessedCriterion[];
   criterionEvidence?: string[];
-  invalid?: { reason: ReviewAnswerRejection; answerBytes: number };
+  invalid?: ReviewAnswerInvalid;
+  facts?: ReturnType<typeof reviewAnswerFacts>;
 };
 
 function reviewResult(
   bytes: Uint8Array | undefined,
   assignedCriterionIds: readonly string[] | undefined,
 ): ParsedReview {
+  let result: unknown;
   const invalid = (reason: ReviewAnswerRejection): ParsedReview => ({
     review: "concern",
     notes:
       reason === "missing-answer" ? MISSING_ANSWER_NOTE : INVALID_ANSWER_NOTE,
     invalid: { reason, answerBytes: bytes?.byteLength ?? 0 },
+    facts: reviewAnswerFacts(result),
   });
   if (!bytes?.length) return invalid("missing-answer");
-  if (bytes.length > REVIEW_ANSWER_LIMIT_BYTES)
-    return invalid("answer-too-long");
+  const oversized = bytes.length > REVIEW_ANSWER_LIMIT_BYTES;
+  // The 64 KiB CLI envelope bounds metadata recovery even for oversized answers.
+  if (bytes.length > 64 * 1024) return invalid("answer-too-long");
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    return invalid("not-utf8");
+    return invalid(oversized ? "answer-too-long" : "not-utf8");
   }
-  let result: unknown;
   try {
     result = JSON.parse(text);
   } catch {
-    return invalid("not-json");
+    return invalid(oversized ? "answer-too-long" : "not-json");
   }
+  if (oversized) return invalid("answer-too-long");
   if (!result || Array.isArray(result) || typeof result !== "object")
     return invalid("bad-review");
   const { review, notes, criteria, ...extra } = result as Record<
@@ -893,6 +907,7 @@ function reviewResult(
     return invalid("answer-too-long");
   const answer = {
     review,
+    facts: reviewAnswerFacts(result),
     ...(nonblankNotes !== undefined && { notes: nonblankNotes }),
   } as const;
   if (!assignedCriterionIds || criteria === undefined) return answer;
@@ -1501,7 +1516,11 @@ export class ReviewedIntegration {
       ? {
           review: "concern",
           notes: MISSING_ANSWER_NOTE,
-          invalid: rejected,
+          invalid: {
+            reason: rejected.reason,
+            answerBytes: rejected.answerBytes,
+          },
+          ...(rejected.facts && { facts: rejected.facts }),
         }
       : reviewResult(bytes, assigned);
   }
@@ -1534,12 +1553,19 @@ export class ReviewedIntegration {
           ? this.#parseReviewAnswer(run.response, assigned)
           : { review: "concern" as const };
       if (!answer.invalid) return answer;
-      await record({ attempt: 1, result: "invalid", ...answer.invalid });
+      const verdict = answer.facts?.verdict;
+      const unmetIds = answer.facts?.unmetIds ?? [];
+      await record({
+        attempt: 1,
+        result: "invalid",
+        ...answer.invalid,
+        ...(verdict && { verdict }),
+      });
       const prompt =
         `The host rejected your review answer (${answer.invalid.reason}, ${answer.invalid.answerBytes} bytes). ` +
         'Return one JSON object with no code fences or other text. Use only the keys review, notes, and criteria from the original review schema. Use "pass" or "revise" for review and a string without NUL characters for notes. ' +
         `Keep the answer within ${answerLimit} UTF-8 bytes and notes within ${NOTE_LIMIT_BYTES} UTF-8 bytes. ` +
-        "If notes would exceed the limit, keep only essential findings." +
+        "Keep the original review verdict and every unmet criterion outcome unchanged. Shorten notes and evidence to fit their limits, keeping essential findings." +
         (assigned
           ? " Use at most 32 criteria with an exact id, an outcome of met, unmet or unclear, and at most 300 UTF-8 bytes of evidence per entry."
           : "");
@@ -1552,13 +1578,17 @@ export class ReviewedIntegration {
       const workSession = retry?.workSession;
       const restore = workSession?.restore;
       try {
-        const timeoutMs = remaining();
-        if (!retry || !workSession || !restore || timeoutMs < 1) {
+        if (!retry || !workSession || !restore || remaining() < 1) {
           await record({ attempt: 2, result: "unavailable" });
           return answer;
         }
         const retryRun = randomUUID();
         await record({ attempt: 2, result: "requested", retryRun });
+        const timeoutMs = remaining();
+        if (timeoutMs < 1) {
+          await record({ attempt: 2, result: "unavailable", retryRun });
+          return answer;
+        }
         const retried = await this.#host
           .runReviewer(
             {
@@ -1582,15 +1612,49 @@ export class ReviewedIntegration {
         if (retried.id !== retryRun)
           throw new Error("Reviewer correction invocation mismatch");
         if (retried.outcome !== "ok") {
-          await record({ attempt: 2, result: "failed", retryRun });
+          await record({
+            attempt: 2,
+            result:
+              retried.outcome === "timed-out" &&
+              retried.code !== "credential-leak"
+                ? "unavailable"
+                : "failed",
+            retryRun,
+          });
           if (retried.code === "credential-leak")
             throw new ClaudeRunError("credential-leak");
           return answer;
         }
         const corrected = this.#parseReviewAnswer(retried.response, assigned);
-        if (corrected.invalid)
-          await record({ attempt: 2, result: "invalid", ...corrected.invalid });
-        else await record({ attempt: 2, result: "accepted", retryRun });
+        if (corrected.invalid) {
+          const verdict = corrected.facts?.verdict;
+          await record({
+            attempt: 2,
+            result: "invalid",
+            ...corrected.invalid,
+            ...(verdict && { verdict }),
+          });
+          return corrected;
+        }
+        if (corrected.review === "pass") {
+          const reason =
+            verdict === "revise"
+              ? "verdict-changed"
+              : unmetIds.some(
+                    (id) =>
+                      id === null || !corrected.facts?.unmetIds.includes(id),
+                  )
+                ? "unmet-removed"
+                : undefined;
+          if (reason) {
+            await record({ attempt: 2, result: "rejected", reason, retryRun });
+            return {
+              review: "concern",
+              notes: WEAKENED_ANSWER_NOTE,
+            };
+          }
+        }
+        await record({ attempt: 2, result: "accepted", retryRun });
         return corrected;
       } finally {
         restore?.fill(0);

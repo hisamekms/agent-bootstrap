@@ -312,15 +312,19 @@ with the same Task and is delivered as untrusted data.
 ## Task Reviewer answer correction
 
 When a Task Reviewer returns an invalid answer, the host records the reason
-code and received byte count in the audit and journal. It may request one
+code, received byte count, and any readable `pass` or `revise` verdict in
+the audit and journal. It may request one
 correction for the same candidate by restoring the original conversation in
 another Reviewer VM with read-only candidate access. The host validates and
 screens the transcript using the existing WorkSession checks and holds it in
-memory for the correction. Secret-file runs use a separate one-shot delivery
-in each VM. Reviewers with mounts, runs without time remaining, and runs without
+memory for the correction. The host records a concern when the correction
+changes `revise` to `pass` or drops a readable `unmet` finding while
+returning `pass`. Secret-file runs use a separate one-shot delivery
+in each VM, with the Reviewer's config and transcript in tmpfs when a session
+is enabled. Reviewers with mounts, runs without time remaining, and runs without
 a restorable transcript record that correction was unavailable. Codex requires
-the WorkSession opt-in. The Investigator receives the reason codes, byte counts
-and correction outcome. The existing operator review findings use the last
+the WorkSession opt-in. The Investigator receives the answer metadata and
+correction outcome. The existing operator review findings use the last
 answer on a review concern and screen it for credentials before showing it.
 
 ## Runtime observability
