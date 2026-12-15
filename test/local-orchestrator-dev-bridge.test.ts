@@ -428,6 +428,7 @@ test("the bridge lists current methods and excludes retired mutations", () => {
     "goal.clearBoundaryHold",
     "decision.history",
     "decision.humanHistory",
+    "decision.markReviewCorrectionsSeen",
     "decision.reviewCandidate",
     "decision.adoptedRules",
     "decision.removeRule",
@@ -823,6 +824,16 @@ test(
             error: { code: "unknown-method" },
           });
         }
+        const markCorrections = {
+          id: "mark-corrections",
+          method: "decision.markReviewCorrectionsSeen",
+          params: { through: "7fc9c95f-81b1-4fc8-84b2-8be636ce5c10" },
+        };
+        client.ws.send(JSON.stringify(markCorrections));
+        assert.deepEqual(await client.next(), {
+          id: markCorrections.id,
+          result: JSON.stringify(markCorrections),
+        });
         const hostApproval = {
           id: "host-approval",
           method: "proposal.answer",

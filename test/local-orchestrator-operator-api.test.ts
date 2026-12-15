@@ -64,6 +64,7 @@ import {
   parsePanelAnswer,
 } from "../src/local-orchestrator/proposal-answer.ts";
 import {
+  openTestStore,
   orchestratorFixture,
   seedLegacyTaskText,
 } from "./local-orchestrator-fixture.ts";
@@ -1990,6 +1991,193 @@ async function operatorClient(path: string, prefix = "concierge.") {
     },
   };
 }
+
+test("review correction acknowledgements preserve later events at the same timestamp", async () => {
+  using state = orchestratorFixture("lo-correction-seen-");
+  const { store } = state;
+  const correction = { attempt: 2, result: "accepted-unknown-verdict" };
+  const [first, second, wrongKind] = store.workflowWrite((_db, audit) => [
+    audit.append("task.review-answer", "task", "missing-task", correction),
+    audit.append("task.review-answer", "task", "missing-task", correction),
+    audit.append("task.review-answer", "task", "missing-task", {
+      ...correction,
+      result: "failed",
+    }),
+  ]);
+  assert.deepEqual(store.humanDecisionSnapshot(), {
+    previous: [],
+    candidates: [],
+    acceptedUnknownVerdictCount: 2,
+    acceptedUnknownVerdictTaskRefs: [],
+    acceptedUnknownVerdictThrough: second,
+  });
+  assert.equal(
+    await dispatchPolicy(store, "decision.markReviewCorrectionsSeen", {
+      through: first,
+    }),
+    undefined,
+  );
+  assert.equal(store.markReviewCorrectionsSeen(wrongKind), false);
+  assert.equal(store.markReviewCorrectionsSeen(first), true);
+  assert.equal(store.markReviewCorrectionsSeen(first), true);
+  assert.equal(store.humanDecisionSnapshot().acceptedUnknownVerdictCount, 1);
+
+  const events = store.listEvents({ limit: 20 });
+  const marks = events.filter(
+    ({ kind }) => kind === "decision.review-corrections-seen",
+  );
+  assert.equal(marks.length, 1);
+  const original = events.find(({ id }) => id === first)!;
+  assert.equal(original.at, events.find(({ id }) => id === second)!.at);
+  assert.partialDeepStrictEqual(marks[0], {
+    subjectId: "review-corrections",
+    data: {
+      throughEventId: first,
+      throughAt: original.at,
+      origin: "operator-ui",
+    },
+  });
+  assert.ok(Date.parse(marks[0]!.at) >= Date.parse(original.at));
+  store.workflowWrite((db) =>
+    db.exec(`CREATE TRIGGER fixture_refuse_mark BEFORE INSERT ON events
+      WHEN NEW.kind = 'decision.review-corrections-seen'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failed'); END`),
+  );
+  assert.throws(() => store.markReviewCorrectionsSeen(second));
+  assert.equal(store.humanDecisionSnapshot().acceptedUnknownVerdictCount, 1);
+  using reopened = openTestStore(state.filename);
+  assert.equal(
+    reopened.store.humanDecisionSnapshot().acceptedUnknownVerdictCount,
+    1,
+  );
+  reopened.store.workflowWrite((db) =>
+    db.exec("DROP TRIGGER fixture_refuse_mark"),
+  );
+  assert.equal(reopened.store.markReviewCorrectionsSeen(second), true);
+  assert.equal(reopened.store.markReviewCorrectionsSeen(first), true);
+  assert.deepEqual(reopened.store.humanDecisionSnapshot(), {
+    previous: [],
+    candidates: [],
+  });
+});
+
+test("review correction history bounds verified Task refs and counts every unseen event", async () => {
+  using state = orchestratorFixture("lo-correction-refs-");
+  const { store } = state;
+  const taskIds = Array.from({ length: 52 }, () => {
+    const proposal = store.proposeGoal(goal, { kind: "operator" });
+    const { goalId } = store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    const receipt = store.proposeTask(
+      {
+        goalId: goalId!,
+        title: "Correction fixture",
+        description: "",
+        acceptance: ["Pass"],
+        paths: ["src/fixture.ts"],
+        actor: "Executor",
+        profile: "base",
+        dependsOn: [],
+        budgets: goal.scope.budgets,
+      },
+      { kind: "operator" },
+    );
+    assert.equal(receipt.status, "registered");
+    return receipt.taskId;
+  });
+  const through = store.workflowWrite((db, audit) => {
+    db.exec("DROP TRIGGER tasks_ref_immutable");
+    db.query("UPDATE tasks SET ref = 'private-fixture-ref' WHERE id = ?").run(
+      taskIds[0]!,
+    );
+    let last = "";
+    for (const id of [...taskIds.slice(1), taskIds[51]!, taskIds[0]!])
+      last = audit.append("task.review-answer", "task", id, {
+        attempt: 2,
+        result: "accepted-unknown-verdict",
+        notes: "private-fixture-answer",
+      });
+    return last;
+  });
+  const snapshot = await dispatchPolicy(store, "decision.humanHistory", {});
+  assert.deepEqual(snapshot, {
+    result: {
+      previous: [],
+      candidates: [],
+      acceptedUnknownVerdictCount: 53,
+      acceptedUnknownVerdictTaskRefs: Array.from(
+        { length: 50 },
+        (_, i) => `G${52 - i}-1`,
+      ),
+      acceptedUnknownVerdictThrough: through,
+    },
+  });
+});
+
+test("human operator socket acknowledges review corrections and validates the watermark", async (t) => {
+  const { state, options, path } = socketFixture();
+  using fixture = state;
+  const { store } = fixture;
+  const api = await listenOperatorApi(options).catch((error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error &&
+      "code" in error &&
+      error.code === "EPERM"
+    ) {
+      t.skip("local sockets are unavailable");
+      return null;
+    }
+    throw error;
+  });
+  if (!api) return;
+  try {
+    const { request, socket } = await operatorClient(path, "");
+    try {
+      const through = store.workflowWrite((_db, audit) =>
+        audit.append("task.review-answer", "task", "missing-task", {
+          attempt: 2,
+          result: "accepted-unknown-verdict",
+        }),
+      );
+      const method = "decision.markReviewCorrectionsSeen";
+      assert.equal(
+        (await request("decision.humanHistory")).result
+          .acceptedUnknownVerdictThrough,
+        through,
+      );
+      assert.deepEqual(
+        (await request(method, { through, at: "2026-12-15" })).error,
+        { code: "invalid-params" },
+      );
+      assert.deepEqual((await request(method, { through: "missing" })).error, {
+        code: "invalid-transition",
+      });
+      assert.equal(
+        store.humanDecisionSnapshot().acceptedUnknownVerdictCount,
+        1,
+      );
+      assert.deepEqual((await request(method, { through })).result, {});
+      assert.deepEqual((await request("decision.humanHistory")).result, {
+        previous: [],
+        candidates: [],
+      });
+      assert.partialDeepStrictEqual(
+        store
+          .listEvents({ limit: 10 })
+          .find(({ kind }) => kind === "decision.review-corrections-seen"),
+        { data: { throughEventId: through } },
+      );
+    } finally {
+      socket.destroy();
+    }
+  } finally {
+    await api.close();
+  }
+});
 
 function registeredGoalDependency(
   store: ReturnType<typeof orchestratorFixture>["store"],

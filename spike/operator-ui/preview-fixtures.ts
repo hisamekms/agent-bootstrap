@@ -3356,6 +3356,9 @@ export function createPreviewMethods(
       previous: [],
       candidates: ruleCandidates,
     }),
+    "decision.markReviewCorrectionsSeen": () => {
+      throw new PreviewError("invalid-transition");
+    },
     "decision.reviewCandidate": ({ id, decision }) => {
       const candidate = ruleCandidates.find((entry) => entry.id === id);
       if (!candidate) throw new PreviewError("invalid-transition");

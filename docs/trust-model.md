@@ -325,18 +325,27 @@ nonzero exit. With an API error status or another `is_error` result, the
 review ends without launching a correction VM. When structured output retries
 are exhausted, the first verdict is unreadable and a corrected `pass` is
 accepted as `accepted-unknown-verdict`, whose count is monitored in
-Workplace's Improvements view for the last seven days. A correction to `pass` is
+Workplace's Improvements view until a human acknowledges it. A correction to `pass` is
 rejected if the first answer says `revise`, gives an unrecognized verdict
 or expresses `revise` in an unexpected shape, or weakens a criterion finding.
-In parsed JSON, nested and case-variant `review` and `verdict` keys with a
-value other than `pass` also block a correction to `pass`.
+In parsed JSON, the host checks `review` and `verdict` keys at every depth
+after removing control and invisible formatting characters, trimming
+whitespace, and ignoring case. Values other than `pass` prevent correction to `pass`. A
+`revise` string anywhere in the JSON values also prevents correction to
+`pass`, with case and surrounding whitespace ignored.
 An unrecognized criterion outcome is treated as `unmet`. A malformed
 criteria field or entry without an identifiable finding also blocks a
 correction to `pass`. For clipped JSON the host can
 recover `revise` as the first field. A correction to `pass` with no
 readable original verdict is recorded as `accepted-unknown-verdict` and
 counted in Workplace's Improvements view for human review.
-These records contain only metadata about the answers. Secret-file runs use a
+These records contain only metadata about the answers. Workplace displays
+the unseen count and up to 50 validated Task references. A human can
+acknowledge through the last review event in the displayed snapshot using
+Workplace's authenticated bridge or the Operator socket. The host audits the
+acknowledgment time, event ID, and original event time. The acknowledgment
+excludes that event and earlier ones in journal order. Concierge lacks this
+operation. Secret-file runs use a
 separate one-shot delivery in each VM, with the Reviewer's config and transcript
 in tmpfs when a session is enabled. Reviewers with mounts, runs without time remaining, and runs without
 a restorable transcript record that correction was unavailable. Codex requires

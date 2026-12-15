@@ -382,6 +382,63 @@ test("v2 cutover judges publish phase and remote settings from the last observat
   }
 });
 
+test("v2 cutover handles reopened, unidentified, and repository-specific PR observations", () => {
+  using state = orchestratorFixture("lo-cutover-pr-boundaries-");
+  const { store, filename } = state;
+  const legacy = register(store);
+  using db = new Database(filename);
+  const setStatus = (status: string) =>
+    db.query("UPDATE goals SET status = ? WHERE id = ?").run(status, legacy.id);
+  const observe = (record: object) =>
+    addEvent(db, legacy.id, "publish.polled", JSON.stringify({ record }));
+  const report = () => OrchestratorStore.inspectWorkflowV1(filename)!;
+  const codes = () => report().sideEffects.map(({ code }) => code);
+
+  setStatus("cancelled");
+  observe({
+    destination: { repository: "other/project" },
+    pr: { number: 42, state: "merged", autoMerge: "off" },
+    disarmFailure: "fixture",
+  });
+  observe({
+    destination: { repository: "org/project" },
+    pr: { number: 42, state: "closed", autoMerge: "off" },
+    pollFailure: "fixture",
+  });
+  assert.deepEqual(
+    report().issues.filter(({ code }) => code === "cancelled-goal-pr-merged"),
+    [{ code: "cancelled-goal-pr-merged", goal: legacy.ref, prNumber: 42 }],
+  );
+  assert.equal(report().history.goalPullRequests.length, 2);
+  assert.deepEqual(codes(), []);
+  store.enableV2Runtime();
+  assert.doesNotThrow(() => store.assertWorkflowV2Startup());
+
+  for (const key of ["pollFailure", "disarmFailure"]) {
+    observe({
+      destination: { repository: "org/project" },
+      pr: { number: 42, state: "open", autoMerge: "off" },
+      [key]: "fixture",
+    });
+    assert.deepEqual(codes(), ["goal-pr-open", "remote-auto-merge-unknown"]);
+    assert.throws(
+      () => store.assertWorkflowV2Startup(),
+      /workflow-v1-cutover-blocked/,
+    );
+  }
+  observe({
+    destination: { repository: "org/project" },
+    pr: { number: 42, state: "closed", autoMerge: "off" },
+  });
+  setStatus("done");
+  observe({ phase: "auto-merge", pr: {} });
+  assert.deepEqual(codes(), ["goal-pr-state-unknown", "publish-incomplete"]);
+  assert.throws(
+    () => store.assertWorkflowV2Startup(),
+    /workflow-v1-cutover-blocked/,
+  );
+});
+
 test("v2 cutover retains unresolved mutations and approvals on terminal Goals and PRs", () => {
   using state = orchestratorFixture("lo-cutover-terminal-mutations-");
   const { store, filename } = state;

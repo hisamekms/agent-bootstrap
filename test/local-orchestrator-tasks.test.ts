@@ -3181,11 +3181,12 @@ function reviewerCorrectionTest(
         const reviewedTask = store.getTask(taskId)!;
         assert.equal(reviewedTask.status, "awaiting-integration");
         using db = new Database(state.filename);
+        const olderEvent = randomUUID();
         db.query(
           `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
            VALUES (?, ?, 'task.review-answer', 'task', ?, ?)`,
         ).run(
-          randomUUID(),
+          olderEvent,
           new Date(Date.now() - 8 * 86_400_000).toISOString(),
           taskId,
           JSON.stringify({ attempt: 2, result: "accepted-unknown-verdict" }),
@@ -3196,8 +3197,9 @@ function reviewerCorrectionTest(
             result: {
               previous: [],
               candidates: [],
-              acceptedUnknownVerdictCount: 1,
+              acceptedUnknownVerdictCount: 2,
               acceptedUnknownVerdictTaskRefs: [reviewedTask.ref],
+              acceptedUnknownVerdictThrough: olderEvent,
             },
           },
         );

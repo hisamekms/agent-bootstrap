@@ -1045,6 +1045,10 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     assert.ok(names.includes(listed), listed);
   for (const [method, params] of [
     [
+      "decision.markReviewCorrectionsSeen",
+      { through: "b3dd9d88-cbae-489f-8d6e-0869c7fbf078" },
+    ],
+    [
       "goal.setAutoMerge",
       {
         id: goalId,

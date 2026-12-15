@@ -270,6 +270,7 @@ export const workflowSchema = `
 
 type WorkflowEvent =
   | "decision.human-answered"
+  | "decision.review-corrections-seen"
   | "decision.candidate-reviewed"
   | "decision.candidate-removed"
   | "policy.gray-allowed"

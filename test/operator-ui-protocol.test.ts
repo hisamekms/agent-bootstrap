@@ -34,6 +34,36 @@ import {
   type Problem,
 } from "../src/operator-ui/web/protocol.ts";
 
+test("Workplace accepts bounded review correction metadata", () => {
+  const taskRefs = Array.from({ length: 50 }, (_, i) => `G1-${i + 1}`);
+  const history = {
+    previous: [],
+    candidates: [],
+    acceptedUnknownVerdictCount: 51,
+    acceptedUnknownVerdictTaskRefs: taskRefs,
+    acceptedUnknownVerdictThrough: "b3dd9d88-cbae-489f-8d6e-0869c7fbf078",
+  };
+  const valid = (data: unknown) =>
+    validTaskChanges("decision.humanHistory", data);
+  assert.equal(valid(history), true);
+  assert.equal(
+    valid({
+      ...history,
+      acceptedUnknownVerdictTaskRefs: [...taskRefs, "G1-51"],
+    }),
+    false,
+  );
+  assert.equal(
+    valid({ ...history, acceptedUnknownVerdictTaskRefs: ["private fixture"] }),
+    false,
+  );
+  assert.equal(
+    valid({ ...history, acceptedUnknownVerdictThrough: "private fixture" }),
+    false,
+  );
+  assert.equal(valid({ ...history, notes: "private fixture" }), false);
+});
+
 test("Workplace validates adopted rules and improvement write receipts", () => {
   const rule = {
     id: "a".repeat(64),
@@ -53,7 +83,11 @@ test("Workplace validates adopted rules and improvement write receipts", () => {
     ]),
     false,
   );
-  for (const method of ["decision.removeRule", "inbox.returnSample"] as const) {
+  for (const method of [
+    "decision.markReviewCorrectionsSeen",
+    "decision.removeRule",
+    "inbox.returnSample",
+  ] as const) {
     assert.equal(validTaskChanges(method, {}), true);
     assert.equal(validTaskChanges(method, { detail: "unexpected" }), false);
   }
