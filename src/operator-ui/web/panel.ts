@@ -8,7 +8,6 @@ import {
 } from "../../local-orchestrator/display-text.ts";
 import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
-import { reviewCorrectionWindowDays } from "../../local-orchestrator/review-criteria.ts";
 import type {
   AdoptedDecisionRule,
   DecisionSnapshot,
@@ -14246,6 +14245,29 @@ export function createHostPanel(
   let previousWorkplace = "";
   let previousHistory = "";
   const improvementSignatures = new Map<string, string>();
+  const reviewCorrectionsSeen = element(
+    "review-corrections-seen",
+  ) as HTMLButtonElement;
+  const reviewCorrectionsError = element("review-corrections-error");
+  let displayedCorrectionThrough: string | undefined;
+  let acknowledgingCorrections = false;
+  reviewCorrectionsSeen.addEventListener("click", async () => {
+    const through = displayedCorrectionThrough;
+    if (!channel || !through || acknowledgingCorrections) return;
+    acknowledgingCorrections = true;
+    reviewCorrectionsSeen.disabled = true;
+    reviewCorrectionsError.hidden = true;
+    try {
+      await channel.request("decision.markReviewCorrectionsSeen", { through });
+      await refresh();
+    } catch {
+      reviewCorrectionsError.textContent = "確認を保存できませんでした。";
+      reviewCorrectionsError.hidden = false;
+    } finally {
+      acknowledgingCorrections = false;
+      reviewCorrectionsSeen.disabled = !displayedCorrectionThrough;
+    }
+  });
   let pendingFocus: string | undefined;
   let focusGoalSwitcher = false;
   let focusTaskRecord = false;
@@ -16214,6 +16236,16 @@ export function createHostPanel(
           const candidates = snapshot?.candidates ?? [];
           const acceptedUnknownVerdictCount =
             snapshot?.acceptedUnknownVerdictCount ?? 0;
+          const through = acceptedUnknownVerdictCount
+            ? snapshot?.acceptedUnknownVerdictThrough
+            : undefined;
+          if (through !== displayedCorrectionThrough)
+            reviewCorrectionsError.hidden = true;
+          if (!through && document.activeElement === reviewCorrectionsSeen)
+            element("tab-improvements").focus();
+          displayedCorrectionThrough = through;
+          reviewCorrectionsSeen.hidden = !through;
+          reviewCorrectionsSeen.disabled = !through || acknowledgingCorrections;
           element("review-corrections").hidden = !acceptedUnknownVerdictCount;
           const taskRefs = snapshot?.acceptedUnknownVerdictTaskRefs;
           const correctionTasks = element("accepted-unknown-verdict-tasks");
@@ -16228,7 +16260,7 @@ export function createHostPanel(
             }),
           );
           element("accepted-unknown-verdict-count").textContent =
-            `${taskRefs ? `直近${reviewCorrectionWindowDays}日間 · ` : ""}最初の判定を読み取れず、答え直しの合格を受理 ${acceptedUnknownVerdictCount} 件`;
+            `最初の判定を読み取れず、答え直しの合格を受理 · 未確認 ${acceptedUnknownVerdictCount} 件`;
           renderImprovementSection(
             "decision-candidates",
             "ルールの候補",

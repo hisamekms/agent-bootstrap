@@ -2736,13 +2736,14 @@ for Goals that finished before the first opt-in or to retry a failed publish.
 agent-bootstrap --target <checkout> publish-goal <goal>
 agent-bootstrap --target <checkout> merge-goal <goal> [--method <squash|merge|rebase>] [--no-checks]
 agent-bootstrap --target <checkout> close-goal-pr <goal>
-agent-bootstrap --target <checkout> set-auto-merge <goal> <off|squash|merge|rebase>
+agent-bootstrap --target <checkout> set-auto-merge <goal> <off|squash|merge>
 agent-bootstrap --target <checkout> complete-goal <goal>
 ```
 
 The Goal overview also offers these actions and shows the PR, check results,
 and current auto-merge setting. Workplace Settings shows the project defaults.
-These CLI commands use typed TTY confirmations. `publish-goal` pins the
+These CLI commands use typed TTY confirmations. `set-auto-merge` rejects
+`rebase` during argument parsing. `publish-goal` pins the
 displayed head for a retry. `merge-goal` requires passed checks or zero checks
 with `--no-checks`. The confirmation phrase includes `checks=passed` or
 `checks=none` and must match the latest check state. Use auto-merge while

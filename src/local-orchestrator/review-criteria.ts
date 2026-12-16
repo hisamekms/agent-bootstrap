@@ -9,7 +9,7 @@ import {
 
 export const REVIEW_ANSWER_LIMIT_BYTES = 16 * 1024;
 export const LEGACY_REVIEW_ANSWER_LIMIT_BYTES = 4096;
-export const reviewCorrectionWindowDays = 7;
+export const acceptedUnknownVerdictRefLimit = 50;
 export const reviewAnswerRejections = [
   "missing-answer",
   "missing-structured-output",
@@ -160,10 +160,7 @@ export function reviewAnswerFacts(value: unknown) {
   }
   return {
     verdict,
-    unrecognizedVerdict:
-      hasUnrecognizedVerdict(value) ||
-      readsAsRevise(value) ||
-      (Array.isArray(value) && value.some(readsAsRevise)),
+    unrecognizedVerdict: hasUnrecognizedVerdict(value),
     findings,
   };
 }
@@ -178,18 +175,19 @@ function hasUnrecognizedVerdict(value: unknown): boolean {
   const pending = [value];
   while (pending.length) {
     const entry = pending.pop();
+    if (readsAsRevise(entry)) return true;
     if (Array.isArray(entry)) {
       for (const item of entry) pending.push(item);
     } else {
       for (const [key, field] of Object.entries(reviewObject(entry) ?? {})) {
-        const name = key.toLowerCase();
-        if (
-          (name === "review" || name === "verdict") &&
-          field !== "pass" &&
-          !(entry === value && key === "review" && field === "revise")
-        )
+        if (entry === value && key === "review" && field === "revise") continue;
+        const name = key
+          .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
+          .trim()
+          .toLowerCase();
+        if ((name === "review" || name === "verdict") && field !== "pass")
           return true;
-        if (field !== null && typeof field === "object") pending.push(field);
+        pending.push(field);
       }
     }
   }

@@ -2372,6 +2372,8 @@ function hostDocument(t: TestContext) {
     "review-corrections",
     "accepted-unknown-verdict-count",
     "accepted-unknown-verdict-tasks",
+    "review-corrections-seen",
+    "review-corrections-error",
     "empty-improvements",
     "problem-list-open",
     "repair-records",
@@ -13196,10 +13198,15 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   ]);
 });
 
-test("Improvements links to Tasks with recent corrections accepted with no readable verdict", async (t) => {
+test("Improvements acknowledges only displayed review corrections and links to their Tasks", async (t) => {
   const { elements } = hostDocument(t);
-  let recent = true;
+  const firstThrough = "7fc9c95f-81b1-4fc8-84b2-8be636ce5c10";
+  const laterThrough = "c938a5f4-5461-46cf-b59f-6011b4fe74c1";
+  let snapshotThrough: string | undefined = firstThrough;
+  let count = 2;
   const opened: string[] = [];
+  const marks: Methods["decision.markReviewCorrectionsSeen"]["params"][] = [];
+  const saving = Promise.withResolvers<void>();
   const tasksFixture = createPreviewMethods(
     () => {},
     () => {},
@@ -13214,11 +13221,21 @@ test("Improvements links to Tasks with recent corrections accepted with no reada
       return {
         previous: [],
         candidates: [],
-        ...(recent && {
-          acceptedUnknownVerdictCount: 2,
+        ...(snapshotThrough && {
+          acceptedUnknownVerdictCount: count,
           acceptedUnknownVerdictTaskRefs: ["G1-2"],
+          acceptedUnknownVerdictThrough: snapshotThrough,
         }),
       } as Methods[M]["result"];
+    if (method === "decision.markReviewCorrectionsSeen") {
+      marks.push(
+        params as Methods["decision.markReviewCorrectionsSeen"]["params"],
+      );
+      if (marks.length === 1) throw new Error("write-failed");
+      if (marks.length === 2) await saving.promise;
+      else snapshotThrough = undefined;
+      return {} as Methods[M]["result"];
+    }
     if (method === "task.get") {
       const { id } = params as Methods["task.get"]["params"];
       opened.push(id);
@@ -13232,7 +13249,7 @@ test("Improvements links to Tasks with recent corrections accepted with no reada
   assert.equal(elements.get("review-corrections")!.hidden, false);
   assert.match(
     elements.get("accepted-unknown-verdict-count")!.visibleText,
-    /直近7日間.*答え直しの合格を受理 2 件/,
+    /答え直しの合格を受理 · 未確認 2 件/,
   );
   assert.equal(elements.get("empty-improvements")!.hidden, true);
   const tasks = elements.get("accepted-unknown-verdict-tasks")!;
@@ -13242,12 +13259,48 @@ test("Improvements links to Tasks with recent corrections accepted with no reada
   link.click();
   await settle();
   assert.deepEqual(opened, ["G1-2"]);
-  recent = false;
   elements.get("tab-improvements")!.click();
   await settle();
+  const confirm = elements.get("review-corrections-seen")!;
+  const error = elements.get("review-corrections-error")!;
+  assert.equal(confirm.hidden, false);
+  confirm.click();
+  await settle();
+  assert.deepEqual(marks, [{ through: firstThrough }]);
+  assert.match(error.visibleText, /確認を保存できませんでした/);
+  assert.equal(confirm.disabled, false);
+  assert.match(
+    elements.get("accepted-unknown-verdict-count")!.visibleText,
+    /未確認 2 件/,
+  );
+
+  // A correction that arrives before the click is still outside the displayed snapshot.
+  snapshotThrough = laterThrough;
+  count = 1;
+  confirm.click();
+  assert.equal(confirm.disabled, true);
+  confirm.click();
+  assert.deepEqual(marks, [
+    { through: firstThrough },
+    { through: firstThrough },
+  ]);
+  saving.resolve();
+  await settle();
+  assert.equal(confirm.disabled, false);
+  assert.equal(error.hidden, true);
+  assert.match(
+    elements.get("accepted-unknown-verdict-count")!.visibleText,
+    /未確認 1 件/,
+  );
+  confirm.focus();
+  confirm.click();
+  await settle();
+  assert.deepEqual(marks.at(-1), { through: laterThrough });
+  assert.equal(confirm.hidden, true);
   assert.equal(elements.get("review-corrections")!.hidden, true);
   assert.equal(tasks.children.length, 0);
   assert.equal(elements.get("empty-improvements")!.hidden, false);
+  assert.equal(document.activeElement, elements.get("tab-improvements"));
 });
 
 test("Workplace reviews auto-merge samples only in Improvements", async (t) => {

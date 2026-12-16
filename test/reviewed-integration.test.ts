@@ -1151,6 +1151,10 @@ for (const scenario of [
   })),
   ...[
     { verdict: "reject" },
+    { " re\u200bview ": false },
+    { "ver\u0000dict": "reject" },
+    { result: [{ " \u034fVERDICT ": "reject" }] },
+    { result: [{ details: [" ReViSe "] }] },
     { Review: "Revise." },
     { review: "pass", VERDICT: null },
     { result: { review: "revise" } },
@@ -1165,7 +1169,7 @@ for (const scenario of [
   })),
   {
     name: "pass under an alternate verdict key",
-    input: JSON.stringify({ verdict: "pass", notes: privateAnswer }),
+    input: JSON.stringify({ " ve\u200brdict ": "pass", notes: privateAnswer }),
     invalid: "extra-keys",
     final: "accepted-unknown-verdict",
   },

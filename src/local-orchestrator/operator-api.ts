@@ -566,6 +566,7 @@ const shutdownBlockedMethods = new Set([
   "goal.editNote",
   "decision.declineScope",
   "decision.reviewCandidate",
+  "decision.markReviewCorrectionsSeen",
   "decision.removeRule",
   "goal.clearBoundaryHold",
   "task.setIntegrationPolicy",
@@ -1996,8 +1997,13 @@ export async function dispatchPolicy(
       }
       case "decision.humanHistory": {
         fields(params, []);
-        const { previous, candidates, ...corrections } =
-          store.humanDecisionSnapshot();
+        const {
+          previous,
+          candidates,
+          acceptedUnknownVerdictCount,
+          acceptedUnknownVerdictTaskRefs,
+          acceptedUnknownVerdictThrough,
+        } = store.humanDecisionSnapshot();
         const [visiblePrevious, visibleCandidates] = await Promise.all([
           screenDecisionRows(previous, scan),
           screenDecisionRows(candidates, scan),
@@ -2006,7 +2012,11 @@ export async function dispatchPolicy(
           result: {
             previous: visiblePrevious,
             candidates: visibleCandidates,
-            ...corrections,
+            ...(acceptedUnknownVerdictCount !== undefined && {
+              acceptedUnknownVerdictCount,
+              acceptedUnknownVerdictTaskRefs,
+              acceptedUnknownVerdictThrough,
+            }),
           },
         };
       }
@@ -2601,6 +2611,12 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   ),
           };
         }
+        case "decision.markReviewCorrectionsSeen": {
+          const { through } = fields(params, ["through"]);
+          return store.markReviewCorrectionsSeen(identifier(through))
+            ? { result: {} }
+            : failure("invalid-transition");
+        }
         case "inbox.markSeen": {
           const { ids } = fields(params, ["ids"]);
           if (!Array.isArray(ids) || ids.length > inboxLimit)
@@ -2752,7 +2768,9 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
     } catch (error) {
       if (error instanceof ContractError) return failure("invalid-params");
       return failure(
-        method === "inbox.markSeen" || method === "proposal.answerMany"
+        method === "inbox.markSeen" ||
+          method === "decision.markReviewCorrectionsSeen" ||
+          method === "proposal.answerMany"
           ? "write-failed"
           : "read-failed",
       );

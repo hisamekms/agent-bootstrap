@@ -1,3 +1,4 @@
+import { acceptedUnknownVerdictRefLimit } from "../../local-orchestrator/review-criteria.ts";
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type {
   ConciergeDraftFailureReason,
@@ -523,6 +524,10 @@ export interface Methods extends GoalPublishMethods {
   "decision.humanHistory": {
     params: Record<string, never>;
     result: DecisionSnapshot;
+  };
+  "decision.markReviewCorrectionsSeen": {
+    params: { through: string };
+    result: Record<string, never>;
   };
   "decision.reviewCandidate": {
     params: { id: string; decision: "adopt" | "reject" };
@@ -1846,14 +1851,24 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           "candidates",
           "acceptedUnknownVerdictCount",
           "acceptedUnknownVerdictTaskRefs",
+          "acceptedUnknownVerdictThrough",
         ]) &&
+        (value.acceptedUnknownVerdictThrough === undefined ||
+          (typeof value.acceptedUnknownVerdictCount === "number" &&
+            token(
+              value.acceptedUnknownVerdictThrough,
+              /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+            ))) &&
         (value.acceptedUnknownVerdictCount === undefined ||
           count(value.acceptedUnknownVerdictCount)) &&
         (value.acceptedUnknownVerdictTaskRefs === undefined ||
           (typeof value.acceptedUnknownVerdictCount === "number" &&
             Array.isArray(value.acceptedUnknownVerdictTaskRefs) &&
             value.acceptedUnknownVerdictTaskRefs.length <=
-              value.acceptedUnknownVerdictCount &&
+              Math.min(
+                acceptedUnknownVerdictRefLimit,
+                value.acceptedUnknownVerdictCount,
+              ) &&
             value.acceptedUnknownVerdictTaskRefs.every(taskRef))) &&
         Array.isArray(value.previous) &&
         value.previous.every((entry) => validDecisionStreak(entry, false)) &&
@@ -1871,6 +1886,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           );
         })
       );
+    case "decision.markReviewCorrectionsSeen":
     case "decision.removeRule":
     case "inbox.returnSample":
       return record(value) && keys(value, []);

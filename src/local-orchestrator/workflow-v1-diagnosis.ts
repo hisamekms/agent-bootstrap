@@ -304,6 +304,8 @@ export function projectWorkflowV1(db: Connection) {
       if (row.queue)
         sideEffects.push({ ...subject, code: "remote-merge-queue" });
     }
+    if (pr.state === "merged" && goal(row.goalId).status === "cancelled")
+      issues.push({ ...subject, code: "cancelled-goal-pr-merged" });
     return { goalId: row.goalId, goal: subject.goal, ...pr };
   });
 

@@ -42,6 +42,7 @@ import {
   classifyDecision,
   decisionHistoryIndex,
   decisionSnapshot,
+  markReviewCorrectionsSeen,
   recordHumanDecision,
   reviewDecisionCandidate,
   validDecisionDestination,
@@ -4236,6 +4237,12 @@ export class OrchestratorStore {
 
   humanDecisionSnapshot() {
     return this.workflowRead(decisionSnapshot);
+  }
+
+  markReviewCorrectionsSeen(through: string) {
+    return this.workflowWrite((db, audit) =>
+      markReviewCorrectionsSeen(db, audit, through),
+    );
   }
 
   adoptedDecisionRules() {
@@ -17513,7 +17520,7 @@ ${result.tail}`,
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
-          'decision.candidate-reviewed', 'decision.candidate-removed',
+          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen',
           'concierge.supersede-drafted')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
           OR (subject_kind = 'task'
@@ -18003,6 +18010,8 @@ ${result.tail}`,
           FROM history LEFT JOIN goals AS g ON history.goalId = g.id
             LEFT JOIN goal_workflows AS w ON w.goal_id = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
+          -- Budget findings currently come from a Goal or a Task, which always has a Goal.
+          -- Keep Goal-less findings visible if a future execution has its own budget.
           WHERE (NOT ?6 OR w.workflow = 'v2'
             OR (history.goalId IS NULL AND kind IN ('goal-registration', 'execution-over-budget')))
             AND (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))

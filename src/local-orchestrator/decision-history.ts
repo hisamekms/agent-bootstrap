@@ -1,7 +1,7 @@
+import { acceptedUnknownVerdictRefLimit } from "./review-criteria.ts";
 import { contentDigest } from "./model.ts";
 import type { Connection, PlannerAskReference } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
-import { reviewCorrectionWindowDays } from "./review-criteria.ts";
 import {
   decisionAskCardSchema,
   type DecisionAskCard,
@@ -26,6 +26,7 @@ export type DecisionSnapshot = {
   candidates: DecisionCandidate[];
   acceptedUnknownVerdictCount?: number;
   acceptedUnknownVerdictTaskRefs?: string[];
+  acceptedUnknownVerdictThrough?: string;
 };
 export type ScopeDecisionTarget =
   | ({ kind: "goal"; id: string } & PlannerAskReference)
@@ -160,49 +161,107 @@ export function recordHumanDecision(
   });
 }
 
-export function decisionSnapshot(db: Connection): DecisionSnapshot {
-  const now = Date.now();
-  const cutoff = new Date(now - reviewCorrectionWindowDays * 86_400_000);
-  const corrections = db
-    .query<{ ref: string; count: number }>(
-      `SELECT t.ref, count(*) AS count FROM events e
-       JOIN tasks t ON t.id = e.subject_id
-       WHERE e.kind = 'task.review-answer' AND e.subject_kind = 'task'
-         AND json_extract(e.data, '$.attempt') = 2
-         AND json_extract(e.data, '$.result') = 'accepted-unknown-verdict'
-         AND e.at BETWEEN ? AND ?
-       GROUP BY t.ref ORDER BY max(e.at) DESC, t.ref`,
-    )
-    .all(cutoff.toISOString(), new Date(now).toISOString())
-    .filter(({ ref }) => /^G[1-9][0-9]*-[1-9][0-9]*$/u.test(ref));
-  const acceptedUnknownVerdictCount = corrections.reduce(
-    (total, { count }) => total + count,
-    0,
+const acceptedUnknownVerdict = `
+  e.kind = 'task.review-answer' AND e.subject_kind = 'task'
+  AND json_extract(e.data, '$.attempt') = 2
+  AND json_extract(e.data, '$.result') = 'accepted-unknown-verdict'
+`;
+const reviewCorrectionsSubject = "review-corrections";
+
+function lastSeenCorrection(db: Connection): number {
+  // Persist an event ID rather than a SQLite rowid, which is local to the DB.
+  return (
+    db
+      .query<{ position: number }>(
+        `SELECT e.rowid AS position FROM events e WHERE e.id = (
+           SELECT json_extract(data, '$.throughEventId') FROM events
+           WHERE subject_id = ? AND subject_kind = 'project'
+             AND kind = 'decision.review-corrections-seen'
+           ORDER BY rowid DESC LIMIT 1
+         )`,
+      )
+      .get(reviewCorrectionsSubject)?.position ?? 0
   );
+}
+
+export function markReviewCorrectionsSeen(
+  db: Connection,
+  audit: WorkflowAudit,
+  through: string,
+): boolean {
+  const entry = db
+    .query<{ position: number; at: string }>(
+      `SELECT e.rowid AS position, at FROM events e WHERE e.id = ? AND ${acceptedUnknownVerdict}`,
+    )
+    .get(through);
+  if (!entry) return false;
+  if (entry.position > lastSeenCorrection(db))
+    audit.append(
+      "decision.review-corrections-seen",
+      "project",
+      reviewCorrectionsSubject,
+      { throughEventId: through, throughAt: entry.at, origin: "operator-ui" },
+    );
+  return true;
+}
+
+function unseenReviewCorrections(db: Connection) {
+  const after = lastSeenCorrection(db);
+  const { count, through } = db
+    .query<{ count: number; through: string | null }>(
+      `WITH unseen AS (
+       SELECT count(*) AS count, max(e.rowid) AS last FROM events e
+       WHERE ${acceptedUnknownVerdict} AND e.rowid > ?
+     )
+     SELECT unseen.count, e.id AS through FROM unseen
+     LEFT JOIN events e ON e.rowid = unseen.last`,
+    )
+    .get(after)!;
+  if (through === null) return {};
+  const refs = db
+    .query<{ ref: string | null }>(
+      `SELECT t.ref FROM events e JOIN tasks t ON t.id = e.subject_id
+     WHERE ${acceptedUnknownVerdict} AND e.rowid > ?
+     GROUP BY t.ref ORDER BY max(e.rowid) DESC`,
+    )
+    .iterate(after);
+  const taskRefs: string[] = [];
+  for (const { ref } of refs) {
+    if (ref && ref.length <= 200 && /^G[1-9][0-9]*-[1-9][0-9]*$/u.test(ref))
+      taskRefs.push(ref);
+    if (taskRefs.length === acceptedUnknownVerdictRefLimit) break;
+  }
   return {
-    ...(acceptedUnknownVerdictCount > 0 && {
-      acceptedUnknownVerdictCount,
-      acceptedUnknownVerdictTaskRefs: corrections.map(({ ref }) => ref),
-    }),
-    previous: decisionTypes.flatMap((type) => {
-      const row = latestDecision(db, type);
-      return row ? [{ type, answer: row.answer, count: row.count }] : [];
-    }),
-    candidates: db
-      .query<{ id: string; data: string }>(
-        `SELECT c.subject_id AS id, c.data FROM events c
+    acceptedUnknownVerdictCount: count,
+    acceptedUnknownVerdictTaskRefs: taskRefs,
+    acceptedUnknownVerdictThrough: through,
+  };
+}
+
+export function decisionSnapshot(db: Connection): DecisionSnapshot {
+  return db
+    .transaction(() => ({
+      ...unseenReviewCorrections(db),
+      previous: decisionTypes.flatMap((type) => {
+        const row = latestDecision(db, type);
+        return row ? [{ type, answer: row.answer, count: row.count }] : [];
+      }),
+      candidates: db
+        .query<{ id: string; data: string }>(
+          `SELECT c.subject_id AS id, c.data FROM events c
          WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
          AND NOT EXISTS (
            SELECT 1 FROM events r WHERE r.subject_id = c.subject_id
              AND r.kind = 'decision.candidate-reviewed'
          ) ORDER BY c.rowid LIMIT 50`,
-      )
-      .all(candidateCategory)
-      .map(({ id, data }) => {
-        const { type, answer, count } = JSON.parse(data) as DecisionStreak;
-        return { id, type, answer, count };
-      }),
-  };
+        )
+        .all(candidateCategory)
+        .map(({ id, data }) => {
+          const { type, answer, count } = JSON.parse(data) as DecisionStreak;
+          return { id, type, answer, count };
+        }),
+    }))
+    .deferred();
 }
 
 export function adoptedDecisionRules(db: Connection): AdoptedDecisionRule[] {

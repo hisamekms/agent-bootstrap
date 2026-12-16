@@ -421,3 +421,19 @@ controls, format characters, and Unicode line separators, then takes up to
 the operator origin, sanitized character count, and SHA-256 digest of the
 sanitized UTF-8 text. It then sends the sanitized text inside a
 host-generated bracketed paste, without a line break or Enter.
+
+## レビューの答え直しの確認
+
+Workplace の「改善」にある「レビューの答え直し」には、最初の判定を読み取れず
+答え直しの合格を受理した記録のうち、まだ確認されていない件数が表示されます。
+Task 参照は新しい順に最大 50 件を表示し、同じ Task は一度だけ表示します。
+「確認した」を押すと、表示中の集計に含まれる最後の記録までが確認済みになります。
+同じ時刻でもその後に追記された記録は残ります。確認の時刻と対象の記録は監査に残ります。
+
+Workplace の private Operator socket（対象の状態ディレクトリの `operator/api.sock`）
+から操作する場合は、まず `{"id":1,"method":"decision.humanHistory","params":{}}`
+を一行で送り、応答の `result.acceptedUnknownVerdictThrough` を取得します。
+確認した集計のその値を `through` に入れて
+`{"id":2,"method":"decision.markReviewCorrectionsSeen","params":{"through":"<event ID>"}}`
+を一行で送ります。成功時は `{"id":2,"result":{}}` が返ります。
+この操作は認証済みの Workplace bridge と Operator socket から利用でき、Concierge には公開されません。
