@@ -2372,6 +2372,9 @@ function hostDocument(t: TestContext) {
     "review-corrections",
     "accepted-unknown-verdict-count",
     "accepted-unknown-verdict-tasks",
+    "accepted-unknown-verdict-omitted",
+    "accepted-unknown-verdict-unlinked",
+    "review-corrections-seen-note",
     "review-corrections-seen",
     "review-corrections-error",
     "empty-improvements",
@@ -13198,12 +13201,11 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   ]);
 });
 
-test("Improvements acknowledges only displayed review corrections and links to their Tasks", async (t) => {
+test("Improvements shows truncated review correction lists and acknowledges through the displayed snapshot", async (t) => {
   const { elements } = hostDocument(t);
   const firstThrough = "7fc9c95f-81b1-4fc8-84b2-8be636ce5c10";
   const laterThrough = "c938a5f4-5461-46cf-b59f-6011b4fe74c1";
   let snapshotThrough: string | undefined = firstThrough;
-  let count = 2;
   const opened: string[] = [];
   const marks: Methods["decision.markReviewCorrectionsSeen"]["params"][] = [];
   const saving = Promise.withResolvers<void>();
@@ -13222,8 +13224,16 @@ test("Improvements acknowledges only displayed review corrections and links to t
         previous: [],
         candidates: [],
         ...(snapshotThrough && {
-          acceptedUnknownVerdictCount: count,
-          acceptedUnknownVerdictTaskRefs: ["G1-2"],
+          acceptedUnknownVerdictCount:
+            snapshotThrough === firstThrough ? 54 : 1,
+          acceptedUnknownVerdictTaskCount:
+            snapshotThrough === firstThrough ? 51 : 1,
+          acceptedUnknownVerdictUnlinkedEventCount:
+            snapshotThrough === firstThrough ? 2 : 0,
+          acceptedUnknownVerdictTaskRefs:
+            snapshotThrough === firstThrough
+              ? ["G1-2", ...Array.from({ length: 49 }, (_, i) => `G${i + 2}-1`)]
+              : ["G1-2"],
           acceptedUnknownVerdictThrough: snapshotThrough,
         }),
       } as Methods[M]["result"];
@@ -13249,10 +13259,20 @@ test("Improvements acknowledges only displayed review corrections and links to t
   assert.equal(elements.get("review-corrections")!.hidden, false);
   assert.match(
     elements.get("accepted-unknown-verdict-count")!.visibleText,
-    /答え直しの合格を受理 · 未確認 2 件/,
+    /答え直しの合格を受理 · 未確認 54 件/,
   );
   assert.equal(elements.get("empty-improvements")!.hidden, true);
   const tasks = elements.get("accepted-unknown-verdict-tasks")!;
+  assert.equal(tasks.children.length, 50);
+  const omitted = elements.get("accepted-unknown-verdict-omitted")!;
+  const unlinked = elements.get("accepted-unknown-verdict-unlinked")!;
+  const note = elements.get("review-corrections-seen-note")!;
+  assert.equal(omitted.visibleText, "ほか 1 件は一覧にない");
+  assert.equal(
+    unlinked.visibleText,
+    "Task 参照を表示できない記録が 2 件あります。",
+  );
+  assert.match(note.visibleText, /一覧にない分も確認済みになります/);
   const link = tasks.children[0]!.children[0]!;
   assert.equal(link.textContent, "G1-2");
   assert.equal(link.getAttribute("href"), "/tasks/G1-2");
@@ -13271,12 +13291,11 @@ test("Improvements acknowledges only displayed review corrections and links to t
   assert.equal(confirm.disabled, false);
   assert.match(
     elements.get("accepted-unknown-verdict-count")!.visibleText,
-    /未確認 2 件/,
+    /未確認 54 件/,
   );
 
   // A correction that arrives before the click is still outside the displayed snapshot.
   snapshotThrough = laterThrough;
-  count = 1;
   confirm.click();
   assert.equal(confirm.disabled, true);
   confirm.click();
@@ -13292,6 +13311,9 @@ test("Improvements acknowledges only displayed review corrections and links to t
     elements.get("accepted-unknown-verdict-count")!.visibleText,
     /未確認 1 件/,
   );
+  assert.equal(omitted.hidden, true);
+  assert.equal(unlinked.hidden, true);
+  assert.equal(note.hidden, true);
   confirm.focus();
   confirm.click();
   await settle();

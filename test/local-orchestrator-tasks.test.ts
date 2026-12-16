@@ -3198,6 +3198,8 @@ function reviewerCorrectionTest(
               previous: [],
               candidates: [],
               acceptedUnknownVerdictCount: 2,
+              acceptedUnknownVerdictTaskCount: 1,
+              acceptedUnknownVerdictUnlinkedEventCount: 0,
               acceptedUnknownVerdictTaskRefs: [reviewedTask.ref],
               acceptedUnknownVerdictThrough: olderEvent,
             },

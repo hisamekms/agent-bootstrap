@@ -25,6 +25,8 @@ export type DecisionSnapshot = {
   previous: DecisionStreak[];
   candidates: DecisionCandidate[];
   acceptedUnknownVerdictCount?: number;
+  acceptedUnknownVerdictTaskCount?: number;
+  acceptedUnknownVerdictUnlinkedEventCount?: number;
   acceptedUnknownVerdictTaskRefs?: string[];
   acceptedUnknownVerdictThrough?: string;
 };
@@ -219,20 +221,32 @@ function unseenReviewCorrections(db: Connection) {
     .get(after)!;
   if (through === null) return {};
   const refs = db
-    .query<{ ref: string | null }>(
-      `SELECT t.ref FROM events e JOIN tasks t ON t.id = e.subject_id
+    .query<{ ref: string | null; eventCount: number }>(
+      `SELECT t.ref, count(*) AS eventCount FROM events e
+     LEFT JOIN tasks t ON t.id = e.subject_id
      WHERE ${acceptedUnknownVerdict} AND e.rowid > ?
      GROUP BY t.ref ORDER BY max(e.rowid) DESC`,
     )
     .iterate(after);
   const taskRefs: string[] = [];
-  for (const { ref } of refs) {
-    if (ref && ref.length <= 200 && /^G[1-9][0-9]*-[1-9][0-9]*$/u.test(ref))
-      taskRefs.push(ref);
-    if (taskRefs.length === acceptedUnknownVerdictRefLimit) break;
+  let taskCount = 0;
+  let unlinkedEventCount = 0;
+  for (const { ref, eventCount } of refs) {
+    if (
+      typeof ref === "string" &&
+      ref.length <= 200 &&
+      /^G[1-9][0-9]*-[1-9][0-9]*$/u.test(ref)
+    ) {
+      taskCount++;
+      if (taskRefs.length < acceptedUnknownVerdictRefLimit) taskRefs.push(ref);
+    } else {
+      unlinkedEventCount += eventCount;
+    }
   }
   return {
     acceptedUnknownVerdictCount: count,
+    acceptedUnknownVerdictTaskCount: taskCount,
+    acceptedUnknownVerdictUnlinkedEventCount: unlinkedEventCount,
     acceptedUnknownVerdictTaskRefs: taskRefs,
     acceptedUnknownVerdictThrough: through,
   };

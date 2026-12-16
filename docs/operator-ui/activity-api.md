@@ -427,7 +427,9 @@ host-generated bracketed paste, without a line break or Enter.
 Workplace の「改善」にある「レビューの答え直し」には、最初の判定を読み取れず
 答え直しの合格を受理した記録のうち、まだ確認されていない件数が表示されます。
 Task 参照は新しい順に最大 50 件を表示し、同じ Task は一度だけ表示します。
+一覧に収まらない Task の件数と、Task 参照を表示できない記録の件数も表示します。
 「確認した」を押すと、表示中の集計に含まれる最後の記録までが確認済みになります。
+一覧に表示されなかった分も含みます。
 同じ時刻でもその後に追記された記録は残ります。確認の時刻と対象の記録は監査に残ります。
 
 Workplace の private Operator socket（対象の状態ディレクトリの `operator/api.sock`）
@@ -436,4 +438,6 @@ Workplace の private Operator socket（対象の状態ディレクトリの `op
 確認した集計のその値を `through` に入れて
 `{"id":2,"method":"decision.markReviewCorrectionsSeen","params":{"through":"<event ID>"}}`
 を一行で送ります。成功時は `{"id":2,"result":{}}` が返ります。
+この空の応答は、確認の印が保存されたか、すでにその記録まで確認済みであることを示します。
+Operator socket は、この固定の応答を保存後のテキスト検査に通さず返します。
 この操作は認証済みの Workplace bridge と Operator socket から利用でき、Concierge には公開されません。

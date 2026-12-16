@@ -46,6 +46,7 @@ type Issue = {
   goal: string;
   task?: string;
   proposalId?: string;
+  repository?: string;
   prNumber?: number;
   dependency?: string;
   message?: string;
@@ -305,7 +306,15 @@ export function projectWorkflowV1(db: Connection) {
         sideEffects.push({ ...subject, code: "remote-merge-queue" });
     }
     if (pr.state === "merged" && goal(row.goalId).status === "cancelled")
-      issues.push({ ...subject, code: "cancelled-goal-pr-merged" });
+      issues.push({
+        ...subject,
+        code: "cancelled-goal-pr-merged",
+        ...(typeof row.repository === "string" &&
+          /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(
+            row.repository,
+          ) && { repository: row.repository }),
+        message: "取り下げ済みの Goal にマージ済みの PR があります。",
+      });
     return { goalId: row.goalId, goal: subject.goal, ...pr };
   });
 

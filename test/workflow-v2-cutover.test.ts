@@ -407,7 +407,15 @@ test("v2 cutover handles reopened, unidentified, and repository-specific PR obse
   });
   assert.deepEqual(
     report().issues.filter(({ code }) => code === "cancelled-goal-pr-merged"),
-    [{ code: "cancelled-goal-pr-merged", goal: legacy.ref, prNumber: 42 }],
+    [
+      {
+        code: "cancelled-goal-pr-merged",
+        goal: legacy.ref,
+        prNumber: 42,
+        repository: "other/project",
+        message: "取り下げ済みの Goal にマージ済みの PR があります。",
+      },
+    ],
   );
   assert.equal(report().history.goalPullRequests.length, 2);
   assert.deepEqual(codes(), []);

@@ -1843,13 +1843,21 @@ function validReviewTier(value: unknown) {
 
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
-    case "decision.humanHistory":
+    case "decision.humanHistory": {
+      if (!record(value)) return false;
+      const {
+        acceptedUnknownVerdictCount: eventCount,
+        acceptedUnknownVerdictTaskCount: taskCount,
+        acceptedUnknownVerdictUnlinkedEventCount: unlinkedEventCount,
+        acceptedUnknownVerdictTaskRefs: taskRefs,
+      } = value;
       return (
-        record(value) &&
         keys(value, [
           "previous",
           "candidates",
           "acceptedUnknownVerdictCount",
+          "acceptedUnknownVerdictTaskCount",
+          "acceptedUnknownVerdictUnlinkedEventCount",
           "acceptedUnknownVerdictTaskRefs",
           "acceptedUnknownVerdictThrough",
         ]) &&
@@ -1859,22 +1867,28 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
               value.acceptedUnknownVerdictThrough,
               /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
             ))) &&
-        (value.acceptedUnknownVerdictCount === undefined ||
-          count(value.acceptedUnknownVerdictCount)) &&
-        (value.acceptedUnknownVerdictTaskRefs === undefined ||
-          (typeof value.acceptedUnknownVerdictCount === "number" &&
-            Array.isArray(value.acceptedUnknownVerdictTaskRefs) &&
-            value.acceptedUnknownVerdictTaskRefs.length <=
-              Math.min(
-                acceptedUnknownVerdictRefLimit,
-                value.acceptedUnknownVerdictCount,
-              ) &&
-            value.acceptedUnknownVerdictTaskRefs.every(taskRef))) &&
+        (eventCount === undefined || count(eventCount)) &&
+        (taskRefs === undefined ||
+          (typeof eventCount === "number" &&
+            Array.isArray(taskRefs) &&
+            taskRefs.length <=
+              Math.min(acceptedUnknownVerdictRefLimit, eventCount) &&
+            taskRefs.every((ref) => taskRef(ref) && ref.length <= 200))) &&
+        ((taskCount === undefined && unlinkedEventCount === undefined) ||
+          (typeof eventCount === "number" &&
+            typeof taskCount === "number" &&
+            typeof unlinkedEventCount === "number" &&
+            count(taskCount, 0, eventCount) &&
+            count(unlinkedEventCount, 0, eventCount - taskCount) &&
+            Array.isArray(taskRefs) &&
+            taskRefs.length ===
+              Math.min(acceptedUnknownVerdictRefLimit, taskCount))) &&
         Array.isArray(value.previous) &&
         value.previous.every((entry) => validDecisionStreak(entry, false)) &&
         Array.isArray(value.candidates) &&
         value.candidates.every((entry) => validDecisionStreak(entry, true))
       );
+    }
     case "decision.adoptedRules":
       return (
         Array.isArray(value) &&
