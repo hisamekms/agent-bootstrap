@@ -914,7 +914,11 @@ test("draft_goal invalid-arguments names the failing field without echoing it", 
 });
 
 test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task tools", async (t) => {
-  const { store, connectInMemory } = hostFixture(t, undefined, tmpdir());
+  const { store, connectInMemory, apiCalls } = hostFixture(
+    t,
+    undefined,
+    tmpdir(),
+  );
   store.configureWorkflow("v2");
   const draft = store.proposeGoal(goalContent, { kind: "operator" });
   const { goalId } = store.decide(draft.id, {
@@ -995,7 +999,7 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     isError: true,
     data: { code: "workflow-v1-removed", message: workflowV1RemovedNext },
   };
-  for (const name of [
+  const retired = [
     "draft_task",
     "draft_supersede",
     "wait_execution",
@@ -1003,7 +1007,9 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     "preview_withdraw_task",
     "withdraw_task",
     "confirm_supersede",
-  ]) {
+  ];
+  const callsBeforeRetired = apiCalls().length;
+  for (const name of retired) {
     assert.ok(!names.includes(name), name);
     assert.ok(
       descriptions.every((description) => !description.includes(name)),
@@ -1016,6 +1022,27 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
       await client.call("request_planner", { mode, goalId, brief: "Plan" }),
       refused,
     );
+  const unknown = "retry_task-with-caller-provided-text";
+  assert.deepEqual(await client.call(unknown, {}), {
+    isError: true,
+    data: { code: "unknown-tool" },
+  });
+  const calls = apiCalls().slice(callsBeforeRetired);
+  assert.deepEqual(
+    calls.map(({ data }) => {
+      const { tool, code, outcome } = data as Record<string, unknown>;
+      return { tool, code, outcome };
+    }),
+    [
+      ...[...retired, "invalid", "invalid"].map((tool) => ({
+        tool,
+        code: "workflow-v1-removed",
+        outcome: "denied",
+      })),
+      { tool: "unknown", code: "unknown-tool", outcome: "denied" },
+    ],
+  );
+  assert.ok(!JSON.stringify(calls).includes(unknown));
   assert.deepEqual(
     await client.call("get_inbox", { taskFailureSignal: "a".repeat(32) }),
     {

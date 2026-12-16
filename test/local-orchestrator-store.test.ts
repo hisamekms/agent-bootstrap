@@ -4661,6 +4661,69 @@ test("snapshot recording refuses an inactive session without writing an event", 
   );
 });
 
+test("decide refuses a Concierge delegate on a pending proposal", () => {
+  store.configureWorkflow("v2");
+  const { id: session } = store.startSession("Concierge", "runtime-1");
+  const proposal = store.proposeGoal(goal, operator);
+  assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  assert.throws(
+    () =>
+      approve(proposal, {
+        kind: "human",
+        delegate: { agent: "concierge", session, authorization: "test" },
+      }),
+    ContractError,
+  );
+  assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  assert.ok(approve(proposal).goalId);
+});
+
+test("Monitor audits validate details and require an active Concierge session", () => {
+  const { id: sessionId } = store.startSession("Concierge", "runtime-1");
+  const { id: plannerId } = store.startSession("Planner", "runtime-2");
+  const armedUntil = "2026-01-01T00:05:00.000Z";
+  for (const [outcome, detail] of [
+    ["armed", {}],
+    ["armed", { armedUntil: "invalid" }],
+    ["armed", { armedUntil: "2026-01-01T00:05:00Z" }],
+    ["armed", { armedUntil, reason: "undelivered" }],
+    ["disarmed", {}],
+    ["disarmed", { armedUntil, reason: "write-failed" }],
+    ["disarmed", { reason: "rearm-limit" }],
+    ["disabled", { reason: "undelivered" }],
+  ] as const)
+    assert.throws(
+      () => store.recordConciergeMonitor(sessionId, outcome, detail),
+      ContractError,
+    );
+
+  store.recordConciergeMonitor(sessionId, "armed", { armedUntil });
+  store.recordConciergeMonitor(sessionId, "disarmed", {
+    reason: "write-failed",
+  });
+  store.recordConciergeMonitor(sessionId, "disabled", {
+    reason: "rearm-limit",
+  });
+  store.endSession(sessionId);
+  for (const id of [sessionId, plannerId, "missing"])
+    assert.throws(
+      () => store.recordConciergeMonitor(id, "armed", { armedUntil }),
+      { code: "session-inactive" },
+    );
+  assert.deepEqual(
+    store
+      .listEvents({ limit: 30 })
+      .filter(({ kind }) => kind === "concierge.monitor")
+      .reverse()
+      .map(({ sessionId, data }) => ({ sessionId, data })),
+    [
+      { sessionId, data: { outcome: "armed", armedUntil } },
+      { sessionId, data: { outcome: "disarmed", reason: "write-failed" } },
+      { sessionId, data: { outcome: "disabled", reason: "rearm-limit" } },
+    ],
+  );
+});
+
 test("base tree removals require an active Concierge session", () => {
   const concierge = store.startSession("Concierge", "runtime-1").id;
   const planner = store.startSession("Planner", "runtime-2").id;

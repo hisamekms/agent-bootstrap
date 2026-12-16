@@ -1570,6 +1570,7 @@ async function callTool(
   const start = performance.now();
   const callId = randomUUID();
   let tool: Tool | "unknown" | "invalid" = "invalid";
+  let retiredTool: string | undefined;
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
   let argumentMessage: string | undefined;
@@ -1580,14 +1581,16 @@ async function callTool(
     const input = fields(params, ["name", "arguments", "_meta"]);
     if (typeof input.name !== "string" || !validRequestMeta(input))
       throw new ContractError();
+    const isRetiredTool = retiredTools.has(input.name);
     if (
       code === "ok" &&
-      (retiredTools.has(input.name) ||
+      (isRetiredTool ||
         (input.name === "request_planner" &&
           isObject(input.arguments) &&
           (input.arguments.mode === "task-decomposition" ||
             input.arguments.mode === "replanning")))
     ) {
+      if (isRetiredTool) retiredTool = input.name;
       code = workflowV1Removed;
     } else if (
       isTool(input.name) &&
@@ -1849,7 +1852,7 @@ async function callTool(
     store.recordApiCall(sessionId, {
       kind: "call",
       callId,
-      tool,
+      tool: retiredTool ?? tool,
       outcome,
       code: researchFailure?.code ?? code,
       durationMs: duration(start),
