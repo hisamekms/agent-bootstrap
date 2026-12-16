@@ -425,8 +425,7 @@ export type Origin =
       executionId?: string;
     };
 type HumanDelegate = {
-  // "concierge" is written only by the host for an action the operator
-  // delegated in local.json (ADR 0004). Callers cannot submit it.
+  // "concierge" remains readable in historical answers from ADR 0004.
   agent: "claude-code" | "concierge";
   session: string;
   authorization: string;
@@ -7061,7 +7060,7 @@ export class OrchestratorStore {
     )
       throw new ContractError();
     const answerer = parseAnswerer(input.answerer);
-    // Only the host records a Concierge delegate, for its own Task actions.
+    // Concierge delegation is retired. Reject new answers with that delegate.
     if (answerer.kind === "human" && answerer.delegate?.agent === "concierge")
       throw new ContractError();
     const instructionDigest = input.operatorInstructionDigest;

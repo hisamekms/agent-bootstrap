@@ -213,7 +213,7 @@ const guides = new Map<string, FailureGuide>([
       summary: "中身が長すぎて起動できない",
       why: "Task の説明と完了条件が長すぎて、AI を起動できません。やり直しても同じです。",
       outcome:
-        "Concierge に中身を短くした案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
+        "Task の詳細で説明と完了条件を確認し、「Concierge に相談」で短くする案を聞けます。",
     }),
   ],
   [
@@ -224,7 +224,7 @@ const guides = new Map<string, FailureGuide>([
       summary: "範囲外のファイルが必要",
       why: "Worker が Task の範囲にないファイルを求めて停止しました。範囲を足さないと進めません。",
       outcome:
-        "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
+        "Task の詳細で Worker が求めた範囲を確認できます。範囲外の編集を認める場合は、保留中の Task を「再開」します。",
     }),
   ],
   [
@@ -235,7 +235,7 @@ const guides = new Map<string, FailureGuide>([
       summary: "依存の更新が範囲外に及ぶ",
       why: "依存の更新が、Task の範囲に入れられないファイルを変えようとして停止しました。範囲を足さないと進めません。",
       outcome:
-        "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
+        "Task の詳細で依存の更新が影響するファイルを確認し、「Concierge に相談」で更新の進め方を聞けます。",
     }),
   ],
   [
@@ -246,7 +246,7 @@ const guides = new Map<string, FailureGuide>([
       summary: "何も変えずに止まった",
       why: "Worker は何も変えずに停止しました。同じ中身でやり直すと、また止まる見込みです。",
       outcome:
-        "Concierge に Worker のメモを読んで Task を直した案を頼む下書きを入れます。",
+        "Task の詳細で Worker のメモや失敗の出力を確認し、「Concierge に相談」で原因と次の対応を聞けます。",
     }),
   ],
   [

@@ -1998,6 +1998,32 @@ test("secret-file Concierge allows sandboxed shell, repository reads, and one Mo
   assert.equal(settings.autoMemoryEnabled, false);
 });
 
+test("only secret-file Concierge grants lo-watch and denies writes to /lo-events", () => {
+  for (const actor of [
+    "Concierge",
+    "Planner",
+    "Executor",
+    "Reviewer",
+    "Researcher",
+  ] as const) {
+    for (const auth of [undefined, "secret-file"] as const) {
+      const settings = managedClaudeSettings(actor, true, [], auth);
+      const enabled = actor === "Concierge" && auth === "secret-file";
+      const label = `${actor} / ${auth ?? "standard"}`;
+      assert.deepEqual(
+        settings.permissions.allow.filter((rule) => rule.startsWith("Monitor")),
+        enabled ? ["Monitor(/usr/local/libexec/lo-watch)"] : [],
+        label,
+      );
+      assert.equal(
+        settings.sandbox?.filesystem.denyWrite.includes("/lo-events") ?? false,
+        enabled,
+        label,
+      );
+    }
+  }
+});
+
 test("Researcher runs with only stdin question JSON and audited provider egress", async (t) => {
   const reply = JSON.stringify({
     report: "Fixture report",
