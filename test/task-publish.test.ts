@@ -30,7 +30,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   dispatchPolicy,
-  goalPublishAction,
+  goalAutoMergeAction,
   taskMergeAction,
   taskReviewAction,
 } from "../src/local-orchestrator/operator-api.ts";
@@ -55,7 +55,7 @@ import {
   readTaskTimeline,
 } from "../src/local-orchestrator/operator-read.ts";
 import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
-import { lockPublisher } from "../src/publish/goals.ts";
+import { lockPublisher } from "../src/publish/lock.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
@@ -1686,6 +1686,63 @@ test("an idle Task publisher does not open the publisher lock", async () => {
   assert.equal(existsSync(join(f.root, "publish.lock.db")), false);
 });
 
+test("two Task publishers for one repository serialize audited publication", async () => {
+  using f = fixture();
+  f.ready();
+  using reopened = openTestStore(f.filename);
+  const first = f.publisher();
+  const second = f.publisher(reopened.store);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const push = f.provider.push;
+  f.provider.push = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    await push(...args);
+  };
+
+  const pending = first.tick();
+  try {
+    await Promise.race([
+      entered.promise,
+      pending.then(() => assert.fail("the first publisher never reached push")),
+    ]);
+    assert.deepEqual(f.mutations, ["export"]);
+    await assert.rejects(second.tick(), { code: "publish-busy" });
+    assert.deepEqual(f.mutations, ["export"]);
+    assert.equal(f.branchHead(), null);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+
+  await second.tick();
+  assert.deepEqual(f.mutations, ["export", "push", "create-pr"]);
+  assert.equal(f.stage().prNumber, prIdentity.number);
+});
+
+for (const [step, completed] of [
+  ["export", []],
+  ["push", ["export"]],
+  ["create-pr", ["export", "push"]],
+] as const) {
+  test(`failure to authorize ${step} prevents its publication side effect`, async () => {
+    using f = fixture();
+    f.ready();
+    f.store.workflowRead((db) =>
+      db.exec(`
+        CREATE TRIGGER refuse_publish BEFORE INSERT ON events
+        WHEN NEW.kind = 'task.publish-authorized'
+          AND json_extract(NEW.data, '$.step') = '${step}'
+        BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;
+      `),
+    );
+    await assert.rejects(f.publisher().tick(), { code: "write-failed" });
+    assert.deepEqual(f.mutations, completed);
+    assert.equal(f.stage().prNumber, null);
+  });
+}
+
 test("cleanup-only lock contention defers deletion until the publisher lock is free", async () => {
   using f = fixture();
   await closeWithCleanupDeferred(f);
@@ -2849,6 +2906,14 @@ test("the local Git rebase pins a new candidate and exports it with an expected 
     adapter.export(pin(), [], () => assert.fail()),
     { code: "stale-base" },
   );
+  await assert.rejects(
+    adapter.export(pin(), [head], () => {
+      checkout.git("switch", "--quiet", branch);
+    }),
+    { code: "branch-checked-out" },
+  );
+  assert.equal(checkout.git("rev-parse", branch), head);
+  checkout.git("switch", "--quiet", "main");
   await adapter.export(pin(), [head], () => {
     authorization++;
   });
@@ -3282,7 +3347,7 @@ function goalSwitch(
   f: ReturnType<typeof fixture>,
   method: "off" | "squash" | "merge",
 ) {
-  return f.store.setGoalAutoMerge(
+  return f.store.setV2GoalAutoMerge(
     f.goalId,
     method,
     f.store.goalAutoMergeConfirmations(f.goalId)[method],
@@ -4691,7 +4756,7 @@ test("a v2 Goal switch uses the operator's revision-bound confirmation and ignor
     { code: "approval-forbidden" },
   );
   const request = (method: string, confirm: string) =>
-    goalPublishAction(f.store, undefined, "goal.setAutoMerge", {
+    goalAutoMergeAction(f.store, {
       id: f.goalId,
       method,
       confirm,

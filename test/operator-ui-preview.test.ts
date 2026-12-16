@@ -34,7 +34,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   ];
   for (const method of deviceMethods)
     assert.equal(operatorBridgeMethods.has(method), false);
-  // Some GoalPublisher fixtures remain for the later removal.
+  // Preview fixtures can still exercise historical Goal PR views.
   for (const method of legacyOperatorMethods)
     assert.equal(operatorBridgeMethods.has(method), false);
   assert.deepEqual(

@@ -35,7 +35,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  isRetiredTaskCommand,
+  isRetiredWorkflowCommand,
   workflowV1Removed,
   workflowV1RemovedNext,
 } from "../local-orchestrator/workflow-runtime.ts";
@@ -868,7 +868,7 @@ export async function runBootstrap(
       )
     )
       index += args[index] === "--all-targets" ? 1 : 2;
-    if (isRetiredTaskCommand(args[index], args[index + 1]))
+    if (isRetiredWorkflowCommand(args[index], args[index + 1]))
       return fail(1, workflowV1Removed, workflowV1RemovedNext, {
         code: workflowV1Removed,
       });
@@ -914,7 +914,15 @@ export async function runBootstrap(
     if (code === 1) {
       if (json && report) io.stderr.write(report);
       const [detail, action] = error.split("\nnext: ");
-      if (action) return fail(1, detail!, action);
+      if (action)
+        return fail(
+          1,
+          detail!,
+          action,
+          detail === workflowV1Removed
+            ? { code: workflowV1Removed }
+            : undefined,
+        );
       return fail(
         1,
         !isReport && error ? error : "Local orchestrator command failed.",

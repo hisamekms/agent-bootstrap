@@ -109,23 +109,14 @@ agent-bootstrap --target "$target" show "$proposal_id" --json
 agent-bootstrap --target "$target" approve "$proposal_id"
 ```
 
-Set `proposal_id` to the full ID from the pending list. Ask Concierge to
-propose Tasks for the registered Goal, with paths, dependencies, and
-acceptance criteria. Inspect any pending gates using the same commands.
-The queue runs eligible Tasks, and review can produce a separate integration
-proposal. The operator answers human-policy gates unless they expressly
-delegate the answer. Review the effective policy, digest, and diff stat
-before answering. Keep target verification configured through integration.
+Set `proposal_id` to the full ID from the pending list. After approval,
+the Planner breaks the Goal into Tasks with acceptance criteria and scope.
+Review the Tasks and their gates in Workplace and keep target verification
+configured through review and merge.
 
-Once the Goal's changes are integrated, set `goal_id` to its full ID and
-export the branch from a host terminal.
-
-```sh
-agent-bootstrap --target "$target" export-goal-branch "$goal_id"
-```
-
-Inspect the exported branch. In opted-in projects the host pushes and
-opens the PR automatically. See [Goal publishing](local-orchestrator/running.md#publish-a-goal-to-github).
+For opted-in projects, the host pushes eligible Task candidates and opens
+their PRs. Review and merge them as described in
+[Task publication](local-orchestrator/running.md#publish-task-prs-to-github).
 Use `concierge --continue` with the same target and
 Microsandbox home to continue a conversation.
 

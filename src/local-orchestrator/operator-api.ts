@@ -32,17 +32,7 @@ import {
   ROLE_INSTRUCTION_PATHS,
   type InstructionLayerRole,
 } from "../instruction-layers.ts";
-import {
-  goalPublishConfirmation,
-  type GoalPublishConfirmationPr,
-} from "../publish/protocol.ts";
-import type { GoalPublisher } from "../publish/goals.ts";
-import {
-  autoMergeMethods,
-  mergeMethods,
-  PublishError,
-  type PublishFailure,
-} from "../publish/port.ts";
+import { autoMergeMethods, type PublishFailure } from "../publish/port.ts";
 import {
   GOAL_POLICIES,
   RULE_GATES,
@@ -55,8 +45,7 @@ import {
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { connect, createServer, type Socket } from "node:net";
-import { basename, isAbsolute, join } from "node:path";
-import { GitIntegrationError } from "../git-integration.ts";
+import { isAbsolute, join } from "node:path";
 import { privatePath } from "../config/layers.ts";
 import { isTerminalSize } from "../sandbox-runtime.ts";
 
@@ -84,7 +73,6 @@ import {
   ContractError,
   fields,
   GATES,
-  gitCommit,
   identifier,
   integer,
   unique,
@@ -115,7 +103,6 @@ import {
   readWorkerNote,
   type ReviewFindings,
 } from "./operator-read.ts";
-import { ScopePathError } from "./scope-directories.ts";
 import {
   proposalFileContent,
   proposalFileDiff,
@@ -128,21 +115,13 @@ import {
   parsePanelAnswer,
 } from "./proposal-answer.ts";
 import {
-  GoalBaseIneligibleError,
   OrchestratorStoreError,
   validateRetryNote,
-  type GoalBaseIneligibleReason,
   type GoalDiscardBinding,
   type OrchestratorStore,
   type StoreErrorCode,
 } from "./store.ts";
-import {
-  localMainCommit,
-  previewGoalBranchExport,
-  previewGoalBaseUpdate,
-  previewGoalDiscard,
-  readGoalBranchHead,
-} from "./tasks.ts";
+import { localMainCommit, readGoalBranchHead } from "./tasks.ts";
 import {
   WorkplaceEnvironmentError,
   type WorkplaceEnvironment,
@@ -173,31 +152,22 @@ interface OperatorApiOptions extends InboxSource {
   memoryLifetimeHandoffDue?: () => HandoffDue | undefined;
   environment?: WorkplaceEnvironment;
   taskPublisher?: { wake(): void };
-  publisher?: Pick<GoalPublisher, "publish"> &
-    Partial<
-      Pick<
-        GoalPublisher,
-        | "wake"
-        | "actOnPullRequest"
-        | "closePrAndDiscard"
-        | "withClosedPrObservation"
-        | "withIdlePublisher"
-      >
-    >;
 }
-
-type GoalExportTarget = Pick<
-  OperatorApiOptions,
-  "target" | "repository" | "scan" | "publisher"
->;
 
 type RequestId = string | number;
 type ExportBlockReason = "branch-checked-out" | "non-fast-forward";
 type OperatorGoal = NonNullable<ReturnType<typeof operatorGoal>>;
 type GoalNextAction = NonNullable<OperatorGoal["nextAction"]>;
 type FailedGoalAction = Extract<GoalNextAction, { kind: "failed" }>;
-export type GoalBaseBlockReason =
-  | GoalBaseIneligibleReason
+type GoalBaseBlockReason =
+  | "goal-inactive"
+  | "branch-not-owned"
+  | "task-in-progress"
+  | "task-succeeded"
+  | "integration-proposal"
+  | "integration-history"
+  | "base-already-updated"
+  | "no-pinned-base"
   | "goal-waiting"
   | "tasks-pending"
   | "pr-open"
@@ -228,6 +198,7 @@ type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   head: string | null;
   headAvailable: boolean;
   discardBinding?: GoalDiscardBinding;
+  // Keep the read response compatible with clients that understand legacy previews.
   exportPreview: {
     branch: string;
     from: string | null;
@@ -474,14 +445,6 @@ type Client = {
 };
 
 const failure = (code: ErrorCode): Reply => ({ error: { code } });
-function exportBlockReason(error: unknown): ExportBlockReason | null {
-  return error instanceof GitIntegrationError &&
-    (error.code === "branch-checked-out" || error.code === "non-fast-forward")
-    ? error.code
-    : null;
-}
-
-class ConfirmationMismatchError extends Error {}
 const maxClients = 8;
 const maxPendingBytes = 1024 * 1024;
 const maxTerminalInputBytes = 16 * 1024;
@@ -494,14 +457,7 @@ const shutdownBlockedMethods = new Set([
   "task.answerHostCheck",
   "hostCheck.clearInterrupted",
   "goal.discard",
-  "goal.export",
-  "goal.publish",
-  "goal.completeAfterMerge",
   "goal.setAutoMerge",
-  "goal.merge",
-  "goal.closePr",
-  "goal.closePrAndDiscard",
-  "goal.updateBase",
   "goal.releaseDependency",
   "proposal.answer",
   "proposal.answerMany",
@@ -577,24 +533,11 @@ export function draftToConcierge(
   }
 }
 
-export function goalBaseBlockReason(error: unknown): GoalBaseBlockReason {
-  if (error instanceof GoalBaseIneligibleError) return error.reason;
-  if (error instanceof OrchestratorStoreError) {
-    if (error.code === "goal-inactive" || error.code === "goal-waiting")
-      return error.code;
-    if (error.code === "goal-base-tasks-pending") return "tasks-pending";
-    if (error.code === "goal-pr-open") return "pr-open";
-  }
-  if (error instanceof GitIntegrationError && error.code === "stale-base")
-    return "stale-head";
-  return "unavailable";
-}
-
 export async function readOperatorGoal(
   store: OrchestratorStore,
   stateDirectory: string,
   id: string,
-  destination?: GoalExportTarget,
+  destination?: Pick<OperatorApiOptions, "scan">,
 ): Promise<OperatorGoalDetail | null> {
   const summary = operatorGoal(store, id);
   if (!summary) return null;
@@ -679,58 +622,13 @@ export async function readOperatorGoal(
   };
   if (discardBinding?.withoutPr) goal.discardWithoutPr = true;
   else delete goal.discardWithoutPr;
-  const baseUpdate =
-    destination &&
-    goal.status === "active" &&
-    head.headAvailable &&
-    goal.turn.reason.kind !== "v1-history"
-      ? await previewGoalBaseUpdate(
-          store,
-          destination.target,
-          stateDirectory,
-          goal.id,
-        )
-          .then(({ from, to }) =>
-            from === to ? {} : { baseUpdatePreview: { from, to } },
-          )
-          .catch((error: unknown) => ({
-            baseUpdateBlocked: { reason: goalBaseBlockReason(error) },
-          }))
-      : {};
   const planningCommit =
     head.headAvailable && head.head === null
       ? store.getGoal(goal.id)?.planningCommit
       : null;
-  if (destination?.scan && goal.turn.reason.kind === "exportable") {
-    try {
-      const { branch, from, to } = await previewGoalBranchExport(
-        store,
-        destination.target,
-        stateDirectory,
-        goal.id,
-      );
-      const target = escapeTerminalControls(
-        destination.repository?.project ?? basename(destination.target),
-      );
-      return {
-        ...goal,
-        ...head,
-        exportPreview: { branch, from, to, target },
-        exportBlockReason: null,
-      };
-    } catch (error) {
-      return {
-        ...goal,
-        ...head,
-        exportPreview: null,
-        exportBlockReason: exportBlockReason(error),
-      };
-    }
-  }
   return {
     ...goal,
     ...head,
-    ...baseUpdate,
     ...(planningCommit && { planningCommit }),
     exportPreview: null,
     exportBlockReason: null,
@@ -762,159 +660,37 @@ export async function readOperatorGoalList(
   );
 }
 
-export async function operatorAction(
+export function operatorAction(
   store: OrchestratorStore,
-  stateDirectory: string,
-  method:
-    | "goal.discard"
-    | "goal.export"
-    | "goal.updateBase"
-    | "goal.releaseDependency",
+  method: "goal.discard" | "goal.releaseDependency",
   params: unknown,
-  destination?: GoalExportTarget & Pick<OperatorApiOptions, "taskPublisher">,
-): Promise<Reply> {
-  if (store.v2Runtime && legacyOperatorMethods.has(method))
-    return failure(workflowV1Removed);
+  taskPublisher?: OperatorApiOptions["taskPublisher"],
+): Reply {
   try {
     if (method === "goal.releaseDependency") {
       const { id, dependencyId } = fields(params, ["id", "dependencyId"]);
       store.releaseGoalDependency(identifier(id), identifier(dependencyId));
       return { result: { ok: true } };
     }
-    if (method === "goal.updateBase") {
-      const input = fields(params, ["id", "confirm", "from", "to"]);
-      const id = identifier(input.id);
-      const expectedFrom = gitCommit(input.from);
-      const expectedTo = gitCommit(input.to);
-      if (typeof input.confirm !== "string") throw new ContractError();
-      if (!destination) return failure("workplace-unavailable");
-      const goal = store.getGoal(id);
-      if (!goal) return failure("not-found");
-      const { from, to, apply } = await previewGoalBaseUpdate(
-        store,
-        destination.target,
-        stateDirectory,
-        goal.id,
-        "operator-ui",
-      );
-      if (from !== expectedFrom || to !== expectedTo || from === to)
-        return failure("stale-base");
-      if (input.confirm !== `update-goal-base ${goal.ref} ${to.slice(0, 12)}`)
-        return failure("confirmation-mismatch");
-      await apply();
-      return { result: { id: goal.id, ref: goal.ref, from, to } };
-    }
     const input = fields(params, [
       "id",
       "confirm",
       "expectedHead",
-      ...(method === "goal.discard"
-        ? ["expectedClosedPrNumber", "withoutPr"]
-        : []),
+      "expectedClosedPrNumber",
+      "withoutPr",
     ]);
-    const { id, confirm, expectedHead, expectedClosedPrNumber, withoutPr } =
-      input;
-    if (method === "goal.discard" && typeof id === "string") {
-      store.assertCurrentGoal(id);
-      const goal = store.getGoal(identifier(id));
-      if (goal && store.goalWorkflow(goal.id) === "v2") {
-        fields(params, ["id", "confirm"]);
-        if (typeof confirm !== "string") throw new ContractError();
-        const result = store.discardV2Goal(goal.id, confirm, "operator-ui");
-        destination?.taskPublisher?.wake();
-        return { result };
-      }
-    }
-    let discardBinding: GoalDiscardBinding | undefined;
-    if (method === "goal.discard") {
-      if (withoutPr === true && !("expectedClosedPrNumber" in input))
-        discardBinding = { withoutPr };
-      else if (!("withoutPr" in input))
-        discardBinding = {
-          expectedClosedPrNumber: integer(
-            expectedClosedPrNumber,
-            1,
-            Number.MAX_SAFE_INTEGER,
-          ),
-        };
-      else throw new ContractError();
-    }
-    if (typeof confirm !== "string") throw new ContractError();
-    const expected =
-      method === "goal.discard" && expectedHead === null
-        ? null
-        : gitCommit(expectedHead);
-    const goal = store.getGoal(identifier(id));
+    const key = identifier(input.id);
+    const goal = store.getGoal(key);
     if (!goal) return failure("not-found");
-    if (method === "goal.export") {
-      if (!destination?.scan) return failure("export-unavailable");
-      const { branch, from, to, apply } = await previewGoalBranchExport(
-        store,
-        destination.target,
-        stateDirectory,
-        goal.id,
-        destination.scan,
-        (to) => {
-          if (expected !== to) throw new GitIntegrationError("stale-base");
-          if (confirm !== `export-goal-branch ${goal.ref} ${to.slice(0, 12)}`)
-            throw new ConfirmationMismatchError();
-        },
-      );
-      await apply();
-      return { result: { id: goal.id, ref: goal.ref, branch, from, to } };
-    }
-    if (confirm !== goal.ref) return failure("confirmation-mismatch");
-    const publisher = destination?.publisher;
-    const { head, apply } = await previewGoalDiscard(
-      store,
-      stateDirectory,
-      goal.id,
-      "operator-ui",
-      discardBinding,
-      publisher,
-    );
-    if (head !== expected) return failure("stale-base");
-    await apply();
-    destination?.publisher?.wake?.();
-    return {
-      result: {
-        id: goal.id,
-        ref: goal.ref,
-        status: "cancelled",
-      },
-    };
+    if (store.goalWorkflow(goal.id) !== "v2") return retiredWorkflowReply();
+    const { confirm } = fields(params, ["id", "confirm"]);
+    if (typeof confirm !== "string") throw new ContractError();
+    const result = store.discardV2Goal(goal.id, confirm, "operator-ui");
+    taskPublisher?.wake();
+    return { result };
   } catch (error) {
     if (error instanceof ContractError) return failure("invalid-params");
-    if (error instanceof ScopePathError)
-      return failure("scope-grant-directory");
-    if (error instanceof ConfirmationMismatchError)
-      return failure("confirmation-mismatch");
-    if (error instanceof OrchestratorStoreError)
-      return failure(
-        error.code === "export-head-mismatch" ? "stale-base" : error.code,
-      );
-    if (
-      method === "goal.discard" &&
-      error instanceof PublishError &&
-      error.code === "publish-audit-failed"
-    )
-      return failure(error.code);
-    if (
-      error instanceof GitIntegrationError &&
-      (error.code === "stale-base" || error.code === "export-head-mismatch")
-    )
-      return failure("stale-base");
-    if (method === "goal.export") {
-      const reason = exportBlockReason(error);
-      if (reason) return failure(reason);
-      if (
-        error instanceof GitIntegrationError &&
-        error.code === "already-exported"
-      )
-        return failure(error.code);
-    }
-    if (error instanceof ClaudeRunError && error.code === "credential-leak")
-      return failure("credential-leak");
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
     return failure("write-failed");
   }
 }
@@ -1264,111 +1040,16 @@ export async function taskReviewAction(
   }
 }
 
-export async function goalPublishAction(
+export function goalAutoMergeAction(
   store: OrchestratorStore,
-  publisher: OperatorApiOptions["publisher"],
-  method:
-    | "goal.publish"
-    | "goal.setAutoMerge"
-    | "goal.completeAfterMerge"
-    | "goal.merge"
-    | "goal.closePr"
-    | "goal.closePrAndDiscard",
   params: unknown,
-): Promise<Reply> {
-  if (store.v2Runtime && legacyOperatorMethods.has(method))
-    return failure(workflowV1Removed);
+): Reply {
   try {
-    if (method === "goal.completeAfterMerge") {
-      const { id, confirm } = fields(params, ["id", "confirm"]);
-      if (typeof confirm !== "string") throw new ContractError();
-      return {
-        result: store.completeGoalAfterMerge(
-          identifier(id),
-          confirm,
-          "operator-ui",
-        ),
-      };
-    }
-    if (method === "goal.publish") {
-      const input = fields(params, [
-        "id",
-        "expectedHead",
-        "confirm",
-        "expectedPr",
-        "operatorTitle",
-      ]);
-      const id = identifier(input.id);
-      const head = gitCommit(input.expectedHead);
-      if (typeof input.confirm !== "string") throw new ContractError();
-      if (
-        input.operatorTitle !== undefined &&
-        typeof input.operatorTitle !== "string"
-      )
-        throw new ContractError();
-      if (!publisher) return failure("publish-disabled");
-      const goal = store.getGoal(id);
-      if (!goal) return failure("not-found");
-      if (input.confirm !== goalPublishConfirmation(goal.ref, head))
-        return failure("confirmation-mismatch");
-      let expectedPr: GoalPublishConfirmationPr | undefined;
-      if (input.expectedPr === null) expectedPr = null;
-      else if (input.expectedPr !== undefined) {
-        const { number, state } = fields(input.expectedPr, ["number", "state"]);
-        expectedPr = {
-          number: integer(number, 1, Number.MAX_SAFE_INTEGER),
-          state: oneOf(state, ["open", "closed", "merged"]),
-        };
-      }
-      return {
-        result: await publisher.publish(
-          goal.id,
-          head,
-          expectedPr,
-          "operator-ui",
-          input.operatorTitle,
-        ),
-      };
-    }
-    if (method === "goal.closePrAndDiscard") {
-      const { id, confirm } = fields(params, ["id", "confirm"]);
-      if (typeof confirm !== "string") throw new ContractError();
-      if (!publisher?.closePrAndDiscard) return failure("publish-disabled");
-      const result = await publisher.closePrAndDiscard(
-        identifier(id),
-        confirm,
-        "operator-ui",
-      );
-      publisher.wake?.();
-      return { result };
-    }
-    if (method === "goal.merge" || method === "goal.closePr") {
-      const input = fields(
-        params,
-        method === "goal.merge"
-          ? ["id", "method", "confirm", "noChecks"]
-          : ["id", "confirm"],
-      );
-      const id = identifier(input.id);
-      const operation =
-        method === "goal.merge" ? oneOf(input.method, mergeMethods) : "close";
-      if (typeof input.confirm !== "string") throw new ContractError();
-      if (Object.hasOwn(input, "noChecks") && input.noChecks !== true)
-        throw new ContractError();
-      if (!publisher?.actOnPullRequest) return failure("publish-disabled");
-      return {
-        result: await publisher.actOnPullRequest(
-          id,
-          operation,
-          input.confirm,
-          "operator-ui",
-          input.noChecks === true,
-        ),
-      };
-    }
     const input = fields(params, ["id", "method", "confirm"]);
     const id = identifier(input.id);
-    store.assertCurrentGoal(id);
+    const goal = store.getGoal(id);
+    if (!goal) return failure("not-found");
+    if (store.goalWorkflow(goal.id) !== "v2") return retiredWorkflowReply();
     const requested = oneOf(input.method, autoMergeMethods);
     if (
       typeof input.confirm !== "string" ||
@@ -1376,16 +1057,16 @@ export async function goalPublishAction(
     )
       throw new ContractError();
     const { method: autoMerge, source: autoMergeSource } =
-      store.setGoalAutoMerge(id, requested, input.confirm, "operator-ui");
-    publisher?.wake?.();
+      store.setV2GoalAutoMerge(
+        goal.id,
+        requested,
+        input.confirm,
+        "operator-ui",
+      );
     return { result: { autoMerge, autoMergeSource } };
   } catch (error) {
     if (error instanceof ContractError) return failure("invalid-params");
-    if (
-      error instanceof OrchestratorStoreError ||
-      error instanceof PublishError
-    )
-      return failure(error.code);
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
     return failure("write-failed");
   }
 }
@@ -2212,9 +1893,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         }
         case "goal.releaseDependency":
         case "goal.discard":
-        case "goal.export":
-        case "goal.updateBase":
-          return operatorAction(store, stateDirectory, method, params, options);
+          return operatorAction(store, method, params, options.taskPublisher);
         case "task.answerQuestion":
           return taskQuestionAction(store, params, "operator-ui", scan);
         case "decision.askBack": {
@@ -2240,21 +1919,10 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           return reply;
         }
         case "goal.setAutoMerge": {
-          const reply = await goalPublishAction(
-            store,
-            options.publisher,
-            method,
-            params,
-          );
+          const reply = goalAutoMergeAction(store, params);
           if ("result" in reply) options.taskPublisher?.wake();
           return reply;
         }
-        case "goal.publish":
-        case "goal.completeAfterMerge":
-        case "goal.merge":
-        case "goal.closePr":
-        case "goal.closePrAndDiscard":
-          return goalPublishAction(store, options.publisher, method, params);
         case "workplace.stopPreview":
         case "workplace.stop":
           return workplaceStopAction(store, options.workplace, method, params);
@@ -2552,9 +2220,6 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "decision.askBack" &&
                   message.method !== "hostCheck.clearInterrupted" &&
                   message.method !== "goal.discard" &&
-                  message.method !== "goal.completeAfterMerge" &&
-                  message.method !== "goal.export" &&
-                  message.method !== "goal.updateBase" &&
                   message.method !== "goal.releaseDependency" &&
                   message.method !== "workplace.stop" &&
                   message.method !== "concierge.restart" &&

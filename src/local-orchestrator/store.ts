@@ -301,12 +301,8 @@ import {
   type PublishConfig,
   type PublishPullRequest,
 } from "../publish/port.ts";
-import type {
-  GoalPublishRecord,
-  PublishAuthorization,
-  PublishEventKind,
-} from "../publish/journal.ts";
-import { mergedHeadDiffers, remoteGoalBranch } from "../publish/journal.ts";
+import type { GoalPublishRecord } from "../publish/journal.ts";
+import { mergedHeadDiffers } from "../publish/journal.ts";
 import {
   goalMergeCompletionConfirmation,
   goalPrConfirmation,
@@ -376,7 +372,6 @@ import {
   fitsScope,
   freeze,
   gitCommit,
-  goalBranch,
   GoalTextTooLargeError,
   identifier,
   integer,
@@ -590,12 +585,6 @@ export class OrchestratorStoreError extends Error {
   }
 }
 
-export class GoalBranchChangeInProgressError extends OrchestratorStoreError {
-  constructor() {
-    super("write-failed");
-  }
-}
-
 export function assertAvailableProposalActor(
   content: GoalContent | TaskContent,
 ) {
@@ -605,25 +594,6 @@ export function assertAvailableProposalActor(
       : content.actor === "Researcher"
   )
     throw new OrchestratorStoreError("actor-unavailable");
-}
-
-export type GoalBaseIneligibleReason =
-  | "goal-inactive"
-  | "branch-not-owned"
-  | "task-in-progress"
-  | "task-succeeded"
-  | "integration-proposal"
-  | "integration-history"
-  | "base-already-updated"
-  | "no-pinned-base";
-
-export class GoalBaseIneligibleError extends OrchestratorStoreError {
-  readonly reason: GoalBaseIneligibleReason;
-
-  constructor(reason: GoalBaseIneligibleReason) {
-    super("goal-base-ineligible");
-    this.reason = reason;
-  }
 }
 
 export const proposalStatuses = Object.freeze([
@@ -684,18 +654,8 @@ export type GoalDiscardBinding =
   | {
       readonly expectedClosedPrNumber: number;
       readonly withoutPr?: never;
-      readonly closeDiscard?: true;
     }
   | { readonly withoutPr: true; readonly expectedClosedPrNumber?: never };
-export type ClosedGoalPrObservation = {
-  readonly number: number;
-  readonly state: "closed";
-  readonly head: string;
-};
-export type GoalDiscardPublisherAttestation = {
-  readonly locked: true;
-  readonly observedPr?: ClosedGoalPrObservation;
-};
 export function goalTasksComplete(progress: {
   total: number;
   done: number;
@@ -1754,7 +1714,6 @@ type Reconciliation = {
   checkRuns?: string[];
 };
 
-type GoalBaseUpdateKind = "branch" | "legacy" | "branchless";
 type LocalMainReader = (() => Promise<string>) | null;
 type ProposalAnswer = {
   digest: string;
@@ -2031,8 +1990,6 @@ export class OrchestratorStore {
   readonly #maxActiveTasksPerGoal: number;
   #closed = false;
   #writeFailed = false;
-  #changingGoalBranch = false;
-  #goalBranchWriteDone: Promise<void> | undefined;
   #readV2CheckVersions?: () => {
     checkVersion: string | null;
     verificationVersion?: string;
@@ -4991,7 +4948,6 @@ export class OrchestratorStore {
     if (this.#closed) throw new OrchestratorStoreError("closed");
     if (this.#writeFailed && !settlingHostCheck)
       throw new OrchestratorStoreError("write-failed");
-    if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
     let started = false;
     try {
       return this.#db
@@ -10870,9 +10826,6 @@ ${result.tail}`,
       head: candidate,
       ...(reconciled && { reconciled }),
     });
-    this.#disarmGoalAutoMerge(content.goalId, at, () =>
-      this.#reviewPathsForHead(content),
-    );
   }
 
   finishIntegration(
@@ -10882,13 +10835,7 @@ ${result.tail}`,
     resolveLockConflict = false,
     failureExecutionId?: string,
   ) {
-    const targets =
-      outcome === "completed"
-        ? this.#proposalReviewTargets(id).filter(
-            ({ goalId }) => this.goalAutoMerge(goalId).method !== "off",
-          )
-        : [];
-    this.#writeWithReview(targets, (at) => {
+    this.#write((at) => {
       const proposal = proposalRecord(required(this.#proposal(id)));
       if (proposal.kind !== "integration" || proposal.status !== "approved")
         throw new OrchestratorStoreError("invalid-transition");
@@ -11141,15 +11088,7 @@ ${result.tail}`,
     if (candidate) return { goalId, candidate };
   }
 
-  goalPrHumanReviewPaths(id: string, pr?: PublishPullRequest) {
-    return this.#prHumanReviewPaths(id, pr, "authorization");
-  }
-
-  #prHumanReviewPaths(
-    id: string,
-    pr: PublishPullRequest | undefined,
-    mode: "read" | "authorization",
-  ) {
+  #prHumanReviewPaths(id: string, pr?: PublishPullRequest) {
     const record = this.goalPublishRecord(id);
     if (pr === undefined) pr = record?.pr;
     const goalId = this.#goalId(identifier(id));
@@ -11167,12 +11106,12 @@ ${result.tail}`,
       record.pr.baseHead === pr.baseHead
     )
       throw new OrchestratorStoreError(humanReviewDiffUnavailable);
-    return this.#reviewPathsForHead(target, mode);
+    return this.#reviewPathsForHead(target, "read");
   }
 
   goalReviewPathsIfAvailable(id: string, pr?: PublishPullRequest) {
     try {
-      return this.#prHumanReviewPaths(id, pr, "read");
+      return this.#prHumanReviewPaths(id, pr);
     } catch (error) {
       if (
         error instanceof OrchestratorStoreError &&
@@ -11181,47 +11120,6 @@ ${result.tail}`,
         return null;
       throw error;
     }
-  }
-
-  #disarmGoalAutoMerge(
-    id: string,
-    at: string,
-    readPaths: () => readonly string[],
-  ) {
-    if (this.goalAutoMerge(id).method === "off") return;
-    let paths: readonly string[];
-    try {
-      paths = readPaths();
-    } catch {
-      this.#event(at, "goal.auto-merge-set", "goal", id, {
-        autoMerge: "off",
-        reason: humanReviewDiffUnavailable,
-      });
-      return;
-    }
-    if (!paths.length) return;
-    this.#event(at, "goal.auto-merge-set", "goal", id, {
-      autoMerge: "off",
-      reason: humanReviewReason,
-      ...this.#humanReviewEvidence(at, "goal", id, paths),
-    });
-  }
-
-  disarmGoalAutoMergeForReview(
-    id: string,
-    pr = this.goalPublishRecord(id)?.pr,
-  ) {
-    if (!this.#readHumanReviewPaths || this.goalAutoMerge(id).method === "off")
-      return;
-    const goalId = this.#goalId(identifier(id));
-    this.#withHumanReview([{ goalId, pr }], () => {
-      if (!this.goalBaseReviewEnabled(goalId)) return;
-      this.#write((at) =>
-        this.#disarmGoalAutoMerge(goalId, at, () =>
-          this.goalPrHumanReviewPaths(goalId, pr),
-        ),
-      );
-    });
   }
 
   configureGoalPublishing(config: Partial<PublishConfig> | undefined) {
@@ -11316,57 +11214,6 @@ ${result.tail}`,
       .get();
   }
 
-  goalPublishOptIn(enabled = true) {
-    const kind = enabled ? "publish.enabled" : "publish.disabled";
-    const read = () => this.#latestPublishOptIn();
-    const previous = this.#read(read);
-    if (previous?.kind === kind || (!previous && !enabled))
-      return enabled ? previous!.revision : null;
-    return this.#write((at) => {
-      this.#assertNoRunningV2HostCheck();
-      const current = read();
-      if (current?.kind === kind) return enabled ? current.revision : null;
-      this.#event(at, kind, "project", "project", {});
-      if (!enabled) return null;
-      const revision = read()!.revision;
-      // A Goal can have its final integration already journaled while an
-      // execution or approval still blocks completion at the opt-in boundary.
-      const awaiting = this.#db
-        .query<{ id: string; status: GoalRow["status"] }>(
-          `SELECT g.id, g.status FROM goals g WHERE g.status != 'cancelled'
-           AND NOT EXISTS (
-             SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
-           )
-           AND (g.status = 'done' OR EXISTS (
-             SELECT 1 FROM tasks t JOIN events e ON e.subject_id = t.id
-             WHERE t.goal_id = g.id AND e.subject_kind = 'task'
-               AND e.kind = 'task.integrated'
-           ))`,
-        )
-        .all();
-      const facts = this.#goalTurnFacts(
-        awaiting.map(({ id }) => id),
-        true,
-      );
-      for (const goal of awaiting)
-        if (!this.#goalPublishReady(goal.status, facts.get(goal.id)!))
-          this.#event(at, "publish.awaiting-finish", "goal", goal.id, {});
-      return revision;
-    });
-  }
-
-  goalPublishOpenedAt(id: string) {
-    return this.#read(
-      () =>
-        this.#db
-          .query<{ at: string }>(
-            `SELECT at FROM events WHERE subject_id = ? AND subject_kind = 'goal'
-           AND kind = 'publish.pr-opened' ORDER BY rowid LIMIT 1`,
-          )
-          .get(id)?.at,
-    );
-  }
-
   goalFinishedAfter(id: string, revision: number) {
     return this.#read(
       () =>
@@ -11446,59 +11293,6 @@ ${result.tail}`,
           .digest("hex"),
       ]),
     ) as GoalAutoMergeConfirmations;
-  }
-
-  setGoalAutoMerge(
-    id: string,
-    autoMerge: AutoMerge,
-    confirm: string,
-    origin: SettingsOrigin,
-  ) {
-    if (origin !== "operator-ui" && origin !== "cli")
-      throw new OrchestratorStoreError("approval-forbidden");
-    if (
-      !autoMergeMethods.includes(autoMerge) ||
-      !/^[a-f0-9]{64}$/.test(confirm)
-    )
-      throw new ContractError();
-    const goalId = this.#goalId(identifier(id));
-    if (this.goalWorkflow(goalId) === "v2")
-      return this.setV2GoalAutoMerge(goalId, autoMerge, confirm, origin);
-    const target =
-      autoMerge === "off"
-        ? undefined
-        : { goalId, pr: this.goalPublishRecord(goalId)?.pr };
-    return this.#writeWithReview(target ? [target] : [], (at) => {
-      if (this.#hostCheckJob())
-        throw new OrchestratorStoreError("host-check-blocked");
-      const goal = required(this.#goal(identifier(id)));
-      const record = this.goalPublishRecord(goal.id);
-      if (record?.closeDiscard)
-        throw new OrchestratorStoreError("publish-busy");
-      const pr = record?.pr;
-      if (
-        autoMerge !== "off" &&
-        this.goalPrHumanReviewPaths(goal.id, pr).length
-      )
-        throw new OrchestratorStoreError("human-review-required");
-      if (
-        origin === "operator-ui" &&
-        !this.goalPublishEnabled &&
-        !(pr && autoMerge === "off")
-      )
-        throw new OrchestratorStoreError("publish-disabled");
-      if (goal.status === "cancelled" || (pr && pr.state !== "open"))
-        throw new OrchestratorStoreError("invalid-transition");
-      if (pr && autoMerge !== "off" && pr.head !== record?.pushedHead)
-        throw new OrchestratorStoreError("export-head-mismatch");
-      if (this.goalAutoMergeConfirmations(goal.id)[autoMerge] !== confirm)
-        throw new OrchestratorStoreError("stale-confirmation");
-      this.#event(at, "goal.auto-merge-set", "goal", goal.id, {
-        autoMerge,
-        origin,
-      });
-      return this.goalAutoMerge(goal.id);
-    });
   }
 
   setV2GoalAutoMerge(
@@ -11656,7 +11450,7 @@ ${result.tail}`,
       if (!row) return null;
       const { record } = JSON.parse(row.data) as { record: GoalPublishRecord };
       const discard = record.closeDiscard;
-      // Resume a staged discard only with its matching operator authorization.
+      // A staged discard is historical evidence only when its operator authorization matches.
       if (
         discard &&
         !this.#db
@@ -11703,147 +11497,6 @@ ${result.tail}`,
       throw new OrchestratorStoreError("goal-busy");
   }
 
-  goalPreviousPushedHead(id: string) {
-    return this.#read(
-      () =>
-        this.#db
-          .query<{ head: string }>(
-            `SELECT json_extract(data, '$.record.pushedHead') AS head
-             FROM events WHERE subject_id = ? AND subject_kind = 'goal'
-             AND kind = 'publish.pushed' ORDER BY rowid DESC LIMIT 1 OFFSET 1`,
-          )
-          .get(id)?.head,
-    );
-  }
-
-  recordGoalPublish(
-    id: string,
-    kind: PublishEventKind,
-    record: GoalPublishRecord | null,
-    detail: { humanReviewPaths?: readonly string[] } & Record<
-      string,
-      unknown
-    > = {},
-    authorization?: PublishAuthorization,
-  ) {
-    if (this.#v2Runtime) throw new OrchestratorStoreError(workflowV1Removed);
-    const reviewPr = authorization?.reviewPr;
-    const target =
-      authorization?.armAutoMerge || authorization?.mergeConfirmation
-        ? {
-            goalId: this.#goalId(identifier(id)),
-            pr: reviewPr ?? this.goalPublishRecord(id)?.pr,
-          }
-        : undefined;
-    this.#writeWithReview(target ? [target] : [], (at) => {
-      this.#assertNoRunningV2HostCheck();
-      if (kind === "publish.authorized" || kind === "publish.title-set") {
-        const block = this.#hostCheckJob();
-        const disarm =
-          kind === "publish.authorized" &&
-          record === null &&
-          authorization === undefined &&
-          detail.step === "auto-merge" &&
-          detail.autoMerge === "off";
-        if (block && (block.status === "running" || !disarm))
-          throw new OrchestratorStoreError("host-check-blocked");
-      }
-      const goal = required(this.#goal(identifier(id)));
-      if (record && record.destination.branch !== remoteGoalBranch(goal))
-        throw new OrchestratorStoreError("context-mismatch");
-      if (
-        kind === "publish.authorized" &&
-        (detail.step === "close-discard" || detail.step === "delete-branch")
-      ) {
-        if (
-          detail.step === "close-discard" &&
-          this.goalPublishRecord(id)?.pendingMutation
-        )
-          throw new OrchestratorStoreError("publish-busy");
-        this.#assertGoalCloseDiscardPreflight(id, gitCommit(detail.head));
-      }
-      if (authorization) {
-        const integrationHead = this.goalIntegrationHead(id);
-        const head = gitCommit(authorization.head);
-        if (authorization.prNumber !== undefined) {
-          const latest = this.goalPublishRecord(id);
-          if (
-            goal.status === "cancelled" ||
-            latest?.pr?.state !== "open" ||
-            latest.pr.number !== authorization.prNumber ||
-            latest.prActionOutcome === "unknown"
-          )
-            throw new OrchestratorStoreError("invalid-transition");
-          if (
-            latest.pr.head !== head ||
-            latest.pushedHead !== head ||
-            (authorization.requireFinished && integrationHead !== head)
-          )
-            throw new OrchestratorStoreError("export-head-mismatch");
-        }
-        if (
-          goal.status === "cancelled" ||
-          this.#goalIntegrationInProgress(id) ||
-          (integrationHead ?? goal.baseCommit) !== head
-        )
-          throw new OrchestratorStoreError("export-head-mismatch");
-        if (authorization.requireFinished && !this.goalIsPublishReady(id))
-          throw new OrchestratorStoreError("invalid-transition");
-        if (reviewPr && (reviewPr.head !== head || reviewPr.state !== "open"))
-          throw new OrchestratorStoreError("export-head-mismatch");
-        if (
-          authorization.armAutoMerge &&
-          this.goalPrHumanReviewPaths(id, reviewPr).length
-        )
-          throw new OrchestratorStoreError("human-review-required");
-        if (authorization.mergeConfirmation) {
-          const { origin, token, method } = authorization.mergeConfirmation;
-          const paths = this.goalPrHumanReviewPaths(id, reviewPr);
-          if (paths.length && origin !== "operator-ui")
-            throw new OrchestratorStoreError("human-review-required");
-          const pr = reviewPr ?? this.goalPublishRecord(id)?.pr;
-          if (
-            !pr ||
-            token !==
-              goalPrConfirmation(goal.ref, pr, method, humanReviewDigest(paths))
-          )
-            throw new OrchestratorStoreError("stale-confirmation");
-        }
-        if (
-          authorization.autoMergeRevision !== undefined &&
-          this.goalAutoMerge(id).revision !== authorization.autoMergeRevision
-        )
-          throw new OrchestratorStoreError("stale-confirmation");
-      }
-      const { humanReviewPaths, ...metadata } = detail;
-      const data = {
-        ...metadata,
-        ...(humanReviewPaths?.length &&
-          this.#humanReviewEvidence(at, "goal", goal.id, humanReviewPaths)),
-        record:
-          record &&
-          Object.fromEntries(
-            Object.entries(record).filter(([, value]) => value !== undefined),
-          ),
-      };
-      this.#publishAudit(at, kind, goal.id, data);
-      if (record?.pr?.state === "merged")
-        this.#completeMergedGoal(goal, record, at);
-    });
-  }
-
-  #publishAudit(at: string, kind: PublishEventKind, id: string, data: object) {
-    const event = this.#event(at, kind, "goal", id, data);
-    this.#run(
-      "INSERT INTO goal_publish_audit VALUES (?, ?, ?, ?, ?)",
-      event,
-      id,
-      kind,
-      at,
-      canonicalJson(data, eventDataLimit),
-    );
-  }
-
   goalMergeCompletion(key: string) {
     return this.#read(() => {
       const goal = this.#goal(identifier(key));
@@ -11865,27 +11518,6 @@ ${result.tail}`,
         goalHead: this.goalIntegrationHead(id) ?? baseCommit,
         confirm: goalMergeCompletionConfirmation(ref, number, head),
       };
-    });
-  }
-
-  completeGoalAfterMerge(
-    key: string,
-    confirm: string,
-    origin: "cli" | "operator-ui",
-  ) {
-    if (this.#v2Runtime) throw new OrchestratorStoreError(workflowV1Removed);
-    return this.#write((at) => {
-      this.#assertNoRunningV2HostCheck();
-      const { id, ref } = required(this.#goal(identifier(key)));
-      const preview = this.goalMergeCompletion(id);
-      if (!preview || preview.confirm !== confirm)
-        throw new OrchestratorStoreError("stale-confirmation");
-      this.assertGoalScheduling(id);
-      const { prNumber, mergedHead: head, goalHead } = preview;
-      const data = { prNumber, head, goalHead, origin, manual: true };
-      this.#publishAudit(at, "publish.completed-manually", id, data);
-      this.#markGoalMerged(id, at, data);
-      return { id, ref, status: "done" as const };
     });
   }
 
@@ -11915,34 +11547,6 @@ ${result.tail}`,
     );
   }
 
-  #completeMergedGoal(goal: GoalRow, record: GoalPublishRecord, at: string) {
-    if (!this.#canCompleteMergedGoal(goal, record)) return;
-    this.#markGoalMerged(goal.id, at, {
-      prNumber: record.pr!.number,
-      head: record.pr!.head,
-    });
-  }
-
-  #markGoalMerged(id: string, at: string, detail: object) {
-    this.#run("UPDATE goals SET status = 'done' WHERE id = ?", id);
-    this.#event(at, "goal.status", "goal", id, { ...detail, status: "done" });
-  }
-
-  // Reconcile merged records written before the Goal status transition existed.
-  reconcileMergedGoal(id: string) {
-    const ready = this.#read(() => {
-      const goal = this.#goal(id);
-      const record = this.goalPublishRecord(id);
-      return goal && record && this.#canCompleteMergedGoal(goal, record);
-    });
-    if (!ready) return;
-    this.#write((at) => {
-      const goal = this.#goal(id);
-      const record = this.goalPublishRecord(id);
-      if (goal && record) this.#completeMergedGoal(goal, record, at);
-    });
-  }
-
   goalExported(id: string) {
     return this.#read(() =>
       this.#db
@@ -11953,86 +11557,6 @@ ${result.tail}`,
         )
         .get(id),
     );
-  }
-
-  goalPublishEvidence(id: string) {
-    return this.#read(() => {
-      // Each candidate begins with an Executor run. Prefer the integration
-      // verification when it follows the candidate's initial verification.
-      // A v2 Check execution only records the VM run; its verdict lives in
-      // check_runs, so it never counts as verification evidence here.
-      const rows = this.#db
-        .query<{
-          id: string;
-          verification: 0 | 1 | null;
-          review: 0 | 1 | null;
-          revisions: number;
-        }>(
-          `WITH task_attempts AS (
-             SELECT t.id,
-               coalesce(max(x.rowid), 0) AS finalAttempt,
-               count(*) FILTER (WHERE json_extract(x.result_json, '$.revision') = 1) AS revisions
-             FROM tasks t LEFT JOIN executions x ON x.task_id = t.id
-               AND x.actor = 'Executor' AND x.mode = 'task'
-             WHERE t.goal_id = ? GROUP BY t.id
-           )
-           SELECT a.id, a.revisions,
-             (SELECT x.status = 'succeeded' FROM executions x
-              WHERE x.task_id = a.id AND x.mode = 'verification' AND x.rowid > a.finalAttempt
-                AND json_extract(x.result_json, '$.phase') IS NOT 'check'
-                AND x.finished_at IS NOT NULL ORDER BY x.rowid DESC LIMIT 1) AS verification,
-             (SELECT x.status = 'succeeded' AND json_extract(x.result_json, '$.review') IS 'pass'
-              FROM executions x WHERE x.task_id = a.id AND x.mode = 'review'
-                AND x.rowid > a.finalAttempt AND x.finished_at IS NOT NULL
-              ORDER BY x.rowid DESC LIMIT 1) AS review
-           FROM task_attempts a`,
-        )
-        .all(id);
-      return new Map(
-        rows.map(({ id, verification, review, revisions }) => [
-          id,
-          {
-            verification: verification === null ? null : verification === 1,
-            review: review === null ? null : review === 1,
-            revisions,
-          },
-        ]),
-      );
-    });
-  }
-
-  auditGoalExport(
-    goalId: string,
-    branch: string,
-    from: string | null,
-    to: string,
-    completed: boolean,
-  ) {
-    this.#write((at) => {
-      const goal = required(this.#goal(identifier(goalId)));
-      const { id } = goal;
-      if (!this.#ownsGoalBranch(id) || branch !== goalBranch(id))
-        throw new OrchestratorStoreError("context-mismatch");
-      if (!completed) {
-        if (goal.status === "cancelled")
-          throw new OrchestratorStoreError("goal-inactive");
-        if (this.#goalIntegrationInProgress(id))
-          throw new OrchestratorStoreError("integration-uncertain");
-        if ((this.goalIntegrationHead(id) ?? goal.baseCommit) !== to)
-          throw new OrchestratorStoreError("export-head-mismatch");
-      }
-      this.#event(
-        at,
-        completed ? "goal.exported" : "goal.export-authorized",
-        "goal",
-        id,
-        {
-          branch,
-          from: from === null ? null : gitCommit(from),
-          to: gitCommit(to),
-        },
-      );
-    });
   }
 
   pendingIntegrations(goalId?: string) {
@@ -12715,16 +12239,6 @@ ${result.tail}`,
     this.#finishExecution(executionId, status, result);
   }
 
-  async failExecutionAfterGoalBranchChange(
-    executionId: string,
-    result: Record<string, unknown>,
-  ) {
-    // The open branch transaction owns SQLite's writer. Finish as soon as it
-    // settles, without taking a Goal branch lock or retrying the original result.
-    while (this.#goalBranchWriteDone) await this.#goalBranchWriteDone;
-    this.#finishExecution(executionId, "failed", result);
-  }
-
   #finishExecution(
     executionId: string,
     status: FinalExecutionStatus,
@@ -13136,184 +12650,7 @@ ${result.tail}`,
     return this.#read(() => this.#ownsGoalBranch(this.#goalId(identifier(id))));
   }
 
-  #eligibleGoalBase(id: string, branchless: boolean): string | null {
-    if (goalWorkflow(this.#db, id) === "v2")
-      throw new OrchestratorStoreError("workflow-v2");
-    const goal = this.#goal(id);
-    if (goal && this.#goalWaiting(goal.id))
-      throw new OrchestratorStoreError("goal-waiting");
-    this.#assertGoalPrAllowsChanges(id);
-    this.#assertGoalNotClosing(id);
-    if (goal?.status === "cancelled")
-      throw new OrchestratorStoreError("goal-inactive");
-    if (
-      goal?.status === "active" &&
-      branchless &&
-      this.#db
-        .query(
-          "SELECT 1 FROM tasks WHERE goal_id = ? AND status IN ('registered', 'running', 'awaiting-integration', 'awaiting-host-check') LIMIT 1",
-        )
-        .get(id)
-    )
-      throw new OrchestratorStoreError("goal-base-tasks-pending");
-    if (goal?.status !== "active")
-      throw new GoalBaseIneligibleError("goal-inactive");
-    if (!this.#ownsGoalBranch(id))
-      throw new GoalBaseIneligibleError("branch-not-owned");
-    if (
-      this.#db
-        .query(
-          "SELECT 1 FROM tasks WHERE goal_id = ? AND status IN ('running', 'awaiting-integration', 'awaiting-host-check') LIMIT 1",
-        )
-        .get(id)
-    )
-      throw new GoalBaseIneligibleError("task-in-progress");
-    if (
-      this.#db
-        .query(
-          "SELECT 1 FROM tasks WHERE goal_id = ? AND status = 'succeeded' LIMIT 1",
-        )
-        .get(id)
-    )
-      throw new GoalBaseIneligibleError("task-succeeded");
-    if (
-      this.#db
-        .query(
-          "SELECT 1 FROM proposals WHERE kind IN ('integration', 'host-check') AND (status = 'pending' OR ? IS NULL) AND json_extract(content_json, '$.goalId') = ? LIMIT 1",
-        )
-        .get(branchless ? null : goal.baseCommit, id)
-    )
-      throw new GoalBaseIneligibleError("integration-proposal");
-    if (!branchless && goal.baseCommit !== null)
-      return gitCommit(goal.baseCommit);
-    if (
-      this.#db
-        .query(
-          `SELECT 1 FROM tasks JOIN events ON events.subject_id = tasks.id
-          WHERE tasks.goal_id = ? AND events.subject_kind = 'task'
-            AND events.kind = 'task.status'
-            AND json_extract(events.data, '$.status') IN ('awaiting-integration', 'awaiting-host-check', 'succeeded')
-          LIMIT 1`,
-        )
-        .get(id)
-    )
-      throw new GoalBaseIneligibleError("integration-history");
-    if (
-      this.#db
-        .query(
-          `SELECT 1 FROM events WHERE subject_id = ? AND subject_kind = 'goal'
-             AND kind = 'goal.base-updated' AND json_extract(data, '$.branchless') IS NOT 1
-           LIMIT 1`,
-        )
-        .get(id)
-    )
-      throw new GoalBaseIneligibleError("base-already-updated");
-    const pinned = branchless ? (goal.baseCommit ?? goal.planningCommit) : null;
-    if (branchless && pinned === null)
-      throw new GoalBaseIneligibleError("no-pinned-base");
-    return pinned === null ? null : gitCommit(pinned);
-  }
-
-  goalBaseForUpdate(goalId: string, branchless = false): string | null {
-    return this.#read(() =>
-      this.#eligibleGoalBase(this.#goalId(identifier(goalId)), branchless),
-    );
-  }
-
-  authorizeGoalBaseUpdate(
-    goalId: string,
-    from: string,
-    to: string,
-    kind: GoalBaseUpdateKind,
-  ) {
-    const id = identifier(goalId);
-    this.#write((at) => {
-      this.#assertNoRunningV2HostCheck();
-      if (
-        this.#eligibleGoalBase(id, kind === "branchless") !==
-        (kind === "legacy" ? null : from)
-      )
-        throw new OrchestratorStoreError("goal-base-stale");
-      this.#event(at, "goal.base-update-authorized", "goal", id, {
-        from: gitCommit(from),
-        to: gitCommit(to),
-        origin: "operator-ui",
-      });
-    });
-  }
-
-  async updateGoalBase(
-    goalId: string,
-    from: string,
-    to: string,
-    moveRef: () => Promise<void>,
-    kind: Exclude<GoalBaseUpdateKind, "branchless"> = "branch",
-    channel: "cli" | "operator-ui" = "cli",
-  ) {
-    const id = this.#read(() => this.#goalId(identifier(goalId)));
-    gitCommit(from);
-    gitCommit(to);
-    await this.#changeGoalBranch(
-      () => {
-        this.#assertNoRunningV2HostCheck();
-        if (
-          this.#eligibleGoalBase(id, false) !==
-          (kind === "legacy" ? null : from)
-        )
-          throw new OrchestratorStoreError("goal-base-stale");
-      },
-      moveRef,
-      (at) => {
-        this.#run("UPDATE goals SET base_commit = ? WHERE id = ?", to, id);
-        this.#event(at, "goal.base-updated", "goal", id, {
-          from,
-          to,
-          ...(kind === "legacy" && { legacyBase: true }),
-          ...(channel === "operator-ui" && { origin: channel }),
-        });
-      },
-      "goal-base-record-failed",
-    );
-  }
-
-  repinBranchlessGoal(
-    goalId: string,
-    from: string,
-    to: string,
-    recordedBase: string | null,
-    channel: "cli" | "operator-ui",
-  ) {
-    const id = identifier(goalId);
-    gitCommit(from);
-    gitCommit(to);
-    this.#write((at) => {
-      this.#assertNoRunningV2HostCheck();
-      if (
-        this.#eligibleGoalBase(id, true) !== from ||
-        this.#goal(id)?.baseCommit !== recordedBase
-      )
-        throw new OrchestratorStoreError("goal-base-stale");
-      // The first Task will import the new pin and create the Goal ref.
-      this.#run(
-        "UPDATE goals SET planning_commit = ?, base_commit = NULL WHERE id = ?",
-        to,
-        id,
-      );
-      if (from !== to) this.#lapseGoalTaskProposals(id, at);
-      this.#event(at, "goal.base-updated", "goal", id, {
-        from,
-        to,
-        branchless: true,
-        ...(channel === "operator-ui" && { origin: channel }),
-      });
-    });
-  }
-
-  #lapseGoalTaskProposals(
-    goalId: string,
-    at: string,
-    reason = "goal-base-updated",
-  ) {
+  #lapseGoalTaskProposals(goalId: string, at: string, reason: "goal-discard") {
     const lapsed = this.#db
       .query<{ id: string }>(
         `UPDATE proposals SET status = 'lapsed', decided_at = ?
@@ -13462,95 +12799,26 @@ ${result.tail}`,
       finalizeV2GoalDiscard(this.#db, audit, id);
   }
 
-  #eligibleGoalDiscard(
-    id: string,
-    binding: GoalDiscardBinding | undefined,
-    channel: SettingsOrigin,
-    publisher?: GoalDiscardPublisherAttestation | null,
-  ): void {
-    this.#assertNoRunningV2HostCheck();
-    if (goalWorkflow(this.#db, id) === "v2")
-      throw new OrchestratorStoreError("workflow-v2");
-    const { expectedClosedPrNumber, withoutPr } = binding ?? {};
-    const record = this.goalPublishRecord(id);
-    const pending = record?.closeDiscard;
-    const closeDiscard =
-      binding && "closeDiscard" in binding && binding.closeDiscard;
-    if (pending && !closeDiscard) throw new OrchestratorStoreError("goal-busy");
-    if (closeDiscard) {
-      if (
-        pending?.stage !== "discard" ||
-        pending.prNumber !== expectedClosedPrNumber ||
-        pending.head !== record?.pr?.head ||
-        pending.head !== record.pushedHead ||
-        channel !== "operator-ui"
-      )
+  // Retain the read-side eligibility used by the legacy Goal projection.
+  assertGoalDiscardable(goalId: string, binding: GoalDiscardBinding): void {
+    this.#read(() => {
+      this.#assertNoRunningV2HostCheck();
+      const id = this.#goalId(identifier(goalId));
+      if (goalWorkflow(this.#db, id) === "v2")
+        throw new OrchestratorStoreError("workflow-v2");
+      const record = this.goalPublishRecord(id);
+      if (record?.closeDiscard) throw new OrchestratorStoreError("goal-busy");
+      if (binding.withoutPr) {
+        if (this.goalHasPublishActivity(id))
+          throw new OrchestratorStoreError("stale-confirmation");
+      } else if (
+        record?.pr?.state !== "closed" ||
+        record.pr.number !== binding.expectedClosedPrNumber
+      ) {
         throw new OrchestratorStoreError("stale-confirmation");
-      if (this.#hostCheckJob())
-        throw new OrchestratorStoreError("host-check-blocked");
-      this.#assertGoalCloseDiscardPreflight(id, pending.head);
-    }
-    if (
-      ((channel === "operator-ui" || binding !== undefined) &&
-        withoutPr === undefined &&
-        expectedClosedPrNumber === undefined) ||
-      (withoutPr !== undefined &&
-        (withoutPr !== true || expectedClosedPrNumber !== undefined))
-    )
-      throw new OrchestratorStoreError("invalid-params");
-    if (expectedClosedPrNumber !== undefined) {
-      // Preview omits the attestation. A write passes null if it is missing.
-      const observedPr = publisher?.observedPr;
-      if (publisher !== undefined && (!publisher?.locked || !observedPr))
-        throw new OrchestratorStoreError("goal-pr-state-unavailable");
-      const pr = record?.pr;
-      if (pr?.state !== "closed" || pr.number !== expectedClosedPrNumber)
-        throw new OrchestratorStoreError("stale-confirmation");
-      if (
-        observedPr &&
-        (observedPr.state !== "closed" ||
-          observedPr.number !== expectedClosedPrNumber ||
-          observedPr.head !== pr.head)
-      )
-        throw new OrchestratorStoreError("stale-confirmation");
-      // The PR was observed closed under the publisher lock, so a leftover
-      // auto-merge marker is settled. Other leftover steps are not expected.
-      const step = record?.pendingMutation?.step;
-      if (publisher !== undefined && step && step !== "auto-merge")
-        throw new OrchestratorStoreError("goal-busy");
-    } else if (binding === undefined) {
-      if (this.#goalPrBlocksChanges(id, record))
-        throw new OrchestratorStoreError("goal-pr-open");
-      if (record?.pr) throw new OrchestratorStoreError("stale-confirmation");
-      if (
-        publisher !== undefined &&
-        !publisher?.locked &&
-        record?.pendingMutation
-      )
-        throw new OrchestratorStoreError("goal-busy");
-    }
-    if (!closeDiscard) {
-      this.#activeGoal(id);
-      if (withoutPr && this.goalHasPublishActivity(id))
-        throw new OrchestratorStoreError("stale-confirmation");
-      this.#assertGoalDiscardWorkIdle(
-        id,
-        Boolean(withoutPr && channel === "operator-ui"),
-      );
-    }
-  }
-
-  assertGoalCloseDiscardPreflight(id: string, expectedHead: string): void {
-    this.#read(() => this.#assertGoalCloseDiscardPreflight(id, expectedHead));
-  }
-
-  #assertGoalCloseDiscardPreflight(id: string, expectedHead: string): void {
-    this.#assertGoalDiscardWorkIdle(id, true);
-    if (
-      (this.goalIntegrationHead(id) ?? this.#goal(id)?.baseCommit) !==
-      expectedHead
-    )
-      throw new OrchestratorStoreError("stale-confirmation");
+      }
+      this.#assertGoalDiscardWorkIdle(id, Boolean(binding.withoutPr));
+    });
   }
 
   #assertGoalDiscardWorkIdle(
@@ -13560,10 +12828,7 @@ ${result.tail}`,
     this.#activeGoal(id);
     if (!this.#ownsGoalBranch(id))
       throw new OrchestratorStoreError("context-mismatch");
-    // Pending host-check proposals are opened and lapsed with the task's
-    // awaiting-host-check state. Workplace no-PR discard treats queued
-    // decomposition as busy, as does close-and-discard. CLI and plain
-    // closed-PR discard can cancel it.
+    // The historical no-PR eligibility includes queued decompositions.
     if (
       this.#db
         .query(
@@ -13583,176 +12848,6 @@ ${result.tail}`,
         .get(id, blockQueuedDecomposition ? 1 : 0)
     )
       throw new OrchestratorStoreError("goal-busy");
-  }
-
-  assertGoalDiscardable(
-    goalId: string,
-    binding: GoalDiscardBinding | undefined,
-    channel: SettingsOrigin,
-  ): void {
-    this.#read(() =>
-      this.#eligibleGoalDiscard(
-        this.#goalId(identifier(goalId)),
-        binding,
-        channel,
-      ),
-    );
-  }
-
-  async discardGoal(
-    goalId: string,
-    expectedHead: string | null,
-    deleteRef: (head: string | null) => Promise<void>,
-    channel: SettingsOrigin = "cli",
-    binding?: GoalDiscardBinding,
-    publisher?: GoalDiscardPublisherAttestation,
-  ): Promise<void> {
-    const key = identifier(goalId);
-    const head = expectedHead === null ? null : gitCommit(expectedHead);
-    const origin = { kind: "operator", channel };
-    const { expectedClosedPrNumber, withoutPr } = binding ?? {};
-    const id = this.#write((at) => {
-      const id = this.#goalId(key);
-      this.#eligibleGoalDiscard(id, binding, channel, publisher ?? null);
-      const observedPr = publisher?.observedPr;
-      if (
-        binding &&
-        "closeDiscard" in binding &&
-        binding.closeDiscard &&
-        head !== null &&
-        head !== observedPr?.head
-      )
-        throw new OrchestratorStoreError("stale-confirmation");
-      const pendingMutation =
-        withoutPr === undefined
-          ? this.goalPublishRecord(id)?.pendingMutation?.step
-          : undefined;
-      this.#event(at, "goal.discard-authorized", "goal", id, {
-        head,
-        origin,
-        ...(expectedClosedPrNumber !== undefined && { expectedClosedPrNumber }),
-        ...(expectedClosedPrNumber !== undefined &&
-          observedPr && {
-            observedPr: {
-              number: observedPr.number,
-              state: observedPr.state,
-              head: observedPr.head,
-            },
-          }),
-        ...(withoutPr && { withoutPr }),
-        ...(pendingMutation && { pendingMutation }),
-      });
-      return id;
-    });
-    let recheckFailed = false;
-    try {
-      await this.#changeGoalBranch(
-        (at) => {
-          try {
-            this.#eligibleGoalDiscard(id, binding, channel, publisher ?? null);
-          } catch (error) {
-            recheckFailed = true;
-            throw error;
-          }
-          const execution = this.goalDecomposition(id);
-          if (execution?.status !== "queued" || !execution.executionId) return;
-          const executionId = execution.executionId;
-          try {
-            this.#run(
-              "UPDATE executions SET status = 'cancelled', finished_at = ? WHERE id = ?",
-              at,
-              executionId,
-            );
-            this.#event(
-              at,
-              "execution.finished",
-              "execution",
-              executionId,
-              { status: "cancelled" },
-              { executionId },
-            );
-          } catch {
-            throw new OrchestratorStoreError("write-failed");
-          }
-        },
-        () => deleteRef(head),
-        (at) => {
-          this.#run("UPDATE goals SET status = 'cancelled' WHERE id = ?", id);
-          const registered = this.#db
-            .query<{ id: string }>(
-              "SELECT id FROM tasks WHERE goal_id = ? AND status = 'registered' ORDER BY rowid",
-            )
-            .all(id);
-          for (const task of registered)
-            this.#setTaskStatus(task.id, "cancelled", null, at);
-          this.#event(at, "goal.status", "goal", id, {
-            status: "cancelled",
-            discardedHead: head,
-            origin,
-            ...(withoutPr && { withoutPr }),
-          });
-        },
-        "goal-discard-record-failed",
-      );
-    } catch (error) {
-      if (recheckFailed && error instanceof OrchestratorStoreError) {
-        try {
-          this.#write((at) =>
-            this.#event(at, "goal.discard-refused", "goal", id, {
-              code: error.code,
-              origin,
-            }),
-          );
-        } catch {
-          // Preserve the eligibility error if the refusal cannot be recorded.
-          // A failed audit write still quarantines the store (#writeFailed),
-          // like every other audit write, so later writes fail closed.
-        }
-      }
-      throw error;
-    }
-  }
-
-  async #changeGoalBranch(
-    check: (at: string) => void,
-    changeRef: () => Promise<void>,
-    record: (at: string) => void,
-    recordError: "goal-base-record-failed" | "goal-discard-record-failed",
-  ): Promise<void> {
-    if (this.#closed) throw new OrchestratorStoreError("closed");
-    if (this.#writeFailed) throw new OrchestratorStoreError("write-failed");
-    if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
-
-    // Hold the SQLite writer lock from the final eligibility check through
-    // the Git CAS and audit commit. This prevents a concurrent Task claim.
-    try {
-      this.#db.exec("BEGIN IMMEDIATE");
-    } catch {
-      throw new OrchestratorStoreError("write-failed");
-    }
-    this.#changingGoalBranch = true;
-    const settled = Promise.withResolvers<void>();
-    this.#goalBranchWriteDone = settled.promise;
-    let changed = false;
-    try {
-      check(new Date().toISOString());
-      await changeRef();
-      changed = true;
-      record(new Date().toISOString());
-      this.#db.exec("COMMIT");
-    } catch (error) {
-      try {
-        this.#db.exec("ROLLBACK");
-      } catch {
-        this.#writeFailed = true;
-      }
-      if (changed) throw new OrchestratorStoreError(recordError);
-      throw error;
-    } finally {
-      this.#changingGoalBranch = false;
-      this.#goalBranchWriteDone = undefined;
-      settled.resolve();
-    }
   }
 
   recordConciergeDrainPending(sessionId: string): void {
@@ -14074,14 +13169,7 @@ ${result.tail}`,
     tryRecoverySlot?: () => (() => void) | undefined,
   ) {
     this.recoverHostCheck(tryRecoverySlot);
-    const targets = this.interruptedIntegrations(expected.tasks)
-      .filter(
-        ({ id, content }) =>
-          integrationHeads.get(id) === content.candidate &&
-          this.goalAutoMerge(content.goalId).method !== "off",
-      )
-      .map(({ content }) => content);
-    const { rows, scrubbed } = this.#writeWithReview(targets, (at) => {
+    const { rows, scrubbed } = this.#write((at) => {
       const rows = this.#interrupted();
       if (JSON.stringify(rows) !== JSON.stringify(expected))
         throw new OrchestratorStoreError("reconcile-changed");

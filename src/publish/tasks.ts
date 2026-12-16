@@ -98,7 +98,7 @@ import {
   type V2TaskChange,
   type WorkflowAudit,
 } from "../local-orchestrator/workflow-store.ts";
-import { lockPublisher } from "./goals.ts";
+import { lockPublisher } from "./lock.ts";
 import {
   PublishError,
   publishDefaults,
@@ -253,7 +253,7 @@ export function taskPublishGit(
       return commitMessage;
     },
     async export(state, previous, authorize) {
-      const preview = await localGit(directory, state.branch).previewGoalExport(
+      const preview = await localGit(directory, state.branch).previewTaskExport(
         checkout,
         state.candidateCommit,
         { id: state.taskId, base: state.baseMainCommit, previous },

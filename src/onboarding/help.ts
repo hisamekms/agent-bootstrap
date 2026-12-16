@@ -369,14 +369,9 @@ export const operatorOutputs = {
     json: "{ reconciled } with sessions, executions, and tasks.",
     next: "Use status to inspect any pending proposals.",
   },
-  "update-goal-base": {
-    usage: "update-goal-base <goalId>",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
-  },
   "discard-goal": {
     usage: "discard-goal <goalId>",
-    json: "Goal ref and Task count before confirmation, followed by the discard authorization.",
+    json: "Active v2 Goal ref and Task count before confirmation, followed by the discard authorization.",
     next: "Watch the Goal until its Task withdrawals complete.",
   },
   verification: {
@@ -384,31 +379,6 @@ export const operatorOutputs = {
       "verification show | verification clear | verification set --profile <name> [--timeout-ms <1..3600000>] -- <argv...>",
     json: "{ profile, argv, timeoutMs? } or null for show. { target, current, verification } for set or clear.",
     next: "Run doctor --target <path> and use the same target for Concierge.",
-  },
-  "export-goal-branch": {
-    usage: "export-goal-branch <goalId> [--target <checkout>]",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
-  },
-  "publish-goal": {
-    usage: "publish-goal <goalId>",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
-  },
-  "merge-goal": {
-    usage: "merge-goal <goalId> [--method <squash|merge|rebase>] [--no-checks]",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
-  },
-  "close-goal-pr": {
-    usage: "close-goal-pr <goalId>",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
-  },
-  "complete-goal": {
-    usage: "complete-goal <goalId>",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
   },
   "set-auto-merge": {
     usage: "set-auto-merge <goalId> <off|squash|merge>",
@@ -538,7 +508,7 @@ export function renderAgentGuide(): string {
     ),
     "## Workflow v1 history",
     "",
-    "Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records by short ref. Old commands such as `retry-task` and `policy task` exit with status 1 and report `workflow-v1-removed` with guidance. In Workplace, use a current v2 Task’s available actions to resume, request a revision, or withdraw. To continue work from a v1 Goal, draft a new v2 Goal with the original short ref and the work already integrated.",
+    "Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records by short ref. Retired Task commands and commands that published, merged, closed, exported, completed, or changed the base of a v1 Goal exit with status 1 and report `workflow-v1-removed`. Use `doctor --workflow-v1` to inspect past Goal PRs and unresolved operations. In Workplace, use a current v2 Task’s available actions to resume, request a revision, or withdraw. To continue work from a v1 Goal, draft a new v2 Goal with the original short ref and the work already integrated.",
     "",
     "## Command reference",
     "",

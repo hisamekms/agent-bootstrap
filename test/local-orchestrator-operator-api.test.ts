@@ -1,3 +1,4 @@
+import { seedLegacyGoalCancellation } from "./local-orchestrator-fixture.ts";
 import { seedLegacyConciergeGrant } from "./local-orchestrator-fixture.ts";
 import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
 import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
@@ -34,7 +35,6 @@ import {
   listenOperatorApi,
   operatorAction,
   readOperatorGoal,
-  readOperatorGoalList,
   screenOperatorReadReply,
   taskHostCheckAction,
 } from "../src/local-orchestrator/operator-api.ts";
@@ -47,7 +47,6 @@ import { transitionV2Task } from "../src/local-orchestrator/workflow-store.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
-import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import {
   operatorGoal,
   operatorGoalList,
@@ -57,7 +56,6 @@ import {
   operatorStatus,
   operatorTask,
   operatorTaskList,
-  readOperatorProblems,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   answerFromPanel,
@@ -70,8 +68,6 @@ import {
   seedLegacyTaskText,
 } from "./local-orchestrator-fixture.ts";
 import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
-import { PublishError } from "../src/publish/port.ts";
-import { remoteGoalBranch } from "../src/publish/journal.ts";
 
 const goal = {
   title: "A Goal",
@@ -273,297 +269,6 @@ test("operator Task details bound and screen host Check carry-over evidence and 
   );
   assert.deepEqual(rejected, { result: store.v2Task(taskId) });
   assert.equal(store.v2Task(taskId)?.stage, "implement");
-});
-
-test("operator closed-PR discard requires a publisher observation on confirmation", async () => {
-  using state = orchestratorFixture("lo-op-discard-pr-");
-  const { store, root } = state;
-  const proposal = store.proposeGoal(goal, { kind: "operator" });
-  const { goalId } = store.decide(proposal.id, {
-    digest: proposal.digest,
-    decision: "approve",
-    answerer: { kind: "human" },
-  });
-  const { id, ref } = store.getGoal(goalId!)!;
-  const observation = {
-    number: 12,
-    state: "closed",
-    head: "a".repeat(40),
-  } as const;
-  store.recordGoalPublish(id, "publish.pr-closed", {
-    destination: {
-      repository: "fixture/project",
-      remote: "origin",
-      base: "main",
-      branch: remoteGoalBranch({ id, ref }),
-    },
-    phase: "complete",
-    head: observation.head,
-    pr: {
-      ...observation,
-      url: "https://github.com/fixture/project/pull/12",
-      autoMerge: "off",
-    },
-  });
-  const params = {
-    id,
-    confirm: ref,
-    expectedHead: null,
-    expectedClosedPrNumber: 12,
-  };
-  const unavailable = { error: { code: "goal-pr-state-unavailable" } };
-  const discard = (destination?: Parameters<typeof operatorAction>[4]) =>
-    operatorAction(store, root, "goal.discard", params, destination);
-  assert.deepEqual(await discard(), unavailable);
-  const publish = async () => assert.fail("unexpected publish");
-  assert.deepEqual(
-    await discard({ target: root, publisher: { publish } }),
-    unavailable,
-  );
-  let observationFailure: "offline" | "audit" | undefined = "offline";
-  let observations = 0;
-  const target = {
-    target: root,
-    publisher: {
-      publish,
-      async withClosedPrObservation<T>(
-        this: { publish: typeof publish },
-        goalId: string,
-        number: number,
-        apply: (observed: typeof observation) => Promise<T>,
-      ): Promise<T> {
-        assert.equal(this.publish, publish);
-        assert.equal(goalId, id);
-        assert.equal(number, observation.number);
-        observations++;
-        if (observationFailure === "audit")
-          throw new PublishError("publish-audit-failed");
-        if (observationFailure === "offline")
-          throw new OrchestratorStoreError("goal-pr-state-unavailable");
-        return apply(observation);
-      },
-    },
-  };
-  assert.deepEqual(await discard(target), unavailable);
-  assert.equal(store.getGoal(id)?.status, "active");
-  observationFailure = "audit";
-  assert.deepEqual(await discard(target), {
-    error: { code: "publish-audit-failed" },
-  });
-  observationFailure = undefined;
-  assert.deepEqual(await discard(target), {
-    result: { id, ref, status: "cancelled" },
-  });
-  assert.equal(observations, 3);
-});
-
-test("operator no-PR discard validates confirmation and preserves the target branch", async () => {
-  using state = orchestratorFixture("lo-op-discard-");
-  const { store, root } = state;
-  const register = () => {
-    const proposal = store.proposeGoal(goal, { kind: "operator" });
-    const { goalId } = store.decide(proposal.id, {
-      digest: proposal.digest,
-      decision: "approve",
-      answerer: { kind: "human" },
-    });
-    return store.getGoal(goalId!)!;
-  };
-  const { id, ref } = register();
-  const target = initConfigRepo(join(root, "target"));
-  const main = fixtureGit(target, "rev-parse", "main");
-  const branch = goalBranch(id);
-  fixtureGit(target, "checkout", "-b", branch);
-  fixtureGit(target, "commit", "--allow-empty", "-m", "exported work");
-  const head = fixtureGit(target, "rev-parse", branch);
-  fixtureGit(target, "checkout", "main");
-  const privateGit = join(root, "repository.git");
-  fixtureGit(root, "clone", "--bare", "--template=", target, privateGit);
-  fixtureGit(privateGit, "config", "--remove-section", "remote.origin");
-
-  const detail = (id: string) => readOperatorGoal(store, root, id);
-  const summary = async (id: string) =>
-    (await readOperatorGoalList(store, root)).find((row) => row.id === id)!;
-  const checkEligibility = async (
-    id: string,
-    detailEligible: boolean,
-    listEligible = detailEligible,
-  ) => {
-    const goalDetail = await detail(id);
-    assert.ok(goalDetail);
-    if (detailEligible)
-      assert.deepEqual(goalDetail.discardBinding, { withoutPr: true });
-    else assert.equal("discardBinding" in goalDetail, false);
-    for (const [row, expected] of [
-      [goalDetail, detailEligible],
-      [await summary(id), listEligible],
-    ] as const) {
-      assert.ok(row);
-      assert.equal("discardWithoutPr" in row, expected);
-      if (expected) assert.equal(row.discardWithoutPr, true);
-    }
-  };
-  const discard = (params: object) =>
-    operatorAction(store, root, "goal.discard", {
-      id,
-      confirm: ref,
-      expectedHead: head,
-      ...params,
-    });
-  store.recordGoalCommit(id, main, "base");
-  const host = { kind: "host" } as const;
-  const registered = store.proposeTask(
-    {
-      title: "Registered Task",
-      goalId: id,
-      description: "",
-      acceptance: ["Pass"],
-      actor: "Executor",
-      profile: "base",
-      paths: ["src/a.ts"],
-      budgets: goal.scope.budgets,
-      dependsOn: [],
-    },
-    host,
-  );
-  assert.equal(registered.status, "registered");
-  const { taskId } = registered;
-  assert.equal((await summary(id)).status, "active");
-  await checkEligibility(id, true, false);
-
-  assert.ok(store.claimTask(taskId));
-  const review = store.createExecution({
-    taskId,
-    actor: "Reviewer",
-    mode: "review",
-    requestedBy: host,
-  }).id;
-  store.startExecution(review);
-  const pin = { base: main, candidate: head, digest: "c".repeat(64) };
-  store.finishExecution(review, "succeeded", { review: "pass", pin });
-  const integration = store.proposeIntegration(
-    {
-      taskId,
-      goalId: id,
-      branch,
-      ...pin,
-      changedPaths: ["src/a.ts"],
-      review: { result: "pass" },
-    },
-    review,
-  );
-  store.decide(integration.id, {
-    digest: integration.digest,
-    decision: "approve",
-    answerer: { kind: "human" },
-  });
-  const { approvalId } = store.approvedIntegration(integration.id);
-  store.beginIntegration(integration.id, integration.digest, approvalId);
-  store.finishIntegration(integration.id, "completed", "ok");
-  store.auditGoalExport(id, branch, null, head, true);
-  assert.deepEqual((await summary(id)).turn, {
-    owner: "done",
-    reason: { kind: "exported", branch },
-  });
-  await checkEligibility(id, true);
-  assert.deepEqual(await discard({}), {
-    error: { code: "invalid-params" },
-  });
-  assert.equal(store.getGoal(id)?.status, "active");
-  for (const expectedClosedPrNumber of [0, -1, 1.5, "1", undefined]) {
-    assert.deepEqual(await discard({ expectedClosedPrNumber }), {
-      error: { code: "invalid-params" },
-    });
-  }
-  for (const withoutPr of [false, null, 1, "true", undefined]) {
-    assert.deepEqual(await discard({ withoutPr }), {
-      error: { code: "invalid-params" },
-    });
-  }
-  assert.deepEqual(
-    await discard({ withoutPr: true, expectedClosedPrNumber: 1 }),
-    { error: { code: "invalid-params" } },
-  );
-  assert.deepEqual(await discard({ withoutPr: true, confirm: id }), {
-    error: { code: "confirmation-mismatch" },
-  });
-  assert.deepEqual(await discard({ withoutPr: true, expectedHead: main }), {
-    error: { code: "stale-base" },
-  });
-
-  const publishGoal = register();
-  const { id: published, ref: publishedRef } = publishGoal;
-  const failed = store.proposeTask(
-    { ...store.getTask(taskId)!.content, goalId: published },
-    host,
-  );
-  assert.equal(failed.status, "registered");
-  assert.ok(store.claimTask(failed.taskId));
-  store.failTask(failed.taskId, "no-changes");
-  const problem = async () => {
-    const row = (await readOperatorProblems(store, root)).find(
-      ({ taskId }) => taskId === failed.taskId,
-    );
-    assert.ok(row);
-    return row;
-  };
-  assert.equal((await problem()).goalDiscardable, true);
-  store.recordGoalPublish(published, "publish.authorized", null);
-  await checkEligibility(published, false);
-  assert.equal("goalDiscardable" in (await problem()), false);
-  store.recordGoalPublish(published, "publish.pr-opened", {
-    destination: {
-      remote: "origin",
-      repository: "example/project",
-      branch: remoteGoalBranch(publishGoal),
-      base: "main",
-    },
-    head,
-    phase: "complete",
-    pr: {
-      number: 1,
-      url: "https://github.com/example/project/pull/1",
-      state: "open",
-      head,
-      autoMerge: "off",
-    },
-  });
-  await checkEligibility(published, false);
-  assert.equal("goalDiscardable" in (await problem()), false);
-  assert.deepEqual(
-    await discard({ id: published, confirm: publishedRef, withoutPr: true }),
-    { error: { code: "stale-confirmation" } },
-  );
-  const open = store.goalPublishRecord(published)!;
-  store.recordGoalPublish(published, "publish.pr-closed", {
-    ...open,
-    pr: { ...open.pr!, state: "closed" },
-  });
-  const closed = await detail(published);
-  assert.deepEqual(closed?.discardBinding, { expectedClosedPrNumber: 1 });
-  assert.equal(closed?.discardWithoutPr, undefined);
-  assert.equal((await problem()).goalDiscardable, true);
-  assert.partialDeepStrictEqual(closed?.nextAction, {
-    kind: "pr-closed",
-    discard: true,
-  });
-
-  const busy = register();
-  assert.ok(store.enqueueGoalDecomposition(busy.id));
-  await checkEligibility(busy.id, false);
-  assert.deepEqual(await discard({ withoutPr: true }), {
-    result: { id, ref, status: "cancelled" },
-  });
-  assert.equal(fixtureGit(privateGit, "branch", "--list", branch), "");
-  assert.equal(fixtureGit(target, "rev-parse", branch), head);
-  assert.equal(fixtureGit(target, "rev-parse", "main"), main);
-  await checkEligibility(id, false);
-
-  const unreadable = register();
-  await checkEligibility(unreadable.id, true, false);
-  unlinkSync(join(privateGit, "config"));
-  assert.equal((await detail(unreadable.id))?.headAvailable, false);
-  await checkEligibility(unreadable.id, false);
 });
 
 test("operator output language reads, sets and clears the Workplace override", async () => {
@@ -1595,6 +1300,12 @@ test(
         "task.supersede",
         "task.setIntegrationPolicy",
         "goal.retryDecomposition",
+        "goal.export",
+        "goal.updateBase",
+        "goal.publish",
+        "goal.completeAfterMerge",
+        "goal.merge",
+        "goal.closePr",
         "goal.closePrAndDiscard",
         "concierge.actions",
         "concierge.stopActions",
@@ -2086,10 +1797,10 @@ function registeredGoalDependency(
 
 test("operator action releases a Goal dependency once and validates both keys", async () => {
   using fixture = orchestratorFixture("lo-op-release-dependency-");
-  const { store, root } = fixture;
+  const { store } = fixture;
   const { prerequisite, dependent } = registeredGoalDependency(store);
   const request = (params: object) =>
-    operatorAction(store, root, "goal.releaseDependency", params);
+    operatorAction(store, "goal.releaseDependency", params);
   const params = { id: dependent.ref, dependencyId: prerequisite.ref };
   assert.deepEqual(await request({ id: dependent.ref }), {
     error: { code: "invalid-params" },
@@ -2128,29 +1839,15 @@ test("operator action releases a Goal dependency once and validates both keys", 
   );
 });
 
-test("operator Goal detail and base update report a waiting dependency", async () => {
-  using fixture = orchestratorFixture("lo-op-waiting-base-");
+test("operator Goal detail reports a waiting dependency", async () => {
+  using fixture = orchestratorFixture("lo-op-waiting-goal-");
   const { store, root } = fixture;
-  const { dependent } = registeredGoalDependency(store);
-  const target = { target: root };
-  const detail = await readOperatorGoal(store, root, dependent.id, target);
-  assert.deepEqual(detail?.baseUpdateBlocked, { reason: "goal-waiting" });
-  assert.equal(detail?.baseUpdatePreview, undefined);
-  assert.deepEqual(
-    await operatorAction(
-      store,
-      root,
-      "goal.updateBase",
-      {
-        id: dependent.ref,
-        from: "a".repeat(40),
-        to: "b".repeat(40),
-        confirm: "update-goal-base G2 bbbbbbbbbbbb",
-      },
-      target,
-    ),
-    { error: { code: "goal-waiting" } },
-  );
+  const { dependent, prerequisite } = registeredGoalDependency(store);
+  const detail = await readOperatorGoal(store, root, dependent.id);
+  assert.deepEqual(detail?.turn, {
+    owner: "idle",
+    reason: { kind: "waiting-for-goals", goalRefs: [prerequisite.ref] },
+  });
 });
 
 test("operator socket releases a registered Goal dependency by ref", async (t) => {
@@ -2972,7 +2669,7 @@ test("problems drop early path violations after success and disappear when the G
     operatorProblems(store).filter(({ taskId }) => taskId === failed).length,
     2,
   );
-  await store.discardGoal(goalId, null, async () => {});
+  seedLegacyGoalCancellation(store, goalId);
   assert.equal(store.getGoal(goalId)?.status, "cancelled");
   assert.deepEqual(operatorProblems(store), []);
   assert.partialDeepStrictEqual(taskProblems(true), [
@@ -3273,7 +2970,7 @@ test(
       );
       assert.deepEqual(screened, [[]]);
       finishReviewed();
-      await store.discardGoal(goalId, null, async () => {});
+      seedLegacyGoalCancellation(store, goalId);
       for (const params of [{}, { includeResolved: false }]) {
         assert.deepEqual(
           (await client.request("problem.list", params)).result,

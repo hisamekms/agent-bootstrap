@@ -574,20 +574,6 @@ export function projectInbox(
       const actions = store.goalPrActions(id, paths);
       if (!failure && Object.keys(actions).length === 0) return [];
       const waiting = !failure && autoMerge !== "off";
-      const checks = record?.pr?.checks ?? "unknown";
-      const next = failure
-        ? `events --subject ${ref}`
-        : waiting
-          ? `set-auto-merge ${ref} off`
-          : actions.merge && (checks === "none" || checks === "passed")
-            ? `merge-goal ${ref}${checks === "none" ? " --no-checks" : ""}`
-            : actions.autoMerge &&
-                store.goalPublishEnabled &&
-                (checks === "pending" || checks === "unknown")
-              ? `set-auto-merge ${ref} ${store.goalPublishConfig.mergeMethod}`
-              : actions.close
-                ? `close-goal-pr ${ref}`
-                : `show ${ref}`;
       return [
         {
           id: `pr-merge:${id}:${number}`,
@@ -596,10 +582,7 @@ export function projectInbox(
           state: "open",
           subject: { goalId: id, ref, goalRef: ref },
           title: escapeTerminalControls(title),
-          next:
-            (paths === null || paths.length > 0) && !failure && !waiting
-              ? workplace
-              : `${command} ${next}`,
+          next: `${command} events --subject ${ref}`,
           at,
         },
       ];

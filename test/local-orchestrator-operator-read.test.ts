@@ -1,3 +1,4 @@
+import { seedLegacyGoalCancellation } from "./local-orchestrator-fixture.ts";
 import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -1002,7 +1003,7 @@ test("Goal waiting stays idle with a legacy pending Task and a cancelled depende
   );
   assert.equal(countYourTurn([summary()], projectInbox(source), []), 1);
 
-  await store.discardGoal(first.id, null, async () => {});
+  seedLegacyGoalCancellation(store, first.id);
   const cancelled = operatorGoal(store, second.id)!;
   assert.deepEqual(cancelled.turn, {
     owner: "human",
@@ -1130,7 +1131,7 @@ test("registration details screen live overlap text without blocking the proposa
     ),
     { overlaps: [{ goalRef: other.ref, paths: ["src/"], omitted: 1 }] },
   );
-  await store.discardGoal(other.id, null, async () => {});
+  seedLegacyGoalCancellation(store, other.id);
   assert.equal(Object.hasOwn((await detail())!, "overlaps"), false);
 });
 
@@ -1156,7 +1157,7 @@ test("Workplace reads scope Reviewer findings to the current failed attempt", as
   };
   const reads = async (scan?: Parameters<typeof readOperatorTask>[3]) => {
     const [goal, task, problems] = await Promise.all([
-      readOperatorGoal(store, root, goalId, scan && { target: root, scan }),
+      readOperatorGoal(store, root, goalId, scan && { scan }),
       readOperatorTask(store, root, id, scan),
       readOperatorProblems(store, root, true, scan),
     ]);
@@ -1260,7 +1261,7 @@ test("Worker notes are screened and scoped to the current unresolved failure", a
     const [detail, rows, goal] = await Promise.all([
       readOperatorTask(store, root, id, scan),
       readOperatorProblems(store, root, true, scan),
-      readOperatorGoal(store, root, goalId, scan && { target: root, scan }),
+      readOperatorGoal(store, root, goalId, scan && { scan }),
     ]);
     const problem = rows.find(
       (row) => row.taskId === id && "workerNote" in row,

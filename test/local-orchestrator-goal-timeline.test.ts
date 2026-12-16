@@ -23,7 +23,10 @@ import {
   type OrchestratorStore,
 } from "../src/local-orchestrator/store.ts";
 import { validGoalRecords } from "../src/operator-ui/web/protocol.ts";
-import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import {
+  appendLegacyFixtureEvent,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
@@ -258,11 +261,23 @@ test("Goal store bounds milestones, attaches plans and keeps Goal histories sepa
   const bTask = registerTask(store, b.goalId);
   assert.ok(store.claimTask(aTask.taskId));
   store.failTask(aTask.taskId, "no-changes");
-  store.recordGoalPublish(a.goalId, "publish.pr-opened", null, {
-    prNumber: 11,
-  });
-  store.recordGoalPublish(b.goalId, "publish.pr-opened", null, {
-    prNumber: 12,
+  store.workflowWrite((db, audit) => {
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "publish.pr-opened",
+      "goal",
+      a.goalId,
+      { record: null, prNumber: 11 },
+    );
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "publish.pr-opened",
+      "goal",
+      b.goalId,
+      { record: null, prNumber: 12 },
+    );
   });
 
   const db = new Database(fixture.filename);
@@ -509,7 +524,6 @@ test("Goal detail withholds a host-check name that fails screening", async () =>
     record,
   );
   const detail = await readOperatorGoal(store, root, goalId, {
-    target: root,
     scan,
   });
   assert.ok(detail);
@@ -606,7 +620,6 @@ test("Goal detail screens the executed Concierge authorization and withholds rea
       throw new Error("fixture refuses an individual reason");
   };
   const detail = await readOperatorGoal(store, root, goalId, {
-    target: root,
     scan,
   });
   assert.ok(detail);

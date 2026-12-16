@@ -12,12 +12,23 @@ export function retiredWorkflowReply() {
   };
 }
 
-export function isRetiredTaskCommand(
+const legacyGoalCommands: ReadonlySet<string> = new Set([
+  "update-goal-base",
+  "export-goal-branch",
+  "publish-goal",
+  "merge-goal",
+  "close-goal-pr",
+  "complete-goal",
+]);
+
+export function isRetiredWorkflowCommand(
   command: string | undefined,
   subcommand: string | undefined,
 ) {
   return (
-    command === "retry-task" || (command === "policy" && subcommand === "task")
+    (command !== undefined && legacyGoalCommands.has(command)) ||
+    command === "retry-task" ||
+    (command === "policy" && subcommand === "task")
   );
 }
 

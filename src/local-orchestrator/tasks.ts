@@ -73,7 +73,6 @@ import {
   CredentialScanIncomplete,
   credentialHoldReason,
 } from "./credential-scan.ts";
-import { setTimeout as delay } from "node:timers/promises";
 import { BASE_PROTECTED_PATHS } from "./checks.ts";
 import { humanReviewMatcher } from "./human-review-paths.ts";
 import { outputLanguageInstruction } from "../output-language.ts";
@@ -206,7 +205,6 @@ import {
   commitConventionInstructions,
   type CommitConvention,
 } from "../commit-convention.ts";
-import type { GoalPublisher } from "../publish/goals.ts";
 import {
   HostAuditError,
   type ReviewerPlan,
@@ -237,12 +235,8 @@ import {
   taskReviewerOutput,
 } from "./reviewer-answer.ts";
 import {
-  GoalBaseIneligibleError,
   OrchestratorStoreError,
-  GoalBranchChangeInProgressError,
   type OutputLanguageChoice,
-  type GoalDiscardBinding,
-  type GoalDiscardPublisherAttestation,
   type OrchestratorStore,
 } from "./store.ts";
 import {
@@ -646,195 +640,6 @@ export async function importGoalBase(
 export async function readGoalBranchHead(directory: string, goalId: string) {
   if (!(await privateRepositoryExists(directory))) return null;
   return localGit(directory, goalBranch(goalId)).branchHead();
-}
-
-export async function previewGoalBaseUpdate(
-  store: OrchestratorStore,
-  repoRoot: string,
-  directory: string,
-  id: string,
-  channel: "cli" | "operator-ui" = "cli",
-) {
-  const goal = store.getGoal(id);
-  if (!goal) throw new GoalBaseIneligibleError("goal-inactive");
-  const goalId = goal.id;
-  const repository = join(directory, "repository.git");
-  const branch = goalBranch(goalId);
-  const git = localGit(directory, branch);
-  const head = await readGoalBranchHead(directory, goalId);
-  const branchless = head === null;
-  const eligibleBase = store.goalBaseForUpdate(goalId, branchless);
-  const kind = branchless
-    ? "branchless"
-    : eligibleBase === null
-      ? "legacy"
-      : "branch";
-  const from = eligibleBase ?? head;
-  if (from === null) throw new GoalBaseIneligibleError("no-pinned-base");
-  if (!branchless && head !== from) throw new GitIntegrationError("stale-base");
-  const to = await localMainCommit(repoRoot);
-  return {
-    from,
-    to,
-    async apply() {
-      store.goalBaseForUpdate(goalId, branchless);
-      if (
-        (await localMainCommit(repoRoot)) !== to ||
-        (await readGoalBranchHead(directory, goalId)) !== head
-      )
-        throw new GitIntegrationError("stale-base");
-      if (channel === "operator-ui")
-        store.authorizeGoalBaseUpdate(goalId, from, to, kind);
-      if (kind === "branchless") {
-        store.repinBranchlessGoal(goalId, from, to, goal.baseCommit, channel);
-        return;
-      }
-      await importGoalBase(repoRoot, repository, to);
-      await store.updateGoalBase(
-        goalId,
-        from,
-        to,
-        () => git.updateGoalBranch(from, to),
-        kind,
-        channel,
-      );
-    },
-  };
-}
-
-export async function previewGoalDiscard(
-  store: OrchestratorStore,
-  directory: string,
-  id: string,
-  channel: "cli" | "operator-ui" = "cli",
-  binding?: GoalDiscardBinding,
-  publisher?: Partial<
-    Pick<GoalPublisher, "withClosedPrObservation" | "withIdlePublisher">
-  >,
-) {
-  const goal = store.getGoal(id);
-  if (!goal) throw new OrchestratorStoreError("not-found");
-  const goalId = goal.id;
-  store.assertGoalDiscardable(goalId, binding, channel);
-  const branch = goalBranch(goalId);
-  const git = localGit(directory, branch);
-  const head = await readGoalBranchHead(directory, goalId).catch(() => {
-    throw new OrchestratorStoreError("goal-head-unavailable");
-  });
-  const withPublisher =
-    (
-      discard: (attestation?: GoalDiscardPublisherAttestation) => Promise<void>,
-    ) =>
-    async () => {
-      const number = binding?.expectedClosedPrNumber;
-      if (number !== undefined) {
-        if (!publisher?.withClosedPrObservation)
-          throw new OrchestratorStoreError("goal-pr-state-unavailable");
-        return publisher.withClosedPrObservation(goalId, number, (observedPr) =>
-          discard({ locked: true, observedPr }),
-        );
-      }
-      if (binding === undefined && publisher?.withIdlePublisher)
-        return publisher.withIdlePublisher(() => discard({ locked: true }));
-      return discard();
-    };
-  return {
-    branch,
-    head,
-    apply: withPublisher((attestation) =>
-      store.discardGoal(
-        goalId,
-        head,
-        async (expectedHead) => {
-          if (await privateRepositoryExists(directory)) {
-            await git.deleteGoalBranch(expectedHead);
-          } else if (expectedHead !== null) {
-            throw new GitIntegrationError("stale-base");
-          }
-        },
-        channel,
-        binding,
-        attestation,
-      ),
-    ),
-  };
-}
-
-export async function previewGoalBranchExport(
-  store: OrchestratorStore,
-  checkout: string,
-  directory: string,
-  id: string,
-  scan?: CredentialScanner,
-  checkHead?: (to: string) => void,
-  forPublish = false,
-  screenHistory?: (
-    base: string,
-    head: string,
-    screen: () => Promise<void>,
-  ) => Promise<void>,
-) {
-  const goal = store.getGoal(id);
-  if (!goal) throw new OrchestratorStoreError("not-found");
-  const goalId = goal.id;
-  if (store.goalWorkflow(goalId) === "v2")
-    throw new OrchestratorStoreError("workflow-v2");
-  if (goal.status === "cancelled")
-    throw new OrchestratorStoreError("goal-inactive");
-  store.assertGoalScheduling(goalId);
-  const git = localGit(directory, goalBranch(goalId));
-  const { from, to, branch, apply } = await git.previewGoalExport(
-    checkout,
-    store.goalIntegrationHead(goalId) ?? goal.baseCommit,
-  );
-  if (
-    (await git.branchHead()) !== to ||
-    (store.goalIntegrationHead(goalId) ?? store.getGoal(goalId)?.baseCommit) !==
-      to
-  )
-    throw new GitIntegrationError("export-head-mismatch");
-  checkHead?.(to);
-  if (scan && (from !== to || forPublish)) {
-    // Older Goals can have integration events without a pinned base.
-    const base = goal.baseCommit ?? store.goalIntegrationBase(goalId);
-    if (base === null) throw new GitIntegrationError("invalid-object");
-    const screen = async () => {
-      if (base === to) return;
-      const { stdout } = await gitCommandHistory(directory, base, to);
-      let previous = base;
-      for (const commit of stdout.trim().split("\n").map(gitCommit)) {
-        await scan(
-          await git.diff(previous, commit),
-          await git.candidateMessage(commit),
-        );
-        previous = commit;
-      }
-    };
-    if (screenHistory) await screenHistory(base, to, screen);
-    else await screen();
-  }
-  return {
-    from,
-    to,
-    branch,
-    async apply() {
-      if (store.getGoal(goalId)?.status === "cancelled")
-        throw new OrchestratorStoreError("goal-inactive");
-      if (forPublish && from === to) {
-        if (store.goalExported(goalId)?.head === to) return;
-        store.auditGoalExport(goalId, branch, from, to, false);
-      } else {
-        await apply(() =>
-          store.auditGoalExport(goalId, branch, from, to, false),
-        );
-      }
-      try {
-        store.auditGoalExport(goalId, branch, from, to, true);
-      } catch {
-        throw new OrchestratorStoreError("goal-export-record-failed");
-      }
-    },
-  };
 }
 
 export function gitCommandHistory(
@@ -2919,7 +2724,6 @@ export async function runTaskActor<T>(
   ctx: {
     missingEnvironmentRole?: () => "Executor" | "Verification";
     v2?: true;
-    finishRetryDelay?: ((ms: number) => Promise<unknown>) | undefined;
   } = {},
 ) {
   const { id, retries } = task;
@@ -3094,27 +2898,7 @@ export async function runTaskActor<T>(
       ? { invocationId: observed.invocationId }
       : {}),
   };
-  for (let backoff = 250, remaining = 30_000; ; backoff *= 2) {
-    try {
-      store.finishExecution(executionId, status, result);
-      break;
-    } catch (error) {
-      if (!ctx.v2 || !(error instanceof GoalBranchChangeInProgressError))
-        throw error;
-      if (remaining === 0) {
-        failure = error.code;
-        await store.failExecutionAfterGoalBranchChange(executionId, {
-          ...result,
-          code: failure,
-        });
-        completion = undefined;
-        break;
-      }
-      const wait = Math.min(backoff, remaining);
-      await (ctx.finishRetryDelay ?? delay)(wait);
-      remaining -= wait;
-    }
-  }
+  store.finishExecution(executionId, status, result);
   return {
     executionId,
     actorFailure,

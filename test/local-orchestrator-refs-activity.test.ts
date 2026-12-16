@@ -1,4 +1,4 @@
-import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
+import { seedLegacyGoalCancellation } from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -11,7 +11,6 @@ import { promisify } from "node:util";
 import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
 import {
   draftToConcierge,
-  operatorAction,
   readOperatorGoal,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
@@ -26,7 +25,6 @@ import {
 } from "../src/local-orchestrator/operator-read.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
-import { readGoalBranchHead } from "../src/local-orchestrator/tasks.ts";
 import {
   recentSuccessfulExecutionsSql,
   type OrchestratorStore,
@@ -379,17 +377,7 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
   store.markInboxSeen([`task-registration:${proposal.id}`]);
   assert.equal(activity().yourTurn, 1);
   assert.equal(store.getProposalDetails(proposal.id)?.ref, "G1");
-  assert.deepEqual(
-    await operatorAction(store, root, "goal.discard", {
-      id: "g2",
-      confirm: "G2",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    {
-      result: { id: other, ref: "G2", status: "cancelled" },
-    },
-  );
+  seedLegacyGoalCancellation(store, other);
   assert.deepEqual(operatorGoal(store, other)?.turn, {
     owner: "stopped",
     reason: { kind: "cancelled" },
@@ -607,134 +595,7 @@ test("slow execution reads reuse the baseline and leave Goal turns and audit unc
   });
 });
 
-test("operator discard enforces current state and store the operator audit", async () => {
-  using state = orchestratorFixture("refs-actions-");
-  const { store, root } = state;
-  const goalId = goal(store);
-  const taskId = task(store, goalId);
-  const call = (method: "goal.discard", params: object) =>
-    operatorAction(store, root, method, params);
-  assert.deepEqual(
-    await call("goal.discard", {
-      id: goalId,
-      confirm: "g1",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    {
-      error: { code: "confirmation-mismatch" },
-    },
-  );
-  assert.ok(store.claimTask(taskId));
-  assert.deepEqual(
-    await call("goal.discard", {
-      id: goalId,
-      confirm: "G1",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    {
-      error: { code: "goal-busy" },
-    },
-  );
-  store.failTask(taskId, "test-failed");
-  assert.partialDeepStrictEqual(operatorProblems(store)[0], {
-    ref: "G1-1",
-    goalRef: "G1",
-    expectedRetries: 0,
-    goalDiscardable: true,
-  });
-  seedLegacyRetry(store, taskId, 0, "operator-ui");
-  assert.deepEqual(
-    await call("goal.discard", {
-      id: "g1",
-      confirm: "G1",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    {
-      result: { id: goalId, ref: "G1", status: "cancelled" },
-    },
-  );
-  assert.deepEqual(
-    await call("goal.discard", {
-      id: goalId,
-      confirm: "G1",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    {
-      error: { code: "goal-inactive" },
-    },
-  );
-  assert.equal(store.getTask(taskId)?.status, "cancelled");
-  assert.equal(store.getGoal(goal(store))?.ref, "G2");
-  assert.deepEqual(
-    store.listEvents({ subjectId: "G1", limit: 2 }).map(({ kind }) => kind),
-    ["goal.status", "goal.discard-authorized"],
-  );
-});
-
-test("discard rejects a moved Goal branch before authorizing deletion", async () => {
-  using state = orchestratorFixture("refs-stale-discard-");
-  const { root, store } = state;
-  const id = goal(store);
-  const repository = join(root, "repository.git");
-  mkdirSync(repository, { mode: 0o700 });
-  const git = (args: string[], input?: string) => {
-    const result = spawnSync(
-      "/usr/bin/git",
-      [`--git-dir=${repository}`, ...args],
-      {
-        encoding: "utf8",
-        input,
-        env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-      },
-    );
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  git(["init", "--bare", "--template="]);
-  const tree = git(["mktree"], "");
-  const commit = (message: string) =>
-    git(
-      ["hash-object", "-t", "commit", "-w", "--stdin"],
-      `tree ${tree}\nauthor Test <test@localhost> 1700000000 +0000\ncommitter Test <test@localhost> 1700000000 +0000\n\n${message}\n`,
-    );
-  const ref = `refs/heads/${goalBranch(id)}`;
-  const base = commit("First");
-  const next = commit("Second");
-  git(["update-ref", ref, base]);
-  const expectedHead = await readGoalBranchHead(root, id);
-  assert.equal(expectedHead, base);
-  git(["update-ref", ref, next]);
-  const discard = (params: object) =>
-    operatorAction(store, root, "goal.discard", {
-      id: "g1",
-      confirm: "G1",
-      withoutPr: true,
-      ...params,
-    });
-  assert.deepEqual(await discard({}), { error: { code: "invalid-params" } });
-  for (const stale of [null, expectedHead]) {
-    assert.deepEqual(await discard({ expectedHead: stale }), {
-      error: { code: "stale-base" },
-    });
-  }
-  assert.equal(await readGoalBranchHead(root, id), next);
-  assert.equal(store.getGoal(id)?.status, "active");
-  assert.ok(
-    !store
-      .listEvents({ subjectId: id, limit: 10 })
-      .some(({ kind }) => kind === "goal.discard-authorized"),
-  );
-  assert.deepEqual(await discard({ expectedHead: next }), {
-    result: { id, ref: "G1", status: "cancelled" },
-  });
-  assert.equal(await readGoalBranchHead(root, id), null);
-});
-
-test("an unreadable branch preserves Goal detail and blocks discard before audit", async () => {
+test("an unreadable branch preserves Goal detail", async () => {
   using state = orchestratorFixture("refs-unreadable-head-");
   const { root, store } = state;
   const id = goal(store);
@@ -762,15 +623,6 @@ test("an unreadable branch preserves Goal detail and blocks discard before audit
   assert.equal(detail?.title, goalContent.title);
   assert.equal(detail?.head, null);
   assert.equal(detail?.headAvailable, false);
-  assert.deepEqual(
-    await operatorAction(store, root, "goal.discard", {
-      id: "G1",
-      confirm: "G1",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    { error: { code: "goal-head-unavailable" } },
-  );
   assert.equal(store.getGoal(id)?.status, "active");
   assert.ok(
     !store
@@ -790,15 +642,7 @@ test("a cancelled Goal shows the Task with the latest status event", async () =>
     store.failTask(taskId, "fixture-failed");
   }
   assert.equal(operatorActivity({ store, target: root }).yourTurn, 1);
-  assert.deepEqual(
-    await operatorAction(store, root, "goal.discard", {
-      id: goalId,
-      confirm: "G1",
-      expectedHead: null,
-      withoutPr: true,
-    }),
-    { result: { id: goalId, ref: "G1", status: "cancelled" } },
-  );
+  seedLegacyGoalCancellation(store, goalId);
   const expected = { ref: "G1-1", status: "failed" };
   assert.deepEqual(operatorGoal(store, goalId)?.lastTask, expected);
   assert.deepEqual(operatorGoalList(store, "cancelled")[0]?.lastTask, expected);
@@ -922,30 +766,6 @@ test("the activity revision changes when visible inbox history crosses the cutof
   );
 });
 
-test("Goal base updates and discard write to canonical subjects when given refs", async () => {
-  using state = orchestratorFixture("refs-store-writes-");
-  const { store } = state;
-  const id = goal(store);
-  const base = "a".repeat(40);
-  const next = "b".repeat(40);
-  store.recordGoalCommit("g1", base, "base");
-  await store.updateGoalBase("g1", base, next, async () => {});
-  assert.equal(store.getGoal(id)?.baseCommit, next);
-  await store.discardGoal("g1", next, async (head) => assert.equal(head, next));
-  assert.equal(store.getGoal(id)?.status, "cancelled");
-  assert.deepEqual(
-    store
-      .listEvents({ subjectId: id, limit: 4 })
-      .map(({ kind, subjectId }) => [kind, subjectId]),
-    [
-      "goal.status",
-      "goal.discard-authorized",
-      "goal.base-updated",
-      "goal.base-pinned",
-    ].map((kind) => [kind, id]),
-  );
-});
-
 test("draft sends capped bracketed paste through the owned terminal after durable audit", async () => {
   using state = orchestratorFixture("refs-draft-");
   const terminal = createConciergeTerminalHub();
@@ -1002,53 +822,26 @@ test("draft sends capped bracketed paste through the owned terminal after durabl
   assert.deepEqual(call("draft"), { error: { code: "terminal-exited" } });
 });
 
-test("audit write refusal prevents discard and terminal input", async () => {
-  for (const method of ["goal.discard", "concierge.draft"] as const) {
-    using state = orchestratorFixture("refs-audit-");
-    const { store, filename, root } = state;
-    const goalId = goal(store);
-    const taskId = task(store, goalId);
-    store.claimTask(taskId);
-    store.failTask(taskId, "tests");
-    const db = new Database(filename);
-    db.exec(`CREATE TRIGGER reject_operator_audit BEFORE INSERT ON events
-      BEGIN SELECT RAISE(ABORT, 'test audit refusal'); END;`);
-    db.close();
-    if (method === "concierge.draft") {
-      const terminal = createConciergeTerminalHub();
-      const client = () => {};
-      let writes = 0;
-      terminal.start({
-        finished: new Promise(() => {}),
-        terminal: {
-          write: () => {
-            writes++;
-          },
-          resize: () => {},
-        },
-      });
-      terminal.attach(client);
-      assert.deepEqual(
-        draftToConcierge(store, terminal, client, { text: "Draft" }),
-        { error: { code: "write-failed" } },
-      );
-      assert.equal(writes, 0);
-    } else {
-      const params = {
-        id: goalId,
-        confirm: "G1",
-        expectedHead: null,
-        withoutPr: true,
-      };
-      assert.deepEqual(await operatorAction(store, root, method, params), {
-        error: { code: "write-failed" },
-      });
-      assert.equal(store.getGoal(goalId)?.status, "active");
-      assert.equal(store.getTask(taskId)?.status, "failed");
-      assert.equal(store.getTask(taskId)?.retries, 0);
-      assert.equal(store.taskRetryNote(taskId, 1), undefined);
-    }
-  }
+test("audit write refusal prevents Concierge terminal input", () => {
+  using state = orchestratorFixture("refs-audit-");
+  const { store, filename } = state;
+  using db = new Database(filename);
+  db.exec(`CREATE TRIGGER reject_operator_audit BEFORE INSERT ON events
+    BEGIN SELECT RAISE(ABORT, 'test audit refusal'); END;`);
+  const terminal = createConciergeTerminalHub();
+  const client = () => {};
+  terminal.start({
+    finished: new Promise(() => {}),
+    terminal: {
+      write: () => assert.fail("unexpected terminal input"),
+      resize: () => {},
+    },
+  });
+  terminal.attach(client);
+  assert.deepEqual(
+    draftToConcierge(store, terminal, client, { text: "Draft" }),
+    { error: { code: "write-failed" } },
+  );
 });
 
 test("slow-run baselines use the succeeded actor and mode index, recreated on reopen", () => {

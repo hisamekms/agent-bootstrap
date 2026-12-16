@@ -107,7 +107,7 @@ function cliTarget(root: string) {
   return target;
 }
 
-test("discard-goal requires a terminal and a target with a custom database", async () => {
+test("discard-goal checks the terminal and reports an unknown Goal", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const args = ["discard-goal", "goal-id"];
   const unattended = await cli(state, args);
@@ -115,7 +115,7 @@ test("discard-goal requires a terminal and a target with a custom database", asy
   assert.match(unattended.stderr, /requires a terminal/);
   const untargeted = await cli(state, args, { isTTY: true });
   assert.equal(untargeted.code, 1);
-  assert.match(untargeted.stderr, /with --db requires --target/);
+  assert.match(untargeted.stderr, /not-found/);
   assert.equal(untargeted.stdout, "");
   assert.deepEqual(untargeted.questions, []);
 });
@@ -1521,13 +1521,24 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
   assert.ok(store.startSession("Concierge", "new", true));
 });
 
-test("retry-task refuses direct legacy calls without writing", async () => {
+test("retired Workflow v1 commands refuse direct calls before prompting or writing", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const before = state.store.listEvents({ limit: 100 });
-  const result = await cli(state, ["retry-task", "G1-1"], { isTTY: true });
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /workflow-v1-removed/);
-  assert.deepEqual(result.questions, []);
+  for (const args of [
+    ["retry-task", "G1-1"],
+    ["update-goal-base", "G1"],
+    ["export-goal-branch", "G1"],
+    ["publish-goal", "G1"],
+    ["merge-goal", "G1"],
+    ["close-goal-pr", "G1"],
+    ["complete-goal", "G1"],
+  ]) {
+    const result = await cli(state, args);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^workflow-v1-removed\nnext: Use Workplace/);
+    assert.deepEqual(result.questions, []);
+    assert.equal(result.stdout, "");
+  }
   assert.deepEqual(state.store.listEvents({ limit: 100 }), before);
 });
 

@@ -1,5 +1,5 @@
 import {
-  isRetiredTaskCommand,
+  isRetiredWorkflowCommand,
   requireWorkflowV2,
   workflowV1Removed,
   workflowV1RemovedNext,
@@ -12,24 +12,16 @@ import { guestOutputForOperator } from "../guest-output.ts";
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { isBunProfile } from "../sandbox-profiles.ts";
 import { tryLockVmJob } from "./vm-job.ts";
-import {
-  goalHumanReviewReader,
-  humanReviewReason,
-} from "./human-review-paths.ts";
-import {
-  goalPrOpenGuidance,
-  goalPublishConfirmation,
-} from "../publish/protocol.ts";
+import { goalHumanReviewReader } from "./human-review-paths.ts";
+import { goalPrOpenGuidance } from "../publish/protocol.ts";
 import {
   taskMergeAction,
   taskQuestionAction,
   taskReviewAction,
 } from "./operator-api.ts";
-import type { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
   mergeMethods,
-  type MergeMethod,
   PublishError,
   type PublishProvider,
 } from "../publish/port.ts";
@@ -96,10 +88,6 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
-  GitIntegrationError,
-  type GitIntegrationCode,
-} from "../git-integration.ts";
-import {
   analyze,
   escapeTerminalControls,
   type AnalysisCommand,
@@ -121,13 +109,7 @@ import {
   OrchestratorStoreError,
   parseHumanDelegate,
 } from "./store.ts";
-import {
-  localMainCommit,
-  previewGoalBaseUpdate,
-  previewGoalDiscard,
-  previewGoalBranchExport,
-  readGoalBranchHead,
-} from "./tasks.ts";
+import { localMainCommit, readGoalBranchHead } from "./tasks.ts";
 import { displayProposal, proposalDecisionPreview } from "./proposal-answer.ts";
 
 import {
@@ -214,18 +196,7 @@ type Command =
       noteFile?: string;
       merge?: "squash" | "merge" | "rebase";
     }
-  | {
-      kind:
-        | "show-execution"
-        | "update-goal-base"
-        | "discard-goal"
-        | "complete-goal"
-        | "close-goal-pr"
-        | "publish-goal";
-      id: string;
-    }
-  | { kind: "export-goal-branch"; id: string; checkout?: string }
-  | { kind: "merge-goal"; id: string; method?: MergeMethod; noChecks?: true }
+  | { kind: "show-execution" | "discard-goal"; id: string }
   | { kind: "set-auto-merge"; id: string; method: "off" | "squash" | "merge" }
   | {
       kind: "approve" | "reject";
@@ -390,29 +361,9 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
     case "task-answer":
     case "show":
     case "show-execution":
-    case "update-goal-base":
     case "discard-goal":
-    case "complete-goal":
-    case "close-goal-pr":
-    case "publish-goal":
       if (args.length === 1) return { kind, id: identifier(args[0]) };
       break;
-    case "merge-goal": {
-      const [id, ...flags] = args;
-      const command: Extract<Command, { kind: "merge-goal" }> = {
-        kind,
-        id: identifier(id),
-      };
-      for (let i = 0; i < flags.length; i++) {
-        const flag = flags[i];
-        if (flag === "--method" && command.method === undefined)
-          command.method = oneOf(flags[++i], mergeMethods);
-        else if (flag === "--no-checks" && !command.noChecks)
-          command.noChecks = true;
-        else throw new ContractError();
-      }
-      return command;
-    }
     case "set-auto-merge":
       if (args.length === 2)
         return {
@@ -421,20 +372,6 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
           method: oneOf(args[1], ["off", "squash", "merge"] as const),
         };
       break;
-    case "export-goal-branch": {
-      const id = identifier(args[0]);
-      if (args.length === 1) return { kind, id };
-      const checkout = args[2];
-      if (
-        args.length === 3 &&
-        isTargetFlag(args[1]) &&
-        checkout &&
-        !checkout.startsWith("--") &&
-        !checkout.includes("\0")
-      )
-        return { kind, id, checkout };
-      break;
-    }
     case "approve":
     case "reject": {
       const [proposalId, ...flags] = args;
@@ -601,7 +538,6 @@ async function execute(
   configDirectory?: string,
   env = process.env,
   bootstrapRoot = bootstrapCheckout,
-  publisher?: GoalPublisher,
 ): Promise<0 | 1> {
   const writeCheckedJson = async (value: unknown) => {
     await scan?.(JSON.stringify(value));
@@ -667,210 +603,33 @@ async function execute(
         );
       return 0;
     }
-    case "update-goal-base": {
-      if (directory === undefined)
-        return refuse(
-          io,
-          "update-goal-base with --db requires --target <path>.",
-        );
-      const { from, to, apply } = await previewGoalBaseUpdate(
-        store,
-        repoRoot,
-        directory,
-        command.id,
-      );
-      await writeCheckedJson({ goalId: command.id, from, to });
-      const phrase = `update-goal-base ${command.id} ${to.slice(0, 12)}`;
-      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
-        return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await apply();
-      await writeCheckedJson(store.getGoal(command.id));
-      return 0;
-    }
     case "discard-goal": {
       const goal = store.getGoal(command.id);
-      if (goal) store.assertCurrentGoal(goal.id);
-      if (goal && store.goalWorkflow(goal.id) === "v2") {
-        await writeCheckedJson({
-          id: goal.id,
-          ref: goal.ref,
-          tasksToWithdraw: store.v2GoalDiscardTaskCount(goal.id),
-          pullRequests: "Open Task PRs will be closed.",
-        });
-        if ((await io.prompt(`Type "${goal.ref}" to confirm: `)) !== goal.ref)
-          return refuse(io, "Confirmation did not match. Operation cancelled.");
-        await writeCheckedJson(store.discardV2Goal(goal.id, goal.ref, "cli"));
-        return 0;
-      }
-      if (directory === undefined)
-        return refuse(io, "discard-goal with --db requires --target <path>.");
-      if (!goal) throw new OrchestratorStoreError("not-found");
-      const pr = store.goalPublishRecord(goal.id)?.pr;
-      const binding = !store.goalHasPublishActivity(goal.id)
-        ? { withoutPr: true as const }
-        : pr?.state === "closed"
-          ? { expectedClosedPrNumber: pr.number }
-          : undefined;
-      const { branch, head, apply } = await previewGoalDiscard(
-        store,
-        directory,
-        goal.id,
-        "cli",
-        binding,
-        publisher,
-      );
+      if (!goal) return refuse(io, "not-found");
+      store.assertCurrentGoal(goal.id);
       await writeCheckedJson({
-        goalId: command.id,
-        branch,
-        head,
-        ...binding,
-        ...(binding?.expectedClosedPrNumber !== undefined && {
-          prCheck:
-            "The PR state is read again from the publish provider before the discard.",
-        }),
+        id: goal.id,
+        ref: goal.ref,
+        tasksToWithdraw: store.v2GoalDiscardTaskCount(goal.id),
+        pullRequests: "Open Task PRs will be closed.",
       });
-      const phrase = `discard-goal ${command.id} ${head?.slice(0, 12) ?? "none"}`;
-      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
+      if ((await io.prompt(`Type "${goal.ref}" to confirm: `)) !== goal.ref)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await apply();
-      await writeCheckedJson(store.getGoal(command.id));
-      return 0;
-    }
-    case "merge-goal":
-    case "close-goal-pr": {
-      if (!publisher) return refuse(io, "publish-disabled");
-      if (store.hostCheckJob()) return refuse(io, "host-check-blocked");
-      const goal = store.getGoal(command.id);
-      if (!goal) return refuse(io, "not-found");
-      const operation =
-        command.kind === "merge-goal"
-          ? (command.method ?? store.goalPublishConfig.mergeMethod)
-          : "close";
-      if (operation !== "close") {
-        const head = store.goalIntegrationHead(goal.id);
-        if (
-          head &&
-          (!directory ||
-            (await readGoalBranchHead(directory, goal.id)) !== head)
-        )
-          return refuse(io, "export-head-mismatch");
-        if (store.goalReviewPathsIfAvailable(goal.id) === null)
-          await publisher.verifyRecordedReviewBase(goal.id);
-        const humanReviewPaths = store.goalPrHumanReviewPaths(goal.id);
-        if (humanReviewPaths.length) {
-          await writeCheckedJson({
-            reason: humanReviewReason,
-            humanReviewPaths,
-          });
-          return refuse(
-            io,
-            "human-review-required: Merge this PR in Workplace.",
-          );
-        }
-      }
-      const actions = store.goalPrActions(goal.id);
-      const confirm =
-        operation === "close" ? actions.close : actions.merge?.[operation];
-      if (!confirm) return refuse(io, "invalid-transition");
-      if (command.kind === "merge-goal") {
-        const pr = store.goalPublishRecord(goal.id)?.pr;
-        await writeCheckedJson({
-          ref: goal.ref,
-          prNumber: pr?.number,
-          checks: pr?.checks ?? "unknown",
-        });
-      }
-      if ((await io.prompt(`Type "${confirm}" to confirm: `)) !== confirm)
-        return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await writeCheckedJson(
-        await publisher.actOnPullRequest(
-          goal.id,
-          operation,
-          confirm,
-          "cli",
-          command.kind === "merge-goal" && command.noChecks === true,
-        ),
-      );
-      return 0;
-    }
-    case "complete-goal": {
-      const goal = store.getGoal(command.id);
-      if (!goal) return refuse(io, "not-found");
-      const preview = store.goalMergeCompletion(goal.id);
-      if (!preview) return refuse(io, "invalid-transition");
-      const { confirm, prNumber, mergedHead, goalHead } = preview;
-      await writeCheckedJson({ ref: goal.ref, prNumber, mergedHead, goalHead });
-      if ((await io.prompt(`Type "${confirm}" to confirm: `)) !== confirm)
-        return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await writeCheckedJson(
-        store.completeGoalAfterMerge(goal.id, confirm, "cli"),
-      );
-      return 0;
-    }
-    case "publish-goal": {
-      if (!directory || !publisher || !store.goalPublishEnabled)
-        return refuse(io, "publish-disabled");
-      const goal = store.getGoal(command.id);
-      if (!goal) return refuse(io, "not-found");
-      const head = await readGoalBranchHead(directory, goal.id);
-      if (!head) return refuse(io, "goal-head-unavailable");
-      const phrase = goalPublishConfirmation(goal.ref, head);
-      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
-        return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await writeCheckedJson(await publisher.publish(goal.id, head));
+      await writeCheckedJson(store.discardV2Goal(goal.id, goal.ref, "cli"));
       return 0;
     }
     case "set-auto-merge": {
       const goal = store.getGoal(command.id);
       if (!goal) return refuse(io, "not-found");
       store.assertCurrentGoal(goal.id);
-      const v2 = store.goalWorkflow(goal.id) === "v2";
-      if (!v2 && command.method !== "off") {
-        if (!directory)
-          return refuse(
-            io,
-            "With a custom --db, pass --target for the launcher target before the command.",
-          );
-        const head = store.goalIntegrationHead(goal.id);
-        if (
-          head &&
-          (!directory ||
-            (await readGoalBranchHead(directory, goal.id)) !== head)
-        )
-          return refuse(io, "export-head-mismatch");
-      }
       const confirm = store.goalAutoMergeConfirmations(goal.id)[command.method];
-      const revision = v2 ? ` ${store.goalAutoMerge(goal.id).revision}` : "";
-      const phrase = `set-auto-merge ${goal.ref}${revision} ${command.method}`;
+      const revision = store.goalAutoMerge(goal.id).revision;
+      const phrase = `set-auto-merge ${goal.ref} ${revision} ${command.method}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
       const { method: autoMerge, source: autoMergeSource } =
-        store.setGoalAutoMerge(goal.id, command.method, confirm, "cli");
+        store.setV2GoalAutoMerge(goal.id, command.method, confirm, "cli");
       await writeCheckedJson({ autoMerge, autoMergeSource });
-      return 0;
-    }
-    case "export-goal-branch": {
-      const checkout = resolve(command.checkout ?? repoRoot);
-      const { from, to, branch, apply } = await previewGoalBranchExport(
-        store,
-        checkout,
-        directory!,
-        command.id,
-        scan,
-      );
-      if (from === to) throw new GitIntegrationError("already-exported");
-      await writeCheckedJson({
-        goalId: command.id,
-        checkout,
-        branch,
-        from,
-        to,
-      });
-      const phrase = `export-goal-branch ${command.id} ${to.slice(0, 12)}`;
-      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
-        return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await apply();
-      io.stdout.write(`Exported ${branch} into the operator checkout.\n`);
       return 0;
     }
     case "goal-clear-boundary-hold": {
@@ -1495,7 +1254,7 @@ export async function runCli(
         targetPath = value;
       else throw new ContractError();
     }
-    if (isRetiredTaskCommand(argv[i], argv[i + 1]))
+    if (isRetiredWorkflowCommand(argv[i], argv[i + 1]))
       return refuse(io, workflowV1Removed + "\nnext: " + workflowV1RemovedNext);
     command = parseCommand(argv.slice(i));
     const analysis = command.kind === "analyze" || command.kind === "denials";
@@ -1523,13 +1282,7 @@ export async function runCli(
       "task-resume",
       "task-answer",
       "goal-clear-boundary-hold",
-      "update-goal-base",
       "discard-goal",
-      "export-goal-branch",
-      "publish-goal",
-      "complete-goal",
-      "merge-goal",
-      "close-goal-pr",
       "set-auto-merge",
       "verification-set",
       "verification-clear",
@@ -1650,17 +1403,6 @@ export async function runCli(
       (command.kind === "policy-scope-growth" && command.value === "show");
     if (!readOrConfigure)
       requireWorkflowV2(config.workflow, target?.project.name);
-    if (
-      [
-        "update-goal-base",
-        "merge-goal",
-        "close-goal-pr",
-        "complete-goal",
-        "publish-goal",
-        "export-goal-branch",
-      ].includes(command.kind)
-    )
-      return refuse(io, workflowV1Removed);
     if (db === undefined)
       await prepareTargetDirectory(bootstrapRoot, directory, env);
 
@@ -1784,69 +1526,28 @@ export async function runCli(
       error instanceof OrchestratorStoreError &&
       error.code === "goal-pr-open"
     )
-      return refuse(
-        io,
-        command.kind === "discard-goal"
-          ? `goal-pr-open: If the PR is open, close it with close-goal-pr ${command.id}, in Workplace, or on GitHub, then retry. For a merged PR, the Goal completes when Workplace records the merge, or you can run complete-goal ${command.id}. If PR creation is pending, wait for Workplace to reconcile it.`
-          : `goal-pr-open: ${goalPrOpenGuidance}`,
-      );
+      return refuse(io, `goal-pr-open: ${goalPrOpenGuidance}`);
     if (
-      [
-        "set-auto-merge",
-        "complete-goal",
-        "merge-goal",
-        "close-goal-pr",
-      ].includes(command.kind) &&
-      error instanceof OrchestratorStoreError
+      command.kind === "set-auto-merge" &&
+      error instanceof OrchestratorStoreError &&
+      error.code !== workflowV1Removed
     )
       return refuse(io, error.code);
     if (
       error instanceof OrchestratorStoreError &&
-      (error.code === workflowV1Removed ||
-        (error.code === "not-found" &&
-          (command.kind === "policy-goal" ||
-            command.kind === "policy-scope-growth")))
+      error.code === workflowV1Removed
+    )
+      return refuse(io, workflowV1Removed + "\nnext: " + workflowV1RemovedNext);
+    if (
+      error instanceof OrchestratorStoreError &&
+      error.code === "not-found" &&
+      (command.kind === "policy-goal" || command.kind === "policy-scope-growth")
     )
       return refuse(io, error.code);
     if (error instanceof ConfigError)
       return refuse(io, `${error.message}\nnext: ${error.next}`);
     if (command.kind === "analyze" || command.kind === "denials")
       return refuse(io, "Local orchestrator analysis export failed.");
-    if (
-      command.kind === "export-goal-branch" &&
-      error instanceof GitIntegrationError
-    ) {
-      const reasons: Partial<Record<GitIntegrationCode, string>> = {
-        "branch-checked-out":
-          "The branch is checked out in a worktree. Switch that worktree to another branch first.",
-        "non-fast-forward":
-          "The branch has commits that are not in the Goal, so it cannot be moved.",
-        "already-exported": "The branch already points to the Goal head.",
-      };
-      const reason = reasons[error.code];
-      const message = `Goal branch export refused (${error.code}).`;
-      return refuse(io, reason ? `${message} ${reason}` : message);
-    }
-    if (
-      command.kind === "export-goal-branch" &&
-      error instanceof OrchestratorStoreError
-    ) {
-      if (
-        error.code === "export-head-mismatch" ||
-        error.code === "goal-inactive"
-      )
-        return refuse(io, `Goal branch export refused (${error.code}).`);
-      if (error.code === "goal-export-record-failed")
-        return refuse(
-          io,
-          "The local branch was updated, but recording goal.exported failed. Inspect the local branch and audit before retrying.",
-        );
-      if (error.code === "integration-uncertain")
-        return refuse(
-          io,
-          "Goal branch export paused during integration. Use reconcile if the launcher stopped.",
-        );
-    }
     if (
       command.kind === "reconcile" &&
       error instanceof OrchestratorStoreError &&
@@ -1856,84 +1557,11 @@ export async function runCli(
         io,
         "Integration is still uncertain. Inspect the private Goal branch and integration journal. With a custom --db, pass --target for the launcher target.",
       );
-    if (command.kind === "update-goal-base") {
-      if (
-        error instanceof OrchestratorStoreError &&
-        error.code === "goal-base-tasks-pending"
-      )
-        return refuse(
-          io,
-          "Goal base update refused (goal-base-tasks-pending). Cancel the Goal's pending Tasks before retrying.",
-        );
-      if (
-        error instanceof OrchestratorStoreError &&
-        error.code === "goal-base-ineligible"
-      )
-        return refuse(io, "Goal base update refused (ineligible).");
-      if (
-        error instanceof OrchestratorStoreError &&
-        error.code === "goal-inactive"
-      )
-        return refuse(io, "Goal base update refused (goal-inactive).");
-      if (
-        (error instanceof OrchestratorStoreError &&
-          error.code === "goal-base-stale") ||
-        (error instanceof GitIntegrationError && error.code === "stale-base")
-      )
-        return refuse(io, "Goal base update refused (stale-base).");
-      if (
-        error instanceof GitIntegrationError &&
-        error.code === "unsafe-repository"
-      )
-        return refuse(io, "Goal base update refused (unsafe-repository).");
-      if (
-        error instanceof OrchestratorStoreError &&
-        error.code === "goal-base-record-failed"
-      )
-        return refuse(
-          io,
-          "Goal branch update completed, but recording the base and audit event failed. Inspect the branch and store before retrying.",
-        );
-      if (
-        error instanceof GitIntegrationError &&
-        error.code === "ambiguous-update"
-      )
-        return refuse(
-          io,
-          "Goal branch update outcome is unknown. Inspect the branch and store before retrying.",
-        );
-    }
-    if (command.kind === "discard-goal") {
-      if (
-        error instanceof OrchestratorStoreError &&
-        error.code === "goal-pr-state-unavailable"
-      )
-        return refuse(
-          io,
-          "goal-pr-state-unavailable: Could not read the PR state from GitHub. Check gh auth and network, then retry.",
-        );
-      if (
-        error instanceof OrchestratorStoreError &&
-        error.code === "goal-discard-record-failed"
-      )
-        return refuse(
-          io,
-          "The Git step completed, but recording the Goal cancellation failed. Inspect the branch and store before retrying.",
-        );
-      if (
-        error instanceof GitIntegrationError &&
-        error.code === "ambiguous-update"
-      )
-        return refuse(
-          io,
-          "Goal branch deletion outcome is unknown. Inspect the branch and store before retrying.",
-        );
-      if (
-        error instanceof OrchestratorStoreError ||
-        error instanceof GitIntegrationError
-      )
-        return refuse(io, `Goal discard refused (${error.code}).`);
-    }
+    if (
+      command.kind === "discard-goal" &&
+      error instanceof OrchestratorStoreError
+    )
+      return refuse(io, `Goal discard refused (${error.code}).`);
     if (
       error instanceof OrchestratorStoreError &&
       error.code === "stale-digest"
