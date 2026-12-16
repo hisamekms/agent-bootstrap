@@ -1,5 +1,6 @@
 import {
   legacyOperatorMethods,
+  retiredWorkflowReply,
   workflowV1Removed,
 } from "./workflow-runtime.ts";
 import { screenGoalNoteWrite } from "./goal-planning-store.ts";
@@ -14,10 +15,6 @@ import {
   type DecisionStreak,
 } from "./decision-history.ts";
 import { decisionAskCardSchema } from "./decision-ask-card.ts";
-import {
-  localConfigFingerprint,
-  type LocalConfigFingerprint,
-} from "./concierge-actions.ts";
 import type {
   ConciergeLifecycleStatus,
   RestartError,
@@ -49,7 +46,6 @@ import {
 import {
   GOAL_POLICIES,
   RULE_GATES,
-  TASK_POLICIES,
   validateDelegationRules,
 } from "./delegation.ts";
 import {
@@ -63,11 +59,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { GitIntegrationError } from "../git-integration.ts";
 import { privatePath } from "../config/layers.ts";
 import { isTerminalSize } from "../sandbox-runtime.ts";
-import { supersedePathNeedsCaution } from "./human-review-paths.ts";
-import {
-  findSupersedeContradictions,
-  type SupersedeContradiction,
-} from "./supersede-contradictions.ts";
+
 import { escapeTerminalControls } from "./analysis.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readTargetInstructionLayers } from "./concierge.ts";
@@ -89,8 +81,6 @@ import {
   type HostCheckCarryOverDiff,
 } from "./host-checks.ts";
 import {
-  allowsPath,
-  array,
   ContractError,
   fields,
   GATES,
@@ -125,11 +115,7 @@ import {
   readWorkerNote,
   type ReviewFindings,
 } from "./operator-read.ts";
-import {
-  assertNoSlashlessDirectories,
-  gitScopeTreeReader,
-  ScopePathError,
-} from "./scope-directories.ts";
+import { ScopePathError } from "./scope-directories.ts";
 import {
   proposalFileContent,
   proposalFileDiff,
@@ -143,10 +129,7 @@ import {
 } from "./proposal-answer.ts";
 import {
   GoalBaseIneligibleError,
-  MAX_TASK_RETRIES,
-  MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
-  taskSupersedeSource,
   validateRetryNote,
   type GoalBaseIneligibleReason,
   type GoalDiscardBinding,
@@ -279,23 +262,6 @@ type ErrorCode =
   | "workplace-unavailable"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
-export type TaskSupersedePreview = ReturnType<
-  OrchestratorStore["previewSupersedeTask"]
-> & {
-  original: Pick<
-    ReturnType<OrchestratorStore["previewSupersedeTask"]>["content"],
-    "description" | "acceptance" | "paths"
-  >;
-  goalPaths: readonly string[];
-  contradictions: readonly SupersedeContradiction[];
-  inheritedHumanReviewPaths?: readonly string[];
-  addedFiles: readonly {
-    path: string;
-    humanReview: boolean;
-    caution: boolean;
-  }[];
-};
-
 type Reply =
   { result: unknown } | { error: { code: ErrorCode; message?: string } };
 
@@ -449,7 +415,6 @@ export async function screenOperatorReadReply(
     method === "goal.get" ||
     method === "task.get" ||
     method === "workplace.now" ||
-    method === "task.withdrawPreview" ||
     (method === "problem.list" &&
       (hasPlannerAsk || replyHasModelNoteText(result)))
       ? (scan ?? builtInCredentialScanner)
@@ -495,18 +460,6 @@ export async function screenOperatorReadReply(
       }
       throw error;
     }
-    if (method === "task.get") {
-      const task = result as Awaited<ReturnType<typeof readOperatorTask>>;
-      if (task?.supersedeDraft) {
-        delete task.supersedeDraft;
-        try {
-          await check?.(JSON.stringify(task));
-          return;
-        } catch {
-          // The remaining fields may still contain a Worker or Reviewer note.
-        }
-      }
-    }
     const recheck = method === "problem.list" && !hasPlannerAsk ? scan : check;
     if (!withholdReplyModelNotes(method, result)) throw error;
     await recheck?.(JSON.stringify(result));
@@ -534,14 +487,11 @@ const maxPendingBytes = 1024 * 1024;
 const maxTerminalInputBytes = 16 * 1024;
 const maxDraftCharacters = 2000;
 const shutdownBlockedMethods = new Set([
-  "task.retry",
   "task.review",
   "task.merge",
   "task.answerQuestion",
   "decision.askBack",
   "task.answerHostCheck",
-  "task.withdraw",
-  "task.supersede",
   "hostCheck.clearInterrupted",
   "goal.discard",
   "goal.export",
@@ -552,7 +502,6 @@ const shutdownBlockedMethods = new Set([
   "goal.closePr",
   "goal.closePrAndDiscard",
   "goal.updateBase",
-  "goal.retryDecomposition",
   "goal.releaseDependency",
   "proposal.answer",
   "proposal.answerMany",
@@ -569,13 +518,11 @@ const shutdownBlockedMethods = new Set([
   "decision.markReviewCorrectionsSeen",
   "decision.removeRule",
   "goal.clearBoundaryHold",
-  "task.setIntegrationPolicy",
   "policy.setDefault",
   "policy.setRules",
   "policy.setScopeGrowth",
   "settings.setProjectInstructions",
   "settings.setOutputLanguage",
-  "concierge.stopActions",
   "memory.put",
   "memory.delete",
   "memory.markSeen",
@@ -819,15 +766,9 @@ export async function operatorAction(
   store: OrchestratorStore,
   stateDirectory: string,
   method:
-    | "task.retry"
-    | "task.withdrawPreview"
-    | "task.withdraw"
-    | "task.supersedePreview"
-    | "task.supersede"
     | "goal.discard"
     | "goal.export"
     | "goal.updateBase"
-    | "goal.retryDecomposition"
     | "goal.releaseDependency",
   params: unknown,
   destination?: GoalExportTarget & Pick<OperatorApiOptions, "taskPublisher">,
@@ -835,188 +776,10 @@ export async function operatorAction(
   if (store.v2Runtime && legacyOperatorMethods.has(method))
     return failure(workflowV1Removed);
   try {
-    if (method === "goal.retryDecomposition") {
-      const { id } = fields(params, ["id"]);
-      return { result: store.retryGoalDecomposition(identifier(id)) };
-    }
     if (method === "goal.releaseDependency") {
       const { id, dependencyId } = fields(params, ["id", "dependencyId"]);
       store.releaseGoalDependency(identifier(id), identifier(dependencyId));
       return { result: { ok: true } };
-    }
-    if (method === "task.withdrawPreview") {
-      const { id } = fields(params, ["id"]);
-      const preview = store.previewWithdrawTask(identifier(id));
-      try {
-        await checkWorkplaceText(
-          destination?.scan,
-          ...strictSources(preview.dependents),
-        );
-      } catch {
-        return failure("read-failed");
-      }
-      return { result: preview };
-    }
-    if (method === "task.withdraw") {
-      const { id, confirm, revision } = fields(params, [
-        "id",
-        "confirm",
-        "revision",
-      ]);
-      if (typeof confirm !== "string" || typeof revision !== "string")
-        throw new ContractError();
-      return {
-        result: store.withdrawTask(
-          identifier(id),
-          { confirm, revision },
-          "operator-ui",
-        ),
-      };
-    }
-    if (method === "task.supersedePreview" || method === "task.supersede") {
-      const {
-        id,
-        confirm,
-        revision,
-        addedPaths,
-        description,
-        acceptance,
-        source,
-      } = fields(params, [
-        "id",
-        "addedPaths",
-        "description",
-        "acceptance",
-        ...(method === "task.supersede"
-          ? ["confirm", "revision", "source"]
-          : []),
-      ]);
-      const taskId = identifier(id);
-      const supersedeSource = taskSupersedeSource(source);
-      const text = (value: unknown) => {
-        if (typeof value !== "string") throw new ContractError();
-        return value;
-      };
-      const input = {
-        addedPaths: array(addedPaths, 0, 64, text),
-        ...(description !== undefined && { description: text(description) }),
-        ...(acceptance !== undefined && {
-          acceptance: array(acceptance, 0, 32, text),
-        }),
-      };
-      if (
-        method === "task.supersede" &&
-        (typeof confirm !== "string" || typeof revision !== "string")
-      )
-        throw new ContractError();
-      const task = store.getTask(taskId);
-      if (!task) return failure("not-found");
-      if (store.goalWorkflow(task.goalId) === "v2")
-        return failure("workflow-v2");
-      const goal = store.getGoal(task.goalId)!;
-      const grantPaths = [
-        ...input.addedPaths,
-        ...task.content.paths.filter(
-          (path) => !allowsPath(goal.content.scope.paths, path),
-        ),
-      ];
-      if (grantPaths.length) {
-        await assertNoSlashlessDirectories(
-          grantPaths,
-          store.goalIntegrationHead(goal.id) ??
-            goal.baseCommit ??
-            goal.planningCommit,
-          gitScopeTreeReader(join(stateDirectory, "repository.git")),
-        );
-      }
-      if (method === "task.supersede") {
-        return {
-          result: await store.supersedeTask(
-            task.id,
-            {
-              ...input,
-              confirm: text(confirm),
-              revision: text(revision),
-              source: supersedeSource,
-            },
-            "operator-ui",
-            destination?.scan,
-          ),
-        };
-      }
-      const preview = store.previewSupersedeTask(task.id, input);
-      const original = {
-        description: task.content.description,
-        acceptance: task.content.acceptance,
-        paths: task.content.paths,
-      };
-      const goalPaths = goal.content.scope.paths;
-      const { addedPaths: addedScopePaths, outsideGoalScope } =
-        preview.scopeDelta;
-      const added = new Set(addedScopePaths);
-      const humanReview = new Set(
-        store.matchHumanReviewPaths([
-          ...new Set([...addedScopePaths, ...outsideGoalScope]),
-        ]),
-      );
-      const inheritedHumanReviewPaths = outsideGoalScope.filter(
-        (path) => !added.has(path) && humanReview.has(path),
-      );
-      const result: TaskSupersedePreview = {
-        ...preview,
-        original,
-        goalPaths,
-        contradictions: findSupersedeContradictions(
-          preview.content,
-          preview.scopeDelta.addedPaths,
-        ),
-        ...(inheritedHumanReviewPaths.length && { inheritedHumanReviewPaths }),
-        addedFiles: addedScopePaths.map((path) => ({
-          path,
-          humanReview: humanReview.has(path),
-          caution: supersedePathNeedsCaution(path),
-        })),
-      };
-      try {
-        await checkWorkplaceText(destination?.scan, ...strictSources(result));
-      } catch {
-        return failure("scope-grant-credential");
-      }
-      return { result };
-    }
-    if (method === "task.retry") {
-      const input = fields(params, [
-        "id",
-        "expectedRetries",
-        "note",
-        "beyondLimit",
-        "confirm",
-      ]);
-      let override: { confirm: string } | undefined;
-      if (Object.hasOwn(input, "beyondLimit")) {
-        if (input.beyondLimit !== true || typeof input.confirm !== "string")
-          throw new ContractError();
-        override = { confirm: input.confirm };
-      } else if (Object.hasOwn(input, "confirm")) {
-        throw new ContractError();
-      }
-      const id = identifier(input.id);
-      const expectedRetries = integer(
-        input.expectedRetries,
-        0,
-        MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES,
-      );
-      const note = validateRetryNote(input.note);
-      return {
-        result: await store.retryTask(
-          id,
-          expectedRetries,
-          "operator-ui",
-          note,
-          destination?.scan,
-          override,
-        ),
-      };
     }
     if (method === "goal.updateBase") {
       const input = fields(params, ["id", "confirm", "from", "to"]);
@@ -1152,11 +915,7 @@ export async function operatorAction(
     }
     if (error instanceof ClaudeRunError && error.code === "credential-leak")
       return failure("credential-leak");
-    return failure(
-      method === "task.withdrawPreview" || method === "task.supersedePreview"
-        ? "read-failed"
-        : "write-failed",
-    );
+    return failure("write-failed");
   }
 }
 
@@ -1822,8 +1581,6 @@ async function checkProjectInstructionFit(
   return readable;
 }
 
-const withheldConciergeReason = "（認証情報らしい文字列を含むため伏せました）";
-
 async function screenDecisionRows<T extends DecisionStreak>(
   rows: T[],
   scan?: CredentialScanner,
@@ -1860,8 +1617,7 @@ export async function dispatchPolicy(
   >,
 ): Promise<Reply | undefined> {
   const origin = "operator-ui";
-  if (store.v2Runtime && legacyOperatorMethods.has(method))
-    return failure(workflowV1Removed);
+  if (legacyOperatorMethods.has(method)) return retiredWorkflowReply();
   try {
     switch (method) {
       case "memory.search":
@@ -1883,56 +1639,22 @@ export async function dispatchPolicy(
       case "settings.getOutputLanguage":
         fields(params, []);
         return { result: store.outputLanguageSettings() };
-      case "concierge.actions": {
+      case "activity.workflow": {
         fields(params, []);
-        if (store.configuredWorkflow === "v2") {
-          const workflowEvents = store.workflowRead((db) =>
-            db
-              .query<{ kind: string; at: string; ref: string | null }>(
-                `SELECT e.kind, e.at, coalesce(t.ref, g.ref) AS ref FROM events e
+        const events = store.workflowRead((db) =>
+          db
+            .query<{ kind: string; at: string; ref: string | null }>(
+              `SELECT e.kind, e.at, coalesce(t.ref, g.ref) AS ref FROM events e
                LEFT JOIN tasks t ON e.subject_kind = 'task' AND e.subject_id = t.id
                LEFT JOIN goals g ON e.subject_kind = 'goal' AND e.subject_id = g.id
                WHERE e.kind IN ('task.stage-changed', 'task.question-asked',
                  'task.question-planner-started', 'task.question-escalated',
                  'task.question-answered', 'goal.planner-authorized', 'goal.v2-completed')
                ORDER BY e.rowid DESC LIMIT 20`,
-              )
-              .all(),
-          );
-          return {
-            result: {
-              state: store.conciergeActionsState(),
-              actions: [],
-              workflowEvents,
-            },
-          };
-        }
-        const actions = await Promise.all(
-          store.conciergeActionRecords().map(async (record) => {
-            try {
-              await checkWorkplaceText(scan, record.reason, record.title);
-              return record;
-            } catch {
-              // The host screened the reason when it was written. A newer
-              // pattern can still match, so withhold the model text.
-              return { ...record, reason: withheldConciergeReason, title: "" };
-            }
-          }),
+            )
+            .all(),
         );
-        return { result: { state: store.conciergeActionsState(), actions } };
-      }
-      case "concierge.stopActions": {
-        fields(params, []);
-        let file: LocalConfigFingerprint | undefined;
-        try {
-          file =
-            target?.localConfigFile === undefined
-              ? undefined
-              : localConfigFingerprint(target.localConfigFile);
-        } catch {
-          // Stop anyway. Without a fingerprint only a value change lifts it.
-        }
-        return { result: store.stopConciergeActions(origin, file) };
+        return { result: events };
       }
       case "settings.setOutputLanguage": {
         const { language } = fields(params, ["language"]);
@@ -2257,20 +1979,6 @@ export async function dispatchPolicy(
         );
         break;
       }
-      case "task.setIntegrationPolicy": {
-        const { taskId, value, expected } = fields(params, [
-          "taskId",
-          "value",
-          "expected",
-        ]);
-        store.setTaskIntegrationPolicy(
-          identifier(taskId),
-          oneOf(value, TASK_POLICIES),
-          origin,
-          expected === undefined ? undefined : oneOf(expected, TASK_POLICIES),
-        );
-        break;
-      }
       default:
         return undefined;
     }
@@ -2300,7 +2008,7 @@ export async function dispatchPolicy(
         method === "decision.history" ||
         method === "decision.humanHistory" ||
         method === "decision.adoptedRules" ||
-        method === "concierge.actions" ||
+        method === "activity.workflow" ||
         method === "settings.getProjectInstructions" ||
         method === "settings.getOutputLanguage" ||
         method === "memory.get" ||
@@ -2486,8 +2194,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   }
 
   async function dispatch(method: string, params: unknown): Promise<Reply> {
-    if (store.v2Runtime && legacyOperatorMethods.has(method))
-      return failure(workflowV1Removed);
+    if (legacyOperatorMethods.has(method)) return retiredWorkflowReply();
     try {
       switch (method) {
         case "hostCheck.clearInterrupted": {
@@ -2503,13 +2210,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             result: store.clearInterruptedHostCheck(proposalId, "operator-ui"),
           };
         }
-        case "goal.retryDecomposition":
         case "goal.releaseDependency":
-        case "task.retry":
-        case "task.withdrawPreview":
-        case "task.withdraw":
-        case "task.supersedePreview":
-        case "task.supersede":
         case "goal.discard":
         case "goal.export":
         case "goal.updateBase":
@@ -2849,15 +2550,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "proposal.answer" &&
                   message.method !== "proposal.answerMany" &&
                   message.method !== "decision.askBack" &&
-                  message.method !== "task.retry" &&
-                  message.method !== "task.withdraw" &&
-                  message.method !== "task.supersede" &&
                   message.method !== "hostCheck.clearInterrupted" &&
                   message.method !== "goal.discard" &&
                   message.method !== "goal.completeAfterMerge" &&
                   message.method !== "goal.export" &&
                   message.method !== "goal.updateBase" &&
-                  message.method !== "goal.retryDecomposition" &&
                   message.method !== "goal.releaseDependency" &&
                   message.method !== "workplace.stop" &&
                   message.method !== "concierge.restart" &&

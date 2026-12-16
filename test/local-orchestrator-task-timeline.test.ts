@@ -1,3 +1,8 @@
+import {
+  appendLegacyFixtureEvent,
+  seedLegacyRetry,
+  seedLegacyConciergeGrant,
+} from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -76,13 +81,34 @@ function setup(prefix: string) {
   return { state, store, register, run };
 }
 
+function seedLegacyFailureWait(
+  store: ReturnType<typeof setup>["store"],
+  sessionId: string,
+  taskId: string,
+) {
+  store.workflowWrite((db, audit) => {
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "concierge.signal-blocked",
+      "session",
+      sessionId,
+      {
+        reason: "task-failure",
+        blockReason: "operator-active",
+        taskIds: [taskId],
+      },
+    );
+  });
+}
+
 test("the Task record groups events by attempt with origins, Concierge reasons and guest output", async () => {
   const { state, store, register, run } = setup("lo-timeline-");
   using _state = state;
   const directory = join(state.root, "runtime");
   mkdirSync(directory, { mode: 0o700 });
   const sessionId = store.startSession("Concierge", "test-runtime").id;
-  store.recordConciergeActionsSetting(["recovery"]);
+  seedLegacyConciergeGrant(store);
   const taskId = register();
 
   // Attempt 1: the Executor stops without changes.
@@ -90,40 +116,31 @@ test("the Task record groups events by attempt with origins, Concierge reasons a
   const first = run(taskId, "failed");
   first.finish();
   store.failTask(taskId, "no-changes");
-  store.recordConciergeSignalBlocked(
-    sessionId,
-    "operator-active",
-    undefined,
-    "task-failure",
-  );
-  store.recordConciergeSignalBlocked(
-    sessionId,
-    "operator-active",
-    undefined,
-    "task-failure",
-  );
-  const signalId = "a".repeat(32);
-  store.recordConciergeTaskFailureSignal(
-    sessionId,
-    signalId,
-    "pending",
-    undefined,
-    "monitor",
-  );
-  store.recordConciergeTaskFailureSignal(sessionId, signalId, "submitted");
-  assert.ok(store.takeConciergeTaskFailureNotice(sessionId, signalId));
-
-  // Attempt 2: the Concierge retries with its reason; the environment fails.
-  const channel = store.authorizeConciergeAction({
-    sessionId,
-    callId: randomUUID(),
-    action: "task.retry",
-    taskId,
-    binding: { expectedRetries: 0 },
-    reason: "The scope was fixed upstream.‮ Retry.",
-    basis: "own-judgement",
+  seedLegacyFailureWait(store, sessionId, taskId);
+  seedLegacyFailureWait(store, sessionId, taskId);
+  store.workflowWrite((db, audit) => {
+    const signalId = "a".repeat(32);
+    for (const outcome of ["pending", "submitted", "delivered"]) {
+      appendLegacyFixtureEvent(
+        db,
+        audit.at,
+        "concierge.task-failure-signal",
+        "session",
+        sessionId,
+        {
+          signalId,
+          outcome,
+          delivery: "monitor",
+          taskIds: [taskId],
+          tasks: 1,
+        },
+      );
+    }
   });
-  store.retryTask(taskId, 0, channel);
+  seedLegacyRetry(store, taskId, 0, {
+    sessionId,
+    reason: "The scope was fixed upstream.\u202e Retry.",
+  });
   assert.ok(store.claimTask(taskId));
   const log = createGuestOutputLog({ stateDirectory: directory, mode: "full" });
   log.add("archive", {
@@ -156,7 +173,7 @@ test("the Task record groups events by attempt with origins, Concierge reasons a
   store.failTask(taskId, "env-build-failed", undefined, "Executor", second.id);
 
   // Attempt 3: the operator retries with an instruction and the run succeeds.
-  await store.retryTask(taskId, 1, "operator-ui", "Use the new lockfile.");
+  seedLegacyRetry(store, taskId, 1, "operator-ui", "Use the new lockfile.");
   assert.ok(store.claimTask(taskId));
   const third = run(taskId, "succeeded");
   third.finish();
@@ -235,18 +252,12 @@ test("a long Task record keeps retry boundaries and real attempt numbers", async
   const { state, store, register } = setup("lo-timeline-truncated-");
   using _state = state;
   const session = store.startSession("Concierge", "test-runtime").id;
-  store.recordConciergeActionsSetting(["recovery"]);
+  seedLegacyConciergeGrant(store);
   const id = register();
   assert.ok(store.claimTask(id));
   store.failTask(id, "no-changes");
 
-  for (let i = 0; i < 600; i++)
-    store.recordConciergeSignalBlocked(
-      session,
-      "operator-active",
-      undefined,
-      "task-failure",
-    );
+  for (let i = 0; i < 600; i++) seedLegacyFailureWait(store, session, id);
 
   const first = (await readOperatorTask(store, state.root, id))!.timeline;
   assert.ok(validTaskTimeline(first));
@@ -255,10 +266,10 @@ test("a long Task record keeps retry boundaries and real attempt numbers", async
   assert.equal(first.attempts[0]?.events[0]?.text, "計画から登録した");
   assert.equal(first.attempts[0]?.outcome, "failed");
 
-  await store.retryTask(id, 0);
+  seedLegacyRetry(store, id, 0);
   assert.ok(store.claimTask(id));
   store.failTask(id, "no-changes");
-  await store.retryTask(id, 1);
+  seedLegacyRetry(store, id, 1);
 
   const { events } = store.taskTimelineEvents(id);
   assert.equal(events[0]?.kind, "task.retried");
@@ -293,16 +304,11 @@ test("a Concierge wait only appears on the failed Task covered by the wait", asy
   store.failTask(older, "no-changes");
 
   // Recovery only signals failures recorded since it was enabled.
-  store.recordConciergeActionsSetting(["recovery"]);
+  seedLegacyConciergeGrant(store);
   const newer = register();
   assert.ok(store.claimTask(newer));
   store.failTask(newer, "no-changes");
-  store.recordConciergeSignalBlocked(
-    session,
-    "operator-active",
-    undefined,
-    "task-failure",
-  );
+  seedLegacyFailureWait(store, session, newer);
 
   const waits = async (id: string) =>
     (await readOperatorTask(

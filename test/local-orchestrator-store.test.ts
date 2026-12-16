@@ -1,3 +1,5 @@
+import { appendLegacyFixtureEvent } from "./local-orchestrator-fixture.ts";
+import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
 import {
   parseChecksConfig,
   resolveChecks,
@@ -47,8 +49,6 @@ import {
   pathsOverlap,
 } from "../src/local-orchestrator/goal-overlap.ts";
 import {
-  MAX_TASK_RETRIES,
-  MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStore,
   OrchestratorStoreError,
   type Answerer,
@@ -1321,7 +1321,7 @@ test("scope grants must be recorded again for a retried Task with the same candi
   assert.deepEqual(store.taskScopeGrants(taskId, pin), first.grants);
 
   store.failTask(taskId, "review-concern");
-  store.retryTask(taskId, 0);
+  seedLegacyRetry(store, taskId, 0);
   assert.deepEqual(store.taskScopeGrants(taskId), []);
   assert.ok(store.claimTask(taskId));
   assert.deepEqual(store.taskScopeGrants(taskId, pin), []);
@@ -2963,7 +2963,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const { taskId } = registered;
   assert.ok(store.claimTask(taskId));
   store.failTask(taskId, "test-failed");
-  store.retryTask(taskId, 0);
+  seedLegacyRetry(store, taskId, 0);
   assert.ok(store.claimTask(taskId));
   store.failTask(taskId, "test-failed");
   const priorTask = store.getTask(taskId);
@@ -2999,316 +2999,10 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
     },
   ]);
   const note = "Keep existing behavior.";
-  await store.retryTask(taskId, 1, "operator-ui", note);
+  seedLegacyRetry(store, taskId, 1, "operator-ui", note);
   store.close();
   store = OrchestratorStore.open(filename, null);
   assert.equal(store.taskRetryNote(taskId, 2), note);
-});
-
-test("only the operator UI channel can attach a retry instruction", () => {
-  const registered = store.proposeTask({ ...task, goalId: goalId() }, host);
-  assert.equal(registered.status, "registered");
-  const { taskId } = registered;
-  assert.ok(store.claimTask(taskId));
-  store.failTask(taskId, "test-failed");
-  assert.throws(
-    () => store.retryTask(taskId, 0, "cli", "Use the helper."),
-    (error: unknown) =>
-      error instanceof OrchestratorStoreError &&
-      error.code === "retry-note-invalid",
-  );
-  assert.equal(store.getTask(taskId)?.status, "failed");
-  assert.equal(store.taskRetryNote(taskId, 1), undefined);
-});
-
-function failedRetryTask(retries: number) {
-  const registered = store.proposeTask({ ...task, goalId: goalId() }, host);
-  assert.equal(registered.status, "registered");
-  const { taskId } = registered;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    assert.ok(store.claimTask(taskId));
-    store.failTask(taskId, "test-failed");
-    if (attempt < retries) store.retryTask(taskId, attempt);
-  }
-  return taskId;
-}
-
-test("retry override refusals leave the task, audit and retry notes unchanged", async (t) => {
-  const limit = MAX_TASK_RETRIES;
-  const cases = [
-    {
-      code: "invalid-transition",
-      retries: limit - 1,
-      prepare(id: string) {
-        store.retryTask(id, limit - 1);
-        assert.equal(store.getTask(id)?.status, "registered");
-      },
-    },
-    {
-      code: "goal-inactive",
-      prepare(id: string) {
-        return store.discardGoal(
-          store.getTask(id)!.goalId,
-          null,
-          async () => {},
-        );
-      },
-    },
-    { code: "host-check-blocked", hostCheck: "interrupted" },
-    { code: "session-busy", hostCheck: "running" },
-    { code: "retry-note-invalid", note: " " },
-  ];
-  for (const { code, retries, prepare, hostCheck, note } of cases) {
-    await t.test(code, async () => {
-      const id = failedRetryTask(retries ?? limit);
-      await prepare?.(id);
-      if (hostCheck) {
-        const db = new Database(filename);
-        try {
-          db.exec(`
-            INSERT INTO host_check_runs (proposal_id, task_id, retries, status, check_name, pid)
-              SELECT proposal_id, id, ${limit}, '${hostCheck}', 'fixture', 123
-              FROM tasks WHERE id = '${id}';
-          `);
-        } finally {
-          db.close();
-        }
-      }
-      const before = store.getTask(id);
-      const events = store.listEvents({ limit: 100 });
-      await assert.rejects(
-        async () =>
-          store.retryTask(
-            id,
-            limit,
-            "operator-ui",
-            note ?? "Use the helper.",
-            undefined,
-            {
-              confirm: `retry-beyond-limit ${id} ${limit}`,
-            },
-          ),
-        { code },
-      );
-      assert.deepEqual(store.getTask(id), before);
-      assert.deepEqual(store.listEvents({ limit: 100 }), events);
-      assert.equal(store.taskRetryNote(id, limit + 1), undefined);
-      if (hostCheck) {
-        const db = new Database(filename);
-        try {
-          db.exec(`DELETE FROM host_check_runs WHERE task_id = '${id}'`);
-        } finally {
-          db.close();
-        }
-      }
-    });
-  }
-});
-
-test("retry override grants one attempt per confirmation, with a separate hard cap", async () => {
-  const limit = MAX_TASK_RETRIES;
-  const overrideLimit = MAX_TASK_RETRY_OVERRIDES;
-  assert.equal(limit, 6);
-  assert.equal(overrideLimit, 6);
-  const normal = failedRetryTask(limit - 1);
-  const confirmation = (id: string, retries: number) => ({
-    confirm: `retry-beyond-limit ${id} ${retries}`,
-  });
-  assert.throws(
-    () =>
-      store.retryTask(
-        normal,
-        limit - 1,
-        "operator-ui",
-        undefined,
-        undefined,
-        confirmation(normal, limit - 1),
-      ),
-    { code: "task-retry-available" },
-  );
-  const id = failedRetryTask(limit);
-  const ref = store.getTask(id)!.ref;
-  const override = confirmation(id, limit);
-  assert.throws(() => store.retryTask(id, limit), { code: "task-retry-limit" });
-  assert.throws(
-    () => store.retryTask(id, limit, "cli", undefined, undefined, override),
-    {
-      code: "retry-override-channel",
-    },
-  );
-  assert.throws(
-    () =>
-      store.retryTask(
-        ref,
-        limit,
-        "operator-ui",
-        undefined,
-        undefined,
-        confirmation(ref, limit),
-      ),
-    { code: "confirmation-mismatch" },
-  );
-  assert.throws(
-    () =>
-      store.retryTask(
-        id,
-        limit - 1,
-        "operator-ui",
-        undefined,
-        undefined,
-        confirmation(id, limit - 1),
-      ),
-    { code: "task-retry-changed" },
-  );
-
-  const note = "Use the helper 🛠.";
-  await assert.rejects(
-    async () =>
-      store.retryTask(
-        id,
-        limit,
-        "operator-ui",
-        "Bearer " + "a".repeat(24),
-        undefined,
-        override,
-      ),
-    { code: "retry-note-credential" },
-  );
-  assert.equal(store.taskRetryNote(id, limit + 1), undefined);
-  assert.equal(store.taskRetryOverrideCount(id), 0);
-  const receipt = await store.retryTask(
-    ref,
-    limit,
-    "operator-ui",
-    note,
-    undefined,
-    override,
-  );
-  assert.deepEqual(receipt, {
-    id,
-    ref,
-    status: "registered",
-    retries: limit + 1,
-  });
-  assert.equal(store.taskRetryNote(id, limit + 1), note);
-  const events = () =>
-    store
-      .listEvents({ subjectId: id, limit: 50 })
-      .filter(({ kind }) => kind === "task.retried");
-  assert.equal(events().length, limit + 1);
-  assert.deepEqual(events()[0]!.data, {
-    retries: limit + 1,
-    origin: { kind: "operator", channel: "operator-ui" },
-    budgetReset: true,
-    beyondLimit: true,
-    limit,
-    overrides: 1,
-    overrideLimit,
-    note: {
-      sha256: createHash("sha256").update(note).digest("hex"),
-      length: Array.from(note).length,
-    },
-  });
-
-  for (let used = 1; used <= overrideLimit; used++) {
-    assert.ok(store.claimTask(id));
-    store.failTask(id, "test-failed");
-    const retries = limit + used;
-    assert.throws(() => store.retryTask(id, retries), {
-      code: "task-retry-limit",
-    });
-    assert.throws(
-      () =>
-        store.retryTask(
-          id,
-          retries,
-          "operator-ui",
-          undefined,
-          undefined,
-          override,
-        ),
-      { code: "confirmation-mismatch" },
-    );
-    const retry = () =>
-      store.retryTask(
-        id,
-        retries,
-        "operator-ui",
-        undefined,
-        undefined,
-        confirmation(id, retries),
-      );
-    if (used < overrideLimit)
-      assert.equal((await retry()).retries, retries + 1);
-    else assert.throws(retry, { code: "task-retry-override-limit" });
-  }
-  assert.equal(store.taskRetryOverrideCount(id), overrideLimit);
-  assert.equal(events().length, limit + overrideLimit);
-  assert.equal(store.getTask(id)?.status, "failed");
-});
-
-test("retry override rechecks the count after asynchronous credential screening", async () => {
-  const retries = MAX_TASK_RETRIES;
-  const id = failedRetryTask(retries);
-  const override = { confirm: `retry-beyond-limit ${id} ${retries}` };
-  let releaseScan!: () => void;
-  const scan = new Promise<void>((resolve) => {
-    releaseScan = resolve;
-  });
-  const withNote = store.retryTask(
-    id,
-    retries,
-    "operator-ui",
-    "Use the helper.",
-    () => scan,
-    override,
-  );
-  try {
-    const receipt = await store.retryTask(
-      id,
-      retries,
-      "operator-ui",
-      undefined,
-      undefined,
-      override,
-    );
-    assert.equal(receipt.retries, retries + 1);
-  } finally {
-    releaseScan();
-  }
-  await assert.rejects(async () => withNote, { code: "task-retry-changed" });
-  assert.equal(store.taskRetryOverrideCount(id), 1);
-  assert.equal(store.taskRetryNote(id, retries + 1), undefined);
-});
-
-test("retry override rolls back the status and instruction when the audit write fails", async () => {
-  const retries = MAX_TASK_RETRIES;
-  const id = failedRetryTask(retries);
-  const events = store.listEvents({ subjectId: id, limit: 50 });
-  const db = new Database(filename);
-  try {
-    db.exec(`CREATE TRIGGER block_override BEFORE INSERT ON events
-             WHEN NEW.kind = 'task.retried'
-             BEGIN SELECT RAISE(ABORT, 'audit write failed'); END;`);
-    await assert.rejects(
-      async () =>
-        store.retryTask(
-          id,
-          retries,
-          "operator-ui",
-          "Use the helper.",
-          undefined,
-          { confirm: `retry-beyond-limit ${id} ${retries}` },
-        ),
-      { code: "write-failed" },
-    );
-    assert.equal(store.getTask(id)?.status, "failed");
-    assert.equal(store.getTask(id)?.retries, retries);
-    assert.equal(store.taskRetryNote(id, retries + 1), undefined);
-    assert.deepEqual(store.listEvents({ subjectId: id, limit: 50 }), events);
-  } finally {
-    db.close();
-  }
 });
 
 test("version 7 event migration preserves ordering and accepts a full environment authorization", () => {
@@ -4355,7 +4049,7 @@ test("tamper evidence includes a lapsed source approval and its carry-over recor
     store.beginHostCheck(carried.id, 0, null);
     const snapshot = () => store.hostCheckTamperDigest(carried.id, taskId);
     const before = snapshot();
-    store.retryTask(other.taskId, 1);
+    seedLegacyRetry(store, other.taskId, 1);
     assert.equal(store.getTask(other.taskId)?.retries, 2);
     assert.equal(snapshot(), before);
     db.query(
@@ -5078,16 +4772,10 @@ test("Concierge uses separate signal and drain checks and journals signal phases
   );
   // Task-failure wait reasons belong only to task-failure signals.
   assert.throws(
-    () => store.recordConciergeSignalBlocked(session.id, "operator-active"),
-    ContractError,
-  );
-  assert.throws(
     () =>
       store.recordConciergeSignalBlocked(
         session.id,
-        "dialog-visible",
-        undefined,
-        "unknown" as never,
+        "operator-active" as never,
       ),
     ContractError,
   );
@@ -5136,12 +4824,19 @@ test("Concierge uses separate signal and drain checks and journals signal phases
     "screen-untrusted",
     "unsupported-control",
   );
-  store.recordConciergeSignalBlocked(
-    session.id,
-    "concierge-executing",
-    undefined,
-    "task-failure",
-  );
+  store.workflowWrite((db, audit) => {
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "concierge.signal-blocked",
+      "session",
+      session.id,
+      {
+        reason: "task-failure",
+        blockReason: "concierge-executing",
+      },
+    );
+  });
   store.recordConciergeSignal(
     session.id,
     signalId,

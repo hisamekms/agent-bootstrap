@@ -41,7 +41,7 @@ import {
 } from "../src/local-orchestrator/store.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import type { ReviewerPlan, ReviewerRun } from "../src/trusted-host.ts";
-import { operatorAction } from "../src/local-orchestrator/operator-api.ts";
+
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   aiPending,
@@ -922,9 +922,7 @@ for (const outcome of ["failed", "timed-out", "interrupted"] as const) {
     await work.drain();
     assert.deepEqual(calls, []);
     assert.deepEqual(
-      await operatorAction(store, state.root, "goal.retryDecomposition", {
-        id: goalId,
-      }),
+      { result: store.retryGoalDecomposition(goalId) },
       { result: { id: goalId } },
     );
     assert.partialDeepStrictEqual(

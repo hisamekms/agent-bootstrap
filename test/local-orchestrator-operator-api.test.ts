@@ -1,7 +1,10 @@
+import { seedLegacyConciergeGrant } from "./local-orchestrator-fixture.ts";
+import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
+import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
 import type { MemorySearchResult } from "../src/local-orchestrator/memory.ts";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+
 import { once } from "node:events";
 import {
   chmodSync,
@@ -34,14 +37,13 @@ import {
   readOperatorGoalList,
   screenOperatorReadReply,
   taskHostCheckAction,
-  type TaskSupersedePreview,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
   saveV2HostCheckRequest,
   type V2HostCheckRequest,
 } from "../src/local-orchestrator/v2-host-check-store.ts";
 import { transitionV2Task } from "../src/local-orchestrator/workflow-store.ts";
-import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
+
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
@@ -56,7 +58,6 @@ import {
   operatorTask,
   operatorTaskList,
   readOperatorProblems,
-  readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   answerFromPanel,
@@ -803,24 +804,16 @@ test("operator delegation methods validate, audit and expose the effective setti
   );
   assert.deepEqual(
     await call("task.setIntegrationPolicy", { taskId, value: "agent" }),
-    ok,
+    { error: { code: "workflow-v1-removed", message: workflowV1RemovedNext } },
   );
   assert.partialDeepStrictEqual(operatorGoal(store, goalId!), {
     policyOverrides: { "task-registration": "inherit", integration: "human" },
   });
   assert.partialDeepStrictEqual(operatorTask(store, taskId), {
     category: "docs",
-    integrationPolicy: "agent",
-    effectiveIntegrationPolicy: { policy: "agent", source: "operator-task" },
+    integrationPolicy: "rule",
+    effectiveIntegrationPolicy: { policy: "human", source: "operator-goal" },
   });
-  assert.deepEqual(
-    await call("task.setIntegrationPolicy", {
-      taskId,
-      value: "rule",
-      expected: "human",
-    }),
-    { error: { code: "stale-policy" } },
-  );
 
   const rule = {
     id: "small",
@@ -866,18 +859,10 @@ test("operator delegation methods validate, audit and expose the effective setti
     ["policy.setRules", { rules: [], expectedRevision: "invalid" }],
     ["goal.setPolicy", { goalId, gate: "goal-registration", value: "agent" }],
     ["goal.setPolicy", { goalId, gate: "integration", value: "rule" }],
-    ["task.setIntegrationPolicy", { taskId, value: "inherit" }],
     ["decision.history", { limit: 0 }],
     ["decision.history", { limit: 1.1 }],
   ] as const)
     assert.deepEqual(await call(method, params), invalid, method);
-  assert.deepEqual(
-    await call("task.setIntegrationPolicy", {
-      taskId: "missing",
-      value: "human",
-    }),
-    { error: { code: "not-found" } },
-  );
   assert.deepEqual(await call("decision.history", {}), { result: [] });
 
   assert.deepEqual(
@@ -916,12 +901,10 @@ test("operator delegation methods validate, audit and expose the effective setti
       },
     ],
   });
-  assert.partialDeepStrictEqual(
-    store.listEvents({ subjectId: taskId, limit: 1 })[0],
-    {
-      kind: "task.policy-set",
-      data: { origin: "operator-ui", before: "rule", after: "agent" },
-    },
+  assert.ok(
+    !store
+      .listEvents({ subjectId: taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.policy-set"),
   );
   assert.ok(
     store
@@ -932,6 +915,42 @@ test("operator delegation methods validate, audit and expose the effective setti
           (data as { origin: string }).origin === "operator-ui",
       ),
   );
+});
+
+test("v2 activity can be read while a saved Concierge grant confers no actions", async () => {
+  using state = orchestratorFixture("lo-workflow-activity-");
+  const { store } = state;
+  seedLegacyConciergeGrant(store);
+  store.enableV2Runtime();
+  const proposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  assert.ok(goalId);
+  const ref = store.getGoal(goalId)!.ref;
+  store.workflowWrite((_db, audit) => {
+    audit.append("goal.planner-authorized", "goal", goalId, {
+      note: "private fixture text",
+    });
+  });
+  const before = store.listEvents({ limit: 50 });
+  assert.partialDeepStrictEqual(
+    await dispatchPolicy(store, "activity.workflow", {}),
+    {
+      result: [{ kind: "goal.planner-authorized", ref }],
+    },
+  );
+  for (const method of [
+    "concierge.actions",
+    "concierge.stopActions",
+    "task.setIntegrationPolicy",
+  ])
+    assert.deepEqual(await dispatchPolicy(store, method, { ignored: true }), {
+      error: { code: "workflow-v1-removed", message: workflowV1RemovedNext },
+    });
+  assert.deepEqual(store.listEvents({ limit: 50 }), before);
 });
 
 test("operator socket writes scope growth settings and delegation bindings", async () => {
@@ -1544,56 +1563,6 @@ test("panel takeover and a pinned Reviewer race like a human CLI answer", async 
   }
 });
 
-test("operator retry override requires explicit confirmation and accepts the higher retry count", async () => {
-  using fixture = orchestratorFixture("lo-op-override-");
-  const { store, root } = fixture;
-  const { failed: id } = readFixture(store);
-  for (let retries = 0; retries < 6; retries++) {
-    store.retryTask(id, retries);
-    assert.ok(store.claimTask(id));
-    store.failTask(id, "test-failed");
-  }
-  const request = (params: object) =>
-    operatorAction(store, root, "task.retry", params);
-  const base = { id, expectedRetries: 6 };
-  const override = {
-    ...base,
-    beyondLimit: true,
-    confirm: `retry-beyond-limit ${id} 6`,
-  };
-  const events = store.listEvents({ subjectId: id, limit: 50 });
-  for (const params of [
-    { ...base, beyondLimit: true },
-    { ...base, confirm: override.confirm },
-    { ...override, confirm: 3 },
-    { ...override, beyondLimit: false },
-    { ...override, beyondLimit: "true" },
-    { ...override, extra: true },
-    { ...override, expectedRetries: 13 },
-  ]) {
-    assert.deepEqual(await request(params), {
-      error: { code: "invalid-params" },
-    });
-  }
-  assert.deepEqual(await request({ ...override, confirm: "mismatch" }), {
-    error: { code: "confirmation-mismatch" },
-  });
-  assert.deepEqual(store.listEvents({ subjectId: id, limit: 50 }), events);
-  assert.partialDeepStrictEqual(await request(override), {
-    result: { id, status: "registered", retries: 7 },
-  });
-  assert.ok(store.claimTask(id));
-  store.failTask(id, "test-failed");
-  assert.partialDeepStrictEqual(
-    await request({
-      ...override,
-      expectedRetries: 7,
-      confirm: `retry-beyond-limit ${id} 7`,
-    }),
-    { result: { retries: 8 } },
-  );
-});
-
 function socketFixture() {
   const state = orchestratorFixture("lo-op-", realpathSync("/tmp"));
   const { store, root } = state;
@@ -1620,11 +1589,19 @@ test(
       const before = store.listEvents({ limit: 20 });
       for (const method of [
         "task.retry",
+        "task.withdrawPreview",
+        "task.withdraw",
+        "task.supersedePreview",
+        "task.supersede",
+        "task.setIntegrationPolicy",
+        "goal.retryDecomposition",
         "goal.closePrAndDiscard",
+        "concierge.actions",
         "concierge.stopActions",
       ]) {
         assert.deepEqual((await client.request(method)).error, {
           code: "workflow-v1-removed",
+          message: workflowV1RemovedNext,
         });
       }
       assert.deepEqual(store.listEvents({ limit: 20 }), before);
@@ -1642,115 +1619,6 @@ test(
     } finally {
       await api.close();
     }
-  },
-);
-
-test(
-  "operator API validates and screens retry instructions before saving the attempt",
-  { timeout: 5000 },
-  async () => {
-    const { state, options } = socketFixture();
-    using fixture = state;
-    const { store } = fixture;
-    const { failed } = readFixture(store);
-    let unavailable = false;
-    const configured = createCredentialScanner(
-      { leakPatterns: ["fixture-private-pattern"] },
-      fixture.root,
-      () => {},
-    );
-    const destination = {
-      ...options,
-      async scan(...sources: readonly (string | Uint8Array)[]) {
-        if (unavailable) throw new Error("scanner unavailable");
-        await configured(...sources);
-      },
-    };
-    const request = (params: object) =>
-      operatorAction(store, fixture.root, "task.retry", params, destination);
-    const retry = (note: unknown) =>
-      request({ id: failed, expectedRetries: 0, note });
-    const invalid = { code: "retry-note-invalid" };
-    for (const note of [
-      null,
-      1,
-      {},
-      "",
-      " \t\n　",
-      "🛠".repeat(2001),
-      "x\0",
-      "x\x1b",
-      "x\x7f",
-      "x\x85",
-      "x\r\ny",
-      "\ud800",
-    ]) {
-      assert.deepEqual(await retry(note), { error: invalid });
-    }
-    assert.deepEqual(
-      await request({ id: failed, expectedRetries: 0, note: "x", extra: true }),
-      { error: { code: "invalid-params" } },
-    );
-    const credential = { code: "retry-note-credential" };
-    assert.deepEqual(await retry("fixture-private-pattern"), {
-      error: credential,
-    });
-    assert.deepEqual(await retry("Bearer " + "a".repeat(24)), {
-      error: credential,
-    });
-    unavailable = true;
-    assert.deepEqual(await retry("organic text"), { error: credential });
-    unavailable = false;
-    assert.equal(store.getTask(failed)?.status, "failed");
-    assert.deepEqual(store.taskRetryHistory(failed), []);
-    assert.equal(store.taskRetryNote(failed, 1), undefined);
-
-    for (const hidden of [
-      "\u202e",
-      "\u200b",
-      "\u{e0041}",
-      "\u2028",
-      "\ue000",
-      "\ufe0f",
-      "\u{e0100}",
-      "\u3164",
-      "\u200d",
-    ])
-      assert.deepEqual(await retry("visible" + hidden), {
-        error: { code: "retry-note-invalid" },
-      });
-    const note = " \t" + "🛠".repeat(1994) + "\n<>&";
-    assert.partialDeepStrictEqual(await retry(note), {
-      result: { retries: 1 },
-    });
-    assert.deepEqual(await retry("x"), {
-      error: { code: "task-retry-changed" },
-    });
-    const event = store.listEvents({ subjectId: failed, limit: 1 })[0]!;
-    assert.equal(event.kind, "task.retried");
-    assert.deepEqual(event.data, {
-      retries: 1,
-      origin: { kind: "operator", channel: "operator-ui" },
-      budgetReset: true,
-      note: {
-        sha256: createHash("sha256").update(note).digest("hex"),
-        length: 2000,
-      },
-    });
-    assert.equal(store.taskRetryNote(failed, 1), note);
-    const detail = await readOperatorTask(
-      store,
-      fixture.root,
-      failed,
-      destination.scan,
-    );
-    assert.deepEqual(detail?.retryHistory, [
-      {
-        at: event.at,
-        attempt: 1,
-        note: note.replace("\t", "    "),
-      },
-    ]);
   },
 );
 
@@ -2409,7 +2277,7 @@ test(
               expectedHead: "1".repeat(40),
             })
           ).error,
-          { code: "export-unavailable" },
+          { code: "workflow-v1-removed", message: workflowV1RemovedNext },
         );
       } finally {
         client.reader.close();
@@ -2952,7 +2820,6 @@ test("operator read projections use scoped durable Task state and safe metadata"
     {
       goalId,
       taskId: failed,
-      canRetry: true,
       rejectedPaths,
     },
   );
@@ -2994,7 +2861,7 @@ test("operator read projections use scoped durable Task state and safe metadata"
     "number",
   );
   assert.equal(operatorTask(store, reviewed)?.stage, "done");
-  store.retryTask(failed, 0);
+  seedLegacyRetry(store, failed, 0);
   assert.equal(operatorTask(store, failed)?.stage, "registered");
   assert.equal(operatorTask(store, failed)?.elapsedMs, 0);
   assert.ok(
@@ -3034,7 +2901,7 @@ test("operator read projections use scoped durable Task state and safe metadata"
   );
   store.failTask(registered, "path-violation", rejectedPaths);
   assert.partialDeepStrictEqual(violation(), [
-    { taskId: registered, canRetry: true, rejectedPaths },
+    { taskId: registered, rejectedPaths },
   ]);
 
   const other = readFixture(store);
@@ -3083,7 +2950,7 @@ test("problems drop early path violations after success and disappear when the G
     ]);
     if (attempt % 2 === 0) {
       store.failTask(registered, "path-violation", rejectedPaths);
-      store.retryTask(registered, attempt / 2 - 1);
+      seedLegacyRetry(store, registered, attempt / 2 - 1);
       assert.deepEqual(taskProblems(), []);
       assert.ok(store.claimTask(registered));
     }
@@ -3097,7 +2964,7 @@ test("problems drop early path violations after success and disappear when the G
   assert.deepEqual(taskProblems(), []);
   const latestPaths = paths(4);
   assert.partialDeepStrictEqual(taskProblems(true), [
-    { kind: "path-violation", rejectedPaths: latestPaths, canRetry: false },
+    { kind: "path-violation", rejectedPaths: latestPaths },
   ]);
 
   finishReviewed();
@@ -3109,7 +2976,7 @@ test("problems drop early path violations after success and disappear when the G
   assert.equal(store.getGoal(goalId)?.status, "cancelled");
   assert.deepEqual(operatorProblems(store), []);
   assert.partialDeepStrictEqual(taskProblems(true), [
-    { kind: "path-violation", rejectedPaths: latestPaths, canRetry: false },
+    { kind: "path-violation", rejectedPaths: latestPaths },
   ]);
 });
 
@@ -3222,7 +3089,7 @@ test("operator API withholds findings that fail the complete response scan", asy
     });
     store.failTask(taskId, "review-concern");
   };
-  await store.retryTask(failed, 0);
+  seedLegacyRetry(store, failed, 0);
   failReview(reviewed, "Check the update order.");
   let rejectFindings = false;
   const api = await listenOperatorApi({
@@ -3273,7 +3140,7 @@ test("operator API withholds findings that fail the complete response scan", asy
     await api.close();
   }
 
-  await store.retryTask(reviewed, 0);
+  seedLegacyRetry(store, reviewed, 0);
   assert.ok(store.claimTask(failed));
   assert.ok(store.claimTask(reviewed));
   failReview(failed, JSON.stringify({ accessToken: "fixture-access" }));
@@ -3426,384 +3293,6 @@ test(
     }
   },
 );
-
-test("operator Task previews pin confirmations and screen scope grants", async () => {
-  using fixture = orchestratorFixture("lo-op-task-change-");
-  const { store, root } = fixture;
-  const { failed, registered } = readFixture(store);
-  store.configureHumanReview(
-    goalHumanReviewReader(root, () => ["package.json"]),
-  );
-  const blocked = new Set([
-    "fixture-screened",
-    JSON.stringify(["private list"]),
-    JSON.stringify(["src/a.ts", "src/combined.ts"]),
-  ]);
-  const scan = async (...sources: readonly (string | Uint8Array)[]) => {
-    if (
-      sources.some(
-        (source) => typeof source === "string" && blocked.has(source),
-      )
-    )
-      throw new Error("blocked");
-  };
-  const call = (method: Parameters<typeof operatorAction>[2], params: object) =>
-    operatorAction(store, root, method, params, { target: "/fixture", scan });
-  const confirmation = { error: { code: "confirmation-mismatch" } };
-  const withdraw = await call("task.withdrawPreview", { id: registered });
-  const { revision } = store.previewWithdrawTask(registered);
-  assert.deepEqual(withdraw, {
-    result: {
-      id: registered,
-      ref: "G1-3",
-      confirm: "withdraw-task G1-3 0",
-      dependents: [],
-      goalOutcome: "others-remain",
-      revision,
-    },
-  });
-  assert.deepEqual(
-    await call("task.withdraw", {
-      id: registered,
-      confirm: "withdraw-task G1-3 0 ",
-      revision,
-    }),
-    confirmation,
-  );
-  assert.deepEqual(
-    await call("task.withdraw", {
-      id: registered,
-      confirm: "withdraw-task G1-3 0",
-      revision: "0".repeat(64),
-    }),
-    confirmation,
-  );
-  assert.deepEqual(
-    await call("task.withdraw", {
-      id: registered,
-      confirm: "withdraw-task G1-3 0",
-    }),
-    { error: { code: "invalid-params" } },
-  );
-  assert.deepEqual(
-    await call("task.withdraw", {
-      id: registered,
-      confirm: "withdraw-task G1-3 0",
-      revision,
-    }),
-    {
-      result: { id: registered, ref: "G1-3", status: "cancelled" },
-    },
-  );
-
-  const params = {
-    id: failed,
-    addedPaths: [
-      "src/extra.ts",
-      "package.json",
-      ".gitmodules",
-      "src/nested/.gitattributes",
-      ".github/workflows/check.yml",
-    ],
-    description: "package.json の scripts は変えません",
-  };
-  const getPreview = async () => {
-    const reply = await call("task.supersedePreview", params);
-    assert.ok("result" in reply, JSON.stringify(reply));
-    return reply.result as TaskSupersedePreview;
-  };
-  const preview = await getPreview();
-  const { id, ...input } = params;
-  const storePreview = store.previewSupersedeTask(id, input);
-  assert.equal(preview.digest, storePreview.digest);
-  assert.equal(preview.confirm, storePreview.confirm);
-  blocked.add(JSON.stringify(preview.original.acceptance));
-  assert.deepEqual(
-    await call("task.supersedePreview", {
-      ...params,
-      acceptance: ["Different"],
-    }),
-    {
-      error: { code: "scope-grant-credential" },
-    },
-  );
-  blocked.delete(JSON.stringify(preview.original.acceptance));
-  assert.partialDeepStrictEqual(preview, {
-    ref: "G1-1",
-    confirm: `supersede-task G1-1 ${preview.digest.slice(0, 12)}`,
-    original: {
-      description: "<script>task description</script>",
-      acceptance: ["Pass"],
-      paths: ["src/a.ts"],
-    },
-    goalPaths: ["src/"],
-    content: { description: params.description, supersedes: failed },
-    contradictions: [
-      { field: "description", line: params.description, path: "package.json" },
-    ],
-    addedFiles: [
-      { path: "src/extra.ts", humanReview: false, caution: false },
-      { path: "package.json", humanReview: true, caution: false },
-      { path: ".gitmodules", humanReview: false, caution: true },
-      { path: "src/nested/.gitattributes", humanReview: false, caution: true },
-      {
-        path: ".github/workflows/check.yml",
-        humanReview: false,
-        caution: true,
-      },
-    ],
-    scopeDelta: {
-      addedPaths: params.addedPaths,
-      outsideGoalScope: [
-        "package.json",
-        ".gitmodules",
-        ".github/workflows/check.yml",
-      ],
-    },
-  });
-  assert.equal(store.getTask(failed)?.status, "failed");
-  const pinned = {
-    ...params,
-    confirm: preview.confirm,
-    revision: preview.revision,
-  };
-  assert.deepEqual(
-    await call("task.supersede", { ...pinned, confirm: "wrong" }),
-    confirmation,
-  );
-  store.retryTask(failed, 0);
-  assert.ok(store.claimTask(failed));
-  store.failTask(failed, "test-failed");
-  assert.deepEqual(await call("task.supersede", pinned), confirmation);
-  for (const [input, code] of [
-    [{ id: failed, addedPaths: ["new/"] }, "scope-grant-directory"],
-    [{ id: failed, addedPaths: [".git/config"] }, "scope-grant-invalid"],
-    [{ id: failed, addedPaths: [] }, "task-supersede-unchanged"],
-    [{ id: failed, addedPaths: [], acceptance: [] }, "task-constraints"],
-    [{ ...params, extra: true }, "invalid-params"],
-    [{ ...params, acceptance: [0] }, "invalid-params"],
-    [{ ...params, description: "fixture-screened" }, "scope-grant-credential"],
-  ] as const)
-    assert.deepEqual(await call("task.supersedePreview", input), {
-      error: { code },
-    });
-
-  for (const edit of [
-    { description: "fixture-screened" },
-    { acceptance: ["private list"] },
-    { addedPaths: ["src/combined.ts"] },
-  ]) {
-    const { id, ...input } = { ...params, ...edit };
-    const unscanned = store.previewSupersedeTask(id, input);
-    assert.deepEqual(
-      await call("task.supersede", {
-        id,
-        ...input,
-        confirm: unscanned.confirm,
-        revision: unscanned.revision,
-      }),
-      { error: { code: "scope-grant-credential" } },
-    );
-    assert.equal(store.getTask(id)?.status, "failed");
-  }
-  const fresh = await getPreview();
-  assert.equal(fresh.confirm, preview.confirm);
-  assert.notEqual(fresh.revision, preview.revision);
-  const reply = await call("task.supersede", {
-    ...pinned,
-    revision: fresh.revision,
-  });
-  assert.partialDeepStrictEqual(reply, {
-    result: {
-      id: failed,
-      ref: "G1-1",
-      status: "cancelled",
-      replacementRef: "G1-4",
-      digest: preview.digest,
-      scopeDelta: preview.scopeDelta,
-    },
-  });
-});
-
-test(
-  "operator socket blocks Task changes during shutdown and keeps previews available",
-  { timeout: 5000 },
-  async () => {
-    const { state, options, path } = socketFixture();
-    using fixture = state;
-    const { failed, registered } = readFixture(fixture.store);
-    const api = await listenOperatorApi(options);
-    const socket = createConnection(path);
-    try {
-      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
-      await once(socket, "connect");
-      let seq = 0;
-      async function request(method: string, params: object) {
-        const id = ++seq;
-        socket.write(JSON.stringify({ id, method, params }) + "\n");
-        const reply = JSON.parse((await lines.next()).value!);
-        assert.equal(reply.id, id);
-        return reply;
-      }
-      const input = { id: failed, addedPaths: ["extra.ts"] };
-      const replacement = (await request("task.supersedePreview", input))
-        .result;
-      const withdrawal = (
-        await request("task.withdrawPreview", { id: registered })
-      ).result;
-      assert.ok(replacement && withdrawal);
-      assert.deepEqual(
-        (await request("settings.setOutputLanguage", { language: "ja" }))
-          .result,
-        { ok: true },
-      );
-      await api.stopWrites();
-      for (const [method, params] of [
-        [
-          "task.supersede",
-          {
-            ...input,
-            confirm: replacement.confirm,
-            revision: replacement.revision,
-          },
-        ],
-        [
-          "task.withdraw",
-          {
-            id: registered,
-            confirm: withdrawal.confirm,
-            revision: withdrawal.revision,
-          },
-        ],
-        [
-          "task.answerHostCheck",
-          {
-            taskId: registered,
-            revision: 4,
-            decision: "approve",
-            approvalDigest: "a".repeat(64),
-            acknowledgeExposure: true,
-          },
-        ],
-        ["settings.setOutputLanguage", { language: null }],
-      ] as const)
-        assert.deepEqual((await request(method, params)).error, {
-          code: "workplace-stopping",
-        });
-      assert.deepEqual(
-        (await request("task.withdrawPreview", { id: registered })).result,
-        withdrawal,
-      );
-      assert.deepEqual(
-        (await request("task.supersedePreview", input)).result,
-        replacement,
-      );
-      assert.deepEqual(
-        (await request("settings.getOutputLanguage", {})).result,
-        { workplace: "ja", config: null, effective: "ja" },
-      );
-      assert.equal(fixture.store.getTask(failed)?.status, "failed");
-      assert.equal(fixture.store.getTask(registered)?.status, "registered");
-    } finally {
-      socket.destroy();
-      await api.close();
-    }
-  },
-);
-
-test("operator withdrawal rejects confirmation while a dependent remains", async () => {
-  using fixture = orchestratorFixture("lo-op-withdraw-dependent-");
-  const { store, root } = fixture;
-  const { failed, task } = readFixture(store);
-  const dependent = task("<img onerror=alert(1)>", [failed]);
-  const reply = await operatorAction(store, root, "task.withdrawPreview", {
-    id: failed,
-  });
-  assert.partialDeepStrictEqual(reply, {
-    result: {
-      confirm: "withdraw-task G1-1 0",
-      dependents: [
-        {
-          id: dependent,
-          ref: "G1-4",
-          title: "<img onerror=alert(1)>",
-          status: "registered",
-        },
-      ],
-      goalOutcome: "others-remain",
-    },
-  });
-  assert.deepEqual(
-    await operatorAction(store, root, "task.withdraw", {
-      id: failed,
-      confirm: "withdraw-task G1-1 0",
-      revision: store.previewWithdrawTask(failed).revision,
-    }),
-    { error: { code: "task-has-dependents" } },
-  );
-  assert.equal(store.getTask(failed)?.status, "failed");
-});
-
-test("operator scope grants reject known directories without a trailing slash", async () => {
-  using fixture = orchestratorFixture("lo-op-task-directory-");
-  const { store, root } = fixture;
-  const repo = join(root, "repository.git");
-  const git = (args: string[], input?: string) => {
-    const result = spawnSync("/usr/bin/git", args, {
-      cwd: root,
-      input,
-      encoding: "utf8",
-      env: {
-        PATH: "/usr/bin:/bin",
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_ALLOW_PROTOCOL: "",
-        GIT_AUTHOR_NAME: "Fixture",
-        GIT_AUTHOR_EMAIL: "fixture@example.invalid",
-        GIT_COMMITTER_NAME: "Fixture",
-        GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-      },
-    });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  git(["init", "--bare", "--template=", repo]);
-  const local = (args: string[], input?: string) =>
-    git(["--git-dir", repo, ...args], input);
-  const blob = local(["hash-object", "-w", "--stdin"], "fixture");
-  const subtree = local(
-    ["mktree"],
-    `100644 blob ${blob}	a.ts
-`,
-  );
-  const tree = local(
-    ["mktree"],
-    `040000 tree ${subtree}	src
-`,
-  );
-  const base = local(["commit-tree", tree, "-m", "Fixture"]);
-  const { failed: id } = readFixture(store, "Needs a file", base);
-  const input = { addedPaths: ["src"] };
-  const preview = store.previewSupersedeTask(id, input);
-  const error = { error: { code: "scope-grant-directory" } };
-  assert.deepEqual(
-    await operatorAction(store, root, "task.supersedePreview", {
-      id,
-      ...input,
-    }),
-    error,
-  );
-  assert.deepEqual(
-    await operatorAction(store, root, "task.supersede", {
-      id,
-      ...input,
-      confirm: preview.confirm,
-      revision: preview.revision,
-    }),
-    error,
-  );
-  assert.equal(store.getTask(id)?.status, "failed");
-});
 
 test("the operator API supports human memory edits and per-version seen state", async () => {
   using fixture = orchestratorFixture("lo-op-memory-");

@@ -4,11 +4,11 @@ import {
   isProposalFileDiff,
   isProposalFileContent,
   validReviewFindings,
-  validConciergeActions,
+  validWorkflowActivity,
   validGoalRecords,
   validOutputLanguageSettings,
   validProjectInstructions,
-  validRetryOffers,
+  validGoalFailureSummary,
   validTaskChanges,
   type Methods,
   type Push,
@@ -151,13 +151,13 @@ export class WorkplaceChannel {
             (method === "proposal.fileDiff" && !isProposalFileDiff(value)) ||
             (method === "proposal.fileContent" &&
               !isProposalFileContent(value)) ||
-            !validRetryOffers(method, value) ||
+            !validGoalFailureSummary(method, value) ||
             !validTaskChanges(method, value) ||
             !validGoalRecords(method, value) ||
             !validReviewFindings(method, value) ||
             !validProjectInstructions(method, value) ||
             !validOutputLanguageSettings(method, value) ||
-            !validConciergeActions(method, value)
+            !validWorkflowActivity(method, value)
           )
             reject(new Error("invalid-response"));
           else resolve(value);

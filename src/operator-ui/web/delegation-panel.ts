@@ -38,11 +38,6 @@ const defaultChoices = [
   ["agent", "AI"],
 ] as const;
 const goalChoices = [["inherit", "既定に従う"], ...defaultChoices] as const;
-const taskChoices = [
-  ["rule", "ルールに従う"],
-  ["human", "人"],
-  ["agent", "AI"],
-] as const;
 
 function policyControls(title: string, saved: () => void) {
   const section = document.createElement("section");
@@ -216,37 +211,6 @@ export function goalDelegation(
       "Task ごとのルールや固定条件で判断者が変わる場合があります。",
     ),
   );
-  return ui.section;
-}
-
-export function taskDelegation(
-  task: TaskDetail,
-  channel: WorkplaceChannel,
-  saved: () => void,
-) {
-  const ui = policyControls("この Task の統合", saved);
-  const current = task.integrationPolicy;
-  ui.controls.append(
-    segmented("統合", "task-policy", current, taskChoices, (value) => {
-      ui.change(
-        value === "agent" || (current === "human" && value === "rule"),
-        () =>
-          channel.request("task.setIntegrationPolicy", {
-            taskId: task.id,
-            value,
-            expected: current,
-          }),
-      );
-    }),
-  );
-  ui.controls.append(...policySummary(task.effectiveIntegrationPolicy));
-  if (["registered", "running", "review"].includes(task.stage))
-    ui.controls.append(
-      textElement(
-        "p",
-        "統合候補ができると、実際の変更と検証結果で判断者を確定します。",
-      ),
-    );
   return ui.section;
 }
 

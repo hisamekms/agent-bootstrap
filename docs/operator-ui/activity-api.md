@@ -93,60 +93,24 @@ whose Goal is absent from that group. This includes items with no Goal and
 items whose Goal falls outside the Goal list limit. A decision on a Goal in
 **あなたの番** is included in that Goal's count. Decisions awaiting an AI
 answer are excluded. Each grouped problem from `problem.list` with no Goal
-also counts once. Pending, queued, and running automatic decomposition
-belong to **AI の番**. Retryable decomposition contributes one Goal to
-**あなたの番**, and so does a Goal with `empty-decomposition`. Marking an
-item seen keeps it in the count.
+also counts once. Marking an item seen keeps it in the count.
 
 Send `activity.subscribe` with empty params before the first
 `activity.get`. The host acknowledges with `{"subscribed":true}` and
 sends `{"method":"activity.changed","params":{}}` when it sees a newer
 activity-relevant audit event, a change in the pending self-test count, or
 visible inbox history expiring at the one-week cutoff. Relevant events
-include execution queue, start, and finish events, decomposition block and
-retry events, and Goal or Task registration and status changes. Fetch
+include execution queue, start, and finish events and Goal or Task
+registration and status changes. Fetch
 `activity.get` again on notification and resubscribe after reconnecting.
 Several transitions can share one notification. The inbox watcher still sends
 its item-level changes.
 
 ## Goal turn
 
-Goal summaries and details include a structured `turn` object such as
-`{"owner":"human","reason":{"kind":"approvals","count":2}}`. Evaluate
-the following rules from top to bottom. The `decomposition` field reports
-`executionId`, `status`, `blockedReason`, and `retryable` for automatic
-decomposition. Legacy Goals without an intent have `decomposition: null`.
-
-| Owner     | Reason                                                                 | Condition                                                                                                                      |
-| --------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `human`   | `retry-decomposition`                                                  | The Goal has retryable automatic decomposition after an enqueue failure, failed run, timeout, or interrupted run.              |
-| `human`   | `approvals` with `count`                                               | An unresolved proposal for the Goal accepts an operator answer.                                                                |
-| `stopped` | `cancelled` or `failed` with `taskRef` and `code`                      | The Goal is cancelled or a Task has failed. The first failed Task in registration order supplies the reason.                   |
-| `ai`      | `decomposing`                                                          | Automatic decomposition is pending on an empty Goal or its Planner execution is queued or running.                             |
-| `ai`      | `planning`, `running` with `actor` and nullable `taskRef`, or `queued` | First running execution, then a running Task between executions, then queued work or a Task awaiting integration.              |
-| `ai`      | `queued`                                                               | An active Goal has no Tasks and a pending Task-registration proposal that only an AI answerer may answer.                      |
-| `human`   | `empty-decomposition`                                                  | An active Goal has no Tasks, a successful Planner execution, and no pending Task-registration proposals.                       |
-| `idle`    | `not-planned`                                                          | An active Goal has no decomposition intent, no Tasks, and no queued, running, or successful Planner execution.                 |
-| `done`    | `exportable` or `completed`                                            | The Goal is complete or all its registered Tasks have succeeded. A recorded base or integrated head makes the Goal exportable. |
-| `idle`    | `idle`                                                                 | The Goal has no current work or earlier condition.                                                                             |
-
-Even while other Tasks run, a failed Task makes the Goal turn `stopped`
-when no approval takes precedence. A human must act on the failure.
-`turn` is derived from store state and does not write a Goal status.
-
-The Workplace Goal list groups Goals by `nextAction` when present.
-The field identifies the operator action or outside wait and carries any
-proposal, Task, and action eligibility needed by the panel. The panel keeps
-cancelled Goals in the completed group and displays `lastTask`, selected by
-the latest Task status event. `decomposing` places the Goal in **AI の番**
-with “Task に分けています”. `retry-decomposition` places it in **あなたの番**
-with “Task 分割を再試行”. `empty-decomposition` places it in **あなたの番**
-with a “Concierge に Task 分割を頼む” draft button, because the Planner
-finished without leaving a Task, for example after every proposed Task was
-rejected. This also covers legacy planned Goals. It reverses the earlier rule
-that automatic decomposition gives the operator a turn only when retry is
-available. The Concierge planning draft is available for legacy Goals with
-`not-planned`. Concierge continues to use `turn.owner`.
+Goal summaries and details include a structured `turn` object. Workplace
+uses it with `nextAction` to show the current human decision, the Conductor's
+progress, dependency waits, and holds.
 
 Goal detail includes `hostCheckBlock` when a blocked host check belongs to
 that Goal, with the affected Task ID, ref, and status. A registered Task
@@ -193,7 +157,7 @@ replan, its turn is AI-owned with reason `planning`. Goal publishing in
 `goal.list` and `goal.get` reports `publish.taskPullRequests: true` and
 `publish.autoMerge: "off"` for v2.
 
-For v2 subjects, `task.get`, `problem.list`, and failed `nextAction.task`
+The `task.get`, `problem.list`, and failed `nextAction.task`
 entries omit the legacy retry, withdrawal, and replacement eligibility and
 replacement draft fields. Use the v2 Task review actions for the current
 revision. The v1 records remain readable as history. A legacy Goal retains its saved status
@@ -276,117 +240,29 @@ changed state still fails with `confirmation-mismatch` or a stale error,
 and Workplace asks the operator to preview again. The CLI keeps its typed
 TTY confirmations.
 
-| Method                    | Example params                                                      | Success result                                                    |
-| ------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `goal.retryDecomposition` | `{"id":"g12"}`                                                      | `{"id":"<uuid>"}`                                                 |
-| `task.retry`              | `{"id":"g12-3","expectedRetries":1}`                                | `{"id":"<uuid>","ref":"G12-3","status":"registered","retries":2}` |
-| `goal.discard`            | `{"id":"g12","confirm":"G12","expectedHead":null,"withoutPr":true}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
-| `goal.closePrAndDiscard`  | `{"id":"g12","confirm":"<prActions.closeAndDiscard>"}`              | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
-| `concierge.draft`         | `{"text":"Review the failed check"}`                                | `{"characters":23}`                                               |
-| `concierge.newSession`    | `{}`                                                                | `{}`                                                              |
+| Method                 | Example params                                  | Use                                                                                   |
+| ---------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `task.review`          | `{"id":"G12-3","revision":4,"action":"resume"}` | Resume a held v2 Task. The current Task detail determines which review actions apply. |
+| `goal.discard`         | `{"id":"G12","confirm":"G12"}`                  | Request discard of a v2 Goal and withdrawal of its remaining Tasks.                   |
+| `concierge.draft`      | `{"text":"Review the failed check"}`            | Put a consultation in the Concierge terminal as a draft.                              |
+| `concierge.newSession` | `{}`                                            | Start a new Concierge conversation.                                                   |
 
-Decomposition retry requires an active Goal whose `decomposition.retryable`
-is true. It resets the decomposition intent for the scheduler and requests
-another automatic attempt.
+For a failed or held v2 Task, read its current revision and hold in `task.get`.
+Use the Workplace Task controls to resume, request a revision, or withdraw
+when the current state permits it. Earlier retry notes, replacement links,
+and retirement records remain in Task history.
 
-`goal.closePr` closes an open PR and keeps its branch.
-`goal.closePrAndDiscard` is available on the human operator socket and web
-bridge. Pass the `prActions.closeAndDiscard` token from the Goal detail. It binds
-the confirmation to the PR number and full head SHA. The host verifies and
-closes the PR, deletes the Goal's remote branch with a lease, then discards the
-Goal. If an error leaves the authorized operation pending, the action
-returns `{"id":"<uuid>","ref":"G12","status":"closing","stage":"close-pr"}`.
-The stage is `close-pr`, `delete-branch`, or `discard`. The host retries
-from the recorded stage. Errors before authorization or after an abort
-are returned as errors. For example, an unreadable PR before authorization
-returns `goal-pr-state-unavailable`, and a PR still open after a successful
-close command returns `publish-close-unconfirmed`.
+`activity.workflow` takes `{}` and returns up to 20 recent v2 activity
+entries as `{kind, at, ref}`. Workplace shows these in the Workflow v2
+section.
 
-Task retry requires a failed Task in a Goal that has not been cancelled, with
-the retry count provided by the current Problem or Task detail. It records
-`task.retried` with the operator channel (`cli` or `operator-ui`) and resets
-the budget window in the same transaction. A changed count returns
-`task-retry-changed`.
-
-Workplace discard requires the exact uppercase Goal ref, the `head`, and
-the `discardBinding` from `goal.get` when the operator previewed the action.
-Send the binding as one top-level parameter, either `withoutPr: true` or
-`expectedClosedPrNumber` with a positive integer. Missing or conflicting
-bindings return `invalid-params`. The host returns `stale-confirmation` if
-publishing has started for a no-PR binding or the recorded closed PR no
-longer matches the supplied number.
-Once publishing starts, Workplace offers discard only for a closed PR. The
-host CLI `discard-goal` remains the path for an active Goal whose publish
-started without a PR. Both that CLI path and closed-PR discard wait briefly
-for the publisher lock. Retry `goal-busy` caused by lock contention. Once
-the lock is held, a push marker left over from a failed or interrupted push
-does not prevent CLI discard, and the remote branch is not deleted. A
-closed-PR discard accepts a leftover auto-merge marker. The
-`goal.discard-authorized` event records the leftover step as `pendingMutation`.
-Pending PR creation and open or merged PRs return `goal-pr-open` without a
-closed-PR binding. Close an open PR with `close-goal-pr <goalId>`, in
-Workplace, or on GitHub before retrying. For a merged PR, let Workplace
-record completion or use `complete-goal`. For pending PR creation, wait
-for Workplace to reconcile it.
-
-On confirmation with `expectedClosedPrNumber`, a running host check returns
-`host-check-blocked` before any provider read. Otherwise the host reads the
-PR again. A failed read returns `goal-pr-state-unavailable` and fails closed
-with no override. Retry once GitHub is reachable and `gh` is authenticated.
-A reopened or merged PR goes through normal PR observation, including
-disarming auto-merge when review or an unexpected head requires it, and
-returns `goal-pr-open`. If the provider returns a different PR number or
-closed PR head, discard returns `stale-confirmation`. Workplace does not
-watch for a PR reopened on GitHub after its Goal is discarded.
-
-`problem.list` includes `goalDiscardable: true` when the stored Goal and PR
-state allow a discard. `goal.get` supplies the binding only when the Goal is
-eligible and its head is readable. The `head` is the current private branch
-commit, or `null` if the branch is absent.
-`goal.get` sets `headAvailable: true` in both cases. If the private repository
-or ref cannot be read, Goal detail is still returned with `head: null` and
-`headAvailable: false`. Discard returns `goal-head-unavailable` when it
-cannot read the head, `goal-busy` for a busy Goal, or `stale-base` when the
-expected head differs from the current head. The host writes
-`goal.discard-authorized` before deleting the branch with a Git
-compare-and-swap, then records the resulting cancellation. If the eligibility
-recheck under the writer lock refuses the discard, the host makes a
-best-effort `goal.discard-refused` audit entry with the error code and
-operator origin. For a closed-PR discard, `goal.discard-authorized` includes
-`observedPr` with the PR number, state, and head.
-
-Export uses `goal.export` with `id`, `confirm`, and `expectedHead`.
-When Goal detail is exportable and a preview is available, `goal.get`
-includes `exportPreview` with `branch`, `from`, `to`, and a display name
-for the launcher target. `from` is null when the local branch is absent.
-The preview reads state without creating a ref or an audit event.
-If the destination is checked out or has diverged, `goal.get` returns a
-null preview and sets `exportBlockReason` to `branch-checked-out` or
-`non-fast-forward`. A preview with equal `from` and `to` indicates that
-the destination already points to the Goal head.
-
-Submit the full `to` as `expectedHead` and send the same phrase as
-the CLI invoked with the returned ref, for example
-`export-goal-branch G12 123456789abc`. The host chooses the checkout from
-the launch target. The confirmation binds the Goal head. On submission,
-the host checks the current destination ref for a fast-forward and uses
-that ref for the Git compare-and-swap. A changed Goal head or a stale
-destination ref returns `stale-base`. A checked-out or divergent branch
-returns the corresponding block reason. An export with equal `from` and
-`to` returns `already-exported` without writing audit events. A cancelled Goal returns
-`goal-inactive`, and a missing scanner returns `export-unavailable`.
-After screening the Goal changes, the host records `goal.export-authorized`
-before writing the local branch and `goal.exported` after it succeeds.
-The receipt contains `id`, `ref`, `branch`, `from`, and `to`.
-
-An eligible Goal with a newer local main has a `baseUpdatePreview` in
-`goal.get`. Submit its full `from` and `to` commits to `goal.updateBase`
-with the Goal `id` and a confirmation such as
-`update-goal-base G12 123456789abc`. The host reuses the CLI eligibility
-and ref checks. It records `goal.base-update-authorized` before applying
-the update. For a Goal without a branch, `goal.get` can expose its
-`planningCommit`. Updating that pin lapses pending Task-registration
-proposals in the same transaction. A changed preview needs a fresh confirmation.
+Calls to `task.retry`, `task.withdrawPreview`, `task.withdraw`,
+`task.supersedePreview`, `task.supersede`, `task.setIntegrationPolicy`,
+`goal.retryDecomposition`, `concierge.actions`, `concierge.stopActions`
+and the retired Goal publication methods return `workflow-v1-removed`
+with a short message pointing to v2 Workplace actions and the CLI history
+commands. The operator socket and bridge refuse these calls before parsing
+their former action parameters.
 
 `environment.status` reports the target's environment and the current
 Workplace build result. `environment.buildPreview` lists the destinations,

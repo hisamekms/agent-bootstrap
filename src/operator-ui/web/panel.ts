@@ -1,7 +1,7 @@
 import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
-import { conciergeActionsPanel } from "./concierge-actions-panel.ts";
-import { CONCIERGE_REFUSAL_LABELS } from "../../local-orchestrator/concierge-refusals.ts";
+import { workflowActivityPanel } from "./workflow-activity-panel.ts";
+
 import {
   escapeTerminalControls,
   gitDiffCommand,
@@ -69,14 +69,11 @@ import {
   delegationPanel,
   goalDelegation,
   projectInstructionsEditor,
-  taskDelegation,
 } from "./delegation-panel.ts";
 import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
 import {
   failureGuide,
   holdReason,
-  knownFailureCode,
-  replacementRequest,
   failureReason as sharedFailureReason,
   taskStopHold,
   workerNoChangesReason,
@@ -108,9 +105,7 @@ import {
   formatTokens,
   linkedRecordRefIndex,
   pendingDecisions,
-  planningDraft,
   groupProblems,
-  retryCommand,
   validScopeRequest,
   type Activity,
   type ActivityRow,
@@ -164,18 +159,6 @@ import {
   type MarkdownBlock,
   type MarkdownInline,
 } from "./model-markdown.ts";
-
-const labels = {
-  registered: "順番待ち",
-  running: "実行中",
-  review: "実行中",
-  "awaiting-integration": "順番待ち",
-  "awaiting-host-check": "順番待ち",
-  done: "完了",
-  failed: "停止中",
-  cancelled: "取り消し",
-  active: "進行中",
-} as const;
 
 const answerLabels = {
   "host-check": "ホスト検査",
@@ -4927,9 +4910,6 @@ const publishFailures = {
   ],
 } satisfies Record<PublishFailure, readonly [string, string]>;
 
-const emptyDecompositionAction = "Concierge に Task 分割を頼む";
-const emptyDecompositionMessage = "Task が登録されていません。";
-
 function turnReason(goal: GoalSummary, prSeparator = " · "): string {
   const { reason } = goal.turn;
   switch (reason.kind) {
@@ -4954,11 +4934,11 @@ function turnReason(goal: GoalSummary, prSeparator = " · "): string {
     case "decomposing":
       return "Task に分けています";
     case "retry-decomposition":
-      return "Task 分割をやり直す";
+      return "Task の計画が停止";
     case "decomposition-input-too-large":
       return failureGuide("planner-input-too-large").summary;
     case "empty-decomposition":
-      return emptyDecompositionAction;
+      return "Task が未登録";
     case "planning":
       return "AI が計画中";
     case "running":
@@ -6785,7 +6765,6 @@ function goalOperations(root: HTMLElement, goal: GoalDetail): WorkOperation[] {
   for (const [label, key] of [
     ["自動マージを解除", `pr-off:${id}`],
     ["PR を開く", `open-pr:${id}`],
-    ["Task 分割をやり直す", `retry-decomposition:${id}`],
     ["手で完了にする", `complete-after-merge:${id}`],
     ["ホスト検査を開く", `next-host-check:${id}`],
     ["書き出しコマンドをコピー", "export-goal"],
@@ -7180,19 +7159,12 @@ function guestOutputSection(output: GuestOutputView) {
   ];
 }
 
-function failureCard(
-  task: TaskDetail,
-  command: string | undefined,
-  renderFindings: ModelNoteRenderer,
-) {
+function failureCard(task: TaskDetail, renderFindings: ModelNoteRenderer) {
   if (!task.failure) return [];
   const { code, next, reviewFindings, workerNote, actorFailure } = task.failure;
   const scopeRequest = workerScopeRequest(task);
   const { executorFailure } = task;
   const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
-  const retry = command
-    ? commandControls(command, "やり直すコマンドをコピー", "copy-retry", true)
-    : undefined;
   return [
     group(
       "div",
@@ -7211,7 +7183,6 @@ function failureCard(
         ...(actorFailure
           ? [textElement("span", actorFailure.label, "meta")]
           : []),
-        ...(retry ? [retry.copy, retry.status] : []),
       ),
       // The scope request below already explains a needs-scope stop.
       ...(executorFailure && !scopeRequest
@@ -7300,7 +7271,6 @@ function failureCard(
             ),
           ]
         : []),
-      ...(retry ? [retry.text] : []),
     ),
   ];
 }
@@ -8981,11 +8951,8 @@ function checkDefinitionEvidence(
 
 function taskDetail(
   task: TaskDetail,
-  delegation: HTMLElement | undefined,
   pending: PanelInboxItem | undefined,
   openDecisions: () => void,
-  command: string | undefined,
-  retry: Node | undefined,
   hostCheckClear: HTMLElement | undefined,
   renderFindings: ModelNoteRenderer,
   openTask: (id: string) => void,
@@ -9118,12 +9085,7 @@ function taskDetail(
           "btn primary",
         )
       : undefined;
-  const changes = group("div", "stack", ...(retry ? [retry] : []));
-  const retryButton = task.failure
-    ? (changes.querySelector<HTMLElement>("[data-failure-primary]") ??
-      undefined)
-    : operationTargets(changes)(`retry:${task.id}`);
-  const failure = failureCard(task, command, renderFindings);
+  const failure = failureCard(task, renderFindings);
   const inspectFailure =
     task.failure && failureGuide(task.failure.code).fix === "investigate"
       ? action("詳細を見る", `failure-detail:${task.id}`, () => {
@@ -9172,15 +9134,11 @@ function taskDetail(
                 ),
               ]
             : []),
-          ...(taskState === "failed" || task.failure ? [changes] : []),
           ...(task.attention ? [textElement("p", task.attention, "meta")] : []),
         ]),
         {
           primary:
-            ownClear?.querySelector("button") ??
-            decision ??
-            retryButton ??
-            inspectFailure,
+            ownClear?.querySelector("button") ?? decision ?? inspectFailure,
           primaryLabel: ownClear ? "ホスト検査を開く" : undefined,
           revealOnly: Boolean(ownClear),
         },
@@ -9217,9 +9175,6 @@ function taskDetail(
       task.budgets.maxTokens,
       task.tokensIncomplete,
     ),
-    ...(delegation
-      ? [group("section", "stack", sectionTitle("統合の判断者"), delegation)]
-      : []),
     ...(pr ? [prLine] : []),
     ...(task.retired
       ? [
@@ -9336,7 +9291,6 @@ function taskDetail(
     // Another Task's block still stops this one; keep its controls reachable.
     ...(hostCheckClear && !ownClear ? [hostCheckClear] : []),
     ...(!attention && decision ? [decision] : []),
-    ...(taskState !== "failed" && !task.failure && retry ? [changes] : []),
     ...failure,
     ...(task.integrationNotice
       ? [
@@ -9434,17 +9388,13 @@ function taskDetail(
     main,
     taskRecord(task),
   );
-  const operations = taskOperations(task, root, delegation);
+  const operations = taskOperations(task, root);
   if (operations.length)
     header.append(workMenu(root, "Task", task.id, operations));
   return [root];
 }
 
-function taskOperations(
-  task: TaskDetail,
-  root: HTMLElement,
-  delegation: HTMLElement | undefined,
-): WorkOperation[] {
+function taskOperations(task: TaskDetail, root: HTMLElement): WorkOperation[] {
   const get = operationTargets(root);
   const { id } = task;
   const stopped = task.hostCheckJob
@@ -9467,47 +9417,15 @@ function taskOperations(
     const target = get(key);
     return { label, target, reason: target ? undefined : reason, run };
   };
-  const operations: WorkOperation[] = delegation
-    ? [
-        operation(
-          "やり直す",
-          `retry:${id}`,
-          stopped ??
-            (task.status === "failed" ? "やり直し不可" : "失敗時に使用可"),
-        ),
-        operation(
-          "範囲を足して置き換える",
-          `task-supersede:${id}`,
-          stopped ?? "置き換え不可",
-        ),
-        {
-          label: "統合の判断者を変える",
-          target: delegation.querySelector("button") ?? undefined,
-        },
-        operation(
-          "置き換えを頼む",
-          `task-supersede:${id}:consult`,
-          stopped ?? "置き換え案が必要な失敗時に使用可",
-          true,
-        ),
-        operation(
-          "やり直すコマンドをコピー",
-          "copy-retry",
-          stopped ?? "コマンドがありません",
-          true,
-        ),
-      ]
-    : [];
+  const operations: WorkOperation[] = [];
   for (const [label, key] of [
-    ["この案で置き換える", `task-supersede:${id}:worker`],
-    ["Concierge の案を開く", `task-supersede:${id}:draft`],
     ["ホスト検査のブロックを解除", "clear-host-check"],
     ["判断を開く", "task-decision"],
   ] as const) {
     const target = get(key);
     if (target) operations.push({ label, target });
   }
-  if (delegation || get(`task-withdraw:${id}`))
+  if (get(`task-withdraw:${id}`))
     operations.push({
       ...operation(
         "取り下げる",
@@ -12112,52 +12030,7 @@ function consultation(
   );
 }
 
-// Keep an unsent retry instruction when a retry fails for a reason other
-// than the instruction itself, so the operator does not have to retype it.
-const retryNoteDrafts = new Map<string, string>();
 const retryNoteLimit = 2000;
-let retryNoteCounter = 0;
-let reviewChoiceCounter = 0;
-
-function reviewRetryDraft(findings: ReviewFindings) {
-  if (findings === null)
-    return {
-      reason: "指摘が残っていないため、下書きは空です。",
-    };
-  if ("withheld" in findings)
-    return { reason: "指摘を表示できないため、下書きには入れていません。" };
-  if (findings.masked)
-    return {
-      reason:
-        "指摘に資格情報らしい文字列があるため、下書きには入れていません。",
-    };
-  const text = findings.text
-    .toWellFormed()
-    // oxlint-disable-next-line eslint/no-control-regex -- Retry notes reject these controls.
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
-    .replace(
-      /[\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Default_Ignorable_Code_Point}]/gu,
-      "",
-    );
-  if (!text.trim())
-    return {
-      reason: "指摘から入力できる文字が残らなかったため、下書きは空です。",
-    };
-  const characters = Array.from(text);
-  if (characters.length <= retryNoteLimit) return { text };
-  const draft = characters.slice(0, retryNoteLimit).join("");
-  return {
-    text: draft.trim() ? draft : "",
-    reason: `長いため ${retryNoteLimit} 文字までを入れました。`,
-  };
-}
-
-type TaskChangeReceipt =
-  Methods["task.withdraw"]["result"] | Methods["task.supersede"]["result"];
-type TaskChangeControls = {
-  accepted: (receipt: TaskChangeReceipt) => void;
-  hasWorkerSignal?: boolean;
-};
 
 const taskChangeErrors: Record<string, string> = {
   "scope-grant-directory":
@@ -12166,12 +12039,6 @@ const taskChangeErrors: Record<string, string> = {
     "追加するファイルを確認してください。重複、.git、無効なパスは指定できません。Goal 範囲外は 8 件までです。",
   "scope-grant-credential":
     "認証情報の確認を通過しませんでした。入力を見直してください。",
-  "task-supersede-unchanged":
-    "ファイル、説明、完了条件のいずれかを変更してください。",
-  "supersede-source-invalid":
-    "案は使えなくなりました。最新の内容を確認してください。",
-  "task-has-dependents": "依存する Task が残っています。先に対応してください。",
-  "task-change-channel": "この操作は Workplace から行ってください。",
   "confirmation-mismatch":
     "確認の内容が変わりました。もう一度確認してください。",
   "invalid-transition":
@@ -12194,600 +12061,6 @@ function taskChangeError(error: unknown) {
   return Object.hasOwn(taskChangeErrors, code)
     ? taskChangeErrors[code]!
     : "操作を完了できませんでした。";
-}
-
-// The state the preview showed has changed: sending the same phrase again
-// cannot succeed, so the operator must preview again.
-const staleTaskChange = new Set([
-  "confirmation-mismatch",
-  "invalid-transition",
-  "stale-digest",
-]);
-
-const withdrawalOutcomes: Record<
-  Methods["task.withdrawPreview"]["result"]["goalOutcome"],
-  string
-> = {
-  complete: "取り下げると Goal は完了します",
-  "others-remain": "ほかの Task が残っています",
-  "no-success":
-    "取り下げても Goal は完了しません。成功した Task がありません。Goal を計画し直すか取り消してください。",
-};
-
-function normalizeTaskText(value: string) {
-  return value.replace(/\r\n/g, "\n");
-}
-
-function supersedeWarnings(
-  contradictions: Methods["task.supersedePreview"]["result"]["contradictions"],
-  key: string,
-  description?: HTMLTextAreaElement,
-  acceptance?: readonly { textarea: HTMLTextAreaElement; index: number }[],
-) {
-  const lines = new Map<
-    string,
-    { index: number | undefined; line: string; paths: string[] }
-  >();
-  for (const { field, index, line, path } of contradictions) {
-    const lineKey = JSON.stringify([field, index, line]);
-    const existing = lines.get(lineKey);
-    if (existing) existing.paths.push(path);
-    else lines.set(lineKey, { index, line, paths: [path] });
-  }
-  return group(
-    "div",
-    "stack supersede-contradictions",
-    textElement(
-      "p",
-      "このままだと Worker がまた止まる可能性があります。次の文が追加したファイルを禁じています:",
-    ),
-    group(
-      "ul",
-      "",
-      ...Array.from(lines.values(), ({ index, line, paths }, n) => {
-        const entry = index === undefined ? undefined : acceptance?.[index];
-        const textarea = index === undefined ? description : entry?.textarea;
-        return group(
-          "li",
-          "",
-          textarea
-            ? action(
-                index === undefined
-                  ? "説明"
-                  : `完了条件 ${(entry?.index ?? index) + 1}`,
-                `${key}:contradiction:${n}`,
-                () => {
-                  textarea.focus();
-                  for (const match of textarea.value.matchAll(/[^\n]+/g)) {
-                    if (match[0].trim() !== line) continue;
-                    const start = match.index + match[0].indexOf(line);
-                    textarea.setSelectionRange?.(start, start + line.length);
-                    break;
-                  }
-                },
-                "link",
-              )
-            : textElement(
-                "span",
-                index === undefined ? "説明" : `完了条件 ${index + 1}`,
-              ),
-          document.createTextNode(" "),
-          textElement("bdi", escapeTerminalControls(line)),
-          textElement(
-            "bdi",
-            `（${paths.map(escapeTerminalControls).join("、")}）`,
-          ),
-        );
-      }),
-    ),
-    // The host returns at most 32 warnings.
-    ...(contradictions.length >= 32
-      ? [textElement("p", "ほかにもある可能性があります。", "meta")]
-      : []),
-  );
-}
-
-function supersedeParams(
-  task: Pick<TaskDetail, "id" | "description" | "acceptance">,
-  description: string,
-  criteria: readonly string[],
-  addedFiles: readonly string[],
-): Methods["task.supersedePreview"]["params"] {
-  const nextDescription = normalizeTaskText(description);
-  const acceptance = criteria
-    .map(normalizeTaskText)
-    .filter((value) => value !== "");
-  return {
-    id: task.id,
-    addedPaths: addedFiles.map((path) => path.trim()).filter(Boolean),
-    ...(nextDescription !== normalizeTaskText(task.description) && {
-      description: nextDescription,
-    }),
-    ...(JSON.stringify(acceptance) !==
-      JSON.stringify(task.acceptance.map(normalizeTaskText)) && { acceptance }),
-  };
-}
-
-function applySupersede(
-  channel: OperatorRequest,
-  params: Methods["task.supersedePreview"]["params"],
-  preview: Pick<
-    Methods["task.supersedePreview"]["result"],
-    "confirm" | "revision"
-  >,
-  source: NonNullable<Methods["task.supersede"]["params"]["source"]>,
-) {
-  return channel.request("task.supersede", {
-    ...params,
-    confirm: preview.confirm,
-    revision: preview.revision,
-    source,
-  });
-}
-
-function supersedeFiles(
-  preview: Methods["task.supersedePreview"]["result"],
-  showEmpty = false,
-) {
-  const outside = new Set(preview.scopeDelta.outsideGoalScope);
-  const added = new Set(preview.scopeDelta.addedPaths);
-  const inherited = [...outside].filter((path) => !added.has(path));
-
-  return preview.addedFiles.length || inherited.length
-    ? [
-        group(
-          "ul",
-          "stack",
-          ...preview.addedFiles.map(({ path, humanReview, caution }) =>
-            group(
-              "li",
-              "actions",
-              textElement("bdi", escapeTerminalControls(path)),
-              chip("ファイル", "neutral"),
-              chip("追加", "neutral"),
-              ...(outside.has(path)
-                ? [chip("グレー・Goal の範囲外", "neutral")]
-                : []),
-              ...(humanReview
-                ? [cautionMark("人の確認が必要（確認対象パス）")]
-                : []),
-              ...(caution ? [cautionMark("注意が必要なファイル")] : []),
-            ),
-          ),
-          ...inherited.map((path) =>
-            group(
-              "li",
-              "actions",
-              textElement("bdi", escapeTerminalControls(path)),
-              chip("引き継ぎ", "neutral"),
-              chip("グレー・Goal の範囲外", "neutral"),
-              ...(preview.inheritedHumanReviewPaths?.includes(path)
-                ? [cautionMark("人の確認が必要（確認対象パス）")]
-                : []),
-            ),
-          ),
-        ),
-      ]
-    : showEmpty
-      ? [textElement("p", "追加するファイルはありません。", "meta")]
-      : [];
-}
-
-function taskChangeActions(
-  channel: OperatorRequest,
-  id: string,
-  ref: string | null | undefined,
-  canSupersede: boolean,
-  canWithdraw: boolean,
-  failed: boolean,
-  hasDraft: boolean,
-  focusConcierge: () => void,
-  area: HTMLElement,
-  buttons: HTMLElement,
-  status: HTMLElement,
-  { accepted, hasWorkerSignal }: TaskChangeControls,
-  options?: { compact: boolean; code: string | null; ownReplacement: boolean },
-) {
-  const workerSignalUnavailable = "Worker の案は使えなくなりました。";
-  function start(
-    kind: "supersede" | "withdraw",
-    label: string,
-    source: NonNullable<
-      Methods["task.supersede"]["params"]["source"]
-    > = "operator",
-  ) {
-    const key = `task-${kind}:${id}`;
-    const trigger = action(
-      label,
-      source === "worker-signal"
-        ? `${key}:worker`
-        : source === "concierge-draft"
-          ? `${key}:draft`
-          : key,
-      () => {
-        if (buttons.hidden) return;
-        area.dataset.operatorConfirming = "true";
-        status.textContent = "";
-        buttons.hidden = true;
-        let active = true;
-        let sending = false;
-        const content = group("div", "stack");
-        const cancel = action("戻る", `${key}:cancel`, () => {
-          close();
-          // An expired suggestion removes its own button.
-          (trigger.isConnected
-            ? trigger
-            : buttons.querySelector<HTMLElement>("button")
-          )?.focus();
-        });
-        const actions = group("div", "actions", cancel);
-        const dialog = group(
-          "div",
-          "confirm stack task-change-confirm",
-          content,
-          actions,
-        );
-        dialog.setAttribute("role", "group");
-        dialog.setAttribute("aria-label", label);
-        area.append(dialog, status);
-        cancel.focus();
-
-        function close() {
-          active = false;
-          dialog.remove();
-          delete area.dataset.operatorConfirming;
-          buttons.hidden = false;
-        }
-
-        // The button sends the phrase exactly as the preview returned it, so
-        // the host still rejects it when the previewed state has changed.
-        function confirm(
-          phrase: string,
-          submitLabel: string,
-          send: (confirm: string) => Promise<TaskChangeReceipt>,
-          onError: (stale: boolean, code: string) => void,
-        ) {
-          const submit = action(
-            submitLabel,
-            `${key}:confirm`,
-            () => {
-              if (submit.disabled || sending) return;
-              sending = true;
-              submit.disabled = cancel.disabled = true;
-              status.textContent = "";
-              void send(phrase)
-                .then((receipt) => {
-                  close();
-                  buttons.hidden = true;
-                  accepted(receipt);
-                })
-                .catch((error: unknown) => {
-                  sending = false;
-                  submit.disabled = cancel.disabled = false;
-                  status.textContent = taskChangeError(error);
-                  const code = error instanceof Error ? error.message : "";
-                  onError(staleTaskChange.has(code), code);
-                });
-            },
-            "btn primary",
-          );
-          return submit;
-        }
-
-        if (kind === "withdraw") {
-          const again = action(
-            "もう一度確認する",
-            `${key}:preview`,
-            () => {
-              if (again.disabled) return;
-              again.disabled = true;
-              previewWithdrawal();
-            },
-            "btn secondary",
-          );
-          const previewWithdrawal = () => {
-            void channel
-              .request("task.withdrawPreview", { id })
-              .then((preview) => {
-                if (!active) return;
-                again.remove();
-                again.disabled = false;
-                status.textContent = "";
-                content.replaceChildren();
-                const { dependents, goalOutcome } = preview;
-                if (dependents.length) {
-                  content.append(
-                    textElement("p", taskChangeErrors["task-has-dependents"]!),
-                    group(
-                      "ul",
-                      "stack",
-                      ...dependents.map(({ ref, title, status }) =>
-                        group(
-                          "li",
-                          "",
-                          document.createTextNode(`${ref ?? "未登録"} `),
-                          modelTitle("span", escapeTerminalControls(title)),
-                          textElement(
-                            "span",
-                            `（${status === "pending" ? "承認待ち" : status === "succeeded" ? "完了" : labels[status]}）`,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                }
-                content.append(
-                  textElement("p", withdrawalOutcomes[goalOutcome]),
-                );
-                if (!dependents.length) {
-                  const submit = confirm(
-                    preview.confirm,
-                    "取り下げる",
-                    (phrase) =>
-                      channel.request("task.withdraw", {
-                        id,
-                        confirm: phrase,
-                        revision: preview.revision,
-                      }),
-                    (stale) => {
-                      if (!stale) return submit.focus();
-                      submit.remove();
-                      actions.append(again);
-                      again.focus();
-                    },
-                  );
-                  actions.append(submit);
-                }
-                cancel.focus();
-              })
-              .catch((error: unknown) => {
-                if (!active) return;
-                again.disabled = false;
-                status.textContent = taskChangeError(error);
-              });
-          };
-          previewWithdrawal();
-          return;
-        }
-
-        void channel
-          .request("task.get", { id })
-          .then((task) => {
-            if (!active) return;
-            const draft =
-              source === "concierge-draft" ? task.supersedeDraft : undefined;
-            const signal =
-              source === "worker-signal" ? workerScopeRequest(task) : undefined;
-            const missingSignal = source === "worker-signal" && !signal;
-            const final = group("div", "stack");
-            const oldPaths = group(
-              "ul",
-              "stack",
-              ...task.paths.map((path) =>
-                group(
-                  "li",
-                  "",
-                  textElement("code", escapeTerminalControls(path)),
-                ),
-              ),
-            );
-            const description = document.createElement("textarea");
-            const addedFiles = document.createElement("textarea");
-            description.value = missingSignal
-              ? ""
-              : (draft?.description ?? task.description);
-            description.rows = 3;
-            description.maxLength = 20_000;
-            addedFiles.rows = 3;
-            addedFiles.value =
-              (signal?.paths ?? draft?.addedFiles)?.join("\n") ?? "";
-            const criteria = group("div", "stack");
-            const entries: HTMLTextAreaElement[] = [];
-            const edit = () => {
-              final.replaceChildren();
-              status.textContent = "";
-            };
-            const addCriterion = (value: string) => {
-              const input = document.createElement("textarea");
-              input.value = value;
-              input.rows = 2;
-              input.maxLength = 20_000;
-              input.addEventListener("input", edit);
-              entries.push(input);
-              criteria.append(
-                group(
-                  "label",
-                  "stack",
-                  textElement("span", `完了条件 ${entries.length}`, "meta"),
-                  input,
-                ),
-              );
-              add.disabled = entries.length === 32;
-              return input;
-            };
-            const add = action(
-              "完了条件を追加",
-              `${key}:criterion`,
-              () => {
-                edit();
-                addCriterion("").focus();
-              },
-              "link",
-            );
-            if (!missingSignal)
-              (draft?.acceptance ?? task.acceptance).forEach(addCriterion);
-            description.addEventListener("input", edit);
-            addedFiles.addEventListener("input", edit);
-            const previewButton = action(
-              "確認する",
-              `${key}:preview`,
-              () => {
-                if (previewButton.disabled || sending) return;
-                edit();
-                const acceptanceEntries = entries
-                  .map((textarea, index) => ({
-                    textarea,
-                    index,
-                    value: normalizeTaskText(textarea.value),
-                  }))
-                  .filter(({ value }) => value !== "");
-                const params = supersedeParams(
-                  task,
-                  description.value,
-                  acceptanceEntries.map(({ value }) => value),
-                  addedFiles.value.split(/\r?\n/),
-                );
-                editor.disabled = true;
-                void channel
-                  .request("task.supersedePreview", params)
-                  .then((preview) => {
-                    if (!active) return;
-                    const delta = group(
-                      "div",
-                      "card stack task-scope-delta",
-                      textElement("p", "置き換えの変更内容", "title"),
-                      ...(task.actor !== preview.content.actor
-                        ? [
-                            textElement(
-                              "p",
-                              `実行者を ${task.actor} から ${preview.content.actor}（${preview.content.profile}）に変更`,
-                              "meta",
-                            ),
-                          ]
-                        : []),
-                      ...(preview.contradictions.length
-                        ? [
-                            supersedeWarnings(
-                              preview.contradictions,
-                              key,
-                              description,
-                              acceptanceEntries,
-                            ),
-                          ]
-                        : []),
-                      ...(preview.original.description !==
-                      preview.content.description
-                        ? [textElement("p", "説明を変更", "meta")]
-                        : []),
-                      ...(JSON.stringify(preview.original.acceptance) !==
-                      JSON.stringify(preview.content.acceptance)
-                        ? [textElement("p", "完了条件を変更", "meta")]
-                        : []),
-                      ...supersedeFiles(preview, true),
-                    );
-                    delta.tabIndex = -1;
-                    const submit = confirm(
-                      preview.confirm,
-                      "置き換えを確定",
-                      () => {
-                        editor.disabled = true;
-                        return applySupersede(channel, params, preview, source);
-                      },
-                      (stale, code) => {
-                        if (code === "supersede-source-invalid") {
-                          // The suggestion is gone, so drop its stale button.
-                          trigger.remove();
-                          final.replaceChildren();
-                          cancel.focus();
-                          return;
-                        }
-                        editor.disabled = false;
-                        if (!stale) return submit.focus();
-                        final.replaceChildren();
-                        previewButton.focus();
-                      },
-                    );
-                    final.append(delta, group("div", "actions", submit));
-                    editor.disabled = false;
-                    delta.focus();
-                  })
-                  .catch((error: unknown) => {
-                    if (!active) return;
-                    editor.disabled = false;
-                    status.textContent = taskChangeError(error);
-                    previewButton.focus();
-                  });
-              },
-              "btn secondary",
-            );
-            const editor = group(
-              "fieldset",
-              "task-change-form stack",
-              group(
-                "label",
-                "stack",
-                textElement("span", "追加するファイル（1 行に 1 件）"),
-                addedFiles,
-              ),
-              group("label", "stack", textElement("span", "説明"), description),
-              criteria,
-              add,
-              previewButton,
-            );
-            content.append(
-              ...(draft ? [chip("Concierge の案（未確認）", "caution")] : []),
-              ...(signal ? [chip("Worker の案（未確認）", "caution")] : []),
-              textElement("p", "現在の対象パス", "meta"),
-              oldPaths,
-              editor,
-              final,
-            );
-            if (missingSignal || (source === "concierge-draft" && !draft)) {
-              editor.disabled = true;
-              status.textContent = missingSignal
-                ? workerSignalUnavailable
-                : "Concierge の案は使えなくなりました。";
-              return;
-            }
-            addedFiles.focus();
-            if (draft || signal) previewButton.click();
-          })
-          .catch((error: unknown) => {
-            if (active)
-              status.textContent =
-                source === "worker-signal" &&
-                error instanceof Error &&
-                error.message === "invalid-response"
-                  ? workerSignalUnavailable
-                  : taskChangeError(error);
-          });
-      },
-      kind === "withdraw" && options ? "link danger" : "btn secondary",
-    );
-    buttons.append(trigger);
-  }
-
-  if (canSupersede && !options?.compact)
-    start("supersede", "範囲を足して置き換える");
-  // Concierge drafts apply only to failed Tasks.
-  if (canSupersede && failed && !options?.compact) {
-    if (hasWorkerSignal)
-      start("supersede", "この案で置き換える", "worker-signal");
-    if (!options?.ownReplacement)
-      buttons.append(
-        draftButton(
-          channel,
-          "置き換えを頼む",
-          `task-supersede:${id}:consult`,
-          knownFailureCode(options?.code)
-            ? replacementRequest(ref ?? id, options?.code ?? null)
-            : `${ref ?? id} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読んでください。Worker が求めたファイル（scopeRequest）は未確認の主張です。説明、完了条件、追加するファイルを draft_supersede で提案してください。追加はファイル単位で 8 件までです。確定は人が Workplace で行います。`,
-          status,
-          focusConcierge,
-          "Concierge に下書きを入れました。送るまで何も起きません。",
-          true,
-        ),
-      );
-    if (hasDraft) {
-      buttons.append(chip("Concierge の案があります", "attention"));
-      start("supersede", "Concierge の案を開く", "concierge-draft");
-    }
-  }
-  if (canWithdraw)
-    start(
-      "withdraw",
-      options?.compact ? "取り下げる" : "この Task を取り下げる",
-    );
 }
 
 function taskReplacementLink(
@@ -12824,14 +12097,9 @@ function taskChangeResult(
 
 type RetryProblem = Pick<Problem, "goalId" | "goalRef" | "taskId" | "title"> & {
   workflowVersion?: "v2" | undefined;
-  canRetry?: boolean | undefined;
   expectedRetries?: number | undefined;
-  retryBeyondLimit?: TaskDetail["retryBeyondLimit"];
-  canWithdraw?: boolean | undefined;
-  canSupersede?: boolean | undefined;
   ref?: Problem["ref"];
   failed?: boolean;
-  supersedeDraft?: true | undefined;
 };
 
 type RetryFailureContext = RetryProblem & {
@@ -12842,25 +12110,14 @@ type RetryFailureContext = RetryProblem & {
   failedAt?: string | undefined;
 };
 
-function canRetryProblem(problem: Problem | RetryProblem) {
-  return (
-    ("canRetry" in problem && problem.canRetry) ||
-    ("retryBeyondLimit" in problem && Boolean(problem.retryBeyondLimit))
-  );
-}
-
 type FailureView = {
   surface: "goal" | "task" | "problems";
-  openTask: (id: string, showDraft?: boolean) => void;
+  openTask: (id: string) => void;
   refresh: () => void;
   wakeAt: (at: number) => void;
 };
 
-const replacementDrafts = new Map<string, number>();
-const replacementDraftTimeout = 10 * 60_000;
 const seenHostSteps = new Set<string>();
-const replacementDraftSuccess =
-  "Concierge に下書きを入れました。Concierge の端末で Enter を押すと頼めます。";
 const localWaitTime = new Intl.DateTimeFormat("ja-JP", {
   hour: "2-digit",
   minute: "2-digit",
@@ -12870,170 +12127,6 @@ const localWaitTime = new Intl.DateTimeFormat("ja-JP", {
 function waitUntil(code: string | null, failedAt?: string) {
   const minutes = failureGuide(code).waitMinutes;
   return failedAt && minutes ? Date.parse(failedAt) + minutes * 60_000 : NaN;
-}
-
-function replacementCompare(
-  channel: OperatorRequest,
-  id: string,
-  area: HTMLElement,
-  trigger: HTMLButtonElement,
-  status: HTMLElement,
-  { openTask, refresh }: FailureView,
-) {
-  const content = group("div", "stack");
-  const back = action(
-    "戻る",
-    `compare:${id}:back`,
-    () => {
-      close();
-      trigger.focus();
-    },
-    "link",
-  );
-  const actions = group("div", "actions failure-compare-actions", back);
-  const compare = group("div", "stack failure-compare", content, actions);
-  compare.dataset.operatorConfirming = "true";
-  const triggerClass = trigger.className;
-  trigger.disabled = true;
-  trigger.className =
-    triggerClass.replace(/(^| )primary(?= |$)/, "$1secondary") +
-    " failure-ghost";
-  status.textContent = "案を確認しています…";
-  area.append(compare);
-  back.focus();
-
-  let active = true;
-  function close() {
-    active = false;
-    compare.remove();
-    trigger.className = triggerClass;
-    trigger.disabled = false;
-    status.textContent = "";
-  }
-  function failed(error: unknown) {
-    if (!active) return;
-    if (
-      error instanceof Error &&
-      error.message === "supersede-source-invalid"
-    ) {
-      close();
-      trigger.remove();
-      refresh();
-    }
-    status.textContent = taskChangeError(error);
-  }
-  void (async () => {
-    const task = await channel.request("task.get", { id });
-    if (!active) return;
-    const draft = task.supersedeDraft;
-    if (!draft) throw new Error("supersede-source-invalid");
-    const params = supersedeParams(
-      task,
-      draft.description ?? task.description,
-      draft.acceptance ?? task.acceptance,
-      draft.addedFiles ?? [],
-    );
-    const preview = await channel.request("task.supersedePreview", params);
-    if (!active) return;
-    status.textContent = "";
-    const countText = (value: string) =>
-      `${Array.from(value).length.toLocaleString("ja-JP")} 字`;
-    const rows = [
-      ["", "いま", "案"],
-      [
-        "説明",
-        countText(preview.original.description),
-        countText(preview.content.description),
-      ],
-      [
-        "完了条件",
-        `${preview.original.acceptance.length} 項目`,
-        `${preview.content.acceptance.length} 項目`,
-      ],
-      ["追加するファイル", "0 件", `${preview.addedFiles.length} 件`],
-    ];
-    content.append(
-      group(
-        "div",
-        "failure-compare-grid",
-        ...rows.flatMap((row, index) =>
-          row.map((value, column) =>
-            textElement(
-              column === 2 && index > 0 ? "strong" : "span",
-              value,
-              column === 0 || index === 0 ? "meta" : "",
-            ),
-          ),
-        ),
-      ),
-      sectionTitle("案の説明"),
-      group(
-        "div",
-        "failure-compare-description",
-        modelTitle(
-          "span",
-          preview.content.description
-            .split("\n")
-            .map(escapeTerminalControls)
-            .join("\n"),
-          "model-content",
-        ),
-      ),
-      sectionTitle("案の完了条件"),
-      group(
-        "ul",
-        "stack failure-compare-acceptance",
-        ...preview.content.acceptance.map((criterion) =>
-          group(
-            "li",
-            "",
-            modelTitle("span", escapeTerminalControls(criterion)),
-          ),
-        ),
-      ),
-      action(
-        "案の全文を見る",
-        `compare:${id}:full`,
-        () => openTask(id, true),
-        "link",
-      ),
-      ...(preview.contradictions.length
-        ? [supersedeWarnings(preview.contradictions, `compare:${id}`)]
-        : []),
-      sectionTitle("追加するファイル"),
-      ...supersedeFiles(preview, true),
-    );
-    if (draft.conciergeRefusal)
-      content.append(
-        textElement(
-          "p",
-          `Concierge は自分で確定せず、あなたに回しました：${CONCIERGE_REFUSAL_LABELS[draft.conciergeRefusal]}`,
-        ),
-      );
-    const apply = action(
-      "置き換える",
-      `compare:${id}:apply`,
-      () => {
-        if (apply.disabled) return;
-        apply.disabled = back.disabled = true;
-        status.textContent = "";
-        void applySupersede(channel, params, preview, "concierge-draft")
-          .then(() => {
-            close();
-            trigger.disabled = true;
-            refresh();
-          })
-          .catch((error: unknown) => {
-            apply.disabled = back.disabled = false;
-            if (error instanceof Error && staleTaskChange.has(error.message))
-              apply.remove();
-            failed(error);
-          });
-      },
-      "btn primary",
-    );
-    actions.append(apply);
-  })().catch(failed);
 }
 
 function workFailurePrimaryClass(button: HTMLElement, fixedWidth = true) {
@@ -13046,19 +12139,14 @@ function failureNext(
   area: HTMLElement,
   buttons: HTMLElement,
   status: HTMLElement,
-  retry: HTMLButtonElement | undefined,
   view: FailureView,
   focusConcierge: () => void,
 ) {
   const { taskId: id, code, expectedRetries } = problem;
   if (!id) return undefined;
   const key = `${id}:${expectedRetries}`;
-  const ref = problem.ref ?? id;
+
   const guide = failureGuide(code);
-  const canDraft =
-    problem.canSupersede &&
-    code !== "actor-unavailable" &&
-    problem.failed !== false;
   const open = (label: string, prefix: string) =>
     action(label, `${prefix}:${id}`, () => view.openTask(id), "link");
   const withTitle = (button: HTMLButtonElement, title: string) => {
@@ -13066,25 +12154,6 @@ function failureNext(
     button.setAttribute("aria-label", title);
     return button;
   };
-  const replacement = (again = false) =>
-    withTitle(
-      draftButton(
-        channel,
-        again ? "もう一度頼む" : "置き換えを頼む",
-        `task-supersede:${id}:consult${again ? ":again" : ""}`,
-        replacementRequest(ref, code),
-        status,
-        (queued) => {
-          if (!queued && guide.fix === "change-task") {
-            replacementDrafts.set(id, Date.now());
-            view.refresh();
-          }
-          focusConcierge();
-        },
-        replacementDraftSuccess,
-      ),
-      again ? "Concierge にもう一度頼む" : "Concierge に置き換えを頼む",
-    );
   const investigate = () => {
     const consult = consultation(channel, problem, status, focusConcierge);
     consult.className = "btn secondary";
@@ -13101,43 +12170,11 @@ function failureNext(
     button.className += " failure-ghost";
     return button;
   };
-  const requestedAt = replacementDrafts.get(id);
-  const expiresAt = (requestedAt ?? -Infinity) + replacementDraftTimeout;
-  if (problem.supersedeDraft || expiresAt <= Date.now())
-    replacementDrafts.delete(id);
   switch (guide.fix) {
     case "retry":
-      return retry ?? investigate();
     case "retry-with-notes":
-      if (canDraft && view.surface === "goal") buttons.append(replacement());
-      return retry ?? investigate();
-    case "change-task": {
-      if (!canDraft) return investigate();
-      if (problem.supersedeDraft && view.surface === "task")
-        return action("案を確認", `failure-compare:${id}`, () => {
-          operationTargets(area)(`task-supersede:${id}:draft`)?.click();
-        });
-      if (problem.supersedeDraft) {
-        const show = action("案を確認", `failure-compare:${id}`, () => {
-          if (!show.disabled)
-            replacementCompare(channel, id, area, show, status, view);
-        });
-        return withTitle(show, "Concierge の案を確認する");
-      }
-      if (replacementDrafts.has(id)) {
-        view.wakeAt(expiresAt);
-        status.textContent = replacementDraftSuccess;
-        const again = replacement(true);
-        again.className = "btn secondary";
-        again.dataset.replacementRequestAgain = "true";
-        buttons.prepend(again);
-        return ghost(
-          "案を作成中…",
-          "Concierge が案を作っています。Concierge の端末で Enter を押していなければ、押してください。",
-        );
-      }
-      return replacement();
-    }
+    case "change-task":
+      return investigate();
     case "host-setup": {
       const steps = group("div", "stack failure-steps");
       const next = problem.next ?? guide.steps;
@@ -13162,7 +12199,7 @@ function failureNext(
       }
       steps.hidden = !seenHostSteps.has(key);
       area.append(steps);
-      if (!steps.hidden) return retry ?? investigate();
+      if (!steps.hidden) return investigate();
       return withTitle(
         action("手順を見る", `failure-steps:${id}`, () => {
           seenHostSteps.add(key);
@@ -13175,13 +12212,14 @@ function failureNext(
     case "wait": {
       const at = waitUntil(code, problem.failedAt);
       if (at > Date.now()) {
-        retry?.remove();
         view.wakeAt(at);
         const time = localWaitTime.format(at);
-        return ghost(`${time} から`, `${time} 以降にやり直せます`);
+        return ghost(
+          `${time} まで`,
+          `${time} 以降に Task の詳細で状況を確認してください。`,
+        );
       }
-      if (guide.waitMinutes) return retry ?? investigate();
-      retry?.remove();
+      if (guide.waitMinutes) return investigate();
       return ghost("待つ", guide.outcome);
     }
     case "investigate":
@@ -13197,15 +12235,13 @@ export function problemActions(
   focusConcierge: () => void,
   accepted: (receipt: "retried" | "cancelled") => void,
   review?: { findings: ReviewFindings; output: HTMLElement },
-  taskChange?: TaskChangeControls,
   failureView?: FailureView,
   omitConsultation = false,
 ) {
-  const { goalId, goalRef, taskId, expectedRetries } = problem;
+  const { goalId, goalRef, taskId } = problem;
   const v2 = problem.workflowVersion === "v2";
   const fullProblem = "kind" in problem ? problem : undefined;
   const key = taskId ?? goalId ?? "problem";
-  const draftKey = `${taskId}:${expectedRetries}`;
   const area = group("div", review ? "stack review-actions-area" : "stack");
   const status = textElement("p", "", "meta decision-event");
   status.setAttribute("role", "status");
@@ -13229,7 +12265,6 @@ export function problemActions(
           }),
         }
       : undefined;
-  const guide = failure && failureGuide(failure.code);
   if (failure) area.dataset.failureActions = "true";
   if (fullProblem && !failure && !omitConsultation) {
     const consult = consultation(channel, fullProblem, status, focusConcierge);
@@ -13240,220 +12275,65 @@ export function problemActions(
   if (review) buttons.append(links);
   area.append(buttons, status);
 
-  function confirm(
-    message: string | [string, ...string[]],
-    label: string,
+  function confirmDiscard(
+    [line, ...details]: [string, ...string[]],
     trigger: HTMLElement,
-    danger: boolean,
-    send: (note?: string) => Promise<unknown>,
-    receipt: "retried" | "cancelled",
-    noteLabel = "やり直す（指示を添えて）",
-    withFindings?: ReviewFindings | false,
+    send: () => Promise<unknown>,
   ) {
     status.textContent = "";
     buttons.hidden = true;
     area.dataset.operatorConfirming = "true";
-    const [line, ...details]: [string, ...string[]] =
-      typeof message === "string" ? [message] : message;
     const msg = textElement("bdi", line, "q");
-    if (danger)
-      msg.append(textElement("span", "取り消すと戻せません。", "danger-text"));
+    msg.append(textElement("span", "取り消すと戻せません。", "danger-text"));
     for (const detail of details)
       msg.append(document.createElement("br"), textElement("span", detail));
-    const note =
-      receipt === "retried" ? document.createElement("textarea") : undefined;
-    const draft =
-      note && withFindings !== false
-        ? retryNoteDrafts.get(draftKey)
-        : undefined;
-    const prefill =
-      draft === undefined &&
-      withFindings !== undefined &&
-      withFindings !== false
-        ? reviewRetryDraft(withFindings)
-        : undefined;
-    const draftReason =
-      draft !== undefined
-        ? "前に書いた指示を表示しています。"
-        : prefill?.reason;
-    const draftStatus = draftReason
-      ? textElement("p", draftReason, "meta review-prefill-status")
-      : undefined;
-    const prefillText = prefill?.text;
-    const modelDraftStatus = prefillText
-      ? textElement(
-          "p",
-          "Reviewer の指摘から作った下書きです。読んで直してから送ってください。",
-          "meta caution review-prefill-status",
-        )
-      : undefined;
-    const counter = textElement("span", `0 / ${retryNoteLimit}`, "meta");
     const cancel = action("戻る", `back:${key}`, () => {
-      // An emptied textarea clears the saved draft so the findings prefill returns.
-      if (
-        note &&
-        (withFindings === undefined ||
-          (withFindings !== false && !note.value.trim()))
-      )
-        retryNoteDrafts.delete(draftKey);
       status.textContent = "";
       reset();
     });
     const submit = action(
-      label,
+      "取り消す",
       `confirm:${key}`,
       () => {
         if (submit.disabled) return;
         submit.disabled = cancel.disabled = true;
-        if (note) note.disabled = true;
         status.textContent = "";
-        void send(note?.value.trim() ? note.value : undefined)
+        void send()
           .then(() => {
             delete area.dataset.operatorConfirming;
-            if (note) retryNoteDrafts.delete(draftKey);
-            area.replaceChildren(problemReceipt(problem, receipt, goalLink));
-            accepted(receipt);
+            area.replaceChildren(
+              problemReceipt(problem, "cancelled", goalLink),
+            );
+            accepted("cancelled");
           })
           .catch((error: unknown) => {
-            const code = error instanceof Error ? error.message : "";
-            if (
-              note &&
-              (code === "retry-note-invalid" ||
-                code === "retry-note-credential")
-            ) {
-              submit.disabled = cancel.disabled = note.disabled = false;
-              status.textContent =
-                code === "retry-note-invalid"
-                  ? "指示は 2,000 文字以内で、制御文字や見えない書式文字（「❤️」のような絵文字に付く異体字セレクタや結合文字を含む）を含めずに入力してください。改行とタブは使えます。"
-                  : "指示を送れませんでした。秘密情報らしき記述を取り除いてから、もう一度お試しください。";
-              note.focus();
-              return;
-            }
-            if (note?.value.trim() && note.value !== prefillText)
-              retryNoteDrafts.set(draftKey, note.value);
-            else if (note && withFindings !== false)
-              retryNoteDrafts.delete(draftKey);
             reset();
-            status.textContent =
-              code === "stale-base" ||
-              (receipt === "cancelled" && code === "stale-confirmation")
-                ? "Goal が変わりました。もう一度確認してください。"
-                : code === "goal-head-unavailable"
-                  ? "Goal のブランチを確認できないため、取り消せません。"
-                  : code === "goal-busy"
-                    ? "Goal は作業中のため、取り消せません。"
-                    : code === "task-retry-changed"
-                      ? "Task が変わりました。もう一度確認してください。"
-                      : code === "task-retry-override-limit"
-                        ? "上限を超えてやり直せる回数を使い切りました。"
-                        : code === "host-check-blocked"
-                          ? "先に Workplace の Task 詳細でホスト検査のブロックを解除してください。"
-                          : "操作を確定できませんでした。";
-            if (receipt === "cancelled" && code === "host-check-blocked")
-              status.textContent =
-                "ホスト検査が実行中です。完了後にもう一度お試しください。";
-            if (code === "goal-pr-open")
-              status.textContent = goalPrOpenGuidance;
-            if (code === "goal-pr-state-unavailable")
-              status.textContent = goalPrStateUnavailable;
+            const code = error instanceof Error ? error.message : "";
+            const messages: Record<string, string> = {
+              "stale-base": "Goal が変わりました。もう一度確認してください。",
+              "stale-confirmation":
+                "Goal が変わりました。もう一度確認してください。",
+              "goal-head-unavailable":
+                "Goal のブランチを確認できないため、取り消せません。",
+              "goal-busy": "Goal は作業中のため、取り消せません。",
+              "host-check-blocked":
+                "ホスト検査が実行中です。完了後にもう一度お試しください。",
+              "goal-pr-open": goalPrOpenGuidance,
+              "goal-pr-state-unavailable": goalPrStateUnavailable,
+            };
+            status.textContent = Object.hasOwn(messages, code)
+              ? messages[code]!
+              : "操作を確定できませんでした。";
           });
       },
-      danger ? "btn danger" : "btn primary",
+      "btn danger",
     );
-    const strip = group(
-      "div",
-      danger ? "confirm reject" : "confirm",
-      msg,
-      ...(note
-        ? [
-            group(
-              "label",
-              "retry-note",
-              textElement("span", "次の試行への指示（任意）", "meta"),
-              note,
-            ),
-            counter,
-            ...(draftStatus ? [draftStatus] : []),
-            ...(modelDraftStatus ? [modelDraftStatus] : []),
-          ]
-        : []),
-      cancel,
-      submit,
-    );
+    const strip = group("div", "confirm reject", msg, cancel, submit);
     labelGoalNextConfirmation(trigger, cancel, submit);
-    if (note) {
-      // The native maxLength counts UTF-16 units; count code points instead.
-      const limit = retryNoteLimit;
-      note.rows = prefillText
-        ? Math.min(12, Math.max(3, prefillText.split("\n").length))
-        : 3;
-      if (prefillText) note.className = "review-note-prefilled";
-      counter.id = `retry-note-count-${++retryNoteCounter}`;
-      if (draftStatus) draftStatus.id = `${counter.id}-draft`;
-      if (modelDraftStatus) modelDraftStatus.id = `${counter.id}-prefill`;
-      const ref = trigger.closest<HTMLElement>(".goal-detail")?.dataset.goalRef;
-      const update = (composing = false) => {
-        const characters = Array.from(note.value);
-        if (!composing && characters.length > limit)
-          note.value = characters.slice(0, limit).join("");
-        const descriptions = [counter.id];
-        if (draftStatus) {
-          draftStatus.hidden =
-            !prefillText && draft === undefined && Boolean(note.value);
-          if (!draftStatus.hidden) descriptions.push(draftStatus.id);
-        }
-        if (modelDraftStatus) {
-          modelDraftStatus.hidden = note.value !== prefillText;
-          if (!modelDraftStatus.hidden) descriptions.push(modelDraftStatus.id);
-        }
-        note.setAttribute("aria-describedby", descriptions.join(" "));
-        counter.textContent = `${Math.min(characters.length, limit)} / ${limit}`;
-        submit.textContent = note.value.trim() ? noteLabel : label;
-        if (ref)
-          submit.setAttribute("aria-label", `${ref} の ${submit.textContent}`);
-      };
-      note.addEventListener("input", (event) =>
-        update((event as InputEvent).isComposing === true),
-      );
-      note.addEventListener("compositionend", () => update());
-      // The native textarea limit uses UTF-16. Count supplementary characters
-      // once, including when pasted into the middle of an existing note.
-      const insert = (event: Event, text: string) => {
-        const inserted = text.replace(/\r\n?/g, "\n");
-        const start = note.selectionStart;
-        const end = note.selectionEnd;
-        const rest = note.value.slice(0, start) + note.value.slice(end);
-        if (!inserted || rest.length + inserted.length <= limit) return;
-        const remaining = Math.max(0, limit - Array.from(rest).length);
-        event.preventDefault();
-        note.setRangeText(
-          Array.from(inserted).slice(0, remaining).join(""),
-          start,
-          end,
-          "end",
-        );
-        update();
-      };
-      note.addEventListener("beforeinput", (event) => {
-        if (!event.cancelable || !event.inputType.startsWith("insert")) return;
-        const text =
-          event.inputType === "insertLineBreak" ||
-          event.inputType === "insertParagraph"
-            ? "\n"
-            : (event.data ?? event.dataTransfer?.getData("text/plain") ?? "");
-        insert(event, text);
-      });
-      note.addEventListener("paste", (event) => {
-        insert(event, event.clipboardData?.getData("text/plain") ?? "");
-      });
-      note.value = draft ?? prefillText ?? "";
-      update();
-    }
     strip.setAttribute("role", "group");
     strip.setAttribute("aria-label", "操作の確認");
     area.append(strip);
-    if (guide?.fix === "retry-with-notes" && note) note.focus();
-    else cancel.focus();
+    cancel.focus();
 
     function reset() {
       strip.remove();
@@ -13507,14 +12387,12 @@ export function problemActions(
               restore(message);
               return;
             }
-            confirm(
+            confirmDiscard(
               [
                 `${goal.ref}「${goal.title || goalTitle || goal.ref}」を取り消します。`,
                 ...(binding.withoutPr ? goalDiscardWithoutPrLines(goal) : []),
               ],
-              "取り消す",
               discard,
-              true,
               () =>
                 channel.request("goal.discard", {
                   id: goal.id,
@@ -13522,7 +12400,6 @@ export function problemActions(
                   expectedHead: goal.head,
                   ...binding,
                 }),
-              "cancelled",
             );
             discard.disabled = false;
           })
@@ -13535,155 +12412,6 @@ export function problemActions(
     if (review) links.append(discard);
     else buttons.prepend(discard);
   }
-  const canRetry = !v2 && "canRetry" in problem && problem.canRetry;
-  const offer =
-    !v2 && !canRetry && "retryBeyondLimit" in problem
-      ? problem.retryBeyondLimit
-      : undefined;
-  let retryControl: HTMLButtonElement | undefined;
-  if (taskId && typeof expectedRetries === "number" && (canRetry || offer)) {
-    const overrideLabel = "やり直す（上限を超えて）";
-    const retryButton = (
-      label: string,
-      focusKey: string,
-      classes: string,
-      withFindings?: ReviewFindings | false,
-    ) => {
-      const retry = action(
-        label,
-        focusKey,
-        () => {
-          if (buttons.hidden) return;
-          confirm(
-            offer
-              ? `「${problem.title}」はやり直しの上限（${offer.limit} 回）に達しています。使った回数は ${offer.retries} 回です。上限を超えて 1 回だけやり直します（残り ${offer.overrideLimit - offer.overrides} 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。`
-              : `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
-            offer ? overrideLabel : "やり直す",
-            retry,
-            false,
-            (note) =>
-              channel.request("task.retry", {
-                id: taskId,
-                expectedRetries,
-                ...(note !== undefined && { note }),
-                ...(offer && {
-                  beyondLimit: true,
-                  confirm: `retry-beyond-limit ${taskId} ${expectedRetries}`,
-                }),
-              }),
-            "retried",
-            offer ? overrideLabel : undefined,
-            withFindings,
-          );
-        },
-        classes,
-      );
-      return retry;
-    };
-    const failureRetryLabel =
-      guide?.fix === "retry-with-notes" ? guide.action : "やり直す";
-    const describeRetry = (button: HTMLButtonElement) => {
-      const full =
-        guide?.fix === "retry-with-notes"
-          ? guide.action === "指摘で直す"
-            ? "指摘を添えてやり直す"
-            : "指示を添えてやり直す"
-          : "やり直す";
-      button.title = offer ? `${full}（上限を超えて）` : full;
-      button.setAttribute("aria-label", button.title);
-    };
-    if (failure && !review) {
-      retryControl = retryButton(
-        failureRetryLabel,
-        `retry:${key}`,
-        "btn secondary",
-      );
-      describeRetry(retryControl);
-      buttons.append(retryControl);
-    } else if (review) {
-      const choice = (button: HTMLElement, consequence: string) => {
-        const description = textElement("p", consequence, "meta");
-        description.id = `review-choice-${++reviewChoiceCounter}`;
-        button.setAttribute("aria-describedby", description.id);
-        return group("div", "review-choice", button, description);
-      };
-      retryControl = retryButton(
-        failure
-          ? failureRetryLabel
-          : offer
-            ? overrideLabel
-            : "やり直す（指摘を添えて）",
-        `retry:${key}`,
-        failure ? "btn secondary" : "btn primary",
-        review.findings,
-      );
-      if (failure) describeRetry(retryControl);
-      const choices = group(
-        "div",
-        "review-choices",
-        choice(
-          retryControl,
-          (offer ? "上限を超えて 1 回だけやり直します。" : "") +
-            (review.findings &&
-            "text" in review.findings &&
-            !review.findings.masked
-              ? "指摘を下書きに入れます。直してから送ると、次の実行、レビュー、統合の承認に 1 回だけ届きます。"
-              : "自分で指示を書くと、次の試行に 1 回だけ届きます。"),
-        ),
-        ...(offer
-          ? []
-          : [
-              choice(
-                retryButton(
-                  "やり直す（そのまま）",
-                  `retry-plain:${key}`,
-                  "btn secondary",
-                  false,
-                ),
-                "指摘は渡さず、同じ内容でもう一度試します。",
-              ),
-            ]),
-      );
-      buttons.prepend(choices);
-    } else
-      buttons.append(
-        retryButton(
-          offer ? overrideLabel : "やり直す",
-          `retry:${key}`,
-          offer ? "link" : "btn primary",
-        ),
-      );
-  }
-  if (!v2 && taskId && taskChange)
-    taskChangeActions(
-      channel,
-      taskId,
-      "taskRef" in problem
-        ? problem.taskRef
-        : "ref" in problem
-          ? problem.ref
-          : undefined,
-      "canSupersede" in problem && problem.canSupersede === true,
-      "canWithdraw" in problem && problem.canWithdraw === true,
-      "failed" in problem
-        ? problem.failed === true
-        : "kind" in problem &&
-            (!("code" in problem) || problem.code !== "actor-unavailable"),
-      "supersedeDraft" in problem && problem.supersedeDraft === true,
-      focusConcierge,
-      area,
-      buttons,
-      status,
-      taskChange,
-      failure && failureView
-        ? {
-            compact: failureView.surface === "goal",
-            code: failure.code,
-            ownReplacement:
-              guide?.fix === "change-task" && !failure.supersedeDraft,
-          }
-        : undefined,
-    );
   if (failure && failureView) {
     const primary = failureNext(
       channel,
@@ -13691,7 +12419,6 @@ export function problemActions(
       area,
       buttons,
       status,
-      retryControl,
       failureView,
       focusConcierge,
     );
@@ -13745,7 +12472,6 @@ function problemCard(
   title: string | undefined,
   focusConcierge: () => void,
   accepted: (problem: Problem, receipt: "retried" | "cancelled") => void,
-  taskChange: TaskChangeControls,
   watch: Watch,
   renderFindings: ModelNoteRenderer,
   failureView: FailureView,
@@ -13760,11 +12486,7 @@ function problemCard(
     );
   const { goalId, taskId } = first;
   const model = rows.find(({ title }) => title)?.title;
-  const actionProblem =
-    rows.find(canRetryProblem) ??
-    rows.find((row) => "canRetry" in row) ??
-    rows.find((row) => !isV2Hold(row)) ??
-    first;
+  const actionProblem = rows.find((row) => !isV2Hold(row)) ?? first;
   const onlyHolds = rows.every(isV2Hold);
   const over = rows.filter(({ kind }) => kind === "execution-over-budget");
   const matching = items.filter(
@@ -13884,7 +12606,6 @@ function problemCard(
       focusConcierge,
       (receipt) => accepted(actionProblem, receipt),
       undefined,
-      taskChange,
       failureView,
       isV2Hold(actionProblem),
     ),
@@ -14052,34 +12773,6 @@ export function createHostPanel(
         ),
       );
     }
-    if (concierge?.monitor) {
-      const { armed, armedUntil } = concierge.monitor;
-      lifecycleNotice.append(
-        textElement(
-          "p",
-          armed && armedUntil
-            ? `失敗の知らせは Monitor で届けます（${formatTimestamp(armedUntil)} まで待ち受け）。`
-            : "Concierge の Monitor が止まっています。失敗の知らせは端末への貼り付けで届けます。",
-        ),
-      );
-    }
-    const failureBlocks = concierge?.taskFailureSignalBlockReasons;
-    if (failureBlocks?.length) {
-      const blocked = textElement(
-        "p",
-        `Concierge に失敗の知らせを届けられていません（${signalReasonText(failureBlocks)}）。`,
-      );
-      lifecycleNotice.append(blocked);
-      if (concierge?.taskFailureSignalStuckSince) {
-        blocked.setAttribute("role", "alert");
-        lifecycleNotice.append(
-          textElement(
-            "p",
-            `${formatTimestamp(concierge.taskFailureSignalStuckSince)} から 5 分以上届けられていません。端末の下書きを送るか消すか、失敗した Task を Concierge に直接伝えてください。`,
-          ),
-        );
-      }
-    }
     if (concierge?.waitingFor === "tasks")
       lifecycleNotice.append(
         textElement(
@@ -14194,7 +12887,6 @@ export function createHostPanel(
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
-  let pendingTaskDraft: string | undefined;
   let pendingGoalNoteDecision: string | undefined;
   const goalDecisionDrafts = new Map<string, GoalDecisionDraft>();
   let failureWake: ReturnType<typeof setTimeout> | undefined;
@@ -14214,9 +12906,8 @@ export function createHostPanel(
   ): FailureView {
     return {
       surface,
-      openTask(id, showDraft) {
+      openTask(id) {
         openTask(id);
-        if (showDraft) pendingTaskDraft = id;
       },
       refresh: refreshFailure,
       wakeAt(at) {
@@ -14240,8 +12931,8 @@ export function createHostPanel(
   const projectInstructions =
     channel && projectInstructionsEditor(channel, formatTimestamp);
   const outputLanguage = channel && outputLanguageSetting(channel);
-  const conciergeActions =
-    channel && conciergeActionsPanel(channel, formatTimestamp);
+  const workflowActivity =
+    channel && workflowActivityPanel(channel, formatTimestamp);
   let previousWorkplace = "";
   let previousHistory = "";
   const improvementSignatures = new Map<string, string>();
@@ -14334,9 +13025,7 @@ export function createHostPanel(
   const renderReviewFindings: ModelNoteRenderer = (findings, key, kind) =>
     modelNoteBlock(findings, key, openedReviewFindings, kind);
   const goalDecisionDisclosures = new Map<string, GoalDecisionDisclosure>();
-  const draftedPlans = new Set<string>();
   // Empty-decomposition drafts keep the button but keep showing their status.
-  const draftedEmptyPlans = new Set<string>();
   const tracks = new Map<
     string,
     { ref: string; title: string; goal?: GoalSummary }
@@ -14345,7 +13034,6 @@ export function createHostPanel(
     string,
     { problem: Problem; receipt: "retried" | "cancelled" }
   >();
-  const taskChangeReceipts = new Map<string, TaskChangeReceipt>();
   let decisionOrder: string[] = [];
   let activity: Activity = {
     running: [],
@@ -14353,91 +13041,6 @@ export function createHostPanel(
     queuedCount: 0,
     yourTurn: 0,
   };
-
-  function planButton(
-    ref: string,
-    title: string,
-    emptyDecomposition = false,
-    soleAction = false,
-  ) {
-    const status = textElement("span", "", "muted");
-    status.setAttribute("role", "status");
-    const message = "下書きを入れました（Enter で送ります）";
-    const alreadyDrafted = !emptyDecomposition && draftedPlans.has(ref);
-    if (alreadyDrafted || (emptyDecomposition && draftedEmptyPlans.has(ref)))
-      status.textContent = message;
-    const button =
-      channel &&
-      draftButton(
-        channel,
-        emptyDecomposition
-          ? emptyDecompositionAction
-          : "Concierge に計画を頼む",
-        `plan:${ref}`,
-        planningDraft(ref, title),
-        status,
-        (queued) => {
-          focusConcierge();
-          if (queued) return;
-          (emptyDecomposition ? draftedEmptyPlans : draftedPlans).add(ref);
-          void refresh(false);
-        },
-        message,
-        emptyDecomposition,
-      );
-    if (button && soleAction) button.className = "btn primary";
-    return group(
-      "span",
-      "plan-action",
-      ...(button && !alreadyDrafted ? [button] : []),
-      status,
-    );
-  }
-
-  function decompositionControls(goal: GoalSummary, soleAction = false) {
-    if (goal.status !== "active" || goal.publish.taskPullRequests) return [];
-    const { decomposition } = goal;
-    if (decomposition?.retryable) {
-      const status = textElement(
-        "span",
-        decomposition.blockedReason
-          ? "計画を待ち行列に追加できませんでした。"
-          : decomposition.instructionFailure
-            ? [
-                failureReason(decomposition.instructionFailure.code),
-                decomposition.instructionFailure.next,
-              ]
-                .filter(Boolean)
-                .join("。")
-            : decomposition.failureCode
-              ? failureReason(decomposition.failureCode)
-              : decomposition.status === "timed-out"
-                ? "AI の計画が時間切れになりました。"
-                : "AI が計画を完了できませんでした。",
-        "muted",
-      );
-      status.setAttribute("role", "status");
-      const retry = action(
-        "Task 分割をやり直す",
-        `retry-decomposition:${goal.id}`,
-        () => {
-          if (!channel || retry.disabled) return;
-          retry.disabled = true;
-          void channel
-            .request("goal.retryDecomposition", { id: goal.id })
-            .then(() => refresh(false))
-            .catch(() => {
-              status.textContent = "やり直しを受け付けられませんでした。";
-              retry.disabled = false;
-            });
-        },
-        soleAction ? "btn primary" : undefined,
-      );
-      retry.disabled = !channel;
-      return [group("div", "rowline", status, retry)];
-    }
-    return [];
-  }
 
   function goalHostCheckButton(
     goal: GoalSummary,
@@ -14535,7 +13138,6 @@ export function createHostPanel(
         focusConcierge,
         refreshFailure,
         review,
-        { accepted: refreshFailure },
         failureView("goal", openTask),
       );
     const why = (code: string | null, next?: string | HTMLElement) => {
@@ -14618,9 +13220,7 @@ export function createHostPanel(
       const problem = rows[0]!;
       if (problem.taskId && recovering.has(problem.taskId)) continue;
       const task = goal.tasks.find(({ id }) => id === problem.taskId);
-      const retryable =
-        rows.find(canRetryProblem) ?? rows.find((row) => "canRetry" in row);
-      const context = retryable ?? problem;
+      const context = problem;
       const subject = {
         ref: problem.taskRef ?? goal.ref,
         title: task?.title ?? (problem.title || goal.title),
@@ -14631,8 +13231,7 @@ export function createHostPanel(
         next?.kind === "failed" &&
         next.code === "review-concern" &&
         next.task?.id === context.taskId &&
-        (next.task.retry ?? next.task.retryBeyondLimit?.retries) ===
-          context.expectedRetries
+        task?.retries === context.expectedRetries
           ? next.task.reviewFindings
           : undefined;
       const card =
@@ -14681,7 +13280,6 @@ export function createHostPanel(
       const next = goal.nextAction;
       const failed =
         next?.kind === "failed" && next.task?.id === task.id ? next : undefined;
-      const retry = failed?.task?.retry;
       const problem: RetryFailureContext & { taskId: string } = {
         kind: "task-failed",
         code: failed?.code ?? null,
@@ -14690,14 +13288,7 @@ export function createHostPanel(
         goalRef: goal.ref,
         goalId: goal.id,
         title: task.title,
-        canRetry: typeof retry === "number",
-        expectedRetries:
-          retry ?? failed?.task?.retryBeyondLimit?.retries ?? task.retries,
-        retryBeyondLimit: failed?.task?.retryBeyondLimit,
-        canWithdraw: failed?.task?.canWithdraw,
-        canSupersede: failed?.task?.canSupersede,
-        failed: task.status === "failed",
-        supersedeDraft: failed?.task?.supersedeDraft,
+        expectedRetries: task.retries,
         failedAt: failed?.task?.failedAt,
         next: failed?.next,
       };
@@ -15061,7 +13652,6 @@ export function createHostPanel(
     return [...tracks].map(([id, track]) => [
       id,
       track,
-      draftedPlans.has(track.ref),
       activity.running.find(
         (run) => run.goalRef === track.ref && run.actor === "Planner",
       ),
@@ -15082,13 +13672,7 @@ export function createHostPanel(
       (run) => run.goalRef === ref && run.actor === "Planner",
     );
     const decomposition = goal?.decomposition;
-    const started = Boolean(
-      planner ||
-      queued ||
-      goal?.progress.total ||
-      goal?.turn.reason.kind === "planning" ||
-      goal?.turn.reason.kind === "decomposing",
-    );
+
     const plannerStatus = planner
       ? runningLine(planner, () => selectRun(planner))
       : textElement(
@@ -15121,15 +13705,6 @@ export function createHostPanel(
           textElement("span", `${ref} を作りました`, "muted"),
           true,
         ),
-        ...(!decomposition && goal && !goal.publish.taskPullRequests
-          ? [
-              step(
-                "Concierge に知らせる",
-                started ? undefined : planButton(ref, title),
-                started || draftedPlans.has(ref),
-              ),
-            ]
-          : []),
         step(
           "AI が Task を分ける",
           decomposition?.failureCode === "planner-input-too-large"
@@ -15141,7 +13716,7 @@ export function createHostPanel(
             : decomposition?.retryable
               ? textElement(
                   "span",
-                  "Task 分割を完了できませんでした。Goal の概要からやり直せます。",
+                  "Task 分割を完了できませんでした。Goal の詳細を確認し、作業を続ける場合は新しい Goal を作成してください。",
                   "muted",
                 )
               : plannerStatus,
@@ -15445,7 +14020,7 @@ export function createHostPanel(
         delegationSettings,
         ...(projectInstructions ? [projectInstructions.element] : []),
         ...(outputLanguage ? [outputLanguage.element] : []),
-        ...(conciergeActions ? [conciergeActions.element] : []),
+        ...(workflowActivity ? [workflowActivity.element] : []),
       );
     void refresh(false);
   }
@@ -15681,7 +14256,6 @@ export function createHostPanel(
     openedReviewFindings.clear();
     if (view.problems && !next.problems) {
       problemReceipts.clear();
-      taskChangeReceipts.clear();
     }
     if (next.history) inbox?.cancelConfirmation(element("decisions"));
     if (view.hostCheck && !next.hostCheck) {
@@ -15690,7 +14264,7 @@ export function createHostPanel(
     }
     const wasHistory = view.history;
     view = next;
-    pendingTaskDraft = pendingGoalNoteDecision = undefined;
+    pendingGoalNoteDecision = undefined;
     focusTaskRecord = false;
     clearFailureWake();
     previousView = "";
@@ -16170,7 +14744,7 @@ export function createHostPanel(
             ? channel.request("decision.adoptedRules", {})
             : undefined,
           section === "delegation" ? outputLanguage?.load() : undefined,
-          section === "delegation" ? conciergeActions?.load() : undefined,
+          section === "delegation" ? workflowActivity?.load() : undefined,
         ] as const);
         if (disconnected || socket !== channel.socket) continue;
         if (itemResult.status === "fulfilled" && itemResult.value) {
@@ -16613,44 +15187,12 @@ export function createHostPanel(
               decisionSnapshot(human),
               problems,
               goalSummary,
-              draftedPlans.has(detail.ref),
-              draftedEmptyPlans.has(detail.ref),
               exportMessage,
               publishMessage,
             ],
             () => {
               const otherActions: Node[] = [];
               const next = detail.nextAction;
-              const soleAction = humanDecisions.length === 0;
-              if (next?.kind === "retry-decomposition")
-                otherActions.push(...decompositionControls(detail, soleAction));
-              if (
-                !detail.publish.taskPullRequests &&
-                next?.kind === "decomposition-input-too-large"
-              )
-                otherActions.push(
-                  textElement(
-                    "p",
-                    failureGuide("planner-input-too-large").outcome,
-                    "meta",
-                  ),
-                );
-              if (
-                !detail.publish.taskPullRequests &&
-                next?.kind === "empty-decomposition"
-              )
-                otherActions.push(
-                  textElement("p", emptyDecompositionMessage, "meta"),
-                  planButton(detail.ref, detail.title, true, soleAction),
-                );
-              if (
-                !detail.publish.taskPullRequests &&
-                detail.turn.reason.kind === "not-planned" &&
-                next?.kind !== "empty-decomposition"
-              )
-                otherActions.push(
-                  planButton(detail.ref, detail.title, false, soleAction),
-                );
               if (
                 next?.kind === "host-check" &&
                 !humanDecisions.some(
@@ -16816,84 +15358,18 @@ export function createHostPanel(
           const decision = pending.find(
             (item) => item.subject.taskId === detail.id,
           );
-          const v2 =
-            detail.workflowVersion === "v2" || detail.workflow !== undefined;
-          const command =
-            v2 || detail.hostCheckJob
-              ? undefined
-              : retryCommand(detail.id, items);
+
           renderWork(
-            [detail, decision?.id, command, goalTitle(detail.goalId), nowTask],
+            [detail, decision?.id, goalTitle(detail.goalId), nowTask],
             () =>
               taskDetail(
                 detail,
-                v2 ? undefined : taskDelegation(detail, channel, savedPolicy),
                 decision,
                 () => {
                   if (decision?.kind === "host-check")
                     void openHostCheck(decision);
                   else navigate({ tab: "decisions" }, decision?.id);
                 },
-                command,
-                !v2 &&
-                  (detail.canRetry ||
-                    detail.retryBeyondLimit ||
-                    detail.canWithdraw ||
-                    detail.canSupersede ||
-                    detail.failure) &&
-                  !detail.hostCheckJob
-                  ? problemActions(
-                      channel,
-                      {
-                        goalId: detail.goalId,
-                        goalRef: detail.goalRef,
-                        taskId: detail.id,
-                        ref: detail.ref,
-                        title: detail.title,
-                        expectedRetries: detail.retries,
-                        canRetry: detail.canRetry,
-                        canWithdraw: detail.canWithdraw,
-                        canSupersede: detail.canSupersede,
-                        failed: detail.status === "failed",
-                        ...(detail.failure && {
-                          kind: "task-failed" as const,
-                          code: detail.failure.code,
-                          next: detail.failure.next,
-                          failedAt:
-                            problems
-                              .flat()
-                              .find(
-                                (problem) =>
-                                  problem.taskId === detail.id &&
-                                  problem.expectedRetries === detail.retries &&
-                                  "code" in problem,
-                              )?.at ??
-                            detail.executions.find(
-                              ({ code }) => code === detail.failure?.code,
-                            )?.finishedAt ??
-                            undefined,
-                        }),
-                        ...(detail.supersedeDraft && { supersedeDraft: true }),
-                        ...(detail.retryBeyondLimit && {
-                          retryBeyondLimit: detail.retryBeyondLimit,
-                        }),
-                      },
-                      undefined,
-                      goalLink,
-                      focusConcierge,
-                      () => void refresh(),
-                      undefined,
-                      {
-                        accepted: () => void refresh(),
-                        hasWorkerSignal: !!workerScopeRequest(detail),
-                      },
-                      detail.failure
-                        ? failureView("task", (taskId) =>
-                            navigate({ tab: "goals", taskId }),
-                          )
-                        : undefined,
-                    )
-                  : undefined,
                 detail.hostCheckJob
                   ? hostCheckBlock(channel, detail.hostCheckJob, goalRefresh())
                   : undefined,
@@ -16905,12 +15381,6 @@ export function createHostPanel(
               ),
             detail,
           );
-          if (pendingTaskDraft === detail.id) {
-            pendingTaskDraft = undefined;
-            operationTargets(element("goal-content"))(
-              `failure-compare:${detail.id}`,
-            )?.click();
-          }
         } else if (problemTab && problemResult.status === "fulfilled") {
           for (const [id, { problem }] of problemReceipts) {
             if (
@@ -16925,12 +15395,8 @@ export function createHostPanel(
               problemReceipts.delete(id);
           }
           const receipts = [...problemReceipts.values()];
-          const taskChanges = [...taskChangeReceipts.values()];
           const currentProblems = problems.filter(
             (rows) =>
-              !rows.some(
-                ({ taskId }) => taskId && taskChangeReceipts.has(taskId),
-              ) &&
               !receipts.some(({ problem, receipt }) =>
                 rows.some((row) =>
                   receipt === "cancelled"
@@ -16943,24 +15409,11 @@ export function createHostPanel(
             [
               currentProblems,
               receipts,
-              taskChanges,
               currentProblems.map(([row]) => goalTitle(row?.goalId)),
             ],
             () => [
               ...receipts.map(({ problem, receipt }) =>
                 problemReceipt(problem, receipt, goalLink),
-              ),
-              ...taskChanges.map((receipt) =>
-                taskChangeResult(
-                  receipt.ref,
-                  "replacementTaskId" in receipt
-                    ? {
-                        id: receipt.replacementTaskId,
-                        ref: receipt.replacementRef,
-                      }
-                    : undefined,
-                  (taskId) => navigate({ tab: "goals", taskId }),
-                ),
               ),
               ...(currentProblems.length
                 ? currentProblems.map((rows) =>
@@ -16980,12 +15433,6 @@ export function createHostPanel(
                         problemReceipts.set(key, { problem, receipt });
                         void refresh();
                       },
-                      {
-                        accepted: (receipt) => {
-                          taskChangeReceipts.set(receipt.id, receipt);
-                          void refresh();
-                        },
-                      },
                       watch,
                       renderReviewFindings,
                       failureView("problems", (taskId) =>
@@ -16993,7 +15440,7 @@ export function createHostPanel(
                       ),
                     ),
                   )
-                : receipts.length || taskChanges.length
+                : receipts.length
                   ? []
                   : [empty("問題はありません。")]),
             ],

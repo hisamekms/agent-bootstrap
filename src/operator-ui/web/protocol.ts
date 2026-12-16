@@ -4,10 +4,7 @@ import type {
   ConciergeDraftFailureReason,
   ConciergeNoticeCode,
 } from "../../local-orchestrator/concierge-terminal.ts";
-import {
-  isConciergeRefusalReason,
-  type ConciergeRefusalReason,
-} from "../../local-orchestrator/concierge-refusals.ts";
+
 import type {
   HandoffDue,
   MemoryEntry,
@@ -59,7 +56,6 @@ import type {
   GoalPolicy,
   PolicyInvariant,
   RuleGate,
-  TaskPolicy,
   RuleConditions,
 } from "../../local-orchestrator/delegation.ts";
 import type {
@@ -71,12 +67,10 @@ import type {
   hostCheckRequestDisplay,
   readOperatorGoal,
   readOperatorGoalList,
-  TaskSupersedePreview,
 } from "../../local-orchestrator/operator-api.ts";
 import type {
   GoalDiscardBinding,
   OrchestratorStore,
-  TaskSupersedeSource,
 } from "../../local-orchestrator/store.ts";
 import type { WorkplaceEnvironment } from "../../local-orchestrator/workplace-environment.ts";
 import type {
@@ -220,37 +214,12 @@ export type AgentDecision = ReturnType<
   OrchestratorStore["decisionHistory"]
 >[number];
 export type SettingsReceipt = { ok: true };
-const conciergeActionGroups = ["recovery", "planning", "answers"] as const;
-export type ConciergeActionGroup = (typeof conciergeActionGroups)[number];
 
-export interface ConciergeActionRecord {
-  id: string;
+export type WorkflowActivity = {
+  kind: string;
   at: string;
-  action: "task.retry" | "task.withdraw" | "task.supersede";
-  taskId: string;
-  taskRef: string | null;
-  goalId: string;
-  goalRef: string | null;
-  title: string;
-  basis: "operator-request" | "own-judgement";
-  reason: string;
-  outcome: "ok" | "denied" | "error" | "pending";
-  code: string | null;
-  /** Why the host left the action to the operator. */
-  refusal?: ConciergeRefusalReason;
-}
-
-export interface ConciergeActionsView {
-  state: {
-    enabled: boolean;
-    groups: ConciergeActionGroup[];
-    source: "local" | "workplace" | null;
-    at: string | null;
-    stoppedGroups?: ConciergeActionGroup[];
-  };
-  actions: ConciergeActionRecord[];
-  workflowEvents?: { kind: string; at: string; ref: string | null }[];
-}
+  ref: string | null;
+}[];
 
 type StoredProjectInstructions = NonNullable<
   ReturnType<OrchestratorStore["getProjectInstructions"]>
@@ -401,10 +370,6 @@ export function ruleChangeCanWiden(
   });
 }
 
-type SupersedeParams = { id: string } & Parameters<
-  OrchestratorStore["previewSupersedeTask"]
->[1];
-
 export type BridgeAuth = "token" | "device";
 export type PairedDevice = ReturnType<DeviceRegistry["list"]>[number] & {
   current: boolean;
@@ -435,13 +400,9 @@ export interface Methods extends GoalPublishMethods {
     result: { result: PushResult };
   };
   status: { params: Record<string, never>; result: Status };
-  "concierge.actions": {
+  "activity.workflow": {
     params: Record<string, never>;
-    result: ConciergeActionsView;
-  };
-  "concierge.stopActions": {
-    params: Record<string, never>;
-    result: { stopped: boolean };
+    result: WorkflowActivity;
   };
   "memory.search": { params: MemoryQuery; result: MemorySearchResult };
   "memory.get": { params: { key: string }; result: MemoryEntry | null };
@@ -514,10 +475,6 @@ export interface Methods extends GoalPublishMethods {
       expected?: GoalPolicy;
       bindsScopeGrowth?: boolean;
     };
-    result: SettingsReceipt;
-  };
-  "task.setIntegrationPolicy": {
-    params: { taskId: string; value: TaskPolicy; expected?: TaskPolicy };
     result: SettingsReceipt;
   };
   "decision.history": { params: { limit?: number }; result: AgentDecision[] };
@@ -650,37 +607,6 @@ export interface Methods extends GoalPublishMethods {
         }
     );
     result: ReturnType<OrchestratorStore["operatorV2TaskAction"]>;
-  };
-  "task.retry": {
-    params: { id: string; expectedRetries: number; note?: string } & (
-      | { beyondLimit: true; confirm: string }
-      | { beyondLimit?: never; confirm?: never }
-    );
-    result: Awaited<ReturnType<OrchestratorStore["retryTask"]>>;
-  };
-  "task.withdrawPreview": {
-    params: { id: string };
-    result: ReturnType<OrchestratorStore["previewWithdrawTask"]>;
-  };
-  "task.withdraw": {
-    params: { id: string; confirm: string; revision: string };
-    result: ReturnType<OrchestratorStore["withdrawTask"]>;
-  };
-  "task.supersedePreview": {
-    params: SupersedeParams;
-    result: TaskSupersedePreview;
-  };
-  "task.supersede": {
-    params: SupersedeParams & {
-      confirm: string;
-      revision: string;
-      source?: TaskSupersedeSource;
-    };
-    result: Awaited<ReturnType<OrchestratorStore["supersedeTask"]>>;
-  };
-  "goal.retryDecomposition": {
-    params: { id: string };
-    result: ReturnType<OrchestratorStore["retryGoalDecomposition"]>;
   };
   "goal.releaseDependency": {
     params: { id: string; dependencyId: string };
@@ -1015,29 +941,7 @@ export function isProposalFileContent(
   );
 }
 
-function validRetryOffer(
-  value: Record<string, unknown>,
-  eligible: boolean,
-  expectedRetries?: unknown,
-) {
-  if (!Object.hasOwn(value, "retryBeyondLimit")) return true;
-  const offer = value.retryBeyondLimit;
-  if (!eligible || !record(offer)) return false;
-  const { limit, retries, overrides, overrideLimit } = offer;
-  return (
-    keys(offer, ["limit", "retries", "overrides", "overrideLimit"]) &&
-    typeof limit === "number" &&
-    count(limit, 1) &&
-    typeof overrideLimit === "number" &&
-    count(overrideLimit, 1) &&
-    count(limit + overrideLimit) &&
-    count(retries, limit, limit + overrideLimit - 1) &&
-    count(overrides, 0, overrideLimit - 1) &&
-    (expectedRetries === undefined || retries === expectedRetries)
-  );
-}
-
-export function validRetryOffers(method: keyof Methods, value: unknown) {
+export function validGoalFailureSummary(method: keyof Methods, value: unknown) {
   const validGoal = (goal: unknown) => {
     if (!record(goal)) return false;
     const next = goal.nextAction;
@@ -1048,18 +952,8 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
     return (
       record(task) &&
       choice(task.status, taskStatuses) &&
-      (record(goal.publish) && goal.publish.taskPullRequests === true
-        ? !Object.hasOwn(task, "retry") && noLegacyTaskActions(task)
-        : typeof task.canWithdraw === "boolean" &&
-          typeof task.canSupersede === "boolean" &&
-          (!Object.hasOwn(task, "supersedeDraft") ||
-            (task.status === "failed" &&
-              task.canSupersede &&
-              task.supersedeDraft === true)) &&
-          validRetryOffer(
-            task,
-            task.retry === null && goal.status !== "cancelled",
-          )) &&
+      !Object.hasOwn(task, "retry") &&
+      noLegacyTaskActions(task) &&
       (!Object.hasOwn(task, "failedAt") ||
         (typeof task.failedAt === "string" &&
           token(
@@ -1074,33 +968,6 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
       return Array.isArray(value) && value.every(validGoal);
     case "goal.get":
       return validGoal(value);
-    case "task.get":
-      return (
-        record(value) &&
-        validRetryOffer(
-          value,
-          value.status === "failed" &&
-            value.canRetry === false &&
-            count(value.retries),
-          value.retries,
-        )
-      );
-    case "problem.list":
-      return (
-        Array.isArray(value) &&
-        value.every(
-          (problem: unknown) =>
-            record(problem) &&
-            validRetryOffer(
-              problem,
-              (problem.kind === "task-failed" ||
-                problem.kind === "path-violation") &&
-                problem.canRetry === false &&
-                count(problem.expectedRetries),
-              problem.expectedRetries,
-            ),
-        )
-      );
     default:
       return true;
   }
@@ -1149,14 +1016,6 @@ function validTaskRetirement(value: unknown) {
   );
 }
 
-function taskChangeFlags(value: Record<string, unknown>, eligible: boolean) {
-  return (
-    typeof value.canWithdraw === "boolean" &&
-    typeof value.canSupersede === "boolean" &&
-    (eligible || (!value.canWithdraw && !value.canSupersede))
-  );
-}
-
 function noLegacyTaskActions(value: Record<string, unknown>) {
   return ![
     "canRetry",
@@ -1178,52 +1037,6 @@ function retirementProgress(goal: unknown) {
   );
 }
 
-function scopeDelta(
-  value: unknown,
-): value is Methods["task.supersede"]["result"]["scopeDelta"] {
-  return (
-    record(value) &&
-    keys(value, ["addedPaths", "outsideGoalScope"]) &&
-    textList(value.addedPaths, 64, 0, taskScopePath) &&
-    textList(value.outsideGoalScope, 8, 0, taskScopePath)
-  );
-}
-
-function taskText(value: unknown): value is string {
-  return (
-    typeof value === "string" && value.length <= 20_000 && !value.includes("\0")
-  );
-}
-
-// The draft contains model text for the replacement editor.
-function validSupersedeDraft(value: unknown) {
-  return (
-    record(value) &&
-    keys(value, [
-      "description",
-      "acceptance",
-      "addedFiles",
-      "at",
-      "conciergeRefusal",
-    ]) &&
-    (!Object.hasOwn(value, "conciergeRefusal") ||
-      isConciergeRefusalReason(value.conciergeRefusal)) &&
-    (!Object.hasOwn(value, "description") || taskText(value.description)) &&
-    (!Object.hasOwn(value, "acceptance") ||
-      textList(value.acceptance, 32, 0, taskText)) &&
-    textList(value.addedFiles, 8, 0, taskScopePath) &&
-    token(value.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
-  );
-}
-
-function taskTitle(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    count(value.length, 1, 200) &&
-    !/\p{Cc}/u.test(value)
-  );
-}
-
 function taskScopePath(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -1239,75 +1052,6 @@ function validBudgets(value: unknown) {
     count(value.maxExecutionMs, 1, 3_600_000) &&
     count(value.maxRetries, 0, 10) &&
     count(value.maxTokens, 1, 10_000_000)
-  );
-}
-
-function validTaskEnvironment(value: unknown) {
-  return (
-    record(value) &&
-    keys(value, ["update"]) &&
-    record(value.update) &&
-    keys(value.update, ["adapter", "packages", "allowMajor"]) &&
-    value.update.adapter === "bun" &&
-    typeof value.update.allowMajor === "boolean" &&
-    (value.update.packages === "all"
-      ? !value.update.allowMajor
-      : textList(value.update.packages, 256, 1))
-  );
-}
-
-function replacementContent(
-  value: unknown,
-  sourceId: string,
-): value is { acceptance: string[] } {
-  if (!record(value)) return false;
-  return (
-    keys(value, [
-      "goalId",
-      "title",
-      "description",
-      "acceptance",
-      "actor",
-      "category",
-      "profile",
-      "paths",
-      "dependsOn",
-      "supersedes",
-      "environment",
-      "budgets",
-      "policies",
-    ]) &&
-    taskId(value.goalId) &&
-    taskTitle(value.title) &&
-    taskText(value.description) &&
-    textList(value.acceptance, 32, 1, taskText) &&
-    choice(value.actor, ["Executor", "Researcher"]) &&
-    choice(value.profile, ROLE_PROFILES.Worker) &&
-    (!Object.hasOwn(value, "category") ||
-      choice(value.category, [
-        "bugfix",
-        "docs",
-        "test",
-        "refactor",
-        "feature",
-        "chore",
-      ])) &&
-    textList(value.paths, 64, 0, taskScopePath) &&
-    textList(value.dependsOn, 1000, 0, taskId) &&
-    value.supersedes === sourceId &&
-    validBudgets(value.budgets) &&
-    (!Object.hasOwn(value, "environment") ||
-      validTaskEnvironment(value.environment)) &&
-    (!Object.hasOwn(value, "policies") ||
-      (record(value.policies) &&
-        keys(value.policies, [
-          "goal-registration",
-          "task-registration",
-          "integration",
-        ]) &&
-        Object.values(value.policies).every((policy) =>
-          choice(policy, ["human", "agent"]),
-        )))
   );
 }
 
@@ -1376,78 +1120,20 @@ export function validOutputLanguageSettings(
   );
 }
 
-function validConciergeActionGroups(
-  value: unknown,
-): value is ConciergeActionGroup[] {
-  if (!Array.isArray(value)) return false;
-  for (const group of value)
-    if (!choice(group, conciergeActionGroups)) return false;
-  return true;
-}
-
-function validConciergeAction(value: unknown) {
+export function validWorkflowActivity(method: keyof Methods, value: unknown) {
   return (
-    record(value) &&
-    keys(value, [
-      "id",
-      "at",
-      "action",
-      "taskId",
-      "taskRef",
-      "goalId",
-      "goalRef",
-      "title",
-      "basis",
-      "reason",
-      "outcome",
-      "code",
-      "refusal",
-    ]) &&
-    typeof value.id === "string" &&
-    typeof value.at === "string" &&
-    choice(value.action, ["task.retry", "task.withdraw", "task.supersede"]) &&
-    typeof value.taskId === "string" &&
-    (value.taskRef === null || typeof value.taskRef === "string") &&
-    typeof value.goalId === "string" &&
-    (value.goalRef === null || typeof value.goalRef === "string") &&
-    typeof value.title === "string" &&
-    choice(value.basis, ["operator-request", "own-judgement"]) &&
-    typeof value.reason === "string" &&
-    choice(value.outcome, ["ok", "denied", "error", "pending"]) &&
-    (value.code === null || typeof value.code === "string") &&
-    (!Object.hasOwn(value, "refusal") ||
-      (value.code === "concierge-action-refused" &&
-        isConciergeRefusalReason(value.refusal)))
+    method !== "activity.workflow" ||
+    (Array.isArray(value) &&
+      value.length <= 20 &&
+      value.every(
+        (event: unknown) =>
+          record(event) &&
+          keys(event, ["kind", "at", "ref"]) &&
+          typeof event.kind === "string" &&
+          timelineTime(event.at) &&
+          (event.ref === null || typeof event.ref === "string"),
+      ))
   );
-}
-
-export function validConciergeActions(method: keyof Methods, value: unknown) {
-  if (method === "concierge.stopActions")
-    return (
-      record(value) &&
-      keys(value, ["stopped"]) &&
-      typeof value.stopped === "boolean"
-    );
-  if (method !== "concierge.actions") return true;
-  if (!record(value) || !keys(value, ["state", "actions"])) return false;
-  const { state, actions } = value;
-  if (
-    !record(state) ||
-    !keys(state, ["enabled", "groups", "source", "at", "stoppedGroups"]) ||
-    typeof state.enabled !== "boolean" ||
-    !validConciergeActionGroups(state.groups) ||
-    state.enabled !== state.groups.length > 0 ||
-    (state.source !== null && !choice(state.source, ["local", "workplace"])) ||
-    (state.at !== null && typeof state.at !== "string") ||
-    (Object.hasOwn(state, "stoppedGroups") &&
-      (state.source !== "workplace" ||
-        !validConciergeActionGroups(state.stoppedGroups))) ||
-    !Array.isArray(actions) ||
-    actions.length > 100
-  )
-    return false;
-  for (const action of actions) if (!validConciergeAction(action)) return false;
-  return true;
 }
 
 export function validProjectInstructions(
@@ -1977,15 +1663,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
                 grant.path.length > 0 &&
                 validScopeCategories(grant.categories),
             )) &&
-        (value.workflowVersion === "v2"
-          ? noLegacyTaskActions(value)
-          : taskChangeFlags(
-              value,
-              value.status === "failed" || value.status === "registered",
-            ) &&
-            (!Object.hasOwn(value, "supersedeDraft") ||
-              (value.status === "failed" &&
-                validSupersedeDraft(value.supersedeDraft)))) &&
+        noLegacyTaskActions(value) &&
         validTaskGuestOutput(value.failure) &&
         (!record(value.workflow) ||
           ((value.workflow.merge === undefined ||
@@ -2047,169 +1725,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
               !Object.hasOwn(problem, "goalDiscardable") &&
               noLegacyTaskActions(problem)
             );
-          return (
-            (!Object.hasOwn(problem, "supersedeDraft") ||
-              ((problem.kind === "task-failed" ||
-                problem.kind === "path-violation") &&
-                problem.canSupersede === true &&
-                problem.supersedeDraft === true)) &&
-            (problem.kind === "task-failed" || problem.kind === "path-violation"
-              ? taskChangeFlags(
-                  problem,
-                  !problem.resolved && taskId(problem.taskId),
-                )
-              : !Object.hasOwn(problem, "canWithdraw") &&
-                !Object.hasOwn(problem, "canSupersede"))
-          );
+          return noLegacyTaskActions(problem);
         })
-      );
-    case "task.withdrawPreview":
-      return (
-        record(value) &&
-        keys(value, [
-          "id",
-          "ref",
-          "confirm",
-          "dependents",
-          "goalOutcome",
-          "revision",
-        ]) &&
-        taskId(value.id) &&
-        taskRef(value.ref) &&
-        token(
-          value.confirm,
-          /^withdraw-task G[1-9][0-9]*-[1-9][0-9]* [0-9]+$/,
-        ) &&
-        (value.confirm as string).startsWith(`withdraw-task ${value.ref} `) &&
-        token(value.revision, digestPattern) &&
-        choice(value.goalOutcome, [
-          "complete",
-          "others-remain",
-          "no-success",
-        ]) &&
-        Array.isArray(value.dependents) &&
-        (value.goalOutcome === "others-remain" ||
-          value.dependents.length === 0) &&
-        value.dependents.every(
-          (item: unknown) =>
-            record(item) &&
-            keys(item, ["id", "ref", "title", "status"]) &&
-            taskId(item.id) &&
-            taskTitle(item.title) &&
-            (item.ref === null
-              ? item.status === "pending"
-              : taskRef(item.ref) && choice(item.status, taskStatuses)),
-        )
-      );
-    case "task.withdraw":
-      return (
-        record(value) &&
-        keys(value, ["id", "ref", "status"]) &&
-        taskId(value.id) &&
-        taskRef(value.ref) &&
-        value.status === "cancelled"
-      );
-    case "task.supersedePreview": {
-      if (
-        !record(value) ||
-        !taskId(value.id) ||
-        !taskRef(value.ref) ||
-        !scopeDelta(value.scopeDelta) ||
-        !token(value.digest, digestPattern) ||
-        !plainText(value.revision) ||
-        !count(value.revision.length, 1, 200)
-      )
-        return false;
-      const {
-        scopeDelta: { addedPaths, outsideGoalScope },
-        digest,
-        original,
-        content,
-        addedFiles,
-        contradictions,
-      } = value;
-      return (
-        keys(value, [
-          "id",
-          "ref",
-          "digest",
-          "confirm",
-          "revision",
-          "content",
-          "scopeDelta",
-          "original",
-          "goalPaths",
-          "addedFiles",
-          "contradictions",
-          "inheritedHumanReviewPaths",
-        ]) &&
-        value.confirm ===
-          `supersede-task ${value.ref} ${(digest as string).slice(0, 12)}` &&
-        replacementContent(content, value.id) &&
-        Array.isArray(contradictions) &&
-        contradictions.length <= 32 &&
-        contradictions.every(
-          (item: unknown) =>
-            record(item) &&
-            keys(item, ["field", "index", "line", "path"]) &&
-            taskText(item.line) &&
-            item.line.trim().length > 0 &&
-            typeof item.path === "string" &&
-            addedPaths.includes(item.path) &&
-            (item.field === "description"
-              ? !Object.hasOwn(item, "index")
-              : item.field === "acceptance" &&
-                count(item.index, 0, content.acceptance.length - 1)),
-        ) &&
-        record(original) &&
-        keys(original, ["description", "acceptance", "paths"]) &&
-        taskText(original.description) &&
-        textList(original.acceptance, 32, 1, taskText) &&
-        textList(original.paths, 64, 0, taskScopePath) &&
-        textList(value.goalPaths, 64, 1, taskScopePath) &&
-        (value.inheritedHumanReviewPaths === undefined ||
-          textList(
-            value.inheritedHumanReviewPaths,
-            8,
-            1,
-            (path): path is string =>
-              taskScopePath(path) &&
-              outsideGoalScope.includes(path) &&
-              !addedPaths.includes(path),
-          )) &&
-        Array.isArray(addedFiles) &&
-        addedFiles.length === addedPaths.length &&
-        addedFiles.every(
-          (file: unknown, index) =>
-            record(file) &&
-            keys(file, ["path", "humanReview", "caution"]) &&
-            file.path === addedPaths[index] &&
-            typeof file.humanReview === "boolean" &&
-            typeof file.caution === "boolean",
-        )
-      );
-    }
-    case "task.supersede":
-      return (
-        record(value) &&
-        keys(value, [
-          "id",
-          "ref",
-          "status",
-          "replacementTaskId",
-          "replacementRef",
-          "proposalId",
-          "digest",
-          "scopeDelta",
-        ]) &&
-        taskId(value.id) &&
-        taskRef(value.ref) &&
-        value.status === "cancelled" &&
-        taskId(value.replacementTaskId) &&
-        taskRef(value.replacementRef) &&
-        taskId(value.proposalId) &&
-        token(value.digest, digestPattern) &&
-        scopeDelta(value.scopeDelta)
       );
     default:
       return true;
@@ -3184,10 +2701,6 @@ export function formatTokens(tokens: number | null) {
   return tokens === null ? "—" : tokenCount.format(tokens);
 }
 
-export function planningDraft(ref: string, title: string) {
-  return `${ref}「${title}」が承認されました。Task に分けてください。`;
-}
-
 export function activityLabel({ running, queuedCount, yourTurn }: Activity) {
   const work = running.some(
     ({ resolvingDependencies }) => resolvingDependencies,
@@ -3201,15 +2714,4 @@ export function activityLabel({ running, queuedCount, yourTurn }: Activity) {
   const queue =
     running.length || queuedCount ? ` · 順番待ち ${queuedCount}` : "";
   return `${work}${queue}${yourTurn ? ` · あなたの番 ${yourTurn}` : ""}`;
-}
-
-export function retryCommand(taskId: string, items: readonly PanelInboxItem[]) {
-  // Reuse the host's shell quoting and retry eligibility for this target.
-  return items.find(
-    (item) =>
-      item.kind === "task-failed" &&
-      item.state !== "resolved" &&
-      item.subject.taskId === taskId &&
-      item.next.endsWith(` retry-task ${taskId}`),
-  )?.next;
 }

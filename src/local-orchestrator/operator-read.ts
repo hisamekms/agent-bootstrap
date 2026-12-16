@@ -1,5 +1,5 @@
 import type { CheckRun } from "./check-runner.ts";
-import type { ConciergeRefusalReason } from "./concierge-refusals.ts";
+
 import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
 import { decisionAskBackProgress } from "./decision-ask-back.ts";
 import {
@@ -121,8 +121,6 @@ import {
 } from "./tasks.ts";
 import { slowExecution, type SlowExecution } from "./slow-execution.ts";
 import {
-  MAX_TASK_RETRIES,
-  MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
   goalTasksComplete,
   permitsPanelAnswer,
@@ -1322,33 +1320,6 @@ type GoalStatus = (typeof goalStatuses)[number];
 type Goal = NonNullable<ReturnType<OrchestratorStore["getGoal"]>>;
 type Task = NonNullable<ReturnType<OrchestratorStore["getTask"]>>;
 
-function canRetryTask(task: Task) {
-  return task.status === "failed" && task.retries < MAX_TASK_RETRIES;
-}
-
-function taskRetryOverride(
-  store: OrchestratorStore,
-  task: Pick<Task, "id" | "status" | "retries">,
-  goal: Goal,
-) {
-  const { retries } = task;
-  if (
-    task.status !== "failed" ||
-    goal.status === "cancelled" ||
-    retries < MAX_TASK_RETRIES ||
-    retries >= MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES
-  )
-    return;
-  const overrides = store.taskRetryOverrideCount(task.id);
-  if (overrides >= MAX_TASK_RETRY_OVERRIDES) return;
-  return {
-    limit: MAX_TASK_RETRIES,
-    retries,
-    overrides,
-    overrideLimit: MAX_TASK_RETRY_OVERRIDES,
-  };
-}
-
 type GoalTurnFacts = NonNullable<
   ReturnType<ReturnType<OrchestratorStore["goalTurnFacts"]>["get"]>
 >;
@@ -1774,8 +1745,6 @@ function goalNextAction(
     }
     case "failed": {
       const task = store.getTask(reason.taskRef);
-      const retryBeyondLimit =
-        !taskPullRequests && task && taskRetryOverride(store, task, goal);
       const missingEnvironmentRole =
         task && reason.code === "env-missing"
           ? taskTimings(store.operatorTaskTimeline(goal.id, task.id)).get(
@@ -1790,10 +1759,6 @@ function goalNextAction(
             missingEnvironmentRole,
           )
         : undefined;
-      const canChange =
-        !taskPullRequests &&
-        (task?.status === "failed" || task?.status === "registered") &&
-        taskChangeAllowed(store, goal);
       const failedAt = task && store.taskFailedAt(task.id);
       return {
         ...reason,
@@ -1802,18 +1767,7 @@ function goalNextAction(
           id: task.id,
           title: task.content.title,
           status: task.status,
-          ...(!taskPullRequests && {
-            retry: canRetryTask(task) ? task.retries : null,
-            canWithdraw: canChange,
-            canSupersede: canChange,
-          }),
-          ...(canChange &&
-            task.status === "failed" &&
-            store.taskSupersedeDraft(task.id) && {
-              supersedeDraft: true as const,
-            }),
           ...(failedAt && { failedAt }),
-          ...(retryBeyondLimit && { retryBeyondLimit }),
         },
       };
     }
@@ -1972,16 +1926,6 @@ function taskContext(
       .map(({ times }) => times),
   );
   return { timings, means, now, slowByTask };
-}
-
-function taskChangeAllowed(store: OrchestratorStore, goal: Goal) {
-  if (store.isLegacyGoal(goal.id) || goal.status !== "active") return false;
-  const publish = store.goalPublishRecord(goal.id);
-  return (
-    publish?.pr?.state !== "open" &&
-    publish?.pr?.state !== "merged" &&
-    publish?.pendingMutation?.step !== "open-pr"
-  );
 }
 
 function taskSummary(
@@ -2387,18 +2331,12 @@ export function operatorTask(
       : [];
   const pr = v2 ? undefined : store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
-  const retryBeyondLimit =
-    !v2 && !historical && taskRetryOverride(store, task, goal);
   const workflow = store.v2TaskOperatorView(id);
   const outsideGoalPaths = workflow
     ? paths
         .filter((path) => !allowsPath(goal.content.scope.paths, path))
         .map(escapeTerminalControls)
     : [];
-  const canChange =
-    !v2 &&
-    (task.status === "registered" || task.status === "failed") &&
-    taskChangeAllowed(store, goal);
   return {
     ...taskSummary(
       store,
@@ -2412,17 +2350,10 @@ export function operatorTask(
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),
-    ...(!v2 &&
-      !historical && {
-        canRetry: canRetryTask(task) && goal.status !== "cancelled",
-        canWithdraw: canChange,
-        canSupersede: canChange,
-      }),
     ...(!historical &&
       actor === "Researcher" &&
       task.status === "registered" &&
       goal.status === "active" && { attention: researcherUnavailable }),
-    ...(retryBeyondLimit && { retryBeyondLimit }),
     ...(pr && { pullRequest: { prNumber: pr.number, prUrl: pr.url } }),
     description,
     acceptance,
@@ -2960,24 +2891,6 @@ export async function readOperatorTask(
           ? null
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
-  let supersedeDraft =
-    detail.workflowVersion === "v2" || store.isLegacyGoal(task.goalId)
-      ? undefined
-      : store.taskSupersedeDraft(task.id);
-  let conciergeRefusal: ConciergeRefusalReason | undefined;
-  try {
-    if (supersedeDraft && store.conciergeActionsEnabled("recovery"))
-      conciergeRefusal = store.conciergeDraftRefusal(task.id);
-  } catch {
-    // The draft stays readable without the Concierge's view of it.
-  }
-  if (supersedeDraft) {
-    try {
-      await checkWorkplaceText(scan, ...strictSources(supersedeDraft));
-    } catch {
-      supersedeDraft = undefined;
-    }
-  }
   const { baseMainCommit, candidateCommit, candidateDigest } =
     detail.workflow ?? {};
   const rawGrants =
@@ -3064,12 +2977,6 @@ export async function readOperatorTask(
         outsideTaskPaths,
         outsideTaskPathsOmitted: outsideTask.omitted,
       }),
-    ...(supersedeDraft && {
-      supersedeDraft: {
-        ...supersedeDraft,
-        ...(conciergeRefusal && { conciergeRefusal }),
-      },
-    }),
     ...(failure && {
       failure: {
         ...failure,
@@ -3320,23 +3227,6 @@ function operatorProblemRows(
         detail: "実行がトークン予算を超過しました。",
       };
     }
-    const goal = !row.resolved && goalId ? store.getGoal(goalId) : null;
-    const task = goal && taskId ? store.getTask(taskId) : null;
-    const canChange = Boolean(
-      !v2 &&
-      goal &&
-      (task?.status === "failed" ||
-        (row.code === "actor-unavailable" && task?.status === "registered")) &&
-      task.retries === row.retries &&
-      taskChangeAllowed(store, goal),
-    );
-    const changeActions = !v2 && {
-      canWithdraw: canChange,
-      canSupersede: canChange,
-      ...(canChange &&
-        task &&
-        store.taskSupersedeDraft(task.id) && { supersedeDraft: true as const }),
-    };
     const rejectedPaths =
       failureHasPaths(row.code) && row.rejectedPathsJson !== null
         ? readPathViolations(JSON.parse(row.rejectedPathsJson))
@@ -3345,7 +3235,6 @@ function operatorProblemRows(
       return {
         ...problem,
         kind: "path-violation" as const,
-        ...changeActions,
         detail: "パス違反で実行が拒否されました。",
         ...(rejectedPaths && { rejectedPaths }),
       };
@@ -3356,39 +3245,18 @@ function operatorProblemRows(
         ...problem,
         kind: "task-failed" as const,
         code,
-        ...(!v2 && { canRetry: false }),
-        ...changeActions,
         detail: researcherUnavailable,
       };
-    const canRetry = Boolean(row.canRetry && !row.resolved);
-    const retryBeyondLimit =
-      !v2 &&
-      !canRetry &&
-      goal &&
-      task &&
-      task.retries === row.retries &&
-      taskRetryOverride(store, task, goal);
     const kind = code === "path-violation" ? "path-violation" : "task-failed";
-    const { fix, why } = failureGuide(code);
+    const { summary, why } = failureGuide(code);
     const next = !v2
       ? taskFailureNext(store, taskId, code, row.missingEnvironmentRole)
       : undefined;
-    const retryUnavailable =
-      (fix === "retry" || fix === "retry-with-notes") &&
-      !canRetry &&
-      !retryBeyondLimit;
     return {
       ...problem,
       kind,
       code,
-      ...(!v2 && { canRetry }),
-      ...changeActions,
-      ...(retryBeyondLimit && { retryBeyondLimit }),
-      detail: v2
-        ? failureGuide(code).summary
-        : kind === "path-violation"
-          ? `Task が${failureLabel(code)}で失敗しました。${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`
-          : `${next ?? why}${retryUnavailable ? "再試行できません。" : ""}`,
+      detail: v2 ? summary : (next ?? why),
       ...(rejectedPaths && { rejectedPaths }),
     };
   });

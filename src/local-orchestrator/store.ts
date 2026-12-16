@@ -184,10 +184,8 @@ import {
 import { effectTitleIssues } from "./effect-title.ts";
 import {
   SIGNAL_ABORT_REASONS,
-  TASK_FAILURE_WAIT_REASONS,
   type RecycleReason,
   type SignalAbortReason,
-  type TaskFailureSignalBlockReason,
 } from "./concierge-recycle.ts";
 import {
   SIGNAL_BLOCK_REASONS,
@@ -248,26 +246,10 @@ import {
   validScopeRequestPaths,
   type ScopeRequestEvidence,
 } from "./scope-request.ts";
-import { localGoalChangedPaths, treePath } from "../git-integration.ts";
+import { localGoalChangedPaths } from "../git-integration.ts";
 import { MAX_REVISIONS } from "../integration-journal.ts";
 import { strictSources } from "./proposal-screening.ts";
-import {
-  CONCIERGE_ACTIONS,
-  parseLocalConfigFingerprint,
-  type ConciergeActionsLaunch,
-  type LocalConfigFingerprint,
-  operatorOnlyFailure,
-  isConciergeActionGroup,
-  normalizeConciergeActionGroups,
-  type ConciergeAction,
-  type ConciergeActionBasis,
-  type ConciergeActionGroup,
-} from "./concierge-actions.ts";
-import {
-  isConciergeRefusalReason,
-  type ConciergeRefusalReason,
-} from "./concierge-refusals.ts";
-import { findSupersedeContradictions } from "./supersede-contradictions.ts";
+
 import type { CheckRunStart } from "./check-runner.ts";
 import { matchesHostCheckCarryOver } from "./host-check-carry-over.ts";
 import {
@@ -295,7 +277,6 @@ import {
   DEFAULT_HUMAN_REVIEW_PATHS,
   matchDefaultHumanReviewPaths,
   isRepositoryControlPath,
-  supersedePathNeedsCaution,
   type HumanReviewReader,
 } from "./human-review-paths.ts";
 import {
@@ -351,7 +332,6 @@ import {
 import { environmentDestination, MAX_VM_JOB_SLOTS } from "../config/layers.ts";
 import {
   GOAL_POLICIES,
-  TASK_POLICIES,
   RULE_GATES,
   POLICY_INVARIANTS,
   resolveDelegation,
@@ -404,10 +384,8 @@ import {
   oneOf,
   requestedLoosening,
   resolvePolicy,
-  scopePath,
   string,
   taskLimitReasons,
-  unique,
   validateGoalContent,
   assertGoalTextSize,
   parseStoredGoalContent,
@@ -509,24 +487,10 @@ export type StoreErrorCode =
   | "merge-in-flight"
   | "approval-inputs-unavailable"
   | "replacement-requires-human"
-  | "task-retry-limit"
-  | "task-retry-changed"
-  | "task-retry-available"
-  | "task-retry-override-limit"
-  | "retry-override-channel"
   | "confirmation-mismatch"
   | "retry-note-invalid"
   | "retry-note-credential"
-  | "task-change-channel"
-  | "concierge-actions-disabled"
-  | "concierge-action-unauthorized"
-  | "concierge-action-refused"
-  | "task-has-dependents"
-  | "task-supersede-unchanged"
-  | "supersede-source-invalid"
   | "scope-grant-directory"
-  | "scope-grant-invalid"
-  | "scope-grant-credential"
   | "approval-forbidden"
   | "human-review-required"
   | "human-review-diff-unavailable"
@@ -574,20 +538,6 @@ function readTaskEnvironment(
       cacheHit: cacheHit === 1,
       ...(failure === "env-missing" && { failure }),
     };
-}
-
-export type TaskSupersedeSource =
-  "operator" | "concierge-draft" | "worker-signal";
-
-export function taskSupersedeSource(value: unknown): TaskSupersedeSource {
-  if (value === undefined) return "operator";
-  if (
-    value === "operator" ||
-    value === "concierge-draft" ||
-    value === "worker-signal"
-  )
-    return value;
-  throw new ContractError();
 }
 
 type TaskScopeRequest = ScopeRequestEvidence & {
@@ -646,37 +596,6 @@ export class GoalBranchChangeInProgressError extends OrchestratorStoreError {
   }
 }
 
-const conciergeRefusalMessages: Record<ConciergeRefusalReason, string> = {
-  "operator-only-failure": "Only the operator can handle this failure.",
-  "human-task":
-    "Only the operator can replace a Task a human registered or replaced.",
-  "replacement-limit":
-    "Only the operator can confirm a third consecutive Concierge replacement.",
-  "policy-loosening":
-    "Only the operator can confirm a replacement that loosens policy.",
-  "human-review-path":
-    "The replacement includes a path that requires human review.",
-  "excluded-file": "The replacement text appears to exclude a file it adds.",
-  "outside-goal-scope": "The replacement needs paths outside the Goal scope.",
-  "retry-note-or-beyond-limit":
-    "Only the operator can retry with a note or beyond the limit.",
-  "withdraw-not-cleanup":
-    "The Concierge can withdraw only failed Tasks while other Tasks remain in the Goal.",
-  "not-current-draft":
-    "The Concierge can confirm only the current replacement draft.",
-};
-
-export class ConciergeActionRefused extends OrchestratorStoreError {
-  readonly reason: ConciergeRefusalReason;
-  constructor(reason: ConciergeRefusalReason) {
-    super("concierge-action-refused", conciergeRefusalMessages[reason]);
-    this.name = "ConciergeActionRefused";
-    this.reason = reason;
-  }
-}
-
-export const MAX_CONCIERGE_CONSECUTIVE_SUPERSEDES = 2;
-
 export function assertAvailableProposalActor(
   content: GoalContent | TaskContent,
 ) {
@@ -734,28 +653,6 @@ export interface PlannerAskReference {
 }
 
 type SettingsOrigin = "cli" | "operator-ui";
-/** A Concierge Task action the host authorized and recorded first (ADR 0004). */
-export type ConciergeActionChannel = {
-  readonly kind: "concierge";
-  readonly sessionId: string;
-  /** ID of the `concierge.action-authorized` event. */
-  readonly authorization: string;
-};
-type TaskChangeChannel = SettingsOrigin | ConciergeActionChannel;
-type ConciergeActionOrigin = {
-  readonly kind: "actor";
-  readonly actor: "Concierge";
-  readonly sessionId: string;
-  readonly authorization: string;
-};
-export type ConciergeActionsState = {
-  readonly enabled: boolean;
-  readonly groups: readonly ConciergeActionGroup[];
-  readonly source: "local" | "workplace" | null;
-  readonly at: string | null;
-  readonly stoppedGroups?: readonly ConciergeActionGroup[];
-};
-
 type OutputLanguageConfig = {
   language: OutputLanguage;
   source: "user" | "approved" | "local";
@@ -799,45 +696,6 @@ export type GoalDiscardPublisherAttestation = {
   readonly locked: true;
   readonly observedPr?: ClosedGoalPrObservation;
 };
-type TaskRetryReceipt = {
-  readonly id: string;
-  readonly ref: string;
-  readonly status: "registered";
-  readonly retries: number;
-};
-
-type SupersedeTaskInput = {
-  addedPaths: readonly string[];
-  description?: string;
-  acceptance?: readonly string[];
-};
-
-type TaskSupersedeDraft = {
-  readonly description?: string;
-  readonly acceptance?: readonly string[];
-  readonly addedFiles: readonly string[];
-};
-
-type TaskScopeDelta = {
-  addedPaths: readonly string[];
-  outsideGoalScope: readonly string[];
-};
-
-type ConciergeSupersedePreview = {
-  content: TaskContent;
-  scopeDelta: TaskScopeDelta;
-};
-
-export function supersedeDraftRequest(
-  draft: TaskSupersedeDraft,
-): SupersedeTaskInput {
-  return {
-    addedPaths: draft.addedFiles,
-    ...(draft.description !== undefined && { description: draft.description }),
-    ...(draft.acceptance !== undefined && { acceptance: draft.acceptance }),
-  };
-}
-
 export function goalTasksComplete(progress: {
   total: number;
   done: number;
@@ -847,16 +705,6 @@ export function goalTasksComplete(progress: {
     progress.done > 0 &&
     progress.done + (progress.retired ?? 0) === progress.total
   );
-}
-
-export function goalWithdrawalOutcome(
-  progress: Parameters<typeof goalTasksComplete>[0],
-  hasDependents: boolean,
-): "complete" | "others-remain" | "no-success" {
-  const after = { ...progress, retired: (progress.retired ?? 0) + 1 };
-  if (hasDependents || after.done + after.retired !== after.total)
-    return "others-remain";
-  return after.done > 0 ? "complete" : "no-success";
 }
 
 export function validateRetryNote(value: unknown): string | undefined {
@@ -1074,8 +922,6 @@ const refsMigration = `
 `;
 const inboxSeenSchema = "CREATE TABLE inbox_seen (id TEXT PRIMARY KEY) STRICT;";
 export const MAX_TASK_RETRIES = 6;
-export const MAX_TASK_RETRY_OVERRIDES = 6;
-type TaskRetryOverride = { confirm: string };
 
 // Shared by the inbox and the Planner ask lookup. An uncleared boundary hold wins.
 const openV2GoalHoldSql = `
@@ -6369,32 +6215,11 @@ export class OrchestratorStore {
     });
   }
 
-  setTaskIntegrationPolicy(
-    taskId: string,
-    value: TaskPolicy,
-    origin: SettingsOrigin,
-    expected?: TaskPolicy,
-  ): void {
-    oneOf(value, TASK_POLICIES);
-    oneOf(origin, ["cli", "operator-ui"]);
-    this.#write((at) => {
-      this.#assertNoRunningV2HostCheck();
-      const { id, goalId } = required(this.#task(identifier(taskId)));
-      if (goalWorkflow(this.#db, goalId) === "v2")
-        throw new OrchestratorStoreError("workflow-v2");
-      const before = this.#taskPolicyOverride(id);
-      if (expected !== undefined && expected !== before)
-        throw new OrchestratorStoreError("stale-policy");
-      this.#writeTaskIntegrationPolicy(id, before, value, origin, at);
-    });
-  }
-
   #writeTaskIntegrationPolicy(
     id: string,
     before: TaskPolicy,
     value: TaskPolicy,
-    origin:
-      SettingsOrigin | ConciergeActionOrigin | { kind: "host"; taskId: string },
+    origin: { kind: "host"; taskId: string },
     at: string,
   ) {
     this.#run(
@@ -7875,9 +7700,6 @@ export class OrchestratorStore {
         });
       this.#db.query("DELETE FROM host_check_inputs WHERE task_id = ?").run(id);
     }
-    this.#db
-      .query("DELETE FROM task_supersede_drafts WHERE task_id = ?")
-      .run(id);
     this.#run("UPDATE tasks SET status = ? WHERE id = ?", status, id);
     this.#event(
       at,
@@ -8419,146 +8241,6 @@ export class OrchestratorStore {
     });
   }
 
-  retryTask(
-    taskId: string,
-    expectedRetries: number,
-    channel?: TaskChangeChannel,
-    note?: undefined,
-  ): TaskRetryReceipt;
-  retryTask(
-    taskId: string,
-    expectedRetries: number,
-    channel: TaskChangeChannel,
-    note: string | undefined,
-    scan?: CredentialScanner,
-    override?: TaskRetryOverride,
-  ): TaskRetryReceipt | Promise<TaskRetryReceipt>;
-  retryTask(
-    taskId: string,
-    expectedRetries: number,
-    channel: TaskChangeChannel = "cli",
-    note?: string,
-    scan: CredentialScanner = builtInCredentialScanner,
-    override?: TaskRetryOverride,
-  ) {
-    const beyondLimit = override !== undefined;
-    if (typeof channel !== "string" && (beyondLimit || note !== undefined))
-      throw new ConciergeActionRefused("retry-note-or-beyond-limit");
-    if (beyondLimit) {
-      if (channel !== "operator-ui")
-        throw new OrchestratorStoreError("retry-override-channel");
-      taskId = this.#read(() => required(this.#task(identifier(taskId))).id);
-      if (
-        override.confirm !== `retry-beyond-limit ${taskId} ${expectedRetries}`
-      )
-        throw new OrchestratorStoreError("confirmation-mismatch");
-    }
-    const instruction = validateRetryNote(note);
-    // Only the human operator's Workplace channel may attach an instruction.
-    if (instruction !== undefined && channel !== "operator-ui")
-      throw new OrchestratorStoreError("retry-note-invalid");
-    if (instruction === undefined)
-      return this.#retryTask(
-        taskId,
-        expectedRetries,
-        channel,
-        undefined,
-        beyondLimit,
-      );
-    return this.#retryWithNote(
-      taskId,
-      expectedRetries,
-      channel,
-      instruction,
-      scan,
-      beyondLimit,
-    );
-  }
-
-  async #retryWithNote(
-    taskId: string,
-    expectedRetries: number,
-    channel: TaskChangeChannel,
-    note: string,
-    scan: CredentialScanner,
-    beyondLimit: boolean,
-  ) {
-    try {
-      await scan(note);
-    } catch {
-      throw new OrchestratorStoreError("retry-note-credential");
-    }
-    return this.#retryTask(taskId, expectedRetries, channel, note, beyondLimit);
-  }
-
-  #retryTask(
-    taskId: string,
-    expectedRetries: number,
-    channel: TaskChangeChannel,
-    note: string | undefined,
-    beyondLimit: boolean,
-  ): TaskRetryReceipt {
-    const key = identifier(taskId);
-    return this.#write((at) => {
-      if (typeof channel === "string") this.#assertNoRunningV2HostCheck();
-      const task = required(this.#task(key));
-      this.#assertV1Task(task);
-      const { id, ref } = task;
-      const origin = this.#taskChangeOrigin(channel, "task.retry", id);
-      if (origin.kind === "actor") this.#assertConciergeMayHandle(task);
-      if (task.retries !== expectedRetries)
-        throw new OrchestratorStoreError("task-retry-changed");
-      const job = this.#hostCheckJob();
-      if (job && job.status !== "running")
-        throw new OrchestratorStoreError("host-check-blocked");
-      if (job?.taskId === id) throw new OrchestratorStoreError("session-busy");
-      if (task.status !== "failed")
-        throw new OrchestratorStoreError("invalid-transition");
-      if (required(this.#goal(task.goalId)).status === "cancelled")
-        throw new OrchestratorStoreError("goal-inactive");
-      let overrides: number | undefined;
-      if (beyondLimit) {
-        if (task.retries < MAX_TASK_RETRIES)
-          throw new OrchestratorStoreError("task-retry-available");
-        overrides = this.#taskRetryOverrideCount(id);
-        if (
-          overrides >= MAX_TASK_RETRY_OVERRIDES ||
-          task.retries >= MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES
-        )
-          throw new OrchestratorStoreError("task-retry-override-limit");
-      } else if (task.retries >= MAX_TASK_RETRIES)
-        throw new OrchestratorStoreError("task-retry-limit");
-      const status = "registered";
-      const retries = task.retries + 1;
-      this.#setTaskStatus(id, status, null, at);
-      if (note !== undefined)
-        this.#run(
-          "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
-          id,
-          retries,
-          note,
-        );
-      this.#event(at, "task.retried", "task", id, {
-        retries,
-        origin,
-        budgetReset: true,
-        ...(overrides !== undefined && {
-          beyondLimit: true,
-          limit: MAX_TASK_RETRIES,
-          overrides: overrides + 1,
-          overrideLimit: MAX_TASK_RETRY_OVERRIDES,
-        }),
-        ...(note !== undefined && {
-          note: {
-            sha256: createHash("sha256").update(note).digest("hex"),
-            length: Array.from(note).length,
-          },
-        }),
-      });
-      return { id, ref, status, retries } as const;
-    });
-  }
-
   taskRetirement(taskId: string) {
     return this.#read(() => {
       const id = this.#taskId(identifier(taskId));
@@ -8576,409 +8258,6 @@ export class OrchestratorStore {
       )
         return { kind: "withdrawn" } as const;
     });
-  }
-
-  #taskChangeSource(taskId: string) {
-    const task = required(this.#task(identifier(taskId)));
-    this.#assertV1Task(task);
-    const goal = this.#activeGoal(task.goalId);
-    this.#assertGoalPrAllowsChanges(task.goalId);
-    if (task.status !== "registered" && task.status !== "failed")
-      throw new OrchestratorStoreError("invalid-transition");
-    const job = this.#hostCheckJob();
-    if (job && job.status !== "running")
-      throw new OrchestratorStoreError("host-check-blocked");
-    if (
-      job?.taskId === task.id ||
-      this.#db
-        .query(
-          `
-        SELECT 1 FROM executions
-        WHERE task_id = ? AND status IN ('queued', 'running') LIMIT 1
-      `,
-        )
-        .get(task.id)
-    )
-      throw new OrchestratorStoreError("session-busy");
-    return { task, goal };
-  }
-
-  #taskDependents(task: TaskRow) {
-    return this.#db
-      .query<{
-        id: string;
-        ref: string | null;
-        title: string;
-        status: TaskRow["status"] | "pending";
-      }>(
-        `
-      ${taskAncestorsSql}, dependencies(id) AS (
-        SELECT t.id FROM ancestors a JOIN tasks t ON t.id = a.id AND t.goal_id = ?2
-        UNION ALL
-        SELECT t.proposal_id FROM ancestors a JOIN tasks t ON t.id = a.id AND t.goal_id = ?2
-      )
-      SELECT t.id, t.ref, json_extract(t.content_json, '$.title') AS title, t.status
-      FROM tasks t WHERE t.goal_id = ?2 AND t.status <> 'cancelled'
-        AND EXISTS (
-          SELECT 1 FROM json_each(t.content_json, '$.dependsOn') d JOIN dependencies dep ON dep.id = d.value
-        )
-      UNION ALL
-      SELECT p.id, NULL, json_extract(p.content_json, '$.title'), p.status
-      FROM proposals p WHERE p.kind = 'task' AND p.status = 'pending'
-        AND json_extract(p.content_json, '$.goalId') = ?2 AND EXISTS (
-          SELECT 1 FROM json_each(p.content_json, '$.dependsOn') d JOIN dependencies dep ON dep.id = d.value
-        )
-    `,
-      )
-      .all(task.id, task.goalId);
-  }
-
-  previewWithdrawTask(taskId: string) {
-    return this.#read(() =>
-      this.#db
-        .transaction(() => {
-          const { task } = this.#taskChangeSource(taskId);
-          const { confirm, revision, progress, dependents } =
-            this.#withdrawalConfirmation(task);
-          return freeze({
-            id: task.id,
-            ref: task.ref,
-            confirm,
-            revision,
-            dependents,
-            goalOutcome: goalWithdrawalOutcome(progress, dependents.length > 0),
-          });
-        })
-        .deferred(),
-    );
-  }
-
-  withdrawTask(
-    taskId: string,
-    input: { confirm: string; revision: string },
-    channel: TaskChangeChannel,
-  ) {
-    if (typeof channel === "string" && channel !== "operator-ui")
-      throw new OrchestratorStoreError("task-change-channel");
-    const { confirm, revision } = fields(input, ["confirm", "revision"]);
-    const receipt = this.#write((at) => {
-      if (channel === "operator-ui") this.#assertNoRunningV2HostCheck();
-      const { task } = this.#taskChangeSource(taskId);
-      const origin = this.#taskChangeOrigin(channel, "task.withdraw", task.id);
-      const current = this.#withdrawalConfirmation(task);
-      if (confirm !== current.confirm || revision !== current.revision)
-        throw new OrchestratorStoreError("confirmation-mismatch");
-      if (current.dependents.length)
-        throw new OrchestratorStoreError("task-has-dependents");
-      // A withdrawal that ends the Goal (complete or with no success) can
-      // lead to publication, so it stays with the operator.
-      // The Concierge cleans up failures only, so it cannot retire a Goal's
-      // remaining Tasks one by one.
-      if (
-        origin.kind === "actor" &&
-        (task.status !== "failed" ||
-          goalWithdrawalOutcome(current.progress, false) !== "others-remain")
-      )
-        throw new ConciergeActionRefused("withdraw-not-cleanup");
-      if (origin.kind === "actor") this.#assertConciergeMayWithdraw(task);
-      this.#setTaskStatus(task.id, "cancelled", "withdrawn", at);
-      this.#run("INSERT INTO task_withdrawals VALUES (?, ?)", task.id, at);
-      this.#event(at, "task.withdrawn", "task", task.id, { origin });
-      return freeze({
-        id: task.id,
-        ref: task.ref,
-        status: "cancelled" as const,
-      });
-    });
-    return receipt;
-  }
-
-  #withdrawalConfirmation(task: TaskRow) {
-    const dependents = this.#taskDependents(task);
-    const { progress } = this.#goalTurnFacts([task.goalId], true).get(
-      task.goalId,
-    )!;
-    return {
-      confirm: `withdraw-task ${task.ref} ${task.retries}`,
-      // Pin only what the preview showed, so unrelated Task progress in the
-      // Goal does not invalidate the confirmation.
-      revision: contentDigest({
-        task: this.#taskChangeRevision(task),
-        goalOutcome: goalWithdrawalOutcome(progress, dependents.length > 0),
-        hasDependents: dependents.length > 0,
-      }),
-      progress,
-      dependents,
-    };
-  }
-
-  #taskChangeRevision(task: TaskRow) {
-    const { revision } = this.#db
-      .query<{ revision: number }>(
-        `
-      SELECT max(
-        coalesce((SELECT max(rowid) FROM events WHERE subject_kind = 'task' AND subject_id = ?1), 0),
-        coalesce((
-          SELECT max(e.rowid) FROM executions x JOIN events e ON e.subject_id = x.id
-          WHERE x.task_id = ?1 AND e.subject_kind = 'execution'
-        ), 0)
-      ) AS revision
-    `,
-      )
-      .get(task.id)!;
-    return contentDigest({ task, revision });
-  }
-
-  #supersedeContent(
-    task: TaskRow,
-    goal: GoalContent,
-    input: SupersedeTaskInput,
-  ) {
-    const old = taskRecord(task).content;
-    const oldDigest = contentDigest(old);
-    if (oldDigest !== task.digest)
-      throw new OrchestratorStoreError("stale-digest");
-    let addedPaths: string[];
-    try {
-      addedPaths = unique(
-        input.addedPaths,
-        0,
-        64 - old.paths.length,
-        (value) => {
-          const path = scopePath(value);
-          if (path.includes(":") || path.trim() !== path)
-            throw new ContractError();
-          return path;
-        },
-      );
-    } catch {
-      throw new OrchestratorStoreError("scope-grant-invalid");
-    }
-    // Legacy Researcher Tasks need an explicit file grant to run as Executor.
-    if (old.actor === "Researcher" && addedPaths.length === 0)
-      throw new OrchestratorStoreError("scope-grant-invalid");
-    const paths = [...old.paths, ...addedPaths];
-    const outsideGoalScope = paths.filter(
-      (path) => !allowsPath(goal.scope.paths, path),
-    );
-    if ([...addedPaths, ...outsideGoalScope].some((path) => path.endsWith("/")))
-      throw new OrchestratorStoreError("scope-grant-directory");
-    if (outsideGoalScope.length > 8 || new Set(paths).size !== paths.length)
-      throw new OrchestratorStoreError("scope-grant-invalid");
-    try {
-      // Existing in-scope directory grants may be inherited by a replacement.
-      for (const path of paths) treePath(path.replace(/\/$/, ""));
-    } catch {
-      throw new OrchestratorStoreError("scope-grant-invalid");
-    }
-    const scopeDelta: TaskScopeDelta = { addedPaths, outsideGoalScope };
-    const { description, acceptance } = input;
-    let content: TaskContent;
-    try {
-      content = validateTaskContent({
-        ...old,
-        actor: "Executor",
-        ...(old.actor === "Researcher" && { profile: "base" }),
-        ...(description !== undefined && { description }),
-        ...(acceptance !== undefined && { acceptance }),
-        paths,
-      });
-    } catch {
-      throw new OrchestratorStoreError("task-constraints");
-    }
-    if (taskContentTooLarge(content))
-      throw new OrchestratorStoreError("task-constraints");
-    if (contentDigest(content) === oldDigest)
-      throw new OrchestratorStoreError("task-supersede-unchanged");
-    return { content: { ...content, supersedes: task.id }, scopeDelta };
-  }
-
-  #supersedeDetails(
-    task: TaskRow,
-    goal: GoalContent,
-    input: SupersedeTaskInput,
-  ) {
-    const { content, scopeDelta } = this.#supersedeContent(task, goal, input);
-    this.#assertSupersedeConstraints(task, goal, content);
-    this.assertToolchainProfile(content.profile);
-    const digest = contentDigest(content);
-    const confirm = `supersede-task ${task.ref} ${digest.slice(0, 12)}`;
-    try {
-      // Event IDs are UUIDs. Measure the serialized event using their exact size.
-      canonicalJson(
-        {
-          ...this.#supersedeEvent(task.id, task.proposalId, digest, scopeDelta),
-          source: "concierge-draft",
-        },
-        eventDataLimit,
-      );
-    } catch {
-      throw new OrchestratorStoreError("scope-grant-invalid");
-    }
-    return freeze({
-      id: task.id,
-      ref: task.ref,
-      confirm,
-      content,
-      digest,
-      scopeDelta,
-    });
-  }
-
-  #assertSupersedeConstraints(
-    task: TaskRow,
-    goal: GoalContent,
-    content: TaskContent,
-  ) {
-    const count = this.#taskCount(task.goalId) - 1;
-    if (
-      taskLimitReasons(goal, content, count).length ||
-      !this.#hasDependencies(content) ||
-      this.#db
-        .query(
-          `${taskAncestorsSql} SELECT 1 FROM ancestors WHERE depth = ${maxSupersessionDepth}`,
-        )
-        .get(task.id)
-    )
-      throw new OrchestratorStoreError("task-constraints");
-    return count;
-  }
-
-  #supersedeEvent(
-    replacementTaskId: string,
-    proposalId: string,
-    digest: string,
-    scopeDelta: TaskScopeDelta,
-  ) {
-    return {
-      origin: { kind: "operator", channel: "operator-ui" },
-      replacementTaskId,
-      proposalId,
-      digest,
-      scopeDelta,
-    };
-  }
-
-  previewSupersedeTask(taskId: string, input: SupersedeTaskInput) {
-    const validated = fields(input, [
-      "addedPaths",
-      "description",
-      "acceptance",
-    ]) as SupersedeTaskInput;
-    return this.#read(() =>
-      this.#db
-        .transaction(() => {
-          const { task, goal } = this.#taskChangeSource(taskId);
-          // The confirmation text covers only the replacement content. The
-          // revision pins the source Task, so a retry or other activity
-          // between preview and confirm needs a fresh preview.
-          return freeze({
-            ...this.#supersedeDetails(task, goal, validated),
-            revision: this.#taskChangeRevision(task),
-          });
-        })
-        .deferred(),
-    );
-  }
-
-  draftTaskSupersede(
-    taskId: string,
-    input: SupersedeTaskInput,
-    sessionId: string,
-    expectedRevision?: string,
-  ) {
-    const id = identifier(sessionId);
-    // The supplied fields are the new text; the host API also screens the
-    // whole preview. Check before the write, which a throw would quarantine.
-    assertNoBuiltInCredential(input);
-    return this.#write((at) => {
-      const { task, goal } = this.#taskChangeSource(taskId);
-      if (task.status !== "failed")
-        throw new OrchestratorStoreError("invalid-transition");
-      const revision = this.#taskChangeRevision(task);
-      if (expectedRevision !== undefined && revision !== expectedRevision)
-        throw new OrchestratorStoreError("stale-digest");
-      if (input.addedPaths.length > 8)
-        throw new OrchestratorStoreError("scope-grant-invalid");
-      const { content, digest, scopeDelta } = this.#supersedeDetails(
-        task,
-        goal,
-        input,
-      );
-      if (!this.isActiveConciergeSession(id))
-        throw new OrchestratorStoreError("session-inactive");
-      const draft: TaskSupersedeDraft = {
-        ...(input.description !== undefined && {
-          description: content.description,
-        }),
-        ...(input.acceptance !== undefined && {
-          acceptance: content.acceptance,
-        }),
-        addedFiles: scopeDelta.addedPaths,
-      };
-      this.#run(
-        "INSERT OR REPLACE INTO task_supersede_drafts VALUES (?, ?, ?, ?, ?, ?)",
-        task.id,
-        id,
-        JSON.stringify(draft),
-        digest,
-        revision,
-        at,
-      );
-      this.#event(
-        at,
-        "concierge.supersede-drafted",
-        "actor",
-        "Concierge",
-        {
-          origin: { kind: "actor", actor: "Concierge", sessionId: id },
-          taskId: task.id,
-          digest,
-          addedFiles: draft.addedFiles.length,
-        },
-        { sessionId: id },
-      );
-      return freeze({
-        taskId: task.id,
-        ref: task.ref,
-        status: "pending" as const,
-        digest,
-        scopeDelta,
-      });
-    });
-  }
-
-  taskSupersedeDraft(taskId: string) {
-    return this.#read(() =>
-      this.#db
-        .transaction(() => {
-          const task = this.#task(identifier(taskId));
-          if (task?.status !== "failed") return;
-          const draft = this.#db
-            .query<{ content_json: string; revision: string; at: string }>(
-              "SELECT content_json, revision, at FROM task_supersede_drafts WHERE task_id = ?",
-            )
-            .get(task.id);
-          if (draft?.revision !== this.#taskChangeRevision(task)) return;
-          return freeze({
-            ...(JSON.parse(draft.content_json) as TaskSupersedeDraft),
-            at: draft.at,
-          });
-        })
-        .deferred(),
-    );
-  }
-
-  conciergeDraftRefusal(taskId: string): ConciergeRefusalReason | undefined {
-    const draft = this.taskSupersedeDraft(taskId);
-    if (!draft) return;
-    let preview: ConciergeSupersedePreview;
-    try {
-      preview = this.previewSupersedeTask(taskId, supersedeDraftRequest(draft));
-    } catch {
-      return;
-    }
-    return this.conciergeSupersedeRefusal(taskId, preview);
   }
 
   recordTaskScopeRequest(
@@ -9072,230 +8351,6 @@ export class OrchestratorStore {
       const task = this.#task(identifier(taskId));
       return task && this.#taskScopeRequest(task);
     });
-  }
-
-  async supersedeTask(
-    taskId: string,
-    input: SupersedeTaskInput & {
-      confirm: string;
-      revision: string;
-      source?: TaskSupersedeSource;
-    },
-    channel: TaskChangeChannel,
-    scan: CredentialScanner = builtInCredentialScanner,
-  ) {
-    if (typeof channel === "string" && channel !== "operator-ui")
-      throw new OrchestratorStoreError("task-change-channel");
-    const {
-      confirm,
-      revision: expectedRevision,
-      source: requestedSource,
-      ...request
-    } = fields(input, [
-      "addedPaths",
-      "description",
-      "acceptance",
-      "confirm",
-      "revision",
-      "source",
-    ]) as typeof input;
-    const source = taskSupersedeSource(requestedSource);
-    // The Concierge confirms only the current Concierge draft.
-    if (typeof channel !== "string" && source !== "concierge-draft")
-      throw new ConciergeActionRefused("not-current-draft");
-    const { preview, revision } = this.#read(() =>
-      this.#db
-        .transaction(() => {
-          const { task, goal } = this.#taskChangeSource(taskId);
-          const preview = this.#supersedeDetails(task, goal, request);
-          const revision = this.#taskChangeRevision(task);
-          if (confirm !== preview.confirm || expectedRevision !== revision)
-            throw new OrchestratorStoreError("confirmation-mismatch");
-          return { preview, revision };
-        })
-        .deferred(),
-    );
-    try {
-      const sources = [
-        ...strictSources(preview.content),
-        ...strictSources(preview.scopeDelta),
-      ];
-      // A configured scanner adds patterns; the built-in check always runs.
-      if (builtInCredentialMatch(...sources)) throw new Error();
-      await scan(...sources);
-    } catch {
-      throw new OrchestratorStoreError("scope-grant-credential");
-    }
-    const receipt = this.#write((at) => {
-      if (channel === "operator-ui") this.#assertNoRunningV2HostCheck();
-      const { task, goal } = this.#taskChangeSource(preview.id);
-      const origin = this.#taskChangeOrigin(channel, "task.supersede", task.id);
-      if (this.#taskChangeRevision(task) !== revision)
-        throw new OrchestratorStoreError("confirmation-mismatch");
-      if (origin.kind === "actor") {
-        if (
-          !this.#db
-            .query(
-              "SELECT 1 FROM task_supersede_drafts WHERE task_id = ? AND revision = ? AND digest = ?",
-            )
-            .get(task.id, revision, preview.digest)
-        )
-          throw new OrchestratorStoreError("supersede-source-invalid");
-        const refusal = this.#conciergeSupersedeRefusal(task, preview);
-        if (refusal) throw new ConciergeActionRefused(refusal);
-      }
-      if (
-        (source === "concierge-draft" &&
-          (task.status !== "failed" ||
-            !this.#db
-              .query(
-                "SELECT 1 FROM task_supersede_drafts WHERE task_id = ? AND revision = ?",
-              )
-              .get(task.id, revision))) ||
-        (source === "worker-signal" && !this.#taskScopeRequest(task))
-      )
-        throw new OrchestratorStoreError("supersede-source-invalid");
-      const { content, scopeDelta, digest } = preview;
-      const count = this.#assertSupersedeConstraints(task, goal, content);
-      // Defense in depth: #registerTask does not check the toolchain, so the
-      // write transaction repeats the check the read phase already made.
-      this.assertToolchainProfile(content.profile);
-      const proposer: Origin =
-        origin.kind === "actor"
-          ? { kind: "actor", actor: "Concierge", sessionId: origin.sessionId }
-          : { kind: "operator" };
-      const scope = fitsScope(goal, content, count);
-      const { gate, loosening, ...policy } = this.#taskPolicy(
-        content,
-        goal,
-        proposer,
-        scope.ok,
-      );
-      // Defense in depth: the Concierge cannot approve its own loosening.
-      if (origin.kind === "actor" && loosening.length)
-        throw new ConciergeActionRefused("policy-loosening");
-      const setting: EffectivePolicy =
-        policy.source === "invariant"
-          ? policy
-          : loosening.length
-            ? {
-                policy: "human",
-                source: "invariant",
-                invariant: "policy-loosening",
-              }
-            : policy.policy === "human"
-              ? policy
-              : { policy: "human", source: "request" };
-      const row = this.#newProposal("task", content, proposer, "pending", at);
-      this.#event(at, "task.proposed", "proposal", row.id, {
-        digest,
-        gate,
-        ...policy,
-        loosening,
-        reasons: scope.ok ? [] : scope.reasons,
-      });
-      const approvalId = randomUUID();
-      this.#run(
-        "UPDATE proposals SET status = 'approved', decided_at = ? WHERE id = ?",
-        at,
-        row.id,
-      );
-      this.#run(
-        "INSERT INTO approvals VALUES (?, ?, ?, ?, 'human', ?, 'human', ?, 'approve', ?, ?, NULL, NULL, NULL)",
-        approvalId,
-        row.id,
-        gate,
-        digest,
-        setting.source,
-        canonicalJson(
-          origin.kind === "actor"
-            ? {
-                kind: "human",
-                delegate: {
-                  agent: "concierge",
-                  session: origin.sessionId,
-                  authorization: `concierge-action:${origin.authorization}`,
-                },
-              }
-            : { kind: "human", channel: origin.channel },
-        ),
-        at,
-        canonicalJson(setting),
-      );
-      this.#event(
-        at,
-        "proposal.decided",
-        "proposal",
-        row.id,
-        {
-          approvalId,
-          digest,
-          gate,
-          ...setting,
-          decision: "approve",
-          answererKind: "human",
-          origin,
-          ...(origin.kind === "actor" && {
-            delegated: true,
-            agent: "concierge",
-            session: origin.sessionId,
-          }),
-        },
-        origin.kind === "actor" ? { sessionId: origin.sessionId } : {},
-      );
-      const replacementTaskId = this.#registerTask(row, content, at);
-      this.#event(at, "task.registered", "task", replacementTaskId, {
-        proposalId: row.id,
-        goalId: task.goalId,
-        size: taskSizeRecord(content),
-      });
-      if (this.#taskPolicyOverride(task.id) === "human")
-        this.#writeTaskIntegrationPolicy(
-          replacementTaskId,
-          "rule",
-          "human",
-          origin.kind === "actor" ? origin : origin.channel,
-          at,
-        );
-      this.#setTaskStatus(task.id, "cancelled", "superseded", at);
-      this.#run(
-        "INSERT INTO task_supersessions VALUES (?, ?, ?, ?)",
-        task.id,
-        replacementTaskId,
-        row.id,
-        at,
-      );
-      this.#event(at, "task.superseded", "task", task.id, {
-        ...this.#supersedeEvent(replacementTaskId, row.id, digest, scopeDelta),
-        ...(origin.kind === "actor" && { origin }),
-        source,
-      });
-      return freeze({
-        id: task.id,
-        ref: task.ref,
-        status: "cancelled" as const,
-        replacementTaskId,
-        replacementRef: required(this.#task(replacementTaskId)).ref,
-        proposalId: row.id,
-        digest,
-        scopeDelta,
-      });
-    });
-    return receipt;
-  }
-
-  #taskRetryOverrideCount(taskId: string) {
-    return this.#db
-      .query<{ count: number }>(
-        `SELECT count(*) AS count FROM events
-         WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.retried'
-           AND json_extract(data, '$.beyondLimit') = 1`,
-      )
-      .get(taskId)!.count;
-  }
-
-  taskRetryOverrideCount(taskId: string) {
-    return this.#read(() => this.#taskRetryOverrideCount(taskId));
   }
 
   taskRetryNote(taskId: string, attempt: number): string | undefined {
@@ -12190,162 +11245,6 @@ ${result.tail}`,
     );
   }
 
-  #latestConciergeActionsGrant() {
-    if (this.#workflow === "v2") return;
-    const row = this.#db
-      .query<{
-        id: string;
-        rowid: number;
-        kind: string;
-        at: string;
-        data: string;
-      }>(
-        `SELECT id, rowid, kind, at, data FROM events
-           WHERE subject_kind = 'project' AND subject_id = 'project'
-             AND kind IN ('concierge.actions-enabled', 'concierge.actions-disabled')
-           ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get();
-    if (!row) return;
-    const data = JSON.parse(row.data) as {
-      groups?: unknown;
-      source?: unknown;
-      file?: unknown;
-    };
-    const groups = Array.isArray(data.groups)
-      ? normalizeConciergeActionGroups(
-          data.groups.filter(isConciergeActionGroup),
-        )
-      : [];
-    return {
-      id: row.id,
-      rowid: row.rowid,
-      at: row.at,
-      enabled: row.kind === "concierge.actions-enabled" && groups.length > 0,
-      groups,
-      source: data.source === "workplace" ? "workplace" : "local",
-      // local.json as it was when the operator pressed stop, if known.
-      file: parseLocalConfigFingerprint(data.file),
-    } as const;
-  }
-
-  #conciergeActionsState(): ConciergeActionsState {
-    const grant = this.#latestConciergeActionsGrant();
-    if (!grant)
-      return freeze({ enabled: false, groups: [], source: null, at: null });
-    return freeze({
-      enabled: grant.enabled,
-      groups: grant.enabled ? grant.groups : [],
-      source: grant.source,
-      at: grant.at,
-      ...(!grant.enabled &&
-        grant.source === "workplace" && { stoppedGroups: grant.groups }),
-    });
-  }
-
-  conciergeActionsState(): ConciergeActionsState {
-    return this.#read(() => this.#conciergeActionsState());
-  }
-
-  conciergeActionsEnabled(group: ConciergeActionGroup): boolean {
-    return this.#read(() => {
-      const grant = this.#latestConciergeActionsGrant();
-      return grant?.enabled === true && grant.groups.includes(group);
-    });
-  }
-
-  /**
-   * Record the private local.json grant when a Concierge session starts.
-   * A Workplace stop stays in force until the value changes, or until the
-   * operator starts the Concierge after rewriting local.json. A rewrite means
-   * the file's inode, size or change time differs from the stop, and its
-   * change time lies between the stop and now.
-   */
-  recordConciergeActionsSetting(
-    groups: readonly ConciergeActionGroup[],
-    launch?: ConciergeActionsLaunch,
-  ) {
-    if (
-      !groups.every(isConciergeActionGroup) ||
-      (launch !== undefined &&
-        (typeof launch.operatorStarted !== "boolean" ||
-          parseLocalConfigFingerprint(launch.file) === undefined))
-    )
-      throw new ContractError();
-    if (this.#v2Runtime) return this.conciergeActionsState();
-    const wanted = normalizeConciergeActionGroups(groups);
-    return this.#write((at) => {
-      const current = this.#latestConciergeActionsGrant();
-      const same =
-        current?.groups.length === wanted.length &&
-        current.groups.every((group, index) => group === wanted[index]);
-      if (!wanted.length) {
-        // Also clear a Workplace stop, so the next value turns the grant on.
-        if (current && (current.enabled || current.source === "workplace"))
-          this.#event(at, "concierge.actions-disabled", "project", "project", {
-            source: "local",
-            groups: [],
-          });
-      } else if (
-        !(current?.enabled && same) &&
-        !(
-          current &&
-          !current.enabled &&
-          current.source === "workplace" &&
-          same &&
-          !this.#localConfigRewritten(current, launch, at)
-        )
-      )
-        this.#event(at, "concierge.actions-enabled", "project", "project", {
-          source: "local",
-          groups: wanted,
-        });
-      return this.#conciergeActionsState();
-    });
-  }
-
-  #localConfigRewritten(
-    stop: { at: string; file: LocalConfigFingerprint | undefined },
-    launch: ConciergeActionsLaunch | undefined,
-    at: string,
-  ) {
-    if (!launch?.operatorStarted || !launch.file || stop.file === undefined)
-      return false;
-    const { file } = launch;
-    const changed =
-      stop.file === null ||
-      file.ino !== stop.file.ino ||
-      file.size !== stop.file.size ||
-      file.ctimeMs !== stop.file.ctimeMs;
-    // A change time ahead of the clock or before the stop is not a rewrite.
-    return (
-      changed &&
-      file.ctimeMs > Date.parse(stop.at) &&
-      file.ctimeMs <= Date.parse(at)
-    );
-  }
-
-  /**
-   * Human-only: turn every Concierge action off. `file` is local.json as it
-   * is now, so only a later rewrite can lift the stop.
-   */
-  stopConciergeActions(channel: SettingsOrigin, file?: LocalConfigFingerprint) {
-    const recorded =
-      file === undefined ? undefined : parseLocalConfigFingerprint(file);
-    if (file !== undefined && recorded === undefined) throw new ContractError();
-    return this.#write((at) => {
-      const current = this.#latestConciergeActionsGrant();
-      if (!current?.enabled) return freeze({ stopped: false });
-      this.#event(at, "concierge.actions-disabled", "project", "project", {
-        source: "workplace",
-        groups: current.groups,
-        origin: { kind: "operator", channel },
-        ...(recorded !== undefined && { file: recorded }),
-      });
-      return freeze({ stopped: true });
-    });
-  }
-
   #activeConciergeSession(sessionId: string, includeScheduler = false) {
     return (
       this.#db
@@ -12357,415 +11256,10 @@ ${result.tail}`,
     );
   }
 
-  /**
-   * Record a Concierge action before its side effect. The returned channel is
-   * accepted once, while the same grant is in force and the session is active.
-   */
-  authorizeConciergeAction(input: {
-    sessionId: string;
-    callId: string;
-    action: ConciergeAction;
-    taskId: string;
-    binding: Readonly<Record<string, string | number>>;
-    reason: string;
-    basis: ConciergeActionBasis;
-  }): ConciergeActionChannel {
-    const sessionId = identifier(input.sessionId);
-    const callId = identifier(input.callId);
-    const taskKey = identifier(input.taskId);
-    const { action, binding, reason, basis } = input;
-    const group = CONCIERGE_ACTIONS[action];
-    if (!group) throw new ContractError();
-    return this.#write((at) => {
-      if (!this.#activeConciergeSession(sessionId))
-        throw new OrchestratorStoreError("session-inactive");
-      const grant = this.#latestConciergeActionsGrant();
-      if (!grant?.enabled || !grant.groups.includes(group))
-        throw new OrchestratorStoreError("concierge-actions-disabled");
-      const task = required(this.#task(taskKey));
-      const authorization = this.#event(
-        at,
-        "concierge.action-authorized",
-        "actor",
-        "Concierge",
-        {
-          origin: { kind: "actor", actor: "Concierge", sessionId },
-          action,
-          group,
-          taskId: task.id,
-          goalId: task.goalId,
-          callId,
-          grant: grant.id,
-          binding,
-          basis,
-          reason,
-          reasonSha256: createHash("sha256").update(reason).digest("hex"),
-          reasonLength: Array.from(reason).length,
-        },
-        { sessionId },
-      );
-      return freeze({ kind: "concierge", sessionId, authorization });
-    });
-  }
-
-  /**
-   * Record a Concierge action the host refused before authorizing it, so
-   * Workplace can show why it stays with the operator. A refusal after the
-   * authorization is already on the authorization's Host API result.
-   */
-  recordConciergeActionRefused(input: {
-    sessionId: string;
-    callId: string;
-    action: ConciergeAction;
-    taskId: string;
-    reason: string;
-    basis: ConciergeActionBasis;
-    refusal: ConciergeRefusalReason;
-  }) {
-    const sessionId = identifier(input.sessionId);
-    const callId = identifier(input.callId);
-    const taskKey = identifier(input.taskId);
-    const { action, reason, basis, refusal } = input;
-    if (!CONCIERGE_ACTIONS[action] || !isConciergeRefusalReason(refusal))
-      throw new ContractError();
-    this.#write((at) => {
-      const task = this.#task(taskKey);
-      // Only an active Concierge session's refusals reach Workplace.
-      if (
-        !task ||
-        !this.#activeConciergeSession(sessionId) ||
-        this.#db
-          .query(
-            `SELECT 1 FROM events WHERE kind = 'concierge.action-authorized'
-               AND session_id = ? AND json_extract(data, '$.callId') = ? LIMIT 1`,
-          )
-          .get(sessionId, callId)
-      )
-        return;
-      this.#event(
-        at,
-        "concierge.action-refused",
-        "actor",
-        "Concierge",
-        {
-          origin: { kind: "actor", actor: "Concierge", sessionId },
-          action,
-          group: CONCIERGE_ACTIONS[action],
-          taskId: task.id,
-          goalId: task.goalId,
-          callId,
-          refusal,
-          basis,
-          reason,
-          reasonSha256: createHash("sha256").update(reason).digest("hex"),
-          reasonLength: Array.from(reason).length,
-        },
-        { sessionId },
-      );
-    });
-  }
-
-  /** Resolve the event origin for a Task change and check a Concierge grant. */
-  #taskChangeOrigin(
-    channel: TaskChangeChannel,
-    action: ConciergeAction,
-    taskId: string,
-  ): { kind: "operator"; channel: SettingsOrigin } | ConciergeActionOrigin {
-    if (typeof channel === "string") return { kind: "operator", channel };
-    const { sessionId, authorization } = channel;
-    const row = this.#db
-      .query<{ kind: string; sessionId: string | null; data: string }>(
-        "SELECT kind, session_id AS sessionId, data FROM events WHERE id = ?",
-      )
-      .get(authorization);
-    const data = row
-      ? (JSON.parse(row.data) as Record<string, unknown>)
-      : undefined;
-    if (
-      row?.kind !== "concierge.action-authorized" ||
-      row.sessionId !== sessionId ||
-      data?.action !== action ||
-      data.taskId !== taskId ||
-      // Each authorization allows one side effect.
-      this.#db
-        .query(
-          `SELECT 1 FROM events WHERE kind IN ('task.retried', 'task.withdrawn', 'task.superseded')
-             AND json_extract(data, '$.origin.authorization') = ? LIMIT 1`,
-        )
-        .get(authorization)
-    )
-      throw new OrchestratorStoreError("concierge-action-unauthorized");
-    if (!this.#activeConciergeSession(sessionId))
-      throw new OrchestratorStoreError("session-inactive");
-    // A Workplace stop or a new grant after the authorization revokes it.
-    const grant = this.#latestConciergeActionsGrant();
-    if (
-      !grant?.enabled ||
-      grant.id !== data.grant ||
-      !grant.groups.includes(CONCIERGE_ACTIONS[action])
-    )
-      throw new OrchestratorStoreError("concierge-actions-disabled");
-    return { kind: "actor", actor: "Concierge", sessionId, authorization };
-  }
-
-  /** Refuse a Concierge replacement that the operator must confirm. */
-  assertConciergeSupersede(taskId: string, preview: ConciergeSupersedePreview) {
-    const refusal = this.conciergeSupersedeRefusal(taskId, preview);
-    if (refusal) throw new ConciergeActionRefused(refusal);
-  }
-
-  conciergeSupersedeRefusal(
-    taskId: string,
-    preview?: ConciergeSupersedePreview,
-  ): ConciergeRefusalReason | undefined {
-    const key = identifier(taskId);
-    return this.#read(() =>
-      this.#db
-        .transaction(() =>
-          this.#conciergeSupersedeRefusal(required(this.#task(key)), preview),
-        )
-        .deferred(),
-    );
-  }
-
-  /** Refuse a failed Task that only the operator may retry or retire. */
-  assertConciergeMayHandle(taskId: string) {
-    const key = identifier(taskId);
-    this.#read(() => this.#assertConciergeMayHandle(required(this.#task(key))));
-  }
-
-  /** Refuse a withdrawal that only the operator may make. */
-  assertConciergeMayWithdraw(taskId: string) {
-    const key = identifier(taskId);
-    this.#read(() =>
-      this.#assertConciergeMayWithdraw(required(this.#task(key))),
-    );
-  }
-
-  #assertConciergeMayWithdraw(task: TaskRow) {
-    this.#assertConciergeMayHandle(task);
-    // A Task a human registered or replaced stays with the operator.
-    if (this.#humanTask(task)) throw new ConciergeActionRefused("human-task");
-  }
-
-  #humanTask(task: TaskRow) {
-    const proposal = required(this.#proposal(task.proposalId));
-    return (JSON.parse(proposal.sourceJson) as Origin).kind === "operator";
-  }
-
-  #assertConciergeMayHandle(task: TaskRow) {
-    this.#assertV1Task(task);
-    if (this.#operatorOnlyTaskFailure(task))
-      throw new ConciergeActionRefused("operator-only-failure");
-  }
-
   #assertV1Task(task: TaskRow) {
     if (this.#v2Runtime) throw new OrchestratorStoreError(workflowV1Removed);
     if (goalWorkflow(this.#db, task.goalId) === "v2")
       throw new OrchestratorStoreError("workflow-v2");
-  }
-
-  #operatorOnlyTaskFailure(task: TaskRow) {
-    const status = this.#db
-      .query<{ code: string | null }>(
-        `SELECT json_extract(data, '$.code') AS code FROM events
-           WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.status'
-           ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(task.id);
-    return operatorOnlyFailure(status?.code);
-  }
-
-  #conciergeSupersedeRefusal(
-    task: TaskRow,
-    preview?: ConciergeSupersedePreview,
-  ): ConciergeRefusalReason | undefined {
-    if (this.#operatorOnlyTaskFailure(task)) return "operator-only-failure";
-    if (this.#humanTask(task)) return "human-task";
-    // Follow only consecutive Concierge edges, up to the refusal threshold.
-    if (
-      this.#db
-        .query(
-          `WITH RECURSIVE concierge_ancestors(id, depth) AS (
-             SELECT ?1, 0
-             UNION ALL
-             SELECT s.task_id, a.depth + 1 FROM concierge_ancestors a
-             JOIN task_supersessions s ON s.replacement_task_id = a.id
-             JOIN proposals p ON p.id = s.proposal_id
-             WHERE a.depth < ${MAX_CONCIERGE_CONSECUTIVE_SUPERSEDES}
-               AND json_extract(p.source_json, '$.kind') = 'actor'
-               AND json_extract(p.source_json, '$.actor') = 'Concierge'
-           )
-           SELECT 1 FROM concierge_ancestors WHERE depth = ${MAX_CONCIERGE_CONSECUTIVE_SUPERSEDES}`,
-        )
-        .get(task.id)
-    )
-      return "replacement-limit";
-    if (!preview) return;
-
-    const {
-      content,
-      scopeDelta: { addedPaths, outsideGoalScope },
-    } = preview;
-    const goal = this.#activeGoal(task.goalId);
-    const scope = fitsScope(goal, content, this.#taskCount(task.goalId) - 1);
-    // Include loosening of resolved delegation rules as well as policy layers.
-    const { loosening } = this.#taskPolicy(
-      content,
-      goal,
-      { kind: "actor", actor: "Concierge" },
-      scope.ok,
-    );
-    if (loosening.length) return "policy-loosening";
-    // Include every path of the replacement, also those carried over.
-    const paths = [
-      ...new Set([...content.paths, ...addedPaths, ...outsideGoalScope]),
-    ];
-    if (
-      addedPaths.some(supersedePathNeedsCaution) ||
-      (
-        this.#readHumanReviewPaths?.matchPaths?.(paths) ??
-        matchDefaultHumanReviewPaths(paths)
-      ).length
-    )
-      return "human-review-path";
-    if (findSupersedeContradictions(content, addedPaths).length)
-      return "excluded-file";
-    // Paths, profile or actor outside the Goal scope grow the scope. Count
-    // limits stay with #assertSupersedeConstraints.
-    if (
-      outsideGoalScope.length ||
-      (!scope.ok &&
-        scope.reasons.some((reason) =>
-          ["paths", "profile", "actor"].includes(reason),
-        ))
-    )
-      return "outside-goal-scope";
-  }
-
-  /**
-   * The event row after which a Task failure is new to the Concierge. Only
-   * failures after the recovery grant and the last counted signal qualify.
-   */
-  #taskFailureSignalFloor() {
-    const grant = this.#latestConciergeActionsGrant();
-    if (!grant?.enabled || !grant.groups.includes("recovery")) return;
-    const last = this.#db
-      .query<{ watermark: number | null }>(
-        `SELECT max(json_extract(data, '$.watermark')) AS watermark FROM events
-           WHERE kind = 'concierge.task-failure-signal'
-             AND rowid > ?
-             AND (json_extract(data, '$.outcome') = 'delivered'
-               OR (json_extract(data, '$.outcome') = 'submitted'
-                 AND coalesce(json_extract(data, '$.delivery'), 'paste') = 'paste'))`,
-      )
-      .get(grant.rowid);
-    return Math.max(grant.rowid, last?.watermark ?? 0);
-  }
-
-  #newTaskFailures(after: number) {
-    return this.#db
-      .query<{ id: string; ref: string; rowid: number }>(
-        `SELECT t.id, t.ref, max(e.rowid) AS rowid FROM tasks t
-           JOIN events e ON e.subject_kind = 'task' AND e.subject_id = t.id
-             AND e.kind = 'task.status'
-             AND json_extract(e.data, '$.status') = 'failed'
-         WHERE t.status = 'failed'
-         GROUP BY t.id HAVING max(e.rowid) > ?
-         ORDER BY max(e.rowid)`,
-      )
-      .all(after);
-  }
-
-  /** Whether a Task failed since the last task-failure signal, with recovery on. */
-  conciergeTaskFailureSignalDue(): boolean {
-    return this.#read(() => {
-      const floor = this.#taskFailureSignalFloor();
-      return floor !== undefined && this.#newTaskFailures(floor).length > 0;
-    });
-  }
-
-  /**
-   * Record a task-failure signal. The pending event precedes delivery and
-   * covers every new failure, so several failures share one signal.
-   */
-  recordConciergeTaskFailureSignal(
-    sessionId: string,
-    signalId: string,
-    outcome: "pending" | "submitted" | "aborted",
-    reason?: SignalAbortReason,
-    delivery?: "paste" | "monitor",
-  ): readonly string[] {
-    const id = identifier(sessionId);
-    if (
-      !isLifecycleSignalId(signalId) ||
-      (delivery !== undefined &&
-        delivery !== "paste" &&
-        delivery !== "monitor") ||
-      (reason !== undefined &&
-        (outcome !== "aborted" || !SIGNAL_ABORT_REASONS.includes(reason)))
-    )
-      throw new ContractError();
-    const refs = this.#write((at) => {
-      if (!this.#activeConciergeSession(id))
-        throw new OrchestratorStoreError("session-inactive");
-      let data: object;
-      let refs: readonly string[] = [];
-      if (outcome === "pending") {
-        const floor = this.#taskFailureSignalFloor();
-        if (floor === undefined)
-          throw new OrchestratorStoreError("concierge-actions-disabled");
-        const failures = this.#newTaskFailures(floor);
-        if (!failures.length)
-          throw new OrchestratorStoreError("invalid-transition");
-        const listed = failures.slice(0, 20);
-        refs = listed.map(({ ref }) => ref);
-        data = {
-          delivery: delivery ?? "paste",
-          watermark: failures.at(-1)!.rowid,
-          tasks: failures.length,
-          // Keep the event small. The inbox reads the current failures.
-          taskIds: listed.map(({ id }) => id),
-        };
-      } else {
-        const pending = this.#db
-          .query<{ data: string }>(
-            `SELECT data FROM events WHERE kind = 'concierge.task-failure-signal'
-               AND session_id = ? AND json_extract(data, '$.signalId') = ?
-               AND json_extract(data, '$.outcome') = 'pending'
-             ORDER BY rowid DESC LIMIT 1`,
-          )
-          .get(id, signalId);
-        if (!pending) throw new OrchestratorStoreError("not-found");
-        const {
-          watermark,
-          tasks,
-          taskIds,
-          delivery: pendingDelivery,
-        } = JSON.parse(pending.data);
-        // Reject outside the write callback so invalid input leaves the writer available.
-        if (delivery !== undefined && delivery !== (pendingDelivery ?? "paste"))
-          return;
-        data = {
-          watermark,
-          ...(pendingDelivery !== undefined && { delivery: pendingDelivery }),
-          tasks,
-          taskIds,
-          ...(reason !== undefined && { reason }),
-        };
-      }
-      this.#event(
-        at,
-        "concierge.task-failure-signal",
-        "session",
-        id,
-        { signalId, outcome, ...data },
-        { sessionId: id },
-      );
-      return refs;
-    });
-    if (refs === undefined) throw new ContractError();
-    return refs;
   }
 
   recordConciergeMonitor(
@@ -12809,213 +11303,6 @@ ${result.tail}`,
         { sessionId: id },
       );
     });
-  }
-
-  #taskFailureSignalDelivered(sessionId: string, signalId: string): boolean {
-    return Boolean(
-      this.#db
-        .query(
-          `SELECT 1 FROM events WHERE kind = 'concierge.task-failure-signal'
-           AND session_id = ? AND json_extract(data, '$.signalId') = ?
-           AND json_extract(data, '$.outcome') = 'delivered' LIMIT 1`,
-        )
-        .get(sessionId, signalId),
-    );
-  }
-
-  conciergeTaskFailureSignalDelivered(
-    sessionId: string,
-    signalId: string,
-  ): boolean {
-    const id = identifier(sessionId);
-    if (!isLifecycleSignalId(signalId)) throw new ContractError();
-    return this.#read(() => this.#taskFailureSignalDelivered(id, signalId));
-  }
-
-  #taskFailureSignal(sessionId: string, signalId: string) {
-    const row = this.#db
-      .query<{ rowid: number; data: string }>(
-        `SELECT rowid, data FROM events WHERE kind = 'concierge.task-failure-signal'
-           AND session_id = ? AND json_extract(data, '$.signalId') = ?
-         ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(sessionId, signalId);
-    if (!row) return;
-    return {
-      rowid: row.rowid,
-      data: JSON.parse(row.data) as {
-        outcome: "pending" | "submitted" | "aborted" | "delivered";
-        taskIds: string[];
-        watermark: number;
-        delivery?: "paste" | "monitor";
-      },
-    };
-  }
-
-  #deliveredTaskFailureWatermark(after: number): number {
-    return (
-      this.#db
-        .query<{ watermark: number | null }>(
-          `SELECT max(json_extract(data, '$.watermark')) AS watermark FROM events
-           WHERE kind = 'concierge.task-failure-signal' AND rowid > ?
-             AND json_extract(data, '$.outcome') = 'delivered'`,
-        )
-        .get(after)?.watermark ?? 0
-    );
-  }
-
-  conciergeTaskFailureSignalCovered(
-    sessionId: string,
-    signalId: string,
-  ): boolean {
-    const id = identifier(sessionId);
-    if (!isLifecycleSignalId(signalId)) throw new ContractError();
-    return this.#read(() => {
-      const signal = this.#taskFailureSignal(id, signalId);
-      if (!signal) return false;
-      const { outcome, watermark } = signal.data;
-      return (
-        outcome === "aborted" ||
-        outcome === "delivered" ||
-        watermark <=
-          this.#deliveredTaskFailureWatermark(
-            this.#latestConciergeActionsGrant()?.rowid ?? 0,
-          )
-      );
-    });
-  }
-
-  #taskFailureNotice(sessionId: string, signalId: string) {
-    const grant = this.#latestConciergeActionsGrant();
-    if (!grant?.enabled || !grant.groups.includes("recovery")) return;
-    const signal = this.#taskFailureSignal(sessionId, signalId);
-    if (!signal || signal.rowid <= grant.rowid) return;
-    const { data } = signal;
-    if (
-      (data.outcome !== "pending" && data.outcome !== "submitted") ||
-      data.watermark <= this.#deliveredTaskFailureWatermark(grant.rowid)
-    )
-      return;
-    const tasks = data.taskIds.flatMap((taskId) => {
-      const task = this.#task(taskId);
-      if (task?.status !== "failed") return [];
-      const status = this.#db
-        .query<{ code: string | null }>(
-          `SELECT json_extract(data, '$.code') AS code FROM events
-             WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.status'
-             ORDER BY rowid DESC LIMIT 1`,
-        )
-        .get(task.id);
-      return [{ id: task.id, ref: task.ref, code: status?.code ?? null }];
-    });
-    return {
-      notice: freeze({ signalId, tasks }),
-      watermark: data.watermark,
-      delivery: data.delivery,
-    };
-  }
-
-  /**
-   * An unsettled task-failure signal in this session, with the Tasks it covers
-   * that are still failed.
-   */
-  conciergeTaskFailureNotice(sessionId: string, signalId: string) {
-    const id = identifier(sessionId);
-    if (!isLifecycleSignalId(signalId)) throw new ContractError();
-    return this.#read(() => this.#taskFailureNotice(id, signalId)?.notice);
-  }
-
-  /**
-   * Return the unread notice once and record its delivery. The Concierge
-   * matches its ID against the host signal before it acts.
-   */
-  takeConciergeTaskFailureNotice(sessionId: string, signalId: string) {
-    const id = identifier(sessionId);
-    if (!isLifecycleSignalId(signalId)) throw new ContractError();
-    if (!this.#read(() => this.#taskFailureNotice(id, signalId))) return;
-    return this.#write((at) => {
-      const result = this.#taskFailureNotice(id, signalId);
-      if (!result) return;
-      const { notice, watermark, delivery } = result;
-      this.#event(
-        at,
-        "concierge.task-failure-signal",
-        "session",
-        id,
-        {
-          signalId: notice.signalId,
-          outcome: "delivered",
-          tasks: notice.tasks.length,
-          watermark,
-          ...(delivery !== undefined && { delivery }),
-        },
-        { sessionId: id },
-      );
-      return { notice, delivery: delivery ?? "paste" };
-    });
-  }
-
-  /** Concierge actions newest first, joined with their Host API results. */
-  conciergeActionRecords(limit = 100) {
-    const count = integer(limit, 1, 100);
-    return this.#read(() =>
-      this.#db
-        .query<{
-          id: string;
-          at: string;
-          kind: string;
-          data: string;
-          outcome: string | null;
-          code: string | null;
-          refusal: string | null;
-          taskRef: string | null;
-          goalRef: string | null;
-          title: string | null;
-        }>(
-          `SELECT a.id, a.at, a.kind, a.data,
-             json_extract(c.data, '$.outcome') AS outcome,
-             json_extract(c.data, '$.code') AS code,
-             coalesce(json_extract(a.data, '$.refusal'),
-               json_extract(c.data, '$.reason')) AS refusal,
-             t.ref AS taskRef, g.ref AS goalRef,
-             json_extract(t.content_json, '$.title') AS title
-           FROM events a
-           LEFT JOIN events c ON c.kind = 'host-api.call'
-             AND c.session_id = a.session_id
-             AND json_extract(c.data, '$.callId') = json_extract(a.data, '$.callId')
-           LEFT JOIN tasks t ON t.id = json_extract(a.data, '$.taskId')
-           LEFT JOIN goals g ON g.id = t.goal_id
-           WHERE a.kind IN ('concierge.action-authorized', 'concierge.action-refused')
-           ORDER BY a.rowid DESC LIMIT ?`,
-        )
-        .all(count)
-        .map((row) => {
-          const data = JSON.parse(row.data) as Record<string, unknown>;
-          // The host refused before authorization: no side effect ran, even
-          // when the Host API result is missing.
-          const refused = row.kind === "concierge.action-refused";
-          const code = refused ? "concierge-action-refused" : row.code;
-          return freeze({
-            id: row.id,
-            at: row.at,
-            action: data.action as ConciergeAction,
-            taskId: String(data.taskId),
-            taskRef: row.taskRef || null,
-            goalId: String(data.goalId),
-            goalRef: row.goalRef || null,
-            title: row.title ?? "",
-            basis: data.basis as ConciergeActionBasis,
-            reason: String(data.reason),
-            outcome: (refused ? "denied" : (row.outcome ?? "pending")) as
-              "ok" | "denied" | "error" | "pending",
-            code: code === "ok" ? null : code,
-            ...(code === "concierge-action-refused" &&
-              isConciergeRefusalReason(row.refusal) && {
-                refusal: row.refusal,
-              }),
-          });
-        }),
-    );
   }
 
   #latestPublishOptIn() {
@@ -15603,27 +13890,15 @@ ${result.tail}`,
     });
   }
 
-  /**
-   * Record why a host signal waits. Recycle signals use the terminal's block
-   * reasons; task-failure signals also wait for the operator, output and
-   * Concierge executions, or a failed signal attempt.
-   */
+  /** Record why the lifecycle handoff waits for the terminal. */
   recordConciergeSignalBlocked(
     sessionId: string,
-    blockReason: TaskFailureSignalBlockReason,
+    blockReason: SignalBlockReason,
     screenReason?: ScreenUntrustedReason,
-    signal: "recycle" | "task-failure" = "recycle",
   ): void {
     const id = identifier(sessionId);
     if (
-      (signal !== "recycle" && signal !== "task-failure") ||
-      !(
-        SIGNAL_BLOCK_REASONS.includes(blockReason as SignalBlockReason) ||
-        (signal === "task-failure" &&
-          TASK_FAILURE_WAIT_REASONS.includes(
-            blockReason as (typeof TASK_FAILURE_WAIT_REASONS)[number],
-          ))
-      ) ||
+      !SIGNAL_BLOCK_REASONS.includes(blockReason) ||
       (screenReason !== undefined &&
         (blockReason !== "screen-untrusted" ||
           !SCREEN_UNTRUSTED_REASONS.includes(screenReason)))
@@ -15632,23 +13907,14 @@ ${result.tail}`,
     this.#write((at) => {
       if (!this.isActiveConciergeSession(id))
         throw new OrchestratorStoreError("session-inactive");
-      const floor =
-        signal === "task-failure" ? this.#taskFailureSignalFloor() : undefined;
-      const taskIds =
-        floor === undefined
-          ? []
-          : this.#newTaskFailures(floor)
-              .slice(0, 20)
-              .map(({ id }) => id);
       this.#event(
         at,
         "concierge.signal-blocked",
         "session",
         id,
         {
-          reason: signal,
+          reason: "recycle",
           blockReason,
-          ...(taskIds.length && { taskIds }),
           ...(screenReason && { screenReason }),
         },
         { sessionId: id },
@@ -17520,8 +15786,7 @@ ${result.tail}`,
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
-          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen',
-          'concierge.supersede-drafted')
+          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
           OR (subject_kind = 'task'
             AND kind IN ('task.stage-changed', 'task.publish-ready', 'task.merge-ready')
@@ -17847,13 +16112,13 @@ ${result.tail}`,
         .query<InboxRow>(
           `
         WITH history(kind, version, at, goalId, taskId, proposalId, executionId,
-                     modelText, wasResolved, code, rejectedCount, info, canRetry,
+                     modelText, wasResolved, code, rejectedCount, info,
                      position, rejectedPathsJson) AS (
           SELECT CASE p.kind WHEN 'goal' THEN 'goal-registration'
                     WHEN 'task' THEN 'task-registration' ELSE p.kind END,
                  p.id, p.created_at, json_extract(p.content_json, '$.goalId'),
                  json_extract(p.content_json, '$.taskId'), p.id, NULL,
-                 json_extract(p.content_json, '$.title'), p.status <> 'pending', NULL, NULL, 0, 0,
+                 json_extract(p.content_json, '$.title'), p.status <> 'pending', NULL, NULL, 0,
                  NULL, NULL
           FROM proposals AS p
           WHERE CASE WHEN json_valid(p.content_json) THEN p.status <> 'registered' END
@@ -17866,11 +16131,7 @@ ${result.tail}`,
                    ${laterTaskStatus} END,
                  json_extract(e.data, '$.code'), json_array_length(e.data, '$.rejectedPaths'),
                  json_extract(e.data, '$.status') <> 'failed',
-                 t.status = 'failed' AND (
-                   SELECT count(*) FROM events AS retry
-                   WHERE retry.subject_id = t.id AND retry.kind = 'task.retried'
-                     AND retry.subject_kind = 'task'
-                 ) < ${MAX_TASK_RETRIES}, e.rowid,
+                 e.rowid,
                  CASE WHEN ?3 AND json_type(e.data, '$.rejectedPaths') = 'array'
                       THEN json_extract(e.data, '$.rejectedPaths') END
           FROM events AS e JOIN tasks AS t ON e.subject_id = t.id
@@ -17880,7 +16141,7 @@ ${result.tail}`,
           UNION ALL
           SELECT 'task-failed', 'actor-unavailable', t.created_at, t.goal_id, t.id,
                  NULL, NULL, json_extract(t.content_json, '$.title'),
-                 t.status <> 'registered' OR g.status <> 'active', 'actor-unavailable', NULL, 0, 0, NULL, NULL
+                 t.status <> 'registered' OR g.status <> 'active', 'actor-unavailable', NULL, 0, NULL, NULL
           FROM tasks AS t JOIN goals AS g ON t.goal_id = g.id
           WHERE json_extract(t.content_json, '$.actor') = 'Researcher'
             AND (t.status = 'registered' OR (?1 AND t.status = 'cancelled'))
@@ -17900,7 +16161,7 @@ ${result.tail}`,
                        WHERE queued.subject_id = x.id AND queued.subject_kind = 'execution'
                          AND queued.kind = 'execution.queued' LIMIT 1
                      )
-                 ), 'path-violation', json_array_length(x.result_json, '$.rejectedPaths'), 0, 0,
+                 ), 'path-violation', json_array_length(x.result_json, '$.rejectedPaths'), 0,
                  (SELECT e.rowid FROM events AS e WHERE e.subject_id = x.id
                     AND e.subject_kind = 'execution' AND e.kind = 'execution.finished' LIMIT 1),
                  CASE WHEN json_type(x.result_json, '$.rejectedPaths') = 'array'
@@ -17914,7 +16175,7 @@ ${result.tail}`,
                    json_extract(t.content_json, '$.title'), json_extract(g.content_json, '$.title')
                  ) END,
                  coalesce(${taskBudgetResolved}, 0),
-                 NULL, NULL, 0, 0,
+                 NULL, NULL, 0,
                  CASE WHEN ?3 THEN (SELECT e.rowid FROM events AS e WHERE e.subject_id = x.id
                     AND e.subject_kind = 'execution' AND e.kind = 'execution.finished' LIMIT 1) END,
                  NULL
@@ -17925,7 +16186,7 @@ ${result.tail}`,
           UNION ALL
           SELECT 'task-v2-held', CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
                  NULL, NULL, json_extract(t.content_json, '$.title'),
-                 0, s.hold_reason, NULL, 0, 0, NULL, NULL
+                 0, s.hold_reason, NULL, 0, NULL, NULL
           FROM task_stages s JOIN tasks t ON t.id = s.task_id
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
@@ -17935,21 +16196,21 @@ ${result.tail}`,
           SELECT CASE s.stage WHEN 'human-review' THEN 'task-v2-review' ELSE 'task-v2-merge' END,
                  CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
                  NULL, NULL, NULL, 0, json_extract(wait.value, '$.reason'), NULL,
-                 coalesce(json_extract(wait.value, '$.info'), 0), 0, NULL, NULL
+                 coalesce(json_extract(wait.value, '$.info'), 0), NULL, NULL
           FROM json_each(?5) AS wait
           JOIN task_stages s ON s.task_id = json_extract(wait.value, '$.taskId')
             AND s.revision = json_extract(wait.value, '$.revision')
           JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
           UNION ALL
           SELECT 'task-v2-already-applied', e.id, e.at, t.goal_id, t.id,
-                 NULL, NULL, NULL, 0, json_extract(e.data, '$.reason'), NULL, 1, 0, e.rowid, NULL
+                 NULL, NULL, NULL, 0, json_extract(e.data, '$.reason'), NULL, 1, e.rowid, NULL
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.stage-changed' AND e.at >= ?2
             AND json_extract(e.data, '$.to') = 'withdrawn'
             AND json_extract(e.data, '$.reason') IN ('already-applied', 'empty')
           UNION ALL
           SELECT 'task-v2-merge-queue-notice', e.id, e.at, t.goal_id, t.id,
-                 NULL, NULL, NULL, 0, NULL, NULL, 1, 0, e.rowid, NULL
+                 NULL, NULL, NULL, 0, NULL, NULL, 1, e.rowid, NULL
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
           UNION ALL
@@ -17958,19 +16219,19 @@ ${result.tail}`,
                    SELECT 1 FROM events r WHERE r.subject_id = t.id
                      AND r.kind = 'task.auto-merge-sample-returned'
                      AND json_extract(r.data, '$.sampleEventId') = e.id
-                 ), NULL, NULL, 1, 0, e.rowid, NULL
+                 ), NULL, NULL, 1, e.rowid, NULL
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.auto-merge-sampled' AND json_extract(e.data, '$.sampled') = 1
             AND e.at >= ?2
           UNION ALL
           SELECT 'goal-v2-held', e.id, e.at, e.subject_id, NULL,
                  NULL, NULL, json_extract(g.content_json, '$.title'),
-                 0, json_extract(e.data, '$.reason'), NULL, 0, 0, e.rowid, NULL
+                 0, json_extract(e.data, '$.reason'), NULL, 0, e.rowid, NULL
           ${openV2GoalHoldSql}
           UNION ALL
           SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,
                  p.id, NULL, json_extract(g.content_json, '$.title'),
-                 0, 'pending-task-proposal', NULL, 0, 0, NULL, NULL
+                 0, 'pending-task-proposal', NULL, 0, NULL, NULL
           FROM proposals p JOIN goals g ON g.id = CASE WHEN json_valid(p.content_json) THEN json_extract(p.content_json, '$.goalId') END
           JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
           WHERE p.kind = 'task' AND p.status = 'pending' AND g.status = 'active'
@@ -17984,7 +16245,7 @@ ${result.tail}`,
                        ))
                      ) ORDER BY e.rowid DESC LIMIT 1
                  ), g.created_at),
-                 g.id, NULL, NULL, NULL, json_extract(g.content_json, '$.title'), 0, NULL, NULL, 1, 0,
+                 g.id, NULL, NULL, NULL, json_extract(g.content_json, '$.title'), 0, NULL, NULL, 1,
                  NULL, NULL
           FROM goals AS g WHERE g.status = 'done'
           UNION ALL
@@ -17994,7 +16255,7 @@ ${result.tail}`,
                      AND json_extract(e.data, '$.status') = 'cancelled' ORDER BY e.rowid DESC LIMIT 1
                  ), dependency.created_at),
                  g.id, NULL, NULL, NULL, dependency.ref,
-                 g.status <> 'active' OR release.goal_id IS NOT NULL, NULL, NULL, 0, 0, NULL, NULL
+                 g.status <> 'active' OR release.goal_id IS NOT NULL, NULL, NULL, 0, NULL, NULL
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
@@ -18034,7 +16295,7 @@ ${result.tail}`,
                                                  'task-v2-held', 'task-v2-review', 'task-v2-merge')
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code, info,
-               rejectedCount, canRetry, rejectedPathsJson, workflow,
+               rejectedCount, rejectedPathsJson, workflow,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
                ) WHEN kind = 'task-v2-already-applied' THEN (

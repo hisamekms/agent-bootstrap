@@ -1,3 +1,4 @@
+import { appendLegacyFixtureEvent } from "./local-orchestrator-fixture.ts";
 import { addProject } from "../src/config/projects.ts";
 import { configEnv, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
@@ -437,12 +438,19 @@ test("exports only recognized Concierge signal reason codes", () => {
       "unsupported-control",
     );
     store.recordConciergeSignalBlocked(id, "dialog-visible");
-    store.recordConciergeSignalBlocked(
-      id,
-      "operator-active",
-      undefined,
-      "task-failure",
-    );
+    store.workflowWrite((db, audit) => {
+      appendLegacyFixtureEvent(
+        db,
+        audit.at,
+        "concierge.signal-blocked",
+        "session",
+        id,
+        {
+          reason: "task-failure",
+          blockReason: "operator-active",
+        },
+      );
+    });
     store.recordConciergeSignal(
       id,
       signalId,

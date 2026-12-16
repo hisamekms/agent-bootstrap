@@ -14,14 +14,12 @@ import {
   CLAUDE_FAILURE_CODES,
   RETIRED_CLAUDE_FAILURE_CODES,
 } from "./claude-config.ts";
-import {
-  SIGNAL_ABORT_REASONS,
-  TASK_FAILURE_WAIT_REASONS,
-} from "./concierge-recycle.ts";
+import { SIGNAL_ABORT_REASONS } from "./concierge-recycle.ts";
 import {
   CONCIERGE_ACTION_BASES,
   CONCIERGE_ACTION_GROUPS,
   CONCIERGE_ACTION_NAMES,
+  TASK_FAILURE_WAIT_REASONS,
 } from "./concierge-actions.ts";
 import { CONCIERGE_REFUSAL_REASONS } from "./concierge-refusals.ts";
 import {

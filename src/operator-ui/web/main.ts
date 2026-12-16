@@ -409,10 +409,6 @@ function openChannel() {
             else terminalNotice.textContent = message;
             break;
           }
-          case "task-failure-signal-stuck":
-            terminalNotice.textContent =
-              "Concierge に失敗の知らせを 5 分以上届けられていません。下書きを送るか消してください。";
-            break;
           case "concierge-idle":
             setTerminalState(terminalOwner ? "idle" : "read-only");
             terminalNotice.textContent = terminalLabels.idle;

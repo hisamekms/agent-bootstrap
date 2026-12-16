@@ -1,6 +1,7 @@
+import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,13 +10,12 @@ import {
   VERIFICATION_NOTE_LIMIT_BYTES,
 } from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { readTaskFailure } from "../src/local-orchestrator/host-api.ts";
+
 import {
   conciergeInbox,
   projectInbox,
 } from "../src/local-orchestrator/inbox.ts";
 import {
-  operatorAction,
   readOperatorGoal,
   readOperatorGoalList,
   readWorkplaceNow,
@@ -33,16 +33,11 @@ import {
   verificationInfrastructureReason,
   workerNoChangesReason,
 } from "../src/local-orchestrator/operator-attention.ts";
-import {
-  MAX_TASK_RETRIES,
-  MAX_TASK_RETRY_OVERRIDES,
-  OrchestratorStore,
-} from "../src/local-orchestrator/store.ts";
+
 import { rawAnswerLimit } from "../src/local-orchestrator/reviewer-answer.ts";
 import {
   operatorGoal,
   operatorGoalList,
-  operatorActivity,
   operatorNow,
   operatorProblems,
   operatorProposal,
@@ -61,12 +56,8 @@ import {
   seedLegacyTaskText,
 } from "./local-orchestrator-fixture.ts";
 import { expireFirstScanTimer } from "./scan-timer.ts";
-import { remoteGoalBranch } from "../src/publish/journal.ts";
-import {
-  isProposal,
-  validRetryOffers,
-  validTaskChanges,
-} from "../src/operator-ui/web/protocol.ts";
+
+import { isProposal } from "../src/operator-ui/web/protocol.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
@@ -76,81 +67,6 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
     close(): void;
   };
 };
-
-test("retry override is offered on all Workplace reads only while an override remains", async () => {
-  using state = orchestratorFixture("lo-retry-offer-");
-  const { store } = state;
-  const { goalId, task } = setup(store);
-  const id = task("Failed Task");
-  const limit = MAX_TASK_RETRIES;
-  const overrideLimit = MAX_TASK_RETRY_OVERRIDES;
-  const offers = () => {
-    const detail = operatorTask(store, id)!;
-    const problem = operatorProblems(store).find(
-      (row) => row.taskId === id && "canRetry" in row,
-    );
-    const list = operatorGoalList(store).find((goal) => goal.id === goalId);
-    const goal = operatorGoal(store, goalId);
-    return [
-      detail.retryBeyondLimit,
-      problem && "retryBeyondLimit" in problem
-        ? problem.retryBeyondLimit
-        : undefined,
-      ...[list, goal].map((entry) =>
-        entry?.nextAction?.kind === "failed"
-          ? entry.nextAction.task?.retryBeyondLimit
-          : undefined,
-      ),
-    ];
-  };
-  const fail = () => {
-    assert.ok(store.claimTask(id));
-    store.failTask(id, "verification-failed");
-  };
-  fail();
-  assert.equal(operatorTask(store, id)?.canRetry, true);
-  assert.deepEqual(offers(), Array(4).fill(undefined));
-  for (let retries = 0; retries < limit; retries++) {
-    store.retryTask(id, retries);
-    fail();
-  }
-  const db = new Database(state.filename);
-  try {
-    db.exec(`
-      INSERT INTO host_check_runs (proposal_id, task_id, retries, status, check_name, pid)
-        SELECT proposal_id, id, ${limit}, 'interrupted', 'fixture', 123 FROM tasks;
-    `);
-    assert.equal(store.blockedHostCheck()?.status, "interrupted");
-    assert.deepEqual(
-      offers(),
-      Array(4).fill({ limit, retries: limit, overrides: 0, overrideLimit }),
-    );
-    assert.throws(
-      () =>
-        store.retryTask(id, limit, "operator-ui", undefined, undefined, {
-          confirm: `retry-beyond-limit ${id} ${limit}`,
-        }),
-      { code: "host-check-blocked" },
-    );
-    db.exec("UPDATE host_check_runs SET status = 'cleared'");
-  } finally {
-    db.close();
-  }
-  for (let overrides = 0; overrides < overrideLimit; overrides++) {
-    const retries = limit + overrides;
-    assert.equal(operatorTask(store, id)?.canRetry, false);
-    assert.deepEqual(
-      offers(),
-      Array(4).fill({ limit, retries, overrides, overrideLimit }),
-    );
-    await store.retryTask(id, retries, "operator-ui", undefined, undefined, {
-      confirm: `retry-beyond-limit ${id} ${retries}`,
-    });
-    assert.deepEqual(offers(), Array(4).fill(undefined));
-    fail();
-  }
-  assert.deepEqual(offers(), Array(4).fill(undefined));
-});
 
 const goal = {
   title: "A Goal",
@@ -247,416 +163,6 @@ function setup(
 
 const nowFixtureTime = (day: number, minute = 0) =>
   new Date(Date.UTC(2026, 9, day, 12, minute)).toISOString();
-
-test("Workplace offers legacy actions only for v1 tasks in a mixed store", async () => {
-  using fixture = orchestratorFixture("lo-read-mixed-workflow-");
-  const { store, filename, root: directory } = fixture;
-  const v1 = setup(store, undefined, { ...goal, title: "Legacy goal" });
-  const v2 = setup(store, undefined, { ...goal, title: "Current goal" });
-  const stampedV1 = setup(store, undefined, {
-    ...goal,
-    title: "Stamped legacy goal",
-  });
-  const cleanV2 = setup(store, undefined, {
-    ...goal,
-    title: "Current goal with no legacy records",
-    dependsOn: ["G1", "G3"],
-  });
-  const autoMergeV2 = setup(store, undefined, {
-    ...goal,
-    title: "Current goal with only a legacy auto-merge setting",
-  });
-  const legacy = v1.task("Legacy failed task");
-  const missingView = v2.task("Task without a v2 stage");
-  const held = v2.task("Task held for scope");
-  for (const id of [legacy, missingView, held]) {
-    assert.ok(store.claimTask(id));
-    store.failTask(id, id === held ? "needs-scope" : "verification-failed");
-  }
-  const session = store.startSession("Concierge", "mixed-workflow");
-  for (const id of [legacy, held])
-    store.draftTaskSupersede(id, { addedPaths: ["docs/a.md"] }, session.id);
-  const awaiting = v2.task("Task with a legacy integration proposal");
-  assert.ok(store.claimTask(awaiting));
-  const review = store.createExecution({
-    taskId: awaiting,
-    actor: "Reviewer",
-    mode: "review",
-    requestedBy: host,
-  }).id;
-  const pin = { base, candidate: "b".repeat(40), digest: "c".repeat(64) };
-  store.startExecution(review);
-  store.finishExecution(review, "succeeded", { review: "pass", pin });
-  const integration = store.proposeIntegration(
-    {
-      taskId: awaiting,
-      goalId: v2.goalId,
-      branch: goalBranch(v2.goalId),
-      ...pin,
-      changedPaths: ["src/a.ts"],
-      review: { result: "pass" },
-    },
-    review,
-  );
-  store.recordGoalPublish(v2.goalId, "publish.polled", {
-    destination: {
-      remote: "origin",
-      repository: "fixture/example",
-      base: "main",
-      branch: remoteGoalBranch(store.getGoal(v2.goalId)!),
-    },
-    head: base,
-    phase: "complete",
-    pr: {
-      number: 26,
-      url: "https://example.invalid/pr/26",
-      state: "open",
-      head: base,
-      autoMerge: "squash",
-    },
-  });
-  using db = new Database(filename);
-  db.query("INSERT INTO goal_workflows VALUES (?, 'v1', ?)").run(
-    stampedV1.goalId,
-    nowFixtureTime(20),
-  );
-  const event = nowFixtureEvent(db);
-  for (const bundle of [v2, cleanV2, autoMergeV2])
-    db.query("INSERT INTO goal_workflows VALUES (?, 'v2', ?)").run(
-      bundle.goalId,
-      nowFixtureTime(20),
-    );
-  store.releaseGoalDependency(cleanV2.goalId, stampedV1.goalId);
-  event(
-    nowFixtureTime(20),
-    "goal.auto-merge-set",
-    cleanV2.goalId,
-    { autoMerge: "squash", workflow: "v2" },
-    "goal",
-  );
-  for (const bundle of [v2, stampedV1])
-    event(
-      nowFixtureTime(20),
-      "goal.auto-merge-set",
-      bundle.goalId,
-      { autoMerge: "squash" },
-      "goal",
-    );
-  const oldFlags = [
-    "canRetry",
-    "canWithdraw",
-    "canSupersede",
-    "retryBeyondLimit",
-  ];
-  const checkReply = (
-    method: "goal.get" | "goal.list" | "task.get" | "problem.list",
-    result: unknown,
-  ) => {
-    assert.ok(validTaskChanges(method, result), method);
-    assert.ok(validRetryOffers(method, result), method);
-  };
-
-  const list = await readOperatorGoalList(store, directory);
-  checkReply("goal.list", list);
-  for (const bundle of [v1, v2]) {
-    const detail = (await readOperatorGoal(store, directory, bundle.goalId))!;
-    checkReply("goal.get", detail);
-    for (const entry of [
-      detail,
-      list.find(({ id }) => id === bundle.goalId)!,
-    ]) {
-      assert.equal(entry.nextAction?.kind, "failed");
-      assert.ok(entry.nextAction?.task);
-      if (bundle === v1)
-        assert.partialDeepStrictEqual(entry.nextAction.task, {
-          retry: 0,
-          canWithdraw: true,
-          canSupersede: true,
-        });
-      else {
-        assert.equal(entry.publish.taskPullRequests, true);
-        assert.equal(entry.publish.prNumber, undefined);
-        assert.ok(!("retry" in entry.nextAction.task));
-        for (const flag of oldFlags)
-          assert.ok(!(flag in entry.nextAction.task));
-      }
-    }
-  }
-
-  db.query(
-    `INSERT INTO task_stages (task_id, goal_id, stage, hold_reason, base_main_commit, updated_at)
-     VALUES (?, ?, 'implement', 'needs-scope', ?, ?)`,
-  ).run(held, v2.goalId, base, nowFixtureTime(20));
-  const source = { store, target: "fixture" };
-  const now = Date.parse(nowFixtureTime(20));
-  const turn = operatorActivity(source, now).yourTurn;
-  const nowTurn = operatorNow(source, undefined, now).yourTurn;
-  event(
-    nowFixtureTime(20),
-    "goal.auto-merge-set",
-    autoMergeV2.goalId,
-    { autoMerge: "squash" },
-    "goal",
-  );
-  assert.equal(operatorActivity(source, now).yourTurn, turn);
-  assert.deepEqual(operatorNow(source, undefined, now).yourTurn, nowTurn);
-  const before = store.listEvents({ limit: 1000 });
-  const mainBeforeProblems = readFileSync(filename);
-  const walBeforeProblems = readFileSync(`${filename}-wal`);
-  assert.ok(store.taskSupersedeDraft(held));
-  const v1Failure = (await readTaskFailure({ store }, legacy))!;
-  assert.equal(v1Failure.canDraftSupersede, true);
-  assert.match(v1Failure.failure!.workplace, /指摘で直す|指示して直す/);
-  assert.ok(v1Failure.supersedeDraft);
-  const legacyDetail = await readOperatorTask(store, directory, legacy);
-  checkReply("task.get", legacyDetail);
-  assert.partialDeepStrictEqual(legacyDetail, {
-    canRetry: true,
-    canWithdraw: true,
-    canSupersede: true,
-  });
-  for (const id of [missingView, held]) {
-    const detail = (await readOperatorTask(store, directory, id))!;
-    checkReply("task.get", detail);
-    assert.equal(detail.workflowVersion, "v2");
-    assert.equal(
-      detail.workflow?.holdReason,
-      id === held ? "needs-scope" : undefined,
-    );
-    for (const flag of oldFlags) assert.ok(!(flag in detail));
-    const failure = (await readTaskFailure({ store }, id))!;
-    assert.equal(failure.canDraftSupersede, false);
-    assert.ok(failure.failure);
-    assert.match(failure.failure.workplace, /Task 詳細で失敗と保留理由/);
-    assert.ok(!("replacementHint" in failure.failure));
-    assert.ok(!("supersedeDraft" in failure));
-
-    const confirmation = { confirm: "fixture", revision: "fixture" };
-    for (const [method, params] of [
-      ["task.retry", { expectedRetries: 0 }],
-      ["task.withdrawPreview", {}],
-      ["task.withdraw", confirmation],
-      ["task.supersedePreview", { addedPaths: ["docs/a.md"] }],
-      ["task.supersede", { addedPaths: ["docs/a.md"], ...confirmation }],
-    ] as const) {
-      assert.deepEqual(
-        await operatorAction(store, directory, method, { id, ...params }),
-        { error: { code: "workflow-v2" } },
-        `${detail.ref}: ${method}`,
-      );
-    }
-  }
-  const problems = await readOperatorProblems(store, directory);
-  checkReply("problem.list", problems);
-  const legacyRows = [v2, autoMergeV2].map(({ goalId }) => {
-    const { ref, createdAt } = store.getGoal(goalId)!;
-    return {
-      kind: "legacy-records-on-v2",
-      workflowVersion: "v2",
-      goalId,
-      goalRef: ref,
-      ref,
-      at: createdAt,
-      taskId: null,
-      taskRef: null,
-      title: "",
-      detail: "v2 の Goal に旧い提案・PR の記録が残っている",
-    };
-  });
-  for (const rows of [
-    operatorProblems(store),
-    problems,
-    await readOperatorProblems(store, directory, true),
-  ])
-    assert.deepEqual(
-      rows.filter(({ kind }) => kind === "legacy-records-on-v2"),
-      legacyRows,
-    );
-  assert.partialDeepStrictEqual(
-    problems.find((row) => row.taskId === legacy),
-    {
-      canRetry: true,
-      canWithdraw: true,
-      canSupersede: true,
-    },
-  );
-  for (const id of [missingView, held]) {
-    const rows = problems.filter((row) => row.taskId === id);
-    assert.ok(rows.some(({ kind }) => kind === "task-failed"));
-    for (const row of rows) {
-      assert.equal(row.workflowVersion, "v2");
-      for (const flag of oldFlags) assert.ok(!(flag in row));
-      assert.doesNotMatch(row.detail, /再試行|置き換え/);
-    }
-  }
-  const inbox = projectInbox(source);
-  const failureItem = (id: string) =>
-    inbox.find(
-      (item) => item.subject.taskId === id && item.kind === "task-failed",
-    )!;
-  assert.match(failureItem(legacy).next, /retry-task/);
-  assert.match(failureItem(missingView).next, / show /);
-  assert.doesNotMatch(failureItem(missingView).workplace!, /やり直す|置き換え/);
-  assert.equal(store.getProposal(integration.id)?.status, "pending");
-  assert.ok(
-    !inbox.some(({ subject }) => subject.proposalId === integration.id),
-  );
-  assert.ok(
-    !inbox.some(({ kind }) => kind === "pr-merge" || kind === "pr-auto-merge"),
-  );
-  assert.deepEqual(readFileSync(filename), mainBeforeProblems);
-  assert.deepEqual(readFileSync(`${filename}-wal`), walBeforeProblems);
-  assert.deepEqual(store.listEvents({ limit: 1000 }), before);
-
-  // Keep the operator reads above free of the target-wide host check block.
-  const interrupted = stampedV1.task("Old in-flight integration");
-  assert.ok(store.claimTask(interrupted));
-  const interruptedReview = store.createExecution({
-    taskId: interrupted,
-    actor: "Reviewer",
-    mode: "review",
-    requestedBy: host,
-  }).id;
-  store.startExecution(interruptedReview);
-  store.finishExecution(interruptedReview, "succeeded", {
-    review: "pass",
-    pin,
-  });
-  const interruptedIntegration = store.proposeIntegration(
-    {
-      taskId: interrupted,
-      goalId: stampedV1.goalId,
-      branch: goalBranch(stampedV1.goalId),
-      ...pin,
-      changedPaths: ["src/a.ts"],
-      review: { result: "pass" },
-    },
-    interruptedReview,
-  );
-  stampedV1.approve(interruptedIntegration);
-  const { approvalId } = store.approvedIntegration(interruptedIntegration.id);
-  store.beginIntegration(
-    interruptedIntegration.id,
-    interruptedIntegration.digest,
-    approvalId,
-  );
-  store.finishIntegration(interruptedIntegration.id, "uncertain", "fixture");
-  store.recordGoalPublish(v1.goalId, "publish.polled", {
-    destination: {
-      remote: "origin",
-      repository: "fixture/example",
-      base: "main",
-      branch: remoteGoalBranch(store.getGoal(v1.goalId)!),
-    },
-    head: base,
-    phase: "complete",
-    pr: {
-      number: 17,
-      url: "https://example.invalid/pr/17",
-      state: "closed",
-      head: base,
-      autoMerge: "off",
-    },
-  });
-  store.recordGoalPublish(stampedV1.goalId, "publish.authorized", {
-    destination: {
-      remote: "origin",
-      repository: "fixture/example",
-      base: "main",
-      branch: remoteGoalBranch(store.getGoal(stampedV1.goalId)!),
-    },
-    head: base,
-    phase: "pr",
-    pendingMutation: { step: "open-pr" },
-  });
-  store.recordGoalPublish(v2.goalId, "publish.authorized", null, {
-    step: "merge-pr",
-    prNumber: 26,
-  });
-  db.query(
-    `INSERT INTO host_check_runs (proposal_id, task_id, retries, status, check_name, pid)
-    SELECT proposal_id, id, 0, 'interrupted', 'fixture', 123 FROM tasks WHERE id = ?`,
-  ).run(legacy);
-  const auditBefore = store.listEvents({ limit: 1000 });
-  const mainBefore = readFileSync(filename);
-  const walBefore = readFileSync(`${filename}-wal`);
-  const diagnosis = OrchestratorStore.inspectWorkflowV1(filename)!;
-  assert.partialDeepStrictEqual(diagnosis.counts, {
-    goals: 2,
-    tasks: 2,
-    unfinishedTasks: 2,
-    proposals: 5,
-    goalPullRequests: 1,
-    v2Goals: 3,
-    v2Tasks: 3,
-  });
-  assert.deepEqual(diagnosis.history.goals, [
-    { ref: "G1", status: "active", stamp: "missing" },
-    { ref: "G3", status: "active", stamp: "v1" },
-  ]);
-  assert.deepEqual(diagnosis.history.goalPullRequests, [
-    { goal: "G1", number: 17, state: "closed", autoMerge: "off" },
-  ]);
-  assert.deepEqual(diagnosis.legacyRecordsOnV2, {
-    goals: 2,
-    integrationProposals: 1,
-    goalPublishRecords: 1,
-    goalPullRequests: 1,
-    goalAutoMergeSettings: 2,
-  });
-  assert.deepEqual(diagnosis.v2LegacyRecords.goalPullRequests, [
-    { goal: "G2", number: 26, state: "open", autoMerge: "squash" },
-  ]);
-  assert.deepEqual(diagnosis.issues, [
-    {
-      code: "legacy-records-on-v2",
-      goal: "G2",
-      message: "v2 の Goal に旧い提案・PR の記録が残っている",
-    },
-    {
-      code: "legacy-records-on-v2",
-      goal: "G5",
-      message: "v2 の Goal に旧い提案・PR の記録が残っている",
-    },
-    { code: "legacy-dependency-unfulfilled", goal: "G4", dependency: "G1" },
-    { code: "v2-task-stage-missing", goal: "G2", task: "G2-1" },
-    { code: "v2-task-stage-missing", goal: "G2", task: "G2-3" },
-  ]);
-  assert.deepEqual(diagnosis.sideEffects, [
-    { goal: "G3", code: "open-pr" },
-    { goal: "G2", prNumber: 26, code: "goal-pr-open" },
-    { goal: "G2", prNumber: 26, code: "remote-auto-merge-enabled" },
-    { goal: "G2", prNumber: 26, code: "pr-action-without-result" },
-    {
-      goal: "G3",
-      task: "G3-1",
-      code: "integration-uncertain",
-      proposalId: interruptedIntegration.id,
-    },
-    {
-      goal: "G1",
-      task: "G1-1",
-      code: "host-check-interrupted",
-      proposalId: store.getTask(legacy)!.proposalId,
-    },
-  ]);
-  assert.throws(
-    () => store.assertWorkflowV2Startup(),
-    (error: Error) => {
-      for (const reason of [
-        "open-pr G3",
-        "remote-auto-merge-enabled G2 PR #26",
-        "integration-uncertain G3 G3-1",
-        "host-check-interrupted G1 G1-1",
-      ])
-        assert.ok(error.message.includes(reason), reason);
-      return /workflow-v1-cutover-blocked/.test(error.message);
-    },
-  );
-  assert.deepEqual(readFileSync(filename), mainBefore);
-  assert.deepEqual(readFileSync(`${filename}-wal`), walBefore);
-  assert.deepEqual(store.listEvents({ limit: 1000 }), auditBefore);
-});
 
 function nowFixtureEvent(db: InstanceType<typeof Database>) {
   const insert = db.query(
@@ -1706,7 +1212,6 @@ test("Workplace reads scope Reviewer findings to the current failed attempt", as
   assert.partialDeepStrictEqual(staleProblem, {
     taskId: id,
     expectedRetries: 1,
-    canRetry: true,
   });
   assert.equal(Object.hasOwn(staleProblem!, "reviewFindings"), false);
   stale.mock.restore();
@@ -1717,7 +1222,7 @@ test("Workplace reads scope Reviewer findings to the current failed attempt", as
   await expectFindings({ withheld: true });
   failingRead.mock.restore();
 
-  await store.retryTask(id, 0);
+  seedLegacyRetry(store, id, 0);
   const [resolved] = await readOperatorProblems(store, root, true);
   assert.equal(resolved?.kind, "task-failed");
   assert.equal(Object.hasOwn(resolved!, "reviewFindings"), false);
@@ -1731,7 +1236,7 @@ test("Workplace reads scope Reviewer findings to the current failed attempt", as
   store.failTask(id, "review-concern");
   await expectFindings(null);
 
-  await store.retryTask(id, 1);
+  seedLegacyRetry(store, id, 1);
   assert.ok(store.claimTask(id));
   finish("Reviewer", "verification-failed", "Wrong code");
   store.failTask(id, "verification-failed");
@@ -1830,7 +1335,7 @@ test("Worker notes are screened and scoped to the current unresolved failure", a
   assert.ok(staleProblem && !Object.hasOwn(staleProblem, "workerNote"));
   stale.mock.restore();
 
-  await store.retryTask(id, 0);
+  seedLegacyRetry(store, id, 0);
   const [resolved] = await readOperatorProblems(store, root, true);
   assert.ok(resolved && !Object.hasOwn(resolved, "workerNote"));
   assert.equal(resolved.detail, workerNoChangesReason);
@@ -1847,7 +1352,7 @@ test("Worker notes are screened and scoped to the current unresolved failure", a
   });
   await assertNote({ text: note, masked: false });
 
-  await store.retryTask(id, 1);
+  seedLegacyRetry(store, id, 1);
   assert.ok(store.claimTask(id));
   store.failTask(id, "candidate-failed");
   const detail = await readOperatorTask(store, root, id);
@@ -2197,7 +1702,7 @@ test("Task detail reads and returns at most eight Verification notes of at most 
     await first(round, "revise", `older ${round}`);
   store.claimTask(id);
   store.failTask(id, "host-error");
-  store.retryTask(id, 0);
+  seedLegacyRetry(store, id, 0);
   const second = verificationFixture(root, id, 1);
   const longNote = "Verification timed out\n" + "検".repeat(5462) + "end";
   for (let round = 6; round <= 10; round++)
@@ -2727,7 +2232,7 @@ test("a budget overrun stops being a current problem after a retry", () => {
         problem.taskId === id && problem.kind === "execution-over-budget",
     ),
   );
-  store.retryTask(id, 0);
+  seedLegacyRetry(store, id, 0);
   store.claimTask(id);
   assert.deepEqual(
     operatorProblems(store).filter((problem) => problem.taskId === id),
@@ -2778,118 +2283,6 @@ test("Task detail and journal bound package changes and retain totals", () => {
   assert.ok(!evidence.includes("changed-95"));
 });
 
-test("Workplace reads Task retirements, replacement links, and change availability", async () => {
-  using fixture = orchestratorFixture("lo-read-retire-");
-  const { store } = fixture;
-  const { goalId, task } = setup(store);
-  const failed = task("Failed");
-  const dependent = task("Dependent", ["src/b.ts"], [failed]);
-  const flags = { canWithdraw: true, canSupersede: true };
-  const unavailable = { canWithdraw: false, canSupersede: false };
-  assert.partialDeepStrictEqual(operatorTask(store, dependent), flags);
-  assert.equal(operatorProblems(store).length, 0);
-  assert.ok(store.claimTask(failed));
-  assert.partialDeepStrictEqual(operatorTask(store, failed), unavailable);
-  store.failTask(failed, "prompt-too-large");
-  assert.partialDeepStrictEqual(operatorTask(store, failed), flags);
-  assert.partialDeepStrictEqual(operatorProblems(store), [
-    { taskId: failed, ...flags },
-  ]);
-  assert.doesNotMatch(operatorProblems(store)[0]!.detail, /再試行できます/);
-  const statusEvent = store
-    .listEvents({ subjectId: failed, limit: 10 })
-    .find(({ kind }) => kind === "task.status");
-  assert.ok(statusEvent);
-  assert.partialDeepStrictEqual(statusEvent.data, { status: "failed" });
-  for (const entry of [
-    operatorGoal(store, goalId),
-    operatorGoalList(store)[0],
-  ]) {
-    assert.partialDeepStrictEqual(entry?.nextAction, {
-      kind: "failed",
-      task: {
-        id: failed,
-        status: "failed",
-        ...flags,
-        failedAt: statusEvent.at,
-      },
-    });
-  }
-
-  const blocked = store.previewWithdrawTask(failed);
-  assert.deepEqual(blocked.dependents, [
-    { id: dependent, ref: "G1-2", title: "Dependent", status: "registered" },
-  ]);
-  const input = { addedPaths: ["package.json"] };
-  const session = store.startSession("Concierge", "test-runtime");
-  store.draftTaskSupersede(failed, input, session.id);
-  assert.partialDeepStrictEqual(operatorGoal(store, goalId)?.nextAction, {
-    kind: "failed",
-    task: { id: failed, supersedeDraft: true },
-  });
-  const { confirm, revision } = store.previewSupersedeTask(failed, input);
-  const { replacementTaskId, replacementRef } = await store.supersedeTask(
-    failed,
-    { ...input, confirm, revision },
-    "operator-ui",
-  );
-  const replacement = { id: replacementTaskId, ref: replacementRef };
-  const withdrawn = { kind: "withdrawn" };
-  const superseded = { kind: "superseded", replacement };
-  const source = { id: failed, ref: "G1-1" };
-  const withdrawal = store.previewWithdrawTask(dependent);
-  store.withdrawTask(
-    dependent,
-    {
-      confirm: withdrawal.confirm,
-      revision: withdrawal.revision,
-    },
-    "operator-ui",
-  );
-  assert.partialDeepStrictEqual(operatorGoal(store, goalId), {
-    tasks: [
-      { id: failed, retired: superseded },
-      { id: dependent, retired: withdrawn },
-      { ...replacement, supersedes: source },
-    ],
-    progress: { total: 3, done: 0, retired: 2 },
-  });
-  assert.partialDeepStrictEqual(operatorTask(store, failed), {
-    retired: superseded,
-    ...unavailable,
-  });
-  assert.partialDeepStrictEqual(operatorTask(store, dependent), {
-    retired: withdrawn,
-    ...unavailable,
-  });
-  assert.partialDeepStrictEqual(operatorTask(store, replacement.id), {
-    supersedes: source,
-    ...flags,
-  });
-  assert.deepEqual(operatorProblems(store), []);
-  assert.partialDeepStrictEqual(operatorProblems(store, true), [
-    { taskId: failed, ...unavailable },
-  ]);
-});
-
-test("Workplace shows why a Concierge draft stays with the operator while recovery is enabled", async () => {
-  using fixture = orchestratorFixture("lo-read-concierge-draft-");
-  const { store, root } = fixture;
-  const id = setup(store).task("Failed");
-  assert.ok(store.claimTask(id));
-  store.failTask(id, "no-changes");
-  const session = store.startSession("Concierge", "test-runtime");
-  store.draftTaskSupersede(id, { addedPaths: ["docs/a.md"] }, session.id);
-  const off = (await readOperatorTask(store, root, id))?.supersedeDraft;
-  assert.ok(off);
-  assert.equal(Object.hasOwn(off, "conciergeRefusal"), false);
-  store.recordConciergeActionsSetting(["recovery"]);
-  assert.partialDeepStrictEqual(
-    (await readOperatorTask(store, root, id))?.supersedeDraft,
-    { conciergeRefusal: "outside-goal-scope", addedFiles: ["docs/a.md"] },
-  );
-});
-
 test("Workplace reads the verification environment next step on every failure surface", () => {
   using fixture = orchestratorFixture("lo-read-failure-guide-");
   const { store } = fixture;
@@ -2903,40 +2296,4 @@ test("Workplace reads the verification environment next step on every failure su
   assert.equal(operatorProblems(store)[0]?.detail, next);
   for (const goal of [operatorGoal(store, goalId), operatorGoalList(store)[0]])
     assert.partialDeepStrictEqual(goal?.nextAction, { kind: "failed", next });
-});
-
-test("Task change availability closes when a Goal PR is open or merged", () => {
-  using fixture = orchestratorFixture("lo-read-retire-pr-");
-  const { store } = fixture;
-  const { goalId, task } = setup(store);
-  const failed = task("Failed");
-  const registered = task("Registered");
-  assert.ok(store.claimTask(failed));
-  store.failTask(failed, "test-failed");
-
-  for (const state of ["open", "merged"] as const) {
-    store.recordGoalPublish(goalId, "publish.polled", {
-      destination: {
-        remote: "origin",
-        repository: "fixture/example",
-        base: "main",
-        branch: remoteGoalBranch(store.getGoal(goalId)!),
-      },
-      head: base,
-      phase: "complete",
-      pr: {
-        number: 1,
-        url: "https://example.invalid/pr/1",
-        state,
-        head: base,
-        autoMerge: "off",
-      },
-    });
-    const flags = { canWithdraw: false, canSupersede: false };
-    assert.partialDeepStrictEqual(operatorTask(store, failed), flags);
-    assert.partialDeepStrictEqual(operatorTask(store, registered), flags);
-    assert.partialDeepStrictEqual(operatorProblems(store, true), [
-      { taskId: failed, ...flags },
-    ]);
-  }
 });

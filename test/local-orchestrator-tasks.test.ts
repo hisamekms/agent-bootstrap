@@ -1,3 +1,7 @@
+import {
+  seedLegacyRetry,
+  seedLegacyTaskPolicy,
+} from "./local-orchestrator-fixture.ts";
 import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
 import { pullRequestContentDigest } from "../src/publish/pr-content.ts";
 import {
@@ -2774,7 +2778,7 @@ test(
         Buffer.from(await journal.readNote(noted.notes)).toString(),
         notes,
       );
-      store.retryTask(taskId, index);
+      seedLegacyRetry(store, taskId, index);
     }
     await work.drain();
     assert.deepEqual(failure(store, taskId), {
@@ -2803,7 +2807,7 @@ test(
       subtype: "error_during_execution",
     });
     assert.doesNotMatch(JSON.stringify(concierge), /API Error/);
-    store.retryTask(taskId, 2);
+    seedLegacyRetry(store, taskId, 2);
     await work.drain();
     assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
     const historical = await readOperatorProblems(store, directory, true);
@@ -3316,7 +3320,7 @@ function reviewerCorrectionTest(
       /fixture-private-review-body|Here is the verdict|rawAnswer/,
     );
 
-    store.retryTask(taskId, 0);
+    seedLegacyRetry(store, taskId, 0);
     await work.drain();
     assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
     const lastReview = store.getExecution(reviewerIds[2]!);
@@ -3632,7 +3636,7 @@ test(
       beforeRetry.filter(({ kind }) => kind === "revision.requested").length,
       1,
     );
-    store.retryTask(second, attempts++);
+    seedLegacyRetry(store, second, attempts++);
     await runTask(store, executor, second);
     assert.equal(store.getTask(second)?.status, "awaiting-integration");
     const taskExecutions = operatorTask(store, second)!.executions;
@@ -4243,7 +4247,7 @@ test("missing Task usage is advisory and retries reset the window but preserve h
   store.finishExecution(prior.id, "failed", { tokens: 51 });
   store.failTask(rerun, "host-error");
   assert.equal(store.taskBudgetTokens(rerun), 51);
-  store.retryTask(rerun, 0);
+  seedLegacyRetry(store, rerun, 0);
   assert.equal(store.taskBudgetTokens(rerun), 0);
   const next = fixture({
     async verify() {
@@ -4311,7 +4315,7 @@ test("a late completion contributes to its original retry window", () => {
   assert.equal(store.taskUsage(taskId).overBudget, false);
   const late = begin();
   store.failTask(taskId, "host-error");
-  store.retryTask(taskId, 0);
+  seedLegacyRetry(store, taskId, 0);
   assert.ok(store.claimTask(taskId));
   const current = begin();
   finish(current, 51);
@@ -4566,7 +4570,7 @@ async function checkIntegrationApprovalRetryNote(language: "ja" | undefined) {
   const earlierLayerEvents = layerEvents().length;
   if (language) store.setOutputLanguage(language, "operator-ui");
   await review(first, "reject");
-  await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
+  seedLegacyRetry(store, f.taskId, 0, "operator-ui", retryApprovalNote);
   const withNote = await f.proposal();
   await review(withNote, "approve", true);
   await review(await f.proposal(task(store, f.goalId)), "approve");
@@ -4575,7 +4579,7 @@ async function checkIntegrationApprovalRetryNote(language: "ja" | undefined) {
   const hostRetry = await f.proposal();
   assert.equal(store.integrationProposalRetryNote(hostRetry.id)?.attempt, 2);
   await review(hostRetry, "reject");
-  store.retryTask(f.taskId, 2, "operator-ui");
+  seedLegacyRetry(store, f.taskId, 2, "operator-ui");
   const operatorRetry = await f.proposal();
   assert.equal(
     store.integrationProposalRetryNote(operatorRetry.id)?.attempt,
@@ -4599,7 +4603,7 @@ for (const withNote of [false, true]) {
     if (withNote) {
       assert.ok(store.claimTask(f.taskId));
       store.failTask(f.taskId, "fixture-failure");
-      await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
+      seedLegacyRetry(store, f.taskId, 0, "operator-ui", retryApprovalNote);
     }
     const proposal = await f.proposal();
     const { id: executionId } = store.createExecution({
@@ -4665,7 +4669,7 @@ for (const scenario of ["queued", "queued with takeover", "running"] as const) {
     const f = retryApprovalFixture(state);
     assert.ok(store.claimTask(f.taskId));
     store.failTask(f.taskId, "fixture-failure");
-    await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
+    seedLegacyRetry(store, f.taskId, 0, "operator-ui", retryApprovalNote);
     const original = await f.proposal();
     const replacementNote = "A different operator decision for attempt two.";
     const deliveries = new Map<string, string | undefined>();
@@ -4680,7 +4684,7 @@ for (const scenario of ["queued", "queued with takeover", "running"] as const) {
             }
           : { answerer: { kind: "human" } }),
       });
-      await store.retryTask(f.taskId, 1, "operator-ui", replacementNote);
+      seedLegacyRetry(store, f.taskId, 1, "operator-ui", replacementNote);
       const replacement = await f.proposal();
       assert.deepEqual(store.integrationProposalRetryNote(original.id), {
         attempt: 1,
@@ -4770,7 +4774,7 @@ for (const code of ["credential-leak", "file-limits"] as const) {
     const f = retryApprovalFixture(state);
     assert.ok(store.claimTask(f.taskId));
     store.failTask(f.taskId, "fixture-failure");
-    await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
+    seedLegacyRetry(store, f.taskId, 0, "operator-ui", retryApprovalNote);
     const proposal = await f.proposal();
     if (code === "file-limits") {
       // Simulate an oversized stored value coming from outside the retry API.
@@ -4826,7 +4830,7 @@ test("a proposal missing its creation event cannot inherit a retry note", async 
   const f = retryApprovalFixture(state);
   assert.ok(store.claimTask(f.taskId));
   store.failTask(f.taskId, "fixture-failure");
-  await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
+  seedLegacyRetry(store, f.taskId, 0, "operator-ui", retryApprovalNote);
   const proposal = await f.proposal();
   // Simulate an incomplete event log without changing the Task's retry state.
   using db = new Database(state.filename);
@@ -4844,7 +4848,7 @@ test("integration approval records the retry digest and preserves reasons and ra
   const f = retryApprovalFixture(state);
   assert.ok(store.claimTask(f.taskId));
   store.failTask(f.taskId, "fixture-failure");
-  await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
+  seedLegacyRetry(store, f.taskId, 0, "operator-ui", retryApprovalNote);
   const proposal = await f.proposal();
   const approvals: string[] = [];
   const reasons = [
@@ -7007,8 +7011,8 @@ test(
       }
       deliveries.length = 0;
       store.failTask(taskId, "fixture-failure");
-      if (attempt === 0) await store.retryTask(taskId, 0, "operator-ui", note);
-      if (attempt === 1) store.retryTask(taskId, 1, "operator-ui");
+      if (attempt === 0) seedLegacyRetry(store, taskId, 0, "operator-ui", note);
+      if (attempt === 1) seedLegacyRetry(store, taskId, 1, "operator-ui");
     }
     assert.deepEqual(
       store
@@ -7324,7 +7328,7 @@ test(
       },
     });
     const retryNote = "Try again within the current paths.";
-    await store.retryTask(taskId, 0, "operator-ui", retryNote);
+    seedLegacyRetry(store, taskId, 0, "operator-ui", retryNote);
     assert.equal(store.taskRetryNote(taskId, 1), retryNote);
     assert.equal(store.taskScopeRequest(taskId), undefined);
     assert.deepEqual(store.getTask(taskId)?.content.paths, paths);
@@ -7357,7 +7361,7 @@ test(
     assert.deepEqual(store.getTask(taskId)?.content.paths, paths);
     assert.deepEqual(countProposals(), proposalsBefore);
 
-    await store.retryTask(taskId, 1, "operator-ui", retryNote);
+    seedLegacyRetry(store, taskId, 1, "operator-ui", retryNote);
     db.exec(`CREATE TRIGGER reject_scope_audit BEFORE INSERT ON events
     WHEN NEW.kind = 'task.scope-requested' BEGIN SELECT RAISE(ABORT, 'fixture'); END;`);
     await runTask(store, executor, taskId);
@@ -8157,9 +8161,6 @@ for (const fault of [
         ),
         false,
       );
-      assert.throws(() => store.retryTask(f.taskId, 0), {
-        code: "host-check-blocked",
-      });
       assert.throws(() => store.clearInterruptedHostCheck(gate.id, "cli"), {
         code: "approval-forbidden",
       });
@@ -8418,13 +8419,6 @@ test(
       (await readOperatorTask(store, f.directory, second))?.hostCheckJob,
       { status: "tampered", proposalId: a.id, taskId: f.taskId },
     );
-    assert.deepEqual(
-      await operatorAction(store, f.directory, "task.retry", {
-        id: f.taskId,
-        expectedRetries: 0,
-      }),
-      { error: { code: "host-check-blocked" } },
-    );
     await assert.rejects(
       withVmJob(env, async () => assert.fail("VM job must stay blocked")),
       {
@@ -8547,9 +8541,6 @@ test(
     });
     assert.equal(reopened.store.getProposal(gate.id)?.status, "lapsed");
     assert.equal(reopened.store.getTask(f.taskId)?.status, "failed");
-    assert.throws(() => reopened.store.retryTask(f.taskId, 0), {
-      code: "host-check-blocked",
-    });
     await f.work.drain();
     assert.throws(
       () => reopened.store.clearInterruptedHostCheck(gate.id, "agent"),
@@ -8571,7 +8562,7 @@ test(
     using state = orchestratorFixture("lo-host-gate-");
     const { store } = state;
     const f = hostCheckFixture(state);
-    store.setTaskIntegrationPolicy(f.taskId, "agent", "cli");
+    seedLegacyTaskPolicy(store, f.taskId, "agent");
     const gate = await f.gate();
     assert.equal(f.verifications(), 1);
     assert.deepEqual(store.pendingIntegrations(), []);
@@ -9884,7 +9875,7 @@ test(
     await f.work.drain();
     assert.equal(store.getTask(f.taskId)?.status, "failed");
     f.bareGit(["update-ref", f.ref, f.base, f.next]);
-    store.retryTask(f.taskId, 0);
+    seedLegacyRetry(store, f.taskId, 0);
 
     const second = await f.proposal();
     assert.notEqual(first.id, second.id);
@@ -10505,12 +10496,12 @@ test(
       policy: "human",
       source: "operator-goal",
     });
-    store.setTaskIntegrationPolicy(f.taskId, "agent", "operator-ui");
+    seedLegacyTaskPolicy(store, f.taskId, "agent");
     assert.partialDeepStrictEqual(
       store.effectivePolicy("integration", { taskId: f.taskId }),
       { policy: "agent", source: "operator-task" },
     );
-    store.setTaskIntegrationPolicy(f.taskId, "rule", "operator-ui");
+    seedLegacyTaskPolicy(store, f.taskId, "rule");
     store.setGoalPolicy(f.goalId, "integration", "inherit", "operator-ui");
     assert.partialDeepStrictEqual(store.getProposalDetails(proposal.id), {
       policy: "agent",
@@ -10543,7 +10534,7 @@ test("a deleted symlink reserves integration for a human even with a Task overri
     },
   });
   store.setGoalPolicy(goalId, "integration", "agent", "operator-ui");
-  store.setTaskIntegrationPolicy(taskId, "agent", "operator-ui");
+  seedLegacyTaskPolicy(store, taskId, "agent");
   await runner(store, gone.executor).drain();
   const [proposal] = store.pendingIntegrations();
   assert.ok(proposal?.kind === "integration");
@@ -11800,7 +11791,7 @@ for (const scenario of [
           digest: firstProposal.digest,
           answerer: { kind: "human" },
         });
-        store.retryTask(taskId, 0);
+        seedLegacyRetry(store, taskId, 0);
         await runTask(store, executor, taskId);
         const [retry] = store.pendingIntegrations();
         assert.ok(retry?.kind === "integration");
@@ -12458,7 +12449,7 @@ for (const scenario of [
               changedPaths: [],
             },
           );
-          store.retryTask(second, 0);
+          seedLegacyRetry(store, second, 0);
           await runTask(store, executor, second);
           assert.equal(updateRuns, 2);
           assert.equal(workerRuns, 3);
@@ -16718,7 +16709,7 @@ test(
       humanReviewPaths: paths,
     });
     store.setGoalPolicy(f.goalId, "integration", "agent", "operator-ui");
-    store.setTaskIntegrationPolicy(f.taskId, "agent", "operator-ui");
+    seedLegacyTaskPolicy(store, f.taskId, "agent");
     assert.equal(store.getProposalDetails(proposal.id)?.source, "invariant");
 
     const input = { digest: proposal.digest, decision: "approve" } as const;
@@ -17985,7 +17976,7 @@ for (const gate of [
     });
     if (gate === "operator-task") {
       store.setGoalPolicy(goalId, "integration", "agent", "cli");
-      store.setTaskIntegrationPolicy(taskId, "human", "cli");
+      seedLegacyTaskPolicy(store, taskId, "human");
     }
     const { executor } = fixture({
       async changes() {
@@ -18241,7 +18232,7 @@ test("an environment failure links its guest output to Task detail and get_task_
   );
 
   // A retried Task does not show the log of an earlier run.
-  store.retryTask(taskId, 0);
+  seedLegacyRetry(store, taskId, 0);
   assert.ok(store.claimTask(taskId));
   store.failTask(taskId, "review-concern");
   assert.equal(store.taskGuestOutput(taskId), undefined);

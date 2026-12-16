@@ -1,3 +1,4 @@
+import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
 import assert from "node:assert/strict";
 import { createECDH } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -416,7 +417,7 @@ test("the bridge lists current methods and excludes retired mutations", () => {
     "settings.setProjectInstructions",
     "settings.getOutputLanguage",
     "settings.setOutputLanguage",
-    "concierge.actions",
+    "activity.workflow",
     "concierge.newSession",
     "memory.search",
     "memory.get",
@@ -442,6 +443,7 @@ test("the bridge lists current methods and excludes retired mutations", () => {
     "workplace.stop",
   ])
     assert.equal(operatorBridgeMethods.has(method), true);
+  assert.equal(operatorBridgeMethods.has("concierge.actions"), false);
   assert.equal(operatorBridgeMethods.has("concierge.stopActions"), false);
   assert.equal(operatorBridgeMethods.has("task.setIntegrationPolicy"), false);
   assert.equal(operatorBridgeMethods.has("goal.export"), false);
@@ -814,7 +816,10 @@ test(
           client.ws.send(JSON.stringify({ id: method, method, params: {} }));
           assert.deepEqual(await client.next(), {
             id: method,
-            error: { code: "workflow-v1-removed" },
+            error: {
+              code: "workflow-v1-removed",
+              message: workflowV1RemovedNext,
+            },
           });
         }
         for (const method of ["gate.answer", "policy.set"]) {

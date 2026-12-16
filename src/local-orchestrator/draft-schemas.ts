@@ -5,11 +5,9 @@ import {
   ContractFieldError,
   GATES,
   GoalTextTooLargeError,
-  maxNamedUpdatePackages,
-  TASK_CATEGORIES,
 } from "./model.ts";
 
-// JSON Schemas for the Concierge draft_goal and draft_task tools. They describe
+// JSON Schemas for the Concierge draft_goal tool. They describe
 // validateGoalContent and validateTaskContent so a model can build valid input
 // directly. The host validators stay authoritative: they also check limits a
 // JSON Schema cannot express, such as UTF-8 byte totals and path segments.
@@ -120,85 +118,6 @@ export const goalContentSchema = (
     },
   },
   required: ["title", "description", "acceptance", "scope"],
-  additionalProperties: false,
-});
-
-/** The draft_task content schema offering only the target's profiles. */
-export const taskContentSchema = (
-  profiles: readonly ProfileName[] = ROLE_PROFILES.Worker,
-) => ({
-  type: "object",
-  properties: {
-    goalId: {
-      type: "string",
-      minLength: 1,
-      maxLength: 200,
-      description: "The registered Goal ID.",
-    },
-    ...sharedProperties,
-    actor: { type: "string", enum: ["Executor"] },
-    category: { type: "string", enum: TASK_CATEGORIES },
-    profile: { type: "string", enum: profiles },
-    paths: {
-      type: "array",
-      minItems: 1,
-      maxItems: limits.goalPaths,
-      uniqueItems: true,
-      items: scopePathItem,
-    },
-    dependsOn: {
-      type: "array",
-      maxItems: 1000,
-      uniqueItems: true,
-      items: { type: "string", minLength: 1, maxLength: 200 },
-      description: "Task IDs this Task waits for. Use [] when there are none.",
-    },
-    environment: {
-      type: "object",
-      description:
-        "Optional dependency update. Requires a Bun profile and paths that allow package.json and bun.lock.",
-      properties: {
-        update: {
-          type: "object",
-          properties: {
-            adapter: { type: "string", enum: ["bun"] },
-            packages: {
-              anyOf: [
-                { type: "string", enum: ["all"] },
-                {
-                  type: "array",
-                  minItems: 1,
-                  maxItems: maxNamedUpdatePackages,
-                  uniqueItems: true,
-                  items: { type: "string" },
-                },
-              ],
-            },
-            allowMajor: {
-              type: "boolean",
-              description: 'Must be false when packages is "all".',
-            },
-          },
-          required: ["adapter", "packages", "allowMajor"],
-          additionalProperties: false,
-        },
-      },
-      required: ["update"],
-      additionalProperties: false,
-    },
-    budgets: budgetsSchema,
-  },
-  required: [
-    "goalId",
-    "title",
-    "description",
-    "acceptance",
-    "actor",
-    "profile",
-    "paths",
-    "dependsOn",
-    "budgets",
-  ],
   additionalProperties: false,
 });
 

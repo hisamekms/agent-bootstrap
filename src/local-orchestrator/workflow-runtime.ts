@@ -3,6 +3,24 @@ import type { Workflow } from "./workflow-store.ts";
 
 export const workflowV1Removed = "workflow-v1-removed";
 
+export const workflowV1RemovedNext =
+  "Use Workplace for Workflow v2 actions. Use show or events for v1 history.";
+
+export function retiredWorkflowReply() {
+  return {
+    error: { code: workflowV1Removed, message: workflowV1RemovedNext } as const,
+  };
+}
+
+export function isRetiredTaskCommand(
+  command: string | undefined,
+  subcommand: string | undefined,
+) {
+  return (
+    command === "retry-task" || (command === "policy" && subcommand === "task")
+  );
+}
+
 export function workflowConfigurationError(
   workflow: Workflow | undefined,
   project?: string,
@@ -25,6 +43,7 @@ export function requireWorkflowV2(
 }
 
 export const legacyOperatorMethods: ReadonlySet<string> = new Set([
+  "concierge.actions",
   "concierge.stopActions",
   "goal.retryDecomposition",
   "goal.export",

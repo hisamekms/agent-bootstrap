@@ -1,6 +1,6 @@
 import {
   legacyOperatorMethods,
-  workflowV1Removed,
+  retiredWorkflowReply,
 } from "./workflow-runtime.ts";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { connect, type Socket } from "node:net";
@@ -142,7 +142,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "concierge.input",
   "concierge.draft",
   "concierge.resize",
-  "concierge.actions",
+  "activity.workflow",
 ]);
 
 export function requiresHostCheckOptIn(method: string, params: unknown) {
@@ -463,9 +463,7 @@ export function startDevBridge(options: {
             return;
           }
           if (legacyOperatorMethods.has(request.method)) {
-            ws.sendText(
-              JSON.stringify({ id, error: { code: workflowV1Removed } }),
-            );
+            ws.sendText(JSON.stringify({ id, ...retiredWorkflowReply() }));
             return;
           }
           if (!operatorBridgeMethods.has(request.method)) {

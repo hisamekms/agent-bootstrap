@@ -1,3 +1,4 @@
+import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import { CODEX, codexBinaryPath } from "../src/codex-exec.ts";
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
@@ -154,6 +155,26 @@ async function invoke(
   const code = await runBootstrap(args, root, result.io, host);
   return { code, stdout: result.stdout(), stderr: result.stderr() };
 }
+
+test("retired Task CLI commands report a stable refusal before target setup", async () => {
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "retired-task-command-"),
+  );
+  const { host, calls } = fakeHost(temp.path);
+  for (const args of [
+    ["retry-task", "G1-1"],
+    ["--db", join(temp.path, "untouched.db"), "retry-task"],
+    ["policy", "task", "G1-1", "agent"],
+  ]) {
+    const result = await invoke([...args, "--json"], temp.path, host);
+    assert.equal(result.code, 1);
+    assert.partialDeepStrictEqual(JSON.parse(result.stdout), {
+      code: "workflow-v1-removed",
+      next: workflowV1RemovedNext,
+    });
+  }
+  assert.deepEqual(calls, []);
+});
 
 test("doctor --workflow-v1 lists all projects without opening a writable store or checking host prerequisites", async () => {
   using temp = mkdtempDisposableSync(
@@ -608,7 +629,6 @@ describe("agent-bootstrap", () => {
       "task-review",
       "task-merge",
       "task-resume",
-      "retry-task",
       "reconcile",
       "update-goal-base",
       "discard-goal",

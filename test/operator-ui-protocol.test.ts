@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   activityLabel,
-  planningDraft,
   chunkInput,
   clampSize,
   decodeBase64,
@@ -19,13 +18,10 @@ import {
   isProposalFileDiff,
   isProposalFileContent,
   isRef,
-  retryCommand,
   settingLabel,
   statusRepository,
-  validConciergeActions,
   validGoalRecords,
   validReviewFindings,
-  validRetryOffers,
   validProjectInstructions,
   validOutputLanguageSettings,
   validTaskChanges,
@@ -288,93 +284,6 @@ test("preview Goal records and recent events share valid links and order", () =>
           entry.taskRef === taskRef &&
           (!taskRef || entry.text === text),
       ),
-    );
-  }
-});
-
-test("Workplace validates retry override offers on each read surface", () => {
-  const retryBeyondLimit = {
-    limit: 3,
-    retries: 4,
-    overrides: 1,
-    overrideLimit: 3,
-  };
-  const task = {
-    status: "failed",
-    canRetry: false,
-    retries: 4,
-    retryBeyondLimit,
-  };
-  const problem = {
-    kind: "task-failed",
-    canRetry: false,
-    expectedRetries: 4,
-    retryBeyondLimit,
-  };
-  const goal = {
-    status: "active",
-    nextAction: {
-      kind: "failed",
-      next: "Retry the Task after verification.",
-      task: {
-        status: "failed",
-        retry: null,
-        retryBeyondLimit,
-        canSupersede: true,
-        canWithdraw: true,
-        supersedeDraft: true,
-        failedAt: "2026-12-04T00:00:00.000Z",
-      },
-    },
-  };
-  assert.equal(validRetryOffers("task.get", task), true);
-  assert.equal(validRetryOffers("problem.list", [problem]), true);
-  assert.equal(validRetryOffers("goal.get", goal), true);
-  assert.equal(validRetryOffers("goal.list", [goal]), true);
-  for (const invalidTask of [
-    { status: "unknown" },
-    { status: "registered" },
-    { canWithdraw: undefined },
-    { canWithdraw: "true" },
-    { failedAt: "yesterday" },
-    { canSupersede: false },
-    { canSupersede: undefined },
-    { supersedeDraft: false },
-  ]) {
-    const invalidGoal = {
-      ...goal,
-      nextAction: {
-        ...goal.nextAction,
-        task: { ...goal.nextAction.task, ...invalidTask },
-      },
-    };
-    assert.equal(validRetryOffers("goal.get", invalidGoal), false);
-    assert.equal(validRetryOffers("goal.list", [invalidGoal]), false);
-  }
-  assert.equal(
-    validRetryOffers("task.get", { ...task, canRetry: true }),
-    false,
-  );
-  assert.equal(
-    validRetryOffers("problem.list", [{ ...problem, expectedRetries: 3 }]),
-    false,
-  );
-  assert.equal(
-    validRetryOffers("goal.get", { ...goal, status: "cancelled" }),
-    false,
-  );
-  for (const malformed of [
-    null,
-    { ...retryBeyondLimit, extra: true },
-    { ...retryBeyondLimit, overrides: 3 },
-    { ...retryBeyondLimit, overrides: 1.5 },
-    { ...retryBeyondLimit, retries: 6 },
-    { ...retryBeyondLimit, limit: 0 },
-    { retries: 4, overrides: 1, overrideLimit: 3 },
-  ]) {
-    assert.equal(
-      validRetryOffers("task.get", { ...task, retryBeyondLimit: malformed }),
-      false,
     );
   }
 });
@@ -729,10 +638,6 @@ test("the activity pill reports waiting, queued work and human turns", () => {
     }),
     "実行中 1 · 順番待ち 2 · あなたの番 3",
   );
-  assert.equal(
-    planningDraft("G12", "ログを見やすくする"),
-    "G12「ログを見やすくする」が承認されました。Task に分けてください。",
-  );
 });
 
 test("only canonical Goal and Task refs pass protocol validation", () => {
@@ -1024,10 +929,7 @@ test("problem cards group each Task's reports and keep unrelated reports distinc
     title: "Task",
     kind: "task-failed",
     code: "unknown",
-    canRetry: true,
     detail: "Task failed",
-    canWithdraw: false,
-    canSupersede: false,
   } as const satisfies Problem;
   const over = {
     at: "2026-11-26T00:00:00.000Z",
@@ -1048,280 +950,6 @@ test("problem cards group each Task's reports and keep unrelated reports distinc
     [other],
     [third],
   ]);
-});
-
-test("the retry action copies the host's target-qualified CLI command for the same Task", () => {
-  const command = `agent-bootstrap --target '/project with spaces' retry-task task-full-id`;
-  const failure = inboxItem("task-failed", {
-    subject: { taskId: "task-full-id" },
-    next: command,
-  });
-  assert.equal(retryCommand("task-full-id", [failure]), command);
-  assert.equal(retryCommand("task", [failure]), undefined);
-  assert.equal(
-    retryCommand("task-full-id", [{ ...failure, state: "resolved" }]),
-    undefined,
-  );
-  assert.equal(
-    retryCommand("task-full-id", [
-      { ...failure, next: "agent-bootstrap show task-full-id" },
-    ]),
-    undefined,
-  );
-});
-
-test("Workplace validates Task change previews, receipts, and retirement fields", () => {
-  const methods = createPreviewMethods(
-    () => {},
-    () => {},
-  );
-  const { taskId: id, goalId } = methods["problem.list"]({})[0]!;
-  assert.ok(id && goalId);
-  const supersedeParams = {
-    id,
-    addedPaths: ["package.json"],
-    description: "Do not change package.json",
-    acceptance: ["Changes only under spec/"],
-  };
-  const preview = methods["task.supersedePreview"](supersedeParams);
-  const withdraw = methods["task.withdrawPreview"]({ id });
-  const descriptionWarning = {
-    field: "description",
-    line: preview.content.description,
-    path: "package.json",
-  };
-  const acceptanceWarning = {
-    field: "acceptance",
-    index: 0,
-    line: preview.content.acceptance[0],
-    path: "package.json",
-  };
-  assert.deepEqual(preview.contradictions, [
-    descriptionWarning,
-    acceptanceWarning,
-  ]);
-  assert.equal(validTaskChanges("task.supersedePreview", preview), true);
-  assert.equal(validTaskChanges("task.withdrawPreview", withdraw), true);
-  assert.equal(
-    validTaskChanges("task.withdrawPreview", {
-      ...withdraw,
-      dependents: [
-        {
-          id: "pending",
-          ref: null,
-          title: "<img onerror=x>",
-          status: "pending",
-        },
-      ],
-      goalOutcome: "others-remain",
-    }),
-    true,
-  );
-  for (const change of [
-    { confirm: preview.confirm + " " },
-    { revision: null },
-    {
-      addedFiles: [
-        { path: "package.json", humanReview: "true", caution: false },
-      ],
-    },
-    { addedFiles: [{ path: "other", humanReview: true, caution: false }] },
-    {
-      addedFiles: [
-        { path: "package.json", humanReview: true, caution: "true" },
-      ],
-    },
-    { original: { ...preview.original, paths: [false] } },
-    { goalPaths: [] },
-    { content: { ...preview.content, profile: "invalid" } },
-    { scopeDelta: { ...preview.scopeDelta, outsideGoalScope: 1 } },
-    { contradictions: undefined },
-    { contradictions: Array(33).fill(descriptionWarning) },
-    { contradictions: [{ ...descriptionWarning, field: "title" }] },
-    { contradictions: [{ ...descriptionWarning, path: "README.md" }] },
-    { contradictions: [{ ...descriptionWarning, index: 0 }] },
-    { contradictions: [{ ...descriptionWarning, line: " " }] },
-    { contradictions: [{ ...acceptanceWarning, index: 1 }] },
-    { contradictions: [{ ...acceptanceWarning, extra: true }] },
-  ])
-    assert.equal(
-      validTaskChanges("task.supersedePreview", { ...preview, ...change }),
-      false,
-    );
-  for (const change of [
-    { goalOutcome: "unexpected" },
-    { revision: "not-a-digest" },
-    { confirm: "withdraw-task G8-1 0" },
-    {
-      dependents: [
-        { id: "pending", ref: null, title: "Task", status: "registered" },
-      ],
-    },
-  ])
-    assert.equal(
-      validTaskChanges("task.withdrawPreview", { ...withdraw, ...change }),
-      false,
-    );
-  const task = methods["task.get"]({ id });
-  const problem = methods["problem.list"]({})[0]!;
-  assert.equal(validTaskChanges("task.get", task), true);
-  const round = { round: 1, verdict: "concern" };
-  for (const fields of [
-    { failure: "infrastructure", runtimeCode: "invalid-input" },
-    { failure: "no-result", runtimeCode: "output-limit" },
-    {},
-  ])
-    assert.equal(
-      validTaskChanges("task.get", {
-        ...task,
-        verificationRounds: [{ ...round, ...fields }],
-      }),
-      true,
-    );
-  for (const fields of [
-    { failure: "unknown" },
-    { runtimeCode: "unsafe code" },
-    { runtimeCode: "x".repeat(49) },
-    { runtimeCode: null },
-  ])
-    assert.equal(
-      validTaskChanges("task.get", {
-        ...task,
-        verificationRounds: [{ ...round, ...fields }],
-      }),
-      false,
-    );
-  assert.equal(
-    validTaskChanges("task.get", { ...task, canSupersede: undefined }),
-    false,
-  );
-  assert.equal(
-    validTaskChanges("task.get", { ...task, status: "running" }),
-    false,
-  );
-  assert.equal(validTaskChanges("problem.list", [problem]), true);
-  assert.equal(
-    validTaskChanges("problem.list", [{ ...problem, resolved: true }]),
-    false,
-  );
-  assert.equal(
-    validTaskChanges("problem.list", [{ ...problem, canWithdraw: "yes" }]),
-    false,
-  );
-
-  const receipt = methods["task.supersede"]({
-    ...supersedeParams,
-    confirm: preview.confirm,
-    revision: preview.revision,
-  });
-  assert.equal(validTaskChanges("task.supersede", receipt), true);
-  assert.equal(
-    validTaskChanges("task.supersede", { ...receipt, replacementRef: "G1" }),
-    false,
-  );
-  const detail = methods["goal.get"]({ id: goalId });
-  assert.equal(validTaskChanges("goal.get", detail), true);
-  assert.equal(
-    validTaskChanges("goal.get", {
-      ...detail,
-      progress: { ...detail.progress, retired: 10 },
-    }),
-    false,
-  );
-  const source = detail.tasks.find((task) => task.id === id)!;
-  assert.equal(
-    validTaskChanges("task.list", [{ ...source, status: "failed" }]),
-    false,
-  );
-  assert.equal(
-    validTaskChanges("task.list", [
-      { ...source, retired: { kind: "superseded", replacement: null } },
-    ]),
-    false,
-  );
-  assert.equal(
-    validTaskChanges("task.list", [
-      { ...source, supersedes: { id: "id", ref: false } },
-    ]),
-    false,
-  );
-  const replacement = methods["task.withdrawPreview"]({
-    id: receipt.replacementTaskId,
-  });
-  const cancelled = methods["task.withdraw"]({
-    id: replacement.id,
-    confirm: replacement.confirm,
-    revision: replacement.revision,
-  });
-  assert.equal(validTaskChanges("task.withdraw", cancelled), true);
-  assert.equal(
-    validTaskChanges("task.withdraw", { ...cancelled, status: "failed" }),
-    false,
-  );
-});
-
-test("Only Task detail carries model draft text and failed problem rows carry its flag", () => {
-  const methods = createPreviewMethods(
-    () => {},
-    () => {},
-  );
-  const problem = methods["problem.list"]({}).find(
-    (row) => row.kind === "task-failed" && row.canSupersede,
-  )!;
-  assert.ok(problem.taskId);
-  const task = methods["task.get"]({ id: problem.taskId });
-  const draft = {
-    description: "<b>multiline</b>\ntext",
-    acceptance: ["Pass"],
-    addedFiles: ["package.json"],
-    at: "2026-11-30T01:02:03.000Z",
-  };
-  const validDraft = (supersedeDraft: unknown) =>
-    validTaskChanges("task.get", { ...task, supersedeDraft });
-  assert.equal(validDraft(draft), true);
-  assert.equal(
-    validDraft({ ...draft, conciergeRefusal: "outside-goal-scope" }),
-    true,
-  );
-  assert.equal(validDraft({ addedFiles: [], at: draft.at }), true);
-  for (const invalid of [
-    true,
-    null,
-    { ...draft, digest: "unexpected" },
-    { ...draft, conciergeRefusal: "unexpected" },
-    { ...draft, at: 1 },
-    { ...draft, addedFiles: undefined },
-    { ...draft, addedFiles: [1] },
-    { ...draft, addedFiles: Array.from({ length: 9 }, () => "file") },
-    { ...draft, description: [] },
-    { ...draft, acceptance: [1] },
-    { ...draft, acceptance: Array.from({ length: 33 }, () => "Pass") },
-  ])
-    assert.equal(validDraft(invalid), false);
-  assert.equal(
-    validTaskChanges("task.get", {
-      ...task,
-      status: "registered",
-      supersedeDraft: draft,
-    }),
-    false,
-  );
-  assert.equal(
-    validTaskChanges("problem.list", [{ ...problem, supersedeDraft: true }]),
-    true,
-  );
-  assert.equal(
-    validTaskChanges("problem.list", [
-      { ...problem, kind: "path-violation", supersedeDraft: true },
-    ]),
-    true,
-  );
-  for (const invalid of [
-    { ...problem, supersedeDraft: false },
-    { ...problem, supersedeDraft: draft },
-    { ...problem, supersedeDraft: true, canSupersede: false },
-  ])
-    assert.equal(validTaskChanges("problem.list", [invalid]), false);
 });
 
 test("proposal path validators accept the escaped form of U+3164", () => {
@@ -1465,8 +1093,6 @@ test("Workplace validates carried-over host-check provenance, paths and pin evid
   };
   const task = {
     status: "awaiting-host-check",
-    canSupersede: false,
-    canWithdraw: false,
     timeline: { attempts: [] },
   };
   assert.ok(
@@ -1509,60 +1135,6 @@ test("Workplace output language protocol checks values, sources and precedence",
     { ...file, extra: true },
   ])
     assert.equal(validOutputLanguageSettings(get, reply), false);
-});
-
-test("Workplace validates Concierge action state, history and stop replies", () => {
-  const get = "concierge.actions";
-  const stop = "concierge.stopActions";
-  const pushes: string[] = [];
-  const methods = createPreviewMethods(
-    ({ method }) => pushes.push(method),
-    () => {},
-  );
-  const view = methods[get]({});
-  const { state, actions } = view;
-  assert.equal(validConciergeActions(get, view), true);
-  assert.equal(actions.length, 2);
-  assert.equal(
-    validConciergeActions(get, {
-      ...view,
-      actions: Array.from({ length: 100 }, () => actions[0]),
-    }),
-    true,
-  );
-  for (const reply of [
-    { ...view, extra: true },
-    { ...view, state: { ...state, extra: true } },
-    { ...view, state: { ...state, source: "config" } },
-    { ...view, state: { ...state, groups: ["other"] } },
-    { ...view, state: { ...state, groups: [] } },
-    { ...view, state: { ...state, enabled: false } },
-    { ...view, state: { ...state, stoppedGroups: ["recovery"] } },
-    { ...view, actions: [{ ...actions[0], action: "task.delete" }] },
-    { ...view, actions: [{ ...actions[0], extra: true }] },
-    { ...view, actions: [{ ...actions[0], basis: "human" }] },
-    { ...view, actions: [{ ...actions[0], outcome: "done" }] },
-    { ...view, actions: [{ ...actions[0], reason: 1 }] },
-    { ...view, actions: [{ ...actions[0], refusal: "other" }] },
-    {
-      ...view,
-      actions: [{ ...actions[0], code: null, refusal: "human-task" }],
-    },
-    { ...view, actions: Array.from({ length: 101 }, () => actions[0]) },
-  ])
-    assert.equal(validConciergeActions(get, reply), false);
-
-  const stopped = methods[stop]({});
-  assert.deepEqual(stopped, { stopped: true });
-  assert.equal(validConciergeActions(stop, stopped), true);
-  assert.deepEqual(methods[get]({}).state.stoppedGroups, ["recovery"]);
-  assert.equal(validConciergeActions(get, methods[get]({})), true);
-  assert.deepEqual(methods[stop]({}), { stopped: false });
-  assert.deepEqual(pushes, ["activity.changed"]);
-  assert.equal(validConciergeActions(stop, { stopped: false }), true);
-  for (const reply of [{}, { stopped: 1 }, { stopped: true, extra: true }])
-    assert.equal(validConciergeActions(stop, reply), false);
-  assert.equal(validConciergeActions("status", null), true);
 });
 
 test("Workplace project instruction protocol validates versioned text and stale saves", () => {

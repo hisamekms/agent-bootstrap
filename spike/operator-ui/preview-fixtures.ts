@@ -20,24 +20,19 @@ import {
   validateDelegationRules,
 } from "../../src/local-orchestrator/delegation.ts";
 import {
-  allowsPath,
   contentDigest,
   fields,
   identifier,
   integer,
   oneOf,
-  validateTaskContent,
 } from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
-import { supersedePathNeedsCaution } from "../../src/local-orchestrator/human-review-paths.ts";
-import { findSupersedeContradictions } from "../../src/local-orchestrator/supersede-contradictions.ts";
+
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
 import {
   goalTasksComplete,
-  goalWithdrawalOutcome,
   MAX_TASK_RETRIES,
-  MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
   validateRetryNote,
 } from "../../src/local-orchestrator/store.ts";
@@ -57,7 +52,6 @@ import {
   pendingDecisions,
   type ActivityRow,
   type AgentDecision,
-  type ConciergeActionsView,
   type GoalDetail,
   type GoalSummary,
   type GoalTimelineEntry,
@@ -190,15 +184,6 @@ function fixtureGoal(
       : null,
     exportBlockReason: null,
   };
-}
-
-function taskChangeFlags(status: TaskDetail["status"], parent: GoalDetail) {
-  const allowed =
-    parent.status === "active" &&
-    parent.prState !== "open" &&
-    parent.prState !== "merged" &&
-    (status === "failed" || status === "registered");
-  return { canWithdraw: allowed, canSupersede: allowed };
 }
 
 function fixtureTimeline(
@@ -384,8 +369,6 @@ function fixtureTask(
     status,
     slow: null,
     retries: 0,
-    canRetry: status === "failed" && parent.status !== "cancelled",
-    ...taskChangeFlags(status, parent),
     attempt: { current: stage === "registered" ? 0 : 1, max: 3 },
     elapsedMs: stage === "registered" ? 0 : 160_000,
     estimate: estimate(
@@ -958,7 +941,7 @@ export function createPreviewMethods(
     (_, i) => `モデルと生成コードの互換性を確認する（ケース ${i + 1}）。`,
   );
   const failureTime = new Date(Date.now() - 2 * 60_000).toISOString();
-  let draftingReplacement = false;
+
   const v2Goal = goal("G90", "Task ごとの公開を設定する", {
     owner: "idle",
     reason: { kind: "idle" },
@@ -1324,7 +1307,6 @@ export function createPreviewMethods(
   failed.failure = { code: "path-violation", stage: "running", rejectedPaths };
   earlierFailure.failure = { code: "verification-failed", stage: "review" };
   earlierFailure.retries = MAX_TASK_RETRIES;
-  earlierFailure.canRetry = false;
   earlierFailure.verification = true;
   earlierFailure.attempt = { current: 2, max: 3 };
   failed.events.unshift({ kind: "task.status", at: minutesAgo(1) });
@@ -1745,11 +1727,8 @@ export function createPreviewMethods(
   main.record.entries.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   main.record.earlierEventsOmitted = true;
   const problem: Problem = {
-    canWithdraw: false,
-    canSupersede: false,
     kind: "path-violation",
     code: "path-violation",
-    canRetry: true,
     expectedRetries: failed.retries,
     ref: failed.ref,
     taskRef: failed.ref,
@@ -1762,11 +1741,8 @@ export function createPreviewMethods(
     at: minutesAgo(1),
   };
   const exportProblem = {
-    canWithdraw: false,
-    canSupersede: false,
     kind: "task-failed",
     code: "verification-failed",
-    canRetry: false,
     expectedRetries: earlierFailure.retries,
     ref: earlierFailure.ref,
     taskRef: earlierFailure.ref,
@@ -1778,11 +1754,8 @@ export function createPreviewMethods(
     at: minutesAgo(8),
   } satisfies Problem;
   const reviewProblem = {
-    canWithdraw: false,
-    canSupersede: false,
     kind: "task-failed",
     code: "review-concern",
-    canRetry: true,
     expectedRetries: reviewStoppedTask.retries,
     ref: reviewStoppedTask.ref,
     taskRef: reviewStoppedTask.ref,
@@ -2205,17 +2178,9 @@ export function createPreviewMethods(
                 id: task.id,
                 title: task.title,
                 status: task.status,
-                retry: task.retries < MAX_TASK_RETRIES ? task.retries : null,
-                ...taskChangeFlags(task.status, entry),
-                ...(task.status === "failed" &&
-                  task.supersedeDraft &&
-                  taskChangeFlags(task.status, entry).canSupersede && {
-                    supersedeDraft: true as const,
-                  }),
                 ...(reason.code === "rate-limited" && {
                   failedAt: failureTime,
                 }),
-                ...retryOffer(task, entry),
               }
             : null,
         };
@@ -2635,155 +2600,6 @@ export function createPreviewMethods(
     };
   }
 
-  function retryOffer(entry: TaskDetail | TaskSummary, parent: GoalDetail) {
-    const retries = entry.retries;
-    const overrides = retries - MAX_TASK_RETRIES;
-    return entry.status === "failed" &&
-      parent.status !== "cancelled" &&
-      overrides >= 0 &&
-      overrides < MAX_TASK_RETRY_OVERRIDES
-      ? {
-          retryBeyondLimit: {
-            limit: MAX_TASK_RETRIES,
-            retries,
-            overrides,
-            overrideLimit: MAX_TASK_RETRY_OVERRIDES,
-          },
-        }
-      : {};
-  }
-
-  function taskChangeSource(id: string) {
-    const entry = find(tasks, id);
-    const parent = find(goals, entry.goalId);
-    if (parent.status !== "active") throw new PreviewError("goal-inactive");
-    if (parent.prState === "open" || parent.prState === "merged")
-      throw new PreviewError("goal-pr-open");
-    if (!taskChangeFlags(entry.status, parent).canWithdraw)
-      throw new PreviewError("invalid-transition");
-    return { entry, parent };
-  }
-
-  const previewWithdrawal: PreviewMethods["task.withdrawPreview"] = ({
-    id,
-  }) => {
-    const { entry, parent } = taskChangeSource(id);
-    return {
-      id: entry.id,
-      ref: entry.ref,
-      confirm: `withdraw-task ${entry.ref} ${entry.retries}`,
-      dependents: [],
-      goalOutcome: goalWithdrawalOutcome(parent.progress, false),
-      revision: contentDigest({
-        id: entry.id,
-        status: entry.status,
-        retries: entry.retries,
-        progress: parent.progress,
-      }),
-    };
-  };
-
-  const previewSupersession: PreviewMethods["task.supersedePreview"] = ({
-    id,
-    addedPaths,
-    description,
-    acceptance,
-  }) => {
-    const { entry, parent } = taskChangeSource(id);
-    if (addedPaths.some((path) => path.endsWith("/")))
-      throw new PreviewError("scope-grant-directory");
-    const paths = [...entry.paths, ...addedPaths];
-    const goalPaths = parent.scope.paths;
-    const outsideGoalScope = paths.filter(
-      (path) =>
-        !allowsPath(
-          goalPaths.map((scope) => scope.replace(/\*\*$/, "")),
-          path,
-        ),
-    );
-    if (
-      outsideGoalScope.length > 8 ||
-      new Set(paths).size !== paths.length ||
-      addedPaths.some(
-        (path) =>
-          path.includes(":") ||
-          path.includes("\r") ||
-          path.trim() !== path ||
-          path.toLowerCase().split("/").includes(".git"),
-      )
-    )
-      throw new PreviewError("scope-grant-invalid");
-    const original = {
-      description: entry.description,
-      acceptance: entry.acceptance,
-      paths: entry.paths,
-    };
-    const next = {
-      description: description ?? entry.description,
-      acceptance: acceptance ?? entry.acceptance,
-      paths,
-    };
-    if (contentDigest(next) === contentDigest(original))
-      throw new PreviewError("task-supersede-unchanged");
-    let validated;
-    try {
-      validated = validateTaskContent({
-        ...next,
-        title: entry.title,
-        actor: entry.actor,
-        goalId: parent.id,
-        profile: "bun",
-        budgets: entry.budgets,
-        dependsOn: [],
-        supersedes: entry.id,
-      });
-    } catch {
-      throw new PreviewError("task-constraints");
-    }
-    const content = { ...validated, supersedes: entry.id };
-    const digest = contentDigest(content);
-    return {
-      id: entry.id,
-      ref: entry.ref,
-      content,
-      digest,
-      original,
-      goalPaths,
-      confirm: `supersede-task ${entry.ref} ${digest.slice(0, 12)}`,
-      scopeDelta: { addedPaths, outsideGoalScope },
-      contradictions: findSupersedeContradictions(content, addedPaths),
-      addedFiles: addedPaths.map((path) => ({
-        path,
-        humanReview:
-          path === "package.json" ||
-          (entry.failure?.scopeRequest?.humanReviewPaths?.includes(path) ??
-            false),
-        caution: supersedePathNeedsCaution(path),
-      })),
-      revision: contentDigest({
-        id: entry.id,
-        status: entry.status,
-        retries: entry.retries,
-      }),
-    };
-  };
-
-  function retireTask(
-    entry: TaskDetail,
-    retired: NonNullable<TaskDetail["retired"]>,
-  ) {
-    entry.status = entry.stage = "cancelled";
-    entry.retired = retired;
-    entry.canRetry = entry.canWithdraw = entry.canSupersede = false;
-    delete entry.failure;
-    delete entry.retryBeyondLimit;
-    const resolved = rows.filter(
-      (row) => row.kind === "task-failed" && row.subject.taskId === entry.id,
-    );
-    for (const row of resolved) closeRow(row);
-    changed(resolved.map(({ id }) => id));
-  }
-
   function problems(includeResolved = false) {
     const open = failed.status === "failed" && main.status !== "cancelled";
     const reviewOpen =
@@ -2794,8 +2610,6 @@ export function createPreviewMethods(
         ? [
             {
               ...problem,
-              canRetry: open,
-              ...taskChangeFlags(open ? failed.status : "cancelled", main),
               resolved: !open,
             },
           ]
@@ -2805,11 +2619,6 @@ export function createPreviewMethods(
             {
               ...exportProblem,
               expectedRetries: earlierFailure.retries,
-              ...retryOffer(earlierFailure, find(goals, earlierFailure.goalId)),
-              ...taskChangeFlags(
-                earlierFailure.status === "failed" ? "failed" : "cancelled",
-                find(goals, earlierFailure.goalId),
-              ),
             },
           ]
         : []),
@@ -2817,12 +2626,11 @@ export function createPreviewMethods(
         ? [
             {
               ...reviewProblem,
-              ...taskChangeFlags(reviewStoppedTask.status, reviewStopped),
               reviewFindings,
             },
           ]
         : includeResolved
-          ? [{ ...reviewProblem, canRetry: false }]
+          ? [reviewProblem]
           : []),
       ...failureExamples.flatMap(({ parent, entry }): Problem[] => {
         const open = entry.status === "failed" && parent.status === "active";
@@ -2840,9 +2648,6 @@ export function createPreviewMethods(
             ref: entry.ref,
             title: entry.title,
             expectedRetries: entry.retries,
-            canRetry: open && entry.retries < MAX_TASK_RETRIES,
-            ...taskChangeFlags(open ? entry.status : "cancelled", parent),
-            ...(open && entry.supersedeDraft && { supersedeDraft: true }),
             detail: failure?.next ?? failureGuide(failure?.code).why,
           },
         ];
@@ -3004,45 +2809,7 @@ export function createPreviewMethods(
     null;
   let projectInstructions: Methods["settings.getProjectInstructions"]["result"] =
     null;
-  const conciergeActions: ConciergeActionsView = {
-    state: {
-      enabled: true,
-      groups: ["recovery"],
-      source: "local",
-      at: new Date(Date.now() - 30 * 60_000).toISOString(),
-    },
-    actions: [
-      {
-        id: "preview-concierge-retry",
-        at: new Date(Date.now() - 5 * 60_000).toISOString(),
-        action: "task.retry",
-        taskId: "preview-retry-task",
-        taskRef: "G3-2",
-        goalId: "preview-concierge-goal",
-        goalRef: "G3",
-        title: "領収書の読み込みを検証する",
-        basis: "operator-request",
-        reason: "読み込みの検証をもう一度実行するよう頼まれました。",
-        outcome: "ok",
-        code: null,
-      },
-      {
-        id: "preview-concierge-withdraw",
-        at: new Date(Date.now() - 10 * 60_000).toISOString(),
-        action: "task.withdraw",
-        taskId: "preview-withdraw-task",
-        taskRef: "G3-1",
-        goalId: "preview-concierge-goal",
-        goalRef: "G3",
-        title: "領収書のサンプルを整理する",
-        basis: "own-judgement",
-        reason: "別の Task と作業が重複していると判断しました。",
-        outcome: "denied",
-        code: "concierge-action-refused",
-        refusal: "withdraw-not-cleanup",
-      },
-    ],
-  };
+
   const unavailable = () => {
     throw new PreviewError("unknown-method");
   };
@@ -3238,6 +3005,9 @@ export function createPreviewMethods(
       seenMemories.add(key);
       return { ok: true };
     },
+    "activity.workflow": () => [
+      { kind: "task.stage-changed", at: failureTime, ref: "G1-1" },
+    ],
     "settings.getProjectInstructions": () => projectInstructions,
     "settings.getOutputLanguage": () => ({
       workplace: outputLanguage,
@@ -3249,19 +3019,7 @@ export function createPreviewMethods(
       changed();
       return settingsReceipt;
     },
-    "concierge.actions": () => ({ ...conciergeActions }),
-    "concierge.stopActions": () => {
-      if (!conciergeActions.state.enabled) return { stopped: false };
-      conciergeActions.state = {
-        enabled: false,
-        groups: [],
-        source: "workplace",
-        at: new Date().toISOString(),
-        stoppedGroups: conciergeActions.state.groups,
-      };
-      changed();
-      return { stopped: true };
-    },
+
     "settings.setProjectInstructions": ({ text, expectedVersion }) => {
       if (expectedVersion !== (projectInstructions?.version ?? 0))
         throw new PreviewError("project-instructions-stale");
@@ -3343,14 +3101,7 @@ export function createPreviewMethods(
       changed();
       return settingsReceipt;
     },
-    "task.setIntegrationPolicy": ({ taskId, value, expected }) => {
-      const entry = find(tasks, taskId);
-      if (expected !== undefined && entry.integrationPolicy !== expected)
-        throw new PreviewError("stale-policy");
-      entry.integrationPolicy = value;
-      changed();
-      return settingsReceipt;
-    },
+
     "decision.history": ({ limit = 20 }) => history.slice(0, limit),
     "decision.humanHistory": () => ({
       previous: [],
@@ -3550,17 +3301,7 @@ export function createPreviewMethods(
           }),
         ),
     "goal.recent": () => ({ entries: recentGoalEvents.toReversed() }),
-    "goal.retryDecomposition": ({ id }) => {
-      const entry = find(goals, id);
-      if (entry.status !== "active") throw new PreviewError("goal-inactive");
-      if (!entry.decomposition) throw new PreviewError("not-found");
-      if (!entry.decomposition.retryable)
-        throw new PreviewError("invalid-transition");
-      entry.decomposition = pendingDecomposition;
-      entry.turn = { owner: "ai", reason: { kind: "decomposing" } };
-      changed();
-      return { id: entry.id };
-    },
+
     "goal.releaseDependency": ({ id }) => {
       find(goals, id);
       throw new PreviewError("invalid-transition");
@@ -3725,110 +3466,7 @@ export function createPreviewMethods(
       changed();
       return next;
     },
-    "task.retry": ({ id, expectedRetries, note, beyondLimit, confirm }) => {
-      const entry = find(tasks, id);
-      if (
-        beyondLimit &&
-        confirm !== `retry-beyond-limit ${entry.id} ${expectedRetries}`
-      )
-        throw new PreviewError("confirmation-mismatch");
-      if (entry.retries !== expectedRetries)
-        throw new PreviewError("task-retry-changed");
-      if (entry.status !== "failed")
-        throw new PreviewError("invalid-transition");
-      if (find(goals, entry.goalId).status === "cancelled")
-        throw new PreviewError("goal-inactive");
-      if (beyondLimit && entry.retries < MAX_TASK_RETRIES)
-        throw new PreviewError("task-retry-available");
-      if (
-        beyondLimit &&
-        entry.retries >= MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES
-      )
-        throw new PreviewError("task-retry-override-limit");
-      if (!beyondLimit && entry.retries >= MAX_TASK_RETRIES)
-        throw new PreviewError("task-retry-limit");
-      entry.stage = entry.status = "registered";
-      entry.attempt.current = entry.elapsedMs = 0;
-      entry.estimate = estimate(240_000);
-      entry.retries++;
-      entry.canRetry = false;
-      delete entry.retryBeyondLimit;
-      delete entry.failure;
-      const at = new Date().toISOString();
-      entry.events.unshift({ kind: "task.retried", at });
-      entry.retryHistory.push({
-        attempt: entry.retries,
-        at,
-        note: note ?? null,
-      });
-      const resolved = rows.filter(
-        (row) => row.kind === "task-failed" && row.subject.taskId === entry.id,
-      );
-      for (const row of resolved) closeRow(row);
-      changed(resolved.map(({ id }) => id));
-      return {
-        id: entry.id,
-        ref: entry.ref,
-        status: "registered",
-        retries: entry.retries,
-      };
-    },
-    "task.withdrawPreview": previewWithdrawal,
-    "task.withdraw": ({ id, confirm, revision }) => {
-      const preview = previewWithdrawal({ id });
-      if (confirm !== preview.confirm || revision !== preview.revision)
-        throw new PreviewError("confirmation-mismatch");
-      const entry = find(tasks, preview.id);
-      retireTask(entry, { kind: "withdrawn" });
-      return { id: entry.id, ref: entry.ref, status: "cancelled" };
-    },
-    "task.supersedePreview": previewSupersession,
-    "task.supersede": ({ confirm, revision, source, ...params }) => {
-      if (
-        source === "concierge-draft" &&
-        params.id === replacementExample.entry.id &&
-        !replacementExample.entry.supersedeDraft
-      )
-        throw new PreviewError("supersede-source-invalid");
-      const preview = previewSupersession(params);
-      if (confirm !== preview.confirm || revision !== preview.revision)
-        throw new PreviewError("confirmation-mismatch");
-      const { entry, parent } = taskChangeSource(preview.id);
-      const sequence =
-        Math.max(
-          ...tasks
-            .filter(({ goalId }) => goalId === parent.id)
-            .map(({ ref }) => Number(ref.split("-").at(-1))),
-        ) + 1;
-      const replacement = task(
-        parent,
-        sequence,
-        entry.title,
-        entry === replacementExample.entry ? "running" : "registered",
-      );
-      Object.assign(replacement, {
-        paths: preview.content.paths,
-        description: preview.content.description,
-        acceptance: preview.content.acceptance,
-        supersedes: { id: entry.id, ref: entry.ref },
-      });
-      tasks.push(replacement);
-      const { id: replacementTaskId, ref: replacementRef } = replacement;
-      retireTask(entry, {
-        kind: "superseded",
-        replacement: { id: replacementTaskId, ref: replacementRef },
-      });
-      return {
-        id: entry.id,
-        ref: entry.ref,
-        status: "cancelled",
-        replacementTaskId,
-        replacementRef,
-        proposalId: `proposal-${replacementTaskId}`,
-        digest: preview.digest,
-        scopeDelta: preview.scopeDelta,
-      };
-    },
+
     "goal.discard": ({ id, confirm, expectedHead, expectedClosedPrNumber }) => {
       const entry = find(goals, id);
       if (
@@ -4056,30 +3694,6 @@ export function createPreviewMethods(
       return { state: "running", key: environmentKey };
     },
     "concierge.draft": ({ text }) => {
-      const { entry } = replacementExample;
-      if (
-        entry.status === "failed" &&
-        !entry.supersedeDraft &&
-        !draftingReplacement &&
-        text.startsWith(`${entry.ref} `) &&
-        text.includes("短く")
-      ) {
-        draftingReplacement = true;
-        setTimeout(() => {
-          draftingReplacement = false;
-          if (entry.status !== "failed") return;
-          entry.supersedeDraft = {
-            description: repeatDescription(
-              "dt を更新し、モデルの互換性を確認する。",
-              1840,
-            ),
-            acceptance: entry.acceptance.slice(0, 5),
-            addedFiles: [],
-            at: new Date().toISOString(),
-          };
-          changed([`failure:${entry.id}`]);
-        }, 2000);
-      }
       return { characters: Array.from(text).length };
     },
     "goal.get": ({ id }) => {
@@ -4109,13 +3723,6 @@ export function createPreviewMethods(
     "task.get": ({ id }) => {
       const entry = find(tasks, id);
       const parent = find(goals, entry.goalId);
-      Object.assign(entry, taskChangeFlags(entry.status, parent));
-      entry.canRetry =
-        entry.status === "failed" &&
-        entry.retries < MAX_TASK_RETRIES &&
-        parent.status !== "cancelled";
-      delete entry.retryBeyondLimit;
-      Object.assign(entry, retryOffer(entry, parent));
       const { prNumber, prUrl } = parent.publish;
       if (prNumber && prUrl) entry.pullRequest = { prNumber, prUrl };
       entry.effectiveIntegrationPolicy = resolveDelegation("integration", {

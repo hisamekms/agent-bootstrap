@@ -34,14 +34,17 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   ];
   for (const method of deviceMethods)
     assert.equal(operatorBridgeMethods.has(method), false);
-  // Historical fixtures still exercise the old controls in memory.
+  // Some GoalPublisher fixtures remain for the later removal.
   for (const method of legacyOperatorMethods)
     assert.equal(operatorBridgeMethods.has(method), false);
   assert.deepEqual(
     new Set(Object.keys(methods)),
     new Set([
       ...operatorBridgeMethods,
-      ...legacyOperatorMethods,
+      ...[...legacyOperatorMethods].filter(
+        (method) =>
+          method.startsWith("goal.") && method !== "goal.retryDecomposition",
+      ),
       ...deviceMethods,
     ]),
   );
@@ -186,7 +189,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   const concern = methods["proposal.get"]({ id: "proposal-review-concern" });
   assert.equal(concern.kind, "integration");
   assert.equal(concern.modelText.verdict, "concern");
-  const completedBefore = detailed.progress.done;
+
   assert.ok(new Set(detailed.tasks.map(({ stage }) => stage)).size >= 5);
   assert.equal(detailed.policyOverrides["task-registration"], "human");
   const activity = methods["activity.get"]({});
@@ -263,70 +266,10 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   });
   assert.deepEqual(created.nextAction, { kind: "decomposing" });
 
-  const beforeRetry = methods["activity.get"]({}).yourTurn;
-  const blocked = methods["goal.get"]({ id: "G24" });
-  assert.deepEqual(blocked.nextAction, { kind: "retry-decomposition" });
-  assert.deepEqual(methods["goal.retryDecomposition"]({ id: blocked.id }), {
-    id: blocked.id,
-  });
-  assert.deepEqual(methods["goal.get"]({ id: blocked.id }).nextAction, {
-    kind: "decomposing",
-  });
-  assert.equal(methods["activity.get"]({}).yourTurn, beforeRetry - 1);
-  assert.equal(
-    methods["goal.get"]({ id: detailed.id }).progress.done,
-    completedBefore + 1,
-  );
-  assert.ok(pushes.some((push) => push.method === "inbox.changed"));
-
-  const [problem] = methods["problem.list"]({});
-  assert.ok(problem?.taskId && problem.expectedRetries === 0);
-  const note = "既存のテストを使う。";
-  methods["task.retry"]({
-    id: problem.taskId,
-    expectedRetries: problem.expectedRetries,
-    note,
-  });
-  assert.ok(
-    methods["problem.list"]({}).every(
-      ({ taskId }) => taskId !== problem.taskId,
-    ),
-  );
-  assert.equal(methods["task.get"]({ id: problem.taskId }).stage, "registered");
-  const retried = methods["task.get"]({ id: problem.taskId });
-  assert.deepEqual(retried.retryHistory, [
-    { attempt: 1, at: retried.events[0]!.at, note },
-  ]);
-  const limited = methods["problem.list"]({}).find(
-    (row) => "retryBeyondLimit" in row && row.retryBeyondLimit,
-  );
-  assert.ok(limited?.taskId && limited.expectedRetries === 6);
-  const overrideTaskId = limited.taskId;
-  const taskParams = { id: overrideTaskId };
-  assert.deepEqual(methods["task.get"](taskParams).retryBeyondLimit, {
-    limit: 6,
-    retries: 6,
-    overrides: 0,
-    overrideLimit: 6,
-  });
-  assert.equal(
-    methods["task.retry"]({
-      ...taskParams,
-      expectedRetries: 6,
-      beyondLimit: true,
-      confirm: `retry-beyond-limit ${overrideTaskId} 6`,
-    }).retries,
-    7,
-  );
-  assert.equal(methods["task.get"](taskParams).retryBeyondLimit, undefined);
-  assert.ok(
-    methods["problem.list"]({}).every(
-      ({ taskId }) => taskId !== overrideTaskId,
-    ),
-  );
+  assert.ok(methods["activity.workflow"]({}).length);
 });
 
-test("preview shows matching review findings until the failed task is retried", () => {
+test("preview shows matching review findings in the failed Task and Problems", () => {
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -356,18 +299,6 @@ test("preview shows matching review findings until the failed task is retried", 
   assert.ok(problem?.kind === "task-failed");
   assert.deepEqual(problem.reviewFindings, reviewFindings);
   assert.ok(validReviewFindings("problem.list", problems));
-
-  methods["task.retry"]({ id, expectedRetries: task.retries });
-  assert.equal(methods["task.get"]({ id }).failure, undefined);
-  assert.notEqual(
-    methods["goal.get"]({ id: goal.id }).nextAction?.kind,
-    "failed",
-  );
-  assert.ok(!methods["problem.list"]({}).some(({ taskId }) => taskId === id));
-  const resolved = methods["problem.list"]({ includeResolved: true }).find(
-    ({ taskId }) => taskId === id,
-  );
-  assert.ok(resolved && !Object.hasOwn(resolved, "reviewFindings"));
 });
 
 test("preview exposes Planner clarification states and the Executor question", (t) => {
@@ -691,70 +622,6 @@ test(
     } finally {
       await preview.close();
     }
-  },
-);
-
-test(
-  "the prompt-size preview sends a draft update and starts the replacement",
-  { timeout: 5000 },
-  async () => {
-    const pushes: Push[] = [];
-    let notify: () => void = () => {};
-    const ready = new Promise<void>((resolve) => {
-      notify = resolve;
-    });
-    const methods = createPreviewMethods(
-      (push) => {
-        pushes.push(push);
-        if (push.method === "activity.changed") notify();
-      },
-      () => {},
-    );
-    const goal = methods["goal.list"]({}).find(
-      ({ nextAction }) =>
-        nextAction?.kind === "failed" && nextAction.code === "prompt-too-large",
-    )!;
-    const next = goal.nextAction;
-    assert.ok(next?.kind === "failed" && next.task?.canSupersede);
-    const task = methods["task.get"]({ id: next.task.id });
-    assert.equal(Array.from(task.description).length, 5696);
-    assert.equal(task.acceptance.length, 12);
-    methods["concierge.draft"]({
-      text: `${task.ref} 中身を短くしてください。`,
-    });
-    assert.equal(
-      methods["task.get"]({ id: task.id }).supersedeDraft,
-      undefined,
-    );
-    await ready;
-    assert.deepEqual(
-      pushes.map(({ method }) => method),
-      ["inbox.changed", "activity.changed"],
-    );
-    const latest = methods["goal.get"]({ id: goal.id }).nextAction;
-    assert.ok(latest?.kind === "failed" && latest.task?.supersedeDraft);
-    const draft = methods["task.get"]({ id: task.id }).supersedeDraft!;
-    assert.equal(Array.from(draft.description ?? "").length, 1840);
-    assert.equal(draft.acceptance?.length, 5);
-    const params = {
-      id: task.id,
-      description: draft.description!,
-      acceptance: [...draft.acceptance!],
-      addedPaths: [],
-    };
-    const { confirm, revision } = methods["task.supersedePreview"](params);
-    const result = methods["task.supersede"]({
-      ...params,
-      confirm,
-      revision,
-      source: "concierge-draft",
-    });
-    assert.equal(methods["task.get"]({ id: task.id }).status, "cancelled");
-    assert.equal(
-      methods["task.get"]({ id: result.replacementTaskId }).status,
-      "running",
-    );
-    assert.equal(methods["goal.get"]({ id: goal.id }).turn.owner, "ai");
   },
 );
 

@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -74,6 +75,167 @@ export function seedLegacyTaskText(
   } finally {
     db.close();
   }
+}
+
+/** Insert a saved v1 journal row into the fixture database. */
+export function appendLegacyFixtureEvent(
+  db: Parameters<Parameters<OrchestratorStore["workflowWrite"]>[0]>[0],
+  at: string,
+  kind: string,
+  subjectKind: string,
+  subjectId: string,
+  data: object,
+) {
+  db.query("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, NULL, ?)").run(
+    randomUUID(),
+    at,
+    kind,
+    subjectKind,
+    subjectId,
+    subjectKind === "session" ? subjectId : null,
+    JSON.stringify(data),
+  );
+}
+
+/** Seed stored v1 retry evidence for readers and consumers of old attempts. */
+export function seedLegacyRetry(
+  store: OrchestratorStore,
+  taskId: string,
+  previousRetries: number,
+  source: "cli" | "operator-ui" | { sessionId: string; reason: string } = "cli",
+  note?: string,
+) {
+  const task = store.getTask(taskId)!;
+  const retries = previousRetries + 1;
+  store.workflowWrite((db, audit) => {
+    let origin: object = { kind: "operator", channel: source };
+    if (typeof source === "object") {
+      const authorization = randomUUID();
+      origin = {
+        kind: "actor",
+        actor: "Concierge",
+        sessionId: source.sessionId,
+        authorization,
+      };
+      db.query("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, NULL, ?)").run(
+        authorization,
+        audit.at,
+        "concierge.action-authorized",
+        "actor",
+        "Concierge",
+        source.sessionId,
+        JSON.stringify({
+          action: "task.retry",
+          taskId: task.id,
+          goalId: task.goalId,
+          reason: source.reason,
+          basis: "own-judgement",
+        }),
+      );
+    }
+    db.query("UPDATE tasks SET status = 'registered' WHERE id = ?").run(
+      task.id,
+    );
+    appendLegacyFixtureEvent(db, audit.at, "task.status", "task", task.id, {
+      status: "registered",
+      code: null,
+    });
+    if (note !== undefined)
+      db.query("INSERT INTO task_retry_notes VALUES (?, ?, ?)").run(
+        task.id,
+        retries,
+        note,
+      );
+    appendLegacyFixtureEvent(db, audit.at, "task.retried", "task", task.id, {
+      retries,
+      origin,
+      budgetReset: true,
+      ...(note !== undefined && {
+        note: {
+          sha256: createHash("sha256").update(note).digest("hex"),
+          length: Array.from(note).length,
+        },
+      }),
+    });
+  });
+}
+
+/** Seed a persisted v1 retirement and, when present, its replacement link. */
+export function seedLegacyRetirement(
+  store: OrchestratorStore,
+  taskId: string,
+  replacementId?: string,
+) {
+  store.workflowWrite((db, audit) => {
+    db.query("UPDATE tasks SET status = 'cancelled' WHERE id = ?").run(taskId);
+    const code = replacementId ? "superseded" : "withdrawn";
+    appendLegacyFixtureEvent(db, audit.at, "task.status", "task", taskId, {
+      status: "cancelled",
+      code,
+    });
+    if (replacementId) {
+      const { content, proposalId } = store.getTask(replacementId)!;
+      db.query("UPDATE tasks SET content_json = ? WHERE id = ?").run(
+        JSON.stringify({ ...content, supersedes: taskId }),
+        replacementId,
+      );
+      db.query("INSERT INTO task_supersessions VALUES (?, ?, ?, ?)").run(
+        taskId,
+        replacementId,
+        proposalId,
+        audit.at,
+      );
+      appendLegacyFixtureEvent(
+        db,
+        audit.at,
+        "task.superseded",
+        "task",
+        taskId,
+        {
+          replacementTaskId: replacementId,
+          proposalId,
+        },
+      );
+    } else {
+      db.query("INSERT INTO task_withdrawals VALUES (?, ?)").run(
+        taskId,
+        audit.at,
+      );
+      appendLegacyFixtureEvent(db, audit.at, "task.withdrawn", "task", taskId, {
+        origin: { kind: "operator", channel: "operator-ui" },
+      });
+    }
+  });
+}
+
+/** Seed a v1 policy override for a test of a historical policy consumer. */
+export function seedLegacyTaskPolicy(
+  store: OrchestratorStore,
+  taskId: string,
+  value: "rule" | "agent" | "human",
+) {
+  store.workflowWrite((db) => {
+    db.query("INSERT OR REPLACE INTO task_policy VALUES (?, ?)").run(
+      taskId,
+      value,
+    );
+  });
+}
+
+export function seedLegacyConciergeGrant(store: OrchestratorStore) {
+  store.workflowWrite((db, audit) => {
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "concierge.actions-enabled",
+      "project",
+      "project",
+      {
+        groups: ["recovery"],
+        source: "local",
+      },
+    );
+  });
 }
 
 /** A Claude Code `--output-format json` result. Like the CLI run with

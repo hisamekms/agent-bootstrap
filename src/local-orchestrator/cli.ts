@@ -1,4 +1,9 @@
-import { requireWorkflowV2, workflowV1Removed } from "./workflow-runtime.ts";
+import {
+  isRetiredTaskCommand,
+  requireWorkflowV2,
+  workflowV1Removed,
+  workflowV1RemovedNext,
+} from "./workflow-runtime.ts";
 import { v2VerificationDigest } from "./tasks.ts";
 import { configuredVerification } from "./verification.ts";
 import { CHECK_DEFINITION_FILE } from "./checks.ts";
@@ -36,11 +41,9 @@ import {
 import {
   GOAL_POLICIES,
   RULE_GATES,
-  TASK_POLICIES,
   validateDelegationRules,
   type GoalPolicy,
   type RuleGate,
-  type TaskPolicy,
 } from "./delegation.ts";
 import {
   SCOPE_GROWTH_MODES,
@@ -113,7 +116,6 @@ import {
   type Policy,
 } from "./model.ts";
 import {
-  MAX_TASK_RETRIES,
   OrchestratorStore,
   storeOptionsFromConfig,
   OrchestratorStoreError,
@@ -215,7 +217,6 @@ type Command =
   | {
       kind:
         | "show-execution"
-        | "retry-task"
         | "update-goal-base"
         | "discard-goal"
         | "complete-goal"
@@ -252,7 +253,6 @@ type Command =
       value: ScopeGrowthMode | "show";
       goalId?: string;
     }
-  | { kind: "policy-task"; id: string; value: TaskPolicy }
   | { kind: "events"; subjectId?: string; limit: number }
   | ({ kind: "repair-drafts" } & RepairDraftQuery);
 
@@ -390,7 +390,6 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
     case "task-answer":
     case "show":
     case "show-execution":
-    case "retry-task":
     case "update-goal-base":
     case "discard-goal":
     case "complete-goal":
@@ -513,12 +512,6 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
           kind: "policy-scope-growth",
           value: oneOf(args[1], ["show", ...SCOPE_GROWTH_MODES]),
           ...(args.length === 4 && { goalId: identifier(args[3]) }),
-        };
-      if (args.length === 3 && args[0] === "task")
-        return {
-          kind: "policy-task",
-          id: identifier(args[1]),
-          value: oneOf(args[2], TASK_POLICIES),
         };
       if ((args.length === 3 || args.length === 5) && args[0] === "set")
         return {
@@ -1044,19 +1037,6 @@ async function execute(
       await writeCheckedJson(reply.result);
       return 0;
     }
-    case "retry-task": {
-      const task = store.getTask(command.id);
-      if (!task) return refuse(io, "Task was not found.");
-      if (task.status !== "failed")
-        return refuse(io, "Only failed Tasks can be retried.");
-      if (task.retries >= MAX_TASK_RETRIES)
-        return refuse(io, "Task retry limit reached.");
-      const phrase = `retry-task ${command.id === task.id ? task.id : task.ref}`;
-      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
-        return refuse(io, "Confirmation did not match. Operation cancelled.");
-      await writeCheckedJson(store.retryTask(task.id, task.retries));
-      return 0;
-    }
     case "show-execution": {
       const execution = store.getExecution(command.id);
       if (!execution) return refuse(io, "Execution was not found.");
@@ -1431,9 +1411,8 @@ async function execute(
       io.stdout.write("Delegation rules updated.\n");
       return 0;
     }
-    case "policy-goal":
-    case "policy-task": {
-      if (command.kind === "policy-goal") store.assertCurrentGoal(command.id);
+    case "policy-goal": {
+      store.assertCurrentGoal(command.id);
       if (
         command.value !== "human" &&
         (await io.prompt(
@@ -1441,16 +1420,14 @@ async function execute(
         )) !== "set policy"
       )
         return refuse(io, "Confirmation did not match. Operation cancelled.");
-      if (command.kind === "policy-goal")
-        store.setGoalPolicy(
-          command.id,
-          command.gate,
-          command.value,
-          "cli",
-          undefined,
-          command.bindsScopeGrowth,
-        );
-      else store.setTaskIntegrationPolicy(command.id, command.value, "cli");
+      store.setGoalPolicy(
+        command.id,
+        command.gate,
+        command.value,
+        "cli",
+        undefined,
+        command.bindsScopeGrowth,
+      );
       io.stdout.write("Delegation override updated.\n");
       return 0;
     }
@@ -1518,6 +1495,8 @@ export async function runCli(
         targetPath = value;
       else throw new ContractError();
     }
+    if (isRetiredTaskCommand(argv[i], argv[i + 1]))
+      return refuse(io, workflowV1Removed + "\nnext: " + workflowV1RemovedNext);
     command = parseCommand(argv.slice(i));
     const analysis = command.kind === "analyze" || command.kind === "denials";
     if (
@@ -1538,9 +1517,7 @@ export async function runCli(
       "policy-set",
       "policy-rules",
       "policy-goal",
-      "policy-task",
       "reconcile",
-      "retry-task",
       "task-review",
       "task-merge",
       "task-resume",
@@ -1681,8 +1658,6 @@ export async function runCli(
         "complete-goal",
         "publish-goal",
         "export-goal-branch",
-        "retry-task",
-        "policy-task",
       ].includes(command.kind)
     )
       return refuse(io, workflowV1Removed);
@@ -1971,21 +1946,6 @@ export async function runCli(
       return refuse(
         io,
         "The reconciliation list changed. Run reconcile again.",
-      );
-    if (
-      command.kind === "retry-task" &&
-      error instanceof OrchestratorStoreError &&
-      error.code === "goal-inactive"
-    )
-      return refuse(io, "Task retry refused (goal-inactive).");
-    if (
-      command.kind === "retry-task" &&
-      error instanceof OrchestratorStoreError &&
-      ["invalid-transition", "task-retry-changed"].includes(error.code)
-    )
-      return refuse(
-        io,
-        "Task changed. Run retry-task again to check its status.",
       );
     if (
       error instanceof OrchestratorStoreError &&
