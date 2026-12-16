@@ -1063,7 +1063,6 @@ function goalBaseFixture(
     isTTY = true,
     prompt: (question: string) => string = () => phrase,
     dbOnly?: string,
-    provider?: Parameters<typeof runCli>[4],
   ) {
     const stdout: string[] = [];
     const stderr: string[] = [];
@@ -1088,7 +1087,6 @@ function goalBaseFixture(
       // The fixture checkout is the default target, including under .local.
       dbOnly === undefined ? repoRoot : root,
       env,
-      provider,
     );
     return { code, stdout, stderr, questions };
   }

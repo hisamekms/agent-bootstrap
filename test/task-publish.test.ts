@@ -20,14 +20,18 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { LocalGitIntegration } from "../src/git-integration.ts";
 import {
   dispatchPolicy,
   goalAutoMergeAction,
@@ -59,6 +63,7 @@ import { lockPublisher } from "../src/publish/lock.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
+import * as taskGit from "../src/local-orchestrator/tasks.ts";
 import {
   ensurePrivateRepository,
   importGoalBase,
@@ -91,6 +96,17 @@ import {
   orchestratorFixture,
   openTestStore,
 } from "./local-orchestrator-fixture.ts";
+
+const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+  spyOn(
+    module: typeof taskGit,
+    key: "localGit",
+  ): {
+    mockImplementation(implementation: typeof localGit): {
+      mockRestore(): void;
+    };
+  };
+};
 
 const main = "a".repeat(40);
 const candidate = "b".repeat(40);
@@ -1686,6 +1702,28 @@ test("an idle Task publisher does not open the publisher lock", async () => {
   assert.equal(existsSync(join(f.root, "publish.lock.db")), false);
 });
 
+for (const kind of ["directory", "symlink", "0644 file"] as const)
+  test(`the Task publisher rejects a ${kind} at the lock path before any mutation`, async () => {
+    using f = fixture();
+    f.ready();
+    const path = join(f.root, "publish.lock.db");
+    if (kind === "directory") {
+      mkdirSync(path, { mode: 0o700 });
+    } else if (kind === "symlink") {
+      const target = join(f.root, "lock-target");
+      mkdirSync(target, { mode: 0o700 });
+      lockPublisher(target)();
+      symlinkSync(join(target, "publish.lock.db"), path);
+    } else {
+      lockPublisher(f.root)();
+      chmodSync(path, 0o644);
+    }
+    await assert.rejects(f.publisher().tick(), {
+      code: "publish-audit-failed",
+    });
+    assert.deepEqual(f.mutations, []);
+  });
+
 test("two Task publishers for one repository serialize audited publication", async () => {
   using f = fixture();
   f.ready();
@@ -2922,6 +2960,84 @@ test("the local Git rebase pins a new candidate and exports it with an expected 
   assert.equal(checkout.git("rev-parse", `${branch}^`), onto);
   assert.equal(checkout.git("rev-parse", "main"), onto);
   assert.equal(checkout.git("show", `${branch}:guide`), "new");
+});
+
+test("Task export rejects a concurrent branch update before the Git ref transaction", async () => {
+  using f = fixture();
+  const checkout = gitCheckout(f.root);
+  checkout.write("guide", "old");
+  const base = checkout.commit("docs: Initialize");
+  checkout.git("switch", "--quiet", "-c", "work");
+  checkout.write("guide", "new");
+  const head = checkout.commit(subject);
+  checkout.git("switch", "--quiet", "main");
+  checkout.write("other", "concurrent change");
+  const racingHead = checkout.commit("docs: Concurrent change");
+  const branch = taskBranch(f.taskId);
+  const ref = `refs/heads/${branch}`;
+  checkout.git("update-ref", ref, base);
+
+  const repository = await ensurePrivateRepository(f.root);
+  await importGoalBase(checkout.checkout, repository, head);
+  const git = localGit(f.root, branch);
+  await git.initializePrivateBranch(base, f.taskId);
+  await git.pinTaskCandidate(f.taskId, base, head);
+  const candidateDigest = createHash("sha256")
+    .update(await git.diff(base, head))
+    .digest("hex");
+  f.ready(base, head, candidateDigest);
+
+  const binary = join(f.root, "racing-git");
+  writeFileSync(
+    binary,
+    `#!/bin/sh
+if [ "$1" = "-C" ]; then
+  case "$*" in
+    *" update-ref --stdin")
+      /usr/bin/git -C "$2" update-ref ${ref} ${racingHead} ${base} || exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+`,
+    { mode: 0o700 },
+  );
+  const original = taskGit.localGit;
+  const localGitSpy = spyOn(taskGit, "localGit").mockImplementation(
+    (directory, name) =>
+      directory === f.root && name === branch
+        ? new LocalGitIntegration({
+            binary,
+            repository,
+            stagingRoot: join(directory, "worktrees"),
+            branch,
+          })
+        : original(directory, name),
+  );
+  try {
+    const adapter = taskPublishGit(f.root, checkout.checkout);
+    let authorizations = 0;
+    await assert.rejects(
+      adapter.export(
+        {
+          ...f.stage(),
+          branch,
+          baseMainCommit: base,
+          candidateCommit: head,
+          candidateDigest,
+        },
+        [base],
+        () => {
+          authorizations++;
+        },
+      ),
+      { code: "stale-base" },
+    );
+    assert.equal(authorizations, 1);
+    assert.equal(checkout.git("rev-parse", ref), racingHead);
+  } finally {
+    localGitSpy.mockRestore();
+  }
 });
 
 test("an interrupted merge observation records one authorization when it advances after reopening the store", async () => {

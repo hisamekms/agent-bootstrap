@@ -19,12 +19,7 @@ import {
   taskQuestionAction,
   taskReviewAction,
 } from "./operator-api.ts";
-import { githubGh } from "../publish/github-gh.ts";
-import {
-  mergeMethods,
-  PublishError,
-  type PublishProvider,
-} from "../publish/port.ts";
+import { mergeMethods, PublishError } from "../publish/port.ts";
 import {
   approvalFailureDisplay,
   boundField,
@@ -1223,12 +1218,6 @@ export async function runCli(
   io: CliIo,
   bootstrapRoot = bootstrapCheckout,
   env = process.env,
-  _publisherProvider: (
-    checkout: string,
-    env: NodeJS.ProcessEnv,
-    scan?: CredentialScanner,
-  ) => PublishProvider = (checkout, env, scan) =>
-    githubGh(checkout, env, undefined, scan),
 ): Promise<0 | 1 | 2> {
   let db: string | undefined;
   let targetPath: string | undefined;
