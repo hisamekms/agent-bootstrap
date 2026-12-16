@@ -106,7 +106,6 @@ import { decide, type ConductorEvent } from "./conductor.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import { readPathViolations } from "./path-violations.ts";
 import {
-  GoalBranchChangeInProgressError,
   OrchestratorStoreError,
   type Connection,
   type OrchestratorStore,
@@ -257,7 +256,6 @@ interface ConductorOptions extends InvestigatorOptions {
     question: ExecutorQuestion;
   }) => Promise<unknown>;
   askDecisionAuthor?: RunDecisionAskBack;
-  finishRetryDelay?: (ms: number) => Promise<unknown>;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
     | undefined;
@@ -428,14 +426,9 @@ export class Conductor {
   }
 
   tick(): Promise<boolean> {
-    this.#pending ??= this.#tick()
-      .catch((error: unknown) => {
-        if (error instanceof GoalBranchChangeInProgressError) return false;
-        throw error;
-      })
-      .finally(() => {
-        this.#pending = undefined;
-      });
+    this.#pending ??= this.#tick().finally(() => {
+      this.#pending = undefined;
+    });
     return this.#pending;
   }
 
@@ -596,7 +589,6 @@ export class Conductor {
           observation?.outage,
         );
       } catch (error) {
-        if (error instanceof GoalBranchChangeInProgressError) throw error;
         const code =
           error instanceof ConfigError
             ? "config-invalid"
@@ -1923,7 +1915,7 @@ export class Conductor {
         }
         return { value };
       },
-      { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
+      { v2: true },
     );
     if (worker.failure) {
       if (worker.failure === "stale-task-stage")
@@ -2239,7 +2231,7 @@ export class Conductor {
             observed.code ?? (value ? undefined : "verification-failed");
           return { value, ...(code && { code }) };
         },
-        { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
+        { v2: true },
       );
       const events = await attempt.journal.read();
       const result = workTail(events);
@@ -3143,7 +3135,7 @@ export class Conductor {
           ...(review === "concern" && { code: "review-concern" }),
         };
       },
-      { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
+      { v2: true },
     );
     if (reviewed.value) assertPin(state, reviewed.value);
     const events = await attempt.journal.read();

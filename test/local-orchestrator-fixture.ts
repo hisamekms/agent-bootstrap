@@ -97,6 +97,30 @@ export function appendLegacyFixtureEvent(
   );
 }
 
+/** Seed a cancelled v1 Goal and the saved cancellations of its registered Tasks. */
+export function seedLegacyGoalCancellation(
+  store: OrchestratorStore,
+  id: string,
+) {
+  store.workflowWrite((db, audit) => {
+    db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(id);
+    const tasks = db
+      .query<{ id: string }>(
+        "UPDATE tasks SET status = 'cancelled' WHERE goal_id = ? AND status = 'registered' RETURNING id",
+      )
+      .all(id);
+    for (const task of tasks)
+      appendLegacyFixtureEvent(db, audit.at, "task.status", "task", task.id, {
+        status: "cancelled",
+      });
+    appendLegacyFixtureEvent(db, audit.at, "goal.status", "goal", id, {
+      status: "cancelled",
+      discardedHead: null,
+      origin: { kind: "operator", channel: "cli" },
+    });
+  });
+}
+
 /** Seed stored v1 retry evidence for readers and consumers of old attempts. */
 export function seedLegacyRetry(
   store: OrchestratorStore,

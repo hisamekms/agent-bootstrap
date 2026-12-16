@@ -5,7 +5,6 @@ import {
   goalAcceptanceTask,
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
-import { previewGoalBranchExport } from "../src/local-orchestrator/tasks.ts";
 import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.ts";
 import {
   operatorProblems,
@@ -18,9 +17,6 @@ import {
   saveV2CheckEvidence,
   v2CheckApprovalRequest,
 } from "../src/local-orchestrator/workflow-store.ts";
-import { emptyTokenUsage } from "../src/local-orchestrator/token-usage.ts";
-import { GoalPublisher } from "../src/publish/goals.ts";
-import type { PublishProvider } from "../src/publish/port.ts";
 import {
   openTestStore,
   orchestratorFixture,
@@ -627,32 +623,6 @@ test("v2 records the configured scope-growth override while preserving hard stop
   );
 });
 
-test("the legacy Goal publisher skips stamped v2 Goals", async () => {
-  using state = orchestratorFixture("conductor-store-");
-  const { store } = state;
-  const legacy = registerGoal(store);
-  store.configureNextTaskSource({ next: goalAcceptanceTask });
-  store.configureWorkflow("v2");
-  const id = registerGoal(store);
-  const inspect = store.goalPublishRecord.bind(store);
-  const visited: string[] = [];
-  store.goalPublishRecord = (id) => {
-    visited.push(id);
-    return inspect(id);
-  };
-  const provider = new Proxy({} as PublishProvider, {
-    get() {
-      throw new Error("unexpected provider access");
-    },
-  });
-  const publisher = new GoalPublisher(store, state.root, state.root, provider, {
-    enabled: true,
-  });
-  await publisher.tick();
-  assert.ok(visited.includes(legacy));
-  assert.ok(!visited.includes(id));
-});
-
 test("v2 holds appear in operator attention while withdrawn Goals return to planning", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
@@ -769,82 +739,10 @@ test("v2 hold guidance names the Check only at the check stage and covers every 
   );
 });
 
-test("a v2 Check execution never counts as publish verification evidence", () => {
-  using state = orchestratorFixture("conductor-store-");
-  const { store } = state;
-  const { id: goalId, first } = registerV2Task(store);
-  const finish = (
-    actor: "Executor" | "Reviewer",
-    mode: "task" | "verification",
-    result: Record<string, unknown>,
-  ) => {
-    const { id } = store.createExecution({
-      actor,
-      mode,
-      taskId: first.id,
-      requestedBy: host,
-    });
-    store.startExecution(id);
-    store.finishExecution(id, "succeeded", {
-      tokens: 0,
-      usage: emptyTokenUsage,
-      ...result,
-    });
-  };
-  store.transitionV2Task(first.id, 0, {
-    stage: "implement",
-    reason: "started",
-    baseMainCommit: base,
-  });
-  finish("Executor", "task", {});
-  store.transitionV2Task(first.id, 1, {
-    stage: "check",
-    reason: "candidate-ready",
-    candidateCommit: "b".repeat(40),
-  });
-  // The VM ran and the Check command failed; the execution still succeeded.
-  finish("Reviewer", "verification", { phase: "check" });
-  assert.equal(
-    store.goalPublishEvidence(goalId).get(first.id)?.verification,
-    null,
-  );
-});
-
-test("GoalPublisher and legacy Goal APIs refuse v2 publication, export, base update and discard", async () => {
+test("v2 Tasks refuse legacy integration proposals and leave Goal completion to the Planner", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
   const { id, first } = registerV2Task(store);
-  const provider = new Proxy({} as PublishProvider, {
-    get() {
-      assert.fail("unexpected provider access");
-    },
-  });
-  const publisher = new GoalPublisher(store, state.root, state.root, provider, {
-    enabled: true,
-  });
-  const refusal = { code: "workflow-v2" };
-  await assert.rejects(
-    publisher.publish(id, base, undefined, "operator-ui"),
-    refusal,
-  );
-  await assert.rejects(
-    publisher.actOnPullRequest(id, "close", "", "operator-ui"),
-    refusal,
-  );
-  await assert.rejects(
-    publisher.closePrAndDiscard(id, "", "operator-ui"),
-    refusal,
-  );
-  await assert.rejects(
-    previewGoalBranchExport(store, state.root, state.root, id),
-    refusal,
-  );
-  assert.throws(() => store.goalBaseForUpdate(id), refusal);
-  assert.throws(() => store.goalBaseForUpdate(id, true), refusal);
-  assert.throws(
-    () => store.assertGoalDiscardable(id, { withoutPr: true }, "operator-ui"),
-    refusal,
-  );
   assert.throws(
     () =>
       store.proposeIntegration(
@@ -860,7 +758,7 @@ test("GoalPublisher and legacy Goal APIs refuse v2 publication, export, base upd
         },
         "review-run",
       ),
-    refusal,
+    { code: "workflow-v2" },
   );
 
   store.transitionV2Task(first.id, 0, {

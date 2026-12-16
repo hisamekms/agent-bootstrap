@@ -163,9 +163,7 @@ commit as the planning commit, so a base that moves after drafting does
 not change the Goal. `goal.registered` records it as `planningCommit` and
 `conciergeCommit`, and records the base read at approval as
 `baseAtApproval`. A difference means the base moved after drafting.
-To plan on a newer base, draft the Goal again. [Updating the Goal base](#update-an-untouched-goal-to-local-main)
-still targets local `main`, which can be behind the remote base when
-publish is enabled.
+To plan on a newer base, draft a new Goal from the current snapshot.
 A proposal without a recorded commit uses the base read at approval, and
 approval stops and leaves the proposal pending if that read fails. The
 operator CLI in another process reads the active Concierge session's
@@ -518,7 +516,7 @@ Changes to symbolic links and Concierge proposals require an operator
 answer. Pending integration proposals from older databases also need an
 operator answer when they lack the host's symlink check record. A model's request to widen delegation requires operator approval.
 The Reviewer may still reject it when the gate allows delegated rejection.
-Goal discard, explicit branch export and changes to Goal auto-merge are operator commands.
+Discarding a v2 Goal and changing its Task PR auto-merge setting are operator actions.
 
 The **ルール** list is evaluated from top to bottom. Rules for Task
 registration can check planned paths and the proposed maximum token
@@ -853,11 +851,8 @@ records the run as `tampered`, and doctor and Task detail report the block.
 The runner pauses all Tasks, revisions, integrations, and agent or delegated
 answers for the target. The shared slot refuses new VM jobs until an operator
 clears the block. Inspect and repair any changes to configuration, policies,
-or approval records before clearing it. Goal publishing also pauses while a
-check is running, interrupted, tampered or blocked by a host fault. The operator
-cannot publish, merge or enable auto-merge on a PR until the check finishes
-or the block is cleared. During a block, PR polling and disabling auto-merge
-remain available.
+or approval records before clearing it. Task PR publication and merge
+processing pause while the host Check block is in effect.
 
 Host faults such as missing cached archives, Keychain errors, or cleanup
 errors block the target and shared slot. Task detail and doctor show the
@@ -1794,10 +1789,8 @@ the CLI takes a Goal or Task ID, and short refs are case-insensitive.
 ```sh
 agent-bootstrap show g12
 agent-bootstrap show G12-3
-agent-bootstrap retry-task G12-3
 agent-bootstrap events --subject g12-3
 agent-bootstrap discard-goal G12
-agent-bootstrap export-goal-branch G12
 ```
 
 See the [operator activity API](../operator-ui/activity-api.md) for the
@@ -1855,12 +1848,11 @@ Approval registers the Goal and reserves automatic Task decomposition.
 Both Task planning and execution wait until the dependencies are done or
 released. While a dependency is active, the panel lists the waiting Goal
 under **止まっている** with **待機中（G17 の完了待ち）**. The host
-rejects new Task proposals, Task approvals, and Goal base updates while the
+rejects new Task proposals and Task approvals while the
 Goal is waiting. Any older pending Task proposal stays pending until the
 Goal can proceed.
 
-Done means the dependency's PR was merged and the host recorded completion,
-or an operator completed the Goal after merging it. When the wait ends,
+Done means the host recorded the dependency's Goal completion. When the wait ends,
 the host checks and pins the live base before queueing automatic
 decomposition or claiming a Task. It uses the remote base branch when
 publishing is enabled and local `main` otherwise. If the live base is
@@ -1884,50 +1876,6 @@ already ordered by dependencies. The warning is best-effort. It checks at
 most 64 paths per other Goal and lists at most 16 Goals. Use it when deciding
 whether to add `dependsOn` to a Goal proposal. The warning is a live read, is
 absent from the audit log, and leaves the approval decision available.
-
-## Update an untouched Goal to local main
-
-If an active Goal needs changes from a newer local `main`, open Goal detail
-and choose **ベースを更新する**. Review the short hashes for the old and
-new bases and choose **ベースを更新する** in the confirmation.
-If either commit changes before submission, review and confirm again.
-The CLI prompts for the same confirmation phrase.
-
-```sh
-agent-bootstrap update-goal-base <goalId>
-```
-
-Use the Goal ref or UUID. Review the two commit IDs, then type
-`update-goal-base <goalId> <first 12 hex of new base>` at the prompt. With
-a custom `--db <path>`, also pass `--target <path>` for the repository the
-launcher targeted. The command uses that repository's local `main` and performs
-no network fetch.
-
-Before the Goal branch exists, the command updates the Goal's planning pin.
-Cancel any registered, running, or gate-waiting Tasks before retrying a
-branchless update, or wait for them to finish. A succeeded Task still blocks
-the update.
-Pending Task-registration proposals lapse. Ask Planner to propose Tasks again
-using the new pin. A Planner result still in flight for the old pin is
-discarded. An existing Goal branch must still point to its recorded base.
-A running, awaiting-integration, awaiting-host-check, or succeeded Task,
-or a pending integration proposal blocks the update.
-Failed Tasks stay failed. Use `retry-task <taskId>` to
-start a fresh budget window and a new attempt journal on the updated base.
-Use `show <goalId>` or `get_goal` to read the Goal's effective pin in
-`baseCommit` or, when that is null, `planningCommit`.
-
-For a branchless update, the host re-reads local `main` and checks for a
-private Goal branch before opening the SQLite writer transaction. SQLite
-checks the recorded pin, base, and Task state again. An independent Git
-change after its ref is read can advance `main` or create a private Goal
-branch before the repin is recorded.
-
-For a Goal with a branch, the command first moves the Git ref with
-compare-and-swap, then commits the new base and its `goal.base-updated`
-event together in SQLite. If recording fails or the command is interrupted
-after the ref moves, Git and SQLite can disagree. Inspect the private Goal
-branch and the stored base and event before retrying.
 
 ## Discard an active Goal
 
@@ -1962,96 +1910,14 @@ Tasks are terminal and all executions and Checks have ended, the Goal becomes
 ### Workflow v1 の履歴
 
 旧 Goal は保存時のステータスとともに「v1 の履歴」として表示する。
-起動を止める未解決の旧操作は、旧版が動いているうちに照合・回復する。
-判定と切替時の設定は[廃止計画](workflow-v1-removal-plan.md#切替前の診断と照合)を参照する。
+`agent-bootstrap show <goalId>` と `agent-bootstrap events --subject <goalId>`
+で旧 Goal と PR の記録を、`agent-bootstrap doctor --workflow-v1` で未解決の旧操作を
+確認する。判定と切替時の設定は
+[廃止計画](workflow-v1-removal-plan.md#切替前の診断と照合)を参照する。
 
-切替前の版で照合するときは、以下の旧操作の記録と手順を参照する。
-
-In Workplace, select **Goal を取り消す** on the Goal list card or in the
-Goal detail and confirm. An eligible active Goal with a closed PR can be
-discarded in either view. For an eligible active Goal with no PR and no publish
-activity, the Goal detail offers discard. The list card also offers it when
-the Goal is finished. Find exported Goals under **終わった** in the Goal list.
-
-You can also run `agent-bootstrap discard-goal <goalId>` from a host terminal.
-With a custom database, pass the launcher's live `--db <path>` and its
-`--target <path>`.
-Review the preview, then type `discard-goal <goalId> <first 12 hex of head>`
-or `discard-goal <goalId> none` if the private branch is absent.
-
-The CLI refuses an open or merged PR, or a pending PR creation, with
-`goal-pr-open`. Close an open PR with `close-goal-pr <goalId>`, in Workplace,
-or on GitHub, then retry. For a merged PR, Workplace records completion or the
-operator can use `complete-goal`. If PR creation is pending, wait for Workplace
-to reconcile it.
-
-In Workplace, **PRを閉じてGoalを取り消す** asks for one confirmation bound to
-the PR number and full head SHA. The host verifies the open PR, closes it,
-verifies closure, deletes the Goal's remote `ab/` branch with a lease, and
-discards the Goal through the closed-PR path. The host journals each stage
-with authorization before the corresponding side effect. Once confirmed, a
-pending operation resumes automatically, including after a restart, without
-another confirmation. Workplace has no control to cancel it. Transient
-failures retry with backoff. A definitive failure aborts the operation and
-keeps the Goal. If the PR was already closed, the Goal stays with a closed
-PR, and its remote branch may already be deleted. Publish again or discard it
-with the closed-PR action. If the close outcome was unreadable, the host checks the PR
-again. A PR that is still open ends the operation and requires a new
-confirmation to try closing it again.
-
-When publish activity exists without a PR, the CLI waits briefly for the
-publisher lock. If the publisher stays busy, discard returns `goal-busy`.
-Retry after the publishing activity settles. Once the lock is held, a pending
-push marker left over from a failed or interrupted push can be discarded. The
-remote branch is not deleted. The `goal.discard-authorized` event records the
-leftover step as `pendingMutation` (for example, `"push"`). A closed-PR discard
-also accepts a leftover auto-merge marker, because the PR was observed closed.
-Any other leftover step on a closed PR returns `goal-busy` until Workplace
-reconciles the failed mutation.
-
-Running, awaiting-integration, or awaiting-host-check Tasks, queued or
-running executions, and pending integration proposals block discard. A queued
-Goal decomposition blocks no-PR discard from Workplace. CLI discard and
-closed-PR discard cancel the queued decomposition.
-
-The CLI preview includes `withoutPr: true` when the Goal has no publish
-activity. The `publish.awaiting-finish` marker records that a Goal was
-unfinished when publishing was enabled and permits no-PR discard. If publish
-activity such as `publish.authorized` appears before a no-PR discard is applied,
-confirmation is stale. Both `goal.discard-authorized` and `goal.status` carry
-`withoutPr: true` for this path.
-
-For a recorded closed PR, the CLI preview includes `expectedClosedPrNumber`
-and a note that the publish provider will be checked again. On confirmation
-from either the CLI or Workplace, the host waits briefly for the publisher
-lock. Retry if contention returns `goal-busy`. A running host check blocks
-the provider read with `host-check-blocked`. The provider must report the
-same closed PR number and head. If the read fails, discard fails closed with
-`goal-pr-state-unavailable` and has no override. Retry once GitHub is reachable
-and `gh` is authenticated. If the provider reports that the PR reopened or
-merged, the host applies the usual PR observation, including disarming
-auto-merge when review or an unexpected head requires it, and returns
-`goal-pr-open`. If the provider returns a different PR number or closed PR
-head, discard returns `stale-confirmation`.
-
-After confirmation, the orchestrator records a durable
-`goal.discard-authorized` event with `observedPr` (number, state, and head)
-for a closed-PR discard. It rechecks eligibility and deletes the private
-branch only at the confirmed head, or verifies its absence.
-If the eligibility recheck under the writer lock refuses the discard, the
-orchestrator makes a best-effort `goal.discard-refused` audit entry with
-the error code and operator origin.
-Any branch already exported to the target repository
-remains in place, and discard does not merge its commits into `main`.
-The orchestrator cancels the Goal and its registered Tasks and
-records the discarded head in a `goal.status` event. Its inbox items move to
-resolved history. Export and base updates refuse cancelled Goals.
-Workplace does not watch for a PR reopened on GitHub after its Goal is
-discarded.
-
-Git and SQLite can disagree if recording fails or the command is interrupted
-after the ref is deleted. Inspect the private branch and the Goal's stored
-status and events before retrying.
+旧 Goal の公開・マージ・閉鎖・完了・export・基点変更・破棄は
+`workflow-v1-removed` を返す。残作業を進めるときは、元の Goal の短い参照と
+取り込み済みの変更を添えて、新しい v2 Goal を起こす。
 
 ## Review proposals
 
@@ -2073,45 +1939,6 @@ integration candidates.
 
 Treat the target state, audit, observability files, and persistent Claude
 conversation volume as sensitive.
-
-## Approve and export a Goal branch
-
-Use `show <proposalId>` to inspect the pinned integration diff stat. Run
-`approve <proposalId>` and type `approve <first 12 hex of proposal digest>`.
-Use a host terminal. If verification is unset, a human answer is required
-even when the Goal allows agent approval. The
-running launcher polls for decisions, and approved proposals can also be
-picked up on its next launch. Use `show <taskId>` to check for
-`succeeded` and `events --subject <taskId>` to see the integrated head.
-
-When the Goal branch is ready for handoff, open its detail in Workplace
-and choose **ブランチを書き出す**. Review the destination, branch name and
-commit range, then choose **書き出しを確定**. If the Goal changes, review
-the refreshed detail and confirm again. The host screens the Goal's
-changes for credentials before exporting and records the same export
-events as the CLI. When a Goal has a null `baseCommit`, scanning starts
-from the first integration's base commit. If that base is missing,
-the host refuses export with `invalid-object`.
-
-To export from a host terminal, run:
-
-```sh
-agent-bootstrap [--target <path>] export-goal-branch <goalId> [--target <checkout>]
-```
-
-Type `export-goal-branch <goalId> <first 12 hex of new head>` as shown.
-The leading `--target` selects the repository and its host-side state. The
-export writes the branch into that repository by default. A trailing
-`--target` selects a different destination checkout. The CLI accepts
-`--repo` as an alias in either position. If you set a custom database path,
-supply both the leading `--db <path>` and `--target <path>`.
-
-Both commands create or fast-forward the branch locally. Switch away
-from the destination branch in any worktree where it is checked out.
-A branch with commits outside the Goal cannot be fast-forwarded.
-If the branch already points to the Goal head, there is nothing to export.
-With publishing disabled, use your usual Git workflow to publish an
-exported branch.
 
 ### Require human review for sensitive paths
 
@@ -2171,8 +1998,7 @@ approval Reviewer use the pinned base or planning commit when available.
 For a new Goal or a Goal with neither a branch nor a pin, they use local
 `main`. The Planner can fall back to the session's committed snapshot. A
 legacy Goal branch without a pin uses the base recorded by its first
-integration. If that base is unavailable, update the Goal base in Workplace
-or recreate the Goal. Candidate changes affect future runs after they merge
+integration. If the pinned base is unavailable, draft a new Goal from the current snapshot. Candidate changes affect future runs after they merge
 and the pinned base includes them. The Concierge uses its live base,
 including remote commits held in the private `repository.git`.
 
@@ -2655,127 +2481,22 @@ If the Executor uses a secret-file grant, run
 convention. The self-test records a pass for the Executor policy that
 allows writing the message file.
 
-For a new Goal PR, the publisher uses the first integrated Task whose commit
-subject follows the current convention. The publisher validates the subject
-before formatting the GitHub title and applying its 200-code-point cap.
-If no subject conforms, Workplace stops publishing before the push. In the
-Goal's publish panel, choose **もう一度送る** (send again), enter a single-line
-**PR タイトル** that follows the project's `commits` settings, and complete
-the publish confirmation. The host validates and records the supplied title
-in the Goal's publish journal and reuses it when no Task subject conforms.
-The Goal title still appears in the PR body. For squash merges, configure
-GitHub to use the PR title as the squash subject. GitHub can append the PR
-number, so account for that suffix when setting a length limit for the final
-squash commit.
+## Publish Task PRs to GitHub
 
-## Publish a Goal to GitHub
+Enable `publish.enabled` in the project's private `local.json` with
+`agent-bootstrap config edit --project <name>`. The remote and base
+default to `origin` and `main`. Use an existing GitHub remote with Git
+push authentication configured in the launch checkout and an existing
+host `gh` login.
 
-Set this in the project's private `local.json` with
-`agent-bootstrap config edit --project <name>`. The user configuration layer can set the remote, base, merge method and auto-merge defaults.
+For each eligible Task, the host screens the candidate and PR text and
+records authorization before exporting the Task branch locally, pushing,
+or opening its PR. Follow [Merge a v2 Task PR](#merge-a-v2-task-pr)
+for review, merge authorization, and the Goal's auto-merge setting.
 
-```json
-{
-  "version": 1,
-  "publish": {
-    "enabled": true,
-    "remote": "origin",
-    "base": "main",
-    "autoMerge": "off",
-    "mergeMethod": "squash"
-  }
-}
-```
-
-Publishing is off by default. The remote and base default to `origin`
-and `main`. Use an existing GitHub remote with Git push authentication
-configured in the launch checkout and an existing host `gh` login.
-For HTTPS, configure a Git credential helper before the first run.
-Configure the repository and its branch protection in GitHub.
-
-For Goals that finish after the Workplace first observes the project opt-in,
-the host exports the local `lo/goal-<id8>` branch, pushes the exact commit
-to `ab/<goal-ref>-<id8>`,
-and opens or finds the PR. The host screens the export and PR text and
-records each outward step in the Goal journal and the append-only
-`goal_publish_audit` table in the private target state database. After all Tasks
-are integrated, Workplace shows an open PR under the operator's turn. It
-records the Goal as done when the PR merges the current host-pushed head.
-In Workplace, merge or close the PR from the decision card or Goal overview.
-The merge method defaults to `publish.mergeMethod`. When GitHub auto-merge
-is armed, the PR appears in the folded auto-merge section. A plain close
-from Workplace or `close-goal-pr` keeps the remote branch. Close-and-discard
-deletes the remote branch.
-
-When a PR closes without merging, including when closed on GitHub, Workplace
-records the closure. Use the Goal overview to publish again or discard the
-Goal through the existing closed-PR action. A retry recreates a deleted
-remote branch. If the branch points to an unexpected commit, restore the last
-host-pushed head before retrying. Git rejects non-fast-forward pushes.
-
-Task registration, integration and Goal base updates return `goal-pr-open`
-while the Goal's PR is open or merged or a close-and-discard is pending.
-Close an open PR to continue.
-For previously cancelled Goals with a PR still recorded as open, Workplace
-performs an audited auto-merge disable even when publishing is disabled. It retries failures
-reported as `auto-merge-disarm-failed`. When publishing is enabled,
-an unexpected PR head also triggers a disable. Once the expected head is
-restored, use `publish-goal` to resume. If a PR merged a stale or foreign head,
-Workplace shows `merged-stale`. Review the merged commit in GitHub, then use
-「手で完了にする」 or `complete-goal` to record the Goal as done. The
-same action is available if a merged Goal still has unfinished legacy work.
-The confirmation identifies the PR number and full merged head.
-
-Workplace polls open PRs for changes in checks, auto-merge and PR state even
-when publishing is disabled. Routine
-polling slows to ten-minute intervals after the first hour and stops at merge
-or closure. Goals that finish while publishing is disabled require
-`publish-goal`, including after publishing is re-enabled. Use the same command
-for Goals that finished before the first opt-in or to retry a failed publish.
-
-```sh
-agent-bootstrap --target <checkout> publish-goal <goal>
-agent-bootstrap --target <checkout> merge-goal <goal> [--method <squash|merge|rebase>] [--no-checks]
-agent-bootstrap --target <checkout> close-goal-pr <goal>
-agent-bootstrap --target <checkout> set-auto-merge <goal> <off|squash|merge>
-agent-bootstrap --target <checkout> complete-goal <goal>
-```
-
-The Goal overview also offers these actions and shows the PR, check results,
-and current auto-merge setting. Workplace Settings shows the project defaults.
-These CLI commands use typed TTY confirmations. `set-auto-merge` rejects
-`rebase` during argument parsing. `publish-goal` pins the
-displayed head for a retry. `merge-goal` requires passed checks or zero checks
-with `--no-checks`. The confirmation phrase includes `checks=passed` or
-`checks=none` and must match the latest check state. Use auto-merge while
-checks are pending or unknown. New Goals inherit the configured auto-merge
-default at registration. An operator can override it for an individual
-Goal. The running host applies setting changes to open PRs. When
-GitHub reports that auto-merge is unavailable, the PR stays open for the
-operator and Workplace shows a note about the GitHub settings.
-
-Before arming auto-merge or authorizing a merge, the host checks the PR diff
-when private `review.humanPaths` patterns are configured or the local
-cumulative Goal diff touches a default review path. It compares the PR head
-with its merge base against the observed GitHub base tip. The Goal base must be an
-ancestor of that GitHub base tip. If the local repository lacks the
-necessary objects, ancestry cannot be established, or the diff exceeds
-10,000 changed paths, the diff is unavailable. In that case the host
-refuses to arm auto-merge or merge the PR and a human must review it on
-GitHub. Integrating a matching candidate turns off any configured
-auto-merge for the Goal. Workplace disables auto-merge on an open PR it
-observes armed when paths match or the diff is unavailable. When the
-paths are available and match, use Workplace to review them and confirm
-the merge. `merge-goal` reports `human-review-required`. GitHub check
-requirements still apply. Auto-merge armed directly on GitHub, or a PR
-already in the merge queue, may merge before the next
-`agent-bootstrap` poll can disarm it.
-
-Use `agent-bootstrap events --subject <goal>` to inspect publish
-events. An interrupted publish is reconciled against the remote branch
-and PR when the Workplace restarts.
-If a Goal is cancelled just after the host writes the merge authorization,
-the in-flight call may still merge the PR. The publish audit records the
-authorization and the observed PR outcome.
+Earlier Goal PRs remain readable through `show <goalId>`, the Goal's
+`events --subject <goalId>`, and `doctor --workflow-v1`. The saved Goal
+publication audit is in `goal_publish_audit` in the target state database.
 
 ## Analyze runs
 

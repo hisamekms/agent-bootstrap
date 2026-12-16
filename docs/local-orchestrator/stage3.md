@@ -65,8 +65,8 @@ match the last audited integration head or the recorded Goal base if no
 integration has completed. A mismatch returns `export-head-mismatch`.
 Use the same leading `--target <path>` as the launcher for an external
 repository. With a custom `--db`, pass the leading `--target <path>`.
-See [the operator guide](running.md#approve-and-export-a-goal-branch)
-for the checkout option and manual PR steps.
+See [Workflow v1 history](running.md#workflow-v1-の履歴) for the current
+commands that read these records.
 
 Stage 3 is covered by local Git and SQLite tests with fake actor and
 verification runs. The [Stage 2–3 live runs](stage23-live.md#run-9) record

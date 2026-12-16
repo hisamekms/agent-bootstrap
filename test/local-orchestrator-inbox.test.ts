@@ -1,3 +1,4 @@
+import { seedLegacyGoalCancellation } from "./local-orchestrator-fixture.ts";
 import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -454,7 +455,7 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
   const remaining = store.proposeGoal(inboxGoal, operator);
   assert.equal(humanGoals(), 1);
   assertTurnCount(humanGoals() + 1);
-  await store.discardGoal(goalId, null, async () => {});
+  seedLegacyGoalCancellation(store, goalId);
   assert.deepEqual(
     read().map(({ subject }) => subject.proposalId),
     [remaining.id],

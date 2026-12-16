@@ -56,10 +56,7 @@ import {
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
 import type { ExecResult } from "../src/sandbox-runtime.ts";
-import {
-  GoalBranchChangeInProgressError,
-  OrchestratorStoreError,
-} from "../src/local-orchestrator/store.ts";
+import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -147,7 +144,6 @@ type Options = {
   stopAfterResolve?: boolean;
   clock?: () => number;
   rejectionEvidence?: Uint8Array;
-  finishRetryDelay?: (ms: number) => Promise<unknown>;
   checkConfiguration?: CheckConfiguration;
   candidatePin?: typeof pin;
   runCheck?: VerificationCheckRunner["run"];
@@ -219,9 +215,6 @@ function fixture(options: Options = {}) {
       }),
       onTaskError: (taskId, code) => errors.push({ taskId, code }),
       ...(options.clock && { clock: options.clock }),
-      ...(options.finishRetryDelay && {
-        finishRetryDelay: options.finishRetryDelay,
-      }),
       readChecks: () =>
         options.resolvedChecksDigest
           ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
@@ -1219,45 +1212,6 @@ test("an integration journal write failure propagates through the v2 actor", asy
   ]);
 });
 
-test("a Goal branch change skips the Conductor tick and the next tick advances", async () => {
-  using f = fixture();
-  const { store } = f;
-  const v2Goal = store.getGoal(f.goalId)!;
-  store.configureWorkflow("v1");
-  const proposal = store.proposeGoal(
-    { ...v2Goal.content, title: "Discard a legacy Goal" },
-    { kind: "operator" },
-  );
-  const { goalId } = store.decide(proposal.id, {
-    decision: "approve",
-    answerer: { kind: "human" },
-    digest: proposal.digest,
-  });
-  assert.ok(goalId);
-  store.configureNextTaskSource({ next: goalAcceptanceTask });
-  store.configureWorkflow("v2");
-
-  const changing = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  const discard = store.discardGoal(goalId, null, async () => {
-    changing.resolve();
-    await finish.promise;
-  });
-  const conductor = f.conductor();
-  try {
-    await Promise.race([changing.promise, discard]);
-    assert.equal(await conductor.tick(), false);
-    assert.equal(f.stage().stage, "plan");
-    assert.equal(f.stage().holdReason, null);
-    assert.deepEqual(f.errors, []);
-  } finally {
-    finish.resolve();
-    await discard;
-  }
-  assert.equal(await conductor.tick(), true);
-  assert.equal(f.stage().stage, "implement");
-});
-
 test("Conductor still rejects ticks after a stage audit failure quarantines the store", async () => {
   using f = fixture();
   const conductor = f.conductor();
@@ -1381,50 +1335,6 @@ test("recovery pins a completed resolve without running it again", async () => {
   assert.equal(f.stage().stage, "check");
   assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
   assert.equal(f.calls.filter((call) => call === "worker").length, 1);
-});
-
-test("v2 Executor retries a busy execution finish and leaves a completed execution", async () => {
-  const delays: number[] = [];
-  using f = fixture({
-    finishRetryDelay: async (ms) => {
-      delays.push(ms);
-    },
-  });
-  const conductor = f.conductor();
-  await conductor.tick();
-  const finish = f.store.finishExecution.bind(f.store);
-  let attempts = 0;
-  f.store.finishExecution = (...args) => {
-    if (attempts++ < 2) throw new GoalBranchChangeInProgressError();
-    return finish(...args);
-  };
-  await conductor.tick();
-  assert.equal(attempts, 3);
-  assert.deepEqual(delays, [250, 500]);
-  assert.equal(f.stage().stage, "check");
-  assert.equal(f.store.recentTaskExecutions(f.taskId)[0]?.status, "succeeded");
-});
-
-test("v2 Executor exhausts the branch-write retry budget and records a failed execution", async () => {
-  const delays: number[] = [];
-  using f = fixture({
-    finishRetryDelay: async (ms) => {
-      delays.push(ms);
-    },
-  });
-  const conductor = f.conductor();
-  await conductor.tick();
-  f.store.finishExecution = () => {
-    throw new GoalBranchChangeInProgressError();
-  };
-  await conductor.tick();
-  assert.deepEqual(delays, [250, 500, 1000, 2000, 4000, 8000, 14_250]);
-  const code = new GoalBranchChangeInProgressError().code;
-  assert.equal(f.stage().holdReason, code);
-  assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
-    status: "failed",
-    result: { code },
-  });
 });
 
 test("v2 treats a legacy Worker scope result as no changes", async () => {
@@ -6252,7 +6162,7 @@ test("v2 host check refuses operator Goal policy and auto-merge writes during th
       );
       assert.throws(
         () =>
-          f.store.setGoalAutoMerge(
+          f.store.setV2GoalAutoMerge(
             f.goalId,
             "squash",
             f.store.goalAutoMergeConfirmations(f.goalId).squash,

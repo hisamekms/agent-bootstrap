@@ -666,7 +666,7 @@ test("the target object store reads a SHA-256 commit through clean bare metadata
         code: "instruction-layer-unreadable",
         path: null,
         source: "goal-base",
-        next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+        next: "The pinned Goal base is unavailable. To continue, draft a new Goal from the current snapshot.",
       },
     );
   }

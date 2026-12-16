@@ -98,7 +98,7 @@ export const CANDIDATE_DIFF_MAX_BYTES = 16 * 1024 * 1024;
 export const blobPrefixLimit = 8 * 1024 * 1024;
 const oidPattern = /^[a-f0-9]{40}$/;
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const pendingGoalExports = new Map<string, Promise<void>>();
+const pendingTaskExports = new Map<string, Promise<void>>();
 
 function privateBranch(branch: string): boolean {
   return /^lo\/(goal|task)-[a-f0-9]{8}$/.test(branch);
@@ -1745,33 +1745,14 @@ export class LocalGitIntegration {
     await this.#pin(candidate);
   }
 
-  /** Move a direct private branch only if it still points to the recorded base. */
-  async updateGoalBranch(from: string, to: string): Promise<void> {
-    if (!privateBranch(this.#config.branch))
-      throw new GitIntegrationError("invalid-input");
-    oid(from);
-    await this.#repository();
-    await this.#commit(to);
-    await this.#changeGoalBranch(from, to);
-  }
-
-  /** Delete a direct private branch at the confirmed head or verify its absence. */
-  async deleteGoalBranch(expectedHead: string | null): Promise<void> {
-    if (!privateBranch(this.#config.branch))
-      throw new GitIntegrationError("invalid-input");
-    if (expectedHead !== null) oid(expectedHead);
-    await this.#repository();
-    await this.#changeGoalBranch(expectedHead, null);
-  }
-
-  async #changeGoalBranch(
+  async #changeExportBranch(
     from: string | null,
-    to: string | null,
-    checkout?: string,
+    to: string,
+    checkout: string,
   ): Promise<void> {
     if ((await this.#reference(this.#ref, checkout)) !== from)
       throw new GitIntegrationError("stale-base");
-    if (checkout) await this.#requireBranchNotCheckedOut(checkout);
+    await this.#requireBranchNotCheckedOut(checkout);
     try {
       await this.#compareAndSwap(this.#ref, to, from, checkout);
     } catch (error) {
@@ -1795,35 +1776,23 @@ export class LocalGitIntegration {
       throw new GitIntegrationError("branch-checked-out");
   }
 
-  /** Fetch a pinned private head and CAS only its corresponding local branch. */
-  async previewGoalExport(
+  /** Fetch the pinned Task candidate and CAS only its local branch. */
+  async previewTaskExport(
     checkout: string,
     to: string | null,
-    task?: { id: string; base: string; previous: readonly string[] },
+    task: { id: string; base: string; previous: readonly string[] },
   ) {
     if (!privateBranch(this.#config.branch) || !isAbsolute(checkout))
       throw new GitIntegrationError("invalid-input");
     if (to === null) throw new GitIntegrationError("export-head-mismatch");
     const requireSourceHead = async () => {
-      if (task) {
-        await this.assertTaskBranchBase(task.id, task.base);
-        if (
-          (await this.#reference(
-            `refs/agent-bootstrap/candidates/${oid(to)}`,
-          )) !== to
-        )
-          throw new GitIntegrationError("export-head-mismatch");
-        return;
-      }
-      const head = await this.head().catch((error: unknown) => {
-        if (
-          error instanceof GitIntegrationError &&
-          error.code === "invalid-object"
-        )
-          return null;
-        throw error;
-      });
-      if (head !== to) throw new GitIntegrationError("export-head-mismatch");
+      await this.assertTaskBranchBase(task.id, task.base);
+      if (
+        (await this.#reference(
+          `refs/agent-bootstrap/candidates/${oid(to)}`,
+        )) !== to
+      )
+        throw new GitIntegrationError("export-head-mismatch");
     };
     await requireSourceHead();
     const [inside, format] = await Promise.all([
@@ -1837,39 +1806,18 @@ export class LocalGitIntegration {
       throw new GitIntegrationError("invalid-input");
     const from = await this.#reference(this.#ref, checkout);
     if (from !== to) await this.#requireBranchNotCheckedOut(checkout);
-    if (task && from !== null && from !== to && !task.previous.includes(from))
+    if (from !== null && from !== to && !task.previous.includes(from))
       throw new GitIntegrationError("stale-base");
-    if (!task && from !== null && from !== to) {
-      // The trusted source has the complete ancestry of 'to'. A local
-      // object missing there cannot be its ancestor.
-      const history = await this.#git([
-        "merge-base",
-        "--is-ancestor",
-        from,
-        to,
-      ]).then(
-        () => true,
-        (error: unknown) => {
-          if (
-            error instanceof GitIntegrationError &&
-            error.code === "git-failed"
-          )
-            return false;
-          throw error;
-        },
-      );
-      if (!history) throw new GitIntegrationError("non-fast-forward");
-    }
     return {
       from,
       to,
       branch: this.#config.branch,
       apply: async (authorize: () => void) => {
         if (from === to) throw new GitIntegrationError("already-exported");
-        // Serialize exports of this private Goal within the host process so
+        // Serialize exports of this private Task within the host process so
         // overlapping requests recheck the destination before authorizing.
         const key = `${this.#config.repository}\0${this.#ref}`;
-        const previous = pendingGoalExports.get(key) ?? Promise.resolve();
+        const previous = pendingTaskExports.get(key) ?? Promise.resolve();
         const pending = previous.then(async () => {
           await requireSourceHead();
           if ((await this.#reference(this.#ref, checkout)) !== from)
@@ -1902,15 +1850,15 @@ export class LocalGitIntegration {
             },
           );
           await requireSourceHead();
-          await this.#changeGoalBranch(from, to, checkout);
+          await this.#changeExportBranch(from, to, checkout);
         });
         const settled = pending.catch(() => {});
-        pendingGoalExports.set(key, settled);
+        pendingTaskExports.set(key, settled);
         try {
           await pending;
         } finally {
-          if (pendingGoalExports.get(key) === settled)
-            pendingGoalExports.delete(key);
+          if (pendingTaskExports.get(key) === settled)
+            pendingTaskExports.delete(key);
         }
       },
     };

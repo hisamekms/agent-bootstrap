@@ -62,9 +62,8 @@ export function isInstructionLayerCode(
   return INSTRUCTION_LAYER_CODES.some((code) => code === value);
 }
 
-const updateGoalBase =
-  "update the Goal base in Workplace (or cancel and recreate the Goal).";
-const missingBaseNext = `The pinned Goal base is unavailable. To continue, ${updateGoalBase}`;
+const draftGoalAgain = "draft a new Goal from the current snapshot.";
+const missingBaseNext = `The pinned Goal base is unavailable. To continue, ${draftGoalAgain}`;
 
 function instructionLayerNext(
   path: LayerErrorPath,
@@ -74,7 +73,7 @@ function instructionLayerNext(
     return "Check Project instructions in Workplace and the target state.db, then retry.";
   const fix = `Fix ${path} on the target's main through human review`;
   return source === "goal-base"
-    ? `${fix}, then ${updateGoalBase}`
+    ? `${fix}, then ${draftGoalAgain}`
     : `${fix}, then retry.`;
 }
 

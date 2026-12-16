@@ -1,3 +1,4 @@
+import { seedLegacyGoalCancellation } from "./local-orchestrator-fixture.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -571,7 +572,7 @@ test("a Goal discarded during a fresh read is not pinned or enqueued", async () 
   db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
   const work = runner(store, {
     currentMain: async () => {
-      await store.discardGoal(dependent, null, async () => {});
+      seedLegacyGoalCancellation(store, dependent);
       return "b".repeat(40);
     },
     runPlanner: async () => assert.fail("unexpected Planner"),
@@ -1536,7 +1537,7 @@ for (const history of [
           result: {
             code: "instruction-layer-unreadable",
             attempts: 0,
-            next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+            next: "The pinned Goal base is unavailable. To continue, draft a new Goal from the current snapshot.",
           },
         });
         assert.equal(store.getGoal(goalId)?.baseCommit, null);
@@ -3694,7 +3695,7 @@ for (const integrated of [false, true]) {
       status: "failed",
       result: {
         code: "instruction-layer-unreadable",
-        next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+        next: "The pinned Goal base is unavailable. To continue, draft a new Goal from the current snapshot.",
       },
     });
   });

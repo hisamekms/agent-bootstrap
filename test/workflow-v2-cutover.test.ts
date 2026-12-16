@@ -11,7 +11,7 @@ import { startConcierge } from "../src/local-orchestrator/concierge.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   dispatchPolicy,
-  goalPublishAction,
+  goalAutoMergeAction,
   operatorAction,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
@@ -22,10 +22,7 @@ import {
 } from "../src/local-orchestrator/operator-read.ts";
 import { answerFromPanel } from "../src/local-orchestrator/proposal-answer.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
-import {
-  legacyOperatorMethods,
-  requireWorkflowV2,
-} from "../src/local-orchestrator/workflow-runtime.ts";
+import { requireWorkflowV2 } from "../src/local-orchestrator/workflow-runtime.ts";
 import { TaskPublisher } from "../src/publish/tasks.ts";
 import {
   conciergeFailure,
@@ -78,14 +75,14 @@ function addEvent(
 
 test("v2 operator actions return not-found for an unknown Goal", async () => {
   using state = orchestratorFixture("lo-cutover-missing-goal-");
-  const { store, root } = state;
+  const { store } = state;
   store.enableV2Runtime();
   const before = store.listEvents({ limit: 20 });
   const missing = { error: { code: "not-found" } };
   for (const id of [randomUUID(), "g999"]) {
     assert.equal(store.isLegacyGoal(id), false);
     assert.deepEqual(
-      await operatorAction(store, root, "goal.discard", { id, confirm: id }),
+      await operatorAction(store, "goal.discard", { id, confirm: id }),
       missing,
     );
     assert.deepEqual(
@@ -97,7 +94,7 @@ test("v2 operator actions return not-found for an unknown Goal", async () => {
       missing,
     );
     assert.deepEqual(
-      await goalPublishAction(store, undefined, "goal.setAutoMerge", {
+      await goalAutoMergeAction(store, {
         id,
         method: "off",
         confirm: "0".repeat(64),
@@ -137,6 +134,31 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
   assert.equal(pending.status, "pending");
   const queued = store.enqueueGoalDecomposition(legacy.id)!;
   seedLegacyConciergeGrant(store);
+  const head = "a".repeat(40);
+  const record = {
+    destination: {
+      repository: "fixture/docs",
+      branch: "ab/g1-fixture",
+      base: "main",
+    },
+    phase: "complete",
+    head,
+    pushedHead: head,
+    pr: { number: 7, head, state: "closed", autoMerge: "off" },
+  };
+  const data = JSON.stringify({ record });
+  using db = new Database(state.filename);
+  addEvent(db, legacy.id, "publish.pr-closed", data);
+  db.query(
+    `INSERT INTO goal_publish_audit
+     SELECT id, subject_id, kind, at, data FROM events
+     WHERE subject_id = ? AND kind = 'publish.pr-closed'`,
+  ).run(legacy.id);
+  const savedPublishAudit = () =>
+    store.workflowRead((db) =>
+      db.query("SELECT * FROM goal_publish_audit ORDER BY rowid").all(),
+    );
+  const auditBefore = savedPublishAudit();
 
   store.enableV2Runtime();
   store.assertWorkflowV2Startup();
@@ -145,6 +167,14 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
   const before = store.listEvents({ limit: 100 });
   assert.equal(operatorGoal(store, legacy.ref)?.turn.reason.kind, "v1-history");
   assert.equal(operatorGoal(store, legacy.ref)?.status, "active");
+  assert.equal(operatorGoal(store, legacy.ref)?.publish.prNumber, 7);
+  assert.deepEqual(store.goalPublishRecord(legacy.id), record);
+  assert.partialDeepStrictEqual(
+    OrchestratorStore.inspectWorkflowV1(state.filename)?.history
+      .goalPullRequests,
+    [{ state: "closed", number: 7 }],
+  );
+
   assert.equal(operatorStatus(store).counts.pending, 0);
   assert.ok(
     !projectInbox({ store, target: root }).some(
@@ -183,28 +213,33 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
     assert.fail("legacy decomposition discovery");
   store.hasApprovedHostCheck = () => assert.fail("legacy host-check discovery");
   await runner.drain();
-  const rejected = { error: { code: "workflow-v1-removed" } };
+  const rejected = {
+    error: { code: "workflow-v1-removed", message: workflowV1RemovedNext },
+  };
   assert.deepEqual(
-    await operatorAction(store, root, "goal.discard", { id: legacy.ref }),
+    operatorAction(store, "goal.discard", {
+      id: legacy.ref,
+      confirm: legacy.ref,
+      expectedHead: null,
+      withoutPr: true,
+    }),
+    rejected,
+  );
+  assert.deepEqual(
+    goalAutoMergeAction(store, { id: legacy.ref, method: "off" }),
     rejected,
   );
   for (const method of [
-    "goal.setAutoMerge",
-    "goal.closePr",
+    "goal.export",
+    "goal.updateBase",
     "goal.publish",
-  ] as const)
-    assert.deepEqual(
-      await goalPublishAction(store, undefined, method, {
-        id: legacy.ref,
-        method: "off",
-        confirm: "0".repeat(64),
-      }),
-      rejected,
-    );
-  assert.deepEqual(await dispatchPolicy(store, "concierge.stopActions", {}), {
-    error: { code: "workflow-v1-removed", message: workflowV1RemovedNext },
-  });
-  assert.ok(legacyOperatorMethods.has("goal.closePrAndDiscard"));
+    "goal.merge",
+    "goal.closePr",
+    "goal.closePrAndDiscard",
+    "goal.completeAfterMerge",
+    "concierge.stopActions",
+  ])
+    assert.deepEqual(await dispatchPolicy(store, method, {}), rejected);
   for (const decision of ["approve", "reject"] as const) {
     const reply = await answerFromPanel(store, root, {
       id: pending.id,
@@ -215,6 +250,7 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
     assert.equal(reply.error.code, "workflow-v1-removed");
   }
   assert.deepEqual(store.listEvents({ limit: 100 }), before);
+  assert.deepEqual(savedPublishAudit(), auditBefore);
 });
 
 test("v2 cutover blocks Task Publisher before an unresolved legacy operation can mutate anything", () => {

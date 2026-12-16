@@ -816,7 +816,6 @@ test("the current Planner ask is read from its held note version and screened fo
     if (sources.includes(text)) throw new CredentialScanIncomplete();
   };
   const screenedGoal = await readOperatorGoal(store, root, id, {
-    target: root,
     scan,
   });
   assert.deepEqual(screenedGoal?.plannerAsk, { withheld: true });
@@ -1223,7 +1222,6 @@ test("structured and legacy asks surface together and screening withholds the wh
     if (sources.includes(sensitive)) throw new CredentialScanIncomplete();
   };
   const screenedGoal = await readOperatorGoal(store, root, structuredId, {
-    target: root,
     scan,
   });
   assert.deepEqual(screenedGoal?.plannerAsk, { withheld: true });
@@ -4119,7 +4117,7 @@ test("discarding a v2 Goal lapses pending Planner proposals and clears its inbox
     { expectedClosedPrNumber: 1 },
   ])
     assert.deepEqual(
-      await operatorAction(store, f.root, "goal.discard", {
+      await operatorAction(store, "goal.discard", {
         id,
         confirm: ref,
         ...legacy,
@@ -4127,11 +4125,11 @@ test("discarding a v2 Goal lapses pending Planner proposals and clears its inbox
       { error: { code: "invalid-params" } },
     );
   assert.deepEqual(
-    await operatorAction(store, f.root, "goal.discard", { id, confirm: id }),
+    await operatorAction(store, "goal.discard", { id, confirm: id }),
     { error: { code: "confirmation-mismatch" } },
   );
   assert.deepEqual(
-    await operatorAction(store, f.root, "goal.discard", { id, confirm: ref }),
+    await operatorAction(store, "goal.discard", { id, confirm: ref }),
     { result: { id, ref, status: "cancelled" } },
   );
   assert.equal(store.getProposal(proposal.id)?.status, "lapsed");
@@ -4455,14 +4453,18 @@ test("Goal discard cancels queued executions and waits for a running Task result
   assert.equal(store.getGoal(id)?.status, "cancelled");
 });
 
-test("a plain v2 discard request is invalid for a v1 Goal", async () => {
+test("discard of a v1 Goal returns the retired workflow error", async () => {
   using f = orchestratorFixture("v1-discard-");
   const id = register(f.store);
   const { ref } = f.store.getGoal(id)!;
   assert.deepEqual(
-    await operatorAction(f.store, f.root, "goal.discard", { id, confirm: ref }),
+    await operatorAction(f.store, "goal.discard", { id, confirm: ref }),
     {
-      error: { code: "invalid-params" },
+      error: {
+        code: "workflow-v1-removed",
+        message:
+          "Use Workplace for Workflow v2 actions. Use show or events for v1 history.",
+      },
     },
   );
   assert.equal(f.store.getGoal(id)?.status, "active");

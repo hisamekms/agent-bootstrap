@@ -408,7 +408,7 @@ Provision the configured Keychain entry and authorize model API access before ru
 
 ## Workflow v1 history
 
-Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records by short ref. Old commands such as `retry-task` and `policy task` exit with status 1 and report `workflow-v1-removed` with guidance. In Workplace, use a current v2 Task’s available actions to resume, request a revision, or withdraw. To continue work from a v1 Goal, draft a new v2 Goal with the original short ref and the work already integrated.
+Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records by short ref. Retired Task commands and commands that published, merged, closed, exported, completed, or changed the base of a v1 Goal exit with status 1 and report `workflow-v1-removed`. Use `doctor --workflow-v1` to inspect past Goal PRs and unresolved operations. In Workplace, use a current v2 Task’s available actions to resume, request a revision, or withdraw. To continue work from a v1 Goal, draft a new v2 Goal with the original short ref and the work already integrated.
 
 ## Command reference
 
@@ -439,14 +439,8 @@ Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records b
 - `agent-bootstrap task-merge <taskId> <squash|merge>` → Task merge review evidence followed by the authorization result after confirmation.
 - `agent-bootstrap task-resume <taskId>` → Held Task preview followed by a separate resume result object after confirmation.
 - `agent-bootstrap reconcile` → { reconciled } with sessions, executions, and tasks.
-- `agent-bootstrap update-goal-base <goalId>` → Refused with workflow-v1-removed.
-- `agent-bootstrap discard-goal <goalId>` → Goal ref and Task count before confirmation, followed by the discard authorization.
+- `agent-bootstrap discard-goal <goalId>` → Active v2 Goal ref and Task count before confirmation, followed by the discard authorization.
 - `agent-bootstrap verification show | verification clear | verification set --profile <name> [--timeout-ms <1..3600000>] -- <argv...>` → { profile, argv, timeoutMs? } or null for show. { target, current, verification } for set or clear.
-- `agent-bootstrap export-goal-branch <goalId> [--target <checkout>]` → Refused with workflow-v1-removed.
-- `agent-bootstrap publish-goal <goalId>` → Refused with workflow-v1-removed.
-- `agent-bootstrap merge-goal <goalId> [--method <squash|merge|rebase>] [--no-checks]` → Refused with workflow-v1-removed.
-- `agent-bootstrap close-goal-pr <goalId>` → Refused with workflow-v1-removed.
-- `agent-bootstrap complete-goal <goalId>` → Refused with workflow-v1-removed.
 - `agent-bootstrap set-auto-merge <goalId> <off|squash|merge>` → { autoMerge, autoMergeSource }
 - `agent-bootstrap analyze [--audit <file>] [--out <dir>] [--sql <file>]` → { report } with human-readable tables, export path, and manual DuckDB command.
 - `agent-bootstrap denials [--since <iso>] [--limit <1-1000>]` → { report } with human-readable summary and export details.

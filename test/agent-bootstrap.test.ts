@@ -156,12 +156,18 @@ async function invoke(
   return { code, stdout: result.stdout(), stderr: result.stderr() };
 }
 
-test("retired Task CLI commands report a stable refusal before target setup", async () => {
+test("retired Workflow v1 CLI commands report a stable refusal before target setup", async () => {
   using temp = mkdtempDisposableSync(
-    join(realpathSync(tmpdir()), "retired-task-command-"),
+    join(realpathSync(tmpdir()), "retired-workflow-command-"),
   );
   const { host, calls } = fakeHost(temp.path);
   for (const args of [
+    ["update-goal-base", "G1"],
+    ["export-goal-branch", "G1", "--target", "/fixture/checkout"],
+    ["publish-goal", "G1"],
+    ["merge-goal", "G1", "--method", "squash"],
+    ["close-goal-pr", "G1"],
+    ["complete-goal", "G1"],
     ["retry-task", "G1-1"],
     ["--db", join(temp.path, "untouched.db"), "retry-task"],
     ["policy", "task", "G1-1", "agent"],
@@ -630,14 +636,8 @@ describe("agent-bootstrap", () => {
       "task-merge",
       "task-resume",
       "reconcile",
-      "update-goal-base",
       "discard-goal",
       "verification",
-      "export-goal-branch",
-      "publish-goal",
-      "merge-goal",
-      "close-goal-pr",
-      "complete-goal",
       "set-auto-merge",
       "analyze",
       "denials",

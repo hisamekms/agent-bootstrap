@@ -259,10 +259,14 @@ section.
 Calls to `task.retry`, `task.withdrawPreview`, `task.withdraw`,
 `task.supersedePreview`, `task.supersede`, `task.setIntegrationPolicy`,
 `goal.retryDecomposition`, `concierge.actions`, `concierge.stopActions`
-and the retired Goal publication methods return `workflow-v1-removed`
+and the retired Goal methods `goal.publish`, `goal.merge`, `goal.closePr`,
+`goal.closePrAndDiscard`, `goal.completeAfterMerge`, `goal.export`, and
+`goal.updateBase` return `workflow-v1-removed`
 with a short message pointing to v2 Workplace actions and the CLI history
 commands. The operator socket and bridge refuse these calls before parsing
-their former action parameters.
+their former action parameters. `goal.discard` and `goal.setAutoMerge`
+accept v2 Goals and return the same refusal for a v1 Goal. The Goal PR
+records remain available in history and through `doctor --workflow-v1`.
 
 `environment.status` reports the target's environment and the current
 Workplace build result. `environment.buildPreview` lists the destinations,

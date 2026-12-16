@@ -1602,7 +1602,7 @@ export function goalDiscardable(
   binding: GoalDiscardBinding,
 ) {
   try {
-    store.assertGoalDiscardable(goalId, binding, "operator-ui");
+    store.assertGoalDiscardable(goalId, binding);
     return true;
   } catch (error) {
     if (error instanceof OrchestratorStoreError) return false;
