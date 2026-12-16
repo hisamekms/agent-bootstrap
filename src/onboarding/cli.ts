@@ -150,7 +150,9 @@ async function diagnoseWorkflowV1(
         );
       for (const issue of [...issues, ...sideEffects]) {
         const pr =
-          issue.prNumber === undefined ? undefined : `PR #${issue.prNumber}`;
+          issue.prNumber === undefined
+            ? undefined
+            : `PR ${issue.repository ?? ""}#${issue.prNumber}`;
         const refs = [
           issue.goal,
           issue.task,

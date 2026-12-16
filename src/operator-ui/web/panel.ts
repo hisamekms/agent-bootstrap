@@ -16247,11 +16247,27 @@ export function createHostPanel(
           reviewCorrectionsSeen.hidden = !through;
           reviewCorrectionsSeen.disabled = !through || acknowledgingCorrections;
           element("review-corrections").hidden = !acceptedUnknownVerdictCount;
-          const taskRefs = snapshot?.acceptedUnknownVerdictTaskRefs;
+          const taskRefs = snapshot?.acceptedUnknownVerdictTaskRefs ?? [];
+          const omittedTasks =
+            (snapshot?.acceptedUnknownVerdictTaskCount ?? taskRefs.length) -
+            taskRefs.length;
+          const unlinkedEvents =
+            snapshot?.acceptedUnknownVerdictUnlinkedEventCount ?? 0;
+          const omitted = element("accepted-unknown-verdict-omitted");
+          omitted.hidden = omittedTasks === 0;
+          omitted.textContent = `ほか ${omittedTasks} 件は一覧にない`;
+          const unlinked = element("accepted-unknown-verdict-unlinked");
+          unlinked.hidden = unlinkedEvents === 0;
+          unlinked.textContent = `Task 参照を表示できない記録が ${unlinkedEvents} 件あります。`;
+          const seenNote = element("review-corrections-seen-note");
+          seenNote.hidden =
+            !through || (omittedTasks === 0 && unlinkedEvents === 0);
+          seenNote.textContent =
+            "「確認した」を押すと、一覧にない分も確認済みになります。";
           const correctionTasks = element("accepted-unknown-verdict-tasks");
-          correctionTasks.hidden = !taskRefs?.length;
+          correctionTasks.hidden = taskRefs.length === 0;
           correctionTasks.replaceChildren(
-            ...(taskRefs ?? []).map((ref) => {
+            ...taskRefs.map((ref) => {
               const item = document.createElement("li");
               item.append(
                 recordRefLink(ref, { tab: "goals", taskId: ref }, {}, navigate),

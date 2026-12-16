@@ -2001,6 +2001,8 @@ export async function dispatchPolicy(
           previous,
           candidates,
           acceptedUnknownVerdictCount,
+          acceptedUnknownVerdictTaskCount,
+          acceptedUnknownVerdictUnlinkedEventCount,
           acceptedUnknownVerdictTaskRefs,
           acceptedUnknownVerdictThrough,
         } = store.humanDecisionSnapshot();
@@ -2014,6 +2016,8 @@ export async function dispatchPolicy(
             candidates: visibleCandidates,
             ...(acceptedUnknownVerdictCount !== undefined && {
               acceptedUnknownVerdictCount,
+              acceptedUnknownVerdictTaskCount,
+              acceptedUnknownVerdictUnlinkedEventCount,
               acceptedUnknownVerdictTaskRefs,
               acceptedUnknownVerdictThrough,
             }),
@@ -2841,6 +2845,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                 // receipts contain host-generated metadata or already-screened paths.
                 else if (
                   message.method !== "inbox.markSeen" &&
+                  message.method !== "decision.markReviewCorrectionsSeen" &&
                   message.method !== "proposal.answer" &&
                   message.method !== "proposal.answerMany" &&
                   message.method !== "decision.askBack" &&

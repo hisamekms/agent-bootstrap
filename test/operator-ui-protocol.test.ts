@@ -39,13 +39,26 @@ test("Workplace accepts bounded review correction metadata", () => {
   const history = {
     previous: [],
     candidates: [],
-    acceptedUnknownVerdictCount: 51,
+    acceptedUnknownVerdictCount: 53,
+    acceptedUnknownVerdictTaskCount: 51,
+    acceptedUnknownVerdictUnlinkedEventCount: 2,
     acceptedUnknownVerdictTaskRefs: taskRefs,
     acceptedUnknownVerdictThrough: "b3dd9d88-cbae-489f-8d6e-0869c7fbf078",
   };
   const valid = (data: unknown) =>
     validTaskChanges("decision.humanHistory", data);
   assert.equal(valid(history), true);
+  for (const counts of [
+    { acceptedUnknownVerdictTaskCount: 49 },
+    { acceptedUnknownVerdictTaskCount: 52 },
+    { acceptedUnknownVerdictUnlinkedEventCount: 3 },
+    { acceptedUnknownVerdictUnlinkedEventCount: -1 },
+    { acceptedUnknownVerdictUnlinkedEventCount: 1.5 },
+    { acceptedUnknownVerdictUnlinkedEventCount: "2" },
+    { acceptedUnknownVerdictUnlinkedEventCount: undefined },
+  ]) {
+    assert.equal(valid({ ...history, ...counts }), false);
+  }
   assert.equal(
     valid({
       ...history,
@@ -54,7 +67,10 @@ test("Workplace accepts bounded review correction metadata", () => {
     false,
   );
   assert.equal(
-    valid({ ...history, acceptedUnknownVerdictTaskRefs: ["private fixture"] }),
+    valid({
+      ...history,
+      acceptedUnknownVerdictTaskRefs: ["private fixture", ...taskRefs.slice(1)],
+    }),
     false,
   );
   assert.equal(

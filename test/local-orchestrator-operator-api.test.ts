@@ -2008,6 +2008,8 @@ test("review correction acknowledgements preserve later events at the same times
     previous: [],
     candidates: [],
     acceptedUnknownVerdictCount: 2,
+    acceptedUnknownVerdictTaskCount: 0,
+    acceptedUnknownVerdictUnlinkedEventCount: 2,
     acceptedUnknownVerdictTaskRefs: [],
     acceptedUnknownVerdictThrough: second,
   });
@@ -2094,7 +2096,13 @@ test("review correction history bounds verified Task refs and counts every unsee
       taskIds[0]!,
     );
     let last = "";
-    for (const id of [...taskIds.slice(1), taskIds[51]!, taskIds[0]!])
+    for (const id of [
+      ...taskIds.slice(1),
+      taskIds[51]!,
+      taskIds[0]!,
+      taskIds[0]!,
+      "missing-task",
+    ])
       last = audit.append("task.review-answer", "task", id, {
         attempt: 2,
         result: "accepted-unknown-verdict",
@@ -2107,7 +2115,9 @@ test("review correction history bounds verified Task refs and counts every unsee
     result: {
       previous: [],
       candidates: [],
-      acceptedUnknownVerdictCount: 53,
+      acceptedUnknownVerdictCount: 55,
+      acceptedUnknownVerdictTaskCount: 51,
+      acceptedUnknownVerdictUnlinkedEventCount: 3,
       acceptedUnknownVerdictTaskRefs: Array.from(
         { length: 50 },
         (_, i) => `G${52 - i}-1`,
@@ -2115,13 +2125,23 @@ test("review correction history bounds verified Task refs and counts every unsee
       acceptedUnknownVerdictThrough: through,
     },
   });
+  assert.equal(store.markReviewCorrectionsSeen(through), true);
+  assert.deepEqual(store.humanDecisionSnapshot(), {
+    previous: [],
+    candidates: [],
+  });
 });
 
 test("human operator socket acknowledges review corrections and validates the watermark", async (t) => {
   const { state, options, path } = socketFixture();
   using fixture = state;
   const { store } = fixture;
-  const api = await listenOperatorApi(options).catch((error: unknown) => {
+  const api = await listenOperatorApi({
+    ...options,
+    scan: async (...sources) => {
+      if (sources.includes("{}")) throw new Error("fixture scanner failure");
+    },
+  }).catch((error: unknown) => {
     if (
       typeof error === "object" &&
       error &&
