@@ -153,7 +153,7 @@ export const helpTopics = {
     ],
     output:
       "Review the proposal and its digest and policy, then type the confirmation phrase.",
-    next: "Check the Goal and Task stages in Workplace.",
+    next: "Check the Goal and Task stages in Workplace. Follow the Task PR links to review or merge eligible changes.",
     human: `${humanGate} ${humanRepo}`,
   },
   audit: {
@@ -364,11 +364,6 @@ export const operatorOutputs = {
     json: "Held Task preview followed by a separate resume result object after confirmation.",
     next: "Use show <taskId> to inspect the current Task stage.",
   },
-  "retry-task": {
-    usage: "retry-task <taskId>",
-    json: "Refused with workflow-v1-removed.",
-    next: "Use doctor --workflow-v1 and show to inspect the recorded history.",
-  },
   reconcile: {
     usage: "reconcile",
     json: "{ reconciled } with sessions, executions, and tasks.",
@@ -541,6 +536,10 @@ export function renderAgentGuide(): string {
     ...Object.keys(helpTopics).map((topic) =>
       renderHelpTopic(topic as HelpTopic),
     ),
+    "## Workflow v1 history",
+    "",
+    "Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records by short ref. Old commands such as `retry-task` and `policy task` exit with status 1 and report `workflow-v1-removed` with guidance. In Workplace, use a current v2 Task’s available actions to resume, request a revision, or withdraw. To continue work from a v1 Goal, draft a new v2 Goal with the original short ref and the work already integrated.",
+    "",
     "## Command reference",
     "",
     ...Object.values({ ...onboardingOutputs, ...operatorOutputs }).map(

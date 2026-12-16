@@ -1,3 +1,4 @@
+import { seedLegacyRetry } from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -201,68 +202,6 @@ test("mixed aliases for a dependency are rejected without quarantining the write
   assert.equal(queued?.queuedAt, store.getTask(receipt.taskId)?.createdAt);
 });
 
-test("automatic decomposition gives the operator a turn when retry is available", async () => {
-  using state = orchestratorFixture("refs-decomposition-");
-  const { store, root } = state;
-  const id = goal(store);
-  const source = { store, target: root };
-  const assertAction = (owner: "ai" | "human", kind: string) => {
-    for (const goal of [operatorGoalList(store)[0], operatorGoal(store, id)]) {
-      assert.ok(goal?.decomposition);
-      assert.deepEqual(goal.turn, { owner, reason: { kind } });
-      assert.deepEqual(goal.nextAction, { kind });
-    }
-    assert.equal(operatorActivity(source).yourTurn, owner === "human" ? 1 : 0);
-  };
-  const retry = async () => {
-    const revision = store.activityRevision();
-    assert.deepEqual(
-      await operatorAction(store, root, "goal.retryDecomposition", { id }),
-      { result: { id } },
-    );
-    assert.ok(store.activityRevision() > revision);
-    assertAction("ai", "decomposing");
-  };
-
-  assertAction("ai", "decomposing");
-  using db = new Database(state.filename);
-  db.exec(`
-    CREATE TRIGGER reject_decomposition_enqueue BEFORE INSERT ON events
-    WHEN NEW.kind = 'execution.queued'
-    BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;
-  `);
-  const revision = store.activityRevision();
-  assert.equal(store.enqueueGoalDecomposition(id), null);
-  assert.ok(store.activityRevision() > revision);
-  assertAction("human", "retry-decomposition");
-  db.exec("DROP TRIGGER reject_decomposition_enqueue");
-  const pending = store.proposeTask(
-    { ...taskContent, goalId: id, paths: ["outside"] },
-    operator,
-  );
-  assert.equal(pending.status, "pending");
-  assertAction("human", "retry-decomposition");
-  store.decide(pending.id, {
-    digest: pending.digest,
-    decision: "reject",
-    answerer: { kind: "human" },
-  });
-  await retry();
-
-  for (const outcome of ["failed", "timed-out", "interrupted"] as const) {
-    const executionId = store.enqueueGoalDecomposition(id);
-    assert.ok(executionId);
-    assertAction("ai", "decomposing");
-    store.startExecution(executionId);
-    assertAction("ai", "decomposing");
-    if (outcome === "interrupted")
-      store.reconcile(store.reconciliationPreview());
-    else store.finishExecution(executionId, outcome);
-    assertAction("human", "retry-decomposition");
-    await retry();
-  }
-});
-
 test("successful automatic decomposition with all proposed Tasks rejected becomes the operator's turn", () => {
   using state = orchestratorFixture("refs-decomposition-empty-");
   const { store, root } = state;
@@ -419,10 +358,7 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     task: {
       id: taskId,
       title: taskContent.title,
-      retry: 0,
       status: "failed",
-      canSupersede: true,
-      canWithdraw: true,
       failedAt: store.taskFailedAt(taskId),
     },
   });
@@ -671,17 +607,13 @@ test("slow execution reads reuse the baseline and leave Goal turns and audit unc
   });
 });
 
-test("operator retry and discard enforce current state and store the operator audit", async () => {
+test("operator discard enforces current state and store the operator audit", async () => {
   using state = orchestratorFixture("refs-actions-");
   const { store, root } = state;
   const goalId = goal(store);
   const taskId = task(store, goalId);
-  const call = (method: "task.retry" | "goal.discard", params: object) =>
+  const call = (method: "goal.discard", params: object) =>
     operatorAction(store, root, method, params);
-  assert.deepEqual(
-    await call("task.retry", { id: taskId, expectedRetries: 0 }),
-    { error: { code: "invalid-transition" } },
-  );
   assert.deepEqual(
     await call("goal.discard", {
       id: goalId,
@@ -712,24 +644,7 @@ test("operator retry and discard enforce current state and store the operator au
     expectedRetries: 0,
     goalDiscardable: true,
   });
-  assert.deepEqual(
-    await call("task.retry", { id: "g1-1", expectedRetries: 0 }),
-    { result: { id: taskId, ref: "G1-1", status: "registered", retries: 1 } },
-  );
-  assert.deepEqual(
-    await call("task.retry", { id: "g1-1", expectedRetries: 0 }),
-    { error: { code: "task-retry-changed" } },
-  );
-  assert.partialDeepStrictEqual(
-    store.listEvents({ subjectId: "g1-1", limit: 1 })[0],
-    {
-      kind: "task.retried",
-      data: {
-        origin: { kind: "operator", channel: "operator-ui" },
-        budgetReset: true,
-      },
-    },
-  );
+  seedLegacyRetry(store, taskId, 0, "operator-ui");
   assert.deepEqual(
     await call("goal.discard", {
       id: "g1",
@@ -1087,12 +1002,8 @@ test("draft sends capped bracketed paste through the owned terminal after durabl
   assert.deepEqual(call("draft"), { error: { code: "terminal-exited" } });
 });
 
-test("audit write refusal prevents retry, discard, and terminal input", async () => {
-  for (const method of [
-    "task.retry",
-    "goal.discard",
-    "concierge.draft",
-  ] as const) {
+test("audit write refusal prevents discard and terminal input", async () => {
+  for (const method of ["goal.discard", "concierge.draft"] as const) {
     using state = orchestratorFixture("refs-audit-");
     const { store, filename, root } = state;
     const goalId = goal(store);
@@ -1101,7 +1012,6 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
     store.failTask(taskId, "tests");
     const db = new Database(filename);
     db.exec(`CREATE TRIGGER reject_operator_audit BEFORE INSERT ON events
-      ${method === "task.retry" ? "WHEN NEW.kind = 'task.retried'" : ""}
       BEGIN SELECT RAISE(ABORT, 'test audit refusal'); END;`);
     db.close();
     if (method === "concierge.draft") {
@@ -1124,10 +1034,12 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
       );
       assert.equal(writes, 0);
     } else {
-      const params =
-        method === "task.retry"
-          ? { id: taskId, expectedRetries: 0, note: "Use the existing tests." }
-          : { id: goalId, confirm: "G1", expectedHead: null, withoutPr: true };
+      const params = {
+        id: goalId,
+        confirm: "G1",
+        expectedHead: null,
+        withoutPr: true,
+      };
       assert.deepEqual(await operatorAction(store, root, method, params), {
         error: { code: "write-failed" },
       });

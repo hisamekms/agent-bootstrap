@@ -65,7 +65,7 @@ test("Workplace times out only the bounded request and removes it from pending",
   reply(4, { workplace: null, config: null, effective: "en" });
   await assert.rejects(language, { message: "invalid-response" });
 
-  const actions = channel.request("concierge.actions", {});
+  const actions = channel.request("activity.workflow", {});
   reply(5, {
     state: { enabled: true, groups: [], source: "local", at: null },
     actions: [],

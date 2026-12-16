@@ -212,7 +212,7 @@ agent-bootstrap --target /path/to/project set-auto-merge "$goal_id" off
 Review the proposal and its digest and policy, then type the confirmation phrase.
 
 **Next action**  
-Check the Goal and Task stages in Workplace.
+Check the Goal and Task stages in Workplace. Follow the Task PR links to review or merge eligible changes.
 
 **Human involvement**  
 The operator answers human-policy gates unless they explicitly delegate a terminal answer. The operator updates local main. In opted-in projects the trusted host publishes Task PRs.
@@ -406,6 +406,10 @@ Set $variable to the granted variable name. Use --target for a project-local gra
 **Human involvement**  
 Provision the configured Keychain entry and authorize model API access before running the test.
 
+## Workflow v1 history
+
+Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records by short ref. Old commands such as `retry-task` and `policy task` exit with status 1 and report `workflow-v1-removed` with guidance. In Workplace, use a current v2 Task’s available actions to resume, request a revision, or withdraw. To continue work from a v1 Goal, draft a new v2 Goal with the original short ref and the work already integrated.
+
 ## Command reference
 
 - `agent-bootstrap help [topic] [--json] | help --agent` → { topics, commands, exitCodes }
@@ -434,7 +438,6 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path> | task-review <taskId> approve --merge <squash|merge>` → Task review preview followed by a separate result object after confirmation.
 - `agent-bootstrap task-merge <taskId> <squash|merge>` → Task merge review evidence followed by the authorization result after confirmation.
 - `agent-bootstrap task-resume <taskId>` → Held Task preview followed by a separate resume result object after confirmation.
-- `agent-bootstrap retry-task <taskId>` → Refused with workflow-v1-removed.
 - `agent-bootstrap reconcile` → { reconciled } with sessions, executions, and tasks.
 - `agent-bootstrap update-goal-base <goalId>` → Refused with workflow-v1-removed.
 - `agent-bootstrap discard-goal <goalId>` → Goal ref and Task count before confirmation, followed by the discard authorization.

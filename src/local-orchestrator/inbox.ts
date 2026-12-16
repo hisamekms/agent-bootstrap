@@ -13,12 +13,7 @@ import {
   secretTestCommand,
   shellWord,
 } from "./secret-test-record.ts";
-import {
-  failureGuide,
-  holdReason,
-  researcherUnavailable,
-  workplaceStep,
-} from "./operator-attention.ts";
+import { holdReason, researcherUnavailable } from "./operator-attention.ts";
 import type { OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
@@ -74,7 +69,6 @@ export interface InboxRow {
   rejectedCount: number | null;
   rejectedPathsJson: string | null;
   missingEnvironmentRole: "Executor" | "Verification" | null;
-  canRetry: 0 | 1;
   prNumber: number | null;
   prUrl: string | null;
   approvalCarriedFrom: string | null;
@@ -348,7 +342,7 @@ export function projectInbox(
     } = row;
     const ref = taskRef ?? goalRef;
     const task = taskRef ?? taskId?.slice(0, 8);
-    const v2Failure = kind === "task-failed" && row.workflow === "v2";
+
     const taskReview = kind === "task-v2-review";
     const taskMerge =
       kind === "task-v2-merge" ||
@@ -396,18 +390,12 @@ export function projectInbox(
           break;
         }
         const code = escapeTerminalControls(row.code ?? "unknown");
-        const { fix } = failureGuide(row.code);
-        const canRetry =
-          !v2Failure &&
-          !row.resolved &&
-          row.canRetry &&
-          (fix === "retry" || fix === "retry-with-notes" || fix === "wait");
         const count =
           code === "path-violation"
             ? `, ${row.rejectedCount ?? 0} rejected paths recorded`
             : "";
         title = `Task ${task} failed (${code}${count})`;
-        next = `${canRetry ? "retry-task" : "show"} ${taskId}`;
+        next = `show ${taskId}`;
         break;
       }
       case "task-v2-held":
@@ -521,9 +509,7 @@ export function projectInbox(
       ...(row.prNumber && { prNumber: row.prNumber }),
       ...(row.prUrl && { prUrl: row.prUrl }),
       ...(kind === "task-failed" && {
-        workplace: v2Failure
-          ? "Workplace の Task 詳細で失敗と保留理由を確認してください。"
-          : `Workplace: ${goalRef ?? task} の行 — ${workplaceStep(row.code)}`,
+        workplace: "Workplace の Task 詳細で失敗と保留理由を確認してください。",
       }),
       next:
         kind === "goal-dependency-cancelled" || taskReview || taskMerge

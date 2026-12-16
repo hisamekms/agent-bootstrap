@@ -127,8 +127,6 @@ export interface FailureGuide {
   readonly outcome: string;
   /** Primary button label, at most 7 characters. */
   readonly action: string;
-  /** Concierge replacement request for change-task codes. */
-  readonly ask?: string;
   /** Host steps for host-setup codes when the failure carries none. */
   readonly steps?: string;
   /** A host command the operator can copy. */
@@ -140,7 +138,7 @@ export interface FailureGuide {
 export const failureFixActions: Readonly<Record<FailureFix, string>> = {
   retry: "やり直す",
   "retry-with-notes": "指示して直す",
-  "change-task": "置き換えを頼む",
+  "change-task": "詳細を見る",
   "host-setup": "手順を見る",
   wait: "待つ",
   investigate: "詳細を見る",
@@ -150,16 +148,12 @@ const outcomeByFix: Readonly<Record<FailureFix, string>> = {
   retry: "AI が同じ内容でもう一度作業します。予算は戻ります。",
   "retry-with-notes":
     "指示を添えて、AI がもう一度作業します。指示は確認の段で書けます。",
-  "change-task":
-    "Concierge に置き換えの案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
+  "change-task": "Task の詳細で範囲と失敗の内容を確認します。",
   "host-setup":
     "ホストで行う手順を表示します（コピーできます）。済んだら「やり直す」が主ボタンになります。",
-  wait: "待つ時間が過ぎると「やり直す」が押せるようになります。",
+  wait: "しばらく待ってから Task の詳細で状況を確認してください。",
   investigate: "Task の詳細を開きます。",
 };
-
-const replaceRule =
-  "Concierge への頼み方：get_task_failure で失敗の内容を読み、draft_supersede で置き換えの案を作ってください。確定は人が Workplace で行います。";
 
 type GuideInput = Omit<FailureGuide, "outcome" | "action"> &
   Partial<Pick<FailureGuide, "outcome" | "action">>;
@@ -179,7 +173,7 @@ const environmentBuild =
   "agent-bootstrap environment build --target <dir> --allow-network";
 
 export const researcherUnavailable =
-  "Researcher は未対応（取り下げるか置き換えてください）";
+  "保存された Task は未対応の Researcher を指定しています。";
 
 export const environmentUpdateDisabledReason =
   "依存を更新するには、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから Task を再試行してください。";
@@ -191,7 +185,7 @@ export function environmentUpdateOutOfScopeNext(
   if (!paths?.length) return undefined;
   const shown = paths.slice(0, 8).map(({ path }) => path);
   const more = paths.length - shown.length;
-  return `依存の更新が次のファイルを変えます：${shown.join("、")}${more > 0 ? ` ほか ${more} 件` : ""}。これらをパスに足した Task に置き換えてください。`;
+  return `依存の更新が次のファイルを変えます：${shown.join("、")}${more > 0 ? ` ほか ${more} 件` : ""}。対象ファイルと Task の範囲を確認してください。`;
 }
 
 export const workerPathRulesTooLargeReason =
@@ -220,7 +214,6 @@ const guides = new Map<string, FailureGuide>([
       why: "Task の説明と完了条件が長すぎて、AI を起動できません。やり直しても同じです。",
       outcome:
         "Concierge に中身を短くした案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
-      ask: "は中身が長すぎて起動できませんでした（Task の中身が上限を超えたか、以前の記録では Worker か Reviewer に渡す引数が 8,192 字を超えました）。題名、説明、完了条件、パスを合わせて短くし、中身を短くした置き換えの案を作ってください。収まらない部分は別の Task に回す前提で範囲を絞ってください。",
     }),
   ],
   [
@@ -232,7 +225,6 @@ const guides = new Map<string, FailureGuide>([
       why: "Worker が Task の範囲にないファイルを求めて停止しました。範囲を足さないと進めません。",
       outcome:
         "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
-      ask: "は Worker が範囲外のファイルを求めて停止しました。Worker が求めたファイル（scopeRequest）は未確認の主張です。必要なものだけ範囲を足して、説明、完了条件、追加するファイルを置き換えの案にしてください。追加はファイル単位で 8 件までです。",
     }),
   ],
   [
@@ -244,7 +236,6 @@ const guides = new Map<string, FailureGuide>([
       why: "依存の更新が、Task の範囲に入れられないファイルを変えようとして停止しました。範囲を足さないと進めません。",
       outcome:
         "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
-      ask: "は依存の更新が Task の範囲に入れられないファイルを変えようとして停止しました。get_task_failure の missingPaths にあるファイルをパスに足した置き換えの案を作ってください。[withheld] と表示されたパスは足さず、そう伝えてください。",
     }),
   ],
   [
@@ -256,7 +247,6 @@ const guides = new Map<string, FailureGuide>([
       why: "Worker は何も変えずに停止しました。同じ中身でやり直すと、また止まる見込みです。",
       outcome:
         "Concierge に Worker のメモを読んで Task を直した案を頼む下書きを入れます。",
-      ask: "は Worker が何も変えずに停止しました。Worker のメモを読み、Task の説明か完了条件を直した置き換えの案を作ってください。すでに済んでいる作業なら、案を作らずにそう伝えてください。",
     }),
   ],
   [
@@ -266,7 +256,6 @@ const guides = new Map<string, FailureGuide>([
       fix: "change-task",
       summary: "パスの書き方の誤り",
       why: "ディレクトリのパスの末尾に / がありません。Task のパスを直す必要があります。",
-      ask: "はディレクトリのパスの末尾に / がありません。パスを直した置き換えの案を作ってください。",
     }),
   ],
   [
@@ -276,7 +265,6 @@ const guides = new Map<string, FailureGuide>([
       fix: "change-task",
       summary: "Task の制約に合わない",
       why: "説明、完了条件、依存関係、Goal の制約のどれかに合いません。Task を直す必要があります。",
-      ask: "は Task の制約に合いませんでした。説明、完了条件、Goal の制約に合うように直した置き換えの案を作ってください。",
     }),
   ],
   [
@@ -286,7 +274,6 @@ const guides = new Map<string, FailureGuide>([
       fix: "change-task",
       summary: "変えるファイルが多すぎる",
       why: "Task が変えるファイルの数が上限を超えました。範囲を小さくする必要があります。",
-      ask: "は変えるファイルが多すぎて停止しました。Task を分けるか、変えるファイルを減らした置き換えの案を作ってください。",
     }),
   ],
   [
@@ -318,7 +305,6 @@ const guides = new Map<string, FailureGuide>([
       fix: "change-task",
       summary: "Researcher は未対応",
       why: "Researcher はまだ Task を実行できません。やり直しはできません。",
-      ask: "は Researcher の Task なので実行できません。Executor の Task として置き換えの案を作ってください。",
     }),
   ],
   // Retry with an instruction or the findings.
@@ -340,8 +326,7 @@ const guides = new Map<string, FailureGuide>([
       fix: "retry-with-notes",
       summary: "修正回数の上限",
       why: "Reviewer が修正を求め続けて上限に達しました。指摘を渡すか、Task を分けます。",
-      outcome:
-        "指摘を添えて、AI がもう一度作業します。大きすぎるなら置き換えを頼んでください。",
+      outcome: "Reviewer の指摘と Task の範囲を確認してください。",
       action: "指摘で直す",
     }),
   ],
@@ -396,7 +381,7 @@ const guides = new Map<string, FailureGuide>([
       label: "パス違反",
       fix: "retry-with-notes",
       summary: "範囲の外に書き込んだ",
-      why: "Task の範囲の外に書き込んで拒否されました。範囲内で直すよう指示します。外が必要なら置き換えます。",
+      why: "Task の範囲の外に書き込んで拒否されました。拒否されたパスと Task の範囲を確認してください。",
     }),
   ],
   [
@@ -833,7 +818,7 @@ const guides = new Map<string, FailureGuide>([
       summary: "依存のロックを確かめられない",
       why: "依存のロックファイルを確かめられませんでした。原因はいくつかあります。ロックファイルが壊れている、package.json とロックファイルが食い違っている、ロックファイルが Task の範囲の外にある、などです。環境を作り直す前に、Task の詳細とベースのファイルで原因を確かめてください。",
       outcome:
-        "原因がロックファイルの古さなら、ロックファイルをコミットしてから agent-bootstrap environment build --target <dir> --allow-network を実行します。範囲の問題なら、範囲を直した置き換えを頼みます。",
+        "原因がロックファイルの古さなら、ロックファイルをコミットしてから agent-bootstrap environment build --target <dir> --allow-network を実行します。範囲に問題がある場合は、Task の許可パスと出力を確認します。",
     }),
   ],
   [
@@ -1041,47 +1026,6 @@ export function knownFailureCode(code: string | null | undefined) {
   return failureGuides.has(code ?? "");
 }
 
-/** The Concierge request for a change-task failure. */
-export function replacementRequest(ref: string, code: string | null) {
-  const { ask } = failureGuide(code);
-  return `${ref} ${ask ?? "の置き換えの案を作ってください。"}${replaceRule}`;
-}
-
-// The Workplace screen and button for each fix. Concierge reads this.
-const workplaceSteps: Readonly<Record<FailureFix, string>> = {
-  retry: "Goal 一覧の行の「やり直す」を押す（確認の段で確定）",
-  "retry-with-notes":
-    "Goal 一覧の行の主ボタン（「指摘で直す」か「指示して直す」）を押し、指示を書いて確定する",
-  "change-task":
-    "Goal 一覧の行の「置き換えを頼む」を押すと、Concierge に下書きが入る。案ができたら行の「案を確認」を押し、比べてから「置き換える」で確定する（人だけが確定できる）",
-  "host-setup":
-    "Goal 一覧の行の「手順を見る」で手順とコマンドを見て、ホストで実行する。済んだら同じ行の「やり直す」を押す",
-  wait: "待つ（Goal 一覧の行の主ボタンは時刻まで押せない）。時刻を過ぎたら「やり直す」を押す",
-  investigate:
-    "Goal 一覧の行の「詳細を見る」で Task 詳細を開き、原因を確かめる。直せないなら Task 詳細の「この Task を取り下げる」",
-};
-
-export function workplaceStep(code: string | null | undefined) {
-  if (code === "planner-input-too-large" || code === "goal-text-too-large")
-    return failureGuide(code).outcome;
-  return workplaceSteps[failureGuide(code).fix];
-}
-
-/** One line per fix, with the codes it covers, for the Concierge prompt. */
-export function workplaceActionGuide() {
-  const codes = new Map<FailureFix, string[]>();
-  for (const [code, { fix }] of failureGuides)
-    if (code !== "planner-input-too-large" && code !== "goal-text-too-large")
-      codes.set(fix, [...(codes.get(fix) ?? []), code]);
-  return [
-    ...[...codes].map(
-      ([fix, list]) => `${list.join(", ")}: ${workplaceSteps[fix]}.`,
-    ),
-    `planner-input-too-large: ${workplaceStep("planner-input-too-large")}`,
-    `goal-text-too-large: ${workplaceStep("goal-text-too-large")}`,
-  ].join(" ");
-}
-
 const failureLabels = new Map<string, string>(
   [...failureGuides].map(([code, { label }]) => [code, label]),
 );
@@ -1133,4 +1077,4 @@ export const workerNoChangesReason =
   "Worker は変更を加えずに停止しました。メモを読んで Task や Goal を見直してください。そのまま再試行すると、また停止する可能性があります。";
 
 export const workerNeedsScopeReason =
-  "Worker が範囲外のファイルを求めています。内容を確かめ、必要なら範囲を足して置き換えてください。";
+  "Worker が範囲外のファイルを求めています。Task の詳細でパスと理由を確認してください。";

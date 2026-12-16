@@ -10,7 +10,6 @@ import {
 import {
   failureGuide,
   failureGuides,
-  replacementRequest,
 } from "../src/local-orchestrator/operator-attention.ts";
 import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
 
@@ -148,7 +147,6 @@ test("failure guides provide actionable Workplace labels and instructions", () =
     for (const field of ["label", "summary", "why", "outcome"] as const)
       assert.ok(guide[field].trim(), `${code}: ${field}`);
     assert.ok(Array.from(guide.action).length <= 7, code);
-    if (guide.fix === "change-task") assert.ok(guide.ask?.trim(), code);
     if (guide.fix === "host-setup") assert.ok(guide.steps?.trim(), code);
     if (guide.fix === "change-task" || guide.fix === "host-setup")
       assert.notEqual(guide.action, "やり直す", code);
@@ -157,13 +155,7 @@ test("failure guides provide actionable Workplace labels and instructions", () =
     assert.ok((failureGuide(code).waitMinutes ?? 0) > 0, code);
 });
 
-test("unknown failures are investigated and Task replacement requests explain the change", () => {
+test("unknown failures direct the operator to Task details", () => {
   assert.equal(failureGuide("unknown-fixture-code").fix, "investigate");
-  assert.match(replacementRequest("G20-1", "prompt-too-large"), /短く/);
-  assert.match(replacementRequest("G1-1", "needs-scope"), /範囲を足/);
-  assert.match(
-    replacementRequest("G1-1", "env-update-out-of-scope"),
-    /missingPaths/,
-  );
   assert.equal(failureGuide("env-update-out-of-scope").fix, "change-task");
 });

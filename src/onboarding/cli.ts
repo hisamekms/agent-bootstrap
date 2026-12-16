@@ -34,6 +34,11 @@ import {
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  isRetiredTaskCommand,
+  workflowV1Removed,
+  workflowV1RemovedNext,
+} from "../local-orchestrator/workflow-runtime.ts";
 import { runCli, type CliIo } from "../local-orchestrator/cli.ts";
 import { checkWorkplaceText } from "../local-orchestrator/credential-scan.ts";
 import { OrchestratorStore } from "../local-orchestrator/store.ts";
@@ -863,6 +868,10 @@ export async function runBootstrap(
       )
     )
       index += args[index] === "--all-targets" ? 1 : 2;
+    if (isRetiredTaskCommand(args[index], args[index + 1]))
+      return fail(1, workflowV1Removed, workflowV1RemovedNext, {
+        code: workflowV1Removed,
+      });
     const operator = args[index] as keyof typeof operatorOutputs;
     if (
       !Object.hasOwn(operatorOutputs, operator) ||

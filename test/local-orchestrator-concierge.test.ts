@@ -1,3 +1,4 @@
+import { seedLegacyConciergeGrant } from "./local-orchestrator-fixture.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { createRequire } from "node:module";
 import {
@@ -59,10 +60,7 @@ import {
   startConcierge,
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
-import {
-  conciergeRecoveryGuide,
-  conciergeV2Guide,
-} from "../src/local-orchestrator/concierge-command.ts";
+import { conciergeV2Guide } from "../src/local-orchestrator/concierge-command.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
 import {
@@ -516,7 +514,7 @@ test("secret-file launches keep containment and ignore a recorded recovery grant
     const state = userStateDirectory(target.env);
     const variable = "FIXTURE_TOKEN";
     let resumed = false;
-    store.recordConciergeActionsSetting(["recovery"]);
+    seedLegacyConciergeGrant(store);
     const config = conciergeSecretConfig;
     recordConciergeSecretTestPass(config, state, variable, conciergeProfile);
     for (const resources of [{ memoryMiB: 3072 }, { cpus: 3 }])
@@ -703,11 +701,9 @@ test("secret-file launches keep containment and ignore a recorded recovery grant
         target,
         model,
         continue: resumed,
-        conciergeActions: ["recovery"],
       });
       assert.equal(result.exitCode, 0);
     }
-    assert.equal(store.conciergeActionsEnabled("recovery"), false);
     assert.equal(
       store
         .listEvents({ limit: 100 })
@@ -1247,7 +1243,6 @@ for (const failure of [undefined, ...failures]) {
                     conciergeCommand(
                       {
                         model,
-                        workflow: "v2",
                         outputLanguage: failure ? undefined : "ja",
                       },
                       auth,
@@ -1697,14 +1692,6 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
                 await entered.promise;
                 secondId = await requester.requestPlanner(input);
                 assert.equal(store.getExecution(secondId)?.status, "queued");
-                await assert.rejects(
-                  requester.requestPlanner({
-                    ...input,
-                    mode: "task-decomposition",
-                    goalId: "G1",
-                  }),
-                  /workflow-v1-removed/,
-                );
                 hostId = store.createExecution({
                   actor: "Planner",
                   mode: "goal-design",
@@ -2659,8 +2646,8 @@ for (const failure of [
 test("Concierge guest command admits only validated options and uses a fixed relay and guest state", () => {
   const alpine = conciergeCommand({ model }, auth);
   const [shell, flags, script] = alpine.argv;
-  for (const workflow of ["v1", "v2"] as const) {
-    const prompt = conciergeCommand({ model, workflow }, auth).argv[2]!;
+  {
+    const prompt = script!;
     assert.match(
       prompt,
       /For Goal drafts: Write each title as a short noun phrase describing what will change/,
@@ -2729,8 +2716,13 @@ test("Concierge guest command admits only validated options and uses a fixed rel
   );
   const systemPrompt = script!.match(/^\s*system_prompt='([^'\n]*)'$/m)?.[1];
   assert.ok(systemPrompt);
-  for (const text of ["置き換えを頼む", "手順を見る", "prompt-too-large"])
-    assert.ok(systemPrompt.includes(text), text);
+  for (const text of [
+    "draft_task",
+    "draft_supersede",
+    "confirm_supersede",
+    "task-failure signal",
+  ])
+    assert.ok(!systemPrompt.includes(text), text);
   assert.match(script!, /exec env -i .*HOME=\/state\/home/);
   assert.match(script!, /MCP_TOOL_TIMEOUT=1260000 \\/);
   assert.match(
@@ -3385,7 +3377,6 @@ test(
         { actor: "Concierge", sessionKind: "scheduler" },
       );
       assert.deepEqual(store.reconciliationPreview().sessions, []);
-      assert.equal(store.conciergeActionsEnabled("recovery"), false);
     });
   },
 );
@@ -3692,7 +3683,7 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
       );
       let interactiveSessionId: string | undefined;
       // A grant recorded by an earlier v1 session does not carry into v2.
-      other.recordConciergeActionsSetting(["recovery"]);
+      seedLegacyConciergeGrant(other);
       const notes: string[] = [];
       let script = "";
       const interactive = await startConcierge(
@@ -3741,7 +3732,7 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
       assert.equal(interactive.outcome, "ok");
       assert.deepEqual(other.reconciliationPreview().sessions, [schedulerId]);
       assert.ok(script.includes(conciergeV2Guide));
-      assert.ok(!script.includes(conciergeRecoveryGuide));
+      assert.ok(!script.includes("task-failure signal"));
       assert.ok(!script.includes("Host events reach you through Monitor"));
       assert.ok(notes.includes(conciergeActionsIgnoredInV2));
       assert.ok(!notes.some((note) => note.startsWith("Concierge actions")));

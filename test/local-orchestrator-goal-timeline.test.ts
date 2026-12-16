@@ -1,3 +1,7 @@
+import {
+  seedLegacyRetry,
+  seedLegacyConciergeGrant,
+} from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -585,22 +589,13 @@ test("Goal detail screens the executed Concierge authorization and withholds rea
   const { store, root } = fixture;
   const { goalId } = registerGoal(store);
   const sessionId = store.startSession("Concierge", "test-runtime").id;
-  store.recordConciergeActionsSetting(["recovery"]);
+  seedLegacyConciergeGrant(store);
 
   const retry = (reason: string) => {
     const { taskId } = registerTask(store, goalId);
     assert.ok(store.claimTask(taskId));
     store.failTask(taskId, "no-changes");
-    const channel = store.authorizeConciergeAction({
-      sessionId,
-      callId: randomUUID(),
-      action: "task.retry",
-      taskId,
-      binding: { expectedRetries: 0 },
-      reason,
-      basis: "own-judgement",
-    });
-    store.retryTask(taskId, 0, channel);
+    seedLegacyRetry(store, taskId, 0, { sessionId, reason });
   };
   retry("Rejected by field scan.");
   retry("Field passes, response refuses.\u202e");

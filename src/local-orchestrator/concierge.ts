@@ -106,10 +106,6 @@ import {
 } from "./claude-config.ts";
 import { SECRET_EXECUTOR_SHELL } from "./claude-policy.ts";
 import { HostApiServer, type HostApiOptions } from "./host-api.ts";
-import type {
-  ConciergeActionGroup,
-  ConciergeActionsLaunch,
-} from "./concierge-actions.ts";
 import {
   attachConciergeConsole,
   type ConciergeTerminalHub,
@@ -156,11 +152,7 @@ import {
   parseConciergeMode,
   type PermissionMode,
 } from "./concierge-command.ts";
-export {
-  conciergeCommand,
-  conciergeRecoveryGuide,
-  parseConciergeMode,
-} from "./concierge-command.ts";
+export { conciergeCommand, parseConciergeMode } from "./concierge-command.ts";
 
 /** macOS limits Unix socket paths to 104 bytes; /private/tmp keeps the Host API
  * socket short there. Other hosts use the OS temporary directory. */
@@ -315,16 +307,6 @@ export interface ConciergeOptions {
   readonly schedulerOnly?: true;
   readonly workplaceRepair?: InvestigatorOptions["workplaceRepair"];
   readonly lifetimeMs?: number;
-  /**
-   * Concierge action groups from the target's private local.json, read at
-   * each session start. Defaults to the loaded configuration.
-   */
-  readonly conciergeActions?: readonly ConciergeActionGroup[];
-  /**
-   * How this session started and local.json at launch. Only an operator-
-   * started launch after a rewrite of local.json lifts a Workplace stop.
-   */
-  readonly conciergeActionsLaunch?: ConciergeActionsLaunch | undefined;
   readonly onSession?: (sessionId: string) => void;
   readonly onLiveBase?: (current: (() => Promise<string>) | undefined) => void;
   readonly workplaceSignal?: AbortSignal;
@@ -1723,7 +1705,7 @@ export async function startConcierge(
       };
       let sandboxStartedAt: number | undefined;
       let researchCallerDeadline: number | undefined;
-      if ((options.conciergeActions ?? config.concierge?.actions ?? []).length)
+      if ((config.concierge?.actions ?? []).length)
         deps.note?.(conciergeActionsIgnoredInV2);
       const secretResearch =
         conciergeVariable !== undefined &&
@@ -1765,7 +1747,6 @@ export async function startConcierge(
               conciergeProfile,
             ),
         },
-        ...(tasks ? { onTaskRegistered: scheduleDrain } : {}),
         ...(!interactiveOnly && {
           requester: {
             async requestPlanner(input) {
@@ -1812,9 +1793,6 @@ export async function startConcierge(
           ...options,
           mode,
           outputLanguage: outputLanguage?.language,
-          workflow: "v2",
-          recoveryActions: false,
-          monitor: false,
           secretResearch,
         },
         conciergeAuth,

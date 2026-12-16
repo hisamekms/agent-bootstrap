@@ -1,3 +1,4 @@
+import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { createOnDemandConcierge } from "../src/local-orchestrator/concierge-on-demand.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
@@ -12,7 +13,6 @@ import {
   type ConciergeSessionResult,
   type RecycleReason,
   type SignalAbortReason,
-  type TaskFailureSignalBlockReason,
 } from "../src/local-orchestrator/concierge-recycle.ts";
 import { SandboxRuntimeError } from "../src/sandbox-runtime.ts";
 import {
@@ -121,7 +121,9 @@ function fixture(
   }[] = [];
   const blockAttempts: {
     sessionId: string;
-    blockReason: TaskFailureSignalBlockReason;
+    blockReason: Parameters<
+      OrchestratorStore["recordConciergeSignalBlocked"]
+    >[1];
     screenReason: ScreenUntrustedReason | undefined;
   }[] = [];
   const abortAttempts: number[] = [];

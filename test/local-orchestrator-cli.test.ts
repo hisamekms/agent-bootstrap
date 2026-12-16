@@ -1,3 +1,4 @@
+import { seedLegacyRetirement } from "./local-orchestrator-fixture.ts";
 import assert from "node:assert/strict";
 import { chmodSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1597,8 +1598,7 @@ test("CLI shows retirement progress, rejects forged supersedes, and has no retir
     assert.equal(refused.code, 2);
   }
   assert.equal(store.getTask(taskId)?.status, "registered");
-  const { confirm, revision } = store.previewWithdrawTask(taskId);
-  store.withdrawTask(taskId, { confirm, revision }, "operator-ui");
+  seedLegacyRetirement(store, taskId);
   const shown = await cli(state, ["show", goalId!]);
   assert.partialDeepStrictEqual(JSON.parse(shown.stdout), {
     progress: { total: 1, done: 0, retired: 1 },

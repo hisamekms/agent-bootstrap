@@ -1,3 +1,5 @@
+import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
+import { seedLegacyConciergeGrant } from "./local-orchestrator-fixture.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -134,7 +136,7 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
   );
   assert.equal(pending.status, "pending");
   const queued = store.enqueueGoalDecomposition(legacy.id)!;
-  store.recordConciergeActionsSetting(["recovery"]);
+  seedLegacyConciergeGrant(store);
 
   store.enableV2Runtime();
   store.assertWorkflowV2Startup();
@@ -143,7 +145,6 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
   const before = store.listEvents({ limit: 100 });
   assert.equal(operatorGoal(store, legacy.ref)?.turn.reason.kind, "v1-history");
   assert.equal(operatorGoal(store, legacy.ref)?.status, "active");
-  assert.equal(store.conciergeActionsEnabled("recovery"), false);
   assert.equal(operatorStatus(store).counts.pending, 0);
   assert.ok(
     !projectInbox({ store, target: root }).some(
@@ -183,15 +184,10 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
   store.hasApprovedHostCheck = () => assert.fail("legacy host-check discovery");
   await runner.drain();
   const rejected = { error: { code: "workflow-v1-removed" } };
-  for (const method of [
-    "goal.discard",
-    "task.retry",
-    "goal.retryDecomposition",
-  ] as const)
-    assert.deepEqual(
-      await operatorAction(store, root, method, { id: legacy.ref }),
-      rejected,
-    );
+  assert.deepEqual(
+    await operatorAction(store, root, "goal.discard", { id: legacy.ref }),
+    rejected,
+  );
   for (const method of [
     "goal.setAutoMerge",
     "goal.closePr",
@@ -205,10 +201,9 @@ test("v2 cutover exposes stopped Goals as history and refuses old client mutatio
       }),
       rejected,
     );
-  assert.deepEqual(
-    await dispatchPolicy(store, "concierge.stopActions", {}),
-    rejected,
-  );
+  assert.deepEqual(await dispatchPolicy(store, "concierge.stopActions", {}), {
+    error: { code: "workflow-v1-removed", message: workflowV1RemovedNext },
+  });
   assert.ok(legacyOperatorMethods.has("goal.closePrAndDiscard"));
   for (const decision of ["approve", "reject"] as const) {
     const reply = await answerFromPanel(store, root, {

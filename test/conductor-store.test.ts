@@ -238,31 +238,6 @@ test("legacy readyTasks and claimTask exclude v2 Tasks", () => {
   assert.equal(store.claimTask(first.id), null);
 });
 
-test("legacy retry and withdraw refuse v2 Tasks", () => {
-  using state = orchestratorFixture("conductor-store-");
-  const { store } = state;
-  const { first } = registerV2Task(store);
-  assert.throws(() => store.retryTask(first.id, 0), { code: "workflow-v2" });
-  assert.throws(
-    () =>
-      store.withdrawTask(
-        first.id,
-        { confirm: "", revision: "" },
-        "operator-ui",
-      ),
-    { code: "workflow-v2" },
-  );
-});
-
-test("Concierge actions refuse v2 Tasks", () => {
-  using state = orchestratorFixture("conductor-store-");
-  const { store } = state;
-  const { first } = registerV2Task(store);
-  assert.throws(() => store.assertConciergeMayHandle(first.id), {
-    code: "workflow-v2",
-  });
-});
-
 test("v2 Task registration refuses Task dependencies", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
@@ -713,7 +688,6 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
       code: "stage-retry-limit",
       taskId: held.first.id,
       resolved: 0,
-      canRetry: 0,
     });
     assert.equal(store.nextGoalPlanningTurn()?.goal.id, withdrawn.id);
     assert.partialDeepStrictEqual(byGoal.get(oversized), {
@@ -869,10 +843,6 @@ test("GoalPublisher and legacy Goal APIs refuse v2 publication, export, base upd
   assert.throws(() => store.goalBaseForUpdate(id, true), refusal);
   assert.throws(
     () => store.assertGoalDiscardable(id, { withoutPr: true }, "operator-ui"),
-    refusal,
-  );
-  assert.throws(
-    () => store.setTaskIntegrationPolicy(first.id, "human", "cli"),
     refusal,
   );
   assert.throws(
