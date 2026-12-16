@@ -578,7 +578,7 @@ const tools = {
   ],
 } as const;
 type Tool = keyof typeof tools;
-const retiredTools: ReadonlySet<string> = new Set([
+const retiredToolNames = [
   "draft_task",
   "draft_supersede",
   "wait_execution",
@@ -586,7 +586,13 @@ const retiredTools: ReadonlySet<string> = new Set([
   "preview_withdraw_task",
   "withdraw_task",
   "confirm_supersede",
-]);
+] as const;
+type RetiredTool = (typeof retiredToolNames)[number];
+const retiredTools: ReadonlySet<string> = new Set(retiredToolNames);
+
+function isRetiredTool(name: string): name is RetiredTool {
+  return retiredTools.has(name);
+}
 
 const toolList = ({ store, secretFile, requester }: HostApiOptions) =>
   Object.entries(tools)
@@ -1570,7 +1576,7 @@ async function callTool(
   const start = performance.now();
   const callId = randomUUID();
   let tool: Tool | "unknown" | "invalid" = "invalid";
-  let retiredTool: string | undefined;
+  let retiredTool: RetiredTool | undefined;
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
   let argumentMessage: string | undefined;
@@ -1579,26 +1585,27 @@ async function callTool(
     code = await screenSecretRequest(options.secretFile, params, options.scan);
   try {
     const input = fields(params, ["name", "arguments", "_meta"]);
-    if (typeof input.name !== "string" || !validRequestMeta(input))
+    const name = input.name;
+    if (typeof name !== "string" || !validRequestMeta(input))
       throw new ContractError();
-    const isRetiredTool = retiredTools.has(input.name);
+    const retired = isRetiredTool(name);
     if (
       code === "ok" &&
-      (isRetiredTool ||
-        (input.name === "request_planner" &&
+      (retired ||
+        (name === "request_planner" &&
           isObject(input.arguments) &&
           (input.arguments.mode === "task-decomposition" ||
             input.arguments.mode === "replanning")))
     ) {
-      if (isRetiredTool) retiredTool = input.name;
+      if (retired) retiredTool = name;
       code = workflowV1Removed;
     } else if (
-      isTool(input.name) &&
-      (input.name !== "research" ||
+      isTool(name) &&
+      (name !== "research" ||
         !options.secretFile ||
         options.secretFile.research === true)
     ) {
-      tool = input.name;
+      tool = name;
       if (session === "active" && !notification && code === "ok") {
         if (tool === "research" && researchBlocked) {
           code = "research-limit";
