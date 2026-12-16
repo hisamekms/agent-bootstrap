@@ -1960,7 +1960,7 @@ test(
               withoutPr: true,
             })
           ).error,
-          { code: "goal-busy" },
+          { code: "workflow-v1-removed", message: workflowV1RemovedNext },
         );
         assert.deepEqual(
           (await client.request("concierge.draft", { text: "draft" })).error,
