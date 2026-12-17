@@ -25,6 +25,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1700,6 +1701,22 @@ test("an idle Task publisher does not open the publisher lock", async () => {
   using f = fixture();
   await f.publisher().tick();
   assert.equal(existsSync(join(f.root, "publish.lock.db")), false);
+});
+
+test("the publisher rejects a lock path replaced after its file check", () => {
+  using f = fixture();
+  const path = join(f.root, "publish.lock.db");
+  assert.throws(
+    () =>
+      lockPublisher(f.root, () => {
+        const replacement = join(f.root, "replacement.db");
+        writeFileSync(replacement, "", { mode: 0o600 });
+        renameSync(replacement, path);
+      }),
+    { code: "publish-audit-failed" },
+  );
+  const release = lockPublisher(f.root);
+  release();
 });
 
 for (const kind of ["directory", "symlink", "0644 file"] as const)
