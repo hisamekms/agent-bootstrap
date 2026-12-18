@@ -395,341 +395,378 @@ const tree = (repository: string, rev: string) =>
     rev,
   ]).split("\n");
 
-test("a multi-file candidate (add, modify, delete, mode change) is reviewed, verified and integrated", async (t) => {
-  const service = { ip: "192.0.2.20", port: 8080, loopbackPort: 8081 };
-  const f = await fixture(
-    t,
-    { protectedPaths: ["run.sh", "docs/"] },
-    undefined,
-    undefined,
-    [service],
-  );
-  f.edits.push(async (dir) => {
-    await writeFile(join(dir, "README.md"), "readme 2\n");
-    await mkdir(join(dir, "src/new/deep"), { recursive: true });
-    await writeFile(join(dir, "src/new/deep/n.ts"), "n\n");
-    await rm(join(dir, "src/a.ts"));
-    await chmod(join(dir, "run.sh"), 0o644);
-  });
-  const pin = await f.flow.prepare();
-  assert.equal(pin.review, "pass");
-  const diff = Buffer.from(await f.integration.diff(pin.base, pin.candidate));
-  assert.match(diff.toString(), /\+readme 2/);
-  assert.match(
-    diff.toString(),
-    /new file mode 100644[^]*src\/new\/deep\/n\.ts/,
-  );
-  assert.match(diff.toString(), /deleted file mode 100644[^]*src\/a\.ts/);
-  assert.match(diff.toString(), /old mode 100755\nnew mode 100644/);
-  assert.equal(
-    git(f.repository, [
-      `--git-dir=${f.repository}`,
-      "rev-parse",
-      `${pin.candidate}^`,
-    ]),
-    f.base,
-  );
-  assert.deepEqual(tree(f.repository, pin.candidate), [
-    "README.md",
-    "docs/d.md",
-    "link",
-    "run.sh",
-    "src/lib/x.ts",
-    "src/new/deep/n.ts",
-  ]);
-  const created = (await f.journal.read()).find(
-    (event) => event.kind === "candidate.created",
-  );
-  // run.sh is protected; docs/ is untouched.
-  assert.equal(created?.protectedCount, 1);
-  // The Reviewer got the candidate checkout and review files.
-  assert.ok(f.specs[0]?.repository);
-  assert.equal(f.specs[0]?.files, undefined);
-  assert.deepEqual(
-    f.specs[0]?.readOnlyFiles?.map((file) => file.path),
-    ["suite/t.test.ts"],
-  );
-  assert.deepEqual(
-    f.specs[1]?.readOnlyFiles?.map((file) => file.path),
-    ["candidate.summary.json", "candidate.diff", "candidate.message"],
-  );
-  await f.flow.decide(pin, "approve", { acknowledgeProtected: ["run.sh"] });
-  assert.equal(await f.flow.integrate(), "completed");
-  assert.equal(await f.integration.head(), pin.candidate);
-  // Verification got the whole candidate tree and the suite.
-  const verify = f.specs[2];
-  assert.ok(verify?.repository);
-  assert.ok(f.specs[0]?.egressGateway);
-  assert.equal(f.specs[1]?.egressGateway, undefined);
-  assert.equal(verify.egressGateway, undefined);
-  assert.deepEqual(
-    f.policies.map((policy) => policy.hostServices),
-    [[service]],
-  );
-  assert.deepEqual(
-    verify.readOnlyFiles?.map((file) => file.path),
-    ["suite/t.test.ts"],
-  );
-  assert.equal(await f.leftovers(), 0);
-});
-
-test("large tree reviews use pinned refs and bounded files and clean up the checkout", async (t) => {
-  const f = await fixture(t, {});
-  f.edits.push(async (dir) => {
-    await writeFile(
-      join(dir, "README.md"),
-      "large file contents\n".repeat(16_000),
+test(
+  "a multi-file candidate (add, modify, delete, mode change) is reviewed, verified and integrated",
+  { timeout: 30_000 },
+  async (t) => {
+    const service = { ip: "192.0.2.20", port: 8080, loopbackPort: 8081 };
+    const f = await fixture(
+      t,
+      { protectedPaths: ["run.sh", "docs/"] },
+      undefined,
+      undefined,
+      [service],
     );
-    await writeFile(join(dir, "docs/d.md"), "small change\n");
-  });
-  const pin = await f.flow.prepare();
-  assert.equal(pin.review, "pass");
-  assert.deepEqual(f.reviewCheckouts, [
-    { base: pin.base, head: pin.candidate, work: pin.candidate },
-  ]);
-  const files = f.specs[1]!.readOnlyFiles!;
-  const summary = JSON.parse(Buffer.from(files[0]!.bytes).toString());
-  assert.deepEqual(summary, {
-    base: pin.base,
-    candidate: pin.candidate,
-    checkout: "/workspace",
-    baseCheckout: "/workspace-base",
-    fullDiff: false,
-    changes: [
-      { path: "README.md", status: "modified", diffDelivered: false },
-      {
-        path: "docs/d.md",
-        status: "modified",
-        diffDelivered: true,
-        diff: "candidate-diff/0002.diff",
-      },
-    ],
-  });
-  assert.ok(files.some(({ path }) => path === "candidate-diff/0002.diff"));
-  assert.equal(await f.leftovers(), 0);
-  await f.flow.decide(pin, "approve");
-  assert.equal(await f.flow.integrate(), "completed");
-  assert.deepEqual(
-    f.specs[2]?.readOnlyFiles?.map(({ path }) => path),
-    ["suite/t.test.ts"],
-  );
-  assert.equal(await f.leftovers(), 0);
-});
+    f.edits.push(async (dir) => {
+      await writeFile(join(dir, "README.md"), "readme 2\n");
+      await mkdir(join(dir, "src/new/deep"), { recursive: true });
+      await writeFile(join(dir, "src/new/deep/n.ts"), "n\n");
+      await rm(join(dir, "src/a.ts"));
+      await chmod(join(dir, "run.sh"), 0o644);
+    });
+    const pin = await f.flow.prepare();
+    assert.equal(pin.review, "pass");
+    const diff = Buffer.from(await f.integration.diff(pin.base, pin.candidate));
+    assert.match(diff.toString(), /\+readme 2/);
+    assert.match(
+      diff.toString(),
+      /new file mode 100644[^]*src\/new\/deep\/n\.ts/,
+    );
+    assert.match(diff.toString(), /deleted file mode 100644[^]*src\/a\.ts/);
+    assert.match(diff.toString(), /old mode 100755\nnew mode 100644/);
+    assert.equal(
+      git(f.repository, [
+        `--git-dir=${f.repository}`,
+        "rev-parse",
+        `${pin.candidate}^`,
+      ]),
+      f.base,
+    );
+    assert.deepEqual(tree(f.repository, pin.candidate), [
+      "README.md",
+      "docs/d.md",
+      "link",
+      "run.sh",
+      "src/lib/x.ts",
+      "src/new/deep/n.ts",
+    ]);
+    const created = (await f.journal.read()).find(
+      (event) => event.kind === "candidate.created",
+    );
+    // run.sh is protected; docs/ is untouched.
+    assert.equal(created?.protectedCount, 1);
+    // The Reviewer got the candidate checkout and review files.
+    assert.ok(f.specs[0]?.repository);
+    assert.equal(f.specs[0]?.files, undefined);
+    assert.deepEqual(
+      f.specs[0]?.readOnlyFiles?.map((file) => file.path),
+      ["suite/t.test.ts"],
+    );
+    assert.deepEqual(
+      f.specs[1]?.readOnlyFiles?.map((file) => file.path),
+      ["candidate.summary.json", "candidate.diff", "candidate.message"],
+    );
+    await f.flow.decide(pin, "approve", { acknowledgeProtected: ["run.sh"] });
+    assert.equal(await f.flow.integrate(), "completed");
+    assert.equal(await f.integration.head(), pin.candidate);
+    // Verification got the whole candidate tree and the suite.
+    const verify = f.specs[2];
+    assert.ok(verify?.repository);
+    assert.ok(f.specs[0]?.egressGateway);
+    assert.equal(f.specs[1]?.egressGateway, undefined);
+    assert.equal(verify.egressGateway, undefined);
+    assert.deepEqual(
+      f.policies.map((policy) => policy.hostServices),
+      [[service]],
+    );
+    assert.deepEqual(
+      verify.readOnlyFiles?.map((file) => file.path),
+      ["suite/t.test.ts"],
+    );
+    assert.equal(await f.leftovers(), 0);
+  },
+);
 
-test("a padded candidate exposes both versions of a path whose diff is too large", async (t) => {
-  const longLine = "x".repeat(140 * 1024);
-  const oldText = `old ${longLine}\nlast line\n`;
-  const newText = `new ${longLine}\nlast line\n`;
-  const f = await fixture(
-    t,
-    {},
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    oldText,
-  );
-  f.edits.push(async (dir) => {
-    await writeFile(join(dir, "README.md"), newText);
-    await Promise.all(
-      Array.from({ length: 65 }, (_, i) =>
-        writeFile(join(dir, "docs", `padding-${i}.md`), "padding\n"),
+test(
+  "large tree reviews use pinned refs and bounded files and clean up the checkout",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {});
+    f.edits.push(async (dir) => {
+      await writeFile(
+        join(dir, "README.md"),
+        "large file contents\n".repeat(16_000),
+      );
+      await writeFile(join(dir, "docs/d.md"), "small change\n");
+    });
+    const pin = await f.flow.prepare();
+    assert.equal(pin.review, "pass");
+    assert.deepEqual(f.reviewCheckouts, [
+      { base: pin.base, head: pin.candidate, work: pin.candidate },
+    ]);
+    const files = f.specs[1]!.readOnlyFiles!;
+    const summary = JSON.parse(Buffer.from(files[0]!.bytes).toString());
+    assert.deepEqual(summary, {
+      base: pin.base,
+      candidate: pin.candidate,
+      checkout: "/workspace",
+      baseCheckout: "/workspace-base",
+      fullDiff: false,
+      changes: [
+        { path: "README.md", status: "modified", diffDelivered: false },
+        {
+          path: "docs/d.md",
+          status: "modified",
+          diffDelivered: true,
+          diff: "candidate-diff/0002.diff",
+        },
+      ],
+    });
+    assert.ok(files.some(({ path }) => path === "candidate-diff/0002.diff"));
+    assert.equal(await f.leftovers(), 0);
+    await f.flow.decide(pin, "approve");
+    assert.equal(await f.flow.integrate(), "completed");
+    assert.deepEqual(
+      f.specs[2]?.readOnlyFiles?.map(({ path }) => path),
+      ["suite/t.test.ts"],
+    );
+    assert.equal(await f.leftovers(), 0);
+  },
+);
+
+test(
+  "a padded candidate exposes both versions of a path whose diff is too large",
+  { timeout: 30_000 },
+  async (t) => {
+    const longLine = "x".repeat(140 * 1024);
+    const oldText = `old ${longLine}\nlast line\n`;
+    const newText = `new ${longLine}\nlast line\n`;
+    const f = await fixture(
+      t,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      oldText,
+    );
+    f.edits.push(async (dir) => {
+      await writeFile(join(dir, "README.md"), newText);
+      await Promise.all(
+        Array.from({ length: 65 }, (_, i) =>
+          writeFile(join(dir, "docs", `padding-${i}.md`), "padding\n"),
+        ),
+      );
+    });
+
+    const pin = await f.flow.prepare();
+    assert.equal(pin.review, "pass");
+    const reviewer = f.specs[1]!;
+    assert.equal(reviewer.reviewerRepository, true);
+    assert.ok(reviewer.repository?.tree);
+    assert.ok(reviewer.repository.baseTree);
+    const [trees] = f.reviewTrees;
+    assert.ok(trees);
+    assert.equal(
+      await readFile(join(trees.base, "README.md"), "utf8"),
+      oldText,
+    );
+    assert.equal(
+      await readFile(join(trees.candidate, "README.md"), "utf8"),
+      newText,
+    );
+    assert.ok(!(await readdir(trees.base)).includes(".git"));
+    const summary = JSON.parse(
+      Buffer.from(reviewer.readOnlyFiles![0]!.bytes).toString(),
+    );
+    assert.equal(summary.baseCheckout, "/workspace-base");
+    assert.equal(summary.fullDiff, false);
+    assert.equal(summary.omitted, undefined);
+    assert.equal(summary.changes.length, 66);
+    assert.deepEqual(summary.changes[0], {
+      path: "README.md",
+      status: "modified",
+      diffDelivered: false,
+    });
+    await assert.rejects(lstat(reviewer.repository.tree), { code: "ENOENT" });
+    await assert.rejects(lstat(reviewer.repository.baseTree), {
+      code: "ENOENT",
+    });
+  },
+);
+
+test(
+  "a padded candidate without a base archive is a concern even when the Reviewer passes",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {}, ['{"review":"pass"}']);
+    f.edits.push(async (dir) => {
+      await writeFile(
+        join(dir, "README.md"),
+        "x".repeat(MICROSANDBOX_LIMITS.fileBytes),
+      );
+      await Promise.all(
+        Array.from({ length: 65 }, (_, i) =>
+          writeFile(join(dir, "docs", `padding-${i}.md`), "padding\n"),
+        ),
+      );
+    });
+    const warn = t.mock.method(console, "warn", () => {});
+    const prepareWorkspace = f.integration.prepareWorkspace.bind(f.integration);
+    f.integration.prepareWorkspace = async (options) => {
+      const workspace = await prepareWorkspace(options);
+      if (options.previous) {
+        // Simulate a base archive write failure while leaving the candidate intact.
+        await mkdir(join(workspace.directory, "base-tree.tar"));
+      }
+      return workspace;
+    };
+
+    const pin = await f.flow.prepare();
+    assert.equal(pin.review, "concern");
+    const reviewer = f.specs[1]!;
+    assert.ok(reviewer.repository?.tree);
+    assert.equal(reviewer.repository.baseTree, undefined);
+    const summary = JSON.parse(
+      Buffer.from(reviewer.readOnlyFiles![0]!.bytes).toString(),
+    );
+    assert.equal(summary.checkout, "/workspace");
+    assert.equal(summary.baseCheckout, undefined);
+    assert.equal(typeof summary.baseCheckoutUnavailable?.reason, "string");
+    assert.equal(
+      summary.changes.find(({ path }: { path: string }) => path === "README.md")
+        ?.diffDelivered,
+      false,
+    );
+    assert.ok(
+      warn.mock.calls.some(
+        ({ arguments: [message] }) =>
+          message === "Reviewer base tree unavailable",
       ),
     );
-  });
+    const events = await f.journal.read();
+    const noted = events.find(({ kind }) => kind === "review.noted");
+    assert.equal(noted?.kind, "review.noted");
+    assert.equal(await f.leftovers(), 0);
+  },
+);
 
-  const pin = await f.flow.prepare();
-  assert.equal(pin.review, "pass");
-  const reviewer = f.specs[1]!;
-  assert.equal(reviewer.reviewerRepository, true);
-  assert.ok(reviewer.repository?.tree);
-  assert.ok(reviewer.repository.baseTree);
-  const [trees] = f.reviewTrees;
-  assert.ok(trees);
-  assert.equal(await readFile(join(trees.base, "README.md"), "utf8"), oldText);
-  assert.equal(
-    await readFile(join(trees.candidate, "README.md"), "utf8"),
-    newText,
-  );
-  assert.ok(!(await readdir(trees.base)).includes(".git"));
-  const summary = JSON.parse(
-    Buffer.from(reviewer.readOnlyFiles![0]!.bytes).toString(),
-  );
-  assert.equal(summary.baseCheckout, "/workspace-base");
-  assert.equal(summary.fullDiff, false);
-  assert.equal(summary.omitted, undefined);
-  assert.equal(summary.changes.length, 66);
-  assert.deepEqual(summary.changes[0], {
-    path: "README.md",
-    status: "modified",
-    diffDelivered: false,
-  });
-  await assert.rejects(lstat(reviewer.repository.tree), { code: "ENOENT" });
-  await assert.rejects(lstat(reviewer.repository.baseTree), { code: "ENOENT" });
-});
-
-test("a padded candidate without a base archive is a concern even when the Reviewer passes", async (t) => {
-  const f = await fixture(t, {}, ['{"review":"pass"}']);
-  f.edits.push(async (dir) => {
-    await writeFile(
-      join(dir, "README.md"),
-      "x".repeat(MICROSANDBOX_LIMITS.fileBytes),
+test(
+  "a task review records concern when the path budget omits changes",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {});
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    f.integration.candidateChanges = async () =>
+      Array.from({ length: 6000 }, (_, index) => ({
+        path: `docs/${index}/${"a".repeat(180)}.md`,
+        oldMode: "100644",
+        newMode: "100644",
+        target: undefined,
+      }));
+    const pin = await f.flow.prepare();
+    assert.equal(pin.review, "concern");
+    const summary = JSON.parse(
+      Buffer.from(f.specs[1]!.readOnlyFiles![0]!.bytes).toString(),
     );
-    await Promise.all(
-      Array.from({ length: 65 }, (_, i) =>
-        writeFile(join(dir, "docs", `padding-${i}.md`), "padding\n"),
-      ),
+    assert.ok(summary.omitted > 0);
+    const events = await f.journal.read();
+    const submitted = events.find(({ kind }) => kind === "review.submitted");
+    const noted = events.find(({ kind }) => kind === "review.noted");
+    assert.equal(submitted?.kind, "review.submitted");
+    assert.equal(noted?.kind, "review.noted");
+    assert.equal(submitted.review, "concern");
+    assert.equal(noted.run, submitted.run);
+    assert.match(
+      Buffer.from(await f.journal.readNote(noted.notes)).toString(),
+      /Review evidence omitted \d+ changed paths/,
     );
-  });
-  const warn = t.mock.method(console, "warn", () => {});
-  const prepareWorkspace = f.integration.prepareWorkspace.bind(f.integration);
-  f.integration.prepareWorkspace = async (options) => {
-    const workspace = await prepareWorkspace(options);
-    if (options.previous) {
-      // Simulate a base archive write failure while leaving the candidate intact.
-      await mkdir(join(workspace.directory, "base-tree.tar"));
-    }
-    return workspace;
-  };
+  },
+);
 
-  const pin = await f.flow.prepare();
-  assert.equal(pin.review, "concern");
-  const reviewer = f.specs[1]!;
-  assert.ok(reviewer.repository?.tree);
-  assert.equal(reviewer.repository.baseTree, undefined);
-  const summary = JSON.parse(
-    Buffer.from(reviewer.readOnlyFiles![0]!.bytes).toString(),
-  );
-  assert.equal(summary.checkout, "/workspace");
-  assert.equal(summary.baseCheckout, undefined);
-  assert.equal(typeof summary.baseCheckoutUnavailable?.reason, "string");
-  assert.equal(
-    summary.changes.find(({ path }: { path: string }) => path === "README.md")
-      ?.diffDelivered,
-    false,
-  );
-  assert.ok(
-    warn.mock.calls.some(
-      ({ arguments: [message] }) =>
-        message === "Reviewer base tree unavailable",
-    ),
-  );
-  const events = await f.journal.read();
-  const noted = events.find(({ kind }) => kind === "review.noted");
-  assert.equal(noted?.kind, "review.noted");
-  assert.equal(await f.leftovers(), 0);
-});
+test(
+  "Reviewer checkout cleanup failure preserves a task review pass",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {});
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    const cleanup = f.integration.cleanupWorkspace.bind(f.integration);
+    let calls = 0;
+    f.integration.cleanupWorkspace = async (directory) => {
+      await cleanup(directory);
+      if (++calls === 2) throw new Error("fixture cleanup failed");
+    };
+    const pin = await f.flow.prepare();
+    assert.equal(calls, 2);
+    assert.equal(pin.review, "pass");
+    assert.equal(await f.leftovers(), 0);
+  },
+);
 
-test("a task review records concern when the path budget omits changes", async (t) => {
-  const f = await fixture(t, {});
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  f.integration.candidateChanges = async () =>
-    Array.from({ length: 6000 }, (_, index) => ({
-      path: `docs/${index}/${"a".repeat(180)}.md`,
-      oldMode: "100644",
-      newMode: "100644",
-      target: undefined,
-    }));
-  const pin = await f.flow.prepare();
-  assert.equal(pin.review, "concern");
-  const summary = JSON.parse(
-    Buffer.from(f.specs[1]!.readOnlyFiles![0]!.bytes).toString(),
-  );
-  assert.ok(summary.omitted > 0);
-  const events = await f.journal.read();
-  const submitted = events.find(({ kind }) => kind === "review.submitted");
-  const noted = events.find(({ kind }) => kind === "review.noted");
-  assert.equal(submitted?.kind, "review.submitted");
-  assert.equal(noted?.kind, "review.noted");
-  assert.equal(submitted.review, "concern");
-  assert.equal(noted.run, submitted.run);
-  assert.match(
-    Buffer.from(await f.journal.readNote(noted.notes)).toString(),
-    /Review evidence omitted \d+ changed paths/,
-  );
-});
+test(
+  "verification without a result records its runtime code and a note",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {});
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    f.failVerification("invalid-input");
+    const pin = await f.flow.prepare();
+    await f.flow.decide(pin, "approve");
+    await f.flow.integrate();
+    const finished = (await f.journal.read()).find(
+      ({ kind }) => kind === "verification.finished",
+    );
+    assert.equal(finished?.kind, "verification.finished");
+    assert.equal(finished.review, "concern");
+    assert.equal(finished.failure, undefined);
+    assert.equal(finished.runtimeCode, "invalid-input");
+    assert.ok(finished.notes);
+    assert.match(
+      Buffer.from(await f.journal.readNote(finished.notes)).toString(),
+      /Verification produced no usable result \(runtime: invalid-input\)/,
+    );
+  },
+);
 
-test("Reviewer checkout cleanup failure preserves a task review pass", async (t) => {
-  const f = await fixture(t, {});
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  const cleanup = f.integration.cleanupWorkspace.bind(f.integration);
-  let calls = 0;
-  f.integration.cleanupWorkspace = async (directory) => {
-    await cleanup(directory);
-    if (++calls === 2) throw new Error("fixture cleanup failed");
-  };
-  const pin = await f.flow.prepare();
-  assert.equal(calls, 2);
-  assert.equal(pin.review, "pass");
-  assert.equal(await f.leftovers(), 0);
-});
-
-test("verification without a result records its runtime code and a note", async (t) => {
-  const f = await fixture(t, {});
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  f.failVerification("invalid-input");
-  const pin = await f.flow.prepare();
-  await f.flow.decide(pin, "approve");
-  await f.flow.integrate();
-  const finished = (await f.journal.read()).find(
-    ({ kind }) => kind === "verification.finished",
-  );
-  assert.equal(finished?.kind, "verification.finished");
-  assert.equal(finished.review, "concern");
-  assert.equal(finished.failure, undefined);
-  assert.equal(finished.runtimeCode, "invalid-input");
-  assert.ok(finished.notes);
-  assert.match(
-    Buffer.from(await f.journal.readNote(finished.notes)).toString(),
-    /Verification produced no usable result \(runtime: invalid-input\)/,
-  );
-});
-
-test("tree commits and reviews use the same bounded, sanitized Worker message", async (t) => {
-  const emoji = "😀";
-  const data = Buffer.from(
-    ` \n ` +
-      emoji.repeat(73) +
-      `\n\nAgent-Bootstrap-Worker-Run: forged\naGeNt-\u200bBoOtStRaP-Other: forged\n` +
-      " \tAgent-Bootstrap-Extra: forged\n  cO-AUTHORED-by: Forged <f@example.invalid>\n\tSIGNED-off-BY: Forged <f@example.invalid>\n" +
-      `Bo\u202edy\ttext\0\r\u001b\u0085\u2066\u2067\u2068\u2069\u200d\u2028\u2029 ${"界".repeat(1000)}\n`,
-  );
-  const f = await fixture(t, {}, undefined, data);
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  const run = randomUUID();
-  const pin = await f.flow.prepareCandidate(run);
-  const subjectAndBody = `${emoji.repeat(72)}\n\nBody\ttext `;
-  const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
-  const expected = subjectAndBody + "界".repeat(1000) + trailer;
-  const message = await f.flow.candidateMessage(pin);
-  assert.deepEqual(Buffer.from(message), Buffer.from(expected));
-  assert.equal(
-    git(f.repository, ["log", "-1", "--format=%B", pin.candidate]),
-    expected.trimEnd(),
-  );
-  await f.flow.reviewCandidate();
-  assert.equal(
-    f.specs[1]?.readOnlyFiles
-      ?.find((file) => file.path === "candidate.message")
-      ?.bytes.toString(),
-    expected,
-  );
-  const events = await f.journal.read();
-  const created = events.find((event) => event.kind === "candidate.created");
-  assert.equal(created?.messageTruncated, undefined);
-  assert.equal(
-    created?.messageDigest,
-    createHash("sha256").update(expected).digest("hex"),
-  );
-  assert.doesNotMatch(
-    JSON.stringify(events),
-    /Body|Agent-Bootstrap-Worker-Run/,
-  );
-  await assert.rejects(
-    f.flow.candidateMessage({ ...pin, digest: "0".repeat(64) }),
-    /durable pin/,
-  );
-});
+test(
+  "tree commits and reviews use the same bounded, sanitized Worker message",
+  { timeout: 30_000 },
+  async (t) => {
+    const emoji = "😀";
+    const data = Buffer.from(
+      ` \n ` +
+        emoji.repeat(73) +
+        `\n\nAgent-Bootstrap-Worker-Run: forged\naGeNt-\u200bBoOtStRaP-Other: forged\n` +
+        " \tAgent-Bootstrap-Extra: forged\n  cO-AUTHORED-by: Forged <f@example.invalid>\n\tSIGNED-off-BY: Forged <f@example.invalid>\n" +
+        `Bo\u202edy\ttext\0\r\u001b\u0085\u2066\u2067\u2068\u2069\u200d\u2028\u2029 ${"界".repeat(1000)}\n`,
+    );
+    const f = await fixture(t, {}, undefined, data);
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    const run = randomUUID();
+    const pin = await f.flow.prepareCandidate(run);
+    const subjectAndBody = `${emoji.repeat(72)}\n\nBody\ttext `;
+    const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
+    const expected = subjectAndBody + "界".repeat(1000) + trailer;
+    const message = await f.flow.candidateMessage(pin);
+    assert.deepEqual(Buffer.from(message), Buffer.from(expected));
+    assert.equal(
+      git(f.repository, ["log", "-1", "--format=%B", pin.candidate]),
+      expected.trimEnd(),
+    );
+    await f.flow.reviewCandidate();
+    assert.equal(
+      f.specs[1]?.readOnlyFiles
+        ?.find((file) => file.path === "candidate.message")
+        ?.bytes.toString(),
+      expected,
+    );
+    const events = await f.journal.read();
+    const created = events.find((event) => event.kind === "candidate.created");
+    assert.equal(created?.messageTruncated, undefined);
+    assert.equal(
+      created?.messageDigest,
+      createHash("sha256").update(expected).digest("hex"),
+    );
+    assert.doesNotMatch(
+      JSON.stringify(events),
+      /Body|Agent-Bootstrap-Worker-Run/,
+    );
+    await assert.rejects(
+      f.flow.candidateMessage({ ...pin, digest: "0".repeat(64) }),
+      /durable pin/,
+    );
+  },
+);
 
 const subjectRules = {
   convention: "conventional",
@@ -737,43 +774,47 @@ const subjectRules = {
   maxSubjectLength: 20,
 } as const satisfies CommitConvention;
 
-test("tree review and journal record a Japanese Worker message truncated at a line boundary", async (t) => {
-  const line = "説明".repeat(65);
-  const kept = ["更新", "", ...Array<string>(9).fill(line)].join("\n");
-  const text = `${kept}\n${line}`;
-  const proposal = Buffer.from(text);
-  assert.equal(proposal.byteLength, 3917);
-  const f = await fixture(t, {}, undefined, proposal);
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  const run = randomUUID();
-  const pin = await f.flow.prepareCandidate(run);
-  const from = proposal.byteLength;
-  const to = Buffer.byteLength(kept);
-  const expected = `${kept}\n\n[agent-bootstrap: commit message truncated from ${from} to ${to} bytes]\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
-  const message = await f.flow.candidateMessage(pin);
-  assert.ok(message.byteLength <= 4096);
-  assert.equal(
-    new TextDecoder("utf-8", { fatal: true }).decode(message),
-    expected,
-  );
-  await f.flow.reviewCandidate();
-  const reviewed = f.specs[1]?.readOnlyFiles?.find(
-    (file) => file.path === "candidate.message",
-  );
-  assert.ok(reviewed);
-  assert.equal(
-    new TextDecoder("utf-8", { fatal: true }).decode(reviewed.bytes),
-    expected,
-  );
-  const created = (await f.journal.read()).find(
-    (event) => event.kind === "candidate.created",
-  );
-  assert.deepEqual(created?.messageTruncated, { from, to });
-  assert.equal(
-    created?.messageDigest,
-    createHash("sha256").update(message).digest("hex"),
-  );
-});
+test(
+  "tree review and journal record a Japanese Worker message truncated at a line boundary",
+  { timeout: 30_000 },
+  async (t) => {
+    const line = "説明".repeat(65);
+    const kept = ["更新", "", ...Array<string>(9).fill(line)].join("\n");
+    const text = `${kept}\n${line}`;
+    const proposal = Buffer.from(text);
+    assert.equal(proposal.byteLength, 3917);
+    const f = await fixture(t, {}, undefined, proposal);
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    const run = randomUUID();
+    const pin = await f.flow.prepareCandidate(run);
+    const from = proposal.byteLength;
+    const to = Buffer.byteLength(kept);
+    const expected = `${kept}\n\n[agent-bootstrap: commit message truncated from ${from} to ${to} bytes]\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
+    const message = await f.flow.candidateMessage(pin);
+    assert.ok(message.byteLength <= 4096);
+    assert.equal(
+      new TextDecoder("utf-8", { fatal: true }).decode(message),
+      expected,
+    );
+    await f.flow.reviewCandidate();
+    const reviewed = f.specs[1]?.readOnlyFiles?.find(
+      (file) => file.path === "candidate.message",
+    );
+    assert.ok(reviewed);
+    assert.equal(
+      new TextDecoder("utf-8", { fatal: true }).decode(reviewed.bytes),
+      expected,
+    );
+    const created = (await f.journal.read()).find(
+      (event) => event.kind === "candidate.created",
+    );
+    assert.deepEqual(created?.messageTruncated, { from, to });
+    assert.equal(
+      created?.messageDigest,
+      createHash("sha256").update(message).digest("hex"),
+    );
+  },
+);
 
 test("a single overlong Japanese body line ends at a UTF-8 code point boundary", () => {
   const prefix = "更新!\n\n";
@@ -960,90 +1001,98 @@ test("a configured Worker with no changes is denied before its missing message i
   assert.ok(!events.some(({ kind }) => kind === "candidate.message-rejected"));
 });
 
-test("tree scope evidence only follows a successful zero-change denial", async (t) => {
-  const request = Buffer.from(
-    JSON.stringify({
-      outcome: "needs-scope",
-      paths: ["README.md"],
-      reason: "Update the docs",
-    }),
-  );
-  const f = await fixture(t, { scope: ["src/"] });
-  f.edits.push(async () => {});
-  f.signal(request);
-  const reasonDigest = createHash("sha256")
-    .update("Update the docs")
-    .digest("hex");
-  await assert.rejects(f.flow.prepareCandidate(), {
-    code: "needs-scope",
-    scopeRequest: { paths: ["README.md"], reasonDigest, reasonBytes: 15 },
-  });
-  const [denied, signal] = (await f.journal.read()).slice(-2);
-  assert.partialDeepStrictEqual(denied, {
-    kind: "denied",
-    reason: "no-changes",
-  });
-  assert.partialDeepStrictEqual(signal, {
-    kind: "scope.requested",
-    status: "valid",
-    paths: ["README.md"],
-    reasonDigest,
-    reasonBytes: 15,
-    notes: reasonDigest,
-  });
-
-  const changed = await fixture(t, { scope: ["src/"] });
-  changed.signal(request);
-  changed.edits.push(async (dir) =>
-    writeFile(join(dir, "src/a.ts"), "different\n"),
-  );
-  await changed.flow.prepareCandidate();
-  assert.ok(
-    !(await changed.journal.read()).some(
-      ({ kind }) => kind === "scope.requested",
-    ),
-  );
-
-  const outOfScope = await fixture(t, { scope: ["src/"] });
-  outOfScope.signal(request);
-  outOfScope.edits.push(async (dir) =>
-    writeFile(join(dir, "README.md"), "outside\n"),
-  );
-  await assert.rejects(outOfScope.flow.prepareCandidate(), /eligible change/);
-  assert.ok(
-    !(await outOfScope.journal.read()).some(
-      ({ kind }) => kind === "scope.requested",
-    ),
-  );
-
-  const failed = await fixture(t, { scope: ["src/"] });
-  failed.signal(request);
-  failed.edits.push(async () => {});
-  failed.fail();
-  await assert.rejects(failed.flow.prepareCandidate(), /eligible change/);
-  assert.ok(
-    !(await failed.journal.read()).some(
-      ({ kind }) => kind === "scope.requested",
-    ),
-  );
-});
-
-test("invalid and unavailable Worker scope evidence preserve no-changes", async (t) => {
-  for (const [bytes, cause] of [
-    [Buffer.from("{"), "invalid-json"],
-    ["unavailable", "unavailable"],
-  ] as const) {
+test(
+  "tree scope evidence only follows a successful zero-change denial",
+  { timeout: 30_000 },
+  async (t) => {
+    const request = Buffer.from(
+      JSON.stringify({
+        outcome: "needs-scope",
+        paths: ["README.md"],
+        reason: "Update the docs",
+      }),
+    );
     const f = await fixture(t, { scope: ["src/"] });
     f.edits.push(async () => {});
-    f.signal(bytes);
-    await assert.rejects(f.flow.prepareCandidate(), { code: "no-changes" });
-    assert.partialDeepStrictEqual((await f.journal.read()).at(-1), {
-      kind: "scope.requested",
-      status: "invalid",
-      cause,
+    f.signal(request);
+    const reasonDigest = createHash("sha256")
+      .update("Update the docs")
+      .digest("hex");
+    await assert.rejects(f.flow.prepareCandidate(), {
+      code: "needs-scope",
+      scopeRequest: { paths: ["README.md"], reasonDigest, reasonBytes: 15 },
     });
-  }
-});
+    const [denied, signal] = (await f.journal.read()).slice(-2);
+    assert.partialDeepStrictEqual(denied, {
+      kind: "denied",
+      reason: "no-changes",
+    });
+    assert.partialDeepStrictEqual(signal, {
+      kind: "scope.requested",
+      status: "valid",
+      paths: ["README.md"],
+      reasonDigest,
+      reasonBytes: 15,
+      notes: reasonDigest,
+    });
+
+    const changed = await fixture(t, { scope: ["src/"] });
+    changed.signal(request);
+    changed.edits.push(async (dir) =>
+      writeFile(join(dir, "src/a.ts"), "different\n"),
+    );
+    await changed.flow.prepareCandidate();
+    assert.ok(
+      !(await changed.journal.read()).some(
+        ({ kind }) => kind === "scope.requested",
+      ),
+    );
+
+    const outOfScope = await fixture(t, { scope: ["src/"] });
+    outOfScope.signal(request);
+    outOfScope.edits.push(async (dir) =>
+      writeFile(join(dir, "README.md"), "outside\n"),
+    );
+    await assert.rejects(outOfScope.flow.prepareCandidate(), /eligible change/);
+    assert.ok(
+      !(await outOfScope.journal.read()).some(
+        ({ kind }) => kind === "scope.requested",
+      ),
+    );
+
+    const failed = await fixture(t, { scope: ["src/"] });
+    failed.signal(request);
+    failed.edits.push(async () => {});
+    failed.fail();
+    await assert.rejects(failed.flow.prepareCandidate(), /eligible change/);
+    assert.ok(
+      !(await failed.journal.read()).some(
+        ({ kind }) => kind === "scope.requested",
+      ),
+    );
+  },
+);
+
+test(
+  "invalid and unavailable Worker scope evidence preserve no-changes",
+  { timeout: 30_000 },
+  async (t) => {
+    for (const [bytes, cause] of [
+      [Buffer.from("{"), "invalid-json"],
+      ["unavailable", "unavailable"],
+    ] as const) {
+      const f = await fixture(t, { scope: ["src/"] });
+      f.edits.push(async () => {});
+      f.signal(bytes);
+      await assert.rejects(f.flow.prepareCandidate(), { code: "no-changes" });
+      assert.partialDeepStrictEqual((await f.journal.read()).at(-1), {
+        kind: "scope.requested",
+        status: "invalid",
+        cause,
+      });
+    }
+  },
+);
 
 test("advisory Task paths ignore a collected scope signal from a zero-change Worker", async (t) => {
   const f = await fixture(t, { advisoryTaskPaths: ["src/"] });
@@ -1174,17 +1223,21 @@ test("a change outside the scope is denied, and nothing is left behind", async (
   assert.equal(await f.leftovers(), 0);
 });
 
-test("a run with no change, or a failed run, is denied and cleaned up", async (t) => {
-  const f = await fixture(t, {});
-  f.edits.push(async () => {});
-  await assert.rejects(f.flow.prepareCandidate(), /eligible change/);
-  assert.equal(await f.leftovers(), 0);
-  const g = await fixture(t, {});
-  g.fail();
-  g.edits.push(async (dir) => writeFile(join(dir, "README.md"), "x\n"));
-  await assert.rejects(g.flow.prepareCandidate(), /eligible change/);
-  assert.equal(await g.leftovers(), 0);
-});
+test(
+  "a run with no change, or a failed run, is denied and cleaned up",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {});
+    f.edits.push(async () => {});
+    await assert.rejects(f.flow.prepareCandidate(), /eligible change/);
+    assert.equal(await f.leftovers(), 0);
+    const g = await fixture(t, {});
+    g.fail();
+    g.edits.push(async (dir) => writeFile(join(dir, "README.md"), "x\n"));
+    await assert.rejects(g.flow.prepareCandidate(), /eligible change/);
+    assert.equal(await g.leftovers(), 0);
+  },
+);
 
 test("sparse scope: files outside it are absent in the VM but are not deletions", async (t) => {
   const f = await fixture(t, { scope: ["src/"] });
@@ -1212,104 +1265,120 @@ test("sparse scope: files outside it are absent in the VM but are not deletions"
   assert.equal(await f.leftovers(), 0);
 });
 
-test("tree approval requires acknowledgement of the pinned protected paths", async (t) => {
-  const f = await fixture(t, { protectedPaths: ["DOCS/", "readme.md"] });
-  f.edits.push(async (dir) => {
-    await writeFile(join(dir, "docs/d.md"), "d2\n");
-    await writeFile(join(dir, "README.md"), "r2\n");
-    await writeFile(join(dir, "src/a.ts"), "a2\n");
-    await rm(join(dir, "link"));
-    await symlink("docs/d.md", join(dir, "link"));
-    await symlink("../README.md", join(dir, "src/new-link"));
-  });
-  const pin = await f.flow.prepareCandidate();
-  const paths = ["README.md", "docs/d.md", "link", "src/new-link"];
-  assert.deepEqual(await f.flow.protectedPaths(pin), paths);
-  await assert.rejects(
-    f.flow.protectedPaths({ ...pin, digest: "a".repeat(64) }),
-    /durable pin/,
-  );
-  await f.flow.reviewCandidate();
-  const created = (await f.journal.read()).find(
-    (event) => event.kind === "candidate.created",
-  );
-  assert.equal(created?.protectedCount, paths.length);
-  const message = /Human decision does not match an eligible review/;
-  await assert.rejects(f.flow.decide(pin, "approve"), message);
-  await assert.rejects(
-    f.flow.decide(pin, "approve", { acknowledgeProtected: paths.slice(1) }),
-    message,
-  );
-  await assert.rejects(
-    f.flow.decide(pin, "approve", {
-      acknowledgeProtected: [...paths, "src/a.ts"],
-    }),
-    message,
-  );
-  assert.equal((await f.journal.read()).at(-1)?.kind, "review.submitted");
-  await f.flow.decide(pin, "approve", {
-    acknowledgeProtected: [...paths].reverse(),
-  });
-  assert.equal(await f.flow.integrate(), "completed");
-});
+test(
+  "tree approval requires acknowledgement of the pinned protected paths",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, { protectedPaths: ["DOCS/", "readme.md"] });
+    f.edits.push(async (dir) => {
+      await writeFile(join(dir, "docs/d.md"), "d2\n");
+      await writeFile(join(dir, "README.md"), "r2\n");
+      await writeFile(join(dir, "src/a.ts"), "a2\n");
+      await rm(join(dir, "link"));
+      await symlink("docs/d.md", join(dir, "link"));
+      await symlink("../README.md", join(dir, "src/new-link"));
+    });
+    const pin = await f.flow.prepareCandidate();
+    const paths = ["README.md", "docs/d.md", "link", "src/new-link"];
+    assert.deepEqual(await f.flow.protectedPaths(pin), paths);
+    await assert.rejects(
+      f.flow.protectedPaths({ ...pin, digest: "a".repeat(64) }),
+      /durable pin/,
+    );
+    await f.flow.reviewCandidate();
+    const created = (await f.journal.read()).find(
+      (event) => event.kind === "candidate.created",
+    );
+    assert.equal(created?.protectedCount, paths.length);
+    const message = /Human decision does not match an eligible review/;
+    await assert.rejects(f.flow.decide(pin, "approve"), message);
+    await assert.rejects(
+      f.flow.decide(pin, "approve", { acknowledgeProtected: paths.slice(1) }),
+      message,
+    );
+    await assert.rejects(
+      f.flow.decide(pin, "approve", {
+        acknowledgeProtected: [...paths, "src/a.ts"],
+      }),
+      message,
+    );
+    assert.equal((await f.journal.read()).at(-1)?.kind, "review.submitted");
+    await f.flow.decide(pin, "approve", {
+      acknowledgeProtected: [...paths].reverse(),
+    });
+    assert.equal(await f.flow.integrate(), "completed");
+  },
+);
 
-test("a protected tree candidate can be rejected without acknowledgement", async (t) => {
-  const f = await fixture(t, { protectedPaths: ["README.md"] });
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  const pin = await f.flow.prepare();
-  await f.flow.decide(pin, "reject");
-  assert.equal(await f.flow.integrate(), "denied");
-  assert.equal(await f.integration.head(), f.base);
-});
+test(
+  "a protected tree candidate can be rejected without acknowledgement",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, { protectedPaths: ["README.md"] });
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    const pin = await f.flow.prepare();
+    await f.flow.decide(pin, "reject");
+    assert.equal(await f.flow.integrate(), "denied");
+    assert.equal(await f.integration.head(), f.base);
+  },
+);
 
-test("a pre-existing approval without acknowledgement cannot integrate protected changes", async (t) => {
-  const f = await fixture(t, { protectedPaths: ["README.md"] });
-  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
-  const { review: _, ...pin } = await f.flow.prepare();
-  await f.journal.append((await f.journal.read()).length, {
-    kind: "human.decided",
-    ...pin,
-    decision: "approve",
-  });
-  assert.equal(await f.flow.integrate(), "denied");
-  assert.equal(await f.integration.head(), f.base);
-});
+test(
+  "a pre-existing approval without acknowledgement cannot integrate protected changes",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, { protectedPaths: ["README.md"] });
+    f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+    const { review: _, ...pin } = await f.flow.prepare();
+    await f.journal.append((await f.journal.read()).length, {
+      kind: "human.decided",
+      ...pin,
+      decision: "approve",
+    });
+    assert.equal(await f.flow.integrate(), "denied");
+    assert.equal(await f.integration.head(), f.base);
+  },
+);
 
-test("a revision starts from the previous candidate tree and stays relative to base", async (t) => {
-  const f = await fixture(t, {}, [
-    JSON.stringify({ review: "revise", notes: "please add b" }),
-    '{"review":"pass"}',
-  ]);
-  f.edits.push(async (dir) => writeFile(join(dir, "README.md"), "first\n"));
-  const first = await f.flow.prepareCandidate();
-  assert.equal((await f.flow.reviewCandidate()).review, "revise");
-  f.edits.push(async (dir) => {
-    assert.equal(await readFile(join(dir, "README.md"), "utf8"), "first\n");
-    await writeFile(join(dir, "b.txt"), "b\n");
-  });
-  const second = await f.flow.revise();
-  assert.equal(second.base, first.base);
-  assert.notEqual(second.candidate, first.candidate);
-  assert.equal(
-    git(f.repository, [
-      `--git-dir=${f.repository}`,
-      "rev-parse",
-      `${second.candidate}^`,
-    ]),
-    f.base,
-  );
-  assert.deepEqual(
-    tree(f.repository, second.candidate).includes("b.txt"),
-    true,
-  );
-  assert.equal(show(f.repository, second.candidate, "README.md"), "first");
-  const notes = f.specs[2]?.readOnlyFiles?.map((file) => file.path);
-  assert.deepEqual(notes, ["review-notes.txt", "suite/t.test.ts"]);
-  assert.equal((await f.flow.reviewCandidate()).review, "pass");
-  await f.flow.decide(second, "approve");
-  assert.equal(await f.flow.integrate(), "completed");
-  assert.equal(await f.leftovers(), 0);
-});
+test(
+  "a revision starts from the previous candidate tree and stays relative to base",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t, {}, [
+      JSON.stringify({ review: "revise", notes: "please add b" }),
+      '{"review":"pass"}',
+    ]);
+    f.edits.push(async (dir) => writeFile(join(dir, "README.md"), "first\n"));
+    const first = await f.flow.prepareCandidate();
+    assert.equal((await f.flow.reviewCandidate()).review, "revise");
+    f.edits.push(async (dir) => {
+      assert.equal(await readFile(join(dir, "README.md"), "utf8"), "first\n");
+      await writeFile(join(dir, "b.txt"), "b\n");
+    });
+    const second = await f.flow.revise();
+    assert.equal(second.base, first.base);
+    assert.notEqual(second.candidate, first.candidate);
+    assert.equal(
+      git(f.repository, [
+        `--git-dir=${f.repository}`,
+        "rev-parse",
+        `${second.candidate}^`,
+      ]),
+      f.base,
+    );
+    assert.deepEqual(
+      tree(f.repository, second.candidate).includes("b.txt"),
+      true,
+    );
+    assert.equal(show(f.repository, second.candidate, "README.md"), "first");
+    const notes = f.specs[2]?.readOnlyFiles?.map((file) => file.path);
+    assert.deepEqual(notes, ["review-notes.txt", "suite/t.test.ts"]);
+    assert.equal((await f.flow.reviewCandidate()).review, "pass");
+    await f.flow.decide(second, "approve");
+    assert.equal(await f.flow.integrate(), "completed");
+    assert.equal(await f.leftovers(), 0);
+  },
+);
 
 test("plans need exactly one mode and a valid tree", async (t) => {
   const f = await fixture(t, {});
