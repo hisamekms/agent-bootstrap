@@ -30,7 +30,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import {
@@ -1701,6 +1701,40 @@ test("an idle Task publisher does not open the publisher lock", async () => {
   using f = fixture();
   await f.publisher().tick();
   assert.equal(existsSync(join(f.root, "publish.lock.db")), false);
+});
+
+test("reentering the publisher lock leaves it held against another process", () => {
+  using f = fixture();
+  const alias = join(f.root, "alias");
+  symlinkSync(f.root, alias);
+  const release = lockPublisher(f.root);
+  try {
+    assert.throws(() => lockPublisher(f.root), { code: "publish-busy" });
+    for (const directory of [relative(process.cwd(), f.root), alias]) {
+      assert.throws(
+        () => lockPublisher(directory, () => assert.fail("opened lock file")),
+        { code: "publish-busy" },
+      );
+    }
+    execFileSync(process.execPath, [
+      "--no-env-file",
+      "-e",
+      `import assert from "node:assert/strict";
+       import { lockPublisher } from ${JSON.stringify(new URL("../src/publish/lock.ts", import.meta.url).href)};
+       assert.throws(() => lockPublisher(process.argv[1]), { code: "publish-busy" });`,
+      f.root,
+    ]);
+  } finally {
+    release();
+  }
+
+  const releaseAgain = lockPublisher(alias);
+  try {
+    release();
+    assert.throws(() => lockPublisher(f.root), { code: "publish-busy" });
+  } finally {
+    releaseAgain();
+  }
 });
 
 test("the publisher rejects a lock path replaced after its file check", () => {
