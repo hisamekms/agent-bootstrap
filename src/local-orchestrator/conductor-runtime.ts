@@ -23,6 +23,9 @@ import {
 } from "./investigator-runtime.ts";
 import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { ExecutorVmStartCancelled } from "./vm-job.ts";
+import type { ExecutorVmAdmission } from "./task-environment.ts";
 import {
   answerExecutorQuestion,
   escalateQuestion,
@@ -30,6 +33,7 @@ import {
   executorQuestionRejection,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
+import type { ProfileName } from "../sandbox-profiles.ts";
 import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { GoalPlannerFailure } from "./goal-planning.ts";
 import {
@@ -215,6 +219,7 @@ type Attempt = Pick<OpenedAttempt, "flow" | "patchId"> & {
   journal: Pick<OpenedAttempt["journal"], "read"> &
     Partial<Pick<OpenedAttempt["journal"], "readNote">>;
   verificationDigest?: string;
+  executorMayProvision?: boolean;
 };
 type ConductorTasks = Pick<
   V2TaskExecutor,
@@ -243,9 +248,22 @@ export interface HostRecoveryObservations {
   ): { id: string; retryAtMs: number } | undefined;
 }
 
+export type ReadExecutorVmConfiguration = (profile: ProfileName) => {
+  readonly provisioner: string;
+  readonly worker: string;
+};
+
 interface ConductorOptions extends InvestigatorOptions {
   tasks: ConductorTasks;
-  tryVmJobSlot: () => (() => void) | undefined;
+  /** An absent profile requests exclusive admission for Check or provisioning. */
+  tryVmJobSlot: (
+    profile?: ProfileName,
+    failOnConfigError?: true,
+  ) => (() => void) | undefined;
+  splitExecutorVmJobs?: () => boolean;
+  deferExecutorVmForExclusiveTurn?: () => boolean;
+  cancelVmJobWait?: () => void;
+  executorVmConfiguration?: ReadExecutorVmConfiguration;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
   askPlanner?: (input: {
@@ -451,7 +469,12 @@ export class Conductor {
       (await tickDecisionAskBack(
         store,
         this.#options.askDecisionAuthor,
-        tryVmJobSlot,
+        (target) =>
+          tryVmJobSlot(
+            target.kind === "goal"
+              ? "base"
+              : store.getTask(target.id)?.content.profile,
+          ),
         () => this.#canContinue() && !observation?.outage,
         this.#options.scan,
       ))
@@ -509,7 +532,7 @@ export class Conductor {
         this.#recoveryBudget,
         () => this.#now(),
         () => this.#durationNow(),
-        tryVmJobSlot,
+        () => tryVmJobSlot("base"),
         () =>
           this.#canContinue() &&
           !store.hostCheckJob() &&
@@ -529,6 +552,7 @@ export class Conductor {
         );
       if (!scheduled) break;
       const { taskId, revision } = scheduled;
+      let slotConfigError: ConfigError | undefined;
       try {
         const task = store.getTask(taskId);
         if (!task) throw new Error("missing-v2-task");
@@ -581,10 +605,15 @@ export class Conductor {
         await this.#tickTask(
           task,
           scheduled,
-          () => {
-            const release = tryVmJobSlot();
-            usedVmSlot = release !== undefined;
-            return release;
+          (profile, failOnConfigError) => {
+            try {
+              const release = tryVmJobSlot(profile, failOnConfigError);
+              usedVmSlot = release !== undefined;
+              return release;
+            } catch (error) {
+              if (error instanceof ConfigError) slotConfigError = error;
+              throw error;
+            }
           },
           observation?.outage,
         );
@@ -615,7 +644,10 @@ export class Conductor {
           !store.transitionV2Task(taskId, current.revision, {
             stage: current.stage,
             reason: code,
-            holdReason: "conductor-error",
+            holdReason:
+              slotConfigError && error === slotConfigError
+                ? "config-invalid"
+                : "conductor-error",
             stop: classifyStop({ code }, this.#now()),
           })
         )
@@ -634,7 +666,7 @@ export class Conductor {
     ) {
       const turn = store.nextGoalPlanningTurn(clock());
       if (!turn) return false;
-      const release = tryVmJobSlot();
+      const release = tryVmJobSlot("base");
       if (!release) return false;
       try {
         return await planGoal(
@@ -674,8 +706,9 @@ export class Conductor {
       return;
     const lastStageReason = this.#lastStageReason(task.id);
     const recoveryReason =
-      lastStageReason === "interrupted"
-        ? this.#lastStageReason(task.id, { skipInterruptedRetry: true })
+      lastStageReason === "interrupted" ||
+      lastStageReason === "executor-prompt-changed"
+        ? this.#lastStageReason(task.id, { skipStageRetry: true })
         : lastStageReason;
     if (state.stage === "check" && state.candidateCommit) {
       // A recorded boundary failure takes precedence over new approval or
@@ -741,19 +774,33 @@ export class Conductor {
     }
     if (!state.branch || !state.baseMainCommit)
       throw new Error("missing-v2-base");
+    const resumingResolution =
+      state.stage === "implement" &&
+      recoveryReason === "environment-resolution-resumed";
+    const resolutionPin =
+      resumingResolution && state.candidateCommit && state.candidateDigest
+        ? {
+            base: state.baseMainCommit,
+            candidate: state.candidateCommit,
+            digest: state.candidateDigest,
+          }
+        : undefined;
     if (state.stage === "implement") {
       const checkpoint = store.workflowRead((db) =>
         v2ExecutorCheckpoint(db, state),
       );
       if (checkpoint?.attempt === state.journalAttempt) {
-        this.#afterCheckpoint(task, state, true);
+        await this.#afterCheckpoint(task, state, true);
         return;
       }
     }
-    const verificationDigest = tasks.readV2VerificationDigest();
     const configuration = this.#options.checkConfiguration;
+    let verificationDigest: string | undefined;
+    let checks:
+      Pick<ResolvedChecks, "digest" | "protectedPaths"> | null | undefined;
     let pinned: ReturnType<typeof pinnedCheckConfiguration> | undefined;
     try {
+      verificationDigest = tasks.readV2VerificationDigest();
       if (configuration)
         pinned = pinnedCheckConfiguration(
           configuration,
@@ -762,6 +809,7 @@ export class Conductor {
             ? undefined
             : (state.candidateCommit ?? undefined),
         );
+      checks = pinned ? pinned.baseChecks : this.#options.readChecks?.();
     } catch (error) {
       if (error instanceof BaseCheckConfigurationError) {
         store.workflowWrite((db, audit) => {
@@ -775,9 +823,19 @@ export class Conductor {
           return transitionV2Task(db, audit, task.id, state.revision, {
             stage: state.stage,
             reason: error.message,
-            holdReason: error.message,
+            holdReason: resolutionPin
+              ? "environment-resolve-config-changed"
+              : error.message,
           });
         });
+        return;
+      }
+      if (resolutionPin && error instanceof ConfigError) {
+        this.#holdResolution(
+          state,
+          resolutionPin,
+          "environment-resolve-config-changed",
+        );
         return;
       }
       if (!(error instanceof CandidateCheckDeclarationError)) throw error;
@@ -793,7 +851,6 @@ export class Conductor {
         );
       return;
     }
-    const checks = pinned ? pinned.baseChecks : this.#options.readChecks?.();
     const configuredChecks =
       pinned &&
       (pinned.baseChecks || pinned.candidateChecks || pinned.definitionChanged);
@@ -806,7 +863,13 @@ export class Conductor {
           state.checkDigest !== null &&
           (checks?.digest ?? verificationDigest) !== state.checkDigest))
     ) {
-      if (priorFailure && priorFailure.code !== "interrupted")
+      if (resolutionPin)
+        this.#holdResolution(
+          state,
+          resolutionPin,
+          "environment-resolve-config-changed",
+        );
+      else if (priorFailure && priorFailure.code !== "interrupted")
         this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
@@ -888,25 +951,33 @@ export class Conductor {
         : undefined;
     const revisingCheckedCandidate =
       implementationFeedback && !implementationFeedback.diagnosis;
+    const resumePin =
+      resolutionPin ??
+      ((resumingPinnedStage ||
+        revisingCheckedCandidate ||
+        (rebasedCandidate && state.stage === "check")) &&
+      state.candidateCommit &&
+      state.candidateDigest
+        ? {
+            base: state.baseMainCommit,
+            candidate: state.candidateCommit,
+            digest: state.candidateDigest,
+          }
+        : undefined);
+    const admitExecutorVm =
+      state.stage === "implement" && this.#options.splitExecutorVmJobs?.()
+        ? this.#executorVmAdmission(task, state, tryVmJobSlot)
+        : undefined;
     let attempt: Attempt;
     try {
       attempt = await tasks.openV2(task, {
         branch: state.branch,
         base: state.baseMainCommit,
         attempt: state.journalAttempt,
+        ...(admitExecutorVm && { admitExecutorVm }),
         ...(checks && { checkProtectedPaths: checks.protectedPaths }),
         ...(rebase && { previousBase: rebase.previousBase }),
-        ...((resumingPinnedStage ||
-          revisingCheckedCandidate ||
-          (rebasedCandidate && state.stage === "check")) &&
-          state.candidateCommit &&
-          state.candidateDigest && {
-            resumePin: {
-              base: state.baseMainCommit,
-              candidate: state.candidateCommit,
-              digest: state.candidateDigest,
-            },
-          }),
+        ...(resumePin && { resumePin }),
       });
     } catch (error) {
       if (!(
@@ -962,8 +1033,10 @@ export class Conductor {
       const reuseCandidate =
         (state.stage === "implement" || state.stage === "check") &&
         tail?.kind === "candidate.created" &&
-        !this.#revisionFeedback(state, tail);
-      this.#restartInterrupted(task, state, reuseCandidate);
+        !this.#revisionFeedback(state, tail)
+          ? { event: tail, flow: attempt.flow }
+          : undefined;
+      await this.#restartInterrupted(task, state, reuseCandidate);
       return;
     }
     if (!this.#canContinue()) return;
@@ -978,8 +1051,19 @@ export class Conductor {
     )
       return;
     if (!this.#canContinue()) return;
-    const release = tryVmJobSlot();
-    if (!release) return;
+    // The split turn waits inside this drain. Let local exclusive waiters
+    // poll first, since they cannot retry while it is running.
+    if (admitExecutorVm && this.#options.deferExecutorVmForExclusiveTurn?.())
+      return;
+    // Check and one-slot Executor turns hold their lease across the stage.
+    const profile =
+      state.stage === "ai-review"
+        ? "base"
+        : state.stage === "implement" && !attempt.executorMayProvision
+          ? task.content.profile
+          : undefined;
+    const release = admitExecutorVm ? undefined : tryVmJobSlot(profile, true);
+    if (!admitExecutorVm && !release) return;
     try {
       if (!recovering && this.#holdStalledTask(state)) return;
       if (!store.beginV2Stage(task.id, state.revision)) return;
@@ -989,7 +1073,13 @@ export class Conductor {
         this.#activeRecovery = { state, startedAt: this.#durationNow() };
       switch (state.stage) {
         case "implement":
-          await this.#implement(task, state, attempt, tail);
+          await this.#implement(
+            task,
+            state,
+            attempt,
+            tail,
+            admitExecutorVm !== undefined,
+          );
           break;
         case "check":
           await this.#check(task, state, attempt, rebasedCandidate, pinned);
@@ -1002,9 +1092,106 @@ export class Conductor {
       try {
         this.#finishActiveRecovery();
       } finally {
-        release();
+        release?.();
       }
     }
+  }
+
+  #executorVmAdmission(
+    task: Task,
+    state: V2Task,
+    trySlot: ConductorOptions["tryVmJobSlot"],
+  ): ExecutorVmAdmission {
+    const { store, tasks, executorVmConfiguration, checkConfiguration } =
+      this.#options;
+    const vmInputs = () => ({
+      settings: executorVmConfiguration?.(task.content.profile),
+      verification: JSON.stringify([
+        tasks.readV2VerificationDigest(),
+        checkConfiguration?.readLocal(),
+      ]),
+    });
+    const workerPrompt = () =>
+      JSON.stringify([
+        store.getProjectInstructions()?.version,
+        store.getGoalNote(state.goalId)?.version,
+        store.getGoal(state.goalId)?.content,
+        store.outputLanguageChoice(),
+      ]);
+    const preparedVm = vmInputs();
+    const preparedPrompt = workerPrompt();
+    return async (phase, executionId) => {
+      const assertTaskCurrent = () => {
+        if (
+          !this.#canContinue() ||
+          !store.canContinueV2Executor(task.id, state.revision, executionId)
+        )
+          throw new ExecutorVmStartCancelled();
+      };
+      const assertCurrent = () => {
+        assertTaskCurrent();
+        const currentVm = vmInputs();
+        if (
+          currentVm.verification !== preparedVm.verification ||
+          currentVm.settings?.provisioner !==
+            preparedVm.settings?.provisioner ||
+          (phase === "worker" &&
+            currentVm.settings?.worker !== preparedVm.settings?.worker)
+        )
+          throw new ConfigError(
+            "VM job",
+            "The VM configuration changed while preparing an Executor phase.",
+            "Review the current VM and Verification settings before resuming the Task.",
+          );
+        if (phase === "worker" && workerPrompt() !== preparedPrompt) {
+          // The current journal already describes the old preparation. Fence
+          // its execution and preserve its evidence before scheduling again.
+          const retry = store.transitionV2Task(task.id, state.revision, {
+            stage: state.stage,
+            reason: "executor-prompt-changed",
+            journalAttempt: state.journalAttempt + 1,
+          });
+          throw new ExecutorVmStartCancelled(
+            retry ? "executor-prompt-changed" : "interrupted",
+          );
+        }
+      };
+      let release: (() => void) | undefined;
+      let waitingSince: number | undefined;
+      try {
+        for (;;) {
+          assertTaskCurrent();
+          release = trySlot(
+            phase === "worker" ? task.content.profile : undefined,
+            true,
+          );
+          if (release) break;
+          waitingSince ??= this.#durationNow();
+          await delay(250);
+        }
+        assertCurrent();
+        if (
+          !store.authorizeV2ExecutorVm(
+            task.id,
+            state.revision,
+            phase,
+            executionId,
+          )
+        )
+          throw new ExecutorVmStartCancelled();
+        return { release, assertCurrent };
+      } catch (error) {
+        if (release) release();
+        else this.#options.cancelVmJobWait?.();
+        throw error;
+      } finally {
+        if (waitingSince !== undefined && this.#activeRecovery?.state === state)
+          this.#activeRecovery.startedAt += Math.max(
+            0,
+            this.#durationNow() - waitingSince,
+          );
+      }
+    };
   }
 
   #durationNow() {
@@ -1824,11 +2011,29 @@ export class Conductor {
     );
   }
 
+  #holdResolution(
+    state: V2Task,
+    pin: PinnedCandidate,
+    reason:
+      "environment-resolve-config-changed" | "environment-resolve-interrupted",
+  ) {
+    if (pin.base !== state.baseMainCommit)
+      throw new Error("candidate-mismatch");
+    return this.#options.store.transitionV2Task(state.taskId, state.revision, {
+      stage: state.stage,
+      reason,
+      holdReason: reason,
+      ...pinFields(pin),
+      patchId: null,
+    });
+  }
+
   async #implement(
     task: Task,
     state: V2Task,
     attempt: Attempt,
     tail?: IntegrationEvent,
+    splitVmJobs = false,
   ) {
     const { store } = this.#options;
     const { flow } = attempt;
@@ -1866,6 +2071,7 @@ export class Conductor {
       });
       if (!ready) return;
     }
+    let resolutionHeld = false;
     const worker = await runTaskActor(
       store,
       task,
@@ -1894,7 +2100,36 @@ export class Conductor {
         }
         let { changes, paths } = await this.#assess(task, attempt, pin);
         if (!paths.length && flow.resolve && this.#canContinue()) {
-          await flow.resolve(id);
+          try {
+            await flow.resolve(id);
+          } catch (error) {
+            if (splitVmJobs && error instanceof ConfigError) {
+              // Retain the durable Worker result before settling the execution.
+              const latest = workTail(await attempt.journal.read());
+              if (
+                latest?.kind === "candidate.created" &&
+                latest.candidate === pin.candidate &&
+                latest.digest === pin.digest
+              )
+                resolutionHeld = !!this.#holdResolution(
+                  state,
+                  pin,
+                  "environment-resolve-config-changed",
+                );
+              else if (
+                latest?.kind === "environment.resolve-authorized" &&
+                latest.separateVmJob &&
+                latest.run === id &&
+                latest.digest === pin.digest
+              )
+                resolutionHeld = !!this.#holdResolution(
+                  state,
+                  pin,
+                  "environment-resolve-interrupted",
+                );
+            }
+            throw error;
+          }
           const resolved = await flow.currentCandidate!();
           if (
             resolved.candidate !== pin.candidate ||
@@ -1915,9 +2150,16 @@ export class Conductor {
         }
         return { value };
       },
-      { v2: true },
+      { v2: true, ...(splitVmJobs && { executorAdmission: true }) },
     );
     if (worker.failure) {
+      if (resolutionHeld) return;
+      if (
+        splitVmJobs &&
+        (worker.failure === "interrupted" ||
+          worker.failure === "executor-prompt-changed")
+      )
+        return;
       if (worker.failure === "stale-task-stage")
         throw new OrchestratorStoreError("stale-task-stage");
       if (worker.failure === "invalid-commit-subject") {
@@ -1942,7 +2184,7 @@ export class Conductor {
       return;
     }
     if (worker.value === null) {
-      this.#afterCheckpoint(task, state, false);
+      await this.#afterCheckpoint(task, state, false);
       return;
     }
     if (!worker.value) throw new Error("missing-v2-candidate");
@@ -2282,6 +2524,11 @@ export class Conductor {
     )
       return undefined;
     const { store } = this.#options;
+    if (
+      this.#lastStageReason(state.taskId, { skipStageRetry: true }) ===
+      "environment-resolution-resumed"
+    )
+      return undefined;
     const notes = store.workflowRead((db) => v2CheckFeedback(db, state))?.notes;
     return notes ? { pin, notes } : undefined;
   }
@@ -3158,23 +3405,23 @@ export class Conductor {
     );
   }
 
-  #lastStageReason(taskId: string, options?: { skipInterruptedRetry: true }) {
+  #lastStageReason(taskId: string, options?: { skipStageRetry: true }) {
     return this.#options.store.workflowRead(
       (db) =>
         db
           .query<{ reason: string }>(
             `SELECT json_extract(data, '$.reason') AS reason FROM events
          WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-           AND (?2 = 0 OR json_extract(data, '$.reason') IS NOT 'interrupted'
+           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN ('interrupted', 'executor-prompt-changed')
              OR json_extract(data, '$.hold') IS NOT NULL
              OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
          ORDER BY rowid DESC LIMIT 1`,
           )
-          .get(taskId, options?.skipInterruptedRetry ? 1 : 0)?.reason,
+          .get(taskId, options?.skipStageRetry ? 1 : 0)?.reason,
     );
   }
 
-  #afterCheckpoint(task: Task, state: V2Task, recovered: boolean) {
+  async #afterCheckpoint(task: Task, state: V2Task, recovered: boolean) {
     const { checkpoint, pending, retryQuestion } =
       this.#options.store.workflowRead((db) => {
         const checkpoint = v2ExecutorCheckpoint(db, state);
@@ -3199,7 +3446,8 @@ export class Conductor {
       checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND
     )
       this.#advance(task, state, actorFailed("checkpoint-limit"));
-    else if (!retryQuestion && recovered) this.#restartInterrupted(task, state);
+    else if (!retryQuestion && recovered)
+      await this.#restartInterrupted(task, state);
     else
       this.#continueImplementation(task, state, { type: "checkpoint-saved" });
   }
@@ -3271,7 +3519,7 @@ export class Conductor {
       });
       return;
     }
-    const release = trySlot();
+    const release = trySlot("base");
     if (!release) return;
     try {
       const authorized = write((db, audit) => {
@@ -3426,7 +3674,14 @@ export class Conductor {
     });
   }
 
-  #restartInterrupted(task: Task, state: V2Task, reuseCandidate = false) {
+  async #restartInterrupted(
+    task: Task,
+    state: V2Task,
+    reuseCandidate?: {
+      event: Extract<IntegrationEvent, { kind: "candidate.created" }>;
+      flow: Attempt["flow"];
+    },
+  ) {
     const limitReached =
       state.stage === "implement"
         ? this.#options.store.workflowRead((db) => {
@@ -3439,7 +3694,7 @@ export class Conductor {
               AND json_extract(data, '$.revision') > COALESCE((
                 SELECT max(json_extract(data, '$.revision')) FROM events
                 WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-                  AND json_extract(data, '$.reason') = 'operator-resume'
+                  AND json_extract(data, '$.reason') IN ('operator-resume', 'environment-resolution-resumed')
                   AND json_extract(data, '$.revision') >= ?2
               ), ?2) LIMIT 1
           `,
@@ -3447,6 +3702,18 @@ export class Conductor {
               .get(task.id, start);
           })
         : this.#lastStageReason(task.id) === "interrupted";
+    if (
+      limitReached &&
+      state.stage === "implement" &&
+      reuseCandidate?.flow.resolve
+    ) {
+      const { event, flow } = reuseCandidate;
+      const pin = await flow.currentCandidate!();
+      if (pin.candidate !== event.candidate || pin.digest !== event.digest)
+        throw new Error("candidate-mismatch");
+      this.#holdResolution(state, pin, "environment-resolve-interrupted");
+      return;
+    }
     if (!limitReached && state.stage === "implement" && !reuseCandidate) {
       this.#continueImplementation(task, state, {
         type: "interrupted",
@@ -3478,8 +3745,18 @@ export class Conductor {
     events: readonly IntegrationEvent[],
     resumingPinnedStage: boolean,
   ) {
+    if (
+      state.stage === "implement" &&
+      tail.kind === "environment.resolve-authorized" &&
+      tail.separateVmJob
+    ) {
+      const pin = await attempt.flow.currentCandidate!();
+      if (pin.digest !== tail.digest) throw new Error("candidate-mismatch");
+      this.#holdResolution(state, pin, "environment-resolve-interrupted");
+      return true;
+    }
     if (uncertain(tail)) {
-      this.#restartInterrupted(task, state);
+      await this.#restartInterrupted(task, state);
       return true;
     }
     const awaitingReviewer =

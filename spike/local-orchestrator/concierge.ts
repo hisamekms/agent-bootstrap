@@ -2,6 +2,7 @@ import { refreshV2HostCheckRequest } from "../../src/local-orchestrator/v2-host-
 import type { TaskEnvironmentOptions } from "../../src/local-orchestrator/task-environment.ts";
 import { DEFAULT_TASK_RECOVERY_BUDGET } from "../../src/local-orchestrator/stop-reasons.ts";
 import { readInvocationTrace } from "../../src/task-trace.ts";
+import { contentDigest } from "../../src/local-orchestrator/model.ts";
 import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
 import {
   requireV2Publish,
@@ -1025,9 +1026,7 @@ async function launchConcierge(
           hostCheckPaths: {
             agentHome: home,
             auditRoot: config.directory,
-            // Scheduled jobs keep exclusive admission until they have their own profile weights.
-            exclusiveWaiter: (weight) =>
-              createExclusiveVmJobWaiter(target.env, weight),
+            exclusiveWaiter: () => createExclusiveVmJobWaiter(target.env),
             tryJobSlot: () => tryStartVmJob(target.env, { exclusive: true }),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
@@ -1045,6 +1044,39 @@ async function launchConcierge(
               ),
           }),
           baseImage,
+          profiles,
+          executorVmConfiguration: (profile) => {
+            const { config } = loadConfig(
+              { ...process.env, MSB_HOME: home },
+              configDirectory,
+            );
+            const verificationProfile = targetVerificationProfile(config);
+            return {
+              // Provisioner egress is configured by environment.allow.
+              provisioner: contentDigest([
+                config.environment ?? null,
+                config.microsandbox ?? null,
+                config.profileResources?.[profile] ?? null,
+                verificationProfile
+                  ? (config.profileResources?.[verificationProfile] ?? null)
+                  : null,
+                config.diagnostics?.guestOutput ?? null,
+              ]),
+              worker: contentDigest([
+                config.actors ?? null,
+                config.claude ?? null,
+                config.codex ?? null,
+                config.commits ?? null,
+                config.egress?.Executor ?? null,
+                config.egress?.Researcher ?? null,
+                config.research ?? null,
+                config.mounts ?? null,
+                config.volumes ?? null,
+                config.secrets ?? null,
+                config.secretEnv ?? null,
+              ]),
+            };
+          },
           conciergeProfile,
           ...(hostCheckOptions.environment && {
             taskEnvironment: hostCheckOptions.environment,

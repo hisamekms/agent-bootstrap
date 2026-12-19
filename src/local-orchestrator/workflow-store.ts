@@ -345,6 +345,7 @@ type WorkflowEvent =
   | "task.recovery-duration"
   | "task.recovery-budget-reset"
   | "task.stage-started"
+  | "task.vm-phase-authorized"
   | "task.candidate-created"
   | "task.stall-detected"
   | "task.stall-cleared"
