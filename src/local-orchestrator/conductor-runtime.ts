@@ -23,6 +23,9 @@ import {
 } from "./investigator-runtime.ts";
 import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { ExecutorVmStartCancelled } from "./vm-job.ts";
+import type { ExecutorVmAdmission } from "./task-environment.ts";
 import {
   answerExecutorQuestion,
   escalateQuestion,
@@ -30,6 +33,7 @@ import {
   executorQuestionRejection,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
+import type { ProfileName } from "../sandbox-profiles.ts";
 import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { GoalPlannerFailure } from "./goal-planning.ts";
 import {
@@ -215,6 +219,7 @@ type Attempt = Pick<OpenedAttempt, "flow" | "patchId"> & {
   journal: Pick<OpenedAttempt["journal"], "read"> &
     Partial<Pick<OpenedAttempt["journal"], "readNote">>;
   verificationDigest?: string;
+  executorMayProvision?: boolean;
 };
 type ConductorTasks = Pick<
   V2TaskExecutor,
@@ -245,7 +250,14 @@ export interface HostRecoveryObservations {
 
 interface ConductorOptions extends InvestigatorOptions {
   tasks: ConductorTasks;
-  tryVmJobSlot: () => (() => void) | undefined;
+  /** An absent profile requests exclusive admission for Check or provisioning. */
+  tryVmJobSlot: (
+    profile?: ProfileName,
+    failOnConfigError?: true,
+  ) => (() => void) | undefined;
+  splitExecutorVmJobs?: () => boolean;
+  cancelVmJobWait?: () => void;
+  executorVmConfiguration?: () => string;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
   askPlanner?: (input: {
@@ -451,7 +463,12 @@ export class Conductor {
       (await tickDecisionAskBack(
         store,
         this.#options.askDecisionAuthor,
-        tryVmJobSlot,
+        (target) =>
+          tryVmJobSlot(
+            target.kind === "goal"
+              ? "base"
+              : store.getTask(target.id)?.content.profile,
+          ),
         () => this.#canContinue() && !observation?.outage,
         this.#options.scan,
       ))
@@ -509,7 +526,7 @@ export class Conductor {
         this.#recoveryBudget,
         () => this.#now(),
         () => this.#durationNow(),
-        tryVmJobSlot,
+        () => tryVmJobSlot("base"),
         () =>
           this.#canContinue() &&
           !store.hostCheckJob() &&
@@ -581,8 +598,8 @@ export class Conductor {
         await this.#tickTask(
           task,
           scheduled,
-          () => {
-            const release = tryVmJobSlot();
+          (profile, failOnConfigError) => {
+            const release = tryVmJobSlot(profile, failOnConfigError);
             usedVmSlot = release !== undefined;
             return release;
           },
@@ -634,7 +651,7 @@ export class Conductor {
     ) {
       const turn = store.nextGoalPlanningTurn(clock());
       if (!turn) return false;
-      const release = tryVmJobSlot();
+      const release = tryVmJobSlot("base");
       if (!release) return false;
       try {
         return await planGoal(
@@ -888,15 +905,24 @@ export class Conductor {
         : undefined;
     const revisingCheckedCandidate =
       implementationFeedback && !implementationFeedback.diagnosis;
+    const resumingResolution =
+      state.stage === "implement" &&
+      recoveryReason === "environment-resolution-resumed";
+    const admitExecutorVm =
+      state.stage === "implement" && this.#options.splitExecutorVmJobs?.()
+        ? this.#executorVmAdmission(task, state, tryVmJobSlot)
+        : undefined;
     let attempt: Attempt;
     try {
       attempt = await tasks.openV2(task, {
         branch: state.branch,
         base: state.baseMainCommit,
         attempt: state.journalAttempt,
+        ...(admitExecutorVm && { admitExecutorVm }),
         ...(checks && { checkProtectedPaths: checks.protectedPaths }),
         ...(rebase && { previousBase: rebase.previousBase }),
         ...((resumingPinnedStage ||
+          resumingResolution ||
           revisingCheckedCandidate ||
           (rebasedCandidate && state.stage === "check")) &&
           state.candidateCommit &&
@@ -978,8 +1004,15 @@ export class Conductor {
     )
       return;
     if (!this.#canContinue()) return;
-    const release = tryVmJobSlot();
-    if (!release) return;
+    // Check and one-slot Executor turns hold their lease across the stage.
+    const profile =
+      state.stage === "ai-review"
+        ? "base"
+        : state.stage === "implement" && !attempt.executorMayProvision
+          ? task.content.profile
+          : undefined;
+    const release = admitExecutorVm ? undefined : tryVmJobSlot(profile);
+    if (!admitExecutorVm && !release) return;
     try {
       if (!recovering && this.#holdStalledTask(state)) return;
       if (!store.beginV2Stage(task.id, state.revision)) return;
@@ -989,7 +1022,13 @@ export class Conductor {
         this.#activeRecovery = { state, startedAt: this.#durationNow() };
       switch (state.stage) {
         case "implement":
-          await this.#implement(task, state, attempt, tail);
+          await this.#implement(
+            task,
+            state,
+            attempt,
+            tail,
+            admitExecutorVm !== undefined,
+          );
           break;
         case "check":
           await this.#check(task, state, attempt, rebasedCandidate, pinned);
@@ -1002,9 +1041,82 @@ export class Conductor {
       try {
         this.#finishActiveRecovery();
       } finally {
-        release();
+        release?.();
       }
     }
+  }
+
+  #executorVmAdmission(
+    task: Task,
+    state: V2Task,
+    trySlot: ConductorOptions["tryVmJobSlot"],
+  ): ExecutorVmAdmission {
+    const { store, tasks, executorVmConfiguration, checkConfiguration } =
+      this.#options;
+    const version = () =>
+      JSON.stringify([
+        executorVmConfiguration?.(),
+        tasks.readV2VerificationDigest(),
+        checkConfiguration?.readLocal(),
+        store.getProjectInstructions()?.version,
+        store.getGoalNote(state.goalId)?.version,
+        store.getGoal(state.goalId)?.content,
+        store.outputLanguageChoice(),
+      ]);
+    const startVersion = version();
+    return async (phase, executionId) => {
+      const assertTaskCurrent = () => {
+        if (
+          !this.#canContinue() ||
+          !store.canContinueV2Executor(task.id, state.revision, executionId)
+        )
+          throw new ExecutorVmStartCancelled();
+      };
+      const assertCurrent = () => {
+        assertTaskCurrent();
+        if (version() !== startVersion)
+          throw new ConfigError(
+            "VM job",
+            "The Executor inputs changed while preparing a VM phase.",
+            "Review the current project and Goal settings before resuming the Task.",
+          );
+      };
+      let release: (() => void) | undefined;
+      let waitingSince: number | undefined;
+      try {
+        for (;;) {
+          assertTaskCurrent();
+          release = trySlot(
+            phase === "worker" ? task.content.profile : undefined,
+            true,
+          );
+          if (release) break;
+          waitingSince ??= this.#durationNow();
+          await delay(250);
+        }
+        assertCurrent();
+        if (
+          !store.authorizeV2ExecutorVm(
+            task.id,
+            state.revision,
+            phase,
+            executionId,
+          )
+        )
+          throw new ExecutorVmStartCancelled();
+        return { release, assertCurrent };
+      } catch (error) {
+        if (release) release();
+        else this.#options.cancelVmJobWait?.();
+        throw error;
+      } finally {
+        if (waitingSince !== undefined && this.#activeRecovery?.state === state)
+          this.#activeRecovery.startedAt += Math.max(
+            0,
+            this.#durationNow() - waitingSince,
+          );
+      }
+    };
   }
 
   #durationNow() {
@@ -1829,6 +1941,7 @@ export class Conductor {
     state: V2Task,
     attempt: Attempt,
     tail?: IntegrationEvent,
+    splitVmJobs = false,
   ) {
     const { store } = this.#options;
     const { flow } = attempt;
@@ -1915,9 +2028,10 @@ export class Conductor {
         }
         return { value };
       },
-      { v2: true },
+      { v2: true, ...(splitVmJobs && { executorAdmission: true }) },
     );
     if (worker.failure) {
+      if (splitVmJobs && worker.failure === "interrupted") return;
       if (worker.failure === "stale-task-stage")
         throw new OrchestratorStoreError("stale-task-stage");
       if (worker.failure === "invalid-commit-subject") {
@@ -2282,6 +2396,11 @@ export class Conductor {
     )
       return undefined;
     const { store } = this.#options;
+    if (
+      this.#lastStageReason(state.taskId, { skipInterruptedRetry: true }) ===
+      "environment-resolution-resumed"
+    )
+      return undefined;
     const notes = store.workflowRead((db) => v2CheckFeedback(db, state))?.notes;
     return notes ? { pin, notes } : undefined;
   }
@@ -3271,7 +3390,7 @@ export class Conductor {
       });
       return;
     }
-    const release = trySlot();
+    const release = trySlot("base");
     if (!release) return;
     try {
       const authorized = write((db, audit) => {
@@ -3478,6 +3597,22 @@ export class Conductor {
     events: readonly IntegrationEvent[],
     resumingPinnedStage: boolean,
   ) {
+    if (
+      state.stage === "implement" &&
+      tail.kind === "environment.resolve-authorized" &&
+      tail.separateVmJob
+    ) {
+      const pin = await attempt.flow.currentCandidate!();
+      if (pin.digest !== tail.digest || pin.base !== state.baseMainCommit)
+        throw new Error("candidate-mismatch");
+      this.#options.store.transitionV2Task(task.id, state.revision, {
+        stage: state.stage,
+        reason: "environment-resolve-interrupted",
+        holdReason: "environment-resolve-interrupted",
+        ...pinFields(pin),
+      });
+      return true;
+    }
     if (uncertain(tail)) {
       this.#restartInterrupted(task, state);
       return true;

@@ -10,11 +10,14 @@ import {
   configRoot,
   loadConfig,
   resolvedChecks,
+  userConfigPath,
   writePrivateConfig,
 } from "../src/config/layers.ts";
 import { requireV2Publish } from "../src/publish/tasks.ts";
 import { addProject } from "../src/config/projects.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
+import { identifyEnvironment } from "../src/environments/adapter.ts";
+import { bunAdapter } from "../src/environments/bun.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
@@ -89,6 +92,7 @@ import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import {
   createExclusiveVmJobWaiter,
   tryStartVmJob,
+  vmJobHeld,
 } from "../src/local-orchestrator/vm-job.ts";
 import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
@@ -3380,6 +3384,393 @@ test(
     });
   },
 );
+
+for (const scenario of [
+  "cached",
+  "uncached",
+  "after Worker",
+  "withdraw",
+  "configuration changed",
+] as const)
+  test(
+    `Bun Executor shares VM admission with Concierge (${scenario})`,
+    { timeout: 15_000 },
+    async () => {
+      await fixture(async (repoRoot, store, target) => {
+        const image = ALPINE_3_23.reference;
+        const base = { image, memoryMiB: 1024, cpus: 2 };
+        const concierge = { image, memoryMiB: 512, cpus: 1 };
+        const profileDigest = image.slice(-64);
+        const bun = {
+          ...base,
+          image: `localhost/agent-bootstrap/bun@sha256:${profileDigest}`,
+        };
+        const profiles = new ProfileCatalog({ base, concierge, bun });
+        const manifest = '{"name":"fixture"}';
+        const lock = '{"lockfileVersion":1,"packages":{}}';
+        await writeFile(join(repoRoot, "package.json"), manifest);
+        await writeFile(join(repoRoot, "bun.lock"), lock);
+        fixtureGit(repoRoot, "add", "package.json", "bun.lock");
+        fixtureGit(repoRoot, "commit", "-m", "Add Bun fixture");
+        const cache = new EnvironmentStore(target.project.id, target.env);
+        const archive = writeWorkspaceTar([
+          {
+            path: "node_modules",
+            data: Buffer.alloc(0),
+            mode: 0o755,
+            linkname: "",
+            type: "directory",
+          },
+        ]);
+        if (scenario === "cached" || scenario === "after Worker") {
+          const { key } = await identifyEnvironment(
+            {
+              paths: ["package.json", "bun.lock"],
+              async read(path) {
+                return Buffer.from(path === "package.json" ? manifest : lock);
+              },
+            },
+            profileDigest,
+            bunAdapter,
+            "bun",
+          );
+          await cache.publish(
+            {
+              key,
+              adapter: "bun",
+              profileDigest,
+              hasLock: true,
+              packages: [],
+              size: archive.length,
+              createdAt: new Date().toISOString(),
+            },
+            archive,
+          );
+        }
+        writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
+          version: 1,
+          vmJobs: { slots: 2, memoryMiB: 1536, cpus: 3 },
+        });
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
+        store.configureWorkflow("v2");
+        const goal = store.proposeGoal(
+          {
+            title: "Run while Concierge is idle",
+            description: "",
+            acceptance: ["Read the fixture"],
+            scope: {
+              paths: ["package.json"],
+              actors: ["Executor"],
+              profiles: ["bun"],
+              maxTasks: 1,
+              budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
+            },
+          },
+          { kind: "operator" },
+        );
+        const { goalId } = store.decide(goal.id, {
+          digest: goal.digest,
+          decision: "approve",
+          answerer: { kind: "human" },
+        });
+        assert.ok(goalId);
+        const [task] = store.listTasks(goalId);
+        assert.ok(task);
+
+        const inUse = () =>
+          vmJobHeld(target.env)
+            .slots.filter(({ held }) => held)
+            .map(({ slot }) => slot);
+        const stop = new AbortController();
+        const workerStarted = Promise.withResolvers<void>();
+        const finishWorker = Promise.withResolvers<void>();
+        const waiting = Promise.withResolvers<string>();
+        let blocked: (() => void) | undefined;
+        let builds = 0;
+        let configVersion = "initial";
+        const cancelWorker =
+          scenario === "withdraw" || scenario === "configuration changed";
+        const unavailable = async () =>
+          assert.fail("unexpected host operation");
+        let workerCalls = 0;
+        const deps: ConciergeDeps = {
+          store,
+          executorVmConfiguration: () => configVersion,
+          config: {
+            version: 1,
+            workflow: "v2",
+            environment: { enabled: true, autoBuild: true },
+          },
+          verification: configuredVerification({
+            profile: "bun",
+            argv: ["fixture-check"],
+          }),
+          taskEnvironment: {
+            profile: { ...bun, recipeDigest: profileDigest },
+            allow: [],
+            requireAudit() {
+              if (
+                cancelWorker &&
+                builds === 1 &&
+                inUse().length === 0 &&
+                !blocked
+              ) {
+                blocked = tryStartVmJob(target.env);
+                assert.ok(blocked);
+              }
+            },
+            host: {
+              env: target.env,
+              msbHome: target.directory,
+              store: cache,
+              async openGateway() {
+                builds++;
+                assert.equal(inUse().length, 8);
+                assert.equal(
+                  tryStartVmJob(target.env, {
+                    exclusive: false,
+                    weight: concierge,
+                  }),
+                  undefined,
+                );
+                assert.ok(
+                  store
+                    .listEvents({ subjectId: task.id, limit: 20 })
+                    .some(
+                      ({ kind, data }) =>
+                        kind === "task.vm-phase-authorized" &&
+                        (data as { phase: string }).phase === "provisioner",
+                    ),
+                );
+                return {
+                  socksPort: 19100,
+                  dnsPort: 19153,
+                  username: "fake",
+                  password: "fixture",
+                  quarantined: false,
+                  async close() {},
+                };
+              },
+              async run(args) {
+                if (args[0] === "list") return { code: 0, stdout: "[]" };
+                if (args[0] === "copy")
+                  await writeFile(
+                    args[2]!,
+                    args[1]!.endsWith("bun.lock") ? lock : archive,
+                  );
+                return { code: 0, stdout: "" };
+              },
+            },
+          },
+          createLiveBase: ({ publish: _publish, ...options }) =>
+            new LiveBase(options),
+          baseImage: image,
+          profiles,
+          conciergeProfile: concierge,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          note(message) {
+            if (message.startsWith("Waiting to start a Conductor VM job."))
+              waiting.resolve(message);
+          },
+          hostCheckPaths: {
+            agentHome: target.directory,
+            auditRoot: target.directory,
+            tryJobSlot: () => tryStartVmJob(target.env),
+            tryRecoverySlot: () => assert.fail("unexpected recovery"),
+            exclusiveWaiter: () => createExclusiveVmJobWaiter(target.env),
+          },
+          async listen() {
+            return { async close() {} };
+          },
+          host: {
+            async prepareConciergeVolume() {
+              return { reused: true };
+            },
+            async runConcierge(_plan, id, use) {
+              assert.deepEqual(inUse(), [0, 1]);
+              assert.ok(
+                store
+                  .listEvents({ limit: 30 })
+                  .some(({ kind }) => kind === "session.instruction-layers"),
+              );
+              await use({
+                async attach() {
+                  assert.deepEqual(inUse(), [0]);
+                  return {
+                    terminal: { write() {}, resize() {} },
+                    finished: Promise.resolve({ exitCode: 0 }),
+                  };
+                },
+              });
+              return { id, outcome: "ok" };
+            },
+            runPlanner: unavailable,
+            runReviewer: unavailable,
+            runVerification: unavailable,
+            async runWorker(plan, id) {
+              try {
+                workerCalls++;
+                assert.equal(plan.sandbox.profile, "bun");
+                assert.ok(plan.sandbox.environment);
+                assert.deepEqual(inUse(), [0]);
+                assert.ok(
+                  store
+                    .listEvents({ subjectId: task.id, limit: 15 })
+                    .some(
+                      ({ kind, data }) =>
+                        kind === "task.vm-phase-authorized" &&
+                        (data as { phase: string; executionId: string })
+                          .phase === "worker" &&
+                        (data as { executionId: string }).executionId === id,
+                    ),
+                );
+                assert.ok(
+                  store
+                    .listEvents({ subjectId: id!, limit: 10 })
+                    .some(
+                      ({ kind }) => kind === "execution.instruction-layers",
+                    ),
+                );
+                workerStarted.resolve();
+                await finishWorker.promise;
+                if (scenario === "after Worker")
+                  return {
+                    id: id!,
+                    outcome: "ok",
+                    artifacts: {
+                      files: [],
+                      message: Buffer.from("Change the fixture"),
+                      tree: writeWorkspaceTar(
+                        [
+                          ["bun.lock", lock],
+                          ["package.json", '{"name":"changed"}'],
+                        ].map(([path, value]) => ({
+                          path: path!,
+                          data: Buffer.from(value!),
+                          mode: 0o644,
+                          linkname: "",
+                          type: "file",
+                        })),
+                      ),
+                    },
+                  };
+                return { id: id!, outcome: "cancelled" };
+              } catch (error) {
+                workerStarted.reject(error);
+                throw error;
+              }
+            },
+          },
+        };
+        const launch = {
+          repoRoot,
+          target,
+          model,
+          workplaceSignal: stop.signal,
+        };
+        const scheduler = {
+          ...launch,
+          schedulerOnly: true,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]),
+          wakeTaskPublisher() {
+            const current = store.v2Task(task.id);
+            if (
+              current?.stage === "check" ||
+              current?.holdReason === "withdraw-pending" ||
+              current?.holdReason === "config-invalid"
+            )
+              stop.abort();
+          },
+        } as const;
+        const running = startFixtureConcierge(deps, scheduler);
+        try {
+          const unexpectedExit = running.then(() =>
+            assert.fail(
+              `scheduler stopped before expected VM admission (${store.v2Task(task.id)?.stage}/${store.v2Task(task.id)?.holdReason})`,
+            ),
+          );
+          if (cancelWorker) {
+            assert.match(
+              await Promise.race([waiting.promise, unexpectedExit]),
+              /No shared VM job slot/,
+            );
+            if (scenario === "withdraw")
+              store.operatorV2TaskAction(
+                task.id,
+                store.v2Task(task.id)!.revision,
+                "withdraw",
+                "operator-ui",
+              );
+            else configVersion = "changed";
+            blocked?.();
+            await running;
+            assert.equal(
+              store.v2Task(task.id)?.holdReason,
+              scenario === "withdraw" ? "withdraw-pending" : "config-invalid",
+            );
+            assert.equal(builds, 1);
+            assert.equal(workerCalls, 0);
+            return;
+          }
+          await Promise.race([workerStarted.promise, unexpectedExit]);
+          if (scenario === "after Worker") {
+            assert.equal(builds, 0);
+            blocked = tryStartVmJob(target.env, {
+              exclusive: false,
+              weight: concierge,
+            });
+            assert.ok(blocked);
+            finishWorker.resolve();
+            assert.match(
+              await Promise.race([waiting.promise, unexpectedExit]),
+              /all VM jobs to finish/,
+            );
+            assert.equal(builds, 0);
+            assert.deepEqual(inUse(), [1]);
+            assert.equal(
+              tryStartVmJob(target.env, {
+                exclusive: false,
+                weight: concierge,
+              }),
+              undefined,
+            );
+            blocked();
+            await running;
+            assert.equal(store.v2Task(task.id)?.stage, "check");
+            assert.equal(builds, 1);
+            assert.equal(workerCalls, 1);
+            return;
+          }
+          assert.equal(builds, scenario === "cached" ? 0 : 1);
+          await assert.rejects(startFixtureConcierge(deps, scheduler), {
+            code: "session-busy",
+          });
+          const terminal = createConciergeTerminalHub();
+          let ready = false;
+          const result = await startFixtureConcierge(deps, {
+            ...launch,
+            terminal,
+            signal: AbortSignal.timeout(5_000),
+            onTerminalReady: () => {
+              ready = true;
+            },
+          });
+          assert.equal(result.outcome, "ok");
+          assert.equal(ready, true);
+          assert.equal(workerCalls, 1);
+          assert.deepEqual(inUse(), [0]);
+        } finally {
+          stop.abort();
+          finishWorker.resolve();
+          blocked?.();
+          await running;
+          assert.deepEqual(inUse(), []);
+        }
+      });
+    },
+  );
 
 for (const mode of [
   "external without a grant",

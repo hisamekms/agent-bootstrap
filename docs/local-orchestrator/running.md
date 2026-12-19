@@ -765,15 +765,29 @@ Doctor lists configured slots and held retired slots individually and
 summarizes free slots above the configured count as not configured. It
 warns when slot 0 is held without a current launcher lease. Stop older
 launchers before enabling more than one slot.
-Only the audited volume shell currently shares the pool. The `sandbox
-shell`, `environment build`, `secrets test`, and `build-profile` commands
-take an exclusive lease. Direct developer smoke scripts follow the
-repository's one-VM rule.
+With `vmJobs.slots` greater than 1, Conductor's Planner, Executor, Reviewer,
+and Investigator runs can share the pool with Concierge boot and the
+audited volume shell. Admission uses the effective profile limits against
+any configured `vmJobs.memoryMiB` and `vmJobs.cpus` budgets. A job whose
+profile omits a capped resource or exceeds a cap reports the affected
+setting. Concierge returns its boot lease when the VM is ready for terminal
+attachment. Its resident VM and the Researcher pool are outside this budget.
+At one slot, the default, Conductor work and Concierge boot are exclusive.
+
+Check (including Verification VMs), host checks, recovery leases, and legacy
+ActorRunner work remain exclusive. With multiple slots, an Executor checks
+the environment cache first. Any prerequisite Provisioner runs exclusively
+and returns its lease before Executor starts under a shared lease. After
+Executor saves its candidate and returns its lease, dependency resolution
+requests an exclusive lease only when it needs a Provisioner. The
+`sandbox shell`, `environment build`, `secrets test`,
+and `build-profile` commands also take an exclusive lease. Direct developer
+smoke scripts follow the repository's one-VM rule.
 
 Multiple slots are experimental until at least two real VMs have been
 created and removed concurrently under the same `MSB_HOME`, with separate
-egress, audit correlation, and credential delivery verified.
-See [Sandbox profiles](../sandbox-profiles.md#vm-job-admission).
+egress, audit correlation, and credential delivery verified. Follow the
+real-VM acceptance procedure in [Sandbox profiles](../sandbox-profiles.md#vm-job-admission).
 
 Each check receives a fresh export of the pinned
 commit, a fresh home and temporary directory, and the cached environment
@@ -1340,8 +1354,8 @@ confirm the merge in GitHub before choosing **マージを受け入れる** or u
 In the target's private `local.json`, set `pacing.goalConcurrency` to 1–8
 (default 1) to limit how many Tasks each Goal can have in progress. The Planner
 proposes a batch when the Goal is idle and plans again once that batch is
-terminal. Tasks each open a PR to main and share the exclusive VM lease
-stage by stage. Lowering `goalConcurrency` never stops started Tasks. An
+terminal. Tasks each open a PR to main and acquire a VM job lease for each
+stage that needs a VM. Lowering `goalConcurrency` never stops started Tasks. An
 older binary uses a limit of 1 in registration order, so a later started
 Task in a batch pauses until earlier Tasks finish or the binary is
 upgraded.

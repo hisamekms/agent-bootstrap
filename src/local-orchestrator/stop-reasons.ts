@@ -117,6 +117,7 @@ const fixedStops = {
   "credentials-detached": "human-only",
   "env-unconfigured": "human-only",
   "env-update-disabled": "human-only",
+  "environment-resolve-interrupted": "human-only",
   "foreign-head": "human-only",
   "goal-dependency-invalid": "human-only",
   "goal-text-too-large": "human-only",

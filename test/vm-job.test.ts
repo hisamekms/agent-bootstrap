@@ -24,6 +24,7 @@ import {
 } from "../src/config/layers.ts";
 import {
   createExclusiveVmJobWaiter,
+  createVmJobWaiter,
   tryLockVmJob,
   tryStartVmJob,
   vmJobHeld,
@@ -139,12 +140,13 @@ test("both budget dimensions are enforced and released with the slot", () => {
       }),
       undefined,
     );
-    assert.equal(
-      tryStartVmJob(state.env, {
-        exclusive: false,
-        weight: { memoryMiB: 1024 },
-      }),
-      undefined,
+    assert.throws(
+      () =>
+        tryStartVmJob(state.env, {
+          exclusive: false,
+          weight: { memoryMiB: 1024 },
+        }),
+      /vmJobs\.cpus.*must declare/,
     );
     const second = tryStartVmJob(state.env, {
       exclusive: false,
@@ -222,6 +224,80 @@ test("exclusive turns drain shared jobs and keep their order across polls", () =
     first();
     waiter.cancel();
     later.cancel();
+  }
+});
+
+test("scheduled shared polls report queue and budget waits and preserve the Check turn", async () => {
+  using state = fixture();
+  state.configure({ slots: 2, memoryMiB: 2048, cpus: 3 });
+  const executor = createVmJobWaiter(state.env, () => ({
+    weight: { memoryMiB: 1024, cpus: 2 },
+  }));
+  const scheduled = createVmJobWaiter(state.env, (memoryMiB?: number) =>
+    memoryMiB === undefined
+      ? { exclusive: true }
+      : { weight: { memoryMiB, cpus: 2 } },
+  );
+  const release = executor.tryStart(undefined);
+  assert.ok(release);
+  try {
+    assert.equal(scheduled.tryStart(1025), undefined);
+    assert.match(scheduled.waitReason(), /vmJobs\.memoryMiB/);
+    assert.equal(scheduled.tryStart(1024), undefined);
+    assert.match(scheduled.waitReason(), /vmJobs\.cpus/);
+    assert.equal(scheduled.pending, false);
+    assert.equal(scheduled.waitingForSharedSlot, true);
+
+    await scheduled.poll(async () => {
+      assert.equal(scheduled.tryStart(undefined), undefined);
+      assert.match(scheduled.waitReason(), /all VM jobs to finish/);
+    });
+    release();
+    await scheduled.poll(async () => {
+      assert.equal(scheduled.tryStart(1024), undefined);
+      assert.match(scheduled.waitReason(), /queued exclusive VM job/);
+      assert.equal(executor.tryStart(undefined), undefined);
+      const check = scheduled.tryStart(undefined);
+      assert.ok(check);
+      try {
+        assert.equal(executor.tryStart(undefined), undefined);
+        assert.match(executor.waitReason(), /No shared VM job slot/);
+      } finally {
+        check();
+      }
+    });
+    const next = executor.tryStart(undefined);
+    assert.ok(next);
+    next();
+  } finally {
+    release();
+    scheduled.cancel();
+    executor.cancel();
+  }
+});
+
+test("scheduled profile weights are required within the shared budget and one slot stays exclusive", () => {
+  using state = fixture();
+  const waiter = createVmJobWaiter<void>(state.env, () => ({
+    weight: { cpus: 2 },
+  }));
+  state.configure({ slots: 2, memoryMiB: 512, cpus: 1 });
+  assert.throws(() => waiter.tryStart(), /vmJobs\.memoryMiB.*must declare/);
+  state.configure({ slots: 2, cpus: 1 });
+  assert.throws(
+    () => waiter.tryStart(),
+    /vmJobs\.cpus.*exceeding the shared budget/,
+  );
+  assert.equal(waiter.pending, false);
+
+  state.configure({ slots: 1, memoryMiB: 512, cpus: 1 });
+  const release = waiter.tryStart();
+  assert.ok(release);
+  try {
+    assert.ok(vmJobHeld(state.env).slots.every(({ held }) => held));
+  } finally {
+    release();
+    waiter.cancel();
   }
 });
 

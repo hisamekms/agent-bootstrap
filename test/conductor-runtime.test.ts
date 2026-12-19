@@ -64,6 +64,7 @@ import { test } from "node:test";
 import { BASE_PROTECTED_PATHS } from "../src/local-orchestrator/checks.ts";
 import { parseConfig } from "../src/config/layers.ts";
 import { ConfigError } from "../src/config/messages.ts";
+import type { ProfileName } from "../src/sandbox-profiles.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
 import {
   IntegrationJournalWriteError,
@@ -120,7 +121,8 @@ type Options = {
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
-  onSlotRequest?: () => void;
+  onSlotRequest?: (profile?: ProfileName) => void;
+  executorMayProvision?: boolean;
   branchCollision?: boolean;
   branchError?: Error;
   workerError?: Error;
@@ -231,9 +233,9 @@ function fixture(options: Options = {}) {
           if (value === "elsewhere/credential-marker")
             throw new ClaudeRunError("credential-leak");
         }),
-      tryVmJobSlot() {
+      tryVmJobSlot(profile) {
         slotRequests++;
-        options.onSlotRequest?.();
+        options.onSlotRequest?.(profile);
         if (options.noSlot) return;
         assert.equal(slot, false);
         slot = true;
@@ -268,6 +270,7 @@ function fixture(options: Options = {}) {
             events.push({ kind: "candidate.created", candidate, digest, at });
           }
           return {
+            ...(options.executorMayProvision && { executorMayProvision: true }),
             patchId: async () => patchId,
             journal: {
               read: async () => {
@@ -711,6 +714,31 @@ test("Conductor refuses missing verification and waits for the shared VM slot", 
   assert.equal(busy.stage().stage, "implement");
   assert.deepEqual(busy.calls, ["current-main", "initialize"]);
 });
+
+for (const executorMayProvision of [false, true]) {
+  test(`Conductor selects admission for Executor (provisioning: ${executorMayProvision}), Check and Reviewer`, async () => {
+    const profiles: (ProfileName | undefined)[] = [];
+    using f = fixture({
+      profile: "bun",
+      executorMayProvision,
+      onSlotRequest: (profile) => profiles.push(profile),
+    });
+    const conductor = f.conductor();
+    for (let stage = 0; stage < 4; stage++) await conductor.tick();
+    assert.deepEqual(f.calls, [
+      "current-main",
+      "initialize",
+      "worker",
+      "verify",
+      "review",
+    ]);
+    assert.deepEqual(profiles, [
+      executorMayProvision ? undefined : "bun",
+      undefined,
+      "base",
+    ]);
+  });
+}
 
 test("changing the legacy verification suite cannot reuse an unchanged effective Check digest", async () => {
   const options = {
@@ -1336,6 +1364,58 @@ test("recovery pins a completed resolve without running it again", async () => {
   assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
   assert.equal(f.calls.filter((call) => call === "worker").length, 1);
 });
+
+for (const authorized of [false, true]) {
+  test(`recovery preserves the Worker candidate when resolution was ${authorized ? "authorized" : "waiting for admission"}`, async () => {
+    using f = fixture({ resolve: true });
+    await f.conductor().tick();
+    f.journal().push(
+      { kind: "requested", base, target: digest, at },
+      { kind: "candidate.created", candidate, digest, at },
+    );
+    const { id } = f.store.createExecution({
+      actor: "Executor",
+      mode: "task",
+      taskId: f.taskId,
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(id);
+    if (authorized)
+      f.journal().push({
+        kind: "environment.resolve-authorized",
+        run: id,
+        digest,
+        at,
+        separateVmJob: true,
+      });
+    assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    const restarted = f.conductor();
+    await restarted.tick();
+    assert.equal(f.stage().journalAttempt, 0);
+    await restarted.tick();
+    assert.equal(f.stage().candidateCommit, candidate);
+    assert.equal(f.stage().candidateDigest, digest);
+    assert.ok(!f.calls.includes("worker"));
+    if (authorized) {
+      assert.equal(f.stage().holdReason, "environment-resolve-interrupted");
+      assert.ok(!f.calls.includes("resolve"));
+      f.store.operatorV2TaskAction(
+        f.taskId,
+        f.stage().revision,
+        "resume",
+        "operator-ui",
+      );
+      await restarted.tick();
+      assert.equal(f.stage().stage, "check");
+      assert.equal(f.stage().candidateCommit, candidate);
+      assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+      assert.ok(!f.calls.includes("worker"));
+    } else {
+      assert.equal(f.stage().stage, "check");
+      assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+    }
+  });
+}
 
 test("v2 treats a legacy Worker scope result as no changes", async () => {
   using f = fixture({

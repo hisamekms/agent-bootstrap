@@ -3840,6 +3840,16 @@ export class OrchestratorStore {
         "operator-resume",
       );
     if (
+      stage === "implement" &&
+      current.holdReason === "environment-resolve-interrupted"
+    )
+      return transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "environment-resolution-resumed",
+        holdReason: null,
+        journalAttempt: current.journalAttempt + 1,
+      });
+    if (
       stage === "merge-queue" &&
       current.holdReason === "merge-method-not-allowed"
     ) {
@@ -4021,6 +4031,60 @@ export class OrchestratorStore {
             },
           );
       }
+      return true;
+    });
+  }
+
+  #currentV2ExecutorStage(
+    taskId: string,
+    revision: number,
+    executionId: string,
+  ) {
+    const state = v2Task(this.#db, taskId);
+    const execution = this.#execution(executionId);
+    if (
+      execution?.status === "running" &&
+      execution.actor === "Executor" &&
+      execution.mode === "task" &&
+      execution.taskId === taskId &&
+      state?.stage === "implement" &&
+      state.revision === revision &&
+      !state.holdReason &&
+      this.#task(taskId)?.status === "registered" &&
+      this.#goal(state.goalId)?.status === "active" &&
+      !v2GoalDiscardOrigin(this.#db, state.goalId) &&
+      !this.#hostCheckJob() &&
+      !this.#goalWaiting(state.goalId) &&
+      !goalNoteBoundaryHold(this.#db, state.goalId)
+    )
+      return state;
+  }
+
+  canContinueV2Executor(
+    taskId: string,
+    revision: number,
+    executionId: string,
+  ): boolean {
+    return this.#read(
+      () => !!this.#currentV2ExecutorStage(taskId, revision, executionId),
+    );
+  }
+
+  authorizeV2ExecutorVm(
+    taskId: string,
+    revision: number,
+    phase: "worker" | "provisioner",
+    executionId: string,
+  ): boolean {
+    return this.workflowWrite((_db, audit) => {
+      const state = this.#currentV2ExecutorStage(taskId, revision, executionId);
+      if (!state) return false;
+      audit.append("task.vm-phase-authorized", "task", taskId, {
+        revision,
+        attempt: state.journalAttempt,
+        phase,
+        executionId,
+      });
       return true;
     });
   }

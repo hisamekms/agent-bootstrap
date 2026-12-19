@@ -125,8 +125,10 @@ import {
   readHostCheckArchive,
   taskEnvironmentPlan,
   taskEnvironmentProfile,
+  type ExecutorVmAdmission,
   type TaskEnvironmentOptions,
 } from "./task-environment.ts";
+import { ExecutorVmStartCancelled } from "./vm-job.ts";
 import {
   codexFailureActions,
   isCodexFailureCode,
@@ -211,6 +213,7 @@ import {
   type TrustedHost,
 } from "../trusted-host.ts";
 import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
+import { ConfigError } from "../config/messages.ts";
 import {
   allowsPath,
   contentDigest,
@@ -366,6 +369,7 @@ export interface V2TaskExecutor {
       resumePin?: PinnedCandidate;
       previousBase?: string;
       checkProtectedPaths?: readonly string[];
+      admitExecutorVm?: ExecutorVmAdmission;
     },
   ): Promise<{
     flow: TaskFlow;
@@ -772,6 +776,7 @@ export function createTaskExecutor(
       v2,
       checkProtectedPaths,
       continuationEnvironment,
+      admitExecutorVm,
     }: {
       verification: Verification | undefined;
       toolchainProfile: ProfileName | undefined;
@@ -782,6 +787,7 @@ export function createTaskExecutor(
       };
       v2?: true;
       checkProtectedPaths?: readonly string[];
+      admitExecutorVm?: ExecutorVmAdmission;
     } = readTaskProfiles(),
   ) {
     const git = localGit(directory, branch);
@@ -821,6 +827,33 @@ export function createTaskExecutor(
     let firstReviewerMetrics: ReturnType<typeof actorRunMetrics> | undefined;
     let verificationResult: ActorResult = {};
     const scanCandidate = scan ?? (v2 ? builtInCredentialScanner : undefined);
+    let releaseWorkerVm: (() => void) | undefined;
+    let resolvingCandidate = false;
+    let resolutionVm: Awaited<ReturnType<ExecutorVmAdmission>> | undefined;
+    const admitCurrentExecutorVm: ExecutorVmAdmission | undefined =
+      admitExecutorVm && state
+        ? async (phase, executionId) => {
+            const evidence = contentDigest(await journal.read());
+            const lease =
+              resolutionVm ?? (await admitExecutorVm(phase, executionId));
+            try {
+              if (contentDigest(await journal.read()) !== evidence)
+                throw new ExecutorVmStartCancelled();
+              await git.assertTaskBranchBase(task.id, state.baseMainCommit!);
+              lease.assertCurrent();
+              if (resolvingCandidate) {
+                // A resolve can fall back to lock generation and then build
+                // its outputs. Keep one lease through its durable result.
+                resolutionVm = lease;
+                return { ...lease, release() {} };
+              }
+              return lease;
+            } catch (error) {
+              if (lease !== resolutionVm) lease.release();
+              throw error;
+            }
+          }
+        : undefined;
     const environmentPlan = taskEnvironmentPlan({
       options: options.environment,
       repository: join(directory, "repository.git"),
@@ -831,6 +864,9 @@ export function createTaskExecutor(
       toolchainProfile,
       scan: scanCandidate,
       ...(v2 && { v2 }),
+      ...(admitCurrentExecutorVm && {
+        admitExecutorVm: admitCurrentExecutorVm,
+      }),
       ...(options.protectedPaths && { protectedPaths: options.protectedPaths }),
     });
     // Read once so the prompts and the audit record use the same language.
@@ -1185,22 +1221,31 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           const { files: noteFiles } = await goalNoteFiles("executor", id);
           if (noteFiles.length)
             readOnlyFiles = [...(readOnlyFiles ?? []), ...noteFiles];
-          const run = await host.runWorker(
-            {
-              ...plan,
-              command,
-              sandbox: {
-                ...plan.sandbox,
-                ...(readOnlyFiles && { readOnlyFiles }),
+          const launch = () =>
+            host.runWorker(
+              {
+                ...plan,
+                command,
+                sandbox: {
+                  ...plan.sandbox,
+                  ...(readOnlyFiles && { readOnlyFiles }),
+                },
               },
-            },
-            id,
-            context,
-            {
-              ...runOptions,
-              taskExecution: true,
-            },
-          );
+              id,
+              context,
+              {
+                ...runOptions,
+                taskExecution: true,
+              },
+            );
+          if (admitCurrentExecutorVm && !id)
+            throw new ExecutorVmStartCancelled();
+          const lease = id
+            ? await admitCurrentExecutorVm?.("worker", id)
+            : undefined;
+          releaseWorkerVm = lease?.release;
+          lease?.assertCurrent();
+          const run = await launch();
           if (run.workSessionDiscard) {
             auditSession("task.work-session-capture", id, {
               reason: "session-state-invalid",
@@ -1682,9 +1727,14 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             : state && diagnosisFeedback
               ? contentDigest([state.roundTrips, diagnosisFeedback])
               : undefined;
-        const pin = await (revise
-          ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
-          : integration.prepareCandidate(id, diagnosisFeedback));
+        const pin = await (
+          revise
+            ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
+            : integration.prepareCandidate(id, diagnosisFeedback)
+        ).finally(() => {
+          releaseWorkerVm?.();
+          releaseWorkerVm = undefined;
+        });
         try {
           store.recordTaskCandidateCreated(task.id, pin.candidate);
         } catch {
@@ -1926,7 +1976,20 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         currentCandidate: () => integration.currentCandidate(),
         ...(environmentPlan.resolveCandidate &&
           (v2 || !verification) && {
-            resolve: (id: string) => integration.resolveCandidate(id, v2),
+            async resolve(id: string) {
+              resolvingCandidate = true;
+              try {
+                await integration.resolveCandidate(
+                  id,
+                  v2,
+                  admitCurrentExecutorVm ? true : undefined,
+                );
+              } finally {
+                resolutionVm?.release();
+                resolutionVm = undefined;
+                resolvingCandidate = false;
+              }
+            },
           }),
       }),
       reject: (candidate, paths) =>
@@ -1966,7 +2029,12 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         },
       }),
     };
-    return { flow, integration };
+    const executorMayProvision =
+      options.environment?.autoBuild === true &&
+      (isBunProfile(task.content.profile) ||
+        !!environmentPlan.prepareEnvironmentUpdate ||
+        !!environmentPlan.rebaseEnvironment);
+    return { flow, integration, executorMayProvision };
   }
 
   const instructionLayersBaseFor = (task: Task) =>
@@ -2111,7 +2179,15 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
     },
     async openV2(
       task,
-      { branch, base, attempt, resumePin, previousBase, checkProtectedPaths },
+      {
+        branch,
+        base,
+        attempt,
+        resumePin,
+        previousBase,
+        checkProtectedPaths,
+        admitExecutorVm,
+      },
     ) {
       if (
         branch !== taskBranch(task.id) ||
@@ -2173,6 +2249,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         v2: true,
         ...(continuationEnvironment && { continuationEnvironment }),
         ...(checkProtectedPaths && { checkProtectedPaths }),
+        ...(admitExecutorVm && { admitExecutorVm }),
       });
       if (resumePin) {
         if (resumePin.base !== base) throw new Error("candidate-mismatch");
@@ -2724,6 +2801,7 @@ export async function runTaskActor<T>(
   ctx: {
     missingEnvironmentRole?: () => "Executor" | "Verification";
     v2?: true;
+    executorAdmission?: true;
   } = {},
 ) {
   const { id, retries } = task;
@@ -2763,28 +2841,34 @@ export async function runTaskActor<T>(
           error.code === "write-failed"))
     )
       throw error;
-    failure =
-      error instanceof ClaudeRunError ||
-      error instanceof CommitMessageError ||
-      error instanceof WorkerNoChangesError ||
-      error instanceof WorkerScopeViolationError ||
-      error instanceof ExecutorCheckpointLimitError ||
-      error instanceof WorkerPathRulesTooLargeError ||
-      error instanceof EnvironmentError ||
-      error instanceof InstructionLayerError ||
-      error instanceof SecretTestRequiredError ||
-      (error instanceof PublishError && error.code === "publish-not-ready") ||
-      (error instanceof OrchestratorStoreError &&
-        error.code === "stale-task-stage") ||
-      (error instanceof GitIntegrationError &&
-        (error.code === "unsafe-input-symlink" || error.code === "stale-base"))
-        ? error.code
-        : error instanceof TaskError &&
-            error.message === "question-session-unavailable"
-          ? error.message
-          : observed.outcome === "ok" && mode === "task"
-            ? "candidate-failed"
-            : "host-error";
+    if (ctx.executorAdmission && error instanceof ExecutorVmStartCancelled)
+      failure = "interrupted";
+    else if (ctx.executorAdmission && error instanceof ConfigError)
+      failure = "config-invalid";
+    else
+      failure =
+        error instanceof ClaudeRunError ||
+        error instanceof CommitMessageError ||
+        error instanceof WorkerNoChangesError ||
+        error instanceof WorkerScopeViolationError ||
+        error instanceof ExecutorCheckpointLimitError ||
+        error instanceof WorkerPathRulesTooLargeError ||
+        error instanceof EnvironmentError ||
+        error instanceof InstructionLayerError ||
+        error instanceof SecretTestRequiredError ||
+        (error instanceof PublishError && error.code === "publish-not-ready") ||
+        (error instanceof OrchestratorStoreError &&
+          error.code === "stale-task-stage") ||
+        (error instanceof GitIntegrationError &&
+          (error.code === "unsafe-input-symlink" ||
+            error.code === "stale-base"))
+          ? error.code
+          : error instanceof TaskError &&
+              error.message === "question-session-unavailable"
+            ? error.message
+            : observed.outcome === "ok" && mode === "task"
+              ? "candidate-failed"
+              : "host-error";
     if (failure === "candidate-failed" || failure === "host-error") {
       try {
         if (error instanceof Error)
@@ -2803,10 +2887,16 @@ export async function runTaskActor<T>(
     if (error instanceof SecretTestRequiredError) next = error.next;
     if (error instanceof InstructionLayerError) next = error.next;
     if (error instanceof DeclarationError) next = error.message;
+    if (failure === "config-invalid" && error instanceof ConfigError)
+      next = `${error.message} ${error.next}`;
     if (error instanceof CommitMessageError) next = error.message;
   }
   const timedOut = mode !== "verification" && observed.outcome === "timed-out";
-  if (mode !== "verification" && failure !== "stale-task-stage") {
+  if (
+    mode !== "verification" &&
+    failure !== "stale-task-stage" &&
+    failure !== "interrupted"
+  ) {
     if (observed.code) failure = observed.code;
     else if (timedOut) failure = "timed-out";
     else if (
@@ -2880,6 +2970,7 @@ export async function runTaskActor<T>(
                 ? { next: codexFailureActions[failure] }
                 : (failure === "invalid-commit-subject" ||
                       failure === "secret-test-required" ||
+                      failure === "config-invalid" ||
                       failure === "env-build-failed" ||
                       isInstructionLayerCode(failure)) &&
                     next

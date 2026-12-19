@@ -66,6 +66,11 @@ import type { OrchestratorStore } from "./store.ts";
 
 const buildWaitMs = 5 * 60 * 1000;
 
+export type ExecutorVmAdmission = (
+  phase: "worker" | "provisioner",
+  executionId: string,
+) => Promise<{ release: () => void; assertCurrent: () => void }>;
+
 /**
  * A dependency update would change files outside the Task's paths that the
  * host does not cover implicitly. `violations` are screened for display.
@@ -277,12 +282,26 @@ export function taskEnvironment(
   options: TaskEnvironmentOptions,
   journal: Pick<OrchestratorStore, "recordTaskEnvironment">,
   repository: string,
+  admitExecutorVm?: ExecutorVmAdmission,
 ) {
-  const ensure = async ({
-    commit,
-    profile,
-    executionId,
-  }: Parameters<EnsureTaskEnvironment>[0]) => {
+  const build = async <T>(
+    host: ProvisionerHost,
+    executionId: string,
+    run: (assertCurrent: () => void) => Promise<T>,
+  ) => {
+    const lease = await admitExecutorVm?.("provisioner", executionId);
+    try {
+      return await withBuildSlot(host, () =>
+        run(lease?.assertCurrent ?? (() => {})),
+      );
+    } finally {
+      lease?.release();
+    }
+  };
+  const ensure = async (
+    { commit, profile, executionId }: Parameters<EnsureTaskEnvironment>[0],
+    authorizeBuild?: () => Promise<void>,
+  ) => {
     if (!executionId) throw new EnvironmentError();
     const { host } = options;
     options.requireAudit(executionId);
@@ -348,9 +367,12 @@ export function taskEnvironment(
         if (options.autoBuild !== true)
           throw new EnvironmentError("env-missing");
         checkTree();
-        await withBuildSlot(host, async () => {
+        await build(host, executionId, async (assertCurrent) => {
           cacheHit = holdCached();
           if (!cacheHit) {
+            assertCurrent();
+            await authorizeBuild?.();
+            assertCurrent();
             options.requireAudit(executionId);
             const result = await buildEnvironmentPlan(
               plan,
@@ -432,6 +454,7 @@ export function taskEnvironment(
     executionId: string,
     operation: Extract<EnvironmentOperation, "resolve" | "update">,
     update?: DeclaredEnvironmentUpdate,
+    authorizeBuild?: () => Promise<void>,
   ) {
     if (options.autoBuild !== true)
       throw new EnvironmentError(
@@ -458,9 +481,13 @@ export function taskEnvironment(
       cacheHit: false,
     });
     let failure: EnvironmentError | undefined;
+    let fatal: { error: unknown } | undefined;
     let result: Awaited<ReturnType<typeof provisionEnvironment>> | undefined;
     try {
-      result = await withBuildSlot(host, () => {
+      result = await build(host, executionId, async (assertCurrent) => {
+        assertCurrent();
+        await authorizeBuild?.();
+        assertCurrent();
         options.requireAudit(executionId);
         return provisionEnvironment(
           {
@@ -480,6 +507,8 @@ export function taskEnvironment(
     } catch (error) {
       failure =
         error instanceof EnvironmentError ? error : new EnvironmentError();
+      if (admitExecutorVm && !(error instanceof EnvironmentError))
+        fatal = { error };
     }
     journal.recordTaskEnvironment(executionId, {
       kind: "environment.finished",
@@ -498,6 +527,7 @@ export function taskEnvironment(
             ...(operation === "update" && { packageDiff: result!.packageDiff }),
           }),
     });
+    if (fatal) throw fatal.error;
     if (failure) throw failure;
     return { ...result!, invocationId };
   }
@@ -605,6 +635,7 @@ export function taskEnvironmentPlan({
   scan,
   protectedPaths = () => [],
   v2,
+  admitExecutorVm,
 }: {
   options: TaskEnvironmentOptions | undefined;
   repository: string;
@@ -617,6 +648,7 @@ export function taskEnvironmentPlan({
   /** Live host-protected paths, read when an update changes key files. */
   protectedPaths?: () => readonly string[];
   v2?: true;
+  admitExecutorVm?: ExecutorVmAdmission;
 }) {
   const {
     paths,
@@ -627,7 +659,8 @@ export function taskEnvironmentPlan({
   const profile = verificationProfile ?? toolchainProfile;
   const candidateProfile = isBunProfile(profile) ? profile : executorProfile;
   const environment =
-    envOptions && taskEnvironment(envOptions, store, repository);
+    envOptions &&
+    taskEnvironment(envOptions, store, repository, admitExecutorVm);
   const autoBuild = envOptions?.autoBuild === true;
   const stale =
     autoBuild && environment && task.retries > 0
@@ -797,8 +830,11 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           pin: PinnedCandidate,
           executorBase: string,
           id: string,
-          authorize: (paths: readonly string[]) => Promise<void>,
+          authorize: (paths?: readonly string[]) => Promise<void>,
         ) {
+          const authorizeBuild = admitExecutorVm
+            ? () => authorize()
+            : undefined;
           const [candidate, source] = await Promise.all([
             readTree(pin.candidate),
             readTree(executorBase),
@@ -834,12 +870,15 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
                 ),
               ]);
               if (oldPlan.key !== newPlan.key && newPlan.layers.length) {
-                const held = await environment({
-                  role: "Verification",
-                  profile: candidateProfile,
-                  commit: pin.candidate,
-                  executionId: id,
-                });
+                const held = await environment(
+                  {
+                    role: "Verification",
+                    profile: candidateProfile,
+                    commit: pin.candidate,
+                    executionId: id,
+                  },
+                  authorizeBuild,
+                );
                 held.release();
               }
             }
@@ -850,12 +889,15 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             (await allowsEmptyLock(candidate, next.layout.keyFiles.length))
           ) {
             try {
-              const held = await environment({
-                role: "Verification",
-                profile: candidateProfile,
-                commit: pin.candidate,
-                executionId: id,
-              });
+              const held = await environment(
+                {
+                  role: "Verification",
+                  profile: candidateProfile,
+                  commit: pin.candidate,
+                  executionId: id,
+                },
+                authorizeBuild,
+              );
               if (bunVerification) return { candidate: pin.candidate, held };
               held.release();
               return { candidate: pin.candidate };
@@ -879,13 +921,16 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
               .taskScopeGrants(task.id, pin)
               .some(({ path }) => path === bunAdapter.lockPath);
           assertAllowed([bunAdapter.lockPath], allowLock);
-          await authorize([bunAdapter.lockPath]);
+          const authorizeResolution = () => authorize([bunAdapter.lockPath]);
+          if (!admitExecutorVm) await authorizeResolution();
           try {
             const result = await environment.mutate(
               candidateProfile,
               pin.candidate,
               id,
               "resolve",
+              undefined,
+              admitExecutorVm ? authorizeResolution : undefined,
             );
             const resolved = await writeEnvironment(
               pin.base,
@@ -906,12 +951,15 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             )
               throw new EnvironmentError("env-lock-mismatch");
             if (!bunVerification) {
-              const held = await environment({
-                role: "Verification",
-                profile: candidateProfile,
-                commit: resolved,
-                executionId: id,
-              });
+              const held = await environment(
+                {
+                  role: "Verification",
+                  profile: candidateProfile,
+                  commit: resolved,
+                  executionId: id,
+                },
+                authorizeBuild,
+              );
               held.release();
             }
             return { candidate: resolved };
