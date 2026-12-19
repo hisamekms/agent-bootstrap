@@ -183,6 +183,18 @@ async function hostCheckEnvironmentPlan(
   };
 }
 
+export async function hostCheckEnvironmentNeedsBuild(
+  ...args: Parameters<typeof hostCheckEnvironmentPlan>
+) {
+  const cached = await hostCheckEnvironmentPlan(...args);
+  if (!cached) return false;
+  const { plan, store, workspace } = cached;
+  return (
+    (!!workspace?.layout.outputs.length && !store.get(workspace.key)) ||
+    plan.layers.some(({ identity }) => !store.get(identity.key))
+  );
+}
+
 /** Read the candidate cache entries selected by Verification without provisioning them. */
 export async function hostCheckArchiveDigest(
   ...args: Parameters<typeof hostCheckEnvironmentPlan>
@@ -785,9 +797,12 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
   };
   return {
     ...(environment && {
-      ensureEnvironment: (input: Parameters<EnsureTaskEnvironment>[0]) =>
+      ensureEnvironment: (
+        input: Parameters<EnsureTaskEnvironment>[0],
+        authorizeBuild?: () => Promise<void>,
+      ) =>
         isBunProfile(input.profile)
-          ? environment(input)
+          ? environment(input, authorizeBuild)
           : Promise.resolve(undefined),
     }),
     ...(declaration && {

@@ -8801,6 +8801,7 @@ function taskWorkflowControls(
         "merge-rejected",
         "merge-method-not-allowed",
         "approval-inputs-unavailable",
+        "host-check-env-missing",
         "remote-checks-failed",
         "remote-merge-queue",
       ].includes(hold) ||
@@ -8830,6 +8831,9 @@ function taskWorkflowControls(
       "section",
       "card stack",
       ...message,
+      ...(hold === "host-check-env-missing" && guide.steps
+        ? [textElement("p", guide.steps, "meta")]
+        : []),
       ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       ...(usage && atBudgetLimit
         ? [
