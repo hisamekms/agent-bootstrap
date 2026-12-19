@@ -2752,10 +2752,19 @@ generic diagnostic, and the host audits the redaction.
 After CheckApproval, the host compares the candidate with the Task's pinned
 base and evaluates the triggers in the private host-check declarations. See
 [Declare host checks for the target](#declare-host-checks-for-the-target).
-When a host gate is required, the Task waits at `host-check-required` before
-any VM gate runs. The wait releases the job slot.
-If the Check profile uses a cached environment, its archive must already
-be available so the host can include its digest in the approval.
+When a host gate is required and the Check profile uses a cached environment,
+the host includes its archive digest in the approval request. If the archive
+is missing and `environment.autoBuild` is enabled, the host builds the
+candidate's environment after any required CheckApproval and before creating
+the host-check request. Once the request is ready, the Task waits at
+`host-check-required` and releases the job slot before any VM gate runs.
+
+If `environment.autoBuild` is disabled and the required archive is missing,
+the Task holds at `host-check-env-missing`. Enable `environment.autoBuild`
+in the private settings and resume the Task. If local `main` has the same
+environment key as the candidate, you can instead run
+`agent-bootstrap environment build --target <dir> --allow-network` before
+resuming.
 
 Only a human can answer in the Workplace Task detail. Review the pinned
 checks, the host exposure and the digest, then acknowledge the exposure to
