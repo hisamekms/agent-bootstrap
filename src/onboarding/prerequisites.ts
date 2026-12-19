@@ -83,7 +83,11 @@ import {
   defaultProfiles,
 } from "./artifacts.ts";
 import { siwcGrantPresence, siwcGrantSavedAt } from "../siwc.ts";
-import { authNoticeStatus } from "../local-orchestrator/auth-notices.ts";
+import {
+  authExpiryStage,
+  authExpiryTiming,
+  authNoticeStatus,
+} from "../local-orchestrator/auth-notices.ts";
 
 export type Status = "ok" | "missing" | "wrong" | "skipped";
 
@@ -808,26 +812,55 @@ export async function doctor(
   }
   if (layers) {
     const actorHarnesses = layers.actorHarnesses;
+    const presence =
+      host.platform === "darwin"
+        ? await siwcGrantPresence(
+            root,
+            host.env,
+            host === systemHost ? userInfo().username : host.env.USER,
+            async (service, account) => {
+              const { code } = await host.command(
+                "/usr/bin/security",
+                ["find-generic-password", "-s", service, "-a", account],
+                { PATH: "/usr/bin:/bin" },
+              );
+              return code === 0
+                ? "present"
+                : code === 44
+                  ? "missing"
+                  : "unavailable";
+            },
+          )
+        : "unavailable";
     const { elapsedDays, expiries, ungrantedVariables } = authNoticeStatus(
       layers.config,
-      siwcGrantSavedAt(host.env),
+      presence === "missing" ? undefined : siwcGrantSavedAt(host.env),
     );
+    const threshold = layers.config.authNotices?.codexAfterDays;
+    const renewalDue =
+      elapsedDays !== undefined &&
+      threshold !== undefined &&
+      elapsedDays >= threshold;
     add(
       check(
         "codex-grant-age",
-        elapsedDays === undefined ? "skipped" : "ok",
+        elapsedDays === undefined ? "skipped" : renewalDue ? "wrong" : "ok",
         elapsedDays === undefined
           ? "Codex の認可からの経過日数は不明です。正確な期限は分かりません。"
-          : `Codex の認可から ${elapsedDays} 日経過しました。更新時期の目安で、正確な期限は分かりません。`,
+          : `Codex の認可から ${elapsedDays} 日経過しました。${
+              renewalDue
+                ? `更新時期の目安である ${threshold} 日以上が経過しています。`
+                : "更新時期の目安です。"
+            }正確な期限は分かりません。`,
       ),
       false,
     );
-    for (const { variable, date } of expiries)
+    for (const { variable, date, daysLeft } of expiries)
       add(
         check(
           `auth-expiry-${variable}`,
-          "ok",
-          `${variable} の有効期限は ${date} です。`,
+          authExpiryStage(daysLeft) === undefined ? "ok" : "wrong",
+          `${variable} の有効期限は ${date} です（${authExpiryTiming(daysLeft)}）。`,
         ),
         false,
       );
@@ -853,26 +886,6 @@ export async function doctor(
       },
       false,
     );
-    const presence =
-      host.platform === "darwin"
-        ? await siwcGrantPresence(
-            root,
-            host.env,
-            host === systemHost ? userInfo().username : host.env.USER,
-            async (service, account) => {
-              const { code } = await host.command(
-                "/usr/bin/security",
-                ["find-generic-password", "-s", service, "-a", account],
-                { PATH: "/usr/bin:/bin" },
-              );
-              return code === 0
-                ? "present"
-                : code === 44
-                  ? "missing"
-                  : "unavailable";
-            },
-          )
-        : "unavailable";
     add(
       check(
         "siwc-grant",
