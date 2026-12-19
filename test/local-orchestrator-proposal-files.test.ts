@@ -46,6 +46,7 @@ type Tree = Record<
 >;
 const host = { kind: "host" } as const;
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
+const gitTestOptions = { timeout: 30_000 };
 
 async function proposalFixture(
   state: ReturnType<typeof orchestratorFixture>,
@@ -266,7 +267,9 @@ async function proposalFixture(
   };
 }
 
-test("reads only exact changed paths from the pinned commits", async () => {
+const pinnedPathsTest =
+  "reads only exact changed paths from the pinned commits";
+test(pinnedPathsTest, gitTestOptions, async () => {
   using state = orchestratorFixture("lo-files-");
   const path = "src/a";
   const fixture = await proposalFixture(
@@ -364,7 +367,9 @@ test("rejects a mismatched pinned diff digest", async () => {
     );
 });
 
-test("classifies binary, rename, delete, add, symlink and mode-only changes", async () => {
+const fileKindsTest =
+  "classifies binary, rename, delete, add, symlink and mode-only changes";
+test(fileKindsTest, gitTestOptions, async () => {
   using state = orchestratorFixture("lo-files-kinds-");
   const fixture = await proposalFixture(
     state,
@@ -877,7 +882,9 @@ test("rename hints require equal non-empty blobs and equal modes", async () => {
   });
 });
 
-test("control paths use exactly their screened escaped selectors", async () => {
+const controlPathsTest =
+  "control paths use exactly their screened escaped selectors";
+test(controlPathsTest, gitTestOptions, async () => {
   using state = orchestratorFixture("lo-files-control-path-");
   const before = "src/a\u202e\u2028\u2066b";
   const escaped = "src/a\\u202e\\u2028\\u2066b";
@@ -949,7 +956,9 @@ test("default-ignorable paths require their exact escaped selectors", async () =
   });
 });
 
-test("CRLF, invalid UTF-8, and ignorable code points are reported or escaped", async () => {
+const escapedContentTest =
+  "CRLF, invalid UTF-8, and ignorable code points are reported or escaped";
+test(escapedContentTest, gitTestOptions, async () => {
   using state = orchestratorFixture("lo-files-text-fidelity-");
   const path = "src/a";
   const symlink = "src/link";
@@ -1004,7 +1013,9 @@ test("CRLF, invalid UTF-8, and ignorable code points are reported or escaped", a
   });
 });
 
-test("mixed endings and CRLF to LF conversions preserve visible CRs", async () => {
+const mixedEndingsTest =
+  "mixed endings and CRLF to LF conversions preserve visible CRs";
+test(mixedEndingsTest, gitTestOptions, async () => {
   using state = orchestratorFixture("lo-files-mixed-crlf-");
   const mixed = "src/mixed";
   const converted = "src/converted";

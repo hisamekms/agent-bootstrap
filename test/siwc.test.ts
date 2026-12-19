@@ -23,6 +23,7 @@ import {
 } from "../src/config/layers.ts";
 import {
   siwcGrantPresence,
+  siwcGrantSavedAt,
   siwcProvider,
   SiwcError,
   type SiwcRefreshEvent,
@@ -37,6 +38,7 @@ const registration = {
 const oldToken = "fixture-refresh-before";
 const newToken = "fixture-refresh-after";
 const access = "fixture-access";
+const savedAt = Date.parse("2026-12-01T00:00:00Z");
 type Options = Parameters<typeof siwcProvider>[0];
 
 async function fixture(t: TestContext, options: Partial<Options> = {}) {
@@ -103,7 +105,8 @@ async function fixture(t: TestContext, options: Partial<Options> = {}) {
     root,
     state,
     provider: siwcProvider(deps),
-    register: () => writePrivateConfig(file, state, registration),
+    register: (grantSavedAt?: number) =>
+      writePrivateConfig(file, state, { ...registration, grantSavedAt }),
     token: () => token,
   };
 }
@@ -116,12 +119,13 @@ const errorCode = (code: SiwcError["code"]) => (error: unknown) =>
 
 test("SIWC saves the rotated token and records the outcome before handing off access", async (t) => {
   const f = await fixture(t);
-  f.register();
+  f.register(savedAt);
   await f.provider.withAccessToken(async (token) => {
     assert.ok(token === access);
     assert.ok(f.token() === newToken);
     assert.deepEqual(f.actions, ["read", "refresh", "write"]);
     assert.deepEqual(f.events, [{ event: "siwc-refresh", status: "ok" }]);
+    assert.equal(siwcGrantSavedAt(f.env), savedAt);
   });
 });
 
@@ -129,10 +133,11 @@ test("SIWC missing registration and missing Keychain item stop without consent",
   const f = await fixture(t);
   await assert.rejects(f.provider.accessToken(), errorCode("siwc-missing"));
   assert.deepEqual(f.actions, []);
-  f.register();
+  f.register(savedAt);
   await f.deps.keychain(registration.hostId, userInfo().username).delete();
   await assert.rejects(f.provider.accessToken(), errorCode("siwc-missing"));
   assert.deepEqual(f.actions, ["delete", "read"]);
+  assert.equal(siwcGrantSavedAt(f.env), undefined);
   assert.deepEqual(
     f.events,
     Array.from({ length: 2 }, () => ({
@@ -159,13 +164,14 @@ for (const status of [400, 401, 503, "network"] as const) {
         return new Response("fixture private response body", { status });
       },
     });
-    f.register();
+    f.register(savedAt);
     const rejected = status === 400 || status === 401;
     const code = rejected ? "siwc-rejected" : "siwc-unavailable";
     await assert.rejects(f.provider.accessToken(), errorCode(code));
     assert.deepEqual(requests, rejected ? ["refresh", "revoke"] : ["refresh"]);
     assert.deepEqual(f.actions, rejected ? ["read", "delete"] : ["read"]);
     assert.ok(f.token() === (rejected ? null : oldToken));
+    assert.equal(siwcGrantSavedAt(f.env), rejected ? undefined : savedAt);
     assert.deepEqual(f.events, [
       { event: "siwc-refresh", status: "failed", code },
     ]);
@@ -174,7 +180,7 @@ for (const status of [400, 401, 503, "network"] as const) {
 
 test("failed refresh persistence revokes the replacement and withholds access", async (t) => {
   const f = await fixture(t);
-  f.register();
+  f.register(savedAt);
   const provider = siwcProvider({
     ...f.deps,
     keychain(hostId, account) {
@@ -192,6 +198,7 @@ test("failed refresh persistence revokes the replacement and withholds access", 
   );
   assert.deepEqual(f.actions, ["read", "refresh", "revoke", "delete"]);
   assert.ok(f.token() === null);
+  assert.equal(siwcGrantSavedAt(f.env), undefined);
   assert.deepEqual(f.events, [
     { event: "siwc-refresh", status: "failed", code: "siwc-rejected" },
   ]);

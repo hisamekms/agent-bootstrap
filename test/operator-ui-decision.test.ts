@@ -4,6 +4,19 @@ import { outputLanguageSetting } from "../src/operator-ui/web/output-language-se
 
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { join } from "node:path";
+import {
+  configRoot,
+  projectConfigDirectory,
+  writePrivateConfig,
+} from "../src/config/layers.ts";
+import { watchAuthRenewalNotices } from "../src/local-orchestrator/auth-notices.ts";
+import {
+  operatorActivityRevision,
+  projectOperatorInbox,
+} from "../src/local-orchestrator/operator-read.ts";
+import { configEnv } from "./config-fixture.ts";
+import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import {
   createPreviewMethods,
   decisionCardFixtures,
@@ -2062,6 +2075,64 @@ function hostDocument(t: TestContext) {
     "adopted-rules",
   ]);
 }
+
+test("an open Workplace updates an auth renewal card after expiry edits and midnight", async (t) => {
+  using fixture = orchestratorFixture("workplace-auth-revision-");
+  const env = configEnv(fixture.root);
+  const directory = projectConfigDirectory("fixture", env);
+  const configureExpiry = (date: string) =>
+    writePrivateConfig(join(directory, "local.json"), configRoot(env), {
+      version: 1,
+      secretEnv: { FIXTURE_KEY: { secret: "fixture", actors: ["Executor"] } },
+      authNotices: { secretEnv: { FIXTURE_KEY: date } },
+    });
+  configureExpiry("2026-12-20");
+  const source = {
+    store: fixture.store,
+    target: "fixture",
+    authNotices: watchAuthRenewalNotices("fixture", directory, env),
+  };
+  let now = new Date(2026, 11, 15, 12).getTime();
+  const { elements, inbox } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  methods["inbox.list"] = () => projectOperatorInbox(source, { now });
+  const panel = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  panel.connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  assert.match(inbox.visibleText, /2026-12-20（あと 5 日）/);
+
+  let revision = operatorActivityRevision(source, now);
+  // Mirror the activity.changed refresh without a socket.
+  async function activityTick() {
+    const next = operatorActivityRevision(source, now);
+    if (next === revision) return;
+    revision = next;
+    await panel.refresh();
+  }
+
+  configureExpiry("2026-12-21");
+  now += 5_000;
+  await activityTick();
+  assert.match(inbox.visibleText, /2026-12-21（あと 6 日）/);
+
+  now = new Date(2026, 11, 16).getTime();
+  await activityTick();
+  assert.match(inbox.visibleText, /2026-12-21（あと 5 日）/);
+  assert.doesNotMatch(inbox.visibleText, /あと 6 日/);
+  assert.equal(operatorActivityRevision(source, now + 5_000), revision);
+});
 
 test("Goal list groups failed Goals and Goals with operator actions", async (t) => {
   const { elements } = hostDocument(t);
