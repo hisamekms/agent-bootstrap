@@ -1307,7 +1307,8 @@ export function operatorActivityRevision(
     { ...source, secretTests: () => checks },
     { now },
   ).filter(({ weight }) => weight === "info").length;
-  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}`;
+  const authNotices = source.authNotices?.(now).length ?? 0;
+  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authNotices}`;
 }
 
 export const goalStatuses = [

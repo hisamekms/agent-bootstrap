@@ -99,6 +99,10 @@ import { validCodexModel } from "../codex-exec.ts";
 import { EgressPolicy, type HostPort } from "../egress-policy.ts";
 import { CLAUDE_MOUNT_ENV } from "../claude-code.ts";
 import {
+  calendarDateMs,
+  type AuthNoticeSettings,
+} from "../auth-notice-settings.ts";
+import {
   isSafeCredentialVariable,
   VERIFICATION_TIMEOUT_LIMIT_MS,
 } from "../sandbox-runtime.ts";
@@ -203,6 +207,7 @@ export interface Config {
   language?: { output?: OutputLanguage };
   /** Private debugging settings, local.json only. */
   diagnostics?: { guestOutput?: GuestOutputMode };
+  authNotices?: AuthNoticeSettings;
   concierge?: {
     lifetimeMinutes?: number;
     idleMinutes?: number;
@@ -1002,6 +1007,32 @@ function parseReviewAutoMerge(
   return result;
 }
 
+function validateAuthNotices(value: unknown, layer: Layer, next: ConfigFix) {
+  const key = "authNotices";
+  if (layer !== "local")
+    invalid(key, "Allowed only in private local.json.", next);
+  const settings = record(value, key, next, ["codexAfterDays", "secretEnv"]);
+  if (Object.hasOwn(settings, "codexAfterDays")) {
+    const days = settings.codexAfterDays;
+    if (typeof days !== "number" || !Number.isSafeInteger(days) || days < 1)
+      invalid(`${key}.codexAfterDays`, "Expected a positive integer.", next);
+  }
+  if (Object.hasOwn(settings, "secretEnv")) {
+    const dates = record(settings.secretEnv, `${key}.secretEnv`, next);
+    for (const [variable, date] of Object.entries(dates)) {
+      if (
+        !isSafeCredentialVariable(variable) ||
+        calendarDateMs(date) === undefined
+      )
+        invalid(
+          `${key}.secretEnv`,
+          "Expected safe credential variable names and valid YYYY-MM-DD dates.",
+          next,
+        );
+    }
+  }
+}
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -1029,6 +1060,7 @@ export function parseConfig(
       "hostChecks",
       "review",
       "diagnostics",
+      "authNotices",
       "workflow",
       "recovery",
       "pacing",
@@ -1036,6 +1068,8 @@ export function parseConfig(
     );
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
+  if (Object.hasOwn(raw, "authNotices"))
+    validateAuthNotices(raw.authNotices, layer, next);
   let vmJobs: VmJobsConfig | undefined;
   if (Object.hasOwn(raw, "vmJobs")) {
     if (layer !== "user")
@@ -1737,6 +1771,8 @@ export function mergeConfig(
       );
     if (settings) {
       const next = layerFile(layer, env, directory);
+      if (Object.hasOwn(settings, "authNotices"))
+        validateAuthNotices(settings.authNotices, layer, next);
       validateWorkflow(settings, layer, next);
       validateRecovery(settings, layer, next);
       validatePacing(settings, layer, next);
@@ -1773,6 +1809,10 @@ export function mergeConfig(
   if (local.diagnostics?.guestOutput !== undefined) {
     config.diagnostics = { guestOutput: local.diagnostics.guestOutput };
     sources["diagnostics.guestOutput"] = "local";
+  }
+  if (local.authNotices) {
+    config.authNotices = local.authNotices;
+    sources.authNotices = "local";
   }
   if (local.hostChecks) {
     validateLocalHostChecks(local.hostChecks, user, env, directory);

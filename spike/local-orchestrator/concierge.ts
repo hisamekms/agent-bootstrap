@@ -28,6 +28,7 @@ import { systemHost } from "../../src/onboarding/prerequisites.ts";
 import { codexProvider, siwcCodexEndpoint } from "../../src/codex-exec.ts";
 import { siwcProvider, siwcSandboxCredential } from "../../src/siwc.ts";
 import { listenOperatorApi } from "../../src/local-orchestrator/operator-api.ts";
+import { watchAuthRenewalNotices } from "../../src/local-orchestrator/auth-notices.ts";
 import { DevBridgePortInUseError } from "../../src/local-orchestrator/dev-bridge.ts";
 import { secretTestFacts } from "../../src/local-orchestrator/secret-test-record.ts";
 import {
@@ -1087,6 +1088,11 @@ async function launchConcierge(
       result = await runRecyclingWorkplace(
         {
           ...apiOptions,
+          authNotices: watchAuthRenewalNotices(
+            target.project.name,
+            configDirectory,
+            target.env,
+          ),
           bootstrapRoot,
           mode,
           initialResume: flags.continue,

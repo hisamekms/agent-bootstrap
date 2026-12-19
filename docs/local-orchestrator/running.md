@@ -479,6 +479,39 @@ view, and schema version to the push service in the subscription (Apple's
 and the allowed origin as the VAPID `sub` claim. The VAPID keys are stored in
 `operator/push/vapid.json` in the project state directory with mode `0600`.
 
+### 認証の更新を知らせる
+
+`agent-bootstrap config edit --project <name>` で対象の private `local.json` を
+開き、必要な項目を追加します。下の例の `SERVICE_API_KEY` は、実際に
+`secretEnv` で渡している API キーの変数名に置き換えてください。
+`ANTHROPIC_API_KEY` はアダプターが予約しているため `secretEnv` に登録できず、
+この通知の対象外です。
+
+```json
+{
+  "authNotices": {
+    "codexAfterDays": 30,
+    "secretEnv": { "SERVICE_API_KEY": "2027-12-19" }
+  }
+}
+```
+
+Codex は認可を保存してからの経過日数で知らせます。更新時期の目安で、正確な
+期限は分かりません。保存時刻の記録がない認可は経過日数が不明です。保存し直す
+ときは `agent-bootstrap codex forget` に続けて
+`agent-bootstrap codex authorize` を実行します。
+
+API キーはホストの暦で期限の 14 日前・3 日前・当日以降に知らせます。
+キーを更新したら設定の期限も書き換えてください。項目はどちらも省略できます。
+`agent-bootstrap doctor` で Codex の経過日数と設定した期限を確認できます。
+期限を指定した変数が `secretEnv` にない場合も、そこで確認できます。
+
+Workplace の「あなたが答える」に対象と更新の手順が出ます。Push を登録した端末
+には、その時点の段階を端末ごとに一度送信します。Workplace が止まっていた間の
+段階はまとめて送らず、起動時点の段階を送ります。送信を試みた段階は再起動しても
+再送しません。Push には更新の知らせだけが出ます。認証状態や Task の進行は
+この設定で変わりません。
+
 ## Choose what the Reviewer can decide
 
 **任せ方** controls the defaults for **Goal の登録**, **Task の登録**, and

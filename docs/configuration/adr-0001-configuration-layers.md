@@ -155,7 +155,8 @@ Version 1 allows only these keys:
 
 The declaration cannot contain volume definitions, mounts, secret sources
 (`secrets`), actor secret grants (`secretEnv`), `microsandbox`, `actors`,
-`codex`, `hostChecks`, `review.humanPaths`, or `review.autoMerge`.
+`codex`, `hostChecks`, `review.humanPaths`, `review.autoMerge`, or
+`authNotices`.
 
 ### C4. Approval and drift
 
@@ -204,6 +205,21 @@ Re-approval replaces only `approved.json`. It never touches `local.json`.
 volume definitions, and secret source definitions. `local.json` can refer to
 volumes and secret sources defined in the user config. `agent-bootstrap
 config edit [--project <name>]` opens the right file in `$EDITOR`.
+
+`authNotices` は対象の private `local.json` 専用です。各項目は省略できます。
+
+- `authNotices.codexAfterDays` は正の整数です。Codex の認可を保存してから
+  指定の日数が経つと知らせます。
+- `authNotices.secretEnv` は、既存の `secretEnv` の変数名から有効期限への
+  対応です。期限は実在する日付を `YYYY-MM-DD` で書きます。たとえば
+  `secretEnv` に `SERVICE_API_KEY` を登録済みなら、
+  `"secretEnv": { "SERVICE_API_KEY": "2027-12-19" }` を `authNotices` に書きます。
+  `ANTHROPIC_API_KEY` はアダプターが予約しているため `secretEnv` に登録できず、
+  この通知の対象外です。期限を指定した変数が `secretEnv` にない場合、
+  `agent-bootstrap doctor` にその変数名と通知が出ない理由が表示されます。
+
+表示と更新手順は [認証の更新を知らせる](../local-orchestrator/running.md#認証の更新を知らせる)
+を参照してください。
 
 `hostChecks` is an ordered list allowed only in private `local.json`.
 The user layer and project declaration both reject it. Doctor reports

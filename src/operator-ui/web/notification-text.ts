@@ -9,6 +9,7 @@ const messages = {
   decision: (count: number) => `判断待ちが ${count} 件あります`,
   failure: (count: number) => `新たに失敗した Task が ${count} 件あります`,
   completion: (count: number) => `新たに完了した Goal が ${count} 件あります`,
+  "auth-renewal": () => "そろそろ認証をやり直してください",
   test: () => "通知のテストです",
 };
 
@@ -22,6 +23,7 @@ export function notificationFor(payload: unknown) {
       (k === "decision" ||
         k === "failure" ||
         k === "completion" ||
+        k === "auth-renewal" ||
         k === "test") &&
       typeof n === "number" &&
       Number.isInteger(n) &&
