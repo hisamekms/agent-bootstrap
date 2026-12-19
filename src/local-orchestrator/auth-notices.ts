@@ -45,6 +45,18 @@ export function authNoticeStatus(
   return { elapsedDays, expiries, ungrantedVariables };
 }
 
+export function authExpiryStage(daysLeft: number) {
+  if (daysLeft <= 0) return 0;
+  if (daysLeft <= 3) return 3;
+  if (daysLeft <= 14) return 14;
+}
+
+export function authExpiryTiming(daysLeft: number) {
+  if (daysLeft < 0) return "期限切れ";
+  if (daysLeft === 0) return "期限当日";
+  return `あと ${daysLeft} 日`;
+}
+
 function notice(
   identity: readonly (number | string)[],
   title: string,
@@ -94,18 +106,12 @@ export function authRenewalNotices(
   return [
     ...codex,
     ...expiries.flatMap(({ variable, date, daysLeft }) => {
-      if (daysLeft > 14) return [];
-      const stage = daysLeft <= 0 ? 0 : daysLeft <= 3 ? 3 : 14;
-      const timing =
-        daysLeft < 0
-          ? "期限切れ"
-          : daysLeft === 0
-            ? "期限当日"
-            : `あと ${daysLeft} 日`;
+      const stage = authExpiryStage(daysLeft);
+      if (stage === undefined) return [];
       return [
         notice(
           ["secretEnv", variable, date, stage],
-          `${variable} の有効期限 ${date}（${timing}）`,
+          `${variable} の有効期限 ${date}（${authExpiryTiming(daysLeft)}）`,
           "資格情報を更新し、設定の期限を書き換えてください。",
           authConfigCommand(project),
         ),

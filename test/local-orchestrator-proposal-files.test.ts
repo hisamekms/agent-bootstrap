@@ -976,60 +976,67 @@ test("default-ignorable paths require their exact escaped selectors", async () =
   });
 });
 
-test("CRLF, invalid UTF-8, and ignorable code points are reported or escaped", async () => {
-  using state = orchestratorFixture("lo-files-text-fidelity-");
-  const path = "src/a";
-  const symlink = "src/link";
-  const fixture = await proposalFixture(
-    state,
-    {
-      [path]: "old\r\n",
-    },
-    {
-      [path]: Buffer.concat([
-        Buffer.from("line\t\u115f\ufe0f\u{e0100}\x01\r\r\n"),
-        Buffer.from([0xff, 0x0d, 0x0a]),
-      ]),
-      "src/lone-cr": "ends in CR\r",
-      [symlink]: { mode: "120000", text: Buffer.from([0x61, 0xff]) },
-    },
-  );
-  const diff = await fixture.diff(path);
-  const content = await fixture.content(path);
-  const target = await fixture.diff(symlink);
-  const targetContent = await fixture.content(symlink);
-  assert.ok(isProposalFileDiff(diff) && isProposalFileContent(content));
-  const expected = "line\t\\u115f\\ufe0f\\udb40\\udd00\\u0001\\u000d";
-  assert.equal(diff.patch, `@@ -1 +1,2 @@\n-old\n+${expected}\n+�\n`);
-  assert.equal(content.content, `${expected}\n�\n`);
-  for (const view of [diff, content])
-    assert.partialDeepStrictEqual(view, { crlf: true, invalidUtf8: true });
-  assert.partialDeepStrictEqual(target, { newTarget: "a�", invalidUtf8: true });
-  const loneDiff = await fixture.diff("src/lone-cr");
-  const loneContent = await fixture.content("src/lone-cr");
-  assert.match(loneDiff?.patch as string, /ends in CR\\u000d/);
-  assert.equal(loneContent?.content, "ends in CR\\u000d");
-  assert.equal(loneDiff?.crlf, undefined);
-  assert.equal(loneContent?.crlf, undefined);
-  const scan = createCredentialScanner(
-    { leakPatterns: ["No(?= newline at end of file)"] },
-    state.root,
-    () => {},
-  );
-  const maskedMarker = await proposalFileDiff(
-    state.store,
-    state.root,
-    fixture.id,
-    "src/lone-cr",
-    scan,
-  );
-  assert.partialDeepStrictEqual(maskedMarker, { masked: true });
-  assert.match(maskedMarker?.patch as string, /ends in CR\\u000d/);
-  assert.partialDeepStrictEqual(targetContent, {
-    content: "a�",
-    invalidUtf8: true,
-  });
-});
+test(
+  "CRLF, invalid UTF-8, and ignorable code points are reported or escaped",
+  gitFixtureTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-files-text-fidelity-");
+    const path = "src/a";
+    const symlink = "src/link";
+    const fixture = await proposalFixture(
+      state,
+      {
+        [path]: "old\r\n",
+      },
+      {
+        [path]: Buffer.concat([
+          Buffer.from("line\t\u115f\ufe0f\u{e0100}\x01\r\r\n"),
+          Buffer.from([0xff, 0x0d, 0x0a]),
+        ]),
+        "src/lone-cr": "ends in CR\r",
+        [symlink]: { mode: "120000", text: Buffer.from([0x61, 0xff]) },
+      },
+    );
+    const diff = await fixture.diff(path);
+    const content = await fixture.content(path);
+    const target = await fixture.diff(symlink);
+    const targetContent = await fixture.content(symlink);
+    assert.ok(isProposalFileDiff(diff) && isProposalFileContent(content));
+    const expected = "line\t\\u115f\\ufe0f\\udb40\\udd00\\u0001\\u000d";
+    assert.equal(diff.patch, `@@ -1 +1,2 @@\n-old\n+${expected}\n+�\n`);
+    assert.equal(content.content, `${expected}\n�\n`);
+    for (const view of [diff, content])
+      assert.partialDeepStrictEqual(view, { crlf: true, invalidUtf8: true });
+    assert.partialDeepStrictEqual(target, {
+      newTarget: "a�",
+      invalidUtf8: true,
+    });
+    const loneDiff = await fixture.diff("src/lone-cr");
+    const loneContent = await fixture.content("src/lone-cr");
+    assert.match(loneDiff?.patch as string, /ends in CR\\u000d/);
+    assert.equal(loneContent?.content, "ends in CR\\u000d");
+    assert.equal(loneDiff?.crlf, undefined);
+    assert.equal(loneContent?.crlf, undefined);
+    const scan = createCredentialScanner(
+      { leakPatterns: ["No(?= newline at end of file)"] },
+      state.root,
+      () => {},
+    );
+    const maskedMarker = await proposalFileDiff(
+      state.store,
+      state.root,
+      fixture.id,
+      "src/lone-cr",
+      scan,
+    );
+    assert.partialDeepStrictEqual(maskedMarker, { masked: true });
+    assert.match(maskedMarker?.patch as string, /ends in CR\\u000d/);
+    assert.partialDeepStrictEqual(targetContent, {
+      content: "a�",
+      invalidUtf8: true,
+    });
+  },
+);
 
 test(
   "mixed endings and CRLF to LF conversions preserve visible CRs",
