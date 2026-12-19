@@ -42,6 +42,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SqliteAudit } from "../src/audit.ts";
+import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
   CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
   INSTRUCTION_LAYERS_MAX_BYTES,
@@ -64,6 +65,9 @@ import {
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
 import { conciergeV2Guide } from "../src/local-orchestrator/concierge-command.ts";
+import { createOnDemandConcierge } from "../src/local-orchestrator/concierge-on-demand.ts";
+import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
+import { saveExecutorQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
 import {
@@ -3389,12 +3393,15 @@ for (const scenario of [
   "cached",
   "uncached",
   "after Worker",
+  "configuration changed after Worker",
+  "Goal note changed after Worker started",
+  "Goal note changed while waiting for Worker",
   "withdraw",
   "configuration changed",
 ] as const)
   test(
     `Bun Executor shares VM admission with Concierge (${scenario})`,
-    { timeout: 15_000 },
+    { timeout: 25_000 },
     async () => {
       await fixture(async (repoRoot, store, target) => {
         const image = ALPINE_3_23.reference;
@@ -3413,6 +3420,16 @@ for (const scenario of [
         fixtureGit(repoRoot, "add", "package.json", "bun.lock");
         fixtureGit(repoRoot, "commit", "-m", "Add Bun fixture");
         const cache = new EnvironmentStore(target.project.id, target.env);
+        const configurationChangedAfterWorker =
+          scenario === "configuration changed after Worker";
+        const noteChangedDuringWorker =
+          scenario === "Goal note changed after Worker started";
+        const noteChangedBeforeWorker =
+          scenario === "Goal note changed while waiting for Worker";
+        const resolvesAfterWorker =
+          scenario === "after Worker" ||
+          configurationChangedAfterWorker ||
+          noteChangedDuringWorker;
         const archive = writeWorkspaceTar([
           {
             path: "node_modules",
@@ -3422,7 +3439,7 @@ for (const scenario of [
             type: "directory",
           },
         ]);
-        if (scenario === "cached" || scenario === "after Worker") {
+        if (scenario === "cached" || resolvesAfterWorker) {
           const { key } = await identifyEnvironment(
             {
               paths: ["package.json", "bun.lock"],
@@ -3476,6 +3493,20 @@ for (const scenario of [
         assert.ok(goalId);
         const [task] = store.listTasks(goalId);
         assert.ok(task);
+        const updatedPurpose = "Use the updated Goal note";
+        const updateGoalNote = () => {
+          const before = store.getGoalNote(goalId)!.version;
+          assert.equal(
+            store.editHumanGoalNote(
+              goalId,
+              before,
+              { purpose: updatedPurpose, acceptance: ["Read the fixture"] },
+              "operator-ui",
+            ),
+            null,
+          );
+          assert.ok(store.getGoalNote(goalId)!.version > before);
+        };
 
         const inUse = () =>
           vmJobHeld(target.env)
@@ -3485,17 +3516,23 @@ for (const scenario of [
         const workerStarted = Promise.withResolvers<void>();
         const finishWorker = Promise.withResolvers<void>();
         const waiting = Promise.withResolvers<string>();
+        const resolutionHeld = Promise.withResolvers<void>();
+        let wakeConductor: (() => void) | undefined;
         let blocked: (() => void) | undefined;
         let builds = 0;
         let configVersion = "initial";
         const cancelWorker =
           scenario === "withdraw" || scenario === "configuration changed";
+        const blockWorker = cancelWorker || noteChangedBeforeWorker;
         const unavailable = async () =>
           assert.fail("unexpected host operation");
         let workerCalls = 0;
         const deps: ConciergeDeps = {
           store,
-          executorVmConfiguration: () => configVersion,
+          executorVmConfiguration: () => ({
+            provisioner: configVersion,
+            worker: "worker-config",
+          }),
           config: {
             version: 1,
             workflow: "v2",
@@ -3510,7 +3547,7 @@ for (const scenario of [
             allow: [],
             requireAudit() {
               if (
-                cancelWorker &&
+                blockWorker &&
                 builds === 1 &&
                 inUse().length === 0 &&
                 !blocked
@@ -3633,9 +3670,17 @@ for (const scenario of [
                       ({ kind }) => kind === "execution.instruction-layers",
                     ),
                 );
+                if (noteChangedBeforeWorker)
+                  assert.ok(
+                    plan.sandbox.readOnlyFiles?.some(
+                      ({ path, bytes }) =>
+                        path.startsWith("goal-note") &&
+                        Buffer.from(bytes).toString().includes(updatedPurpose),
+                    ),
+                  );
                 workerStarted.resolve();
                 await finishWorker.promise;
-                if (scenario === "after Worker")
+                if (resolvesAfterWorker)
                   return {
                     id: id!,
                     outcome: "ok",
@@ -3673,9 +3718,14 @@ for (const scenario of [
         const scheduler = {
           ...launch,
           schedulerOnly: true,
-          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]),
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)]),
+          registerConductorWake(wake: (() => void) | undefined) {
+            wakeConductor = wake;
+          },
           wakeTaskPublisher() {
             const current = store.v2Task(task.id);
+            if (current?.holdReason === "environment-resolve-config-changed")
+              resolutionHeld.resolve();
             if (
               current?.stage === "check" ||
               current?.holdReason === "withdraw-pending" ||
@@ -3691,7 +3741,7 @@ for (const scenario of [
               `scheduler stopped before expected VM admission (${store.v2Task(task.id)?.stage}/${store.v2Task(task.id)?.holdReason})`,
             ),
           );
-          if (cancelWorker) {
+          if (blockWorker) {
             assert.match(
               await Promise.race([waiting.promise, unexpectedExit]),
               /No shared VM job slot/,
@@ -3703,25 +3753,41 @@ for (const scenario of [
                 "withdraw",
                 "operator-ui",
               );
+            else if (noteChangedBeforeWorker) updateGoalNote();
             else configVersion = "changed";
             blocked?.();
-            await running;
-            assert.equal(
-              store.v2Task(task.id)?.holdReason,
-              scenario === "withdraw" ? "withdraw-pending" : "config-invalid",
-            );
+            if (cancelWorker) {
+              await running;
+              assert.equal(
+                store.v2Task(task.id)?.holdReason,
+                scenario === "withdraw" ? "withdraw-pending" : "config-invalid",
+              );
+              assert.equal(builds, 1);
+              assert.equal(workerCalls, 0);
+              return;
+            }
+            await Promise.race([workerStarted.promise, unexpectedExit]);
+            assert.equal(store.v2Task(task.id)?.holdReason, null);
+            assert.equal(store.v2Task(task.id)?.journalAttempt, 1);
+            const reasons = store
+              .listEvents({ subjectId: task.id, limit: 30 })
+              .filter(({ kind }) => kind === "task.stage-changed")
+              .map(({ data }) => (data as { reason: string }).reason);
+            assert.ok(reasons.includes("executor-prompt-changed"));
+            assert.ok(!reasons.includes("interrupted"));
             assert.equal(builds, 1);
-            assert.equal(workerCalls, 0);
+            assert.equal(workerCalls, 1);
             return;
           }
           await Promise.race([workerStarted.promise, unexpectedExit]);
-          if (scenario === "after Worker") {
+          if (resolvesAfterWorker) {
             assert.equal(builds, 0);
             blocked = tryStartVmJob(target.env, {
               exclusive: false,
               weight: concierge,
             });
             assert.ok(blocked);
+            if (noteChangedDuringWorker) updateGoalNote();
             finishWorker.resolve();
             assert.match(
               await Promise.race([waiting.promise, unexpectedExit]),
@@ -3736,9 +3802,70 @@ for (const scenario of [
               }),
               undefined,
             );
-            blocked();
-            await running;
+            if (configurationChangedAfterWorker) {
+              const attempt = store.v2Task(task.id)!.journalAttempt;
+              const journal = new IntegrationJournal(
+                join(
+                  target.directory,
+                  "integrations",
+                  task.id,
+                  `v2-${attempt}`,
+                ),
+                task.id,
+              );
+              const saved = (await journal.read()).at(-1);
+              assert.ok(saved?.kind === "candidate.created");
+              configVersion = "changed";
+              blocked();
+              await Promise.race([resolutionHeld.promise, unexpectedExit]);
+              assert.equal(builds, 0);
+              assert.deepEqual(inUse(), []);
+              assert.ok(
+                !store
+                  .listEvents({ subjectId: task.id, limit: 30 })
+                  .some(
+                    ({ kind, data }) =>
+                      kind === "task.vm-phase-authorized" &&
+                      (data as { phase: string }).phase === "provisioner",
+                  ),
+              );
+              const held = store.v2Task(task.id)!;
+              assert.equal(held.candidateCommit, saved.candidate);
+              assert.equal(held.candidateDigest, saved.digest);
+              assert.equal(held.journalAttempt, attempt);
+              assert.equal(
+                (await journal.read()).at(-1)?.kind,
+                "candidate.created",
+              );
+              const resumed = store.operatorV2TaskAction(
+                task.id,
+                held.revision,
+                "resume",
+                "operator-ui",
+              );
+              assert.equal(resumed?.candidateCommit, saved.candidate);
+              assert.equal(resumed?.candidateDigest, saved.digest);
+              wakeConductor?.();
+              await running;
+              assert.equal(
+                store.v2Task(task.id)?.candidateCommit,
+                saved.candidate,
+              );
+              assert.equal(
+                store.v2Task(task.id)?.candidateDigest,
+                saved.digest,
+              );
+            } else {
+              blocked();
+              await Promise.race([
+                running,
+                resolutionHeld.promise.then(() =>
+                  assert.fail("Goal note update held environment resolution"),
+                ),
+              ]);
+            }
             assert.equal(store.v2Task(task.id)?.stage, "check");
+            assert.equal(store.v2Task(task.id)?.holdReason, null);
             assert.equal(builds, 1);
             assert.equal(workerCalls, 1);
             return;
@@ -4143,3 +4270,331 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
     );
   });
 });
+
+for (const memoryMiB of [undefined, 1024]) {
+  test(`on-demand Concierge reports ${memoryMiB === undefined ? "missing" : "oversized"} VM job weight`, async () => {
+    await fixture(async (repoRoot, store, target) => {
+      writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
+        version: 1,
+        vmJobs: { slots: 2, memoryMiB: 512 },
+      });
+      const image = ALPINE_3_23.reference;
+      const profiles = new ProfileCatalog({
+        base: { image },
+        concierge: { image, ...(memoryMiB !== undefined && { memoryMiB }) },
+      });
+      const notes: string[] = [];
+      const unavailable = async () => assert.fail("unexpected host operation");
+      const terminal = createConciergeTerminalHub();
+      const workplaceSignal = new AbortController().signal;
+      const controller = createOnDemandConcierge({
+        terminal,
+        store,
+        signal: workplaceSignal,
+        idleMs: 60_000,
+        launch({ resume, ...session }) {
+          return startFixtureConcierge(
+            {
+              store,
+              config: { version: 1, workflow: "v2" },
+              baseImage: image,
+              profiles,
+              conciergeProfile: profiles.get("concierge"),
+              auth,
+              install,
+              snapshot: snapshotConciergeRepo,
+              createLiveBase: ({ publish: _publish, ...options }) =>
+                new LiveBase(options),
+              note: (message) => notes.push(message),
+              async listen() {
+                return { async close() {} };
+              },
+              host: {
+                prepareConciergeVolume: unavailable,
+                runConcierge: unavailable,
+                runPlanner: unavailable,
+                runReviewer: unavailable,
+              },
+            },
+            {
+              ...session,
+              continue: resume,
+              repoRoot,
+              target,
+              model,
+              terminal,
+              workplaceSignal,
+            },
+          );
+        },
+      });
+      assert.equal(controller.start(), undefined);
+      assert.equal((await controller.close())?.code, "concierge-start-failed");
+      assert.equal(controller.status().errorCode, "concierge-start-failed");
+      assert.deepEqual(store.reconciliationPreview().sessions, []);
+      assert.equal(notes.length, 1);
+      assert.match(notes[0]!, /vmJobs\.memoryMiB/);
+      assert.match(
+        notes[0]!,
+        memoryMiB === undefined
+          ? /must declare[^\n]*\nnext: Set the resource/
+          : /exceeding the shared budget of 512[^\n]*\nnext: Choose a lighter sandbox profile/,
+      );
+    });
+  });
+}
+
+for (const exclusiveWork of [
+  "ActorRunner Planner",
+  "clarification for a removed profile",
+  "withdrawn clarification for a removed profile",
+] as const) {
+  test(
+    `the scheduler retries its exclusive turn before starting Executor (${exclusiveWork})`,
+    { timeout: 20_000 },
+    async () => {
+      await fixture(async (repoRoot, store, target) => {
+        writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
+          version: 1,
+          vmJobs: { slots: 2 },
+        });
+        store.configureWorkflow("v2");
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
+        const register = (title: string, profile: "base" | "bun") => {
+          const goal = store.proposeGoal(
+            {
+              title,
+              description: "",
+              acceptance: ["Read the fixture"],
+              scope: {
+                paths: ["README.md"],
+                actors: ["Executor"],
+                profiles: [profile],
+                maxTasks: 1,
+                budgets: {
+                  maxExecutionMs: 1000,
+                  maxRetries: 0,
+                  maxTokens: 500,
+                },
+              },
+            },
+            { kind: "operator" },
+          );
+          const { goalId } = store.decide(goal.id, {
+            digest: goal.digest,
+            decision: "approve",
+            answerer: { kind: "human" },
+          });
+          return store.listTasks(goalId!)[0]!;
+        };
+        const task = register("Run the Executor", "base");
+        const planner = exclusiveWork === "ActorRunner Planner";
+        const withdrawn = exclusiveWork.startsWith("withdrawn");
+        const retired = planner
+          ? undefined
+          : register("Use the retired profile", "bun");
+        const retried = Promise.withResolvers<void>();
+        let implementPolls = 0;
+        const observePoll = () => {
+          if (
+            store.v2Task(task.id)?.stage === "implement" &&
+            ++implementPolls === 2
+          )
+            retried.resolve();
+        };
+        if (retired) {
+          const state = store.transitionV2Task(retired.id, 0, {
+            stage: "implement",
+            baseMainCommit: await localMainCommit(repoRoot),
+            reason: "executor-question",
+            holdReason: "executor-question",
+          })!;
+          store.workflowWrite((db, audit) =>
+            saveExecutorQuestion(db, audit, state, {
+              kind: "specification",
+              target: "fixture",
+              evidence: "There are two supported formats.",
+              text: "Which format should the fixture use?",
+            }),
+          );
+          const subject = store.decisionAskBackTarget("task", retired.id);
+          assert.ok(subject);
+          assert.equal(
+            await queueDecisionAskBack(
+              store,
+              subject,
+              "Explain the alternatives",
+            ),
+            null,
+          );
+          const readTarget = store.decisionAskBackTarget.bind(store);
+          store.decisionAskBackTarget = (kind, id) => {
+            const current = readTarget(kind, id);
+            if (current && id === retired.id) observePoll();
+            return current;
+          };
+        }
+        const blocker = tryStartVmJob(target.env, { exclusive: false });
+        assert.ok(blocker);
+        const stop = new AbortController();
+        const signal = AbortSignal.any([
+          stop.signal,
+          AbortSignal.timeout(15_000),
+        ]);
+        const terminalDone = Promise.withResolvers<void>();
+        signal.addEventListener("abort", () => terminalDone.resolve(), {
+          once: true,
+        });
+        const starts: string[] = [];
+        let askBackFinishedBeforeWorker = false;
+        let plannerSlots: number | undefined;
+        const image = ALPINE_3_23.reference;
+        const unavailable = async () =>
+          assert.fail("unexpected host operation");
+        const result = startFixtureConcierge(
+          {
+            store,
+            config: { version: 1, workflow: "v2" },
+            baseImage: image,
+            profiles: new ProfileCatalog({
+              base: { image },
+              concierge: { image },
+            }),
+            auth,
+            install,
+            snapshot: snapshotConciergeRepo,
+            createLiveBase: ({ publish: _publish, ...options }) =>
+              new LiveBase(options),
+            hostCheckPaths: {
+              agentHome: target.directory,
+              auditRoot: target.directory,
+              tryJobSlot: () => assert.fail("expected the exclusive waiter"),
+              tryRecoverySlot: () => assert.fail("unexpected recovery"),
+              exclusiveWaiter() {
+                const waiter = createExclusiveVmJobWaiter(target.env);
+                const tryStart = waiter.tryStart;
+                waiter.tryStart = () => {
+                  const release = tryStart();
+                  if (planner && !release) observePoll();
+                  return release;
+                };
+                return waiter;
+              },
+            },
+            async listen({ requester, sessionId }) {
+              assert.ok(planner && requester);
+              await requester.requestPlanner({
+                mode: "goal-design",
+                brief: "Plan the fixture",
+                sessionId,
+              });
+              return { async close() {} };
+            },
+            host: {
+              async prepareConciergeVolume() {
+                return { reused: true };
+              },
+              async runConcierge(_plan, id, use) {
+                await use({
+                  async attach() {
+                    await terminalDone.promise;
+                    return { exitCode: 0 };
+                  },
+                });
+                return { id, outcome: "ok" };
+              },
+              async runPlanner(_plan, id) {
+                assert.ok(id);
+                starts.push("Planner");
+                plannerSlots = vmJobHeld(target.env).slots.filter(
+                  ({ held }) => held,
+                ).length;
+                return { id, outcome: "timed-out" };
+              },
+              runReviewer: unavailable,
+              async runWorker(_plan, id) {
+                if (retired)
+                  askBackFinishedBeforeWorker = store
+                    .listEvents({ subjectId: retired.id, limit: 25 })
+                    .some(({ kind }) => kind === "decision.ask-back-finished");
+                starts.push("Executor");
+                if (planner) terminalDone.resolve();
+                else stop.abort();
+                return { id: id!, outcome: "cancelled" };
+              },
+            },
+          },
+          {
+            repoRoot,
+            target,
+            model,
+            ...(!planner && { schedulerOnly: true }),
+            signal,
+          },
+        );
+        try {
+          await Promise.race([
+            retried.promise,
+            result.then(() =>
+              assert.fail(
+                "scheduler ended without retrying its exclusive turn",
+              ),
+            ),
+          ]);
+          assert.deepEqual(starts, []);
+          assert.ok(
+            !store
+              .listEvents({ subjectId: task.id, limit: 25 })
+              .some(
+                ({ kind, data }) =>
+                  kind === "task.stage-started" &&
+                  (data as { stage: string }).stage === "implement",
+              ),
+          );
+          const lateShared = tryStartVmJob(target.env, { exclusive: false });
+          lateShared?.();
+          assert.equal(lateShared, undefined);
+          if (withdrawn && retired)
+            store.operatorV2TaskAction(
+              retired.id,
+              store.v2Task(retired.id)!.revision,
+              "withdraw",
+              "operator-ui",
+            );
+          else blocker();
+          assert.equal((await result).outcome, "ok");
+          assert.deepEqual(
+            starts,
+            planner ? ["Planner", "Executor"] : ["Executor"],
+          );
+          if (planner) assert.equal(plannerSlots, 8);
+          if (retired) {
+            assert.equal(askBackFinishedBeforeWorker, true);
+            const events = store.listEvents({
+              subjectId: retired.id,
+              limit: 25,
+            });
+            assert.equal(
+              events.some(({ kind }) => kind === "decision.ask-back-started"),
+              !withdrawn,
+            );
+            assert.partialDeepStrictEqual(
+              events.find(({ kind }) => kind === "decision.ask-back-finished")
+                ?.data,
+              { failure: withdrawn ? "failed" : "session-unavailable" },
+            );
+          }
+          assert.equal(
+            vmJobHeld(target.env).slots.filter(({ held }) => held).length,
+            withdrawn ? 1 : 0,
+          );
+        } finally {
+          blocker();
+          stop.abort();
+          terminalDone.resolve();
+          await result;
+        }
+      });
+    },
+  );
+}

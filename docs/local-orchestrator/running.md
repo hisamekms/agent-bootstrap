@@ -812,8 +812,11 @@ ActorRunner work remain exclusive. With multiple slots, an Executor checks
 the environment cache first. Any prerequisite Provisioner runs exclusively
 and returns its lease before Executor starts under a shared lease. After
 Executor saves its candidate and returns its lease, dependency resolution
-requests an exclusive lease only when it needs a Provisioner. The
-`sandbox shell`, `environment build`, `secrets test`,
+requests an exclusive lease only when it needs a Provisioner. A Goal note
+update leaves dependency resolution runnable. If the note, project
+instructions, or output language changes before Executor starts, Conductor
+prepares a new turn with the updated input without counting an interruption.
+The `sandbox shell`, `environment build`, `secrets test`,
 and `build-profile` commands also take an exclusive lease. Direct developer
 smoke scripts follow the repository's one-VM rule.
 

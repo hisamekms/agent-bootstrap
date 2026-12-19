@@ -55,7 +55,14 @@ export function hasSharedVmJobs(env: NodeJS.ProcessEnv): boolean {
   return vmJobs(env).slots > 1;
 }
 
-export class ExecutorVmStartCancelled extends Error {}
+export class ExecutorVmStartCancelled extends Error {
+  readonly code: "interrupted" | "executor-prompt-changed";
+
+  constructor(code: ExecutorVmStartCancelled["code"] = "interrupted") {
+    super(code);
+    this.code = code;
+  }
+}
 
 function slotPath(root: string, slot: number): string {
   return join(root, slot === 0 ? "vm-job.sqlite" : `vm-job-${slot}.sqlite`);

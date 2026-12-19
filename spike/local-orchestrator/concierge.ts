@@ -1045,11 +1045,38 @@ async function launchConcierge(
           }),
           baseImage,
           profiles,
-          executorVmConfiguration: () =>
-            contentDigest(
-              loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
-                .config,
-            ),
+          executorVmConfiguration: (profile) => {
+            const { config } = loadConfig(
+              { ...process.env, MSB_HOME: home },
+              configDirectory,
+            );
+            const verificationProfile = targetVerificationProfile(config);
+            return {
+              // Provisioner egress is configured by environment.allow.
+              provisioner: contentDigest([
+                config.environment ?? null,
+                config.microsandbox ?? null,
+                config.profileResources?.[profile] ?? null,
+                verificationProfile
+                  ? (config.profileResources?.[verificationProfile] ?? null)
+                  : null,
+                config.diagnostics?.guestOutput ?? null,
+              ]),
+              worker: contentDigest([
+                config.actors ?? null,
+                config.claude ?? null,
+                config.codex ?? null,
+                config.commits ?? null,
+                config.egress?.Executor ?? null,
+                config.egress?.Researcher ?? null,
+                config.research ?? null,
+                config.mounts ?? null,
+                config.volumes ?? null,
+                config.secrets ?? null,
+                config.secretEnv ?? null,
+              ]),
+            };
+          },
           conciergeProfile,
           ...(hostCheckOptions.environment && {
             taskEnvironment: hostCheckOptions.environment,

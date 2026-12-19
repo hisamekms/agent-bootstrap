@@ -3841,7 +3841,8 @@ export class OrchestratorStore {
       );
     if (
       stage === "implement" &&
-      current.holdReason === "environment-resolve-interrupted"
+      (current.holdReason === "environment-resolve-interrupted" ||
+        current.holdReason === "environment-resolve-config-changed")
     )
       return transitionV2Task(db, audit, taskId, revision, {
         stage,

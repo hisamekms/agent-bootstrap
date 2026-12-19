@@ -980,9 +980,14 @@ for (const [code, label, why] of [
     "作業が繰り返し中断されたため保留しています。",
   ],
   [
+    "environment-resolve-config-changed",
+    "依存関係の解決前に設定が変わった",
+    "候補は保存済みです。プロジェクトと Goal の設定を確認してから再開すると、この候補の依存関係を解決します。",
+  ],
+  [
     "environment-resolve-interrupted",
     "依存関係の解決が中断された",
-    "候補は保存済みです。残っている Provisioner VM がないことを確認してから再開すると、この候補の依存関係を解決します。",
+    "候補は保存済みです。Provisioner の起動が許可されていた場合は、VM が残っていないことを確認してください。再開すると、この候補の依存関係を解決します。",
   ],
   [
     "authentication-failed",

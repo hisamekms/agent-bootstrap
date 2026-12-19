@@ -5,7 +5,11 @@ import type { InvestigatorInput } from "./investigator.ts";
 import type { InvestigatorOptions } from "./investigator-runtime.ts";
 import { readGuestOutputTail } from "../guest-output.ts";
 import { requireV2Publish } from "../publish/tasks.ts";
-import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
+import {
+  Conductor,
+  conductorErrorCode,
+  type ReadExecutorVmConfiguration,
+} from "./conductor-runtime.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import {
   createConciergeEventChannel,
@@ -289,7 +293,7 @@ export interface ConciergeDeps {
   };
   readonly baseImage: string;
   readonly profiles?: ProfileCatalog;
-  readonly executorVmConfiguration?: () => string;
+  readonly executorVmConfiguration?: ReadExecutorVmConfiguration;
   readonly conciergeProfile?: SandboxProfile;
   readonly note?: (message: string) => void;
   readonly verification?: Verification;
@@ -1252,7 +1256,7 @@ export async function startConcierge(
   const weightedConductorWaiter =
     !interactiveOnly && profiles
       ? createVmJobWaiter(env, (profile?: ProfileName) =>
-          profile === undefined
+          !profiles.has(profile)
             ? { exclusive: true }
             : { weight: profiles.get(profile) },
         )
@@ -1556,12 +1560,20 @@ export async function startConcierge(
         "Workflow v2 requires Executor and verification support.",
         "Start Concierge with a host that supports both.",
       );
-    let conductorWaitReason: string | undefined;
-    const noteConductorWait = (reason?: string) => {
-      if (reason && conductorWaitReason !== reason)
+    const conductorWaitReasons = new Map<ProfileName | undefined, string>();
+    const noteConductorWait = (
+      profile: ProfileName | undefined,
+      reason?: string,
+    ) => {
+      if (!reason) {
+        conductorWaitReasons.delete(profile);
+        return;
+      }
+      if (conductorWaitReasons.get(profile) !== reason)
         deps.note?.(`Waiting to start a Conductor VM job. ${reason}`);
-      conductorWaitReason = reason;
+      conductorWaitReasons.set(profile, reason);
     };
+    let executorDeferredForExclusiveTurn = false;
     const conductor =
       !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
@@ -1621,6 +1633,14 @@ export async function startConcierge(
             scan,
             ...(weightedConductorWaiter && {
               splitExecutorVmJobs: () => hasSharedVmJobs(env),
+              deferExecutorVmForExclusiveTurn() {
+                executorDeferredForExclusiveTurn = Boolean(
+                  hostCheckWaiter?.pending ||
+                  actorWaiter?.pending ||
+                  weightedConductorWaiter.pending,
+                );
+                return executorDeferredForExclusiveTurn;
+              },
               cancelVmJobWait: weightedConductorWaiter.cancel,
             }),
             ...(deps.executorVmConfiguration && {
@@ -1634,12 +1654,16 @@ export async function startConcierge(
                       ? weightedConductorWaiter.tryStart(profile)
                       : conductorWaiter.tryStart(undefined);
                     noteConductorWait(
+                      profile,
                       release ? undefined : conductorWaiter.waitReason(),
                     );
                     return release;
                   } catch (error) {
                     if (!(error instanceof ConfigError)) throw error;
-                    noteConductorWait(`${error.message} ${error.next}`);
+                    noteConductorWait(
+                      profile,
+                      `${error.message} ${error.next}`,
+                    );
                     if (failOnConfigError) throw error;
                   }
                 }
@@ -1663,17 +1687,19 @@ export async function startConcierge(
       await (hostCheckWaiter ? hostCheckWaiter.poll(pollActors) : pollActors());
       if (!conductor || isStopping() || performance.now() < nextConductorTick)
         return;
+      executorDeferredForExclusiveTurn = false;
       try {
         const tick = async () => store.hasV2Work() && (await conductor.tick());
         const transitioned = await (conductorWaiter
           ? conductorWaiter.poll(tick)
           : tick());
-        nextConductorTick = transitioned
-          ? 0
-          : performance.now() +
-            (conductorWaiter?.pending || conductorWaiter?.waitingForSharedSlot
-              ? 1_000
-              : 15_000);
+        nextConductorTick =
+          transitioned || executorDeferredForExclusiveTurn
+            ? 0
+            : performance.now() +
+              (conductorWaiter?.pending || conductorWaiter?.waitingForSharedSlot
+                ? 1_000
+                : 15_000);
         drainRequested ||= transitioned;
         if (transitioned) options.wakeTaskPublisher?.();
       } catch (error) {
@@ -1820,12 +1846,18 @@ export async function startConcierge(
         const tryBootSlot =
           bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
         let lastReason: string | undefined;
-        while (!(releaseConciergeBoot = tryBootSlot())) {
-          const reason = bootWaiter?.waitReason() ?? vmJobWaitReason(env);
-          if (reason !== lastReason)
-            deps.note?.(`Waiting to start Concierge. ${reason}`);
-          lastReason = reason;
-          await delay(250, undefined, { signal: options.signal });
+        try {
+          while (!(releaseConciergeBoot = tryBootSlot())) {
+            const reason = bootWaiter?.waitReason() ?? vmJobWaitReason(env);
+            if (reason !== lastReason)
+              deps.note?.(`Waiting to start Concierge. ${reason}`);
+            lastReason = reason;
+            await delay(250, undefined, { signal: options.signal });
+          }
+        } catch (error) {
+          if (error instanceof ConfigError)
+            deps.note?.(`${error.message}\nnext: ${error.next}`);
+          throw error;
         }
       }
       if (!conciergeVariable) await host.prepareConciergeVolume(stateVolume);

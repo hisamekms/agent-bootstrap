@@ -2841,9 +2841,10 @@ export async function runTaskActor<T>(
           error.code === "write-failed"))
     )
       throw error;
-    if (ctx.executorAdmission && error instanceof ExecutorVmStartCancelled)
-      failure = "interrupted";
-    else if (ctx.executorAdmission && error instanceof ConfigError)
+    if (ctx.executorAdmission && error instanceof ExecutorVmStartCancelled) {
+      failure = error.code;
+      if (failure === "executor-prompt-changed") observed.tokens = 0;
+    } else if (ctx.executorAdmission && error instanceof ConfigError)
       failure = "config-invalid";
     else
       failure =
@@ -2895,7 +2896,8 @@ export async function runTaskActor<T>(
   if (
     mode !== "verification" &&
     failure !== "stale-task-stage" &&
-    failure !== "interrupted"
+    failure !== "interrupted" &&
+    failure !== "executor-prompt-changed"
   ) {
     if (observed.code) failure = observed.code;
     else if (timedOut) failure = "timed-out";
@@ -2937,7 +2939,14 @@ export async function runTaskActor<T>(
           (observed.outcome === "ok" && failure === "review-concern")
         ? { class: "unknown" as const }
         : undefined);
-  const status = timedOut ? "timed-out" : failure ? "failed" : "succeeded";
+  const status =
+    failure === "executor-prompt-changed"
+      ? "cancelled"
+      : timedOut
+        ? "timed-out"
+        : failure
+          ? "failed"
+          : "succeeded";
   const result = {
     ...completion?.result,
     ...(preflightViolations && { rejectedPaths: preflightViolations }),

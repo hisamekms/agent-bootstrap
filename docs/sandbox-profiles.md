@@ -95,12 +95,20 @@ A cache miss or dependency update runs the Provisioner under an exclusive
 lease and returns it before starting Executor under a shared lease. Executor
 records the candidate and returns the shared lease before post-run resolution
 can request an exclusive one. The host checks the Task revision, Goal state,
-configuration, and journal after admission and writes authorization before
-launch. A restart while waiting for post-run provisioning reuses the saved
-candidate. Recovery holds a candidate when an authorized resolution has an
-unknown outcome. After confirming the old Provisioner has stopped, an
-operator can resume resolution from that candidate. Legacy ActorRunner work
-remains exclusive. An exclusive
+phase configuration, and journal after admission and writes authorization
+before launch. Provisioning compares environment, profile, and Verification
+settings. If the Goal note, project instructions, or output language changes
+before Executor starts, it prepares a fresh turn with the updated prompt
+without counting an interruption. A restart while waiting for post-run
+provisioning reuses the saved candidate. If the interruption limit is reached
+while waiting, the operator can resume resolution from the held candidate.
+Recovery also holds the candidate if an authorized resolution has an unknown
+outcome. The operator confirms that the old Provisioner has stopped, then
+resumes resolution from that candidate. If the Provisioner or Verification
+settings change before resolution can start, the host preserves the candidate
+so the operator can review the settings and resume resolution. A mismatch
+with pinned Verification settings keeps the candidate on hold until the
+settings match again. Legacy ActorRunner work remains exclusive. An exclusive
 job waits for all held slots, including retired slots, to drain before it runs.
 The launcher reports whether a start is waiting on a host check, an
 exclusive turn, an available slot, or a capped resource. A shared profile
@@ -158,10 +166,10 @@ and private `MSB_HOME` on the same host for the following check.
    on the Executor and Concierge profiles and leave room for their sum.
 2. Start Workplace with Concierge idle. Start a bounded Bun Executor Task
    with `environment.autoBuild` enabled and a cached environment. While its
-   VM is running, submit a draft to wake Concierge. Confirm that the terminal becomes ready and
-   receives the draft. In the backend inventory and host audit, confirm
-   that both VMs were present concurrently under the same `MSB_HOME`, with
-   distinct names, create labels, and invocation IDs.
+   VM is running, submit a draft to wake Concierge. Confirm that the terminal
+   becomes ready and receives the draft. In the backend inventory and host
+   audit, confirm that both VMs were present concurrently under the same
+   `MSB_HOME`, with distinct names, create labels, and invocation IDs.
 3. Use explicitly authorized test destinations and separate test
    credentials for each role. With each VM, exercise an allowed request and
    a denial at the gateway. Check that each decision and create, execution,
@@ -173,10 +181,16 @@ and private `MSB_HOME` on the same host for the following check.
 4. Stop Concierge and finish or cancel Executor so both teardown paths can
    run. Confirm both VMs and their create reservations are gone from the
    shared `MSB_HOME`. Compare teardown evidence with the original bindings
-   and confirm the job leases are free before restoring the test settings.
-   Repeat with a missing environment cache entry and confirm that the
-   Provisioner finishes under an exclusive lease before Executor takes a
-   shared lease.
+   and confirm the job leases are free.
+5. With `environment.autoBuild` still enabled, repeat with a missing cache
+   entry. Confirm that the Provisioner finishes under an exclusive lease
+   before Executor takes a shared lease. Repeat with a Task whose candidate
+   needs a dependency build. Keep a second Executor in another test target
+   active under the same `MSB_HOME` when the first Executor finishes.
+   Confirm that the candidate is saved and the Provisioner starts only
+   when the second Executor releases its lease. Repeat the cached case
+   with `environment.autoBuild` disabled to confirm it also admits both
+   VMs. Restore the test settings after teardown.
 
 See [ADR 0006 D16](local-orchestrator/adr-0006-five-stage-workflow.md#d16-vm-の枠を複数にする).
 

@@ -121,7 +121,7 @@ type Options = {
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
-  onSlotRequest?: (profile?: ProfileName) => void;
+  onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
   executorMayProvision?: boolean;
   branchCollision?: boolean;
   branchError?: Error;
@@ -233,9 +233,9 @@ function fixture(options: Options = {}) {
           if (value === "elsewhere/credential-marker")
             throw new ClaudeRunError("credential-leak");
         }),
-      tryVmJobSlot(profile) {
+      tryVmJobSlot(profile, failOnConfigError) {
         slotRequests++;
-        options.onSlotRequest?.(profile);
+        options.onSlotRequest?.(profile, failOnConfigError);
         if (options.noSlot) return;
         assert.equal(slot, false);
         slot = true;
@@ -1008,10 +1008,10 @@ test("recovery retains the credential hard-stop code from screened journal evide
 
 function interruptedActor(
   f: ReturnType<typeof fixture>,
-  mode: "verification" | "review",
+  mode: "task" | "verification" | "review",
 ) {
   const { id } = f.store.createExecution({
-    actor: "Reviewer",
+    actor: mode === "task" ? "Executor" : "Reviewer",
     mode,
     taskId: f.taskId,
     requestedBy: { kind: "host" },
@@ -1210,6 +1210,46 @@ test("a persistent Task error holds only that Task and leaves another Goal runna
   ]);
 });
 
+test("a Task review over the VM budget is held and another Goal's Executor starts", async () => {
+  let reviewerOverBudget = false;
+  using f = fixture({
+    profile: "bun",
+    onSlotRequest(profile, failOnConfigError) {
+      if (reviewerOverBudget && profile === "base" && failOnConfigError)
+        throw new ConfigError(
+          "vmJobs.memoryMiB",
+          "The Reviewer profile exceeds the shared budget.",
+          "Choose an eligible profile.",
+        );
+    },
+  });
+  const conductor = f.conductor();
+  for (let stage = 0; stage < 3; stage++) await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+
+  const goal = f.store.getGoal(f.goalId)!;
+  const proposal = f.store.proposeGoal(
+    { ...goal.content, title: "Second Goal" },
+    { kind: "operator" },
+  );
+  const { goalId } = f.store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  const second = f.store.listTasks(goalId!)[0]!;
+  reviewerOverBudget = true;
+
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "config-invalid");
+  assert.equal(f.stageEvents().at(-1)?.reason, "config-invalid");
+  assert.deepEqual(f.errors, [{ taskId: f.taskId, code: "config-invalid" }]);
+  assert.equal(f.store.v2Task(second.id)?.stage, "implement");
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(second.id)?.stage, "check");
+  assert.ok(!f.calls.includes("review"));
+});
+
 test("a mismatched journal candidate holds the pinned check without verifying", async () => {
   using f = fixture();
   await f.conductor().tick();
@@ -1365,6 +1405,68 @@ test("recovery pins a completed resolve without running it again", async () => {
   assert.equal(f.calls.filter((call) => call === "worker").length, 1);
 });
 
+for (const interruptedAfterResume of [false, true]) {
+  test(`the interruption limit preserves a candidate waiting for resolution${interruptedAfterResume ? " and allows one retry after operator resume" : ""}`, async () => {
+    using f = fixture({ resolve: true });
+    await f.conductor().tick();
+    const requested = { kind: "requested", base, target: digest, at } as const;
+    const saved = { kind: "candidate.created", candidate, digest, at } as const;
+    const interrupt = () => {
+      interruptedActor(f, "task");
+      assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    };
+
+    // The first interruption happened before the Worker had made a candidate.
+    f.journal().push(requested);
+    interrupt();
+    await f.conductor().tick();
+    assert.equal(f.stage().journalAttempt, 1);
+    assert.equal(f.stage().holdReason, null);
+
+    // The later Worker saved its candidate before waiting to resolve it.
+    f.journal(1).push(requested, saved);
+    interrupt();
+    await f.conductor().tick();
+    const held = f.stage();
+    assert.partialDeepStrictEqual(held, {
+      stage: "implement",
+      holdReason: "environment-resolve-interrupted",
+      candidateCommit: candidate,
+      candidateDigest: digest,
+      journalAttempt: 1,
+      roundTrips: 0,
+    });
+    assert.deepEqual(f.journal(1), [requested, saved]);
+    assert.ok(!f.calls.includes("resolve"));
+
+    const resumed = f.store.resumeV2Task(
+      f.taskId,
+      held.revision,
+      "operator-ui",
+    )!;
+    assert.equal(resumed.candidateCommit, candidate);
+    assert.equal(resumed.candidateDigest, digest);
+    assert.equal(resumed.journalAttempt, 2);
+    if (interruptedAfterResume) {
+      f.journal(2).push(requested, saved);
+      interrupt();
+      await f.conductor().tick();
+      assert.equal(f.stage().holdReason, null);
+      assert.equal(f.stage().journalAttempt, 2);
+      assert.ok(!f.calls.includes("resolve"));
+    }
+    await f.conductor().tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      candidateCommit: candidate,
+      candidateDigest: digest,
+      roundTrips: 0,
+    });
+    assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+    assert.ok(!f.calls.some((call) => call === "worker" || call === "revise"));
+  });
+}
+
 for (const authorized of [false, true]) {
   test(`recovery preserves the Worker candidate when resolution was ${authorized ? "authorized" : "waiting for admission"}`, async () => {
     using f = fixture({ resolve: true });
@@ -1416,6 +1518,46 @@ for (const authorized of [false, true]) {
     }
   });
 }
+
+test("resuming resolution keeps the candidate while Verification configuration is stale", async () => {
+  const options = { resolve: true, verificationFingerprint: checkDigest };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    reason: "environment-resolve-config-changed",
+    holdReason: "environment-resolve-config-changed",
+    candidateCommit: candidate,
+    candidateDigest: digest,
+  });
+
+  const resume = () =>
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      f.stage().revision,
+      "resume",
+      "operator-ui",
+    );
+  options.verificationFingerprint = "f".repeat(64);
+  resume();
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: "environment-resolve-config-changed",
+    candidateCommit: candidate,
+    candidateDigest: digest,
+  });
+  assert.ok(!f.calls.includes("resolve"));
+
+  options.verificationFingerprint = checkDigest;
+  resume();
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+  assert.ok(!f.calls.includes("worker"));
+});
 
 test("v2 treats a legacy Worker scope result as no changes", async () => {
   using f = fixture({
