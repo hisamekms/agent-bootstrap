@@ -3442,7 +3442,10 @@ for (const injected of [false, true])
         },
       });
       await executor.open(store.getTask(taskId)!);
-      assert.deepEqual(reads, injected ? [[{ fresh: true }]] : []);
+      assert.deepEqual(
+        reads,
+        injected ? [[{ fresh: true, finishingWork: true }]] : [],
+      );
       assert.equal(store.getGoal(dependent)?.baseCommit, currentMain);
     },
   );
@@ -4844,7 +4847,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
             }),
           }),
       async currentMain(options) {
-        assert.deepEqual(options, { fresh: true });
+        assert.deepEqual(options, { fresh: true, finishingWork: true });
         return git("rev-parse", "main");
       },
     });

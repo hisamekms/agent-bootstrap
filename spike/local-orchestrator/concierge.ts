@@ -1198,8 +1198,8 @@ async function launchConcierge(
           ...(researchForSession.busy()
             ? ["調査または調査 VM の後始末中"]
             : []),
-          ...(!canStartWork() && taskPublisher?.unresolvedForUpdate()
-            ? ["結果未確定の公開処理を照合中"]
+          ...(!canStartWork()
+            ? (taskPublisher?.unresolvedForUpdate() ?? [])
             : []),
         ],
         stop: workplace.stop,

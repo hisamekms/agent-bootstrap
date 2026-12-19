@@ -319,6 +319,26 @@ test("live local base refreshes once per check and stops its poll", async () => 
   );
 });
 
+test("Workplace admission pauses background refresh and permits fresh reads for admitted work", async () => {
+  await fixture(async ({ start, repo }) => {
+    let open = true;
+    const base = await start({ canRefresh: () => open });
+    const before = await base.current();
+    open = false;
+    const after = await advance(repo, "new base during Workplace drain");
+    assert.notEqual(before, after);
+    assert.equal(await base.refresh(), undefined);
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
+    assert.equal(
+      await base.current({ fresh: true, finishingWork: true }),
+      after,
+    );
+  });
+});
+
 test("a fresh read bypasses the cache and starts another refresh after an in-flight check", async () => {
   await fixture(async ({ repo, start }) => {
     let head = await localMainCommit(repo);

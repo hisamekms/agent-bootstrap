@@ -1,3 +1,4 @@
+import { ConfigError } from "../src/config/messages.ts";
 import { seedLegacyGoalCancellation } from "./local-orchestrator-fixture.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -595,7 +596,7 @@ test("a Concierge Planner fallback reports base-unavailable", async () => {
   const sessionId = store.startSession("Concierge", "runtime").id;
   const work = runner(store, {
     currentMain: async (options) => {
-      assert.deepEqual(options, { fresh: true });
+      assert.deepEqual(options, { fresh: true, finishingWork: true });
       throw new FreshBaseUnavailableError();
     },
     runPlanner: async () => assert.fail("unexpected Planner"),
@@ -1215,6 +1216,34 @@ test("Planner keeps the brief and context in files, records usage and submits a 
   });
   await decomposition.drain();
   assert.equal(store.getExecution(planned)?.status, "succeeded");
+});
+
+test("a queued Planner with an invalid VM budget fails with operator guidance", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  store.configureWorkflow("v2");
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  store.recordSessionSnapshot(sessionId, "a".repeat(40));
+  const work = runner(store, {
+    tryVmJobSlot() {
+      throw new ConfigError(
+        "vmJobs",
+        "Fixture budget exceeded",
+        "Increase the budget",
+      );
+    },
+    runPlanner: async () => assert.fail("unexpected Planner"),
+  });
+  const id = await work.requestPlanner({ ...goalRequest, sessionId });
+  await work.drain();
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: {
+      code: "config-invalid",
+      next: "Invalid configuration: vmJobs. Fixture budget exceeded Increase the budget",
+    },
+  });
 });
 
 test("Planner rejects slashless directories before proposing a Goal", async () => {

@@ -271,26 +271,46 @@ function standbyFixture(
   };
 }
 
-test("Researcher keeps its waiting call queued while Workplace admission is closed", async () => {
-  let open = true;
-  using f = poolFixture(1, 4, undefined, () => open);
-  const running = f.call("Find the release notes.");
-  await setImmediate();
-  const queued = f.call("Find the configuration guide.");
-  await setImmediate();
-  assert.equal(queued.record().status, "requested");
-  open = false;
-  f.service.admissionChanged();
-  f.finish("Find the release notes.");
-  assert.equal((await running.result).status, "succeeded");
-  assert.equal(queued.record().status, "requested");
-  assert.deepEqual(f.launches, ["Find the release notes."]);
-  open = true;
-  f.service.admissionChanged();
-  await setImmediate();
-  f.finish("Find the configuration guide.");
-  assert.equal((await queued.result).status, "succeeded");
-});
+test(
+  "Workplace update releases callers waiting for Researcher and refuses new calls",
+  { timeout: 2000 },
+  async () => {
+    let open = true;
+    using f = poolFixture(1, 4, undefined, () => open);
+    const running = f.call("Find the release notes.");
+    await setImmediate();
+    const queued = f.call("Find the configuration guide.");
+    const caller = f.store.createExecution({
+      actor: "Reviewer",
+      mode: "approval",
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(caller.id);
+    await setImmediate();
+    assert.equal(queued.record().status, "requested");
+
+    open = false;
+    f.service.admissionChanged();
+    const refused = { status: "refused", code: "workplace-drain-active" };
+    assert.partialDeepStrictEqual(await queued.result, refused);
+    assert.equal(queued.record().question, null);
+    const fresh = await f.service.research({
+      caller: { actor: "Reviewer", executionId: caller.id },
+      question: "Find the installation instructions.",
+    });
+    assert.partialDeepStrictEqual(fresh, refused);
+    const [record] = f.store.researchCallsForExecution(caller.id);
+    assert.equal(record?.status, "refused");
+    assert.equal(record?.question, null);
+    f.store.finishExecution(caller.id, "succeeded");
+    assert.equal(f.store.getExecution(caller.id)?.status, "succeeded");
+    assert.deepEqual(f.launches, ["Find the release notes."]);
+
+    f.finish("Find the release notes.");
+    assert.equal((await running.result).status, "succeeded");
+    assert.equal(f.service.busy(), false);
+  },
+);
 
 test("ready standbys leave all research slots available, dispatch FIFO, and replenish after calls finish", async () => {
   await using state = standbyFixture(2);

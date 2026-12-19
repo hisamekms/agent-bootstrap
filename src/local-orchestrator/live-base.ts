@@ -58,6 +58,8 @@ type BaseProvider = Pick<
 
 export type ReadCurrentMain = (options?: {
   fresh?: boolean;
+  /** A host job already admitted before a Workplace update began. */
+  finishingWork?: true;
 }) => Promise<string>;
 
 export class FreshBaseUnavailableError extends Error {
@@ -201,9 +203,12 @@ export class LiveBase {
     await this.#drain?.catch(() => {});
   }
 
-  refresh(): Promise<string | undefined> {
+  refresh(finishingWork = false): Promise<string | undefined> {
     if (this.#flight) return this.#flight;
-    if (this.#stopped || this.#options.canRefresh?.() === false)
+    if (
+      this.#stopped ||
+      (!finishingWork && this.#options.canRefresh?.() === false)
+    )
       return Promise.resolve(undefined);
     this.#options.onRefresh?.(true);
     return (this.#flight = this.#refresh().finally(() => {
@@ -214,14 +219,19 @@ export class LiveBase {
     }));
   }
 
-  async current({ fresh = false } = {}): Promise<string> {
+  async current({
+    fresh = false,
+    finishingWork,
+  }: Parameters<ReadCurrentMain>[0] = {}): Promise<string> {
     if (fresh) {
       while (this.#flight) await this.#flight.catch(() => {});
       if (this.#stopped || this.#options.store.hostCheckJob())
         throw new FreshBaseUnavailableError();
-      const commit = await this.refresh().catch((cause: unknown) => {
-        throw new FreshBaseUnavailableError({ cause });
-      });
+      const commit = await this.refresh(finishingWork).catch(
+        (cause: unknown) => {
+          throw new FreshBaseUnavailableError({ cause });
+        },
+      );
       if (
         !commit ||
         this.#rollback ||
@@ -236,7 +246,7 @@ export class LiveBase {
       this.#rollback ||
       this.#clock() - this.#checkedAt > LIVE_BASE_ON_DEMAND_MS
     )
-      await this.refresh();
+      await this.refresh(finishingWork);
     if (!this.#commit || this.#rollback)
       throw new Error("Concierge base unavailable");
     return this.#commit;

@@ -1,3 +1,4 @@
+import { ConfigError } from "../config/messages.ts";
 import { randomUUID } from "node:crypto";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import {
@@ -30,6 +31,7 @@ export type DecisionAskBackTarget = DecisionAskBackSubject & {
 };
 
 type Failure =
+  | "config-invalid"
   | "timed-out"
   | "failed"
   | "session-unavailable"
@@ -267,7 +269,13 @@ export async function tickDecisionAskBack(
   const current = target();
   if (!current) return finish({ failure: "failed" });
   if (!canStart() || store.hostCheckJob()) return false;
-  const release = trySlot(current);
+  let release: (() => void) | undefined;
+  try {
+    release = trySlot(current);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return finish({ failure: "config-invalid" });
+  }
   if (!release) return false;
   try {
     const claimed = store.workflowWrite((db, audit) => {

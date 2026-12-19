@@ -400,6 +400,16 @@ type ExternalIntent = {
   };
 };
 
+const updateOperationLabels: Record<ExternalIntent["data"]["step"], string> = {
+  push: "push",
+  "create-pr": "PR 作成",
+  "update-pr": "PR 更新",
+  merge: "マージ",
+  "close-pr": "PR 終了",
+  "comment-pr": "PR コメント",
+  "delete-branch": "リモートブランチ削除",
+};
+
 type MergeCycle = {
   sent: Set<string>;
   enforcement: Map<string, BaseEnforcement>;
@@ -413,6 +423,7 @@ export class TaskPublisher {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #running = false;
   #wakeRequested = false;
+  readonly #updateWaits = new Map<string, string>();
   #abortCleanup: (() => void) | undefined;
   readonly #wait = new Map<
     string,
@@ -568,7 +579,14 @@ export class TaskPublisher {
   }
 
   unresolvedForUpdate() {
-    return this.#externalIntents().length;
+    const intents = this.#externalIntents();
+    const visible = intents.slice(0, 10).map(({ id, taskId, data }) => {
+      const task = this.#o.store.getTask(taskId)?.ref ?? taskId;
+      return `Task ${task} の ${updateOperationLabels[data.step]}（${this.#updateWaits.get(id) ?? "照合待ち"}）`;
+    });
+    if (intents.length > visible.length)
+      visible.push(`ほか ${intents.length - visible.length} 件の公開操作`);
+    return visible;
   }
 
   async #observeIntent({ at, data, taskId }: ExternalIntent) {
@@ -578,28 +596,33 @@ export class TaskPublisher {
     if (
       (await provider.repository(destination.remote)) !== destination.repository
     )
-      return;
+      return "公開先のリポジトリが変わっています";
     if (step === "push" || step === "delete-branch") {
       const remoteHead = await provider.remoteHead(destination);
       const reflected =
         step === "push" ? remoteHead === head : remoteHead === null;
-      return reflected || aged ? { remoteHead, reflected } : undefined;
+      return reflected || aged
+        ? { remoteHead, reflected }
+        : "リモートブランチへの反映を確認できません";
     }
     const found =
       number ??
       (await provider.findPullRequest(destination, head, 0, taskLookup))
         ?.number;
     if (!found)
-      return aged && step === "create-pr" ? { state: "absent" } : undefined;
+      return aged && step === "create-pr"
+        ? { state: "absent" }
+        : "対象の PR を確認できません";
     const pr = await provider.readPullRequest(
       destination,
       found,
       detailOptions,
     );
-    if (pr.baseChanged) return;
+    if (pr.baseChanged) return "PR のマージ先が変わっています";
     if (step === "merge") {
       if (pr.state !== "open") {
-        if (pr.state === "merged" && !pr.mergeCommit) return;
+        if (pr.state === "merged" && !pr.mergeCommit)
+          return "マージコミットを確認できません";
         const main = pr.mergeCommit
           ? await provider.remoteHead({
               ...destination,
@@ -616,7 +639,7 @@ export class TaskPublisher {
                 main,
               )) !== true))
         )
-          return;
+          return "マージコミットが公開先の基点にあることを確認できません";
         return {
           state: pr.state,
           remoteHead: pr.head,
@@ -631,7 +654,7 @@ export class TaskPublisher {
         pr.remoteMergeQueueUnknown ||
         pr.autoMerge !== "off"
       )
-        return;
+        return "マージキューまたは自動マージの終了を確認できません";
       const main = await provider.remoteHead({
         ...destination,
         branch: destination.base,
@@ -644,14 +667,16 @@ export class TaskPublisher {
       );
       if (!accepted && main && (pr.head !== head || main === base || aged))
         return { state: pr.state, remoteHead: pr.head, main };
-      return;
+      return main
+        ? "マージ結果を確認できません"
+        : "公開先の基点を確認できません";
     }
     if (step === "comment-pr") {
       const body =
         reason === "withdrawal-cancelled"
           ? withdrawalCancelledComment
           : reason && withdrawalComments[reason];
-      if (!body) return;
+      if (!body) return "照合するコメントを特定できません";
       const existing = await provider.findPullRequestComment?.(
         destination,
         found,
@@ -659,7 +684,9 @@ export class TaskPublisher {
       );
       if (existing === true || (existing === false && aged))
         return { number: found, commentPresent: existing };
-      return;
+      return existing === undefined
+        ? "コメントを読み取れません"
+        : "コメントへの反映を確認できません";
     }
     const reflected =
       step === "close-pr"
@@ -667,11 +694,15 @@ export class TaskPublisher {
         : pr.head === head && !!content && pr.contentDigest === content;
     if (reflected || aged)
       return { number: found, state: pr.state, remoteHead: pr.head, reflected };
+    return "PR への反映を確認できません";
   }
 
   async #reconcileForUpdate() {
     const { directory, store, canStart } = this.#o;
     const intents = this.#externalIntents();
+    const active = new Set(intents.map(({ id }) => id));
+    for (const id of this.#updateWaits.keys())
+      if (!active.has(id)) this.#updateWaits.delete(id);
     if (!intents.length) return;
     const release = lockPublisher(directory);
     try {
@@ -681,10 +712,13 @@ export class TaskPublisher {
         try {
           evidence = await this.#observeIntent(intent);
         } catch {
-          // Keep the intent pending and retry the read at the next poll.
-          continue;
+          // Keep the intent pending. Display a fixed reason without exposing
+          // subprocess diagnostics or repository configuration.
+          evidence = "公開先の状態を読み取れません";
         }
-        if (evidence) {
+        if (typeof evidence === "string") {
+          this.#updateWaits.set(intent.id, evidence);
+        } else {
           try {
             store.workflowWrite((_db, audit) =>
               audit.append(
@@ -699,6 +733,7 @@ export class TaskPublisher {
                 },
               ),
             );
+            this.#updateWaits.delete(intent.id);
           } catch (error) {
             this.#o.updateAuditFailed?.();
             throw error;

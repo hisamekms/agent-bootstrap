@@ -48,7 +48,14 @@ import { saveExecutorCheckpoint } from "../src/local-orchestrator/workflow-store
 import { WorkerCheckpointSaved } from "../src/reviewed-integration.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempDisposableSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { CheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
@@ -65,7 +72,16 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { BASE_PROTECTED_PATHS } from "../src/local-orchestrator/checks.ts";
-import { parseConfig } from "../src/config/layers.ts";
+import {
+  configRoot,
+  parseConfig,
+  userConfigPath,
+  writePrivateConfig,
+} from "../src/config/layers.ts";
+import {
+  createVmJobWaiter,
+  tryStartVmJob,
+} from "../src/local-orchestrator/vm-job.ts";
 import { ConfigError } from "../src/config/messages.ts";
 import type { ProfileName } from "../src/sandbox-profiles.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
@@ -124,9 +140,21 @@ type Options = {
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
+  onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
   canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
   executorMayProvision?: boolean;
+  splitExecutorVmJobs?: true;
+  vmJobs?: {
+    poll: NonNullable<ConstructorParameters<typeof Conductor>[0]["pollVmJobs"]>;
+    conductor: (profile?: ProfileName) => (() => void) | undefined;
+    executor: NonNullable<
+      ConstructorParameters<typeof Conductor>[0]["tryExecutorVmSlot"]
+    >;
+    cancelExecutorWait: NonNullable<
+      ConstructorParameters<typeof Conductor>[0]["cancelExecutorVmWait"]
+    >;
+  };
   branchCollision?: boolean;
   branchError?: Error;
   workerError?: Error;
@@ -204,10 +232,21 @@ function fixture(options: Options = {}) {
     let slotRequests = 0;
     let canContinue = true;
     const questionTurns = options.questions?.slice() ?? [];
+    const { vmJobs } = options;
+    const holdSlot = (release: (() => void) | undefined) => {
+      if (!release) return;
+      assert.equal(slot, false);
+      slot = true;
+      return () => {
+        slot = false;
+        release();
+      };
+    };
     const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
       store,
       ...options.recovery,
       ...options.investigator,
+      splitExecutorVmJobs: () => options.splitExecutorVmJobs === true,
       ...(options.checkConfiguration && {
         checkConfiguration: options.checkConfiguration,
       }),
@@ -226,7 +265,8 @@ function fixture(options: Options = {}) {
           ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
           : null,
       async currentMain(fresh) {
-        assert.deepEqual(fresh, { fresh: true });
+        assert.equal(fresh?.fresh, true);
+        options.onCurrentMain?.(fresh);
         calls.push("current-main");
         if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
         return currentPin.base;
@@ -241,12 +281,13 @@ function fixture(options: Options = {}) {
         slotRequests++;
         options.onSlotRequest?.(profile, failOnConfigError);
         if (options.noSlot) return;
-        assert.equal(slot, false);
-        slot = true;
-        return () => {
-          slot = false;
-        };
+        return holdSlot(vmJobs ? vmJobs.conductor(profile) : () => {});
       },
+      ...(vmJobs && {
+        pollVmJobs: vmJobs.poll,
+        tryExecutorVmSlot: (request) => holdSlot(vmJobs.executor(request)),
+        cancelExecutorVmWait: vmJobs.cancelExecutorWait,
+      }),
       tasks: {
         async readV2Journal(id, attempt) {
           return [...(journals.get(`${id}:${attempt}`) ?? [])];
@@ -316,6 +357,21 @@ function fixture(options: Options = {}) {
                 checkFeedback,
                 diagnosisFeedback,
               ) {
+                const admit = target.admitExecutorVm;
+                if (admit) {
+                  events.push({ kind: "requested", base, target: digest, at });
+                  if (options.executorMayProvision) {
+                    const provisioner = await admit("provisioner", run);
+                    using _provisionerLease = {
+                      [Symbol.dispose]: provisioner.release,
+                    };
+                    provisioner.assertCurrent();
+                    calls.push("provisioner");
+                  }
+                }
+                const lease = await admit?.("worker", run);
+                using _slotLease = lease && { [Symbol.dispose]: lease.release };
+                lease?.assertCurrent();
                 if (diagnosisFeedback) feedback.push(diagnosisFeedback.notes);
                 if (checkFeedback) {
                   assert.deepEqual(checkFeedback.pin, pin);
@@ -1435,9 +1491,338 @@ test("recovery pins a completed resolve without running it again", async () => {
   assert.equal(f.calls.filter((call) => call === "worker").length, 1);
 });
 
+test("one VM slot still holds a second interruption after saving a Bun autoBuild candidate as interrupted-limit", async () => {
+  using f = fixture({ profile: "bun", resolve: true });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const requested = { kind: "requested", base, target: digest, at } as const;
+  f.journal().push(requested);
+  interruptedActor(f, "task");
+  assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+  await conductor.tick();
+
+  f.journal(1).push(requested, {
+    kind: "candidate.created",
+    candidate,
+    digest,
+    at,
+  });
+  interruptedActor(f, "task");
+  assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "interrupted-limit");
+  assert.ok(!f.calls.includes("resolve"));
+});
+
+test("split Executor waits do not use the interruption limit, while an admitted VM does", async () => {
+  const options: Options = {
+    profile: "bun",
+    splitExecutorVmJobs: true,
+    noSlot: true,
+  };
+  using f = fixture(options);
+  let conductor = f.conductor();
+  await conductor.tick();
+  for (let index = 0; index < 2; index++) {
+    assert.equal(await conductor.tick(), false);
+    assert.equal(conductor.hasWaitingExecutorVm, true);
+    if (index === 0) {
+      // Workplace restarted before it could close the waiting execution.
+      assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    } else {
+      await conductor.stop();
+    }
+    conductor = f.conductor();
+    assert.equal(await conductor.tick(), true);
+    assert.equal(f.stage().holdReason, null);
+    assert.equal(f.stageEvents().at(-1)?.reason, "executor-vm-not-started");
+  }
+
+  for (let index = 0; index < 2; index++) {
+    const state = f.stage();
+    assert.ok(f.store.beginV2Stage(f.taskId, state.revision, true));
+    const run = interruptedActor(f, "task");
+    assert.ok(
+      f.store.authorizeV2ExecutorVm(f.taskId, state.revision, "worker", run),
+    );
+    f.journal(state.journalAttempt).push({
+      kind: "requested",
+      base,
+      target: digest,
+      at,
+    });
+    assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    assert.equal(await conductor.tick(), true);
+    assert.equal(
+      f.stage().holdReason,
+      index === 0 ? null : "interrupted-limit",
+    );
+  }
+  assert.equal(f.calls.includes("worker"), false);
+});
+
+test("two Workplace drains at the Worker slot keep the Executor interruption allowance", async () => {
+  let open = true;
+  let workerSlot = false;
+  const options: Options = {
+    profile: "bun",
+    splitExecutorVmJobs: true,
+    executorMayProvision: true,
+    canStartWork: () => open,
+    onSlotRequest(profile) {
+      options.noSlot = profile === "bun" && !workerSlot;
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  for (let count = 1; count <= 2; count++) {
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, true);
+    assert.equal(
+      f.calls.filter((call) => call === "provisioner").length,
+      count,
+    );
+    open = false;
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, false);
+    assert.equal(f.slotHeld(), false);
+    assert.equal(f.stage().holdReason, null);
+    assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
+      status: "cancelled",
+      result: { code: "workplace-drain-active" },
+    });
+    open = true;
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    assert.equal(f.stage().holdReason, null);
+  }
+  workerSlot = true;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().roundTrips, 0);
+  assert.equal(
+    f.stageEvents().filter(({ reason }) => reason === "interrupted").length,
+    0,
+  );
+});
+
+for (const blocker of ["host check", "Goal dependency"] as const) {
+  test(`a ${blocker} interrupts a split Executor wait without consuming the limit`, async () => {
+    using f = fixture({
+      profile: "bun",
+      splitExecutorVmJobs: true,
+      noSlot: true,
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, true);
+
+    const original = f.store.getGoal(f.goalId)!;
+    const proposal = f.store.proposeGoal(
+      { ...original.content, title: `Fixture ${blocker}` },
+      { kind: "operator" },
+    );
+    const { goalId } = f.store.decide(proposal.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: proposal.digest,
+    });
+    assert.ok(goalId);
+    f.store.workflowWrite((db) => {
+      if (blocker === "host check") {
+        const [other] = f.store.listTasks(goalId);
+        db.query(
+          `INSERT INTO host_check_runs
+           (proposal_id, task_id, retries, status, check_name, pid)
+           VALUES (?, ?, 0, 'interrupted', 'fixture', ?)`,
+        ).run(proposal.id, other!.id, process.pid);
+      } else {
+        db.query(
+          "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+        ).run(goalId, f.goalId);
+      }
+    });
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, false);
+    assert.equal(f.store.recentTaskExecutions(f.taskId)[0]?.status, "failed");
+    if (blocker === "host check")
+      f.store.clearInterruptedHostCheck(proposal.id, "operator-ui");
+    else f.store.releaseGoalDependency(f.goalId, goalId);
+
+    assert.equal(await conductor.tick(), true);
+    assert.equal(f.stage().holdReason, null);
+    assert.equal(f.stageEvents().at(-1)?.reason, "executor-vm-not-started");
+    assert.ok(!f.calls.includes("worker"));
+  });
+}
+
+test("a resumed Executor wait still requires the VM authorization audit", async () => {
+  const options: Options = {
+    profile: "bun",
+    splitExecutorVmJobs: true,
+    noSlot: true,
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(conductor.hasWaitingExecutorVm, true);
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_vm_authorization BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.vm-phase-authorized'
+    BEGIN SELECT RAISE(ABORT, 'injected admission audit failure'); END;
+  `),
+  );
+  options.noSlot = false;
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.equal(conductor.hasWaitingExecutorVm, false);
+  assert.equal(f.slotHeld(), false);
+  assert.ok(!f.calls.includes("worker"));
+});
+
+test("a split Executor waiting for a slot lets another Goal plan", async () => {
+  const options: Options = {
+    profile: "bun",
+    splitExecutorVmJobs: true,
+    noSlot: true,
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(conductor.hasWaitingExecutorVm, true);
+
+  const first = f.store.getGoal(f.goalId)!;
+  const proposal = f.store.proposeGoal(
+    { ...first.content, title: "Second Goal while the VM is busy" },
+    { kind: "operator" },
+  );
+  const { goalId } = f.store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  const second = f.store.listTasks(goalId!)[0]!;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(second.id)?.stage, "implement");
+  assert.equal(conductor.hasWaitingExecutorVm, true);
+  assert.ok(!f.calls.includes("worker"));
+
+  options.noSlot = false;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(conductor.hasWaitingExecutorVm, false);
+});
+
+for (const withdraw of [false, true]) {
+  test(`a queued Check keeps its exclusive turn when a waiting Executor ${withdraw ? "is withdrawn" : "moves from Provisioner to Worker"}`, async () => {
+    using vmState = mkdtempDisposableSync(
+      join(realpathSync(tmpdir()), "conductor-turn-"),
+    );
+    const env = configEnv(vmState.path);
+    writePrivateConfig(userConfigPath(env), configRoot(env), {
+      version: 1,
+      vmJobs: { slots: 2 },
+    });
+    const waiter = () =>
+      createVmJobWaiter(env, (profile?: ProfileName) => ({
+        exclusive: profile === undefined,
+      }));
+    const checkWaiter = waiter();
+    const executorWaiter = waiter();
+    using f = fixture({
+      profile: "bun",
+      splitExecutorVmJobs: true,
+      executorMayProvision: true,
+      vmJobs: {
+        poll: checkWaiter.poll,
+        conductor: checkWaiter.tryStart,
+        executor: (request) =>
+          executorWaiter.tryStart(request.profile, request),
+        cancelExecutorWait: executorWaiter.cancelRequest,
+      },
+    });
+    const { store } = f;
+    const original = store.getGoal(f.goalId)!;
+    store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "plan",
+      reason: "fixture-paused",
+      holdReason: "fixture-paused",
+    });
+    const proposal = store.proposeGoal(
+      { ...original.content, title: "Second Goal with a Check" },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(proposal.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: proposal.digest,
+    });
+    const [checkTask] = store.listTasks(goalId!);
+    assert.ok(checkTask);
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(store.v2Task(checkTask.id)?.stage, "check");
+    store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "plan",
+      reason: "fixture-resumed",
+      holdReason: null,
+    });
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    f.calls.length = 0;
+
+    const blocker = tryStartVmJob(env, { exclusive: false });
+    assert.ok(blocker);
+    try {
+      await conductor.tick();
+      assert.ok(conductor.hasWaitingExecutorVm);
+      assert.ok(executorWaiter.pending);
+      assert.ok(checkWaiter.pending);
+      assert.deepEqual(f.calls, []);
+      if (withdraw)
+        store.operatorV2TaskAction(
+          f.taskId,
+          f.stage().revision,
+          "withdraw",
+          "operator-ui",
+        );
+      blocker();
+
+      await conductor.tick();
+      if (withdraw) {
+        assert.ok(checkWaiter.pending);
+        const lateShared = tryStartVmJob(env, { exclusive: false });
+        lateShared?.();
+        assert.equal(lateShared, undefined);
+        await conductor.tick();
+        assert.deepEqual(f.calls, ["verify"]);
+      } else {
+        assert.ok(conductor.hasWaitingExecutorVm);
+        await conductor.tick();
+        assert.deepEqual(f.calls, ["provisioner", "verify", "worker"]);
+      }
+      assert.equal(store.v2Task(checkTask.id)?.stage, "ai-review");
+    } finally {
+      blocker();
+      checkWaiter.cancel();
+      executorWaiter.cancel();
+      await conductor.stop();
+    }
+  });
+}
+
 for (const interruptedAfterResume of [false, true]) {
   test(`the interruption limit preserves a candidate waiting for resolution${interruptedAfterResume ? " and allows one retry after operator resume" : ""}`, async () => {
-    using f = fixture({ resolve: true });
+    using f = fixture({
+      profile: "bun",
+      resolve: true,
+      splitExecutorVmJobs: true,
+    });
     await f.conductor().tick();
     const requested = { kind: "requested", base, target: digest, at } as const;
     const saved = { kind: "candidate.created", candidate, digest, at } as const;
@@ -3562,6 +3947,37 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
   assert.deepEqual(f.calls.slice(-3), ["worker", "ask-planner", "worker"]);
 });
 
+test("an invalid VM budget holds a pending Executor question before Planner launch", async () => {
+  let invalidBudget = false;
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => assert.fail("Planner called"),
+    onSlotRequest(profile) {
+      if (invalidBudget && profile === "base")
+        throw new ConfigError(
+          "vmJobs",
+          "Fixture budget exceeded",
+          "Increase the budget",
+        );
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  invalidBudget = true;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(
+    f.store.v2TaskOperatorView(f.taskId)?.holdReason,
+    "config-invalid",
+  );
+  assert.equal(await conductor.tick(), false);
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .some(({ kind }) => kind === "task.question-planner-started"),
+  );
+});
+
 for (const [question, reason] of [
   [{ ...routineQuestion, kind: "specification" }, "specification"],
   [{ ...routineQuestion, kind: "scope" }, "scope"],
@@ -4263,6 +4679,33 @@ test("Investigator commits a later Task's limit hand-off while all VM slots are 
   assert.equal(env.slotRequests(), 0);
 });
 
+test("an invalid VM budget holds Investigator recovery before launch", async () => {
+  using f = fixture({
+    investigator: {
+      async investigate() {
+        return assert.fail("Investigator called");
+      },
+    },
+    onSlotRequest() {
+      throw new ConfigError(
+        "vmJobs",
+        "Fixture budget exceeded",
+        "Increase the budget",
+      );
+    },
+  });
+  holdForDiagnosis(f);
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "config-invalid");
+  assert.equal(await conductor.tick(), false);
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .some(({ kind }) => kind === "task.investigator-authorized"),
+  );
+});
+
 test("Investigator skips a Goal boundary hold before committing any hand-off", async () => {
   using env = fixture({
     investigator: {
@@ -4449,6 +4892,107 @@ function replacementPlanner(paths = ["docs/replacement.md"]) {
     },
   };
 }
+
+test("an admitted Investigator records a stage retry during the drain", async () => {
+  let open = true;
+  using env = fixture({
+    canStartWork: () => open,
+    investigator: {
+      async investigate() {
+        open = false;
+        return diagnose("retry-stage", "environment");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  holdForDiagnosis(env, "env-missing");
+  await conductor.tick();
+  assert.equal(routing(env)?.action, "retry-stage");
+  assert.equal(env.stage().holdReason, null);
+  assert.equal(env.stageEvents().at(-1)?.reason, "investigator-stage-retry");
+  await conductor.tick();
+  assert.ok(!env.calls.includes("worker"));
+  open = true;
+  await conductor.tick();
+  assert.ok(env.calls.includes("worker"));
+});
+
+test("a Concierge repair is authorized during the drain and starts after reopening", async () => {
+  let open = true;
+  let restarts = 0;
+  using env = fixture({
+    canStartWork: () => open,
+    investigator: {
+      async investigate() {
+        open = false;
+        return diagnose("restart-workplace-component", "infrastructure");
+      },
+      workplaceRepair: {
+        available: () => true,
+        async restart() {
+          restarts++;
+          return true;
+        },
+      },
+    },
+  });
+  holdForDiagnosis(env, "env-missing");
+  await env.conductor().tick();
+  assert.equal(restarts, 0);
+  assert.equal(
+    env.stageEvents().at(-1)?.reason,
+    "investigator-workplace-restart",
+  );
+  assert.ok(
+    env.store
+      .listEvents({ subjectId: env.taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.repair-action-authorized"),
+  );
+  open = true;
+  // A replacement host can distinguish queued authorization from a sent restart.
+  await env.conductor().tick();
+  assert.equal(restarts, 1);
+  assert.equal(env.stageEvents().at(-1)?.reason, "repair-action-fixed");
+});
+
+test("an admitted Investigator replan keeps the Planner result during the drain", async () => {
+  let open = true;
+  let finishingReads = 0;
+  const planner = replacementPlanner();
+  using env = fixture({
+    canStartWork: () => open,
+    onCurrentMain(options) {
+      if (!open) {
+        assert.equal(options?.finishingWork, true);
+        finishingReads++;
+      }
+    },
+    investigator: {
+      investigate: async () => diagnose("replan"),
+      goalPlanner: {
+        ...planner,
+        async run(input) {
+          open = false;
+          return planner.run(input);
+        },
+      },
+    },
+  });
+  markPlannerTask(env);
+  holdForDiagnosis(env);
+  const conductor = env.conductor();
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, "investigator-replan");
+  await conductor.tick();
+  assert.equal(finishingReads, 1);
+  assert.equal(env.stage().stage, "withdrawn");
+  assert.ok(
+    env.store
+      .listTasks(env.goalId)
+      .some(({ content }) => content.title === "Replacement Task"),
+  );
+});
 
 test("Investigator replans twice, then notifies the Operator, and a Goal merge resets the count", async () => {
   let calls = 0;

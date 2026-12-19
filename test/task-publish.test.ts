@@ -7477,12 +7477,12 @@ test("Workplace admission holds new publication while a prior push is reconciled
   });
   f.crashAfter("push");
   await assert.rejects(publisher.tick(), /simulated crash/);
-  assert.equal(publisher.unresolvedForUpdate(), 1);
+  assert.equal(publisher.unresolvedForUpdate().length, 1);
   const changes = f.mutations.length;
   const task = f.stage();
   open = false;
   await publisher.tick();
-  assert.equal(publisher.unresolvedForUpdate(), 0);
+  assert.equal(publisher.unresolvedForUpdate().length, 0);
   assert.equal(f.mutations.length, changes);
   assert.deepEqual(f.stage(), task);
   const event = f
@@ -7492,6 +7492,62 @@ test("Workplace admission holds new publication while a prior push is reconciled
   open = true;
   await publisher.tick();
   assert.ok(f.pr());
+});
+
+test("Workplace shows the Task, publish operation, and reason an outcome cannot be read", async () => {
+  using f = unknownOutcomeFixture();
+  let open = true;
+  let destinationChanged = false;
+  const publisher = new TaskPublisher({
+    store: f.store,
+    git: f.git,
+    directory: f.root,
+    config: { enabled: true },
+    canStart: () => open,
+    provider: {
+      ...f.provider,
+      async repository(remote) {
+        if (destinationChanged) return "fixture/different";
+        if (!open) throw new Error("Private subprocess output");
+        return f.provider.repository(remote);
+      },
+    },
+  });
+  f.crashAfter("push");
+  await assert.rejects(publisher.tick(), /simulated crash/);
+  const ref = f.store.getTask(f.taskId)!.ref;
+  open = false;
+  await publisher.tick();
+  assert.deepEqual(publisher.unresolvedForUpdate(), [
+    `Task ${ref} の push（公開先の状態を読み取れません）`,
+  ]);
+  destinationChanged = true;
+  await publisher.tick();
+  assert.deepEqual(publisher.unresolvedForUpdate(), [
+    `Task ${ref} の push（公開先のリポジトリが変わっています）`,
+  ]);
+});
+
+test("Workplace identifies the unresolved PR operation after its base changes", async () => {
+  using f = unknownOutcomeFixture();
+  let open = true;
+  const publisher = new TaskPublisher({
+    store: f.store,
+    provider: f.provider,
+    git: f.git,
+    directory: f.root,
+    config: { enabled: true },
+    canStart: () => open,
+  });
+  f.crashAfter("create-pr");
+  await assert.rejects(publisher.tick(), /simulated crash/);
+  f.prState({ baseChanged: true });
+  open = false;
+  await publisher.tick();
+  const ref = f.store.getTask(f.taskId)!.ref;
+  assert.deepEqual(publisher.unresolvedForUpdate(), [
+    `Task ${ref} の PR 作成（PR のマージ先が変わっています）`,
+  ]);
 });
 
 test("closing admission during publication preparation fences the remote write", async () => {
@@ -7516,7 +7572,7 @@ test("closing admission during publication preparation fences the remote write",
   assert.equal(f.branchHead(), null);
   assert.equal(f.pr(), null);
   assert.deepEqual(f.stage(), task);
-  assert.equal(publisher.unresolvedForUpdate(), 0);
+  assert.equal(publisher.unresolvedForUpdate().length, 0);
 });
 
 test("an unknown merge outcome settles after the deadline when main moved externally, then rebases", async () => {

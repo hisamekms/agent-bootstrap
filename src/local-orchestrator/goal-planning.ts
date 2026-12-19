@@ -62,6 +62,7 @@ export async function planGoal(
   turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningTurn"]>>,
   canContinue: () => boolean,
   scan?: CredentialScanner,
+  invalidBudget?: true,
   canStart = canContinue,
 ) {
   const { goal, event } = turn;
@@ -105,6 +106,7 @@ export async function planGoal(
       return true;
     });
 
+  if (invalidBudget) return reject(null, "config-invalid", true);
   if (turn.attempts >= 2) {
     reject(null, turn.reason ?? "planner-interrupted", true);
     return true;
@@ -230,7 +232,7 @@ export async function planGoal(
       return fail("completion-evidence-invalid");
     let current: string;
     try {
-      current = await currentMain({ fresh: true });
+      current = await currentMain({ fresh: true, finishingWork: true });
     } catch {
       return fail("completion-main-unavailable");
     }

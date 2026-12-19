@@ -356,6 +356,7 @@ type WorkflowEvent =
   | "task.investigator-finished"
   | "task.repair-state"
   | "task.repair-action-authorized"
+  | "task.repair-action-started"
   | "task.repair-action-finished"
   | "task.repair-slot-acquired"
   | "task.diagnosis-replan-authorized"
@@ -2240,6 +2241,7 @@ export function beginV2Stage(
   taskId: string,
   revision: number,
   maxActiveTasksPerGoal: number,
+  splitExecutorVm?: true,
 ) {
   const task = v2Task(db, identifier(taskId));
   if (
@@ -2252,6 +2254,7 @@ export function beginV2Stage(
     stage: task.stage,
     revision,
     attempt: task.journalAttempt,
+    ...(splitExecutorVm && { splitExecutorVm }),
   });
   return true;
 }

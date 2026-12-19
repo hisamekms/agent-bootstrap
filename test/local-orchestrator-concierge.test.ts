@@ -3398,6 +3398,8 @@ for (const scenario of [
   "Goal note changed while waiting for Worker",
   "withdraw",
   "configuration changed",
+  "pool restored to two slots while waiting for Worker",
+  "withdraw while Worker waits for one slot",
 ] as const)
   test(
     `Bun Executor shares VM admission with Concierge (${scenario})`,
@@ -3464,10 +3466,16 @@ for (const scenario of [
             archive,
           );
         }
-        writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
-          version: 1,
-          vmJobs: { slots: 2, memoryMiB: 1536, cpus: 3 },
-        });
+        const configureSlots = (slots: 1 | 2) =>
+          writePrivateConfig(
+            userConfigPath(target.env),
+            configRoot(target.env),
+            {
+              version: 1,
+              vmJobs: { slots, memoryMiB: 1536, cpus: 3 },
+            },
+          );
+        configureSlots(2);
         store.configureNextTaskSource({ next: goalAcceptanceTask });
         store.configureWorkflow("v2");
         const goal = store.proposeGoal(
@@ -3516,14 +3524,40 @@ for (const scenario of [
         const workerStarted = Promise.withResolvers<void>();
         const finishWorker = Promise.withResolvers<void>();
         const waiting = Promise.withResolvers<string>();
+        const waitingForOneSlot = Promise.withResolvers<void>();
+        const withdrawnAtOneSlot = Promise.withResolvers<void>();
         const resolutionHeld = Promise.withResolvers<void>();
+        const anotherPlanned = Promise.withResolvers<void>();
+        let otherTaskId: string | undefined;
         let wakeConductor: (() => void) | undefined;
         let blocked: (() => void) | undefined;
         let builds = 0;
         let configVersion = "initial";
         const cancelWorker =
           scenario === "withdraw" || scenario === "configuration changed";
-        const blockWorker = cancelWorker || noteChangedBeforeWorker;
+        const withdrawAtOneSlot =
+          scenario === "withdraw while Worker waits for one slot";
+        const switchSlots =
+          withdrawAtOneSlot ||
+          scenario === "pool restored to two slots while waiting for Worker";
+        const blockWorker =
+          cancelWorker || noteChangedBeforeWorker || switchSlots;
+        const registerAnotherTask = () => {
+          const original = store.getGoal(goalId)!;
+          const other = store.proposeGoal(
+            {
+              ...original.content,
+              title: "Plan another Goal while the VM is busy",
+            },
+            { kind: "operator" },
+          );
+          const registered = store.decide(other.id, {
+            digest: other.digest,
+            decision: "approve",
+            answerer: { kind: "human" },
+          });
+          otherTaskId = store.listTasks(registered.goalId!)[0]!.id;
+        };
         const unavailable = async () =>
           assert.fail("unexpected host operation");
         let workerCalls = 0;
@@ -3610,6 +3644,8 @@ for (const scenario of [
           note(message) {
             if (message.startsWith("Waiting to start a Conductor VM job."))
               waiting.resolve(message);
+            if (message.includes("The shared VM job slot is busy."))
+              waitingForOneSlot.resolve();
           },
           hostCheckPaths: {
             agentHome: target.directory,
@@ -3649,12 +3685,16 @@ for (const scenario of [
             async runWorker(plan, id) {
               try {
                 workerCalls++;
+                const expectedTaskId = withdrawAtOneSlot
+                  ? otherTaskId
+                  : task.id;
+                assert.ok(expectedTaskId);
                 assert.equal(plan.sandbox.profile, "bun");
                 assert.ok(plan.sandbox.environment);
                 assert.deepEqual(inUse(), [0]);
                 assert.ok(
                   store
-                    .listEvents({ subjectId: task.id, limit: 15 })
+                    .listEvents({ subjectId: expectedTaskId, limit: 15 })
                     .some(
                       ({ kind, data }) =>
                         kind === "task.vm-phase-authorized" &&
@@ -3723,12 +3763,21 @@ for (const scenario of [
             wakeConductor = wake;
           },
           wakeTaskPublisher() {
+            if (otherTaskId && store.v2Task(otherTaskId)?.stage === "implement")
+              anotherPlanned.resolve();
             const current = store.v2Task(task.id);
             if (current?.holdReason === "environment-resolve-config-changed")
               resolutionHeld.resolve();
             if (
+              withdrawAtOneSlot &&
+              current?.holdReason === "withdraw-pending" &&
+              store.recentTaskExecutions(task.id)[0]?.status === "failed"
+            )
+              withdrawnAtOneSlot.resolve();
+            if (
               current?.stage === "check" ||
-              current?.holdReason === "withdraw-pending" ||
+              (current?.holdReason === "withdraw-pending" &&
+                !withdrawAtOneSlot) ||
               current?.holdReason === "config-invalid"
             )
               stop.abort();
@@ -3746,14 +3795,45 @@ for (const scenario of [
               await Promise.race([waiting.promise, unexpectedExit]),
               /No shared VM job slot/,
             );
-            if (scenario === "withdraw")
+            if (switchSlots) {
+              configureSlots(1);
+              wakeConductor?.();
+              await Promise.race([waitingForOneSlot.promise, unexpectedExit]);
+              if (withdrawAtOneSlot) {
+                store.operatorV2TaskAction(
+                  task.id,
+                  store.v2Task(task.id)!.revision,
+                  "withdraw",
+                  "operator-ui",
+                );
+                wakeConductor?.();
+                await Promise.race([
+                  withdrawnAtOneSlot.promise,
+                  unexpectedExit,
+                ]);
+                registerAnotherTask();
+              }
+              configureSlots(2);
+              blocked?.();
+              wakeConductor?.();
+              await Promise.race([workerStarted.promise, unexpectedExit]);
+              assert.equal(workerCalls, 1);
+              assert.equal(builds, 1);
+              return;
+            }
+            if (scenario === "withdraw") {
+              registerAnotherTask();
+              wakeConductor?.();
+              await Promise.race([anotherPlanned.promise, unexpectedExit]);
+              assert.equal(workerCalls, 0);
+              assert.equal(inUse().length, 8);
               store.operatorV2TaskAction(
                 task.id,
                 store.v2Task(task.id)!.revision,
                 "withdraw",
                 "operator-ui",
               );
-            else if (noteChangedBeforeWorker) updateGoalNote();
+            } else if (noteChangedBeforeWorker) updateGoalNote();
             else configVersion = "changed";
             blocked?.();
             if (cancelWorker) {
@@ -4343,6 +4423,86 @@ for (const memoryMiB of [undefined, 1024]) {
     });
   });
 }
+
+test("Workplace shows an invalid Planner VM budget and holds the Goal", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
+      version: 1,
+      vmJobs: { slots: 2, memoryMiB: 512 },
+    });
+    store.configureWorkflow("v2");
+    const proposal = store.proposeGoal(
+      {
+        title: "Plan the fixture",
+        description: "",
+        acceptance: ["Read the fixture"],
+        scope: {
+          paths: ["README.md"],
+          actors: ["Executor"],
+          profiles: ["base"],
+          maxTasks: 1,
+          budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
+        },
+      },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    const stop = new AbortController();
+    const notes: string[] = [];
+    const image = ALPINE_3_23.reference;
+    const unavailable = async () => assert.fail("unexpected host operation");
+    const result = await startFixtureConcierge(
+      {
+        store,
+        config: { version: 1, workflow: "v2" },
+        baseImage: image,
+        profiles: new ProfileCatalog({
+          base: { image, memoryMiB: 1024 },
+          concierge: { image, memoryMiB: 512 },
+        }),
+        auth,
+        install,
+        snapshot: snapshotConciergeRepo,
+        note: (message) => notes.push(message),
+        host: {
+          prepareConciergeVolume: unavailable,
+          runConcierge: unavailable,
+          runPlanner: unavailable,
+          runReviewer: unavailable,
+        },
+      },
+      {
+        repoRoot,
+        target,
+        model,
+        schedulerOnly: true,
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]),
+        wakeTaskPublisher() {
+          stop.abort();
+        },
+      },
+    );
+    assert.equal(result.outcome, "ok");
+    assert.ok(stop.signal.aborted);
+    assert.ok(
+      notes.some((note) =>
+        /vmJobs\.memoryMiB.*exceeding the shared budget of 512/.test(note),
+      ),
+    );
+    const events = store.listEvents({ subjectId: goalId, limit: 30 });
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "goal.v2-held")?.data,
+      { reason: "config-invalid" },
+    );
+    assert.ok(!events.some(({ kind }) => kind === "goal.planner-authorized"));
+    assert.equal(store.nextGoalPlanningTurn(), undefined);
+  });
+});
 
 for (const exclusiveWork of [
   "ActorRunner Planner",

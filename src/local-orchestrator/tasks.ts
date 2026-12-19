@@ -2359,7 +2359,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           goal.planningCommit ??
           (goal.content.dependsOn
             ? await (options.currentMain
-                ? options.currentMain({ fresh: true })
+                ? options.currentMain({ fresh: true, finishingWork: true })
                 : localMainCommit(repoRoot))
             : (options.snapshotCommit ?? (await localMainCommit(repoRoot))));
         await importGoalBase(repoRoot, repository, base, source);
@@ -2936,7 +2936,8 @@ export async function runTaskActor<T>(
     mode !== "verification" &&
     failure !== "stale-task-stage" &&
     failure !== "interrupted" &&
-    failure !== "executor-prompt-changed"
+    failure !== "executor-prompt-changed" &&
+    failure !== "workplace-drain-active"
   ) {
     if (observed.code) failure = observed.code;
     else if (timedOut) failure = "timed-out";
@@ -2979,7 +2980,8 @@ export async function runTaskActor<T>(
         ? { class: "unknown" as const }
         : undefined);
   const status =
-    failure === "executor-prompt-changed"
+    failure === "executor-prompt-changed" ||
+    failure === "workplace-drain-active"
       ? "cancelled"
       : timedOut
         ? "timed-out"

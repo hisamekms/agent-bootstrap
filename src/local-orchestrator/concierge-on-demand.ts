@@ -266,7 +266,6 @@ export function createOnDemandConcierge(options: {
   }
 
   const canRepair = () =>
-    options.canStart?.() !== false &&
     !signal.aborted &&
     !active &&
     resume &&

@@ -56,7 +56,8 @@ export function hasSharedVmJobs(env: NodeJS.ProcessEnv): boolean {
 }
 
 export class ExecutorVmStartCancelled extends Error {
-  readonly code: "interrupted" | "executor-prompt-changed";
+  readonly code:
+    "interrupted" | "executor-prompt-changed" | "workplace-drain-active";
 
   constructor(code: ExecutorVmStartCancelled["code"] = "interrupted") {
     super(code);
@@ -442,6 +443,7 @@ export function createVmJobWaiter<Request>(
   canStart?: () => boolean,
 ) {
   let turn: ExclusiveTurn = { token: randomUUID() };
+  let exclusiveOwner: object | undefined;
   let attempts = 0;
   let exclusiveAttempts = 0;
   let lastWait: VmJobWait | undefined;
@@ -482,6 +484,7 @@ export function createVmJobWaiter<Request>(
     if (!turn.lease) return;
     turn.lease.close();
     turn = { token: randomUUID() };
+    exclusiveOwner = undefined;
   };
   const cancel = () => {
     cancelTurn();
@@ -499,6 +502,9 @@ export function createVmJobWaiter<Request>(
   };
   return {
     cancel,
+    cancelRequest(owner: object) {
+      if (owner === exclusiveOwner) cancel();
+    },
     // Cover busy work outside the admission poll without treating it as
     // a poll that discovered the turn was unused.
     whileBusy,
@@ -529,7 +535,7 @@ export function createVmJobWaiter<Request>(
     waitReason() {
       return lastWait?.reason ?? vmJobWaitReason(env);
     },
-    tryStart(request: Request) {
+    tryStart(request: Request, owner?: object) {
       if (canStart?.() === false) {
         cancel();
         return;
@@ -541,6 +547,16 @@ export function createVmJobWaiter<Request>(
       const requested = optionsFor(request);
       const exclusive = config.slots === 1 || requested.exclusive === true;
       const options = { ...requested, exclusive };
+      // A scheduler can poll several Executor phases with this waiter.
+      // Only the phase that queued this turn may use it or switch to shared.
+      if (exclusiveOwner !== undefined) {
+        if (exclusiveOwner !== owner) {
+          lastWait = waiting("Waiting behind a queued exclusive VM job.").wait;
+          waitingForSharedSlot = !exclusive;
+          return;
+        }
+        if (!exclusive) cancelTurn();
+      }
       if (exclusive) {
         exclusiveAttempts++;
         lastAttempt = Date.now();
@@ -557,7 +573,10 @@ export function createVmJobWaiter<Request>(
         waitingForSharedSlot = !exclusive && wait !== undefined;
         if (exclusive) {
           if (release) cancelTurn();
-          else startHeartbeat();
+          else {
+            if (turn.lease) exclusiveOwner = owner;
+            startHeartbeat();
+          }
         }
         return release;
       } catch (error) {
