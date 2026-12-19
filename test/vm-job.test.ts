@@ -459,6 +459,65 @@ test("unsafe lock files are refused even if the first slot is available", () => 
   assert.throws(() => tryStartVmJob(state.env, shared), /Unsafe VM job lock/);
 });
 
+for (const withdraw of [false, true]) {
+  test(`a Worker drops its exclusive turn when ${withdraw ? "withdrawn at one slot" : "the pool returns to two slots"}`, () => {
+    using state = fixture();
+    state.configure({ slots: 2 });
+    const waiter = createVmJobWaiter(state.env, () => shared);
+    const worker = {};
+    const blocker = tryStartVmJob(state.env);
+    assert.ok(blocker);
+    try {
+      assert.equal(waiter.tryStart(undefined, worker), undefined);
+      assert.equal(waiter.pending, false);
+      state.configure({ slots: 1 });
+      assert.equal(waiter.tryStart(undefined, worker), undefined);
+      assert.equal(waiter.pending, true);
+      if (withdraw) waiter.cancelRequest(worker);
+      state.configure({ slots: 2 });
+      if (!withdraw)
+        assert.equal(waiter.tryStart(undefined, worker), undefined);
+      assert.equal(waiter.pending, false);
+      blocker();
+      const next = waiter.tryStart(undefined, {});
+      assert.ok(next);
+      next();
+    } finally {
+      blocker();
+      waiter.cancel();
+    }
+  });
+}
+
+test("another Executor cannot take or cancel a Provisioner's exclusive turn", () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const waiter = createVmJobWaiter(state.env, (exclusive: boolean) => ({
+    exclusive,
+  }));
+  const provisioner = {};
+  const otherWorker = {};
+  const blocker = tryStartVmJob(state.env, shared);
+  assert.ok(blocker);
+  try {
+    assert.equal(waiter.tryStart(true, provisioner), undefined);
+    assert.equal(waiter.pending, true);
+    blocker();
+    state.configure({ slots: 1 });
+    assert.equal(waiter.tryStart(false, otherWorker), undefined);
+    waiter.cancelRequest(otherWorker);
+    state.configure({ slots: 2 });
+    assert.equal(waiter.tryStart(false, otherWorker), undefined);
+    assert.equal(waiter.pending, true);
+    const release = waiter.tryStart(true, provisioner);
+    assert.ok(release);
+    release();
+  } finally {
+    blocker();
+    waiter.cancel();
+  }
+});
+
 test("exclusive jobs skip the budget and shared jobs without a weight are a configuration error", async () => {
   using state = fixture();
   state.configure({ slots: 2, memoryMiB: 512, cpus: 1 });

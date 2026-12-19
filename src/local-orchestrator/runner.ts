@@ -1,3 +1,4 @@
+import { ConfigError } from "../config/messages.ts";
 import { replanAuthorized, v2InvestigatorRun } from "./investigator-store.ts";
 import { executorQuestion } from "./executor-question.ts";
 import {
@@ -957,7 +958,25 @@ export class ActorRunner {
           const job = this.#queue[0];
           if (!job || (!legacy && this.#deps.canScheduleTasks?.() === false))
             break;
-          const release = this.#deps.tryVmJobSlot?.();
+          let release: (() => void) | undefined;
+          try {
+            release = this.#deps.tryVmJobSlot?.();
+          } catch (error) {
+            if (
+              !(error instanceof ConfigError) ||
+              (job.kind !== "planner" && job.kind !== "approval")
+            )
+              throw error;
+            this.#queue.shift();
+            if (this.#deps.store.getExecution(job.id)?.status !== "queued")
+              continue;
+            this.#deps.store.startExecution(job.id);
+            this.#deps.store.finishExecution(job.id, "failed", {
+              code: "config-invalid",
+              next: `${error.message} ${error.next}`,
+            });
+            continue;
+          }
           if (this.#deps.tryVmJobSlot && !release) break;
           try {
             if (this.#deps.store.hostCheckJob()) break;

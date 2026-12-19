@@ -23,7 +23,6 @@ import {
 } from "./investigator-runtime.ts";
 import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { ExecutorVmStartCancelled } from "./vm-job.ts";
 import { EnvironmentError } from "../environments/adapter.ts";
 import type { ExecutorVmAdmission } from "./task-environment.ts";
@@ -256,6 +255,8 @@ export type ReadExecutorVmConfiguration = (profile: ProfileName) => {
   readonly worker: string;
 };
 
+type ExecutorVmSlotRequest = { readonly profile: ProfileName | undefined };
+
 interface ConductorOptions extends InvestigatorOptions {
   tasks: ConductorTasks;
   /** An absent profile requests exclusive admission for Check or provisioning. */
@@ -263,9 +264,14 @@ interface ConductorOptions extends InvestigatorOptions {
     profile?: ProfileName,
     failOnConfigError?: true,
   ) => (() => void) | undefined;
+  /** Poll scheduled VM jobs separately from resuming a parked Executor. */
+  pollVmJobs?: (run: () => Promise<boolean>) => Promise<boolean>;
   splitExecutorVmJobs?: () => boolean;
   deferExecutorVmForExclusiveTurn?: () => boolean;
-  cancelVmJobWait?: () => void;
+  tryExecutorVmSlot?: (
+    request: ExecutorVmSlotRequest,
+  ) => (() => void) | undefined;
+  cancelExecutorVmWait?: (request: ExecutorVmSlotRequest) => void;
   executorVmConfiguration?: ReadExecutorVmConfiguration;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
@@ -378,6 +384,39 @@ function assertPin(state: V2Task, pin: PinnedCandidate) {
     throw new Error("candidate-mismatch");
 }
 
+// Only admission can suspend a split turn. Once admitted, the tick owns
+// the phase through its result or the next admission wait.
+class ExecutorVmTurn {
+  #step = Promise.withResolvers<void>();
+  #poll: ((cancel: boolean) => boolean) | undefined;
+
+  start(run: () => Promise<void>) {
+    void run().then(
+      () => this.#step.resolve(),
+      (error) => this.#step.reject(error),
+    );
+    return this.#step.promise;
+  }
+
+  get waiting() {
+    return this.#poll !== undefined;
+  }
+
+  park(poll: (cancel: boolean) => boolean) {
+    this.#poll = poll;
+    this.#step.resolve();
+  }
+
+  async resume(cancel = false) {
+    if (!this.#poll) return false;
+    this.#step = Promise.withResolvers<void>();
+    if (!this.#poll(cancel)) return false;
+    this.#poll = undefined;
+    await this.#step.promise;
+    return true;
+  }
+}
+
 export class Conductor {
   #pending: Promise<boolean> | undefined;
 
@@ -388,6 +427,8 @@ export class Conductor {
   readonly #pacingMaxWaitMs: number;
   readonly #recoveryConfigError: ConfigError | undefined;
   #reportedRecoveryConfigError = false;
+  readonly #executorTurns = new Map<string, ExecutorVmTurn>();
+  #stopping = false;
   #activeRecovery: { state: V2Task; startedAt: number } | undefined;
 
   #now() {
@@ -453,13 +494,34 @@ export class Conductor {
     return this.#pending;
   }
 
+  get hasWaitingExecutorVm() {
+    return this.#executorTurns.size > 0;
+  }
+
+  async stop() {
+    this.#stopping = true;
+    try {
+      await this.#pending;
+    } finally {
+      await this.#cancelExecutorTurns();
+    }
+  }
+
+  async #cancelExecutorTurns() {
+    const errors: unknown[] = [];
+    for (const [taskId, turn] of this.#executorTurns) {
+      this.#executorTurns.delete(taskId);
+      try {
+        await turn.resume(true);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length)
+      throw new AggregateError(errors, "Executor VM wait cleanup failed");
+  }
+
   async #tick() {
-    const {
-      store,
-      clock = Date.now,
-      onTaskError,
-      tryVmJobSlot,
-    } = this.#options;
     if (this.#recoveryConfigError) {
       if (this.#reportedRecoveryConfigError) return false;
       this.#reportedRecoveryConfigError = true;
@@ -467,6 +529,34 @@ export class Conductor {
     }
     if (!this.#canContinue()) return false;
     const observation = this.#options.observeHostRecovery?.();
+    for (const [taskId, turn] of this.#executorTurns) {
+      try {
+        if (!(await turn.resume())) continue;
+        if (!turn.waiting) return true;
+        // The next phase can be waiting behind a Check or clarification.
+        // Give that work a chance to poll before the Executor retries.
+        break;
+      } catch (error) {
+        this.#handleTaskError(taskId, error);
+        return true;
+      } finally {
+        if (!turn.waiting) this.#executorTurns.delete(taskId);
+      }
+    }
+    // Resuming only an Executor says nothing about the demand for the
+    // scheduler's other VM jobs. Leave their exclusive turn intact.
+    if (!this.#canContinue()) return false;
+    const poll = () => this.#tickScheduledWork(observation);
+    return this.#options.pollVmJobs?.(poll) ?? poll();
+  }
+
+  async #tickScheduledWork(observation: HostRecoveryObservations | undefined) {
+    const {
+      store,
+      clock = Date.now,
+      tryVmJobSlot,
+      goalPlanner,
+    } = this.#options;
     if (
       this.#options.askDecisionAuthor &&
       (await tickDecisionAskBack(
@@ -477,6 +567,7 @@ export class Conductor {
             target.kind === "goal"
               ? "base"
               : store.getTask(target.id)?.content.profile,
+            true,
           ),
         () => this.#canContinue() && !observation?.outage,
         this.#options.scan,
@@ -535,7 +626,7 @@ export class Conductor {
         this.#recoveryBudget,
         () => this.#now(),
         () => this.#durationNow(),
-        () => tryVmJobSlot("base"),
+        () => tryVmJobSlot("base", true),
         () =>
           this.#canContinue() &&
           !store.hostCheckJob() &&
@@ -605,81 +696,76 @@ export class Conductor {
           })
         )
           return transitioned;
-        await this.#tickTask(
-          task,
-          scheduled,
-          (profile, failOnConfigError) => {
-            try {
-              const release = tryVmJobSlot(profile, failOnConfigError);
-              usedVmSlot = release !== undefined;
-              return release;
-            } catch (error) {
-              if (error instanceof ConfigError) slotConfigError = error;
-              throw error;
-            }
-          },
-          observation?.outage,
+        const turn = new ExecutorVmTurn();
+        await turn.start(() =>
+          this.#tickTask(
+            task,
+            scheduled,
+            (profile, failOnConfigError) => {
+              try {
+                const release = tryVmJobSlot(profile, failOnConfigError);
+                usedVmSlot ||= release !== undefined;
+                return release;
+              } catch (error) {
+                if (error instanceof ConfigError) slotConfigError = error;
+                throw error;
+              }
+            },
+            observation?.outage,
+            turn,
+          ),
         );
+        if (turn.waiting) {
+          this.#executorTurns.set(taskId, turn);
+          skipped.add(taskId);
+          continue;
+        }
       } catch (error) {
-        const code =
-          error instanceof ConfigError
-            ? "config-invalid"
-            : conductorErrorCode(error);
-        onTaskError?.(taskId, code);
-        if (
-          code === "write-failed" ||
-          code === "closed" ||
-          error instanceof HostAuditError ||
-          error instanceof IntegrationJournalWriteError
-        )
-          throw error;
-        const current = store.v2Task(taskId);
-        if (current?.holdReason === "host-check-interrupted") return true;
-        if (
-          current?.stage === "done" ||
-          current?.stage === "withdrawn" ||
-          current?.holdReason === "withdraw-pending" ||
-          (current && store.v2GoalDiscardRequested(current.goalId))
-        )
-          return true;
-        if (
-          !current ||
-          !store.transitionV2Task(taskId, current.revision, {
-            stage: current.stage,
-            reason: code,
-            holdReason:
-              slotConfigError && error === slotConfigError
-                ? "config-invalid"
-                : "conductor-error",
-            stop: classifyStop({ code }, this.#now()),
-          })
-        )
-          throw error;
+        if (this.#handleTaskError(taskId, error, slotConfigError)) return true;
         transitioned = true;
         continue;
       }
-      return transitioned || store.v2Task(taskId)?.revision !== revision;
+      const changed = store.v2Task(taskId)?.revision !== revision;
+      if (
+        this.hasWaitingExecutorVm &&
+        !usedVmSlot &&
+        !changed &&
+        !scheduled.holdReason
+      ) {
+        skipped.add(taskId);
+        continue;
+      }
+      return transitioned || changed;
     }
     if (
       !transitioned &&
       !usedVmSlot &&
       !observation?.outage &&
       this.#canContinue() &&
-      this.#options.goalPlanner
+      goalPlanner
     ) {
       const turn = store.nextGoalPlanningTurn(clock());
       if (!turn) return false;
-      const release = tryVmJobSlot("base");
-      if (!release) return false;
-      try {
-        return await planGoal(
+      const plan = (invalidBudget?: true) =>
+        planGoal(
           store,
           this.#options.currentMain,
-          this.#options.goalPlanner,
+          goalPlanner,
           turn,
           () => this.#canContinue(),
           this.#options.scan,
+          invalidBudget,
         );
+      let release: (() => void) | undefined;
+      try {
+        release = tryVmJobSlot("base", true);
+      } catch (error) {
+        if (!(error instanceof ConfigError)) throw error;
+        return plan(true);
+      }
+      if (!release) return false;
+      try {
+        return await plan();
       } finally {
         release();
       }
@@ -687,11 +773,55 @@ export class Conductor {
     return transitioned;
   }
 
+  #handleTaskError(
+    taskId: string,
+    error: unknown,
+    slotConfigError?: ConfigError,
+  ) {
+    const { onTaskError, store } = this.#options;
+    const code =
+      error instanceof ConfigError
+        ? "config-invalid"
+        : conductorErrorCode(error);
+    onTaskError?.(taskId, code);
+    if (
+      code === "write-failed" ||
+      code === "closed" ||
+      error instanceof HostAuditError ||
+      error instanceof IntegrationJournalWriteError
+    )
+      throw error;
+    const current = store.v2Task(taskId);
+    if (current?.holdReason === "host-check-interrupted") return true;
+    if (
+      current?.stage === "done" ||
+      current?.stage === "withdrawn" ||
+      current?.holdReason === "withdraw-pending" ||
+      (current && store.v2GoalDiscardRequested(current.goalId))
+    )
+      return true;
+    if (
+      !current ||
+      !store.transitionV2Task(taskId, current.revision, {
+        stage: current.stage,
+        reason: code,
+        holdReason:
+          slotConfigError && slotConfigError === error
+            ? "config-invalid"
+            : "conductor-error",
+        stop: classifyStop({ code }, this.#now()),
+      })
+    )
+      throw error;
+    return false;
+  }
+
   async #tickTask(
     task: Task,
     scheduled: V2Task,
     tryVmJobSlot: ConductorOptions["tryVmJobSlot"],
     outage: HostRecoveryObservations["outage"],
+    turn: ExecutorVmTurn,
   ) {
     const { store, tasks } = this.#options;
     const state = scheduled.holdReason
@@ -710,7 +840,8 @@ export class Conductor {
     const lastStageReason = this.#lastStageReason(task.id);
     const recoveryReason =
       lastStageReason === "interrupted" ||
-      lastStageReason === "executor-prompt-changed"
+      lastStageReason === "executor-prompt-changed" ||
+      lastStageReason === "executor-vm-not-started"
         ? this.#lastStageReason(task.id, { skipStageRetry: true })
         : lastStageReason;
     if (state.stage === "check" && state.candidateCommit) {
@@ -969,7 +1100,7 @@ export class Conductor {
         : undefined);
     const admitExecutorVm =
       state.stage === "implement" && this.#options.splitExecutorVmJobs?.()
-        ? this.#executorVmAdmission(task, state, tryVmJobSlot)
+        ? this.#executorVmAdmission(task, state, tryVmJobSlot, turn)
         : undefined;
     let attempt: Attempt;
     try {
@@ -1020,6 +1151,24 @@ export class Conductor {
       return;
     }
     if (
+      priorFailure?.code === "interrupted" &&
+      state.stage === "implement" &&
+      (!tail ||
+        tail.kind === "candidate.created" ||
+        (uncertain(tail) && tail.kind !== "environment.resolve-authorized")) &&
+      this.#interruptedBeforeExecutorVm(state, priorFailure.id)
+    ) {
+      store.transitionV2Task(task.id, state.revision, {
+        stage: state.stage,
+        reason: "executor-vm-not-started",
+        ...(tail &&
+          uncertain(tail) && {
+            journalAttempt: state.journalAttempt + 1,
+          }),
+      });
+      return;
+    }
+    if (
       tail &&
       (await this.#recover(
         task,
@@ -1039,7 +1188,12 @@ export class Conductor {
         !this.#revisionFeedback(state, tail)
           ? { event: tail, flow: attempt.flow }
           : undefined;
-      await this.#restartInterrupted(task, state, reuseCandidate);
+      await this.#restartInterrupted(
+        task,
+        state,
+        reuseCandidate,
+        !!admitExecutorVm,
+      );
       return;
     }
     if (!this.#canContinue()) return;
@@ -1054,8 +1208,7 @@ export class Conductor {
     )
       return;
     if (!this.#canContinue()) return;
-    // The split turn waits inside this drain. Let local exclusive waiters
-    // poll first, since they cannot retry while it is running.
+    // Let prior local exclusive waiters retry before preparing a new turn.
     if (admitExecutorVm && this.#options.deferExecutorVmForExclusiveTurn?.())
       return;
     // Check and one-slot Executor turns hold their lease across the stage.
@@ -1069,7 +1222,14 @@ export class Conductor {
     if (!admitExecutorVm && !release) return;
     try {
       if (!recovering && this.#holdStalledTask(state)) return;
-      if (!store.beginV2Stage(task.id, state.revision)) return;
+      if (
+        !store.beginV2Stage(
+          task.id,
+          state.revision,
+          admitExecutorVm ? true : undefined,
+        )
+      )
+        return;
       if (state.stage === "implement" && !this.#recordPacingStart(task, state))
         return;
       if (recovering)
@@ -1104,6 +1264,7 @@ export class Conductor {
     task: Task,
     state: V2Task,
     trySlot: ConductorOptions["tryVmJobSlot"],
+    turn: ExecutorVmTurn,
   ): ExecutorVmAdmission {
     const { store, tasks, executorVmConfiguration, checkConfiguration } =
       this.#options;
@@ -1159,41 +1320,67 @@ export class Conductor {
           );
         }
       };
-      let release: (() => void) | undefined;
-      let waitingSince: number | undefined;
-      try {
-        for (;;) {
-          assertTaskCurrent();
-          release = trySlot(
-            phase === "worker" ? task.content.profile : undefined,
-            true,
-          );
-          if (release) break;
-          waitingSince ??= this.#durationNow();
-          await delay(250);
-        }
-        assertCurrent();
-        if (
-          !store.authorizeV2ExecutorVm(
-            task.id,
-            state.revision,
-            phase,
-            executionId,
+      const request = {
+        profile: phase === "worker" ? task.content.profile : undefined,
+      };
+      const { tryExecutorVmSlot, cancelExecutorVmWait } = this.#options;
+      const poll = () => {
+        assertTaskCurrent();
+        const release = tryExecutorVmSlot
+          ? tryExecutorVmSlot(request)
+          : trySlot(request.profile, true);
+        if (!release) return;
+        try {
+          assertCurrent();
+          if (
+            !store.authorizeV2ExecutorVm(
+              task.id,
+              state.revision,
+              phase,
+              executionId,
+            )
           )
-        )
-          throw new ExecutorVmStartCancelled();
-        return { release, assertCurrent };
-      } catch (error) {
-        if (release) release();
-        else this.#options.cancelVmJobWait?.();
-        throw error;
-      } finally {
-        if (waitingSince !== undefined && this.#activeRecovery?.state === state)
-          this.#activeRecovery.startedAt += Math.max(
-            0,
-            this.#durationNow() - waitingSince,
-          );
-      }
+            throw new ExecutorVmStartCancelled();
+          return { release, assertCurrent };
+        } catch (error) {
+          release();
+          throw error;
+        }
+      };
+      const lease = poll();
+      if (lease) return lease;
+
+      const waitingSince = this.#durationNow();
+      const recovery = this.#activeRecovery;
+      this.#activeRecovery = undefined;
+      return new Promise<NonNullable<ReturnType<typeof poll>>>(
+        (resolve, reject) => {
+          turn.park((cancel) => {
+            try {
+              if (cancel) throw new ExecutorVmStartCancelled();
+              const lease = poll();
+              if (!lease) return false;
+              resolve(lease);
+            } catch (error) {
+              let failure = error;
+              try {
+                cancelExecutorVmWait?.(request);
+              } catch (cleanupError) {
+                failure = cleanupError;
+              }
+              reject(failure);
+            }
+            if (recovery) {
+              recovery.startedAt += Math.max(
+                0,
+                this.#durationNow() - waitingSince,
+              );
+              this.#activeRecovery = recovery;
+            }
+            return true;
+          });
+        },
+      );
     };
   }
 
@@ -1278,7 +1465,7 @@ export class Conductor {
   }
 
   #canContinue() {
-    return this.#options.canContinue?.() ?? true;
+    return !this.#stopping && (this.#options.canContinue?.() ?? true);
   }
 
   #advance(
@@ -1541,6 +1728,31 @@ export class Conductor {
   #plannedVerificationDigest(taskId: string) {
     return this.#options.store.workflowRead((db) =>
       v2PlannedVerificationDigest(db, taskId),
+    );
+  }
+
+  #interruptedBeforeExecutorVm(state: V2Task, executionId: string) {
+    // Keep legacy runs on the same interruption rules. A split stage records
+    // its mode before queuing the execution and authorizes each VM separately.
+    return this.#options.store.workflowRead(
+      (db) =>
+        !!db
+          .query(
+            `SELECT 1 FROM events e
+       WHERE e.subject_kind = 'task' AND e.subject_id = ?1
+         AND e.kind = 'task.stage-started'
+         AND json_extract(e.data, '$.revision') = ?2
+         AND json_extract(e.data, '$.splitExecutorVm') = 1
+         AND e.rowid < (SELECT rowid FROM events WHERE subject_kind = 'execution'
+           AND subject_id = ?3 AND kind = 'execution.queued')
+         AND NOT EXISTS (
+           SELECT 1 FROM events vm WHERE vm.subject_kind = 'task'
+             AND vm.subject_id = ?1 AND vm.kind = 'task.vm-phase-authorized'
+             AND json_extract(vm.data, '$.executionId') = ?3
+         )
+       LIMIT 1`,
+          )
+          .get(state.taskId, state.revision, executionId),
     );
   }
 
@@ -3477,7 +3689,7 @@ export class Conductor {
           .query<{ reason: string }>(
             `SELECT json_extract(data, '$.reason') AS reason FROM events
          WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN ('interrupted', 'executor-prompt-changed')
+           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN ('interrupted', 'executor-prompt-changed', 'executor-vm-not-started')
              OR json_extract(data, '$.hold') IS NOT NULL
              OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
          ORDER BY rowid DESC LIMIT 1`,
@@ -3584,7 +3796,14 @@ export class Conductor {
       });
       return;
     }
-    const release = trySlot("base");
+    let release: (() => void) | undefined;
+    try {
+      release = trySlot("base", true);
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      write((db, audit) => hold(db, audit, "config-invalid"));
+      return;
+    }
     if (!release) return;
     try {
       const authorized = write((db, audit) => {
@@ -3746,6 +3965,7 @@ export class Conductor {
       event: Extract<IntegrationEvent, { kind: "candidate.created" }>;
       flow: Attempt["flow"];
     },
+    splitVmJobs = false,
   ) {
     const limitReached =
       state.stage === "implement"
@@ -3769,6 +3989,7 @@ export class Conductor {
         : this.#lastStageReason(task.id) === "interrupted";
     if (
       limitReached &&
+      splitVmJobs &&
       state.stage === "implement" &&
       reuseCandidate?.flow.resolve
     ) {

@@ -1,3 +1,4 @@
+import { ConfigError } from "../config/messages.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
 import { randomUUID } from "node:crypto";
@@ -902,7 +903,18 @@ export async function tickInvestigator(
       });
     }
     if (!note) continue;
-    const release = trySlot();
+    let release: (() => void) | undefined;
+    try {
+      release = trySlot();
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      return !!store.transitionV2Task(state.taskId, state.revision, {
+        stage: state.stage,
+        reason: "config-invalid",
+        holdReason: "config-invalid",
+        investigatorOriginalHold: state.holdReason!,
+      });
+    }
     if (!release) continue;
     let transitioned: boolean;
     try {
@@ -1154,7 +1166,9 @@ async function replan(
         reason,
         ...(originalHold && { investigatorOriginalHold: originalHold }),
         holdReason:
-          reason === "credential-leak" || reason === "scan-incomplete"
+          reason === "credential-leak" ||
+          reason === "scan-incomplete" ||
+          reason === "config-invalid"
             ? reason
             : "investigator-human",
       });
@@ -1164,7 +1178,13 @@ async function replan(
   if (!planner || !diagnosis) return fail("replacement-requires-human");
   if ((pending.retryAt !== null && now() < pending.retryAt) || !canLaunch())
     return false;
-  const release = trySlot();
+  let release: (() => void) | undefined;
+  try {
+    release = trySlot();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return fail("config-invalid");
+  }
   if (!release) return false;
   try {
     const goal = store.getGoal(state.goalId);
