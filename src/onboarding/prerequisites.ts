@@ -82,7 +82,8 @@ import {
   artifacts,
   defaultProfiles,
 } from "./artifacts.ts";
-import { siwcGrantPresence } from "../siwc.ts";
+import { siwcGrantPresence, siwcGrantSavedAt } from "../siwc.ts";
+import { authNoticeStatus } from "../local-orchestrator/auth-notices.ts";
 
 export type Status = "ok" | "missing" | "wrong" | "skipped";
 
@@ -807,6 +808,38 @@ export async function doctor(
   }
   if (layers) {
     const actorHarnesses = layers.actorHarnesses;
+    const { elapsedDays, expiries, ungrantedVariables } = authNoticeStatus(
+      layers.config,
+      siwcGrantSavedAt(host.env),
+    );
+    add(
+      check(
+        "codex-grant-age",
+        elapsedDays === undefined ? "skipped" : "ok",
+        elapsedDays === undefined
+          ? "Codex の認可からの経過日数は不明です。正確な期限は分かりません。"
+          : `Codex の認可から ${elapsedDays} 日経過しました。更新時期の目安で、正確な期限は分かりません。`,
+      ),
+      false,
+    );
+    for (const { variable, date } of expiries)
+      add(
+        check(
+          `auth-expiry-${variable}`,
+          "ok",
+          `${variable} の有効期限は ${date} です。`,
+        ),
+        false,
+      );
+    for (const variable of ungrantedVariables)
+      add(
+        check(
+          `auth-expiry-${variable}`,
+          "skipped",
+          `${variable} は secretEnv に設定されていないため、期限を知らせません。`,
+        ),
+        false,
+      );
     add(
       {
         ...check(

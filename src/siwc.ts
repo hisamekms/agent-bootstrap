@@ -56,6 +56,7 @@ type Registration = {
   hostId: string;
   clientId?: string;
   subjectHash?: string;
+  grantSavedAt?: number;
   identityVerificationPending?: true;
   migratedFrom?: string;
   legacyRetired?: true;
@@ -560,6 +561,7 @@ export async function runSubscription(
     warn,
     onUnconfirmedRevocation,
     setIdentityPending,
+    onGrantSaved,
     authorizeOnly = false,
   }: {
     request: Request;
@@ -571,6 +573,7 @@ export async function runSubscription(
     warn(message: string): void;
     onUnconfirmedRevocation(): void;
     setIdentityPending?: (pending: boolean) => void;
+    onGrantSaved?: () => void;
     authorizeOnly?: boolean;
   },
 ) {
@@ -667,6 +670,7 @@ export async function runSubscription(
       await keychain.write(refresh!);
       if (identityVerificationPending) setIdentityPending?.(false);
       kept = true;
+      onGrantSaved?.();
     }
     await run(accessToken);
   } catch (error) {
@@ -741,6 +745,7 @@ function parseRegistration(value: unknown): Registration {
     hostId,
     clientId,
     subjectHash,
+    grantSavedAt,
     identityVerificationPending,
     migratedFrom,
     legacyRetired,
@@ -786,6 +791,9 @@ function parseRegistration(value: unknown): Registration {
     hostId,
     ...(clientId === undefined ? {} : { clientId }),
     ...(subjectHash === undefined ? {} : { subjectHash }),
+    ...(typeof grantSavedAt === "number" &&
+      Number.isSafeInteger(grantSavedAt) &&
+      grantSavedAt > 0 && { grantSavedAt }),
     ...(identityVerificationPending === true
       ? { identityVerificationPending }
       : {}),
@@ -1027,6 +1035,18 @@ function legacyDirectory(checkout: string) {
 
 export type SiwcPresence = "present" | "pending" | "missing" | "unavailable";
 
+/** Read only the non-secret grant age metadata from the current registration. */
+export function siwcGrantSavedAt(env: NodeJS.ProcessEnv): number | undefined {
+  const root = userStateDirectory(env);
+  try {
+    const registration = readRegistration(join(root, "siwc"), root);
+    if (registration?.clientId && registration.subjectHash)
+      return registration.grantSavedAt;
+  } catch {
+    // Unreadable metadata is unknown; it never changes authorization.
+  }
+}
+
 /** Presence probe only. The callback must use a metadata-only Keychain lookup. */
 export async function siwcGrantPresence(
   checkout: string,
@@ -1091,6 +1111,7 @@ export function siwcProvider({
   consent = waitForConsent,
   lookupProcessStart = processStart,
   lockWaitMs = 30_000,
+  now = Date.now,
   beforeRefresh,
   onRefresh,
   report = () => {},
@@ -1103,6 +1124,7 @@ export function siwcProvider({
   consent?: typeof waitForConsent;
   lookupProcessStart?: ProcessStart;
   lockWaitMs?: number;
+  now?: () => number;
   /** Persist the caller's authorization/attempt record before the exchange. */
   beforeRefresh?: () => void | Promise<void>;
   onRefresh?: (event: SiwcRefreshEvent) => void | Promise<void>;
@@ -1114,6 +1136,19 @@ export function siwcProvider({
   const file = join(directory, registrationFile);
   const account = userInfo().username;
   const itemForHost = (hostId: string) => keychain(hostId, account);
+
+  function recordGrantSavedAt(saved: boolean) {
+    try {
+      const at = saved ? now() : undefined;
+      const registration = readRegistration(directory, stateRoot);
+      if (!registration || registration.grantSavedAt === at) return;
+      if (at === undefined) delete registration.grantSavedAt;
+      else registration.grantSavedAt = at;
+      writePrivateConfig(file, stateRoot, registration);
+    } catch {
+      // Reminder metadata is advisory, even if its write fails.
+    }
+  }
 
   function setIdentityPending(pending: boolean, lockedLegacy?: string) {
     const registration = readRegistration(directory, stateRoot);
@@ -1330,6 +1365,7 @@ export function siwcProvider({
       onUnconfirmedRevocation,
       setIdentityPending: (pending) =>
         setIdentityPending(pending, lockedLegacy),
+      onGrantSaved: () => recordGrantSavedAt(true),
       authorizeOnly,
     });
   }
@@ -1423,6 +1459,7 @@ export function siwcProvider({
         } else if (registration?.identityVerificationPending) {
           setIdentityPending(false);
         }
+        recordGrantSavedAt(false);
         return result;
       }, legacy),
     accessToken,

@@ -46,6 +46,7 @@ type Kind =
   | "pr-merge"
   | "pr-auto-merge"
   | "secret-test-required"
+  | "auth-renewal"
   | "task-succeeded"
   | "goal-completed"
   | "task-running";
@@ -53,7 +54,10 @@ type Kind =
 export interface InboxRow {
   info?: number;
   id: string;
-  kind: Exclude<Kind, "secret-test-required" | "pr-merge" | "pr-auto-merge">;
+  kind: Exclude<
+    Kind,
+    "auth-renewal" | "secret-test-required" | "pr-merge" | "pr-auto-merge"
+  >;
   at: string;
   goalId: string | null;
   workflow: "v1" | "v2" | null;
@@ -110,6 +114,7 @@ export interface InboxSource {
   store: OrchestratorStore;
   target: string;
   secretTests?: () => readonly SecretTestFact[];
+  authNotices?: (now: number) => readonly InboxItem[];
 }
 
 export interface InboxTaskMerge {
@@ -306,7 +311,7 @@ export async function conciergeInbox(
 }
 
 export function projectInbox(
-  { store, target, secretTests }: InboxSource,
+  { store, target, secretTests, authNotices }: InboxSource,
   {
     includeResolved = false,
     now = Date.now(),
@@ -594,6 +599,7 @@ export function projectInbox(
     ...checks.filter(unresolvedAction),
     ...pullRequests.filter(({ kind }) => kind === "pr-merge"),
     ...items.filter(unresolvedAction),
+    ...(authNotices?.(now) ?? []),
     ...pullRequests.filter(({ kind }) => kind === "pr-auto-merge"),
     ...items.filter((item) => !unresolvedAction(item)),
     ...checks.filter(({ state }) => state === "resolved"),

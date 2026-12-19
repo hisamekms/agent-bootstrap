@@ -491,6 +491,9 @@ test("the worker shows malformed pushes and routes notification clicks", async (
       },
     },
   });
+  await emit("push", {
+    data: { json: () => ({ v: 1, k: "auth-renewal", n: 1, t: "decisions" }) },
+  });
   const click = (view: string) =>
     emit("notificationclick", {
       notification: { data: { view }, close: () => calls.push("close") },
@@ -505,6 +508,15 @@ test("the worker shows malformed pushes and routes notification clicks", async (
         body: "Workplace に新しい知らせがあります",
         tag: "workplace",
         data: { view: "goals" },
+        renotify: true,
+      },
+    },
+    {
+      title: "Workplace",
+      options: {
+        body: "そろそろ認証をやり直してください",
+        tag: "auth-renewal",
+        data: { view: "decisions" },
         renotify: true,
       },
     },

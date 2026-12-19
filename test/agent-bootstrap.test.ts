@@ -544,6 +544,10 @@ describe("agent-bootstrap", () => {
     await writeFile(temporary, "", { mode: 0o600 });
     const result = await invoke(["doctor", "--json"], root, host);
     const checks = JSON.parse(result.stdout) as Check[];
+    assert.match(
+      checks.find(({ id }) => id === "codex-grant-age")?.detail ?? "",
+      /経過日数は不明/,
+    );
     assert.deepEqual(
       checks.find(({ id }) => id === "actor-harnesses")?.actorHarnesses,
       {
@@ -585,6 +589,20 @@ describe("agent-bootstrap", () => {
     ])
       assert.ok(!(result.stdout + result.stderr).includes(privateValue));
     assert.ok((await stat(temporary)).isFile());
+
+    writePrivateConfig(stateFile, state, {
+      hostId: fakeHostId,
+      clientId: fakeClientId,
+      subjectHash: fakeSubject,
+      grantSavedAt: Date.now() - 2.5 * 86_400_000,
+    });
+    const recorded = await invoke(["doctor", "--json"], root, host);
+    assert.match(
+      (JSON.parse(recorded.stdout) as Check[]).find(
+        ({ id }) => id === "codex-grant-age",
+      )?.detail ?? "",
+      /2 日経過.*正確な期限は分かりません/,
+    );
 
     writePrivateConfig(user, configRoot(host.env), {
       version: 1,
@@ -1073,7 +1091,7 @@ describe("agent-bootstrap", () => {
       const root = await prepareFixture(temp.path);
       const { host, calls } = fakeHost(root);
       const target = initConfigRepo(join(root, "target"));
-      addProject(target, undefined, host.env);
+      const project = addProject(target, undefined, host.env);
       const config = {
         version: 1,
         claude: { auth: "external" },
@@ -1085,6 +1103,19 @@ describe("agent-bootstrap", () => {
       const path = userConfigPath(host.env);
       const configDir = configRoot(host.env);
       writePrivateConfig(path, configDir, config);
+      writePrivateConfig(
+        join(projectConfigDirectory(project.name, host.env), "local.json"),
+        configDir,
+        {
+          version: 1,
+          authNotices: {
+            secretEnv: {
+              TOOL_TOKEN: "2027-12-19",
+              UNGRANTED_API_KEY: "2027-12-19",
+            },
+          },
+        },
+      );
       const run = () =>
         invoke(["doctor", "--target", target, "--json"], root, host);
       const grant = (out: string) =>
@@ -1092,6 +1123,20 @@ describe("agent-bootstrap", () => {
           ({ id }: { id: string }) => id === "secretEnv.TOOL_TOKEN",
         );
       const before = await run();
+      assert.match(
+        (JSON.parse(before.stdout) as Check[]).find(
+          ({ id }) => id === "auth-expiry-TOOL_TOKEN",
+        )?.detail ?? "",
+        /TOOL_TOKEN.*2027-12-19/,
+      );
+      const ungranted = (JSON.parse(before.stdout) as Check[]).find(
+        ({ id }) => id === "auth-expiry-UNGRANTED_API_KEY",
+      );
+      assert.equal(ungranted?.status, "skipped");
+      assert.match(
+        ungranted.detail,
+        /UNGRANTED_API_KEY.*secretEnv.*期限を知らせません/,
+      );
       const missing = grant(before.stdout);
       assert.equal(missing.status, "missing");
       assert.match(missing.detail, /Planner, Reviewer.*Self-test/);

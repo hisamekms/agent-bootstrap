@@ -2,11 +2,12 @@ const views = {
   decision: "decisions",
   failure: "problems",
   completion: "goals",
+  "auth-renewal": "decisions",
   test: "goals",
 } as const;
 
 export type PushKind = keyof typeof views;
-export type NotificationKind = Exclude<PushKind, "test">;
+export type NotificationKind = Exclude<PushKind, "test" | "auth-renewal">;
 export type PushPayload = ReturnType<typeof pushPayload>;
 
 export function pushPayload(kind: PushKind, count: number) {

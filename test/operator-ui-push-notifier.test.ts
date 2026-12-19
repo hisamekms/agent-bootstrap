@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { createECDH } from "node:crypto";
 import { test } from "node:test";
 import type { InboxItem } from "../src/local-orchestrator/inbox.ts";
+import { authRenewalNotices } from "../src/local-orchestrator/auth-notices.ts";
 import { createDeviceRegistry } from "../src/operator-ui/push/devices.ts";
 import { decryptPushPayload } from "../src/operator-ui/push/encrypt.ts";
 import { createPushNotifier } from "../src/operator-ui/push/notifier.ts";
 import { loadOrCreateVapidKeys } from "../src/operator-ui/push/vapid.ts";
-import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import {
+  openTestStore,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
 
 const markers = [
   "INTERNAL_TITLE_72",
@@ -60,6 +64,94 @@ function fakeClock() {
     },
   };
 }
+
+test("auth renewal sends once per stage per device across a database reopen", async () => {
+  using fixture = orchestratorFixture("push-auth-");
+  let at = new Date(2026, 11, 5).getTime();
+  const now = () => at;
+  const registry = createDeviceRegistry({ store: fixture.store, now });
+  const ua = createECDH("prime256v1");
+  const p256dh = ua.generateKeys().toString("base64url");
+  const authSecret = Buffer.alloc(16, 65);
+  for (const name of ["phone", "tablet"]) {
+    const device = registry.redeem(registry.issuePairingCode().code, name);
+    assert.ok(device.ok);
+    assert.ok(
+      registry.setSubscription(device.id, {
+        endpoint: `https://fcm.googleapis.com/${name}`,
+        p256dh,
+        auth: authSecret.toString("base64url"),
+      }),
+    );
+  }
+  const config = {
+    authNotices: { secretEnv: { FIXTURE_KEY: "2026-12-20" } },
+    secretEnv: {
+      FIXTURE_KEY: { secret: "fixture", actors: ["Executor" as const] },
+    },
+  };
+  const targets: string[] = [];
+  function notifier(devices: typeof registry) {
+    return createPushNotifier({
+      registry: devices,
+      keys: loadOrCreateVapidKeys(fixture.root),
+      subject: "https://workplace.example.ts.net",
+      now,
+      async fetch(endpoint, { body }) {
+        assert.ok(body instanceof Uint8Array);
+        const plaintext = decryptPushPayload({
+          body: Buffer.from(body),
+          uaPrivate: ua.getPrivateKey(),
+          authSecret,
+        });
+        assert.deepEqual(JSON.parse(plaintext.toString()), {
+          v: 1,
+          k: "auth-renewal",
+          n: 1,
+          t: "decisions",
+        });
+        targets.push(endpoint.pathname);
+        return new Response(null, { status: 201 });
+      },
+    });
+  }
+  const original = notifier(registry);
+  const observeTwice = (push: typeof original, day: number) => {
+    at = new Date(2026, 11, day).getTime();
+    const items = authRenewalNotices(
+      config,
+      "fixture-project",
+      undefined,
+      now(),
+    );
+    push.observe(items);
+    push.observeAuthNotices(items);
+    push.observeAuthNotices(items);
+  };
+  observeTwice(original, 5);
+  assert.equal(targets.length, 0);
+  observeTwice(original, 6);
+  assert.deepEqual(targets.splice(0).sort(), ["/phone", "/tablet"]);
+  original.close();
+  fixture.store.close();
+  using reopened = openTestStore(fixture.filename);
+  const replacement = notifier(
+    createDeviceRegistry({ store: reopened.store, now }),
+  );
+  try {
+    observeTwice(replacement, 7);
+    assert.equal(targets.length, 0);
+    for (const day of [17, 20]) {
+      observeTwice(replacement, day);
+      assert.deepEqual(targets.splice(0).sort(), ["/phone", "/tablet"]);
+    }
+    observeTwice(replacement, 21);
+    assert.equal(targets.length, 0);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  } finally {
+    replacement.close();
+  }
+});
 
 test("notifier collapses bursts and defers deliveries per device and kind without disclosing inbox text", async (t) => {
   using fixture = orchestratorFixture("push-notifier-");
