@@ -62,6 +62,7 @@ export async function planGoal(
   turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningTurn"]>>,
   canContinue: () => boolean,
   scan?: CredentialScanner,
+  invalidBudget?: true,
 ) {
   const { goal, event } = turn;
   if (store.v2GoalDiscardRequested(goal.id)) return true;
@@ -104,6 +105,7 @@ export async function planGoal(
       return true;
     });
 
+  if (invalidBudget) return reject(null, "config-invalid", true);
   if (turn.attempts >= 2) {
     reject(null, turn.reason ?? "planner-interrupted", true);
     return true;

@@ -4001,7 +4001,11 @@ export class OrchestratorStore {
     );
   }
 
-  beginV2Stage(taskId: string, revision: number): boolean {
+  beginV2Stage(
+    taskId: string,
+    revision: number,
+    splitExecutorVm?: true,
+  ): boolean {
     return this.workflowWrite((db, audit) => {
       const task = v2Task(db, taskId);
       if (
@@ -4012,7 +4016,14 @@ export class OrchestratorStore {
       )
         return false;
       if (
-        !beginV2Stage(db, audit, taskId, revision, this.#maxActiveTasksPerGoal)
+        !beginV2Stage(
+          db,
+          audit,
+          taskId,
+          revision,
+          this.#maxActiveTasksPerGoal,
+          splitExecutorVm,
+        )
       )
         return false;
       if (task.stage === "implement") {

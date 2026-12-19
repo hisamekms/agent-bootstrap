@@ -1761,6 +1761,7 @@ function validDecisionAskBack(value: unknown, goal: boolean) {
         new TextEncoder().encode(value.answer).length <= 2048
       : value.answer === undefined &&
         choice(value.failure, [
+          "config-invalid",
           "timed-out",
           "failed",
           "session-unavailable",

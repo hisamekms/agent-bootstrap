@@ -1,3 +1,4 @@
+import { ConfigError } from "../src/config/messages.ts";
 import { createHash } from "node:crypto";
 import {
   canonicalJson,
@@ -2778,6 +2779,45 @@ test("invalid explanations, credential hits and actor failures use the per-quest
   const log = JSON.stringify(store.listEvents({ subjectId: id, limit: 40 }));
   for (const forbidden of [token, "Unsafe", "sensitive model diagnostic"])
     assert.ok(!log.includes(forbidden));
+});
+
+test("a clarification with an invalid VM budget finishes visibly before launch", async () => {
+  using f = fixture();
+  const { store } = f;
+  const id = register(store);
+  await turn(store, async (input) =>
+    answer(input, {
+      kind: "propose-decision",
+      text: "Which fixture?",
+      ask: structuredPlannerAsk,
+    }),
+  );
+  const hold = store.v2GoalPlannerAsk(id)!;
+  const subject = { kind: "goal", id, questionId: hold.holdEventId };
+  assert.deepEqual(await decisionAskBackAction(store, subject), {
+    result: { queued: true },
+  });
+  const run = async () => assert.fail("unexpected clarification");
+  const admit = () => {
+    throw new ConfigError(
+      "vmJobs",
+      "Fixture budget exceeded",
+      "Increase the budget",
+    );
+  };
+  assert.equal(await tickDecisionAskBack(store, run, admit, () => true), true);
+  assert.equal(await tickDecisionAskBack(store, run, admit, () => true), false);
+  assert.partialDeepStrictEqual(
+    projectOperatorInbox({ store, target: "fixture" }).find(
+      ({ id }) => id === `goal-v2-held:${hold.holdEventId}`,
+    ),
+    { askBack: { state: "finished", failure: "config-invalid" } },
+  );
+  assert.ok(
+    !store
+      .listEvents({ subjectId: id, limit: 30 })
+      .some(({ kind }) => kind === "decision.ask-back-started"),
+  );
 });
 
 test("expired clarifications settle without a VM slot and do not answer the question", async () => {

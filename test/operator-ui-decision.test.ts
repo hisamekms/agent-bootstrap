@@ -10552,11 +10552,14 @@ test("decision queue asks each author for an explanation and submits the human c
     method: M,
     params: Methods[M]["params"],
   ) => {
-    if (method === "inbox.list")
-      return entries.map((entry) => ({
+    if (method === "inbox.list") {
+      const rows = entries.map((entry) => ({
         ...entry,
         askBack: entry.id === plannerId ? plannerProgress : executorProgress,
-      })) as Methods[M]["result"];
+      }));
+      assert.equal(validTaskChanges("inbox.list", rows), true);
+      return rows as Methods[M]["result"];
+    }
     if (method === "problem.list") return problems as Methods[M]["result"];
     if (method === "task.get") return task as Methods[M]["result"];
     if (method === "decision.askBack") {
@@ -10691,6 +10694,17 @@ test("decision queue asks each author for an explanation and submits the human c
   click(`ask-back-send:${executorId}`, inbox);
   await settle();
   assert.match(inbox.visibleText, /聞き返しが時間切れになりました/);
+  executorProgress = {
+    ...executorProgress,
+    state: "finished",
+    failure: "config-invalid",
+  };
+  await host.refresh();
+  assert.match(
+    inbox.visibleText,
+    /VM の予算設定に誤りがあるため、聞き返しを開始できません/,
+  );
+  assert.match(inbox.visibleText, /✦ Planner の答え.*呼び出し方が変わります/);
   assert.deepEqual(asked, [
     {
       kind: "goal",

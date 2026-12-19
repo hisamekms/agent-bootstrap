@@ -10,6 +10,7 @@ import type { WorkplaceChannel } from "./channel.ts";
 import type { DecisionAskBackProgress } from "../../local-orchestrator/decision-ask-back.ts";
 
 const askBackFailures = {
+  "config-invalid": "VM の予算設定に誤りがあるため、聞き返しを開始できません。",
   "timed-out": "聞き返しが時間切れになりました。",
   failed: "説明を取得できませんでした。",
   "session-unavailable": "元の会話を再開できませんでした。",

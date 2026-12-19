@@ -1253,7 +1253,7 @@ export async function startConcierge(
   const actorWaiter = interactiveOnly
     ? undefined
     : deps.hostCheckPaths?.exclusiveWaiter?.();
-  const weightedConductorWaiter =
+  const weightedWaiter = () =>
     !interactiveOnly && profiles
       ? createVmJobWaiter(env, (profile?: ProfileName) =>
           !profiles.has(profile)
@@ -1261,9 +1261,12 @@ export async function startConcierge(
             : { weight: profiles.get(profile) },
         )
       : undefined;
+  const weightedConductorWaiter = weightedWaiter();
+  const executorWaiter = weightedWaiter();
   const conductorWaiter =
     weightedConductorWaiter ??
     (!interactiveOnly ? deps.hostCheckPaths?.exclusiveWaiter?.() : undefined);
+  let conductor: Conductor | undefined;
   let stopping = false;
   const isStopping = () => stopping || options.signal?.aborted === true;
   let failure: { error: unknown } | undefined;
@@ -1489,11 +1492,16 @@ export async function startConcierge(
       ...(tasks ? { tasks } : {}),
       autoApproveRegistrations: true,
       canScheduleTasks: () => !isStopping(),
-      ...(tryVmJobSlot && {
-        tryVmJobSlot: actorWaiter
-          ? () => (isStopping() ? undefined : actorWaiter.tryStart())
-          : tryVmJobSlot,
-      }),
+      tryVmJobSlot: () => {
+        if (isStopping()) return;
+        try {
+          return actorWaiter ? actorWaiter.tryStart() : tryVmJobSlot();
+        } catch (error) {
+          if (error instanceof ConfigError)
+            deps.note?.(`${error.message}\nnext: ${error.next}`);
+          throw error;
+        }
+      },
       runPlanner: (...args) => {
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
@@ -1574,7 +1582,7 @@ export async function startConcierge(
       conductorWaitReasons.set(profile, reason);
     };
     let executorDeferredForExclusiveTurn = false;
-    const conductor =
+    conductor =
       !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
             pacingMaxWaitMs: config.pacing?.maxWaitMs,
@@ -1631,43 +1639,57 @@ export async function startConcierge(
                 goalMainContains(target.directory, repoRoot, commit, main),
             },
             scan,
-            ...(weightedConductorWaiter && {
+            ...(executorWaiter && {
               splitExecutorVmJobs: () => hasSharedVmJobs(env),
               deferExecutorVmForExclusiveTurn() {
                 executorDeferredForExclusiveTurn = Boolean(
                   hostCheckWaiter?.pending ||
                   actorWaiter?.pending ||
-                  weightedConductorWaiter.pending,
+                  conductorWaiter?.pending ||
+                  executorWaiter.pending,
                 );
                 return executorDeferredForExclusiveTurn;
               },
-              cancelVmJobWait: weightedConductorWaiter.cancel,
+              tryExecutorVmSlot(request) {
+                if (isStopping()) return;
+                const { profile } = request;
+                try {
+                  const release = executorWaiter.tryStart(profile, request);
+                  noteConductorWait(
+                    profile,
+                    release ? undefined : executorWaiter.waitReason(),
+                  );
+                  return release;
+                } catch (error) {
+                  if (error instanceof ConfigError)
+                    deps.note?.(`${error.message}\nnext: ${error.next}`);
+                  throw error;
+                }
+              },
+              cancelExecutorVmWait: executorWaiter.cancelRequest,
             }),
             ...(deps.executorVmConfiguration && {
               executorVmConfiguration: deps.executorVmConfiguration,
             }),
-            tryVmJobSlot: conductorWaiter
-              ? (profile, failOnConfigError) => {
-                  if (isStopping()) return;
-                  try {
-                    const release = weightedConductorWaiter
-                      ? weightedConductorWaiter.tryStart(profile)
-                      : conductorWaiter.tryStart(undefined);
-                    noteConductorWait(
-                      profile,
-                      release ? undefined : conductorWaiter.waitReason(),
-                    );
-                    return release;
-                  } catch (error) {
-                    if (!(error instanceof ConfigError)) throw error;
-                    noteConductorWait(
-                      profile,
-                      `${error.message} ${error.next}`,
-                    );
-                    if (failOnConfigError) throw error;
-                  }
-                }
-              : tryVmJobSlot,
+            ...(conductorWaiter && { pollVmJobs: conductorWaiter.poll }),
+            tryVmJobSlot(profile, failOnConfigError) {
+              if (isStopping()) return;
+              try {
+                if (!conductorWaiter) return tryVmJobSlot();
+                const release = weightedConductorWaiter
+                  ? weightedConductorWaiter.tryStart(profile)
+                  : conductorWaiter.tryStart(undefined);
+                noteConductorWait(
+                  profile,
+                  release ? undefined : conductorWaiter.waitReason(),
+                );
+                return release;
+              } catch (error) {
+                if (!(error instanceof ConfigError)) throw error;
+                deps.note?.(`${error.message}\nnext: ${error.next}`);
+                if (failOnConfigError) throw error;
+              }
+            },
             canContinue: () => !isStopping(),
             readChecks: deps.readChecks,
             ...(deps.checkConfiguration && {
@@ -1689,15 +1711,17 @@ export async function startConcierge(
         return;
       executorDeferredForExclusiveTurn = false;
       try {
-        const tick = async () => store.hasV2Work() && (await conductor.tick());
-        const transitioned = await (conductorWaiter
-          ? conductorWaiter.poll(tick)
-          : tick());
+        const current = conductor;
+        const hasWork = current.hasWaitingExecutorVm || store.hasV2Work();
+        if (!hasWork) conductorWaiter?.cancel();
+        const transitioned = hasWork && (await current.tick());
         nextConductorTick =
           transitioned || executorDeferredForExclusiveTurn
             ? 0
             : performance.now() +
-              (conductorWaiter?.pending || conductorWaiter?.waitingForSharedSlot
+              (current.hasWaitingExecutorVm ||
+              conductorWaiter?.pending ||
+              conductorWaiter?.waitingForSharedSlot
                 ? 1_000
                 : 15_000);
         drainRequested ||= transitioned;
@@ -1715,6 +1739,7 @@ export async function startConcierge(
       hostCheckWaiter,
       actorWaiter,
       conductorWaiter,
+      executorWaiter,
     ].reduceRight(
       (run, waiter) => (waiter ? () => waiter.whileBusy(run) : run),
       runScheduledWork,
@@ -1735,6 +1760,7 @@ export async function startConcierge(
           hostCheckWaiter?.cancel();
           actorWaiter?.cancel();
           conductorWaiter?.cancel();
+          executorWaiter?.cancel();
           console.error("concierge-runner-failed");
           schedulerFailed.resolve();
         },
@@ -2020,6 +2046,7 @@ export async function startConcierge(
     bootWaiter?.cancel();
     actorWaiter?.cancel();
     conductorWaiter?.cancel();
+    executorWaiter?.cancel();
     const stoppedBase = liveBase?.stop();
     releaseConciergeBoot?.();
     clearInterval(scheduler);
@@ -2075,6 +2102,18 @@ export async function startConcierge(
               ? { code }
               : {}),
       });
+    if (conductor) {
+      const current = conductor;
+      const activeDrain = drain;
+      if (activeDrain || current.hasWaitingExecutorVm)
+        drain = (async () => {
+          try {
+            await activeDrain;
+          } finally {
+            await current.stop();
+          }
+        })();
+    }
     const v2DrainCleanup = drain ? Promise.withResolvers<void>() : undefined;
     if (v2DrainCleanup && drain) {
       // The active session owns the execution until the drain and its closing audit settle.
