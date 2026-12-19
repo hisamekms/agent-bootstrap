@@ -124,6 +124,7 @@ type Options = {
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
+  canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
   executorMayProvision?: boolean;
   branchCollision?: boolean;
@@ -530,6 +531,7 @@ function fixture(options: Options = {}) {
         new Conductor({
           ...optionsForRuntime,
           store: activeStore,
+          ...(options.canStartWork && { canStartWork: options.canStartWork }),
           ...investigator,
         }),
     };
@@ -538,6 +540,31 @@ function fixture(options: Options = {}) {
     throw error;
   }
 }
+
+test("a Task prepared before Workplace admission closes remains unstarted", async () => {
+  let open = true;
+  let closeOnRead = false;
+  using f = fixture({
+    canStartWork: () => open,
+    onJournalRead() {
+      if (closeOnRead) open = false;
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const before = f.stage();
+  assert.equal(before.stage, "implement");
+  closeOnRead = true;
+  await conductor.tick();
+  assert.deepEqual(f.stage(), before);
+  assert.ok(!f.calls.includes("worker"));
+  assert.equal(f.slotHeld(), false);
+  closeOnRead = false;
+  open = true;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.ok(f.calls.includes("worker"));
+});
 
 test("v2 Task goes from approval to a pinned candidate awaiting human review", async () => {
   using f = fixture();
@@ -6018,6 +6045,7 @@ function hostGateFixture(
     second?: boolean;
     revisionPin?: () => typeof pin;
     runVm?: () => string | null | void;
+    canStartWork?: () => boolean;
     vmDefinitions?: readonly object[];
     profile?: ProfileName;
   } = {},
@@ -6114,6 +6142,7 @@ function hostGateFixture(
   const f = fixture({
     checkConfiguration: config,
     candidatePin: repo.candidatePin,
+    ...(options.canStartWork && { canStartWork: options.canStartWork }),
     ...(options.revisionPin && { revisionPin: options.revisionPin }),
     v2HostChecks: execution,
     async runCheck() {
@@ -6350,6 +6379,32 @@ test("v2 host approval precedes VM commands and host gates follow private declar
       digest: request.pin.digest,
     },
   );
+});
+
+test("a host Check approved before the drain waits when admission closes in the VM gate", async () => {
+  using repo = checkRepository();
+  let open = true;
+  let pause = true;
+  using f = hostGateFixture(repo, {
+    canStartWork: () => open,
+    runVm() {
+      if (pause) open = false;
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await f.answer();
+  const before = f.stage();
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm"]);
+  assert.deepEqual(f.stage(), before);
+  assert.equal(f.store.hostCheckJob(), null);
+  assert.equal(f.slotHeld(), false);
+  pause = false;
+  open = true;
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm", "vm", "native"]);
+  assert.equal(f.stage().stage, "ai-review");
 });
 
 test("v2 host approval rejection returns to implementation with feedback", async () => {

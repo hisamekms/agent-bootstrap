@@ -62,6 +62,7 @@ export async function planGoal(
   turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningTurn"]>>,
   canContinue: () => boolean,
   scan?: CredentialScanner,
+  canStart = canContinue,
 ) {
   const { goal, event } = turn;
   if (store.v2GoalDiscardRequested(goal.id)) return true;
@@ -119,7 +120,7 @@ export async function planGoal(
   } catch {
     return false;
   }
-  if (!canContinue()) return false;
+  if (!canStart()) return false;
 
   const executionId = randomUUID();
   const authorized = store.workflowWrite((db, audit) => {

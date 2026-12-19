@@ -320,6 +320,7 @@ type WorkflowEvent =
   | "task.checkpoint-authorized"
   | "task.checkpoint-saved"
   | "conductor.base"
+  | "workplace.publish-reconciled"
   | "concierge.on-demand-start"
   | "concierge.on-demand-ready"
   | "concierge.on-demand-idle"

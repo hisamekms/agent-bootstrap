@@ -55,6 +55,8 @@ import {
 } from "../src/local-orchestrator/workplace-release.ts";
 import {
   createWorkplaceUpdateControl,
+  workplaceAdmissionNotices,
+  workplaceDrainMs,
   workplaceOwnershipProbe,
 } from "../src/local-orchestrator/workplace-update-control.ts";
 import {
@@ -66,6 +68,7 @@ import {
   updateRecorded,
 } from "../src/local-orchestrator/workplace-update-state.ts";
 import {
+  createExclusiveVmJobWaiter,
   tryIdleVmJobs,
   tryStartVmJob,
 } from "../src/local-orchestrator/vm-job.ts";
@@ -380,6 +383,151 @@ test("a failed journal authorization cannot stop the running launcher", async ()
   }
 });
 
+test("drain fences a reserved VM turn, preserves queued work and audits expiry", async () => {
+  using fixture = orchestratorFixture("update-admission-");
+  const env = configEnv(fixture.root);
+  const operation = newUpdate("1".repeat(40), "2".repeat(40));
+  const life = new AbortController();
+  let now = Date.now();
+  const control = createWorkplaceUpdateControl({
+    root: "/running",
+    commit: operation.from,
+    args: [],
+    env,
+    store: fixture.store,
+    directory: fixture.root,
+    signal: life.signal,
+    ready: () => true,
+    busy: () => [],
+    stop: () => life.abort(),
+    async ownership() {
+      return { sandboxes: [], leases: false };
+    },
+    clock: () => now,
+  });
+  const { id } = fixture.store.createExecution({
+    actor: "Planner",
+    mode: "initial-plan",
+    requestedBy: { kind: "host" },
+  });
+  const waiter = createExclusiveVmJobWaiter(env, undefined, control.canStart);
+  let release = tryStartVmJob(env);
+  try {
+    assert.ok(release);
+    assert.equal(waiter.tryStart(), undefined);
+    assert.equal(waiter.pending, true);
+    const { instance, revision } = await control.status();
+    assert.equal(
+      control.begin(instance, operation, process.pid),
+      "write-failed",
+    );
+    assert.equal(control.canStart(), true);
+    recordUpdate(fixture.root, operation, "started");
+    assert.equal(control.begin(instance, operation, process.pid), undefined);
+    assert.equal(control.canStart(), false);
+    const status = (await control.status()).admission!;
+    const [notice] = workplaceAdmissionNotices("/fixture", status, undefined);
+    assert.match(notice!.workplaceNext!, /VM 枠.*期限.*取り消す/);
+    assert.match(notice!.next, /--cancel$/);
+    assert.equal(
+      control.stop(revision, instance, operation, true),
+      "workplace-vm-jobs-busy",
+    );
+    release();
+    release = undefined;
+    assert.equal(waiter.tryStart(), undefined);
+    assert.equal(waiter.pending, false);
+    assert.equal(fixture.store.getExecution(id)?.status, "queued");
+    now += workplaceDrainMs;
+    assert.equal((await control.status()).admissionEnd?.reason, "expired");
+    assert.equal(control.canStart(), true);
+    assert.equal(
+      control.stop(revision, instance, operation, true),
+      "workplace-drain-ended",
+    );
+    const resumed = waiter.tryStart();
+    assert.ok(resumed);
+    resumed();
+    assert.equal(fixture.store.getExecution(id)?.status, "queued");
+  } finally {
+    release?.();
+    waiter.cancel();
+    life.abort();
+  }
+});
+
+test("admission close is fail-closed and a failed reopen audit leaves admission open", async () => {
+  using fixture = orchestratorFixture("update-admission-audit-");
+  const env = configEnv(fixture.root);
+  const operation = newUpdate("1".repeat(40), "2".repeat(40));
+  const life = new AbortController();
+  const makeControl = () =>
+    createWorkplaceUpdateControl({
+      root: "/running",
+      commit: operation.from,
+      args: [],
+      env,
+      store: fixture.store,
+      directory: fixture.root,
+      signal: life.signal,
+      ready: () => true,
+      busy: () => [],
+      stop: () => life.abort(),
+      async ownership() {
+        return { sandboxes: [], leases: false };
+      },
+    });
+  const control = makeControl();
+  const file = (phase: string) =>
+    join(
+      fixture.root,
+      "workplace-updates",
+      `${operation.id}.admission-${phase}.json`,
+    );
+  try {
+    recordUpdate(fixture.root, operation, "started");
+    const { instance } = await control.status();
+    writeFileSync(file("closed"), "fixture occupied", { mode: 0o600 });
+    await assert.rejects(
+      workplaceUpdateAction(
+        control,
+        "workplace.updateBegin",
+        {
+          instance,
+          operation,
+          owner: process.pid,
+        },
+        false,
+      ),
+    );
+    assert.equal(control.canStart(), true);
+    rmSync(file("closed"));
+    assert.equal(control.begin(instance, operation, process.pid), undefined);
+    writeFileSync(file("opened"), "fixture occupied", { mode: 0o600 });
+    assert.equal(
+      control.cancel(instance, operation.id, "cancelled"),
+      undefined,
+    );
+    assert.equal(control.canStart(), true);
+    assert.match(control.warning()!, /監査/);
+
+    rmSync(file("opened"));
+    const replacement = makeControl();
+    replacement.recover();
+    assert.equal(replacement.canStart(), true);
+    assert.equal(
+      (await replacement.status()).admissionEnd?.reason,
+      "restarted",
+    );
+    assert.equal(
+      JSON.parse(readFileSync(file("opened"), "utf8")).outcome,
+      "restarted",
+    );
+  } finally {
+    life.abort();
+  }
+});
+
 test("idle admission exclusion avoids writing the VM admission schema", () => {
   using fixture = orchestratorFixture("update-idle-");
   const env = configEnv(fixture.root);
@@ -444,7 +592,7 @@ test("the backup includes committed WAL frames and preserves the schema version"
   }
 });
 
-test("local main and a clean detached checkout provide the notice and command", async () => {
+test("local main notices never choose a checkout, even when one matches", async () => {
   using temp = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "update-git-"),
   );
@@ -454,33 +602,34 @@ test("local main and a clean detached checkout provide the notice and command", 
   fixtureGit(running, "add", "README.md");
   fixtureGit(running, "commit", "-m", "docs");
   const to = fixtureGit(running, "rev-parse", "HEAD");
-  const checkout = join(temp.path, "new release");
+  const checkout = join(temp.path, ".local/worktrees/new release");
   fixtureGit(running, "worktree", "add", "--detach", checkout, to);
-  assert.deepEqual(await localWorkplaceUpdate(running, from), {
-    to,
-    candidate: checkout,
-  });
-  assert.equal((await candidateRelease(checkout, running)).commit, to);
-  const facts = [
-    { variable: "FIXTURE_KEY", version: "fixture", passed: false },
-  ];
-  const watch = watchWorkplaceUpdate(running, from, "/my project", async () =>
-    facts.some(({ passed }) => !passed) ? "test-required" : "ready",
+  assert.deepEqual(await localWorkplaceUpdate(running, from), { to });
+  let passed = false;
+  const watch = watchWorkplaceUpdate(running, from, "/my project", () =>
+    passed ? "ready" : "test-required",
   );
   async function afterProbe(now: number) {
     watch(now);
     for (let attempt = 0; attempt < 100; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
       const [notice] = watch(now);
-      if (notice?.id.endsWith(facts[0]!.passed ? ":ready" : ":test-required"))
+      if (notice?.id.endsWith(passed ? ":ready" : ":test-required"))
         return notice;
     }
     assert.fail("local update probe did not finish");
   }
   const needsTest = await afterProbe(0);
-  assert.match(needsTest.next, /--target '\/my project' --candidate /);
-  facts[0]!.passed = true;
-  assert.equal((await afterProbe(30_001)).title, "Workplace を入れ替えられる");
+  assert.equal(
+    needsTest.next,
+    "agent-bootstrap workplace update --target '/my project' --candidate CHECKOUT --check",
+  );
+  assert.match(needsTest.workplaceNext!, /origin\/main/);
+  fixtureGit(running, "update-ref", "refs/remotes/origin/main", to);
+  passed = true;
+  const ready = await afterProbe(30_001);
+  assert.equal(ready.title, "Workplace を入れ替えられる");
+  assert.doesNotMatch(ready.workplaceNext!, /origin\/main/);
   writeFileSync(join(checkout, "README.md"), "changed after check\n");
   await assert.rejects(candidateRelease(checkout, running), /candidate-dirty/);
 });
@@ -560,7 +709,11 @@ type Scenario =
   | "ready audit failed"
   | "secret test refused"
   | "secret test keychain"
-  | "secret test unknown";
+  | "secret test unknown"
+  | "secret test declined"
+  | "drain running"
+  | "drain cancelled"
+  | "drain expired";
 
 async function commandFixture(scenario: Scenario, wire: boolean) {
   using temp = mkdtempDisposableSync(join(realpathSync("/tmp"), "wsup-"));
@@ -723,6 +876,8 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
   }
   const stopped = new AbortController();
   const exited = Promise.withResolvers<number>();
+  let clock = Date.now();
+  let runningJob = scenario.startsWith("drain ");
   const control = createWorkplaceUpdateControl({
     root: running,
     commit: from,
@@ -732,9 +887,10 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
     directory,
     signal: stopped.signal,
     ready: () => true,
-    busy: () => [],
+    busy: () => (runningJob ? ["fixture job"] : []),
     stop: () => stopped.abort(),
     ownership: workplaceOwnershipProbe(env.MSB_HOME, [volume], oldPid),
+    clock: () => clock,
   });
   let launchArgs: string[] | undefined;
   let launchSignal: AbortSignal | undefined;
@@ -781,6 +937,16 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
       }
       oldStatus = await control.status();
       statusReads++;
+      if (scenario === "drain running" && statusReads === 3) runningJob = false;
+      if (oldStatus.admission && statusReads === 3) {
+        if (scenario === "drain cancelled")
+          control.cancel(
+            oldStatus.instance,
+            oldStatus.admission.id,
+            "cancelled",
+          );
+        if (scenario === "drain expired") clock += workplaceDrainMs;
+      }
       if (statusReads === 2 && scenario === "candidate changed")
         writeFileSync(
           join(checkout, "bun.lock"),
@@ -809,7 +975,8 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
         "unexpected prompt",
       );
       prompts.push(question);
-      if (needsSecretTest) return "secrets test";
+      if (needsSecretTest)
+        return scenario === "secret test declined" ? undefined : "secrets test";
       return scenario === "migration declined" ? "" : "DB移行";
     },
   };
@@ -937,6 +1104,9 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
       launchArgs,
       launchAborted: launchSignal?.aborted,
       stopCalls,
+      admissionOpen: control.canStart(),
+      admissionEnd: (await control.status().catch(() => undefined))
+        ?.admissionEnd,
       calls,
       secretTestCalls,
       after: [
@@ -962,6 +1132,7 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
 test("read-only preflight preserves both DBs and writes only its notice evidence", async () => {
   const result = await commandFixture("check", false);
   assert.equal(result.result, 0, result.output);
+  assert.match(result.output, /origin\/main/);
   assert.deepEqual(result.calls, [result.args]);
   assert.deepEqual(result.before, result.after);
   assert.equal(result.stopCalls, 0);
@@ -1012,6 +1183,31 @@ test("the actual update reports only the names of mismatched launch variables", 
   assert.equal(result.stopCalls, 0);
 });
 
+test("the command waits for running work and proceeds through the guarded stop", async () => {
+  const result = await commandFixture("drain running", false);
+  assert.equal(result.result, 0, result.output);
+  assert.match(result.output, /待っている仕事: fixture job/);
+  assert.match(result.output, /期限 .*取り消し/s);
+  assert.equal(result.stopCalls, 1);
+  assert.equal(result.admissionEnd?.reason, "stopped");
+});
+
+for (const [scenario, reason] of [
+  ["drain cancelled", "cancelled"],
+  ["drain expired", "expired"],
+  ["secret test declined", "failed"],
+  ["candidate changed", "failed"],
+] as const) {
+  test(`the command reopens admission before stopping after ${scenario}`, async () => {
+    const result = await commandFixture(scenario, false);
+    assert.equal(result.result, 1, result.output);
+    assert.equal(result.admissionOpen, true);
+    assert.equal(result.admissionEnd?.reason, reason);
+    assert.equal(result.stopCalls, 0);
+    assert.equal(result.secretTestCalls.length, 0);
+  });
+}
+
 test("the operator update runs over the local Unix socket", async (t) => {
   try {
     const result = await commandFixture("success", true);
@@ -1058,12 +1254,8 @@ test("a source change uses matching operator evidence and current pass records i
     state,
     ALPINE_3_23.reference,
   );
-  const watch = watchWorkplaceUpdate(
-    running,
-    from,
-    "/fixture",
-    async () => assert.fail("candidate code differs"),
-    (commit) => readWorkplacePreflight(state, commit, binding(), env),
+  const watch = watchWorkplaceUpdate(running, from, "/fixture", (commit) =>
+    readWorkplacePreflight(state, commit, binding(), env),
   );
   async function noticeAt(now: number, state: string) {
     watch(now);
@@ -1074,8 +1266,8 @@ test("a source change uses matching operator evidence and current pass records i
     }
     assert.fail(`expected ${state}`);
   }
-  assert.match((await noticeAt(0, "available")).workplaceNext!, /不明/);
-  saveWorkplacePreflight(state, to, checkout, binding(), facts);
+  assert.match((await noticeAt(0, "available")).next, /CHECKOUT --check$/);
+  saveWorkplacePreflight(state, to, binding(), facts);
   assert.equal(
     (await noticeAt(30_001, "test-required")).title,
     "Workplace の更新には検査が必要",

@@ -70,6 +70,7 @@ export interface ResearchServiceOptions {
   readonly pool: Pick<ResearchSettings, "concurrency" | "queue"> &
     Partial<Pick<ResearchSettings, "standby">>;
   readonly standbyWanted?: () => boolean;
+  readonly canStart?: () => boolean;
   readonly scan?: CredentialScanner;
   /** Snapshot owned copies of host-held credentials. No Keychain prompts. */
   readonly knownSecrets?: (caller: ResearchCallerContext) => {
@@ -82,6 +83,7 @@ interface ResearchProvider {
   /** Runs one question and owns the VM through teardown. */
   readonly run: TrustedHost["runResearcher"];
   refresh?(): Promise<void>;
+  busy?(): boolean;
   shutdown?(): Promise<void>;
 }
 
@@ -229,6 +231,10 @@ class StandbyResearchProvider implements ResearchProvider {
     }
   }
 
+  busy() {
+    return !!this.#maintaining || this.#idle.length > 0;
+  }
+
   refresh() {
     if (this.#closing) return Promise.resolve();
     if (!this.#wanted()) this.#preparing?.abort();
@@ -288,6 +294,15 @@ export class ResearchService {
     await this.#provider.refresh?.();
   }
 
+  busy() {
+    return this.#running > 0 || this.#provider.busy?.() === true;
+  }
+
+  admissionChanged() {
+    this.#dispatchWaiting();
+    void this.refreshStandby();
+  }
+
   async shutdown() {
     await this.#provider.shutdown?.();
   }
@@ -297,7 +312,11 @@ export class ResearchService {
     signal: AbortSignal | undefined,
   ): SlotResult | Promise<SlotResult> {
     if (signal?.aborted) return "interrupted";
-    if (this.#running < this.#options.pool.concurrency) {
+    if (
+      !this.#waiting.size &&
+      this.#options.canStart?.() !== false &&
+      this.#running < this.#options.pool.concurrency
+    ) {
       this.#running++;
       return "ready";
     }
@@ -328,9 +347,20 @@ export class ResearchService {
     });
   }
 
+  #dispatchWaiting() {
+    while (
+      this.#options.canStart?.() !== false &&
+      this.#running < this.#options.pool.concurrency
+    ) {
+      const next = this.#waiting.values().next().value;
+      if (!next) return;
+      next();
+    }
+  }
+
   #releaseSlot() {
     this.#running--;
-    this.#waiting.values().next().value?.();
+    this.#dispatchWaiting();
     if (this.#running === 0) void this.refreshStandby();
   }
 
@@ -437,7 +467,8 @@ export class ResearchService {
         return callerTimeResult;
       }
       if (
-        this.#running >= pool.concurrency &&
+        (this.#running >= pool.concurrency ||
+          this.#options.canStart?.() === false) &&
         this.#waiting.size >= pool.queue
       ) {
         store.refuseResearch(request, "research-limit", screening);

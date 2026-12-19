@@ -236,6 +236,7 @@ type ErrorCode =
   | "workplace-busy"
   | "workplace-publishing"
   | "workplace-vm-jobs-busy"
+  | "workplace-drain-ended"
   | "workplace-unavailable"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
@@ -470,6 +471,8 @@ const shutdownBlockedMethods = new Set([
   "environment.build",
   "workplace.stop",
   "workplace.updateStop",
+  "workplace.updateBegin",
+  "workplace.updateCancel",
   "concierge.restart",
   "concierge.newSession",
   "inbox.markSeen",
@@ -1080,7 +1083,11 @@ export function goalAutoMergeAction(
 
 export async function workplaceUpdateAction(
   update: OperatorApiOptions["workplaceUpdate"],
-  method: "workplace.updateStatus" | "workplace.updateStop",
+  method:
+    | "workplace.updateStatus"
+    | "workplace.updateStop"
+    | "workplace.updateBegin"
+    | "workplace.updateCancel",
   params: unknown,
   pendingWrites: boolean,
 ): Promise<Reply> {
@@ -1090,22 +1097,57 @@ export async function workplaceUpdateAction(
       ? { result: await update.status() }
       : failure("workplace-unavailable");
   }
-  const { confirm, revision, instance, operation } = fields(params, [
+  if (!update) return failure("workplace-unavailable");
+  if (method === "workplace.updateBegin") {
+    const { instance, operation, owner } = fields(params, [
+      "instance",
+      "operation",
+      "owner",
+    ]);
+    if (typeof instance !== "string") throw new ContractError();
+    const blocked = update.begin(
+      instance,
+      operation,
+      integer(owner, 1, 2 ** 31 - 1),
+    );
+    return blocked ? failure(blocked) : { result: { closed: true } };
+  }
+  if (method === "workplace.updateCancel") {
+    const { instance, id, reason } = fields(params, [
+      "instance",
+      "id",
+      "reason",
+    ]);
+    if (typeof instance !== "string" || typeof id !== "string")
+      throw new ContractError();
+    const blocked = update.cancel(
+      instance,
+      id,
+      oneOf(reason, ["cancelled", "failed"] as const),
+    );
+    return blocked
+      ? failure(blocked)
+      : {
+          result: { admission: update.admission(), warning: update.warning() },
+        };
+  }
+  const { confirm, revision, instance, operation, drain } = fields(params, [
     "confirm",
     "revision",
     "instance",
     "operation",
+    "drain",
   ]);
   if (confirm !== "Workplace を終える") return failure("confirmation-mismatch");
   if (
     typeof revision !== "string" ||
     !/^[a-f0-9]{64}$/.test(revision) ||
-    typeof instance !== "string"
+    typeof instance !== "string" ||
+    (drain !== undefined && drain !== true)
   )
     throw new ContractError();
-  if (!update) return failure("workplace-unavailable");
   if (pendingWrites) return failure("workplace-busy");
-  const blocked = update.stop(revision, instance, operation);
+  const blocked = update.stop(revision, instance, operation, drain);
   return blocked ? failure(blocked) : { result: { stopping: true } };
 }
 
@@ -1961,10 +2003,12 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           if ("result" in reply) options.taskPublisher?.wake();
           return reply;
         }
-        // These two methods are only on the local socket. The bridge
-        // allowlist does not expose launcher arguments or this stop request.
+        // Internal requests from the terminal update command. The bridge and
+        // guest APIs do not route these methods.
         case "workplace.updateStatus":
         case "workplace.updateStop":
+        case "workplace.updateBegin":
+        case "workplace.updateCancel":
           return await workplaceUpdateAction(
             options.workplaceUpdate,
             method,
@@ -2188,7 +2232,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       }
     } catch (error) {
       if (error instanceof ContractError) return failure("invalid-params");
-      if (method === "workplace.updateStop")
+      if (
+        method === "workplace.updateStop" ||
+        method === "workplace.updateBegin" ||
+        method === "workplace.updateCancel"
+      )
         return failure(
           error instanceof OrchestratorStoreError ? error.code : "write-failed",
         );
@@ -2275,6 +2323,8 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "goal.releaseDependency" &&
                   message.method !== "workplace.stop" &&
                   message.method !== "workplace.updateStop" &&
+                  message.method !== "workplace.updateBegin" &&
+                  message.method !== "workplace.updateCancel" &&
                   message.method !== "concierge.restart" &&
                   message.method !== "concierge.newSession" &&
                   message.method !== "environment.build"

@@ -101,6 +101,8 @@ export interface LiveBaseOptions {
   ) => ReturnType<typeof readInstructionLayers>;
   readonly context: (snapshot: ConciergeSnapshot) => Promise<PlannerContext>;
   readonly clock?: () => number;
+  readonly canRefresh?: () => boolean;
+  readonly onRefresh?: (busy: boolean) => void;
   readonly poll?: (tick: () => void, ms: number) => () => void;
 }
 
@@ -200,11 +202,15 @@ export class LiveBase {
   }
 
   refresh(): Promise<string | undefined> {
-    if (this.#stopped) return Promise.resolve(undefined);
-    return (this.#flight ??= this.#refresh().finally(() => {
+    if (this.#flight) return this.#flight;
+    if (this.#stopped || this.#options.canRefresh?.() === false)
+      return Promise.resolve(undefined);
+    this.#options.onRefresh?.(true);
+    return (this.#flight = this.#refresh().finally(() => {
       this.#checkedAt = this.#clock();
       this.#flight = undefined;
       this.#startDrain();
+      this.#options.onRefresh?.(false);
     }));
   }
 

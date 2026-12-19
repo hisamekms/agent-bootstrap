@@ -113,6 +113,25 @@ async function fixture(t: TestContext) {
   };
 }
 
+test("closing admission after a build is requested fences its async preparation", async (t) => {
+  const { target, host, journal, backendCalls } = await fixture(t);
+  let open = true;
+  const environment = createWorkplaceEnvironment({
+    target,
+    host,
+    profile,
+    journal,
+    canStart: () => open,
+  });
+  const { confirmation } = await environment.preview();
+  const start = environment.start(confirmation);
+  open = false;
+  await assert.rejects(start, /workplace-drain-active/);
+  assert.equal(environment.busy(), false);
+  assert.equal((await environment.status()).build, null);
+  assert.equal(backendCalls(), 0);
+});
+
 test("environment confirmation binds the committed tree, destinations and first notice", async (t) => {
   const { target, host, store, journal, repository, commit, backendCalls } =
     await fixture(t);

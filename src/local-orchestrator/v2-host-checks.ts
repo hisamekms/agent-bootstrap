@@ -313,6 +313,7 @@ type Failure = {
   tail: string;
 };
 type BatchResult = { gates: GateResult[] } & (
+  | { status: "paused" }
   | { status: "pass" | "stale" | "blocked" }
   | { status: "drift"; archiveChanged?: boolean }
   | { status: "boundary"; reason: string }
@@ -381,12 +382,14 @@ export async function runV2HostChecks({
   execution,
   scan,
   current,
+  canStart,
 }: {
   store: OrchestratorStore;
   state: V2Task;
   binding: CheckApprovalBinding;
   gitDir: string;
   checks: ResolvedChecks;
+  canStart?: () => boolean;
   plan: Awaited<ReturnType<typeof planV2HostChecks>>;
   request: V2HostCheckRequest;
   archive: string | null;
@@ -451,6 +454,8 @@ export async function runV2HostChecks({
       } catch {
         fault = "setup";
       }
+      if (!batchId && canStart?.() === false)
+        return { status: "paused", gates };
       let runId;
       try {
         runId = store.beginV2HostCheck(

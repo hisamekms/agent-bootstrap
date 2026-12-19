@@ -522,6 +522,47 @@ export function githubGh(
     ]);
   };
 
+  async function commentLookup(
+    destination: PublishDestination,
+    number: number,
+  ) {
+    commentLogin ??= gh(["api", "user", "--jq", ".login"])
+      .then((result) => {
+        const login = output(result, "publish-close-failed").trim();
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(login))
+          throw new PublishError("publish-close-failed");
+        return login;
+      })
+      .catch(() => {
+        commentLogin = undefined;
+        throw new PublishError("publish-close-failed");
+      });
+    const login = await commentLogin;
+    return {
+      login,
+      latestComment: async (body: string) => {
+        const matches = output(
+          await gh([
+            "api",
+            "--paginate",
+            `repos/${destination.repository}/issues/${number}/comments?per_page=100`,
+            "--jq",
+            `.[] | select(.body == ${JSON.stringify(body)} and .user.login == ${JSON.stringify(login)}) | .id`,
+          ]),
+          "publish-close-failed",
+        ).trim();
+        let latest = 0n;
+        for (const id of matches ? matches.split("\n") : []) {
+          if (!/^[1-9][0-9]*$/.test(id))
+            throw new PublishError("publish-close-failed");
+          const numericId = BigInt(id);
+          if (numericId > latest) latest = numericId;
+        }
+        return latest;
+      },
+    };
+  }
+
   return {
     async repository(remote) {
       return (await remoteDestination(remote)).repository;
@@ -979,41 +1020,14 @@ export function githubGh(
         throw new PublishError("publish-merge-blocked");
       throw new PublishError("publish-merge-failed");
     },
+    async findPullRequestComment(destination, number, comment) {
+      const { latestComment } = await commentLookup(destination, number);
+      return (await latestComment(comment)) > 0n;
+    },
     async ensurePullRequestComment(destination, number, comment, options) {
       // The comment and close are separate remote effects. Reconcile the
       // comment first so a successful comment survives a failed close.
-      commentLogin ??= gh(["api", "user", "--jq", ".login"])
-        .then((result) => {
-          const login = output(result, "publish-close-failed").trim();
-          if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(login))
-            throw new PublishError("publish-close-failed");
-          return login;
-        })
-        .catch(() => {
-          commentLogin = undefined;
-          throw new PublishError("publish-close-failed");
-        });
-      const login = await commentLogin;
-      const latestComment = async (body: string) => {
-        const matches = output(
-          await gh([
-            "api",
-            "--paginate",
-            `repos/${destination.repository}/issues/${number}/comments?per_page=100`,
-            "--jq",
-            `.[] | select(.body == ${JSON.stringify(body)} and .user.login == ${JSON.stringify(login)}) | .id`,
-          ]),
-          "publish-close-failed",
-        ).trim();
-        let latest = 0n;
-        for (const id of matches ? matches.split("\n") : []) {
-          if (!/^[1-9][0-9]*$/.test(id))
-            throw new PublishError("publish-close-failed");
-          const numericId = BigInt(id);
-          if (numericId > latest) latest = numericId;
-        }
-        return latest;
-      };
+      const { login, latestComment } = await commentLookup(destination, number);
       let superseded = 0n;
       for (const body of options?.supersedes ?? []) {
         const id = await latestComment(body);

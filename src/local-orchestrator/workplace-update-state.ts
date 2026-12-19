@@ -31,6 +31,7 @@ const { Database, constants: sqlite } = createRequire(import.meta.url)(
   constants: { SQLITE_OPEN_READONLY: number; SQLITE_OPEN_URI: number };
 };
 import {
+  privatePath,
   readPrivateConfig,
   syncDirectory,
   writePrivateConfig,
@@ -68,11 +69,15 @@ export function parseUpdate(value: unknown): UpdateOperation {
 const phasePath = (state: string, operation: UpdateOperation, phase: string) =>
   join(state, "workplace-updates", `${operation.id}.${phase}.json`);
 
+type AdmissionPhase =
+  "admission-closed" | "admission-opened" | "admission-ended";
+
 export function recordUpdate(
   state: string,
   operation: UpdateOperation,
-  phase: "started" | "stopping" | "stopped" | "result",
+  phase: "started" | "stopping" | "stopped" | "result" | AdmissionPhase,
   outcome?: string,
+  admission?: { instance: string; owner: number; deadline: string },
 ) {
   writePrivateConfig(
     phasePath(state, operation, phase),
@@ -82,30 +87,55 @@ export function recordUpdate(
       at: new Date().toISOString(),
       phase,
       ...(outcome && { outcome }),
+      ...(admission && { admission }),
     },
     true,
   );
 }
 
-export function updateRecorded(
-  state: string,
-  operation: UpdateOperation,
-  phase: "started" | "stopped",
-) {
-  const record = readPrivateConfig(
-    phasePath(state, operation, phase),
+function readUpdateRecord(state: string, name: string) {
+  return readPrivateConfig(
+    join(state, "workplace-updates", name),
     state,
     "workplace-update",
     "Review the Workplace update audit.",
     4096,
     { cleanupTemporaryFiles: false },
   ) as (Partial<UpdateOperation> & { phase?: string }) | undefined;
+}
+
+export function updateRecorded(
+  state: string,
+  operation: UpdateOperation,
+  phase: "started" | "stopped" | AdmissionPhase,
+) {
+  const record = readUpdateRecord(state, `${operation.id}.${phase}.json`);
   return (
     record?.id === operation.id &&
     record.from === operation.from &&
     record.to === operation.to &&
     record.phase === phase
   );
+}
+
+export function unfinishedWorkplaceAdmissions(state: string) {
+  const directory = join(state, "workplace-updates");
+  if (!lstatSync(directory, { throwIfNoEntry: false })) return [];
+  privatePath(directory, state);
+  return readdirSync(directory).flatMap((name) => {
+    const suffix = ".admission-closed.json";
+    if (!name.endsWith(suffix)) return [];
+    const id = name.slice(0, -suffix.length);
+    if (!updateId.test(id)) return [];
+    const record = readUpdateRecord(state, name);
+    if (record?.phase !== "admission-closed" || record.id !== id)
+      throw new Error("workplace-invalid-admission-audit");
+    const operation = parseUpdate({ id, from: record.from, to: record.to });
+    return updateRecorded(state, operation, "admission-opened") ||
+      updateRecorded(state, operation, "admission-ended")
+      ? []
+      : [operation];
+  });
 }
 
 export function sqliteVersion(file: string) {

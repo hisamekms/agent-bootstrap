@@ -268,6 +268,7 @@ interface ConductorOptions extends InvestigatorOptions {
   cancelVmJobWait?: () => void;
   executorVmConfiguration?: ReadExecutorVmConfiguration;
   canContinue?: () => boolean;
+  canStartWork?: () => boolean;
   nextTask?: NextTaskSource;
   askPlanner?: (input: {
     executionId: string;
@@ -394,6 +395,8 @@ export class Conductor {
     return (this.#options.clock ?? Date.now)();
   }
 
+  #stageRunning = false;
+
   constructor(options: ConductorOptions) {
     this.#options = options;
     const { store, tasks, nextTask, checkConfiguration } = options;
@@ -478,11 +481,13 @@ export class Conductor {
               ? "base"
               : store.getTask(target.id)?.content.profile,
           ),
-        () => this.#canContinue() && !observation?.outage,
+        () => this.#options.canContinue?.() !== false && !observation?.outage,
         this.#options.scan,
+        () => this.#canContinue() && !observation?.outage,
       ))
     )
       return true;
+    if (!this.#canContinue()) return false;
     for (const { state, wait } of store.waitingV2Tasks()) {
       const now = this.#now();
       const result = evaluateResume(
@@ -677,8 +682,9 @@ export class Conductor {
           this.#options.currentMain,
           this.#options.goalPlanner,
           turn,
-          () => this.#canContinue(),
+          () => this.#options.canContinue?.() !== false,
           this.#options.scan,
+          () => this.#canContinue(),
         );
       } finally {
         release();
@@ -772,7 +778,12 @@ export class Conductor {
         return;
       }
       if (this.#holdStalledTask(state)) return;
-      await this.#plan(task, state);
+      this.#stageRunning = true;
+      try {
+        await this.#plan(task, state);
+      } finally {
+        this.#stageRunning = false;
+      }
       return;
     }
     if (!state.branch || !state.baseMainCommit)
@@ -983,6 +994,7 @@ export class Conductor {
         ...(resumePin && { resumePin }),
       });
     } catch (error) {
+      if (!this.#canContinue()) return;
       if (!(
         error instanceof GitIntegrationError ||
         error instanceof InstructionLayerError
@@ -998,6 +1010,7 @@ export class Conductor {
         );
       return;
     }
+    if (!this.#canContinue()) return;
     if (
       attempt.verificationDigest &&
       attempt.verificationDigest !== verificationDigest
@@ -1070,6 +1083,7 @@ export class Conductor {
     try {
       if (!recovering && this.#holdStalledTask(state)) return;
       if (!store.beginV2Stage(task.id, state.revision)) return;
+      this.#stageRunning = true;
       if (state.stage === "implement" && !this.#recordPacingStart(task, state))
         return;
       if (recovering)
@@ -1092,6 +1106,7 @@ export class Conductor {
           break;
       }
     } finally {
+      this.#stageRunning = false;
       try {
         this.#finishActiveRecovery();
       } finally {
@@ -1126,6 +1141,7 @@ export class Conductor {
     return async (phase, executionId) => {
       const assertTaskCurrent = () => {
         if (
+          this.#options.canStartWork?.() === false ||
           !this.#canContinue() ||
           !store.canContinueV2Executor(task.id, state.revision, executionId)
         )
@@ -1278,7 +1294,10 @@ export class Conductor {
   }
 
   #canContinue() {
-    return this.#options.canContinue?.() ?? true;
+    return (
+      this.#options.canContinue?.() !== false &&
+      (this.#stageRunning || this.#options.canStartWork?.() !== false)
+    );
   }
 
   #advance(
@@ -1470,6 +1489,7 @@ export class Conductor {
       try {
         baseMainCommit = await currentMain({ fresh: true });
       } catch {
+        if (this.#options.canStartWork?.() === false) return;
         this.#advance(task, state, actorFailed("base-unavailable"));
         return;
       }
@@ -2984,8 +3004,12 @@ export class Conductor {
             execution,
             scan,
             current: bindingCurrent,
+            ...(this.#options.canStartWork && {
+              canStart: this.#options.canStartWork,
+            }),
           });
-      if (host.status === "blocked" || !current()) return;
+      if (host.status === "paused" || host.status === "blocked" || !current())
+        return;
       if (host.status === "boundary") {
         this.#holdFeedback(task, state, host.reason, host.reason);
         return;

@@ -67,6 +67,7 @@ export type RestartError =
   | "concierge-cleanup-required"
   | "concierge-drain-pending"
   | "workplace-stopping"
+  | "workplace-drain-active"
   | "write-failed";
 
 export interface ConciergeSessionOptions {

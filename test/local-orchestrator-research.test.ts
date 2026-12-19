@@ -141,6 +141,7 @@ function poolFixture(
     wanted: () => boolean;
     prepare: PrepareResearcher;
   },
+  canStart?: () => boolean,
 ) {
   const state = orchestratorFixture("lo-research-pool-");
   const { store } = state;
@@ -151,6 +152,7 @@ function poolFixture(
     store,
     pool: { concurrency, queue, standby: standby?.size ?? 0 },
     ...(standby && { standbyWanted: standby.wanted }),
+    ...(canStart && { canStart }),
     host: {
       ...(standby && { prepareResearcher: standby.prepare }),
       async runResearcher(input, id, prepared, onColdPrepared) {
@@ -268,6 +270,27 @@ function standbyFixture(
     },
   };
 }
+
+test("Researcher keeps its waiting call queued while Workplace admission is closed", async () => {
+  let open = true;
+  using f = poolFixture(1, 4, undefined, () => open);
+  const running = f.call("Find the release notes.");
+  await setImmediate();
+  const queued = f.call("Find the configuration guide.");
+  await setImmediate();
+  assert.equal(queued.record().status, "requested");
+  open = false;
+  f.service.admissionChanged();
+  f.finish("Find the release notes.");
+  assert.equal((await running.result).status, "succeeded");
+  assert.equal(queued.record().status, "requested");
+  assert.deepEqual(f.launches, ["Find the release notes."]);
+  open = true;
+  f.service.admissionChanged();
+  await setImmediate();
+  f.finish("Find the configuration guide.");
+  assert.equal((await queued.result).status, "succeeded");
+});
 
 test("ready standbys leave all research slots available, dispatch FIFO, and replenish after calls finish", async () => {
   await using state = standbyFixture(2);

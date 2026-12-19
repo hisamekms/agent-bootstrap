@@ -45,12 +45,10 @@ const fileFor = (directory: string, commit: string) =>
 export function saveWorkplacePreflight(
   directory: string,
   commit: string,
-  checkout: string,
   binding: string,
   facts: readonly Fact[],
 ) {
   writePrivateConfig(fileFor(directory, commit), directory, {
-    checkout,
     binding,
     facts: facts.map(({ variable, version, actor }) => ({
       variable,
@@ -89,8 +87,6 @@ export function readWorkplacePreflight(
   if (
     !record ||
     typeof record !== "object" ||
-    !("checkout" in record) ||
-    typeof record.checkout !== "string" ||
     !("binding" in record) ||
     record.binding !== binding ||
     !("facts" in record) ||
@@ -101,8 +97,5 @@ export function readWorkplacePreflight(
   const required = record.facts.some(
     (fact) => !hasRecordedSecretTestFact(userStateDirectory(env), fact),
   );
-  return {
-    checkout: record.checkout,
-    state: required ? "test-required" : "ready",
-  } as const;
+  return required ? "test-required" : "ready";
 }

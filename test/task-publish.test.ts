@@ -7464,6 +7464,61 @@ for (const reason of ["operator-withdraw", "pr-closed"] as const) {
   });
 }
 
+test("Workplace admission holds new publication while a prior push is reconciled", async () => {
+  using f = unknownOutcomeFixture();
+  let open = true;
+  const publisher = new TaskPublisher({
+    store: f.store,
+    provider: f.provider,
+    git: f.git,
+    directory: f.root,
+    config: { enabled: true },
+    canStart: () => open,
+  });
+  f.crashAfter("push");
+  await assert.rejects(publisher.tick(), /simulated crash/);
+  assert.equal(publisher.unresolvedForUpdate(), 1);
+  const changes = f.mutations.length;
+  const task = f.stage();
+  open = false;
+  await publisher.tick();
+  assert.equal(publisher.unresolvedForUpdate(), 0);
+  assert.equal(f.mutations.length, changes);
+  assert.deepEqual(f.stage(), task);
+  const event = f
+    .events()
+    .find(({ kind }) => kind === "workplace.publish-reconciled");
+  assert.partialDeepStrictEqual(event?.data, { step: "push", reflected: true });
+  open = true;
+  await publisher.tick();
+  assert.ok(f.pr());
+});
+
+test("closing admission during publication preparation fences the remote write", async () => {
+  using f = unknownOutcomeFixture();
+  let open = true;
+  const publisher = new TaskPublisher({
+    store: f.store,
+    provider: f.provider,
+    directory: f.root,
+    config: { enabled: true },
+    canStart: () => open,
+    git: {
+      ...f.git,
+      async export(...args) {
+        await f.git.export(...args);
+        open = false;
+      },
+    },
+  });
+  const task = f.stage();
+  await publisher.tick();
+  assert.equal(f.branchHead(), null);
+  assert.equal(f.pr(), null);
+  assert.deepEqual(f.stage(), task);
+  assert.equal(publisher.unresolvedForUpdate(), 0);
+});
+
 test("an unknown merge outcome settles after the deadline when main moved externally, then rebases", async () => {
   using f = unknownOutcomeFixture();
   const publisher = f.publisher();

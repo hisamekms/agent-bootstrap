@@ -94,25 +94,27 @@ async function isAncestor(root: string, older: string, newer: string) {
   }
 }
 
+export const originMainWarning =
+  "候補コミットが手元の origin/main に含まれることを確認できません。";
+
+export async function workplaceOnOriginMain(root: string, commit: string) {
+  try {
+    return await isAncestor(
+      root,
+      commit,
+      await revision(root, "refs/remotes/origin/main"),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function localWorkplaceUpdate(root: string, from: string) {
   const to = await revision(root, "refs/heads/main");
   if (to === from || (await isAncestor(root, to, from))) return;
   if (!(await isAncestor(root, from, to)))
     throw new Error("workplace-version-unknown");
-  const entries = await git(root, "worktree", "list", "--porcelain", "-z");
-  for (const entry of entries.split("\0\0")) {
-    const [path, head, ...rest] = entry.split("\0");
-    if (
-      !path?.startsWith("worktree ") ||
-      head !== `HEAD ${to}` ||
-      !rest.includes("detached")
-    )
-      continue;
-    const candidate = await candidateRelease(path.slice(9), root).catch(
-      () => undefined,
-    );
-    if (candidate?.commit === to) return { to, candidate: candidate.root };
-  }
+
   return { to };
 }
 
@@ -125,7 +127,7 @@ export function workplaceUpdateCommand(target: string, candidate?: string) {
 export function workplaceUpdateNotice(
   target: string,
   state: UpdateState,
-  update?: { to: string; candidate?: string },
+  update?: { to: string; onOriginMain: boolean },
 ): InboxItem {
   const title = {
     unknown: "Workplace の更新状況は不明",
@@ -133,7 +135,7 @@ export function workplaceUpdateNotice(
     "test-required": "Workplace の更新には検査が必要",
     ready: "Workplace を入れ替えられる",
   }[state];
-  const next = workplaceUpdateCommand(target, update?.candidate);
+  const next = workplaceUpdateCommand(target);
   return {
     id: `workplace-update:${update?.to ?? "unknown"}:${state}`,
     kind: "workplace-update",
@@ -143,15 +145,15 @@ export function workplaceUpdateNotice(
     workplaceNext:
       state === "unknown"
         ? "稼働版とローカル main の関係を確認できません。用意した checkout を指定して確認してください。"
-        : !update?.candidate
-          ? "候補のコミットを別の固定 checkout に用意し、CHECKOUT をそのパスに置き換えてください。"
-          : state === "available"
-            ? "候補の合格状況は不明です。端末で起動前の確認を行ってください。"
-            : state === "test-required"
-              ? "端末で secrets test を実行する確認が出ます。"
-              : "端末で実行すると、資材と合格、動作中の仕事を再確認します。",
-    next:
-      state === "ready" || state === "test-required" ? next : `${next} --check`,
+        : [
+            "候補のコミットを別の固定 checkout に用意し、CHECKOUT をそのパスに置き換えてください。",
+            ...(state === "available" ? ["候補の合格状況は不明です。"] : []),
+            ...(state === "test-required"
+              ? ["端末で secrets test の確認が出ます。"]
+              : []),
+            ...(!update?.onOriginMain ? [originMainWarning] : []),
+          ].join(" "),
+    next: `${next} --check`,
     at: null,
     state: "open",
   };
@@ -161,12 +163,7 @@ export function watchWorkplaceUpdate(
   root: string,
   from: string | undefined,
   target: string,
-  prerequisites: (
-    candidate: string,
-  ) => Promise<"test-required" | "ready" | undefined>,
-  reviewed?: (
-    commit: string,
-  ) => { checkout: string; state: "test-required" | "ready" } | undefined,
+  reviewed?: (commit: string) => "test-required" | "ready" | undefined,
 ) {
   let nextRead = -Infinity;
   let pending = false;
@@ -179,44 +176,12 @@ export function watchWorkplaceUpdate(
         if (!from) throw new Error("workplace-version-unknown");
         const update = await localWorkplaceUpdate(root, from);
         if (!update) return [];
-        const evidence = reviewed?.(update.to);
-        if (evidence) {
-          const checkout = await candidateRelease(
-            evidence.checkout,
-            root,
-          ).catch(() => undefined);
-          if (checkout?.commit === update.to)
-            return [
-              workplaceUpdateNotice(target, evidence.state, {
-                to: update.to,
-                candidate: checkout.root,
-              }),
-            ];
-        }
-        // The daemon never runs candidate code. Use the running version's
-        // facts only when executable files and their locked inputs match.
-        const equivalent =
-          update.candidate &&
-          !(await git(
-            root,
-            "diff-tree",
-            "-r",
-            "--name-only",
-            from,
-            update.to,
-            "--",
-            "src",
-            "spike",
-            "bin",
-            "images",
-            "package.json",
-            "bun.lock",
-          ));
-        const state =
-          equivalent && update.candidate
-            ? await prerequisites(update.candidate).catch(() => undefined)
-            : undefined;
-        return [workplaceUpdateNotice(target, state ?? "available", update)];
+        return [
+          workplaceUpdateNotice(target, reviewed?.(update.to) ?? "available", {
+            to: update.to,
+            onOriginMain: await workplaceOnOriginMain(root, update.to),
+          }),
+        ];
       })()
         .then(
           (updated) => {
