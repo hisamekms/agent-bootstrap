@@ -6,6 +6,8 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -40,6 +42,7 @@ import {
   validateHostCheckHome,
 } from "../src/local-orchestrator/host-checks.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
+import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { runBootstrap } from "../src/onboarding/cli.ts";
 import { doctor, systemHost } from "../src/onboarding/prerequisites.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
@@ -963,6 +966,38 @@ for (const status of ["interrupted", "tampered", "host-fault"] as const) {
     }
   });
 }
+
+test("Workplace preflight reads an idle state checkpoint without changing it", async (t) => {
+  const { repo, env, project } = fixture(t);
+  const state = projectStateDirectory(project.name, env);
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  const filename = join(state, "state.db");
+  OrchestratorStore.open(filename, null).close();
+  const bytes = readFileSync(filename);
+  assert.deepEqual(readdirSync(state), ["state.db"]);
+
+  const { checks } = await doctor(
+    fileURLToPath(new URL("..", import.meta.url)),
+    {
+      ...systemHost,
+      env,
+      platform: "darwin",
+      arch: "arm64",
+      bun: BUN_VERSION,
+      async command() {
+        return { code: 1, stdout: "" };
+      },
+      fetch: async () => assert.fail("doctor tried the network"),
+    },
+    repo,
+    true,
+    undefined,
+    { workplaceUpdate: true },
+  );
+  assert.equal(checks.find(({ id }) => id === "target")?.status, "ok");
+  assert.deepEqual(readdirSync(state), ["state.db"]);
+  assert.deepEqual(readFileSync(filename), bytes);
+});
 
 test("approval digest pins commits, ordered declarations, archive and executable identity", async (t) => {
   const { root } = fixture(t);

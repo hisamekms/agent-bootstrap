@@ -442,11 +442,10 @@ export class Volume {
     };
   }
 
-  status(options?: { readonly?: boolean }): VolumeState {
-    if (!options?.readonly) return this.#locked((db) => this.#status(db));
+  #readStatus<T>(read: (db?: Connection) => T): T {
     const lock = join(this.#root, "lock.sqlite");
     const file = lstatSync(lock, { throwIfNoEntry: false });
-    if (!file) return this.#status();
+    if (!file) return read();
     privatePath(this.#root, this.#state);
     if (
       !file.isFile() ||
@@ -457,10 +456,28 @@ export class Volume {
       throw new Error("Unsafe volume lease database");
     const db = new Database(lock, { strict: true, readonly: true });
     try {
-      return this.#status(db);
+      return read(db);
     } finally {
       db.close();
     }
+  }
+
+  status(options?: { readonly?: boolean }): VolumeState {
+    return options?.readonly
+      ? this.#readStatus((db) => this.#status(db))
+      : this.#locked((db) => this.#status(db));
+  }
+
+  hasLeaseForPid(pid: number): boolean {
+    return this.#readStatus(
+      (db) =>
+        !!db
+          ?.query(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'lease'",
+          )
+          .get() &&
+        !!db.query("SELECT 1 FROM lease WHERE pid = ? LIMIT 1").get(pid),
+    );
   }
 
   #attach() {

@@ -1150,6 +1150,23 @@ export function siwcProvider({
     }
   }
 
+  // Use only under the registration lock and after any legacy account move.
+  function trackedGrantItem(hostId: string): Keychain {
+    const item = itemForHost(hostId);
+    return {
+      async read() {
+        const token = await item.read();
+        if (token === null) recordGrantSavedAt(false);
+        return token;
+      },
+      write: (token) => item.write(token),
+      async delete() {
+        await item.delete();
+        recordGrantSavedAt(false);
+      },
+    };
+  }
+
   function setIdentityPending(pending: boolean, lockedLegacy?: string) {
     const registration = readRegistration(directory, stateRoot);
     assert.ok(registration);
@@ -1342,7 +1359,7 @@ export function siwcProvider({
     }
     if (useKeychain) registration = await migrateLegacyAccount(registration);
     const { hostId } = registration;
-    const item = useKeychain ? itemForHost(hostId) : undefined;
+    const item = useKeychain ? trackedGrantItem(hostId) : undefined;
     await runSubscription(registration, {
       request: oauth,
       keychain: item,
@@ -1352,6 +1369,7 @@ export function siwcProvider({
         return result;
       },
       async save(updated) {
+        if (useKeychain) delete updated.grantSavedAt;
         if (updated.migratedFrom) {
           // Older launchers already reject a registration without a host ID.
           if (lockedLegacy) retireLegacyRegistration(lockedLegacy, hostId);
@@ -1385,7 +1403,7 @@ export function siwcProvider({
           attempted = true;
         };
         await migrateLegacyAccount(registration, recordAttempt);
-        const item = itemForHost(registration.hostId);
+        const item = trackedGrantItem(registration.hostId);
         const saved = await item.read();
         if (saved === null) throw new SiwcError("siwc-missing");
         await recordAttempt();
@@ -1438,7 +1456,7 @@ export function siwcProvider({
           registration = await migrateLegacyAccount(registration);
         const result = await forgetRefreshToken(
           async () => registration ?? null,
-          itemForHost,
+          trackedGrantItem,
           oauth,
           report,
           warn,
@@ -1450,6 +1468,7 @@ export function siwcProvider({
             migratedFrom: _migratedFrom,
             legacyAccountMigration: _legacyAccountMigration,
             identityVerificationPending: _pending,
+            grantSavedAt: _grantSavedAt,
             ...remaining
           } = registration;
           writePrivateConfig(file, stateRoot, {
@@ -1459,7 +1478,6 @@ export function siwcProvider({
         } else if (registration?.identityVerificationPending) {
           setIdentityPending(false);
         }
-        recordGrantSavedAt(false);
         return result;
       }, legacy),
     accessToken,

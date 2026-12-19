@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { ownedMicrosandboxReservations } from "../microsandbox-name.ts";
 import { PublishError } from "../publish/port.ts";
 import { lockPublisher } from "../publish/lock.ts";
 import { tryIdleVmJobs } from "./vm-job.ts";
@@ -10,20 +11,52 @@ import {
   type UpdateOperation,
 } from "./workplace-update-state.ts";
 
+const launchEnvironmentKeys = [
+  "HOME",
+  "PATH",
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
+  "GH_CONFIG_DIR",
+  "MSB_HOME",
+  "LO_CLAUDE_BINARY",
+  "LO_CLAUDE_MODEL",
+  "LO_CLAUDE_AUTH",
+  "LO_CLAUDE_KEYCHAIN",
+] as const;
+
 export function workplaceLaunchEnvironment(env: NodeJS.ProcessEnv) {
-  // Compare only host launcher overrides. Private grants are re-read by doctor.
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        env.MSB_HOME,
-        env.LO_CLAUDE_BINARY,
-        env.LO_CLAUDE_MODEL,
-        env.LO_CLAUDE_AUTH,
-        env.LO_CLAUDE_KEYCHAIN,
-        env.PATH,
-      ]),
-    )
-    .digest("hex");
+  return Object.fromEntries(
+    launchEnvironmentKeys.map((key) => [
+      key,
+      createHash("sha256")
+        .update(JSON.stringify(env[key] ?? null))
+        .digest("hex"),
+    ]),
+  );
+}
+
+export function workplaceEnvironmentDifferences(
+  previous: ReturnType<typeof workplaceLaunchEnvironment>,
+  env: NodeJS.ProcessEnv,
+) {
+  const current = workplaceLaunchEnvironment(env);
+  return launchEnvironmentKeys.filter((key) => previous[key] !== current[key]);
+}
+
+export type WorkplaceOwnership = {
+  sandboxes: readonly string[];
+  leases: boolean;
+};
+
+export function workplaceOwnershipProbe(
+  home: string,
+  volumes: readonly { hasLeaseForPid(pid: number): boolean }[],
+  pid: number,
+) {
+  return async (): Promise<WorkplaceOwnership> => ({
+    sandboxes: await ownedMicrosandboxReservations(home, pid),
+    leases: volumes.map((volume) => volume.hasLeaseForPid(pid)).includes(true),
+  });
 }
 
 export type WorkplaceUpdateStatus = {
@@ -32,7 +65,7 @@ export type WorkplaceUpdateStatus = {
   root: string;
   commit: string | null;
   args: string[];
-  environment: string;
+  environment: ReturnType<typeof workplaceLaunchEnvironment>;
   ready: boolean;
   stopping: boolean;
   revision: string;
@@ -51,7 +84,7 @@ export function createWorkplaceUpdateControl({
   ready,
   busy,
   stop,
-  verifyCleanup,
+  ownership,
 }: {
   root: string;
   commit: string | undefined;
@@ -63,7 +96,7 @@ export function createWorkplaceUpdateControl({
   ready(): boolean;
   busy(): string[];
   stop(): void;
-  verifyCleanup(): Promise<void>;
+  ownership(): Promise<WorkplaceOwnership>;
 }) {
   const instance = randomUUID();
   const environment = workplaceLaunchEnvironment(env);
@@ -72,7 +105,11 @@ export function createWorkplaceUpdateControl({
     return [...store.workplaceUpdateBlockers(), ...busy()];
   }
   return {
-    status(): WorkplaceUpdateStatus {
+    async status(): Promise<WorkplaceUpdateStatus> {
+      const ownershipReadable = await ownership().then(
+        () => true,
+        () => false,
+      );
       return {
         instance,
         pid: process.pid,
@@ -83,7 +120,12 @@ export function createWorkplaceUpdateControl({
         ready: ready(),
         stopping: signal.aborted,
         revision: store.workplaceStopPreview().revision,
-        blockers: blockers(),
+        blockers: [
+          ...blockers(),
+          ...(!ownershipReadable
+            ? ["VM と volume の所有記録を確認できません"]
+            : []),
+        ],
         resume: store.workplaceUpdateResumable(),
       };
     },
@@ -131,7 +173,9 @@ export function createWorkplaceUpdateControl({
 
     async cleanedUp() {
       if (!update) return;
-      await verifyCleanup();
+      const remaining = await ownership();
+      if (remaining.sandboxes.length) throw new Error("workplace-vms-remain");
+      if (remaining.leases) throw new Error("workplace-volume-leases-remain");
       recordUpdate(directory, update, "stopped");
     },
   };

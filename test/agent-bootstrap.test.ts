@@ -343,7 +343,9 @@ const topics = [
 ];
 
 describe("agent-bootstrap", () => {
-  test("environment CLI handles arguments and doctor follows the committed key", async () => {
+  const environmentCliTest =
+    "environment CLI handles arguments and doctor follows the committed key";
+  test(environmentCliTest, { timeout: 30_000 }, async () => {
     using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-env-"));
     const root = await prepareFixture(temp.path);
     const { host, calls } = fakeHost(root);
@@ -603,6 +605,20 @@ describe("agent-bootstrap", () => {
       )?.detail ?? "",
       /2 日経過.*正確な期限は分かりません/,
     );
+
+    const missingGrant = await invoke(["doctor", "--json"], root, {
+      ...host,
+      command(file, args, env, timeout, signal) {
+        if (file === "/usr/bin/security" && args.includes(prefix + suffix))
+          return Promise.resolve({ code: 44, stdout: "" });
+        return host.command(file, args, env, timeout, signal);
+      },
+    });
+    const missingAge = (JSON.parse(missingGrant.stdout) as Check[]).find(
+      ({ id }) => id === "codex-grant-age",
+    );
+    assert.equal(missingAge?.status, "skipped");
+    assert.match(missingAge.detail, /経過日数は不明/);
 
     writePrivateConfig(user, configRoot(host.env), {
       version: 1,
@@ -1084,7 +1100,9 @@ describe("agent-bootstrap", () => {
   test(
     "doctor reports secret grants and pinned passes without showing the source",
     { timeout: 30_000 },
-    async () => {
+    async (t) => {
+      const today = new Date(2027, 11, 1, 12).getTime();
+      t.mock.timers.enable({ apis: ["Date"], now: today });
       using temp = mkdtempDisposableSync(
         join(realpathSync(tmpdir()), "ab-cli-"),
       );
@@ -1103,19 +1121,29 @@ describe("agent-bootstrap", () => {
       const path = userConfigPath(host.env);
       const configDir = configRoot(host.env);
       writePrivateConfig(path, configDir, config);
-      writePrivateConfig(
-        join(projectConfigDirectory(project.name, host.env), "local.json"),
-        configDir,
-        {
+      const local = join(
+        projectConfigDirectory(project.name, host.env),
+        "local.json",
+      );
+      const configureExpiry = (expiry: string, codexAfterDays: number) =>
+        writePrivateConfig(local, configDir, {
           version: 1,
           authNotices: {
+            codexAfterDays,
             secretEnv: {
-              TOOL_TOKEN: "2027-12-19",
+              TOOL_TOKEN: expiry,
               UNGRANTED_API_KEY: "2027-12-19",
             },
           },
-        },
-      );
+        });
+      configureExpiry("2027-12-19", 10);
+      const state = userStateDirectory(host.env);
+      writePrivateConfig(join(state, "siwc", "registration.json"), state, {
+        hostId: "urn:uuid:10000000-0000-4000-a000-000000000000",
+        clientId: "fixture_cli_registration",
+        subjectHash: "fixture_cli_subject",
+        grantSavedAt: today - 5 * 86_400_000,
+      });
       const run = () =>
         invoke(["doctor", "--target", target, "--json"], root, host);
       const grant = (out: string) =>
@@ -1123,12 +1151,13 @@ describe("agent-bootstrap", () => {
           ({ id }: { id: string }) => id === "secretEnv.TOOL_TOKEN",
         );
       const before = await run();
-      assert.match(
-        (JSON.parse(before.stdout) as Check[]).find(
+      const expiryCheck = (out: string) =>
+        (JSON.parse(out) as Check[]).find(
           ({ id }) => id === "auth-expiry-TOOL_TOKEN",
-        )?.detail ?? "",
-        /TOOL_TOKEN.*2027-12-19/,
-      );
+        );
+      const expiry = expiryCheck(before.stdout);
+      assert.equal(expiry?.status, "ok");
+      assert.match(expiry.detail, /TOOL_TOKEN.*2027-12-19.*あと 18 日/);
       const ungranted = (JSON.parse(before.stdout) as Check[]).find(
         ({ id }) => id === "auth-expiry-UNGRANTED_API_KEY",
       );
@@ -1149,11 +1178,44 @@ describe("agent-bootstrap", () => {
       );
       const after = await run();
       assert.equal(grant(after.stdout).status, "ok");
+      for (const [date, detail] of [
+        ["2027-12-15", /あと 14 日/],
+        ["2027-12-01", /期限当日/],
+        ["2027-11-30", /期限切れ/],
+      ] as const) {
+        configureExpiry(date, 4);
+        const result = await run();
+        const warning = expiryCheck(result.stdout);
+        assert.equal(result.code, after.code);
+        assert.equal(result.stderr, after.stderr);
+        assert.equal(warning?.status, "wrong");
+        assert.match(warning.detail, detail);
+        const age = (JSON.parse(result.stdout) as Check[]).find(
+          ({ id }) => id === "codex-grant-age",
+        );
+        assert.equal(age?.status, "wrong");
+        assert.match(
+          age.detail,
+          /5 日経過.*目安.*4 日以上.*正確な期限は分かりません/,
+        );
+      }
       assert.doesNotMatch(
         before.stdout + after.stdout,
         /fixture-private-service/,
       );
-      assert.ok(!calls.some(({ file }) => file === "/usr/bin/security"));
+      assert.ok(
+        calls
+          .filter(({ file }) => file === "/usr/bin/security")
+          .every(
+            ({ args }) =>
+              args[0] === "find-generic-password" &&
+              args.includes("-s") &&
+              args.some((arg) =>
+                arg.startsWith("agent-bootstrap.siwc.refresh."),
+              ) &&
+              !args.includes("-w"),
+          ),
+      );
 
       writePrivateConfig(path, configDir, {
         ...config,

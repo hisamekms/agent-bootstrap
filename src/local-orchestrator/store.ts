@@ -9646,11 +9646,13 @@ export class OrchestratorStore {
     );
   }
 
-  static inspectHostCheckJob(filename: string) {
+  static inspectHostCheckJob(
+    filename: string,
+    options?: { readonlySnapshot?: boolean },
+  ) {
     try {
       if (!lstatSync(filename).isFile()) return null;
-      const db = new Database(filename, { readonly: true, strict: true });
-      try {
+      const read = (db: Connection) => {
         if (
           !db
             .query("SELECT 1 FROM sqlite_master WHERE name = 'host_check_runs'")
@@ -9661,6 +9663,14 @@ export class OrchestratorStore {
           .query("SELECT 1 FROM sqlite_master WHERE name = 'check_runs'")
           .get();
         return OrchestratorStore.#readHostCheckJob(db, hasV2);
+      };
+      // Update preflight must also handle an idle WAL checkpoint without
+      // creating sidecars. Ordinary diagnosis still accepts legacy journals.
+      if (options?.readonlySnapshot)
+        return this.#inspectDatabase(filename, read);
+      const db = new Database(filename, { readonly: true, strict: true });
+      try {
+        return read(db);
       } finally {
         db.close();
       }

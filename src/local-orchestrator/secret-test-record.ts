@@ -285,6 +285,21 @@ export function hasConciergeSecretTestPass(
 ): boolean {
   const containment = conciergeContainment(config, variable, conciergeProfile);
   if (!containment) return false;
+  return hasRecordedConciergePass(
+    stateDirectory,
+    variable,
+    version,
+    containment,
+  );
+}
+
+function hasRecordedConciergePass(
+  stateDirectory: string,
+  variable: string,
+  version: string,
+  containment: string,
+  readonly = false,
+) {
   try {
     const read = (fingerprint?: string) =>
       readPrivateConfig(
@@ -293,6 +308,7 @@ export function hasConciergeSecretTestPass(
         "secret-tests",
         conciergeSecretTestNext,
         8192,
+        { cleanupTemporaryFiles: !readonly },
       );
     // Older Concierge records use the same fingerprint in the file body.
     const record = read(containment) ?? read();
@@ -392,12 +408,32 @@ export function hasSecretTestPass(
 ): boolean {
   try {
     const fingerprint = containment(baseImage, commitMessageRequired, research);
+    return hasRecordedWorkerPass(
+      stateDirectory,
+      variable,
+      version,
+      fingerprint,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasRecordedWorkerPass(
+  stateDirectory: string,
+  variable: string,
+  version: string,
+  fingerprint: string,
+  readonly = false,
+) {
+  try {
     const result = readPrivateConfig(
       recordPath(stateDirectory, variable, version, fingerprint),
       stateDirectory,
       "secret-tests",
       next,
       512,
+      { cleanupTemporaryFiles: !readonly },
     );
     return Boolean(
       result &&
@@ -415,6 +451,39 @@ export function hasSecretTestPass(
   } catch {
     return false;
   }
+}
+
+/** Read an existing pass for a fingerprint inspected by the candidate.
+ * This is display evidence only. The launcher computes its own fingerprints.
+ */
+export function hasRecordedSecretTestFact(
+  stateDirectory: string,
+  fact: Pick<SecretTestFact, "variable" | "version" | "actor">,
+) {
+  const [version, fingerprint, extra] = fact.version.split(":");
+  if (
+    !version ||
+    !/^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/.test(version) ||
+    !fingerprint ||
+    !/^[a-f0-9]{64}$/.test(fingerprint) ||
+    extra !== undefined
+  )
+    return false;
+  return fact.actor === "Concierge"
+    ? hasRecordedConciergePass(
+        stateDirectory,
+        fact.variable,
+        version,
+        fingerprint,
+        true,
+      )
+    : hasRecordedWorkerPass(
+        stateDirectory,
+        fact.variable,
+        version,
+        fingerprint,
+        true,
+      );
 }
 
 export function recordSecretTestPass(

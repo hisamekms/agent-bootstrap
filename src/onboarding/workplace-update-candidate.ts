@@ -11,12 +11,15 @@ import { resolveTarget } from "../local-orchestrator/target.ts";
 import { parseWorkplaceArgs } from "../local-orchestrator/workplace.ts";
 import { loadWorkplaceAssets } from "../operator-ui/assets.ts";
 import { profileCatalog } from "../profile-lock.ts";
-import { Volume } from "../volumes/volume.ts";
-import { doctor, msb, readLock, type Host } from "./prerequisites.ts";
+import { doctor, readLock, type Host } from "./prerequisites.ts";
 
 export { systemHost } from "./prerequisites.ts";
 export { runSecretTest } from "../local-orchestrator/secret-test.ts";
 export { VmJobBusyError } from "../local-orchestrator/vm-job.ts";
+export {
+  secretTestFailure,
+  secretTestOutput,
+} from "./secret-test-diagnostics.ts";
 
 export const workplaceSchemaVersions = {
   state: orchestratorSchemaVersion,
@@ -28,6 +31,7 @@ export async function inspectWorkplaceCandidate(
   host: Host,
   args: readonly string[],
   artifacts: boolean,
+  startup = { doctor, loadWorkplaceAssets },
 ) {
   const flags = parseWorkplaceArgs(args);
   const target = await resolveTarget(flags.target, root, host.env, {
@@ -56,13 +60,13 @@ export async function inspectWorkplaceCandidate(
     effective.config.profileResources,
   );
   const checks = artifacts
-    ? await doctor(root, host, flags.target, true, flags.claudeAuth, {
+    ? await startup.doctor(root, host, flags.target, true, flags.claudeAuth, {
         workplaceUpdate: true,
       })
     : undefined;
   if (checks?.first) return { failure: checks.first.id } as const;
   if (artifacts) {
-    if (flags.devBridge) await loadWorkplaceAssets();
+    if (flags.devBridge) await startup.loadWorkplaceAssets();
     const audit = new SqliteAudit(join(target.directory, "audit.sqlite"), {
       readonly: true,
     });
@@ -81,32 +85,11 @@ export async function inspectWorkplaceCandidate(
     directory: target.directory,
     configuration,
     home,
-    volumes: effective.config.volumes ?? {},
+    facts,
     required: [
       ...new Set(
         facts.filter(({ passed }) => !passed).map(({ variable }) => variable),
       ),
     ],
   } as const;
-}
-
-export async function verifyStoppedWorkplace(
-  host: Host,
-  home: string,
-  volumes: NonNullable<ReturnType<typeof loadConfig>["config"]["volumes"]>,
-) {
-  const inventory = await msb(host, home, ["ls", "--format", "json"], 5000);
-  if (inventory.code !== 0)
-    throw new Error("workplace-vm-inventory-unavailable");
-  const rows: unknown = JSON.parse(inventory.stdout);
-  if (!Array.isArray(rows))
-    throw new Error("workplace-vm-inventory-unavailable");
-  if (rows.length) throw new Error("workplace-vms-remain");
-  for (const volume of Object.values(volumes)) {
-    const status = new Volume(volume, userStateDirectory(host.env)).status({
-      readonly: true,
-    });
-    if (status.active || status.mounted || status.quarantine || status.stale)
-      throw new Error("workplace-volume-leases-remain");
-  }
 }

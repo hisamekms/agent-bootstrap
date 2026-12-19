@@ -8,8 +8,9 @@ import {
   closeSync,
   fsyncSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 interface Database {
   query<T>(sql: string): {
@@ -20,8 +21,14 @@ interface Database {
   exec(sql: string): void;
   close(): void;
 }
-const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
-  Database: new (path: string, options: { readonly: boolean }) => Database;
+const { Database, constants: sqlite } = createRequire(import.meta.url)(
+  "bun:sqlite",
+) as {
+  Database: new (
+    path: string,
+    options: { readonly: boolean } | number,
+  ) => Database;
+  constants: { SQLITE_OPEN_READONLY: number; SQLITE_OPEN_URI: number };
 };
 import {
   readPrivateConfig,
@@ -117,10 +124,26 @@ function readDatabase<T>(file: string, read: (db: Database) => T) {
     !info.isFile() ||
     info.nlink !== 1 ||
     info.uid !== process.getuid?.() ||
-    info.mode & 0o077
+    info.mode & 0o022
   )
     throw new Error("workplace-database-unsafe");
-  const db = new Database(file, { readonly: true });
+  const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+  if (wal && !wal.isFile()) throw new Error("workplace-database-unsafe");
+  const checkpoint =
+    ["state.db", "audit.sqlite"].includes(basename(file)) &&
+    (!wal || wal.size === 0);
+  if (
+    wal &&
+    wal.size > 0 &&
+    !lstatSync(`${file}-shm`, { throwIfNoEntry: false })?.isFile()
+  )
+    throw new Error("workplace-database-state-unavailable");
+  const db = checkpoint
+    ? new Database(
+        `${pathToFileURL(file)}?immutable=1`,
+        sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI,
+      )
+    : new Database(file, { readonly: true });
   try {
     return read(db);
   } finally {
@@ -137,7 +160,8 @@ export function backupWorkplaceDatabases(
   writePrivateConfig(join(directory, "versions.json"), state, operation, true);
   for (const { file, name } of databases) {
     const output = join(directory, name);
-    readDatabase(file, (db) => {
+    const projectDatabase = name === "state.db" || name === "audit.sqlite";
+    const saved = readDatabase(file, (db) => {
       // VACUUM INTO includes committed WAL data. SQLite creates the file
       // inside the private operation directory.
       if (lstatSync(output, { throwIfNoEntry: false }))
@@ -147,8 +171,7 @@ export function backupWorkplaceDatabases(
       try {
         fchmodSync(fd, 0o600);
         if (
-          name === "audit.sqlite" ||
-          name === "state.db" ||
+          projectDatabase ||
           db.query<{ journal_mode: string }>("PRAGMA journal_mode").get()
             ?.journal_mode === "wal"
         ) {
@@ -163,7 +186,10 @@ export function backupWorkplaceDatabases(
       } finally {
         closeSync(fd);
       }
+      return true;
     });
+    if (projectDatabase && !saved)
+      throw new Error("workplace-backup-source-missing");
   }
   syncDirectory(directory);
   return directory;

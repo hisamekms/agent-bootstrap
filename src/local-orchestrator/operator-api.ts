@@ -1078,6 +1078,37 @@ export function goalAutoMergeAction(
   }
 }
 
+export async function workplaceUpdateAction(
+  update: OperatorApiOptions["workplaceUpdate"],
+  method: "workplace.updateStatus" | "workplace.updateStop",
+  params: unknown,
+  pendingWrites: boolean,
+): Promise<Reply> {
+  if (method === "workplace.updateStatus") {
+    fields(params, []);
+    return update
+      ? { result: await update.status() }
+      : failure("workplace-unavailable");
+  }
+  const { confirm, revision, instance, operation } = fields(params, [
+    "confirm",
+    "revision",
+    "instance",
+    "operation",
+  ]);
+  if (confirm !== "Workplace を終える") return failure("confirmation-mismatch");
+  if (
+    typeof revision !== "string" ||
+    !/^[a-f0-9]{64}$/.test(revision) ||
+    typeof instance !== "string"
+  )
+    throw new ContractError();
+  if (!update) return failure("workplace-unavailable");
+  if (pendingWrites) return failure("workplace-busy");
+  const blocked = update.stop(revision, instance, operation);
+  return blocked ? failure(blocked) : { result: { stopping: true } };
+}
+
 export function workplaceStopAction(
   store: OrchestratorStore,
   workplace: OperatorApiOptions["workplace"],
@@ -1933,34 +1964,13 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         // These two methods are only on the local socket. The bridge
         // allowlist does not expose launcher arguments or this stop request.
         case "workplace.updateStatus":
-          fields(params, []);
-          return options.workplaceUpdate
-            ? { result: options.workplaceUpdate.status() }
-            : failure("workplace-unavailable");
-        case "workplace.updateStop": {
-          const { confirm, revision, instance, operation } = fields(params, [
-            "confirm",
-            "revision",
-            "instance",
-            "operation",
-          ]);
-          if (confirm !== "Workplace を終える")
-            return failure("confirmation-mismatch");
-          if (
-            typeof revision !== "string" ||
-            !/^[a-f0-9]{64}$/.test(revision) ||
-            typeof instance !== "string"
-          )
-            throw new ContractError();
-          if (!options.workplaceUpdate) return failure("workplace-unavailable");
-          if (pendingWrites.size) return failure("workplace-busy");
-          const blocked = options.workplaceUpdate.stop(
-            revision,
-            instance,
-            operation,
+        case "workplace.updateStop":
+          return await workplaceUpdateAction(
+            options.workplaceUpdate,
+            method,
+            params,
+            pendingWrites.size > 0,
           );
-          return blocked ? failure(blocked) : { result: { stopping: true } };
-        }
         case "workplace.stopPreview":
         case "workplace.stop":
           return workplaceStopAction(store, options.workplace, method, params);

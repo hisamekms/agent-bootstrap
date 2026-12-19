@@ -164,6 +164,9 @@ export function watchWorkplaceUpdate(
   prerequisites: (
     candidate: string,
   ) => Promise<"test-required" | "ready" | undefined>,
+  reviewed?: (
+    commit: string,
+  ) => { checkout: string; state: "test-required" | "ready" } | undefined,
 ) {
   let nextRead = -Infinity;
   let pending = false;
@@ -176,6 +179,20 @@ export function watchWorkplaceUpdate(
         if (!from) throw new Error("workplace-version-unknown");
         const update = await localWorkplaceUpdate(root, from);
         if (!update) return [];
+        const evidence = reviewed?.(update.to);
+        if (evidence) {
+          const checkout = await candidateRelease(
+            evidence.checkout,
+            root,
+          ).catch(() => undefined);
+          if (checkout?.commit === update.to)
+            return [
+              workplaceUpdateNotice(target, evidence.state, {
+                to: update.to,
+                candidate: checkout.root,
+              }),
+            ];
+        }
         // The daemon never runs candidate code. Use the running version's
         // facts only when executable files and their locked inputs match.
         const equivalent =

@@ -81,8 +81,14 @@ import {
   runningRelease,
   watchWorkplaceUpdate,
 } from "../../src/local-orchestrator/workplace-release.ts";
-import { createWorkplaceUpdateControl } from "../../src/local-orchestrator/workplace-update-control.ts";
-import { verifyStoppedWorkplace } from "../../src/onboarding/workplace-update-candidate.ts";
+import {
+  createWorkplaceUpdateControl,
+  workplaceOwnershipProbe,
+} from "../../src/local-orchestrator/workplace-update-control.ts";
+import {
+  readWorkplacePreflight,
+  workplacePreflightBinding,
+} from "../../src/local-orchestrator/workplace-update-evidence.ts";
 import { loadWorkplaceAssets } from "../../src/operator-ui/assets.ts";
 import {
   loadClaudeConfig,
@@ -129,7 +135,7 @@ import {
   PROFILE_LOCK_PATH,
 } from "../../src/profile-lock.ts";
 import { createTelemetry } from "../../src/telemetry.ts";
-import { VolumeError } from "../../src/volumes/volume.ts";
+import { Volume, VolumeError } from "../../src/volumes/volume.ts";
 import { unsafeInputSymlinkNext } from "../../src/workspace-tree.ts";
 import {
   ConciergeSecretTestUnavailable,
@@ -1136,26 +1142,25 @@ async function launchConcierge(
       });
       let schedulerReady = false;
       let interactiveBusy = false;
+      const launchArgs = [
+        "--target",
+        repoRoot,
+        ...(flags.continue ? ["--continue"] : []),
+        ...(flags.mode ? ["--mode", flags.mode] : []),
+        ...(flags.claudeAuth ? ["--claude-auth", flags.claudeAuth] : []),
+        ...(workplace.devBridge ? ["--dev-bridge"] : []),
+        ...(workplace.devBridgeHostChecks ? ["--dev-bridge-host-checks"] : []),
+        ...(workplace.devBridgePort === undefined
+          ? []
+          : ["--dev-bridge-port", String(workplace.devBridgePort)]),
+        ...(workplace.devBridgeAllowOrigin === undefined
+          ? []
+          : ["--dev-bridge-allow-origin", workplace.devBridgeAllowOrigin]),
+      ];
       const update = createWorkplaceUpdateControl({
         root: bootstrapRoot,
         commit,
-        args: [
-          "--target",
-          repoRoot,
-          ...(flags.continue ? ["--continue"] : []),
-          ...(flags.mode ? ["--mode", flags.mode] : []),
-          ...(flags.claudeAuth ? ["--claude-auth", flags.claudeAuth] : []),
-          ...(workplace.devBridge ? ["--dev-bridge"] : []),
-          ...(workplace.devBridgeHostChecks
-            ? ["--dev-bridge-host-checks"]
-            : []),
-          ...(workplace.devBridgePort === undefined
-            ? []
-            : ["--dev-bridge-port", String(workplace.devBridgePort)]),
-          ...(workplace.devBridgeAllowOrigin === undefined
-            ? []
-            : ["--dev-bridge-allow-origin", workplace.devBridgeAllowOrigin]),
-        ],
+        args: launchArgs,
         env: target.env,
         store,
         directory,
@@ -1167,12 +1172,14 @@ async function launchConcierge(
           ...(taskPublisher?.busy() ? ["公開処理中"] : []),
         ],
         stop: workplace.stop,
-        verifyCleanup: () =>
-          verifyStoppedWorkplace(
-            systemHost,
-            home,
-            effective.config.volumes ?? {},
+        ownership: workplaceOwnershipProbe(
+          home,
+          Object.values(effective.config.volumes ?? {}).map(
+            (definition) =>
+              new Volume(definition, userStateDirectory(target.env)),
           ),
+          process.pid,
+        ),
       });
       workplace.registerUpdate(update);
       taskPublisher.start(workplace.signal);
@@ -1210,6 +1217,22 @@ async function launchConcierge(
                 },
               );
               if (!first) return "ready";
+            },
+            (release) => {
+              try {
+                return readWorkplacePreflight(
+                  directory,
+                  release,
+                  workplacePreflightBinding(
+                    target.env,
+                    configDirectory,
+                    launchArgs,
+                  ),
+                  target.env,
+                );
+              } catch {
+                // The next operator preflight can replace unavailable evidence.
+              }
             },
           ),
           authNotices: watchAuthRenewalNotices(

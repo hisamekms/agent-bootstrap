@@ -17,9 +17,13 @@ import { resolveTarget } from "../local-orchestrator/target.ts";
 import { tryIdleVmJobs, vmJobHeld } from "../local-orchestrator/vm-job.ts";
 import { parseWorkplaceArgs } from "../local-orchestrator/workplace.ts";
 import {
-  workplaceLaunchEnvironment,
+  workplaceEnvironmentDifferences,
   type WorkplaceUpdateStatus,
 } from "../local-orchestrator/workplace-update-control.ts";
+import {
+  saveWorkplacePreflight,
+  workplacePreflightBinding,
+} from "../local-orchestrator/workplace-update-evidence.ts";
 import {
   backupWorkplaceDatabases,
   databaseColumns,
@@ -97,12 +101,13 @@ export async function workplaceUpdateFlow<
     launch(plan: Plan): Promise<{ exited: Promise<number> }>;
     report(
       code: string,
-      state: "running" | "unknown" | "stopped" | "starting",
+      state: "running" | "unknown" | "stopped" | "starting" | "ready",
     ): void;
   },
 ) {
   let operation: UpdateOperation | undefined;
-  let state: "running" | "unknown" | "stopped" | "starting" = "running";
+  let state: "running" | "unknown" | "stopped" | "starting" | "ready" =
+    "running";
   let started = false;
   try {
     const initial = await port.plan();
@@ -137,7 +142,14 @@ export async function workplaceUpdateFlow<
 
     state = "starting";
     const { exited } = await port.launch(plan);
-    port.audit(operation, "result", "ready");
+    state = "ready";
+    try {
+      port.audit(operation, "result", "ready");
+    } catch {
+      port.report("workplace-result-audit-failed", state);
+      // This command still owns the verified launcher's lifeline.
+      return (await exited) || 1;
+    }
     return await exited;
   } catch (error) {
     const code =
@@ -159,11 +171,11 @@ export async function workplaceUpdateFlow<
   }
 }
 
-function updateRequest<T>(
+function updateRequest(
   directory: string,
   method: "workplace.updateStatus" | "workplace.updateStop",
   params: object = {},
-): Promise<{ result: T } | { error: { code: string } }> {
+): Promise<{ result: unknown } | { error: { code: string } }> {
   const path = join(directory, "operator", "api.sock");
   const file = lstatSync(path, { throwIfNoEntry: false });
   if (!file?.isSocket() || file.uid !== process.getuid?.() || file.mode & 0o077)
@@ -203,14 +215,11 @@ function updateRequest<T>(
   });
 }
 
-async function runningStatus(directory: string) {
-  const reply = await updateRequest<WorkplaceUpdateStatus>(
-    directory,
-    "workplace.updateStatus",
-  );
+async function runningStatus(directory: string, request: typeof updateRequest) {
+  const reply = await request(directory, "workplace.updateStatus");
   if ("error" in reply)
     throw new Error("workplace-running-launcher-unsupported");
-  return reply.result;
+  return reply.result as WorkplaceUpdateStatus;
 }
 
 function workplaceMigrations(
@@ -234,18 +243,22 @@ function workplaceMigrations(
   }
   const admission = join(user, "vm-job-admission.sqlite");
   const waiters = databaseColumns(admission, "exclusive_waiters");
-  if (waiters?.length && !waiters.includes("last_poll_ms"))
+  const admissionMigration =
+    !!waiters?.length && !waiters.includes("last_poll_ms");
+  if (admissionMigration)
     migrations.push("vm-job-admission.sqlite（exclusive_waiters の移行）");
   if (changedOwners.length)
     migrations.push(
       ...changedOwners.map((path) => `${path}（起動時の DB 互換性は不明）`),
     );
+  const shared = admissionMigration || changedOwners.length > 0;
   return {
     migrations,
+    shared,
     files: [
       { file: state, name: "state.db" },
       { file: audit, name: "audit.sqlite" },
-      ...sharedWorkplaceDatabases(user, home),
+      ...(shared ? sharedWorkplaceDatabases(user, home) : []),
     ],
   };
 }
@@ -260,6 +273,7 @@ export async function runWorkplaceUpdate(
     args: string[],
     signal: AbortSignal,
   ) => { pid: number | undefined; exited: Promise<number> },
+  request = updateRequest,
 ) {
   const emit = (value: string) =>
     io.stdout.write(
@@ -270,11 +284,11 @@ export async function runWorkplaceUpdate(
   }).catch(() => undefined);
   if (!target) {
     emit(
-      "対象を確認できません。agent-bootstrap project list で登録を確認してください。",
+      "対象を確認できません。起動元と同じ XDG_CONFIG_HOME・XDG_STATE_HOME で、agent-bootstrap project list を確認してください。",
     );
     return 1;
   }
-  const { directory, repoRoot } = target;
+  const { directory, repoRoot, configDirectory } = target;
   const user = userStateDirectory(host.env);
   const currentCommand = `agent-bootstrap doctor --target ${shellWord(repoRoot)}`;
   const retryCommand = workplaceUpdateCommand(repoRoot, options.candidate);
@@ -285,23 +299,49 @@ export async function runWorkplaceUpdate(
   let stopRevision: string;
   let rejectedBy: string[] = [];
   let backup: ReturnType<typeof workplaceMigrations>;
+  let backupComplete = false;
+  let candidateCommand: string;
   let nextCommand = currentCommand;
   let startCommand: string | undefined;
 
   async function plan() {
-    old = await runningStatus(directory);
+    old = await runningStatus(directory, request);
     if (!old.ready || old.stopping || !old.commit)
       throw new Error("workplace-running-version-unknown");
-    if (old.environment !== workplaceLaunchEnvironment(host.env))
+    const environmentDiff = workplaceEnvironmentDifferences(
+      old.environment,
+      host.env,
+    );
+    if (environmentDiff.length) {
+      emit(`起動元と異なる環境変数 ${environmentDiff.join(", ")}`);
       throw new Error("workplace-launch-environment-mismatch");
+    }
     const flags = parseWorkplaceArgs(old.args);
     if (flags.target !== repoRoot) throw new Error("workplace-target-mismatch");
     pinned = await candidateRelease(options.candidate, old.root);
     await assertWorkplaceUpdate(pinned.root, old.commit, pinned.commit);
-    nextCommand = `bun --no-env-file --no-install ${shellWord(join(pinned.root, "bin/agent-bootstrap.ts"))} doctor --target ${shellWord(repoRoot)}${flags.claudeAuth ? ` --claude-auth ${flags.claudeAuth}` : ""}`;
-    startCommand = `bun --no-env-file --no-install ${shellWord(join(pinned.root, "bin/agent-bootstrap.ts"))} workplace ${old.args.map(shellWord).join(" ")}`;
+    candidateCommand = `bun --no-env-file --no-install ${shellWord(join(pinned.root, "bin/agent-bootstrap.ts"))}`;
+    nextCommand = `${candidateCommand} doctor --target ${shellWord(repoRoot)}${flags.claudeAuth ? ` --claude-auth ${flags.claudeAuth}` : ""}`;
+    startCommand = `${candidateCommand} workplace ${old.args.map(shellWord).join(" ")}`;
     const operation = newUpdate(old.commit, pinned.commit);
     return { operation, inspect: () => inspect(operation) };
+  }
+
+  function savePreflight(
+    binding: string,
+    facts: Awaited<ReturnType<typeof inspect>>["facts"],
+  ) {
+    try {
+      saveWorkplacePreflight(
+        directory,
+        pinned.commit,
+        pinned.root,
+        binding,
+        facts,
+      );
+    } catch {
+      emit("通知用の事前確認結果を保存できませんでした。");
+    }
   }
 
   async function inspect(operation: UpdateOperation) {
@@ -318,6 +358,11 @@ export async function runWorkplaceUpdate(
       throw new Error("workplace-candidate-protocol-unavailable");
     })) as typeof CandidateModule;
     candidateHost = host === systemHost ? candidate.systemHost : host;
+    const binding = workplacePreflightBinding(
+      host.env,
+      configDirectory,
+      old.args,
+    );
     const checked = await candidate.inspectWorkplaceCandidate(
       pinned.root,
       candidateHost,
@@ -345,11 +390,17 @@ export async function runWorkplaceUpdate(
       candidate.workplaceSchemaVersions,
       changed,
     );
+    if (
+      binding !== workplacePreflightBinding(host.env, configDirectory, old.args)
+    )
+      throw new Error("workplace-config-changed");
+    await assertPinned();
+    savePreflight(binding, checked.facts);
     return { ...checked, migrations: backup.migrations, changed };
   }
 
   async function assertIdle() {
-    const status = await runningStatus(directory);
+    const status = await runningStatus(directory, request);
     if (
       status.instance !== old.instance ||
       status.revision !== old.revision ||
@@ -417,20 +468,30 @@ export async function runWorkplaceUpdate(
     async test(variable) {
       await assertPinned();
       emit(`secrets test: ${variable}`);
-      try {
-        const report = await candidate.runSecretTest(
-          pinned.root,
-          candidateHost,
-          variable,
-          repoRoot,
+      const retryTest = () =>
+        emit(
+          `原因を解消した後、候補版で検査を個別に実行できます。\n${candidateCommand} secrets test ${shellWord(variable)} --target ${shellWord(repoRoot)}`,
         );
-        if (report.pass) return;
-      } catch (error) {
-        if (error instanceof candidate.VmJobBusyError) {
-          rejectedBy = [error.message];
-          throw new Error("workplace-vm-jobs-busy");
-        }
-      }
+      const result = await candidate
+        .runSecretTest(pinned.root, candidateHost, variable, repoRoot)
+        .catch((error: unknown) => {
+          const failure = candidate.secretTestFailure(error, {
+            doctorCommand: nextCommand,
+          });
+          emit(failure.message);
+          emit(failure.next);
+          retryTest();
+          throw new Error(
+            failure.vmBusy
+              ? "workplace-vm-jobs-busy"
+              : "workplace-secret-test-failed",
+          );
+        });
+      if (result.pass) return;
+      const { report, notes } = candidate.secretTestOutput(result);
+      emit(report);
+      for (const line of notes) emit(line);
+      retryTest();
       throw new Error("workplace-secret-test-failed");
     },
     async recheck(initial) {
@@ -464,7 +525,7 @@ export async function runWorkplaceUpdate(
       await assertPinned();
     },
     async stop(operation) {
-      const reply = await updateRequest(directory, "workplace.updateStop", {
+      const reply = await request(directory, "workplace.updateStop", {
         confirm: "Workplace を終える",
         instance: old.instance,
         revision: stopRevision,
@@ -497,21 +558,35 @@ export async function runWorkplaceUpdate(
     async cleanup(operation, plan) {
       if (!updateRecorded(directory, operation, "stopped"))
         throw new Error("workplace-cleanup-unconfirmed");
-      const unlock = tryIdleVmJobs(host.env);
-      if (!unlock) throw new Error("workplace-vm-jobs-busy");
-      try {
-        await candidate.verifyStoppedWorkplace(
-          candidateHost,
-          plan.home,
-          plan.volumes,
-        );
-        if (plan.migrations.length)
+      if (!plan.migrations.length) return;
+
+      // Only a migration of shared stores needs to exclude other VM jobs
+      // while taking the backup. Another target may have started meanwhile.
+      let unlock: (() => void) | undefined;
+      if (backup.shared) {
+        const deadline = Date.now() + 5000;
+        unlock = tryIdleVmJobs(host.env);
+        while (!unlock && Date.now() < deadline) {
+          await delay(100);
+          unlock = tryIdleVmJobs(host.env);
+        }
+        if (!unlock) {
           emit(
-            `切替前の DB バックアップ ${shellWord(backupWorkplaceDatabases(directory, operation, backup.files))}`,
+            "共有 DB を保存するには、VM 枠を使用中の仕事が終わる必要があります。",
           );
-      } finally {
-        unlock();
+          throw new Error("workplace-shared-backup-vm-jobs-busy");
+        }
       }
+      let saved: string;
+      try {
+        saved = backupWorkplaceDatabases(directory, operation, backup.files);
+      } catch {
+        throw new Error("workplace-backup-failed");
+      } finally {
+        unlock?.();
+      }
+      backupComplete = true;
+      emit(`切替前の DB バックアップ ${shellWord(saved)}`);
     },
     async launch(initial) {
       await assertPinned();
@@ -541,7 +616,9 @@ export async function runWorkplaceUpdate(
             ])
           )
             throw new Error("workplace-candidate-exited");
-          const running = await runningStatus(directory).catch(() => undefined);
+          const running = await runningStatus(directory, request).catch(
+            () => undefined,
+          );
           if (!running?.ready || running.stopping) continue;
           if (
             running.pid !== pid ||
@@ -553,7 +630,7 @@ export async function runWorkplaceUpdate(
           emit(`Workplace を起動しました（${pinned.commit}）。`);
           for (const ref of running.resume)
             emit(
-              `再開できる Task ${ref}  agent-bootstrap --target ${shellWord(repoRoot)} task-resume ${shellWord(ref)}`,
+              `再開できる Task ${ref}  ${candidateCommand} --target ${shellWord(repoRoot)} task-resume ${shellWord(ref)}`,
             );
           return { exited };
         }
@@ -564,6 +641,12 @@ export async function runWorkplaceUpdate(
       }
     },
     report(code, state) {
+      if (state === "ready") {
+        emit(
+          `${code}  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。`,
+        );
+        return;
+      }
       const message =
         state === "running"
           ? "入れ替えによる停止は行っていません。"
@@ -590,8 +673,28 @@ export async function runWorkplaceUpdate(
         else
           emit(code === "workplace-doctor-failed" ? nextCommand : retryCommand);
       } else {
+        if (backup?.migrations.length && !backupComplete) {
+          emit(
+            "切替前の DB バックアップは完了していません。保存が済むまで候補版を起動しないでください。",
+          );
+          emit(
+            "旧ランチャーの停止、VM とリースの解放、ほかの DB 書き込み元の終了を確認してください。",
+          );
+          emit(
+            "以下の既存 DB を、新しい非公開ディレクトリに SQLite の .backup で個別に保存すると、WAL の確定済み変更も含まれます。",
+          );
+          for (const { file } of backup.files) emit(`  ${shellWord(file)}`);
+          emit(
+            "例  sqlite3 -readonly /path/to/state.db \".backup '/path/to/private-backup/state.db'\"",
+          );
+          emit(
+            "state.db と audit.sqlite の保存先は PRAGMA journal_mode=WAL で WAL モードにしてください。",
+          );
+          return;
+        }
+        emit(state === "starting" ? nextCommand : currentCommand);
         emit(
-          `${currentCommand}\nVM とリースの解放を確認してから、候補版を手動で起動してください。`,
+          "VM とリースの解放を確認してから、候補版を手動で起動してください。",
         );
         if (startCommand) emit(startCommand);
       }

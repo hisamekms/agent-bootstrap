@@ -42,15 +42,12 @@ import {
 import { runCli, type CliIo } from "../local-orchestrator/cli.ts";
 import { checkWorkplaceText } from "../local-orchestrator/credential-scan.ts";
 import { OrchestratorStore } from "../local-orchestrator/store.ts";
-import { secretTestNotes } from "../local-orchestrator/concierge-secret-test.ts";
-import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
+import { runSecretTest } from "../local-orchestrator/secret-test.ts";
 import {
-  PinnedMicrosandboxUnavailableError,
-  runSecretTest,
-} from "../local-orchestrator/secret-test.ts";
-import { VmJobBusyError } from "../local-orchestrator/vm-job.ts";
+  secretTestFailure,
+  secretTestOutput,
+} from "./secret-test-diagnostics.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
-import { KeychainReadError } from "../secret-file.ts";
 import { SiwcError, siwcProvider } from "../siwc.ts";
 import {
   ClaudeConfigError,
@@ -424,9 +421,9 @@ ${workplaceUpdateHelp.json}
         return usage();
       try {
         const report = await runSecretTest(root, host, variable, target);
-        print(report);
-        for (const line of secretTestNotes(report))
-          io.stderr.write(`${escapeTerminalControls(line)}\n`);
+        const output = secretTestOutput(report);
+        io.stdout.write(`${output.report}\n`);
+        for (const line of output.notes) io.stderr.write(`${line}\n`);
         if (!report.pass)
           hint(
             "Review the failed checks and run agent-bootstrap help secrets.",
@@ -439,31 +436,10 @@ ${workplaceUpdateHelp.json}
           error instanceof MsbHomeError
         )
           throw error;
-        if (error instanceof VmJobBusyError)
-          return fail(
-            1,
-            escapeTerminalControls(error.message),
-            error.needsHostCheckClear
-              ? "Clear the host check in Workplace, then retry."
-              : "Wait for the other VM job to finish, then retry.",
-          );
-        if (error instanceof PinnedMicrosandboxUnavailableError)
-          return fail(
-            1,
-            "Pinned Microsandbox is unavailable.",
-            "Run agent-bootstrap doctor to check the pinned VM prerequisites.",
-          );
-        if (error instanceof KeychainReadError)
-          return fail(
-            1,
-            "The secret could not be read from Keychain.",
-            "Check the configured Keychain item, then retry.",
-          );
-        return fail(
-          1,
-          "The secret self-test stopped before a complete report was available.",
-          "Check the pinned VM prerequisites and the configured Keychain item, then retry.",
-        );
+        const { message, next } = secretTestFailure(error, {
+          showWaitReason: true,
+        });
+        return fail(1, message, next);
       }
     }
 

@@ -1302,18 +1302,21 @@ export function operatorActivityRevision(
 ) {
   const checks = source.secretTests?.() ?? [];
   const pendingChecks = checks.filter(({ passed }) => !passed).length;
+  const authNotices = source.authNotices?.(now) ?? [];
+  // IDs track the stage and expiry; the title also changes within a stage.
+  const authRevision = createHash("sha256")
+    .update(JSON.stringify(authNotices))
+    .digest("hex");
   // The rolling inbox cutoff can expire visible history without a journal write.
   const visibleHistory = projectInbox(
-    { ...source, secretTests: () => checks },
+    { ...source, secretTests: () => checks, authNotices: () => authNotices },
     { now },
   ).filter(({ weight }) => weight === "info").length;
-  const authNotices = source.authNotices?.(now).length ?? 0;
-  const updates =
-    source
-      .workplaceUpdates?.(now)
-      .map(({ id }) => id)
-      .join(",") ?? "";
-  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authNotices}:${updates}`;
+  const updates = source.workplaceUpdates?.(now) ?? [];
+  const updateRevision = createHash("sha256")
+    .update(JSON.stringify(updates))
+    .digest("hex");
+  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authRevision}:${updateRevision}`;
 }
 
 export const goalStatuses = [
