@@ -21,6 +21,7 @@ execution, review, integration, and branch export.
 ## Workflow v2 Task pull requests
 
 - [ADR 0007: 保留を人の手前で引き取る当番を置く（draft）](adr-0007-on-call-tier.md)
+- [ADR 0008: 修正を Workplace に早く入れる（draft）](adr-0008-faster-workplace-deploy.md)
 
 Enable v2 in the target's private `local.json` with `"workflow": "v2"`
 and `"publish": { "enabled": true }`. Configure a verification suite before

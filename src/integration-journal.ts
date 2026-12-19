@@ -181,7 +181,9 @@ type EventDetails = {
   };
   "environment.updated": EnvironmentPaths;
   "environment.executor-base": EnvironmentPaths;
-  "environment.resolve-authorized": EnvironmentPaths;
+  "environment.resolve-authorized": EnvironmentPaths & {
+    readonly separateVmJob?: true;
+  };
   "verification.finished": {
     readonly failure?:
       | "env-lock-mismatch"
@@ -587,6 +589,11 @@ function decode(value: unknown): IntegrationEvent {
     kind === "candidate.created" && Object.hasOwn(data, "resolved");
   if (hasResolved && data.resolved !== true)
     throw new Error("Invalid integration event fields");
+  const hasSeparateVmJob =
+    kind === "environment.resolve-authorized" &&
+    Object.hasOwn(data, "separateVmJob");
+  if (hasSeparateVmJob && data.separateVmJob !== true)
+    throw new Error("Invalid integration event fields");
   const hasMessageTruncated =
     kind === "candidate.created" && Object.hasOwn(data, "messageTruncated");
   const hasProtectedDigest =
@@ -665,6 +672,7 @@ function decode(value: unknown): IntegrationEvent {
     hasInstructionLayers,
     hasOperatorInstructionDigest,
     hasChangedPaths,
+    hasSeparateVmJob,
     hasImplicitPaths,
     hasFailure,
     hasSandboxOutcome,

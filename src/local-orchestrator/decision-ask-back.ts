@@ -229,7 +229,7 @@ function nextRequest(db: Connection, now: string): Request | undefined {
 export async function tickDecisionAskBack(
   store: OrchestratorStore,
   run: RunDecisionAskBack,
-  trySlot: () => (() => void) | undefined,
+  trySlot: (target: DecisionAskBackTarget) => (() => void) | undefined,
   canContinue: () => boolean,
   scan?: CredentialScanner,
 ) {
@@ -266,7 +266,7 @@ export async function tickDecisionAskBack(
   const current = target();
   if (!current) return finish({ failure: "failed" });
   if (!canContinue() || store.hostCheckJob()) return false;
-  const release = trySlot();
+  const release = trySlot(current);
   if (!release) return false;
   try {
     const claimed = store.workflowWrite((db, audit) => {

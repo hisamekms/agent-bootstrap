@@ -476,7 +476,7 @@ type Plan = {
     pin: PinnedCandidate,
     executorBase: string,
     id: string,
-    authorize: (paths: readonly string[]) => Promise<void>,
+    authorize: (paths?: readonly string[]) => Promise<void>,
   ) => Promise<{
     candidate: string;
     held?: Awaited<ReturnType<EnsureTaskEnvironment>>;
@@ -2675,6 +2675,7 @@ export class ReviewedIntegration {
     append: (event: Event) => Promise<void>,
     id: string,
     recordCompletion?: true,
+    admitBuildsSeparately?: true,
   ) {
     const resolved = await this.#plan.resolveCandidate!(
       pin,
@@ -2685,7 +2686,8 @@ export class ReviewedIntegration {
           kind: "environment.resolve-authorized",
           run: id,
           digest: pin.digest,
-          changedPaths,
+          ...(changedPaths && { changedPaths }),
+          ...(admitBuildsSeparately && { separateVmJob: true }),
         }),
     );
     try {
@@ -2707,7 +2709,11 @@ export class ReviewedIntegration {
     }
   }
 
-  async resolveCandidate(id: string, recordCompletion?: true): Promise<void> {
+  async resolveCandidate(
+    id: string,
+    recordCompletion?: true,
+    admitBuildsSeparately?: true,
+  ): Promise<void> {
     const events = await this.#journal.read();
     const pin = candidatePin(events, await this.#target());
     if (
@@ -2718,7 +2724,7 @@ export class ReviewedIntegration {
       throw new Error("Candidate cannot be resolved");
     await this.#checkedDiff(pin);
     const append = this.#writer(events.length);
-    if (recordCompletion)
+    if (recordCompletion && !admitBuildsSeparately)
       await append({
         kind: "environment.resolve-authorized",
         run: id,
@@ -2730,6 +2736,7 @@ export class ReviewedIntegration {
       append,
       id,
       recordCompletion,
+      admitBuildsSeparately,
     );
     resolved.held?.release();
   }

@@ -606,120 +606,123 @@ test("discovers registered targets after a worktree disappears", async () => {
   }
 });
 
-test("the non-interactive analyzer joins target-local audit and telemetry in DuckDB", async (t) => {
-  if (runDuckDb(["-version"]).status !== 0) {
-    t.skip("Pinned DuckDB 1.5.6 unavailable in the local mise cache");
-    return;
-  }
-  const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
-  try {
-    const env = configEnv(root);
-    const checkout = initConfigRepo(join(root, "bootstrap"));
-    const other = "dagq-lite";
-    const otherRepo = initConfigRepo(join(root, other));
-    addProject(checkout, undefined, env);
-    addProject(otherRepo, undefined, env);
-    const target = await resolveTarget(undefined, checkout, env);
-    const { directory: otherDirectory } = await resolveTarget(
-      otherRepo,
-      checkout,
-      env,
-    );
-    await prepareTargetDirectory(checkout, target.directory, env);
-    await prepareTargetDirectory(checkout, otherDirectory, env);
-    const state = join(target.directory, "state.db");
-    const store = OrchestratorStore.open(state, null);
-    const { planner, worker, goalId, taskId } = fixture(store);
-    store.close();
-    // Duplicate IDs make an accidentally target-blind join visible.
-    copyFileSync(state, join(otherDirectory, "state.db"));
-    const otherStore = OrchestratorStore.open(
-      join(otherDirectory, "state.db"),
-      null,
-    );
-    otherStore.setProjectDefaults({ integration: "human" }, operator);
-    otherStore.close();
-    const audit = new SqliteAudit(join(target.directory, "audit.sqlite"));
-    const plannerRetry = randomUUID();
-    audit.appendExecutionContext({
-      executionId: plannerRetry,
-      retryOfExecutionId: planner,
-    });
-    audit.append({
-      invocationId: worker,
-      kind: "invocation.started",
-      role: "Worker",
-    });
-    for (const kind of [
-      "operation.requested",
-      "operation.allowed",
-      "operation.finished",
-    ] as const)
+test(
+  "the non-interactive analyzer joins target-local audit and telemetry in DuckDB",
+  { timeout: 30_000 },
+  async (t) => {
+    if (runDuckDb(["-version"]).status !== 0) {
+      t.skip("Pinned DuckDB 1.5.6 unavailable in the local mise cache");
+      return;
+    }
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
+    try {
+      const env = configEnv(root);
+      const checkout = initConfigRepo(join(root, "bootstrap"));
+      const other = "dagq-lite";
+      const otherRepo = initConfigRepo(join(root, other));
+      addProject(checkout, undefined, env);
+      addProject(otherRepo, undefined, env);
+      const target = await resolveTarget(undefined, checkout, env);
+      const { directory: otherDirectory } = await resolveTarget(
+        otherRepo,
+        checkout,
+        env,
+      );
+      await prepareTargetDirectory(checkout, target.directory, env);
+      await prepareTargetDirectory(checkout, otherDirectory, env);
+      const state = join(target.directory, "state.db");
+      const store = OrchestratorStore.open(state, null);
+      const { planner, worker, goalId, taskId } = fixture(store);
+      store.close();
+      // Duplicate IDs make an accidentally target-blind join visible.
+      copyFileSync(state, join(otherDirectory, "state.db"));
+      const otherStore = OrchestratorStore.open(
+        join(otherDirectory, "state.db"),
+        null,
+      );
+      otherStore.setProjectDefaults({ integration: "human" }, operator);
+      otherStore.close();
+      const audit = new SqliteAudit(join(target.directory, "audit.sqlite"));
+      const plannerRetry = randomUUID();
+      audit.appendExecutionContext({
+        executionId: plannerRetry,
+        retryOfExecutionId: planner,
+      });
       audit.append({
         invocationId: worker,
-        kind,
-        operation: "sandbox.create",
-        ...(kind === "operation.finished" ? { outcome: "ok" } : {}),
+        kind: "invocation.started",
+        role: "Worker",
       });
-    const network = {
-      invocationId: worker,
-      sandboxId: `bootstrap-${randomUUID()}`,
-      decision: "deny",
-      policyId: "a".repeat(64),
-    } as const;
-    audit.appendNetwork({
-      ...network,
-      connectionId: randomUUID(),
-      destinationIp: "192.0.2.1",
-      destinationPort: 443,
-      channel: "egress",
-      hostname: "blocked.example",
-      reasonCode: "not-allowlisted",
-    });
-    for (const invocationId of [worker, plannerRetry])
-      audit.appendDnsQuery({
+      for (const kind of [
+        "operation.requested",
+        "operation.allowed",
+        "operation.finished",
+      ] as const)
+        audit.append({
+          invocationId: worker,
+          kind,
+          operation: "sandbox.create",
+          ...(kind === "operation.finished" ? { outcome: "ok" } : {}),
+        });
+      const network = {
+        invocationId: worker,
+        sandboxId: `bootstrap-${randomUUID()}`,
+        decision: "deny",
+        policyId: "a".repeat(64),
+      } as const;
+      audit.appendNetwork({
         ...network,
-        invocationId,
-        queryId: randomUUID(),
-        protocol: "udp",
-        qname: "blocked.example",
-        qtype: 1,
-        reasonCode: "dns-not-allowlisted",
-        answerIps: [],
+        connectionId: randomUUID(),
+        destinationIp: "192.0.2.1",
+        destinationPort: 443,
+        channel: "egress",
+        hostname: "blocked.example",
+        reasonCode: "not-allowlisted",
       });
-    const traces = new JsonlWriter(
-      join(target.directory, "observability/telemetry/traces"),
-    );
-    traces.write({
-      resourceSpans: [
-        {
-          scopeSpans: [
-            {
-              spans: [
-                {
-                  traceId: "trace",
-                  spanId: "span",
-                  name: "agent.run",
-                  startTimeUnixNano: "1000000",
-                  endTimeUnixNano: "35000000",
-                  attributes: [
-                    {
-                      key: "agent_bootstrap.execution_id",
-                      value: { stringValue: plannerRetry },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    });
-    traces.close();
-    const extra = join(root, "assert.sql");
-    writeFileSync(
-      extra,
-      `
+      for (const invocationId of [worker, plannerRetry])
+        audit.appendDnsQuery({
+          ...network,
+          invocationId,
+          queryId: randomUUID(),
+          protocol: "udp",
+          qname: "blocked.example",
+          qtype: 1,
+          reasonCode: "dns-not-allowlisted",
+          answerIps: [],
+        });
+      const traces = new JsonlWriter(
+        join(target.directory, "observability/telemetry/traces"),
+      );
+      traces.write({
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId: "trace",
+                    spanId: "span",
+                    name: "agent.run",
+                    startTimeUnixNano: "1000000",
+                    endTimeUnixNano: "35000000",
+                    attributes: [
+                      {
+                        key: "agent_bootstrap.execution_id",
+                        value: { stringValue: plannerRetry },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      traces.close();
+      const extra = join(root, "assert.sql");
+      writeFileSync(
+        extra,
+        `
 SELECT CASE WHEN (SELECT count(*) FROM actor_runs) = 12
  AND (SELECT goal_id FROM actor_runs WHERE target = '${target.slug}' AND execution_id = '${planner}') = '${goalId}'
  AND (SELECT process_exec_ms FROM actor_runs WHERE target = '${target.slug}' AND execution_id = '${planner}') = 34
@@ -754,103 +757,104 @@ SELECT CASE WHEN (SELECT count(*) FROM actor_runs) = 12
  AND (SELECT count(*) = 1 FROM input_issues WHERE stream = 'audit' AND issue = 'missing-stream'
       AND filename LIKE '%/${other}/audit')
  THEN 'fixture-ok' ELSE error('unexpected local orchestrator analysis') END;`,
-    );
-    let stdout = "";
-    let stderr = "";
-    const out = join(root, "analysis with spaces");
-    const io = {
-      stdin: process.stdin,
-      isTTY: false,
-      stdout: { write: (text: string) => (stdout += text) },
-      stderr: { write: (text: string) => (stderr += text) },
-      prompt: () => {
-        throw new Error("unexpected analysis prompt");
-      },
-    };
-    let code: number;
-    try {
-      code = await runCli(
-        ["--all-targets", "analyze", "--out", out, "--sql", extra],
-        io,
-        checkout,
-        env,
       );
-    } finally {
-      audit.close();
-    }
-    assert.equal(code, 0, stderr);
-    assert.match(stdout, /fixture-ok/);
-    assert.match(stdout, /-init \/dev\/null/);
-    assert.ok(
-      stdout.indexOf("missing-stream") < stdout.indexOf("failures_by_code"),
-    );
-    assert.equal(statSync(out).mode & 0o777, 0o700);
-    assert.deepEqual(
-      readdirSync(out).sort(),
-      [target.slug, other, "load.sql"].sort(),
-    );
-    writeFileSync(
-      join(out, other, "audit", "unrecognized.jsonl"),
-      "not JSON\n",
-    );
-    const issues = runDuckDb(
-      ["-bail", "-csv", "-noheader", ":memory:"],
-      readFileSync(join(out, "load.sql"), "utf8") +
-        `SELECT issue FROM input_issues WHERE stream = 'audit' AND filename LIKE '%/${other}/audit%';\n`,
-    );
-    assert.equal(issues.status, 0, issues.stderr);
-    assert.equal(issues.stdout.trim(), "missing-stream");
-    stdout = "";
-    stderr = "";
-    assert.equal(
-      await runCli(
-        ["--all-targets", "denials", "--since", "2000-01-01", "--limit", "1"],
-        io,
-        checkout,
-        env,
-      ),
-      0,
-      stderr,
-    );
-    assert.match(stdout, /dns-not-allowlisted\s+│\s+2\s+│/);
-    assert.equal(
-      stdout.match(new RegExp(`(?:${worker}|${plannerRetry})`, "g"))?.length,
-      1,
-    );
-    stdout = "";
-    assert.equal(
-      await runCli(
-        ["denials", "--since", "2099-01-01T00:00+09:00"],
-        io,
-        checkout,
-        env,
-      ),
-      0,
-      stderr,
-    );
-    assert.doesNotMatch(stdout, /blocked\.example/);
-    const resumed = OrchestratorStore.open(state, null);
-    try {
-      const execution = resumed.createExecution({
-        actor: "Researcher",
-        mode: "research",
-        requestedBy: host,
-      });
-      exportOrchestrator(state, join(out, target.slug));
-      resumed.startExecution(execution.id);
-      resumed.finishExecution(execution.id, "succeeded");
-      exportOrchestrator(state, join(out, target.slug));
-      const updated = runDuckDb(
+      let stdout = "";
+      let stderr = "";
+      const out = join(root, "analysis with spaces");
+      const io = {
+        stdin: process.stdin,
+        isTTY: false,
+        stdout: { write: (text: string) => (stdout += text) },
+        stderr: { write: (text: string) => (stderr += text) },
+        prompt: () => {
+          throw new Error("unexpected analysis prompt");
+        },
+      };
+      let code: number;
+      try {
+        code = await runCli(
+          ["--all-targets", "analyze", "--out", out, "--sql", extra],
+          io,
+          checkout,
+          env,
+        );
+      } finally {
+        audit.close();
+      }
+      assert.equal(code, 0, stderr);
+      assert.match(stdout, /fixture-ok/);
+      assert.match(stdout, /-init \/dev\/null/);
+      assert.ok(
+        stdout.indexOf("missing-stream") < stdout.indexOf("failures_by_code"),
+      );
+      assert.equal(statSync(out).mode & 0o777, 0o700);
+      assert.deepEqual(
+        readdirSync(out).sort(),
+        [target.slug, other, "load.sql"].sort(),
+      );
+      writeFileSync(
+        join(out, other, "audit", "unrecognized.jsonl"),
+        "not JSON\n",
+      );
+      const issues = runDuckDb(
         ["-bail", "-csv", "-noheader", ":memory:"],
         readFileSync(join(out, "load.sql"), "utf8") +
-          "SELECT status FROM actor_runs WHERE actor = 'Researcher';\n",
+          `SELECT issue FROM input_issues WHERE stream = 'audit' AND filename LIKE '%/${other}/audit%';\n`,
       );
-      assert.equal(updated.status, 0, updated.stderr);
-      assert.equal(updated.stdout.trim(), "succeeded");
+      assert.equal(issues.status, 0, issues.stderr);
+      assert.equal(issues.stdout.trim(), "missing-stream");
+      stdout = "";
+      stderr = "";
+      assert.equal(
+        await runCli(
+          ["--all-targets", "denials", "--since", "2000-01-01", "--limit", "1"],
+          io,
+          checkout,
+          env,
+        ),
+        0,
+        stderr,
+      );
+      assert.match(stdout, /dns-not-allowlisted\s+│\s+2\s+│/);
+      assert.equal(
+        stdout.match(new RegExp(`(?:${worker}|${plannerRetry})`, "g"))?.length,
+        1,
+      );
+      stdout = "";
+      assert.equal(
+        await runCli(
+          ["denials", "--since", "2099-01-01T00:00+09:00"],
+          io,
+          checkout,
+          env,
+        ),
+        0,
+        stderr,
+      );
+      assert.doesNotMatch(stdout, /blocked\.example/);
+      const resumed = OrchestratorStore.open(state, null);
+      try {
+        const execution = resumed.createExecution({
+          actor: "Researcher",
+          mode: "research",
+          requestedBy: host,
+        });
+        exportOrchestrator(state, join(out, target.slug));
+        resumed.startExecution(execution.id);
+        resumed.finishExecution(execution.id, "succeeded");
+        exportOrchestrator(state, join(out, target.slug));
+        const updated = runDuckDb(
+          ["-bail", "-csv", "-noheader", ":memory:"],
+          readFileSync(join(out, "load.sql"), "utf8") +
+            "SELECT status FROM actor_runs WHERE actor = 'Researcher';\n",
+        );
+        assert.equal(updated.status, 0, updated.stderr);
+        assert.equal(updated.stdout.trim(), "succeeded");
+      } finally {
+        resumed.close();
+      }
     } finally {
-      resumed.close();
+      rmSync(root, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  },
+);
