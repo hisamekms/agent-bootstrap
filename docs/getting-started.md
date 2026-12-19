@@ -30,8 +30,9 @@ agent-bootstrap setup --allow-network
 
 Review the URLs, SHA-256 pins, and image references before confirming `setup`
 at the terminal prompt. Setup applies the default Concierge and Bun profiles.
-Pass `--profiles` to include db and browser. The browser uses the existing
-Debian snapshot recipe over HTTP with signed, hash-pinned release metadata.
+Pass `--profiles` to include `db`, `browser`, and `bun-glibc`. The `browser`
+and `bun-glibc` builds use a Debian snapshot over HTTP with signed,
+hash-pinned release metadata.
 An explicitly authorized operator agent can use
 `--allow-network --yes`.
 

@@ -30,7 +30,11 @@ import {
 import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
 import { type Check, type Host } from "../src/onboarding/prerequisites.ts";
 import { applySetup, setupPlan } from "../src/onboarding/setup.ts";
-import { ALPINE_3_23 } from "../src/image-recipes.ts";
+import {
+  ALPINE_3_23,
+  DEBIAN_TRIXIE,
+  profileFiles,
+} from "../src/image-recipes.ts";
 import { lockEntry } from "../src/profile-lock.ts";
 import { MISE_MSB } from "../src/mise-tools.ts";
 import {
@@ -53,7 +57,7 @@ import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 const checkout = fileURLToPath(new URL("..", import.meta.url));
 const lockFile = "images/profiles.lock.json";
 const fixtureProfiles = Object.fromEntries(
-  ["base", "bun", "db", "browser", "concierge"].map((name) => [
+  ["base", "bun", "db", "browser", "concierge", "bun-glibc"].map((name) => [
     name,
     lockEntry(name, createHash("sha256").update(name).digest("hex")),
   ]),
@@ -348,7 +352,7 @@ describe("agent-bootstrap", () => {
   test(environmentCliTest, { timeout: 30_000 }, async () => {
     using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-env-"));
     const root = await prepareFixture(temp.path);
-    const { host, calls } = fakeHost(root);
+    const { host, calls, images } = fakeHost(root);
     const target = initConfigRepo(join(root, "target"));
     const project = addProject(target, undefined, host.env);
     using msbHome = mkdtempDisposableSync("/tmp/ab-msb-");
@@ -368,14 +372,14 @@ describe("agent-bootstrap", () => {
       );
     assert.equal(calls.length, 0);
 
-    const check = async () => {
+    const check = async (checkId = "environment") => {
       const result = await invoke(
         ["doctor", "--target", target, "--json"],
         root,
         host,
       );
       return (JSON.parse(result.stdout) as Check[]).find(
-        ({ id }) => id === "environment",
+        ({ id }) => id === checkId,
       )!;
     };
     const manifestPath = join(target, "package.json");
@@ -472,9 +476,7 @@ describe("agent-bootstrap", () => {
     );
     assert.equal((await status()).state, "missing");
 
-    const glibc = lockEntry("bun-glibc", "b".repeat(64));
-    lock.profiles["bun-glibc"] = glibc;
-    await writeFile(join(root, lockFile), JSON.stringify(lock));
+    const glibc = fixtureProfiles["bun-glibc"]!;
     writePrivateConfig(
       join(projectConfigDirectory(project.name, host.env), "local.json"),
       configRoot(host.env),
@@ -487,6 +489,13 @@ describe("agent-bootstrap", () => {
     assert.equal(selected.state, "missing");
     assert.notEqual(selected.key, next.key);
     assert.deepEqual((await check()).environment, selected);
+    assert.partialDeepStrictEqual(await check("image:bun-glibc"), {
+      status: "missing",
+      fix: ["agent-bootstrap setup --allow-network --profiles"],
+      needsNetwork: true,
+    });
+    images.set(glibc.image, glibc.image.split("@")[1]!);
+    assert.equal((await check("image:bun-glibc")).status, "ok");
     await store.publish(
       {
         key: selected.key,
@@ -949,6 +958,7 @@ describe("agent-bootstrap", () => {
         "image:concierge": "missing",
         "image:db": "missing",
         "image:browser": "missing",
+        "image:bun-glibc": "missing",
         keychain: "ok",
         "claude-auth": "ok",
         "claude-config-warning-1": "skipped",
@@ -974,7 +984,7 @@ describe("agent-bootstrap", () => {
         !(result.stdout + result.stderr).includes("never display this"),
       );
       const inspected = calls.filter(({ args }) => args.includes("inspect"));
-      assert.equal(inspected.length, 5);
+      assert.equal(inspected.length, 6);
       for (const { args, env } of inspected) {
         assert.deepEqual(args.slice(0, MISE_MSB.length), MISE_MSB);
         assert.equal(env?.MISE_OFFLINE, "1");
@@ -1358,11 +1368,25 @@ describe("agent-bootstrap", () => {
       root,
       host,
     );
+    assert.equal(extended.code, 0);
+    const extendedPlan = JSON.parse(extended.stdout) as Awaited<
+      ReturnType<typeof setupPlan>
+    >;
     assert.deepEqual(
-      JSON.parse(extended.stdout).images.profiles.map(
-        ({ name }: { name: string }) => name,
+      extendedPlan.images.profiles.map(({ name }) => name),
+      ["base", "concierge", "bun", "db", "browser", "bun-glibc"],
+    );
+    const [archive] = profileFiles("bun-glibc");
+    assert.ok(archive);
+    assert.equal(
+      plan.artifacts.some(
+        ({ path }: { path: string }) => path === archive.source,
       ),
-      ["base", "concierge", "bun", "db", "browser"],
+      false,
+    );
+    assert.partialDeepStrictEqual(
+      extendedPlan.artifacts.find(({ path }) => path === archive.source),
+      { sha256: archive.sha256, status: "missing" },
     );
     const refused = await invoke(
       ["setup", "--allow-network", "--json"],
@@ -1434,7 +1458,7 @@ describe("agent-bootstrap", () => {
     });
     images.clear();
     const plan = {
-      ...(await setupPlan(root, false, host.env)),
+      ...(await setupPlan(root, true, host.env)),
       artifacts: [],
     };
     const command = host.command;
@@ -1446,14 +1470,14 @@ describe("agent-bootstrap", () => {
       )
         assert.equal(env?.MSB_HOME, home);
       if (args.includes("pull")) {
-        assert.equal(args.at(-1), plan.images.base);
-        images.set(plan.images.base, plan.images.base.split("@")[1]!);
+        const reference = args.at(-1)!;
+        images.set(reference, reference.split("@")[1]!);
       }
       if (args.includes("--locked")) {
-        assert.ok(images.has(plan.images.base));
         const profile = plan.images.profiles.find(
           ({ name }) => name === args.at(-1),
         )!;
+        assert.ok(images.has(profile.base));
         images.set(profile.image, profile.image.split("@")[1]!);
       }
       return command(file, args, env, timeout);
@@ -1461,8 +1485,8 @@ describe("agent-bootstrap", () => {
 
     assert.deepEqual(await applySetup(root, host, plan, true), {
       downloaded: [],
-      pulled: [plan.images.base],
-      built: ["base", "concierge", "bun"],
+      pulled: [plan.images.base, DEBIAN_TRIXIE.reference],
+      built: ["base", "concierge", "bun", "db", "browser", "bun-glibc"],
     });
     calls.length = 0;
     assert.deepEqual(await applySetup(root, host, plan, true), {

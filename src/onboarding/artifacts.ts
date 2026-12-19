@@ -22,7 +22,7 @@ import {
 import { checkDirectory } from "../local-orchestrator/target.ts";
 
 export const defaultProfiles = ["base", "concierge", "bun"] as const;
-export const extraProfiles = ["db", "browser"] as const;
+export const extraProfiles = ["db", "browser", "bun-glibc"] as const;
 export const allProfiles = [...defaultProfiles, ...extraProfiles];
 const maxBytes = 512 * 1024 * 1024;
 const releases = "https://downloads.claude.ai/claude-code-releases";
@@ -77,7 +77,7 @@ export function artifacts(
       url: `${alpine}/${name}`,
       sha256,
     });
-  for (const profile of alpineProfiles)
+  for (const profile of profiles)
     for (const { name, source, sha256 } of profileFiles(profile))
       add({ path: source, url: `${bun}/bun-v${BUN_VERSION}/${name}`, sha256 });
   return [...inputs.values()];
