@@ -3152,6 +3152,8 @@ export function v2HoldGuidance(
         : "この段階の自動の再試行を使い切りました。task.get の段階と失敗の理由（retryHistory と診断）を確かめ、原因を直してから再開してください。";
     case "verification-infrastructure":
       return v2CheckInfrastructureGuidance;
+    case "host-check-env-missing":
+      return failureGuide(code).steps;
     case "env-missing":
     case "env-build-failed":
     case "env-fetch-failed":

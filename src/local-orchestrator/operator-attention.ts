@@ -540,11 +540,12 @@ const guides = new Map<string, FailureGuide>([
   ],
   [
     "approval-inputs-unavailable",
-    retry(
-      "承認の材料を用意できない",
-      "承認の材料がない",
-      "承認に使う材料を用意できませんでした。やり直せば直る見込みです。",
-    ),
+    guide({
+      label: "承認の材料を用意できない",
+      fix: "investigate",
+      summary: "承認の材料がない",
+      why: "承認に使う材料を用意できませんでした。原因を確認してから再開してください。",
+    }),
   ],
   [
     "integration-evidence",
@@ -619,6 +620,17 @@ const guides = new Map<string, FailureGuide>([
     }),
   ],
   // Fix the host first, then retry.
+  [
+    "host-check-env-missing",
+    guide({
+      label: "ホスト検査の環境が未構築",
+      fix: "host-setup",
+      summary: "ホスト検査に使う環境がまだない",
+      why: "変更候補の依存環境がキャッシュにないため、ホスト検査の承認依頼を作れません。",
+      steps:
+        "変更候補専用の環境は environment.autoBuild を有効にしてから再開するとビルドできます。ローカルの main と環境キーが同じ場合は agent-bootstrap environment build --target <dir> --allow-network でビルドできます。",
+    }),
+  ],
   [
     "env-missing",
     guide({

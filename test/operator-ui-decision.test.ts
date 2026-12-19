@@ -6789,6 +6789,52 @@ test("Workplace explains a host Check archive mismatch and offers resume", (t) =
   );
 });
 
+test("Workplace explains how to build a missing host Check environment before resuming", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const requests: unknown[] = [];
+  const controls = checkApprovalControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "check",
+        holdReason: "host-check-env-missing",
+      },
+    },
+    {
+      async request(method, params) {
+        requests.push({ method, params });
+        return {} as never;
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(controls.visibleText, /環境がまだない/);
+  assert.match(controls.visibleText, /environment\.autoBuild/);
+  assert.match(controls.visibleText, /environment build/);
+  assert.equal(
+    findAction(`task-host-check:approve:${task.id}`, controls),
+    undefined,
+  );
+  click(`recovery-resume:${task.id}`, controls);
+  await settle();
+  assert.deepEqual(requests, [
+    {
+      method: "task.review",
+      params: {
+        id: task.id,
+        revision: task.workflow!.revision,
+        action: "resume",
+      },
+    },
+  ]);
+});
+
 test("Workplace shows pinned host Checks and requires exposure acknowledgement only for approval", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

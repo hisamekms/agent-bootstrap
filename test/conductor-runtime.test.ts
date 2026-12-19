@@ -34,6 +34,9 @@ import { githubGh } from "../src/publish/github-gh.ts";
 import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
 
 import { HostAuditError } from "../src/trusted-host.ts";
+import { EnvironmentError } from "../src/environments/adapter.ts";
+import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
+import { failureGuide } from "../src/local-orchestrator/operator-attention.ts";
 import { taskQuestionAction } from "../src/local-orchestrator/operator-api.ts";
 import {
   saveExecutorQuestion,
@@ -6016,6 +6019,7 @@ function hostGateFixture(
     revisionPin?: () => typeof pin;
     runVm?: () => string | null | void;
     vmDefinitions?: readonly object[];
+    profile?: ProfileName;
   } = {},
 ) {
   const order: string[] = [];
@@ -6038,6 +6042,7 @@ function hostGateFixture(
   );
   const checks = parseChecksConfig(
     {
+      ...(options.profile && { profile: options.profile }),
       definitions: [
         ...(options.vmDefinitions ?? [vmGate]),
         { ...nativeGate, ...(options.advisory && { mode: "advisory" }) },
@@ -6152,6 +6157,152 @@ function hostGateFixture(
       return request;
     },
   };
+}
+
+test("v2 Check definition approval gates environment preparation", async () => {
+  using repo = checkRepository("definition");
+  using f = hostGateFixture(repo, { profile: "bun", vmDefinitions: [] });
+  f.execution.prepareEnvironment = async (commit, profile, assertCurrent) => {
+    assert.equal(commit, repo.candidatePin.candidate);
+    assert.equal(profile, "bun");
+    assertCurrent();
+    f.order.push("prepare");
+  };
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "check-approval-required");
+  assert.deepEqual(f.order, []);
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    f.stage().revision,
+    "approve-checks",
+    "cli",
+  );
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "host-check-required");
+  assert.deepEqual(f.order, ["prepare"]);
+});
+
+for (const failure of [
+  "missing",
+  "other-input",
+  "build",
+  "runner",
+  "lock",
+] as const) {
+  test(`v2 host Check environment preparation handles ${failure}`, async () => {
+    using repo = checkRepository();
+    using f = hostGateFixture(repo, { profile: "bun" });
+    let builds = 0;
+    if (failure === "missing" || failure === "other-input") {
+      f.execution.archiveDigest = async () => {
+        if (failure === "missing") throw new EnvironmentError("env-missing");
+        throw new Error("fixture input failure");
+      };
+    } else {
+      f.execution.prepareEnvironment = async () => {
+        builds++;
+        if (failure === "runner") throw new Error("fixture runner failure");
+        throw new EnvironmentError(
+          failure === "lock" ? "env-lock-mismatch" : "env-build-failed",
+        );
+      };
+    }
+    const conductor = await implement(f);
+    await conductor.tick();
+    if (failure === "runner") {
+      await conductor.tick();
+      await conductor.tick();
+    }
+    assert.equal(f.store.v2HostCheckRequest(f.taskId), null);
+    assert.deepEqual(f.order, []);
+    assert.equal(
+      f.stage().holdReason,
+      {
+        missing: "host-check-env-missing",
+        "other-input": "approval-inputs-unavailable",
+        build: "env-build-failed",
+        runner: "stage-retry-limit",
+        lock: null,
+      }[failure],
+    );
+    if (failure === "lock") {
+      assert.equal(f.stage().stage, "implement");
+      assert.equal(f.stage().roundTrips, 1);
+      return;
+    }
+    await conductor.tick();
+    assert.equal(
+      builds,
+      failure === "runner" ? 3 : failure === "build" ? 1 : 0,
+    );
+    if (failure === "missing") {
+      assert.equal(
+        classifyStop({ code: "host-check-env-missing" }, 0).kind,
+        "human-only",
+      );
+      assert.match(
+        failureGuide("host-check-env-missing").steps!,
+        /environment build/,
+      );
+    }
+  });
+}
+
+for (const change of ["shutdown", "withdraw", "candidate"] as const) {
+  test(`v2 host Check discards materials after ${change} during environment preparation`, async () => {
+    using repo = checkRepository();
+    using f = hostGateFixture(repo, { profile: "bun" });
+    let reads = 0;
+    f.execution.archiveDigest = async () => {
+      reads++;
+      return null;
+    };
+    const conductor = await implement(f);
+    f.execution.prepareEnvironment = async (
+      _commit,
+      _profile,
+      assertCurrent,
+    ) => {
+      assertCurrent();
+      assert.equal(f.slotHeld(), true);
+      if (change === "shutdown") f.stopScheduling();
+      else if (change === "withdraw") {
+        assert.ok(
+          f.store.transitionV2Task(f.taskId, f.stage().revision, {
+            stage: "withdrawn",
+            reason: "operator-withdraw",
+          }),
+        );
+      } else {
+        const next = { ...repo.candidatePin, candidate: repo.commitHead() };
+        f.changePin(next);
+        assert.ok(
+          f.store.transitionV2Task(f.taskId, f.stage().revision, {
+            stage: "check",
+            reason: "operator-resume",
+            journalAttempt: 1,
+            candidateCommit: next.candidate,
+            candidateDigest: next.digest,
+          }),
+        );
+      }
+      assert.throws(assertCurrent, { name: "CheckStartCancelled" });
+    };
+    await conductor.tick();
+    assert.equal(reads, 0);
+    assert.equal(f.store.v2HostCheckRequest(f.taskId), null);
+    assert.equal(f.slotHeld(), false);
+    if (change !== "withdraw") {
+      f.resumeScheduling();
+      delete f.execution.prepareEnvironment;
+      await f.conductor().tick();
+      assert.equal(
+        f.store.v2HostCheckRequest(f.taskId)?.binding.head,
+        f.stage().candidateCommit,
+      );
+    }
+  });
 }
 
 test("v2 host approval precedes VM commands and host gates follow private declaration order", async () => {

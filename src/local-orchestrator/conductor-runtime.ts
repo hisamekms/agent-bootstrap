@@ -25,6 +25,7 @@ import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ExecutorVmStartCancelled } from "./vm-job.ts";
+import { EnvironmentError } from "../environments/adapter.ts";
 import type { ExecutorVmAdmission } from "./task-environment.ts";
 import {
   answerExecutorQuestion,
@@ -96,6 +97,8 @@ import {
   type IntegrationEvent,
 } from "../integration-journal.ts";
 import {
+  environmentLockMismatchNote,
+  environmentOutputCollisionNote,
   WorkerCheckpointSaved,
   type PinnedCandidate,
 } from "../reviewed-integration.ts";
@@ -1292,7 +1295,10 @@ export class Conductor {
     return store.workflowWrite((db, audit) => {
       if (
         v2Task(db, task.id)?.revision !== state.revision ||
-        (checkRunId && store.v2GoalDiscardRequested(state.goalId))
+        ((checkRunId ||
+          (event.type === "actor-failed" &&
+            event.code === "host-check-required")) &&
+          store.v2GoalDiscardRequested(state.goalId))
       ) {
         if (checkRunId)
           finishCheckRun(db, audit, {
@@ -2571,7 +2577,9 @@ export class Conductor {
       return;
     }
     const current = () =>
-      this.#canContinue() && store.v2Task(task.id)?.revision === state.revision;
+      this.#canContinue() &&
+      store.v2Task(task.id)?.revision === state.revision &&
+      !store.v2GoalDiscardRequested(state.goalId);
     const execution = attempt.flow.v2HostChecks;
     const hostPlan = await planV2HostChecks(
       store,
@@ -2580,22 +2588,90 @@ export class Conductor {
       checks,
       execution,
     );
+    const bindingCurrent = () => {
+      if (!current()) return false;
+      try {
+        return (
+          store.v2ReviewRulesVersion(state.goalId) === reviewRuleVersion &&
+          pinnedCheckConfiguration(checkConfiguration!, base, head)
+            .configVersion === config.configVersion &&
+          hostPlan.skipsCurrent()
+        );
+      } catch {
+        // The next Check pass handles an invalid or unreadable configuration.
+        return false;
+      }
+    };
     let hostInputs:
       Awaited<ReturnType<NonNullable<typeof hostPlan.pin>>> | undefined;
     if (hostPlan.required.length && hostPlan.pin) {
+      if (!bindingCurrent()) return;
+      if (checks.profile && execution?.prepareEnvironment) {
+        try {
+          await execution.prepareEnvironment(head, checks.profile, () => {
+            if (!bindingCurrent()) throw new CheckStartCancelled();
+          });
+        } catch (error) {
+          if (
+            error instanceof HostAuditError ||
+            error instanceof OrchestratorStoreError
+          )
+            throw error;
+          if (!bindingCurrent() || error instanceof CheckStartCancelled) return;
+          if (!(error instanceof EnvironmentError)) {
+            this.#retryCheckInfrastructure(
+              state,
+              "environment",
+              "runner-error",
+            );
+          } else if (
+            error.code === "env-lock-mismatch" ||
+            error.code === "env-output-collision"
+          ) {
+            await this.#recordCheckFeedback(task, state, [
+              {
+                name: "environment",
+                location: "verification-vm",
+                exitCode: 1,
+                tail:
+                  error.code === "env-lock-mismatch"
+                    ? environmentLockMismatchNote
+                    : environmentOutputCollisionNote,
+              },
+            ]);
+          } else {
+            this.#advance(task, state, actorFailed(error.code));
+          }
+          return;
+        }
+      }
+      if (!bindingCurrent()) return;
       try {
         hostInputs = await hostPlan.pin();
-      } catch {
-        this.#advance(task, state, actorFailed("approval-inputs-unavailable"));
+      } catch (error) {
+        if (!bindingCurrent()) return;
+        const code =
+          error instanceof EnvironmentError && error.code === "env-missing"
+            ? execution?.prepareEnvironment
+              ? "env-missing"
+              : "host-check-env-missing"
+            : "approval-inputs-unavailable";
+        this.#advance(task, state, actorFailed(code));
         return;
       }
+      if (!bindingCurrent()) return;
     }
     if (!current()) return;
     const hostAuthorization =
       hostInputs &&
       store.v2HostCheckAuthorization(state, binding, hostInputs.request.pin);
     if (hostInputs && !hostAuthorization) {
-      await this.#requestHostCheck(task, state, hostInputs.request);
+      await this.#requestHostCheck(
+        task,
+        state,
+        hostInputs.request,
+        bindingCurrent,
+      );
       return;
     }
     const skipBlocked = await recordV2HostSkips(
@@ -2887,20 +2963,6 @@ export class Conductor {
       return;
     }
     let hostGates: { name: string; runId: string }[] = [];
-    const bindingCurrent = () => {
-      if (!current()) return false;
-      try {
-        return (
-          store.v2ReviewRulesVersion(state.goalId) === reviewRuleVersion &&
-          pinnedCheckConfiguration(checkConfiguration!, base, head)
-            .configVersion === config.configVersion &&
-          hostPlan.skipsCurrent()
-        );
-      } catch {
-        // The next Check pass handles an invalid or unreadable configuration.
-        return false;
-      }
-    };
     if (hostInputs && hostAuthorization && execution) {
       const archiveMismatch = lastGate.some(
         ({ status, result }) =>
@@ -2963,7 +3025,7 @@ export class Conductor {
             );
             return;
           }
-          await this.#requestHostCheck(task, state, request);
+          await this.#requestHostCheck(task, state, request, bindingCurrent);
         }
         return;
       }
@@ -3017,7 +3079,9 @@ export class Conductor {
     task: Task,
     state: V2Task,
     request: V2HostCheckRequest,
+    current: () => boolean,
   ) {
+    if (!current()) return;
     const evidence = JSON.stringify(request);
     if (Buffer.byteLength(evidence) > maxCheckEvidenceBytes) {
       this.#advance(task, state, actorFailed("approval-inputs-unavailable"));
@@ -3029,10 +3093,11 @@ export class Conductor {
         evidence,
       );
     } catch (error) {
-      this.#advance(task, state, actorFailed(credentialHoldReason(error)));
+      if (current())
+        this.#advance(task, state, actorFailed(credentialHoldReason(error)));
       return;
     }
-    if (!this.#canContinue()) return;
+    if (!current()) return;
     this.#advance(
       task,
       state,

@@ -58,6 +58,11 @@ export interface V2HostCheckInputs {
 }
 
 export interface V2HostCheckExecution extends V2HostCheckInputs {
+  prepareEnvironment?(
+    commit: string,
+    profile: ProfileName,
+    assertCurrent: () => void,
+  ): Promise<void>;
   runner?: HostCheckRunner;
   agentHome?: string;
   configFiles?: readonly string[];
