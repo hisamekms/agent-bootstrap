@@ -18,6 +18,12 @@ export const operatorDeviceSchema = `
     auth TEXT NOT NULL,
     created_at TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS operator_auth_notice_deliveries (
+    device_id TEXT NOT NULL REFERENCES operator_devices(id),
+    notice_id TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, notice_id)
+  ) STRICT;
 `;
 
 export type OperatorDeviceEvent =

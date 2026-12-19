@@ -17,7 +17,7 @@ import {
   runSubscription,
   verifyIdentity,
 } from "../spike/m1/subscription-authorize.ts";
-import { siwcProvider, SiwcError } from "../src/siwc.ts";
+import { siwcGrantSavedAt, siwcProvider, SiwcError } from "../src/siwc.ts";
 import {
   userStateDirectory,
   writePrivateConfig,
@@ -536,18 +536,30 @@ test("host authorize persists a fake consent grant and reuses the saved grant", 
   const root = await mkdtemp(join(realpathSync(tmpdir()), "siwc-authorize-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { deps, events, saved } = flow({ saved: null });
+  const env = configEnv(root);
+  const first = Date.parse("2026-12-01T00:00:00Z");
+  let now = first;
   const provider = siwcProvider({
     checkout: root,
-    env: configEnv(root),
+    env,
+    now: () => now,
     keychain: () => deps.keychain,
     request: deps.request,
     consent: (_hostId, clientId) => deps.consent(clientId),
   });
+  assert.equal(siwcGrantSavedAt(env), undefined);
   await provider.authorize();
   assert.ok(saved() === newToken);
+  assert.equal(siwcGrantSavedAt(env), first);
   assert.deepEqual(events, ["read", "consent", "exchange", "write"]);
+  now += 86_400_000;
   await provider.authorize();
   assert.deepEqual(events, ["read", "consent", "exchange", "write", "read"]);
+  assert.equal(siwcGrantSavedAt(env), first);
+  assert.equal(await provider.forget(), 0);
+  assert.equal(siwcGrantSavedAt(env), undefined);
+  await provider.authorize();
+  assert.equal(siwcGrantSavedAt(env), now);
 });
 
 test("a JWKS outage requires identity verification even if the next refresh omits its ID token", async (t) => {
@@ -630,9 +642,11 @@ test("new consent retires both spike commands and the legacy registration", asyn
     clientId: "old_client",
   });
   const { deps, events, saved, consentClientIds } = flow({ saved: null });
+  const grantSavedAt = Date.parse("2026-12-01T00:00:00Z");
   const provider = siwcProvider({
     checkout: root,
     env,
+    now: () => grantSavedAt,
     keychain: () => deps.keychain,
     request: deps.request,
     consent: (_hostId, clientId) => deps.consent(clientId),
@@ -644,6 +658,7 @@ test("new consent retires both spike commands and the legacy registration", asyn
     await loadRegistration(join(state, "siwc", "registration.json")),
     {
       ...registration,
+      grantSavedAt,
       migratedFrom: legacy,
       legacyRetired: true,
       legacyAccountMigration: true,
@@ -689,9 +704,11 @@ test("a missing legacy directory permits authorization and forget clears its lin
   writePrivateConfig(file, state, { ...registration, migratedFrom: legacy });
   const { deps, saved } = flow({ saved: null });
   const warnings: string[] = [];
+  const grantSavedAt = Date.parse("2026-12-01T00:00:00Z");
   const provider = siwcProvider({
     checkout: root,
     env,
+    now: () => grantSavedAt,
     keychain: () => deps.keychain,
     request: deps.request,
     warn: (message) => warnings.push(message),
@@ -709,6 +726,7 @@ test("a missing legacy directory permits authorization and forget clears its lin
   assert.ok(saved() === newToken);
   assert.deepEqual(await loadRegistration(file), {
     ...registration,
+    grantSavedAt,
     migratedFrom: legacy,
     legacyRetired: true,
     legacyAccountMigration: true,

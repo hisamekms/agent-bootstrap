@@ -384,6 +384,28 @@ export function createDeviceRegistry({
         return changes === 1;
       });
     },
+    claimAuthNotice(deviceId: string, noticeId: string): boolean {
+      if (stopping() || !/^auth-renewal:[a-f0-9]{64}$/.test(noticeId))
+        return false;
+      const exists = store.operatorDeviceRead((db) =>
+        db
+          .query(
+            "SELECT 1 FROM operator_auth_notice_deliveries WHERE device_id = ? AND notice_id = ?",
+          )
+          .get(deviceId, noticeId),
+      );
+      if (exists) return false;
+      return store.operatorDeviceWrite(
+        (db) =>
+          db
+            .query(
+              `INSERT OR IGNORE INTO operator_auth_notice_deliveries
+             (device_id, notice_id, claimed_at) VALUES (?, ?, ?)`,
+            )
+            .run(deviceId, noticeId, new Date(now()).toISOString()).changes ===
+          1,
+      );
+    },
     hasSubscriptions(): boolean {
       return store.operatorDeviceRead(
         (db) =>

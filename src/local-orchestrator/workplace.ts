@@ -131,7 +131,12 @@ export async function runWorkplace<T>(
       },
       ...(devices
         ? {
-            observeInbox: devices.notifier.observe,
+            observeInbox(items) {
+              devices.notifier.observe(items);
+              devices.notifier.observeAuthNotices(
+                options.authNotices?.(Date.now()) ?? [],
+              );
+            },
             observeInboxActive: devices.notifier.active,
           }
         : {}),

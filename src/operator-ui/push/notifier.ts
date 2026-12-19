@@ -26,6 +26,7 @@ type Delivery = {
 export function classify(
   item: OperatorInboxItem,
 ): NotificationKind | undefined {
+  if (item.kind === "auth-renewal") return;
   if (item.kind === "task-failed" && item.state !== "resolved")
     return "failure";
   if (item.kind === "goal-completed") return "completion";
@@ -53,7 +54,10 @@ export function createPushNotifier({
 }: {
   registry: Pick<
     DeviceRegistry,
-    "subscriptions" | "hasSubscriptions" | "removeSubscription"
+    | "subscriptions"
+    | "hasSubscriptions"
+    | "removeSubscription"
+    | "claimAuthNotice"
   >;
   keys: VapidKeys;
   subject: string;
@@ -231,6 +235,26 @@ export function createPushNotifier({
         }
       } catch {
         // A journal or timer failure must not interrupt inbox polling.
+      }
+    },
+    observeAuthNotices(items: readonly OperatorInboxItem[]) {
+      if (!items.length || closed || stopping()) return;
+      try {
+        for (const subscription of registry.subscriptions()) {
+          for (const item of items) {
+            if (item.kind !== "auth-renewal" || item.state === "resolved")
+              continue;
+            // Claim before sending: an ambiguous result must not lead to a
+            // second push after a crash or restart.
+            if (registry.claimAuthNotice(subscription.id, item.id))
+              void send(subscription, "auth-renewal", 1).then((result) => {
+                if (result === "failed" && !closed)
+                  console.warn("Web Push delivery failed");
+              });
+          }
+        }
+      } catch {
+        // A journal failure must not interrupt Workplace or send unclaimed pushes.
       }
     },
     async sendTest(deviceId: string): Promise<PushResult | "rate-limited"> {
