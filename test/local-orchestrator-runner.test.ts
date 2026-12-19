@@ -596,7 +596,7 @@ test("a Concierge Planner fallback reports base-unavailable", async () => {
   const sessionId = store.startSession("Concierge", "runtime").id;
   const work = runner(store, {
     currentMain: async (options) => {
-      assert.deepEqual(options, { fresh: true });
+      assert.deepEqual(options, { fresh: true, finishingWork: true });
       throw new FreshBaseUnavailableError();
     },
     runPlanner: async () => assert.fail("unexpected Planner"),

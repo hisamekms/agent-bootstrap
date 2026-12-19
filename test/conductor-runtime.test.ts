@@ -140,6 +140,8 @@ type Options = {
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
+  onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
+  canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
   executorMayProvision?: boolean;
   splitExecutorVmJobs?: true;
@@ -263,7 +265,8 @@ function fixture(options: Options = {}) {
           ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
           : null,
       async currentMain(fresh) {
-        assert.deepEqual(fresh, { fresh: true });
+        assert.equal(fresh?.fresh, true);
+        options.onCurrentMain?.(fresh);
         calls.push("current-main");
         if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
         return currentPin.base;
@@ -584,6 +587,7 @@ function fixture(options: Options = {}) {
         new Conductor({
           ...optionsForRuntime,
           store: activeStore,
+          ...(options.canStartWork && { canStartWork: options.canStartWork }),
           ...investigator,
         }),
     };
@@ -592,6 +596,31 @@ function fixture(options: Options = {}) {
     throw error;
   }
 }
+
+test("a Task prepared before Workplace admission closes remains unstarted", async () => {
+  let open = true;
+  let closeOnRead = false;
+  using f = fixture({
+    canStartWork: () => open,
+    onJournalRead() {
+      if (closeOnRead) open = false;
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const before = f.stage();
+  assert.equal(before.stage, "implement");
+  closeOnRead = true;
+  await conductor.tick();
+  assert.deepEqual(f.stage(), before);
+  assert.ok(!f.calls.includes("worker"));
+  assert.equal(f.slotHeld(), false);
+  closeOnRead = false;
+  open = true;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.ok(f.calls.includes("worker"));
+});
 
 test("v2 Task goes from approval to a pinned candidate awaiting human review", async () => {
   using f = fixture();
@@ -1530,6 +1559,52 @@ test("split Executor waits do not use the interruption limit, while an admitted 
     );
   }
   assert.equal(f.calls.includes("worker"), false);
+});
+
+test("two Workplace drains at the Worker slot keep the Executor interruption allowance", async () => {
+  let open = true;
+  let workerSlot = false;
+  const options: Options = {
+    profile: "bun",
+    splitExecutorVmJobs: true,
+    executorMayProvision: true,
+    canStartWork: () => open,
+    onSlotRequest(profile) {
+      options.noSlot = profile === "bun" && !workerSlot;
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  for (let count = 1; count <= 2; count++) {
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, true);
+    assert.equal(
+      f.calls.filter((call) => call === "provisioner").length,
+      count,
+    );
+    open = false;
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, false);
+    assert.equal(f.slotHeld(), false);
+    assert.equal(f.stage().holdReason, null);
+    assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
+      status: "cancelled",
+      result: { code: "workplace-drain-active" },
+    });
+    open = true;
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    assert.equal(f.stage().holdReason, null);
+  }
+  workerSlot = true;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().roundTrips, 0);
+  assert.equal(
+    f.stageEvents().filter(({ reason }) => reason === "interrupted").length,
+    0,
+  );
 });
 
 for (const blocker of ["host check", "Goal dependency"] as const) {
@@ -4818,6 +4893,107 @@ function replacementPlanner(paths = ["docs/replacement.md"]) {
   };
 }
 
+test("an admitted Investigator records a stage retry during the drain", async () => {
+  let open = true;
+  using env = fixture({
+    canStartWork: () => open,
+    investigator: {
+      async investigate() {
+        open = false;
+        return diagnose("retry-stage", "environment");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  holdForDiagnosis(env, "env-missing");
+  await conductor.tick();
+  assert.equal(routing(env)?.action, "retry-stage");
+  assert.equal(env.stage().holdReason, null);
+  assert.equal(env.stageEvents().at(-1)?.reason, "investigator-stage-retry");
+  await conductor.tick();
+  assert.ok(!env.calls.includes("worker"));
+  open = true;
+  await conductor.tick();
+  assert.ok(env.calls.includes("worker"));
+});
+
+test("a Concierge repair is authorized during the drain and starts after reopening", async () => {
+  let open = true;
+  let restarts = 0;
+  using env = fixture({
+    canStartWork: () => open,
+    investigator: {
+      async investigate() {
+        open = false;
+        return diagnose("restart-workplace-component", "infrastructure");
+      },
+      workplaceRepair: {
+        available: () => true,
+        async restart() {
+          restarts++;
+          return true;
+        },
+      },
+    },
+  });
+  holdForDiagnosis(env, "env-missing");
+  await env.conductor().tick();
+  assert.equal(restarts, 0);
+  assert.equal(
+    env.stageEvents().at(-1)?.reason,
+    "investigator-workplace-restart",
+  );
+  assert.ok(
+    env.store
+      .listEvents({ subjectId: env.taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.repair-action-authorized"),
+  );
+  open = true;
+  // A replacement host can distinguish queued authorization from a sent restart.
+  await env.conductor().tick();
+  assert.equal(restarts, 1);
+  assert.equal(env.stageEvents().at(-1)?.reason, "repair-action-fixed");
+});
+
+test("an admitted Investigator replan keeps the Planner result during the drain", async () => {
+  let open = true;
+  let finishingReads = 0;
+  const planner = replacementPlanner();
+  using env = fixture({
+    canStartWork: () => open,
+    onCurrentMain(options) {
+      if (!open) {
+        assert.equal(options?.finishingWork, true);
+        finishingReads++;
+      }
+    },
+    investigator: {
+      investigate: async () => diagnose("replan"),
+      goalPlanner: {
+        ...planner,
+        async run(input) {
+          open = false;
+          return planner.run(input);
+        },
+      },
+    },
+  });
+  markPlannerTask(env);
+  holdForDiagnosis(env);
+  const conductor = env.conductor();
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, "investigator-replan");
+  await conductor.tick();
+  assert.equal(finishingReads, 1);
+  assert.equal(env.stage().stage, "withdrawn");
+  assert.ok(
+    env.store
+      .listTasks(env.goalId)
+      .some(({ content }) => content.title === "Replacement Task"),
+  );
+});
+
 test("Investigator replans twice, then notifies the Operator, and a Goal merge resets the count", async () => {
   let calls = 0;
   const answers = [
@@ -6413,6 +6589,7 @@ function hostGateFixture(
     second?: boolean;
     revisionPin?: () => typeof pin;
     runVm?: () => string | null | void;
+    canStartWork?: () => boolean;
     vmDefinitions?: readonly object[];
     profile?: ProfileName;
   } = {},
@@ -6509,6 +6686,7 @@ function hostGateFixture(
   const f = fixture({
     checkConfiguration: config,
     candidatePin: repo.candidatePin,
+    ...(options.canStartWork && { canStartWork: options.canStartWork }),
     ...(options.revisionPin && { revisionPin: options.revisionPin }),
     v2HostChecks: execution,
     async runCheck() {
@@ -6745,6 +6923,32 @@ test("v2 host approval precedes VM commands and host gates follow private declar
       digest: request.pin.digest,
     },
   );
+});
+
+test("a host Check approved before the drain waits when admission closes in the VM gate", async () => {
+  using repo = checkRepository();
+  let open = true;
+  let pause = true;
+  using f = hostGateFixture(repo, {
+    canStartWork: () => open,
+    runVm() {
+      if (pause) open = false;
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await f.answer();
+  const before = f.stage();
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm"]);
+  assert.deepEqual(f.stage(), before);
+  assert.equal(f.store.hostCheckJob(), null);
+  assert.equal(f.slotHeld(), false);
+  pause = false;
+  open = true;
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm", "vm", "native"]);
+  assert.equal(f.stage().stage, "ai-review");
 });
 
 test("v2 host approval rejection returns to implementation with feedback", async () => {

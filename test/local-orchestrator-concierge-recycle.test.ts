@@ -1254,6 +1254,56 @@ test("the cutoff still stops a busy runner when Workplace stop suppresses the si
   }
 });
 
+test("Concierge keeps a draft waiting without launching while Workplace admission is closed", async () => {
+  using f = orchestratorFixture("concierge-update-admission-");
+  const clock = fakeClock();
+  const stop = new AbortController();
+  let open = false;
+  let launches = 0;
+  const terminal = createConciergeTerminalHub({
+    managed: true,
+    onDemand: () => assert.equal(controller.start(), "workplace-drain-active"),
+    now: clock.now,
+    schedule: clock.schedule,
+  });
+  const controller = createOnDemandConcierge({
+    terminal,
+    store: f.store,
+    signal: stop.signal,
+    idleMs: minute,
+    canStart: () => open,
+    now: clock.now,
+    schedule: clock.schedule,
+    async launch(session) {
+      launches++;
+      await new Promise<void>((resolve) =>
+        session.signal.addEventListener("abort", () => resolve(), {
+          once: true,
+        }),
+      );
+      return { outcome: "cancelled", exitCode: null };
+    },
+  });
+  try {
+    terminal.queueDraft(Buffer.from("fixture draft"), {
+      onQueued() {},
+      onDelivered() {},
+      onFailed() {},
+    });
+    clock.advance(1000);
+    await Promise.resolve();
+    assert.equal(launches, 0);
+    assert.equal(terminal.queuedDraftCount, 1);
+    open = true;
+    clock.advance(250);
+    await Promise.resolve();
+    assert.equal(launches, 1);
+  } finally {
+    stop.abort();
+    await controller.close();
+  }
+});
+
 test("v2 Concierge starts on human input and accepts a reset during idle shutdown", async () => {
   using f = orchestratorFixture("concierge-on-demand-");
   const clock = fakeClock();

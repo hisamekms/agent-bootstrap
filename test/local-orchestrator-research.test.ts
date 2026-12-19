@@ -141,6 +141,7 @@ function poolFixture(
     wanted: () => boolean;
     prepare: PrepareResearcher;
   },
+  canStart?: () => boolean,
 ) {
   const state = orchestratorFixture("lo-research-pool-");
   const { store } = state;
@@ -151,6 +152,7 @@ function poolFixture(
     store,
     pool: { concurrency, queue, standby: standby?.size ?? 0 },
     ...(standby && { standbyWanted: standby.wanted }),
+    ...(canStart && { canStart }),
     host: {
       ...(standby && { prepareResearcher: standby.prepare }),
       async runResearcher(input, id, prepared, onColdPrepared) {
@@ -268,6 +270,47 @@ function standbyFixture(
     },
   };
 }
+
+test(
+  "Workplace update releases callers waiting for Researcher and refuses new calls",
+  { timeout: 2000 },
+  async () => {
+    let open = true;
+    using f = poolFixture(1, 4, undefined, () => open);
+    const running = f.call("Find the release notes.");
+    await setImmediate();
+    const queued = f.call("Find the configuration guide.");
+    const caller = f.store.createExecution({
+      actor: "Reviewer",
+      mode: "approval",
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(caller.id);
+    await setImmediate();
+    assert.equal(queued.record().status, "requested");
+
+    open = false;
+    f.service.admissionChanged();
+    const refused = { status: "refused", code: "workplace-drain-active" };
+    assert.partialDeepStrictEqual(await queued.result, refused);
+    assert.equal(queued.record().question, null);
+    const fresh = await f.service.research({
+      caller: { actor: "Reviewer", executionId: caller.id },
+      question: "Find the installation instructions.",
+    });
+    assert.partialDeepStrictEqual(fresh, refused);
+    const [record] = f.store.researchCallsForExecution(caller.id);
+    assert.equal(record?.status, "refused");
+    assert.equal(record?.question, null);
+    f.store.finishExecution(caller.id, "succeeded");
+    assert.equal(f.store.getExecution(caller.id)?.status, "succeeded");
+    assert.deepEqual(f.launches, ["Find the release notes."]);
+
+    f.finish("Find the release notes.");
+    assert.equal((await running.result).status, "succeeded");
+    assert.equal(f.service.busy(), false);
+  },
+);
 
 test("ready standbys leave all research slots available, dispatch FIFO, and replenish after calls finish", async () => {
   await using state = standbyFixture(2);

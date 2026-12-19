@@ -1,3 +1,4 @@
+import { WorkplaceAdmissionClosed } from "./workplace-update-control.ts";
 import { requireWorkflowV2 } from "./workflow-runtime.ts";
 import type { CheckConfiguration } from "./check-approval.ts";
 import { stallPollMs } from "./stall-detection.ts";
@@ -318,6 +319,9 @@ export interface ConciergeOptions {
   readonly continue?: boolean;
   readonly schedulerOnly?: true;
   readonly onSchedulerReady?: () => void;
+  readonly canStartWork?: () => boolean;
+  readonly onScheduledWork?: (busy: boolean) => void;
+  readonly onBaseRefresh?: (busy: boolean) => void;
   readonly workplaceRepair?: InvestigatorOptions["workplaceRepair"];
   readonly lifetimeMs?: number;
   readonly onSession?: (sessionId: string) => void;
@@ -1241,25 +1245,34 @@ export async function startConcierge(
   let scheduler: ReturnType<typeof setInterval> | undefined;
   let stallMonitor: ReturnType<typeof setInterval> | undefined;
   let releaseConciergeBoot: (() => void) | undefined;
+  const canStartWork = () =>
+    options.canStartWork?.() !== false && !options.signal?.aborted;
   const hostCheckWaiter = interactiveOnly
     ? undefined
     : deps.hostCheckPaths?.exclusiveWaiter?.();
   const bootWaiter = schedulerOnly
     ? undefined
     : profiles
-      ? createVmJobWaiter<void>(env, () => ({
-          weight: profiles.get("concierge"),
-        }))
+      ? createVmJobWaiter<void>(
+          env,
+          () => ({
+            weight: profiles.get("concierge"),
+          }),
+          canStartWork,
+        )
       : deps.hostCheckPaths?.exclusiveWaiter?.(conciergeProfile);
   const actorWaiter = interactiveOnly
     ? undefined
     : deps.hostCheckPaths?.exclusiveWaiter?.();
   const weightedWaiter = () =>
     !interactiveOnly && profiles
-      ? createVmJobWaiter(env, (profile?: ProfileName) =>
-          !profiles.has(profile)
-            ? { exclusive: true }
-            : { weight: profiles.get(profile) },
+      ? createVmJobWaiter(
+          env,
+          (profile?: ProfileName) =>
+            !profiles.has(profile)
+              ? { exclusive: true }
+              : { weight: profiles.get(profile) },
+          canStartWork,
         )
       : undefined;
   const weightedConductorWaiter = weightedWaiter();
@@ -1307,6 +1320,8 @@ export async function startConcierge(
     }
     const liveOptions: LiveBaseOptions = {
       sessionId,
+      canRefresh: canStartWork,
+      ...(options.onBaseRefresh && { onRefresh: options.onBaseRefresh }),
       targetDir: target.directory,
       mountDir,
       ...(conciergeVariable && { guestReadable: true }),
@@ -1355,7 +1370,13 @@ export async function startConcierge(
     };
     const base = (liveBase =
       deps.createLiveBase?.(liveOptions) ?? new LiveBase(liveOptions));
-    await base.start();
+    try {
+      await base.start();
+    } catch (error) {
+      if (!schedulerOnly && !canStartWork() && !options.signal?.aborted)
+        throw new WorkplaceAdmissionClosed();
+      throw error;
+    }
     options.signal?.throwIfAborted();
     const currentMain: ReadCurrentMain = (options) => base.current(options);
     if (!interactiveOnly) options.onLiveBase?.(currentMain);
@@ -1492,9 +1513,9 @@ export async function startConcierge(
       store,
       ...(tasks ? { tasks } : {}),
       autoApproveRegistrations: true,
-      canScheduleTasks: () => !isStopping(),
+      canScheduleTasks: () => !isStopping() && canStartWork(),
       tryVmJobSlot: () => {
-        if (isStopping()) return;
+        if (isStopping() || !canStartWork()) return;
         try {
           return actorWaiter ? actorWaiter.tryStart() : tryVmJobSlot();
         } catch (error) {
@@ -1652,7 +1673,7 @@ export async function startConcierge(
                 return executorDeferredForExclusiveTurn;
               },
               tryExecutorVmSlot(request) {
-                if (isStopping()) return;
+                if (isStopping() || !canStartWork()) return;
                 const { profile } = request;
                 try {
                   const release = executorWaiter.tryStart(profile, request);
@@ -1674,7 +1695,7 @@ export async function startConcierge(
             }),
             ...(conductorWaiter && { pollVmJobs: conductorWaiter.poll }),
             tryVmJobSlot(profile, failOnConfigError) {
-              if (isStopping()) return;
+              if (isStopping() || !canStartWork()) return;
               try {
                 if (!conductorWaiter) return tryVmJobSlot();
                 const release = weightedConductorWaiter
@@ -1692,6 +1713,7 @@ export async function startConcierge(
               }
             },
             canContinue: () => !isStopping(),
+            canStartWork,
             readChecks: deps.readChecks,
             ...(deps.checkConfiguration && {
               checkConfiguration: deps.checkConfiguration,
@@ -1707,8 +1729,17 @@ export async function startConcierge(
     const runScheduledWork = async () => {
       const pollActors = () =>
         actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
-      await (hostCheckWaiter ? hostCheckWaiter.poll(pollActors) : pollActors());
-      if (!conductor || isStopping() || performance.now() < nextConductorTick)
+      if (canStartWork())
+        await (hostCheckWaiter
+          ? hostCheckWaiter.poll(pollActors)
+          : pollActors());
+      if (
+        !conductor ||
+        isStopping() ||
+        (canStartWork()
+          ? performance.now() < nextConductorTick
+          : !conductor.hasWaitingExecutorVm)
+      )
         return;
       executorDeferredForExclusiveTurn = false;
       try {
@@ -1747,10 +1778,23 @@ export async function startConcierge(
     );
     const scheduleDrain = () => {
       if (isStopping() || drainFailed || !conciergeStarted) return;
+      if (!canStartWork()) {
+        hostCheckWaiter?.cancel();
+        actorWaiter?.cancel();
+        conductorWaiter?.cancel();
+        if (!conductor?.hasWaitingExecutorVm) return;
+      }
       drainRequested = true;
       if (drain) return;
       drainRequested = false;
-      drain = Promise.resolve().then(drainWithTurns);
+      options.onScheduledWork?.(true);
+      drain = Promise.resolve()
+        .then(() =>
+          canStartWork() || conductor?.hasWaitingExecutorVm
+            ? drainWithTurns()
+            : undefined,
+        )
+        .finally(() => options.onScheduledWork?.(false));
       void drain.then(
         () => {
           drain = undefined;
@@ -1775,7 +1819,7 @@ export async function startConcierge(
     // A pending stage can hold the scheduler's drain open past its threshold.
     if (!interactiveOnly) {
       const observe = () => {
-        if (isStopping()) return;
+        if (isStopping() || (!canStartWork() && !drain)) return;
         try {
           store.observeTaskStalls(config.stall);
         } catch {
@@ -1875,7 +1919,10 @@ export async function startConcierge(
           bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
         let lastReason: string | undefined;
         try {
-          while (!(releaseConciergeBoot = tryBootSlot())) {
+          for (;;) {
+            if (!canStartWork()) throw new WorkplaceAdmissionClosed();
+            releaseConciergeBoot = tryBootSlot();
+            if (releaseConciergeBoot) break;
             const reason = bootWaiter?.waitReason() ?? vmJobWaitReason(env);
             if (reason !== lastReason)
               deps.note?.(`Waiting to start Concierge. ${reason}`);
@@ -1972,6 +2019,7 @@ export async function startConcierge(
       const runConcierge = (
         secret?: Pick<TrustedHostRunOptions, "secretFile" | "secretTest">,
       ) => {
+        if (!canStartWork()) throw new WorkplaceAdmissionClosed();
         sandboxStartedAt = Date.now();
         researchCallerDeadline = performance.now() + lifetime;
         options.onSandboxStarted?.(sandboxStartedAt, lifetime);

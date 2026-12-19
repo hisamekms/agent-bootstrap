@@ -1,3 +1,4 @@
+import { WorkplaceAdmissionClosed } from "./workplace-update-control.ts";
 import { SandboxRuntimeError } from "../sandbox-runtime.ts";
 import {
   CONCIERGE_RECYCLE_ABORT,
@@ -22,6 +23,7 @@ export function createOnDemandConcierge(options: {
   idleMs: number;
   initialResume?: boolean;
   now?: () => number;
+  canStart?: () => boolean;
   schedule?: (poll: () => void, ms: number) => () => void;
 }) {
   const { terminal, store, signal, launch, idleMs, now = Date.now } = options;
@@ -32,6 +34,17 @@ export function createOnDemandConcierge(options: {
       timer.unref();
       return () => clearTimeout(timer);
     });
+  let cancelRetry: (() => void) | undefined;
+  function retryQueuedStart() {
+    if (cancelRetry || signal.aborted) return;
+    cancelRetry = schedule(() => {
+      cancelRetry = undefined;
+      if (terminal.hasOnDemandInput && options.canStart?.() === false)
+        retryQueuedStart();
+      else if (terminal.hasOnDemandInput) start();
+    }, 250);
+  }
+  signal.addEventListener("abort", () => cancelRetry?.(), { once: true });
   let resume =
     options.initialResume === true || store.hasOnDemandConciergeHistory();
   let status: ConciergeLifecycleStatus = {
@@ -60,6 +73,7 @@ export function createOnDemandConcierge(options: {
 
   function newSession(): RestartError | undefined {
     if (signal.aborted) return "workplace-stopping";
+    if (options.canStart?.() === false) return "workplace-drain-active";
     if (status.errorCode === "concierge-cleanup-required")
       return "concierge-cleanup-required";
     if (active?.newSession) return "concierge-not-stopped";
@@ -95,6 +109,10 @@ export function createOnDemandConcierge(options: {
   }): RestartError | undefined {
     if (signal.aborted) return "workplace-stopping";
     if (active) return "concierge-not-stopped";
+    if (options.canStart?.() === false) {
+      if (!repair) retryQueuedStart();
+      return "workplace-drain-active";
+    }
     if (status.errorCode === "concierge-cleanup-required")
       return "concierge-cleanup-required";
     try {
@@ -184,17 +202,20 @@ export function createOnDemandConcierge(options: {
         outcome: "failed",
         exitCode: null,
         code:
-          error instanceof SandboxRuntimeError && error.cleanupFailed
-            ? "concierge-cleanup-required"
-            : readyAt !== undefined
-              ? "concierge-session-failed"
-              : "concierge-start-failed",
+          error instanceof WorkplaceAdmissionClosed
+            ? error.code
+            : error instanceof SandboxRuntimeError && error.cleanupFailed
+              ? "concierge-cleanup-required"
+              : readyAt !== undefined
+                ? "concierge-session-failed"
+                : "concierge-start-failed",
       }))
       .then((result) => {
         const newSession = active?.newSession === true;
         active = undefined;
         cancelRepairDeadline?.();
         cancelIdle?.();
+        const paused = result.code === "workplace-drain-active";
         const cleanupFailed =
           result.code === "cleanup-failed" ||
           result.code === "concierge-cleanup-required";
@@ -213,7 +234,7 @@ export function createOnDemandConcierge(options: {
           automaticSignalEnabled: false,
           errorCode: cleanupFailed
             ? "concierge-cleanup-required"
-            : idled || newSession
+            : idled || newSession || paused
               ? "concierge-idle"
               : retryFresh
                 ? "concierge-resume-failed"
@@ -230,12 +251,13 @@ export function createOnDemandConcierge(options: {
         const restartFresh = newSession && canRestart;
         // The reset already discarded the old queue. Keep any input sent since.
         terminal.stopSession(
-          canRestart && (idled || newSession),
+          canRestart && (idled || newSession || paused),
           !restartFresh,
         );
         if (restartFresh) {
           if (!startFresh()) terminal.notice("concierge-idle");
-        } else if (idled && canRestart && terminal.hasOnDemandInput) start();
+        } else if (paused && canRestart) retryQueuedStart();
+        else if (idled && canRestart && terminal.hasOnDemandInput) start();
         repair?.ready(false);
         return result;
       });

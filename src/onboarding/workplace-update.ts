@@ -9,6 +9,8 @@ import {
   assertWorkplaceUpdate,
   candidateRelease,
   changedDatabaseOwners,
+  originMainWarning,
+  workplaceOnOriginMain,
   workplaceUpdateCommand,
   verifyWorkplaceEntrypoints,
 } from "../local-orchestrator/workplace-release.ts";
@@ -47,13 +49,18 @@ type UpdateOptions = { target: string; candidate: string; check: boolean };
 
 export function parseWorkplaceUpdateArgs(
   args: readonly string[],
-): UpdateOptions {
+): UpdateOptions | { target: string; cancel: true } {
   const flags = new Map<string, string>();
   let check = false;
+  let cancel = false;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]!;
     if (flag === "--check" && !check) {
       check = true;
+      continue;
+    }
+    if (flag === "--cancel" && !cancel) {
+      cancel = true;
       continue;
     }
     const value = args[++i];
@@ -69,7 +76,9 @@ export function parseWorkplaceUpdateArgs(
   }
   const target = flags.get("--target");
   const candidate = flags.get("--candidate");
-  if (!target || !candidate) throw new Error("workplace-update-usage");
+  if (cancel && !check && target && !candidate) return { target, cancel };
+  if (cancel || !target || !candidate)
+    throw new Error("workplace-update-usage");
   return { target, candidate, check };
 }
 
@@ -92,10 +101,13 @@ export async function workplaceUpdateFlow<
       state: "started" | "result",
       reason?: string,
     ): void;
+    beginDrain?(operation: UpdateOperation): Promise<void>;
+    releaseDrain?(operation: UpdateOperation): Promise<void>;
     assertIdle(): Promise<void>;
     test(variable: string): Promise<void>;
     recheck(plan: Plan): Promise<void>;
     stop(operation: UpdateOperation): Promise<string | undefined>;
+    retryStop?(reason: string): Promise<boolean>;
     waitForExit(): Promise<void>;
     cleanup(operation: UpdateOperation, plan: Plan): Promise<void>;
     launch(plan: Plan): Promise<{ exited: Promise<number> }>;
@@ -109,6 +121,7 @@ export async function workplaceUpdateFlow<
   let state: "running" | "unknown" | "stopped" | "starting" | "ready" =
     "running";
   let started = false;
+  let stopped = false;
   try {
     const initial = await port.plan();
     operation = initial.operation;
@@ -124,18 +137,20 @@ export async function workplaceUpdateFlow<
       !(await port.confirm("migration", plan.migrations))
     )
       throw new Error("workplace-migration-not-confirmed");
+    await port.beginDrain?.(operation);
     await port.assertIdle();
     if (plan.required.length && !(await port.confirm("secrets", plan.required)))
       throw new Error("workplace-secret-tests-not-confirmed");
     for (const variable of plan.required) await port.test(variable);
-    await port.recheck(plan);
-
-    state = "unknown";
-    const rejected = await port.stop(operation);
-    if (rejected) {
+    for (;;) {
+      await port.recheck(plan);
+      state = "unknown";
+      const rejected = await port.stop(operation);
+      if (!rejected) break;
       state = "running";
-      throw new Error(rejected);
+      if (!(await port.retryStop?.(rejected))) throw new Error(rejected);
     }
+    stopped = true;
     await port.waitForExit();
     state = "stopped";
     await port.cleanup(operation, plan);
@@ -159,6 +174,13 @@ export async function workplaceUpdateFlow<
       )
         ? error.message
         : "workplace-update-failed";
+    if (operation && !stopped) {
+      try {
+        await port.releaseDrain?.(operation);
+      } catch {
+        port.report("workplace-drain-reopen-unconfirmed", state);
+      }
+    }
     port.report(code, state);
     if (operation && started) {
       try {
@@ -173,7 +195,11 @@ export async function workplaceUpdateFlow<
 
 function updateRequest(
   directory: string,
-  method: "workplace.updateStatus" | "workplace.updateStop",
+  method:
+    | "workplace.updateStatus"
+    | "workplace.updateStop"
+    | "workplace.updateBegin"
+    | "workplace.updateCancel",
   params: object = {},
 ): Promise<{ result: unknown } | { error: { code: string } }> {
   const path = join(directory, "operator", "api.sock");
@@ -220,6 +246,50 @@ async function runningStatus(directory: string, request: typeof updateRequest) {
   if ("error" in reply)
     throw new Error("workplace-running-launcher-unsupported");
   return reply.result as WorkplaceUpdateStatus;
+}
+
+export async function cancelWorkplaceUpdate(
+  targetPath: string,
+  root: string,
+  host: Host,
+  io: BootstrapIo,
+) {
+  try {
+    const target = await resolveTarget(targetPath, root, host.env, {
+      readonly: true,
+    });
+    const status = await runningStatus(target.directory, updateRequest);
+    if (!status.admission) {
+      io.stdout.write("受付停止中の入れ替え待ちはありません。\n");
+      if (status.admissionWarning)
+        io.stderr.write(status.admissionWarning + "\n");
+      return 0;
+    }
+    const reply = await updateRequest(
+      target.directory,
+      "workplace.updateCancel",
+      {
+        instance: status.instance,
+        id: status.admission.id,
+        reason: "cancelled",
+      },
+    );
+    if ("error" in reply) throw new Error(reply.error.code);
+    const { admission, warning } = reply.result as Pick<
+      WorkplaceUpdateStatus,
+      "admission"
+    > & { warning?: string };
+    if (admission?.id === status.admission.id)
+      throw new Error("workplace-drain-reopen-unconfirmed");
+    if (warning) io.stderr.write(warning + "\n");
+    io.stdout.write("入れ替え待ちを取り消しました。\n");
+    return 0;
+  } catch {
+    io.stderr.write(
+      "入れ替え待ちの取り消しを確認できません。Workplace の「いま」と受付停止の期限を確認してください。\n",
+    );
+    return 1;
+  }
 }
 
 function workplaceMigrations(
@@ -297,6 +367,14 @@ export async function runWorkplaceUpdate(
   let candidate: typeof CandidateModule;
   let candidateHost: Host;
   let stopRevision: string;
+  let drainRequested = false;
+  let drainId: string | undefined;
+  let deadline: number | undefined;
+  let waiting = "";
+  let cancellation: Promise<void> | undefined;
+  let removeInterrupt = () => {};
+  const interrupted = new AbortController();
+  const cancelCommand = `agent-bootstrap workplace update --target ${shellWord(repoRoot)} --cancel`;
   let rejectedBy: string[] = [];
   let backup: ReturnType<typeof workplaceMigrations>;
   let backupComplete = false;
@@ -320,6 +398,8 @@ export async function runWorkplaceUpdate(
     if (flags.target !== repoRoot) throw new Error("workplace-target-mismatch");
     pinned = await candidateRelease(options.candidate, old.root);
     await assertWorkplaceUpdate(pinned.root, old.commit, pinned.commit);
+    if (!(await workplaceOnOriginMain(pinned.root, pinned.commit)))
+      emit(originMainWarning);
     candidateCommand = `bun --no-env-file --no-install ${shellWord(join(pinned.root, "bin/agent-bootstrap.ts"))}`;
     nextCommand = `${candidateCommand} doctor --target ${shellWord(repoRoot)}${flags.claudeAuth ? ` --claude-auth ${flags.claudeAuth}` : ""}`;
     startCommand = `${candidateCommand} workplace ${old.args.map(shellWord).join(" ")}`;
@@ -332,13 +412,7 @@ export async function runWorkplaceUpdate(
     facts: Awaited<ReturnType<typeof inspect>>["facts"],
   ) {
     try {
-      saveWorkplacePreflight(
-        directory,
-        pinned.commit,
-        pinned.root,
-        binding,
-        facts,
-      );
+      saveWorkplacePreflight(directory, pinned.commit, binding, facts);
     } catch {
       emit("通知用の事前確認結果を保存できませんでした。");
     }
@@ -399,23 +473,71 @@ export async function runWorkplaceUpdate(
     return { ...checked, migrations: backup.migrations, changed };
   }
 
+  async function releaseAdmission(
+    operation: UpdateOperation,
+    reason: "cancelled" | "failed",
+  ) {
+    if (!drainRequested) return;
+    const reply = await request(directory, "workplace.updateCancel", {
+      instance: old.instance,
+      id: operation.id,
+      reason,
+    });
+    if ("error" in reply) {
+      if (reply.error.code === "stale-confirmation") return;
+      throw new Error(reply.error.code);
+    }
+    const { admission, warning } = reply.result as {
+      admission?: WorkplaceUpdateStatus["admission"];
+      warning?: string;
+    };
+    if (admission?.id === operation.id)
+      throw new Error("workplace-drain-reopen-unconfirmed");
+    if (warning) emit(warning);
+  }
+
   async function assertIdle() {
-    const status = await runningStatus(directory, request);
-    if (
-      status.instance !== old.instance ||
-      status.revision !== old.revision ||
-      status.stopping
-    )
-      throw new Error("stale-confirmation");
-    const held = vmJobHeld(host.env)
-      .slots.filter(({ held }) => held)
-      .map(({ slot }) => slot);
-    rejectedBy = [
-      ...status.blockers,
-      ...(held.length ? [`使用中の VM 枠 ${held.join(", ")}`] : []),
-    ];
-    if (rejectedBy.length) throw new Error("workplace-busy");
-    stopRevision = status.revision;
+    for (;;) {
+      if (interrupted.signal.aborted)
+        throw new Error("workplace-drain-cancelled");
+      const status = await runningStatus(directory, request);
+      if (status.instance !== old.instance || status.stopping)
+        throw new Error("stale-confirmation");
+      if (drainId) {
+        const admission = status.admission;
+        if (admission?.id !== drainId) {
+          if (status.admissionWarning) emit(status.admissionWarning);
+          const ended = status.admissionEnd;
+          throw new Error(
+            ended?.id === drainId && ended.reason === "expired"
+              ? "workplace-drain-expired"
+              : "workplace-drain-ended",
+          );
+        }
+        rejectedBy = [...new Set([...status.blockers, ...admission.blockers])];
+        const display = rejectedBy.join("、") || "実行中の仕事は終了しました";
+        if (display !== waiting) {
+          waiting = display;
+          emit(`待っている仕事: ${display}`);
+        }
+      } else {
+        if (status.revision !== old.revision)
+          throw new Error("stale-confirmation");
+        const held = vmJobHeld(host.env)
+          .slots.filter(({ held }) => held)
+          .map(({ slot }) => slot);
+        rejectedBy = [
+          ...status.blockers,
+          ...(held.length ? [`使用中の VM 枠 ${held.join(", ")}`] : []),
+        ];
+        if (rejectedBy.length) throw new Error("workplace-busy");
+      }
+      if (!rejectedBy.length) {
+        stopRevision = status.revision;
+        return;
+      }
+      await delay(500);
+    }
   }
 
   async function assertPinned() {
@@ -437,6 +559,14 @@ export async function runWorkplaceUpdate(
         emit(
           `移行後は同じ DB を旧版で使えない場合があります。\n  ${plan.migrations.join("\n  ")}`,
         );
+      if (old.admission) {
+        emit(
+          `入れ替えのために新しい仕事を止めています。期限 ${old.admission.deadline}\n取り消し ${cancelCommand}`,
+        );
+        if (old.admission.blockers.length)
+          emit(`待っている仕事: ${old.admission.blockers.join("、")}`);
+      }
+      if (old.admissionWarning) emit(old.admissionWarning);
       if (old.blockers.length)
         emit(`待っている仕事: ${old.blockers.join("、")}`);
       if (options.check) {
@@ -453,6 +583,12 @@ export async function runWorkplaceUpdate(
       return (
         (await io.prompt?.(
           `${reason} 続けるには「${phrase}」を入力してください: `,
+          deadline === undefined
+            ? undefined
+            : AbortSignal.any([
+                interrupted.signal,
+                AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+              ]),
         )) === phrase
       );
     },
@@ -464,9 +600,49 @@ export async function runWorkplaceUpdate(
         throw new Error("workplace-update-audit-failed");
       }
     },
+    async beginDrain(operation) {
+      if (!old.drainSupported) return;
+      drainRequested = true;
+      const reply = await request(directory, "workplace.updateBegin", {
+        instance: old.instance,
+        operation,
+        owner: process.pid,
+      });
+      if ("error" in reply) throw new Error(reply.error.code);
+      drainId = operation.id;
+      const onInterrupt = () => {
+        if (cancellation) return;
+        interrupted.abort();
+        cancellation = releaseAdmission(operation, "cancelled");
+        void cancellation.catch(() => {});
+      };
+      process.on("SIGINT", onInterrupt);
+      removeInterrupt = () => process.removeListener("SIGINT", onInterrupt);
+      const status = await runningStatus(directory, request);
+      if (status.admission?.id !== drainId)
+        throw new Error("workplace-drain-ended");
+      deadline = Date.parse(status.admission.deadline);
+      emit(
+        `入れ替えのために新しい仕事を止めています。期限 ${status.admission.deadline}\n取り消し Ctrl+C または別の端末から ${cancelCommand}`,
+      );
+    },
+    async releaseDrain(operation) {
+      removeInterrupt();
+      if (cancellation) {
+        try {
+          await cancellation;
+          return;
+        } catch {
+          return releaseAdmission(operation, "cancelled");
+        }
+      }
+      await releaseAdmission(operation, "failed");
+    },
     assertIdle,
     async test(variable) {
+      await assertIdle();
       await assertPinned();
+      if (drainId) await assertIdle();
       emit(`secrets test: ${variable}`);
       const retryTest = () =>
         emit(
@@ -495,6 +671,7 @@ export async function runWorkplaceUpdate(
       throw new Error("workplace-secret-test-failed");
     },
     async recheck(initial) {
+      if (drainId) await assertIdle();
       await assertPinned();
       const checked = await candidate.inspectWorkplaceCandidate(
         pinned.root,
@@ -525,11 +702,13 @@ export async function runWorkplaceUpdate(
       await assertPinned();
     },
     async stop(operation) {
+      if (interrupted.signal.aborted) return "workplace-drain-cancelled";
       const reply = await request(directory, "workplace.updateStop", {
         confirm: "Workplace を終える",
         instance: old.instance,
         revision: stopRevision,
         operation,
+        ...(drainId && { drain: true }),
       });
       if ("error" in reply) {
         if (reply.error.code === "workplace-stop-unconfirmed")
@@ -546,6 +725,21 @@ export async function runWorkplaceUpdate(
         if (detail) emit(detail);
         return reply.error.code;
       }
+      removeInterrupt();
+    },
+    async retryStop(reason) {
+      if (
+        !drainId ||
+        ![
+          "workplace-busy",
+          "workplace-vm-jobs-busy",
+          "workplace-publishing",
+          "stale-confirmation",
+        ].includes(reason)
+      )
+        return false;
+      await delay(500);
+      return true;
     },
     async waitForExit() {
       const deadline = Date.now() + 8 * 60_000;
@@ -641,6 +835,12 @@ export async function runWorkplaceUpdate(
       }
     },
     report(code, state) {
+      if (code === "workplace-drain-reopen-unconfirmed") {
+        emit(
+          `${code}  受付の再開を確認できません。Workplace の「いま」と期限を確認し、必要なら ${cancelCommand} を実行してください。`,
+        );
+        return;
+      }
       if (state === "ready") {
         emit(
           `${code}  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。`,

@@ -274,6 +274,7 @@ interface ConductorOptions extends InvestigatorOptions {
   cancelExecutorVmWait?: (request: ExecutorVmSlotRequest) => void;
   executorVmConfiguration?: ReadExecutorVmConfiguration;
   canContinue?: () => boolean;
+  canStartWork?: () => boolean;
   nextTask?: NextTaskSource;
   askPlanner?: (input: {
     executionId: string;
@@ -386,9 +387,11 @@ function assertPin(state: V2Task, pin: PinnedCandidate) {
 
 // Only admission can suspend a split turn. Once admitted, the tick owns
 // the phase through its result or the next admission wait.
+type ExecutorVmWaitEnd = boolean | "workplace-drain-active";
+
 class ExecutorVmTurn {
   #step = Promise.withResolvers<void>();
-  #poll: ((cancel: boolean) => boolean) | undefined;
+  #poll: ((cancel: ExecutorVmWaitEnd) => boolean) | undefined;
 
   start(run: () => Promise<void>) {
     void run().then(
@@ -402,12 +405,12 @@ class ExecutorVmTurn {
     return this.#poll !== undefined;
   }
 
-  park(poll: (cancel: boolean) => boolean) {
+  park(poll: (cancel: ExecutorVmWaitEnd) => boolean) {
     this.#poll = poll;
     this.#step.resolve();
   }
 
-  async resume(cancel = false) {
+  async resume(cancel: ExecutorVmWaitEnd = false) {
     if (!this.#poll) return false;
     this.#step = Promise.withResolvers<void>();
     if (!this.#poll(cancel)) return false;
@@ -507,12 +510,12 @@ export class Conductor {
     }
   }
 
-  async #cancelExecutorTurns() {
+  async #cancelExecutorTurns(reason: ExecutorVmWaitEnd = true) {
     const errors: unknown[] = [];
     for (const [taskId, turn] of this.#executorTurns) {
       this.#executorTurns.delete(taskId);
       try {
-        await turn.resume(true);
+        await turn.resume(reason);
       } catch (error) {
         errors.push(error);
       }
@@ -528,6 +531,10 @@ export class Conductor {
       throw this.#recoveryConfigError;
     }
     if (!this.#canContinue()) return false;
+    if (!this.#canStart()) {
+      await this.#cancelExecutorTurns("workplace-drain-active");
+      return false;
+    }
     const observation = this.#options.observeHostRecovery?.();
     for (const [taskId, turn] of this.#executorTurns) {
       try {
@@ -545,7 +552,7 @@ export class Conductor {
     }
     // Resuming only an Executor says nothing about the demand for the
     // scheduler's other VM jobs. Leave their exclusive turn intact.
-    if (!this.#canContinue()) return false;
+    if (!this.#canStart()) return false;
     const poll = () => this.#tickScheduledWork(observation);
     return this.#options.pollVmJobs?.(poll) ?? poll();
   }
@@ -571,9 +578,11 @@ export class Conductor {
           ),
         () => this.#canContinue() && !observation?.outage,
         this.#options.scan,
+        () => this.#canStart() && !observation?.outage,
       ))
     )
       return true;
+    if (!this.#canStart()) return false;
     for (const { state, wait } of store.waitingV2Tasks()) {
       const now = this.#now();
       const result = evaluateResume(
@@ -603,6 +612,11 @@ export class Conductor {
       });
       if (changed) return true;
     }
+    const canContinueInvestigator = () =>
+      this.#canContinue() &&
+      !store.hostCheckJob() &&
+      !this.#options.observeHostRecovery?.().outage &&
+      !store.workflowRead((db) => readStalls(db).outage);
     if (
       await tickInvestigator(
         {
@@ -627,18 +641,15 @@ export class Conductor {
         () => this.#now(),
         () => this.#durationNow(),
         () => tryVmJobSlot("base", true),
-        () =>
-          this.#canContinue() &&
-          !store.hostCheckJob() &&
-          !this.#options.observeHostRecovery?.().outage &&
-          !store.workflowRead((db) => readStalls(db).outage),
+        canContinueInvestigator,
+        () => this.#canStart() && canContinueInvestigator(),
       )
     )
       return true;
     let transitioned = false;
     let usedVmSlot = false;
     const skipped = new Set<string>();
-    while (!usedVmSlot && this.#canContinue()) {
+    while (!usedVmSlot && this.#canStart()) {
       const scheduled =
         store.nextStartableV2Task(skipped) ??
         store.nextRetryableV2Plan(
@@ -741,7 +752,7 @@ export class Conductor {
       !transitioned &&
       !usedVmSlot &&
       !observation?.outage &&
-      this.#canContinue() &&
+      this.#canStart() &&
       goalPlanner
     ) {
       const turn = store.nextGoalPlanningTurn(clock());
@@ -755,6 +766,7 @@ export class Conductor {
           () => this.#canContinue(),
           this.#options.scan,
           invalidBudget,
+          () => this.#canStart(),
         );
       let release: (() => void) | undefined;
       try {
@@ -892,7 +904,7 @@ export class Conductor {
         error.code !== "toolchain-profile"
       )
         throw error;
-      if (priorFailure && priorFailure.code !== "interrupted")
+      if (priorFailure && !this.#retryableStagePause(priorFailure.code))
         this.#recordActorFailure(task, state, priorFailure);
       else this.#advance(task, state, actorFailed(error.code));
       return;
@@ -1003,7 +1015,7 @@ export class Conductor {
           resolutionPin,
           "environment-resolve-config-changed",
         );
-      else if (priorFailure && priorFailure.code !== "interrupted")
+      else if (priorFailure && !this.#retryableStagePause(priorFailure.code))
         this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
@@ -1114,12 +1126,13 @@ export class Conductor {
         ...(resumePin && { resumePin }),
       });
     } catch (error) {
+      if (!this.#canStart()) return;
       if (!(
         error instanceof GitIntegrationError ||
         error instanceof InstructionLayerError
       ))
         throw error;
-      if (priorFailure && priorFailure.code !== "interrupted")
+      if (priorFailure && !this.#retryableStagePause(priorFailure.code))
         this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(
@@ -1129,11 +1142,12 @@ export class Conductor {
         );
       return;
     }
+    if (!this.#canStart()) return;
     if (
       attempt.verificationDigest &&
       attempt.verificationDigest !== verificationDigest
     ) {
-      if (priorFailure && priorFailure.code !== "interrupted")
+      if (priorFailure && !this.#retryableStagePause(priorFailure.code))
         this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
@@ -1141,13 +1155,39 @@ export class Conductor {
     }
     const events = await attempt.journal.read();
     const tail = workTail(events);
-    if (!this.#canContinue()) return;
+    if (!this.#canStart()) return;
     if (
       priorFailure &&
-      priorFailure.code !== "interrupted" &&
+      !this.#retryableStagePause(priorFailure.code) &&
       !this.#hasStageResult(state, tail, priorFailure)
     ) {
       this.#recordActorFailure(task, state, priorFailure);
+      return;
+    }
+    if (priorFailure?.code === "workplace-drain-active") {
+      // A cancelled admission consumes no interruption allowance. If the
+      // resolver had authorized its inputs, resume from the pinned candidate.
+      const resolving = tail?.kind === "environment.resolve-authorized";
+      const pin = resolving
+        ? await attempt.flow.currentCandidate!()
+        : undefined;
+      if (!this.#canStart()) return;
+      if (
+        pin &&
+        (pin.base !== state.baseMainCommit ||
+          (tail?.kind === "environment.resolve-authorized" &&
+            pin.digest !== tail.digest))
+      )
+        throw new Error("candidate-mismatch");
+      store.transitionV2Task(task.id, state.revision, {
+        stage: state.stage,
+        reason: resolving
+          ? "environment-resolution-resumed"
+          : "executor-vm-not-started",
+        ...(pin && { ...pinFields(pin), patchId: null }),
+        ...(tail &&
+          uncertain(tail) && { journalAttempt: state.journalAttempt + 1 }),
+      });
       return;
     }
     if (
@@ -1196,7 +1236,7 @@ export class Conductor {
       );
       return;
     }
-    if (!this.#canContinue()) return;
+    if (!this.#canStart()) return;
     if (recovering && this.#holdExpiredRecovery(state)) return;
     if (outage) {
       this.#waitForHostOutage(state, outage, recovering);
@@ -1207,7 +1247,7 @@ export class Conductor {
       (await store.prepareV2CarriedReview(state))
     )
       return;
-    if (!this.#canContinue()) return;
+    if (!this.#canStart()) return;
     // Let prior local exclusive waiters retry before preparing a new turn.
     if (admitExecutorVm && this.#options.deferExecutorVmForExclusiveTurn?.())
       return;
@@ -1291,6 +1331,8 @@ export class Conductor {
           !store.canContinueV2Executor(task.id, state.revision, executionId)
         )
           throw new ExecutorVmStartCancelled();
+        if (!this.#canStart())
+          throw new ExecutorVmStartCancelled("workplace-drain-active");
       };
       const assertCurrent = () => {
         assertTaskCurrent();
@@ -1357,7 +1399,10 @@ export class Conductor {
         (resolve, reject) => {
           turn.park((cancel) => {
             try {
-              if (cancel) throw new ExecutorVmStartCancelled();
+              if (cancel)
+                throw new ExecutorVmStartCancelled(
+                  cancel === true ? undefined : cancel,
+                );
               const lease = poll();
               if (!lease) return false;
               resolve(lease);
@@ -1466,6 +1511,14 @@ export class Conductor {
 
   #canContinue() {
     return !this.#stopping && (this.#options.canContinue?.() ?? true);
+  }
+
+  #canStart() {
+    return this.#canContinue() && this.#options.canStartWork?.() !== false;
+  }
+
+  #retryableStagePause(code: string) {
+    return code === "interrupted" || code === "workplace-drain-active";
   }
 
   #advance(
@@ -1655,7 +1708,10 @@ export class Conductor {
     if (!state.baseMainCommit) {
       let baseMainCommit: string;
       try {
-        baseMainCommit = await currentMain({ fresh: true });
+        baseMainCommit = await currentMain({
+          fresh: true,
+          finishingWork: true,
+        });
       } catch {
         this.#advance(task, state, actorFailed("base-unavailable"));
         return;
@@ -1794,7 +1850,14 @@ export class Conductor {
          ORDER BY q.rowid DESC LIMIT 1`,
         )
         .get(state.taskId, mode);
-      if (!row || (row.status !== "failed" && row.status !== "timed-out"))
+      if (
+        !row ||
+        (row.status !== "failed" &&
+          row.status !== "timed-out" &&
+          !(
+            row.status === "cancelled" && row.code === "workplace-drain-active"
+          ))
+      )
         return null;
       const code =
         mode === "task" &&
@@ -2375,7 +2438,8 @@ export class Conductor {
       if (
         splitVmJobs &&
         (worker.failure === "interrupted" ||
-          worker.failure === "executor-prompt-changed")
+          worker.failure === "executor-prompt-changed" ||
+          worker.failure === "workplace-drain-active")
       )
         return;
       if (worker.failure === "stale-task-stage")
@@ -3196,8 +3260,12 @@ export class Conductor {
             execution,
             scan,
             current: bindingCurrent,
+            ...(this.#options.canStartWork && {
+              canStart: this.#options.canStartWork,
+            }),
           });
-      if (host.status === "blocked" || !current()) return;
+      if (host.status === "paused" || host.status === "blocked" || !current())
+        return;
       if (host.status === "boundary") {
         this.#holdFeedback(task, state, host.reason, host.reason);
         return;

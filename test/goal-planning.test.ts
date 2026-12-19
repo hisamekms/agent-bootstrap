@@ -1431,6 +1431,59 @@ test("audit-backed human criteria evidence closes a Goal without any Task", asyn
   );
 });
 
+test("an admitted Planner completes its Goal after Workplace admission closes", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  assert.ok(
+    await dispatchPolicy(f.store, "goal.editNote", {
+      id,
+      version: 1,
+      edit: {
+        text: "An existing fixture meets criterion-1.",
+        change: "specification",
+      },
+    }),
+  );
+  const decision = f.store.getGoalNote(id)!.sections.decisions[0]!;
+  let open = true;
+  let finishingReads = 0;
+  const pending = f.store.nextGoalPlanningTurn();
+  assert.ok(pending);
+  await planGoal(
+    f.store,
+    async (options) => {
+      if (!open) {
+        assert.equal(options?.finishingWork, true);
+        finishingReads++;
+      }
+      return main;
+    },
+    {
+      contains: async () => false,
+      async run(input) {
+        open = false;
+        return answer(
+          input,
+          completion("human-decision", decision.provenance.sourceRecordId),
+        );
+      },
+    },
+    pending,
+    () => true,
+    undefined,
+    undefined,
+    () => open,
+  );
+  assert.equal(finishingReads, 1);
+  assert.equal(f.store.getGoal(id)?.status, "done");
+  assert.equal(
+    f.store
+      .listEvents({ subjectId: id, limit: 50 })
+      .filter(({ kind }) => kind === "goal.planner-authorized").length,
+    1,
+  );
+});
+
 for (const scenario of [
   "inherits",
   "explicit",

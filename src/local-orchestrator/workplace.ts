@@ -222,7 +222,12 @@ export function runRecyclingWorkplace(
     ...(onDemand && {
       onDemand: () => {
         const result = interactive?.start();
-        if (!interactive || (result && result !== "concierge-not-stopped"))
+        if (
+          !interactive ||
+          (result &&
+            result !== "concierge-not-stopped" &&
+            result !== "workplace-drain-active")
+        )
           throw new Error(result ?? "terminal-unavailable");
       },
     }),
@@ -261,6 +266,9 @@ export function runRecyclingWorkplace(
           store: api.store,
           signal,
           idleMs: onDemand.idleMs,
+          ...(api.workplaceUpdate && {
+            canStart: api.workplaceUpdate.canStart,
+          }),
           ...(initialResume !== undefined && { initialResume }),
           launch: (session) =>
             launch({

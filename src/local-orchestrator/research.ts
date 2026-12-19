@@ -70,6 +70,7 @@ export interface ResearchServiceOptions {
   readonly pool: Pick<ResearchSettings, "concurrency" | "queue"> &
     Partial<Pick<ResearchSettings, "standby">>;
   readonly standbyWanted?: () => boolean;
+  readonly canStart?: () => boolean;
   readonly scan?: CredentialScanner;
   /** Snapshot owned copies of host-held credentials. No Keychain prompts. */
   readonly knownSecrets?: (caller: ResearchCallerContext) => {
@@ -82,6 +83,7 @@ interface ResearchProvider {
   /** Runs one question and owns the VM through teardown. */
   readonly run: TrustedHost["runResearcher"];
   refresh?(): Promise<void>;
+  busy?(): boolean;
   shutdown?(): Promise<void>;
 }
 
@@ -229,6 +231,10 @@ class StandbyResearchProvider implements ResearchProvider {
     }
   }
 
+  busy() {
+    return !!this.#maintaining || this.#idle.length > 0;
+  }
+
   refresh() {
     if (this.#closing) return Promise.resolve();
     if (!this.#wanted()) this.#preparing?.abort();
@@ -252,7 +258,14 @@ class StandbyResearchProvider implements ResearchProvider {
   }
 }
 
-type SlotResult = "ready" | "interrupted" | "caller-time";
+type SlotResult =
+  "ready" | "interrupted" | "caller-time" | "workplace-drain-active";
+const workplaceDrainRefusal = {
+  status: "refused",
+  code: "workplace-drain-active",
+  message:
+    "Workplace is waiting to update. Continue without research for this turn.",
+} as const;
 
 function researchLimit(): ResearchResult {
   return {
@@ -266,7 +279,9 @@ function researchLimit(): ResearchResult {
 export class ResearchService {
   readonly #options: ResearchServiceOptions;
   readonly #provider: ResearchProvider;
-  readonly #waiting = new Set<() => void>();
+  readonly #waiting = new Set<
+    (result: "ready" | "workplace-drain-active") => void
+  >();
   #running = 0;
 
   constructor(options: ResearchServiceOptions) {
@@ -288,6 +303,17 @@ export class ResearchService {
     await this.#provider.refresh?.();
   }
 
+  busy() {
+    return this.#running > 0 || this.#provider.busy?.() === true;
+  }
+
+  admissionChanged() {
+    if (this.#options.canStart?.() === false) {
+      for (const finish of this.#waiting) finish("workplace-drain-active");
+    } else this.#dispatchWaiting();
+    void this.refreshStandby();
+  }
+
   async shutdown() {
     await this.#provider.shutdown?.();
   }
@@ -297,21 +323,21 @@ export class ResearchService {
     signal: AbortSignal | undefined,
   ): SlotResult | Promise<SlotResult> {
     if (signal?.aborted) return "interrupted";
-    if (this.#running < this.#options.pool.concurrency) {
+    if (this.#options.canStart?.() === false) return "workplace-drain-active";
+    if (!this.#waiting.size && this.#running < this.#options.pool.concurrency) {
       this.#running++;
       return "ready";
     }
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: SlotResult) => {
-        this.#waiting.delete(dispatch);
+        this.#waiting.delete(finish);
         clearTimeout(timer);
         signal?.removeEventListener("abort", interrupt);
         if (result === "ready") this.#running++;
         resolve(result);
       };
       const interrupt = () => finish("interrupted");
-      const dispatch = () => finish("ready");
       const checkDeadline = () => {
         if (waitDeadline === undefined) return;
         const left = waitDeadline - performance.now();
@@ -322,15 +348,26 @@ export class ResearchService {
             Math.min(Math.ceil(left), 2 ** 31 - 1),
           );
       };
-      this.#waiting.add(dispatch);
+      this.#waiting.add(finish);
       signal?.addEventListener("abort", interrupt, { once: true });
       checkDeadline();
     });
   }
 
+  #dispatchWaiting() {
+    while (
+      this.#options.canStart?.() !== false &&
+      this.#running < this.#options.pool.concurrency
+    ) {
+      const next = this.#waiting.values().next().value;
+      if (!next) return;
+      next("ready");
+    }
+  }
+
   #releaseSlot() {
     this.#running--;
-    this.#waiting.values().next().value?.();
+    this.#dispatchWaiting();
     if (this.#running === 0) void this.refreshStandby();
   }
 
@@ -353,6 +390,24 @@ export class ResearchService {
       callerActor: caller.actor,
       question: validateResearchQuestion(question),
     };
+    const isActive = () => {
+      if (caller.actor === "Concierge")
+        return store.isActiveConciergeSession(caller.executionId);
+      const execution = store.getExecution(caller.executionId);
+      return (
+        execution?.status === "running" && execution.actor === caller.actor
+      );
+    };
+    const sessionInactive = {
+      status: "refused",
+      code: "session-inactive",
+      message: "The calling session has ended.",
+    } as const;
+    if (signal?.aborted || !isActive()) return sessionInactive;
+    if (this.#options.canStart?.() === false) {
+      store.refuseResearch(request, workplaceDrainRefusal.code);
+      return workplaceDrainRefusal;
+    }
     const { values: knownValues, unavailable = 0 } = knownSecrets?.(caller) ?? {
       values: [],
     };
@@ -385,20 +440,7 @@ export class ResearchService {
           };
         }
       }
-      const isActive = () => {
-        if (caller.actor === "Concierge")
-          return store.isActiveConciergeSession(caller.executionId);
-        const execution = store.getExecution(caller.executionId);
-        return (
-          execution?.status === "running" && execution.actor === caller.actor
-        );
-      };
-      if (signal?.aborted || !isActive())
-        return {
-          status: "refused",
-          code: "session-inactive",
-          message: "The calling session has ended.",
-        };
+      if (signal?.aborted || !isActive()) return sessionInactive;
       const screening = {
         skippedKnownSecrets: screen.skippedKnownSecrets,
         unavailableCredentials: unavailable,
@@ -423,6 +465,10 @@ export class ResearchService {
             "Research refused because the question did not pass credential screening." +
             screeningNote,
         };
+      }
+      if (this.#options.canStart?.() === false) {
+        store.refuseResearch(request, workplaceDrainRefusal.code, screening);
+        return workplaceDrainRefusal;
       }
       const deadline =
         callerDeadline === undefined
@@ -504,6 +550,13 @@ export class ResearchService {
             "The calling session has ended.",
             "interrupted",
           );
+        }
+        if (
+          admission === "workplace-drain-active" ||
+          this.#options.canStart?.() === false
+        ) {
+          await fail(workplaceDrainRefusal.code, workplaceDrainRefusal.message);
+          return workplaceDrainRefusal;
         }
         if (admission === "caller-time" || remaining() < MIN_RESEARCH_MS) {
           await fail(callerTimeResult.code);

@@ -1,3 +1,4 @@
+import { WorkplaceAdmissionClosed } from "./workplace-update-control.ts";
 import { createHmac, randomBytes } from "node:crypto";
 import {
   EnvironmentError,
@@ -38,6 +39,7 @@ export type WorkplaceEnvironmentBuild =
 type WorkplaceEnvironmentErrorCode =
   | "environment-unavailable"
   | "environment-current"
+  | "workplace-drain-active"
   | "environment-build-running"
   | "confirmation-mismatch"
   | "write-failed";
@@ -61,12 +63,14 @@ export function createWorkplaceEnvironment({
   host,
   journal,
   signal,
+  canStart,
 }: {
   target: Parameters<typeof buildEnvironment>[0];
   profile: ProfileLockEntry | undefined;
   host: Parameters<typeof buildEnvironment>[2];
   journal: Pick<OrchestratorStore, "recordWorkplaceEnvironmentBuild">;
   signal?: AbortSignal;
+  canStart?: () => boolean;
 }) {
   const store = new EnvironmentStore(target.project.id, host.env);
   const secret = randomBytes(32);
@@ -156,6 +160,7 @@ export function createWorkplaceEnvironment({
       preview: { key },
     }: Awaited<ReturnType<typeof prepareBuild>>,
     unlock: () => void,
+    previous: WorkplaceEnvironmentBuild | null,
   ) {
     try {
       const result = await buildEnvironment(target, buildProfile, host, {
@@ -163,9 +168,14 @@ export function createWorkplaceEnvironment({
         tree,
         config,
         signal: buildSignal,
+        ...(canStart && { canStart }),
       }).finally(unlock);
       build = { state: "succeeded", ...result };
     } catch (error) {
+      if (error instanceof WorkplaceAdmissionClosed) {
+        build = previous;
+        return;
+      }
       const failure =
         error instanceof EnvironmentError ? error : new EnvironmentError();
       build = {
@@ -200,6 +210,8 @@ export function createWorkplaceEnvironment({
     },
     async start(confirmation: string) {
       requireIdle();
+      if (canStart?.() === false)
+        throw new WorkplaceEnvironmentError("workplace-drain-active");
       starting = true;
       let unlock: (() => void) | undefined;
       try {
@@ -207,6 +219,8 @@ export function createWorkplaceEnvironment({
         if (!unlock)
           throw new WorkplaceEnvironmentError("environment-build-running");
         const prepared = await prepareBuild();
+        if (canStart?.() === false)
+          throw new WorkplaceEnvironmentError("workplace-drain-active");
         if (confirmation !== prepared.preview.confirmation)
           throw new WorkplaceEnvironmentError("confirmation-mismatch");
         if (buildSignal.aborted)
@@ -222,8 +236,9 @@ export function createWorkplaceEnvironment({
           throw new WorkplaceEnvironmentError("write-failed");
         }
         generation++;
+        const previous = build;
         build = { state: "running", key: prepared.preview.key };
-        running = runBuild(prepared, unlock);
+        running = runBuild(prepared, unlock, previous);
         unlock = undefined;
         return build;
       } finally {

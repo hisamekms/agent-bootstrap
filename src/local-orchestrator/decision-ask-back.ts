@@ -234,6 +234,7 @@ export async function tickDecisionAskBack(
   trySlot: (target: DecisionAskBackTarget) => (() => void) | undefined,
   canContinue: () => boolean,
   scan?: CredentialScanner,
+  canStart = canContinue,
 ) {
   const request = store.workflowRead((db) =>
     nextRequest(db, new Date().toISOString()),
@@ -267,7 +268,7 @@ export async function tickDecisionAskBack(
     return finish({ failure: "timed-out" });
   const current = target();
   if (!current) return finish({ failure: "failed" });
-  if (!canContinue() || store.hostCheckJob()) return false;
+  if (!canStart() || store.hostCheckJob()) return false;
   let release: (() => void) | undefined;
   try {
     release = trySlot(current);

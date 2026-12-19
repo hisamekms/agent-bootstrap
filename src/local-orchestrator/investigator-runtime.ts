@@ -237,25 +237,33 @@ export async function tickInvestigator(
   now: () => number,
   durationNow: () => number,
   trySlot: () => (() => void) | undefined,
-  canLaunch: () => boolean,
+  canContinue: () => boolean,
+  canStart = canContinue,
 ) {
   const { store, investigate, scan, goalPlanner } = options;
   if (store.hostCheckJob()) return false;
-  // A stopped host cannot confirm an authorized restart. Never replay it.
-  const interruptedRestart = store.workflowRead((db) =>
+  // A queued authorization can survive a swap. Once a restart is sent,
+  // reconcile it from audited readiness instead of replaying the request.
+  const pendingRestart = store.workflowRead((db) =>
     db
       .query<{
         taskId: string;
         revision: number;
         executionId: string;
         ready: number;
+        started: number;
       }>(
         `SELECT a.subject_id AS taskId, json_extract(a.data, '$.revision') AS revision,
           json_extract(a.data, '$.executionId') AS executionId,
           EXISTS (SELECT 1 FROM events r WHERE r.kind = 'concierge.on-demand-ready'
             AND r.subject_kind = 'project' AND r.rowid > a.rowid
             AND json_extract(r.data, '$.repairExecutionId') =
-              json_extract(a.data, '$.executionId')) AS ready
+              json_extract(a.data, '$.executionId')) AS ready,
+          (json_extract(a.data, '$.deferred') IS NOT 1 OR EXISTS (
+            SELECT 1 FROM events s WHERE s.subject_kind = 'task' AND s.subject_id = a.subject_id
+              AND s.kind = 'task.repair-action-started' AND s.rowid > a.rowid
+              AND json_extract(s.data, '$.executionId') = json_extract(a.data, '$.executionId')
+          )) AS started
         FROM events a WHERE a.subject_kind = 'task' AND a.kind = 'task.repair-action-authorized'
           AND json_extract(a.data, '$.action') = 'restart-workplace-component'
           AND NOT EXISTS (SELECT 1 FROM events f WHERE f.subject_id = a.subject_id
@@ -265,12 +273,55 @@ export async function tickInvestigator(
       )
       .get(),
   );
-  if (interruptedRestart)
-    return finishWorkplaceRepair(
-      store,
-      interruptedRestart,
-      !!interruptedRestart.ready,
-    );
+  async function startWorkplaceRepair(
+    restart: Parameters<typeof finishWorkplaceRepair>[1],
+  ) {
+    if (!canStart()) return false;
+    const repairWorkplace = options.workplaceRepair;
+    if (!repairWorkplace?.available())
+      return finishWorkplaceRepair(store, restart, false);
+    const ready = store.workflowWrite((db, audit) => {
+      const current = v2Task(db, restart.taskId);
+      const repair = latestRepair(db, restart.taskId);
+      if (
+        !current ||
+        current.revision !== restart.revision ||
+        goalWaiting(store, current.goalId) ||
+        goalNoteBoundaryHold(db, current.goalId) ||
+        store.v2GoalDiscardRequested(current.goalId) ||
+        hasLiveWork(db, restart.taskId) ||
+        repair?.status !== "repairing" ||
+        repair.executionId !== restart.executionId ||
+        repair.action !== workplaceAction
+      )
+        return false;
+      audit.append("task.repair-action-started", "task", restart.taskId, {
+        executionId: restart.executionId,
+        revision: restart.revision,
+        action: workplaceAction,
+      });
+      return true;
+    });
+    if (!ready) return finishWorkplaceRepair(store, restart, false);
+    let fixed = false;
+    try {
+      fixed = await repairWorkplace.restart(restart.executionId);
+    } catch (error) {
+      if (mustPropagate(error)) throw error;
+    }
+    return finishWorkplaceRepair(store, restart, fixed);
+  }
+
+  if (pendingRestart) {
+    if (pendingRestart.started || pendingRestart.ready)
+      return finishWorkplaceRepair(
+        store,
+        pendingRestart,
+        !!pendingRestart.ready,
+      );
+    if (await startWorkplaceRepair(pendingRestart)) return true;
+  }
+  if (!canStart()) return false;
   const candidates = store.workflowRead((db) =>
     db
       .query<{ taskId: string }>(
@@ -419,7 +470,8 @@ export async function tickInvestigator(
 
   for (const { state, context, roundLimit, attachment } of pending) {
     if (state.holdReason === "investigator-replan") {
-      if (await replan(options, state, now, trySlot, canLaunch)) return true;
+      if (await replan(options, state, now, trySlot, canContinue, canStart))
+        return true;
       continue;
     }
     const { stop, cause, run } = context;
@@ -509,7 +561,7 @@ export async function tickInvestigator(
           else if (
             diagnosis &&
             proposedRepair &&
-            canLaunch() &&
+            canContinue() &&
             !store.hostCheckJob() &&
             !goalWaiting(store, state.goalId) &&
             !goalNoteBoundaryHold(db, state.goalId) &&
@@ -677,7 +729,10 @@ export async function tickInvestigator(
                 revision: next.revision,
                 stage: state.stage,
                 attempt: state.journalAttempt,
-                ...(action === workplaceAction && { component: "Concierge" }),
+                ...(action === workplaceAction && {
+                  component: "Concierge",
+                  deferred: true,
+                }),
               },
             );
             recordRepair(
@@ -841,7 +896,7 @@ export async function tickInvestigator(
       });
 
     if (run) return finish(run, "failed", 0, "investigator-interrupted");
-    if (!investigate || !canLaunch()) continue;
+    if (!investigate || !canStart()) continue;
     const note = store.getGoalNote(state.goalId);
     const exhaustedAction =
       context.repair &&
@@ -1104,19 +1159,8 @@ export async function tickInvestigator(
     } finally {
       release();
     }
-    if (workplaceRestart) {
-      let fixed = false;
-      try {
-        fixed =
-          canLaunch() &&
-          (await options.workplaceRepair!.restart(
-            workplaceRestart.executionId,
-          ));
-      } catch (error) {
-        if (mustPropagate(error)) throw error;
-      }
-      return finishWorkplaceRepair(store, workplaceRestart, fixed);
-    }
+    if (workplaceRestart && canStart())
+      return startWorkplaceRepair(workplaceRestart);
     return transitioned;
   }
   return false;
@@ -1127,7 +1171,8 @@ async function replan(
   state: V2Task,
   now: () => number,
   trySlot: () => (() => void) | undefined,
-  canLaunch: () => boolean,
+  canContinue: () => boolean,
+  canStart = canContinue,
 ) {
   const { store, goalPlanner: planner, scan, currentMain } = options;
   const pending = store.workflowRead((db) => ({
@@ -1176,7 +1221,7 @@ async function replan(
   if (pending.attempts >= REPLAN_ATTEMPT_LIMIT)
     return fail("replan-retry-limit");
   if (!planner || !diagnosis) return fail("replacement-requires-human");
-  if ((pending.retryAt !== null && now() < pending.retryAt) || !canLaunch())
+  if ((pending.retryAt !== null && now() < pending.retryAt) || !canStart())
     return false;
   let release: (() => void) | undefined;
   try {
@@ -1190,6 +1235,18 @@ async function replan(
     const goal = store.getGoal(state.goalId);
     const note = store.getGoalNote(state.goalId);
     if (!goal || !note) return fail("missing-goal-note");
+    async function freshMain(finishingWork?: true) {
+      try {
+        return await currentMain({
+          fresh: true,
+          ...(finishingWork && { finishingWork }),
+        });
+      } catch (error) {
+        if (mustPropagate(error)) throw error;
+      }
+    }
+    const main = await freshMain();
+    if (!canStart()) return false;
     const executionId = randomUUID();
     // The execution ID also binds the replacement answer to this one-shot turn.
     const authorized = store.workflowWrite((db, audit) => {
@@ -1199,7 +1256,7 @@ async function replan(
         goalNoteBoundaryHold(db, state.goalId) ||
         replanAttemptCount(db, state) !== pending.attempts ||
         (retryAt !== null && now() < retryAt) ||
-        !canLaunch()
+        !canStart()
       )
         return false;
       audit.append("task.diagnosis-replan-authorized", "task", state.taskId, {
@@ -1210,14 +1267,7 @@ async function replan(
     });
     if (!authorized) return false;
     authorizedExecution = executionId;
-    const readMain = async () => {
-      let main: string | undefined;
-      try {
-        main = await currentMain({ fresh: true });
-      } catch (error) {
-        if (mustPropagate(error)) throw error;
-      }
-      if (main) return main;
+    function waitForMain() {
       if (
         !options.hasHostOutage?.() &&
         pending.attempts + 1 < REPLAN_ATTEMPT_LIMIT
@@ -1237,10 +1287,9 @@ async function replan(
           );
         });
       }
-      return null;
-    };
-    const main = await readMain();
-    if (!main || !canLaunch()) return true;
+      return true;
+    }
+    if (!main) return waitForMain();
     const replacement = {
       taskId: state.taskId,
       revision: state.revision,
@@ -1265,7 +1314,7 @@ async function replan(
           .slice(0, 512),
       },
     });
-    if (!canLaunch()) return true;
+    if (!canContinue()) return true;
     const handoffs = note.sections["findings-handoff"];
     const parsed = parsePlannerAnswer(result.answer, {
       scan: builtInCredentialMatch,
@@ -1302,8 +1351,9 @@ async function replan(
       return fail(credentialHoldReason(error));
     }
     await planner.validateTask?.(task, main);
-    const current = await readMain();
-    if (!current || !canLaunch()) return true;
+    const current = await freshMain(true);
+    if (!canContinue()) return true;
+    if (!current) return waitForMain();
     if (current !== main) return fail("stale-planner-answer");
     const reason = store.recordPlannerTask(
       goal.id,
@@ -1326,7 +1376,7 @@ async function replan(
     if (
       reason !== "credential-leak" &&
       reason !== "scan-incomplete" &&
-      !canLaunch()
+      !canContinue()
     )
       return true;
     return fail(reason);

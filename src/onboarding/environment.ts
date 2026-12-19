@@ -1,3 +1,4 @@
+import { WorkplaceAdmissionClosed } from "../local-orchestrator/workplace-update-control.ts";
 import { withVmJob } from "../local-orchestrator/vm-job.ts";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
@@ -413,6 +414,7 @@ export async function buildEnvironment(
     config?: ReturnType<typeof environmentBuildConfig>;
     showResponsibility?: (notice: string) => void;
     signal?: AbortSignal;
+    canStart?: () => boolean;
   },
 ) {
   const { store, signal } = options;
@@ -445,6 +447,7 @@ export async function buildEnvironment(
     config.environment,
     profileName,
   );
+  if (options.canStart?.() === false) throw new WorkplaceAdmissionClosed();
   const result = await withVmJob(
     host.env,
     () =>

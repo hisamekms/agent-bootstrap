@@ -224,6 +224,11 @@ export interface PublishProvider {
     expectedHead: string,
     mergeMessage?: { subject?: string; body: string },
   ): Promise<void>;
+  findPullRequestComment?(
+    destination: PublishDestination,
+    number: number,
+    comment: string,
+  ): Promise<boolean>;
   ensurePullRequestComment?(
     destination: PublishDestination,
     number: number,

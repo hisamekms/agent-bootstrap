@@ -121,6 +121,7 @@ export interface InboxSource {
   secretTests?: () => readonly SecretTestFact[];
   authNotices?: (now: number) => readonly InboxItem[];
   workplaceUpdates?: (now: number) => readonly InboxItem[];
+  workplaceAdmission?: () => readonly InboxItem[];
 }
 
 export interface InboxTaskMerge {
@@ -317,7 +318,14 @@ export async function conciergeInbox(
 }
 
 export function projectInbox(
-  { store, target, secretTests, authNotices, workplaceUpdates }: InboxSource,
+  {
+    store,
+    target,
+    secretTests,
+    authNotices,
+    workplaceUpdates,
+    workplaceAdmission,
+  }: InboxSource,
   {
     includeResolved = false,
     now = Date.now(),
@@ -602,6 +610,7 @@ export function projectInbox(
     weight === "action" && state !== "resolved";
   // Keep automatic waits and history behind decisions that still need action.
   const combined = [
+    ...(workplaceAdmission?.() ?? []),
     ...checks.filter(unresolvedAction),
     ...pullRequests.filter(({ kind }) => kind === "pr-merge"),
     ...items.filter(unresolvedAction),

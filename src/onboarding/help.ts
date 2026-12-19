@@ -461,8 +461,9 @@ export const onboardingOutputs = {
 } as const;
 
 export const workplaceUpdateHelp = {
-  usage: "workplace update --target <path> --candidate <checkout> [--check]",
-  json: "Operator terminal only. Check the fixed candidate checkout, then update Workplace when idle. --check only previews.",
+  usage:
+    "workplace update --target <path> --candidate <checkout> [--check] | workplace update --target <path> --cancel",
+  json: "Operator terminal only. Pause new jobs and update Workplace after running work finishes. --check previews and --cancel reopens admission.",
 };
 
 export type HelpTopic = keyof typeof helpTopics;

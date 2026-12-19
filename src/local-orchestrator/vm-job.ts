@@ -56,7 +56,8 @@ export function hasSharedVmJobs(env: NodeJS.ProcessEnv): boolean {
 }
 
 export class ExecutorVmStartCancelled extends Error {
-  readonly code: "interrupted" | "executor-prompt-changed";
+  readonly code:
+    "interrupted" | "executor-prompt-changed" | "workplace-drain-active";
 
   constructor(code: ExecutorVmStartCancelled["code"] = "interrupted") {
     super(code);
@@ -439,6 +440,7 @@ export function tryLockVmJob(env: NodeJS.ProcessEnv): (() => void) | undefined {
 export function createVmJobWaiter<Request>(
   env: NodeJS.ProcessEnv,
   optionsFor: (request: Request) => VmJobOptions,
+  canStart?: () => boolean,
 ) {
   let turn: ExclusiveTurn = { token: randomUUID() };
   let exclusiveOwner: object | undefined;
@@ -534,6 +536,10 @@ export function createVmJobWaiter<Request>(
       return lastWait?.reason ?? vmJobWaitReason(env);
     },
     tryStart(request: Request, owner?: object) {
+      if (canStart?.() === false) {
+        cancel();
+        return;
+      }
       attempts++;
       lastWait = undefined;
       waitingForSharedSlot = false;
@@ -584,11 +590,16 @@ export function createVmJobWaiter<Request>(
 export function createExclusiveVmJobWaiter(
   env: NodeJS.ProcessEnv,
   weight?: ProfileResources,
+  canStart?: () => boolean,
 ) {
-  return createVmJobWaiter<void>(env, () => ({
-    exclusive: true,
-    ...(weight && { weight }),
-  }));
+  return createVmJobWaiter<void>(
+    env,
+    () => ({
+      exclusive: true,
+      ...(weight && { weight }),
+    }),
+    canStart,
+  );
 }
 
 /** Inspect the entire slot range without creating state for an unused target. */

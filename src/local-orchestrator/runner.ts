@@ -2421,7 +2421,7 @@ export class ActorRunner {
         sessionId === undefined || deferredPlanning
           ? undefined
           : () => store.sessionSnapshotCommit(sessionId),
-        deferredPlanning ? { fresh: true } : undefined,
+        deferredPlanning ? { fresh: true, finishingWork: true } : undefined,
       ));
     const source =
       layerBase != null

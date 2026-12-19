@@ -63,6 +63,7 @@ export async function planGoal(
   canContinue: () => boolean,
   scan?: CredentialScanner,
   invalidBudget?: true,
+  canStart = canContinue,
 ) {
   const { goal, event } = turn;
   if (store.v2GoalDiscardRequested(goal.id)) return true;
@@ -121,7 +122,7 @@ export async function planGoal(
   } catch {
     return false;
   }
-  if (!canContinue()) return false;
+  if (!canStart()) return false;
 
   const executionId = randomUUID();
   const authorized = store.workflowWrite((db, audit) => {
@@ -231,7 +232,7 @@ export async function planGoal(
       return fail("completion-evidence-invalid");
     let current: string;
     try {
-      current = await currentMain({ fresh: true });
+      current = await currentMain({ fresh: true, finishingWork: true });
     } catch {
       return fail("completion-main-unavailable");
     }

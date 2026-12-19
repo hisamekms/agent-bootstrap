@@ -24,7 +24,7 @@ import {
 import { requireWorkflowV2 } from "../../src/local-orchestrator/workflow-runtime.ts";
 import { githubGh } from "../../src/publish/github-gh.ts";
 import { EnvironmentStore } from "../../src/environments/store.ts";
-import { doctor, systemHost } from "../../src/onboarding/prerequisites.ts";
+import { systemHost } from "../../src/onboarding/prerequisites.ts";
 import { codexProvider, siwcCodexEndpoint } from "../../src/codex-exec.ts";
 import { siwcProvider, siwcSandboxCredential } from "../../src/siwc.ts";
 import { listenOperatorApi } from "../../src/local-orchestrator/operator-api.ts";
@@ -83,6 +83,7 @@ import {
 } from "../../src/local-orchestrator/workplace-release.ts";
 import {
   createWorkplaceUpdateControl,
+  workplaceAdmissionNotices,
   workplaceOwnershipProbe,
 } from "../../src/local-orchestrator/workplace-update-control.ts";
 import {
@@ -783,6 +784,10 @@ async function launchConcierge(
         return definition ? [definition.keychainService] : [];
       }),
     );
+    let update: ReturnType<typeof createWorkplaceUpdateControl> | undefined;
+    const canStartWork = () => update?.canStart() ?? true;
+    let scheduledWork = false;
+    let liveBaseRefreshes = 0;
     const goalExecutionPending =
       store.hasQueuedOrRunningGoalExecution.bind(store);
     let standbyReady = false;
@@ -790,8 +795,10 @@ async function launchConcierge(
       store,
       host,
       pool: layers.config.research,
+      canStart: canStartWork,
       standbyWanted: () =>
         standbyReady &&
+        canStartWork() &&
         workplace?.signal.aborted !== true &&
         goalExecutionPending(),
       ...(scan && { scan }),
@@ -895,6 +902,8 @@ async function launchConcierge(
       }),
       ...(scan && { scan }),
       wakeConductor: () => wakeConductor?.(),
+      canStart: canStartWork,
+      updateAuditFailed: () => update?.fail(),
       onError: () => console.error("task-publisher-cycle-failed"),
     });
     const environmentStore = new EnvironmentStore(
@@ -1048,8 +1057,12 @@ async function launchConcierge(
           hostCheckPaths: {
             agentHome: home,
             auditRoot: config.directory,
-            exclusiveWaiter: () => createExclusiveVmJobWaiter(target.env),
-            tryJobSlot: () => tryStartVmJob(target.env, { exclusive: true }),
+            exclusiveWaiter: () =>
+              createExclusiveVmJobWaiter(target.env, undefined, canStartWork),
+            tryJobSlot: () =>
+              canStartWork()
+                ? tryStartVmJob(target.env, { exclusive: true })
+                : undefined,
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
           checkConfiguration,
@@ -1114,6 +1127,15 @@ async function launchConcierge(
           lifetimeMs: lifetime * 60_000,
           repoRoot,
           target,
+          ...(workplace && {
+            canStartWork,
+            onScheduledWork: (busy: boolean) => {
+              scheduledWork = busy;
+            },
+            onBaseRefresh: (busy: boolean) => {
+              liveBaseRefreshes += busy ? 1 : -1;
+            },
+          }),
           registerConductorWake(wake) {
             wakeConductor = wake;
           },
@@ -1139,6 +1161,7 @@ async function launchConcierge(
         host: systemHost,
         signal: workplace.signal,
         journal: store,
+        canStart: canStartWork,
       });
       let schedulerReady = false;
       let interactiveBusy = false;
@@ -1157,7 +1180,7 @@ async function launchConcierge(
           ? []
           : ["--dev-bridge-allow-origin", workplace.devBridgeAllowOrigin]),
       ];
-      const update = createWorkplaceUpdateControl({
+      const control = createWorkplaceUpdateControl({
         root: bootstrapRoot,
         commit,
         args: launchArgs,
@@ -1170,8 +1193,21 @@ async function launchConcierge(
           ...(interactiveBusy ? ["Concierge が動作中"] : []),
           ...(environment.busy() ? ["環境の構築中"] : []),
           ...(taskPublisher?.busy() ? ["公開処理中"] : []),
+          ...(scheduledWork ? ["スケジューラで実行中の仕事"] : []),
+          ...(liveBaseRefreshes ? ["基点の更新中"] : []),
+          ...(researchForSession.busy()
+            ? ["調査または調査 VM の後始末中"]
+            : []),
+          ...(!canStartWork()
+            ? (taskPublisher?.unresolvedForUpdate() ?? [])
+            : []),
         ],
         stop: workplace.stop,
+        changed(open) {
+          researchForSession.admissionChanged();
+          taskPublisher?.wake();
+          if (open) wakeConductor?.();
+        },
         ownership: workplaceOwnershipProbe(
           home,
           Object.values(effective.config.volumes ?? {}).map(
@@ -1181,43 +1217,23 @@ async function launchConcierge(
           process.pid,
         ),
       });
-      workplace.registerUpdate(update);
+      update = control;
+      workplace.registerUpdate(control);
       taskPublisher.start(workplace.signal);
       result = await runRecyclingWorkplace(
         {
           ...apiOptions,
-          workplaceUpdate: update,
+          workplaceUpdate: control,
+          workplaceAdmission: () =>
+            workplaceAdmissionNotices(
+              repoRoot,
+              control.admission(),
+              control.warning(),
+            ),
           workplaceUpdates: watchWorkplaceUpdate(
             bootstrapRoot,
             commit,
             repoRoot,
-            async (candidate) => {
-              const current = loadConfig(
-                target.env,
-                configDirectory,
-                undefined,
-                { readonly: true },
-              );
-              // Until a candidate preflight, facts are only comparable when
-              // the version's inputs and private configuration still match.
-              if (
-                JSON.stringify(current.config) !== JSON.stringify(layers.config)
-              )
-                return;
-              if (apiOptions.secretTests().some(({ passed }) => !passed))
-                return "test-required";
-              const { first } = await doctor(
-                candidate,
-                systemHost,
-                repoRoot,
-                true,
-                flags.claudeAuth,
-                {
-                  workplaceUpdate: true,
-                },
-              );
-              if (!first) return "ready";
-            },
             (release) => {
               try {
                 return readWorkplacePreflight(
@@ -1256,6 +1272,7 @@ async function launchConcierge(
                   schedulerOnly: true,
                   workplaceRepair,
                   onSchedulerReady: () => {
+                    control.recover();
                     schedulerReady = true;
                   },
                   onRunnerDrain: (drain) => {

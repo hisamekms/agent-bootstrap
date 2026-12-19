@@ -88,6 +88,7 @@ import {
   sandboxShellPlan,
 } from "./sandbox-shell.ts";
 import {
+  cancelWorkplaceUpdate,
   parseWorkplaceUpdateArgs,
   runWorkplaceUpdate,
 } from "./workplace-update.ts";
@@ -842,6 +843,8 @@ ${workplaceUpdateHelp.json}
             "Workplace update requires an operator terminal.",
             "Run agent-bootstrap help workplace for usage.",
           );
+        if ("cancel" in update)
+          return cancelWorkplaceUpdate(update.target, root, host, io);
         return runWorkplaceUpdate(
           update,
           root,
@@ -1059,18 +1062,23 @@ export function terminalIo(json: boolean): BootstrapIo {
       process.stdin.isTTY === true &&
       process.stderr.isTTY === true &&
       (json || process.stdout.isTTY === true),
-    async prompt(question) {
+    async prompt(question, signal) {
+      if (signal?.aborted) return undefined;
       const { createInterface } = await import("node:readline");
       const rl = createInterface({
         input: process.stdin,
         output: process.stderr,
       });
+      const close = () => rl.close();
+      signal?.addEventListener("abort", close, { once: true });
+      if (signal) rl.once("SIGINT", () => process.emit("SIGINT"));
       try {
         return await new Promise((resolve) => {
           rl.once("close", () => resolve(undefined));
           rl.question(question, resolve);
         });
       } finally {
+        signal?.removeEventListener("abort", close);
         rl.close();
       }
     },

@@ -126,7 +126,10 @@ export interface CliIo {
   stdout: { write(text: string): unknown };
   stderr: { write(text: string): unknown };
   isTTY: boolean;
-  prompt(question: string): string | undefined | Promise<string | undefined>;
+  prompt(
+    question: string,
+    signal?: AbortSignal,
+  ): string | undefined | Promise<string | undefined>;
 }
 
 type ProposalDetails = NonNullable<

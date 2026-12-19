@@ -58,6 +58,8 @@ type BaseProvider = Pick<
 
 export type ReadCurrentMain = (options?: {
   fresh?: boolean;
+  /** A host job already admitted before a Workplace update began. */
+  finishingWork?: true;
 }) => Promise<string>;
 
 export class FreshBaseUnavailableError extends Error {
@@ -101,6 +103,8 @@ export interface LiveBaseOptions {
   ) => ReturnType<typeof readInstructionLayers>;
   readonly context: (snapshot: ConciergeSnapshot) => Promise<PlannerContext>;
   readonly clock?: () => number;
+  readonly canRefresh?: () => boolean;
+  readonly onRefresh?: (busy: boolean) => void;
   readonly poll?: (tick: () => void, ms: number) => () => void;
 }
 
@@ -199,23 +203,35 @@ export class LiveBase {
     await this.#drain?.catch(() => {});
   }
 
-  refresh(): Promise<string | undefined> {
-    if (this.#stopped) return Promise.resolve(undefined);
-    return (this.#flight ??= this.#refresh().finally(() => {
+  refresh(finishingWork = false): Promise<string | undefined> {
+    if (this.#flight) return this.#flight;
+    if (
+      this.#stopped ||
+      (!finishingWork && this.#options.canRefresh?.() === false)
+    )
+      return Promise.resolve(undefined);
+    this.#options.onRefresh?.(true);
+    return (this.#flight = this.#refresh().finally(() => {
       this.#checkedAt = this.#clock();
       this.#flight = undefined;
       this.#startDrain();
+      this.#options.onRefresh?.(false);
     }));
   }
 
-  async current({ fresh = false } = {}): Promise<string> {
+  async current({
+    fresh = false,
+    finishingWork,
+  }: Parameters<ReadCurrentMain>[0] = {}): Promise<string> {
     if (fresh) {
       while (this.#flight) await this.#flight.catch(() => {});
       if (this.#stopped || this.#options.store.hostCheckJob())
         throw new FreshBaseUnavailableError();
-      const commit = await this.refresh().catch((cause: unknown) => {
-        throw new FreshBaseUnavailableError({ cause });
-      });
+      const commit = await this.refresh(finishingWork).catch(
+        (cause: unknown) => {
+          throw new FreshBaseUnavailableError({ cause });
+        },
+      );
       if (
         !commit ||
         this.#rollback ||
@@ -230,7 +246,7 @@ export class LiveBase {
       this.#rollback ||
       this.#clock() - this.#checkedAt > LIVE_BASE_ON_DEMAND_MS
     )
-      await this.refresh();
+      await this.refresh(finishingWork);
     if (!this.#commit || this.#rollback)
       throw new Error("Concierge base unavailable");
     return this.#commit;
