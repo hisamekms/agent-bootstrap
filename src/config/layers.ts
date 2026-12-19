@@ -1636,9 +1636,19 @@ export function readLayer(
   directory?: string,
   env = process.env,
   required = false,
+  options?: { readonly?: boolean },
 ): Config {
   const fix = layerFile(layer, env, directory);
-  const value = readPrivateConfig(fix.path, configRoot(env), "$", fix);
+  const value = readPrivateConfig(
+    fix.path,
+    configRoot(env),
+    "$",
+    fix,
+    undefined,
+    {
+      cleanupTemporaryFiles: !options?.readonly,
+    },
+  );
   if (value === undefined && required)
     invalid(
       "$",
@@ -1680,9 +1690,19 @@ export function readProjectRecoverySettings(
 export function readApproved(
   directory: string,
   env = process.env,
+  options?: { readonly?: boolean },
 ): ApprovedConfig | undefined {
   const next = layerFile("approved", env, directory);
-  const value = readPrivateConfig(next.path, configRoot(env), "$", next);
+  const value = readPrivateConfig(
+    next.path,
+    configRoot(env),
+    "$",
+    next,
+    undefined,
+    {
+      cleanupTemporaryFiles: !options?.readonly,
+    },
+  );
   if (value === undefined) return undefined;
   const raw = record(value, "$", next, ["version", "commit", "blob", "config"]);
   if (raw.version !== 1)
@@ -1722,6 +1742,7 @@ export function validateLocalHostChecks(
 }
 
 interface ConfigLoadOptions {
+  readonly?: boolean;
   /** Read the current layers so the Verification CLI can repair a conflict. */
   allowProfileConflict?: boolean;
 }
@@ -2296,13 +2317,26 @@ function hasConciergeSecret(config: Pick<Config, "secretEnv">) {
   );
 }
 
-function localMountClaims(directory: string, env: NodeJS.ProcessEnv) {
+function localMountClaims(
+  directory: string,
+  env: NodeJS.ProcessEnv,
+  options: ConfigLoadOptions,
+) {
   const fix = layerFile("local", env, directory);
   const result = { mounts: [] as MountDeclaration[], conciergeSecret: false };
   let mounts: Record<string, unknown>;
   let secretEnv: unknown;
   try {
-    const raw = readPrivateConfig(fix.path, configRoot(env), "$", fix);
+    const raw = readPrivateConfig(
+      fix.path,
+      configRoot(env),
+      "$",
+      fix,
+      undefined,
+      {
+        cleanupTemporaryFiles: !options.readonly,
+      },
+    );
     if (raw === undefined) return result;
     const local = record(raw, "$", fix);
     if (local.mounts === undefined) return result;
@@ -2342,11 +2376,13 @@ export function loadConfig(
   harnesses = localActorHarnesses,
   options: ConfigLoadOptions = {},
 ) {
-  const user = readLayer("user", undefined, env);
+  const user = readLayer("user", undefined, env, false, options);
   const local = directory
-    ? readLayer("local", directory, env)
+    ? readLayer("local", directory, env, false, options)
     : { version: 1 as const };
-  const approved = directory ? readApproved(directory, env) : undefined;
+  const approved = directory
+    ? readApproved(directory, env, options)
+    : undefined;
   const merged = mergeConfig(
     user,
     approved?.config,
@@ -2358,11 +2394,11 @@ export function loadConfig(
   );
   if (directory && Object.keys(merged.config.mounts ?? {}).length) {
     const conciergeSecret = hasConciergeSecret(merged.config);
-    for (const project of listProjects(env)) {
+    for (const project of listProjects(env, options)) {
       const other = projectConfigDirectory(project.name, env);
       if (other === directory) continue;
       const { mounts: claims, conciergeSecret: otherConciergeSecret } =
-        localMountClaims(other, env);
+        localMountClaims(other, env, options);
       for (const [name, mount] of Object.entries(merged.config.mounts ?? {})) {
         if (
           (conciergeSecret || otherConciergeSecret) &&

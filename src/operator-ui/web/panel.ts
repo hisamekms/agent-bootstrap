@@ -2978,7 +2978,10 @@ export function createInboxPanel(
     }
 
     if (!taskId || !item.kind.startsWith("task-v2-")) {
-      if (item.kind === "auth-renewal" && item.workplaceNext)
+      if (
+        (item.kind === "auth-renewal" || item.kind === "workplace-update") &&
+        item.workplaceNext
+      )
         l0.append(textElement("p", item.workplaceNext, "meta"));
       if (item.next.startsWith("agent-bootstrap ")) {
         const command = commandControls(

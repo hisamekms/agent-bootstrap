@@ -26,7 +26,11 @@ type Delivery = {
 export function classify(
   item: OperatorInboxItem,
 ): NotificationKind | undefined {
-  if (item.kind === "auth-renewal") return;
+  if (
+    item.kind === "auth-renewal" ||
+    (item.kind === "workplace-update" && item.id.endsWith(":unknown"))
+  )
+    return;
   if (item.kind === "task-failed" && item.state !== "resolved")
     return "failure";
   if (item.kind === "goal-completed") return "completion";
@@ -200,7 +204,8 @@ export function createPushNotifier({
             cutoff !== undefined &&
             !seen.has(item.id) &&
             (item.at === null
-              ? item.kind === "secret-test-required"
+              ? item.kind === "secret-test-required" ||
+                item.kind === "workplace-update"
               : Date.parse(item.at) >= cutoff)
           )
             counts[kind]++;

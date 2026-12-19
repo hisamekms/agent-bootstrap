@@ -28,6 +28,7 @@ import {
   parseConfig,
   parseJson,
   privateConfigDirectory,
+  privatePath,
   projectConfigDirectory,
   projectStateDirectory,
   userStateDirectory,
@@ -208,6 +209,7 @@ export function defaultProjectName(repoRoot: string) {
 export function readProject(
   name: string,
   env = process.env,
+  options?: { readonly?: boolean },
 ): Project | undefined {
   const directory = projectConfigDirectory(name, env);
   const value = readPrivateConfig(
@@ -215,6 +217,8 @@ export function readProject(
     configRoot(env),
     "project",
     registryFix,
+    undefined,
+    { cleanupTemporaryFiles: !options?.readonly },
   );
   if (value === undefined) return undefined;
   const entry = record(value, "project", registryFix, [
@@ -248,10 +252,14 @@ export function requireProject(name: string, env = process.env): Project {
   );
 }
 
-export function listProjects(env = process.env): Project[] {
+export function listProjects(
+  env = process.env,
+  options?: { readonly?: boolean },
+): Project[] {
   const root = projectsRoot(env);
   try {
-    privateConfigDirectory(root, configRoot(env));
+    if (options?.readonly) privatePath(root, configRoot(env));
+    else privateConfigDirectory(root, configRoot(env));
   } catch (error) {
     if (missing(error)) return [];
     throw error;
@@ -260,7 +268,7 @@ export function listProjects(env = process.env): Project[] {
   for (const name of readdirSync(root)
     .filter((name) => projectName.test(name))
     .sort()) {
-    const entry = readProject(name, env);
+    const entry = readProject(name, env, options);
     if (entry) result.push(entry);
   }
   return result;

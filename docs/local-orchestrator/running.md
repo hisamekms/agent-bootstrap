@@ -403,6 +403,46 @@ exceeds eight minutes or the launcher is killed, run `agent-bootstrap doctor`
 and follow its recovery instructions. The launcher also requests cleanup
 when its parent command exits and closes the lifeline.
 
+### Workplace の版を入れ替える
+
+「いま」に Workplace の更新が出る。稼働時のコミットと手元の `main` だけを見て、
+候補、検査が必要な版、合格を確認できる版を知らせる。候補版で合格の判定に使う
+コードが変わり、手元の情報で合格が分からないときは、候補を指定して確認する。
+通知のためのネットワークアクセスや候補コードの実行は行わない。
+
+1. 起動中の checkout はそのままにし、使うコミットを別の checkout に detached HEAD
+   で用意する。追跡ファイルへの編集や未追跡ファイルを残さず、その checkout の
+   `bun.lock` の依存と固定された実行資材を用意する。
+2. Operator の端末で確認する。確認だけの操作では、永続 DB の移行、合格の記録、
+   Workplace の停止は行わない。
+
+   ```sh
+   agent-bootstrap workplace update --target /path/to/project --candidate /path/to/ab-release --check
+   ```
+
+3. 同じ対象と候補で `--check` を外して実行する。元の `--continue`、`--mode`、
+   `--claude-auth`、開発ブリッジの指定を引き継ぐ。PATH と Microsandbox・Claude
+   の起動用環境変数が元の端末と違う場合は停止前に案内が出る。必要な
+   `secrets test` があれば、Operator が端末で確認して実行する。Task や Concierge、
+   VM 枠を使う仕事、環境構築、ホスト検査、公開処理が動作中なら、表示された仕事が
+   終わってからやり直す。
+4. DB の移行がある場合や互換性が不明な場合は、停止前に確認が出る。コマンド実行中は
+   同じ対象の DB に書き込む別の操作を終えておく。確認後、旧版の後始末を確かめて
+   から、永続 DB の WAL を含むバックアップを対象の `workplace-updates` 配下に
+   保存する。移行後に同じ DB を旧版でそのまま使うことはできない。復旧は
+   [ADR 0008 の手順](adr-0008-faster-workplace-deploy.md#永続-db-と起動失敗からの復旧)
+   に従い、Task の journal や外部処理と照合して人が判断する。
+5. 起動に成功すると、新しいブリッジの URL と、再開できる保留 Task の
+   `task-resume` コマンドが出る。再開する Task は人が選ぶ。更新を実行した端末が
+   新しいランチャーを保持する。通常の Workplace 起動と同じように、端末を閉じると
+   終了処理を始める。
+
+停止前にエラーが出た場合は、表示された段階を解消してから更新をやり直す。停止後に
+エラーが出た場合は、表示された `doctor` と復旧手順に従う。旧版の終了、VM とリースの
+解放を確認してから、新しい版を手動で起動する。旧版へ自動で戻す処理はない。
+入れ替えの開始・停止・後始末・結果の監査は対象の `workplace-updates` で確認できる。
+この操作に未対応の版が動いている場合は、初回だけ通常の終了・起動手順で対応版へ移る。
+
 ### Open the Workplace from your phone over Tailscale
 
 On the Mac, replace `<port>`, `<host>`, and `<tailnet>` with your values.

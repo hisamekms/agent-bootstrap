@@ -390,6 +390,37 @@ function reserveVmJob(
   }
 }
 
+/** Lock admission while checking or acting on a moment with no VM jobs.
+ * This does not reserve a turn or initialize or migrate the admission tables.
+ */
+export function tryIdleVmJobs(env: NodeJS.ProcessEnv) {
+  const root = userStateDirectory(env);
+  privatePath(root, root);
+  const admission = lockedDatabase(admissionPath(root), true);
+  if (!admission) return;
+  const slots: Connection[] = [];
+  const release = () => {
+    try {
+      for (const slot of slots) slot.close();
+    } finally {
+      admission.close();
+    }
+  };
+  let idle = false;
+  try {
+    for (let slot = 0; slot < MAX_VM_JOB_SLOTS; slot++) {
+      // Keep slot zero locked for older launchers which bypass admission.
+      const lock = lockedDatabase(slotPath(root, slot), slot === 0);
+      if (lock === undefined) return;
+      if (lock) slots.push(lock);
+    }
+    idle = true;
+    return release;
+  } finally {
+    if (!idle) release();
+  }
+}
+
 /** Recovery must exclude all jobs, even when a durable host check is blocked. */
 export function tryLockVmJob(env: NodeJS.ProcessEnv): (() => void) | undefined {
   return reserveVmJob(env, vmJobs(env), { exclusive: true }, true).release;

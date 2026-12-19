@@ -789,6 +789,7 @@ const schemaV13 = [
   ...schemaV12.slice(1),
 ];
 const currentVersion = 13;
+export const auditSchemaVersion = currentVersion;
 const versionSchemas = {
   1: auditSchema,
   2: schema,

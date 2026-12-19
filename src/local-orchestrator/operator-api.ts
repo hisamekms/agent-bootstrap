@@ -126,6 +126,7 @@ import {
   WorkplaceEnvironmentError,
   type WorkplaceEnvironment,
 } from "./workplace-environment.ts";
+import type { createWorkplaceUpdateControl } from "./workplace-update-control.ts";
 import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
 
 interface OperatorApiOptions extends InboxSource {
@@ -145,6 +146,7 @@ interface OperatorApiOptions extends InboxSource {
   observeInbox?: (items: ReturnType<typeof operatorInbox>) => void;
   observeInboxActive?: () => boolean;
   terminal?: ConciergeTerminalHub;
+  workplaceUpdate?: ReturnType<typeof createWorkplaceUpdateControl>;
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
   conciergeLifecycle?: () => ConciergeLifecycleStatus | undefined;
   restartConcierge?: () => RestartError | undefined;
@@ -230,6 +232,10 @@ type ErrorCode =
   | "scan-incomplete"
   | "ask-back-limit"
   | "ask-back-pending"
+  | "workplace-stop-unconfirmed"
+  | "workplace-busy"
+  | "workplace-publishing"
+  | "workplace-vm-jobs-busy"
   | "workplace-unavailable"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
@@ -463,6 +469,7 @@ const shutdownBlockedMethods = new Set([
   "proposal.answerMany",
   "environment.build",
   "workplace.stop",
+  "workplace.updateStop",
   "concierge.restart",
   "concierge.newSession",
   "inbox.markSeen",
@@ -1923,6 +1930,37 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           if ("result" in reply) options.taskPublisher?.wake();
           return reply;
         }
+        // These two methods are only on the local socket. The bridge
+        // allowlist does not expose launcher arguments or this stop request.
+        case "workplace.updateStatus":
+          fields(params, []);
+          return options.workplaceUpdate
+            ? { result: options.workplaceUpdate.status() }
+            : failure("workplace-unavailable");
+        case "workplace.updateStop": {
+          const { confirm, revision, instance, operation } = fields(params, [
+            "confirm",
+            "revision",
+            "instance",
+            "operation",
+          ]);
+          if (confirm !== "Workplace を終える")
+            return failure("confirmation-mismatch");
+          if (
+            typeof revision !== "string" ||
+            !/^[a-f0-9]{64}$/.test(revision) ||
+            typeof instance !== "string"
+          )
+            throw new ContractError();
+          if (!options.workplaceUpdate) return failure("workplace-unavailable");
+          if (pendingWrites.size) return failure("workplace-busy");
+          const blocked = options.workplaceUpdate.stop(
+            revision,
+            instance,
+            operation,
+          );
+          return blocked ? failure(blocked) : { result: { stopping: true } };
+        }
         case "workplace.stopPreview":
         case "workplace.stop":
           return workplaceStopAction(store, options.workplace, method, params);
@@ -2140,6 +2178,10 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       }
     } catch (error) {
       if (error instanceof ContractError) return failure("invalid-params");
+      if (method === "workplace.updateStop")
+        return failure(
+          error instanceof OrchestratorStoreError ? error.code : "write-failed",
+        );
       return failure(
         method === "inbox.markSeen" ||
           method === "decision.markReviewCorrectionsSeen" ||
@@ -2222,6 +2264,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "goal.discard" &&
                   message.method !== "goal.releaseDependency" &&
                   message.method !== "workplace.stop" &&
+                  message.method !== "workplace.updateStop" &&
                   message.method !== "concierge.restart" &&
                   message.method !== "concierge.newSession" &&
                   message.method !== "environment.build"

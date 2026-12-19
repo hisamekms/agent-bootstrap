@@ -317,6 +317,7 @@ export interface ConciergeOptions {
   readonly mode?: PermissionMode;
   readonly continue?: boolean;
   readonly schedulerOnly?: true;
+  readonly onSchedulerReady?: () => void;
   readonly workplaceRepair?: InvestigatorOptions["workplaceRepair"];
   readonly lifetimeMs?: number;
   readonly onSession?: (sessionId: string) => void;
@@ -1764,6 +1765,7 @@ export async function startConcierge(
       scheduleDrain();
       scheduler = setInterval(scheduleDrain, 1000);
       scheduler.unref();
+      options.onSchedulerReady?.();
       const stopped = Promise.withResolvers<void>();
       const onAbort = () => stopped.resolve();
       options.signal?.addEventListener("abort", onAbort, { once: true });

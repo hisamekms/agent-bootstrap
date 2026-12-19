@@ -428,6 +428,10 @@ export class TaskPublisher {
     void this.tick().catch(this.#o.onError ?? (() => {}));
   }
 
+  busy() {
+    return this.#pending !== undefined;
+  }
+
   async stop() {
     this.#running = false;
     this.#abortCleanup?.();

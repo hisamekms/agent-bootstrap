@@ -81,6 +81,7 @@ import {
   operatorOutputs,
   renderAgentGuide,
   renderHelpTopic,
+  workplaceUpdateHelp,
   type HelpTopic,
 } from "./help.ts";
 import { doctor, systemHost, type Host } from "./prerequisites.ts";
@@ -89,6 +90,10 @@ import {
   runSandboxShell,
   sandboxShellPlan,
 } from "./sandbox-shell.ts";
+import {
+  parseWorkplaceUpdateArgs,
+  runWorkplaceUpdate,
+} from "./workplace-update.ts";
 import {
   applySetup,
   authorizedAgentWarning,
@@ -179,12 +184,14 @@ function launchSession(
   args: string[],
   json: boolean,
   forwardSignals = false,
+  update?: { signal: AbortSignal; onSpawn(pid: number | undefined): void },
 ): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
       [
         "--no-env-file",
+        ...(update ? ["--no-install"] : []),
         join(root, "spike/local-orchestrator/concierge.ts"),
         ...args,
       ],
@@ -211,7 +218,12 @@ function launchSession(
     if (forwardSignals) {
       for (const { signal, forward } of listeners) process.on(signal, forward);
     }
+    const stop = () => child.kill("SIGTERM");
+    update?.onSpawn(child.pid);
+    update?.signal.addEventListener("abort", stop, { once: true });
+    if (update?.signal.aborted) stop();
     const finish = (code: number) => {
+      update?.signal.removeEventListener("abort", stop);
       for (const { signal, forward } of listeners) process.off(signal, forward);
       resolve(code);
     };
@@ -327,12 +339,25 @@ export async function runBootstrap(
           topics: topic
             ? { [topic]: helpTopics[topic as HelpTopic] }
             : helpTopics,
-          commands: { ...onboardingOutputs, ...operatorOutputs },
+          commands: {
+            ...onboardingOutputs,
+            ...operatorOutputs,
+            workplace: {
+              usage: `${onboardingOutputs.workplace.usage} | ${workplaceUpdateHelp.usage}`,
+              json: `${onboardingOutputs.workplace.json} ${workplaceUpdateHelp.json}`,
+            },
+          },
           exitCodes,
         });
       else if (topic === "--agent") io.stdout.write(renderAgentGuide());
-      else if (topic) io.stdout.write(renderHelpTopic(topic as HelpTopic));
-      else
+      else if (topic) {
+        io.stdout.write(renderHelpTopic(topic as HelpTopic));
+        if (topic === "workplace")
+          io.stdout.write(`
+agent-bootstrap ${workplaceUpdateHelp.usage}
+${workplaceUpdateHelp.json}
+`);
+      } else
         io.stdout.write(
           `agent-bootstrap — Audited, sandboxed coding agents\n\nagent-bootstrap help <topic>\nTopics: ${Object.keys(helpTopics).join(", ")}\n\nRun agent-bootstrap help --agent for the full manual or agent-bootstrap help --json for the command schema.\nnext: agent-bootstrap help start\n`,
         );
@@ -828,6 +853,42 @@ export async function runBootstrap(
 
     if (command === "workplace") {
       if (json) return usage();
+      if (rest[0] === "update") {
+        let update: ReturnType<typeof parseWorkplaceUpdateArgs>;
+        try {
+          update = parseWorkplaceUpdateArgs(rest.slice(1));
+        } catch {
+          return usage();
+        }
+        if (!io.conciergeTTY)
+          return fail(
+            1,
+            "Workplace update requires an operator terminal.",
+            "Run agent-bootstrap help workplace for usage.",
+          );
+        return runWorkplaceUpdate(
+          update,
+          root,
+          host,
+          io,
+          (checkout, flags, signal) => {
+            let pid: number | undefined;
+            const exited = launchSession(
+              checkout,
+              ["workplace", ...flags],
+              false,
+              true,
+              {
+                signal,
+                onSpawn: (child) => {
+                  pid = child;
+                },
+              },
+            );
+            return { pid, exited };
+          },
+        );
+      }
       let flags: ReturnType<typeof parseWorkplaceArgs>;
       try {
         flags = parseWorkplaceArgs(rest);

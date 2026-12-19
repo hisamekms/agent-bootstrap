@@ -1308,7 +1308,12 @@ export function operatorActivityRevision(
     { now },
   ).filter(({ weight }) => weight === "info").length;
   const authNotices = source.authNotices?.(now).length ?? 0;
-  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authNotices}`;
+  const updates =
+    source
+      .workplaceUpdates?.(now)
+      .map(({ id }) => id)
+      .join(",") ?? "";
+  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authNotices}:${updates}`;
 }
 
 export const goalStatuses = [

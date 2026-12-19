@@ -182,6 +182,7 @@ export function createWorkplaceEnvironment({
   }
 
   return {
+    busy: () => starting || running !== undefined,
     async status(): Promise<{
       status: EnvironmentStatus | null;
       build: WorkplaceEnvironmentBuild | null;

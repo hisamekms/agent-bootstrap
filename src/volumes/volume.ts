@@ -33,7 +33,10 @@ interface Connection {
 }
 const require = createRequire(import.meta.url);
 const { Database } = require("bun:sqlite") as {
-  Database: new (filename: string, options: { strict: boolean }) => Connection;
+  Database: new (
+    filename: string,
+    options: { strict: boolean; readonly?: boolean },
+  ) => Connection;
 };
 
 export class VolumeError extends Error {
@@ -411,23 +414,53 @@ export class Volume {
     };
   }
 
-  status(): VolumeState {
-    return this.#locked((db) => {
-      const mounted = this.#mounted() !== undefined;
-      const { dead, active, quarantined } = this.#leases(db);
-      const expectedMounted = active > 0;
-      const quarantine = this.#conciergeQuarantine(db);
-      return {
-        mounted,
-        active,
-        stale: quarantined || dead.length > 0 || mounted !== expectedMounted,
-        ...(quarantine &&
-          (quarantine !== "post-scan-unconfirmed" ||
-            !active ||
-            quarantined ||
-            dead.length > 0) && { quarantine }),
-      };
-    });
+  #status(db?: Connection): VolumeState {
+    const mounted = this.#mounted() !== undefined;
+    const table = (name: string) =>
+      db
+        ?.query(
+          "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?",
+        )
+        .get(name);
+    const { dead, active, quarantined } =
+      db && table("lease")
+        ? this.#leases(db)
+        : { dead: [], active: 0, quarantined: false };
+    const quarantine =
+      db && table("concierge_quarantine")
+        ? this.#conciergeQuarantine(db)
+        : undefined;
+    return {
+      mounted,
+      active,
+      stale: quarantined || dead.length > 0 || mounted !== active > 0,
+      ...(quarantine &&
+        (quarantine !== "post-scan-unconfirmed" ||
+          !active ||
+          quarantined ||
+          dead.length > 0) && { quarantine }),
+    };
+  }
+
+  status(options?: { readonly?: boolean }): VolumeState {
+    if (!options?.readonly) return this.#locked((db) => this.#status(db));
+    const lock = join(this.#root, "lock.sqlite");
+    const file = lstatSync(lock, { throwIfNoEntry: false });
+    if (!file) return this.#status();
+    privatePath(this.#root, this.#state);
+    if (
+      !file.isFile() ||
+      file.nlink !== 1 ||
+      file.uid !== process.getuid?.() ||
+      (file.mode & 0o7777) !== 0o600
+    )
+      throw new Error("Unsafe volume lease database");
+    const db = new Database(lock, { strict: true, readonly: true });
+    try {
+      return this.#status(db);
+    } finally {
+      db.close();
+    }
   }
 
   #attach() {
