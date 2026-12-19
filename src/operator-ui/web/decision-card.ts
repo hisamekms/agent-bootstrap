@@ -536,6 +536,8 @@ export function decisionPresentation(
     return heading("承認 · 検査定義", "検査定義の変更");
   if (item.kind === "secret-test-required")
     return heading("機密", "シークレットの動作確認");
+  if (item.kind === "workplace-update")
+    return heading("Workplace の更新", item.title);
   if (item.kind === "auth-renewal") return heading("認証の更新", item.title);
   if (
     workflow?.holdReason === "credential-leak" ||

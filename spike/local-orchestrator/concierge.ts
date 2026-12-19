@@ -24,7 +24,7 @@ import {
 import { requireWorkflowV2 } from "../../src/local-orchestrator/workflow-runtime.ts";
 import { githubGh } from "../../src/publish/github-gh.ts";
 import { EnvironmentStore } from "../../src/environments/store.ts";
-import { systemHost } from "../../src/onboarding/prerequisites.ts";
+import { doctor, systemHost } from "../../src/onboarding/prerequisites.ts";
 import { codexProvider, siwcCodexEndpoint } from "../../src/codex-exec.ts";
 import { siwcProvider, siwcSandboxCredential } from "../../src/siwc.ts";
 import { listenOperatorApi } from "../../src/local-orchestrator/operator-api.ts";
@@ -77,6 +77,18 @@ import {
   workplaceStop,
 } from "../../src/local-orchestrator/workplace.ts";
 import { createWorkplaceEnvironment } from "../../src/local-orchestrator/workplace-environment.ts";
+import {
+  runningRelease,
+  watchWorkplaceUpdate,
+} from "../../src/local-orchestrator/workplace-release.ts";
+import {
+  createWorkplaceUpdateControl,
+  workplaceOwnershipProbe,
+} from "../../src/local-orchestrator/workplace-update-control.ts";
+import {
+  readWorkplacePreflight,
+  workplacePreflightBinding,
+} from "../../src/local-orchestrator/workplace-update-evidence.ts";
 import { loadWorkplaceAssets } from "../../src/operator-ui/assets.ts";
 import {
   loadClaudeConfig,
@@ -123,7 +135,7 @@ import {
   PROFILE_LOCK_PATH,
 } from "../../src/profile-lock.ts";
 import { createTelemetry } from "../../src/telemetry.ts";
-import { VolumeError } from "../../src/volumes/volume.ts";
+import { Volume, VolumeError } from "../../src/volumes/volume.ts";
 import { unsafeInputSymlinkNext } from "../../src/workspace-tree.ts";
 import {
   ConciergeSecretTestUnavailable,
@@ -292,6 +304,7 @@ async function main(args: readonly string[]) {
       lifeline,
     );
     let stage = "resolve target";
+    let update: ReturnType<typeof createWorkplaceUpdateControl> | undefined;
     try {
       await launchConcierge(
         flags,
@@ -301,6 +314,9 @@ async function main(args: readonly string[]) {
         {
           signal: stopControl.signal,
           stop: stopControl.stop,
+          registerUpdate(control) {
+            update = control;
+          },
           devBridge: flags.devBridge,
           devBridgeHostChecks: flags.devBridgeHostChecks,
           ...(flags.devBridgePort === undefined
@@ -311,6 +327,7 @@ async function main(args: readonly string[]) {
             : { devBridgeAllowOrigin: flags.devBridgeAllowOrigin }),
         },
       );
+      if (!process.exitCode) await update?.cleanedUp();
     } catch (error) {
       if (!stopControl.signal.aborted || error !== stopControl.signal.reason)
         throw new Error(conciergeFailure(stage, error));
@@ -378,6 +395,9 @@ async function launchConcierge(
   workplace?: {
     signal: AbortSignal;
     stop(): void;
+    registerUpdate(
+      control: ReturnType<typeof createWorkplaceUpdateControl>,
+    ): void;
     devBridge: boolean;
     devBridgeHostChecks: boolean;
     devBridgePort?: number;
@@ -387,6 +407,7 @@ async function launchConcierge(
   const { LO_CLAUDE_BINARY } = process.env;
   const target = await resolveTarget(flags.target ?? bootstrapCheckout);
   const { bootstrapRoot, directory, repoRoot, configDirectory } = target;
+  const commit = workplace ? await runningRelease(bootstrapRoot) : undefined;
   setStage("load configuration");
   const layers = loadConfig(process.env, configDirectory);
   const effective = loadClaudeConfig(
@@ -967,6 +988,7 @@ async function launchConcierge(
       sessionOptions: Pick<
         ConciergeOptions,
         | "schedulerOnly"
+        | "onSchedulerReady"
         | "workplaceRepair"
         | "terminal"
         | "signal"
@@ -1111,10 +1133,108 @@ async function launchConcierge(
     let result: Awaited<ReturnType<typeof runRecyclingWorkplace>>;
     if (workplace) {
       workplace.signal.throwIfAborted();
+      const environment = createWorkplaceEnvironment({
+        target,
+        profile: projectEnvironmentProfile(profileLock, toolchainProfile),
+        host: systemHost,
+        signal: workplace.signal,
+        journal: store,
+      });
+      let schedulerReady = false;
+      let interactiveBusy = false;
+      const launchArgs = [
+        "--target",
+        repoRoot,
+        ...(flags.continue ? ["--continue"] : []),
+        ...(flags.mode ? ["--mode", flags.mode] : []),
+        ...(flags.claudeAuth ? ["--claude-auth", flags.claudeAuth] : []),
+        ...(workplace.devBridge ? ["--dev-bridge"] : []),
+        ...(workplace.devBridgeHostChecks ? ["--dev-bridge-host-checks"] : []),
+        ...(workplace.devBridgePort === undefined
+          ? []
+          : ["--dev-bridge-port", String(workplace.devBridgePort)]),
+        ...(workplace.devBridgeAllowOrigin === undefined
+          ? []
+          : ["--dev-bridge-allow-origin", workplace.devBridgeAllowOrigin]),
+      ];
+      const update = createWorkplaceUpdateControl({
+        root: bootstrapRoot,
+        commit,
+        args: launchArgs,
+        env: target.env,
+        store,
+        directory,
+        signal: workplace.signal,
+        ready: () => schedulerReady,
+        busy: () => [
+          ...(interactiveBusy ? ["Concierge が動作中"] : []),
+          ...(environment.busy() ? ["環境の構築中"] : []),
+          ...(taskPublisher?.busy() ? ["公開処理中"] : []),
+        ],
+        stop: workplace.stop,
+        ownership: workplaceOwnershipProbe(
+          home,
+          Object.values(effective.config.volumes ?? {}).map(
+            (definition) =>
+              new Volume(definition, userStateDirectory(target.env)),
+          ),
+          process.pid,
+        ),
+      });
+      workplace.registerUpdate(update);
       taskPublisher.start(workplace.signal);
       result = await runRecyclingWorkplace(
         {
           ...apiOptions,
+          workplaceUpdate: update,
+          workplaceUpdates: watchWorkplaceUpdate(
+            bootstrapRoot,
+            commit,
+            repoRoot,
+            async (candidate) => {
+              const current = loadConfig(
+                target.env,
+                configDirectory,
+                undefined,
+                { readonly: true },
+              );
+              // Until a candidate preflight, facts are only comparable when
+              // the version's inputs and private configuration still match.
+              if (
+                JSON.stringify(current.config) !== JSON.stringify(layers.config)
+              )
+                return;
+              if (apiOptions.secretTests().some(({ passed }) => !passed))
+                return "test-required";
+              const { first } = await doctor(
+                candidate,
+                systemHost,
+                repoRoot,
+                true,
+                flags.claudeAuth,
+                {
+                  workplaceUpdate: true,
+                },
+              );
+              if (!first) return "ready";
+            },
+            (release) => {
+              try {
+                return readWorkplacePreflight(
+                  directory,
+                  release,
+                  workplacePreflightBinding(
+                    target.env,
+                    configDirectory,
+                    launchArgs,
+                  ),
+                  target.env,
+                );
+              } catch {
+                // The next operator preflight can replace unavailable evidence.
+              }
+            },
+          ),
           authNotices: watchAuthRenewalNotices(
             target.project.name,
             configDirectory,
@@ -1135,6 +1255,9 @@ async function launchConcierge(
                   workplaceSignal: signal,
                   schedulerOnly: true,
                   workplaceRepair,
+                  onSchedulerReady: () => {
+                    schedulerReady = true;
+                  },
                   onRunnerDrain: (drain) => {
                     runnerDrain = drain;
                   },
@@ -1145,15 +1268,10 @@ async function launchConcierge(
             },
           },
           workplace,
-          environment: createWorkplaceEnvironment({
-            target,
-            profile: projectEnvironmentProfile(profileLock, toolchainProfile),
-            host: systemHost,
-            signal: workplace.signal,
-            journal: store,
-          }),
+          environment,
         },
         async ({ resume, onSession, ...session }) => {
+          interactiveBusy = true;
           let id: string | undefined;
           try {
             return await launchSession({
@@ -1166,7 +1284,11 @@ async function launchConcierge(
               workplaceSignal: workplace.signal,
             });
           } finally {
-            if (id) await exportSessionAudit([id]);
+            try {
+              if (id) await exportSessionAudit([id]);
+            } finally {
+              interactiveBusy = false;
+            }
           }
         },
         workplace.devBridge

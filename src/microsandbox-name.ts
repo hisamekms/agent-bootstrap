@@ -182,6 +182,35 @@ export function microsandboxListHas(
   );
 }
 
+/** Reservation removal follows confirmed backend removal, including failed
+ * creates. Keep a remaining reservation as evidence of unconfirmed cleanup.
+ */
+export async function ownedMicrosandboxReservations(home: string, pid: number) {
+  const entries = await readdir(home);
+  const owned: string[] = [];
+  for (const entry of entries) {
+    if (!entry.startsWith(".agent-bootstrap-create-")) continue;
+    const path = join(home, entry);
+    const owner = await readMicrosandboxOwner(path)
+      .catch((error) => {
+        // Another launcher may atomically replace its reservation between
+        // lstat and open. Read the new record before treating it as unsafe.
+        if (
+          error instanceof SandboxRuntimeError &&
+          error.code === "unsafe-microsandbox-owner-record"
+        )
+          return readMicrosandboxOwner(path);
+        throw error;
+      })
+      .catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      });
+    if (owner?.pid === pid)
+      owned.push(entry.slice(".agent-bootstrap-create-".length));
+  }
+  return owned;
+}
+
 /** Publish the owner and label atomically. An existing claim or crash record
  * makes the name unavailable even before the backend can list the VM. */
 export async function reserveMicrosandboxName(

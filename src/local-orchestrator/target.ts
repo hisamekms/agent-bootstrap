@@ -49,10 +49,11 @@ export async function resolveTarget(
   path?: string,
   checkout = bootstrapCheckout,
   env = process.env,
+  options?: { readonly?: boolean },
 ) {
   const bootstrapRoot = await realpath(checkout);
   await rejectLegacyState(bootstrapRoot);
-  const projects = listProjects(env);
+  const projects = listProjects(env, options);
   // Detect a moved repository addressed by its previous path.
   const requested = resolve(path ?? bootstrapRoot);
   let found: ReturnType<typeof repositoryWithinRoot>;
@@ -137,9 +138,10 @@ export async function resolveConfigTarget(
   path: string | undefined,
   checkout: string,
   env: NodeJS.ProcessEnv,
+  options?: { readonly?: boolean },
 ) {
-  if (path !== undefined) return resolveTarget(path, checkout, env);
-  const projects = listProjects(env);
+  if (path !== undefined) return resolveTarget(path, checkout, env, options);
+  const projects = listProjects(env, options);
   if (!projects.length) return;
   let identity: string;
   try {
@@ -149,7 +151,7 @@ export async function resolveConfigTarget(
     return;
   }
   if (projects.some((project) => project.identity === identity))
-    return resolveTarget(undefined, checkout, env);
+    return resolveTarget(undefined, checkout, env, options);
 }
 
 export async function checkDirectory(path: string): Promise<void> {

@@ -302,6 +302,26 @@ export function msb(
   );
 }
 
+export async function checkoutDependenciesInstalled(root: string) {
+  const manifest = JSON.parse(
+    await readFile(join(root, "package.json"), "utf8"),
+  ) as {
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  const dependencyStatuses = await Promise.all(
+    Object.keys({ ...manifest.dependencies, ...manifest.devDependencies }).map(
+      async (name) =>
+        (
+          await stat(join(root, "node_modules", name, "package.json")).catch(
+            () => undefined,
+          )
+        )?.isFile(),
+    ),
+  );
+  return dependencyStatuses.every(Boolean);
+}
+
 export async function hostChecks(root: string, host: Host) {
   const { env } = host;
   const checks: Check[] = [];
@@ -372,23 +392,7 @@ export async function hostChecks(root: string, host: Host) {
     ),
   );
 
-  const manifest = JSON.parse(
-    await readFile(join(root, "package.json"), "utf8"),
-  ) as {
-    dependencies: Record<string, string>;
-    devDependencies: Record<string, string>;
-  };
-  const dependencyStatuses = await Promise.all(
-    Object.keys({ ...manifest.dependencies, ...manifest.devDependencies }).map(
-      async (name) =>
-        (
-          await stat(join(root, "node_modules", name, "package.json")).catch(
-            () => undefined,
-          )
-        )?.isFile(),
-    ),
-  );
-  const installed = dependencyStatuses.every(Boolean);
+  const installed = await checkoutDependenciesInstalled(root);
   checks.push(
     check(
       "dependencies",
@@ -410,7 +414,9 @@ export async function doctor(
   path?: string,
   concierge = false,
   override?: ClaudeAuthMode,
+  options?: { workplaceUpdate?: boolean },
 ) {
+  const configRead = { readonly: options?.workplaceUpdate === true };
   const checks = await hostChecks(root, host);
   const required = new Set(checks.map(({ id }) => id));
   function add(item: Check, isRequired = true) {
@@ -461,7 +467,7 @@ export async function doctor(
     } catch (error) {
       if (!missing(error)) throw error;
     }
-    const projects = legacyRecovery ? [] : listProjects(host.env);
+    const projects = legacyRecovery ? [] : listProjects(host.env, configRead);
     for (const project of projects) {
       if (projectMissing(project))
         add(
@@ -477,13 +483,14 @@ export async function doctor(
         );
     }
     const target = concierge
-      ? await resolveTarget(path, root, host.env)
+      ? await resolveTarget(path, root, host.env, configRead)
       : legacyRecovery
         ? undefined
-        : await resolveConfigTarget(path, root, host.env);
+        : await resolveConfigTarget(path, root, host.env, configRead);
     const job = target
       ? OrchestratorStore.inspectHostCheckJob(
           join(target.directory, "state.db"),
+          { readonlySnapshot: options?.workplaceUpdate === true },
         )
       : null;
     if (job?.status === "tampered") {
@@ -516,7 +523,12 @@ export async function doctor(
         false,
       );
     }
-    layers = loadConfig(host.env, target?.configDirectory, host.actorHarnesses);
+    layers = loadConfig(
+      host.env,
+      target?.configDirectory,
+      host.actorHarnesses,
+      configRead,
+    );
     if (target) {
       const { config, local, approved } = layers;
       const retired = workflowConfigurationError(
@@ -635,64 +647,65 @@ export async function doctor(
     }
 
     let vmJobs: ReturnType<typeof vmJobHeld> | undefined;
-    try {
-      vmJobs = vmJobHeld(host.env);
-      const visible = vmJobs.slots
-        .filter(({ held, retired }) => held || !retired)
-        .map(
-          ({ slot, held, retired }) =>
-            `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
+    if (!options?.workplaceUpdate)
+      try {
+        vmJobs = vmJobHeld(host.env);
+        const visible = vmJobs.slots
+          .filter(({ held, retired }) => held || !retired)
+          .map(
+            ({ slot, held, retired }) =>
+              `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
+          );
+        const unconfigured = vmJobs.slots.filter(
+          ({ held, retired }) => retired && !held,
         );
-      const unconfigured = vmJobs.slots.filter(
-        ({ held, retired }) => retired && !held,
-      );
-      const ranges: { start: number; end: number }[] = [];
-      for (const { slot } of unconfigured) {
-        const previous = ranges.at(-1);
-        if (previous?.end === slot - 1) previous.end = slot;
-        else ranges.push({ start: slot, end: slot });
-      }
-      const summaries = ranges.map(({ start, end }) =>
-        start === end ? String(start) : `${start}–${end}`,
-      );
-      const unconfiguredSummary = summaries.length
-        ? ` ${unconfigured.length === 1 ? "Slot" : "Slots"} ${summaries.join(", ")} not configured.`
-        : "";
-      add(
-        check(
-          "vm-job-slots",
-          "ok",
-          `${vmJobs.configuredSlots} configured. ${visible.join(", ")}.${unconfiguredSummary}`,
-        ),
-        false,
-      );
-      if (vmJobs.legacyLauncher)
+        const ranges: { start: number; end: number }[] = [];
+        for (const { slot } of unconfigured) {
+          const previous = ranges.at(-1);
+          if (previous?.end === slot - 1) previous.end = slot;
+          else ranges.push({ start: slot, end: slot });
+        }
+        const summaries = ranges.map(({ start, end }) =>
+          start === end ? String(start) : `${start}–${end}`,
+        );
+        const unconfiguredSummary = summaries.length
+          ? ` ${unconfigured.length === 1 ? "Slot" : "Slots"} ${summaries.join(", ")} not configured.`
+          : "";
         add(
           check(
-            "vm-job-legacy-launcher",
+            "vm-job-slots",
+            "ok",
+            `${vmJobs.configuredSlots} configured. ${visible.join(", ")}.${unconfiguredSummary}`,
+          ),
+          false,
+        );
+        if (vmJobs.legacyLauncher)
+          add(
+            check(
+              "vm-job-legacy-launcher",
+              "wrong",
+              "Slot 0 is held without a current launcher lease. A slot-0-only or older launcher may be running.",
+              ["Stop older launchers before using multiple VM job slots."],
+              false,
+              true,
+            ),
+            false,
+          );
+      } catch (error) {
+        add(
+          check(
+            "vm-job-slots",
             "wrong",
-            "Slot 0 is held without a current launcher lease. A slot-0-only or older launcher may be running.",
-            ["Stop older launchers before using multiple VM job slots."],
+            `VM job slots cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
+            [
+              "Fix the VM job lock files in the user state directory, then rerun agent-bootstrap doctor.",
+            ],
             false,
             true,
           ),
           false,
         );
-    } catch (error) {
-      add(
-        check(
-          "vm-job-slots",
-          "wrong",
-          `VM job slots cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
-          [
-            "Fix the VM job lock files in the user state directory, then rerun agent-bootstrap doctor.",
-          ],
-          false,
-          true,
-        ),
-        false,
-      );
-    }
+      }
     if (!concierge && lock) {
       if (target) add(await environmentDoctor(target, lock), false);
       if (path === undefined) {
@@ -917,7 +930,8 @@ export async function doctor(
 
   let resolvedHome: MsbHomeResolution | undefined;
   try {
-    const user = layers?.user ?? readLayer("user", undefined, host.env);
+    const user =
+      layers?.user ?? readLayer("user", undefined, host.env, false, configRead);
     resolvedHome = await resolveMsbHome(host.env, user);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
@@ -1251,7 +1265,9 @@ export async function doctor(
             undefined,
             { volume: name },
           );
-          const status = volume.status();
+          const status = volume.status({
+            readonly: options?.workplaceUpdate === true,
+          });
           add(
             check(
               `volumes.${name}`,
@@ -1342,7 +1358,10 @@ export async function doctor(
     );
   }
   const first = checks.find(
-    ({ id, status }) => status !== "ok" && required.has(id),
+    ({ id, status }) =>
+      status !== "ok" &&
+      required.has(id) &&
+      !(options?.workplaceUpdate && id.startsWith("secretEnv.")),
   );
   return { checks, first };
 }

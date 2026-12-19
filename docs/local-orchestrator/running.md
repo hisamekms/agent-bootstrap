@@ -403,6 +403,69 @@ exceeds eight minutes or the launcher is killed, run `agent-bootstrap doctor`
 and follow its recovery instructions. The launcher also requests cleanup
 when its parent command exits and closes the lifeline.
 
+### Workplace の版を入れ替える
+
+「いま」に Workplace の更新が出る。稼働時のコミットと手元の `main` だけを見て、
+候補、検査が必要な版、合格を確認できる版を知らせる。実行コードや実行資材の
+入力が変わった候補は、端末で起動前の確認を済ませるまで合格状況を「不明」とする。
+確認結果は対象の非公開状態ディレクトリに保存し、候補コミット・設定・起動条件が
+一致する間だけ通知に使う。その候補に必要な `secrets test` の合格は手元の記録から
+読み直す。通知のためのネットワークアクセスや候補コードの実行は行わない。
+
+1. 起動中の checkout はそのままにし、使うコミットを別の checkout に detached HEAD
+   で用意する。追跡ファイルへの編集や未追跡ファイルを残さず、その checkout の
+   `bun.lock` の依存と固定された実行資材を用意する。
+2. Operator の端末で確認する。確認だけの操作では、永続 DB の移行、合格の記録、
+   Workplace の停止は行わない。
+
+   ```sh
+   agent-bootstrap workplace update --target /path/to/project --candidate /path/to/ab-release --check
+   ```
+
+3. 同じ対象と候補で `--check` を外して実行する。元の `--continue`、`--mode`、
+   `--claude-auth`、開発ブリッジの指定を引き継ぐ。PATH、XDG の設定・状態の場所、
+   `GH_CONFIG_DIR`、Microsandbox・Claude の起動用環境変数が元の端末と違う場合は、
+   停止前に変数名だけを表示する。必要な
+   `secrets test` があれば、Operator が端末で確認して実行する。検査が失敗したときは
+   診断と、原因を解消してから候補版で検査をやり直すコマンドが表示される。
+   Task や Concierge、VM 枠を使う仕事、環境構築、ホスト検査、公開処理が動作中なら、表示された仕事が
+   終わってからやり直す。
+4. DB の移行がある場合や互換性が不明な場合は、停止前に確認が出る。コマンド実行中は
+   同じ対象の DB に書き込む別の操作を終えておく。確認後、旧版の後始末を確かめて
+   から、永続 DB の WAL を含むバックアップを対象の `workplace-updates` 配下に
+   保存する。移行後に同じ DB を旧版でそのまま使うことはできない。復旧は
+   [ADR 0008 の手順](adr-0008-faster-workplace-deploy.md#永続-db-と起動失敗からの復旧)
+   に従い、Task の journal や外部処理と照合して人が判断する。
+5. 起動に成功すると、新しいブリッジの URL と、再開できる保留 Task の
+   `task-resume` コマンドが出る。再開する Task は人が選ぶ。再開と起動失敗後の
+   診断には、表示された候補 checkout の CLI を使う。通常の `agent-bootstrap`
+   コマンドを使い続ける場合は、候補 checkout で `bun link` を実行してリンク先を
+   切り替える。更新を実行した端末が新しいランチャーを保持し、端末を閉じると
+   通常の起動と同じ終了処理を始める。
+
+停止前にエラーが出た場合は、表示された段階を解消してから更新をやり直す。停止後に
+エラーが出た場合は、表示された `doctor` と復旧手順に従う。旧ランチャーが所有する
+VM と volume のリースが解放されたことを確認してから、新しい版を手動で起動する。
+
+バックアップを完了できなかった場合は、保存が済むまで候補版を起動しない。旧ランチャー
+の終了と、表示された DB へのほかの書き込みが終わったことを確認する。共有 DB が一覧に
+含まれる場合は VM 枠を使う仕事の終了も待つ。新しい非公開ディレクトリを用意し、
+一覧のうち存在する各 DB を SQLite の `.backup` で保存する。途中まで作られたバックアップ
+から再開せず、すべての DB を同じ切替前の時点で保存する。`.backup` は WAL にある確定済みの
+変更も含める。`state.db` と `audit.sqlite` の保存先は WAL モードにしておく。パスを実際の
+表示に合わせ、各ファイルが保存されてから元の起動引数で候補版を起動する。
+
+```sh
+mkdir -m 700 /path/to/private-backup
+sqlite3 -readonly /path/to/state.db ".backup '/path/to/private-backup/state.db'"
+sqlite3 /path/to/private-backup/state.db 'PRAGMA journal_mode=WAL;'
+```
+
+起動確認の後に結果の監査だけが失敗した場合は、確認済みの Workplace が稼働を続ける。
+別の対象の Concierge や手動で接続した volume は後始末の対象外となる。旧版へ自動で戻す処理はない。
+入れ替えの開始・停止・後始末・結果の監査は対象の `workplace-updates` で確認できる。
+この操作に未対応の版が動いている場合は、初回だけ通常の終了・起動手順で対応版へ移る。
+
 ### Open the Workplace from your phone over Tailscale
 
 On the Mac, replace `<port>`, `<host>`, and `<tailnet>` with your values.

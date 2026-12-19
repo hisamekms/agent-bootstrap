@@ -159,6 +159,7 @@ import {
   runningV2HostCheckError,
   v2TaskActionBlockedByGoalDiscard,
   v2TaskActionDecision,
+  resumableV2Hold,
   v2TaskActionStateError,
   v2TaskCheckRequestMatches,
   type V2TaskAction,
@@ -685,6 +686,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 
 const applicationId = 0x4c4f5231;
 const schemaVersion = 28;
+export const orchestratorSchemaVersion = schemaVersion;
 const researchCallsTable = (
   table: "research_calls" | "next_research_calls",
   questionChecks: string,
@@ -9644,11 +9646,13 @@ export class OrchestratorStore {
     );
   }
 
-  static inspectHostCheckJob(filename: string) {
+  static inspectHostCheckJob(
+    filename: string,
+    options?: { readonlySnapshot?: boolean },
+  ) {
     try {
       if (!lstatSync(filename).isFile()) return null;
-      const db = new Database(filename, { readonly: true, strict: true });
-      try {
+      const read = (db: Connection) => {
         if (
           !db
             .query("SELECT 1 FROM sqlite_master WHERE name = 'host_check_runs'")
@@ -9659,6 +9663,14 @@ export class OrchestratorStore {
           .query("SELECT 1 FROM sqlite_master WHERE name = 'check_runs'")
           .get();
         return OrchestratorStore.#readHostCheckJob(db, hasV2);
+      };
+      // Update preflight must also handle an idle WAL checkpoint without
+      // creating sidecars. Ordinary diagnosis still accepts legacy journals.
+      if (options?.readonlySnapshot)
+        return this.#inspectDatabase(filename, read);
+      const db = new Database(filename, { readonly: true, strict: true });
+      try {
+        return read(db);
       } finally {
         db.close();
       }
@@ -13169,14 +13181,74 @@ ${result.tail}`,
     return this.#read(() => this.#workplaceStopPreview());
   }
 
-  recordWorkplaceStop(expected: string) {
+  workplaceUpdateBlockers(): string[] {
+    return this.#read(() => {
+      const counts = this.#db
+        .query<{
+          tasks: number;
+          executions: number;
+          checks: number;
+        }>(
+          `SELECT
+        (SELECT count(*) FROM tasks WHERE status = 'running') AS tasks,
+        (SELECT count(*) FROM executions WHERE status = 'running') AS executions,
+        (SELECT count(*) FROM check_runs WHERE status = 'running') AS checks`,
+        )
+        .get()!;
+      const job = this.hostCheckJob();
+      return [
+        ...(counts.tasks ? [`実行中の Task ${counts.tasks} 件`] : []),
+        ...(counts.executions
+          ? [`実行中のエージェントの仕事 ${counts.executions} 件`]
+          : []),
+        ...(counts.checks ? [`実行中の Check ${counts.checks} 件`] : []),
+        ...(job ? [`ホスト検査の状態 ${job.status}`] : []),
+      ];
+    });
+  }
+
+  workplaceUpdateResumable() {
+    return this.#read(() =>
+      this.#db
+        .query<{ id: string }>(
+          `SELECT task_id AS id FROM task_stages WHERE hold_reason IS NOT NULL ORDER BY task_id`,
+        )
+        .all()
+        .flatMap(({ id }) => {
+          const state = this.v2Task(id);
+          const task = this.getTask(id);
+          if (
+            !state ||
+            !task ||
+            this.goalWorkflow(task.goalId) !== "v2" ||
+            !resumableV2Hold(state)
+          )
+            return [];
+          return v2TaskActionStateError("resume", {
+            state,
+            revision: state.revision,
+            goalDiscarding: false,
+            hostCheckPresent: this.#hostCheckJob() !== null,
+          })
+            ? []
+            : [task.ref ?? id];
+        }),
+    );
+  }
+
+  recordWorkplaceStop(
+    expected: string,
+    origin: "operator-ui" | "workplace-update" = "operator-ui",
+  ) {
     this.#write((at) => {
       const { runningTasks, revision } = this.#workplaceStopPreview();
       if (revision !== expected)
         throw new OrchestratorStoreError("stale-confirmation");
+      if (origin === "workplace-update" && runningTasks)
+        throw new OrchestratorStoreError("stale-confirmation");
       this.#event(at, "workplace.stop-authorized", "policy", "workplace", {
         runningTasks,
-        origin: "operator-ui",
+        origin,
       });
     });
   }

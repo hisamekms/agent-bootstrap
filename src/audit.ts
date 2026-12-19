@@ -17,6 +17,8 @@ import {
   type ClaudeFailureCode,
 } from "./local-orchestrator/claude-config.ts";
 import { createRequire } from "node:module";
+import { lstatSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { types } from "node:util";
@@ -278,11 +280,14 @@ interface SqliteConnection {
 }
 // Bun ships this builtin. The repository deliberately has no downloaded Bun
 // type dependency; keep the untyped module behind this small local boundary.
-const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+const { Database, constants: sqlite } = createRequire(import.meta.url)(
+  "bun:sqlite",
+) as {
   Database: new (
     filename: string,
-    options: { readonly: boolean; create: boolean; strict: boolean },
+    options: { readonly: boolean; create: boolean; strict: boolean } | number,
   ) => SqliteConnection;
+  constants: { SQLITE_OPEN_READONLY: number; SQLITE_OPEN_URI: number };
 };
 
 const applicationId = 0x41424731;
@@ -789,6 +794,7 @@ const schemaV13 = [
   ...schemaV12.slice(1),
 ];
 const currentVersion = 13;
+export const auditSchemaVersion = currentVersion;
 const versionSchemas = {
   1: auditSchema,
   2: schema,
@@ -1922,11 +1928,28 @@ export class SqliteAudit implements AuditSink {
     this.#readOnly = options.readonly ?? false;
     let database: SqliteConnection | undefined;
     try {
-      database = new Database(filename, {
-        readonly: this.#readOnly,
-        create: !this.#readOnly,
-        strict: true,
-      });
+      // For an idle checkpoint, avoid creating WAL bookkeeping files.
+      const wal = this.#readOnly
+        ? lstatSync(`${filename}-wal`, { throwIfNoEntry: false })
+        : undefined;
+      if (
+        wal &&
+        (!wal.isFile() ||
+          (wal.size > 0 &&
+            !lstatSync(`${filename}-shm`, { throwIfNoEntry: false })?.isFile()))
+      )
+        throw new AuditStoreError("invalid-database");
+      database =
+        this.#readOnly && (!wal || wal.size === 0)
+          ? new Database(
+              `${pathToFileURL(filename)}?immutable=1`,
+              sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI,
+            )
+          : new Database(filename, {
+              readonly: this.#readOnly,
+              create: !this.#readOnly,
+              strict: true,
+            });
       database.exec("PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL");
       if (this.#readOnly) database.exec("PRAGMA query_only=ON");
       const app = record(

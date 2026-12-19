@@ -1312,7 +1312,11 @@ export function operatorActivityRevision(
     { ...source, secretTests: () => checks, authNotices: () => authNotices },
     { now },
   ).filter(({ weight }) => weight === "info").length;
-  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authRevision}`;
+  const updates = source.workplaceUpdates?.(now) ?? [];
+  const updateRevision = createHash("sha256")
+    .update(JSON.stringify(updates))
+    .digest("hex");
+  return `${source.store.activityRevision()}:${pendingChecks}:${visibleHistory}:${authRevision}:${updateRevision}`;
 }
 
 export const goalStatuses = [

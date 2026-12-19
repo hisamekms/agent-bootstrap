@@ -83,6 +83,21 @@ type ActionFacts = {
   heldMergeObserved: boolean;
 };
 
+export function resumableV2Hold({
+  stage,
+  holdReason,
+}: Pick<V2Task, "stage" | "holdReason">) {
+  return (
+    !!holdReason &&
+    holdReason !== "executor-question" &&
+    holdReason !== "merged-unbound" &&
+    !(
+      stage === "check" &&
+      (holdReason === "credential-leak" || holdReason === "scan-incomplete")
+    )
+  );
+}
+
 export function v2TaskActionDecision(action: V2TaskAction, facts: ActionFacts) {
   const { stage, holdReason, prNumber } = facts.state;
   if (
@@ -104,13 +119,7 @@ export function v2TaskActionDecision(action: V2TaskAction, facts: ActionFacts) {
       (action === "approve-checks" && !facts.checkConfigurationCurrent))
   )
     return "invalid-transition";
-  if (
-    action === "resume" &&
-    (!holdReason ||
-      holdReason === "executor-question" ||
-      (stage === "check" &&
-        (holdReason === "credential-leak" || holdReason === "scan-incomplete")))
-  )
+  if (action === "resume" && !resumableV2Hold(facts.state))
     return "invalid-transition";
   const resolvingMerge =
     action === "accept-merged" || action === "close-as-withdrawn";

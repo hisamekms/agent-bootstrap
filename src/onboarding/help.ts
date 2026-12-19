@@ -460,6 +460,11 @@ export const onboardingOutputs = {
   },
 } as const;
 
+export const workplaceUpdateHelp = {
+  usage: "workplace update --target <path> --candidate <checkout> [--check]",
+  json: "Operator terminal only. Check the fixed candidate checkout, then update Workplace when idle. --check only previews.",
+};
+
 export type HelpTopic = keyof typeof helpTopics;
 
 export function renderHelpTopic(topic: HelpTopic): string {
