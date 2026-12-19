@@ -15,6 +15,7 @@ const delivery = {
   decision: { ttl: 3600, urgency: "high" },
   failure: { ttl: 3600, urgency: "normal" },
   completion: { ttl: 600, urgency: "low" },
+  "auth-renewal": { ttl: 3600, urgency: "normal" },
   test: { ttl: 3600, urgency: "high" },
 } as const;
 
@@ -52,7 +53,9 @@ export async function sendPush({
         Authorization: vapidAuthorization({ endpoint, keys, subject, now }),
         TTL: String(ttl ?? defaults.ttl),
         Urgency: urgency ?? defaults.urgency,
-        Topic: pushTopic(payload.k),
+        ...(payload.k === "auth-renewal"
+          ? {}
+          : { Topic: pushTopic(payload.k) }),
         "Content-Encoding": "aes128gcm",
         "Content-Type": "application/octet-stream",
       },
