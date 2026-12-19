@@ -20,6 +20,7 @@ import { taskFieldsFile } from "../src/local-orchestrator/task-fields.ts";
 import {
   MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
   MAX_V2_JOURNAL_ATTEMPT,
+  transitionV2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import {
@@ -47,6 +48,7 @@ import {
 } from "../src/local-orchestrator/host-check-run.ts";
 import {
   hostCheckDigest,
+  parseHostChecks,
   recomputeHostCheckApprovalDigest,
   type HostCheckDeclaration,
 } from "../src/local-orchestrator/host-checks.ts";
@@ -73,6 +75,7 @@ import {
   type PublishProvider,
   type PublishPullRequest,
 } from "../src/publish/port.ts";
+import { refreshV2HostCheckRequest } from "../src/local-orchestrator/v2-host-checks.ts";
 import { SqliteAudit } from "../src/audit.ts";
 import { HostAuditError, TrustedHost } from "../src/trusted-host.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
@@ -195,7 +198,10 @@ import {
 } from "../src/instruction-layers.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
-import { readOperatorGoal } from "../src/local-orchestrator/operator-api.ts";
+import {
+  readOperatorGoal,
+  taskHostCheckAction,
+} from "../src/local-orchestrator/operator-api.ts";
 import { snapshotConciergeRepo } from "../src/local-orchestrator/concierge.ts";
 import {
   contentDigest,
@@ -222,6 +228,8 @@ import { FreshBaseUnavailableError } from "../src/local-orchestrator/live-base.t
 import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   createTaskExecutor,
+  createV2HostCheckInputs,
+  importGoalBase,
   localGit,
   runTask,
   taskBranch,
@@ -4999,6 +5007,342 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     );
   };
 }
+
+test(
+  "v2 builds the combined manifest environment before requesting host approval after a clean rebase",
+  gitTestOptions,
+  async () => {
+    using fixture = orchestratorFixture("host-check-rebase-environment-");
+    const { root, store } = fixture;
+    const repoRoot = join(root, "checkout");
+    const directory = join(root, "state");
+    const repository = join(directory, "repository.git");
+    mkdirSync(repoRoot);
+    mkdirSync(directory, { mode: 0o700 });
+    const git = (...args: string[]) =>
+      String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+    git("init", "--template=", "--initial-branch=main");
+    const file = (path: string, data: string): TarEntryView => ({
+      path,
+      type: "file",
+      mode: 0o644,
+      linkname: "",
+      data: Buffer.from(data),
+    });
+    const manifest = (version: string, description: string) =>
+      JSON.stringify(
+        {
+          name: "fixture",
+          version,
+          private: true,
+          license: "MIT",
+          type: "module",
+          scripts: { check: "fixture-check" },
+          keywords: [],
+          description,
+        },
+        null,
+        2,
+      ) + "\n";
+    const lock = '{"lockfileVersion":1,"packages":{}}';
+    writeFileSync(
+      join(repoRoot, "package.json"),
+      manifest("1.0.0", "original"),
+    );
+    writeFileSync(join(repoRoot, "bun.lock"), lock);
+    writeFileSync(join(repoRoot, "grading.sh"), "fixture");
+    git("add", ".");
+    git("commit", "-m", "original");
+    let main = git("rev-parse", "HEAD");
+    store.configureNextTaskSource({
+      next: (goal) => ({
+        ...goalAcceptanceTask(goal),
+        paths: ["package.json"],
+      }),
+    });
+    store.configureWorkflow("v2");
+    goal(store, undefined, "base", "Manifest", "package.json");
+    const { taskId } = store.nextStartableV2Task()!;
+    const stage = () => store.v2Task(taskId)!;
+    const declarations = parseHostChecks(
+      [
+        {
+          name: "native",
+          argv: ["/usr/bin/true"],
+          vmCount: 0,
+          timeoutMs: 1000,
+        },
+      ],
+      "Edit the fixture.",
+    );
+    const config = {
+      gitDir: repository,
+      readLocal: () => ({
+        hostChecks: declarations,
+        checks: parseChecksConfig(
+          {
+            profile: "bun",
+            definitions: [
+              {
+                name: "vm",
+                where: "verification-vm",
+                mode: "gate",
+                when: ["before-ai-review"],
+                argv: ["fixture-check"],
+                inputs: ["grading.sh"],
+              },
+              {
+                name: "host",
+                where: "host",
+                mode: "gate",
+                when: ["before-ai-review"],
+                hostCheck: "native",
+              },
+            ],
+          },
+          "local",
+        ),
+      }),
+    };
+    const archive = writeWorkspaceTar([
+      { ...file("node_modules", ""), type: "directory", mode: 0o755 },
+      file("node_modules/fixture", "combined environment"),
+    ]);
+    const archiveDigest = createHash("sha256").update(archive).digest("hex");
+    const profileDigest = "a".repeat(64);
+    const env = configEnv(root);
+    const cache = new EnvironmentStore("abc123def456", env);
+    let slot = false;
+    const runs: string[] = [];
+    const environment = {
+      autoBuild: true,
+      profile: {
+        image: `localhost/agent-bootstrap/bun@sha256:${profileDigest}`,
+        recipeDigest: profileDigest,
+        memoryMiB: 2048,
+        cpus: 2,
+      },
+      allow: [],
+      requireAudit(id: string) {
+        assert.equal(store.getExecution(id)?.status, "running");
+      },
+      host: {
+        env,
+        msbHome: privateMsbHome(directory),
+        store: cache,
+        async run(args: readonly string[]) {
+          assert.ok(slot);
+          if (args[0] === "list") return { code: 0, stdout: "[]" };
+          if (args[0] === "exec" && args.at(-1)?.includes("'install'")) {
+            assert.equal(store.v2HostCheckRequest(taskId), null);
+            runs.push("build");
+          }
+          if (args[0] === "copy") writeFileSync(args[2]!, archive);
+          return { code: 0, stdout: "" };
+        },
+        async openGateway() {
+          return {
+            socksPort: 19100,
+            dnsPort: 19153,
+            username: "fake",
+            password: "fixture",
+            quarantined: false,
+            async close() {},
+          };
+        },
+      },
+    };
+    const executor = createTaskExecutor({
+      repoRoot,
+      directory,
+      store,
+      environment,
+      hostChecks: declarations,
+      worker: () => harness,
+      reviewer: harness,
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run(input) {
+            runs.push("host");
+            assert.equal(input.archiveDigest, archiveDigest);
+            assert.deepEqual(
+              Buffer.from((await input.archive())!.archive),
+              Buffer.from(archive),
+            );
+            return checkPassed;
+          },
+        },
+      },
+      host: {
+        async runWorker(_plan, id) {
+          runs.push("worker");
+          return {
+            id: id!,
+            outcome: "ok",
+            artifacts: {
+              files: [],
+              message: Buffer.from("Change manifest description"),
+              tree: writeWorkspaceTar([
+                file("package.json", manifest("1.0.0", "candidate")),
+                file("bun.lock", lock),
+                file("grading.sh", "fixture"),
+              ]),
+            },
+          };
+        },
+        async runVerification(plan, id) {
+          runs.push("vm");
+          assert.deepEqual(plan.sandbox.environment?.archive, archive);
+          return {
+            id: id!,
+            outcome: "ok",
+            checkResult: {
+              status: "exited",
+              exitCode: 0,
+              stdout: Buffer.alloc(0),
+              stderr: Buffer.alloc(0),
+            },
+          };
+        },
+        async runReviewer() {
+          assert.fail("unexpected Reviewer");
+        },
+      },
+    });
+    const conductor = new Conductor({
+      store,
+      tasks: executor,
+      checkConfiguration: config,
+      currentMain: async () => main,
+      tryVmJobSlot() {
+        assert.equal(slot, false);
+        slot = true;
+        return () => {
+          slot = false;
+        };
+      },
+    });
+    await conductor.tick();
+    await conductor.tick();
+    const original = stage();
+    assert.equal(original.stage, "check");
+    assert.ok(
+      original.branch &&
+        original.baseMainCommit &&
+        original.candidateCommit &&
+        original.candidateDigest,
+    );
+    const taskGit = localGit(directory, original.branch);
+    const keyFor = async (commit: string) =>
+      (
+        await identifyEnvironment(
+          await LocalGitIntegration.committedTree(repository, commit),
+          profileDigest,
+          bunAdapter,
+        )
+      ).key;
+    const originalKey = await keyFor(original.candidateCommit);
+    const originalArchive = writeWorkspaceTar([
+      { ...file("node_modules", ""), type: "directory", mode: 0o755 },
+      file("node_modules/fixture", "original environment"),
+    ]);
+    await cache.publish(
+      {
+        key: originalKey,
+        profileDigest,
+        adapter: "bun",
+        hasLock: true,
+        packages: [],
+        size: originalArchive.length,
+        createdAt: new Date().toISOString(),
+      },
+      originalArchive,
+    );
+
+    writeFileSync(
+      join(repoRoot, "package.json"),
+      manifest("2.0.0", "original"),
+    );
+    git("add", "package.json");
+    git("commit", "-m", "Merge sibling manifest change");
+    main = git("rev-parse", "HEAD");
+    await importGoalBase(repoRoot, repository, main);
+    const rebased = await taskPublishGit(directory, repoRoot).rebase(
+      {
+        ...original,
+        branch: original.branch,
+        baseMainCommit: original.baseMainCommit,
+        candidateCommit: original.candidateCommit,
+        candidateDigest: original.candidateDigest,
+      },
+      main,
+      () => {},
+    );
+    assert.ok(rebased.result === "clean" && rebased.digest);
+    const head = rebased.rebasedCommit;
+    store.workflowWrite((db, audit) => {
+      audit.append("task.base-updated", "task", taskId, {
+        stage: "human-review",
+        previousBase: original.baseMainCommit,
+        base: main,
+        head,
+      });
+      transitionV2Task(db, audit, taskId, original.revision, {
+        stage: "check",
+        reason: "clean-rebase",
+        baseMainCommit: main,
+        candidateCommit: head,
+        candidateDigest: rebased.digest!,
+        journalAttempt: original.journalAttempt + 1,
+      });
+    });
+    assert.equal(
+      git(`--git-dir=${repository}`, "show", `${head}:package.json`),
+      manifest("2.0.0", "candidate").trim(),
+    );
+    const key = await keyFor(head);
+    assert.notEqual(key, originalKey);
+    assert.notEqual(key, await keyFor(main));
+    assert.equal(cache.get(key), undefined);
+    await conductor.tick();
+    assert.deepEqual(runs, ["worker", "build"]);
+    assert.equal(stage().holdReason, "host-check-required");
+    assert.equal(cache.archiveDigest(key), archiveDigest);
+    const request = store.v2HostCheckRequest(taskId)!;
+    assert.ok(request);
+    assert.deepEqual(
+      { base: request.binding.base, head: request.binding.head },
+      { base: main, head },
+    );
+    const answer = await taskHostCheckAction(
+      store,
+      {
+        taskId,
+        revision: request.revision,
+        decision: "approve",
+        approvalDigest: request.pin.digest,
+        acknowledgeExposure: true,
+      },
+      {
+        refreshV2HostCheckRequest: (id) =>
+          refreshV2HostCheckRequest(
+            store,
+            id,
+            config,
+            createV2HostCheckInputs(taskGit, repository, () => declarations, {
+              environment,
+            }),
+          ),
+      },
+    );
+    assert.ok("result" in answer, JSON.stringify(answer));
+    assert.deepEqual(runs, ["worker", "build"]);
+    await conductor.tick();
+    assert.deepEqual(runs, ["worker", "build", "vm", "host"]);
+    assert.equal(stage().stage, "ai-review", JSON.stringify(stage()));
+  },
+);
 
 for (const configured of [false, true]) {
   test(

@@ -122,6 +122,7 @@ import {
   deliveredEnvironmentDigest,
   EnvironmentScopeError,
   hostCheckArchiveDigest,
+  hostCheckEnvironmentNeedsBuild,
   readHostCheckArchive,
   taskEnvironmentPlan,
   taskEnvironmentProfile,
@@ -869,6 +870,28 @@ export function createTaskExecutor(
       }),
       ...(options.protectedPaths && { protectedPaths: options.protectedPaths }),
     });
+    const startVerificationExecution = () => {
+      const { id } = store.createExecution({
+        actor: "Reviewer",
+        mode: "verification",
+        taskId: task.id,
+        requestedBy: { kind: "host" },
+      });
+      store.startExecution(id);
+      return id;
+    };
+    const finishCheckExecution = (
+      id: string,
+      succeeded: boolean,
+      code?: string,
+    ) =>
+      store.finishExecution(id, succeeded ? "succeeded" : "failed", {
+        phase: "check",
+        ...(code && { code }),
+        tokens: 0,
+        usage: emptyTokenUsage,
+        ...readClaudeRunMetrics(null),
+      });
     // Read once so the prompts and the audit record use the same language.
     const languageChoice = store.outputLanguageChoice();
     const language = languageChoice?.language;
@@ -1745,6 +1768,38 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       ...(v2 && {
         v2HostChecks: {
           ...createV2HostCheckInputs(git, repository, readHostChecks, options),
+          ...(options.environment?.autoBuild === true && {
+            async prepareEnvironment(commit, profile, assertCurrent) {
+              const { ensureEnvironment } = environmentPlan;
+              if (!ensureEnvironment || !isBunProfile(profile)) return;
+              if (
+                !(await hostCheckEnvironmentNeedsBuild(
+                  options.environment,
+                  repository,
+                  commit,
+                  profile,
+                ))
+              )
+                return;
+              assertCurrent();
+              const id = startVerificationExecution();
+              let succeeded = false;
+              let failure: string | undefined;
+              try {
+                const held = await ensureEnvironment(
+                  { role: "Verification", profile, commit, executionId: id },
+                  async () => assertCurrent(),
+                );
+                held?.release();
+                succeeded = true;
+              } catch (error) {
+                if (error instanceof EnvironmentError) failure = error.code;
+                throw error;
+              } finally {
+                finishCheckExecution(id, succeeded, failure);
+              }
+            },
+          }),
           archive: (commit, profile) =>
             readHostCheckArchive(
               options.environment,
@@ -1778,14 +1833,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             try {
               const { ensureEnvironment } = environmentPlan;
               if (ensureEnvironment) {
-                const { id } = store.createExecution({
-                  actor: "Reviewer",
-                  mode: "verification",
-                  taskId: task.id,
-                  requestedBy: { kind: "host" },
-                });
-                store.startExecution(id);
-                executionId = id;
+                const id = (executionId = startVerificationExecution());
                 const provision = () =>
                   ensureEnvironment({
                     role: "Verification",
@@ -1896,16 +1944,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                 if (executionId) {
                   // A VM result completes the host execution. The Check verdict
                   // lives in check_runs, including nonzero command exits.
-                  store.finishExecution(
-                    executionId,
-                    receivedVerdict ? "succeeded" : "failed",
-                    {
-                      phase: "check",
-                      tokens: 0,
-                      usage: emptyTokenUsage,
-                      ...readClaudeRunMetrics(null),
-                    },
-                  );
+                  finishCheckExecution(executionId, receivedVerdict);
                 }
               }
             }
