@@ -31,6 +31,7 @@ import {
 } from "../volumes/volume.ts";
 import {
   loadConfig,
+  hasConciergeSecret,
   targetVerificationProfile,
   missing,
   privatePath,
@@ -1264,16 +1265,19 @@ export async function doctor(
     }
     if (host.openVolume && host.platform === "darwin") {
       const targetMounts = Object.values(effective.config.mounts ?? {});
+      const conciergeSecret = hasConciergeSecret(effective.config);
       for (const [name, definition] of Object.entries(
         effective.config.volumes ?? {},
       )) {
-        const usedByConcierge = targetMounts.some(
-          (mount) =>
-            mount.volume === name && mount.actors.includes("Concierge"),
+        const volumeMounts = targetMounts.filter(
+          (mount) => mount.volume === name,
         );
-        if (concierge && !usedByConcierge) continue;
+        if (concierge && !volumeMounts.length) continue;
+        const usedByConcierge = volumeMounts.some((mount) =>
+          mount.actors.includes("Concierge"),
+        );
         const setupNext =
-          layers?.directory && usedByConcierge
+          layers?.directory && usedByConcierge && conciergeSecret
             ? `Run agent-bootstrap setup --target ${shellWord(secretTestTarget)}.`
             : undefined;
         try {

@@ -80,7 +80,7 @@ export async function setupPlan(
     };
   });
   return {
-    ...(volume && { conciergeVolume: volume.plan }),
+    ...(volume?.plan && { conciergeVolume: volume.plan }),
     artifacts: await Promise.all(
       inputs.map(async (item) => ({
         ...item,

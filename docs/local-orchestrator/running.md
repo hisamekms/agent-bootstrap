@@ -220,9 +220,11 @@ for the registered target from an operator terminal.
 agent-bootstrap setup --target <path>
 ```
 
-Setup adds the target's encrypted volume to the user config and adds a
-read-write mount in its private `local.json` for Concierge alone. The mount
-has no `env` field. The host creates the AES-256 APFS image and stores its
+Setup prepares a volume only when the target's effective `secretEnv`
+grants Concierge a secret file. It adds the encrypted volume to the user
+config and a read-write mount in the target's private `local.json` for
+Concierge alone. The mount has no `env` field. The host creates the AES-256
+APFS image and stores its
 passphrase in Keychain. Use `--yes` to apply the displayed plan without a
 terminal when the operator has authorized the change. `--allow-network` is
 only needed to download artifacts and build guest images. Running setup again

@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { addProject } from "../src/config/projects.ts";
+import { migrate } from "../src/config/migrate.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -34,7 +35,11 @@ import {
   fetchArtifact,
 } from "../src/onboarding/artifacts.ts";
 import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
-import { type Check, type Host } from "../src/onboarding/prerequisites.ts";
+import {
+  doctor,
+  type Check,
+  type Host,
+} from "../src/onboarding/prerequisites.ts";
 import { applySetup, setupPlan } from "../src/onboarding/setup.ts";
 import { SqliteAudit } from "../src/audit.ts";
 import { Volume } from "../src/volumes/volume.ts";
@@ -1266,6 +1271,88 @@ describe("agent-bootstrap", () => {
     );
   });
 
+  test("startup doctor checks Planner volumes and skips volumes used only by other targets", async () => {
+    using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
+    const root = await prepareFixture(temp.path);
+    const { host } = fakeHost(root);
+    const target = initConfigRepo(join(root, "target"));
+    const other = initConfigRepo(join(root, "other"));
+    const volumes = {
+      other: {
+        image: join(root, "other.sparseimage"),
+        keychainService: "other-volume",
+        attach: "while-running",
+      },
+      planner: {
+        image: join(root, "planner.sparseimage"),
+        keychainService: "planner-volume",
+        attach: "while-running",
+      },
+    };
+    writePrivateConfig(userConfigPath(host.env), configRoot(host.env), {
+      version: 1,
+      volumes,
+    });
+    for (const [repo, volume] of [
+      [target, "planner"],
+      [other, "other"],
+    ] as const) {
+      const project = addProject(repo, undefined, host.env);
+      writePrivateConfig(
+        join(projectConfigDirectory(project.name, host.env), "local.json"),
+        configRoot(host.env),
+        {
+          version: 1,
+          mounts: {
+            inputs: {
+              volume,
+              dir: "inputs",
+              path: "/mnt/inputs",
+              actors: ["Planner"],
+              mode: "ro",
+            },
+          },
+        },
+      );
+    }
+    const opened: string[] = [];
+    host.openVolume = (definition, state, name) => {
+      opened.push(name);
+      return new Volume(
+        definition,
+        state,
+        () => ({ status: 0, stdout: Buffer.from('{"images":[]}') }),
+        { volume: name },
+      );
+    };
+
+    const { checks } = await doctor(root, host, target, true);
+    const planner = checks.find(({ id }) => id === "volumes.planner");
+    assert.equal(planner?.status, "missing");
+    assert.deepEqual(planner.fix, ["Run agent-bootstrap volume init planner."]);
+    assert.equal(
+      checks.some(({ id }) => id === "volumes.other"),
+      false,
+    );
+    assert.deepEqual(opened, ["planner"]);
+
+    await writeFile(volumes.planner.image, "planner image fixture", {
+      mode: 0o600,
+    });
+    opened.length = 0;
+    const candidate = await doctor(root, host, target, true, undefined, {
+      workplaceUpdate: true,
+    });
+    const volumeChecks = candidate.checks.filter(({ id }) =>
+      id.startsWith("volumes."),
+    );
+    assert.deepEqual(
+      volumeChecks.map(({ id, status }) => [id, status]),
+      [["volumes.planner", "ok"]],
+    );
+    assert.deepEqual(opened, ["planner"]);
+  });
+
   test("workplace accepts the target in both positions without a TTY", async () => {
     using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
     const root = await prepareFixture(temp.path);
@@ -1634,6 +1721,34 @@ describe("agent-bootstrap", () => {
     assert.equal(repair.createImage, false);
     assert.equal(diskCalls.filter((action) => action === "create").length, 2);
 
+    const definitions = loadConfig(host.env).config.volumes!;
+    const runMigration = () =>
+      migrate(root, [], host.env, (images) => {
+        assert.deepEqual(
+          [...images].sort(),
+          Object.values(definitions)
+            .map(({ image }) => image)
+            .sort(),
+        );
+        assert.equal(mounts.size, 0);
+      });
+    const beforeMigration = await stat(repair.image);
+    assert.deepEqual(runMigration(), { projects: [], orphanedVolumes: [] });
+    assert.equal((await stat(repair.image)).ino, beforeMigration.ino);
+
+    const volume = host.openVolume(
+      definitions[repair.name]!,
+      userStateDirectory(host.env),
+      repair.name,
+    );
+    volume.attach();
+    try {
+      assert.throws(runMigration, /A lease or run is active/);
+    } finally {
+      volume.detach();
+    }
+    assert.deepEqual(runMigration(), { projects: [], orphanedVolumes: [] });
+
     // A remaining image with a missing Keychain item needs operator recovery.
     keys.delete(repair.keychainService);
     const bytes = await readFile(first.local);
@@ -1647,6 +1762,97 @@ describe("agent-bootstrap", () => {
     assert.deepEqual(calls, []);
   });
 
+  test("target setup without a Concierge grant leaves volumes and legacy mounts alone", async () => {
+    using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
+    const root = await prepareFixture(temp.path);
+    const { host, calls } = fakeHost(root);
+    using msbHome = mkdtempDisposableSync("/tmp/ab-msb-");
+    host.env.MSB_HOME = msbHome.path;
+    host.openVolume = () => assert.fail("unexpected volume inspection");
+    const fetches: string[] = [];
+    host.fetch = (async (url: URL) => {
+      fetches.push(url.href);
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+
+    const repo = initConfigRepo(join(root, "target"));
+    const project = addProject(repo, undefined, host.env);
+    const local = join(
+      projectConfigDirectory(project.name, host.env),
+      "local.json",
+    );
+    const user = userConfigPath(host.env);
+    const image = join(root, "legacy.sparseimage");
+    await writeFile(image, "existing image fixture", { mode: 0o600 });
+    const userSettings = {
+      version: 1,
+      claude: { auth: "external" },
+      secrets: { fixture: { keychainService: "fixture-tool" } },
+      secretEnv: { TOOL_TOKEN: { secret: "fixture", actors: ["Executor"] } },
+    };
+    const volumes = {
+      legacy: {
+        image,
+        keychainService: "legacy-volume",
+        attach: "while-running",
+      },
+    };
+
+    const args = ["setup", "--target", repo, "--json", "--yes"];
+    for (const mounts of [
+      undefined,
+      {
+        history: {
+          volume: "legacy",
+          dir: "history",
+          path: "/mnt/history",
+          actors: ["Concierge"],
+          mode: "rw",
+          env: "CLAUDE_CONFIG_DIR",
+        },
+      },
+    ]) {
+      writePrivateConfig(user, configRoot(host.env), {
+        ...userSettings,
+        ...(mounts && { volumes }),
+      });
+      writePrivateConfig(local, configRoot(host.env), { version: 1, mounts });
+      const files = [user, local, image];
+      const snapshot = () =>
+        Promise.all(
+          files.map(async (path) => ({
+            bytes: await readFile(path),
+            inode: (await stat(path)).ino,
+          })),
+        );
+      const before = await snapshot();
+      const preview = await invoke(args, root, host);
+      assert.equal(preview.code, 0, preview.stdout);
+      const plan = JSON.parse(preview.stdout);
+      assert.equal(plan.mode, "plan");
+      assert.equal(plan.conciergeVolume, undefined);
+      assert.equal(
+        plan.artifacts.length,
+        artifacts(defaultProfiles, undefined, true).length,
+      );
+
+      const network = await invoke([...args, "--allow-network"], root, host);
+      assert.equal(network.code, 1, network.stdout);
+      assert.match(JSON.parse(network.stdout).error, /pinned download failed/);
+      assert.equal(fetches.pop(), plan.artifacts[0].url);
+      assert.deepEqual(await snapshot(), before);
+      await assert.rejects(
+        stat(join(configRoot(host.env), "setup-volume.sqlite")),
+        { code: "ENOENT" },
+      );
+      await assert.rejects(stat(userStateDirectory(host.env)), {
+        code: "ENOENT",
+      });
+    }
+    assert.ok(calls.every(({ file }) => file === "mise"));
+    assert.deepEqual(fetches, []);
+  });
+
   test("target setup preserves partial and conflicting volume configuration", async () => {
     using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
     const root = await prepareFixture(temp.path);
@@ -1658,6 +1864,13 @@ describe("agent-bootstrap", () => {
       "local.json",
     );
     const user = userConfigPath(host.env);
+    const granted = {
+      version: 1,
+      claude: { auth: "external" },
+      secrets: { fixture: { keychainService: "fixture-tool" } },
+      secretEnv: { TOOL_TOKEN: { secret: "fixture", actors: ["Concierge"] } },
+    };
+    writePrivateConfig(user, configRoot(host.env), granted);
     const args = ["setup", "--target", repo, "--json"];
     const { conciergeVolume } = JSON.parse(
       (await invoke(args, root, host)).stdout,
@@ -1668,7 +1881,7 @@ describe("agent-bootstrap", () => {
       keychainService: `agent-bootstrap.${name}`,
       attach: "while-running",
     };
-    const config = { version: 1, volumes: { [name]: definition } };
+    const config = { ...granted, volumes: { [name]: definition } };
     writePrivateConfig(user, configRoot(host.env), config);
     const audit = join(
       projectStateDirectory(project.name, host.env),

@@ -2314,7 +2314,7 @@ export function conflictingClaims(
   );
 }
 
-function hasConciergeSecret(config: Pick<Config, "secretEnv">) {
+export function hasConciergeSecret(config: Pick<Config, "secretEnv">) {
   return Object.values(config.secretEnv ?? {}).some((grant) =>
     grant.actors.includes("Concierge"),
   );
@@ -2411,7 +2411,6 @@ export function validateProjectMountClaims(
   env: NodeJS.ProcessEnv,
   directory: string,
   options: ConfigLoadOptions = {},
-  dedicatedVolume?: string,
 ) {
   const mounts = Object.entries(config.mounts ?? {});
   if (mounts.length) {
@@ -2423,9 +2422,7 @@ export function validateProjectMountClaims(
         localMountClaims(other, env, options);
       for (const [name, mount] of mounts) {
         if (
-          (conciergeSecret ||
-            otherConciergeSecret ||
-            mount.volume === dedicatedVolume) &&
+          (conciergeSecret || otherConciergeSecret) &&
           claims.some((claim) => claim.volume === mount.volume)
         )
           invalid(

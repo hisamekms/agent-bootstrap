@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { SqliteAudit, AuditStoreError } from "../audit.ts";
 import {
   configRoot,
+  hasConciergeSecret,
   layerFile,
   mergeConfig,
   parseConfig,
@@ -86,6 +87,29 @@ export function planConciergeVolume(
   const user = readEditableLayer("user", target);
   const local = readEditableLayer("local", target);
   const approved = readApproved(configDirectory, env, readOnly);
+  function effectiveConfig(userConfig: Config, localConfig: Config) {
+    const { config } = mergeConfig(
+      userConfig,
+      approved?.config,
+      localConfig,
+      env,
+      configDirectory,
+      harnesses,
+    );
+    validateProjectMountClaims(config, env, configDirectory, readOnly);
+    return config;
+  }
+  // Named secret grants are additive across layers. Check before planning a
+  // mount, and let the normal merge reject conflicting or invalid grants.
+  const hasGrant = [user.config, approved?.config, local.config].some(
+    (layer) => layer !== undefined && hasConciergeSecret(layer),
+  );
+  if (!hasGrant)
+    return {
+      config: effectiveConfig(user.config, local.config),
+      plan: undefined,
+    };
+
   const nameDigest = createHash("sha256")
     .update(project.name)
     .digest("hex")
@@ -181,24 +205,7 @@ export function planConciergeVolume(
       "local",
       mountFix,
     );
-  const { config } = mergeConfig(
-    prospectiveUser,
-    approved?.config,
-    prospectiveLocal,
-    env,
-    configDirectory,
-    harnesses,
-  );
-  if (
-    Object.values(config.mounts ?? {}).filter((entry) => entry.volume === name)
-      .length !== 1
-  )
-    invalid(
-      `volumes.${name}`,
-      "The Concierge volume is already used by another mount.",
-      mountFix,
-    );
-  validateProjectMountClaims(config, env, configDirectory, readOnly, name);
+  const config = effectiveConfig(prospectiveUser, prospectiveLocal);
 
   const image = lstatSync(definition.image, { throwIfNoEntry: false });
   if (
@@ -265,6 +272,7 @@ export async function applyConciergeVolume(
       target,
       host.actorHarnesses,
     );
+    if (!plan) return;
     if (hasVolumeChanges(plan))
       invalid("volumes", "The volume plan changed during setup.", setupNext);
     if (host.platform === "darwin")
@@ -297,12 +305,13 @@ export async function applyConciergeVolume(
           setupNext,
         );
       const draft = planConciergeVolume(target, host.actorHarnesses);
-      if (!hasVolumeChanges(draft.plan)) return;
-      if (JSON.stringify(draft.plan) !== JSON.stringify(confirmed))
+      const { plan } = draft;
+      if (!plan || !hasVolumeChanges(plan)) return;
+      if (JSON.stringify(plan) !== JSON.stringify(confirmed))
         invalid("volumes", "The volume plan changed during setup.", setupNext);
       const volume =
         host.platform === "darwin"
-          ? host.openVolume?.(draft.definition, state, draft.plan.name)
+          ? host.openVolume?.(draft.definition, state, plan.name)
           : undefined;
       if (!volume)
         invalid(
@@ -317,31 +326,36 @@ export async function applyConciergeVolume(
       const audit = new SqliteAudit(auditPath);
       try {
         // Manually named definitions need the prefix required by volume.create.
-        const name = draft.plan.name;
+        const name = plan.name;
         const auditName = isConciergeVolumeName(name)
           ? name
           : `lo-encrypted-${name}`;
         await auditConciergeVolume(audit, auditName, "volume.create", () => {
-          if (draft.plan.createImage) {
+          if (plan.createImage) {
             // Managed paths live in the private state tree. An explicitly
             // configured image uses Volume.init's existing parent checks.
-            if (dirname(draft.plan.image) === join(state, "volumes"))
-              privatePath(dirname(draft.plan.image), state, true);
+            if (dirname(plan.image) === join(state, "volumes"))
+              privatePath(dirname(plan.image), state, true);
           } else volume.checkProvisioned();
-          if (draft.plan.writeDefinition) draft.writeDefinition();
-          if (draft.plan.createImage) volume.init(draft.plan.directory);
-          if (draft.plan.writeMount) {
+          if (plan.writeDefinition) draft.writeDefinition();
+          if (plan.createImage) volume.init(plan.directory);
+          if (plan.writeMount) {
             // Disk creation can take time. Recheck project claims before
             // granting access, then publish only if local.json still matches.
-            planConciergeVolume(target, host.actorHarnesses);
+            if (!planConciergeVolume(target, host.actorHarnesses).plan)
+              invalid(
+                "secretEnv",
+                "The Concierge secret grant changed during setup.",
+                setupNext,
+              );
             draft.writeMount();
           }
-          return { reused: !draft.plan.createImage };
+          return { reused: !plan.createImage };
         });
       } finally {
         audit.close();
       }
-      return draft.plan;
+      return plan;
     } finally {
       lock.close();
     }
