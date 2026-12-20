@@ -1087,8 +1087,11 @@ Workplace compares the `MSB_HOME` digest recorded at scheduler startup before
 checking ownership. A digest mismatch stops automatic recovery. Start
 Workplace with the original `MSB_HOME` in that case.
 
-未完了の旧記録に `MSB_HOME` のダイジェストまたは PID がない場合は、以下の手順で旧
-launcher と VM の停止、および予約とリースの解放を確認する。元の `MSB_HOME` と同じ
+未完了の旧記録に `MSB_HOME` のダイジェストがない場合、記録された PID の停止を確認し、
+現在の `MSB_HOME` にその PID の VM 予約がなく、volume リースも残っていなければ、
+Workplace は旧セッションを終了して起動する。
+PID がない場合は、以下の手順で旧 launcher と VM の停止、および予約とリースの解放を確認する。
+元の `MSB_HOME` と同じ
 target を使い、その記録を照合できる更新前の Workplace で復旧を完了してから更新する。
 必要ならその版で `agent-bootstrap reconcile` を実行する。更新前の Workplace を正常に
 停止し、未完了の実行を残さずに新版を起動する。

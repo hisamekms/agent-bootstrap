@@ -1880,6 +1880,77 @@ test("D20 tickAndWait keeps one Check execution while the VM slot is busy", asyn
   }
 });
 
+for (const failed of [false, true]) {
+  test(`D20 releases the host turn when ${failed ? "work throws" : "settlement returns false"}`, async (t) => {
+    using vmState = mkdtempDisposableSync(
+      join(realpathSync(tmpdir()), "conductor-turn-cleanup-"),
+    );
+    const env = configEnv(vmState.path);
+    writePrivateConfig(userConfigPath(env), configRoot(env), {
+      version: 1,
+      vmJobs: { slots: 2 },
+    });
+    const shared = { exclusive: false };
+    const blocker = tryStartVmJob(env, shared);
+    assert.ok(blocker);
+    const waiter = createVmJobWaiter(env, () => ({ exclusive: true }));
+    const failure = new HostAuditError("fixture");
+    const options: Options = {};
+    let owner: string | undefined;
+    options.cancelVmWait = (id) => {
+      if (id === owner) waiter.cancel();
+    };
+    using f = fixture(options);
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      await conductor.tickAndWait();
+      await conductor.tickAndWait();
+      assert.equal(f.stage().stage, "check");
+      options.onSlotRequest = () => {
+        owner = f.store.requireConductorExecution().id;
+        assert.equal(waiter.tryStart(undefined), undefined);
+        assert.ok(waiter.pending);
+        if (failed) throw failure;
+      };
+      if (failed) {
+        await assert.rejects(conductor.tickAndWait(), failure);
+      } else {
+        const settle = f.store.settleConductorExecution.bind(f.store);
+        t.mock.method(
+          f.store,
+          "settleConductorExecution",
+          (...args: Parameters<typeof settle>) => {
+            // Simulate an already recorded completion while cleanup is still due.
+            assert.ok(settle(...args));
+            const duplicate = settle(...args);
+            assert.equal(duplicate, false);
+            return duplicate;
+          },
+        );
+        await conductor.tickAndWait();
+      }
+      assert.ok(owner);
+      const next = tryStartVmJob(env, shared);
+      assert.ok(next, "the finished execution no longer blocks shared jobs");
+      next();
+    } finally {
+      blocker();
+      waiter.cancel();
+      await conductor.stop();
+    }
+  });
+}
+
+test("D20 uses a finite order when a candidate has no eligibility timestamp", () => {
+  using f = fixture();
+  assert.ok(Number.isFinite(f.store.conductorReadyOrder(f.goalId).at));
+  assert.ok(
+    Number.isFinite(
+      f.store.conductorReadyOrder(f.goalId, undefined, undefined, NaN).at,
+    ),
+  );
+});
+
 test("D20 a deferred split Executor keeps its ID through both waits", async () => {
   let priorExclusive = true;
   const options: Options = {
@@ -2248,7 +2319,12 @@ test("D20 onTaskError timers can write after the reporting execution ends", asyn
 test("D20 restart verifies the old owner before resuming a durable Task stage", async () => {
   using f = fixture();
   await f.conductor().tick();
-  const session = f.store.startSession("Concierge", randomUUID(), "scheduler");
+  const session = f.store.startSession(
+    "Concierge",
+    randomUUID(),
+    "scheduler",
+    digest,
+  );
   const previous = f.store.reserveConductorExecution(randomUUID(), {
     work: "stage",
     task: f.stage(),

@@ -117,6 +117,32 @@ test("two slots admit two jobs and reuse the first free slot", () => {
   }
 });
 
+test("changing from two to one slot and back preserves active shared jobs", () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  const second = tryStartVmJob(state.env, shared);
+  assert.ok(second);
+  try {
+    state.configure({ slots: 1 });
+    assert.deepEqual(vmJobHeld(state.env).slots.slice(0, 2), [
+      { slot: 0, held: true, retired: false },
+      { slot: 1, held: true, retired: true },
+    ]);
+    first();
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    state.configure({ slots: 2 });
+    assert.deepEqual(held(state.env), [false, true]);
+    const next = tryStartVmJob(state.env, shared);
+    assert.ok(next);
+    next();
+  } finally {
+    first();
+    second();
+  }
+});
+
 test("both budget dimensions are enforced and released with the slot", () => {
   using state = fixture();
   state.configure({ slots: 2, memoryMiB: 2048, cpus: 3 });

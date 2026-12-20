@@ -1,6 +1,7 @@
 import type { InboxItem } from "./inbox.ts";
 import { shellWord } from "./secret-test-record.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import {
   microsandboxNameReservation,
   microsandboxOwnerAlive,
@@ -77,22 +78,28 @@ export function conductorOwnerVerifier(
   volumes: Readonly<Record<string, { hasLeaseForPid(pid: number): boolean }>>,
   ownerAlive = microsandboxOwnerAlive,
 ): VerifyConductorOwner {
-  const digest = conductorMsbHomeDigest(home);
+  const canonicalHome = realpathSync(home);
+  const digest = digestCanonicalHome(canonicalHome);
   return async (pid, launcherStopped, previousDigest) => {
-    if (digest !== previousDigest)
-      throw new ConductorRecoveryError(
-        pid,
-        undefined,
-        previousDigest == null ? "missing-home" : "different-home",
-      );
+    if (previousDigest === undefined)
+      throw new ConductorRecoveryError(pid, undefined, "missing-home");
+    const legacy = previousDigest === null;
+    if (!legacy && digest !== previousDigest)
+      throw new ConductorRecoveryError(pid, undefined, "different-home");
     let resources: ConductorRecoveryError["resources"];
     try {
-      if (!launcherStopped && pid !== process.pid && ownerAlive(pid))
+      if (
+        (legacy || (!launcherStopped && pid !== process.pid)) &&
+        ownerAlive(pid)
+      )
         return false;
       resources = {
-        reservations: (await ownedMicrosandboxReservations(home, pid)).map(
-          (vm) => ({ vm, path: microsandboxNameReservation(home, vm) }),
-        ),
+        reservations: (
+          await ownedMicrosandboxReservations(canonicalHome, pid)
+        ).map((vm) => ({
+          vm,
+          path: microsandboxNameReservation(canonicalHome, vm),
+        })),
         volumes: Object.entries(volumes)
           .filter(([, volume]) => volume.hasLeaseForPid(pid))
           .map(([name]) => name),
@@ -107,6 +114,10 @@ export function conductorOwnerVerifier(
 }
 
 export function conductorMsbHomeDigest(home: string) {
+  return digestCanonicalHome(realpathSync(home));
+}
+
+function digestCanonicalHome(home: string) {
   return createHash("sha256").update(home).digest("hex");
 }
 

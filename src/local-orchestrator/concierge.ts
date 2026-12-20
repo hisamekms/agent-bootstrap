@@ -1328,6 +1328,13 @@ export async function startConcierge(
     string,
     NonNullable<ReturnType<typeof makeConductorWaiter>>
   >();
+  const keepConductorTurnDuringDrain = (
+    waiter: NonNullable<ReturnType<typeof makeConductorWaiter>>["waiter"],
+  ) => {
+    // Detached work can queue its first turn while the actor drain is in flight.
+    const activeDrain = drain;
+    if (activeDrain) void waiter.whileBusy(() => activeDrain).catch(() => {});
+  };
   const cancelConductorWait = (executionId: string) => {
     conductorWaiters.get(executionId)?.waiter.cancel();
     conductorWaiters.delete(executionId);
@@ -1775,10 +1782,13 @@ export async function startConcierge(
               if (isStopping() || !canStartWork()) return;
               const { id } = store.requireConductorExecution();
               try {
-                const request =
-                  conductorWaiters.get(id) ?? makeConductorWaiter();
-                if (!request) return wakeOnRelease(tryVmJobSlot());
-                conductorWaiters.set(id, request);
+                let request = conductorWaiters.get(id);
+                if (!request) {
+                  request = makeConductorWaiter();
+                  if (!request) return wakeOnRelease(tryVmJobSlot());
+                  conductorWaiters.set(id, request);
+                  keepConductorTurnDuringDrain(request.waiter);
+                }
                 const release = request.tryStart(profile);
                 noteConductorWait(
                   profile,
@@ -1802,7 +1812,6 @@ export async function startConcierge(
               console.error("concierge-conductor-task-failed", taskId, code),
             onWake: wake,
             onCompletion(completion, changed) {
-              cancelConductorWait(completion.executionId);
               options.wakeTaskPublisher?.();
               if (
                 changed ||
@@ -1907,11 +1916,12 @@ export async function startConcierge(
       drainRequested = false;
       options.onScheduledWork?.(true);
       drain = Promise.resolve()
-        .then(() =>
-          canStartWork() || conductor?.hasWaitingVm
-            ? drainWithTurns()
-            : undefined,
-        )
+        .then(() => {
+          if (!canStartWork() && !conductor?.hasWaitingVm) return;
+          for (const { waiter } of conductorWaiters.values())
+            keepConductorTurnDuringDrain(waiter);
+          return drainWithTurns();
+        })
         .finally(() =>
           options.onScheduledWork?.(Boolean(conductor?.executions.length)),
         );

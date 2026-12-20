@@ -2573,6 +2573,7 @@ export class OrchestratorStore {
           subject: "task" | "goal";
           id: string;
           data: string;
+          sessionStart: string | null;
           launcherStopped: number;
           msbHomeDigest: string | null;
         }>(
@@ -2596,7 +2597,7 @@ export class OrchestratorStore {
                   AND json_extract(f.data, '$.executionId') = json_extract(s.data, '$.executionId')
               )
           )
-          SELECT s.subject, s.id, s.data,
+          SELECT s.subject, s.id, s.data, b.id AS sessionStart,
             json_extract(b.data, '$.msbHomeDigest') AS msbHomeDigest,
             EXISTS (
               SELECT 1 FROM events e WHERE e.session_id = b.session_id
@@ -2624,12 +2625,19 @@ export class OrchestratorStore {
     );
     const owners = new Map<
       string,
-      { pid: number; digest: string | null; confirmed: boolean }
+      { pid: number; digest: string | null | undefined; confirmed: boolean }
     >();
-    for (const { pid, launcherStopped, msbHomeDigest: digest } of unfinished) {
+    for (const {
+      pid,
+      launcherStopped,
+      sessionStart,
+      msbHomeDigest,
+    } of unfinished) {
       if (pid === undefined)
         throw new ConductorRecoveryError(0, undefined, "missing-pid");
-      const key = JSON.stringify([pid, digest]);
+      // Only a matched session can establish that this is a legacy record.
+      const digest = sessionStart === null ? undefined : msbHomeDigest;
+      const key = JSON.stringify({ pid, digest });
       owners.set(key, {
         pid,
         digest,
@@ -2709,8 +2717,16 @@ export class OrchestratorStore {
         .all(),
     );
     for (const { id, pid, msbHomeDigest } of sessions) {
-      if (pid < 1 || !(await verifyStopped(pid, undefined, msbHomeDigest)))
+      if (
+        msbHomeDigest === null &&
+        (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff)
+      )
+        throw new ConductorRecoveryError(pid, undefined, "missing-pid");
+      if (pid < 1) continue;
+      if (!(await verifyStopped(pid, undefined, msbHomeDigest))) {
+        if (msbHomeDigest === null) throw new ConductorRecoveryError(pid);
         continue;
+      }
       this.#write((at) => {
         const ended = this.#db
           .query(
@@ -2726,6 +2742,7 @@ export class OrchestratorStore {
           {
             code: "interrupted",
             origin: "host",
+            ...(msbHomeDigest === null && { legacy: true }),
           },
           { sessionId: id },
         );
@@ -4526,8 +4543,9 @@ export class OrchestratorStore {
           ORDER BY rowid DESC LIMIT 1`,
         )
         .get(triggerEventId ?? null, task?.taskId ?? null);
+      const at = eligibleAt ?? Date.parse(event?.at ?? task?.updatedAt ?? "");
       return {
-        at: eligibleAt ?? Date.parse(event?.at ?? task?.updatedAt ?? ""),
+        at: Number.isFinite(at) ? at : Number.MAX_SAFE_INTEGER,
         eventOrder: event?.eventOrder ?? 0,
         id,
       };

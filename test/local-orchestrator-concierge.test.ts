@@ -95,6 +95,7 @@ import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import {
   createExclusiveVmJobWaiter,
+  createVmJobWaiter,
   tryStartVmJob,
   vmJobHeld,
 } from "../src/local-orchestrator/vm-job.ts";
@@ -2065,16 +2066,24 @@ test("Concierge refuses further Planner work after a failed execution audit writ
   });
 });
 
-for (const operatorReconcile of [false, true]) {
-  test(`v2 Workplace checks the old scheduler's ownership before startup (reconciled=${operatorReconcile})`, async (t) => {
+for (const mode of ["recorded", "reconciled", "legacy"] as const) {
+  test(`v2 Workplace checks the old scheduler's ownership before startup (${mode})`, async (t) => {
     await fixture(async (repoRoot, store, target) => {
+      const operatorReconcile = mode === "reconciled";
+      const legacy = mode === "legacy";
       const pid = 12_345;
       const previousSession = randomUUID();
       const previousExecution = randomUUID();
       const goalId = randomUUID();
       const at = new Date().toISOString();
       const home = join(dirname(repoRoot), "msb-fixture");
+      await mkdir(home, { mode: 0o700 });
       const homeDigest = conductorMsbHomeDigest(home);
+      const alias = home + "-alias";
+      await symlink(home, alias);
+      assert.equal(conductorMsbHomeDigest(alias), homeDigest);
+      const otherHome = home + "-other";
+      await mkdir(otherHome, { mode: 0o700 });
       store.workflowWrite((db, audit) => {
         db.query(
           `INSERT INTO actor_sessions (id, actor, runtime_id, status, session_kind, started_at)
@@ -2088,7 +2097,10 @@ for (const operatorReconcile of [false, true]) {
           at,
           previousSession,
           previousSession,
-          JSON.stringify({ pid, msbHomeDigest: homeDigest }),
+          JSON.stringify({
+            pid,
+            ...(!legacy && { msbHomeDigest: homeDigest }),
+          }),
         );
         audit.append("conductor.execution-started", "goal", goalId, {
           executionId: previousExecution,
@@ -2099,13 +2111,12 @@ for (const operatorReconcile of [false, true]) {
           version: { task: null, note: null, trigger: null },
         });
       });
-      await mkdir(home, { mode: 0o700 });
       const vm = "fixture-planner";
       const reservation = microsandboxNameReservation(home, vm);
-      let lease = operatorReconcile;
+      let lease = operatorReconcile || legacy;
       let livenessChecks = 0;
       let lookupFailure = "ESRCH";
-      if (operatorReconcile) {
+      if (operatorReconcile || legacy) {
         await writeFile(
           reservation,
           JSON.stringify({
@@ -2130,16 +2141,14 @@ for (const operatorReconcile of [false, true]) {
           });
         },
       );
-      const verifyOwner = conductorOwnerVerifier(home, {
+      const verifyOwner = conductorOwnerVerifier(alias, {
         "fixture-volume": {
           hasLeaseForPid: (owner) => lease && owner === pid,
         },
       });
-      await assert.rejects(verifyOwner(pid, true), (error: unknown) => {
-        const message = conciergeFailure("launch Workplace", error);
-        assert.match(message, /missing MSB_HOME digest/);
-        assert.match(message, /previous compatible release.*original MSB_HOME/);
-        return true;
+      await assert.rejects(verifyOwner(pid, true), {
+        code: "conductor-previous-resources-active",
+        ownershipProblem: "missing-home",
       });
       const noHostCall = async () => assert.fail("unexpected host operation");
       const order: string[] = [];
@@ -2191,13 +2200,43 @@ for (const operatorReconcile of [false, true]) {
         store
           .listEvents({ subjectId: goalId, limit: 20 })
           .find(({ kind }) => kind === "conductor.execution-finished");
-      await assert.rejects(
-        run(new AbortController(), conductorOwnerVerifier(home + "-other", {})),
-        /conductor-previous-resources-active/,
-      );
-      assert.deepEqual(order, ["recoverConductorSessions"]);
-      assert.equal(settled(), undefined);
-      assert.equal(livenessChecks, 0);
+      if (legacy) {
+        lookupFailure = "EPERM";
+        await assert.rejects(run(new AbortController()), {
+          code: "conductor-previous-resources-active",
+          pid,
+        });
+        assert.equal(livenessChecks, 1);
+        assert.deepEqual(store.reconciliationPreview().sessions, [
+          previousSession,
+        ]);
+        lookupFailure = "ESRCH";
+        await assert.rejects(run(new AbortController()), {
+          code: "conductor-previous-resources-active",
+          resources: {
+            reservations: [{ vm, path: reservation }],
+            volumes: ["fixture-volume"],
+          },
+        });
+        assert.deepEqual(store.reconciliationPreview().sessions, [
+          previousSession,
+        ]);
+        assert.equal(settled(), undefined);
+        await rm(reservation);
+        await assert.rejects(run(new AbortController()), {
+          code: "conductor-previous-resources-active",
+          resources: { reservations: [], volumes: ["fixture-volume"] },
+        });
+        lease = false;
+      } else {
+        await assert.rejects(
+          run(new AbortController(), conductorOwnerVerifier(otherHome, {})),
+          /conductor-previous-resources-active/,
+        );
+        assert.deepEqual(order, ["recoverConductorSessions"]);
+        assert.equal(settled(), undefined);
+        assert.equal(livenessChecks, 0);
+      }
       order.length = 0;
       if (operatorReconcile) {
         const reportsResources = (error: unknown) => {
@@ -2220,10 +2259,7 @@ for (const operatorReconcile of [false, true]) {
         store.reconcile(store.reconciliationPreview());
         order.length = 0;
         await assert.rejects(
-          run(
-            new AbortController(),
-            conductorOwnerVerifier(home + "-other", {}),
-          ),
+          run(new AbortController(), conductorOwnerVerifier(otherHome, {})),
           /conductor-previous-resources-active/,
         );
         assert.deepEqual(order, [
@@ -2255,7 +2291,14 @@ for (const operatorReconcile of [false, true]) {
         "ready",
       ]);
       assert.deepEqual(store.reconciliationPreview().sessions, []);
-      assert.equal(livenessChecks, operatorReconcile ? 0 : 1);
+      assert.equal(livenessChecks, legacy ? 5 : operatorReconcile ? 0 : 1);
+      if (legacy)
+        assert.partialDeepStrictEqual(
+          store
+            .listEvents({ subjectId: previousSession, limit: 5 })
+            .find(({ kind }) => kind === "session.ended")?.data,
+          { code: "interrupted", legacy: true },
+        );
       assert.partialDeepStrictEqual(settled()?.data, {
         executionId: previousExecution,
         outcome: "interrupted",
@@ -4061,6 +4104,7 @@ for (const scenario of [
   "cached",
   "uncached",
   "after Worker",
+  "long Reviewer drain after Worker",
   "configuration changed after Worker",
   "Goal note changed after Worker started",
   "Goal note changed while waiting for Worker",
@@ -4072,7 +4116,7 @@ for (const scenario of [
   test(
     `Bun Executor shares VM admission with Concierge (${scenario})`,
     { timeout: 25_000 },
-    async () => {
+    async (t) => {
       await fixture(async (repoRoot, store, target) => {
         const image = ALPINE_3_23.reference;
         const base = { image, memoryMiB: 1024, cpus: 2 };
@@ -4090,6 +4134,8 @@ for (const scenario of [
         fixtureGit(repoRoot, "add", "package.json", "bun.lock");
         fixtureGit(repoRoot, "commit", "-m", "Add Bun fixture");
         const cache = new EnvironmentStore(target.project.id, target.env);
+        const longReviewerDrain =
+          scenario === "long Reviewer drain after Worker";
         const configurationChangedAfterWorker =
           scenario === "configuration changed after Worker";
         const noteChangedDuringWorker =
@@ -4098,6 +4144,7 @@ for (const scenario of [
           scenario === "Goal note changed while waiting for Worker";
         const resolvesAfterWorker =
           scenario === "after Worker" ||
+          longReviewerDrain ||
           configurationChangedAfterWorker ||
           noteChangedDuringWorker;
         const archive = writeWorkspaceTar([
@@ -4155,7 +4202,7 @@ for (const scenario of [
               paths: ["package.json"],
               actors: ["Executor"],
               profiles: ["bun"],
-              maxTasks: 1,
+              maxTasks: longReviewerDrain ? 2 : 1,
               budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
             },
           },
@@ -4191,6 +4238,9 @@ for (const scenario of [
         const stop = new AbortController();
         const workerStarted = Promise.withResolvers<void>();
         const finishWorker = Promise.withResolvers<void>();
+        const reviewing = Promise.withResolvers<void>();
+        const finishReview = Promise.withResolvers<void>();
+        let accepting = true;
         const waiting = Promise.withResolvers<string>();
         const waitingForOneSlot = Promise.withResolvers<void>();
         const withdrawnAtOneSlot = Promise.withResolvers<void>();
@@ -4320,7 +4370,14 @@ for (const scenario of [
             auditRoot: target.directory,
             tryJobSlot: () => tryStartVmJob(target.env),
             tryRecoverySlot: () => assert.fail("unexpected recovery"),
-            exclusiveWaiter: () => createExclusiveVmJobWaiter(target.env),
+            // Let the fixture Reviewer and Worker share the pool while the
+            // real Provisioner waiter queues during the scheduler drain.
+            exclusiveWaiter: () =>
+              longReviewerDrain
+                ? createVmJobWaiter<void>(target.env, () => ({
+                    weight: concierge,
+                  }))
+                : createExclusiveVmJobWaiter(target.env),
           },
           async listen() {
             return { async close() {} };
@@ -4348,7 +4405,12 @@ for (const scenario of [
               return { id, outcome: "ok" };
             },
             runPlanner: unavailable,
-            runReviewer: unavailable,
+            async runReviewer(_plan, id) {
+              assert.ok(longReviewerDrain);
+              reviewing.resolve();
+              await finishReview.promise;
+              return { id: id!, outcome: "timed-out" };
+            },
             runVerification: unavailable,
             async runWorker(plan, id) {
               try {
@@ -4426,6 +4488,7 @@ for (const scenario of [
         const scheduler = {
           ...launch,
           schedulerOnly: true,
+          canStartWork: () => accepting,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)]),
           registerConductorWake(wake: (() => void) | undefined) {
             wakeConductor = wake;
@@ -4542,11 +4605,33 @@ for (const scenario of [
           await Promise.race([workerStarted.promise, unexpectedExit]);
           if (resolvesAfterWorker) {
             assert.equal(builds, 0);
-            blocked = tryStartVmJob(target.env, {
-              exclusive: false,
-              weight: concierge,
-            });
-            assert.ok(blocked);
+            if (longReviewerDrain) {
+              t.mock.timers.enable({
+                apis: ["Date", "setInterval"],
+                now: Date.now(),
+              });
+              store.setProjectDefaults(
+                { "task-registration": "agent" },
+                { kind: "operator" },
+                "operator-ui",
+              );
+              const pending = store.proposeTask(
+                {
+                  ...task.content,
+                  title: "Registration approval during Worker",
+                },
+                { kind: "actor", actor: "Planner", executionId: randomUUID() },
+              );
+              assert.ok(store.proposalAwaitsAgentApproval(pending.id));
+              wakeConductor?.();
+              await Promise.race([reviewing.promise, unexpectedExit]);
+            } else {
+              blocked = tryStartVmJob(target.env, {
+                exclusive: false,
+                weight: concierge,
+              });
+              assert.ok(blocked);
+            }
             if (noteChangedDuringWorker) updateGoalNote();
             finishWorker.resolve();
             assert.match(
@@ -4555,13 +4640,43 @@ for (const scenario of [
             );
             assert.equal(builds, 0);
             assert.deepEqual(inUse(), [1]);
-            assert.equal(
+            const tryShared = () =>
               tryStartVmJob(target.env, {
                 exclusive: false,
                 weight: concierge,
-              }),
-              undefined,
-            );
+              });
+            assert.equal(tryShared(), undefined);
+            if (longReviewerDrain) {
+              t.mock.timers.tick(12_000);
+              const later = createExclusiveVmJobWaiter(target.env);
+              try {
+                assert.equal(later.tryStart(), undefined);
+                assert.match(
+                  later.waitReason(),
+                  /behind a queued exclusive VM job/,
+                );
+              } finally {
+                later.cancel();
+              }
+              const intruder = tryShared();
+              intruder?.();
+              assert.equal(
+                intruder,
+                undefined,
+                "the Provisioner keeps its turn",
+              );
+              accepting = false;
+              wakeConductor?.();
+              const next = tryShared();
+              assert.ok(next, "closing admission releases the host turn");
+              next();
+              finishReview.resolve();
+              stop.abort();
+              assert.equal((await running).outcome, "ok");
+              assert.equal(builds, 0);
+              return;
+            }
+            assert.ok(blocked);
             if (configurationChangedAfterWorker) {
               const attempt = store.v2Task(task.id)!.journalAttempt;
               const journal = new IntegrationJournal(
@@ -4651,6 +4766,7 @@ for (const scenario of [
         } finally {
           stop.abort();
           finishWorker.resolve();
+          finishReview.resolve();
           blocked?.();
           await running;
           assert.deepEqual(inUse(), []);
