@@ -22,8 +22,8 @@ import {
 import { invalid } from "../config/messages.ts";
 import { readProject } from "../config/projects.ts";
 import type { resolveTarget } from "../local-orchestrator/target.ts";
-import { isConciergeVolumeName } from "../sandbox-runtime.ts";
 import { auditConciergeVolume, HostAuditError } from "../trusted-host.ts";
+import { volumeProvisioningNext } from "../volumes/volume.ts";
 import type { Host } from "./prerequisites.ts";
 
 type Target = Awaited<ReturnType<typeof resolveTarget>>;
@@ -221,7 +221,7 @@ export function planConciergeVolume(
       "The existing image cannot be adopted safely.",
       {
         ...userFix,
-        next: `Review the image and confirm its ownership, path and Keychain item before reusing it. ${setupNext}`,
+        next: `Check the image's ownership and location. To reuse it, configure a private, user-owned encrypted image and its matching Keychain item. ${volumeProvisioningNext(definition)}`,
       },
     );
 
@@ -325,33 +325,33 @@ export async function applyConciergeVolume(
       privateDatabase(auditPath);
       const audit = new SqliteAudit(auditPath);
       try {
-        // Manually named definitions need the prefix required by volume.create.
-        const name = plan.name;
-        const auditName = isConciergeVolumeName(name)
-          ? name
-          : `lo-encrypted-${name}`;
-        await auditConciergeVolume(audit, auditName, "volume.create", () => {
-          if (plan.createImage) {
-            // Managed paths live in the private state tree. An explicitly
-            // configured image uses Volume.init's existing parent checks.
-            if (dirname(plan.image) === join(state, "volumes"))
-              privatePath(dirname(plan.image), state, true);
-          } else volume.checkProvisioned();
-          if (plan.writeDefinition) draft.writeDefinition();
-          if (plan.createImage) volume.init(plan.directory);
-          if (plan.writeMount) {
-            // Disk creation can take time. Recheck project claims before
-            // granting access, then publish only if local.json still matches.
-            if (!planConciergeVolume(target, host.actorHarnesses).plan)
-              invalid(
-                "secretEnv",
-                "The Concierge secret grant changed during setup.",
-                setupNext,
-              );
-            draft.writeMount();
-          }
-          return { reused: !plan.createImage };
-        });
+        await auditConciergeVolume(
+          audit,
+          { volumeName: plan.name, backend: "encrypted-image" },
+          "volume.create",
+          () => {
+            if (plan.createImage) {
+              // Managed paths live in the private state tree. An explicitly
+              // configured image uses Volume.init's existing parent checks.
+              if (dirname(plan.image) === join(state, "volumes"))
+                privatePath(dirname(plan.image), state, true);
+            } else volume.checkProvisioned();
+            if (plan.writeDefinition) draft.writeDefinition();
+            if (plan.createImage) volume.init(plan.directory);
+            if (plan.writeMount) {
+              // Disk creation can take time. Recheck project claims before
+              // granting access, then publish only if local.json still matches.
+              if (!planConciergeVolume(target, host.actorHarnesses).plan)
+                invalid(
+                  "secretEnv",
+                  "The Concierge secret grant changed during setup.",
+                  setupNext,
+                );
+              draft.writeMount();
+            }
+            return { reused: !plan.createImage };
+          },
+        );
       } finally {
         audit.close();
       }

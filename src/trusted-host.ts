@@ -647,7 +647,7 @@ export async function auditConciergeVolume<
   T extends { reused: boolean } | void,
 >(
   audit: Pick<HostObservabilityAudit, "append" | "isV5Writable">,
-  volumeName: string,
+  volume: { volumeName: string; backend?: "encrypted-image" },
   operation: "volume.create" | "volume.remove",
   effect: () => T | Promise<T>,
 ): Promise<T> {
@@ -671,8 +671,8 @@ export async function auditConciergeVolume<
     }
     ensureAudit();
   };
-  await append({ kind: "operation.requested", detail: { volumeName } });
-  await append({ kind: "operation.allowed", detail: { volumeName } });
+  await append({ kind: "operation.requested", detail: volume });
+  await append({ kind: "operation.allowed", detail: volume });
   ensureAudit();
   let result: T;
   try {
@@ -681,14 +681,14 @@ export async function auditConciergeVolume<
     await append({
       kind: "operation.finished",
       outcome: "failed",
-      detail: { volumeName },
+      detail: volume,
     });
     throw error;
   }
   await append({
     kind: "operation.finished",
     outcome: "ok",
-    detail: { volumeName, ...(result ? { reused: result.reused } : {}) },
+    detail: { ...volume, ...(result ? { reused: result.reused } : {}) },
   });
   return result;
 }
@@ -1666,7 +1666,7 @@ export class TrustedHost {
         : !this.#sandbox.removeVolume)
     )
       throw new SandboxRuntimeError("unsupported");
-    return auditConciergeVolume(audit, volumeName, operation, effect);
+    return auditConciergeVolume(audit, { volumeName }, operation, effect);
   }
 
   #readOnly(

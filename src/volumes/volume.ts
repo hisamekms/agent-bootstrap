@@ -23,6 +23,7 @@ import {
 } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import { validKeychainService } from "../credentials.ts";
+import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
 
 type Binding = string | number | null;
 interface Connection {
@@ -58,6 +59,18 @@ export class VolumeError extends Error {
     this.subject = subject;
     this.reason = reason;
   }
+}
+
+export function volumeProvisioningNext({
+  image,
+  keychainService,
+}: VolumeDefinition) {
+  return (
+    `Inspect the image at ${JSON.stringify(escapeTerminalControls(image))} and the login Keychain item for service ${JSON.stringify(keychainService)} in Keychain Access. ` +
+    "If the image is incomplete and you have confirmed it is safe to replace, move it aside. " +
+    "Once the configured image path is empty, remove the Keychain item only if you have confirmed no image you need uses it. " +
+    "Then rerun the original command. If you need the existing data, keep the image and its Keychain item together and restore a usable copy before retrying."
+  );
 }
 
 export type LeaseMode = "ro" | "rw";
@@ -480,7 +493,7 @@ export class Volume {
     );
   }
 
-  #verifyImage() {
+  #verifyImage(provisioningNext?: string) {
     const { image } = this.#config;
     const info = lstatSync(image, { throwIfNoEntry: false });
     if (
@@ -492,7 +505,8 @@ export class Volume {
       throw this.#error(
         "volume-detached",
         "The image is missing or is not a private, user-owned image file.",
-        `Check the image file or initialize a new volume with agent-bootstrap volume init ${this.#volumeName ?? "<volume>"}.`,
+        provisioningNext ??
+          `Check the image file or initialize a new volume with agent-bootstrap volume init ${this.#volumeName ?? "<volume>"}.`,
       );
     const encrypted = this.#run(disk, ["isencrypted", image]);
     if (
@@ -502,7 +516,8 @@ export class Volume {
       throw this.#error(
         "config-invalid",
         "The disk image could not be verified as encrypted.",
-        "Configure a user-owned encrypted APFS image and retry.",
+        provisioningNext ??
+          "Configure a user-owned encrypted APFS image and retry.",
       );
   }
 
@@ -519,14 +534,14 @@ export class Volume {
 
   /** Check an existing image and Keychain item without attaching or reading the passphrase. */
   checkProvisioned() {
-    this.#verifyImage();
+    this.#verifyImage(volumeProvisioningNext(this.#config));
     const item = this.#keychainItem();
     item.stdout.fill(0);
     if (item.status !== 0)
       throw this.#error(
         "volume-detached",
         "The image exists but its Keychain item could not be confirmed.",
-        "Unlock the login Keychain and check the existing volume's Keychain item before retrying setup.",
+        `Unlock the login Keychain and check the existing volume's Keychain item for service ${JSON.stringify(this.#config.keychainService)} in Keychain Access. Restore the matching item for ${JSON.stringify(escapeTerminalControls(this.#config.image))} before retrying setup.`,
       );
   }
 
@@ -984,11 +999,17 @@ export class Volume {
         );
       const probe = this.#keychainItem();
       probe.stdout.fill(0);
+      if (probe.status === 0)
+        throw this.#error(
+          "config-invalid",
+          "The Keychain item exists but the image is missing.",
+          volumeProvisioningNext(this.#config),
+        );
       if (probe.status !== 44)
         throw this.#error(
           "config-invalid",
-          "The Keychain item already exists or Keychain could not be checked.",
-          "Unlock the login Keychain and choose an unused volume Keychain item.",
+          "Keychain could not be checked.",
+          `Unlock the login Keychain and check service ${JSON.stringify(keychainService)} in Keychain Access, then retry.`,
         );
       const passphrase = randomBytes(32).toString("hex");
       const command = Buffer.from(
@@ -1030,18 +1051,10 @@ export class Volume {
             input,
           ).status !== 0
         ) {
-          if (!lstatSync(image, { throwIfNoEntry: false }))
-            this.#run(security, [
-              "delete-generic-password",
-              "-a",
-              this.#account,
-              "-s",
-              keychainService,
-            ]);
           throw this.#error(
             "config-invalid",
             "macOS could not create the encrypted APFS image.",
-            "Check available disk space and directory permissions, then retry.",
+            `Check available disk space and directory permissions. ${volumeProvisioningNext(this.#config)}`,
           );
         }
       } finally {

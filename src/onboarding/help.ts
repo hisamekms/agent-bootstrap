@@ -44,7 +44,7 @@ export const helpTopics = {
     purpose:
       "Stage SHA-256-pinned guest artifacts and build the locked images. Prepare the dedicated encrypted Concierge volume for targets that grant Concierge a secret file. Pass --profiles to include db, browser, and bun-glibc.",
     prerequisites:
-      "Use doctor to prepare Bun, mise, Microsandbox 0.7.16, checkout dependencies, and a Microsandbox home. The home must be owned by the current user, have no group or other write permissions, and have an absolute real path of at most 40 bytes. The default is $HOME/.msb. Override it with microsandbox.home in the user config or with MSB_HOME, which takes precedence.",
+      "Before setup --target <path> starts preparing a dedicated Concierge volume, update that target's Workplace to a version including PR #333. Once preparation starts, even if it fails, the target cannot run a version predating #333. Use doctor to prepare Bun, mise, Microsandbox 0.7.16, checkout dependencies, and a Microsandbox home. The home must be owned by the current user, have no group or other write permissions, and have an absolute real path of at most 40 bytes. The default is $HOME/.msb. Override it with microsandbox.home in the user config or with MSB_HOME, which takes precedence.",
     commands: [
       'mkdir -m 700 -p "$HOME/.msb"',
       "mise --no-config --no-env --no-hooks install microsandbox@0.7.16",
@@ -267,7 +267,7 @@ export const helpTopics = {
     purpose:
       "Manage encrypted volumes and open an audited operator shell for a declared mount.",
     prerequisites:
-      "Use setup --target <path> to prepare the dedicated volume for a target with a Concierge secret-file grant. Define other volumes in the user config. The shell requires an operator terminal.",
+      "Before setup --target <path> starts preparing the dedicated Concierge volume, update the target Workplace to a version including PR #333. Once preparation starts, even if it fails, the target cannot run a version predating #333. Use setup only for a target with a Concierge secret-file grant. Define other volumes in the user config. The shell requires an operator terminal.",
     commands: [
       "agent-bootstrap volume init <name>",
       "agent-bootstrap volume status <name>",
