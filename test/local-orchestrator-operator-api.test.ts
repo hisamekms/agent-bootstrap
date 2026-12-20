@@ -409,7 +409,12 @@ test("saving Project instructions validates every role against committed target 
   fixtureGit(target, "branch", "review-base");
   fixtureGit(target, "rm", "-r", ".agent-bootstrap");
   fixtureGit(target, "commit", "-m", "Shorten the local layers");
-  const session = store.startSession("Concierge", "fixture-run", true);
+  const session = store.startSession(
+    "Concierge",
+    "fixture-run",
+    true,
+    "a".repeat(64),
+  );
   store.recordSessionSnapshot(
     session.id,
     fixtureGit(target, "rev-parse", "review-base"),

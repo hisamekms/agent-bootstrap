@@ -699,7 +699,7 @@ test("Exclusive Concierge startup recovers only research interrupted before this
   assert.equal(store.researchCall(pending)?.status, "requested");
   const started = store.researchCall(running);
   assert.ok(started?.question && started.questionSha256);
-  store.startSession("Concierge", "runtime", true);
+  store.startSession("Concierge", "runtime", true, "a".repeat(64));
   assert.equal(statSync(`${filename}-wal`).size, 0);
   assert.partialDeepStrictEqual(store.researchCall(pending), {
     question: null,
@@ -731,7 +731,7 @@ test("Exclusive Concierge startup recovers only research interrupted before this
 });
 
 test("v27 active Concierge sessions migrate as resident sessions", () => {
-  const { id } = store.startSession("Concierge", "legacy-launcher", true);
+  const { id } = store.startSession("Concierge", "legacy-launcher");
   store.close();
   const legacy = new Database(filename);
   try {
@@ -774,35 +774,47 @@ test("v27 active Concierge sessions migrate as resident sessions", () => {
   );
 });
 
-test("starting a scheduler requires a digest in its session record", () => {
+test("invalid session digests leave no session or audit record", () => {
   const before = store.listEvents({ limit: 10 });
-  assert.throws(
-    () =>
-      Reflect.apply(store.startSession, store, [
-        "Concierge",
-        "new",
-        "scheduler",
-      ]),
-    ContractError,
-  );
-  assert.throws(
-    () => store.startSession("Concierge", "new", "scheduler", ""),
-    ContractError,
-  );
+  for (const args of [
+    ["Concierge", "new", "scheduler"],
+    ["Concierge", "new", true],
+    ["Concierge", "new", "scheduler", ""],
+    ["Concierge", "new", true, "a".repeat(63)],
+    ["Concierge", "new", "interactive", "g".repeat(64)],
+    ["Concierge", "new", false, "a".repeat(65)],
+    ["Planner", "new", true, null],
+  ]) {
+    assert.throws(
+      () => Reflect.apply(store.startSession, store, args),
+      ContractError,
+    );
+  }
   assert.deepEqual(store.reconciliationPreview().sessions, []);
   assert.deepEqual(store.listEvents({ limit: 10 }), before);
+});
 
+test("sessions that own Conductor work record the canonical digest", () => {
   const digest = "a".repeat(64);
-  const { id } = store.startSession("Concierge", "new", "scheduler", digest);
-  const started = store
-    .listEvents({ subjectId: id, limit: 10 })
-    .find(({ kind }) => kind === "session.started");
-  assert.deepEqual(started?.data, {
-    actor: "Concierge",
-    sessionKind: "scheduler",
-    pid: process.pid,
-    msbHomeDigest: digest,
-  });
+  for (const exclusive of [true, "scheduler"] as const) {
+    const { id } = store.startSession(
+      "Concierge",
+      "new",
+      exclusive,
+      digest.toUpperCase(),
+    );
+    const started = store
+      .listEvents({ subjectId: id, limit: 10 })
+      .find(({ kind }) => kind === "session.started");
+    assert.deepEqual(started?.data, {
+      actor: "Concierge",
+      ...(exclusive === "scheduler" && { sessionKind: exclusive }),
+      pid: process.pid,
+      msbHomeDigest: digest,
+    });
+    store.endSession(id);
+  }
+  assert.ok(store.startSession("Planner", "new", true));
 });
 
 test("Launch-time scrubbing commits even when a reader prevents WAL truncation", async () => {
@@ -4162,7 +4174,12 @@ test("base tree removal events validate reason and field pairing before writing"
 });
 
 test("Concierge uses separate signal and drain checks and journals signal phases", () => {
-  const session = store.startSession("Concierge", "signal-invocation", true);
+  const session = store.startSession(
+    "Concierge",
+    "signal-invocation",
+    true,
+    "a".repeat(64),
+  );
   const hostRun = store.createExecution({
     actor: "Reviewer",
     mode: "approval",

@@ -1414,7 +1414,12 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
     origin,
   );
   assert.equal(task.status, "registered");
-  const session = store.startSession("Concierge", "runtime", true);
+  const session = store.startSession(
+    "Concierge",
+    "runtime",
+    true,
+    "a".repeat(64),
+  );
   assert.ok(store.claimTask(task.taskId));
   const requestedBy = { kind: "host" } as const;
   const running = store.createExecution({
@@ -1430,7 +1435,7 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
     requestedBy,
   });
   assert.throws(
-    () => store.startSession("Concierge", "new", true),
+    () => store.startSession("Concierge", "new", true, "a".repeat(64)),
     /use the operator CLI reconcile command/,
   );
   const nonTTY = await cli(state, ["reconcile"]);
@@ -1518,7 +1523,7 @@ test("reconcile requires typed confirmation, audits recovery and releases exclus
     tasks: [],
   });
   store.enableV2Runtime();
-  assert.ok(store.startSession("Concierge", "new", true));
+  assert.ok(store.startSession("Concierge", "new", true, "a".repeat(64)));
 });
 
 test("retired Workflow v1 commands refuse direct calls before prompting or writing", async () => {
