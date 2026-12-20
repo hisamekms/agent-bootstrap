@@ -1168,7 +1168,9 @@ Workplace with the original `MSB_HOME` in that case.
 
 未完了の旧記録に `MSB_HOME` のダイジェストまたは PID がない場合は、
 旧 launcher と VM の停止、および予約とリースの解放を確認する。
-その記録を作成した更新前の版を使い、元の `MSB_HOME`、同じ target とデータベースを指定する。
+その記録を復旧できる更新前の版（#334 の `3c09c65` 以降、#341 の `76370c7` より前）を使う。
+この範囲の版はダイジェストの照合をせず、PID のない未完了の実行も中断として記録する。
+元の `MSB_HOME`、同じ target とデータベースを指定する。
 旧セッションが active のままなら、その版の `agent-bootstrap --target <path> reconcile` を
 実行し、表示された件数で確認する。続けてその版の Workplace を起動し、未完了の
 Conductor 実行の復旧を済ませる。現行版の `reconcile` でセッションを閉じた場合も、
