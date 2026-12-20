@@ -15,6 +15,15 @@ import { lockPublisher } from "../publish/lock.ts";
 import { tryIdleVmJobs, vmJobHeld } from "./vm-job.ts";
 import { type OrchestratorStore } from "./store.ts";
 import {
+  builtInCredentialScanner,
+  credentialHoldReason,
+  type CredentialScanner,
+} from "./credential-scan.ts";
+import {
+  scanRepairDraftBody,
+  scanRepairDraftMetadata,
+} from "./repair-store.ts";
+import {
   parseUpdate,
   processAlive,
   updateId,
@@ -145,6 +154,13 @@ export type WorkplaceUpdateStatus = {
   revision: string;
   blockers: string[];
   resume: string[];
+  resumeDetails?: {
+    ref: string;
+    holdCode: string;
+    heldAt: string;
+    originalHold?: { code: string; at?: string };
+    repairDraft?: { id: string; title: string } | { withheld: true };
+  }[];
   drainSupported?: true;
   admission?: WorkplaceAdmission;
   admissionWarning?: string;
@@ -207,6 +223,7 @@ export function createWorkplaceUpdateControl({
   stop,
   ownership,
   changed,
+  scan = builtInCredentialScanner,
   clock = Date.now,
   ownerAlive = processAlive,
 }: {
@@ -222,11 +239,13 @@ export function createWorkplaceUpdateControl({
   stop(): void;
   ownership(): Promise<WorkplaceOwnership>;
   changed?(open: boolean): void;
+  scan?: CredentialScanner;
   clock?(): number;
   ownerAlive?(pid: number): boolean;
 }) {
   const instance = randomUUID();
   const environment = workplaceLaunchEnvironment(env);
+  const repairDraftChecks = new Map<string, Promise<boolean>>();
   let update: UpdateOperation | undefined;
   let drain:
     | {
@@ -399,6 +418,41 @@ export function createWorkplaceUpdateControl({
 
     async status(): Promise<WorkplaceUpdateStatus> {
       remainingOwnership = await ownership().catch(() => null);
+      const resume = store.workplaceUpdateResumable();
+      const resumeDetails: NonNullable<WorkplaceUpdateStatus["resumeDetails"]> =
+        [];
+      for (const { repairDraft, ...hold } of resume) {
+        if (!repairDraft) {
+          resumeDetails.push(hold);
+          continue;
+        }
+        if ("withheld" in repairDraft) {
+          resumeDetails.push({ ...hold, repairDraft: { withheld: true } });
+          continue;
+        }
+        const { id, draft } = repairDraft;
+        let check = repairDraftChecks.get(id);
+        if (!check) {
+          // Share an in-flight check with overlapping polls. Retry incomplete
+          // checks on the next status request.
+          check = (async () => {
+            await scanRepairDraftMetadata(scan, repairDraft);
+            await scanRepairDraftBody(scan, repairDraft);
+            return true;
+          })().catch((error: unknown) => {
+            if (credentialHoldReason(error) === "scan-incomplete")
+              repairDraftChecks.delete(id);
+            return false;
+          });
+          repairDraftChecks.set(id, check);
+        }
+        resumeDetails.push({
+          ...hold,
+          repairDraft: (await check)
+            ? { id, title: draft.title }
+            : { withheld: true },
+        });
+      }
       const currentAdmission = admission();
       return {
         instance,
@@ -411,7 +465,8 @@ export function createWorkplaceUpdateControl({
         stopping: signal.aborted,
         revision: store.workplaceStopPreview().revision,
         blockers: blockers(),
-        resume: store.workplaceUpdateResumable(),
+        resume: resume.map(({ ref }) => ref),
+        resumeDetails,
         drainSupported: true,
         ...(currentAdmission && { admission: currentAdmission }),
         ...(warning && { admissionWarning: warning }),

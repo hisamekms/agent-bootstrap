@@ -5,6 +5,8 @@ import {
   type RepairClass,
   type RepairDraft,
 } from "./investigator.ts";
+import type { CredentialScanner } from "./credential-scan.ts";
+import { currentV2Diagnosis } from "./investigator-store.ts";
 import type { Connection } from "./store.ts";
 import { classifyStop, type StopReason } from "./stop-reasons.ts";
 import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
@@ -150,9 +152,76 @@ export interface RepairDraftQuery {
   limit: number;
 }
 
-function parseRepairDraft(
-  data: string,
-): { draft: StoredRepairDraft; reason: string } | undefined {
+type RepairDraftEvent = {
+  id: string;
+  at: string;
+  goalId: string;
+  taskId: string;
+};
+
+type RepairDraftBody = { draft: StoredRepairDraft; reason: string };
+
+export function scanRepairDraftMetadata(
+  scan: CredentialScanner,
+  { id, at, goalId, taskId }: RepairDraftEvent,
+) {
+  return scan(id, at, goalId, taskId);
+}
+
+export function scanRepairDraftBody(
+  scan: CredentialScanner,
+  { draft, reason }: RepairDraftBody,
+) {
+  // Screen the raw fields and their serialized representation.
+  return scan(
+    draft.title,
+    draft.objective,
+    ...draft.acceptance,
+    draft.trustBoundary,
+    draft.suggestedIntegration,
+    reason,
+    JSON.stringify({ draft, reason }),
+  );
+}
+
+export function repairDraftForHold(
+  db: Connection,
+  state: V2Task,
+  goalId: string,
+) {
+  const find = db.query<{ id: string; at: string; data: string }>(
+    `SELECT id, at, data FROM events
+       WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.repair-state'
+         AND CASE WHEN json_valid(data) THEN
+           (json_extract(data, '$.revision') = ? OR json_extract(data, '$.executionId') = ?)
+           AND json_extract(data, '$.status') = 'failed'
+           AND json_type(data, '$.draft') IS NOT NULL ELSE 0 END
+       ORDER BY rowid DESC LIMIT 1`,
+  );
+  let row = find.get(state.taskId, state.revision, null);
+  if (!row && state.holdReason === "investigator-human") {
+    // A repeat-hold carries the original diagnosis's execution, across resume.
+    const diagnosis = currentV2Diagnosis(db, state);
+    if (
+      diagnosis?.decision.reason === "repeat-hold" &&
+      diagnosis.revision === state.revision - 1 &&
+      diagnosis.executionId
+    )
+      row = find.get(state.taskId, null, diagnosis.executionId);
+  }
+  if (!row) return;
+  const { data, ...event } = row;
+  return repairDraftRow({ ...event, goalId, taskId: state.taskId }, data);
+}
+
+function repairDraftRow(event: RepairDraftEvent, data: string) {
+  const body = parseRepairDraft(data);
+  return body
+    ? { ...event, ...body }
+    : { ...event, withheld: "invalid-draft" as const };
+}
+
+function parseRepairDraft(data: string): RepairDraftBody | undefined {
   let value: unknown;
   try {
     value = JSON.parse(data);
@@ -213,13 +282,7 @@ export function listRepairDrafts(
   // Keep malformed repair events in cursor order without feeding their data
   // to SQLite's JSON extractors.
   return db
-    .query<{
-      id: string;
-      at: string;
-      goalId: string;
-      taskId: string;
-      data: string;
-    }>(
+    .query<RepairDraftEvent & { data: string }>(
       `SELECT e.id, e.at, t.goal_id AS goalId, e.subject_id AS taskId, e.data
       FROM events e JOIN tasks t ON t.id = e.subject_id
       WHERE e.rowid > ?
@@ -232,12 +295,7 @@ export function listRepairDrafts(
       ORDER BY e.rowid LIMIT ?`,
     )
     .all(cursor?.position ?? 0, at, at, limit)
-    .map(({ data, ...event }) => {
-      const body = parseRepairDraft(data);
-      return body
-        ? { ...event, ...body }
-        : { ...event, withheld: "invalid-draft" as const };
-    });
+    .map(({ data, ...event }) => repairDraftRow(event, data));
 }
 
 export function recordRepair(

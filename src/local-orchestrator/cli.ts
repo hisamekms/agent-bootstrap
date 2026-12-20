@@ -52,7 +52,11 @@ import {
   recordedCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
-import type { RepairDraftQuery } from "./repair-store.ts";
+import {
+  scanRepairDraftBody,
+  scanRepairDraftMetadata,
+  type RepairDraftQuery,
+} from "./repair-store.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readFileSync } from "node:fs";
@@ -1326,7 +1330,7 @@ export async function runCli(
       for (const row of drafts) {
         const { id, at, goalId, taskId } = row;
         try {
-          await scan(id, at, goalId, taskId);
+          await scanRepairDraftMetadata(scan, row);
         } catch (error) {
           let withheld = credentialHoldReason(error);
           if (withheld === "scan-incomplete") {
@@ -1345,19 +1349,8 @@ export async function runCli(
           screened.push({ id, withheld: row.withheld });
           continue;
         }
-        const { draft, reason } = row;
         try {
-          // Screen the raw fields and retain checks that depend on their
-          // serialized representation.
-          await scan(
-            draft.title,
-            draft.objective,
-            ...draft.acceptance,
-            draft.trustBoundary,
-            draft.suggestedIntegration,
-            reason,
-            JSON.stringify({ draft, reason }),
-          );
+          await scanRepairDraftBody(scan, row);
           screened.push(row);
         } catch (error) {
           screened.push({

@@ -6,6 +6,10 @@ import { pathToFileURL } from "node:url";
 import { userStateDirectory } from "../config/layers.ts";
 import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
 import {
+  failureLabel,
+  holdReason,
+} from "../local-orchestrator/operator-attention.ts";
+import {
   assertWorkplaceUpdate,
   candidateRelease,
   changedDatabaseOwners,
@@ -110,7 +114,10 @@ export async function workplaceUpdateFlow<
     retryStop?(reason: string): Promise<boolean>;
     waitForExit(): Promise<void>;
     cleanup(operation: UpdateOperation, plan: Plan): Promise<void>;
-    launch(plan: Plan): Promise<{ exited: Promise<number> }>;
+    launch(plan: Plan): Promise<{
+      exited: Promise<number>;
+      reportReady?(): void;
+    }>;
     report(
       code: string,
       state: "running" | "unknown" | "stopped" | "starting" | "ready",
@@ -156,16 +163,26 @@ export async function workplaceUpdateFlow<
     await port.cleanup(operation, plan);
 
     state = "starting";
-    const { exited } = await port.launch(plan);
+    const { exited, reportReady } = await port.launch(plan);
     state = "ready";
+    let auditFailed = false;
     try {
       port.audit(operation, "result", "ready");
     } catch {
+      auditFailed = true;
       port.report("workplace-result-audit-failed", state);
-      // This command still owns the verified launcher's lifeline.
-      return (await exited) || 1;
     }
-    return await exited;
+    try {
+      reportReady?.();
+    } catch {
+      try {
+        port.report("workplace-ready-report-failed", state);
+      } catch {
+        // A warning can also fail if the output stream is unavailable.
+      }
+    }
+    // This command still owns the verified launcher's lifeline.
+    return (await exited) || Number(auditFailed);
   } catch (error) {
     const code =
       error instanceof Error &&
@@ -821,12 +838,49 @@ export async function runWorkplaceUpdate(
             running.instance === old.instance
           )
             throw new Error("workplace-candidate-started-wrong-version");
-          emit(`Workplace を起動しました（${pinned.commit}）。`);
-          for (const ref of running.resume)
-            emit(
-              `再開できる Task ${ref}  ${candidateCommand} --target ${shellWord(repoRoot)} task-resume ${shellWord(ref)}`,
-            );
-          return { exited };
+          return {
+            exited,
+            reportReady() {
+              emit(`Workplace を起動しました（${pinned.commit}）。`);
+              if (running.resume.length)
+                emit(
+                  "「再開可能」は再開操作を受け付けるという意味で、停止原因が解消したことは保証しません。",
+                );
+              const details = new Map(
+                running.resumeDetails?.map((detail) => [detail.ref, detail]),
+              );
+              for (const ref of running.resume) {
+                emit(
+                  `再開できる Task ${ref}  ${candidateCommand} --target ${shellWord(repoRoot)} task-resume ${shellWord(ref)}`,
+                );
+                const detail = details.get(ref);
+                if (!detail) continue;
+                const { holdCode, heldAt, originalHold, repairDraft } = detail;
+                emit(
+                  `  停止理由 ${failureLabel(holdCode) ?? holdReason(holdCode)}  停止時刻 ${heldAt}`,
+                );
+                if (originalHold) {
+                  const { code, at } = originalHold;
+                  const time = at ? `  元の停止時刻 ${at}` : "";
+                  emit(
+                    `  元の停止理由 ${failureLabel(code) ?? holdReason(code)}${time}`,
+                  );
+                }
+                if (repairDraft) {
+                  if ("withheld" in repairDraft) {
+                    emit("  修理案あり（伏せた）");
+                  } else {
+                    const title = escapeTerminalControls(repairDraft.title)
+                      .replaceAll("「", "\\u300c")
+                      .replaceAll("」", "\\u300d");
+                    emit(
+                      `  修理案 repair-drafts ID ${escapeTerminalControls(repairDraft.id)} 「${title}」`,
+                    );
+                  }
+                }
+              }
+            },
+          };
         }
         throw new Error("workplace-candidate-startup-timeout");
       } catch (error) {
@@ -841,7 +895,13 @@ export async function runWorkplaceUpdate(
         );
         return;
       }
-      if (state === "ready") {
+      if (code === "workplace-ready-report-failed") {
+        io.stderr.write(
+          "警告: Workplace の起動後の案内を表示できませんでした。\n",
+        );
+        return;
+      }
+      if (code === "workplace-result-audit-failed" && state === "ready") {
         emit(
           `${code}  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。`,
         );

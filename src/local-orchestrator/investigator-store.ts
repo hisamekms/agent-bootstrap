@@ -145,22 +145,42 @@ export function investigatorOriginalHold(
   state: V2Task,
   diagnosis?: RecordedDiagnosis,
 ) {
+  return investigatorOriginalHoldDetails(db, state, () => diagnosis)?.code;
+}
+
+export function investigatorOriginalHoldDetails(
+  db: Connection,
+  state: V2Task,
+  readDiagnosis = () => currentV2Diagnosis(db, state),
+): { code: string; at?: string } | undefined {
   if (!state.holdReason) return undefined;
   const holdAt = db.query<{
+    at: string;
     hold: string | null;
     original: string | null;
     reason: string;
   }>(
-    `SELECT json_extract(data, '$.hold') AS hold,
+    `SELECT at, json_extract(data, '$.hold') AS hold,
        json_extract(data, '$.investigatorOriginalHold') AS original,
        json_extract(data, '$.reason') AS reason
      FROM events WHERE subject_kind = 'task' AND subject_id = ?
        AND kind = 'task.stage-changed' AND json_extract(data, '$.revision') = ?
      ORDER BY rowid DESC LIMIT 1`,
   );
+  function original(code: string, revision: number) {
+    // A replan can carry the same original code through another transition.
+    for (let rev = revision; rev >= 0; rev--) {
+      const prior = holdAt.get(state.taskId, rev);
+      if (prior?.hold === code) return { code, at: prior.at };
+      if (prior?.original !== code) break;
+    }
+    return { code };
+  }
+
   const current = holdAt.get(state.taskId, state.revision);
-  if (current?.original) return current.original;
+  if (current?.original) return original(current.original, state.revision - 1);
   // Older records did not store the original hold on the transition.
+  const diagnosis = readDiagnosis();
   if (
     !diagnosis ||
     diagnosis.revision !== state.revision - 1 ||
@@ -168,15 +188,14 @@ export function investigatorOriginalHold(
   )
     return undefined;
   const prior = holdAt.get(state.taskId, diagnosis.revision);
-  if (prior?.hold === "investigator-replan")
-    return (
-      prior.original ??
-      holdAt.get(state.taskId, diagnosis.revision - 1)?.hold ??
-      undefined
-    );
-  return prior?.hold !== state.holdReason
-    ? (prior?.hold ?? undefined)
-    : undefined;
+  if (prior?.hold === "investigator-replan") {
+    if (prior.original) return original(prior.original, diagnosis.revision - 1);
+    const beforeReplan = holdAt.get(state.taskId, diagnosis.revision - 1);
+    if (beforeReplan?.hold)
+      return { code: beforeReplan.hold, at: beforeReplan.at };
+  } else if (prior?.hold && prior.hold !== state.holdReason) {
+    return { code: prior.hold, at: prior.at };
+  }
 }
 
 export function heldDiagnosisContext(

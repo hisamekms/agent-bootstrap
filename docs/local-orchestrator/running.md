@@ -456,7 +456,14 @@ when its parent command exits and closes the lifeline.
    [ADR 0008 の手順](adr-0008-faster-workplace-deploy.md#永続-db-と起動失敗からの復旧)
    に従い、Task の journal や外部処理と照合して人が判断する。
 5. 起動に成功すると、新しいブリッジの URL と、再開できる保留 Task の
-   `task-resume` コマンドが出る。再開する Task は人が選ぶ。再開と起動失敗後の
+   `task-resume` コマンドと停止理由・時刻が出る。修理案が検査を通過した場合は、
+   イベント ID に続けて件名を「」で囲んで表示する。伏せた場合の表示は
+   「修理案あり（伏せた）」の一行だけで、イベント ID と件名は省く。
+   診断後に保留が差し替わった場合は、記録に残る元の停止理由と時刻も出る。
+   「再開可能」は再開操作を受け付けるという意味で、停止原因が解消したことは保証しない。
+   修理案のイベント ID が表示された場合は、`repair-drafts` の出力でその
+   `id` を探して本文を確認できる。
+   再開する Task は人が選ぶ。再開と起動失敗後の
    診断には、表示された候補 checkout の CLI を使う。通常の `agent-bootstrap`
    コマンドを使い続ける場合は、候補 checkout で `bun link` を実行してリンク先を
    切り替える。更新を実行した端末が新しいランチャーを保持し、端末を閉じると
@@ -498,6 +505,73 @@ sqlite3 /path/to/private-backup/state.db 'PRAGMA journal_mode=WAL;'
 別の対象の Concierge や手動で接続した volume は後始末の対象外となる。旧版へ自動で戻す処理はない。
 入れ替えの開始・停止・後始末・結果の監査は対象の `workplace-updates` で確認できる。
 受付停止に未対応の案 A の版では、動作中の仕事があれば更新を中断する。更新自体に未対応の版は、通常の終了・起動手順で対応版へ移る。
+
+#### 診断・配備・再開の時刻を確認する
+
+修理案 ID が入れ替え時に表示された場合は、その ID と入れ替えの監査 ID を使って
+以下の手順で時刻を確認できる。入れ替えが複数ある場合は、
+対応する修理を含む版を配備したと確認できる監査 ID を選ぶ。
+対象の `state.db` を読み取り専用で開き、SQL 中の結果ファイルのパスと修理案 ID を置き換える。
+`task.operator-action` の再開時のリビジョンを、修理案の保留または同じ実行 ID を引き継いだ
+`repeat-hold` の保留と照合する。修理案の実行 ID に対応する最初の診断を記録順で選び、
+そのリビジョンから診断元の保留にたどる。`ready` の結果監査の時刻を配備完了とする。
+配備時点で記録済みの保留に対する配備後最初の再開を使い、診断から配備までと
+配備から再開までを秒で表示する。
+
+```sh
+sqlite3 -readonly -header -column /path/to/project-state/state.db <<'SQL'
+WITH deployment AS (
+  SELECT CAST(readfile('/path/to/project-state/workplace-updates/UPDATE-ID.result.json')
+              AS TEXT) AS data
+), draft AS (
+  SELECT * FROM events
+  WHERE id = 'REPAIR-DRAFT-ID' AND subject_kind = 'task' AND kind = 'task.repair-state'
+    AND json_extract(data, '$.status') = 'failed'
+    AND json_type(data, '$.draft') = 'object'
+), diagnoses AS (
+  SELECT e.rowid AS position, e.at, json_extract(e.data, '$.revision') AS revision,
+         json_extract(e.data, '$.decision.reason') AS reason
+  FROM draft JOIN events e ON e.subject_kind = 'task'
+    AND e.subject_id = draft.subject_id AND e.kind = 'task.investigator-finished'
+    AND json_extract(e.data, '$.executionId') = json_extract(draft.data, '$.executionId')
+), diagnosis AS (
+  SELECT at, revision FROM diagnoses ORDER BY position LIMIT 1
+)
+SELECT original.at AS held_at, diagnosis.at AS diagnosed_at,
+       json_extract(deployment.data, '$.at') AS deployed_at, resume.at AS resumed_at,
+       ROUND((julianday(json_extract(deployment.data, '$.at'))
+              - julianday(diagnosis.at)) * 86400, 3) AS diagnosis_to_deploy_s,
+       ROUND((julianday(resume.at)
+              - julianday(json_extract(deployment.data, '$.at'))) * 86400, 3)
+         AS deploy_to_resume_s
+FROM draft CROSS JOIN deployment CROSS JOIN diagnosis
+JOIN events original ON original.subject_kind = 'task'
+  AND original.subject_id = draft.subject_id AND original.kind = 'task.stage-changed'
+  AND json_extract(original.data, '$.revision') = diagnosis.revision
+  AND json_extract(original.data, '$.hold') IS NOT NULL
+JOIN events resume ON resume.subject_kind = 'task'
+  AND resume.subject_id = draft.subject_id AND resume.kind = 'task.operator-action'
+  AND json_extract(resume.data, '$.action') = 'resume'
+  AND (
+    json_extract(resume.data, '$.revision') = json_extract(draft.data, '$.revision')
+    OR EXISTS (
+      SELECT 1 FROM diagnoses repeated
+      WHERE repeated.reason = 'repeat-hold'
+        AND repeated.revision + 1 = json_extract(resume.data, '$.revision')
+        AND repeated.at <= json_extract(deployment.data, '$.at')
+    )
+  )
+WHERE json_extract(deployment.data, '$.phase') = 'result'
+  AND json_extract(deployment.data, '$.outcome') = 'ready'
+  AND draft.at <= json_extract(deployment.data, '$.at')
+  AND diagnosis.at <= json_extract(deployment.data, '$.at')
+  AND json_extract(deployment.data, '$.at') <= resume.at
+ORDER BY resume.rowid LIMIT 1;
+SQL
+```
+
+結果が空なら、選んだ入れ替えで計測に必要な記録がそろっているか確かめる。
+再開時の保留を修理案に結び付けられない場合や結果監査を書けなかった場合も、計測結果は出ない。
 
 ### Open the Workplace from your phone over Tailscale
 
