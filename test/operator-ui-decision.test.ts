@@ -6555,6 +6555,75 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   );
 });
 
+for (const [outcome, notice] of [
+  ["approved", "『AI の提案例』（G1）を承認しました。"],
+  [
+    "missing-ref",
+    "『AI の提案例』（G1）を承認しました。 Goal の参照を取得できませんでした。",
+  ],
+  [
+    "failed",
+    "『AI の提案例』（G1）の回答に失敗しました。 この提案はすでに判断待ちではありません。",
+  ],
+] as const) {
+  test(`Goal details send an AI takeover immediately and show its titled notice (${outcome})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { click, elements, inbox } = hostDocument(t);
+    const goal = fixtureGoal("goal-1", "G1");
+    const proposalId = `ai-${goal.id}`;
+    const answers: Methods["proposal.answer"]["params"][] = [];
+    const channel = goalChannel([goal]);
+    const request = channel.request.bind(channel);
+    channel.request = async <M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) => {
+      if (method === "proposal.get") {
+        const { id } = params as Methods["proposal.get"]["params"];
+        const proposal = { ...details(first), id, effectivePolicy: "agent" };
+        return (
+          answers.some((answer) => answer.id === id)
+            ? {
+                ...proposal,
+                status: "approved",
+                ...(outcome === "approved" && { goalRef: "G2" }),
+              }
+            : proposal
+        ) as Methods[M]["result"];
+      }
+      if (method === "proposal.answer") {
+        const answer = params as Methods["proposal.answer"]["params"];
+        answers.push(answer);
+        return (
+          outcome === "failed"
+            ? { id: answer.id, error: { code: "invalid-transition" } }
+            : { id: answer.id, ok: true }
+        ) as Methods[M]["result"];
+      }
+      return request(method, params);
+    };
+
+    createHostPanel(channel).connect();
+    const goals = elements.get("goal-content")!;
+    await settle();
+    click(goal.id, goals);
+    await settle();
+    openWorkFold(goals, `goal-info:${goal.id}`);
+    const ai = openWorkFold(goals, `ai-decisions:goal:${goal.id}`);
+    click(`takeover:goal-registration:${proposalId}`, ai);
+    await settle();
+    assert.deepEqual(answers, []);
+    click("submit-takeover:approve", ai);
+    await settle();
+
+    assert.deepEqual(answers, [
+      { id: proposalId, digest: first, decision: "approve", takeover: true },
+    ]);
+    assert.equal(inbox.querySelector(".decision-answer-row"), undefined);
+    assert.equal(elements.get("answer-results")!.visibleText, notice);
+  });
+}
+
 test("a stale answer reopens its compact decision and closes the other row", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -10304,13 +10373,160 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   assert.deepEqual(order(), [recent, few]);
   const answered = inbox.lastElementChild!;
   assert.equal(answered.tag, "details");
-  assert.equal(answered.open, false);
-  assert.equal(answered.visibleText, "回答済み（1 件）");
+  assert.equal(answered.open, true);
+  assert.match(
+    answered.visibleText,
+    /回答済み（1 件）.*却下 · 止めておく.*作業は保留/,
+  );
   assert.equal(findAction(`undo-answer:${old}`, inbox), undefined);
   assert.match(
-    openWorkFold(inbox, "answered-decisions").visibleText,
-    /却下 · 止めておく.*作業は保留/,
+    inbox.querySelector(".decision-answer-row")!.visibleText,
+    /回答済み · 却下 · 止めておく.*作業は保留/,
   );
+  assert.match(
+    elements.get("answer-results")!.visibleText,
+    /『Title』（G3）を却下しました/,
+  );
+});
+
+test("single button approvals stay in place through undo, failure, and refresh", async (t) => {
+  t.mock.timers.enable({
+    apis: ["Date", "setTimeout", "setInterval"],
+    now: Date.now(),
+  });
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const before = { ...row(first, "before"), at: "2026-11-24" };
+  const middle = row(first, "middle");
+  middle.subject.ref = "G9";
+  const after = { ...row(first, "after"), at: "2026-11-28" };
+  assert.ok("answer" in after);
+  after.answer.title = "次の Goal";
+  let entries = [before, middle, after];
+  let written = 0;
+  let fail = true;
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.get")
+      return details(first) as Methods[M]["result"];
+    if (method === "proposal.answer") {
+      const { id } = params as Methods["proposal.answer"]["params"];
+      written++;
+      if (fail)
+        return {
+          id,
+          error: { code: "invalid-transition" },
+        } as Methods[M]["result"];
+      entries = entries.filter((item) => item.subject.proposalId !== id);
+      return { id, ok: true } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  const tab = elements.get("tab-decisions")!;
+  tab.click();
+  await settle();
+  const card = (item: PanelInboxItem) => findAction(`card:${item.id}`, inbox)!;
+  const approve = (item: PanelInboxItem) => click(`approve:${item.id}`, inbox);
+  const results = elements.get("answer-results")!;
+  const list = () => card(before).parent!;
+  function inline() {
+    const answer = inbox.querySelector(".decision-answer-row")!;
+    assert.ok(answer);
+    assert.deepEqual(list().children, [card(before), answer, card(after)]);
+    return answer;
+  }
+
+  for (const item of [before, after]) {
+    const choice = findAction(`choose:${item.id}`, inbox)!;
+    choice.checked = true;
+    choice.dispatchEvent(new Event("change"));
+  }
+  const batch = elements.get("answer-batch")!;
+  click("approve-batch", batch);
+  await settle();
+  click("submit-answer", batch);
+  const slots = card(middle).parent!.children;
+  assert.match(slots[0]!.visibleText, /承認.*送信まで 10 秒.*取り消す/);
+  assert.equal(slots[1], card(middle));
+  assert.match(slots[2]!.visibleText, /承認.*送信まで 10 秒.*取り消す/);
+  click(`undo-answer:${after.id}`, inbox);
+  assert.equal(document.activeElement, card(after));
+  assert.deepEqual(list().children, [card(before), card(middle), card(after)]);
+  assert.equal(inbox.querySelector(".decision-answer-row"), undefined);
+
+  approve(middle);
+  assert.equal(inbox.querySelector(".decision-pending"), undefined);
+  assert.match(
+    inline().visibleText,
+    /承認 · 新しい Goal.*G9.*Title.*承認.*送信まで 10 秒.*取り消す/,
+  );
+  t.mock.timers.tick(4_000);
+  assert.match(inline().visibleText, /送信まで 6 秒/);
+  await host.refresh();
+  assert.match(inline().visibleText, /送信まで 6 秒/);
+  click(`undo-answer:${middle.id}`, inbox);
+  assert.deepEqual(list().children, [card(before), card(middle), card(after)]);
+  assert.equal(document.activeElement, card(middle));
+  t.mock.timers.tick(6_000);
+  await settle();
+  assert.equal(written, 0);
+
+  approve(middle);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(written, 1);
+  assert.deepEqual(list().children, [card(before), card(middle), card(after)]);
+  assert.match(card(middle).visibleText, /すでに判断待ちではありません/);
+  assert.match(
+    results.visibleText,
+    /『Title』（G9）の回答に失敗しました.*すでに判断待ちではありません/,
+  );
+  assert.equal(findAction("answered-decisions", inbox), undefined);
+
+  fail = false;
+  approve(middle);
+  t.mock.timers.tick(9_999);
+  await settle();
+  assert.equal(written, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(written, 2);
+  assert.match(
+    inline().visibleText,
+    /回答済み · 承認.*承認した内容で作業が進みます/,
+  );
+  assert.match(results.visibleText, /『Title』（G9）を承認しました/);
+  assert.equal(findAction("answered-decisions", inbox)!.parent!.open, true);
+  await host.refresh();
+  assert.match(inline().visibleText, /回答済み · 承認/);
+  click("clear-inline-answers", inbox);
+  assert.deepEqual(list().children, [card(before), card(after)]);
+  const history = findAction("answered-decisions", inbox)!.parent!;
+  assert.match(history.visibleText, /回答済み（1 件）/);
+  history.open = false;
+  history.dispatchEvent(new Event("toggle"));
+
+  approve(after);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(written, 3);
+  assert.match(results.visibleText, /『次の Goal』を承認しました/);
+  assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 1);
+  const updatedHistory = findAction("answered-decisions", inbox)!.parent!;
+  assert.equal(updatedHistory.open, true);
+  assert.match(updatedHistory.visibleText, /回答済み（2 件）/);
+  assert.match(updatedHistory.visibleText, /次の Goal.*G9.*Title/);
+  elements.get("tab-goals")!.click();
+  tab.click();
+  await settle();
+  assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 0);
+  assert.match(inbox.visibleText, /回答済み（2 件）/);
 });
 
 test("decision queue answers scope cards and opens only one evidence panel", async (t) => {
