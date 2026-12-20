@@ -484,6 +484,94 @@ test("idle shutdown preserves queued input and its original wait", async () => {
   assert.deepEqual(f.failed, []);
 });
 
+test("a draft outlives the repair deadline and reaches the ordinary launch once", async () => {
+  using state = orchestratorFixture("concierge-draft-repair-deadline-");
+  const f = fixture(true, true);
+  const stop = new AbortController();
+  const repairWaiting = Promise.withResolvers<void>();
+  const slotAvailable = Promise.withResolvers<void>();
+  let repairDeadline: (() => void) | undefined;
+  let launches = 0;
+  const controller = createOnDemandConcierge({
+    terminal: f.hub,
+    store: state.store,
+    signal: stop.signal,
+    initialResume: true,
+    idleMs: 10 * 60_000,
+    schedule(poll, ms) {
+      if (ms === 2 * 60_000) repairDeadline = poll;
+      return () => {
+        if (repairDeadline === poll) repairDeadline = undefined;
+      };
+    },
+    async launch(session) {
+      switch (++launches) {
+        case 1:
+          return { outcome: "failed", exitCode: null };
+        case 2: {
+          const aborted = Promise.withResolvers<void>();
+          session.signal.addEventListener("abort", () => aborted.resolve(), {
+            once: true,
+          });
+          f.hub.setVmWait({
+            detail: "The shared VM job slot is busy.",
+            runningActors: ["Executor"],
+          });
+          repairWaiting.resolve();
+          await aborted.promise;
+          return { outcome: "cancelled", exitCode: null };
+        }
+        default:
+          await slotAvailable.promise;
+          session.signal.throwIfAborted();
+          f.start(session.onTerminalReady);
+          f.data();
+          f.data(echo);
+          return { outcome: "ok", exitCode: 0 };
+      }
+    },
+  });
+  try {
+    assert.equal(controller.start(), undefined);
+    await controller.close();
+    assert.equal(controller.repair.available(), true);
+    const repaired = controller.repair.restart("repair-fixture");
+    await repairWaiting.promise;
+    f.setTime(60_000);
+    f.draft();
+
+    f.timeout(2 * 60_000);
+    assert.ok(repairDeadline);
+    repairDeadline();
+    assert.equal(await repaired, false);
+    assert.equal(launches, 3);
+    assert.deepEqual(f.hub.draftQueue.drafts, ["a draft"]);
+    assert.deepEqual(f.failed, []);
+
+    f.timeout(10 * 60_000);
+    slotAvailable.resolve();
+    await controller.close();
+    assert.deepEqual(f.writes, [paste("a draft")]);
+    assert.deepEqual(f.delivered, [9 * 60_000]);
+    assert.deepEqual(f.failed, []);
+    const starts = state.store
+      .listEvents({ limit: 10 })
+      .filter(({ kind }) => kind === "concierge.on-demand-start");
+    assert.deepEqual(
+      starts.map(({ data }) => data),
+      [
+        { resume: true },
+        { resume: true, origin: "repair", repairExecutionId: "repair-fixture" },
+        { resume: true },
+      ],
+    );
+  } finally {
+    stop.abort();
+    slotAvailable.resolve();
+    await controller.close();
+  }
+});
+
 test("a draft queued during v2 lifetime cleanup wakes the replacement terminal", async () => {
   using state = orchestratorFixture("concierge-draft-lifetime-");
   const f = fixture();

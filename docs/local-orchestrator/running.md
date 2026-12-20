@@ -2485,6 +2485,8 @@ Concierge の画面では「VM 枠の空き待ち」「起動中」「入れ替�
 内容を確認できる。同じ Workplace を再読み込みしても待ち行列が見える。
 端末が準備されると下書きを送った順に一度ずつ入力欄に入れる。起動に失敗した場合や、
 送信から 15 分を過ぎた下書きは、理由を表示して待ち行列から取り除く。
+修理の期限までに端末が準備できなければ、修理を終了し、待っている下書きを引き継いで
+通常の起動に切り替える。
 
 Set `concierge.idleMinutes` to an integer from 1 to 120 in private
 `local.json` and restart Workplace to change the timeout. Automatic

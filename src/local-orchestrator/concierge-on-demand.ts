@@ -135,8 +135,14 @@ export function createOnDemandConcierge(options: {
     const stop = new AbortController();
     const sessionSignal = AbortSignal.any([signal, stop.signal]);
     let cancelIdle: (() => void) | undefined;
+    let repairTimedOut = false;
     const cancelRepairDeadline =
-      repair && schedule(() => stop.abort(CONCIERGE_RECYCLE_ABORT), 2 * 60_000);
+      repair &&
+      schedule(() => {
+        if (sessionSignal.aborted) return;
+        repairTimedOut = true;
+        stop.abort(CONCIERGE_RECYCLE_ABORT);
+      }, 2 * 60_000);
     let idled = false;
     let readyAt: number | undefined;
     const requestedResume = resume;
@@ -222,6 +228,11 @@ export function createOnDemandConcierge(options: {
           result.code === "lifetime-expired" &&
           readyAt !== undefined &&
           terminal.hasOnDemandInput;
+        // The repair deadline bounds the repair attempt. Queued operator input
+        // keeps its own deadline and can wake an ordinary session after cleanup.
+        const retryAfterRepair =
+          repairTimedOut && readyAt === undefined && terminal.hasOnDemandInput;
+        const restartForInput = idled || replaceExpired || retryAfterRepair;
         const cleanupFailed =
           result.code === "cleanup-failed" ||
           result.code === "concierge-cleanup-required";
@@ -240,7 +251,7 @@ export function createOnDemandConcierge(options: {
           automaticSignalEnabled: false,
           errorCode: cleanupFailed
             ? "concierge-cleanup-required"
-            : idled || newSession || paused || replaceExpired
+            : restartForInput || newSession || paused
               ? "concierge-idle"
               : retryFresh
                 ? "concierge-resume-failed"
@@ -257,17 +268,13 @@ export function createOnDemandConcierge(options: {
         const restartFresh = newSession && canRestart;
         // The reset already discarded the old queue. Keep any input sent since.
         terminal.stopSession(
-          canRestart && (idled || newSession || paused || replaceExpired),
+          canRestart && (restartForInput || newSession || paused),
           !restartFresh,
         );
         if (restartFresh) {
           if (!startFresh()) terminal.notice("concierge-idle");
         } else if (paused && canRestart) retryQueuedStart();
-        else if (
-          (idled || replaceExpired) &&
-          canRestart &&
-          terminal.hasOnDemandInput
-        )
+        else if (restartForInput && canRestart && terminal.hasOnDemandInput)
           start();
         repair?.ready(false);
         return result;
