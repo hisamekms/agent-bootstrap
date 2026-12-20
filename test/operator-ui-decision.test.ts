@@ -1584,6 +1584,68 @@ test("batch confirmation warns about masked proposals and excludes withheld ones
   ]);
 });
 
+test("batch validation errors are announced in the confirmation", async (t) => {
+  const { batch, click, findAction } = decisionDocument(t);
+  const protectedRow = row(first, "protected");
+  assert.ok("answer" in protectedRow);
+  protectedRow.answer.kind = "integration";
+  const entries = [row(first, "ready"), protectedRow];
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const integration = methods["proposal.get"]({
+    id: "proposal-import-integration",
+  });
+  assert.equal(integration.kind, "integration");
+  const panel = createInboxPanel(
+    {
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        assert.equal(method, "proposal.get");
+        const { id } = params as Methods["proposal.get"]["params"];
+        return {
+          ...(id === "protected"
+            ? { ...integration, protectedPaths: ["AGENTS.md"] }
+            : details(first)),
+          id,
+          digest: first,
+        } as Methods[M]["result"];
+      },
+    },
+    () => {},
+    () => {},
+    () => {},
+  );
+  panel.render(
+    entries,
+    () => [],
+    () => undefined,
+  );
+  await settle();
+  for (const { id } of entries) {
+    const check = findAction(`choose:${id}`)!;
+    assert.equal(check.disabled, false);
+    check.checked = true;
+    check.dispatchEvent(new Event("change"));
+  }
+  click("approve-batch");
+  const feedback = batch.find(
+    (node) => node.getAttribute("role") === "status",
+  )!;
+  assert.ok(feedback);
+  assert.equal(feedback.hidden, false);
+  assert.equal(feedback.textContent, "");
+  await settle();
+  assert.match(
+    feedback.visibleText,
+    /人の確認が必要なパスを含む提案は個別に承認/,
+  );
+  assert.equal(findAction("submit-answer", batch)?.disabled, true);
+});
+
 test("the activity popover restores focus only from inside and closes on outside focus or pointer input", (t) => {
   decisionDocument(t);
   const button = new TestElement();
@@ -6630,6 +6692,83 @@ for (const [outcome, notice] of [
   });
 }
 
+test("compact answers keep the latest five failures and clear only the item that succeeds", async (t) => {
+  const { click, elements, inbox } = decisionDocument(t);
+  const entries = Array.from({ length: 6 }, (_, index) => ({
+    ...row(first, `compact-${index}`),
+    subject: { proposalId: `compact-${index}`, ref: `G${index + 1}` },
+  }));
+  let succeeds = false;
+  let approvedId: string | undefined;
+  const panel = createInboxPanel(
+    {
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        const { id } = params as Methods["proposal.get"]["params"];
+        if (method === "proposal.answer") {
+          if (succeeds) approvedId = id;
+          return (
+            succeeds
+              ? { id, ok: true }
+              : { id, error: { code: "invalid-transition" } }
+          ) as Methods[M]["result"];
+        }
+        assert.equal(method, "proposal.get");
+        return {
+          ...details(first),
+          id,
+          ...(approvedId === id && { status: "approved", goalRef: "G2" }),
+        } as Methods[M]["result"];
+      },
+    },
+    () => {},
+    () => {},
+    () => {},
+  );
+  const answer = async (item: PanelInboxItem, surface: "goal" | "list") => {
+    const card = panel.card(item, () => [], {
+      surface,
+      compact: {},
+    }) as unknown as TestElement;
+    inbox.replaceChildren(card);
+    await settle();
+    click(`approve:${item.id}`, card);
+    await settle();
+    click("submit-answer", card);
+    await settle();
+    return card;
+  };
+  const results = elements.get("answer-results")!;
+  const failures = () =>
+    results
+      .querySelectorAll(".status-error")
+      .map((notice) => notice.dataset.answerFailureId);
+  for (const item of entries) await answer(item, "list");
+  assert.deepEqual(
+    failures(),
+    entries.slice(1).map(({ id }) => id),
+  );
+  const failedCard = await answer(entries[1]!, "list");
+  assert.match(
+    failedCard.querySelector(".status-error")!.textContent,
+    /すでに判断待ちではありません/,
+  );
+  assert.deepEqual(
+    failures(),
+    [...entries.slice(2), entries[1]!].map(({ id }) => id),
+  );
+  succeeds = true;
+  await answer(entries[1]!, "goal");
+  assert.equal(failedCard.querySelector(".status-error"), undefined);
+  assert.deepEqual(
+    failures(),
+    entries.slice(2).map(({ id }) => id),
+  );
+  assert.match(results.visibleText, /『Title』（G2）を承認しました/);
+});
+
 test("a stale answer reopens its compact decision and closes the other row", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -10321,6 +10460,23 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
     assert.equal(label.getAttribute("aria-hidden"), "true");
   }
   assert.equal(badge.textContent, "3");
+  for (const [surface, shortcut] of [
+    [tab, "y"],
+    [root, "n"],
+  ] as const) {
+    surface.focus();
+    assert.equal(key(shortcut, { repeat: true }, surface), true);
+    assert.equal(document.activeElement, surface);
+    assert.equal(key(shortcut, {}, surface), false);
+    assert.equal(document.activeElement, card(old));
+    assert.equal(
+      findAction(`reject:${old}`, inbox)?.getAttribute("aria-expanded"),
+      "false",
+    );
+    assert.deepEqual(order(), [old, recent, few]);
+    assert.deepEqual(calls, []);
+  }
+  tab.focus();
   assert.equal(key("j", {}, tab), false);
   assert.equal(document.activeElement, card(old));
   assert.equal(card(old).tabIndex, -1);
@@ -10404,7 +10560,7 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   );
 });
 
-test("an AI takeover keeps focus on its own answer and warns only during the undo window", async (t) => {
+test("an AI takeover keeps focus on its answer and unload warns through serialized writes", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { elements, inbox, click, findAction } = hostDocument(t);
   const ai = row(first, "ai");
@@ -10483,24 +10639,38 @@ test("an AI takeover keeps focus on its own answer and warns only during the und
   assert.equal(warns(), true);
   assert.deepEqual(answers, []);
   t.mock.timers.tick(1);
-  assert.equal(warns(), false);
+  assert.equal(warns(), true);
   const sending = inbox.querySelector(".decision-answer-row")!;
   assert.match(sending.visibleText, /送信中/);
   assert.equal(document.activeElement, sending);
   assert.equal(sending.tabIndex, -1);
+  // Let a second answer expire while the first write still awaits its reply.
+  click(`approve:${human.id}`, inbox);
   await settle();
   assert.deepEqual(answers, [
     { id: "ai", digest: first, decision: "approve", takeover: true },
   ]);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(findAction(`undo-answer:${human.id}`, inbox), undefined);
+  assert.equal(answers.length, 1);
+  assert.equal(warns(), true);
+  finishAnswer!();
+  await settle();
+  assert.deepEqual(answers[1], {
+    id: "human",
+    digest: first,
+    decision: "approve",
+  });
+  assert.equal(warns(), true);
   finishAnswer!();
   await settle();
   const completed = inbox.querySelector(".decision-answer-row")!;
   assert.match(completed.visibleText, /回答済み/);
-  assert.equal(document.activeElement, completed);
   assert.equal(warns(), false);
 });
 
-test("batch undo restores only the chosen row and sends the rest at the original deadline", async (t) => {
+test("batch undo cancels the timers and lets an undone row be answered again", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"] });
   const { elements, inbox, batch, click, findAction } = hostDocument(t);
   const firstRow = row(first, "keep-first");
@@ -10508,6 +10678,7 @@ test("batch undo restores only the chosen row and sends the rest at the original
   const lastRow = row(first, "keep-last");
   const entries = [firstRow, cancelledRow, lastRow];
   const writes: Methods["proposal.answerMany"]["params"][] = [];
+  const singleWrites: Methods["proposal.answer"]["params"][] = [];
   const channel = goalChannel([]);
   const request = channel.request.bind(channel);
   channel.request = async <M extends keyof Methods>(
@@ -10520,9 +10691,10 @@ test("batch undo restores only the chosen row and sends the rest at the original
       return {
         ...details(first),
         id,
-        ...(writes.some(({ answers }) =>
-          answers.some((answer) => answer.id === id),
-        ) && {
+        ...((singleWrites.some((answer) => answer.id === id) ||
+          writes.some(({ answers }) =>
+            answers.some((answer) => answer.id === id),
+          )) && {
           status: "approved",
           goalRef: "G1",
         }),
@@ -10536,6 +10708,11 @@ test("batch undo restores only the chosen row and sends the rest at the original
         ok: true,
       })) as Methods[M]["result"];
     }
+    if (method === "proposal.answer") {
+      const write = params as Methods["proposal.answer"]["params"];
+      singleWrites.push(write);
+      return { id: write.id, ok: true } as Methods[M]["result"];
+    }
     return request(method, params);
   };
   createHostPanel(channel).connect();
@@ -10546,16 +10723,43 @@ test("batch undo restores only the chosen row and sends the rest at the original
     choice.checked = true;
     choice.dispatchEvent(new Event("change"));
   }
-  click("approve-batch", batch);
+  const submitBatch = async () => {
+    click("approve-batch", batch);
+    await settle();
+    click("submit-answer", batch);
+    assert.equal(inbox.querySelectorAll(".decision-undo").length, 3);
+  };
+  await submitBatch();
+  t.mock.timers.tick(1_000);
+  for (const { id } of entries) {
+    click(`undo-answer:${id}`, inbox);
+    assert.equal(findAction(`choose:${id}`, inbox)!.checked, true);
+  }
+  assert.equal(inbox.querySelectorAll(".decision-undo").length, 0);
+  assert.equal(
+    window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    true,
+  );
+  t.mock.timers.tick(10_000);
   await settle();
-  click("submit-answer", batch);
-  assert.equal(inbox.querySelectorAll(".decision-undo").length, 3);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(singleWrites, []);
 
+  await submitBatch();
   t.mock.timers.tick(4_000);
   click(`undo-answer:${cancelledRow.id}`, inbox);
   const restored = findAction(`card:${cancelledRow.id}`, inbox)!;
   assert.equal(document.activeElement, restored);
   assert.equal(restored.parent!.children[1], restored);
+  assert.equal(
+    findAction(`choose:${cancelledRow.id}`, restored)!.checked,
+    true,
+  );
+  click(`approve:${cancelledRow.id}`, restored);
+  assert.match(
+    findAction(`undo-answer:${cancelledRow.id}`, inbox)!.parent!.visibleText,
+    /送信まで 10 秒/,
+  );
   for (const { id } of [firstRow, lastRow])
     assert.match(
       findAction(`undo-answer:${id}`, inbox)!.parent!.visibleText,
@@ -10577,9 +10781,15 @@ test("batch undo restores only the chosen row and sends the rest at the original
       ],
     },
   ]);
-  assert.ok(findAction(`card:${cancelledRow.id}`, inbox));
+  assert.deepEqual(singleWrites, []);
+  assert.equal(inbox.querySelectorAll(".decision-undo").length, 1);
+  t.mock.timers.tick(4_000);
+  await settle();
+  assert.deepEqual(singleWrites, [
+    { id: "undo", digest: first, decision: "approve" },
+  ]);
   assert.equal(inbox.querySelectorAll(".decision-undo").length, 0);
-  assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 2);
+  assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 3);
 });
 
 test("single button approvals stay in place through undo, failure, and refresh", async (t) => {
@@ -10693,7 +10903,10 @@ test("single button approvals stay in place through undo, failure, and refresh",
   assert.equal(written, 3);
   assert.match(results.visibleText, /『次の Goal』を承認しました/);
   assert.match(results.visibleText, /『Title』（G9）を承認しました/);
-  assert.match(results.visibleText, /『Title』（G9）の回答に失敗しました/);
+  assert.doesNotMatch(
+    results.visibleText,
+    /『Title』（G9）の回答に失敗しました/,
+  );
   assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 1);
   const updatedHistory = findAction("answered-decisions", inbox)!.parent!;
   assert.equal(updatedHistory.open, true);
@@ -11315,6 +11528,7 @@ for (const actor of ["Planner", "Executor"] as const) {
     const adoptionDate = new Intl.DateTimeFormat("ja-JP", {
       dateStyle: "medium",
     }).format(new Date(adoptedAt));
+    let declineFailed = false;
     let adoptedRules: Methods["decision.adoptedRules"]["result"] = [
       {
         id: "a".repeat(64),
@@ -11361,6 +11575,10 @@ for (const actor of ["Planner", "Executor"] as const) {
         method === "decision.declineScope"
       ) {
         calls.push([method, params]);
+        if (method === "decision.declineScope" && !declineFailed) {
+          declineFailed = true;
+          throw new Error("write-failed");
+        }
         return {} as Methods[M]["result"];
       }
       return request(method, params);
@@ -11423,10 +11641,7 @@ for (const actor of ["Planner", "Executor"] as const) {
     t.mock.timers.tick(1);
     await settle();
     assert.deepEqual(calls, []);
-    click(`destination:${id}:send`, inbox);
-    t.mock.timers.tick(10_000);
-    await settle();
-    assert.deepEqual(calls.splice(0), [
+    const declineRequest = [
       [
         "decision.declineScope",
         {
@@ -11436,7 +11651,25 @@ for (const actor of ["Planner", "Executor"] as const) {
             : { kind: "task", id: task.id, revision, questionId },
         },
       ],
-    ]);
+    ];
+    const sendDecline = async () => {
+      click(`destination:${id}:send`, inbox);
+      t.mock.timers.tick(10_000);
+      await settle();
+      assert.deepEqual(calls.splice(0), declineRequest);
+    };
+    const results = elements.get("answer-results")!;
+    await sendDecline();
+    assert.match(results.visibleText, /の回答に失敗しました/);
+    assert.match(
+      inbox.querySelector(".decision-answer-error")!.visibleText,
+      /回答の結果を確認できませんでした/,
+    );
+    await sendDecline();
+    assert.doesNotMatch(results.visibleText, /の回答に失敗しました/);
+    assert.equal(inbox.querySelector(".decision-answer-error"), undefined);
+    assert.match(inbox.visibleText, /引き続き判断待ちです/);
+    assert.equal(findAction("answered-decisions", inbox), undefined);
     click(`reject:${id}`, inbox);
 
     chips[2]!.click();
