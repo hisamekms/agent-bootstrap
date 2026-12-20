@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { conductorReserved } from "../src/local-orchestrator/conductor-execution.ts";
 import { contentDigest, goalBranch } from "../src/local-orchestrator/model.ts";
 import {
   goalAcceptanceTask,
@@ -972,6 +974,53 @@ test("an exhausted v2 journal cannot reserve a retry note for attempt 64", () =>
         .get(first.id),
     ),
     null,
+  );
+});
+
+test("opening an older store installs the Task and Goal reservation indexes", () => {
+  using f = orchestratorFixture("conductor-reservation-index-");
+  const { first, id } = registerV2Task(f.store);
+  const execution = f.store.reserveConductorExecution(randomUUID(), {
+    work: "question",
+    task: f.store.v2Task(first.id)!,
+    goalId: id,
+  })!;
+  const indexes = [
+    "events_conductor_finished_v1",
+    "events_conductor_goal_started_v1",
+    "events_conductor_task_started_v1",
+  ];
+  f.store.workflowWrite((db) => {
+    for (const index of indexes) db.exec(`DROP INDEX ${index}`);
+  });
+  using reopened = openTestStore(f.filename);
+  const { store } = reopened;
+  store.workflowRead((db) => {
+    const names = db
+      .query<{ name: string }>(
+        "SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'events_conductor_*' ORDER BY name",
+      )
+      .all();
+    assert.deepEqual(
+      names.map(({ name }) => name),
+      indexes,
+    );
+    assert.equal(conductorReserved(db, { taskId: first.id }), true);
+    assert.equal(conductorReserved(db, { goalId: id }), true);
+    assert.equal(
+      conductorReserved(db, { taskId: first.id, goalId: id }, execution.id),
+      false,
+    );
+  });
+  f.store.settleConductorExecution(execution, {
+    executionId: execution.id,
+    outcome: "interrupted",
+  });
+  assert.equal(
+    store.workflowRead((db) =>
+      conductorReserved(db, { taskId: first.id, goalId: id }),
+    ),
+    false,
   );
 });
 

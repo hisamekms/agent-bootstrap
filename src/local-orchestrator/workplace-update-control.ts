@@ -79,7 +79,12 @@ export function conductorOwnerVerifier(
 ): VerifyConductorOwner {
   const digest = conductorMsbHomeDigest(home);
   return async (pid, launcherStopped, previousDigest) => {
-    if (digest !== previousDigest) throw new ConductorRecoveryError(pid);
+    if (digest !== previousDigest)
+      throw new ConductorRecoveryError(
+        pid,
+        undefined,
+        previousDigest == null ? "missing-home" : "different-home",
+      );
     let resources: ConductorRecoveryError["resources"];
     try {
       if (!launcherStopped && pid !== process.pid && ownerAlive(pid))

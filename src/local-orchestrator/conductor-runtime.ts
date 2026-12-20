@@ -164,6 +164,8 @@ import {
   v2LegacyVerificationReviewRules,
   v2Task,
   v2SlotReleased,
+  v2GoalSlotReadyEvent,
+  v2PacingTargetRelease,
   type TaskStageFields,
   type V2Task,
   type WorkflowAudit,
@@ -417,15 +419,29 @@ class ConductorTurn {
   requestedVm = false;
   vmBlocked = false;
   overtakes = 0;
+  hostProbeNeedsVm = false;
+  readonly hostProbes = new Map<string, ConductorExecution>();
 
   readonly execution: ConductorExecution;
   readonly order: ConductorReadyOrder;
+  readonly #hostOnly: boolean;
 
-  constructor(execution: ConductorExecution, order: ConductorReadyOrder) {
+  constructor(
+    execution: ConductorExecution,
+    order: ConductorReadyOrder,
+    hostOnly: boolean,
+  ) {
     this.execution = execution;
     this.order = order;
+    this.#hostOnly = hostOnly;
   }
   #poll: ((cancel: ExecutorVmWaitEnd) => boolean) | undefined;
+
+  stopHostProbeAtVm() {
+    if (!this.#hostOnly) return false;
+    this.hostProbeNeedsVm = true;
+    return true;
+  }
 
   start(run: () => Promise<boolean>) {
     this.completion = Promise.resolve().then(run);
@@ -456,6 +472,7 @@ class ConductorTurn {
     }
     this.#step = step;
     this.#poll = undefined;
+    this.hostProbes.clear();
     if (wait) await step.promise;
     else void step.promise.catch(() => {});
     return true;
@@ -620,6 +637,57 @@ export class Conductor {
     );
   }
 
+  #stageReadyOrder(task: V2Task, triggerEventId?: string) {
+    const { store } = this.#options;
+    const order = this.#readyOrder({
+      work: "stage",
+      task,
+      ...(triggerEventId && { triggerEventId }),
+    });
+    return store.workflowRead((db) => {
+      let ready = order;
+      const consider = (at: number, eventOrder: number) => {
+        const candidate = { id: task.taskId, at, eventOrder };
+        if (compareConductorReady(candidate, ready) > 0) ready = candidate;
+      };
+      const slot = v2GoalSlotReadyEvent(db, task, store.v2GoalConcurrency);
+      if (slot) consider(Date.parse(slot.at), slot.eventOrder);
+      if (task.stage !== "plan" || task.baseMainCommit) return ready;
+
+      const pacing = this.#pacing(db, task.taskId);
+      if (!pacing || pacing.decision.action !== "start") return ready;
+      const { proposal, waitingSinceMs } = pacing.candidate;
+      if (
+        typeof proposal === "string" ||
+        proposal.kind !== "wait" ||
+        waitingSinceMs === undefined
+      )
+        return ready;
+
+      const deadline = waitingSinceMs + this.#pacingMaxWaitMs;
+      const release = v2PacingTargetRelease(
+        db,
+        proposal.goalId,
+        proposal.taskId,
+      );
+      const releasedAt = release ? Date.parse(release.at) : Infinity;
+      if (release && releasedAt < deadline) {
+        consider(releasedAt, release.eventOrder);
+      } else if (deadline <= this.#now()) {
+        const wait = db
+          .query<{ eventOrder: number }>(
+            `SELECT rowid AS eventOrder FROM events
+          WHERE kind = 'pacing.resolved' AND subject_kind = 'goal' AND subject_id = ?
+            AND json_extract(data, '$.taskId') = ? AND json_extract(data, '$.resolved') = 'wait'
+          ORDER BY rowid LIMIT 1`,
+          )
+          .get(task.goalId, task.taskId);
+        consider(deadline, wait?.eventOrder ?? order.eventOrder);
+      }
+      return ready;
+    });
+  }
+
   #goalBusy(goalId: string) {
     return Array.from(this.#turns.values()).some(
       ({ execution }) => execution.target.goalId === goalId,
@@ -637,7 +705,7 @@ export class Conductor {
     target: ConductorTarget,
     wait: boolean,
     run: (turn: ConductorTurn) => Promise<boolean>,
-    order = this.#readyOrder(target),
+    order?: ConductorReadyOrder,
   ) {
     if (
       !this.#canStart() ||
@@ -649,13 +717,34 @@ export class Conductor {
     )
       return false;
     const { store } = this.#options;
+    // Probe later work for host transitions while the one-slot wait owns
+    // the VM order. Keep only the last version that actually needed a VM.
+    const blockingTurn =
+      this.#vmSlots() === 1 ? this.#ordinaryVmWait() : undefined;
+    const probeKey = blockingTurn
+      ? JSON.stringify([target.work, target.task?.taskId, target.goalId])
+      : "";
+    const probed = blockingTurn?.hostProbes.get(probeKey);
+    if (
+      probed &&
+      probed.expected.task?.revision === target.task?.revision &&
+      probed.target.triggerEventId === target.triggerEventId &&
+      probed.target.attempt === target.attempt &&
+      !store.workflowRead((db) => probed.mismatch(db))
+    )
+      return false;
+    const ready = order ?? this.#readyOrder(target);
     const execution = store.reserveConductorExecution(
       randomUUID(),
       target,
       this.#options.sessionId,
     );
     if (!execution) return false;
-    const turn = new ConductorTurn(execution, order);
+    const turn = new ConductorTurn(
+      execution,
+      ready,
+      blockingTurn !== undefined,
+    );
     this.#turns.set(execution.id, turn);
     const step = turn.start(async () => {
       let changed = false;
@@ -695,6 +784,13 @@ export class Conductor {
         this.#turns.delete(execution.id);
       }
       if (!failure && settled) {
+        if (
+          blockingTurn?.waiting &&
+          turn.hostProbeNeedsVm &&
+          !execution.admissionClosed &&
+          settled.outcome !== "discarded"
+        )
+          blockingTurn.hostProbes.set(probeKey, execution);
         try {
           const result = settled;
           store.withoutConductorExecution(() =>
@@ -716,7 +812,7 @@ export class Conductor {
       }
       return changed;
     });
-    if (wait) return step;
+    if (wait || blockingTurn) return step;
     void step.catch(() => {});
     return true;
   }
@@ -970,12 +1066,10 @@ export class Conductor {
           task.stage === "implement" &&
           store.workflowRead((db) => executorQuestion(db, task));
         choices.push({
-          order: this.#readyOrder({
-            work: "stage",
+          order: this.#stageReadyOrder(
             task,
-            ...(question &&
-              question.pending && { triggerEventId: question.eventId }),
-          }),
+            question && question.pending ? question.eventId : undefined,
+          ),
           task,
         });
       }
@@ -1140,7 +1234,9 @@ export class Conductor {
         skipped.add(taskId);
         continue;
       }
-      if (slots === 1 || changed) return transitioned || changed;
+      if (changed || (slots === 1 && !this.#ordinaryVmWait()))
+        return transitioned || changed;
+      skipped.add(taskId);
     }
     if (
       slots === 1 &&
@@ -1217,13 +1313,21 @@ export class Conductor {
     requestLease = true,
   ): Promise<T | undefined> {
     const { store } = this.#options;
+    if (turn.stopHostProbeAtVm()) return;
     if (!this.#canStart()) {
       turn.interrupted = true;
       turn.execution.admissionClosed ||= this.#canContinue();
       return;
     }
     store.assertConductorExecutionCurrent(turn.execution);
-    const acquire = () => (requestLease ? this.#acquireVm(turn, poll) : poll());
+    const acquire = () => {
+      if (requestLease) return this.#acquireVm(turn, poll);
+      // Waiting behind an exclusive turn consumes the same overtake
+      // allowance as other VM waits. Passing this check takes no lease.
+      const result = poll();
+      turn.vmBlocked = result === undefined;
+      return result;
+    };
     const ready = acquire();
     if (ready !== undefined) return ready ?? undefined;
     turn.ordinaryWait = true;
@@ -1798,6 +1902,7 @@ export class Conductor {
     if (!this.#canStart()) return;
     // Keep this reservation while a prior local exclusive waiter has priority.
     const deferForExclusiveTurn = this.#options.deferExecutorVmForExclusiveTurn;
+    if (admitExecutorVm && turn.stopHostProbeAtVm()) return;
     if (admitExecutorVm && deferForExclusiveTurn) {
       const canRequestPhase = await this.#waitForVm(
         turn,

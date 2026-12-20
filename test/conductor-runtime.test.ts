@@ -164,6 +164,8 @@ type Options = {
   canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
   executorMayProvision?: boolean;
+  runProvisioner?: () => Promise<void>;
+  pacingMaxWaitMs?: number;
   splitExecutorVmJobs?: true;
   deferExecutorVmForExclusiveTurn?: () => boolean;
   registerInitialTask?: true;
@@ -297,6 +299,7 @@ function fixture(options: Options = {}) {
       splitExecutorVmJobs: () => options.splitExecutorVmJobs === true,
       vmSlots: () => options.vmSlots ?? 1,
       projectConcurrency: () => options.projectConcurrency,
+      pacingMaxWaitMs: options.pacingMaxWaitMs,
       ...(options.deferExecutorVmForExclusiveTurn && {
         deferExecutorVmForExclusiveTurn:
           options.deferExecutorVmForExclusiveTurn,
@@ -437,6 +440,7 @@ function fixture(options: Options = {}) {
                     };
                     provisioner.assertCurrent();
                     calls.push("provisioner");
+                    await options.runProvisioner?.();
                   }
                 }
                 const lease = await admit?.("worker", run);
@@ -2956,6 +2960,162 @@ function pinFixtureExecutor(f: ReturnType<typeof fixture>, taskId: string) {
   return pinned;
 }
 
+test("D20 one slot keeps a Task's Check ahead of the next waiting Executor", async () => {
+  const options: Options = { registerInitialTask: true, noSlot: true };
+  using f = fixture(options);
+  pinFixtureExecutor(f, f.taskId);
+  const laterGoal = registerFixtureGoal(
+    f,
+    "Later Executor while the host slot is busy",
+  );
+  const later = registerFixtureTask(f, laterGoal, "Later Executor");
+  pinFixtureExecutor(f, later);
+  let laterOpens = 0;
+  options.onOpen = async () => {
+    if (f.store.requireConductorExecution().subjectId === later) laterOpens++;
+  };
+  const starts = () =>
+    f.store
+      .listEvents({ subjectId: later, limit: 50 })
+      .filter(({ kind }) => kind === "conductor.execution-started").length;
+  const hostGoal = registerFixtureGoal(f, "Task that can plan without a VM");
+  const hostTask = registerFixtureTask(f, hostGoal, "Host-only plan");
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    await conductor.tickAndWait();
+    assert.equal(f.store.v2Task(hostTask)?.stage, "implement");
+    assert.deepEqual(
+      conductor.executions.map(({ taskId }) => taskId),
+      [f.taskId],
+    );
+    assert.equal(f.slotRequests(), 1);
+    assert.equal(starts(), 1);
+    assert.equal(laterOpens, 1);
+    for (let tick = 0; tick < 5; tick++) await conductor.tickAndWait();
+    assert.equal(starts(), 1);
+    assert.equal(laterOpens, 1);
+
+    f.store.transitionV2Task(later, f.store.v2Task(later)!.revision, {
+      stage: "implement",
+      reason: "fixture-revised",
+    });
+    for (let tick = 0; tick < 5; tick++) await conductor.tickAndWait();
+    assert.equal(starts(), 2);
+    assert.equal(laterOpens, 2);
+
+    options.noSlot = false;
+    await conductor.tickAndWait();
+    assert.equal(f.stage().stage, "check");
+    await conductor.tickAndWait();
+    assert.equal(f.stage().stage, "ai-review");
+    assert.equal(f.store.v2Task(later)?.stage, "implement");
+    assert.deepEqual(
+      f.calls.filter((call) => call === "worker" || call === "verify"),
+      ["worker", "verify"],
+    );
+    await conductor.tickAndWait();
+    await conductor.tickAndWait();
+    assert.equal(f.store.v2Task(later)?.stage, "check");
+    assert.equal(starts(), 3);
+    assert.equal(laterOpens, 3);
+  } finally {
+    await conductor.stop();
+  }
+});
+
+for (const gate of ["Goal cap", "Pacing target", "Pacing deadline"] as const) {
+  test(`D20 a Task freed by the ${gate} follows an older eligible Goal`, async (t) => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    t.after(() => t.mock.timers.reset());
+    const starts: string[] = [];
+    using f = fixture({
+      registerInitialTask: true,
+      vmSlots: 2,
+      pacingMaxWaitMs: 1_000,
+      investigator: {
+        goalPlanner: {
+          contains: async () => false,
+          async run({ goalId, executionId }) {
+            starts.push(goalId);
+            return { invocationId: executionId, answer: "{}" };
+          },
+        },
+      },
+    });
+    const pinned = pinFixtureExecutor(f, f.taskId);
+    const active = f.store.transitionV2Task(f.taskId, pinned.revision, {
+      stage: "implement",
+      reason: "auth-required",
+      holdReason: "auth-required",
+    })!;
+    const waitGoal =
+      gate === "Goal cap"
+        ? f.goalId
+        : registerFixtureGoal(f, "Task pacing behind started work");
+    const waiting = registerFixtureTask(
+      f,
+      waitGoal,
+      "Task waiting to become eligible",
+    );
+    if (gate !== "Goal cap") {
+      const task = f.store.getTask(waiting)!;
+      f.store.workflowWrite((db, audit) =>
+        recordTaskPacingProposal(
+          db,
+          audit,
+          task.proposalId,
+          waitGoal,
+          randomUUID(),
+          {
+            title: task.content.title,
+            description: task.content.description,
+            acceptance: task.content.acceptance,
+            predictedPaths: task.content.paths,
+            pacing: { kind: "wait", goalId: f.goalId, taskId: f.taskId },
+            rationale: "Wait for the running Task",
+            overlap: "high",
+            impact: "Docs only",
+            adoptedHandoffIds: [],
+          },
+        ),
+      );
+    }
+    const conductor = f.conductor(undefined, undefined, true);
+    assert.equal(await conductor.tickAndWait(), false);
+    assert.equal(f.store.v2Task(waiting)?.stage, "plan");
+    if (gate !== "Goal cap")
+      assert.ok(
+        f.store
+          .listEvents({ subjectId: waitGoal, limit: 25 })
+          .some(({ kind }) => kind === "pacing.resolved"),
+      );
+
+    t.mock.timers.setTime(now + 100);
+    const older = registerFixtureGoal(
+      f,
+      "Goal eligible before Task's wait clears",
+    );
+    t.mock.timers.setTime(now + 1_000);
+    if (gate !== "Pacing deadline")
+      f.store.transitionV2Task(f.taskId, active.revision, {
+        stage: "withdrawn",
+        reason: "operator-withdraw",
+      });
+    assert.equal(await conductor.tickAndWait(), true);
+    assert.deepEqual(starts, [older]);
+    assert.equal(f.store.v2Task(waiting)?.stage, "plan");
+    // On an event-time tie, the release event precedes the Planner rejection.
+    for (
+      let tick = 0;
+      tick < 5 && f.store.v2Task(waiting)?.stage === "plan";
+      tick++
+    )
+      await conductor.tickAndWait();
+    assert.equal(f.store.v2Task(waiting)?.stage, "implement");
+  });
+}
+
 for (const vmSlots of [1, 2]) {
   test(`D20 compares the Goal trigger with the Task's next stage at ${vmSlots} VM slots`, async () => {
     const worker = Promise.withResolvers<void>();
@@ -3238,6 +3398,140 @@ test("D20 a queued exclusive Check runs before a later shared Executor", async (
     worker.resolve();
     await conductor.stop();
     for (const waiter of waiters.values()) waiter.cancel();
+  }
+});
+
+test("D20 split Executor bounds exclusive overtakes and returns the Provisioner lease before Worker", async () => {
+  using vmState = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "conductor-deferred-build-"),
+  );
+  const env = configEnv(vmState.path);
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    version: 1,
+    vmJobs: { slots: 2 },
+  });
+  const makeWaiter = () =>
+    createVmJobWaiter(env, (profile?: ProfileName) => ({
+      exclusive: profile === undefined,
+    }));
+  const waiters = new Map<
+    string,
+    { waiter: ReturnType<typeof makeWaiter>; owner: object }
+  >();
+  const effects: string[] = [];
+  const building = Promise.withResolvers<void>();
+  const finishBuild = Promise.withResolvers<void>();
+  const running = Promise.withResolvers<void>();
+  const finishWorker = Promise.withResolvers<void>();
+  const poll = (profile?: ProfileName): (() => void) | undefined => {
+    const execution = f.store.requireConductorExecution();
+    const request = waiters.get(execution.id) ?? {
+      waiter: makeWaiter(),
+      owner: {},
+    };
+    waiters.set(execution.id, request);
+    const release = request.waiter.tryStart(profile, request.owner);
+    if (release)
+      effects.push(
+        execution.target.task?.stage === "check"
+          ? execution.subjectId
+          : profile
+            ? "worker"
+            : "provisioner",
+      );
+    return release;
+  };
+  using f = fixture({
+    registerInitialTask: true,
+    vmSlots: 2,
+    splitExecutorVmJobs: true,
+    executorMayProvision: true,
+    deferExecutorVmForExclusiveTurn: () =>
+      [...waiters.values()].some(({ waiter }) => waiter.pending),
+    allowConcurrentSlots: true,
+    hasExclusiveVmWait: (id) => waiters.get(id)?.waiter.pending === true,
+    cancelVmWait: (id) => waiters.get(id)?.waiter.cancel(),
+    vmJobs: {
+      poll: (run) => run(),
+      conductor: poll,
+      executor: ({ profile }) => poll(profile),
+      cancelExecutorWait: () =>
+        waiters.get(f.store.requireConductorExecution().id)?.waiter.cancel(),
+    },
+    async runProvisioner() {
+      building.resolve();
+      await finishBuild.promise;
+    },
+    async runWorker() {
+      running.resolve();
+      await finishWorker.promise;
+    },
+  });
+  const check = (title: string) => {
+    const goal = registerFixtureGoal(f, title);
+    const id = registerFixtureTask(f, goal, title);
+    const pinned = pinFixtureExecutor(f, id);
+    f.store.transitionV2Task(id, pinned.revision, {
+      stage: "check",
+      reason: "fixture-candidate",
+      candidateCommit: candidate,
+      candidateDigest: digest,
+    });
+    return id;
+  };
+  const older = check("Older exclusive");
+  pinFixtureExecutor(f, f.taskId);
+  const newer = [
+    "First exclusive overtake",
+    "Second exclusive overtake",
+    "Third exclusive overtake",
+  ].map(check);
+  const blocker = tryStartVmJob(env, { exclusive: false });
+  assert.ok(blocker);
+  const conductor = f.conductor(undefined, undefined, true);
+  const tick = async () => {
+    await conductor.tick();
+    await setImmediate();
+  };
+  const queued = (taskId: string) => {
+    const id = conductor.executions.find(
+      (work) => work.taskId === taskId,
+    )?.executionId;
+    return id && waiters.get(id)?.waiter.pending;
+  };
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) await tick();
+    assert.equal(queued(older), true);
+    assert.equal(
+      conductor.executions.find((work) => work.taskId === f.taskId)?.status,
+      "waiting-for-slot",
+    );
+    assert.equal(queued(newer[0]!), true);
+    assert.equal(queued(newer[1]!), true);
+    assert.equal(queued(newer[2]!), undefined);
+    assert.deepEqual(effects, []);
+    blocker();
+    for (let attempt = 0; attempt < 4; attempt++) await tick();
+    assert.deepEqual(effects, [older, ...newer.slice(0, 2), "provisioner"]);
+    await building.promise;
+    assert.equal(tryStartVmJob(env, { exclusive: false }), undefined);
+    finishBuild.resolve();
+    await running.promise;
+    assert.deepEqual(effects, [
+      older,
+      ...newer.slice(0, 2),
+      "provisioner",
+      "worker",
+    ]);
+    const shared = tryStartVmJob(env, { exclusive: false });
+    assert.ok(shared);
+    shared();
+  } finally {
+    finishBuild.resolve();
+    finishWorker.resolve();
+    blocker();
+    await conductor.stop();
+    for (const { waiter } of waiters.values()) waiter.cancel();
   }
 });
 
@@ -5431,6 +5725,76 @@ const routineQuestion = {
   evidence: "The base uses ascending order.",
   text: "Which order should the example use?",
 } as const;
+
+test("D20 a one-slot wait remembers VM probes for questions and diagnosis", async () => {
+  using f = fixture({
+    registerInitialTask: true,
+    noSlot: true,
+    plannerQuestion: async () => assert.fail("Planner used the occupied slot"),
+    investigator: {
+      investigate: async () =>
+        assert.fail("Investigator used the occupied slot"),
+    },
+  });
+  pinFixtureExecutor(f, f.taskId);
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    await conductor.tickAndWait();
+    assert.equal(conductor.executions[0]?.status, "waiting-for-slot");
+
+    const questionGoal = registerFixtureGoal(f, "Goal with a routine question");
+    const questionTask = registerFixtureTask(
+      f,
+      questionGoal,
+      "Task waiting for Planner",
+    );
+    const question = pinFixtureExecutor(f, questionTask);
+    f.store.workflowWrite((db, audit) =>
+      saveExecutorQuestion(db, audit, question, routineQuestion),
+    );
+
+    const diagnosisGoal = registerFixtureGoal(
+      f,
+      "Goal waiting for a diagnosis",
+    );
+    const diagnosisTask = registerFixtureTask(
+      f,
+      diagnosisGoal,
+      "Task waiting for Investigator",
+    );
+    pinFixtureExecutor(f, diagnosisTask);
+    holdForDiagnosis(f, "actor-failed", diagnosisTask);
+
+    const starts = (taskId: string) =>
+      f.store
+        .listEvents({ subjectId: taskId, limit: 40 })
+        .filter(({ kind }) => kind === "conductor.execution-started").length;
+    for (let tick = 0; tick < 5; tick++) await conductor.tickAndWait();
+    assert.equal(starts(questionTask), 1);
+    assert.equal(starts(diagnosisTask), 1);
+
+    // The question's Task revision is unchanged, but the Planner's inputs changed.
+    const note = f.store.getGoalNote(questionGoal)!;
+    assert.equal(
+      f.store.editHumanGoalNote(
+        questionGoal,
+        note.version,
+        {
+          purpose: "Keep the order consistent in every example.",
+          acceptance: f.store.getGoal(questionGoal)!.content.acceptance,
+        },
+        "operator-ui",
+      ),
+      null,
+    );
+    assert.equal(f.store.v2Task(questionTask)?.revision, question.revision);
+    for (let tick = 0; tick < 5; tick++) await conductor.tickAndWait();
+    assert.equal(starts(questionTask), 2);
+    assert.equal(starts(diagnosisTask), 1);
+  } finally {
+    await conductor.stop();
+  }
+});
 
 test("Executor releases the only slot, then resumes its WorkSession after a Planner answer", async () => {
   using f = fixture({

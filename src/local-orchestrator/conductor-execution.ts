@@ -46,6 +46,7 @@ export type VerifyConductorOwner = (
 export class ConductorRecoveryError extends Error {
   readonly code = "conductor-previous-resources-active";
   readonly pid: number;
+  readonly ownershipProblem?: "missing-pid" | "missing-home" | "different-home";
   readonly resources:
     | {
         reservations: readonly { vm: string; path: string }[];
@@ -53,10 +54,15 @@ export class ConductorRecoveryError extends Error {
       }
     | undefined;
 
-  constructor(pid: number, resources?: ConductorRecoveryError["resources"]) {
+  constructor(
+    pid: number,
+    resources?: ConductorRecoveryError["resources"],
+    ownershipProblem?: ConductorRecoveryError["ownershipProblem"],
+  ) {
     super("conductor-previous-resources-active");
     this.pid = pid;
     this.resources = resources;
+    if (ownershipProblem) this.ownershipProblem = ownershipProblem;
   }
 }
 
@@ -117,6 +123,18 @@ function version(db: Connection, target: ConductorTarget) {
 export const conductorRuntimeId = randomUUID();
 export const reservedConductorExecutions = new Set<string>();
 
+export const conductorReservationIndexSchema = `
+  CREATE INDEX IF NOT EXISTS events_conductor_task_started_v1
+    ON events(subject_id)
+    WHERE kind = 'conductor.execution-started' AND subject_kind = 'task';
+  CREATE INDEX IF NOT EXISTS events_conductor_goal_started_v1
+    ON events(json_extract(data, '$.reservedGoalId'))
+    WHERE kind = 'conductor.execution-started';
+  CREATE INDEX IF NOT EXISTS events_conductor_finished_v1
+    ON events(subject_kind, subject_id, json_extract(data, '$.executionId'))
+    WHERE kind = 'conductor.execution-finished';
+`;
+
 export function conductorExecutionFinished(
   db: Connection,
   subject: "task" | "goal",
@@ -146,14 +164,18 @@ export function conductorReserved(
   return (
     db
       .query(
-        `SELECT 1 FROM events s WHERE s.kind = 'conductor.execution-started'
-        AND ((s.subject_kind = 'task' AND s.subject_id = ?)
-          OR json_extract(s.data, '$.reservedGoalId') = ?)
-        AND json_extract(s.data, '$.executionId') IS NOT ?
-        AND NOT EXISTS (
+        `SELECT 1 FROM (
+          SELECT subject_kind, subject_id, json_extract(data, '$.executionId') AS reservation
+          FROM events WHERE kind = 'conductor.execution-started'
+            AND subject_kind = 'task' AND subject_id = ?1
+          UNION ALL
+          SELECT subject_kind, subject_id, json_extract(data, '$.executionId') AS reservation
+          FROM events WHERE kind = 'conductor.execution-started'
+            AND json_extract(data, '$.reservedGoalId') = ?2
+        ) s WHERE s.reservation IS NOT ?3 AND NOT EXISTS (
           SELECT 1 FROM events f WHERE f.kind = 'conductor.execution-finished'
             AND f.subject_kind = s.subject_kind AND f.subject_id = s.subject_id
-            AND json_extract(f.data, '$.executionId') = json_extract(s.data, '$.executionId')
+            AND json_extract(f.data, '$.executionId') = s.reservation
         ) LIMIT 1`,
       )
       .get(taskId ?? null, goalId ?? null, except ?? null) !== null

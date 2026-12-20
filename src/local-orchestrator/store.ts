@@ -6,6 +6,7 @@ import { readClaudeRunMetrics } from "../claude-code.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   conductorReserved,
+  conductorReservationIndexSchema,
   conductorExecutionFinished,
   conductorRuntimeId,
   reservedConductorExecutions,
@@ -2263,6 +2264,7 @@ export class OrchestratorStore {
           connection.exec(executionTaskIndexSchema);
           connection.exec(goalTimelineIndexSchema);
           connection.exec(taskPublishIndexSchema);
+          connection.exec(conductorReservationIndexSchema);
           connection.exec(stallAuditIndex);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
@@ -2619,7 +2621,8 @@ export class OrchestratorStore {
       { pid: number; digest: string | null; confirmed: boolean }
     >();
     for (const { pid, launcherStopped, msbHomeDigest: digest } of unfinished) {
-      if (pid === undefined) throw new ConductorRecoveryError(0);
+      if (pid === undefined)
+        throw new ConductorRecoveryError(0, undefined, "missing-pid");
       const key = JSON.stringify([pid, digest]);
       owners.set(key, {
         pid,

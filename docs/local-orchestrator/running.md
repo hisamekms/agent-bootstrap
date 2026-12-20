@@ -1084,8 +1084,14 @@ ended by this command, Workplace accepts the recorded confirmation that the
 old launcher stopped and still checks for its resources before recording the
 unfinished work as interrupted.
 Workplace compares the `MSB_HOME` digest recorded at scheduler startup before
-checking ownership. A missing digest on an older unfinished session or a
-digest mismatch stops automatic recovery.
+checking ownership. A digest mismatch stops automatic recovery. Start
+Workplace with the original `MSB_HOME` in that case.
+
+未完了の旧記録に `MSB_HOME` のダイジェストまたは PID がない場合は、以下の手順で旧
+launcher と VM の停止、および予約とリースの解放を確認する。元の `MSB_HOME` と同じ
+target を使い、その記録を照合できる更新前の Workplace で復旧を完了してから更新する。
+必要ならその版で `agent-bootstrap reconcile` を実行する。更新前の Workplace を正常に
+停止し、未完了の実行を残さずに新版を起動する。
 
 If startup reports `conductor-previous-resources-active`, check the VM names,
 reservation paths and volume names shown with the error. Use the same

@@ -2135,6 +2135,12 @@ for (const operatorReconcile of [false, true]) {
           hasLeaseForPid: (owner) => lease && owner === pid,
         },
       });
+      await assert.rejects(verifyOwner(pid, true), (error: unknown) => {
+        const message = conciergeFailure("launch Workplace", error);
+        assert.match(message, /missing MSB_HOME digest/);
+        assert.match(message, /previous compatible release.*original MSB_HOME/);
+        return true;
+      });
       const noHostCall = async () => assert.fail("unexpected host operation");
       const order: string[] = [];
       for (const method of [
@@ -3668,6 +3674,8 @@ test(
       const finishWorker = Promise.withResolvers<void>();
       const idle = Promise.withResolvers<void>();
       const releaseWrite = Promise.withResolvers<void>();
+      const invalidConfig = Promise.withResolvers<void>();
+      let workerSignal: AbortSignal | undefined;
       const stopAtTimeout = AbortSignal.timeout(12_000);
       const noHostCall = async () => assert.fail("unexpected host operation");
       const running = startConcierge(
@@ -3684,6 +3692,10 @@ test(
           auth,
           install,
           snapshot: snapshotConciergeRepo,
+          note(message) {
+            if (message.includes("local.json") && message.includes("JSON"))
+              invalidConfig.resolve();
+          },
           hostCheckPaths: {
             agentHome: target.directory,
             auditRoot: target.directory,
@@ -3723,6 +3735,7 @@ test(
               return { id: id!, outcome: "cancelled" };
             },
             async runWorker(_plan, id) {
+              workerSignal = store.requireConductorExecution().abort.signal;
               workerCalls++;
               started.resolve();
               await finishWorker.promise;
@@ -3768,6 +3781,14 @@ test(
         );
         await Promise.race([started.promise, earlyExit]);
         assert.equal(busy, true);
+        const configFile = join(target.configDirectory, "local.json");
+        const validConfig = await readFile(configFile);
+        await writeFile(configFile, "{");
+        wake!();
+        await Promise.race([invalidConfig.promise, earlyExit]);
+        assert.equal(workerSignal?.aborted, false);
+        assert.equal(store.v2Task(taskId)?.stage, "implement");
+        await writeFile(configFile, validConfig);
         accepting = false;
         wake!(false);
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -5162,6 +5183,201 @@ test("Workplace shows an invalid Planner VM budget and holds the Goal", async ()
     assert.equal(store.nextGoalPlanningTurn(), undefined);
   });
 });
+
+test(
+  "D20 registration approval queues while two Conductor Workers use the pool",
+  { timeout: 15_000 },
+  async () => {
+    await fixture(async (repoRoot, store, target) => {
+      await writeFile(join(repoRoot, "README.md"), "Worker context");
+      fixtureGit(repoRoot, "add", "README.md");
+      fixtureGit(repoRoot, "commit", "-m", "Worker context");
+      writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
+        version: 1,
+        vmJobs: { slots: 2 },
+      });
+      store.configureWorkflow("v2");
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
+      const register = (title: string) => {
+        const goal = store.proposeGoal(
+          {
+            title,
+            description: "",
+            acceptance: ["Read the fixture"],
+            scope: {
+              paths: ["README.md"],
+              actors: ["Executor"],
+              profiles: ["base"],
+              maxTasks: 2,
+              budgets: {
+                maxExecutionMs: 10_000,
+                maxRetries: 1,
+                maxTokens: 500,
+              },
+            },
+          },
+          { kind: "operator" },
+        );
+        const { goalId } = store.decide(goal.id, {
+          decision: "approve",
+          answerer: { kind: "human" },
+          digest: goal.digest,
+        });
+        assert.ok(goalId);
+        return store.listTasks(goalId)[0]!;
+      };
+      const first = register("First shared Worker");
+      const second = register("Second shared Worker");
+      const third = register("Later shared Worker").id;
+      const paused = store.transitionV2Task(
+        third,
+        store.v2Task(third)!.revision,
+        {
+          stage: "plan",
+          reason: "fixture-paused",
+          holdReason: "fixture-paused",
+        },
+      )!;
+      const workers = [first, second].map(() => Promise.withResolvers<void>());
+      const started = Promise.withResolvers<void>();
+      const queued = Promise.withResolvers<void>();
+      const reviewed = Promise.withResolvers<{
+        mode: string | undefined;
+        workers: string[];
+        slots: number;
+      }>();
+      const firstFinished = Promise.withResolvers<void>();
+      const stop = new AbortController();
+      const starts: string[] = [];
+      const image = ALPINE_3_23.reference;
+      let wake: (() => void) | undefined;
+      const unavailable = async () => assert.fail("unexpected host operation");
+      const result = startFixtureConcierge(
+        {
+          store,
+          config: { version: 1, workflow: "v2" },
+          profiles: new ProfileCatalog({ base: { image } }),
+          baseImage: image,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          hostCheckPaths: {
+            agentHome: target.directory,
+            auditRoot: target.directory,
+            tryJobSlot: () => assert.fail("expected a VM waiter"),
+            tryRecoverySlot: () => assert.fail("unexpected VM recovery"),
+            exclusiveWaiter() {
+              const waiter = createExclusiveVmJobWaiter(target.env);
+              const poll = waiter.tryStart;
+              waiter.tryStart = () => {
+                const release = poll();
+                if (waiter.pending) queued.resolve();
+                return release;
+              };
+              return waiter;
+            },
+          },
+          host: {
+            prepareConciergeVolume: unavailable,
+            runConcierge: unavailable,
+            runPlanner: unavailable,
+            runVerification: unavailable,
+            async runWorker(_plan, id) {
+              const taskId = store.getExecution(id!)?.taskId;
+              assert.ok(taskId);
+              starts.push(taskId);
+              const index = [first.id, second.id].indexOf(taskId);
+              if (index >= 0) {
+                if (starts.length === 2) started.resolve();
+                await workers[index]!.promise;
+              }
+              return { id: id!, outcome: "cancelled" };
+            },
+            async runReviewer(_plan, id) {
+              reviewed.resolve({
+                mode: store.getExecution(id!)?.mode,
+                workers: [...starts].sort(),
+                slots: vmJobHeld(target.env).slots.filter(({ held }) => held)
+                  .length,
+              });
+              return { id: id!, outcome: "timed-out" };
+            },
+          },
+        },
+        {
+          repoRoot,
+          target,
+          model,
+          schedulerOnly: true,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]),
+          registerConductorWake(callback) {
+            wake = callback;
+          },
+          wakeTaskPublisher() {
+            if (store.recentTaskExecutions(first.id)[0]?.finishedAt)
+              firstFinished.resolve();
+          },
+        },
+      );
+      let phase = "starting the two Workers";
+      const earlyExit = result.then(() =>
+        assert.fail(
+          `scheduler ended while ${phase} (${starts.length} Workers started)`,
+        ),
+      );
+      try {
+        await Promise.race([started.promise, earlyExit]);
+        store.setProjectDefaults(
+          { "task-registration": "agent" },
+          { kind: "operator" },
+          "operator-ui",
+        );
+        const pending = store.proposeTask(
+          {
+            ...first.content,
+            title: "Task awaiting its registration reviewer",
+          },
+          { kind: "actor", actor: "Planner", executionId: randomUUID() },
+        );
+        assert.equal(pending.status, "pending");
+        assert.equal(store.proposalAwaitsAgentApproval(pending.id), true);
+        phase = "queueing the approval";
+        wake?.();
+        await Promise.race([queued.promise, earlyExit]);
+        store.transitionV2Task(third, paused.revision, {
+          stage: "plan",
+          reason: "fixture-resumed",
+          holdReason: null,
+        });
+        workers[0]!.resolve();
+        phase = "releasing the first Worker";
+        // With one Worker still running, the later Worker cannot use the free
+        // shared slot ahead of the registration approval's exclusive request.
+        wake?.();
+        await Promise.race([firstFinished.promise, earlyExit]);
+        assert.equal(
+          vmJobHeld(target.env).slots.filter(({ held }) => held).length,
+          1,
+        );
+        const intruder = tryStartVmJob(target.env, { exclusive: false });
+        intruder?.();
+        assert.equal(intruder, undefined);
+        assert.ok(!starts.includes(third));
+        workers[1]!.resolve();
+        phase = "starting the approval Reviewer";
+        assert.deepEqual(await Promise.race([reviewed.promise, earlyExit]), {
+          mode: "approval",
+          workers: [first.id, second.id].sort(),
+          slots: 8,
+        });
+      } finally {
+        for (const worker of workers) worker.resolve();
+        stop.abort();
+        await result;
+      }
+    });
+  },
+);
 
 for (const exclusiveWork of [
   "ActorRunner Planner",

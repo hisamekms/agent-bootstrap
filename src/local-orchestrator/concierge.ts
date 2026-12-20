@@ -1669,6 +1669,9 @@ export async function startConcierge(
     let drainRequested = false;
     let conciergeStarted = false;
     const schedulerFailed = Promise.withResolvers<void>();
+    let scheduledVmSlots = 1;
+    let projectConcurrency = config.pacing?.projectConcurrency;
+    let schedulingConfigProblem: string | undefined;
     const wake = (admissionOpen?: boolean) =>
       store.withoutConductorExecution(() => {
         if (admissionOpen !== undefined)
@@ -1700,10 +1703,8 @@ export async function startConcierge(
         ? new Conductor({
             sessionId,
             pacingMaxWaitMs: config.pacing?.maxWaitMs,
-            projectConcurrency: () =>
-              readLayer("local", target.configDirectory, env).pacing
-                ?.projectConcurrency,
-            vmSlots: () => vmJobSlots(env),
+            projectConcurrency: () => projectConcurrency,
+            vmSlots: () => scheduledVmSlots,
             store,
             tasks,
             currentMain,
@@ -1757,7 +1758,7 @@ export async function startConcierge(
                 goalMainContains(target.directory, repoRoot, commit, main),
             },
             scan,
-            splitExecutorVmJobs: () => vmJobSlots(env) > 1,
+            splitExecutorVmJobs: () => scheduledVmSlots > 1,
             deferExecutorVmForExclusiveTurn: () =>
               hostCheckWaiter?.pending === true ||
               actorWaiter?.pending === true ||
@@ -1827,13 +1828,31 @@ export async function startConcierge(
           })
         : undefined;
     const runScheduledWork = async () => {
+      if (canStartWork()) {
+        try {
+          const slots = vmJobSlots(env);
+          const limit = readLayer("local", target.configDirectory, env).pacing
+            ?.projectConcurrency;
+          scheduledVmSlots = slots;
+          projectConcurrency = limit;
+          if (schedulingConfigProblem) nextConductorTick = 0;
+          schedulingConfigProblem = undefined;
+        } catch (error) {
+          if (!(error instanceof ConfigError)) throw error;
+          const problem = `${error.message}\nnext: ${error.next}`;
+          if (problem !== schedulingConfigProblem) deps.note?.(problem);
+          schedulingConfigProblem = problem;
+          return;
+        }
+      }
       const pollActors = () =>
         actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
       if (
         canStartWork() &&
-        !conductor?.executions.some(
-          ({ status }) => status !== "waiting-for-slot",
-        )
+        (scheduledVmSlots > 1 ||
+          !conductor?.executions.some(
+            ({ status }) => status !== "waiting-for-slot",
+          ))
       )
         await (hostCheckWaiter
           ? hostCheckWaiter.poll(pollActors)
