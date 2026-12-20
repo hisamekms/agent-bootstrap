@@ -22,6 +22,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  rename,
   stat,
   symlink,
   writeFile,
@@ -1524,21 +1525,42 @@ describe("agent-bootstrap", () => {
       return { project, repo, local, audit };
     });
     const user = userConfigPath(host.env);
+    const manualName = "named-history";
     writePrivateConfig(user, configRoot(host.env), {
       version: 1,
       language: { output: "ja" },
       claude: { auth: "external" },
       secrets: { fixture: { keychainService: "fixture-tool" } },
+      volumes: {
+        [manualName]: {
+          image: join(root, "named-history.sparseimage"),
+          keychainService: "fixture-manual-history",
+          attach: "while-running",
+        },
+      },
     });
-    for (const { local } of targets)
+    for (const [index, { local }] of targets.entries())
       writePrivateConfig(local, configRoot(host.env), {
         version: 1,
         secretEnv: { TOOL_TOKEN: { secret: "fixture", actors: ["Concierge"] } },
+        ...(index === 1 && {
+          mounts: {
+            history: {
+              volume: manualName,
+              dir: "history",
+              path: "/mnt/concierge-history",
+              actors: ["Concierge"],
+              mode: "rw",
+            },
+          },
+        }),
       });
     const diskCalls: string[] = [];
     const keys = new Map<string, string>();
     const mounts = new Map<string, string>();
     const mountDirectories = new Map<string, string>();
+    let failCreate: "missing" | "incomplete" | undefined;
+    let incompleteImage: string | undefined;
     host.openVolume = (definition, state, name) => {
       const { image, keychainService } = definition;
       const volume = new Volume(
@@ -1570,15 +1592,16 @@ describe("agent-bootstrap", () => {
               : result(44);
           }
           if (action === "-i") {
-            const target = targets.find(({ project }) =>
-              name.includes(project.id),
-            )!;
+            const target = name === manualName ? targets[1]! : targets[0]!;
             const audit = new SqliteAudit(target.audit, { readonly: true });
             try {
               const last = audit.readSince({}).at(-1);
               assert.ok(last?.table === "audit_events");
               assert.equal(last.kind, "operation.allowed");
-              assert.deepEqual(last.detail, { volumeName: name });
+              assert.deepEqual(last.detail, {
+                volumeName: name,
+                backend: "encrypted-image",
+              });
             } finally {
               audit.close();
             }
@@ -1592,9 +1615,22 @@ describe("agent-bootstrap", () => {
             assert.ok(
               args.every((arg) => !arg.includes(keys.get(keychainService)!)),
             );
-            writeFileSync(image, "", { flag: "wx", mode: 0o600 });
+            if (failCreate === "missing") return result(1);
+            writeFileSync(image, failCreate ? "incomplete fixture" : "", {
+              flag: "wx",
+              mode: 0o600,
+            });
+            if (failCreate === "incomplete") {
+              incompleteImage = image;
+              return result(1);
+            }
           }
-          if (action === "isencrypted") return result(0, "encrypted: YES\n");
+          if (action === "delete-generic-password")
+            assert.fail("setup must preserve the Keychain item");
+          if (action === "isencrypted")
+            return image === incompleteImage
+              ? result(1)
+              : result(0, "encrypted: YES\n");
           if (action === "attach") {
             const mount = args[args.indexOf("-mountpoint") + 1]!;
             mounts.set(image, mount);
@@ -1623,19 +1659,131 @@ describe("agent-bootstrap", () => {
       assert.match(plan.next, /--yes/);
       assert.equal(await readFile(user, "utf8"), before);
       assert.equal(keys.size, index);
+      if (index === 0) {
+        const unsupported = await invoke(
+          [...args, "--allow-network"],
+          root,
+          { ...host, platform: "linux" },
+          {
+            isTTY: true,
+            prompt: () => assert.fail("unexpected setup confirmation"),
+          },
+        );
+        assert.equal(unsupported.code, 1, unsupported.stdout);
+        assert.match(JSON.parse(unsupported.stdout).next, /on the macOS host/);
+        assert.equal(unsupported.stderr, "");
+        assert.deepEqual(diskCalls, []);
+        assert.deepEqual(calls, []);
+        await assert.rejects(stat(target.audit), { code: "ENOENT" });
+        assert.equal(await readFile(user, "utf8"), before);
+
+        const declined = await invoke(args, root, host, {
+          isTTY: true,
+          prompt: (question) => {
+            assert.match(question, /add a Concierge rw mount to local\.json/);
+            assert.match(
+              question,
+              /create an encrypted disk image and a Keychain item/,
+            );
+            return "no";
+          },
+        });
+        assert.equal(
+          JSON.parse(declined.stdout).error,
+          "Setup confirmation did not match.",
+        );
+
+        const { image, keychainService } = plan.conciergeVolume;
+        for (const failure of ["missing", "incomplete"] as const) {
+          failCreate = failure;
+          const stopped = await invoke(
+            [...args, "--yes", "--allow-network"],
+            root,
+            host,
+          );
+          assert.equal(stopped.code, 1, stopped.stdout);
+          assert.match(
+            JSON.parse(stopped.stdout).error,
+            /could not create the encrypted APFS image/,
+          );
+          assert.match(stopped.stderr, /Warning: use --yes/);
+          assert.match(
+            stopped.stderr,
+            /add a Concierge rw mount to local\.json/,
+          );
+          assert.match(
+            stopped.stderr,
+            /create an encrypted disk image and a Keychain item/,
+          );
+          assert.match(
+            stopped.stderr,
+            /authorize network access and build VM images/,
+          );
+
+          failCreate = undefined;
+          const key = keys.get(keychainService);
+          assert.ok(key);
+          const localBefore = await readFile(target.local, "utf8");
+          const userBefore = await readFile(user, "utf8");
+          const start = diskCalls.length;
+          const retry = await invoke([...args, "--yes"], root, host);
+          assert.equal(retry.code, 1, retry.stdout);
+          const { error, next } = JSON.parse(retry.stdout);
+          assert.match(
+            error,
+            failure === "missing"
+              ? /item exists but the image is missing/
+              : /could not be verified as encrypted/,
+          );
+          assert.ok(next.includes(image));
+          assert.ok(next.includes(keychainService));
+          assert.match(next, /move it aside/);
+          assert.match(next, /remove the Keychain item only if/);
+          assert.match(next, /rerun the original command/);
+          assert.equal(next.includes(key), false);
+          assert.equal(await readFile(target.local, "utf8"), localBefore);
+          assert.equal(await readFile(user, "utf8"), userBefore);
+          assert.equal(keys.get(keychainService), key);
+          assert.ok(
+            !diskCalls
+              .slice(start)
+              .some(
+                (action) =>
+                  action === "-i" || action === "create" || action === "attach",
+              ),
+          );
+          if (failure === "incomplete") {
+            assert.equal(await readFile(image, "utf8"), "incomplete fixture");
+            await rename(image, `${image}.incomplete`);
+            incompleteImage = undefined;
+          } else await assert.rejects(stat(image), { code: "ENOENT" });
+          assert.ok(keys.delete(keychainService));
+        }
+      }
       const output =
         index === 0
           ? await invoke([...args, "--yes"], root, host)
           : await invoke(args, root, host, {
               isTTY: true,
               prompt: (question) => {
-                assert.match(question, /encrypted Concierge volume/);
+                assert.match(
+                  question,
+                  /create an encrypted disk image and a Keychain item/,
+                );
                 return "setup";
               },
             });
       assert.equal(output.code, 0, output.stdout + output.stderr);
       assert.equal(JSON.parse(output.stdout).mode, "applied");
       const { name, directory } = plan.conciergeVolume;
+      if (index === 0) {
+        assert.match(output.stderr, /Warning: use --yes/);
+        assert.match(output.stderr, /add a Concierge rw mount to local\.json/);
+        assert.match(
+          output.stderr,
+          /create an encrypted disk image and a Keychain item/,
+        );
+      } else assert.equal(name, manualName);
       const config = loadConfig(host.env, dirname(target.local)).config;
       const [mount] = Object.values(config.mounts ?? {});
       assert.deepEqual(mount, {
@@ -1661,14 +1809,24 @@ describe("agent-bootstrap", () => {
           .readSince({})
           .filter((entry) => entry.table === "audit_events");
         assert.deepEqual(
-          rows.map(({ kind, operation, detail }) => [kind, operation, detail]),
+          rows
+            .slice(-3)
+            .map(({ kind, operation, detail }) => [kind, operation, detail]),
           [
-            ["operation.requested", "volume.create", { volumeName: name }],
-            ["operation.allowed", "volume.create", { volumeName: name }],
+            [
+              "operation.requested",
+              "volume.create",
+              { volumeName: name, backend: "encrypted-image" },
+            ],
+            [
+              "operation.allowed",
+              "volume.create",
+              { volumeName: name, backend: "encrypted-image" },
+            ],
             [
               "operation.finished",
               "volume.create",
-              { volumeName: name, reused: false },
+              { volumeName: name, backend: "encrypted-image", reused: false },
             ],
           ],
         );
@@ -1707,7 +1865,7 @@ describe("agent-bootstrap", () => {
     }
     assert.equal(keys.size, 2);
     assert.equal(mountDirectories.size, 2);
-    assert.equal(diskCalls.filter((action) => action === "create").length, 2);
+    assert.equal(diskCalls.filter((action) => action === "create").length, 4);
     const first = targets[0]!;
     const args = ["setup", "--target", first.repo, "--yes", "--json"];
     const local = JSON.parse(await readFile(first.local, "utf8"));
@@ -1719,7 +1877,7 @@ describe("agent-bootstrap", () => {
     assert.equal(repair.writeMount, true);
     assert.equal(repair.writeDefinition, false);
     assert.equal(repair.createImage, false);
-    assert.equal(diskCalls.filter((action) => action === "create").length, 2);
+    assert.equal(diskCalls.filter((action) => action === "create").length, 4);
 
     const definitions = loadConfig(host.env).config.volumes!;
     const runMigration = () =>
