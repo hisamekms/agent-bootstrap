@@ -213,7 +213,12 @@ function eventFields(kind: unknown, data: Row) {
       return {
         sha256: label(data.sha256, /^[a-f0-9]{64}$/),
         characters: nonnegativeInteger(data.characters),
-        status: known(data.status, ["ready", "terminal-idle"]),
+        status: known(data.status, [
+          "ready",
+          "terminal-idle",
+          "terminal-unavailable",
+          "terminal-restarting",
+        ]),
         wait_ms: nonnegativeInteger(data.waitMs),
       };
     case "concierge.draft-delivered":

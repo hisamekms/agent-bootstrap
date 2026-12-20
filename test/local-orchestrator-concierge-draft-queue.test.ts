@@ -6,7 +6,9 @@ import { createOnDemandConcierge } from "../src/local-orchestrator/concierge-on-
 import {
   createConciergeTerminalHub,
   type ConciergeDraftFailureReason,
+  type ConciergeDraftQueue,
   type ConciergeNoticeCode,
+  type ConciergeVmWait,
 } from "../src/local-orchestrator/concierge-terminal.ts";
 import { draftToConcierge } from "../src/local-orchestrator/operator-api.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -21,7 +23,7 @@ const waitMs = 1_000;
 const paste = (text: string) => Buffer.from(`\x1b[200~${text}\x1b[201~`);
 const enter = Buffer.from("\r");
 
-function fixture(managed = true) {
+function fixture(managed = true, useDefaultWait = false) {
   let now = 0;
   let starts = 0;
   let timeout: { fn: () => void; at: number } | undefined;
@@ -31,15 +33,21 @@ function fixture(managed = true) {
   const queued: [string, number][] = [];
   const delivered: number[] = [];
   const failed: [ConciergeDraftFailureReason, number][] = [];
+  const queueUpdates: ConciergeDraftQueue[] = [];
   const hub = createConciergeTerminalHub({
     managed,
     onDemand: () => starts++,
     now: () => now,
-    draftWaitMs: waitMs,
+    ...(!useDefaultWait && { draftWaitMs: waitMs }),
     schedule(fn, ms) {
-      assert.equal(ms, waitMs);
       assert.equal(timeout, undefined);
-      timeout = { fn, at: now + ms };
+      timeout = {
+        fn: () => {
+          timeout = undefined;
+          fn();
+        },
+        at: now + ms,
+      };
       return () => {
         timeout = undefined;
       };
@@ -48,6 +56,8 @@ function fixture(managed = true) {
   const client: Parameters<typeof hub.attach>[0] = (event) => {
     if (event.method === "concierge.notice") notices.push(event.params.code);
     if (event.method === "concierge.exit") exits.push(event.params.exitCode);
+    if (event.method === "concierge.draftQueue")
+      queueUpdates.push(event.params);
   };
   hub.attach(client);
   return {
@@ -59,6 +69,7 @@ function fixture(managed = true) {
     queued,
     delivered,
     failed,
+    queueUpdates,
     starts: () => starts,
     setTime: (ms: number) => {
       now = ms;
@@ -88,7 +99,7 @@ function fixture(managed = true) {
       hub.data(Buffer.from(output));
     },
     draft(bytes = paste("a draft")) {
-      return hub.queueDraft(bytes, {
+      return hub.queueDraft(bytes.toString().slice(6, -6), {
         onQueued: (status, ms) => queued.push([status, ms]),
         onDelivered: (ms) => delivered.push(ms),
         onFailed: (reason, ms) => failed.push([reason, ms]),
@@ -140,6 +151,92 @@ test("startup replay flushes a draft as soon as the PTY attaches", async () => {
   assert.deepEqual(f.writes, [paste("a draft")]);
   await Promise.resolve();
   assert.deepEqual(f.delivered, [0]);
+});
+
+test("a ten-minute VM slot wait preserves drafts in order across reconnect", async () => {
+  const f = fixture(true, true);
+  f.draft(paste("first"));
+  const vmWait: ConciergeVmWait = {
+    detail: "The shared VM job slot is busy.",
+    runningActors: ["Executor"],
+  };
+  f.hub.beginStartup();
+  f.hub.setVmWait(vmWait);
+  f.setTime(10 * 60_000);
+  f.draft(paste("second"));
+  await Promise.resolve();
+  const queued = { drafts: ["first", "second"], phase: "starting", vmWait };
+  assert.deepEqual(f.queueUpdates.at(-1), queued);
+  f.hub.detach(f.client);
+  f.hub.attach(f.client);
+  assert.deepEqual(f.hub.draftQueue, queued);
+  assert.deepEqual(f.queued, [
+    ["terminal-idle", 15 * 60_000],
+    ["terminal-idle", 15 * 60_000],
+  ]);
+
+  f.hub.setVmWait();
+  f.start();
+  f.data();
+  assert.deepEqual(f.writes, [paste("first")]);
+  f.data(echo);
+  f.data(echo);
+  await Promise.resolve();
+  assert.deepEqual(f.writes, [paste("first"), paste("second")]);
+  assert.deepEqual(f.delivered, [10 * 60_000, 0]);
+  assert.deepEqual(f.failed, []);
+  assert.deepEqual(f.queueUpdates.at(-1), { drafts: [] });
+});
+
+test("the first draft expires at fifteen minutes and a later draft still reaches the terminal", async () => {
+  const f = fixture(true, true);
+  f.draft(paste("expired"));
+  f.setTime(14 * 60_000);
+  f.draft(paste("still queued"));
+  f.timeout();
+  await Promise.resolve();
+  assert.deepEqual(f.failed, [["wait-timeout", 15 * 60_000]]);
+  assert.deepEqual(f.hub.draftQueue.drafts, ["still queued"]);
+  f.start();
+  f.data();
+  await Promise.resolve();
+  assert.deepEqual(f.writes, [paste("still queued")]);
+  assert.deepEqual(f.delivered, [60_000]);
+});
+
+test("recycle retains drafts already accepted and admits new drafts in order", async () => {
+  using state = orchestratorFixture("concierge-draft-recycle-");
+  const f = fixture();
+  f.start();
+  f.draft(paste("before"));
+  f.hub.write(enter);
+  f.hub.beginRecycle();
+  assert.deepEqual(
+    draftToConcierge(state.store, f.hub, f.client, { text: "during" }),
+    { result: { characters: 6, queued: true } },
+  );
+  assert.deepEqual(f.hub.draftQueue, {
+    drafts: ["before", "during"],
+    phase: "restarting",
+  });
+  f.data();
+  f.start(() => f.hub.finishRecycle());
+  f.data(echo);
+  f.data(echo);
+  await Promise.resolve();
+  assert.deepEqual(f.writes, [paste("before"), paste("during")]);
+  assert.deepEqual(f.failed, []);
+  assert.equal(f.hub.queuedDraftCount, 0);
+  assert.deepEqual(
+    state.store
+      .listEvents({ subjectId: "Concierge", limit: 3 })
+      .map(({ kind }) => kind),
+    [
+      "concierge.draft-delivered",
+      "concierge.draft-queued",
+      "concierge.draft-authorized",
+    ],
+  );
 });
 
 for (const managed of [true, false]) {
@@ -297,15 +394,16 @@ test("timeout drops the entire unwritten queue and reports draft failure", async
   f.data();
   await Promise.resolve();
   assert.deepEqual(f.writes, []);
-  assert.deepEqual(f.failed, [["terminal-not-ready", waitMs]]);
+  assert.deepEqual(f.failed, [["wait-timeout", waitMs]]);
   assert.deepEqual(f.notices, ["draft-failed"]);
   assert.equal(f.hub.hasOnDemandInput, false);
 });
 
-test("timeout drops the remaining input after a delivered draft", async () => {
+test("a later draft keeps its own deadline after the first draft is delivered", async () => {
   const f = fixture();
   f.draft();
   f.hub.write(enter);
+  f.setTime(500);
   f.draft(paste("another draft"));
   f.start();
   f.setTime(750);
@@ -317,8 +415,8 @@ test("timeout drops the remaining input after a delivered draft", async () => {
   await Promise.resolve();
   assert.deepEqual(f.writes, [paste("a draft")]);
   assert.deepEqual(f.delivered, [750]);
-  assert.deepEqual(f.failed, [["terminal-not-ready", 750 + waitMs]]);
-  assert.deepEqual(f.notices, ["draft-failed"]);
+  assert.deepEqual(f.failed, [["wait-timeout", waitMs]]);
+  assert.deepEqual(f.notices, ["input-discarded", "draft-failed"]);
 });
 
 for (const reason of ["timeout", "session stop"]) {
@@ -350,10 +448,6 @@ for (const [reason, end] of [
     "terminal-exited",
     (hub: ReturnType<typeof createConciergeTerminalHub>) =>
       hub.exit({ exitCode: 0 }),
-  ],
-  [
-    "terminal-restarting",
-    (hub: ReturnType<typeof createConciergeTerminalHub>) => hub.beginRecycle(),
   ],
 ] as const) {
   test(`${reason} fails the queue`, async () => {
@@ -388,6 +482,52 @@ test("idle shutdown preserves queued input and its original wait", async () => {
   assert.deepEqual(f.writes, [paste("a draft")]);
   assert.deepEqual(f.delivered, [500]);
   assert.deepEqual(f.failed, []);
+});
+
+test("a draft queued during v2 lifetime cleanup wakes the replacement terminal", async () => {
+  using state = orchestratorFixture("concierge-draft-lifetime-");
+  const f = fixture();
+  const stop = new AbortController();
+  const ending = Promise.withResolvers<void>();
+  const expired = Promise.withResolvers<void>();
+  const replacementReady = Promise.withResolvers<void>();
+  const controller = createOnDemandConcierge({
+    terminal: f.hub,
+    store: state.store,
+    signal: stop.signal,
+    idleMs: 60_000,
+    async launch(session) {
+      f.start(session.onTerminalReady);
+      f.data();
+      if (!session.resume) {
+        session.onTerminalEnded();
+        ending.resolve();
+        await expired.promise;
+        return { outcome: "failed", code: "lifetime-expired", exitCode: null };
+      }
+      replacementReady.resolve();
+      return { outcome: "ok", exitCode: 0 };
+    },
+  });
+  try {
+    assert.equal(controller.start(), undefined);
+    await ending.promise;
+    f.draft();
+    assert.deepEqual(f.hub.draftQueue, {
+      drafts: ["a draft"],
+      phase: "restarting",
+    });
+    expired.resolve();
+    await replacementReady.promise;
+    await controller.close();
+    assert.deepEqual(f.writes, [paste("a draft")]);
+    assert.deepEqual(f.delivered, [0]);
+    assert.deepEqual(f.failed, []);
+  } finally {
+    stop.abort();
+    expired.resolve();
+    await controller.close();
+  }
 });
 
 test("queued input updates activity and defers on-demand idle shutdown", async () => {

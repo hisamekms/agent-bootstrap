@@ -126,6 +126,7 @@ export function createOnDemandConcierge(options: {
         }),
       );
     } catch {
+      terminal.discardQueuedInput("terminal-stopped");
       return "write-failed";
     }
 
@@ -195,6 +196,7 @@ export function createOnDemandConcierge(options: {
           },
           onTerminalEnded() {
             cancelIdle?.();
+            if (readyAt !== undefined) terminal.beginIdleShutdown();
           },
         });
       })
@@ -216,6 +218,10 @@ export function createOnDemandConcierge(options: {
         cancelRepairDeadline?.();
         cancelIdle?.();
         const paused = result.code === "workplace-drain-active";
+        const replaceExpired =
+          result.code === "lifetime-expired" &&
+          readyAt !== undefined &&
+          terminal.hasOnDemandInput;
         const cleanupFailed =
           result.code === "cleanup-failed" ||
           result.code === "concierge-cleanup-required";
@@ -234,7 +240,7 @@ export function createOnDemandConcierge(options: {
           automaticSignalEnabled: false,
           errorCode: cleanupFailed
             ? "concierge-cleanup-required"
-            : idled || newSession || paused
+            : idled || newSession || paused || replaceExpired
               ? "concierge-idle"
               : retryFresh
                 ? "concierge-resume-failed"
@@ -251,13 +257,18 @@ export function createOnDemandConcierge(options: {
         const restartFresh = newSession && canRestart;
         // The reset already discarded the old queue. Keep any input sent since.
         terminal.stopSession(
-          canRestart && (idled || newSession || paused),
+          canRestart && (idled || newSession || paused || replaceExpired),
           !restartFresh,
         );
         if (restartFresh) {
           if (!startFresh()) terminal.notice("concierge-idle");
         } else if (paused && canRestart) retryQueuedStart();
-        else if (idled && canRestart && terminal.hasOnDemandInput) start();
+        else if (
+          (idled || replaceExpired) &&
+          canRestart &&
+          terminal.hasOnDemandInput
+        )
+          start();
         repair?.ready(false);
         return result;
       });

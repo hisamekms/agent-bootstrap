@@ -504,8 +504,12 @@ export function draftToConcierge(
   params: unknown,
 ): Reply {
   if (!terminal) return failure("terminal-unavailable");
-  if (terminal.status !== "ready" && terminal.status !== "terminal-idle")
-    return failure(terminal.status);
+  if (!terminal.acceptsDraft)
+    return failure(
+      terminal.status === "terminal-exited"
+        ? terminal.status
+        : "terminal-unavailable",
+    );
   if (!terminal.ownsInput(client)) return failure("terminal-read-only");
   try {
     const { text } = fields(params, ["text"]);
@@ -517,22 +521,19 @@ export function draftToConcierge(
     const sanitized = characters.join("");
     const sha256 = createHash("sha256").update(sanitized).digest("hex");
     store.recordConciergeDraft(characters.length, sha256);
-    const queued = terminal.queueDraft(
-      Buffer.from(`\x1b[200~${sanitized}\x1b[201~`),
-      {
-        onQueued: (status, waitMs) =>
-          store.recordConciergeDraftQueued(
-            sha256,
-            characters.length,
-            status,
-            waitMs,
-          ),
-        onDelivered: (waitedMs) =>
-          store.recordConciergeDraftDelivered(sha256, waitedMs),
-        onFailed: (reason, waitedMs) =>
-          store.recordConciergeDraftFailed(sha256, reason, waitedMs),
-      },
-    );
+    const queued = terminal.queueDraft(sanitized, {
+      onQueued: (status, waitMs) =>
+        store.recordConciergeDraftQueued(
+          sha256,
+          characters.length,
+          status,
+          waitMs,
+        ),
+      onDelivered: (waitedMs) =>
+        store.recordConciergeDraftDelivered(sha256, waitedMs),
+      onFailed: (reason, waitedMs) =>
+        store.recordConciergeDraftFailed(sha256, reason, waitedMs),
+    });
     return {
       result: { characters: characters.length, ...(queued && { queued }) },
     };
@@ -1890,10 +1891,16 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           (terminal.managed && status !== "terminal-exited"))
       ) {
         fields(params, []);
+        const draftQueue = terminal.draftQueue;
         return {
           result: {
             replay: terminal.attach(client.send),
             ...(status !== "ready" && { status }),
+            ...((draftQueue.phase ||
+              draftQueue.vmWait ||
+              draftQueue.drafts.length) && {
+              draftQueue,
+            }),
           },
         };
       }

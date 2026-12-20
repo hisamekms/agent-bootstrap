@@ -2318,7 +2318,7 @@ export function createInboxPanel(
         text: `「${decisionQuestionText(question)}」への回答は「${destination}」です。次の作業案を整理してください。`,
       });
       return result?.queued
-        ? "Concierge の起動後に下書きを入れます。"
+        ? "下書きを送信待ちに追加しました。"
         : "Concierge の下書きを用意しました。";
     } catch {
       return "Concierge の下書きを用意できませんでした。「Concierge に相談」からもう一度頼めます。";
@@ -11935,7 +11935,7 @@ function draftButton(
       .then((result) => {
         const queued = result?.queued === true;
         status.textContent = queued
-          ? "Concierge の起動を待ってから下書きを入れます。"
+          ? "下書きを送信待ちに追加しました。"
           : success;
         if (repeatable || queued) button.disabled = false;
         else if (key.startsWith("plan:")) button.remove();

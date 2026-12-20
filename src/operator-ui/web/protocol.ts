@@ -2,6 +2,7 @@ import { acceptedUnknownVerdictRefLimit } from "../../local-orchestrator/review-
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type {
   ConciergeDraftFailureReason,
+  ConciergeDraftQueue,
   ConciergeNoticeCode,
 } from "../../local-orchestrator/concierge-terminal.ts";
 
@@ -681,6 +682,7 @@ export interface Methods extends GoalPublishMethods {
     result: {
       replay: string;
       status?: "terminal-restarting" | "terminal-unavailable" | "terminal-idle";
+      draftQueue?: ConciergeDraftQueue;
     };
   };
   "concierge.input": { params: { data: string }; result: object };
@@ -699,6 +701,7 @@ export type Push =
   | { method: "inbox.changed"; params: { ids: string[] } }
   | { method: "concierge.output"; params: { data: string } }
   | { method: "concierge.exit"; params: { exitCode: number | null } }
+  | { method: "concierge.draftQueue"; params: ConciergeDraftQueue }
   | {
       method: "concierge.notice";
       params: {
