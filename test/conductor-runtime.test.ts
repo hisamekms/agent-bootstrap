@@ -70,6 +70,8 @@ import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import { BASE_PROTECTED_PATHS } from "../src/local-orchestrator/checks.ts";
 import {
@@ -119,6 +121,15 @@ const checkDigest = "d".repeat(64);
 const patchId = "e".repeat(40);
 const at = "2026-12-06T00:00:00.000Z";
 const pin = { base, candidate, digest };
+const {
+  beforeAll,
+  describe,
+  test: bunTest,
+} = createRequire(import.meta.url)("bun:test") as {
+  beforeAll: (run: () => Promise<void>) => void;
+  describe: (name: string, run: () => void) => void;
+  test: { failing: (name: string, run: () => void) => void };
+};
 
 type Options = {
   investigator?: Pick<
@@ -145,6 +156,7 @@ type Options = {
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
   executorMayProvision?: boolean;
   splitExecutorVmJobs?: true;
+  registerInitialTask?: true;
   vmJobs?: {
     poll: NonNullable<ConstructorParameters<typeof Conductor>[0]["pollVmJobs"]>;
     conductor: (profile?: ProfileName) => (() => void) | undefined;
@@ -158,6 +170,7 @@ type Options = {
   branchCollision?: boolean;
   branchError?: Error;
   workerError?: Error;
+  runWorker?: () => Promise<void>;
   workerObservation?: (id: string, observed: ActorResult) => void;
   revisionPin?: () => typeof pin;
   verifyObservation?: (id: string, observed: ActorResult) => void;
@@ -196,7 +209,8 @@ function fixture(options: Options = {}) {
   const feedback: string[] = [];
 
   try {
-    store.configureNextTaskSource({ next: goalAcceptanceTask });
+    if (!options.registerInitialTask)
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     const goal = store.proposeGoal(
       {
@@ -222,23 +236,31 @@ function fixture(options: Options = {}) {
       answerer: { kind: "human" },
       digest: goal.digest,
     });
+    if (options.registerInitialTask) {
+      const task = store.proposeTask(
+        goalAcceptanceTask(store.getGoal(goalId!)!),
+        { kind: "host" },
+      );
+      assert.equal(task.status, "registered");
+    }
     const state = () => store.nextStartableV2Task();
     const taskId = state()!.taskId;
     const stage = () => store.v2Task(taskId)!;
     const journals = new Map<string, IntegrationEvent[]>();
     const calls: string[] = [];
     const errors: { taskId: string; code: string }[] = [];
-    let slot = false;
+    let heldSlots = 0;
+    const slotHeld = () => heldSlots > 0;
     let slotRequests = 0;
     let canContinue = true;
     const questionTurns = options.questions?.slice() ?? [];
     const { vmJobs } = options;
     const holdSlot = (release: (() => void) | undefined) => {
       if (!release) return;
-      assert.equal(slot, false);
-      slot = true;
+      if (!vmJobs) assert.equal(heldSlots, 0);
+      heldSlots++;
       return () => {
-        slot = false;
+        heldSlots--;
         release();
       };
     };
@@ -253,7 +275,7 @@ function fixture(options: Options = {}) {
       canContinue: () => canContinue,
       ...(options.plannerQuestion && {
         async askPlanner(input) {
-          assert.equal(slot, true);
+          assert.equal(slotHeld(), true);
           calls.push("ask-planner");
           return options.plannerQuestion!(input);
         },
@@ -337,7 +359,7 @@ function fixture(options: Options = {}) {
               ...(options.runCheck && {
                 verificationCheckRunner: {
                   async run(request) {
-                    assert.equal(slot, true);
+                    assert.equal(slotHeld(), true);
                     assert.equal(request.commit, candidate);
                     assert.equal(request.sandbox.verification, true);
                     assert.ok(
@@ -378,11 +400,12 @@ function fixture(options: Options = {}) {
                   feedback.push(checkFeedback.notes);
                 }
 
-                assert.equal(slot, true);
+                assert.equal(slotHeld(), true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 assert.equal(store.getTask(task.id)?.status, "registered");
                 if (options.workerError) throw options.workerError;
                 calls.push(revise ? "revise" : "worker");
+                if (options.runWorker) await options.runWorker();
                 options.workerObservation?.(run, observed);
                 const question = questionTurns.shift();
                 if (question) {
@@ -406,7 +429,7 @@ function fixture(options: Options = {}) {
                 return currentPin;
               },
               async verify(run, observed) {
-                assert.equal(slot, true);
+                assert.equal(slotHeld(), true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("verify");
                 events.push({ kind: "verification.authorized", ...pin, at });
@@ -446,7 +469,7 @@ function fixture(options: Options = {}) {
                 return review === "pass";
               },
               async review(run, observed) {
-                assert.equal(slot, true);
+                assert.equal(slotHeld(), true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("review");
                 events.push({ kind: "review.authorized", ...pin, at });
@@ -567,7 +590,7 @@ function fixture(options: Options = {}) {
       stageEvents,
       calls,
       slotRequests: () => slotRequests,
-      slotHeld: () => slot,
+      slotHeld,
       errors,
       feedback,
       changePin(next: typeof pin) {
@@ -1715,6 +1738,157 @@ test("a split Executor waiting for a slot lets another Goal plan", async () => {
   await conductor.tick();
   assert.equal(f.stage().stage, "check");
   assert.equal(conductor.hasWaitingExecutorVm, false);
+});
+
+describe("D20 Goal concurrency", () => {
+  let startsBeforeRelease: number;
+
+  // Keep fixture, admission and cleanup failures outside test.failing.
+  beforeAll(async () => {
+    const capacity = 2;
+    let held = 0;
+    let exclusive = false;
+    const acquire = (shared: boolean) => {
+      if (exclusive || held === capacity || (!shared && held > 0)) return;
+      exclusive = !shared;
+      held++;
+      return () => {
+        held--;
+        exclusive = false;
+      };
+    };
+    let now = Date.parse(at);
+    const finishWork = Promise.withResolvers<void>();
+    const plannerStarts: { goalId: string; held: number }[] = [];
+    using f = fixture({
+      registerInitialTask: true,
+      splitExecutorVmJobs: true,
+      clock: () => now,
+      runWorker: () => finishWork.promise,
+      vmJobs: {
+        poll: (run) => run(),
+        conductor: (profile) => acquire(profile !== undefined),
+        executor: () => acquire(true),
+        cancelExecutorWait: () => {},
+      },
+      investigator: {
+        goalPlanner: {
+          contains: async () => true,
+          async run({ goalId, executionId, request }) {
+            plannerStarts.push({ goalId, held });
+            await finishWork.promise;
+            return {
+              invocationId: executionId,
+              answer: JSON.stringify({
+                readNoteVersion: request.readNoteVersion,
+                triggerEventId: request.triggerEventId,
+                decision: {
+                  kind: "next",
+                  remaining: ["Update the guide"],
+                  tasks: [
+                    {
+                      title: "Update the guide",
+                      description: "Explain the example",
+                      acceptance: ["The guide explains the example"],
+                      predictedPaths: ["guide/example.md"],
+                      pacing: { kind: "start" },
+                      overlap: "low",
+                      impact: "Guide only",
+                      rationale: "Start with the example",
+                      adoptedHandoffIds: [],
+                    },
+                  ],
+                },
+              }),
+            };
+          },
+        },
+      },
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+
+    const ticks = [conductor.tick()];
+    // Observe tick rejections even while the fake actors are still blocked.
+    void ticks[0]!.catch(() => {});
+    let goalY: string;
+    try {
+      await setImmediate();
+      assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+      assert.equal(held, 1);
+      assert.equal(exclusive, false);
+
+      const first = f.store.getGoal(f.goalId)!;
+      const proposal = f.store.proposeGoal(
+        {
+          ...first.content,
+          title: "Goal Y while Goal X implements",
+          scope: { ...first.content.scope, paths: ["guide/"] },
+        },
+        { kind: "operator" },
+      );
+      const { goalId } = f.store.decide(proposal.id, {
+        decision: "approve",
+        answerer: { kind: "human" },
+        digest: proposal.digest,
+      });
+      assert.ok(goalId);
+      goalY = goalId;
+      assert.deepEqual(f.store.listTasks(goalY), []);
+      now += 1_000;
+      assert.equal(f.store.nextGoalPlanningTurn(now)?.goal.id, goalY);
+      assert.equal(capacity - held, 1);
+
+      const waking = conductor.tick();
+      ticks.push(waking);
+      void waking.catch(() => {});
+      // The current tick can remain pending until finishWork resolves.
+      await setImmediate();
+      assert.equal(f.stage().stage, "implement");
+      startsBeforeRelease = plannerStarts.length;
+      assert.ok(startsBeforeRelease <= 1, "Planner launched more than once");
+      assert.deepEqual(
+        plannerStarts,
+        startsBeforeRelease === 0 ? [] : [{ goalId: goalY, held: 2 }],
+      );
+      assert.equal(held, 1 + startsBeforeRelease);
+      assert.equal(exclusive, false);
+      assert.equal(
+        f.store
+          .listEvents({ subjectId: goalY, limit: 30 })
+          .filter(({ kind }) => kind === "goal.planner-authorized").length,
+        startsBeforeRelease,
+      );
+    } finally {
+      finishWork.resolve();
+      await Promise.allSettled(ticks);
+      await Promise.all(ticks);
+    }
+
+    // Once X yields, the same approved Goal and Planner must work.
+    if (startsBeforeRelease === 0) {
+      for (let i = 0; i < 3 && plannerStarts.length === 0; i++)
+        await conductor.tick();
+      assert.equal(f.stage().stage, "human-review");
+      assert.deepEqual(plannerStarts, [{ goalId: goalY, held: 1 }]);
+    }
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(
+      f.store
+        .listEvents({ subjectId: goalY, limit: 30 })
+        .filter(({ kind }) => kind === "goal.planner-rejected"),
+      [],
+    );
+    assert.equal(held, 0);
+  });
+
+  bunTest.failing(
+    "starts Goal Y's Planner while Goal X holds a VM slot",
+    () => {
+      assert.equal(startsBeforeRelease, 1);
+    },
+  );
 });
 
 for (const withdraw of [false, true]) {

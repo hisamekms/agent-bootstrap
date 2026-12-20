@@ -1,4 +1,5 @@
 import { bridgeAuthTimeoutCode, workplaceEndedCode } from "../session-end.ts";
+import type { ConciergeDraftQueue } from "../../local-orchestrator/concierge-terminal.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { resumeAction, WorkplaceChannel } from "./channel.ts";
@@ -102,6 +103,10 @@ const host = element("host");
 const connection = element("connection");
 const reconnect = element("connection-reconnect") as HTMLButtonElement;
 const terminalNotice = element("terminal-notice");
+const terminalDraftQueue = element("terminal-draft-queue");
+const terminalDraftSummary = element("terminal-draft-summary");
+const terminalDraftDetails = element("terminal-draft-details");
+const terminalDraftContents = element("terminal-draft-contents");
 
 const term = new Terminal({
   allowProposedApi: true,
@@ -235,11 +240,13 @@ new ResizeObserver(fitTerminal).observe(terminal);
 function terminalAttached({
   replay,
   status,
+  draftQueue,
 }: Methods["concierge.attach"]["result"]) {
   terminalOwner = true;
   term.write(decodeBase64(replay));
   settleReplay();
   lastSize = undefined;
+  showDraftQueue(draftQueue);
   setTerminalState(
     status === "terminal-restarting"
       ? "restarting"
@@ -250,6 +257,39 @@ function terminalAttached({
           : "interactive",
   );
   fitTerminal();
+}
+
+function showDraftQueue(
+  { drafts, phase, vmWait }: ConciergeDraftQueue = {
+    drafts: [],
+  },
+) {
+  const reason = vmWait
+    ? "VM 枠の空き待ち"
+    : phase === "restarting"
+      ? "入れ替え中"
+      : phase === "starting"
+        ? "起動中"
+        : "";
+  const running = vmWait?.runningActors
+    .map((actor) => (actor === "Executor" ? "Worker" : actor))
+    .join("・");
+  terminalDraftSummary.textContent = [
+    reason,
+    running ? `この対象で ${running} が実行中` : "",
+    drafts.length ? `下書き ${drafts.length} 件を送信待ち` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  terminalDraftQueue.hidden = !terminalDraftSummary.textContent;
+  terminalDraftDetails.hidden = !vmWait && !drafts.length;
+  const details = vmWait ? [textElement("p", vmWait.detail)] : [];
+  const list = document.createElement("ol");
+  for (const draft of drafts) list.append(textElement("li", draft));
+  terminalDraftContents.replaceChildren(
+    ...details,
+    ...(drafts.length ? [list] : []),
+  );
 }
 
 export async function takeConciergeInput(): Promise<boolean> {
@@ -359,11 +399,15 @@ function openChannel() {
         if (performance.now() >= terminalReplayUntil) drawer.notice("output");
         break;
       case "concierge.exit":
+        showDraftQueue();
         setTerminalState("ended");
         terminalNotice.textContent =
           params.exitCode === null
             ? "Concierge が終了しました。終了コードはありません。"
             : `Concierge が終了しました（コード: ${params.exitCode}）。`;
+        break;
+      case "concierge.draftQueue":
+        showDraftQueue(params);
         break;
       case "concierge.notice":
         if (params.code !== "terminal-ready") drawer.notice("notice");
@@ -401,7 +445,9 @@ function openChannel() {
               params.code === "draft-failed"
                 ? params.reason === "new-session"
                   ? "新しい会話を始めたため、送信待ちの下書きを破棄しました。"
-                  : "Concierge が準備できなかったため、下書きを入れませんでした。もう一度送ってください。"
+                  : params.reason === "wait-timeout"
+                    ? "待ち時間の上限に達したため、下書きを入れられませんでした。"
+                    : "Concierge が停止したため、下書きを入れられませんでした。"
                 : params.reason === "new-session"
                   ? "新しい会話を始めたため、送信待ちの入力を破棄しました。"
                   : "Concierge の準備ができなかったため、入力を捨てました。もう一度入力してください。";
@@ -535,6 +581,7 @@ if (channel) {
       notifications.setAuth(undefined);
       reconnect.disabled = ended && !isDevice;
       setTerminalState(ended ? "ended" : "unavailable");
+      showDraftQueue();
       panel.disconnect();
       if (ended && !isDevice) panel.sessionEnded();
       connectionState(

@@ -1285,7 +1285,7 @@ test("Concierge keeps a draft waiting without launching while Workplace admissio
     },
   });
   try {
-    terminal.queueDraft(Buffer.from("fixture draft"), {
+    terminal.queueDraft("fixture draft", {
       onQueued() {},
       onDelivered() {},
       onFailed() {},
@@ -1511,11 +1511,13 @@ test("v2 Concierge can reset history while stopped or running and resumes after 
   terminal.attach((event) => clientEvents.push(event));
   function assertFreshStartNotice() {
     assert.deepEqual(
-      clientEvents.map((event) =>
-        event.method === "concierge.output"
-          ? Buffer.from(event.params.data, "base64").toString()
-          : event.params,
-      ),
+      clientEvents
+        .filter((event) => event.method !== "concierge.draftQueue")
+        .map((event) =>
+          event.method === "concierge.output"
+            ? Buffer.from(event.params.data, "base64").toString()
+            : event.params,
+        ),
       [
         "\r\n\x1b[0m--- Concierge の新しい会話 ---\r\n",
         { code: "concierge-new-session" },

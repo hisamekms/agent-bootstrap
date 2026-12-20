@@ -8318,10 +8318,7 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
   click("memory:handoff-draft", notice);
   await settle();
   assert.equal(focus, 2);
-  assert.match(
-    notice.visibleText,
-    /Concierge の起動を待ってから下書きを入れます。/,
-  );
+  assert.match(notice.visibleText, /下書きを送信待ちに追加しました。/);
   handoffDue = undefined;
   await host.refresh();
   assert.equal(notice.hidden, true);

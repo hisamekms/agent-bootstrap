@@ -401,7 +401,16 @@
           </button>
         </header>
         <div id="conversation-content">
-          <div id="terminal-notice" role="status"></div>
+          <div>
+            <div id="terminal-notice" role="status"></div>
+            <div id="terminal-draft-queue" hidden>
+              <div id="terminal-draft-summary" role="status"></div>
+              <details id="terminal-draft-details" hidden>
+                <summary>詳しく</summary>
+                <div id="terminal-draft-contents"></div>
+              </details>
+            </div>
+          </div>
           <div id="terminal"></div>
         </div>
       </aside>

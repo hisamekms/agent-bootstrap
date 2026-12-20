@@ -88,10 +88,19 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   );
   assert.match(
     html,
-    /id="conversation-content">\s*<div id="terminal-notice" role="status"><\/div>\s*<div id="terminal"/,
+    /id="conversation-content">\s*<div>\s*<div id="terminal-notice" role="status"><\/div>\s*<div id="terminal-draft-queue" hidden>/,
+  );
+  assert.match(
+    html,
+    /id="terminal-draft-details" hidden>\s*<summary>詳しく<\/summary>/,
   );
   assert.doesNotMatch(html, /id="divider"/);
-  for (const id of ["terminal-notice", "inbox-notice", "answer-results"])
+  for (const id of [
+    "terminal-notice",
+    "terminal-draft-summary",
+    "inbox-notice",
+    "answer-results",
+  ])
     assert.match(html, new RegExp(`id="${id}" role="status"`));
   assert.match(
     html,
