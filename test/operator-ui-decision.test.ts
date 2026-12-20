@@ -10404,6 +10404,184 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   );
 });
 
+test("an AI takeover keeps focus on its own answer and warns only during the undo window", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const ai = row(first, "ai");
+  assert.ok("answer" in ai);
+  Object.assign(ai.answer, { approve: false, reject: false, takeover: true });
+  const human = row(first, "human");
+  const answers: Methods["proposal.answer"]["params"][] = [];
+  let finishAnswer: (() => void) | undefined;
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return [human, ai] as Methods[M]["result"];
+    if (method === "proposal.get") {
+      return {
+        ...details(first),
+        ...(finishAnswer && { status: "approved", goalRef: "G1" }),
+      } as Methods[M]["result"];
+    }
+    if (method === "proposal.answer") {
+      const answer = params as Methods["proposal.answer"]["params"];
+      answers.push(answer);
+      await new Promise<void>((resolve) => {
+        finishAnswer = resolve;
+      });
+      return { id: answer.id, ok: true } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const replaceChildren = inbox.replaceChildren.bind(inbox);
+  inbox.replaceChildren = (...children) => {
+    // Removing the focused DOM node blurs it before restoreFocus runs.
+    if (inbox.contains(document.activeElement as unknown as TestElement))
+      Object.assign(document, { activeElement: null });
+    replaceChildren(...children);
+  };
+  createHostPanel(channel).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  const fold = openWorkFold(inbox, "ai-decisions:decisions");
+  fold.dispatchEvent(new Event("toggle"));
+  const root = elements.get("decisions")!;
+  const warns = () => {
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  async function takeOver() {
+    click(`takeover:${ai.id}`, inbox);
+    await settle();
+    click("submit-takeover:approve", inbox);
+  }
+
+  assert.equal(warns(), false);
+  await takeOver();
+  assert.equal(warns(), true);
+  assert.equal(
+    document.activeElement,
+    findAction(`undo-answer:${ai.id}`, inbox),
+  );
+  for (const key of ["y", "n"]) {
+    const shortcut = Object.assign(new Event("keydown", { cancelable: true }), {
+      key,
+    });
+    assert.equal(root.dispatchEvent(shortcut), true);
+  }
+  assert.ok(findAction(`card:${human.id}`, inbox));
+  click(`undo-answer:${ai.id}`, inbox);
+  assert.equal(warns(), false);
+  assert.deepEqual(answers, []);
+
+  await takeOver();
+  t.mock.timers.tick(9_999);
+  assert.equal(warns(), true);
+  assert.deepEqual(answers, []);
+  t.mock.timers.tick(1);
+  assert.equal(warns(), false);
+  const sending = inbox.querySelector(".decision-answer-row")!;
+  assert.match(sending.visibleText, /送信中/);
+  assert.equal(document.activeElement, sending);
+  assert.equal(sending.tabIndex, -1);
+  await settle();
+  assert.deepEqual(answers, [
+    { id: "ai", digest: first, decision: "approve", takeover: true },
+  ]);
+  finishAnswer!();
+  await settle();
+  const completed = inbox.querySelector(".decision-answer-row")!;
+  assert.match(completed.visibleText, /回答済み/);
+  assert.equal(document.activeElement, completed);
+  assert.equal(warns(), false);
+});
+
+test("batch undo restores only the chosen row and sends the rest at the original deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"] });
+  const { elements, inbox, batch, click, findAction } = hostDocument(t);
+  const firstRow = row(first, "keep-first");
+  const cancelledRow = row(first, "undo");
+  const lastRow = row(first, "keep-last");
+  const entries = [firstRow, cancelledRow, lastRow];
+  const writes: Methods["proposal.answerMany"]["params"][] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.get") {
+      const { id } = params as Methods["proposal.get"]["params"];
+      return {
+        ...details(first),
+        id,
+        ...(writes.some(({ answers }) =>
+          answers.some((answer) => answer.id === id),
+        ) && {
+          status: "approved",
+          goalRef: "G1",
+        }),
+      } as Methods[M]["result"];
+    }
+    if (method === "proposal.answerMany") {
+      const write = params as Methods["proposal.answerMany"]["params"];
+      writes.push(write);
+      return write.answers.map(({ id }) => ({
+        id,
+        ok: true,
+      })) as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  elements.get("tab-decisions")!.click();
+  await settle();
+  for (const { id } of entries) {
+    const choice = findAction(`choose:${id}`, inbox)!;
+    choice.checked = true;
+    choice.dispatchEvent(new Event("change"));
+  }
+  click("approve-batch", batch);
+  await settle();
+  click("submit-answer", batch);
+  assert.equal(inbox.querySelectorAll(".decision-undo").length, 3);
+
+  t.mock.timers.tick(4_000);
+  click(`undo-answer:${cancelledRow.id}`, inbox);
+  const restored = findAction(`card:${cancelledRow.id}`, inbox)!;
+  assert.equal(document.activeElement, restored);
+  assert.equal(restored.parent!.children[1], restored);
+  for (const { id } of [firstRow, lastRow])
+    assert.match(
+      findAction(`undo-answer:${id}`, inbox)!.parent!.visibleText,
+      /送信まで 6 秒/,
+    );
+  const unload = new Event("beforeunload", { cancelable: true });
+  assert.equal(window.dispatchEvent(unload), false);
+
+  t.mock.timers.tick(5_999);
+  await settle();
+  assert.deepEqual(writes, []);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(writes, [
+    {
+      answers: [
+        { id: "keep-first", digest: first, decision: "approve" },
+        { id: "keep-last", digest: first, decision: "approve" },
+      ],
+    },
+  ]);
+  assert.ok(findAction(`card:${cancelledRow.id}`, inbox));
+  assert.equal(inbox.querySelectorAll(".decision-undo").length, 0);
+  assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 2);
+});
+
 test("single button approvals stay in place through undo, failure, and refresh", async (t) => {
   t.mock.timers.enable({
     apis: ["Date", "setTimeout", "setInterval"],
@@ -10456,24 +10634,6 @@ test("single button approvals stay in place through undo, failure, and refresh",
     assert.deepEqual(list().children, [card(before), answer, card(after)]);
     return answer;
   }
-
-  for (const item of [before, after]) {
-    const choice = findAction(`choose:${item.id}`, inbox)!;
-    choice.checked = true;
-    choice.dispatchEvent(new Event("change"));
-  }
-  const batch = elements.get("answer-batch")!;
-  click("approve-batch", batch);
-  await settle();
-  click("submit-answer", batch);
-  const slots = card(middle).parent!.children;
-  assert.match(slots[0]!.visibleText, /承認.*送信まで 10 秒.*取り消す/);
-  assert.equal(slots[1], card(middle));
-  assert.match(slots[2]!.visibleText, /承認.*送信まで 10 秒.*取り消す/);
-  click(`undo-answer:${after.id}`, inbox);
-  assert.equal(document.activeElement, card(after));
-  assert.deepEqual(list().children, [card(before), card(middle), card(after)]);
-  assert.equal(inbox.querySelector(".decision-answer-row"), undefined);
 
   approve(middle);
   assert.equal(inbox.querySelector(".decision-pending"), undefined);
@@ -10532,6 +10692,8 @@ test("single button approvals stay in place through undo, failure, and refresh",
   await settle();
   assert.equal(written, 3);
   assert.match(results.visibleText, /『次の Goal』を承認しました/);
+  assert.match(results.visibleText, /『Title』（G9）を承認しました/);
+  assert.match(results.visibleText, /『Title』（G9）の回答に失敗しました/);
   assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 1);
   const updatedHistory = findAction("answered-decisions", inbox)!.parent!;
   assert.equal(updatedHistory.open, true);
