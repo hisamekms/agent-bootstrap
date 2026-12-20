@@ -635,14 +635,15 @@ function rememberedDetails(
   return details;
 }
 
-function aiSection(
-  items: PanelInboxItem[],
+function aiSection<T>(
+  items: T[],
   surface: string,
   opened: Set<string>,
-  render: (item: PanelInboxItem) => HTMLElement,
+  render: (item: T) => HTMLElement,
+  count = items.length,
 ) {
   return rememberedDetails(
-    `AI が答える予定（${items.length} 件）`,
+    `AI が答える予定（${count} 件）`,
     `ai-decisions:${surface}`,
     opened,
     group("div", "stack", ...items.map(render)),
@@ -1381,21 +1382,32 @@ export function createInboxPanel(
   const results = element("answer-results");
   const evidence = queue && decisionEvidence(queue.root);
   const presentation = queue?.presentation ?? decisionPresentation;
+  type AnswerSurface = "decisions" | "list" | "goal";
   type Receipt = {
     item: PanelInboxItem;
     kind: string;
     question: DecisionQuestion;
     text: string;
     next: string;
+    decision?: PanelAnswer["decision"];
   };
   const receipts = new Map<string, Receipt>();
   let lastHostCheckApproval: { identity: string; count: number } | undefined;
   type PendingAnswer = {
-    rows: Receipt[];
-    undo: () => void;
+    receipt: Receipt;
+    deadline: number;
+    undo: (id: string) => void;
     sending: boolean;
+    completed?: Receipt;
   };
   const pendingAnswers = new Map<string, PendingAnswer>();
+  const inlineReceipts = new Set<PendingAnswer>();
+  const answerFailures = new Map<string, string>();
+  const sectionOrder: Record<"human" | "ai", (string | PendingAnswer)[]> = {
+    human: [],
+    ai: [],
+  };
+  let onDecisionsTab = true;
   let renderCurrent = () => {};
   let submissions = Promise.resolve();
   let keyboardCards: HTMLElement[] = [];
@@ -1453,7 +1465,14 @@ export function createInboxPanel(
           "answer" in item && chosen.get(item.answer.id) === item.answer.digest,
       );
       if (pinned.length >= 2)
-        confirm(batch, pinned, "approve", batchButton, batchActions);
+        confirm(
+          "decisions",
+          batch,
+          pinned,
+          "approve",
+          batchButton,
+          batchActions,
+        );
     },
     "btn primary",
   );
@@ -1523,6 +1542,46 @@ export function createInboxPanel(
     return result;
   }
 
+  function answerTitle(item: PanelInboxItem) {
+    if ("answer" in item) return item.answer.title ?? item.modelText ?? "提案";
+    return item.modelText ?? decisionQuestionText(presentation(item).question);
+  }
+
+  function answerSubject(item: PanelInboxItem) {
+    const ref = item.subject.ref ?? decisionNumber(item.subject);
+    return `『${answerTitle(item)}』${ref ? `（${ref}）` : ""}`;
+  }
+
+  function reportAnswerFailure(
+    item: PanelInboxItem,
+    code: string,
+    status = results,
+  ) {
+    const reason = answerError(code);
+    if (pendingAnswers.has(item.id)) answerFailures.set(item.id, reason);
+    else if (status !== results)
+      status.append(textElement("p", reason, "status-error"));
+    results.append(
+      textElement(
+        "p",
+        `${answerSubject(item)}の回答に失敗しました。 ${reason}`,
+        "status-error",
+      ),
+    );
+  }
+
+  function updateCountdowns() {
+    for (const clock of inbox.querySelectorAll<HTMLElement>(
+      "[data-answer-deadline]",
+    )) {
+      const seconds = Math.max(
+        1,
+        Math.ceil((Number(clock.dataset.answerDeadline) - Date.now()) / 1000),
+      );
+      clock.textContent = `送信まで ${seconds} 秒`;
+    }
+  }
+
   // The host has no retract operation. Hold the write locally until undo expires.
   function stage(rows: Receipt[], apply: () => Promise<void>) {
     return new Promise<void>((resolve, reject) => {
@@ -1533,43 +1592,77 @@ export function createInboxPanel(
       const index = keyboardCards.findIndex(
         ({ dataset }) => dataset.decisionId === rows[0]?.item.id,
       );
-      const pending: PendingAnswer = {
-        rows,
-        undo() {
-          if (pending.sending) return;
+      const deadline = Date.now() + 10_000;
+      const pending = rows.map((receipt): PendingAnswer => ({
+        receipt,
+        deadline,
+        undo(id) {
+          if (pending[0]?.sending) return;
           clearTimeout(timer);
           finish();
           if (queueVisible)
             focusCard(
-              keyboardCards.find(
-                ({ dataset }) => dataset.decisionId === rows[0]?.item.id,
-              ),
+              Array.from(
+                inbox.querySelectorAll<HTMLElement>("[data-decision-id]"),
+              ).find(({ dataset }) => dataset.decisionId === id),
             );
           resolve();
         },
         sending: false,
-      };
+      }));
       function finish() {
-        for (const { item } of rows) pendingAnswers.delete(item.id);
+        clearInterval(countdown);
+        for (const answer of pending) {
+          pendingAnswers.delete(answer.receipt.item.id);
+          if (answer.completed) inlineReceipts.add(answer);
+        }
         revision++;
         renderCurrent();
       }
+      const countdown = setInterval(updateCountdowns, 1000);
       const timer = setTimeout(() => {
-        pending.sending = true;
+        clearInterval(countdown);
+        for (const answer of pending) answer.sending = true;
         revision++;
         renderCurrent();
         void enqueueAnswer(async () => {
+          results.replaceChildren();
           try {
             await apply();
+            for (const answer of pending) {
+              const receipt = answer.completed;
+              if (!receipt) continue;
+              const { item, decision } = answer.receipt;
+              const verb =
+                decision === "reject" || receipt.text.startsWith("却下 · ")
+                  ? "を却下しました。"
+                  : decision === "approve"
+                    ? "を承認しました。"
+                    : `に回答しました（${receipt.text}）。`;
+              results.append(
+                textElement("p", answerSubject(item) + verb, "notice"),
+              );
+            }
+          } catch (error) {
+            const code =
+              error instanceof Error ? error.message : "write-failed";
+            for (const { item } of rows) reportAnswerFailure(item, code);
+            throw error;
           } finally {
             finish();
           }
         }).then(resolve, reject);
       }, 10_000);
-      for (const { item } of rows) {
-        pendingAnswers.set(item.id, pending);
+      for (const answer of pending) {
+        const { item } = answer.receipt;
+        pendingAnswers.set(item.id, answer);
+        answerFailures.delete(item.id);
         if ("answer" in item) chosen.delete(item.answer.id);
       }
+      for (const section of ["human", "ai"] as const)
+        sectionOrder[section] = sectionOrder[section].map((slot) =>
+          typeof slot === "string" ? (pendingAnswers.get(slot) ?? slot) : slot,
+        );
       evidence?.close(false);
       revision++;
       renderCurrent();
@@ -1656,7 +1749,10 @@ export function createInboxPanel(
     return proposal;
   }
 
-  async function send(...args: Parameters<typeof sendNow>) {
+  async function send(
+    surface: AnswerSurface | undefined,
+    ...args: Parameters<typeof sendNow>
+  ) {
     const [
       rows,
       decision,
@@ -1667,7 +1763,7 @@ export function createInboxPanel(
       compact,
       response,
     ] = args;
-    if (queue && !compact && (response || rows.length > 1)) {
+    if (queue && surface === "decisions" && !compact) {
       cancelConfirmation?.();
       try {
         await stage(
@@ -1677,8 +1773,12 @@ export function createInboxPanel(
               item,
               kind: response?.kind ?? kind,
               question: response?.question ?? question,
-              text: response?.text ?? (decision === "reject" ? "却下" : "承認"),
+              text:
+                decision === "reject" && !response?.text.startsWith("却下")
+                  ? "却下"
+                  : (response?.text ?? "承認"),
               next: "",
+              decision,
             };
           }),
           () =>
@@ -1724,9 +1824,8 @@ export function createInboxPanel(
       ) &&
       (decision === "approve" || rows.length !== 1)
     ) {
-      status.replaceChildren(
-        textElement("p", answerError("approval-forbidden"), "status-error"),
-      );
+      for (const item of rows)
+        reportAnswerFailure(item, "approval-forbidden", status);
       return;
     }
     answering = true;
@@ -1743,12 +1842,6 @@ export function createInboxPanel(
         acknowledgeProtected,
       }),
     }));
-    function report(code: string) {
-      const message = textElement("p", answerError(code), "status-error");
-      status.append(message);
-      if (status !== results)
-        results.append(textElement("p", answerError(code), "status-error"));
-    }
     results.replaceChildren();
     status.replaceChildren();
     try {
@@ -1773,22 +1866,22 @@ export function createInboxPanel(
             );
           if (outcome.error.code === "goal-dependency-invalid")
             invalidateProposal(item, answer.id);
-          report(outcome.error.code);
+          reportAnswerFailure(item, outcome.error.code, status);
           continue;
         }
         previews.delete(answer.id);
-        if (response)
+        const pending = pendingAnswers.get(item.id)?.receipt;
+        if (pending)
           record(
             item,
-            response.kind,
-            response.question,
-            response.text,
-            await response.next(),
+            pending.kind,
+            pending.question,
+            pending.text,
+            decision === "reject" && !pending.text.startsWith("却下 · ")
+              ? "作業は保留のままです。"
+              : await (response?.next() ?? "承認後の処理に進みます。"),
           );
-        else if (queue && rows.length > 1) {
-          const { kind, question } = presentation(item);
-          record(item, kind, question, "承認", "承認後の処理に進みます。");
-        }
+        let notice = `${answerSubject(item)}を${decision === "approve" ? "承認" : "却下"}しました。`;
         if (decision === "approve" && answer.kind === "goal") {
           try {
             const approved = await channel.request("proposal.get", {
@@ -1802,23 +1895,18 @@ export function createInboxPanel(
               throw new Error("invalid-response");
             onGoalApproved(item, approved.goalRef);
           } catch {
-            results.append(
-              textElement(
-                "p",
-                "承認を記録しました。Goal の参照を取得できませんでした。",
-                "notice",
-              ),
-            );
+            if (pending)
+              results.append(
+                textElement(
+                  "p",
+                  `${answerSubject(item)}の Goal 参照を取得できませんでした。`,
+                  "notice",
+                ),
+              );
+            else notice += " Goal の参照を取得できませんでした。";
           }
-        } else {
-          results.append(
-            textElement(
-              "p",
-              `${item.subject.ref ? `${item.subject.ref} の` : ""}${decision === "approve" ? "承認" : "却下"}を記録しました。`,
-              "notice",
-            ),
-          );
         }
+        if (!pending) results.append(textElement("p", notice, "notice"));
       }
     } catch (error) {
       const code = error instanceof Error ? error.message : "write-failed";
@@ -1828,7 +1916,7 @@ export function createInboxPanel(
       if (code === "goal-dependency-invalid")
         for (const { item, answer } of pinned)
           invalidateProposal(item, answer.id);
-      report(code);
+      for (const { item } of pinned) reportAnswerFailure(item, code, status);
     } finally {
       for (const { id } of answers) chosen.delete(id);
       answering = false;
@@ -1839,6 +1927,7 @@ export function createInboxPanel(
   }
 
   function confirm(
+    surface: AnswerSurface | undefined,
     container: HTMLElement,
     pinned: PanelInboxItem[],
     decision: PanelAnswer["decision"] | "takeover",
@@ -1846,7 +1935,7 @@ export function createInboxPanel(
     actions: HTMLElement,
     status = results,
     compact?: GoalDecisionDisclosure,
-    response?: Parameters<typeof send>[7],
+    response?: Parameters<typeof sendNow>[7],
   ) {
     if (answering) return;
     cancelConfirmation?.();
@@ -1858,7 +1947,7 @@ export function createInboxPanel(
     const reject = decision === "reject";
     const takeover = decision === "takeover";
     const rejectOnly = reject || (takeover && first?.approve);
-    const title = first?.title ?? pinned[0]?.modelText ?? "提案";
+    const title = pinned[0] ? answerTitle(pinned[0]) : "提案";
     const message = takeover
       ? `「${title}」に AI の代わりに回答します。`
       : reject
@@ -1891,6 +1980,7 @@ export function createInboxPanel(
           submit.disabled = cancel.disabled = true;
           if (decline) decline.disabled = true;
           void send(
+            surface,
             pinned,
             answer,
             status,
@@ -2086,7 +2176,12 @@ export function createInboxPanel(
     next: string,
   ) {
     if (!queue) return;
-    receipts.set(item.id, { item, kind, question, text, next });
+    const receipt = { item, kind, question, text, next };
+    receipts.delete(item.id);
+    receipts.set(item.id, receipt);
+    const pending = pendingAnswers.get(item.id);
+    if (pending) pending.completed = receipt;
+    openedSections.add("answered-decisions");
     for (const node of inbox.querySelectorAll<HTMLElement>(
       ".decision-previous",
     )) {
@@ -3372,7 +3467,7 @@ export function createInboxPanel(
       batch?: boolean;
       goalRef?: string;
       flat?: boolean;
-      surface?: "decisions" | "list" | "goal";
+      surface?: AnswerSurface;
       goalTitle?: string;
       compact?: GoalDecisionDisclosure;
     } = {},
@@ -3878,6 +3973,7 @@ export function createInboxPanel(
             : "登録しない…",
         async (value) =>
           send(
+            options.surface,
             [item],
             "reject",
             status,
@@ -3901,6 +3997,7 @@ export function createInboxPanel(
         `reject:${item.id}`,
         () =>
           confirm(
+            options.surface,
             answerArea,
             [item],
             "reject",
@@ -3931,6 +4028,7 @@ export function createInboxPanel(
             (viewed?.kind === "integration" && viewed.protectedPaths?.length)
           )
             confirm(
+              options.surface,
               answerArea,
               [item],
               "approve",
@@ -3945,6 +4043,7 @@ export function createInboxPanel(
             sending = true;
             button.disabled = true;
             void send(
+              options.surface,
               [item],
               "approve",
               status,
@@ -3986,6 +4085,7 @@ export function createInboxPanel(
         updateDisclosure();
         void load();
         confirm(
+          options.surface,
           answerArea,
           [item],
           "takeover",
@@ -4215,71 +4315,91 @@ export function createInboxPanel(
     return row;
   }
 
-  function renderPending(pending: PendingAnswer, goalLink: GoalLink) {
-    const [first] = pending.rows;
-    if (!first) throw new Error("missing pending answer");
-    const single = pending.rows.length === 1;
+  function renderInlineAnswer(receipt: Receipt, pending?: PendingAnswer) {
+    const { item, kind, text, next } = receipt;
+    const ref = item.subject.ref ?? decisionNumber(item.subject);
+    const title = textElement(
+      "bdi",
+      answerTitle(item),
+      "decision-answer-summary",
+    );
+    title.title = title.textContent;
     const status = textElement(
-      "p",
-      `${pending.sending ? "送信中" : "受け付けました"} · ${first.text}`,
-      "decision-receipt",
+      "span",
+      `${pending ? (pending.sending ? "送信中" : "受け付けました") : "回答済み"} · ${text}`,
+      `decision-answer-summary status-text ${pending ? "attention" : "done"}`,
     );
+    status.title = status.textContent;
     status.setAttribute("role", "status");
-    const row = group("article", "card stack decision-card answered");
-    const details = evidenceButton(
-      first.item,
-      first.question,
-      first.kind,
-      "▸ 詳しく",
-      group(
-        "ul",
-        "stack",
-        ...pending.rows.map(({ question, text }) =>
-          group(
-            "li",
-            "",
-            ...decisionTitleParts(question),
-            document.createTextNode(` · ${text}`),
-          ),
-        ),
-      ),
-      row,
+    const row = group(
+      "li",
+      "card rowline decision-answer-row",
+      chip(kind, "neutral"),
+      ...refNodes(ref),
+      title,
+      status,
     );
-    composeDecisionCard(
-      row,
-      group(
-        "div",
-        "stack decision-heading",
-        decisionHeading(first.item, first.kind, true),
-        decisionTitle(
-          single ? first.question : `${pending.rows.length} 件の回答`,
+    if (pending && !pending.sending) {
+      const clock = textElement("span", "", "meta");
+      clock.dataset.answerDeadline = String(pending.deadline);
+      row.append(
+        clock,
+        action(
+          "取り消す",
+          `undo-answer:${item.id}`,
+          () => pending.undo(item.id),
+          "btn secondary decision-undo",
         ),
-      ),
-      decisionFields(first.item, status),
-      group(
-        "div",
-        "actions",
-        ...(pending.sending
-          ? []
-          : [
-              action(
-                "取り消す",
-                `undo-answer:${first.item.id}`,
-                pending.undo,
-                "btn primary decision-undo",
-              ),
-            ]),
-      ),
-      single
-        ? decisionLinks(
-            first.item,
-            goalLink,
-            prFilesLink(first.item, "± 差分") ?? undefined,
-          )
-        : group("div", "decision-links"),
-      details,
-    );
+      );
+    } else if (next) {
+      const nextStep = textElement(
+        "span",
+        next,
+        "meta decision-answer-summary",
+      );
+      nextStep.title = next;
+      row.append(nextStep);
+    }
     return row;
+  }
+
+  function positionAnswers(
+    section: keyof typeof sectionOrder,
+    waiting: PanelInboxItem[],
+  ) {
+    const byId = new Map(waiting.map((item) => [item.id, item]));
+    const previous = sectionOrder[section];
+    const restored = new Set(
+      previous.flatMap((slot) =>
+        typeof slot !== "string" && !slot.completed
+          ? [slot.receipt.item.id]
+          : [],
+      ),
+    );
+    const order: (string | PendingAnswer)[] = [...byId.keys()].filter(
+      (id) => !restored.has(id),
+    );
+    // A PR can return with the same ID and new actions while its old answer stays in place.
+    for (const [index, slot] of previous.entries()) {
+      if (typeof slot === "string") continue;
+      const { id } = slot.receipt.item;
+      if (pendingAnswers.get(id) === slot || inlineReceipts.has(slot)) {
+        order.splice(index, 0, slot);
+      } else if (!slot.completed && byId.has(id)) {
+        order.splice(index, 0, id);
+      }
+    }
+    sectionOrder[section] = order;
+    return order.map((slot) =>
+      typeof slot === "string" ? byId.get(slot)! : slot,
+    );
+  }
+
+  function clearInlineReceipts() {
+    if (!inlineReceipts.size) return;
+    inlineReceipts.clear();
+    revision++;
+    renderCurrent();
   }
 
   function renderReceipt(receipt: Receipt, goalLink: GoalLink) {
@@ -4332,8 +4452,11 @@ export function createInboxPanel(
       ))
         updateHumanDecisionChip(node);
     },
-    setQueueVisible(visible: boolean) {
+    setQueueVisible(visible: boolean, activeTab = onDecisionsTab) {
       queueVisible = visible;
+      const returning = activeTab && !onDecisionsTab;
+      onDecisionsTab = activeTab;
+      if (returning) clearInlineReceipts();
       if (!visible) {
         evidence?.close(false);
         cancelConfirmation?.(inbox);
@@ -4394,16 +4517,6 @@ export function createInboxPanel(
         JSON.stringify(decisionSnapshot(proposals)) !==
         JSON.stringify(decisionSnapshot(rows));
       proposals = rows;
-      for (const item of rows) {
-        const receipt = receipts.get(item.id);
-        if (
-          receipt &&
-          "pullRequest" in item &&
-          JSON.stringify(decisionSnapshot([receipt.item])) !==
-            JSON.stringify(decisionSnapshot([item]))
-        )
-          receipts.delete(item.id);
-      }
       if (inboxChanged) cancelConfirmation?.(batch);
       const approvable = new Map(
         proposals.flatMap((item) =>
@@ -4423,14 +4536,24 @@ export function createInboxPanel(
       for (const id of expanded) if (!rowIds.has(id)) expanded.delete(id);
       for (const id of stalePolicy) if (!rowIds.has(id)) stalePolicy.delete(id);
       for (const id of cards.keys()) if (!rowIds.has(id)) cards.delete(id);
+      for (const id of answerFailures.keys())
+        if (!rowIds.has(id)) answerFailures.delete(id);
       controls = [];
       restoreFocus(
         inbox,
         () => {
           unwatch(inbox);
-          const unanswered = rows.filter(
-            ({ id }) => !receipts.has(id) && !pendingAnswers.has(id),
-          );
+          const unanswered = rows.filter((item) => {
+            if (pendingAnswers.has(item.id)) return false;
+            const receipt = receipts.get(item.id);
+            // A changed PR can require a new decision, including ending auto-merge.
+            return (
+              !receipt ||
+              ("pullRequest" in item &&
+                JSON.stringify(decisionSnapshot([receipt.item])) !==
+                  JSON.stringify(decisionSnapshot([item])))
+            );
+          });
           const { human, ai, armed } = splitDecisions(unanswered);
           if (queue)
             human.sort(
@@ -4439,50 +4562,79 @@ export function createInboxPanel(
                 decisionWaitingSince(a) - decisionWaitingSince(b),
             );
           queue?.updateCounts(human, ai.length);
-          function renderCard(item: PanelInboxItem) {
+          keyboardCards = [];
+          function renderCard(
+            item: PanelInboxItem | PendingAnswer,
+            humanCard = true,
+            flat = false,
+          ) {
+            if ("deadline" in item) {
+              if (pendingAnswers.get(item.receipt.item.id) === item)
+                return renderInlineAnswer(item.receipt, item);
+              return renderInlineAnswer(item.completed ?? item.receipt);
+            }
             const node = card(item, goalLink, {
-              batch: true,
+              batch: humanCard,
+              ...(flat && { flat }),
               surface: "decisions",
-              goalTitle: goalTitle(item.subject.goalId) ?? "",
+              ...(!flat && { goalTitle: goalTitle(item.subject.goalId) ?? "" }),
             });
             if (queue) {
               node.tabIndex = -1;
               node.dataset.decisionId = item.id;
               node.dataset.focusKey = `card:${item.id}`;
+              if (humanCard) keyboardCards.push(node);
+              node.querySelector(".decision-answer-error")?.remove();
+              const failure = answerFailures.get(item.id);
+              if (failure) {
+                const error = textElement(
+                  "p",
+                  failure,
+                  "decision-answer-error status-error",
+                );
+                error.setAttribute("role", "status");
+                node.prepend(error);
+              }
             }
             return node;
           }
           const humanCards = queue
             ? [
-                ...human.map(renderCard),
+                ...positionAnswers("human", human).map((item) =>
+                  renderCard(item),
+                ),
                 ...extra.anchors.flatMap((id) => {
                   const track = extra.render(id);
                   return track ? [track] : [];
                 }),
               ]
             : withTracking(human, extra, renderCard);
-          keyboardCards = queue ? humanCards.slice(0, human.length) : [];
-          const pending = [...new Set(pendingAnswers.values())];
+          const aiCards = queue ? positionAnswers("ai", ai) : ai;
           inbox.replaceChildren(
-            ...(keyboardCards.length
+            ...(keyboardCards.length || inlineReceipts.size
               ? [
                   group(
                     "div",
                     "rowline meta decision-key-help",
-                    textElement("span", "待っている作業が多い順"),
-                    textElement(
-                      "span",
-                      "j / k 移動 · y / n 回答 · Enter 詳しく · Esc 詳細を閉じる",
-                    ),
-                  ),
-                ]
-              : []),
-            ...(pending.length
-              ? [
-                  group(
-                    "div",
-                    "stack decision-pending",
-                    ...pending.map((answer) => renderPending(answer, goalLink)),
+                    ...(keyboardCards.length
+                      ? [
+                          textElement("span", "待っている作業が多い順"),
+                          textElement(
+                            "span",
+                            "j / k 移動 · y / n 回答 · Enter 詳しく · Esc 詳細を閉じる",
+                          ),
+                        ]
+                      : []),
+                    ...(inlineReceipts.size
+                      ? [
+                          action(
+                            "回答済みを片付ける",
+                            "clear-inline-answers",
+                            clearInlineReceipts,
+                            "btn secondary",
+                          ),
+                        ]
+                      : []),
                   ),
                 ]
               : []),
@@ -4502,20 +4654,21 @@ export function createInboxPanel(
                   ),
                 ]
               : []),
-            ...(ai.length
+            ...(aiCards.length
               ? [
-                  aiSection(ai, "decisions", openedSections, (item) =>
-                    card(item, goalLink, {
-                      surface: "decisions",
-                      goalTitle: goalTitle(item.subject.goalId) ?? "",
-                    }),
+                  aiSection(
+                    aiCards,
+                    "decisions",
+                    openedSections,
+                    (item) => renderCard(item, false),
+                    ai.length,
                   ),
                 ]
               : []),
             ...(armed.length
               ? [
                   armedSection(armed, "decisions", openedSections, (item) =>
-                    card(item, goalLink, { flat: true, surface: "decisions" }),
+                    renderCard(item, false, true),
                   ),
                 ]
               : []),
@@ -4539,9 +4692,14 @@ export function createInboxPanel(
         },
         element("tab-decisions"),
       );
+      updateCountdowns();
       evidence?.reconcile(inbox);
       element("empty-inbox").hidden =
-        rows.length !== 0 || extra.anchors.length !== 0 || receipts.size !== 0;
+        rows.length !== 0 ||
+        extra.anchors.length !== 0 ||
+        receipts.size !== 0 ||
+        pendingAnswers.size !== 0 ||
+        inlineReceipts.size !== 0;
       updateControls();
     },
   };
@@ -10861,10 +11019,11 @@ function prControls(
               status.hidden = false;
               if (!stageAnswer) trigger.focus();
               refresh(status.textContent);
+              if (stageAnswer) throw error;
             });
         if (stageAnswer) {
           reset();
-          void stageAnswer(submitText, apply);
+          void stageAnswer(submitText, apply).catch(() => {});
         } else void apply();
       },
       dangerous
@@ -13981,7 +14140,10 @@ export function createHostPanel(
     element("decision-queue").hidden = Boolean(view.history || view.hostCheck);
     element("improvement-overview").hidden = Boolean(view.problems);
     element("problem-list").hidden = !view.problems;
-    inbox?.setQueueVisible(decisionQueueVisible() && !compact);
+    inbox?.setQueueVisible(
+      decisionQueueVisible() && !compact,
+      view.tab === "decisions",
+    );
     element("host-check-detail").hidden = !view.hostCheck;
     element("decision-history-view").hidden = !view.history;
     element("decisions").dataset.history = String(Boolean(view.history));
