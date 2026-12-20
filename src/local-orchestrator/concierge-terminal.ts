@@ -5,6 +5,7 @@ import {
   type TerminalSink,
 } from "../sandbox-runtime.ts";
 import { isLifecycleSignalId } from "./memory.ts";
+import type { ActorKind } from "./model.ts";
 import { createTerminalFilter } from "./terminal-filter.ts";
 import { createTerminalScreen } from "./terminal-screen.ts";
 
@@ -87,6 +88,7 @@ export async function attachConciergeConsole(
 
 const replayLimit = 512 * 1024;
 const startupInputLimit = 16 * 1024;
+const startupKeyWaitMs = 90_000;
 const menuRowsAboveInput = 8;
 const outputLimit = 4096;
 const pasteStart = "\x1b[200~";
@@ -139,9 +141,21 @@ export type ConciergeNoticeCode =
   | "concierge-new-session"
   | "concierge-stopped";
 
+export interface ConciergeVmWait {
+  detail: string;
+  runningActors: ActorKind[];
+}
+
+export interface ConciergeDraftQueue {
+  drafts: string[];
+  phase?: "starting" | "restarting";
+  vmWait?: ConciergeVmWait;
+}
+
 type TerminalEvent =
   | { method: "concierge.output"; params: { data: string } }
   | { method: "concierge.exit"; params: TerminalExit }
+  | { method: "concierge.draftQueue"; params: ConciergeDraftQueue }
   | {
       method: "concierge.notice";
       params: {
@@ -158,6 +172,7 @@ export type ConciergeTerminalHub = ReturnType<
 
 export const CONCIERGE_DRAFT_FAILURE_REASONS = [
   "terminal-not-ready",
+  "wait-timeout",
   "terminal-stopped",
   "terminal-exited",
   "terminal-restarting",
@@ -167,26 +182,33 @@ export const CONCIERGE_DRAFT_FAILURE_REASONS = [
 export type ConciergeDraftFailureReason =
   (typeof CONCIERGE_DRAFT_FAILURE_REASONS)[number];
 
+export type ConciergeDraftQueueStatus =
+  "ready" | "terminal-idle" | "terminal-unavailable" | "terminal-restarting";
+
 type DraftCallbacks = {
-  onQueued(status: "ready" | "terminal-idle", waitMs: number): void;
+  onQueued(status: ConciergeDraftQueueStatus, waitMs: number): void;
   onDelivered(waitedMs: number): void;
   onFailed(reason: ConciergeDraftFailureReason, waitedMs: number): void;
 };
 
-type InputSegment =
+type InputSegment = { deadline: number } & (
   | { kind: "keys"; bytes: Uint8Array }
   | {
       kind: "draft";
       bytes: Uint8Array;
+      text: string;
       queuedAt: number;
       callbacks: DraftCallbacks;
-    };
+    }
+);
 
 export function createConciergeTerminalHub({
   managed = false,
   now = Date.now,
   onDemand,
-  draftWaitMs = 90_000,
+  // Match the 15-minute Concierge recycle retry cap. Allow a 10-minute
+  // VM job ahead of boot, with five minutes for boot and PTY readiness.
+  draftWaitMs = 15 * 60_000,
   schedule = (fn, ms) => {
     const timer = setTimeout(fn, ms);
     timer.unref();
@@ -207,17 +229,23 @@ export function createConciergeTerminalHub({
   let startupBytes: number | undefined = 0;
   let owner: TerminalClient | undefined;
   let attached: TerminalAttachment | undefined;
+  let attachmentReady = false;
   let requestedSize: { cols: number; rows: number } | undefined;
   let inputQueue: InputSegment[] = [];
   let queuedBytes = 0;
   let cancelInputTimeout: (() => void) | undefined;
+  let inputTimeoutAt: number | undefined;
+  let queueUpdateScheduled = false;
+  let lastDraftQueue = "";
   let awaitingPasteOutput = false;
   let flushingInput = false;
   let inputSeenUsable = false;
   let exited = false;
+  let starting = false;
   let restarting = false;
   let idling = false;
   let stopped = false;
+  let vmWait: ConciergeVmWait | undefined;
   let lastInputAt = now();
   let lastOutputAt = lastInputAt;
   let pendingDraft = false;
@@ -334,7 +362,12 @@ export function createConciergeTerminalHub({
   }
 
   function inputScreen() {
-    if (hub.status !== "ready" || !screen.trusted || screen.synchronizing)
+    if (
+      !attachmentReady ||
+      hub.status !== "ready" ||
+      !screen.trusted ||
+      screen.synchronizing
+    )
       return;
     const rows = screen.rows();
     const box = inputBox(rows);
@@ -343,17 +376,50 @@ export function createConciergeTerminalHub({
     if (box) return "usable";
   }
 
-  function restartInputTimeout() {
+  function publishDraftQueue() {
+    if (queueUpdateScheduled) return;
+    queueUpdateScheduled = true;
+    queueMicrotask(() => {
+      queueUpdateScheduled = false;
+      const params = hub.draftQueue;
+      const snapshot =
+        params.phase || params.vmWait || params.drafts.length
+          ? JSON.stringify(params)
+          : "";
+      if (snapshot === lastDraftQueue) return;
+      lastDraftQueue = snapshot;
+      for (const client of clients) {
+        try {
+          client({ method: "concierge.draftQueue", params });
+        } catch {
+          // A disconnected client cannot interrupt queued input.
+        }
+      }
+    });
+  }
+
+  function scheduleInputTimeout() {
+    const deadline = inputQueue[0]?.deadline;
+    if (inputTimeoutAt === deadline) return;
     cancelInputTimeout?.();
-    cancelInputTimeout = schedule(
-      () => discardInput("terminal-not-ready"),
-      draftWaitMs,
-    );
+    inputTimeoutAt = deadline;
+    cancelInputTimeout =
+      deadline === undefined
+        ? undefined
+        : schedule(
+            () => {
+              inputTimeoutAt = undefined;
+              cancelInputTimeout = undefined;
+              tryFlushInput();
+            },
+            Math.max(0, deadline - now()),
+          );
   }
 
   function resetQueueWait() {
     cancelInputTimeout?.();
     cancelInputTimeout = undefined;
+    inputTimeoutAt = undefined;
     awaitingPasteOutput = false;
   }
 
@@ -368,6 +434,7 @@ export function createConciergeTerminalHub({
       0,
     );
     if (!inputQueue.length) resetQueueWait();
+    else scheduleInputTimeout();
   }
 
   function notifyDraft(callback: () => void) {
@@ -397,10 +464,10 @@ export function createConciergeTerminalHub({
     });
   }
 
-  function discardInput(reason: ConciergeDraftFailureReason) {
-    const discarded = inputQueue.splice(0);
-    queuedBytes = 0;
-    resetQueueWait();
+  function reportDiscarded(
+    discarded: InputSegment[],
+    reason: ConciergeDraftFailureReason,
+  ) {
     const discardedAt = now();
     for (const segment of discarded) {
       if (segment.kind !== "draft") continue;
@@ -408,18 +475,31 @@ export function createConciergeTerminalHub({
         segment.callbacks.onFailed(reason, discardedAt - segment.queuedAt),
       );
     }
-    if (discarded.length)
-      notifyInputDiscarded(
-        discarded.some((segment) => segment.kind === "draft")
-          ? "draft-failed"
-          : "input-discarded",
-        reason,
-      );
+    if (!discarded.length) return;
+    const lostDraft = discarded.some((segment) => segment.kind === "draft");
+    if (lostDraft) publishDraftQueue();
+    notifyInputDiscarded(
+      lostDraft ? "draft-failed" : "input-discarded",
+      reason,
+    );
+  }
+
+  function discardInput(reason: ConciergeDraftFailureReason) {
+    const discarded = inputQueue.splice(0);
+    queuedBytes = 0;
+    resetQueueWait();
+    reportDiscarded(discarded, reason);
+  }
+
+  function shiftInput() {
+    const segment = inputQueue.shift()!;
+    queuedBytes -= segment.bytes.byteLength;
+    return segment;
   }
 
   function enqueueInput(
     segment: InputSegment,
-    status: "ready" | "terminal-idle",
+    status: ConciergeDraftQueueStatus,
   ) {
     if (queuedBytes + segment.bytes.byteLength > startupInputLimit)
       throw new Error("Concierge startup input limit exceeded");
@@ -429,8 +509,14 @@ export function createConciergeTerminalHub({
     inputQueue.push(segment);
     queuedBytes += segment.bytes.byteLength;
     lastInputAt = now();
-    if (first) restartInputTimeout();
-    if (status === "terminal-idle" && !idling && (stopped || first)) {
+    if (first) scheduleInputTimeout();
+    if (segment.kind === "draft") publishDraftQueue();
+    if (
+      status === "terminal-idle" &&
+      !starting &&
+      !idling &&
+      (stopped || first)
+    ) {
       try {
         onDemand?.();
       } catch (error) {
@@ -444,9 +530,17 @@ export function createConciergeTerminalHub({
     if (flushingInput || (inputSeenUsable && !inputQueue.length)) return;
     flushingInput = true;
     try {
+      const expired: InputSegment[] = [];
+      const at = now();
+      while (inputQueue[0] && inputQueue[0].deadline <= at)
+        expired.push(shiftInput());
+      reportDiscarded(expired, "wait-timeout");
       while (!awaitingPasteOutput) {
         const state = inputScreen();
-        if (state === "usable") inputSeenUsable = true;
+        if (state === "usable" && !inputSeenUsable) {
+          inputSeenUsable = true;
+          publishDraftQueue();
+        }
         const segment = inputQueue[0];
         if (!segment) break;
         // A startup dialog can consume keys before the first draft. Keys left
@@ -456,8 +550,7 @@ export function createConciergeTerminalHub({
           (state !== "dialog" || inputSeenUsable || segment.kind !== "keys")
         )
           break;
-        inputQueue.shift();
-        queuedBytes -= segment.bytes.byteLength;
+        shiftInput();
         if (segment.kind === "draft") awaitingPasteOutput = true;
         try {
           writeNow(segment.bytes);
@@ -467,12 +560,13 @@ export function createConciergeTerminalHub({
           return;
         }
         if (segment.kind === "draft") {
-          if (inputQueue.length) restartInputTimeout();
+          publishDraftQueue();
           const waitedMs = now() - segment.queuedAt;
           notifyDraft(() => segment.callbacks.onDelivered(waitedMs));
         }
       }
       if (!inputQueue.length) resetQueueWait();
+      else scheduleInputTimeout();
     } finally {
       flushingInput = false;
     }
@@ -530,6 +624,8 @@ export function createConciergeTerminalHub({
     attached = undefined;
     inputSeenUsable = false;
     owner = undefined;
+    starting = restarting = idling = false;
+    vmWait = undefined;
     discardInput("terminal-exited");
     for (const client of clients)
       client({ method: "concierge.exit", params: result });
@@ -544,6 +640,28 @@ export function createConciergeTerminalHub({
     get queuedDraftCount() {
       return inputQueue.filter((segment) => segment.kind === "draft").length;
     },
+    get draftQueue(): ConciergeDraftQueue {
+      const drafts = inputQueue.flatMap((segment) =>
+        segment.kind === "draft" ? [segment.text] : [],
+      );
+      const phase =
+        restarting || (idling && drafts.length)
+          ? "restarting"
+          : starting || (drafts.length && !inputSeenUsable)
+            ? "starting"
+            : undefined;
+      return {
+        drafts,
+        ...(phase && { phase }),
+        ...(vmWait && { vmWait }),
+      };
+    },
+    get acceptsDraft() {
+      return (
+        !exited &&
+        (hub.status === "ready" || !!onDemand || starting || restarting)
+      );
+    },
     get terminalSize() {
       return requestedSize ?? conciergeTerminalSize;
     },
@@ -551,12 +669,27 @@ export function createConciergeTerminalHub({
       return { lastInputAt, lastOutputAt, pendingDraft };
     },
     prepareOnDemand() {
+      hub.beginStartup();
       stopped = false;
       idling = false;
       inputSeenUsable = false;
       filter = createTerminalFilter();
       startupBytes = 0;
       screen.reset();
+    },
+    beginStartup() {
+      if (starting) return;
+      starting = true;
+      publishDraftQueue();
+    },
+    setVmWait(wait?: ConciergeVmWait) {
+      if (
+        wait?.detail === vmWait?.detail &&
+        wait?.runningActors.join(",") === vmWait?.runningActors.join(",")
+      )
+        return;
+      vmWait = wait;
+      publishDraftQueue();
     },
     announceNewSession() {
       // The host banner belongs in client replay, outside the guest screen.
@@ -570,6 +703,7 @@ export function createConciergeTerminalHub({
     },
     beginIdleShutdown() {
       idling = true;
+      publishDraftQueue();
     },
     get hasOnDemandInput() {
       return inputQueue.length > 0;
@@ -579,23 +713,35 @@ export function createConciergeTerminalHub({
       restarting = true;
       attached = undefined;
       inputSeenUsable = false;
-      discardInput("terminal-restarting");
+      awaitingPasteOutput = false;
+      // Raw keys belong to the old PTY. Keep authorized drafts and their deadlines.
+      inputQueue = inputQueue.filter((segment) => segment.kind === "draft");
+      queuedBytes = inputQueue.reduce(
+        (total, segment) => total + segment.bytes.byteLength,
+        0,
+      );
+      scheduleInputTimeout();
       filter = createTerminalFilter();
       hub.data(Buffer.from("\r\n\x1b[0m--- Concierge VM restart ---\r\n"));
       screen.reset();
       startupBytes = 0;
       notice("recycle-started");
+      publishDraftQueue();
     },
     finishRecycle() {
       restarting = false;
       notice("recycle-finished");
+      publishDraftQueue();
+      tryFlushInput();
     },
     stopSession(preserveOnDemandInput = false, notify = true) {
       attached = undefined;
-      restarting = false;
+      starting = restarting = false;
+      vmWait = undefined;
       idling = false;
       inputSeenUsable = false;
       if (!preserveOnDemandInput) discardInput("terminal-stopped");
+      publishDraftQueue();
       if (stopped) return;
       stopped = true;
       if (notify) notice(onDemand ? "concierge-idle" : "concierge-stopped");
@@ -709,6 +855,7 @@ export function createConciergeTerminalHub({
       stopped = false;
       inputSeenUsable = false;
       attached = attachment;
+      attachmentReady = false;
       const { cols, rows } = hub.terminalSize;
       screen.resize(attachedSize.cols, attachedSize.rows);
       screen.reset();
@@ -749,6 +896,9 @@ export function createConciergeTerminalHub({
         if (!managed) exit({ exitCode: null });
         throw error;
       }
+      starting = false;
+      attachmentReady = true;
+      publishDraftQueue();
       tryFlushInput();
     },
     get status() {
@@ -823,24 +973,35 @@ export function createConciergeTerminalHub({
         (inputQueue.length && inputScreen() !== "dialog")
       ) {
         if (input.length && (status === "ready" || owner))
-          enqueueInput({ kind: "keys", bytes: Buffer.from(input) }, status);
+          enqueueInput(
+            {
+              kind: "keys",
+              bytes: Buffer.from(input),
+              deadline: inputQueue.at(-1)?.deadline ?? now() + startupKeyWaitMs,
+            },
+            status,
+          );
         return;
       }
       writeNow(input);
     },
-    queueDraft(bytes: Uint8Array, callbacks: DraftCallbacks) {
+    queueDraft(text: string, callbacks: DraftCallbacks) {
       const status = hub.status;
-      if (status !== "ready" && status !== "terminal-idle")
+      if (status === "terminal-exited" || !hub.acceptsDraft)
         throw new Error(status);
+      const bytes = Buffer.from(`${pasteStart}${text}${pasteEnd}`);
       if (status === "ready" && inputSeenUsable && !inputQueue.length) {
         writeNow(bytes);
         return false;
       }
+      const queuedAt = now();
       enqueueInput(
         {
           kind: "draft",
-          bytes: Buffer.from(bytes),
-          queuedAt: now(),
+          bytes,
+          text,
+          queuedAt,
+          deadline: queuedAt + draftWaitMs,
           callbacks,
         },
         status,

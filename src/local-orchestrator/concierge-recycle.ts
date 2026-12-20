@@ -472,6 +472,7 @@ export function createConciergeRecycleController({
               }
             }
             sessionSignal.throwIfAborted();
+            terminal.beginStartup();
             result = await launch({
               signal: sessionSignal,
               resume,

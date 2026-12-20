@@ -2380,8 +2380,9 @@ Workplace にも通知が出る。Workplace の終了確認を開くと、`get_i
 
 Workplace は Concierge の VM を寿命の前に入れ替える。新しいセッションでは
 `/state` の会話を継続し、最新の記憶を読み込む。ブラウザーの接続先や端末の入力権は
-引き継がれ、入れ替え中の入力は受け付けない。Workplace パネルには直近の入れ替えの
-時刻と結果が残る。
+引き継がれる。入れ替え中に Workplace から送った下書きは、次の端末が準備できたら
+順に一度ずつ入力欄に入る。入れ替え中は端末に直接入力できない。Workplace パネルには
+直近の入れ替えの時刻と結果が残る。
 
 寿命の通知が出てから、auto モードで端末への入力が 2 分以上なく、出力が 30 秒以上なく、
 未送信の下書きやその Concierge が依頼した実行中の actor がいないときに、ホストが
@@ -2477,6 +2478,16 @@ a Workplace restart. Choose 「新しい会話」 to start fresh. It stops an
 active turn and discards queued drafts with reason `new-session`. Workplace
 records `concierge.new-session` without conversation or draft content.
 Terminal size changes made while idle are applied at the next start.
+
+端末が準備されるまで、Workplace は送った下書きをホストの待ち行列に保持する。
+Concierge の画面では「VM 枠の空き待ち」「起動中」「入れ替え中」と下書きの件数を表示し、
+枠待ちの間は現在の対象で実行中の役割（例：Worker）も表示する。「詳しく」で下書きの
+内容を確認できる。同じ Workplace を再読み込みしても待ち行列が見える。
+端末が準備されると下書きを送った順に一度ずつ入力欄に入れる。起動に失敗した場合や、
+送信から 15 分を過ぎた下書きは、理由を表示して待ち行列から取り除く。
+修理の期限までに端末が準備できなければ、修理を終了し、待っている下書きを引き継いで
+通常の起動に切り替える。
+
 Set `concierge.idleMinutes` to an integer from 1 to 120 in private
 `local.json` and restart Workplace to change the timeout. Automatic
 failure signals and Concierge recovery actions remain available in v1.

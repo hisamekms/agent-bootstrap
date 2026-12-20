@@ -771,6 +771,16 @@ ol {
 #terminal-notice button:focus-visible {
   outline-color: currentColor;
 }
+#terminal-draft-queue {
+  margin-block-end: var(--space-group);
+  color: var(--text-2);
+  font: var(--type-meta);
+}
+#terminal-draft-contents {
+  max-block-size: 20vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 #terminal {
   position: relative;
   min-height: 0;
