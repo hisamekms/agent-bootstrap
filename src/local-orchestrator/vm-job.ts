@@ -51,8 +51,12 @@ function vmJobs(env: NodeJS.ProcessEnv): VmJobsConfig {
   return readLayer("user", undefined, env).vmJobs ?? { slots: 1 };
 }
 
+export function vmJobSlots(env: NodeJS.ProcessEnv): number {
+  return vmJobs(env).slots;
+}
+
 export function hasSharedVmJobs(env: NodeJS.ProcessEnv): boolean {
-  return vmJobs(env).slots > 1;
+  return vmJobSlots(env) > 1;
 }
 
 export class ExecutorVmStartCancelled extends Error {
@@ -502,6 +506,9 @@ export function createVmJobWaiter<Request>(
   };
   return {
     cancel,
+    refresh() {
+      if (turn.lease) refreshExclusiveTurn(userStateDirectory(env), turn.token);
+    },
     cancelRequest(owner: object) {
       if (owner === exclusiveOwner) cancel();
     },

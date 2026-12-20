@@ -6,6 +6,7 @@ import { readClaudeRunMetrics } from "../claude-code.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   conductorReserved,
+  conductorReservationIndexSchema,
   conductorExecutionFinished,
   conductorRuntimeId,
   reservedConductorExecutions,
@@ -2269,6 +2270,7 @@ export class OrchestratorStore {
           connection.exec(executionTaskIndexSchema);
           connection.exec(goalTimelineIndexSchema);
           connection.exec(taskPublishIndexSchema);
+          connection.exec(conductorReservationIndexSchema);
           connection.exec(stallAuditIndex);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
@@ -2572,30 +2574,38 @@ export class OrchestratorStore {
           id: string;
           data: string;
           launcherStopped: number;
+          msbHomeDigest: string | null;
         }>(
           // Early Conductor records carry only a PID. Match the scheduler
           // session enclosing the start event rather than trusting PID alone.
-          `SELECT s.subject_kind AS subject, s.subject_id AS id, s.data,
-           EXISTS (
-             SELECT 1 FROM events b
-             JOIN actor_sessions a ON a.id = b.session_id
-             JOIN events e ON e.session_id = b.session_id
-             WHERE b.kind = 'session.started' AND b.rowid < s.rowid
-               AND a.actor = 'Concierge' AND a.session_kind <> 'interactive'
-               AND e.kind = 'session.ended' AND e.rowid > s.rowid
-               AND json_extract(e.data, '$.code') = 'interrupted'
-               AND json_extract(e.data, '$.origin') IN ('operator', 'host')
-               AND json_extract(b.data, '$.pid') = json_extract(s.data, '$.pid')
-               AND (json_extract(s.data, '$.sessionId') IS NULL
-                 OR json_extract(s.data, '$.sessionId') = b.session_id)
-           ) AS launcherStopped
-         FROM events s WHERE s.kind = 'conductor.execution-started'
-           AND NOT EXISTS (
-             SELECT 1 FROM events f
-             WHERE f.kind = 'conductor.execution-finished'
-               AND f.subject_kind = s.subject_kind AND f.subject_id = s.subject_id
-               AND json_extract(f.data, '$.executionId') = json_extract(s.data, '$.executionId')
-           ) ORDER BY s.rowid`,
+          `WITH unfinished AS (
+            SELECT s.rowid AS started, s.subject_kind AS subject,
+              s.subject_id AS id, s.data,
+              (SELECT b.id FROM events b JOIN actor_sessions a ON a.id = b.session_id
+               WHERE b.kind = 'session.started' AND b.rowid < s.rowid
+                 AND a.actor = 'Concierge' AND a.session_kind <> 'interactive'
+                 AND json_extract(b.data, '$.pid') = json_extract(s.data, '$.pid')
+                 AND (json_extract(s.data, '$.sessionId') IS NULL
+                   OR json_extract(s.data, '$.sessionId') = b.session_id)
+               ORDER BY b.rowid DESC LIMIT 1) AS owner
+            FROM events s WHERE s.kind = 'conductor.execution-started'
+              AND NOT EXISTS (
+                SELECT 1 FROM events f
+                WHERE f.kind = 'conductor.execution-finished'
+                  AND f.subject_kind = s.subject_kind AND f.subject_id = s.subject_id
+                  AND json_extract(f.data, '$.executionId') = json_extract(s.data, '$.executionId')
+              )
+          )
+          SELECT s.subject, s.id, s.data,
+            json_extract(b.data, '$.msbHomeDigest') AS msbHomeDigest,
+            EXISTS (
+              SELECT 1 FROM events e WHERE e.session_id = b.session_id
+                AND e.kind = 'session.ended' AND e.rowid > s.started
+                AND json_extract(e.data, '$.code') = 'interrupted'
+                AND json_extract(e.data, '$.origin') IN ('operator', 'host')
+            ) AS launcherStopped
+          FROM unfinished s LEFT JOIN events b ON b.id = s.owner
+          ORDER BY s.started`,
         )
         .all()
         .map(({ data, ...row }) => ({
@@ -2603,6 +2613,7 @@ export class OrchestratorStore {
           ...(JSON.parse(data) as {
             executionId: string;
             pid?: number;
+            reservedGoalId?: string | null;
             work: ConductorTarget["work"];
             version: ConductorExecution["expected"];
           }),
@@ -2611,16 +2622,25 @@ export class OrchestratorStore {
           ({ executionId }) => !reservedConductorExecutions.has(executionId),
         ),
     );
-    const owners = new Map<number, boolean>();
-    for (const { pid, launcherStopped } of unfinished) {
-      if (pid !== undefined)
-        owners.set(pid, !!launcherStopped && owners.get(pid) !== false);
+    const owners = new Map<
+      string,
+      { pid: number; digest: string | null; confirmed: boolean }
+    >();
+    for (const { pid, launcherStopped, msbHomeDigest: digest } of unfinished) {
+      if (pid === undefined)
+        throw new ConductorRecoveryError(0, undefined, "missing-pid");
+      const key = JSON.stringify([pid, digest]);
+      owners.set(key, {
+        pid,
+        digest,
+        confirmed: !!launcherStopped && owners.get(key)?.confirmed !== false,
+      });
     }
-    for (const [pid, confirmed] of owners) {
+    for (const { pid, digest, confirmed } of owners.values()) {
       if (
         !Number.isSafeInteger(pid) ||
         pid < 1 ||
-        !(await verifyStopped(pid, confirmed ? true : undefined))
+        !(await verifyStopped(pid, confirmed ? true : undefined, digest))
       )
         throw new ConductorRecoveryError(pid);
     }
@@ -2628,7 +2648,15 @@ export class OrchestratorStore {
     this.#workflowWrite((db, audit) => {
       // A competing launcher may have started while ownership was checked.
       if (schedulerActive(db)) return;
-      for (const { subject, id, executionId, work, version } of unfinished) {
+      const releasedGoals = new Set<string>();
+      for (const {
+        subject,
+        id,
+        executionId,
+        work,
+        version,
+        reservedGoalId,
+      } of unfinished) {
         if (
           reservedConductorExecutions.has(executionId) ||
           conductorExecutionFinished(db, subject, id, executionId)
@@ -2641,6 +2669,7 @@ export class OrchestratorStore {
           outcome: "interrupted",
           reason: "runtime-restarted",
         });
+        if (reservedGoalId) releasedGoals.add(reservedGoalId);
         if (work !== "decision-ask-back" || !version.trigger) continue;
         const pending = db
           .query(
@@ -2661,14 +2690,17 @@ export class OrchestratorStore {
             },
           );
       }
+      for (const goalId of releasedGoals)
+        this.#prepareGoalHandoffs(db, audit, goalId);
     });
   }
 
   async recoverConductorSessions(verifyStopped: VerifyConductorOwner) {
     const sessions = this.#read(() =>
       this.#db
-        .query<{ id: string; pid: number }>(
-          `SELECT s.id, json_extract(e.data, '$.pid') AS pid
+        .query<{ id: string; pid: number; msbHomeDigest: string | null }>(
+          `SELECT s.id, json_extract(e.data, '$.pid') AS pid,
+             json_extract(e.data, '$.msbHomeDigest') AS msbHomeDigest
          FROM actor_sessions s JOIN events e ON e.session_id = s.id
          WHERE s.actor = 'Concierge' AND s.status = 'active'
            AND s.session_kind <> 'interactive' AND e.kind = 'session.started'
@@ -2676,8 +2708,9 @@ export class OrchestratorStore {
         )
         .all(),
     );
-    for (const { id, pid } of sessions) {
-      if (pid < 1 || !(await verifyStopped(pid))) continue;
+    for (const { id, pid, msbHomeDigest } of sessions) {
+      if (pid < 1 || !(await verifyStopped(pid, undefined, msbHomeDigest)))
+        continue;
       this.#write((at) => {
         const ended = this.#db
           .query(
@@ -2791,15 +2824,16 @@ export class OrchestratorStore {
             ...settled,
             work: execution.target.work,
             version: execution.expected,
-            ...(reason &&
-              execution.boundaryReason && {
-                boundaryReason: execution.boundaryReason,
-              }),
+            ...(execution.boundaryReason && {
+              boundaryReason: execution.boundaryReason,
+            }),
             ...(execution.questionDurationMs && {
               questionDurationMs: execution.questionDurationMs,
             }),
           },
         );
+        const goalId = execution.target.goalId;
+        if (goalId) this.#prepareGoalHandoffs(db, audit, goalId, execution.id);
         return settled;
       });
     } finally {
@@ -4463,6 +4497,43 @@ export class OrchestratorStore {
     });
   }
 
+  readyV2Tasks(before: string, skip: ReadonlySet<string>) {
+    return this.workflowRead((db) => {
+      if (this.#hostCheckJob()) return [];
+      return [
+        ...startableV2TaskIds(db, this.#maxActiveTasksPerGoal),
+        ...retryableV2PlanIds(db, before, this.#maxActiveTasksPerGoal),
+      ].flatMap((row) => {
+        const task = this.#firstV2Task([row], skip);
+        return task ? [task] : [];
+      });
+    });
+  }
+
+  conductorReadyOrder(
+    id: string,
+    task?: V2Task,
+    triggerEventId?: string,
+    eligibleAt?: number,
+  ) {
+    return this.workflowRead((db) => {
+      const event = db
+        .query<{ at: string; eventOrder: number }>(
+          `SELECT at, rowid AS eventOrder FROM events
+          WHERE (?1 IS NOT NULL AND id = ?1) OR
+            (?1 IS NULL AND subject_kind = 'task' AND subject_id = ?2
+              AND kind = 'task.stage-changed')
+          ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(triggerEventId ?? null, task?.taskId ?? null);
+      return {
+        at: eligibleAt ?? Date.parse(event?.at ?? task?.updatedAt ?? ""),
+        eventOrder: event?.eventOrder ?? 0,
+        id,
+      };
+    });
+  }
+
   waitingV2Tasks() {
     return this.workflowRead((db) =>
       waitingV2TaskIds(db).flatMap(({ taskId }) => {
@@ -5030,6 +5101,11 @@ export class OrchestratorStore {
   }
 
   nextGoalPlanningCandidate(now: number, busy?: (goalId: string) => boolean) {
+    const next = this.goalPlanningCandidates(now, busy).next();
+    return next.done ? undefined : next.value;
+  }
+
+  *goalPlanningCandidates(now: number, busy?: (goalId: string) => boolean) {
     if (this.#hostCheckJob()) return;
     for (const { id } of this.#read(() => idlePlanningGoals(this.#db))) {
       if (busy?.(id) || this.#read(() => this.#goalWaiting(id))) continue;
@@ -5057,7 +5133,12 @@ export class OrchestratorStore {
         continue;
       const goal = this.getGoal(id);
       if (!goal) continue;
-      return { goal, ...planning, scanFailures: scan.length };
+      yield {
+        goal,
+        ...planning,
+        scanFailures: scan.length,
+        retryAt: scan[0] && Date.parse(scan[0].at) + 30_000 * scan.length,
+      };
     }
   }
 
@@ -5097,26 +5178,34 @@ export class OrchestratorStore {
   }
 
   prepareGoalHandoffs(goalId: string, expected?: ConductorExecution) {
-    return this.workflowWrite((db, audit) => {
-      if (v2GoalDiscardOrigin(db, goalId)) return false;
-      const tasks = db
-        .query<{ id: string }>(
-          "SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN ('done', 'withdrawn') ORDER BY updated_at, task_id",
-        )
-        .all(goalId);
-      for (const { id } of tasks)
-        if (
-          !appendTerminalTaskNotes(
-            db,
-            audit,
-            goalId,
-            id,
-            this.currentConductorExecution?.id,
-          )
-        )
-          return false;
-      return true;
-    }, expected);
+    return this.workflowWrite(
+      (db, audit) =>
+        this.#prepareGoalHandoffs(
+          db,
+          audit,
+          goalId,
+          this.currentConductorExecution?.id,
+        ),
+      expected,
+    );
+  }
+
+  #prepareGoalHandoffs(
+    db: Connection,
+    audit: WorkflowAudit,
+    goalId: string,
+    reservedBy?: string,
+  ) {
+    if (v2GoalDiscardOrigin(db, goalId)) return false;
+    const tasks = db
+      .query<{ id: string }>(
+        "SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN ('done', 'withdrawn') ORDER BY updated_at, task_id",
+      )
+      .all(goalId);
+    for (const { id } of tasks)
+      if (!appendTerminalTaskNotes(db, audit, goalId, id, reservedBy))
+        return false;
+    return true;
   }
 
   selectedGoalHandoffs(taskId: string): readonly string[] {
@@ -13069,6 +13158,7 @@ ${result.tail}`,
     actor: ActorKind,
     runtimeId: string,
     exclusive: boolean | "interactive" | "scheduler" = false,
+    msbHomeDigest?: string,
   ) {
     const kind = oneOf(actor, ACTOR_KINDS);
     const runtime = identifier(runtimeId);
@@ -13118,7 +13208,11 @@ ${result.tail}`,
         {
           actor: kind,
           ...(sessionKind !== "resident" && { sessionKind }),
-          ...(ownsWork && kind === "Concierge" && { pid: process.pid }),
+          ...(ownsWork &&
+            kind === "Concierge" && {
+              pid: process.pid,
+              ...(msbHomeDigest !== undefined && { msbHomeDigest }),
+            }),
         },
         { sessionId: id },
       );

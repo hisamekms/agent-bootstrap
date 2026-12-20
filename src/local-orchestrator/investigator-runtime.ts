@@ -49,7 +49,7 @@ import {
   plannerCreatedTask,
   replanAuthorized,
   replanAttemptCount,
-  replanRetryAt,
+  replanRetry,
   v2Diagnosis,
   v2InvestigatorRun,
   type InvestigatorRun,
@@ -934,6 +934,7 @@ export async function tickInvestigator(
 
     if (run) return finish(run, "failed", 0, "investigator-interrupted");
     if (!investigate || !canStart()) return false;
+    if (!store.prepareGoalHandoffs(state.goalId, execution)) return false;
     const note = store.getGoalNote(state.goalId);
     const exhaustedAction =
       context.repair &&
@@ -1183,8 +1184,10 @@ export async function tickInvestigator(
           throw new GoalPlannerFailure(credentialHoldReason(error));
         }
         result = parseDiagnosis(answer, builtInCredentialMatch);
-        if (!result.ok && result.error === "credential-leak")
+        if (!result.ok && result.error === "credential-leak") {
           failure = result.error;
+          recordConductorBoundary(store, failure, execution);
+        }
       } catch (error) {
         if (mustPropagate(error)) throw error;
         if (
@@ -1231,7 +1234,7 @@ export async function tickInvestigator(
       replanning &&
       store.workflowRead((db) => ({
         attempt: replanAttemptCount(db, state) + 1,
-        retryAt: replanRetryAt(db, state),
+        retry: replanRetry(db, state),
         source: db
           .query<{ id: string }>(
             `SELECT id FROM events WHERE subject_id = ?
@@ -1242,8 +1245,8 @@ export async function tickInvestigator(
     if (
       replanningSource &&
       replanningSource.attempt <= REPLAN_ATTEMPT_LIMIT &&
-      replanningSource.retryAt !== null &&
-      now() < replanningSource.retryAt
+      replanningSource.retry &&
+      now() < replanningSource.retry.at
     )
       continue;
     const changed = dispatch
@@ -1251,9 +1254,13 @@ export async function tickInvestigator(
           {
             work: replanning ? "replan" : "investigate",
             task: state,
+            goalId: state.goalId,
             ...(replanningSource && {
-              goalId: state.goalId,
               attempt: replanningSource.attempt,
+              ...(replanningSource.retry && {
+                readyAt: replanningSource.retry.at,
+                readyEventId: replanningSource.retry.id,
+              }),
               ...(replanningSource.source && {
                 triggerEventId: replanningSource.source.id,
                 triggerKind: "task.investigator-finished",
@@ -1281,7 +1288,7 @@ async function replan(
   const { store, goalPlanner: planner, scan, currentMain } = options;
   const pending = store.workflowRead((db) => ({
     attempts: replanAttemptCount(db, state),
-    retryAt: replanRetryAt(db, state),
+    retryAt: replanRetry(db, state)?.at ?? null,
     recorded: v2Diagnosis(db, state.taskId),
   }));
   const diagnosis = pending.recorded?.diagnosis;
@@ -1358,7 +1365,7 @@ async function replan(
     const executionId = randomUUID();
     // The execution ID also binds the replacement answer to this one-shot turn.
     const authorized = store.workflowWrite((db, audit) => {
-      const retryAt = replanRetryAt(db, state);
+      const retryAt = replanRetry(db, state)?.at ?? null;
       if (
         v2Task(db, state.taskId)?.revision !== state.revision ||
         goalNoteBoundaryHold(db, state.goalId) ||

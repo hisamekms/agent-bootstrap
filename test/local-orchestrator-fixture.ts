@@ -25,12 +25,13 @@ export function orchestratorFixture(
   prefix: string,
   parent = realpathSync(tmpdir()),
   verificationProfile?: ProfileName,
+  options?: Parameters<typeof OrchestratorStore.open>[3],
 ) {
   const temp = mkdtempDisposableSync(join(parent, prefix));
   const root = temp.path;
   const filename = join(root, "state.db");
   try {
-    const database = openTestStore(filename, verificationProfile);
+    const database = openTestStore(filename, verificationProfile, options);
     return {
       root,
       filename,

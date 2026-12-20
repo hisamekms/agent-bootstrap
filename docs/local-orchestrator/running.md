@@ -1083,6 +1083,15 @@ run the command again to see the current records. For a scheduler session
 ended by this command, Workplace accepts the recorded confirmation that the
 old launcher stopped and still checks for its resources before recording the
 unfinished work as interrupted.
+Workplace compares the `MSB_HOME` digest recorded at scheduler startup before
+checking ownership. A digest mismatch stops automatic recovery. Start
+Workplace with the original `MSB_HOME` in that case.
+
+未完了の旧記録に `MSB_HOME` のダイジェストまたは PID がない場合は、以下の手順で旧
+launcher と VM の停止、および予約とリースの解放を確認する。元の `MSB_HOME` と同じ
+target を使い、その記録を照合できる更新前の Workplace で復旧を完了してから更新する。
+必要ならその版で `agent-bootstrap reconcile` を実行する。更新前の Workplace を正常に
+停止し、未完了の実行を残さずに新版を起動する。
 
 If startup reports `conductor-previous-resources-active`, check the VM names,
 reservation paths and volume names shown with the error. Use the same
@@ -1520,6 +1529,12 @@ enforcement. GitHub's **Require branches to be up to date before merging**
 setting also protects direct GitHub merges when main advances in the same
 cycle. Task and recovery budgets are spent per Task, so total Goal spend
 can grow with `goalConcurrency`.
+
+プロジェクト全体で起動準備中・実行中の仕事を制限するには、そのプロジェクトの
+private `local.json` に `pacing.projectConcurrency` を 1〜8 で設定する。
+実効上限はこの値とユーザー設定の `vmJobs.slots` の小さい方で、省略時は VM 枠数を使う。
+VM を使わない仕事も上限に数え、枠待ちと人待ちは除く。共有 VM はホスト全体の枠数と
+CPU・メモリの予算を使う。Check、ホスト検査、依存ビルドは独占枠を待つ。
 
 Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's
 wait for an already-started Task. Set it to 0 to start immediately and record

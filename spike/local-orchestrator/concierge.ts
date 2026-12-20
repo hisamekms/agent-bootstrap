@@ -82,6 +82,7 @@ import {
   watchWorkplaceUpdate,
 } from "../../src/local-orchestrator/workplace-release.ts";
 import {
+  conductorMsbHomeDigest,
   conductorOwnerVerifier,
   createWorkplaceUpdateControl,
   workplaceAdmissionNotices,
@@ -234,7 +235,22 @@ export function conciergeFailure(stage: string, error: unknown): string {
   if (error instanceof MsbHomeError)
     return withCause("runtime-home-invalid", error.next);
   if (error instanceof ConductorRecoveryError) {
-    const { pid, resources } = error;
+    const { pid, resources, ownershipProblem } = error;
+    if (
+      ownershipProblem === "missing-home" ||
+      ownershipProblem === "missing-pid"
+    ) {
+      const missing =
+        ownershipProblem === "missing-home"
+          ? "MSB_HOME digest"
+          : "launcher PID";
+      return [
+        `${message} (${error.code}, missing ${missing})`,
+        "next: Confirm the old launcher and its VMs have stopped. Use the previous compatible release with the original MSB_HOME to complete recovery before updating. Follow Recover after a crash in docs/local-orchestrator/running.md.",
+      ].join("\n");
+    }
+    if (ownershipProblem === "different-home")
+      return `${message} (${error.code}, PID ${pid})\nnext: Start Workplace with the original MSB_HOME recorded by the old launcher.`;
     const blockers = resources
       ? [
           ...resources.reservations.map(
@@ -1159,6 +1175,7 @@ async function launchConcierge(
           registerConductorWake(wake) {
             wakeConductor = wake;
           },
+          conductorMsbHomeDigest: conductorMsbHomeDigest(home),
           verifyConductorOwner: conductorOwnerVerifier(
             home,
             Object.fromEntries(

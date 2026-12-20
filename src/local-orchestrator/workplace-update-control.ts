@@ -77,7 +77,14 @@ export function conductorOwnerVerifier(
   volumes: Readonly<Record<string, { hasLeaseForPid(pid: number): boolean }>>,
   ownerAlive = microsandboxOwnerAlive,
 ): VerifyConductorOwner {
-  return async (pid, launcherStopped) => {
+  const digest = conductorMsbHomeDigest(home);
+  return async (pid, launcherStopped, previousDigest) => {
+    if (digest !== previousDigest)
+      throw new ConductorRecoveryError(
+        pid,
+        undefined,
+        previousDigest == null ? "missing-home" : "different-home",
+      );
     let resources: ConductorRecoveryError["resources"];
     try {
       if (!launcherStopped && pid !== process.pid && ownerAlive(pid))
@@ -97,6 +104,10 @@ export function conductorOwnerVerifier(
       throw new ConductorRecoveryError(pid, resources);
     return true;
   };
+}
+
+export function conductorMsbHomeDigest(home: string) {
+  return createHash("sha256").update(home).digest("hex");
 }
 
 export class WorkplaceAdmissionClosed extends Error {

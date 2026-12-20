@@ -2426,7 +2426,9 @@ test("host-check migration preserves legacy evidence and constrains the new appr
         'events_recent_goal_milestones_v1', 'events_goal_pr_state_v1', 'executions_goal_decomposition_v1',
         'events_task_publish_close_results_v1', 'events_task_publish_branch_outcomes_v1',
         'events_human_decision_candidate', 'events_human_decision_type',
-        'events_review_answer_result', 'events_stall_state_v1')
+        'events_review_answer_result', 'events_stall_state_v1',
+        'events_conductor_finished_v1', 'events_conductor_goal_started_v1',
+        'events_conductor_task_started_v1')
     ORDER BY name`;
   const approvalRows = `SELECT id, proposal_id, gate, digest, policy, policy_source, answerer_kind,
         answerer_json, decision, at, policy_details_json, reasons_json FROM approvals ORDER BY rowid`;
@@ -2599,11 +2601,16 @@ test("host-check migration preserves legacy evidence and constrains the new appr
       db
         .query(
           `SELECT name FROM sqlite_schema WHERE type = 'index'
-           AND name IN ('events_review_answer_result', 'events_stall_state_v1')
+           AND name IN ('events_review_answer_result', 'events_stall_state_v1',
+             'events_conductor_finished_v1', 'events_conductor_goal_started_v1',
+             'events_conductor_task_started_v1')
            ORDER BY name`,
         )
         .all(),
       [
+        { name: "events_conductor_finished_v1" },
+        { name: "events_conductor_goal_started_v1" },
+        { name: "events_conductor_task_started_v1" },
         { name: "events_review_answer_result" },
         { name: "events_stall_state_v1" },
       ],

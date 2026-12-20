@@ -1,4 +1,5 @@
 import { latestObservedPrText } from "../publish/observed-pr.ts";
+import { isBoundaryStop } from "./stop-reasons.ts";
 import {
   recordConductorBoundary,
   StaleConductorExecution,
@@ -1294,8 +1295,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             : undefined;
           releaseWorkerVm = lease?.release;
           lease?.assertCurrent();
-          if (conductorExecution)
-            store.authorizeConductorEffect(true, conductorExecution);
+          if (v2) store.authorizeConductorEffect(true, conductorExecution);
           const run = await launch();
           Object.assign(workerResult, run.claudeMetrics);
           workerResult.invocationId = run.id;
@@ -1372,8 +1372,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             : run;
         },
         async runReviewer(plan, id, context, runOptions) {
-          if (conductorExecution)
-            store.authorizeConductorEffect(true, conductorExecution);
+          if (v2) store.authorizeConductorEffect(true, conductorExecution);
           const run = await host.runReviewer(plan, id, context, {
             ...runOptions,
             taskExecution: true,
@@ -1462,8 +1461,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             if (digest) verificationResult.environmentArchiveDigest = digest;
           }
           const [plan, id, context, runOptions] = args;
-          if (conductorExecution)
-            store.authorizeConductorEffect(true, conductorExecution);
+          if (v2) store.authorizeConductorEffect(true, conductorExecution);
           const run = await host.runVerification(plan, id, context, {
             ...runOptions,
             ...(v2 && { taskExecution: true }),
@@ -1898,8 +1896,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               const environmentArchiveDigest = environment
                 ? deliveredEnvironmentDigest(environment)
                 : null;
-              if (conductorExecution)
-                store.authorizeConductorEffect(true, conductorExecution);
+              if (v2) store.authorizeConductorEffect(true, conductorExecution);
               const result = await host.runVerification(
                 {
                   sandbox: {
@@ -2276,6 +2273,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         conductorExecution,
       },
     ) {
+      if (!conductorExecution)
+        throw new StaleConductorExecution("execution-context-missing");
+      store.requireConductorExecution(conductorExecution);
       if (
         branch !== taskBranch(task.id) ||
         !Number.isSafeInteger(attempt) ||
@@ -2939,7 +2939,16 @@ export async function runTaskActor<T>(
         (isSandboxCancellation(error, stopSignal) ||
           (error instanceof StaleConductorExecution &&
             error.message === "interrupted")));
-    if (ctx.v2 && mode !== "task" && stopped) {
+    const thrownBoundary =
+      error instanceof Error &&
+      "code" in error &&
+      typeof error.code === "string" &&
+      isBoundaryStop(error.code)
+        ? error.code
+        : undefined;
+    if (thrownBoundary) {
+      failure = thrownBoundary;
+    } else if (ctx.v2 && mode !== "task" && stopped) {
       failure = "interrupted";
       stoppedByConductor = true;
     } else if (
@@ -3003,8 +3012,10 @@ export async function runTaskActor<T>(
     if (error instanceof CommitMessageError) next = error.message;
   }
   const timedOut = mode !== "verification" && observed.outcome === "timed-out";
+  if (observed.code && isBoundaryStop(observed.code)) failure = observed.code;
   if (
     mode !== "verification" &&
+    !(failure && isBoundaryStop(failure)) &&
     failure !== "stale-task-stage" &&
     failure !== "interrupted" &&
     failure !== "executor-prompt-changed" &&
@@ -3022,7 +3033,7 @@ export async function runTaskActor<T>(
   if (failure) recordConductorBoundary(store, failure);
   if (
     failure &&
-    failure !== "credential-leak" &&
+    !isBoundaryStop(failure) &&
     mode === "task" &&
     ctx.v2 &&
     stopSignal?.aborted
