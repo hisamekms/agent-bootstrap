@@ -1,3 +1,5 @@
+import { finishDecisionAskBack } from "./decision-ask-back-store.ts";
+import { readClaudeRunMetrics } from "../claude-code.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   conductorReserved,
@@ -2550,6 +2552,21 @@ export class OrchestratorStore {
           .get(execution.subject, execution.subjectId, execution.id);
         if (recorded) return false;
         const reason = execution.staleReason(db);
+        if (
+          reason &&
+          execution.target.work === "decision-ask-back" &&
+          execution.target.triggerEventId
+        )
+          finishDecisionAskBack(
+            db,
+            audit,
+            {
+              kind: execution.subject,
+              id: execution.subjectId,
+              eventId: execution.target.triggerEventId,
+            },
+            { failure: "failed" },
+          );
         const settled: ConductorCompletion = reason
           ? {
               executionId: completion.executionId,
@@ -2605,8 +2622,8 @@ export class OrchestratorStore {
         return false;
       const edited = db
         .query(
-          `SELECT 1 FROM events WHERE subject_kind = 'goal' AND subject_id = ?
-          AND kind = 'goal.note-human-edited' AND json_extract(data, '$.version') > ?`,
+          `SELECT 1 FROM goal_note_versions WHERE goal_id = ? AND version > ?
+          AND json_extract(author_json, '$.writer') = 'human'`,
         )
         .get(execution.target.goalId!, execution.expected.note ?? 0);
       if (!edited) return false;
@@ -2678,7 +2695,7 @@ export class OrchestratorStore {
             executionId: execution.id,
             previousVersion: execution.expected,
             version: next,
-            outcome: execution.outcome,
+            outcome: execution.outcome ?? "succeeded",
           },
         );
       return { result, next };
@@ -4741,6 +4758,7 @@ export class OrchestratorStore {
     for (const { id } of this.#read(() => idlePlanningGoals(this.#db))) {
       if (busy?.(id) || this.#read(() => this.#goalWaiting(id))) continue;
       const turn = this.#read(() => {
+        if (this.#goalNoteSeedRefused(this.#db, id)) return;
         const event = planningTrigger(this.#db, id);
         return (
           event && {
@@ -4776,19 +4794,27 @@ export class OrchestratorStore {
     const id = goal.id;
     const note =
       this.getGoalNote(id) ??
-      this.workflowWrite((db, audit) => {
-        const refused = db
-          .query(
-            `SELECT 1 FROM events e WHERE e.subject_kind = 'goal' AND e.subject_id = ?
-             AND e.kind = 'goal.note-withheld'
-             AND NOT EXISTS (SELECT 1 FROM events c WHERE c.subject_kind = 'goal'
-               AND c.subject_id = e.subject_id AND c.kind = 'goal.boundary-hold-cleared'
-               AND c.rowid > e.rowid)`,
-          )
-          .get(id);
-        return refused ? null : seedGoalNote(db, audit, goal);
-      });
+      this.workflowWrite((db, audit) =>
+        this.#goalNoteSeedRefused(db, id)
+          ? null
+          : seedGoalNote(db, audit, goal),
+      );
     return note ? { ...candidate, note } : undefined;
+  }
+
+  #goalNoteSeedRefused(db: Connection, id: string) {
+    return (
+      db
+        .query(
+          `SELECT 1 FROM events e WHERE e.subject_kind = 'goal' AND e.subject_id = ?
+        AND e.kind = 'goal.note-withheld'
+        AND NOT EXISTS (SELECT 1 FROM goal_note_versions n WHERE n.goal_id = e.subject_id)
+        AND NOT EXISTS (SELECT 1 FROM events c WHERE c.subject_kind = 'goal'
+          AND c.subject_id = e.subject_id AND c.kind = 'goal.boundary-hold-cleared'
+          AND c.rowid > e.rowid)`,
+        )
+        .get(id) !== null
+    );
   }
 
   prepareGoalHandoffs(goalId: string) {
@@ -12628,11 +12654,23 @@ ${result.tail}`,
         !(row.status === "queued" && next === "cancelled")
       )
         throw new OrchestratorStoreError("invalid-transition");
-      let recorded: unknown = stale
-        ? { code: admissionFailed ? "interrupted" : "stale-task-stage" }
-        : resultJson === null
-          ? null
-          : JSON.parse(resultJson);
+      const original: unknown =
+        resultJson === null ? null : JSON.parse(resultJson);
+      let recorded = original;
+      if (stale) {
+        // Only accounting and correlation metadata survive a stale result.
+        const invocationId = (original as { invocationId?: unknown } | null)
+          ?.invocationId;
+        recorded = {
+          ...readTokenReport(original, false),
+          ...readClaudeRunMetrics(original, 2),
+          ...(typeof invocationId === "string" &&
+            /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(invocationId) && {
+              invocationId,
+            }),
+          code: admissionFailed ? "interrupted" : "stale-task-stage",
+        };
+      }
       const layerEvent = this.#db
         .query<{ data: string }>(
           `

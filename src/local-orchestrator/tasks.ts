@@ -1270,6 +1270,8 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           lease?.assertCurrent();
           store.authorizeConductorEffect();
           const run = await launch();
+          Object.assign(workerResult, run.claudeMetrics);
+          workerResult.invocationId = run.id;
           store.assertConductorExecutionCurrent();
           if (run.workSessionDiscard) {
             auditSession("task.work-session-capture", id, {
@@ -1325,12 +1327,10 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             }
             if (blocked) throw new ClaudeRunError(blocked);
           }
-          Object.assign(workerResult, run.claudeMetrics);
           workerResult.failure = run.failure;
           workerResult.outcome = run.outcome;
           workerResult.networkTransient = run.networkTransient;
           if (run.code) workerResult.code = run.code;
-          workerResult.invocationId = run.id;
           return run.outcome === "ok" && workerResult.isError
             ? { ...run, outcome: "failed" }
             : run;

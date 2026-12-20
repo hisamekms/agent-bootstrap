@@ -5,7 +5,6 @@ import {
   type ConductorTarget,
   type ConductorCompletion,
   type DispatchConductorWork,
-  type RequestConductorSlot,
 } from "./conductor-execution.ts";
 import {
   tickDecisionAskBack,
@@ -552,6 +551,16 @@ export class Conductor {
     return this.#turns.get(executionId)?.completion ?? Promise.resolve(false);
   }
 
+  get hasWaitingVm() {
+    return Array.from(this.#turns.values()).some((turn) => turn.waiting);
+  }
+
+  #ordinaryVmWait() {
+    return Array.from(this.#turns.values()).find(
+      (turn) => turn.waiting && turn.ordinaryWait,
+    );
+  }
+
   get hasWaitingExecutorVm() {
     return Array.from(this.#turns.values()).some(
       (turn) => turn.waiting && !turn.ordinaryWait,
@@ -603,7 +612,10 @@ export class Conductor {
             executionId: execution.id,
             outcome: turn.interrupted
               ? ("interrupted" as const)
-              : execution.outcome,
+              : (execution.outcome ??
+                (changed || execution.status === "running"
+                  ? "succeeded"
+                  : "interrupted")),
           };
           settled = store.settleConductorExecution(execution, completion);
         } finally {
@@ -677,8 +689,10 @@ export class Conductor {
     // scheduler's other VM jobs. Leave their exclusive turn intact.
     if (!this.#canStart()) return false;
     const poll = async () => {
-      for (const turn of this.#turns.values())
-        if (turn.ordinaryWait && (await this.#resume(turn, wait))) return true;
+      // Ordinary work shares one scheduler waiter. Poll its existing request
+      // before selecting another job that could take over that waiter.
+      const waiting = this.#ordinaryVmWait();
+      if (waiting && (await this.#resume(waiting, wait))) return true;
       return this.#tickScheduledWork(observation, wait);
     };
     return this.#options.pollVmJobs?.(poll) ?? poll();
@@ -694,10 +708,12 @@ export class Conductor {
       tryVmJobSlot,
       goalPlanner,
     } = this.#options;
-    const dispatch: DispatchConductorWork = (target, acquire, work) =>
-      this.#launch(target, waitForWork, (turn) =>
-        work(() => this.#waitForSlot(turn, acquire, waitForWork)),
+    const dispatch: DispatchConductorWork = async (target, acquire, work) => {
+      if (this.#ordinaryVmWait()) return false;
+      return this.#launch(target, waitForWork, (turn) =>
+        work(() => this.#waitForVm(turn, acquire)),
       );
+    };
     if (
       this.#options.askDecisionAuthor &&
       (await tickDecisionAskBack(
@@ -798,6 +814,10 @@ export class Conductor {
         );
       if (!scheduled) break;
       const { taskId, revision } = scheduled;
+      if (this.#ordinaryVmWait() && scheduled.stage !== "plan") {
+        skipped.add(taskId);
+        continue;
+      }
       let slotConfigError: ConfigError | undefined;
       let launched = false;
       try {
@@ -887,7 +907,6 @@ export class Conductor {
                 },
                 observation?.outage,
                 turn,
-                waitForWork,
               );
               return store.v2Task(taskId)?.revision !== revision;
             } catch (error) {
@@ -932,6 +951,7 @@ export class Conductor {
     if (
       !transitioned &&
       !usedVmSlot &&
+      !this.#ordinaryVmWait() &&
       !observation?.outage &&
       this.#canStart() &&
       goalPlanner
@@ -962,10 +982,8 @@ export class Conductor {
             );
           let release: (() => void) | undefined;
           try {
-            release = await this.#waitForSlot(
-              work,
-              () => tryVmJobSlot("base", true),
-              waitForWork,
+            release = await this.#waitForVm(work, () =>
+              tryVmJobSlot("base", true),
             );
           } catch (error) {
             if (!(error instanceof ConfigError)) throw error;
@@ -983,17 +1001,16 @@ export class Conductor {
     return transitioned;
   }
 
-  async #waitForSlot(
+  async #waitForVm<T>(
     turn: ConductorTurn,
-    acquire: RequestConductorSlot,
-    waitForWork: boolean,
-  ) {
+    poll: () => T | null | undefined,
+  ): Promise<T | undefined> {
     const { store } = this.#options;
     store.assertConductorExecutionCurrent();
-    const release = acquire();
-    if (release !== undefined || waitForWork) return release ?? undefined;
+    const ready = poll();
+    if (ready !== undefined) return ready ?? undefined;
     turn.ordinaryWait = true;
-    return new Promise<(() => void) | undefined>((resolve, reject) => {
+    return new Promise<T | undefined>((resolve, reject) => {
       turn.park((cancel) => {
         try {
           if (cancel) {
@@ -1002,9 +1019,9 @@ export class Conductor {
             return true;
           }
           store.assertConductorExecutionCurrent();
-          const slot = acquire();
-          if (slot === undefined) return false;
-          resolve(slot ?? undefined);
+          const resumed = poll();
+          if (resumed === undefined) return false;
+          resolve(resumed ?? undefined);
         } catch (error) {
           reject(error);
         }
@@ -1063,7 +1080,6 @@ export class Conductor {
     tryVmJobSlot: ConductorOptions["tryVmJobSlot"],
     outage: HostRecoveryObservations["outage"],
     turn: ConductorTurn,
-    waitForWork: boolean,
   ) {
     const { store, tasks } = this.#options;
     const state = scheduled.holdReason
@@ -1074,14 +1090,7 @@ export class Conductor {
       state.stage === "implement" &&
       store.workflowRead((db) => executorQuestion(db, state));
     if (question && question.pending) {
-      await this.#answerQuestion(
-        state,
-        question,
-        tryVmJobSlot,
-        outage,
-        turn,
-        waitForWork,
-      );
+      await this.#answerQuestion(state, question, tryVmJobSlot, outage, turn);
       return;
     }
     if (store.fenceDiscardedConductorAttempt(state)) return;
@@ -1488,9 +1497,14 @@ export class Conductor {
     )
       return;
     if (!this.#canStart()) return;
-    // Let prior local exclusive waiters retry before preparing a new turn.
-    if (admitExecutorVm && this.#options.deferExecutorVmForExclusiveTurn?.())
-      return;
+    // Keep this reservation while a prior local exclusive waiter has priority.
+    const deferForExclusiveTurn = this.#options.deferExecutorVmForExclusiveTurn;
+    if (admitExecutorVm && deferForExclusiveTurn) {
+      const canRequestPhase = await this.#waitForVm(turn, () =>
+        deferForExclusiveTurn() ? undefined : true,
+      );
+      if (!canRequestPhase) return;
+    }
     // Check and one-slot Executor turns hold their lease across the stage.
     const profile =
       state.stage === "ai-review"
@@ -1500,11 +1514,7 @@ export class Conductor {
           : undefined;
     const release = admitExecutorVm
       ? undefined
-      : await this.#waitForSlot(
-          turn,
-          () => tryVmJobSlot(profile, true),
-          waitForWork,
-        );
+      : await this.#waitForVm(turn, () => tryVmJobSlot(profile, true));
     if (!admitExecutorVm && !release) return;
     try {
       if (!this.#canStart()) return;
@@ -1650,6 +1660,7 @@ export class Conductor {
       this.#activeRecovery.delete(task.id);
       return new Promise<NonNullable<ReturnType<typeof poll>>>(
         (resolve, reject) => {
+          turn.ordinaryWait = false;
           turn.park((cancel) => {
             try {
               if (cancel) {
@@ -4073,7 +4084,6 @@ export class Conductor {
     trySlot: ConductorOptions["tryVmJobSlot"],
     outage: HostRecoveryObservations["outage"],
     turn: ConductorTurn,
-    waitForWork: boolean,
   ) {
     const { store, askPlanner, scan } = this.#options;
     const taskId = state.taskId;
@@ -4139,11 +4149,7 @@ export class Conductor {
     }
     let release: (() => void) | undefined;
     try {
-      release = await this.#waitForSlot(
-        turn,
-        () => trySlot("base", true),
-        waitForWork,
-      );
+      release = await this.#waitForVm(turn, () => trySlot("base", true));
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       write((db, audit) => hold(db, audit, "config-invalid"));
@@ -4233,6 +4239,8 @@ export class Conductor {
       conductorResult(store, reason ? "failed" : undefined);
       if (
         store.settleEditedConductorQuestion((db, audit) => {
+          if (durationMs)
+            recordV2RecoveryDuration(db, audit, state, durationMs);
           if (reason === "credential-leak") hold(db, audit, "credential-leak");
           else
             escalateQuestion(

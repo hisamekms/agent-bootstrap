@@ -1738,20 +1738,20 @@ export async function startConcierge(
         isStopping() ||
         (canStartWork()
           ? performance.now() < nextConductorTick
-          : !conductor.hasWaitingExecutorVm)
+          : !conductor.hasWaitingVm)
       )
         return;
       executorDeferredForExclusiveTurn = false;
       try {
         const current = conductor;
-        const hasWork = current.hasWaitingExecutorVm || store.hasV2Work();
+        const hasWork = current.hasWaitingVm || store.hasV2Work();
         if (!hasWork) conductorWaiter?.cancel();
         const transitioned = hasWork && (await current.tickAndWait());
         nextConductorTick =
           transitioned || executorDeferredForExclusiveTurn
             ? 0
             : performance.now() +
-              (current.hasWaitingExecutorVm ||
+              (current.hasWaitingVm ||
               conductorWaiter?.pending ||
               conductorWaiter?.waitingForSharedSlot
                 ? 1_000
@@ -1782,7 +1782,7 @@ export async function startConcierge(
         hostCheckWaiter?.cancel();
         actorWaiter?.cancel();
         conductorWaiter?.cancel();
-        if (!conductor?.hasWaitingExecutorVm) return;
+        if (!conductor?.hasWaitingVm) return;
       }
       drainRequested = true;
       if (drain) return;
@@ -1790,7 +1790,7 @@ export async function startConcierge(
       options.onScheduledWork?.(true);
       drain = Promise.resolve()
         .then(() =>
-          canStartWork() || conductor?.hasWaitingExecutorVm
+          canStartWork() || conductor?.hasWaitingVm
             ? drainWithTurns()
             : undefined,
         )
@@ -2172,7 +2172,7 @@ export async function startConcierge(
     if (conductor) {
       const current = conductor;
       const activeDrain = drain;
-      if (activeDrain || current.hasWaitingExecutorVm)
+      if (activeDrain || current.hasWaitingVm)
         drain = (async () => {
           try {
             await activeDrain;

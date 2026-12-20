@@ -1,3 +1,4 @@
+import { pendingDecisionAskBack } from "./decision-ask-back-store.ts";
 import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
@@ -30,6 +31,33 @@ function taskVersion(task: V2Task) {
   };
 }
 
+function triggerVersion(db: Connection, target: ConductorTarget) {
+  const id = target.task?.taskId ?? target.goalId;
+  if (target.work === "decision-ask-back") {
+    const eventId = target.triggerEventId;
+    return id &&
+      eventId &&
+      pendingDecisionAskBack(db, {
+        kind: target.task ? "task" : "goal",
+        id,
+        eventId,
+      })
+      ? eventId
+      : null;
+  }
+  if (target.work === "plan" && target.goalId)
+    return planningTrigger(db, target.goalId) ?? null;
+  if (target.triggerKind && id)
+    return (
+      db
+        .query<{ id: string }>(
+          "SELECT id FROM events WHERE subject_id = ? AND kind = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(id, target.triggerKind)?.id ?? null
+    );
+  return target.triggerEventId ?? null;
+}
+
 function version(db: Connection, target: ConductorTarget) {
   const task = target.task && v2Task(db, target.task.taskId);
   return {
@@ -41,17 +69,7 @@ function version(db: Connection, target: ConductorTarget) {
           )
           .get(target.goalId)?.version ?? null)
       : null,
-    trigger:
-      target.work === "plan" && target.goalId
-        ? (planningTrigger(db, target.goalId) ?? null)
-        : target.triggerKind
-          ? (db
-              .query<{ id: string }>(
-                "SELECT id FROM events WHERE subject_id = ? AND kind = ? ORDER BY rowid DESC LIMIT 1",
-              )
-              .get(target.task?.taskId ?? target.goalId!, target.triggerKind)
-              ?.id ?? null)
-          : (target.triggerEventId ?? null),
+    trigger: triggerVersion(db, target),
   };
 }
 
@@ -95,7 +113,7 @@ export class ConductorExecution {
   expected: ReturnType<typeof version>;
   status: "preparing" | "running" | "waiting-for-slot" = "preparing";
   applyingResult = false;
-  outcome: ConductorOutcome = "succeeded";
+  outcome?: ConductorOutcome;
   discardReason?: string;
   readonly subject: "task" | "goal";
   readonly subjectId: string;

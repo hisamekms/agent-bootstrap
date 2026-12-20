@@ -1193,6 +1193,7 @@ export async function tickInvestigator(
       replanning &&
       store.workflowRead((db) => ({
         attempt: replanAttemptCount(db, state) + 1,
+        retryAt: replanRetryAt(db, state),
         source: db
           .query<{ id: string }>(
             `SELECT id FROM events WHERE subject_id = ?
@@ -1200,6 +1201,13 @@ export async function tickInvestigator(
           )
           .get(state.taskId),
       }));
+    if (
+      replanningSource &&
+      replanningSource.attempt <= REPLAN_ATTEMPT_LIMIT &&
+      replanningSource.retryAt !== null &&
+      now() < replanningSource.retryAt
+    )
+      continue;
     const changed = dispatch
       ? await dispatch(
           {
