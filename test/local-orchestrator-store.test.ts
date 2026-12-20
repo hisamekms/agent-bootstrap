@@ -745,21 +745,64 @@ test("v27 active Concierge sessions migrate as resident sessions", () => {
 
   store = OrchestratorStore.open(filename, null);
   assert.equal(store.isActiveConciergeSession(id), true);
-  for (const kind of ["scheduler", "interactive"] as const)
-    assert.throws(() => store.startSession("Concierge", "new-launcher", kind), {
+  const digest = "a".repeat(64);
+  assert.throws(
+    () => store.startSession("Concierge", "new-launcher", "scheduler", digest),
+    { code: "session-busy" },
+  );
+  assert.throws(
+    () => store.startSession("Concierge", "new-launcher", "interactive"),
+    {
       code: "session-busy",
-    });
+    },
+  );
   store.endSession(id);
   const interactive = store.startSession(
     "Concierge",
     "on-demand",
     "interactive",
   );
-  const scheduler = store.startSession("Concierge", "workplace", "scheduler");
+  const scheduler = store.startSession(
+    "Concierge",
+    "workplace",
+    "scheduler",
+    digest,
+  );
   assert.deepEqual(
     store.reconciliationPreview().sessions,
     [interactive.id, scheduler.id].sort(),
   );
+});
+
+test("starting a scheduler requires a digest in its session record", () => {
+  const before = store.listEvents({ limit: 10 });
+  assert.throws(
+    () =>
+      Reflect.apply(store.startSession, store, [
+        "Concierge",
+        "new",
+        "scheduler",
+      ]),
+    ContractError,
+  );
+  assert.throws(
+    () => store.startSession("Concierge", "new", "scheduler", ""),
+    ContractError,
+  );
+  assert.deepEqual(store.reconciliationPreview().sessions, []);
+  assert.deepEqual(store.listEvents({ limit: 10 }), before);
+
+  const digest = "a".repeat(64);
+  const { id } = store.startSession("Concierge", "new", "scheduler", digest);
+  const started = store
+    .listEvents({ subjectId: id, limit: 10 })
+    .find(({ kind }) => kind === "session.started");
+  assert.deepEqual(started?.data, {
+    actor: "Concierge",
+    sessionKind: "scheduler",
+    pid: process.pid,
+    msbHomeDigest: digest,
+  });
 });
 
 test("Launch-time scrubbing commits even when a reader prevents WAL truncation", async () => {

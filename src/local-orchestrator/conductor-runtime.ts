@@ -287,6 +287,7 @@ interface ConductorOptions extends InvestigatorOptions {
     request: ExecutorVmSlotRequest,
   ) => (() => void) | undefined;
   cancelExecutorVmWait?: (request: ExecutorVmSlotRequest) => void;
+  /** Release the execution's VM wait, including an already cancelled wait. */
   cancelVmWait?: (executionId: string) => void;
   hasExclusiveVmWait?: (executionId: string) => boolean;
   vmSlots?: () => number;
@@ -782,6 +783,11 @@ export class Conductor {
         failure = { error };
       } finally {
         this.#turns.delete(execution.id);
+        try {
+          this.#options.cancelVmWait?.(execution.id);
+        } catch (error) {
+          failure ??= { error };
+        }
       }
       if (!failure && settled) {
         if (
@@ -908,6 +914,7 @@ export class Conductor {
         }
       }
     }
+    // Completions wake the scheduler when there is room to evaluate more work.
     if (!this.#hasCapacity(slots)) return false;
     const observation = this.#options.observeHostRecovery?.();
     if (slots > 1) {

@@ -22,7 +22,7 @@ import { resolveTarget } from "../src/local-orchestrator/target.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
 import { Duplex, PassThrough } from "node:stream";
@@ -32,6 +32,7 @@ import {
   mkdtemp,
   readFile,
   readlink,
+  realpath,
   readdir,
   rm,
   symlink,
@@ -95,6 +96,7 @@ import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import {
   createExclusiveVmJobWaiter,
+  createVmJobWaiter,
   tryStartVmJob,
   vmJobHeld,
 } from "../src/local-orchestrator/vm-job.ts";
@@ -200,6 +202,7 @@ const install = {
   packageDir: "/host/untrusted packages",
 };
 const model = "claude-model.1";
+const fixtureMsbHomeDigest = "c".repeat(64);
 const conciergeProfile = {
   image: `localhost/agent-bootstrap/concierge@sha256:${"c".repeat(64)}`,
   memoryMiB: 2048,
@@ -1615,6 +1618,7 @@ for (const autoBuild of [undefined, false, true]) {
           target,
           model,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4000)]),
           wakeTaskPublisher() {
             if (store.v2Task(task.id)?.holdReason) stop.abort();
@@ -1893,6 +1897,7 @@ for (const drainTimesOut of [false, true])
             signal: stop.signal,
             ...(drainTimesOut && {
               schedulerOnly: true,
+              conductorMsbHomeDigest: fixtureMsbHomeDigest,
               workplaceSignal: stop.signal,
             }),
             onRunnerDrain: (drain) => {
@@ -1960,6 +1965,7 @@ for (const drainTimesOut of [false, true])
                     "Concierge",
                     "second-scheduler",
                     "scheduler",
+                    fixtureMsbHomeDigest,
                   ),
                 { code: "session-busy" },
               );
@@ -2065,16 +2071,27 @@ test("Concierge refuses further Planner work after a failed execution audit writ
   });
 });
 
-for (const operatorReconcile of [false, true]) {
-  test(`v2 Workplace checks the old scheduler's ownership before startup (reconciled=${operatorReconcile})`, async (t) => {
+for (const mode of ["recorded", "reconciled", "legacy"] as const) {
+  test(`v2 Workplace checks the old scheduler's ownership before startup (${mode})`, async (t) => {
     await fixture(async (repoRoot, store, target) => {
+      const operatorReconcile = mode === "reconciled";
+      const legacy = mode === "legacy";
       const pid = 12_345;
       const previousSession = randomUUID();
       const previousExecution = randomUUID();
       const goalId = randomUUID();
       const at = new Date().toISOString();
       const home = join(dirname(repoRoot), "msb-fixture");
-      const homeDigest = conductorMsbHomeDigest(home);
+      await mkdir(home, { mode: 0o700 });
+      // The previous release hashed the canonical path supplied by requireMsbHome.
+      const homeDigest = createHash("sha256")
+        .update(await realpath(home))
+        .digest("hex");
+      const alias = home + "-alias";
+      await symlink(home, alias);
+      assert.equal(conductorMsbHomeDigest(alias), homeDigest);
+      const otherHome = home + "-other";
+      await mkdir(otherHome, { mode: 0o700 });
       store.workflowWrite((db, audit) => {
         db.query(
           `INSERT INTO actor_sessions (id, actor, runtime_id, status, session_kind, started_at)
@@ -2088,7 +2105,10 @@ for (const operatorReconcile of [false, true]) {
           at,
           previousSession,
           previousSession,
-          JSON.stringify({ pid, msbHomeDigest: homeDigest }),
+          JSON.stringify({
+            pid,
+            ...(!legacy && { msbHomeDigest: homeDigest }),
+          }),
         );
         audit.append("conductor.execution-started", "goal", goalId, {
           executionId: previousExecution,
@@ -2099,7 +2119,6 @@ for (const operatorReconcile of [false, true]) {
           version: { task: null, note: null, trigger: null },
         });
       });
-      await mkdir(home, { mode: 0o700 });
       const vm = "fixture-planner";
       const reservation = microsandboxNameReservation(home, vm);
       let lease = operatorReconcile;
@@ -2130,16 +2149,14 @@ for (const operatorReconcile of [false, true]) {
           });
         },
       );
-      const verifyOwner = conductorOwnerVerifier(home, {
+      const verifyOwner = conductorOwnerVerifier(alias, {
         "fixture-volume": {
           hasLeaseForPid: (owner) => lease && owner === pid,
         },
       });
-      await assert.rejects(verifyOwner(pid, true), (error: unknown) => {
-        const message = conciergeFailure("launch Workplace", error);
-        assert.match(message, /missing MSB_HOME digest/);
-        assert.match(message, /previous compatible release.*original MSB_HOME/);
-        return true;
+      await assert.rejects(verifyOwner(pid, true), {
+        code: "conductor-previous-resources-active",
+        ownershipProblem: "missing-home",
       });
       const noHostCall = async () => assert.fail("unexpected host operation");
       const order: string[] = [];
@@ -2177,7 +2194,7 @@ for (const operatorReconcile of [false, true]) {
             schedulerOnly: true,
             signal: stop.signal,
             verifyConductorOwner: verifier,
-            conductorMsbHomeDigest: homeDigest,
+            conductorMsbHomeDigest: conductorMsbHomeDigest(alias),
             onConductorReady() {
               order.push("publisher");
             },
@@ -2191,8 +2208,50 @@ for (const operatorReconcile of [false, true]) {
         store
           .listEvents({ subjectId: goalId, limit: 20 })
           .find(({ kind }) => kind === "conductor.execution-finished");
+      if (legacy) {
+        const reportsMissingDigest = (error: unknown) => {
+          const message = conciergeFailure("launch Workplace", error);
+          assert.match(message, /missing MSB_HOME digest/);
+          assert.match(
+            message,
+            /previous compatible release.*original MSB_HOME.*same target and database/,
+          );
+          assert.match(
+            message,
+            /agent-bootstrap reconcile.*start its Workplace.*Stop it normally/,
+          );
+          return true;
+        };
+        // Even an empty resource directory and a stopped PID cannot establish ownership.
+        await assert.rejects(run(new AbortController()), reportsMissingDigest);
+        assert.deepEqual(order, ["recoverConductorSessions"]);
+        assert.deepEqual(store.reconciliationPreview().sessions, [
+          previousSession,
+        ]);
+        const ended = () =>
+          store
+            .listEvents({ subjectId: previousSession, limit: 5 })
+            .filter(({ kind }) => kind === "session.ended")
+            .map(({ data }) => data);
+        assert.deepEqual(ended(), []);
+        assert.equal(settled(), undefined);
+        // Reconcile on the current release closes the session but cannot verify its work.
+        store.reconcile(store.reconciliationPreview());
+        order.length = 0;
+        await assert.rejects(run(new AbortController()), reportsMissingDigest);
+        assert.deepEqual(order, [
+          "recoverConductorSessions",
+          "recoverConductorExecutions",
+        ]);
+        assert.deepEqual(ended(), [
+          { code: "interrupted", origin: "operator" },
+        ]);
+        assert.equal(settled(), undefined);
+        assert.equal(livenessChecks, 0);
+        return;
+      }
       await assert.rejects(
-        run(new AbortController(), conductorOwnerVerifier(home + "-other", {})),
+        run(new AbortController(), conductorOwnerVerifier(otherHome, {})),
         /conductor-previous-resources-active/,
       );
       assert.deepEqual(order, ["recoverConductorSessions"]);
@@ -2220,10 +2279,7 @@ for (const operatorReconcile of [false, true]) {
         store.reconcile(store.reconciliationPreview());
         order.length = 0;
         await assert.rejects(
-          run(
-            new AbortController(),
-            conductorOwnerVerifier(home + "-other", {}),
-          ),
+          run(new AbortController(), conductorOwnerVerifier(otherHome, {})),
           /conductor-previous-resources-active/,
         );
         assert.deepEqual(order, [
@@ -3555,6 +3611,7 @@ test(
           target,
           model,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8_000)]),
           registerConductorWake: (callback) => {
             wake = callback;
@@ -3763,6 +3820,7 @@ test(
           target,
           model,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
           signal: AbortSignal.any([stop.signal, stopAtTimeout]),
           canStartWork: () => accepting,
           registerConductorWake: (callback) => {
@@ -3828,7 +3886,12 @@ test(
         store
           .listEvents({ subjectId: sessionId, limit: 20 })
           .find(({ kind }) => kind === "session.started")?.data,
-        { actor: "Concierge", sessionKind: "scheduler", pid: process.pid },
+        {
+          actor: "Concierge",
+          sessionKind: "scheduler",
+          pid: process.pid,
+          msbHomeDigest: fixtureMsbHomeDigest,
+        },
       );
       assert.deepEqual(store.reconciliationPreview().sessions, []);
     });
@@ -3953,6 +4016,7 @@ for (const mode of ["verification", "review"] as const) {
           target,
           model,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
         } as const;
         const stop = new AbortController();
         const running = startFixtureConcierge(
@@ -4061,6 +4125,7 @@ for (const scenario of [
   "cached",
   "uncached",
   "after Worker",
+  "long Reviewer drain after Worker",
   "configuration changed after Worker",
   "Goal note changed after Worker started",
   "Goal note changed while waiting for Worker",
@@ -4072,7 +4137,7 @@ for (const scenario of [
   test(
     `Bun Executor shares VM admission with Concierge (${scenario})`,
     { timeout: 25_000 },
-    async () => {
+    async (t) => {
       await fixture(async (repoRoot, store, target) => {
         const image = ALPINE_3_23.reference;
         const base = { image, memoryMiB: 1024, cpus: 2 };
@@ -4090,6 +4155,8 @@ for (const scenario of [
         fixtureGit(repoRoot, "add", "package.json", "bun.lock");
         fixtureGit(repoRoot, "commit", "-m", "Add Bun fixture");
         const cache = new EnvironmentStore(target.project.id, target.env);
+        const longReviewerDrain =
+          scenario === "long Reviewer drain after Worker";
         const configurationChangedAfterWorker =
           scenario === "configuration changed after Worker";
         const noteChangedDuringWorker =
@@ -4098,6 +4165,7 @@ for (const scenario of [
           scenario === "Goal note changed while waiting for Worker";
         const resolvesAfterWorker =
           scenario === "after Worker" ||
+          longReviewerDrain ||
           configurationChangedAfterWorker ||
           noteChangedDuringWorker;
         const archive = writeWorkspaceTar([
@@ -4155,7 +4223,7 @@ for (const scenario of [
               paths: ["package.json"],
               actors: ["Executor"],
               profiles: ["bun"],
-              maxTasks: 1,
+              maxTasks: longReviewerDrain ? 2 : 1,
               budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
             },
           },
@@ -4191,6 +4259,9 @@ for (const scenario of [
         const stop = new AbortController();
         const workerStarted = Promise.withResolvers<void>();
         const finishWorker = Promise.withResolvers<void>();
+        const reviewing = Promise.withResolvers<void>();
+        const finishReview = Promise.withResolvers<void>();
+        let accepting = true;
         const waiting = Promise.withResolvers<string>();
         const waitingForOneSlot = Promise.withResolvers<void>();
         const withdrawnAtOneSlot = Promise.withResolvers<void>();
@@ -4320,7 +4391,14 @@ for (const scenario of [
             auditRoot: target.directory,
             tryJobSlot: () => tryStartVmJob(target.env),
             tryRecoverySlot: () => assert.fail("unexpected recovery"),
-            exclusiveWaiter: () => createExclusiveVmJobWaiter(target.env),
+            // Let the fixture Reviewer and Worker share the pool while the
+            // real Provisioner waiter queues during the scheduler drain.
+            exclusiveWaiter: () =>
+              longReviewerDrain
+                ? createVmJobWaiter<void>(target.env, () => ({
+                    weight: concierge,
+                  }))
+                : createExclusiveVmJobWaiter(target.env),
           },
           async listen() {
             return { async close() {} };
@@ -4348,7 +4426,12 @@ for (const scenario of [
               return { id, outcome: "ok" };
             },
             runPlanner: unavailable,
-            runReviewer: unavailable,
+            async runReviewer(_plan, id) {
+              assert.ok(longReviewerDrain);
+              reviewing.resolve();
+              await finishReview.promise;
+              return { id: id!, outcome: "timed-out" };
+            },
             runVerification: unavailable,
             async runWorker(plan, id) {
               try {
@@ -4426,6 +4509,8 @@ for (const scenario of [
         const scheduler = {
           ...launch,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
+          canStartWork: () => accepting,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)]),
           registerConductorWake(wake: (() => void) | undefined) {
             wakeConductor = wake;
@@ -4542,11 +4627,33 @@ for (const scenario of [
           await Promise.race([workerStarted.promise, unexpectedExit]);
           if (resolvesAfterWorker) {
             assert.equal(builds, 0);
-            blocked = tryStartVmJob(target.env, {
-              exclusive: false,
-              weight: concierge,
-            });
-            assert.ok(blocked);
+            if (longReviewerDrain) {
+              t.mock.timers.enable({
+                apis: ["Date", "setInterval"],
+                now: Date.now(),
+              });
+              store.setProjectDefaults(
+                { "task-registration": "agent" },
+                { kind: "operator" },
+                "operator-ui",
+              );
+              const pending = store.proposeTask(
+                {
+                  ...task.content,
+                  title: "Registration approval during Worker",
+                },
+                { kind: "actor", actor: "Planner", executionId: randomUUID() },
+              );
+              assert.ok(store.proposalAwaitsAgentApproval(pending.id));
+              wakeConductor?.();
+              await Promise.race([reviewing.promise, unexpectedExit]);
+            } else {
+              blocked = tryStartVmJob(target.env, {
+                exclusive: false,
+                weight: concierge,
+              });
+              assert.ok(blocked);
+            }
             if (noteChangedDuringWorker) updateGoalNote();
             finishWorker.resolve();
             assert.match(
@@ -4555,13 +4662,43 @@ for (const scenario of [
             );
             assert.equal(builds, 0);
             assert.deepEqual(inUse(), [1]);
-            assert.equal(
+            const tryShared = () =>
               tryStartVmJob(target.env, {
                 exclusive: false,
                 weight: concierge,
-              }),
-              undefined,
-            );
+              });
+            assert.equal(tryShared(), undefined);
+            if (longReviewerDrain) {
+              t.mock.timers.tick(12_000);
+              const later = createExclusiveVmJobWaiter(target.env);
+              try {
+                assert.equal(later.tryStart(), undefined);
+                assert.match(
+                  later.waitReason(),
+                  /behind a queued exclusive VM job/,
+                );
+              } finally {
+                later.cancel();
+              }
+              const intruder = tryShared();
+              intruder?.();
+              assert.equal(
+                intruder,
+                undefined,
+                "the Provisioner keeps its turn",
+              );
+              accepting = false;
+              wakeConductor?.();
+              const next = tryShared();
+              assert.ok(next, "closing admission releases the host turn");
+              next();
+              finishReview.resolve();
+              stop.abort();
+              assert.equal((await running).outcome, "ok");
+              assert.equal(builds, 0);
+              return;
+            }
+            assert.ok(blocked);
             if (configurationChangedAfterWorker) {
               const attempt = store.v2Task(task.id)!.journalAttempt;
               const journal = new IntegrationJournal(
@@ -4651,6 +4788,7 @@ for (const scenario of [
         } finally {
           stop.abort();
           finishWorker.resolve();
+          finishReview.resolve();
           blocked?.();
           await running;
           assert.deepEqual(inUse(), []);
@@ -4824,6 +4962,7 @@ for (const mode of [
           target,
           model,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]),
           wakeTaskPublisher() {
             if (
@@ -4934,6 +5073,7 @@ test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge
     const scheduler = {
       ...launch,
       schedulerOnly: true,
+      conductorMsbHomeDigest: fixtureMsbHomeDigest,
       signal: stop.signal,
     } as const;
     const running = startConcierge(deps, {
@@ -5161,6 +5301,7 @@ test("Workplace shows an invalid Planner VM budget and holds the Goal", async ()
         target,
         model,
         schedulerOnly: true,
+        conductorMsbHomeDigest: fixtureMsbHomeDigest,
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]),
         wakeTaskPublisher() {
           stop.abort();
@@ -5309,6 +5450,7 @@ test(
           target,
           model,
           schedulerOnly: true,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]),
           registerConductorWake(callback) {
             wake = callback;
@@ -5563,7 +5705,10 @@ for (const exclusiveWork of [
             repoRoot,
             target,
             model,
-            ...(!planner && { schedulerOnly: true }),
+            ...(!planner && {
+              schedulerOnly: true,
+              conductorMsbHomeDigest: fixtureMsbHomeDigest,
+            }),
             signal,
           },
         );

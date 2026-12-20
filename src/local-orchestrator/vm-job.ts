@@ -112,8 +112,9 @@ const ADMISSION_WAIT_MS = 1500;
 const DOCTOR_ADMISSION_WAIT_MS = 100;
 const TURN_POLL_MAX_AGE_MS = 10_000;
 const TURN_HEARTBEAT_MS = 3_000;
-// A heartbeat only bridges busy work shortly after a real admission attempt.
-// A hung or unrelated long job in the same process must not hold the turn.
+// Heartbeats stop 60 s after the last admission attempt. The turn stops
+// blocking other jobs within about 70 s, even if the same process is still
+// waiting. Its next admission poll makes the turn current again.
 const TURN_HEARTBEAT_CAP_MS = 60_000;
 const WAITER_TOKEN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 type WeightRow = Record<(typeof resources)[number], number | null>;

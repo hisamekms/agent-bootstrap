@@ -117,6 +117,32 @@ test("two slots admit two jobs and reuse the first free slot", () => {
   }
 });
 
+test("changing from two to one slot and back preserves active shared jobs", () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  const second = tryStartVmJob(state.env, shared);
+  assert.ok(second);
+  try {
+    state.configure({ slots: 1 });
+    assert.deepEqual(vmJobHeld(state.env).slots.slice(0, 2), [
+      { slot: 0, held: true, retired: false },
+      { slot: 1, held: true, retired: true },
+    ]);
+    first();
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    state.configure({ slots: 2 });
+    assert.deepEqual(held(state.env), [false, true]);
+    const next = tryStartVmJob(state.env, shared);
+    assert.ok(next);
+    next();
+  } finally {
+    first();
+    second();
+  }
+});
+
 test("both budget dimensions are enforced and released with the slot", () => {
   using state = fixture();
   state.configure({ slots: 2, memoryMiB: 2048, cpus: 3 });
@@ -698,18 +724,18 @@ test("a busy waiter skips a locked heartbeat and keeps its turn across a long dr
   }
 });
 
-test("a hung drain stops refreshing its turn 60 s after its last attempt", async (t) => {
+test("a drain past the heartbeat cap keeps waiting and refreshes its turn on the next poll", async (t) => {
   using state = fixture();
   state.configure({ slots: 2 });
   const release = tryStartVmJob(state.env, shared);
   assert.ok(release);
   const waiter = createExclusiveVmJobWaiter(state.env);
-  const hung = Promise.withResolvers<void>();
+  const drained = Promise.withResolvers<void>();
   const now = Date.now();
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
   const poll = waiter.poll(async () => {
     assert.equal(waiter.tryStart(), undefined);
-    await hung.promise;
+    await drained.promise;
   });
   try {
     // Within the bridge, the turn stays fresh and blocks shared starts.
@@ -723,8 +749,20 @@ test("a hung drain stops refreshing its turn 60 s after its last attempt", async
     assert.ok(next);
     next();
     assert.equal(waiter.pending, true);
+
+    drained.resolve();
+    await poll;
+    await waiter.poll(async () => {
+      assert.equal(waiter.tryStart(), undefined);
+    });
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    release();
+    const exclusive = waiter.tryStart();
+    assert.ok(exclusive);
+    exclusive();
+    assert.equal(waiter.pending, false);
   } finally {
-    hung.resolve();
+    drained.resolve();
     await poll.catch(() => {});
     release();
     waiter.cancel();

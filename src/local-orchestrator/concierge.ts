@@ -314,13 +314,12 @@ export interface ConciergeDeps {
   ) => Promise<Pick<HostApiServer, "close">>;
 }
 
-export interface ConciergeOptions {
+interface ConciergeLaunchOptions {
   readonly repoRoot: string;
   readonly target?: Awaited<ReturnType<typeof resolveTarget>>;
   readonly model: string;
   readonly mode?: PermissionMode;
   readonly continue?: boolean;
-  readonly schedulerOnly?: true;
   readonly onSchedulerReady?: () => void;
   readonly onConductorReady?: () => void;
   readonly canStartWork?: () => boolean;
@@ -346,7 +345,6 @@ export interface ConciergeOptions {
     wake: ((admissionOpen?: boolean) => void) | undefined,
   ) => void;
   readonly verifyConductorOwner?: VerifyConductorOwner;
-  readonly conductorMsbHomeDigest?: string;
   readonly wakeTaskPublisher?: () => void;
   readonly onRunnerDrain?: (
     drain: Promise<void>,
@@ -354,6 +352,18 @@ export interface ConciergeOptions {
   ) => void;
   readonly signal?: AbortSignal;
 }
+
+export type ConciergeOptions = ConciergeLaunchOptions &
+  (
+    | {
+        readonly schedulerOnly?: true | undefined;
+        readonly conductorMsbHomeDigest: string;
+      }
+    | {
+        readonly schedulerOnly?: undefined;
+        readonly conductorMsbHomeDigest?: undefined;
+      }
+  );
 
 function exited(child: ReturnType<typeof spawn>): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -1264,11 +1274,20 @@ export async function startConcierge(
   }
   options.signal?.throwIfAborted();
   const invocationId = randomUUID();
-  const sessionId = store.startSession(
-    "Concierge",
-    invocationId,
-    schedulerOnly ? "scheduler" : interactiveOnly ? "interactive" : true,
-    options.conductorMsbHomeDigest,
+  const sessionId = (
+    schedulerOnly
+      ? store.startSession(
+          "Concierge",
+          invocationId,
+          "scheduler",
+          options.conductorMsbHomeDigest,
+        )
+      : store.startSession(
+          "Concierge",
+          invocationId,
+          interactiveOnly ? "interactive" : true,
+          options.conductorMsbHomeDigest,
+        )
   ).id;
   let snapshotDir: string | undefined;
   let secretDelivery: SecretFileDelivery | undefined;
@@ -1328,6 +1347,13 @@ export async function startConcierge(
     string,
     NonNullable<ReturnType<typeof makeConductorWaiter>>
   >();
+  const keepConductorTurnDuringDrain = (
+    waiter: NonNullable<ReturnType<typeof makeConductorWaiter>>["waiter"],
+  ) => {
+    // Detached work can queue its first turn while the actor drain is in flight.
+    const activeDrain = drain;
+    if (activeDrain) void waiter.whileBusy(() => activeDrain).catch(() => {});
+  };
   const cancelConductorWait = (executionId: string) => {
     conductorWaiters.get(executionId)?.waiter.cancel();
     conductorWaiters.delete(executionId);
@@ -1775,10 +1801,13 @@ export async function startConcierge(
               if (isStopping() || !canStartWork()) return;
               const { id } = store.requireConductorExecution();
               try {
-                const request =
-                  conductorWaiters.get(id) ?? makeConductorWaiter();
-                if (!request) return wakeOnRelease(tryVmJobSlot());
-                conductorWaiters.set(id, request);
+                let request = conductorWaiters.get(id);
+                if (!request) {
+                  request = makeConductorWaiter();
+                  if (!request) return wakeOnRelease(tryVmJobSlot());
+                  conductorWaiters.set(id, request);
+                  keepConductorTurnDuringDrain(request.waiter);
+                }
                 const release = request.tryStart(profile);
                 noteConductorWait(
                   profile,
@@ -1802,7 +1831,6 @@ export async function startConcierge(
               console.error("concierge-conductor-task-failed", taskId, code),
             onWake: wake,
             onCompletion(completion, changed) {
-              cancelConductorWait(completion.executionId);
               options.wakeTaskPublisher?.();
               if (
                 changed ||
@@ -1907,11 +1935,12 @@ export async function startConcierge(
       drainRequested = false;
       options.onScheduledWork?.(true);
       drain = Promise.resolve()
-        .then(() =>
-          canStartWork() || conductor?.hasWaitingVm
-            ? drainWithTurns()
-            : undefined,
-        )
+        .then(() => {
+          if (!canStartWork() && !conductor?.hasWaitingVm) return;
+          for (const { waiter } of conductorWaiters.values())
+            keepConductorTurnDuringDrain(waiter);
+          return drainWithTurns();
+        })
         .finally(() =>
           options.onScheduledWork?.(Boolean(conductor?.executions.length)),
         );

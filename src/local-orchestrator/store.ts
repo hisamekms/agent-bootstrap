@@ -4528,8 +4528,9 @@ export class OrchestratorStore {
           ORDER BY rowid DESC LIMIT 1`,
         )
         .get(triggerEventId ?? null, task?.taskId ?? null);
+      const at = eligibleAt ?? Date.parse(event?.at ?? task?.updatedAt ?? "");
       return {
-        at: eligibleAt ?? Date.parse(event?.at ?? task?.updatedAt ?? ""),
+        at: Number.isFinite(at) ? at : Number.MAX_SAFE_INTEGER,
         eventOrder: event?.eventOrder ?? 0,
         id,
       };
@@ -13159,13 +13160,23 @@ ${result.tail}`,
   startSession(
     actor: ActorKind,
     runtimeId: string,
-    exclusive: boolean | "interactive" | "scheduler" = false,
-    msbHomeDigest?: string,
+    ...[exclusive = false, msbHomeDigest]:
+      | [
+          exclusive?: boolean | "interactive" | undefined,
+          msbHomeDigest?: string | undefined,
+        ]
+      | [exclusive: "scheduler", msbHomeDigest: string]
   ) {
     const kind = oneOf(actor, ACTOR_KINDS);
     const runtime = identifier(runtimeId);
     const sessionKind = typeof exclusive === "boolean" ? "resident" : exclusive;
     if (sessionKind !== "resident" && kind !== "Concierge")
+      throw new ContractError();
+    if (
+      sessionKind === "scheduler" &&
+      (typeof msbHomeDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(msbHomeDigest))
+    )
       throw new ContractError();
     const ownsWork = exclusive === true || exclusive === "scheduler";
     const { id, scrubbed } = this.#write((at) => {

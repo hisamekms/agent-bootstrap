@@ -964,6 +964,10 @@ waiter goes first.
 Recovery can still claim an exclusive lease to reconcile a durable
 host-check block.
 
+Workplace の drain 中は、キューに入った独占待ちの順番も更新する。
+heartbeat の更新は最後の枠の要求から 60 秒で止まり、順番は約 70 秒で失効する。
+同じプロセス内では独占枠を待ち続け、次の poll で順番が再び有効になる。
+
 Doctor lists configured slots and held retired slots individually and
 summarizes free slots above the configured count as not configured. It
 warns when slot 0 is held without a current launcher lease. Stop older
@@ -1132,16 +1136,17 @@ agent-bootstrap concierge --continue
 ## Recover after a crash
 
 Workplace automatically recovers a scheduler session when its journal has
-an owner PID, that process has exited, and the ownership checks find no
-remaining VM reservations or volume leases. It records unfinished Conductor
-work as interrupted before resuming Tasks. Started Investigator runs and
-Planner answers to Executor questions go to the operator. The Publisher
-checks the remote state of unfinished operations before attempting them again.
+a matching `MSB_HOME` digest and an owner PID, that process has exited,
+and the ownership checks find no remaining VM reservations or volume leases.
+It records unfinished Conductor work as interrupted before resuming Tasks.
+Started Investigator runs and Planner answers to Executor questions go to
+the operator. The Publisher checks the remote state of unfinished operations
+before attempting them again.
 
 If Workplace reports `session-busy` after a crash, confirm that the old
 launcher has stopped. Run the operator CLI with the same target and database
-as Workplace. This also covers older scheduler sessions without a recorded
-PID and cases where the system has reused the PID.
+as Workplace. This also covers cases where the system has reused the PID.
+If an older record lacks the digest or PID, follow the recovery steps below.
 
 ```sh
 agent-bootstrap reconcile
@@ -1161,11 +1166,15 @@ Workplace compares the `MSB_HOME` digest recorded at scheduler startup before
 checking ownership. A digest mismatch stops automatic recovery. Start
 Workplace with the original `MSB_HOME` in that case.
 
-未完了の旧記録に `MSB_HOME` のダイジェストまたは PID がない場合は、以下の手順で旧
-launcher と VM の停止、および予約とリースの解放を確認する。元の `MSB_HOME` と同じ
-target を使い、その記録を照合できる更新前の Workplace で復旧を完了してから更新する。
-必要ならその版で `agent-bootstrap reconcile` を実行する。更新前の Workplace を正常に
-停止し、未完了の実行を残さずに新版を起動する。
+未完了の旧記録に `MSB_HOME` のダイジェストまたは PID がない場合は、
+旧 launcher と VM の停止、および予約とリースの解放を確認する。
+その記録を復旧できる更新前の版（#334 の `3c09c65` 以降、#341 の `76370c7` より前）を使う。
+この範囲の版はダイジェストの照合をせず、PID のない未完了の実行も中断として記録する。
+元の `MSB_HOME`、同じ target とデータベースを指定する。
+旧セッションが active のままなら、その版の `agent-bootstrap --target <path> reconcile` を
+実行し、表示された件数で確認する。続けてその版の Workplace を起動し、未完了の
+Conductor 実行の復旧を済ませる。現行版の `reconcile` でセッションを閉じた場合も、
+Conductor 実行の復旧は更新前の版で行う。Workplace を正常に停止してから新版を起動する。
 
 If startup reports `conductor-previous-resources-active`, check the VM names,
 reservation paths and volume names shown with the error. Use the same
