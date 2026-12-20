@@ -7613,6 +7613,35 @@ for (const state of [
   });
 }
 
+test("Workplace labels the host's planning base retry", (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const at = "2026-12-06T00:00:00.000Z";
+  const panel = checkApprovalControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "plan",
+        holdReason: "base-unavailable",
+        wait: {
+          waitingFor: "base-unavailable",
+          nextAutomatic: "base-retry",
+          since: at,
+          lastProgressAt: at,
+        },
+      },
+    },
+    { request: async () => assert.fail("Unexpected request") },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(panel.visibleText, /ホストが最新の main の取得を再試行/);
+});
+
 test("Workplace escapes Check definition diff controls and displays evidence limits after an answered question", async (t) => {
   const { elements, click } = hostDocument(t);
   const methods = createPreviewMethods(

@@ -1065,6 +1065,7 @@ export function failureReason(code: string | null) {
 const holdLabels: ReadonlyMap<string, string> = new Map([
   ["needs-human", "人の判断待ち"],
   ["executor-question", "Executor の質問"],
+  ["repair-failed", "修理を諦めた"],
   ["question-session-unavailable", "Executor の会話を再開できない"],
   ["merged-unbound", "ホストの承認に結びついていないマージ"],
   ["merge-method-not-allowed", "マージ方式が許可されていない"],

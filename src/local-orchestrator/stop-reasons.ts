@@ -98,7 +98,7 @@ export function accountRecoveryAttempt(
 
 // A diagnosable hold has no verified resume condition. The Investigator
 // may propose a recovery, subject to the same host checks and budgets.
-const fixedStops = {
+export const fixedStops = {
   "approval-inputs-unavailable": "human-only",
   "approval-stale": "human-only",
   "merge-blocked": "human-only",

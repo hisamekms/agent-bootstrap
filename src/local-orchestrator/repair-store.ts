@@ -96,9 +96,7 @@ export function hostRepairCause(hold: string | null) {
   return hold ? (knownRepairCauses.get(hold) ?? repairClass(hold)) : undefined;
 }
 
-export const repairOwnsHold = (s: string) => `(
-  ${s}.hold_reason = 'repair-failed'
-  OR coalesce((
+export const repairInProgress = (s: string) => `coalesce((
     SELECT json_extract(e.data, '$.revision') = ${s}.revision
       AND (json_extract(e.data, '$.status') = 'investigating'
         OR (json_extract(e.data, '$.status') = 'repairing'
@@ -106,8 +104,10 @@ export const repairOwnsHold = (s: string) => `(
     FROM events e WHERE e.subject_kind = 'task'
       AND e.subject_id = ${s}.task_id AND e.kind = 'task.repair-state'
     ORDER BY e.rowid DESC LIMIT 1
-  ), 0)
-)`;
+  ), 0)`;
+
+export const repairOwnsHold = (s: string) =>
+  `(${s}.hold_reason = 'repair-failed' OR ${repairInProgress(s)})`;
 
 // These are host-observed codes, never a model's explanation or recommendation.
 export function humanRepairPrerequisite(code: string) {
