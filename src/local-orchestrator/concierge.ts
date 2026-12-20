@@ -1746,7 +1746,7 @@ export async function startConcierge(
         const current = conductor;
         const hasWork = current.hasWaitingExecutorVm || store.hasV2Work();
         if (!hasWork) conductorWaiter?.cancel();
-        const transitioned = hasWork && (await current.tick());
+        const transitioned = hasWork && (await current.tickAndWait());
         nextConductorTick =
           transitioned || executorDeferredForExclusiveTurn
             ? 0

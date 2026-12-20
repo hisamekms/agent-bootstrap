@@ -1,3 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  conductorReserved,
+  conductorRuntimeId,
+  reservedConductorExecutions,
+  ConductorExecution,
+  StaleConductorExecution,
+  type ConductorCompletion,
+  type ConductorTarget,
+} from "./conductor-execution.ts";
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
@@ -2464,9 +2474,217 @@ export class OrchestratorStore {
     return this.#read(() => read(this.#db));
   }
 
+  readonly #conductorExecution = new AsyncLocalStorage<ConductorExecution>();
+
+  get currentConductorExecution() {
+    return this.#conductorExecution.getStore();
+  }
+
+  runConductorExecution<T>(execution: ConductorExecution, work: () => T): T {
+    return this.#conductorExecution.run(execution, work);
+  }
+
+  reserveConductorExecution(id: string, target: ConductorTarget) {
+    const reserved = this.#workflowWrite((db, audit) => {
+      if (
+        conductorReserved(db, {
+          taskId: target.task?.taskId,
+          goalId: target.goalId,
+        })
+      )
+        return;
+      const execution = new ConductorExecution(id, target, db);
+      if (execution.discardReason) return;
+      audit.append(
+        "conductor.execution-started",
+        execution.subject,
+        execution.subjectId,
+        {
+          executionId: id,
+          runtimeId: conductorRuntimeId,
+          reservedGoalId: target.goalId ?? null,
+          work: target.work,
+          goalId: target.goalId ?? target.task?.goalId,
+          ...(target.attempt !== undefined && { attempt: target.attempt }),
+          version: execution.expected,
+        },
+      );
+      return execution;
+    });
+    if (reserved) reservedConductorExecutions.add(id);
+    return reserved;
+  }
+
+  authorizeConductorEffect(running = true) {
+    const execution = this.currentConductorExecution;
+    if (!execution) return;
+    this.workflowWrite((_db, audit) => {
+      audit.append(
+        "conductor.effect-authorized",
+        execution.subject,
+        execution.subjectId,
+        {
+          executionId: execution.id,
+          running,
+          version: execution.expected,
+        },
+      );
+    });
+    if (running) execution.status = "running";
+  }
+
+  settleConductorExecution(
+    execution: ConductorExecution,
+    completion: ConductorCompletion,
+  ) {
+    if (execution.id !== completion.executionId) return false;
+    try {
+      return this.#workflowWrite((db, audit) => {
+        const recorded = db
+          .query(
+            `SELECT 1 FROM events WHERE subject_kind = ? AND subject_id = ?
+          AND kind = 'conductor.execution-finished'
+          AND json_extract(data, '$.executionId') = ?`,
+          )
+          .get(execution.subject, execution.subjectId, execution.id);
+        if (recorded) return false;
+        const reason = execution.staleReason(db);
+        const settled: ConductorCompletion = reason
+          ? {
+              executionId: completion.executionId,
+              outcome: "discarded",
+              reason,
+            }
+          : completion;
+        audit.append(
+          "conductor.execution-finished",
+          execution.subject,
+          execution.subjectId,
+          {
+            ...settled,
+            work: execution.target.work,
+            version: execution.expected,
+          },
+        );
+        return settled;
+      });
+    } finally {
+      reservedConductorExecutions.delete(execution.id);
+    }
+  }
+
+  assertConductorExecutionCurrent() {
+    const execution = this.currentConductorExecution;
+    if (execution) this.workflowRead((db) => execution.assertCurrent(db));
+  }
+
+  interruptStaleConductorCheck(state: V2Task, runId: string) {
+    return this.#workflowWrite((db, audit) => {
+      if (
+        !this.v2GoalDiscardRequested(state.goalId) &&
+        v2Task(db, state.taskId)?.revision === state.revision
+      )
+        return;
+      const owned = db
+        .query(
+          "SELECT 1 FROM check_runs WHERE id = ? AND task_id = ? AND commit_oid = ?",
+        )
+        .get(runId, state.taskId, state.candidateCommit);
+      if (owned) finishCheckRun(db, audit, { runId, status: "interrupted" });
+    });
+  }
+
+  settleEditedConductorQuestion(
+    escalate: (db: Connection, audit: WorkflowAudit) => void,
+  ) {
+    const execution = this.currentConductorExecution;
+    if (execution?.target.work !== "question") return false;
+    const changed = this.#workflowWrite((db, audit) => {
+      if (execution.staleReason(db) !== "goal-note-version-changed")
+        return false;
+      const edited = db
+        .query(
+          `SELECT 1 FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+          AND kind = 'goal.note-human-edited' AND json_extract(data, '$.version') > ?`,
+        )
+        .get(execution.target.goalId!, execution.expected.note ?? 0);
+      if (!edited) return false;
+      audit.append(
+        "conductor.result-applied",
+        execution.subject,
+        execution.subjectId,
+        {
+          executionId: execution.id,
+          outcome: "discarded",
+          reason: "goal-note-human-edited",
+        },
+      );
+      escalate(db, audit);
+      return true;
+    });
+    if (changed) execution.discardReason = "goal-note-human-edited";
+    return changed;
+  }
+
+  fenceDiscardedConductorAttempt(state: V2Task) {
+    if (!state.baseMainCommit || state.stage === "plan") return false;
+    return this.workflowWrite((db, audit) => {
+      const result = db
+        .query(
+          `SELECT 1 FROM events f WHERE f.subject_kind = 'task' AND f.subject_id = ?
+          AND f.kind = 'conductor.execution-finished'
+          AND json_extract(f.data, '$.outcome') = 'discarded'
+          AND json_extract(f.data, '$.work') = 'stage'
+          AND json_extract(f.data, '$.version.task.stage') = ?
+          AND json_extract(f.data, '$.version.task.attempt') = ?
+          AND EXISTS (
+            SELECT 1 FROM events a WHERE a.subject_kind = f.subject_kind
+              AND a.subject_id = f.subject_id AND a.kind = 'conductor.effect-authorized'
+              AND json_extract(a.data, '$.executionId') = json_extract(f.data, '$.executionId')
+              AND json_extract(a.data, '$.running') = 1
+          ) LIMIT 1`,
+        )
+        .get(state.taskId, state.stage, state.journalAttempt);
+      if (!result) return false;
+      const exhausted = state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT;
+      return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+        stage: state.stage,
+        reason: exhausted ? "journal-attempt-limit" : "conductor-stale-result",
+        ...(exhausted
+          ? { holdReason: "journal-attempt-limit" }
+          : { journalAttempt: state.journalAttempt + 1 }),
+      });
+    });
+  }
+
   /** Workflow records and their audit events share the journal transaction. */
   workflowWrite<T>(write: (db: Connection, audit: WorkflowAudit) => T): T {
-    return this.#workflowWrite(write);
+    const execution = this.currentConductorExecution;
+    if (!execution) return this.#workflowWrite(write);
+    const { result, next } = this.#workflowWrite((db, audit) => {
+      execution.assertCurrent(db);
+      const result = write(db, audit);
+      const next = execution.readVersion(db);
+      if (
+        execution.applyingResult ||
+        JSON.stringify(next) !== JSON.stringify(execution.expected)
+      )
+        audit.append(
+          "conductor.result-applied",
+          execution.subject,
+          execution.subjectId,
+          {
+            executionId: execution.id,
+            previousVersion: execution.expected,
+            version: next,
+            outcome: execution.outcome,
+          },
+        );
+      return { result, next };
+    });
+    execution.expected = next;
+    execution.applyingResult = false;
+    return result;
   }
 
   observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
@@ -3963,11 +4181,12 @@ export class OrchestratorStore {
     );
   }
 
-  nextRetryableV2Plan(before: string) {
+  nextRetryableV2Plan(before: string, skip?: ReadonlySet<string>) {
     return this.workflowRead((db) => {
       if (this.#hostCheckJob()) return null;
       return this.#firstV2Task(
         retryableV2PlanIds(db, before, this.#maxActiveTasksPerGoal),
+        skip,
       );
     });
   }
@@ -4504,9 +4723,22 @@ export class OrchestratorStore {
   }
 
   nextGoalPlanningTurn(now = Date.now()) {
+    const skipped = new Set<string>();
+    for (;;) {
+      const candidate = this.nextGoalPlanningCandidate(now, (id) =>
+        skipped.has(id),
+      );
+      if (!candidate) return;
+      const turn = this.loadGoalPlanningTurn(candidate);
+      if (turn) return turn;
+      skipped.add(candidate.goal.id);
+    }
+  }
+
+  nextGoalPlanningCandidate(now: number, busy?: (goalId: string) => boolean) {
     if (this.#hostCheckJob()) return;
     for (const { id } of this.#read(() => idlePlanningGoals(this.#db))) {
-      if (this.#read(() => this.#goalWaiting(id))) continue;
+      if (busy?.(id) || this.#read(() => this.#goalWaiting(id))) continue;
       const turn = this.#read(() => {
         const event = planningTrigger(this.#db, id);
         return (
@@ -4530,23 +4762,32 @@ export class OrchestratorStore {
         continue;
       const goal = this.getGoal(id);
       if (!goal) continue;
-      const note =
-        this.getGoalNote(id) ??
-        this.workflowWrite((db, audit) => {
-          const refused = db
-            .query(
-              `SELECT 1 FROM events e WHERE e.subject_kind = 'goal' AND e.subject_id = ?
-               AND e.kind = 'goal.note-withheld'
-               AND NOT EXISTS (SELECT 1 FROM events c WHERE c.subject_kind = 'goal'
-                 AND c.subject_id = e.subject_id AND c.kind = 'goal.boundary-hold-cleared'
-                 AND c.rowid > e.rowid)`,
-            )
-            .get(id);
-          return refused ? null : seedGoalNote(db, audit, goal);
-        });
-      if (!note) continue;
-      return { goal, note, ...planning, scanFailures: scan.length };
+      return { goal, ...planning, scanFailures: scan.length };
     }
+  }
+
+  loadGoalPlanningTurn(
+    candidate: NonNullable<
+      ReturnType<OrchestratorStore["nextGoalPlanningCandidate"]>
+    >,
+  ) {
+    const { goal } = candidate;
+    const id = goal.id;
+    const note =
+      this.getGoalNote(id) ??
+      this.workflowWrite((db, audit) => {
+        const refused = db
+          .query(
+            `SELECT 1 FROM events e WHERE e.subject_kind = 'goal' AND e.subject_id = ?
+             AND e.kind = 'goal.note-withheld'
+             AND NOT EXISTS (SELECT 1 FROM events c WHERE c.subject_kind = 'goal'
+               AND c.subject_id = e.subject_id AND c.kind = 'goal.boundary-hold-cleared'
+               AND c.rowid > e.rowid)`,
+          )
+          .get(id);
+        return refused ? null : seedGoalNote(db, audit, goal);
+      });
+    return note ? { ...candidate, note } : undefined;
   }
 
   prepareGoalHandoffs(goalId: string) {
@@ -4558,7 +4799,16 @@ export class OrchestratorStore {
         )
         .all(goalId);
       for (const { id } of tasks)
-        if (!appendTerminalTaskNotes(db, audit, goalId, id)) return false;
+        if (
+          !appendTerminalTaskNotes(
+            db,
+            audit,
+            goalId,
+            id,
+            this.currentConductorExecution?.id,
+          )
+        )
+          return false;
       return true;
     });
   }
@@ -5010,7 +5260,11 @@ export class OrchestratorStore {
     try {
       return read();
     } catch (error) {
-      if (error instanceof OrchestratorStoreError) throw error;
+      if (
+        error instanceof OrchestratorStoreError ||
+        error instanceof StaleConductorExecution
+      )
+        throw error;
       throw new OrchestratorStoreError("read-failed");
     }
   }
@@ -5036,7 +5290,8 @@ export class OrchestratorStore {
     } catch (error) {
       if (
         error instanceof OrchestratorStoreError ||
-        error instanceof GoalTextTooLargeError
+        error instanceof GoalTextTooLargeError ||
+        error instanceof StaleConductorExecution
       )
         throw error;
       // SQLite rolls back callback failures. Quarantine the writer if a commit failed ambiguously.
@@ -12322,14 +12577,16 @@ ${result.tail}`,
     executionId: string,
     status: FinalExecutionStatus,
     result?: unknown,
+    interruptedAdmission?: true,
   ): void {
-    this.#finishExecution(executionId, status, result);
+    this.#finishExecution(executionId, status, result, interruptedAdmission);
   }
 
   #finishExecution(
     executionId: string,
     status: FinalExecutionStatus,
     result?: unknown,
+    interruptedAdmission?: true,
   ): void {
     const id = identifier(executionId);
     const requested = oneOf(status, finalExecutionStatuses);
@@ -12341,21 +12598,40 @@ ${result.tail}`,
       throw new ContractError();
     const resultJson =
       result === undefined ? null : canonicalJson(result, 256 * 1024);
-    this.#write((at) => {
+    const conductor = this.currentConductorExecution;
+    const stale = this.#write((at) => {
       const row = required(this.#execution(id));
       const superseded =
         row.mode === "approval" && this.#approvalSuperseded(id);
       const goalId =
         row.goalId ?? (row.taskId && this.#task(row.taskId)?.goalId);
       const discarded = goalId && v2GoalDiscardOrigin(this.#db, goalId);
-      const next = superseded || discarded ? "cancelled" : requested;
+      const stale =
+        conductor?.target.task?.taskId === row.taskId ||
+        conductor?.target.goalId === row.goalId
+          ? conductor?.staleReason(this.#db)
+          : undefined;
+      // The Executor's admission interruption is host evidence. Any result
+      // from a stale turn is still discarded before recording the outcome.
+      const admissionFailed =
+        interruptedAdmission &&
+        requested === "failed" &&
+        row.actor === "Executor" &&
+        row.mode === "task";
+      const next =
+        superseded || discarded || (stale && !admissionFailed)
+          ? "cancelled"
+          : requested;
       if (
         row.status !== "running" &&
         !(row.status === "queued" && next === "cancelled")
       )
         throw new OrchestratorStoreError("invalid-transition");
-      let recorded: unknown =
-        resultJson === null ? null : JSON.parse(resultJson);
+      let recorded: unknown = stale
+        ? { code: admissionFailed ? "interrupted" : "stale-task-stage" }
+        : resultJson === null
+          ? null
+          : JSON.parse(resultJson);
       const layerEvent = this.#db
         .query<{ data: string }>(
           `
@@ -12408,7 +12684,7 @@ ${result.tail}`,
         typeof recorded === "object" &&
         Object.hasOwn(recorded, "usage")
           ? canonicalJson({ ...recorded, ...report }, 256 * 1024)
-          : superseded || layerEvent
+          : superseded || layerEvent || stale
             ? canonicalJson(recorded, 256 * 1024)
             : resultJson;
       this.#run(
@@ -12427,7 +12703,11 @@ ${result.tail}`,
         "execution.finished",
         "execution",
         id,
-        { status: next, ...(discarded && { code: "goal-discarding" }) },
+        {
+          status: next,
+          ...(discarded && { code: "goal-discarding" }),
+          ...(stale && { conductorExecutionId: conductor!.id, reason: stale }),
+        },
         correlation,
       );
       if (discarded && goalId)
@@ -12452,7 +12732,9 @@ ${result.tail}`,
             correlation,
           );
       }
+      return stale;
     });
+    if (stale) throw new StaleConductorExecution(stale);
   }
 
   startSession(

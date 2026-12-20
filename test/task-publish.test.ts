@@ -11,7 +11,7 @@ import {
   pullRequestContentDigest,
 } from "../src/publish/pr-content.ts";
 import type { TaskRecoveryBudget } from "../src/local-orchestrator/stop-reasons.ts";
-import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
 import {
   IntegrationJournal,
   type IntegrationEvent,

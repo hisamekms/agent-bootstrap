@@ -1,3 +1,8 @@
+import {
+  conductorResult,
+  StaleConductorExecution,
+  type DispatchConductorWork,
+} from "./conductor-execution.ts";
 import { ConfigError } from "../config/messages.ts";
 import { randomUUID } from "node:crypto";
 import { containsCredentialToken } from "../outbound-screen.ts";
@@ -12,7 +17,12 @@ import {
   QUESTION_ANSWER_MAX_BYTES,
   validQuestionAnswerText,
 } from "./question-schema.ts";
-import type { Connection, OrchestratorStore } from "./store.ts";
+import {
+  OrchestratorStoreError,
+  type Connection,
+  type OrchestratorStore,
+} from "./store.ts";
+import { HostAuditError } from "../trusted-host.ts";
 
 const decisionAskBackLimit = 3;
 const queueTimeoutMs = 5 * 60_000;
@@ -203,14 +213,18 @@ export async function queueDecisionAskBack(
   });
 }
 
-function nextRequest(db: Connection, now: string): Request | undefined {
+function nextRequest(
+  db: Connection,
+  now: string,
+): (Request & { eventId: string }) | undefined {
   const row = db
     .query<{
       kind: Request["kind"];
       id: string;
+      eventId: string;
       data: string;
     }>(
-      `SELECT r.subject_kind AS kind, r.subject_id AS id, r.data
+      `SELECT r.subject_kind AS kind, r.subject_id AS id, r.id AS eventId, r.data
       FROM events r WHERE r.kind = '${requested}'
         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.subject_kind = r.subject_kind
           AND e.subject_id = r.subject_id
@@ -225,6 +239,7 @@ function nextRequest(db: Connection, now: string): Request | undefined {
     ...JSON.parse(row.data),
     kind: row.kind,
     id: row.id,
+    eventId: row.eventId,
   };
 }
 
@@ -235,6 +250,7 @@ export async function tickDecisionAskBack(
   canContinue: () => boolean,
   scan?: CredentialScanner,
   canStart = canContinue,
+  dispatch?: DispatchConductorWork,
 ) {
   const request = store.workflowRead((db) =>
     nextRequest(db, new Date().toISOString()),
@@ -264,61 +280,97 @@ export async function tickDecisionAskBack(
       });
       return true;
     });
-  if (deadline <= new Date().toISOString())
-    return finish({ failure: "timed-out" });
-  const current = target();
-  if (!current) return finish({ failure: "failed" });
-  if (!canStart() || store.hostCheckJob()) return false;
-  let release: (() => void) | undefined;
-  try {
-    release = trySlot(current);
-  } catch (error) {
-    if (!(error instanceof ConfigError)) throw error;
-    return finish({ failure: "config-invalid" });
-  }
-  if (!release) return false;
-  try {
-    const claimed = store.workflowWrite((db, audit) => {
-      if (nextRequest(db, audit.at)?.executionId !== executionId) return false;
-      audit.append(started, kind, id, details);
-      return true;
-    });
-    if (!claimed) return false;
-    let result: Result;
+  const takeSlot = () => {
+    const current = target();
+    if (!current || deadline <= new Date().toISOString()) return null;
+    return trySlot(current);
+  };
+  const execute = async (acquire: () => Promise<(() => void) | undefined>) => {
+    if (deadline <= new Date().toISOString())
+      return finish({ failure: "timed-out" });
+    const current = target();
+    if (!current) return finish({ failure: "failed" });
+    if (!canStart() || store.hostCheckJob()) return false;
+    let release: (() => void) | undefined;
     try {
-      const answer = await run({
-        ...current,
-        executionId,
-        note,
-        authorize(detail) {
-          const authorized = store.workflowWrite((_db, audit) => {
-            if (
-              !target() ||
-              !canContinue() ||
-              store.hostCheckJob() ||
-              deadline <= audit.at
-            )
-              return false;
-            audit.append("decision.ask-back-authorized", kind, id, {
-              ...details,
-              ...detail,
-            });
-            return true;
-          });
-          if (!authorized) throw new DecisionAskBackError("failed");
-        },
-      });
-      if (!validAnswer(answer))
-        throw new DecisionAskBackError("invalid-answer");
-      await screenDecisionAskBackText(scan, answer);
-      result = { answer };
+      release = await acquire();
     } catch (error) {
-      result = {
-        failure: error instanceof DecisionAskBackError ? error.code : "failed",
-      };
+      if (!(error instanceof ConfigError)) throw error;
+      return finish({ failure: "config-invalid" });
     }
-    return finish(result);
-  } finally {
-    release();
-  }
+    if (!release) {
+      if (deadline <= new Date().toISOString())
+        return finish({ failure: "timed-out" });
+      return !target() && finish({ failure: "failed" });
+    }
+    try {
+      const claimed = store.workflowWrite((db, audit) => {
+        if (nextRequest(db, audit.at)?.executionId !== executionId)
+          return false;
+        audit.append(started, kind, id, details);
+        return true;
+      });
+      if (!claimed) return false;
+      let result: Result;
+      try {
+        store.authorizeConductorEffect();
+        const answer = await run({
+          ...current,
+          executionId,
+          note,
+          authorize(detail) {
+            const authorized = store.workflowWrite((_db, audit) => {
+              if (
+                !target() ||
+                !canContinue() ||
+                store.hostCheckJob() ||
+                deadline <= audit.at
+              )
+                return false;
+              audit.append("decision.ask-back-authorized", kind, id, {
+                ...details,
+                ...detail,
+              });
+              return true;
+            });
+            if (!authorized) throw new DecisionAskBackError("failed");
+          },
+        });
+        if (!validAnswer(answer))
+          throw new DecisionAskBackError("invalid-answer");
+        await screenDecisionAskBackText(scan, answer);
+        result = { answer };
+      } catch (error) {
+        if (
+          error instanceof StaleConductorExecution ||
+          error instanceof HostAuditError ||
+          (error instanceof OrchestratorStoreError &&
+            ["read-failed", "write-failed", "closed"].includes(error.code))
+        )
+          throw error;
+        result = {
+          failure:
+            error instanceof DecisionAskBackError ? error.code : "failed",
+        };
+      }
+      conductorResult(store, "failure" in result ? "failed" : undefined);
+      return finish(result);
+    } finally {
+      release();
+    }
+  };
+  if (!dispatch) return execute(async () => takeSlot() ?? undefined);
+  const task = kind === "task" ? store.v2Task(id) : undefined;
+  if (kind === "task" && !task)
+    return execute(async () => takeSlot() ?? undefined);
+  return dispatch(
+    {
+      work: "decision-ask-back",
+      ...(task ? { task } : { goalId: id }),
+      triggerEventId: request.eventId,
+      triggerKind: requested,
+    },
+    takeSlot,
+    execute,
+  );
 }

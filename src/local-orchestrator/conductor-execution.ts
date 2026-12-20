@@ -1,0 +1,181 @@
+import { randomUUID } from "node:crypto";
+import type { Connection, OrchestratorStore } from "./store.ts";
+import { planningTrigger } from "./goal-planning-store.ts";
+import { v2Task, type V2Task } from "./workflow-store.ts";
+
+export type ConductorWork =
+  | "stage"
+  | "plan"
+  | "question"
+  | "decision-ask-back"
+  | "investigate"
+  | "replan";
+
+export type ConductorTarget = {
+  work: ConductorWork;
+  task?: V2Task;
+  goalId?: string;
+  triggerEventId?: string;
+  triggerKind?: string;
+  attempt?: number;
+};
+
+function taskVersion(task: V2Task) {
+  return {
+    stage: task.stage,
+    revision: task.revision,
+    attempt: task.journalAttempt,
+    base: task.baseMainCommit,
+    head: task.candidateCommit,
+  };
+}
+
+function version(db: Connection, target: ConductorTarget) {
+  const task = target.task && v2Task(db, target.task.taskId);
+  return {
+    task: task ? taskVersion(task) : null,
+    note: target.goalId
+      ? (db
+          .query<{ version: number }>(
+            "SELECT version FROM goal_note_versions WHERE goal_id = ? ORDER BY version DESC LIMIT 1",
+          )
+          .get(target.goalId)?.version ?? null)
+      : null,
+    trigger:
+      target.work === "plan" && target.goalId
+        ? (planningTrigger(db, target.goalId) ?? null)
+        : target.triggerKind
+          ? (db
+              .query<{ id: string }>(
+                "SELECT id FROM events WHERE subject_id = ? AND kind = ? ORDER BY rowid DESC LIMIT 1",
+              )
+              .get(target.task?.taskId ?? target.goalId!, target.triggerKind)
+              ?.id ?? null)
+          : (target.triggerEventId ?? null),
+  };
+}
+
+// A Workplace process owns the active scheduler. Older reservations remain
+// in the journal for restart reconciliation without blocking this process.
+export const conductorRuntimeId = randomUUID();
+export const reservedConductorExecutions = new Set<string>();
+
+export function conductorReserved(
+  db: Connection,
+  {
+    taskId,
+    goalId,
+  }: { taskId?: string | undefined; goalId?: string | undefined },
+  except?: string,
+) {
+  if ((!taskId && !goalId) || !reservedConductorExecutions.size) return false;
+  const reservations = db
+    .query<{ id: string }>(
+      `SELECT json_extract(data, '$.executionId') AS id FROM events
+      WHERE kind = 'conductor.execution-started'
+        AND json_extract(data, '$.runtimeId') = ?
+        AND ((subject_kind = 'task' AND subject_id = ?)
+          OR json_extract(data, '$.reservedGoalId') = ?)`,
+    )
+    .all(conductorRuntimeId, taskId ?? null, goalId ?? null);
+  return reservations.some(
+    ({ id }) => id !== except && reservedConductorExecutions.has(id),
+  );
+}
+
+export class StaleConductorExecution extends Error {}
+
+export type ConductorOutcome = "succeeded" | "failed" | "interrupted";
+
+export type ConductorCompletion =
+  | { executionId: string; outcome: ConductorOutcome }
+  | { executionId: string; outcome: "discarded"; reason: string };
+
+export class ConductorExecution {
+  expected: ReturnType<typeof version>;
+  status: "preparing" | "running" | "waiting-for-slot" = "preparing";
+  applyingResult = false;
+  outcome: ConductorOutcome = "succeeded";
+  discardReason?: string;
+  readonly subject: "task" | "goal";
+  readonly subjectId: string;
+
+  readonly id: string;
+  readonly target: ConductorTarget;
+
+  constructor(id: string, target: ConductorTarget, db: Connection) {
+    this.id = id;
+    this.target = target;
+    this.subject = target.task ? "task" : "goal";
+    this.subjectId = target.task?.taskId ?? target.goalId!;
+    this.expected = version(db, target);
+    if (
+      (target.task &&
+        !sameTask(this.expected.task, taskVersion(target.task))) ||
+      (target.triggerEventId !== undefined &&
+        this.expected.trigger !== target.triggerEventId)
+    )
+      this.discardReason = "selection-changed";
+  }
+
+  readVersion(db: Connection) {
+    return version(db, this.target);
+  }
+
+  mismatch(db: Connection) {
+    const current = this.readVersion(db);
+    if (!sameTask(current.task, this.expected.task))
+      return "task-version-changed";
+    if (current.trigger !== this.expected.trigger)
+      return "goal-trigger-changed";
+    if (current.note !== this.expected.note) return "goal-note-version-changed";
+  }
+
+  staleReason(db: Connection) {
+    return (
+      this.discardReason ??
+      (reservedConductorExecutions.has(this.id)
+        ? this.mismatch(db)
+        : "execution-no-longer-active")
+    );
+  }
+
+  assertCurrent(db: Connection) {
+    const reason = this.staleReason(db);
+    if (!reason) return;
+    this.discardReason = reason;
+    throw new StaleConductorExecution(reason);
+  }
+}
+
+function sameTask(
+  actual: ReturnType<typeof taskVersion> | null,
+  expected: ReturnType<typeof taskVersion> | null,
+) {
+  return (
+    actual?.stage === expected?.stage &&
+    actual?.revision === expected?.revision &&
+    actual?.attempt === expected?.attempt &&
+    actual?.base === expected?.base &&
+    actual?.head === expected?.head
+  );
+}
+
+// The dispatch hooks leave candidate selection to the existing scheduler.
+export type RequestConductorSlot = () => (() => void) | null | undefined;
+
+export type DispatchConductorWork = (
+  target: ConductorTarget,
+  acquire: RequestConductorSlot,
+  work: (trySlot: () => Promise<(() => void) | undefined>) => Promise<boolean>,
+) => Promise<boolean>;
+
+export function conductorResult(
+  store: OrchestratorStore,
+  outcome?: ConductorOutcome,
+) {
+  const execution = store.currentConductorExecution;
+  if (!execution) return;
+  execution.applyingResult = true;
+  if (outcome) execution.outcome = outcome;
+}

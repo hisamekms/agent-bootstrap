@@ -1268,7 +1268,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             : undefined;
           releaseWorkerVm = lease?.release;
           lease?.assertCurrent();
+          store.authorizeConductorEffect();
           const run = await launch();
+          store.assertConductorExecutionCurrent();
           if (run.workSessionDiscard) {
             auditSession("task.work-session-capture", id, {
               reason: "session-state-invalid",
@@ -1334,6 +1336,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             : run;
         },
         async runReviewer(plan, id, context, runOptions) {
+          store.authorizeConductorEffect();
           const run = await host.runReviewer(plan, id, context, {
             ...runOptions,
             taskExecution: true,
@@ -1420,6 +1423,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             if (digest) verificationResult.environmentArchiveDigest = digest;
           }
           const [plan, id, context, runOptions] = args;
+          store.authorizeConductorEffect();
           const run = await host.runVerification(plan, id, context, {
             ...runOptions,
             ...(v2 && { taskExecution: true }),
@@ -1853,6 +1857,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               const environmentArchiveDigest = environment
                 ? deliveredEnvironmentDigest(environment)
                 : null;
+              store.authorizeConductorEffect();
               const result = await host.runVerification(
                 {
                   sandbox: {
@@ -2868,6 +2873,7 @@ export async function runTaskActor<T>(
   let errorClass: string | undefined;
   let preflightViolations: PathViolation[] | undefined;
   let scopeRequest: WorkerNeedsScopeError["scopeRequest"] | undefined;
+  let interruptedAdmission: true | undefined;
   try {
     completion = await run(executionId, observed);
     failure = completion.code;
@@ -2882,6 +2888,7 @@ export async function runTaskActor<T>(
       throw error;
     if (ctx.executorAdmission && error instanceof ExecutorVmStartCancelled) {
       failure = error.code;
+      if (failure === "interrupted") interruptedAdmission = true;
       if (failure === "executor-prompt-changed") observed.tokens = 0;
     } else if (ctx.executorAdmission && error instanceof ConfigError)
       failure = "config-invalid";
@@ -3039,7 +3046,13 @@ export async function runTaskActor<T>(
       ? { invocationId: observed.invocationId }
       : {}),
   };
-  store.finishExecution(executionId, status, result);
+  // Interrupted slot preparation can already have been reaped by recovery.
+  if (!(
+    ctx.executorAdmission &&
+    failure === "interrupted" &&
+    store.getExecution(executionId)?.status !== "running"
+  ))
+    store.finishExecution(executionId, status, result, interruptedAdmission);
   return {
     executionId,
     actorFailure,

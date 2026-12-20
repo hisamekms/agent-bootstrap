@@ -197,7 +197,7 @@ import {
   type InstructionLayersRecord,
 } from "../src/instruction-layers.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
-import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
 import {
   readOperatorGoal,
   taskHostCheckAction,

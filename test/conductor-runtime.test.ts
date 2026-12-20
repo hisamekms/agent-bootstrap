@@ -1,3 +1,8 @@
+import {
+  StaleConductorExecution,
+  type ConductorCompletion,
+} from "../src/local-orchestrator/conductor-execution.ts";
+import { WaitingConductor } from "./local-orchestrator-fixture.ts";
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { taskHostCheckAction } from "../src/local-orchestrator/operator-api.ts";
@@ -170,7 +175,9 @@ type Options = {
   branchCollision?: boolean;
   branchError?: Error;
   workerError?: Error;
-  runWorker?: () => Promise<void>;
+  allowConcurrentSlots?: boolean;
+  runWorker?: (taskId: string) => Promise<void>;
+  onCompletion?: (completion: ConductorCompletion) => void;
   workerObservation?: (id: string, observed: ActorResult) => void;
   revisionPin?: () => typeof pin;
   verifyObservation?: (id: string, observed: ActorResult) => void;
@@ -249,18 +256,20 @@ function fixture(options: Options = {}) {
     const journals = new Map<string, IntegrationEvent[]>();
     const calls: string[] = [];
     const errors: { taskId: string; code: string }[] = [];
-    let heldSlots = 0;
-    const slotHeld = () => heldSlots > 0;
+    const heldSlots = new Set<string>();
+    const slotHeld = (owner = taskId) => heldSlots.has(owner);
     let slotRequests = 0;
     let canContinue = true;
     const questionTurns = options.questions?.slice() ?? [];
     const { vmJobs } = options;
     const holdSlot = (release: (() => void) | undefined) => {
       if (!release) return;
-      if (!vmJobs) assert.equal(heldSlots, 0);
-      heldSlots++;
+      const owner = store.currentConductorExecution?.subjectId ?? taskId;
+      assert.equal(heldSlots.has(owner), false);
+      if (!options.allowConcurrentSlots) assert.equal(heldSlots.size, 0);
+      heldSlots.add(owner);
       return () => {
-        heldSlots--;
+        assert.ok(heldSlots.delete(owner));
         release();
       };
     };
@@ -275,12 +284,13 @@ function fixture(options: Options = {}) {
       canContinue: () => canContinue,
       ...(options.plannerQuestion && {
         async askPlanner(input) {
-          assert.equal(slotHeld(), true);
+          assert.equal(slotHeld(input.taskId), true);
           calls.push("ask-planner");
           return options.plannerQuestion!(input);
         },
       }),
       onTaskError: (taskId, code) => errors.push({ taskId, code }),
+      ...(options.onCompletion && { onCompletion: options.onCompletion }),
       ...(options.clock && { clock: options.clock }),
       readChecks: () =>
         options.resolvedChecksDigest
@@ -359,7 +369,7 @@ function fixture(options: Options = {}) {
               ...(options.runCheck && {
                 verificationCheckRunner: {
                   async run(request) {
-                    assert.equal(slotHeld(), true);
+                    assert.equal(slotHeld(task.id), true);
                     assert.equal(request.commit, candidate);
                     assert.equal(request.sandbox.verification, true);
                     assert.ok(
@@ -400,12 +410,12 @@ function fixture(options: Options = {}) {
                   feedback.push(checkFeedback.notes);
                 }
 
-                assert.equal(slotHeld(), true);
+                assert.equal(slotHeld(task.id), true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 assert.equal(store.getTask(task.id)?.status, "registered");
                 if (options.workerError) throw options.workerError;
                 calls.push(revise ? "revise" : "worker");
-                if (options.runWorker) await options.runWorker();
+                if (options.runWorker) await options.runWorker(task.id);
                 options.workerObservation?.(run, observed);
                 const question = questionTurns.shift();
                 if (question) {
@@ -429,7 +439,7 @@ function fixture(options: Options = {}) {
                 return currentPin;
               },
               async verify(run, observed) {
-                assert.equal(slotHeld(), true);
+                assert.equal(slotHeld(task.id), true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("verify");
                 events.push({ kind: "verification.authorized", ...pin, at });
@@ -469,7 +479,7 @@ function fixture(options: Options = {}) {
                 return review === "pass";
               },
               async review(run, observed) {
-                assert.equal(slotHeld(), true);
+                assert.equal(slotHeld(task.id), true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("review");
                 events.push({ kind: "review.authorized", ...pin, at });
@@ -606,8 +616,9 @@ function fixture(options: Options = {}) {
       conductor: (
         activeStore = store,
         investigator?: Options["investigator"],
+        detached = false,
       ) =>
-        new Conductor({
+        new (detached ? Conductor : WaitingConductor)({
           ...optionsForRuntime,
           store: activeStore,
           ...(options.canStartWork && { canStartWork: options.canStartWork }),
@@ -1552,9 +1563,8 @@ test("split Executor waits do not use the interruption limit, while an admitted 
     if (index === 0) {
       // Workplace restarted before it could close the waiting execution.
       assert.equal(f.store.recoverInterruptedV2Executions(), 1);
-    } else {
-      await conductor.stop();
     }
+    await conductor.stop();
     conductor = f.conductor();
     assert.equal(await conductor.tick(), true);
     assert.equal(f.stage().holdReason, null);
@@ -1740,6 +1750,374 @@ test("a split Executor waiting for a slot lets another Goal plan", async () => {
   assert.equal(conductor.hasWaitingExecutorVm, false);
 });
 
+function approveAnotherGoal(f: ReturnType<typeof fixture>, title: string) {
+  const goal = f.store.getGoal(f.goalId)!;
+  const proposal = f.store.proposeGoal(
+    { ...goal.content, title },
+    { kind: "operator" },
+  );
+  const { goalId } = f.store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  assert.ok(goalId);
+  return goalId;
+}
+
+test("D20 tick returns while a Worker holds its lease and discards a late result", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const completions: ConductorCompletion[] = [];
+  let workers = 0;
+  using f = fixture({
+    onCompletion: (completion) => completions.push(completion),
+    runWorker: async () => {
+      workers++;
+      started.resolve();
+      await release.promise;
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tick();
+  await started.promise;
+  const [work] = conductor.executions;
+  const result = conductor.waitForCompletion(work!.executionId);
+  let changed: ReturnType<typeof f.store.transitionV2Task>;
+  try {
+    assert.equal(work?.status, "running");
+    assert.equal(work?.taskId, f.taskId);
+    assert.equal(f.slotHeld(f.taskId), true);
+    assert.equal(await conductor.tick(), false);
+    assert.equal(workers, 1);
+    changed = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "implement",
+      reason: "operator-resume",
+    });
+    assert.ok(changed);
+  } finally {
+    release.resolve();
+    await result;
+  }
+  assert.equal(f.stage().revision, changed.revision);
+  assert.equal(f.stage().candidateCommit, null);
+  assert.deepEqual(completions.at(-1), {
+    executionId: work!.executionId,
+    outcome: "discarded",
+    reason: "task-version-changed",
+  });
+  assert.equal(f.slotHeld(f.taskId), false);
+  await conductor.tickAndWait();
+  assert.equal(f.stage().journalAttempt, changed.journalAttempt + 1);
+  assert.equal(f.stage().stage, "implement");
+  await conductor.tickAndWait();
+  assert.equal(workers, 2);
+  assert.equal(f.stage().stage, "check");
+});
+
+test("D20 invalidates a parked stage before it requests another lease", async () => {
+  const completions: ConductorCompletion[] = [];
+  const options: Options = {
+    noSlot: true,
+    onCompletion: (completion) => completions.push(completion),
+  };
+  using f = fixture(options);
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tick();
+  await setImmediate();
+  const [work] = conductor.executions;
+  assert.equal(work?.status, "waiting-for-slot");
+  const done = conductor.waitForCompletion(work!.executionId);
+  const requests = f.slotRequests();
+  const state = f.stage();
+  assert.ok(
+    f.store.transitionV2Task(f.taskId, state.revision, {
+      stage: state.stage,
+      reason: "base-rebased",
+      baseMainCommit: candidate,
+    }),
+  );
+  options.noSlot = false;
+  await conductor.tick();
+  await done;
+  assert.equal(f.slotRequests(), requests);
+  assert.equal(f.calls.includes("worker"), false);
+  assert.deepEqual(completions.at(-1), {
+    executionId: work!.executionId,
+    outcome: "discarded",
+    reason: "task-version-changed",
+  });
+});
+
+test("D20 accepts notifications once in completion order, even when the first job finishes last", () => {
+  using f = fixture();
+  const otherGoal = approveAnotherGoal(f, "Another Task for completion order");
+  const [otherTask] = f.store.listTasks(otherGoal);
+  assert.equal(
+    f.store.reserveConductorExecution(randomUUID(), {
+      task: { ...f.stage(), baseMainCommit: candidate },
+      work: "stage",
+    }),
+    undefined,
+  );
+  const old = f.store.reserveConductorExecution(randomUUID(), {
+    task: f.stage(),
+    work: "stage",
+  })!;
+  assert.equal(
+    f.store.reserveConductorExecution(randomUUID(), {
+      task: f.stage(),
+      work: "investigate",
+    }),
+    undefined,
+  );
+  const second = f.store.reserveConductorExecution(randomUUID(), {
+    task: f.store.v2Task(otherTask!.id)!,
+    work: "stage",
+  })!;
+  const finish = (execution: typeof old) =>
+    f.store.settleConductorExecution(execution, {
+      executionId: execution.id,
+      outcome: "succeeded",
+    });
+  assert.ok(finish(second));
+  assert.equal(finish(second), false);
+  const before = f.stage();
+  f.store.transitionV2Task(f.taskId, before.revision, {
+    stage: before.stage,
+    reason: "external-revision",
+    journalAttempt: before.journalAttempt + 1,
+  });
+  assert.throws(
+    () =>
+      f.store.runConductorExecution(old, () =>
+        f.store.authorizeConductorEffect(),
+      ),
+    StaleConductorExecution,
+  );
+  assert.deepEqual(finish(old), {
+    executionId: old.id,
+    outcome: "discarded",
+    reason: "task-version-changed",
+  });
+  assert.equal(finish(old), false);
+  const next = f.store.reserveConductorExecution(randomUUID(), {
+    task: f.stage(),
+    work: "stage",
+  })!;
+  assert.throws(
+    () =>
+      f.store.runConductorExecution(old, () =>
+        f.store.authorizeConductorEffect(),
+      ),
+    StaleConductorExecution,
+  );
+  assert.equal(finish(old), false);
+  assert.equal(
+    f.store.reserveConductorExecution(randomUUID(), {
+      task: f.stage(),
+      work: "stage",
+    }),
+    undefined,
+  );
+  assert.ok(finish(next));
+  const notified = f.store.workflowRead((db) =>
+    db
+      .query<{ id: string }>(
+        `SELECT json_extract(data, '$.executionId') AS id FROM events
+      WHERE kind = 'conductor.execution-finished' ORDER BY rowid`,
+      )
+      .all(),
+  );
+  assert.deepEqual(
+    notified.map(({ id }) => id),
+    [second.id, old.id, next.id],
+  );
+});
+
+test("D20 each parked Executor retains its ID and only charges its own recovery time", async () => {
+  let now = Date.parse(at);
+  const admitted = new Set<string>();
+  const durations = new Map<string, number>();
+  const options: Options = {
+    profile: "bun",
+    splitExecutorVmJobs: true,
+    clock: () => now,
+    vmJobs: {
+      poll: (run) => run(),
+      conductor: () => () => {},
+      executor: () =>
+        admitted.has(f.store.currentConductorExecution!.subjectId)
+          ? () => {}
+          : undefined,
+      cancelExecutorWait: () => {},
+    },
+    async runWorker(taskId) {
+      const elapsed = durations.get(taskId);
+      assert.ok(elapsed);
+      now += elapsed;
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    reason: "fixture-paused",
+    holdReason: "fixture-paused",
+  });
+  const otherGoal = approveAnotherGoal(f, "Second recovery budget");
+  const [other] = f.store.listTasks(otherGoal);
+  await conductor.tickAndWait();
+  const recovering = [f.taskId, other!.id];
+  durations.set(f.taskId, 11);
+  durations.set(other!.id, 29);
+  for (const taskId of recovering) {
+    const state = f.store.v2Task(taskId)!;
+    assert.equal(state.stage, "implement");
+    f.store.transitionV2Task(taskId, state.revision, {
+      stage: state.stage,
+      reason: "investigator-stage-retry",
+      holdReason: null,
+    });
+  }
+  try {
+    await conductor.tick();
+    await setImmediate();
+    await conductor.tick();
+    await setImmediate();
+    const parked = conductor.executions;
+    assert.equal(parked.length, 2);
+    assert.ok(parked.every(({ status }) => status === "waiting-for-slot"));
+    for (const taskId of [other!.id, f.taskId]) {
+      now += 60_000;
+      admitted.add(taskId);
+      const item = parked.find((work) => work.taskId === taskId)!;
+      const done = conductor.waitForCompletion(item.executionId);
+      await conductor.tick();
+      await done;
+      assert.equal(f.store.v2Task(taskId)?.stage, "check");
+      assert.equal(
+        f.store.v2TaskOperatorView(taskId)?.recoveryUsage?.elapsedMs,
+        durations.get(taskId),
+      );
+      const launches = f.store
+        .listEvents({ subjectId: taskId, limit: 80 })
+        .filter(({ kind }) => kind === "conductor.execution-started")
+        .filter(
+          ({ data }) =>
+            (data as { executionId: string }).executionId === item.executionId,
+        );
+      assert.equal(launches.length, 1);
+    }
+  } finally {
+    await conductor.stop();
+  }
+});
+
+for (const failure of [
+  "conductor.execution-started",
+  "conductor.effect-authorized",
+  "conductor.result-applied",
+]) {
+  test(`D20 fails closed when ${failure} cannot be recorded`, async () => {
+    using f = fixture();
+    const conductor = f.conductor(undefined, undefined, true);
+    await conductor.tickAndWait();
+    const before = f.stage();
+    f.store.workflowRead((db) =>
+      db.exec(`
+      CREATE TRIGGER reject_conductor_audit BEFORE INSERT ON events
+      WHEN NEW.kind = '${failure}'
+      BEGIN SELECT RAISE(ABORT, 'injected conductor audit failure'); END;
+    `),
+    );
+    if (failure === "conductor.execution-started") {
+      await assert.rejects(conductor.tick(), { code: "write-failed" });
+    } else {
+      await conductor.tick();
+      const [work] = conductor.executions;
+      const failed = work
+        ? conductor.waitForCompletion(work.executionId)
+        : conductor.tick();
+      await assert.rejects(failed, { code: "write-failed" });
+    }
+    assert.equal(f.stage().revision, before.revision);
+    assert.equal(f.stage().stage, "implement");
+    assert.equal(f.slotHeld(f.taskId), false);
+    assert.equal(
+      f.calls.includes("worker"),
+      failure === "conductor.result-applied",
+    );
+    assert.equal(f.calls.includes("verify"), false);
+  });
+}
+
+test("D20 serializes Planner work for a Goal and discards an answer to an edited note", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const completions: ConductorCompletion[] = [];
+  let starts = 0;
+  using f = fixture({
+    registerInitialTask: true,
+    onCompletion: (completion) => completions.push(completion),
+    investigator: {
+      goalPlanner: {
+        contains: async () => false,
+        async run({ executionId }) {
+          starts++;
+          entered.resolve();
+          await release.promise;
+          return { invocationId: executionId, answer: "{}" };
+        },
+      },
+    },
+  });
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "plan",
+    reason: "fixture-paused",
+    holdReason: "fixture-paused",
+  });
+  const goalId = approveAnotherGoal(f, "Goal with a concurrently edited note");
+  const conductor = f.conductor(undefined, undefined, true);
+  const other = f.conductor(undefined, undefined, true);
+  await conductor.tick();
+  await entered.promise;
+  const [work] = conductor.executions;
+  const finished = conductor.waitForCompletion(work!.executionId);
+  try {
+    assert.equal(work?.goalId, goalId);
+    assert.equal(f.slotHeld(goalId), true);
+    assert.equal(await other.tick(), false);
+    assert.equal(starts, 1);
+    const note = f.store.getGoalNote(goalId)!;
+    f.store.editHumanGoalNote(
+      goalId,
+      note.version,
+      {
+        text: "Use the revised wording in the guide.",
+        change: "implementation",
+      },
+      "operator-ui",
+    );
+  } finally {
+    release.resolve();
+    await finished;
+  }
+  assert.deepEqual(f.store.listTasks(goalId), []);
+  assert.deepEqual(completions, [
+    {
+      executionId: work!.executionId,
+      outcome: "discarded",
+      reason: "goal-trigger-changed",
+    },
+  ]);
+  assert.equal(f.slotHeld(goalId), false);
+  assert.equal(f.store.nextGoalPlanningTurn()?.attempts, 0);
+});
+
 describe("D20 Goal concurrency", () => {
   let startsBeforeRelease: number;
 
@@ -1762,6 +2140,7 @@ describe("D20 Goal concurrency", () => {
     const plannerStarts: { goalId: string; held: number }[] = [];
     using f = fixture({
       registerInitialTask: true,
+      allowConcurrentSlots: true,
       splitExecutorVmJobs: true,
       clock: () => now,
       runWorker: () => finishWork.promise,
@@ -1775,6 +2154,7 @@ describe("D20 Goal concurrency", () => {
         goalPlanner: {
           contains: async () => true,
           async run({ goalId, executionId, request }) {
+            assert.equal(f.slotHeld(goalId), true);
             plannerStarts.push({ goalId, held });
             await finishWork.promise;
             return {
@@ -1805,14 +2185,23 @@ describe("D20 Goal concurrency", () => {
         },
       },
     });
-    const conductor = f.conductor();
-    await conductor.tick();
+    const conductor = f.conductor(undefined, undefined, true);
+    const tickAndObserve = async () => {
+      await conductor.tick();
+      await Promise.all(
+        conductor.executions.map(({ executionId }) =>
+          conductor.waitForCompletion(executionId),
+        ),
+      );
+    };
+    await tickAndObserve();
     assert.equal(f.stage().stage, "implement");
 
     const ticks = [conductor.tick()];
     // Observe tick rejections even while the fake actors are still blocked.
     void ticks[0]!.catch(() => {});
     let goalY: string;
+    let completions: Promise<boolean>[] = [];
     try {
       await setImmediate();
       assert.equal(f.calls.filter((call) => call === "worker").length, 1);
@@ -1843,8 +2232,10 @@ describe("D20 Goal concurrency", () => {
       const waking = conductor.tick();
       ticks.push(waking);
       void waking.catch(() => {});
-      // The current tick can remain pending until finishWork resolves.
-      await setImmediate();
+      await waking;
+      completions = conductor.executions.map(({ executionId }) =>
+        conductor.waitForCompletion(executionId),
+      );
       assert.equal(f.stage().stage, "implement");
       startsBeforeRelease = plannerStarts.length;
       assert.ok(startsBeforeRelease <= 1, "Planner launched more than once");
@@ -1862,15 +2253,23 @@ describe("D20 Goal concurrency", () => {
       );
     } finally {
       finishWork.resolve();
-      await Promise.allSettled(ticks);
-      await Promise.all(ticks);
+      await Promise.allSettled([
+        ...ticks,
+        ...conductor.executions.map(({ executionId }) =>
+          conductor.waitForCompletion(executionId),
+        ),
+      ]);
     }
+
+    await Promise.all([...ticks, ...completions]);
 
     // Once X yields, the same approved Goal and Planner must work.
     if (startsBeforeRelease === 0) {
-      for (let i = 0; i < 3 && plannerStarts.length === 0; i++)
-        await conductor.tick();
+      await tickAndObserve();
+      assert.equal(f.stage().stage, "ai-review");
+      await tickAndObserve();
       assert.equal(f.stage().stage, "human-review");
+      await tickAndObserve();
       assert.deepEqual(plannerStarts, [{ goalId: goalY, held: 1 }]);
     }
     assert.deepEqual(f.errors, []);
@@ -3207,7 +3606,7 @@ test("v2 Goal discard waits for a live candidate Check without an execution row"
   }
   assert.deepEqual(
     recordedChecks(f).map(({ status }) => status),
-    ["passed"],
+    ["interrupted"],
   );
   await publisher.tick();
   assert.equal(f.stage().stage, "withdrawn");
@@ -4343,6 +4742,128 @@ test("credential hit in a Planner answer holds the Task without recording the an
       f.store.listEvents({ subjectId: f.taskId, limit: 100 }),
     ).includes(marker),
   );
+});
+
+test("D20 defers a terminal Task handoff while the Goal's Planner answers a question", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => {
+      entered.resolve();
+      await release.promise;
+      return { kind: "answer", text: "Use the base order." };
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tickAndWait();
+  const other = f.store.proposeTask(
+    {
+      ...goalAcceptanceTask(f.store.getGoal(f.goalId)!),
+      title: "Task with a terminal handoff",
+    },
+    { kind: "host" },
+  );
+  assert.equal(other.status, "registered");
+  const taskId = f.store
+    .listTasks(f.goalId)
+    .find((task) => task.id !== f.taskId)!.id;
+  const sibling = f.store.v2Task(taskId)!;
+  const ready = f.store.transitionV2Task(taskId, sibling.revision, {
+    stage: "implement",
+    reason: "fixture-pinned",
+    baseMainCommit: base,
+  })!;
+  f.store.workflowWrite((db, audit) =>
+    saveExecutorCheckpoint(
+      db,
+      audit,
+      ready,
+      base,
+      "Findings from the other Task.",
+      randomUUID(),
+    ),
+  );
+  await conductor.tick();
+  await entered.promise;
+  const [work] = conductor.executions;
+  const finished = conductor.waitForCompletion(work!.executionId);
+  try {
+    const note = f.store.getGoalNote(f.goalId)!;
+    // Publisher/Operator may use their own connection to the project.
+    using publisher = openTestStore(f.filename);
+    const terminal = publisher.store.transitionV2Task(taskId, ready.revision, {
+      stage: "withdrawn",
+      reason: "operator-withdraw",
+    });
+    assert.equal(terminal?.stage, "withdrawn");
+    assert.equal(f.store.getGoalNote(f.goalId)?.version, note.version);
+    assert.deepEqual(
+      f.store.getGoalNote(f.goalId)?.sections["findings-handoff"],
+      [],
+    );
+  } finally {
+    release.resolve();
+    await finished;
+  }
+  assert.equal(f.store.getGoalNote(f.goalId)?.sections.qa.length, 1);
+  assert.ok(f.store.prepareGoalHandoffs(f.goalId));
+  const handoffs = f.store.getGoalNote(f.goalId)!.sections["findings-handoff"];
+  assert.equal(handoffs.length, 1);
+  assert.equal(handoffs[0]?.provenance.taskId, taskId);
+  const version = f.store.getGoalNote(f.goalId)?.version;
+  assert.ok(f.store.prepareGoalHandoffs(f.goalId));
+  assert.equal(f.store.getGoalNote(f.goalId)?.version, version);
+});
+
+test("D20 sends a Planner question to the Operator after a human note edit", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const completions: ConductorCompletion[] = [];
+  using f = fixture({
+    questions: [routineQuestion],
+    onCompletion: (completion) => completions.push(completion),
+    plannerQuestion: async () => {
+      entered.resolve();
+      await release.promise;
+      return { kind: "answer", text: "Use the original order." };
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tickAndWait();
+  await conductor.tick();
+  await entered.promise;
+  const [work] = conductor.executions;
+  const finished = conductor.waitForCompletion(work!.executionId);
+  try {
+    assert.equal(work?.work, "question");
+    assert.equal(f.slotHeld(f.taskId), true);
+    const note = f.store.getGoalNote(f.goalId)!;
+    f.store.editHumanGoalNote(
+      f.goalId,
+      note.version,
+      {
+        text: "Use the revised order.",
+        change: "implementation",
+      },
+      "operator-ui",
+    );
+  } finally {
+    release.resolve();
+    await finished;
+  }
+  assert.equal(
+    f.store.v2TaskOperatorView(f.taskId)?.question?.reason,
+    "planner-context-changed",
+  );
+  assert.deepEqual(f.store.getGoalNote(f.goalId)?.sections.qa, []);
+  assert.deepEqual(completions.at(-1), {
+    executionId: work!.executionId,
+    outcome: "discarded",
+    reason: "goal-note-human-edited",
+  });
 });
 
 test("Planner authorization is durable before launch and a charged turn is not replayed", async () => {
@@ -6329,7 +6850,7 @@ function pacingFixture(maxWaitMs?: number) {
   let now = Date.now();
   let vmAvailable = false;
   const newConductor = (currentMain = async () => base) =>
-    new Conductor({
+    new WaitingConductor({
       store,
       currentMain,
       clock: () => now,
