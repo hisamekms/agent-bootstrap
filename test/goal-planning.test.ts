@@ -8,10 +8,7 @@ import { runCli } from "../src/local-orchestrator/cli.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
-import {
-  decisionAskBackFile,
-  tickDecisionAskBack,
-} from "../src/local-orchestrator/decision-ask-back.ts";
+import { decisionAskBackFile } from "../src/local-orchestrator/decision-ask-back.ts";
 import { saveExecutorQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { GitIntegrationError } from "../src/git-integration.ts";
 import { codexRoleCommand } from "../src/codex-exec.ts";
@@ -147,6 +144,28 @@ function fixture() {
   const state = orchestratorFixture("goal-planning-");
   state.store.configureWorkflow("v2");
   return state;
+}
+
+function clarificationConductor(
+  store: ReturnType<typeof fixture>["store"],
+  askDecisionAuthor: NonNullable<
+    ConstructorParameters<typeof Conductor>[0]["askDecisionAuthor"]
+  >,
+  tryVmJobSlot: ConstructorParameters<
+    typeof Conductor
+  >[0]["tryVmJobSlot"] = () => () => {},
+) {
+  return new Conductor({
+    store,
+    tasks: {
+      readV2VerificationDigest: () => "f".repeat(64),
+      initializeV2: async () => assert.fail("unexpected Task initialization"),
+      openV2: async () => assert.fail("unexpected Task opening"),
+    },
+    currentMain: async () => assert.fail("unexpected main read"),
+    askDecisionAuthor,
+    tryVmJobSlot,
+  });
 }
 
 function answer(
@@ -2522,14 +2541,13 @@ test("asking the Planner resumes its session and leaves the decision open", asyn
     };
   });
   let released = false;
-  const work = tickDecisionAskBack(
+  const work = clarificationConductor(
     store,
     (input) => actor.explainPlannerDecision(input, f.root, true),
     () => () => {
       released = true;
     },
-    () => true,
-  );
+  ).tick();
   await Promise.race([
     modelStarted.promise,
     work.then(() => assert.fail("Planner did not start")),
@@ -2806,16 +2824,11 @@ test("invalid explanations, credential hits and actor failures use the per-quest
       result: { queued: true },
     });
     assert.equal(
-      await tickDecisionAskBack(
-        store,
-        async (input) => {
-          input.authorize({ mode: "fresh" });
-          if (value instanceof Error) throw value;
-          return value;
-        },
-        () => () => {},
-        () => true,
-      ),
+      await clarificationConductor(store, async (input) => {
+        input.authorize({ mode: "fresh" });
+        if (value instanceof Error) throw value;
+        return value;
+      }).tick(),
       true,
     );
     assert.partialDeepStrictEqual(
@@ -2858,8 +2871,9 @@ test("a clarification with an invalid VM budget finishes visibly before launch",
       "Increase the budget",
     );
   };
-  assert.equal(await tickDecisionAskBack(store, run, admit, () => true), true);
-  assert.equal(await tickDecisionAskBack(store, run, admit, () => true), false);
+  const conductor = clarificationConductor(store, run, admit);
+  assert.equal(await conductor.tick(), true);
+  assert.equal(await conductor.tick(), false);
   assert.partialDeepStrictEqual(
     projectOperatorInbox({ store, target: "fixture" }).find(
       ({ id }) => id === `goal-v2-held:${hold.holdEventId}`,
@@ -2897,12 +2911,11 @@ test("expired clarifications settle without a VM slot and do not answer the ques
     audit.append("decision.ask-back-started", "goal", id, record);
   });
   assert.equal(
-    await tickDecisionAskBack(
+    await clarificationConductor(
       store,
       async () => assert.fail("expired request launched"),
       () => assert.fail("expired request acquired a VM slot"),
-      () => true,
-    ),
+    ).tick(),
     true,
   );
   assert.partialDeepStrictEqual(
@@ -2916,12 +2929,7 @@ test("expired clarifications settle without a VM slot and do not answer the ques
   assert.deepEqual(await decisionAskBackAction(store, subject), {
     result: { queued: true },
   });
-  await tickDecisionAskBack(
-    store,
-    async () => "字".repeat(700),
-    () => () => {},
-    () => true,
-  );
+  await clarificationConductor(store, async () => "字".repeat(700)).tick();
   assert.partialDeepStrictEqual(
     projectOperatorInbox({ store, target: "fixture" }).find(
       ({ id }) => id === `goal-v2-held:${hold.holdEventId}`,

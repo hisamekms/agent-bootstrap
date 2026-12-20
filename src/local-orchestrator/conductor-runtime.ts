@@ -412,6 +412,14 @@ function assertPin(state: V2Task, pin: PinnedCandidate) {
     throw new Error("candidate-mismatch");
 }
 
+function releaseAfterVmAdmissionFailure(release: () => void) {
+  try {
+    release();
+  } catch {
+    // Keep the admission error visible if rolling back the lease also fails.
+  }
+}
+
 // A slot wait suspends only this execution. The compatibility caller waits
 // for a result or for the execution to park again.
 type ExecutorVmWaitEnd = boolean | "workplace-drain-active";
@@ -422,6 +430,7 @@ type VmSlotWait = {
   phase: ConductorVmPhase;
   reason: ConductorVmWaitReason;
   snapshot: VmJobSnapshot;
+  recordedReasons: Set<ConductorVmWaitReason>;
 };
 
 class ConductorTurn {
@@ -807,7 +816,12 @@ export class Conductor {
           endedVmWait,
         );
       } catch (error) {
-        failure = { error };
+        // The first write failure can quarantine the store before settlement.
+        if (
+          !(failure?.error instanceof OrchestratorStoreError) ||
+          failure.error.code !== "write-failed"
+        )
+          failure = { error };
       } finally {
         this.#turns.delete(execution.id);
         try {
@@ -1437,11 +1451,9 @@ export class Conductor {
     snapshot: VmJobSnapshot,
   ) {
     const wait = turn.vmWait;
-    if (
-      wait?.reason === reason &&
-      wait.phase === phase &&
-      wait.snapshot.kind === snapshot.kind
-    ) {
+    if (wait?.recordedReasons.has(reason)) {
+      wait.phase = phase;
+      wait.reason = reason;
       wait.snapshot = snapshot;
       return;
     }
@@ -1451,6 +1463,8 @@ export class Conductor {
       phase,
       reason,
       snapshot,
+      recordedReasons:
+        wait?.recordedReasons ?? new Set<ConductorVmWaitReason>(),
     };
     const { store } = this.#options;
     const { subject, subjectId } = turn.execution;
@@ -1464,6 +1478,7 @@ export class Conductor {
         ),
       turn.execution,
     );
+    next.recordedReasons.add(reason);
     turn.vmWait = next;
   }
 
@@ -1583,7 +1598,7 @@ export class Conductor {
         }
       }, turn.execution);
     } catch (error) {
-      release();
+      releaseAfterVmAdmissionFailure(release);
       throw error;
     }
     turn.vmWait = undefined;
@@ -2264,7 +2279,7 @@ export class Conductor {
           turn.execution.status = "running";
           return { release, assertCurrent };
         } catch (error) {
-          release();
+          releaseAfterVmAdmissionFailure(release);
           throw error;
         }
       };

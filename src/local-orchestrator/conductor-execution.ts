@@ -230,7 +230,14 @@ export type ConductorVmSlotEvidence = {
 };
 
 export type ConductorVmWaitEnd = ConductorVmSlotEvidence & {
-  outcome: "ready" | "cancelled" | "drain" | "stopped" | "failed";
+  outcome:
+    | "ready"
+    | "succeeded"
+    | "cancelled"
+    | "drain"
+    | "stopped"
+    | "failed"
+    | "runtime-restarted";
 };
 
 export function interruptConductorVmWait(
@@ -258,7 +265,7 @@ export function interruptConductorVmWait(
   audit.append("conductor.vm-slot-wait-ended", subject, id, {
     ...(JSON.parse(last.data) as ConductorVmSlotEvidence),
     outcome: "runtime-restarted",
-  });
+  } satisfies ConductorVmWaitEnd);
 }
 
 export class ConductorExecution {

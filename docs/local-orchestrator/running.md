@@ -998,9 +998,10 @@ smoke scripts follow the repository's one-VM rule.
 
 対象の `state.db` を読み取り専用で開き、`TASK_ID` を置き換える。Goal の Planner を
 調べる場合は `subject_kind` を `goal` にして Goal ID を指定する。
-同じ待ちは `wait_id` でたどれる。`vm-slot-waiting` は待ちの開始と理由の変化、
+同じ待ちは `wait_id` でたどれる。`vm-slot-waiting` はその待ちで初めて現れた理由、
 `vm-slot-overtaken` は追い越した実行、`vm-slot-acquired` は起動前の枠の割り当てを示す。
 `vm-slot-wait-ended` の `outcome` は取消・drain・停止などで待ちを抜けた理由を示す。
+枠が不要になり Conductor の実行が成功した場合は `succeeded` を記録する。
 
 ```sql
 SELECT at, kind,

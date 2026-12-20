@@ -2830,7 +2830,10 @@ export class OrchestratorStore {
             "conductor.vm-slot-wait-ended",
             execution.subject,
             execution.subjectId,
-            endedVmWait,
+            endedVmWait.outcome === "cancelled" &&
+              settled.outcome === "succeeded"
+              ? { ...endedVmWait, outcome: "succeeded" }
+              : endedVmWait,
           );
         audit.append(
           "conductor.execution-finished",

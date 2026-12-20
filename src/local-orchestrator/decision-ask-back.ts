@@ -245,9 +245,9 @@ export async function tickDecisionAskBack(
   run: RunDecisionAskBack,
   trySlot: (target: DecisionAskBackTarget) => (() => void) | undefined,
   canContinue: () => boolean,
-  scan?: CredentialScanner,
-  canStart = canContinue,
-  dispatch?: DispatchConductorWork,
+  scan: CredentialScanner | undefined,
+  canStart: () => boolean,
+  dispatch: DispatchConductorWork,
 ) {
   const request = store.workflowRead((db) =>
     nextRequest(db, new Date().toISOString()),
@@ -281,7 +281,7 @@ export async function tickDecisionAskBack(
   };
   const execute = async (
     acquire: () => Promise<(() => void) | undefined>,
-    conductorExecution?: ConductorExecution,
+    conductorExecution: ConductorExecution,
   ) => {
     if (!canStart() || store.hostCheckJob()) return false;
     let release: (() => void) | undefined;
@@ -314,8 +314,7 @@ export async function tickDecisionAskBack(
       if (!claimed) return false;
       let result: Result;
       try {
-        if (conductorExecution)
-          store.authorizeConductorEffect(true, conductorExecution);
+        store.authorizeConductorEffect(true, conductorExecution);
         const answer = await run({
           ...current,
           executionId,
@@ -357,17 +356,14 @@ export async function tickDecisionAskBack(
       }
       if ("failure" in result) recordConductorBoundary(store, result.failure);
       conductorResult(store, "failure" in result ? "failed" : undefined);
-      if (conductorExecution)
-        store.assertConductorExecutionCurrent(conductorExecution);
+      store.assertConductorExecutionCurrent(conductorExecution);
       return finish(result, conductorExecution);
     } finally {
       release();
     }
   };
-  if (!dispatch) return execute(async () => takeSlot() ?? undefined);
   const task = kind === "task" ? store.v2Task(id) : undefined;
-  if (kind === "task" && !task)
-    return execute(async () => takeSlot() ?? undefined);
+  if (kind === "task" && !task) return finish({ failure: "failed" });
   return dispatch(
     {
       work: "decision-ask-back",
