@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
 import { v2Task, type V2Task } from "./workflow-store.ts";
+import { isBoundaryStop, type BoundaryStop } from "./stop-reasons.ts";
 
 export type ConductorWork =
   | "stage"
@@ -19,11 +20,27 @@ export type ConductorTarget = {
   triggerEventId?: string;
   triggerKind?: string;
   attempt?: number;
+  readyAt?: number;
+  readyEventId?: string;
 };
+
+export type ConductorReadyOrder = {
+  at: number;
+  eventOrder: number;
+  id: string;
+};
+
+export function compareConductorReady(
+  a: ConductorReadyOrder,
+  b: ConductorReadyOrder,
+) {
+  return a.at - b.at || a.eventOrder - b.eventOrder || a.id.localeCompare(b.id);
+}
 
 export type VerifyConductorOwner = (
   pid: number,
   launcherStopped?: true,
+  msbHomeDigest?: string | null,
 ) => Promise<boolean>;
 
 export class ConductorRecoveryError extends Error {
@@ -95,8 +112,8 @@ function version(db: Connection, target: ConductorTarget) {
   };
 }
 
-// A Workplace process owns the active scheduler. Older reservations remain
-// in the journal for restart reconciliation without blocking this process.
+// A Workplace process owns the live execution objects. Reservations remain
+// in the journal until completion or restart reconciliation.
 export const conductorRuntimeId = randomUUID();
 export const reservedConductorExecutions = new Set<string>();
 
@@ -125,18 +142,21 @@ export function conductorReserved(
   }: { taskId?: string | undefined; goalId?: string | undefined },
   except?: string,
 ) {
-  if ((!taskId && !goalId) || !reservedConductorExecutions.size) return false;
-  const reservations = db
-    .query<{ id: string }>(
-      `SELECT json_extract(data, '$.executionId') AS id FROM events
-      WHERE kind = 'conductor.execution-started'
-        AND json_extract(data, '$.runtimeId') = ?
-        AND ((subject_kind = 'task' AND subject_id = ?)
-          OR json_extract(data, '$.reservedGoalId') = ?)`,
-    )
-    .all(conductorRuntimeId, taskId ?? null, goalId ?? null);
-  return reservations.some(
-    ({ id }) => id !== except && reservedConductorExecutions.has(id),
+  if (!taskId && !goalId) return false;
+  return (
+    db
+      .query(
+        `SELECT 1 FROM events s WHERE s.kind = 'conductor.execution-started'
+        AND ((s.subject_kind = 'task' AND s.subject_id = ?)
+          OR json_extract(s.data, '$.reservedGoalId') = ?)
+        AND json_extract(s.data, '$.executionId') IS NOT ?
+        AND NOT EXISTS (
+          SELECT 1 FROM events f WHERE f.kind = 'conductor.execution-finished'
+            AND f.subject_kind = s.subject_kind AND f.subject_id = s.subject_id
+            AND json_extract(f.data, '$.executionId') = json_extract(s.data, '$.executionId')
+        ) LIMIT 1`,
+      )
+      .get(taskId ?? null, goalId ?? null, except ?? null) !== null
   );
 }
 
@@ -158,7 +178,7 @@ export class ConductorExecution {
   applyingResult = false;
   outcome?: ConductorOutcome;
   discardReason?: string;
-  boundaryReason?: "credential-leak";
+  boundaryReason?: BoundaryStop;
   questionDurationMs?: number;
   admissionClosed = false;
   readonly abort = new AbortController();
@@ -254,6 +274,5 @@ export function recordConductorBoundary(
   expected?: ConductorExecution,
 ) {
   const execution = expected ?? store.currentConductorExecution;
-  if (execution && reason === "credential-leak")
-    execution.boundaryReason = reason;
+  if (execution && isBoundaryStop(reason)) execution.boundaryReason = reason;
 }

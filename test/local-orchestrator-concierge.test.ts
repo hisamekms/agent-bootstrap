@@ -99,7 +99,10 @@ import {
   vmJobHeld,
 } from "../src/local-orchestrator/vm-job.ts";
 import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
-import { conductorOwnerVerifier } from "../src/local-orchestrator/workplace-update-control.ts";
+import {
+  conductorMsbHomeDigest,
+  conductorOwnerVerifier,
+} from "../src/local-orchestrator/workplace-update-control.ts";
 import { microsandboxNameReservation } from "../src/microsandbox-name.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
@@ -2070,6 +2073,8 @@ for (const operatorReconcile of [false, true]) {
       const previousExecution = randomUUID();
       const goalId = randomUUID();
       const at = new Date().toISOString();
+      const home = join(dirname(repoRoot), "msb-fixture");
+      const homeDigest = conductorMsbHomeDigest(home);
       store.workflowWrite((db, audit) => {
         db.query(
           `INSERT INTO actor_sessions (id, actor, runtime_id, status, session_kind, started_at)
@@ -2083,7 +2088,7 @@ for (const operatorReconcile of [false, true]) {
           at,
           previousSession,
           previousSession,
-          JSON.stringify({ pid }),
+          JSON.stringify({ pid, msbHomeDigest: homeDigest }),
         );
         audit.append("conductor.execution-started", "goal", goalId, {
           executionId: previousExecution,
@@ -2094,7 +2099,6 @@ for (const operatorReconcile of [false, true]) {
           version: { task: null, note: null, trigger: null },
         });
       });
-      const home = join(dirname(repoRoot), "msb-fixture");
       await mkdir(home, { mode: 0o700 });
       const vm = "fixture-planner";
       const reservation = microsandboxNameReservation(home, vm);
@@ -2144,7 +2148,7 @@ for (const operatorReconcile of [false, true]) {
           return Reflect.apply(real, store, args);
         });
       }
-      const run = (stop: AbortController) =>
+      const run = (stop: AbortController, verifier = verifyOwner) =>
         startFixtureConcierge(
           {
             store,
@@ -2166,7 +2170,11 @@ for (const operatorReconcile of [false, true]) {
             model,
             schedulerOnly: true,
             signal: stop.signal,
-            verifyConductorOwner: verifyOwner,
+            verifyConductorOwner: verifier,
+            conductorMsbHomeDigest: homeDigest,
+            onConductorReady() {
+              order.push("publisher");
+            },
             onSchedulerReady() {
               order.push("ready");
               stop.abort();
@@ -2177,6 +2185,14 @@ for (const operatorReconcile of [false, true]) {
         store
           .listEvents({ subjectId: goalId, limit: 20 })
           .find(({ kind }) => kind === "conductor.execution-finished");
+      await assert.rejects(
+        run(new AbortController(), conductorOwnerVerifier(home + "-other", {})),
+        /conductor-previous-resources-active/,
+      );
+      assert.deepEqual(order, ["recoverConductorSessions"]);
+      assert.equal(settled(), undefined);
+      assert.equal(livenessChecks, 0);
+      order.length = 0;
       if (operatorReconcile) {
         const reportsResources = (error: unknown) => {
           const message = conciergeFailure("launch Workplace", error);
@@ -2196,8 +2212,21 @@ for (const operatorReconcile of [false, true]) {
           previousSession,
         ]);
         store.reconcile(store.reconciliationPreview());
+        order.length = 0;
+        await assert.rejects(
+          run(
+            new AbortController(),
+            conductorOwnerVerifier(home + "-other", {}),
+          ),
+          /conductor-previous-resources-active/,
+        );
+        assert.deepEqual(order, [
+          "recoverConductorSessions",
+          "recoverConductorExecutions",
+        ]);
+        assert.equal(settled(), undefined);
         lookupFailure = "EPERM";
-        assert.equal(await verifyOwner(pid), false);
+        assert.equal(await verifyOwner(pid, undefined, homeDigest), false);
         livenessChecks = 0;
         order.length = 0;
         await assert.rejects(run(new AbortController()), reportsResources);
@@ -2216,6 +2245,7 @@ for (const operatorReconcile of [false, true]) {
         "recoverConductorSessions",
         "recoverConductorExecutions",
         "recoverInterruptedV2Executions",
+        "publisher",
         "ready",
       ]);
       assert.deepEqual(store.reconciliationPreview().sessions, []);
@@ -3637,6 +3667,7 @@ test(
       const started = Promise.withResolvers<void>();
       const finishWorker = Promise.withResolvers<void>();
       const idle = Promise.withResolvers<void>();
+      const releaseWrite = Promise.withResolvers<void>();
       const stopAtTimeout = AbortSignal.timeout(12_000);
       const noHostCall = async () => assert.fail("unexpected host operation");
       const running = startConcierge(
@@ -3656,7 +3687,28 @@ test(
           hostCheckPaths: {
             agentHome: target.directory,
             auditRoot: target.directory,
-            tryJobSlot: () => () => {},
+            tryJobSlot: () => {
+              const execution = store.currentConductorExecution;
+              return () => {
+                if (execution?.target.task?.stage !== "implement") return;
+                // A lease is released inside its Task's async continuation.
+                // The callback and work scheduled by the callback run as host.
+                assert.equal(store.currentConductorExecution, undefined);
+                setImmediate(() => {
+                  try {
+                    assert.equal(store.currentConductorExecution, undefined);
+                    store.workflowWrite((_db, audit) =>
+                      audit.append("conductor.base", "task", taskId, {
+                        fixture: "vm-released",
+                      }),
+                    );
+                    releaseWrite.resolve();
+                  } catch (error) {
+                    releaseWrite.reject(error);
+                  }
+                });
+              };
+            },
             tryRecoverySlot: () => () => {},
           },
           listen: noHostCall,
@@ -3723,6 +3775,7 @@ test(
         assert.equal(verificationCalls, 0);
         finishWorker.resolve();
         await Promise.race([idle.promise, earlyExit]);
+        await Promise.race([releaseWrite.promise, earlyExit]);
         assert.equal(busy, false);
         assert.equal(verificationCalls, 0);
         assert.equal(store.v2Task(taskId)?.stage, "check");

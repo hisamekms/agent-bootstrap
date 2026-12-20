@@ -269,6 +269,13 @@ type FixedStopOf<Kind extends (typeof fixedStops)[FixedStop]> = {
 
 export type BoundaryStop = FixedStopOf<"boundary-violation">;
 
+export function isBoundaryStop(code: string): code is BoundaryStop {
+  return (
+    Object.hasOwn(fixedStops, code) &&
+    fixedStops[code as FixedStop] === "boundary-violation"
+  );
+}
+
 type TimedRecoveryCode =
   // "rate-limit" remains readable in audit records written before the rename.
   "rate-limited" | "rate-limit" | "transient-stage-retry";

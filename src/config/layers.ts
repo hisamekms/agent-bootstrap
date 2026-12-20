@@ -182,6 +182,7 @@ export interface ResearchSettings {
 
 export interface PacingSettings {
   readonly goalConcurrency?: number;
+  readonly projectConcurrency?: number;
   readonly maxWaitMs?: number;
 }
 
@@ -910,10 +911,12 @@ function validatePacing(settings: object, layer: Layer, next: ConfigFix) {
   const { pacing } = settings as { pacing: unknown };
   const values = record(pacing, "pacing", next, [
     "goalConcurrency",
+    "projectConcurrency",
     "maxWaitMs",
   ]);
   for (const [field, min, max] of [
     ["goalConcurrency", 1, MAX_VM_JOB_SLOTS],
+    ["projectConcurrency", 1, MAX_VM_JOB_SLOTS],
     ["maxWaitMs", 0, MAX_PACING_WAIT_MS],
   ] as const) {
     if (!Object.hasOwn(values, field)) continue;

@@ -82,6 +82,7 @@ import {
   watchWorkplaceUpdate,
 } from "../../src/local-orchestrator/workplace-release.ts";
 import {
+  conductorMsbHomeDigest,
   conductorOwnerVerifier,
   createWorkplaceUpdateControl,
   workplaceAdmissionNotices,
@@ -1159,6 +1160,7 @@ async function launchConcierge(
           registerConductorWake(wake) {
             wakeConductor = wake;
           },
+          conductorMsbHomeDigest: conductorMsbHomeDigest(home),
           verifyConductorOwner: conductorOwnerVerifier(
             home,
             Object.fromEntries(

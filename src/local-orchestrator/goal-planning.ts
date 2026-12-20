@@ -73,6 +73,8 @@ export async function planGoal(
   canStart = canContinue,
   conductorExecution?: ConductorExecution,
 ) {
+  if (store.v2Runtime && !conductorExecution)
+    throw new StaleConductorExecution("execution-context-missing");
   const { goal, event } = turn;
   if (store.v2GoalDiscardRequested(goal.id)) return true;
   const goalConcurrency = store.v2GoalConcurrency;
@@ -173,7 +175,7 @@ export async function planGoal(
     reject(executionId, reason, turn.attempts === 1, mismatch);
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
-    if (conductorExecution)
+    if (store.v2Runtime || conductorExecution)
       store.authorizeConductorEffect(true, conductorExecution);
     result = await planner.run({
       goalId: goal.id,

@@ -2284,7 +2284,11 @@ test("project recovery reads the private configuration through canonical state p
 });
 
 test("v2 pacing settings belong to private local.json and enforce their bounds", () => {
-  const pacing = { goalConcurrency: 8, maxWaitMs: 86_400_000 };
+  const pacing = {
+    goalConcurrency: 8,
+    projectConcurrency: 4,
+    maxWaitMs: 86_400_000,
+  };
   const settings = { version: 1, pacing };
   const local = parseConfig(settings, "local");
   const merged = mergeConfig({ version: 1 }, undefined, local);
@@ -2304,6 +2308,7 @@ test("v2 pacing settings belong to private local.json and enforce their bounds",
     );
   for (const [field, values] of [
     ["goalConcurrency", [0, 9, 1.5, -1]],
+    ["projectConcurrency", [0, 9, 1.5, -1]],
     ["maxWaitMs", [-1, 0.5, 86_400_001]],
   ] as const) {
     for (const value of values)

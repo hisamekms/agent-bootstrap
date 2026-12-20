@@ -776,6 +776,25 @@ for (const step of ["push", "create-pr", "update-pr", "close-pr"] as const)
     }
     f.crashAfter(step);
     await assert.rejects(f.publisher().tick(), /simulated crash/);
+    const operation = f
+      .events()
+      .find(
+        ({ kind, data }) =>
+          kind === "task.publish-authorized" &&
+          (data as { step?: string }).step === step,
+      );
+    assert.ok(operation);
+    const { operationId } = operation.data as { operationId: string };
+    assert.ok(operationId);
+    assert.ok(
+      !f
+        .events()
+        .some(
+          ({ kind, data }) =>
+            kind === "task.publish-result" &&
+            (data as { operationId?: string }).operationId === operationId,
+        ),
+    );
     using reopened = openTestStore(f.filename);
     await f.publisher(reopened.store).tick();
     const state = reopened.store.v2Task(f.taskId)!;
@@ -796,8 +815,9 @@ for (const step of ["push", "create-pr", "update-pr", "close-pr"] as const)
     assert.equal(audit[1]?.kind, "task.publish-authorized");
     assert.equal(
       (audit[0]!.data as { operationId: string }).operationId,
-      (audit[1]!.data as { operationId: string }).operationId,
+      operationId,
     );
+    assert.equal(audit[1]?.id, operation.id);
   });
 
 for (const failure of [

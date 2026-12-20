@@ -1,8 +1,10 @@
 import {
+  compareConductorReady,
   conductorResult,
   recordConductorBoundary,
   StaleConductorExecution,
   type ConductorExecution,
+  type ConductorReadyOrder,
   type ConductorTarget,
   type ConductorCompletion,
   type DispatchConductorWork,
@@ -283,7 +285,10 @@ interface ConductorOptions extends InvestigatorOptions {
     request: ExecutorVmSlotRequest,
   ) => (() => void) | undefined;
   cancelExecutorVmWait?: (request: ExecutorVmSlotRequest) => void;
-  cancelVmWait?: () => void;
+  cancelVmWait?: (executionId: string) => void;
+  hasExclusiveVmWait?: (executionId: string) => boolean;
+  vmSlots?: () => number;
+  projectConcurrency?: () => number | undefined;
   executorVmConfiguration?: ReadExecutorVmConfiguration;
   canContinue?: () => boolean;
   canStartWork?: () => boolean;
@@ -409,11 +414,16 @@ class ConductorTurn {
   completion!: Promise<boolean>;
   ordinaryWait = false;
   interrupted = false;
+  requestedVm = false;
+  vmBlocked = false;
+  overtakes = 0;
 
   readonly execution: ConductorExecution;
+  readonly order: ConductorReadyOrder;
 
-  constructor(execution: ConductorExecution) {
+  constructor(execution: ConductorExecution, order: ConductorReadyOrder) {
     this.execution = execution;
+    this.order = order;
   }
   #poll: ((cancel: ExecutorVmWaitEnd) => boolean) | undefined;
 
@@ -584,9 +594,42 @@ export class Conductor {
     );
   }
 
+  #vmSlots() {
+    return this.#options.vmSlots?.() ?? 1;
+  }
+
+  #hasCapacity(slots = this.#vmSlots()) {
+    const limit = Math.min(
+      slots,
+      this.#options.projectConcurrency?.() ?? slots,
+    );
+    return (
+      [...this.#turns.values()].filter((turn) => !turn.waiting).length < limit
+    );
+  }
+
+  #readyOrder(target: ConductorTarget) {
+    return this.#options.store.conductorReadyOrder(
+      target.task?.taskId ?? target.goalId!,
+      target.task,
+      target.readyEventId ?? target.triggerEventId,
+      target.readyAt ??
+        (target.task?.holdReason === "base-unavailable"
+          ? Date.parse(target.task.updatedAt) + BASE_RETRY_MS
+          : undefined),
+    );
+  }
+
   #goalBusy(goalId: string) {
     return Array.from(this.#turns.values()).some(
       ({ execution }) => execution.target.goalId === goalId,
+    );
+  }
+
+  #planningBusy() {
+    return [...this.#turns.values()].some(
+      ({ execution }) =>
+        execution.target.work === "plan" || execution.target.work === "replan",
     );
   }
 
@@ -594,9 +637,13 @@ export class Conductor {
     target: ConductorTarget,
     wait: boolean,
     run: (turn: ConductorTurn) => Promise<boolean>,
+    order = this.#readyOrder(target),
   ) {
     if (
       !this.#canStart() ||
+      !this.#hasCapacity() ||
+      ((target.work === "plan" || target.work === "replan") &&
+        this.#planningBusy()) ||
       (target.task && this.#taskBusy(target.task.taskId)) ||
       (target.goalId && this.#goalBusy(target.goalId))
     )
@@ -608,7 +655,7 @@ export class Conductor {
       this.#options.sessionId,
     );
     if (!execution) return false;
-    const turn = new ConductorTurn(execution);
+    const turn = new ConductorTurn(execution, order);
     this.#turns.set(execution.id, turn);
     const step = turn.start(async () => {
       let changed = false;
@@ -737,7 +784,10 @@ export class Conductor {
   }
 
   async #tick(wait: boolean) {
-    if (this.#executionErrors.length) return false;
+    if (this.#executionErrors.length) {
+      if (!this.#options.onExecutionError) throw this.#executionErrors[0];
+      return false;
+    }
     if (this.#recoveryConfigError) {
       if (this.#reportedRecoveryConfigError) return false;
       this.#reportedRecoveryConfigError = true;
@@ -748,10 +798,26 @@ export class Conductor {
     if (this.hasWaitingVm)
       await this.#cancelWaitingTurns("workplace-drain-active");
     if (!this.#canStart()) return false;
-    // Preserve the existing selection policy until VM scheduling is connected.
-    if (Array.from(this.#turns.values()).some((turn) => !turn.waiting))
-      return false;
+    const slots = this.#vmSlots();
+    if (slots > 1) {
+      for (const turn of this.#turns.values()) {
+        if (!turn.waiting) continue;
+        try {
+          this.#options.store.runConductorExecution(turn.execution, () =>
+            this.#options.store.assertConductorExecutionCurrent(turn.execution),
+          );
+        } catch (error) {
+          if (!(error instanceof StaleConductorExecution)) throw error;
+          await this.#resume(turn, wait, true);
+        }
+      }
+    }
+    if (!this.#hasCapacity(slots)) return false;
     const observation = this.#options.observeHostRecovery?.();
+    if (slots > 1) {
+      const poll = () => this.#tickScheduledWork(observation, wait, slots);
+      return this.#options.pollVmJobs?.(poll) ?? poll();
+    }
     for (const turn of this.#turns.values()) {
       if (turn.ordinaryWait) continue;
       if (!(await this.#resume(turn, wait))) continue;
@@ -766,7 +832,7 @@ export class Conductor {
       // before selecting another job that could take over that waiter.
       const waiting = this.#ordinaryVmWait();
       if (waiting && (await this.#resume(waiting, wait))) return true;
-      return this.#tickScheduledWork(observation, wait);
+      return this.#tickScheduledWork(observation, wait, slots);
     };
     return this.#options.pollVmJobs?.(poll) ?? poll();
   }
@@ -774,6 +840,7 @@ export class Conductor {
   async #tickScheduledWork(
     observation: HostRecoveryObservations | undefined,
     waitForWork: boolean,
+    slots: number,
   ) {
     const {
       store,
@@ -781,11 +848,18 @@ export class Conductor {
       tryVmJobSlot,
       goalPlanner,
     } = this.#options;
+    type Choice = { order: ConductorReadyOrder } & (
+      { task: V2Task } | { run: () => Promise<boolean> }
+    );
+    const choices: Choice[] = [];
     const dispatch: DispatchConductorWork = async (target, acquire, work) => {
-      if (this.#ordinaryVmWait()) return false;
-      return this.#launch(target, waitForWork, (turn) =>
-        work(() => this.#waitForVm(turn, acquire), turn.execution),
-      );
+      const launch = () =>
+        this.#launch(target, waitForWork, (turn) =>
+          work(() => this.#waitForVm(turn, acquire), turn.execution),
+        );
+      if (slots === 1) return launch();
+      choices.push({ order: this.#readyOrder(target), run: launch });
+      return false;
     };
     if (
       this.#options.askDecisionAuthor &&
@@ -878,19 +952,63 @@ export class Conductor {
     const skipped = new Set(
       this.executions.flatMap(({ taskId }) => (taskId ? [taskId] : [])),
     );
+    const retryBefore = new Date(clock() - BASE_RETRY_MS).toISOString();
+    const nextPlan = () =>
+      !observation?.outage && goalPlanner && !this.#planningBusy()
+        ? store.nextGoalPlanningCandidate(clock(), (id) => this.#goalBusy(id))
+        : undefined;
+    if (slots > 1) {
+      for (const turn of this.#turns.values()) {
+        if (turn.waiting)
+          choices.push({
+            order: turn.order,
+            run: () => this.#resume(turn, waitForWork),
+          });
+      }
+      for (const task of store.readyV2Tasks(retryBefore, skipped)) {
+        const question =
+          task.stage === "implement" &&
+          store.workflowRead((db) => executorQuestion(db, task));
+        choices.push({
+          order: this.#readyOrder({
+            work: "stage",
+            task,
+            ...(question &&
+              question.pending && { triggerEventId: question.eventId }),
+          }),
+          task,
+        });
+      }
+      if (!observation?.outage && goalPlanner && !this.#planningBusy())
+        for (const candidate of store.goalPlanningCandidates(clock(), (id) =>
+          this.#goalBusy(id),
+        )) {
+          choices.push({
+            order: store.conductorReadyOrder(
+              candidate.goal.id,
+              undefined,
+              candidate.rejectionEvent ?? candidate.event,
+              candidate.retryAt,
+            ),
+            run: () => this.#launchGoal(candidate, goalPlanner, waitForWork),
+          });
+        }
+      choices.sort((a, b) => compareConductorReady(a.order, b.order));
+    }
+    let nextChoice = 0;
     while (!usedVmSlot && this.#canStart()) {
-      const scheduled =
-        store.nextStartableV2Task(skipped) ??
-        store.nextRetryableV2Plan(
-          new Date(clock() - BASE_RETRY_MS).toISOString(),
-          skipped,
-        );
-      if (!scheduled) break;
-      const { taskId, revision } = scheduled;
-      if (this.#ordinaryVmWait() && scheduled.stage !== "plan") {
-        skipped.add(taskId);
+      const choice = slots > 1 ? choices[nextChoice++] : undefined;
+      if (choice && "run" in choice) {
+        if (await choice.run()) return true;
         continue;
       }
+      const scheduled =
+        slots > 1
+          ? choice?.task
+          : (store.nextStartableV2Task(skipped) ??
+            store.nextRetryableV2Plan(retryBefore, skipped));
+      if (!scheduled) break;
+      const { taskId, revision } = scheduled;
       let slotConfigError: ConfigError | undefined;
       let launched = false;
       try {
@@ -998,6 +1116,7 @@ export class Conductor {
               return stop;
             }
           },
+          choice?.order,
         );
         if (changed) return true;
         if (skipped.has(taskId)) continue;
@@ -1021,65 +1140,81 @@ export class Conductor {
         skipped.add(taskId);
         continue;
       }
-      return transitioned || changed;
+      if (slots === 1 || changed) return transitioned || changed;
     }
     if (
+      slots === 1 &&
       !transitioned &&
       !usedVmSlot &&
       !this.#ordinaryVmWait() &&
-      !observation?.outage &&
       this.#canStart() &&
       goalPlanner
     ) {
-      const candidate = store.nextGoalPlanningCandidate(clock(), (id) =>
-        this.#goalBusy(id),
-      );
-      if (!candidate) return false;
-      return this.#launch(
-        {
-          work: "plan",
-          goalId: candidate.goal.id,
-          triggerEventId: candidate.event,
-          attempt: candidate.attempts + 1,
-        },
-        waitForWork,
-        async (work) => {
-          const plan = (invalidBudget?: true) =>
-            planGoal(
-              store,
-              this.#options.currentMain,
-              goalPlanner,
-              candidate,
-              () => this.#canContinue(),
-              this.#options.scan,
-              invalidBudget,
-              () => this.#canStart(),
-              work.execution,
-            );
-          let release: (() => void) | undefined;
-          try {
-            release = await this.#waitForVm(work, () =>
-              tryVmJobSlot("base", true),
-            );
-          } catch (error) {
-            if (!(error instanceof ConfigError)) throw error;
-            return plan(true);
-          }
-          if (!release) return false;
-          try {
-            return await plan();
-          } finally {
-            release();
-          }
-        },
-      );
+      const candidate = nextPlan();
+      if (candidate)
+        return this.#launchGoal(candidate, goalPlanner, waitForWork);
     }
     return transitioned;
+  }
+
+  #launchGoal(
+    candidate: NonNullable<
+      ReturnType<OrchestratorStore["nextGoalPlanningCandidate"]>
+    >,
+    goalPlanner: NonNullable<ConductorOptions["goalPlanner"]>,
+    waitForWork: boolean,
+  ) {
+    const { store, tryVmJobSlot } = this.#options;
+    return this.#launch(
+      {
+        work: "plan",
+        goalId: candidate.goal.id,
+        triggerEventId: candidate.event,
+        attempt: candidate.attempts + 1,
+      },
+      waitForWork,
+      async (turn) => {
+        const plan = (invalidBudget?: true) =>
+          planGoal(
+            store,
+            this.#options.currentMain,
+            goalPlanner,
+            candidate,
+            () => this.#canContinue(),
+            this.#options.scan,
+            invalidBudget,
+            () => this.#canStart(),
+            turn.execution,
+          );
+        let release: (() => void) | undefined;
+        try {
+          release = await this.#waitForVm(turn, () =>
+            tryVmJobSlot("base", true),
+          );
+        } catch (error) {
+          if (!(error instanceof ConfigError)) throw error;
+          return plan(true);
+        }
+        if (!release) return false;
+        try {
+          return await plan();
+        } finally {
+          release();
+        }
+      },
+      store.conductorReadyOrder(
+        candidate.goal.id,
+        undefined,
+        candidate.rejectionEvent ?? candidate.event,
+        candidate.retryAt,
+      ),
+    );
   }
 
   async #waitForVm<T>(
     turn: ConductorTurn,
     poll: () => T | null | undefined,
+    requestLease = true,
   ): Promise<T | undefined> {
     const { store } = this.#options;
     if (!this.#canStart()) {
@@ -1088,7 +1223,8 @@ export class Conductor {
       return;
     }
     store.assertConductorExecutionCurrent(turn.execution);
-    const ready = poll();
+    const acquire = () => (requestLease ? this.#acquireVm(turn, poll) : poll());
+    const ready = acquire();
     if (ready !== undefined) return ready ?? undefined;
     turn.ordinaryWait = true;
     return new Promise<T | undefined>((resolve, reject) => {
@@ -1096,21 +1232,84 @@ export class Conductor {
         try {
           if (cancel) {
             turn.interrupted = true;
-            this.#options.cancelVmWait?.();
+            this.#options.cancelVmWait?.(turn.execution.id);
             resolve(undefined);
             return true;
           }
           store.assertConductorExecutionCurrent(turn.execution);
-          const resumed = poll();
+          const resumed = acquire();
           if (resumed === undefined) return false;
           resolve(resumed ?? undefined);
         } catch (error) {
-          reject(error);
+          try {
+            if (!cancel) this.#options.cancelVmWait?.(turn.execution.id);
+            reject(error);
+          } catch (cleanupError) {
+            reject(cleanupError);
+          }
         }
         return true;
       });
       store.withoutConductorExecution(() => this.#options.onWake?.());
     });
+  }
+
+  #acquireVm<T>(turn: ConductorTurn, poll: () => T | null | undefined) {
+    const slots = this.#vmSlots();
+    if (slots === 1 && !turn.waiting && this.#ordinaryVmWait())
+      return undefined;
+    const { store, hasExclusiveVmWait, onWake } = this.#options;
+    const turns = [...this.#turns.values()];
+    const queuedExclusive = hasExclusiveVmWait?.(turn.execution.id) === true;
+    // Preparation can overlap. A later turn enters the pool after earlier
+    // preparations have either requested their first lease or parked.
+    if (
+      slots > 1 &&
+      !queuedExclusive &&
+      turns.some(
+        (other) =>
+          other.execution.status === "preparing" &&
+          !other.requestedVm &&
+          compareConductorReady(other.order, turn.order) < 0,
+      )
+    )
+      return undefined;
+    const parked = turns.filter((other) => other.waiting);
+    const earlier =
+      slots > 1
+        ? parked.filter(
+            (other) =>
+              other.vmBlocked &&
+              compareConductorReady(other.order, turn.order) < 0,
+          )
+        : [];
+    // Account for queued exclusive entries before they acquire a lease.
+    // Once queued, they must be able to drain ahead of any shared request.
+    if (!queuedExclusive && earlier.length) {
+      const queued = parked.filter((other) =>
+        hasExclusiveVmWait?.(other.execution.id),
+      );
+      if (
+        earlier.some(
+          (other) =>
+            other.overtakes +
+              queued.filter(
+                (pending) =>
+                  compareConductorReady(other.order, pending.order) < 0,
+              ).length >=
+            slots,
+        )
+      )
+        return undefined;
+    }
+    if (!turn.requestedVm) {
+      turn.requestedVm = true;
+      if (slots > 1) store.withoutConductorExecution(() => onWake?.());
+    }
+    const acquired = poll();
+    turn.vmBlocked = acquired === undefined;
+    if (acquired != null) for (const other of earlier) other.overtakes++;
+    return acquired;
   }
 
   #handleTaskError(
@@ -1125,6 +1324,7 @@ export class Conductor {
       error instanceof ConfigError
         ? "config-invalid"
         : conductorErrorCode(error);
+    recordConductorBoundary(store, code, execution);
     store.withoutConductorExecution(() => onTaskError?.(taskId, code));
     if (
       code === "write-failed" ||
@@ -1599,8 +1799,10 @@ export class Conductor {
     // Keep this reservation while a prior local exclusive waiter has priority.
     const deferForExclusiveTurn = this.#options.deferExecutorVmForExclusiveTurn;
     if (admitExecutorVm && deferForExclusiveTurn) {
-      const canRequestPhase = await this.#waitForVm(turn, () =>
-        deferForExclusiveTurn() ? undefined : true,
+      const canRequestPhase = await this.#waitForVm(
+        turn,
+        () => (deferForExclusiveTurn() ? undefined : true),
+        false,
       );
       if (!canRequestPhase) return;
     }
@@ -1732,9 +1934,11 @@ export class Conductor {
       const { tryExecutorVmSlot, cancelExecutorVmWait } = this.#options;
       const poll = () => {
         assertTaskCurrent();
-        const release = tryExecutorVmSlot
-          ? tryExecutorVmSlot(request)
-          : trySlot(request.profile, true);
+        const release = this.#acquireVm(turn, () =>
+          tryExecutorVmSlot
+            ? tryExecutorVmSlot(request)
+            : trySlot(request.profile, true),
+        );
         if (!release) return;
         try {
           assertCurrent();
@@ -1778,7 +1982,8 @@ export class Conductor {
             } catch (error) {
               let failure = error;
               try {
-                cancelExecutorVmWait?.(request);
+                if (tryExecutorVmSlot) cancelExecutorVmWait?.(request);
+                else this.#options.cancelVmWait?.(turn.execution.id);
               } catch (cleanupError) {
                 failure = cleanupError;
               }
