@@ -212,13 +212,24 @@ to retain, start with a new empty dedicated volume. Move only reviewed
 history and settings if you choose to retain them. The host does not remove
 files automatically.
 
-Define the encrypted volume in user configuration. In the target's private
-`local.json`, declare one read-write mount whose only actor is `Concierge`.
-Reserve the volume for this target. Omit the mount's `env` field, including any previous
-`env: CLAUDE_CONFIG_DIR` assignment. The host assigns the history and
-settings directory. Remove any other mount declarations for this target.
 Keep `claude.auth` set to `external` and add `Concierge` to the actors of the
-credential's `secretEnv.<VAR>` grant in private configuration.
+credential's `secretEnv.<VAR>` grant in private configuration. Then run setup
+for the registered target from an operator terminal.
+
+```sh
+agent-bootstrap setup --target <path>
+```
+
+Setup prepares a volume only when the target's effective `secretEnv`
+grants Concierge a secret file. It adds the encrypted volume to the user
+config and a read-write mount in the target's private `local.json` for
+Concierge alone. The mount has no `env` field. The host creates the AES-256
+APFS image and stores its
+passphrase in Keychain. Use `--yes` to apply the displayed plan without a
+terminal when the operator has authorized the change. `--allow-network` is
+only needed to download artifacts and build guest images. Running setup again
+keeps a complete dedicated volume as configured. If setup reports conflicting
+mounts or an incomplete volume it cannot recover, follow its `next:` guidance.
 
 Run `agent-bootstrap secrets test <VAR> --target <path>` and confirm the
 Concierge pass before starting. The self-test uses the same interactive

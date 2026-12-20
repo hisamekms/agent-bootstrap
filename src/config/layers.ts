@@ -2269,7 +2269,10 @@ function validateSecretGrants(
             "A Concierge secret grant requires exactly one declared mount, dedicated to Concierge and writable.",
             {
               ...local,
-              next: "Declare a private encrypted volume and one read-write mount for Concierge in the target's local.json. Remove other mount declarations or remove the Concierge grant.",
+              next:
+                mounts.length === 0
+                  ? "Run agent-bootstrap setup --target <path> to prepare the dedicated Concierge volume."
+                  : "Use one read-write mount for Concierge in the target's local.json. Remove other mount declarations or remove the Concierge grant, then run agent-bootstrap setup --target <path>.",
             },
           );
         if (mount.env !== undefined)
@@ -2311,7 +2314,7 @@ export function conflictingClaims(
   );
 }
 
-function hasConciergeSecret(config: Pick<Config, "secretEnv">) {
+export function hasConciergeSecret(config: Pick<Config, "secretEnv">) {
   return Object.values(config.secretEnv ?? {}).some((grant) =>
     grant.actors.includes("Concierge"),
   );
@@ -2392,14 +2395,32 @@ export function loadConfig(
     harnesses,
     options,
   );
-  if (directory && Object.keys(merged.config.mounts ?? {}).length) {
-    const conciergeSecret = hasConciergeSecret(merged.config);
+  if (directory)
+    validateProjectMountClaims(merged.config, env, directory, options);
+  return {
+    ...merged,
+    directory,
+    user,
+    local,
+    approved,
+  };
+}
+
+export function validateProjectMountClaims(
+  config: Config,
+  env: NodeJS.ProcessEnv,
+  directory: string,
+  options: ConfigLoadOptions = {},
+) {
+  const mounts = Object.entries(config.mounts ?? {});
+  if (mounts.length) {
+    const conciergeSecret = hasConciergeSecret(config);
     for (const project of listProjects(env, options)) {
       const other = projectConfigDirectory(project.name, env);
       if (other === directory) continue;
       const { mounts: claims, conciergeSecret: otherConciergeSecret } =
         localMountClaims(other, env, options);
-      for (const [name, mount] of Object.entries(merged.config.mounts ?? {})) {
+      for (const [name, mount] of mounts) {
         if (
           (conciergeSecret || otherConciergeSecret) &&
           claims.some((claim) => claim.volume === mount.volume)
@@ -2418,11 +2439,4 @@ export function loadConfig(
       }
     }
   }
-  return {
-    ...merged,
-    directory,
-    user,
-    local,
-    approved,
-  };
 }
