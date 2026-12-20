@@ -7,6 +7,10 @@ import {
   type ConductorReadyOrder,
   type ConductorTarget,
   type ConductorCompletion,
+  type ConductorVmPhase,
+  type ConductorVmSlotEvidence,
+  type ConductorVmWaitEnd,
+  type ConductorVmWaitReason,
   type DispatchConductorWork,
 } from "./conductor-execution.ts";
 import {
@@ -34,7 +38,7 @@ import {
 } from "./investigator-runtime.ts";
 import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
-import { ExecutorVmStartCancelled } from "./vm-job.ts";
+import { ExecutorVmStartCancelled, type VmJobSnapshot } from "./vm-job.ts";
 import { EnvironmentError } from "../environments/adapter.ts";
 import type { ExecutorVmAdmission } from "./task-environment.ts";
 import {
@@ -408,9 +412,26 @@ function assertPin(state: V2Task, pin: PinnedCandidate) {
     throw new Error("candidate-mismatch");
 }
 
+function releaseAfterVmAdmissionFailure(release: () => void) {
+  try {
+    release();
+  } catch {
+    // Keep the admission error visible if rolling back the lease also fails.
+  }
+}
+
 // A slot wait suspends only this execution. The compatibility caller waits
 // for a result or for the execution to park again.
 type ExecutorVmWaitEnd = boolean | "workplace-drain-active";
+
+type VmSlotWait = {
+  id: string;
+  startedAt: number;
+  phase: ConductorVmPhase;
+  reason: ConductorVmWaitReason;
+  snapshot: VmJobSnapshot;
+  recordedReasons: Set<ConductorVmWaitReason>;
+};
 
 class ConductorTurn {
   #step = Promise.withResolvers<boolean>();
@@ -420,6 +441,7 @@ class ConductorTurn {
   requestedVm = false;
   vmBlocked = false;
   overtakes = 0;
+  vmWait: VmSlotWait | undefined;
   hostProbeNeedsVm = false;
   readonly hostProbes = new Map<string, ConductorExecution>();
 
@@ -766,21 +788,40 @@ export class Conductor {
       }
       let settled: ConductorCompletion | false = false;
       try {
-        settled = store.settleConductorExecution(execution, {
-          executionId: execution.id,
-          ...(execution.admissionClosed && {
-            reason: "workplace-drain-active" as const,
-          }),
-          outcome:
-            turn.interrupted || execution.admissionClosed
-              ? "interrupted"
-              : (execution.outcome ??
-                (changed || execution.status === "running"
-                  ? "succeeded"
-                  : "interrupted")),
-        });
+        const endedVmWait = this.#vmWaitEnd(
+          turn,
+          this.#stopping
+            ? "stopped"
+            : execution.admissionClosed
+              ? "drain"
+              : failure || execution.outcome === "failed"
+                ? "failed"
+                : "cancelled",
+        );
+        settled = store.settleConductorExecution(
+          execution,
+          {
+            executionId: execution.id,
+            ...(execution.admissionClosed && {
+              reason: "workplace-drain-active" as const,
+            }),
+            outcome:
+              turn.interrupted || execution.admissionClosed
+                ? "interrupted"
+                : (execution.outcome ??
+                  (changed || execution.status === "running"
+                    ? "succeeded"
+                    : "interrupted")),
+          },
+          endedVmWait,
+        );
       } catch (error) {
-        failure = { error };
+        // The first write failure can quarantine the store before settlement.
+        if (
+          !(failure?.error instanceof OrchestratorStoreError) ||
+          failure.error.code !== "write-failed"
+        )
+          failure = { error };
       } finally {
         this.#turns.delete(execution.id);
         try {
@@ -956,9 +997,16 @@ export class Conductor {
     );
     const choices: Choice[] = [];
     const dispatch: DispatchConductorWork = async (target, acquire, work) => {
+      const profile =
+        target.work === "decision-ask-back" && target.task
+          ? store.getTask(target.task.taskId)?.content.profile
+          : "base";
       const launch = () =>
         this.#launch(target, waitForWork, (turn) =>
-          work(() => this.#waitForVm(turn, acquire), turn.execution),
+          work(
+            () => this.#waitForVmSlot(turn, profile, acquire),
+            turn.execution,
+          ),
         );
       if (slots === 1) return launch();
       choices.push({ order: this.#readyOrder(target), run: launch });
@@ -1291,7 +1339,7 @@ export class Conductor {
           );
         let release: (() => void) | undefined;
         try {
-          release = await this.#waitForVm(turn, () =>
+          release = await this.#waitForVmSlot(turn, "base", () =>
             tryVmJobSlot("base", true),
           );
         } catch (error) {
@@ -1316,8 +1364,7 @@ export class Conductor {
 
   async #waitForVm<T>(
     turn: ConductorTurn,
-    poll: () => T | null | undefined,
-    requestLease = true,
+    acquire: () => T | null | undefined,
   ): Promise<T | undefined> {
     const { store } = this.#options;
     if (turn.stopHostProbeAtVm()) return;
@@ -1327,14 +1374,6 @@ export class Conductor {
       return;
     }
     store.assertConductorExecutionCurrent(turn.execution);
-    const acquire = () => {
-      if (requestLease) return this.#acquireVm(turn, poll);
-      // Waiting behind an exclusive turn consumes the same overtake
-      // allowance as other VM waits. Passing this check takes no lease.
-      const result = poll();
-      turn.vmBlocked = result === undefined;
-      return result;
-    };
     const ready = acquire();
     if (ready !== undefined) return ready ?? undefined;
     turn.ordinaryWait = true;
@@ -1365,10 +1404,112 @@ export class Conductor {
     });
   }
 
-  #acquireVm<T>(turn: ConductorTurn, poll: () => T | null | undefined) {
+  #waitForVmSlot(
+    turn: ConductorTurn,
+    profile: ProfileName | undefined,
+    poll: () => (() => void) | null | undefined,
+  ) {
+    return this.#waitForVm(turn, () =>
+      this.#acquireVm(turn, profile, "job", poll),
+    );
+  }
+
+  #vmSnapshot(profile: ProfileName | undefined): VmJobSnapshot {
+    const slotLimit = this.#vmSlots();
+    return {
+      kind: slotLimit === 1 || profile === undefined ? "exclusive" : "shared",
+      slotsUsed: null,
+      slotLimit,
+      cpus: { budget: null, used: null, requested: null },
+      memoryMiB: { budget: null, used: null, requested: null },
+    };
+  }
+
+  #vmSlotEvidence(
+    turn: ConductorTurn,
+    phase: ConductorVmPhase,
+    snapshot: VmJobSnapshot,
+    wait = turn.vmWait,
+  ): ConductorVmSlotEvidence {
+    return {
+      executionId: turn.execution.id,
+      phase,
+      waitId: wait?.id ?? null,
+      reason: wait?.reason ?? null,
+      snapshot,
+      waitedMs: wait
+        ? Math.max(0, Math.floor(this.#durationNow() - wait.startedAt))
+        : 0,
+      overtakes: turn.overtakes,
+    };
+  }
+
+  #recordVmWait(
+    turn: ConductorTurn,
+    phase: ConductorVmPhase,
+    reason: ConductorVmWaitReason,
+    snapshot: VmJobSnapshot,
+  ) {
+    const wait = turn.vmWait;
+    if (wait?.recordedReasons.has(reason)) {
+      wait.phase = phase;
+      wait.reason = reason;
+      wait.snapshot = snapshot;
+      return;
+    }
+    const next = {
+      id: wait?.id ?? randomUUID(),
+      startedAt: wait?.startedAt ?? this.#durationNow(),
+      phase,
+      reason,
+      snapshot,
+      recordedReasons:
+        wait?.recordedReasons ?? new Set<ConductorVmWaitReason>(),
+    };
+    const { store } = this.#options;
+    const { subject, subjectId } = turn.execution;
+    store.conductorWrite(
+      (_db, audit) =>
+        audit.append(
+          "conductor.vm-slot-waiting",
+          subject,
+          subjectId,
+          this.#vmSlotEvidence(turn, phase, snapshot, next),
+        ),
+      turn.execution,
+    );
+    next.recordedReasons.add(reason);
+    turn.vmWait = next;
+  }
+
+  #vmWaitEnd(
+    turn: ConductorTurn,
+    outcome: ConductorVmWaitEnd["outcome"],
+  ): ConductorVmWaitEnd | undefined {
+    const wait = turn.vmWait;
+    if (wait)
+      return {
+        ...this.#vmSlotEvidence(turn, wait.phase, wait.snapshot),
+        outcome,
+      };
+  }
+
+  #acquireVm(
+    turn: ConductorTurn,
+    profile: ProfileName | undefined,
+    phase: ConductorVmPhase,
+    poll: () => (() => void) | null | undefined,
+  ) {
     const slots = this.#vmSlots();
-    if (slots === 1 && !turn.waiting && this.#ordinaryVmWait())
+    const block = (
+      reason: ConductorVmWaitReason,
+      snapshot = this.#vmSnapshot(profile),
+    ) => {
+      this.#recordVmWait(turn, phase, reason, snapshot);
       return undefined;
+    };
+    if (slots === 1 && !turn.waiting && this.#ordinaryVmWait())
+      return block("scheduler-slot-order");
     const { store, hasExclusiveVmWait, onWake } = this.#options;
     const turns = [...this.#turns.values()];
     const queuedExclusive = hasExclusiveVmWait?.(turn.execution.id) === true;
@@ -1384,7 +1525,7 @@ export class Conductor {
           compareConductorReady(other.order, turn.order) < 0,
       )
     )
-      return undefined;
+      return block("earlier-preparation");
     const parked = turns.filter((other) => other.waiting);
     const earlier =
       slots > 1
@@ -1411,16 +1552,58 @@ export class Conductor {
             slots,
         )
       )
-        return undefined;
+        return block("overtake-limit");
     }
     if (!turn.requestedVm) {
       turn.requestedVm = true;
       if (slots > 1) store.withoutConductorExecution(() => onWake?.());
     }
-    const acquired = poll();
-    turn.vmBlocked = acquired === undefined;
-    if (acquired != null) for (const other of earlier) other.overtakes++;
-    return acquired;
+    turn.execution.takeVmJobObservation();
+    const release = poll();
+    const observed = turn.execution.takeVmJobObservation();
+    turn.vmBlocked = release === undefined;
+    if (release === undefined)
+      return block(
+        observed?.waitReason ?? "pool-unavailable",
+        observed?.snapshot,
+      );
+    if (release === null) return null;
+    // The lease is still host-local. Commit the allocation and its overtakes
+    // together before handing the lease to work that can start a VM.
+    try {
+      store.conductorWrite((_db, audit) => {
+        const { id, subject, subjectId } = turn.execution;
+        audit.append(
+          "conductor.vm-slot-acquired",
+          subject,
+          subjectId,
+          this.#vmSlotEvidence(
+            turn,
+            phase,
+            observed?.snapshot ?? this.#vmSnapshot(profile),
+          ),
+        );
+        for (const other of earlier) {
+          const wait = other.vmWait!;
+          audit.append(
+            "conductor.vm-slot-overtaken",
+            other.execution.subject,
+            other.execution.subjectId,
+            {
+              ...this.#vmSlotEvidence(other, wait.phase, wait.snapshot),
+              overtakes: other.overtakes + 1,
+              overtakenBy: { executionId: id, subject, subjectId, phase },
+            },
+          );
+        }
+      }, turn.execution);
+    } catch (error) {
+      releaseAfterVmAdmissionFailure(release);
+      throw error;
+    }
+    turn.vmWait = undefined;
+    for (const other of earlier) other.overtakes++;
+    return release;
   }
 
   #handleTaskError(
@@ -1911,11 +2094,34 @@ export class Conductor {
     const deferForExclusiveTurn = this.#options.deferExecutorVmForExclusiveTurn;
     if (admitExecutorVm && turn.stopHostProbeAtVm()) return;
     if (admitExecutorVm && deferForExclusiveTurn) {
-      const canRequestPhase = await this.#waitForVm(
-        turn,
-        () => (deferForExclusiveTurn() ? undefined : true),
-        false,
-      );
+      const canRequestPhase = await this.#waitForVm(turn, () => {
+        // This gate participates in the overtake limit without taking a lease.
+        turn.vmBlocked = deferForExclusiveTurn();
+        if (turn.vmBlocked) {
+          this.#recordVmWait(
+            turn,
+            "executor-defer",
+            "exclusive-queue",
+            this.#vmSnapshot(task.content.profile),
+          );
+          return;
+        }
+        const ended = this.#vmWaitEnd(turn, "ready");
+        if (ended) {
+          store.conductorWrite(
+            (_db, audit) =>
+              audit.append(
+                "conductor.vm-slot-wait-ended",
+                turn.execution.subject,
+                turn.execution.subjectId,
+                ended,
+              ),
+            turn.execution,
+          );
+          turn.vmWait = undefined;
+        }
+        return true;
+      });
       if (!canRequestPhase) return;
     }
     // Check and one-slot Executor turns hold their lease across the stage.
@@ -1927,7 +2133,9 @@ export class Conductor {
           : undefined;
     const release = admitExecutorVm
       ? undefined
-      : await this.#waitForVm(turn, () => tryVmJobSlot(profile, true));
+      : await this.#waitForVmSlot(turn, profile, () =>
+          tryVmJobSlot(profile, true),
+        );
     if (!admitExecutorVm && !release) return;
     try {
       if (!this.#canStart()) return;
@@ -2044,9 +2252,13 @@ export class Conductor {
         profile: phase === "worker" ? task.content.profile : undefined,
       };
       const { tryExecutorVmSlot, cancelExecutorVmWait } = this.#options;
+      const cancelWait = () => {
+        if (tryExecutorVmSlot) cancelExecutorVmWait?.(request);
+        else this.#options.cancelVmWait?.(turn.execution.id);
+      };
       const poll = () => {
         assertTaskCurrent();
-        const release = this.#acquireVm(turn, () =>
+        const release = this.#acquireVm(turn, request.profile, phase, () =>
           tryExecutorVmSlot
             ? tryExecutorVmSlot(request)
             : trySlot(request.profile, true),
@@ -2067,11 +2279,17 @@ export class Conductor {
           turn.execution.status = "running";
           return { release, assertCurrent };
         } catch (error) {
-          release();
+          releaseAfterVmAdmissionFailure(release);
           throw error;
         }
       };
-      const lease = poll();
+      let lease: ReturnType<typeof poll>;
+      try {
+        lease = poll();
+      } catch (error) {
+        cancelWait();
+        throw error;
+      }
       if (lease) return lease;
 
       const waitingSince = this.#durationNow();
@@ -2094,8 +2312,7 @@ export class Conductor {
             } catch (error) {
               let failure = error;
               try {
-                if (tryExecutorVmSlot) cancelExecutorVmWait?.(request);
-                else this.#options.cancelVmWait?.(turn.execution.id);
+                cancelWait();
               } catch (cleanupError) {
                 failure = cleanupError;
               }
@@ -4616,7 +4833,9 @@ export class Conductor {
     }
     let release: (() => void) | undefined;
     try {
-      release = await this.#waitForVm(turn, () => trySlot("base", true));
+      release = await this.#waitForVmSlot(turn, "base", () =>
+        trySlot("base", true),
+      );
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       write((db, audit) => hold(db, audit, "config-invalid"));

@@ -16,6 +16,7 @@ import { test } from "node:test";
 import {
   configRoot,
   loadConfig,
+  MAX_VM_JOB_SLOTS,
   parseConfig,
   userConfigPath,
   userStateDirectory,
@@ -114,6 +115,50 @@ test("two slots admit two jobs and reuse the first free slot", () => {
     }
   } finally {
     first();
+  }
+});
+
+test("a full pool distinguishes shared jobs from one exclusive job", () => {
+  using state = fixture();
+  const slots = MAX_VM_JOB_SLOTS;
+  const weight = { cpus: 1, memoryMiB: 512 };
+  state.configure({ slots });
+  const waiter = createVmJobWaiter<void>(state.env, () => ({ weight }));
+  const jobs: (() => void)[] = [];
+  try {
+    for (let i = 0; i < slots; i++) {
+      const release = waiter.tryStart();
+      assert.ok(release);
+      jobs.push(release);
+    }
+    assert.equal(waiter.tryStart(), undefined);
+    assert.partialDeepStrictEqual(waiter.observation, {
+      waitReason: "slot-limit",
+      snapshot: {
+        slotsUsed: slots,
+        slotLimit: slots,
+        cpus: { used: slots },
+        memoryMiB: { used: slots * weight.memoryMiB },
+      },
+    });
+  } finally {
+    for (const release of jobs) release();
+  }
+  const exclusive = tryStartVmJob(state.env, { exclusive: true, weight });
+  assert.ok(exclusive);
+  try {
+    assert.equal(waiter.tryStart(), undefined);
+    assert.partialDeepStrictEqual(waiter.observation, {
+      waitReason: "exclusive-running",
+      snapshot: {
+        slotsUsed: 1,
+        slotLimit: slots,
+        cpus: { used: weight.cpus },
+        memoryMiB: { used: weight.memoryMiB },
+      },
+    });
+  } finally {
+    exclusive();
   }
 });
 
@@ -321,6 +366,21 @@ test("scheduled profile weights are required within the shared budget and one sl
   assert.ok(release);
   try {
     assert.ok(vmJobHeld(state.env).slots.every(({ held }) => held));
+    assert.deepEqual(waiter.observation, {
+      waitReason: null,
+      snapshot: {
+        kind: "exclusive",
+        slotsUsed: 0,
+        slotLimit: 1,
+        cpus: { budget: 1, used: 0, requested: 2 },
+        memoryMiB: { budget: 512, used: 0, requested: null },
+      },
+    });
+    assert.equal(waiter.tryStart(), undefined);
+    assert.partialDeepStrictEqual(waiter.observation, {
+      waitReason: "exclusive-running",
+      snapshot: { slotsUsed: 1, cpus: { used: 2 }, memoryMiB: { used: null } },
+    });
   } finally {
     release();
     waiter.cancel();

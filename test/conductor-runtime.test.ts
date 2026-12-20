@@ -1762,30 +1762,32 @@ for (const blocker of ["host check", "Goal dependency"] as const) {
   });
 }
 
-test("a resumed Executor wait still requires the VM authorization audit", async () => {
-  const options: Options = {
-    profile: "bun",
-    splitExecutorVmJobs: true,
-    noSlot: true,
-  };
-  using f = fixture(options);
-  const conductor = f.conductor();
-  await conductor.tick();
-  await conductor.tick();
-  assert.equal(conductor.hasWaitingExecutorVm, true);
-  f.store.workflowRead((db) =>
-    db.exec(`
+for (const kind of ["task.vm-phase-authorized", "conductor.vm-slot-acquired"]) {
+  test(`a resumed Executor wait requires the ${kind} audit`, async () => {
+    const options: Options = {
+      profile: "bun",
+      splitExecutorVmJobs: true,
+      noSlot: true,
+    };
+    using f = fixture(options);
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(conductor.hasWaitingExecutorVm, true);
+    f.store.workflowRead((db) =>
+      db.exec(`
     CREATE TRIGGER reject_vm_authorization BEFORE INSERT ON events
-    WHEN NEW.kind = 'task.vm-phase-authorized'
+    WHEN NEW.kind = '${kind}'
     BEGIN SELECT RAISE(ABORT, 'injected admission audit failure'); END;
   `),
-  );
-  options.noSlot = false;
-  await assert.rejects(conductor.tick(), { code: "write-failed" });
-  assert.equal(conductor.hasWaitingExecutorVm, false);
-  assert.equal(f.slotHeld(), false);
-  assert.ok(!f.calls.includes("worker"));
-});
+    );
+    options.noSlot = false;
+    await assert.rejects(conductor.tick(), { code: "write-failed" });
+    assert.equal(conductor.hasWaitingExecutorVm, false);
+    assert.equal(f.slotHeld(), false);
+    assert.ok(!f.calls.includes("worker"));
+  });
+}
 
 test("a split Executor waiting for a slot lets another Goal plan", async () => {
   const options: Options = {
@@ -1837,7 +1839,8 @@ function approveAnotherGoal(f: ReturnType<typeof fixture>, title: string) {
 }
 
 test("D20 tickAndWait keeps one Check execution while the VM slot is busy", async () => {
-  const options: Options = {};
+  let now = Date.now();
+  const options: Options = { clock: () => now };
   using f = fixture(options);
   const conductor = f.conductor(undefined, undefined, true);
   await conductor.tickAndWait();
@@ -1856,12 +1859,19 @@ test("D20 tickAndWait keeps one Check execution while the VM slot is busy", asyn
     const parked = audit();
     assert.deepEqual(
       parked.slice(0, parked.length - before.length).map(({ kind }) => kind),
-      ["conductor.effect-authorized", "conductor.execution-started"],
+      [
+        "conductor.vm-slot-waiting",
+        "conductor.effect-authorized",
+        "conductor.execution-started",
+      ],
     );
-    assert.partialDeepStrictEqual(parked[1]?.data, {
+    assert.partialDeepStrictEqual(parked[0]?.data, {
       executionId: waiting!.executionId,
+      reason: "pool-unavailable",
+      snapshot: { kind: "exclusive", slotLimit: 1 },
     });
     for (let poll = 0; poll < 3; poll++) {
+      now += 100;
       assert.equal(await conductor.tickAndWait(), false);
       assert.deepEqual(conductor.executions, [waiting]);
       assert.deepEqual(audit(), parked);
@@ -1871,6 +1881,15 @@ test("D20 tickAndWait keeps one Check execution while the VM slot is busy", asyn
     assert.equal(await conductor.tickAndWait(), true);
     assert.equal(f.stage().stage, "ai-review");
     assert.equal(conductor.hasWaitingVm, false);
+    assert.partialDeepStrictEqual(
+      audit().find(({ kind }) => kind === "conductor.vm-slot-acquired")?.data,
+      {
+        executionId: waiting!.executionId,
+        waitId: (parked[0]!.data as { waitId: string }).waitId,
+        waitedMs: 300,
+        overtakes: 0,
+      },
+    );
     assert.partialDeepStrictEqual(audit()[0]?.data, {
       executionId: waiting!.executionId,
       outcome: "succeeded",
@@ -1878,6 +1897,111 @@ test("D20 tickAndWait keeps one Check execution while the VM slot is busy", asyn
   } finally {
     await conductor.stop();
   }
+});
+
+test("D16 a VM wait records each reason once across repeated polls", async () => {
+  const opening = Promise.withResolvers<void>();
+  const prepared = Promise.withResolvers<void>();
+  const resource = { budget: null, used: null, requested: null };
+  let now = Date.now();
+  let queuedExclusive = false;
+  let admissionBusy = false;
+  let poolPolls = 0;
+  using f = fixture({
+    registerInitialTask: true,
+    vmSlots: 2,
+    clock: () => now,
+    async onOpen() {
+      if (f.store.requireConductorExecution().subjectId === f.taskId) {
+        opening.resolve();
+        await prepared.promise;
+      }
+    },
+    hasExclusiveVmWait: () => queuedExclusive,
+    vmJobs: {
+      poll: (run) => run(),
+      conductor: () => {
+        poolPolls++;
+        f.store.requireConductorExecution().vmJobObservation = {
+          waitReason: admissionBusy ? "admission-busy" : "cpu-budget",
+          snapshot: {
+            kind: "shared",
+            slotsUsed: 1,
+            slotLimit: 2,
+            cpus: resource,
+            memoryMiB: resource,
+          },
+        };
+        return undefined;
+      },
+      executor: () => assert.fail("unexpected split Executor"),
+      cancelExecutorWait: () => {},
+    },
+  });
+  pinFixtureExecutor(f, f.taskId);
+  const goal = registerFixtureGoal(f, "VM wait behind preparation");
+  const later = registerFixtureTask(f, goal, "Later Task");
+  pinFixtureExecutor(f, later);
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    assert.equal(await conductor.tick(), true);
+    const [earlier] = conductor.executions;
+    assert.equal(earlier?.taskId, f.taskId);
+    await Promise.race([
+      opening.promise,
+      conductor.waitForCompletion(earlier!.executionId).then(() => {
+        assert.fail("the earlier Executor did not start preparing");
+      }),
+    ]);
+    assert.equal(await conductor.tickAndWait(), false);
+    const waiting = conductor.executions.find(({ taskId }) => taskId === later);
+    assert.equal(waiting?.status, "waiting-for-slot");
+    for (let poll = 0; poll < 12; poll++) {
+      now += 1_000;
+      queuedExclusive = poll % 3 !== 2;
+      admissionBusy = poll % 3 === 0;
+      assert.equal(await conductor.tickAndWait(), false);
+    }
+    assert.equal(poolPolls, 8);
+    const waits = f.store
+      .listEvents({ subjectId: later, limit: 50 })
+      .filter(({ kind }) => kind === "conductor.vm-slot-waiting")
+      .reverse();
+    assert.deepEqual(
+      waits.map(({ data }) => (data as { reason: string }).reason),
+      ["earlier-preparation", "admission-busy", "cpu-budget"],
+    );
+    const waitId = (waits[0]!.data as { waitId: string }).waitId;
+    assert.ok(waitId);
+    for (const { data } of waits)
+      assert.partialDeepStrictEqual(data, {
+        waitId,
+        executionId: waiting!.executionId,
+      });
+  } finally {
+    prepared.resolve();
+    await conductor.stop();
+  }
+});
+
+test("D16 stopping closes a parked VM wait once", async () => {
+  using f = fixture({ noSlot: true });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tickAndWait();
+  assert.equal(conductor.hasWaitingVm, true);
+  const [wait] = recoveryEvents(f, "conductor.vm-slot-waiting");
+  assert.ok(wait);
+  await conductor.stop();
+  await conductor.stop();
+  const exits = recoveryEvents(f, "conductor.vm-slot-wait-ended");
+  assert.equal(exits.length, 1);
+  assert.partialDeepStrictEqual(exits[0], {
+    executionId: wait.executionId,
+    waitId: wait.waitId,
+    outcome: "stopped",
+  });
+  assert.deepEqual(recoveryEvents(f, "conductor.vm-slot-acquired"), []);
 });
 
 for (const failed of [false, true]) {
@@ -2201,6 +2325,12 @@ test("D20 drain returns exclusive waiters in order and keeps a running reservati
     await conductor.tick();
     assert.deepEqual([...queued], []);
     assert.deepEqual(conductor.executions, [active]);
+    const [endedWait] = recoveryEvents(f, "conductor.vm-slot-wait-ended");
+    assert.partialDeepStrictEqual(endedWait, {
+      executionId: waiting.find(({ taskId }) => taskId === f.taskId)
+        ?.executionId,
+      outcome: "drain",
+    });
     for (const { executionId } of waiting)
       assert.deepEqual(
         completions.find((event) => event.executionId === executionId),
@@ -2329,6 +2459,31 @@ test("D20 restart verifies the old owner before resuming a durable Task stage", 
     work: "stage",
     task: f.stage(),
   })!;
+  const waitId = randomUUID();
+  f.store.runConductorExecution(previous, () =>
+    f.store.conductorWrite((_db, audit) => {
+      const data = {
+        executionId: previous.id,
+        waitId,
+        phase: "job",
+        reason: "cpu-budget",
+        waitedMs: 0,
+        overtakes: 0,
+      };
+      audit.append("conductor.vm-slot-waiting", "task", f.taskId, data);
+      audit.append("conductor.vm-slot-overtaken", "task", f.taskId, {
+        ...data,
+        waitedMs: 800,
+        overtakes: 1,
+        overtakenBy: {
+          executionId: randomUUID(),
+          subject: "goal",
+          subjectId: f.goalId,
+          phase: "job",
+        },
+      });
+    }),
+  );
   reservedConductorExecutions.delete(previous.id);
   using reopened = openTestStore(f.filename);
   const { store } = reopened;
@@ -2367,6 +2522,14 @@ test("D20 restart verifies the old owner before resuming a durable Task stage", 
   assert.partialDeepStrictEqual(settled()[0]!.data, {
     outcome: "interrupted",
     reason: "runtime-restarted",
+  });
+  const exits = recoveryEvents(f, "conductor.vm-slot-wait-ended");
+  assert.equal(exits.length, 1);
+  assert.partialDeepStrictEqual(exits[0], {
+    waitId,
+    waitedMs: 800,
+    overtakes: 1,
+    outcome: "runtime-restarted",
   });
   await f.conductor(store).tick();
   assert.equal(f.stage().stage, "check");
@@ -3342,6 +3505,15 @@ for (const resource of ["cpus", "memoryMiB"] as const) {
         exclusive: profile === undefined,
         weight: { [resource]: profile === "bun" ? 2 : 1 },
       });
+    const waiter = createVmJobWaiter(env, (profile?: ProfileName) => ({
+      exclusive: profile === undefined,
+      weight: { [resource]: profile === "bun" ? 2 : 1 },
+    }));
+    const poll = (profile?: ProfileName) => {
+      const release = waiter.tryStart(profile);
+      f.store.requireConductorExecution().vmJobObservation = waiter.observation;
+      return release;
+    };
     const blocker = acquire("base");
     assert.ok(blocker);
     const starts: string[] = [];
@@ -3352,12 +3524,17 @@ for (const resource of ["cpus", "memoryMiB"] as const) {
       goalConcurrency: 3,
       allowConcurrentSlots: true,
       runWorker: async (taskId) => {
+        assert.ok(
+          f.store
+            .listEvents({ subjectId: taskId, limit: 30 })
+            .some(({ kind }) => kind === "conductor.vm-slot-acquired"),
+        );
         starts.push(taskId);
       },
       vmJobs: {
         poll: (run) => run(),
-        conductor: acquire,
-        executor: ({ profile }) => acquire(profile),
+        conductor: poll,
+        executor: ({ profile }) => poll(profile),
         cancelExecutorWait: () => {},
       },
     });
@@ -3385,6 +3562,36 @@ for (const resource of ["cpus", "memoryMiB"] as const) {
       await tick();
       assert.deepEqual(starts, lighter.slice(0, 2));
       assert.equal(conductor.executions[0]?.executionId, older?.executionId);
+      const waits = recoveryEvents(f, "conductor.vm-slot-waiting");
+      assert.equal(waits.length, 1);
+      assert.partialDeepStrictEqual(waits[0], {
+        executionId: older?.executionId,
+        reason: resource === "cpus" ? "cpu-budget" : "memory-budget",
+        snapshot: {
+          kind: "shared",
+          slotsUsed: 1,
+          slotLimit: 2,
+          [resource]: { budget: 2, used: 1, requested: 2 },
+        },
+      });
+      const overtaken = recoveryEvents(f, "conductor.vm-slot-overtaken");
+      assert.deepEqual(
+        overtaken.map(({ overtakes, overtakenBy }) => [
+          overtakes,
+          overtakenBy.subjectId,
+        ]),
+        [
+          [1, lighter[0]],
+          [2, lighter[1]],
+        ],
+      );
+      assert.ok(
+        overtaken.every(
+          ({ waitId, overtakenBy }) =>
+            waitId === waits[0].waitId &&
+            typeof overtakenBy.executionId === "string",
+        ),
+      );
       assert.equal(
         conductor.executions.find((work) => work.taskId === lighter[2])?.status,
         "waiting-for-slot",
@@ -3402,6 +3609,131 @@ for (const resource of ["cpus", "memoryMiB"] as const) {
       blocker();
       await tick();
       assert.deepEqual(starts, [...lighter.slice(0, 2), f.taskId]);
+      assert.partialDeepStrictEqual(
+        recoveryEvents(f, "conductor.vm-slot-acquired")[0],
+        {
+          executionId: older?.executionId,
+          waitId: waits[0].waitId,
+          overtakes: 2,
+          snapshot: {
+            slotsUsed: 0,
+            [resource]: { budget: 2, used: 0, requested: 2 },
+          },
+        },
+      );
+    } finally {
+      blocker();
+      await conductor.stop();
+    }
+  });
+}
+
+test("D16 an overtake audit failure rolls back the allocation before Worker starts", async () => {
+  let allowLater = false;
+  using f = fixture({
+    registerInitialTask: true,
+    profile: "bun",
+    vmSlots: 2,
+    vmJobs: {
+      poll: (run) => run(),
+      conductor: (profile) =>
+        allowLater && profile === "base" ? () => {} : undefined,
+      executor: () => assert.fail("unexpected split Executor"),
+      cancelExecutorWait: () => {},
+    },
+  });
+  const goal = registerFixtureGoal(f, "Lighter Goal", "base");
+  const later = registerFixtureTask(f, goal, "Later Task");
+  pinFixtureExecutor(f, f.taskId);
+  pinFixtureExecutor(f, later);
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  assert.equal(conductor.hasWaitingVm, true);
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_vm_overtake BEFORE INSERT ON events
+    WHEN NEW.kind = 'conductor.vm-slot-overtaken'
+    BEGIN SELECT RAISE(ABORT, 'injected overtake audit failure'); END;
+  `),
+  );
+  try {
+    allowLater = true;
+    await assert.rejects(conductor.tickAndWait(), { code: "write-failed" });
+    assert.equal(f.slotHeld(later), false);
+    assert.ok(!f.calls.includes("worker"));
+    assert.ok(
+      !f.store
+        .listEvents({ subjectId: later, limit: 30 })
+        .some(({ kind }) => kind === "conductor.vm-slot-acquired"),
+    );
+    assert.deepEqual(recoveryEvents(f, "conductor.vm-slot-overtaken"), []);
+  } finally {
+    // The audit failure quarantines the writer, including wait settlement.
+    await conductor
+      .stop()
+      .catch((error) => assert.ok(error instanceof AggregateError));
+  }
+});
+
+for (const slots of [1, 2]) {
+  test(`D16 audits one running exclusive job in a ${slots}-slot pool`, async () => {
+    using vmState = mkdtempDisposableSync(
+      join(realpathSync(tmpdir()), "conductor-exclusive-audit-"),
+    );
+    const env = configEnv(vmState.path);
+    writePrivateConfig(userConfigPath(env), configRoot(env), {
+      version: 1,
+      vmJobs: { slots, cpus: 4, memoryMiB: 2048 },
+    });
+    const blocker = tryStartVmJob(env, {
+      exclusive: true,
+      weight: { cpus: 2, memoryMiB: 1024 },
+    });
+    assert.ok(blocker);
+    const waiter = createVmJobWaiter(env, (_profile?: ProfileName) => ({
+      weight: { cpus: 1, memoryMiB: 512 },
+    }));
+    using f = fixture({
+      registerInitialTask: true,
+      vmSlots: slots,
+      cancelVmWait: waiter.cancel,
+      vmJobs: {
+        poll: (run) => run(),
+        conductor(profile) {
+          const release = waiter.tryStart(profile);
+          f.store.requireConductorExecution().vmJobObservation =
+            waiter.observation;
+          return release;
+        },
+        executor: () => assert.fail("unexpected split Executor"),
+        cancelExecutorWait: () => {},
+      },
+    });
+    pinFixtureExecutor(f, f.taskId);
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      assert.equal(await conductor.tickAndWait(), false);
+      assert.equal(conductor.hasWaitingVm, true);
+      const [wait] = recoveryEvents(f, "conductor.vm-slot-waiting");
+      assert.partialDeepStrictEqual(wait, {
+        reason: "exclusive-running",
+        snapshot: {
+          kind: slots === 1 ? "exclusive" : "shared",
+          slotsUsed: 1,
+          slotLimit: slots,
+          cpus: { budget: 4, used: 2, requested: 1 },
+          memoryMiB: { budget: 2048, used: 1024, requested: 512 },
+        },
+      });
+      blocker();
+      assert.equal(await conductor.tickAndWait(), true);
+      assert.partialDeepStrictEqual(
+        recoveryEvents(f, "conductor.vm-slot-acquired")[0],
+        {
+          waitId: wait.waitId,
+          snapshot: { slotsUsed: 0, cpus: { used: 0 }, memoryMiB: { used: 0 } },
+        },
+      );
     } finally {
       blocker();
       await conductor.stop();
@@ -3433,10 +3765,13 @@ test("D20 a queued exclusive Check runs before a later shared Executor", async (
     vmJobs: {
       poll: (run) => run(),
       conductor(profile) {
-        const { id } = f.store.requireConductorExecution();
+        const execution = f.store.requireConductorExecution();
+        const { id } = execution;
         const waiter = waiters.get(id) ?? makeWaiter();
         waiters.set(id, waiter);
-        return waiter.tryStart(profile);
+        const release = waiter.tryStart(profile);
+        execution.vmJobObservation = waiter.observation;
+        return release;
       },
       executor: () => assert.fail("unexpected split Executor"),
       cancelExecutorWait: () => {},
@@ -3471,12 +3806,27 @@ test("D20 a queued exclusive Check runs before a later shared Executor", async (
       (work) => work.taskId === checkTask,
     )!;
     assert.equal(waiters.get(check.executionId)?.pending, true);
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: checkTask, limit: 30 })
+        .find(({ kind }) => kind === "conductor.vm-slot-waiting")?.data,
+      {
+        reason: "exclusive-drain",
+        snapshot: { kind: "exclusive", slotsUsed: 1 },
+      },
+    );
     await tick();
     assert.equal(
       conductor.executions.find((work) => work.taskId === later)?.status,
       "waiting-for-slot",
     );
     assert.deepEqual(f.calls, ["worker"]);
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: later, limit: 30 })
+        .find(({ kind }) => kind === "conductor.vm-slot-waiting")?.data,
+      { reason: "exclusive-queue", snapshot: { kind: "shared" } },
+    );
     worker.resolve();
     await conductor.waitForCompletion(running!.executionId);
     await tick();
@@ -3702,6 +4052,13 @@ for (const withdraw of [false, true]) {
 
       await conductor.tick();
       if (withdraw) {
+        assert.partialDeepStrictEqual(
+          recoveryEvents(f, "conductor.vm-slot-wait-ended")[0],
+          {
+            outcome: "cancelled",
+            phase: "provisioner",
+          },
+        );
         assert.ok(checkWaiter.pending);
         const lateShared = tryStartVmJob(env, { exclusive: false });
         lateShared?.();
@@ -6410,6 +6767,110 @@ function holdExecutorQuestion(
     ),
   );
   return store.decisionAskBackTarget("task", taskId)!;
+}
+
+test("D16 an ask-back without a reservable Task finishes without requesting a slot", async (t) => {
+  using f = fixture({
+    askDecisionAuthor: async () =>
+      assert.fail("unreserved clarification launched"),
+  });
+  const target = holdExecutorQuestion(f.store, f.taskId, "Which format?");
+  assert.equal(await queueDecisionAskBack(f.store, target, ""), null);
+  t.mock.method(f.store, "v2Task", () => null);
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.slotRequests(), 0);
+  assert.deepEqual(recoveryEvents(f, "conductor.execution-started"), []);
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "decision.ask-back-finished").at(-1),
+    { failure: "failed" },
+  );
+});
+
+test("D16 an ask-back that expires while waiting finishes without acquiring a slot", async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  t.after(() => t.mock.timers.reset());
+  using f = fixture({
+    noSlot: true,
+    askDecisionAuthor: async () =>
+      assert.fail("expired clarification launched"),
+  });
+  const target = holdExecutorQuestion(f.store, f.taskId, "Which format?");
+  assert.equal(await queueDecisionAskBack(f.store, target, ""), null);
+  const conductor = f.conductor();
+  try {
+    assert.equal(await conductor.tick(), false);
+    const [wait] = recoveryEvents(f, "conductor.vm-slot-waiting");
+    assert.ok(wait);
+    t.mock.timers.setTime(now + 300_001);
+    assert.equal(await conductor.tick(), true);
+    assert.equal(f.slotRequests(), 1);
+    assert.deepEqual(recoveryEvents(f, "conductor.vm-slot-acquired"), []);
+    const exits = recoveryEvents(f, "conductor.vm-slot-wait-ended");
+    assert.equal(exits.length, 1);
+    assert.partialDeepStrictEqual(exits[0], {
+      waitId: wait.waitId,
+      executionId: wait.executionId,
+      outcome: "succeeded",
+    });
+    assert.partialDeepStrictEqual(
+      recoveryEvents(f, "conductor.execution-finished").at(-1),
+      { executionId: wait.executionId, outcome: "succeeded" },
+    );
+    assert.partialDeepStrictEqual(
+      recoveryEvents(f, "decision.ask-back-finished").at(-1),
+      { failure: "timed-out" },
+    );
+  } finally {
+    await conductor.stop();
+  }
+});
+
+for (const work of ["ask-back", "Investigator"] as const) {
+  test(`D16 ${work} requires a VM allocation audit even when releasing the lease fails`, async (t) => {
+    const auditError = new OrchestratorStoreError("write-failed");
+    let launches = 0;
+    let releases = 0;
+    using f = fixture({
+      askDecisionAuthor: async () => {
+        launches++;
+        return "Use the first format.";
+      },
+      investigator: {
+        async investigate() {
+          launches++;
+          return diagnose("human");
+        },
+      },
+      vmJobs: {
+        poll: (run) => run(),
+        conductor: () => () => {
+          releases++;
+          throw new Error("fixture release failure");
+        },
+        executor: () => assert.fail("unexpected split Executor"),
+        cancelExecutorWait: () => {},
+      },
+    });
+    if (work === "ask-back") {
+      const target = holdExecutorQuestion(f.store, f.taskId, "Which format?");
+      assert.equal(await queueDecisionAskBack(f.store, target, ""), null);
+    } else {
+      holdForDiagnosis(f);
+    }
+    t.mock.method(f.store, "conductorWrite", () => {
+      throw auditError;
+    });
+    const conductor = f.conductor();
+    await assert.rejects(conductor.tick(), (error) => error === auditError);
+    assert.equal(f.slotRequests(), 1);
+    assert.equal(releases, 1);
+    assert.equal(launches, 0);
+    assert.equal(f.slotHeld(), false);
+    assert.deepEqual(recoveryEvents(f, "conductor.vm-slot-acquired"), []);
+    await conductor.stop();
+  });
 }
 
 test("D20 closes a stale ask-back by its request while subsequent requests continue", async (t) => {

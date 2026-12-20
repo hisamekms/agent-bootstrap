@@ -994,6 +994,42 @@ The `sandbox shell`, `environment build`, `secrets test`,
 and `build-profile` commands also take an exclusive lease. Direct developer
 smoke scripts follow the repository's one-VM rule.
 
+### Conductor の VM 枠待ちを調べる
+
+対象の `state.db` を読み取り専用で開き、`TASK_ID` を置き換える。Goal の Planner を
+調べる場合は `subject_kind` を `goal` にして Goal ID を指定する。
+同じ待ちは `wait_id` でたどれる。`vm-slot-waiting` はその待ちで初めて現れた理由、
+`vm-slot-overtaken` は追い越した実行、`vm-slot-acquired` は起動前の枠の割り当てを示す。
+`vm-slot-wait-ended` の `outcome` は取消・drain・停止などで待ちを抜けた理由を示す。
+枠が不要になり Conductor の実行が成功した場合は `succeeded` を記録する。
+
+```sql
+SELECT at, kind,
+       json_extract(data, '$.executionId') AS execution_id,
+       json_extract(data, '$.phase') AS phase,
+       json_extract(data, '$.waitId') AS wait_id,
+       json_extract(data, '$.reason') AS wait_reason,
+       json_extract(data, '$.waitedMs') AS waited_ms,
+       json_extract(data, '$.overtakes') AS overtakes,
+       json_extract(data, '$.overtakenBy') AS overtaken_by,
+       json_extract(data, '$.snapshot') AS pool,
+       json_extract(data, '$.outcome') AS outcome
+FROM events
+WHERE subject_kind = 'task' AND subject_id = 'TASK_ID'
+  AND kind IN ('conductor.vm-slot-waiting', 'conductor.vm-slot-overtaken',
+               'conductor.vm-slot-acquired', 'conductor.vm-slot-wait-ended')
+ORDER BY rowid;
+```
+
+`exclusive-queue` は独占列、`exclusive-drain` は独占の要求が共有ジョブの終了を待っている状態、
+`exclusive-running` は実行中の独占ジョブの終了待ちを示す。
+`cpu-budget` と `memory-budget` は資源不足、`slot-limit` は枠数の上限を示す。
+`pool` には枠の種類、要求を加える前に使用中だった枠数と上限、CPU とメモリの予算・
+使用量・要求量が入る。独占ジョブは 1 件として数え、記録されている資源量を使用量に出す。
+共有ジョブの件数には、設定の枠数を減らした後も実行中のジョブを含む。未設定の予算や、
+ジョブの重みが分からない場合などの取得できない値は `null` になる。再起動で閉じた待ちは
+`runtime-restarted` として記録され、待ち時間は最後に監査で観測した値を使う。
+
 Multiple slots are experimental until at least two real VMs have been
 created and removed concurrently under the same `MSB_HOME`, with separate
 egress, audit correlation, and credential delivery verified. Follow the

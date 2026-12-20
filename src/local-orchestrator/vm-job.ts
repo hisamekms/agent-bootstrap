@@ -40,12 +40,40 @@ type VmJobOptions = {
 };
 
 type VmJobWait = { reason: string; clear: boolean };
-type VmJobAdmission =
-  { release: () => void; wait?: never } | { release?: never; wait: VmJobWait };
+export type VmJobWaitReason =
+  | "admission-busy"
+  | "host-check"
+  | "exclusive-queue"
+  | "exclusive-drain"
+  | "exclusive-running"
+  | "slot-limit"
+  | "legacy-launcher"
+  | "cpu-budget"
+  | "memory-budget";
 
-function waiting(reason: string): VmJobAdmission {
-  return { wait: { reason, clear: false } };
-}
+type VmJobResourceUsage = {
+  budget: number | null;
+  used: number | null;
+  requested: number | null;
+};
+
+export type VmJobSnapshot = {
+  kind: "shared" | "exclusive";
+  slotsUsed: number | null;
+  slotLimit: number;
+  cpus: VmJobResourceUsage;
+  memoryMiB: VmJobResourceUsage;
+};
+
+export type VmJobObservation = {
+  snapshot: VmJobSnapshot;
+  waitReason: VmJobWaitReason | null;
+};
+
+type VmJobAdmission = (
+  { release: () => void; wait?: never } | { release?: never; wait: VmJobWait }
+) &
+  VmJobObservation;
 
 function vmJobs(env: NodeJS.ProcessEnv): VmJobsConfig {
   return readLayer("user", undefined, env).vmJobs ?? { slots: 1 };
@@ -118,6 +146,37 @@ const TURN_HEARTBEAT_MS = 3_000;
 const TURN_HEARTBEAT_CAP_MS = 60_000;
 const WAITER_TOKEN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 type WeightRow = Record<(typeof resources)[number], number | null>;
+
+function vmJobSnapshot(
+  config: VmJobsConfig,
+  { weight, exclusive }: VmJobOptions,
+  slotsUsed: number | null = null,
+  weights?: (WeightRow | null)[],
+): VmJobSnapshot {
+  const usedWeight = (resource: (typeof resources)[number]) => {
+    if (!weights) return null;
+    let used = 0;
+    for (const row of weights) {
+      const amount = row?.[resource];
+      if (amount == null || !Number.isSafeInteger(amount) || amount < 1)
+        return null;
+      used += amount;
+    }
+    return used;
+  };
+  const usage = (resource: (typeof resources)[number]): VmJobResourceUsage => ({
+    budget: config[resource] ?? null,
+    used: usedWeight(resource),
+    requested: weight?.[resource] ?? null,
+  });
+  return {
+    kind: exclusive ? "exclusive" : "shared",
+    slotsUsed,
+    slotLimit: config.slots,
+    cpus: usage("cpus"),
+    memoryMiB: usage("memoryMiB"),
+  };
+}
 
 function admissionPath(root: string) {
   return join(root, "vm-job-admission.sqlite");
@@ -271,6 +330,15 @@ function reserveVmJob(
 ): VmJobAdmission {
   validateWeight(config, options);
   const { weight, exclusive } = options;
+  let snapshot = vmJobSnapshot(config, options);
+  const waiting = (
+    waitReason: VmJobWaitReason,
+    reason: string,
+  ): VmJobAdmission => ({
+    wait: { reason, clear: false },
+    waitReason,
+    snapshot,
+  });
   const root = userStateDirectory(env);
   privatePath(root, root, true);
   // Serialize the slot probes and the resource reservation across processes.
@@ -281,19 +349,30 @@ function reserveVmJob(
     ADMISSION_WAIT_MS,
   );
   if (!admission)
-    return waiting("The VM job pool is checking another request.");
+    return waiting(
+      "admission-busy",
+      "The VM job pool is checking another request.",
+    );
   const leases = new Map<number, Connection>();
   let admitted = false;
   let failed = false;
   let slotZeroOwner: Connection | undefined;
   try {
     const hostCheck = !recovery && blockingHostCheckTarget(env);
-    if (hostCheck) return { wait: hostCheckWait(hostCheck) };
+    if (hostCheck)
+      return {
+        wait: hostCheckWait(hostCheck),
+        waitReason: "host-check",
+        snapshot,
+      };
     const first = firstExclusiveTurn(root, admission, turn);
     // Commit queue maintenance even if there is no available slot.
     // The finally block handles that case while the admission lock is held.
     if (!recovery && first && first !== turn?.token)
-      return waiting("Waiting behind a queued exclusive VM job.");
+      return waiting(
+        "exclusive-queue",
+        "Waiting behind a queued exclusive VM job.",
+      );
     admission.exec(`
       CREATE TABLE IF NOT EXISTS weights (
         slot INTEGER PRIMARY KEY, memoryMiB INTEGER, cpus INTEGER
@@ -311,42 +390,63 @@ function reserveVmJob(
       else if (lock) leases.set(slot, lock);
     }
 
-    if (exclusive && held.length > 0)
+    const lookup = admission.query<WeightRow>(
+      "SELECT memoryMiB, cpus FROM weights WHERE slot = ?",
+    );
+    const weights = held.map((index) => lookup.get(index));
+    // A shared job records a weight row even when neither resource is known.
+    // Only an exclusive job can hold the full range with just a slot-zero row.
+    const exclusiveRunning =
+      held.length === MAX_VM_JOB_SLOTS &&
+      weights[0] != null &&
+      weights.slice(1).every((row) => row === null);
+    snapshot = exclusiveRunning
+      ? vmJobSnapshot(config, options, 1, weights.slice(0, 1))
+      : vmJobSnapshot(config, options, held.length, weights);
+    if (exclusive && held.length > 0 && config.slots > 1)
       return waiting(
-        config.slots === 1
-          ? "The shared VM job slot is busy."
-          : "Waiting for all VM jobs to finish before starting an exclusive job.",
+        exclusiveRunning ? "exclusive-running" : "exclusive-drain",
+        "Waiting for all VM jobs to finish before starting an exclusive job.",
       );
-    if (held.length >= config.slots) return waiting(noSlotReason(config));
+    if (held.length >= config.slots)
+      return waiting(
+        exclusiveRunning ? "exclusive-running" : "slot-limit",
+        noSlotReason(config),
+      );
     if (held.includes(0)) {
       const owner = lockedDatabase(slotZeroOwnerPath(root), false);
       // Older launchers hold slot zero without the companion lease.
       if (owner !== undefined) {
         if (owner) owner.close();
-        return waiting("An older launcher is holding the VM job slot.");
+        snapshot = vmJobSnapshot(config, options, held.length);
+        return waiting(
+          "legacy-launcher",
+          "An older launcher is holding the VM job slot.",
+        );
       }
     }
     const slot = [...leases.keys()].find((index) => index < config.slots);
-    if (slot === undefined) return waiting(noSlotReason(config));
-    const lookup = admission.query<WeightRow>(
-      "SELECT memoryMiB, cpus FROM weights WHERE slot = ?",
-    );
-    const weights = held.map((index) => lookup.get(index));
+    if (slot === undefined) return waiting("slot-limit", noSlotReason(config));
     for (const resource of resources) {
       const limit = config[resource];
       const requested = weight?.[resource];
       // Exclusive work runs alone, so the budget cannot be shared.
       if (exclusive || limit === undefined || requested === undefined) continue;
       let remaining = limit - requested;
+      const reason = resource === "cpus" ? "cpu-budget" : "memory-budget";
       for (const row of weights) {
         const used = row?.[resource];
         if (used == null || !Number.isSafeInteger(used) || used < 1)
           return waiting(
+            reason,
             `A running VM job has no recorded weight for vmJobs.${resource}.`,
           );
         remaining -= used;
         if (remaining < 0)
-          return waiting(`Waiting for capacity within vmJobs.${resource}.`);
+          return waiting(
+            reason,
+            `Waiting for capacity within vmJobs.${resource}.`,
+          );
       }
     }
     if (!exclusive) {
@@ -356,16 +456,17 @@ function reserveVmJob(
         leases.delete(index);
       }
     }
-    // Rows only count while the corresponding OS lock is held. A crash or
-    // normal close frees the slot and its resources without a cleanup write.
-    admission
-      .query("INSERT OR REPLACE INTO weights VALUES (?, ?, ?)")
-      .run(slot, weight?.memoryMiB ?? null, weight?.cpus ?? null);
     if (leases.has(0)) {
       slotZeroOwner =
         lockedDatabase(slotZeroOwnerPath(root), true) || undefined;
-      if (!slotZeroOwner) return waiting(noSlotReason(config));
+      if (!slotZeroOwner) return waiting("slot-limit", noSlotReason(config));
     }
+    // Rows only count while the corresponding OS lock is held. An exclusive
+    // job holds all the locks, so clear any weights left by earlier jobs.
+    if (exclusive) admission.exec("DELETE FROM weights");
+    admission
+      .query("INSERT OR REPLACE INTO weights VALUES (?, ?, ?)")
+      .run(slot, weight?.memoryMiB ?? null, weight?.cpus ?? null);
     admission.exec("COMMIT");
     admitted = true;
     // The leases are bun:sqlite connections, and bun:sqlite closes a
@@ -373,6 +474,8 @@ function reserveVmJob(
     // function reachable for the whole job: dropping it frees the slot's OS
     // lock as if the job had crashed.
     return {
+      snapshot,
+      waitReason: null,
       release() {
         for (const lock of leases.values()) lock.close();
         leases.clear();
@@ -452,6 +555,7 @@ export function createVmJobWaiter<Request>(
   let attempts = 0;
   let exclusiveAttempts = 0;
   let lastWait: VmJobWait | undefined;
+  let lastObservation: VmJobObservation | undefined;
   let waitingForSharedSlot = false;
   let busy = 0;
   // Wall time of the last real admission attempt. A backward clock jump
@@ -494,6 +598,7 @@ export function createVmJobWaiter<Request>(
   const cancel = () => {
     cancelTurn();
     lastWait = undefined;
+    lastObservation = undefined;
     waitingForSharedSlot = false;
   };
   const whileBusy = async <T>(run: () => Promise<T>): Promise<T> => {
@@ -522,6 +627,9 @@ export function createVmJobWaiter<Request>(
     get waitingForSharedSlot() {
       return waitingForSharedSlot;
     },
+    get observation() {
+      return lastObservation;
+    },
     // Scheduled polls can discover that their previous work no longer
     // needs a VM. Release an unused turn without waiting for session exit.
     async poll<T>(run: () => Promise<T>): Promise<T> {
@@ -536,6 +644,7 @@ export function createVmJobWaiter<Request>(
         if (exclusiveAttempts === beforeExclusive) cancelTurn();
         if (attempts === before) {
           lastWait = undefined;
+          lastObservation = undefined;
           waitingForSharedSlot = false;
         }
       }
@@ -550,6 +659,7 @@ export function createVmJobWaiter<Request>(
       }
       attempts++;
       lastWait = undefined;
+      lastObservation = undefined;
       waitingForSharedSlot = false;
       const config = vmJobs(env);
       const requested = optionsFor(request);
@@ -559,7 +669,14 @@ export function createVmJobWaiter<Request>(
       // Only the phase that queued this turn may use it or switch to shared.
       if (exclusiveOwner !== undefined) {
         if (exclusiveOwner !== owner) {
-          lastWait = waiting("Waiting behind a queued exclusive VM job.").wait;
+          lastWait = {
+            reason: "Waiting behind a queued exclusive VM job.",
+            clear: false,
+          };
+          lastObservation = {
+            snapshot: vmJobSnapshot(config, options),
+            waitReason: "exclusive-queue",
+          };
           waitingForSharedSlot = !exclusive;
           return;
         }
@@ -570,7 +687,7 @@ export function createVmJobWaiter<Request>(
         lastAttempt = Date.now();
       }
       try {
-        const { release, wait } = reserveVmJob(
+        const { release, wait, snapshot, waitReason } = reserveVmJob(
           env,
           config,
           options,
@@ -578,6 +695,7 @@ export function createVmJobWaiter<Request>(
           exclusive ? turn : undefined,
         );
         lastWait = wait;
+        lastObservation = { snapshot, waitReason };
         waitingForSharedSlot = !exclusive && wait !== undefined;
         if (exclusive) {
           if (release) cancelTurn();

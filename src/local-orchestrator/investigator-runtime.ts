@@ -247,8 +247,8 @@ export async function tickInvestigator(
   durationNow: () => number,
   trySlot: () => (() => void) | undefined,
   canContinue: () => boolean,
-  canStart = canContinue,
-  dispatch?: DispatchConductorWork,
+  canStart: () => boolean,
+  dispatch: DispatchConductorWork,
   taskBusy?: (taskId: string) => boolean,
 ) {
   const { store, investigate, scan, goalPlanner } = options;
@@ -286,7 +286,7 @@ export async function tickInvestigator(
   );
   async function startWorkplaceRepair(
     restart: Parameters<typeof finishWorkplaceRepair>[1],
-    execution?: ConductorExecution,
+    execution: ConductorExecution,
   ) {
     if (!canStart()) return false;
     const repairWorkplace = options.workplaceRepair;
@@ -317,7 +317,7 @@ export async function tickInvestigator(
     if (!ready) return finishWorkplaceRepair(store, restart, false, execution);
     let fixed = false;
     try {
-      if (execution) store.authorizeConductorEffect(true, execution);
+      store.authorizeConductorEffect(true, execution);
       fixed = await repairWorkplace.restart(restart.executionId);
     } catch (error) {
       if (mustPropagate(error)) throw error;
@@ -336,13 +336,11 @@ export async function tickInvestigator(
     const state = store.v2Task(pendingRestart.taskId);
     if (
       state &&
-      (dispatch
-        ? await dispatch(
-            { work: "investigate", task: state },
-            trySlot,
-            (_, execution) => startWorkplaceRepair(pendingRestart, execution),
-          )
-        : await startWorkplaceRepair(pendingRestart))
+      (await dispatch(
+        { work: "investigate", task: state },
+        trySlot,
+        (_, execution) => startWorkplaceRepair(pendingRestart, execution),
+      ))
     )
       return true;
   }
@@ -497,7 +495,7 @@ export async function tickInvestigator(
   async function runWork(
     { state, context, roundLimit, attachment }: (typeof pending)[number],
     acquire: () => Promise<(() => void) | undefined>,
-    execution?: ConductorExecution,
+    execution: ConductorExecution,
   ) {
     if (state.holdReason === "investigator-replan")
       return replan(
@@ -1159,7 +1157,7 @@ export async function tickInvestigator(
         // charge the attempt once this reservation can still launch.
         if (!recordStart()) return false;
         recorded = true;
-        if (execution) store.authorizeConductorEffect(true, execution);
+        store.authorizeConductorEffect(true, execution);
         const answer = await investigate(input);
         try {
           const sources: string[] = typeof answer === "string" ? [answer] : [];
@@ -1249,28 +1247,26 @@ export async function tickInvestigator(
       now() < replanningSource.retry.at
     )
       continue;
-    const changed = dispatch
-      ? await dispatch(
-          {
-            work: replanning ? "replan" : "investigate",
-            task: state,
-            goalId: state.goalId,
-            ...(replanningSource && {
-              attempt: replanningSource.attempt,
-              ...(replanningSource.retry && {
-                readyAt: replanningSource.retry.at,
-                readyEventId: replanningSource.retry.id,
-              }),
-              ...(replanningSource.source && {
-                triggerEventId: replanningSource.source.id,
-                triggerKind: "task.investigator-finished",
-              }),
-            }),
-          },
-          trySlot,
-          (acquire, execution) => runWork(candidate, acquire, execution),
-        )
-      : await runWork(candidate, async () => trySlot());
+    const changed = await dispatch(
+      {
+        work: replanning ? "replan" : "investigate",
+        task: state,
+        goalId: state.goalId,
+        ...(replanningSource && {
+          attempt: replanningSource.attempt,
+          ...(replanningSource.retry && {
+            readyAt: replanningSource.retry.at,
+            readyEventId: replanningSource.retry.id,
+          }),
+          ...(replanningSource.source && {
+            triggerEventId: replanningSource.source.id,
+            triggerKind: "task.investigator-finished",
+          }),
+        }),
+      },
+      trySlot,
+      (acquire, execution) => runWork(candidate, acquire, execution),
+    );
     if (changed) return true;
   }
   return false;
@@ -1282,8 +1278,8 @@ async function replan(
   now: () => number,
   trySlot: () => Promise<(() => void) | undefined>,
   canContinue: () => boolean,
-  canStart = canContinue,
-  conductorExecution?: ConductorExecution,
+  canStart: () => boolean,
+  conductorExecution: ConductorExecution,
 ) {
   const { store, goalPlanner: planner, scan, currentMain } = options;
   const pending = store.workflowRead((db) => ({
@@ -1410,12 +1406,11 @@ async function replan(
       revision: state.revision,
       diagnosis,
     };
-    if (conductorExecution)
-      store.authorizeConductorEffect(true, conductorExecution);
+    store.authorizeConductorEffect(true, conductorExecution);
     const result = await planner.run({
       goalId: state.goalId,
       executionId,
-      ...(conductorExecution && { conductorExecution }),
+      conductorExecution,
       main,
       note,
       replan: replacement,
