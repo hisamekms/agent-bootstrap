@@ -4583,7 +4583,6 @@ export function createInboxPanel(
               node.tabIndex = -1;
               node.dataset.decisionId = item.id;
               node.dataset.focusKey = `card:${item.id}`;
-              if (humanCard) keyboardCards.push(node);
               node.querySelector(".decision-answer-error")?.remove();
               const failure = answerFailures.get(item.id);
               if (failure) {
@@ -4594,6 +4593,18 @@ export function createInboxPanel(
                 );
                 error.setAttribute("role", "status");
                 node.prepend(error);
+              }
+              if (humanCard) {
+                keyboardCards.push(node);
+                const label =
+                  node.querySelector(".decision-focus-label") ??
+                  textElement(
+                    "span",
+                    "選択中（y / n はこのカードに答えます）",
+                    "decision-focus-label",
+                  );
+                label.setAttribute("aria-hidden", "true");
+                node.prepend(label);
               }
             }
             return node;

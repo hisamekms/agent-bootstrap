@@ -4913,9 +4913,15 @@ test("decision card examples use the common fields and expose human-only instruc
   await settle();
   for (const { id } of rows) {
     const card = findAction(`card:${id}`, inbox)!;
-    assert.match(card.children[0]!.visibleText, /待ち.*最新/);
-    assert.match(card.children[1]!.visibleText, /^止まる.*理由/);
-    assert.equal(card.children[3]!.className, "rowline decision-links");
+    assert.match(
+      card.querySelector(".decision-heading")!.visibleText,
+      /待ち.*最新/,
+    );
+    assert.match(
+      card.querySelector(".decision-fields")!.visibleText,
+      /^止まる.*理由/,
+    );
+    assert.ok(card.querySelector(".decision-links"));
     assert.equal(card.lastElementChild?.visibleText, "▸ 詳しく");
     assert.equal(findAction(`example-answer:${id}:send`, card)?.disabled, true);
   }
@@ -10306,6 +10312,14 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
 
   assert.match(inbox.visibleText, /待っている作業が多い順.*j \/ k.*Enter.*Esc/);
   assert.deepEqual(order(), [old, recent, few]);
+  const focusLabel = "選択中（y / n はこのカードに答えます）";
+  for (const id of [old, recent, few]) {
+    const label = card(id).querySelector(".decision-focus-label");
+    assert.ok(label);
+    assert.equal(label, card(id).firstElementChild);
+    assert.equal(label.textContent, focusLabel);
+    assert.equal(label.getAttribute("aria-hidden"), "true");
+  }
   assert.equal(badge.textContent, "3");
   assert.equal(key("j", {}, tab), false);
   assert.equal(document.activeElement, card(old));
@@ -10346,6 +10360,7 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   assert.deepEqual(calls, []);
   assert.deepEqual(order(), [old, recent, few]);
   assert.equal(document.activeElement, card(old));
+  assert.equal(card(old).querySelectorAll(".decision-focus-label").length, 1);
   assert.equal(badge.textContent, "3");
 
   assert.equal(key("n"), false);
