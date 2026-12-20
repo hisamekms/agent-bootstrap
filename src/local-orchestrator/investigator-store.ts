@@ -271,18 +271,16 @@ export function replanAttemptCount(db: Connection, state: V2Task) {
     .get(state.taskId, state.revision)!.count;
 }
 
-export function replanRetryAt(db: Connection, state: V2Task) {
-  return (
-    db
-      .query<{ retryAt: number }>(
-        `SELECT json_extract(data, '$.retryAtMs') AS retryAt FROM events
+export function replanRetry(db: Connection, state: V2Task) {
+  return db
+    .query<{ id: string; at: number }>(
+      `SELECT id, json_extract(data, '$.retryAtMs') AS at FROM events
        WHERE subject_id = ? AND subject_kind = 'task'
          AND kind = 'task.diagnosis-replan-retry-scheduled'
          AND json_extract(data, '$.revision') = ?
        ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(state.taskId, state.revision)?.retryAt ?? null
-  );
+    )
+    .get(state.taskId, state.revision);
 }
 
 export function replanAuthorized(

@@ -23,12 +23,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   configRoot,
   DEFAULT_CONCIERGE_LIFETIME_MINUTES,
+  readLayer,
   userConfigPath,
 } from "../config/layers.ts";
 import { LocalHostCheckRunner } from "./host-check-run.ts";
 import {
   createVmJobWaiter,
-  hasSharedVmJobs,
+  vmJobSlots,
   vmJobWaitReason,
   type createExclusiveVmJobWaiter,
 } from "./vm-job.ts";
@@ -345,6 +346,7 @@ export interface ConciergeOptions {
     wake: ((admissionOpen?: boolean) => void) | undefined,
   ) => void;
   readonly verifyConductorOwner?: VerifyConductorOwner;
+  readonly conductorMsbHomeDigest?: string;
   readonly wakeTaskPublisher?: () => void;
   readonly onRunnerDrain?: (
     drain: Promise<void>,
@@ -1254,7 +1256,8 @@ export async function startConcierge(
     const verifyOwner = options.verifyConductorOwner;
     if (verifyOwner)
       await store.recoverConductorSessions(
-        async (pid) => pid !== process.pid && verifyOwner(pid),
+        async (pid, stopped, digest) =>
+          pid !== process.pid && verifyOwner(pid, stopped, digest),
       );
     await store.recoverConductorExecutions(verifyOwner ?? (async () => false));
     store.recoverInterruptedV2Executions();
@@ -1265,6 +1268,7 @@ export async function startConcierge(
     "Concierge",
     invocationId,
     schedulerOnly ? "scheduler" : interactiveOnly ? "interactive" : true,
+    options.conductorMsbHomeDigest,
   ).id;
   let snapshotDir: string | undefined;
   let secretDelivery: SecretFileDelivery | undefined;
@@ -1295,22 +1299,42 @@ export async function startConcierge(
   const actorWaiter = interactiveOnly
     ? undefined
     : deps.hostCheckPaths?.exclusiveWaiter?.();
-  const weightedWaiter = () =>
-    !interactiveOnly && profiles
-      ? createVmJobWaiter(
-          env,
-          (profile?: ProfileName) =>
-            !profiles.has(profile)
-              ? { exclusive: true }
-              : { weight: profiles.get(profile) },
-          canStartWork,
-        )
-      : undefined;
-  const weightedConductorWaiter = weightedWaiter();
-  const executorWaiter = weightedWaiter();
-  const conductorWaiter =
-    weightedConductorWaiter ??
-    (!interactiveOnly ? deps.hostCheckPaths?.exclusiveWaiter?.() : undefined);
+  const makeConductorWaiter = () => {
+    const owner = {};
+    const weighted =
+      profiles &&
+      createVmJobWaiter(
+        env,
+        (profile?: ProfileName) =>
+          profiles.has(profile)
+            ? { weight: profiles.get(profile) }
+            : { exclusive: true },
+        canStartWork,
+      );
+    const fallback = !weighted && deps.hostCheckPaths?.exclusiveWaiter?.();
+    const waiter = weighted || fallback;
+    if (!waiter) return;
+    return {
+      waiter,
+      tryStart: (profile?: ProfileName) =>
+        weighted
+          ? weighted.tryStart(profile, owner)
+          : fallback
+            ? fallback.tryStart(undefined, owner)
+            : undefined,
+    };
+  };
+  const conductorWaiters = new Map<
+    string,
+    NonNullable<ReturnType<typeof makeConductorWaiter>>
+  >();
+  const cancelConductorWait = (executionId: string) => {
+    conductorWaiters.get(executionId)?.waiter.cancel();
+    conductorWaiters.delete(executionId);
+  };
+  const cancelConductorWaits = () => {
+    for (const id of conductorWaiters.keys()) cancelConductorWait(id);
+  };
   let conductor: Conductor | undefined;
   const stopConductor = () => {
     void conductor?.stop().catch(() => {});
@@ -1637,19 +1661,17 @@ export async function startConcierge(
         deps.note?.(`Waiting to start a Conductor VM job. ${reason}`);
       conductorWaitReasons.set(profile, reason);
     };
-    let executorDeferredForExclusiveTurn = false;
     let nextConductorTick = 0;
     const idleConductorPollMs = 15_000;
     const conductorPollDelay = () =>
-      conductor?.hasWaitingVm ||
-      conductorWaiter?.pending ||
-      conductorWaiter?.waitingForSharedSlot
-        ? 1_000
-        : idleConductorPollMs;
+      conductor?.hasWaitingVm ? 1_000 : idleConductorPollMs;
     let wakeRevision = 0;
     let drainRequested = false;
     let conciergeStarted = false;
     const schedulerFailed = Promise.withResolvers<void>();
+    let scheduledVmSlots = 1;
+    let projectConcurrency = config.pacing?.projectConcurrency;
+    let schedulingConfigProblem: string | undefined;
     const wake = (admissionOpen?: boolean) =>
       store.withoutConductorExecution(() => {
         if (admissionOpen !== undefined)
@@ -1671,8 +1693,7 @@ export async function startConcierge(
       drainFailed = true;
       hostCheckWaiter?.cancel();
       actorWaiter?.cancel();
-      conductorWaiter?.cancel();
-      executorWaiter?.cancel();
+      cancelConductorWaits();
       console.error("concierge-runner-failed");
       schedulerFailed.resolve();
       stopConductor();
@@ -1682,6 +1703,8 @@ export async function startConcierge(
         ? new Conductor({
             sessionId,
             pacingMaxWaitMs: config.pacing?.maxWaitMs,
+            projectConcurrency: () => projectConcurrency,
+            vmSlots: () => scheduledVmSlots,
             store,
             tasks,
             currentMain,
@@ -1735,51 +1758,33 @@ export async function startConcierge(
                 goalMainContains(target.directory, repoRoot, commit, main),
             },
             scan,
-            ...(executorWaiter && {
-              splitExecutorVmJobs: () => hasSharedVmJobs(env),
-              deferExecutorVmForExclusiveTurn() {
-                executorDeferredForExclusiveTurn = Boolean(
-                  hostCheckWaiter?.pending ||
-                  actorWaiter?.pending ||
-                  conductorWaiter?.pending ||
-                  executorWaiter.pending,
-                );
-                return executorDeferredForExclusiveTurn;
-              },
-              tryExecutorVmSlot(request) {
-                if (isStopping() || !canStartWork()) return;
-                const { profile } = request;
-                try {
-                  const release = executorWaiter.tryStart(profile, request);
-                  noteConductorWait(
-                    profile,
-                    release ? undefined : executorWaiter.waitReason(),
-                  );
-                  return wakeOnRelease(release);
-                } catch (error) {
-                  if (error instanceof ConfigError)
-                    deps.note?.(`${error.message}\nnext: ${error.next}`);
-                  throw error;
-                }
-              },
-              cancelExecutorVmWait: executorWaiter.cancelRequest,
-            }),
+            splitExecutorVmJobs: () => scheduledVmSlots > 1,
+            deferExecutorVmForExclusiveTurn: () =>
+              hostCheckWaiter?.pending === true ||
+              actorWaiter?.pending === true ||
+              [...conductorWaiters.values()].some(
+                ({ waiter }) => waiter.pending,
+              ),
             ...(deps.executorVmConfiguration && {
               executorVmConfiguration: deps.executorVmConfiguration,
             }),
-            ...(conductorWaiter && { pollVmJobs: conductorWaiter.poll }),
-            ...(conductorWaiter && { cancelVmWait: conductorWaiter.cancel }),
+            cancelVmWait: cancelConductorWait,
+            hasExclusiveVmWait: (id) =>
+              conductorWaiters.get(id)?.waiter.pending === true,
             tryVmJobSlot(profile, failOnConfigError) {
               if (isStopping() || !canStartWork()) return;
+              const { id } = store.requireConductorExecution();
               try {
-                if (!conductorWaiter) return wakeOnRelease(tryVmJobSlot());
-                const release = weightedConductorWaiter
-                  ? weightedConductorWaiter.tryStart(profile)
-                  : conductorWaiter.tryStart(undefined);
+                const request =
+                  conductorWaiters.get(id) ?? makeConductorWaiter();
+                if (!request) return wakeOnRelease(tryVmJobSlot());
+                conductorWaiters.set(id, request);
+                const release = request.tryStart(profile);
                 noteConductorWait(
                   profile,
-                  release ? undefined : conductorWaiter.waitReason(),
+                  release ? undefined : request.waiter.waitReason(),
                 );
+                if (release) cancelConductorWait(id);
                 return wakeOnRelease(release);
               } catch (error) {
                 if (!(error instanceof ConfigError)) throw error;
@@ -1797,6 +1802,7 @@ export async function startConcierge(
               console.error("concierge-conductor-task-failed", taskId, code),
             onWake: wake,
             onCompletion(completion, changed) {
+              cancelConductorWait(completion.executionId);
               options.wakeTaskPublisher?.();
               if (
                 changed ||
@@ -1822,13 +1828,31 @@ export async function startConcierge(
           })
         : undefined;
     const runScheduledWork = async () => {
+      if (canStartWork()) {
+        try {
+          const slots = vmJobSlots(env);
+          const limit = readLayer("local", target.configDirectory, env).pacing
+            ?.projectConcurrency;
+          scheduledVmSlots = slots;
+          projectConcurrency = limit;
+          if (schedulingConfigProblem) nextConductorTick = 0;
+          schedulingConfigProblem = undefined;
+        } catch (error) {
+          if (!(error instanceof ConfigError)) throw error;
+          const problem = `${error.message}\nnext: ${error.next}`;
+          if (problem !== schedulingConfigProblem) deps.note?.(problem);
+          schedulingConfigProblem = problem;
+          return;
+        }
+      }
       const pollActors = () =>
         actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
       if (
         canStartWork() &&
-        !conductor?.executions.some(
-          ({ status }) => status !== "waiting-for-slot",
-        )
+        (scheduledVmSlots > 1 ||
+          !conductor?.executions.some(
+            ({ status }) => status !== "waiting-for-slot",
+          ))
       )
         await (hostCheckWaiter
           ? hostCheckWaiter.poll(pollActors)
@@ -1841,18 +1865,16 @@ export async function startConcierge(
           : !conductor.hasWaitingVm)
       )
         return;
-      executorDeferredForExclusiveTurn = false;
       try {
         const current = conductor;
         const hasWork = current.hasWaitingVm || store.hasV2Work();
-        if (!hasWork) conductorWaiter?.cancel();
+        for (const { waiter } of conductorWaiters.values()) waiter.refresh();
         const beforeTick = wakeRevision;
         const transitioned = hasWork && (await current.tick());
         if (wakeRevision === beforeTick)
-          nextConductorTick =
-            transitioned || executorDeferredForExclusiveTurn
-              ? 0
-              : performance.now() + conductorPollDelay();
+          nextConductorTick = transitioned
+            ? 0
+            : performance.now() + conductorPollDelay();
         drainRequested ||= transitioned;
         if (transitioned) options.wakeTaskPublisher?.();
       } catch (error) {
@@ -1864,12 +1886,7 @@ export async function startConcierge(
       }
     };
     // One scheduler stage can delay polling the others for a full turn.
-    const drainWithTurns = [
-      hostCheckWaiter,
-      actorWaiter,
-      conductorWaiter,
-      executorWaiter,
-    ].reduceRight(
+    const drainWithTurns = [hostCheckWaiter, actorWaiter].reduceRight(
       (run, waiter) => (waiter ? () => waiter.whileBusy(run) : run),
       runScheduledWork,
     );
@@ -1878,7 +1895,7 @@ export async function startConcierge(
       if (!canStartWork()) {
         hostCheckWaiter?.cancel();
         actorWaiter?.cancel();
-        conductorWaiter?.cancel();
+        cancelConductorWaits();
         if (!conductor?.hasWaitingVm) {
           if (!drain)
             options.onScheduledWork?.(Boolean(conductor?.executions.length));
@@ -2220,8 +2237,7 @@ export async function startConcierge(
     hostCheckWaiter?.cancel();
     bootWaiter?.cancel();
     actorWaiter?.cancel();
-    conductorWaiter?.cancel();
-    executorWaiter?.cancel();
+    cancelConductorWaits();
     const stoppedBase = liveBase?.stop();
     releaseConciergeBoot?.();
     clearInterval(scheduler);

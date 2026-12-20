@@ -506,6 +506,7 @@ export function planningState(
       settled: number;
       blocked: number;
       reason: string | null;
+      rejectionEvent: string | null;
     }>(
       `
     SELECT count(*) FILTER (WHERE kind = 'goal.planner-authorized' AND NOT EXISTS (
@@ -523,7 +524,11 @@ export function planningState(
       (SELECT json_extract(last.data, '$.reason') FROM events last
        WHERE last.subject_kind = 'goal' AND last.subject_id = ?1
          AND last.kind = 'goal.planner-rejected' AND json_extract(last.data, '$.triggerEventId') = ?2
-       ORDER BY last.rowid DESC LIMIT 1) AS reason
+       ORDER BY last.rowid DESC LIMIT 1) AS reason,
+      (SELECT last.id FROM events last
+       WHERE last.subject_kind = 'goal' AND last.subject_id = ?1
+         AND last.kind = 'goal.planner-rejected' AND json_extract(last.data, '$.triggerEventId') = ?2
+       ORDER BY last.rowid DESC LIMIT 1) AS rejectionEvent
     FROM events WHERE subject_kind = 'goal' AND subject_id = ?1
       AND (kind = 'goal.v2-held' OR json_extract(data, '$.triggerEventId') = ?2)
   `,
