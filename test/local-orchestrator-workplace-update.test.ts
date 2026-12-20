@@ -182,31 +182,39 @@ test("the operator update checks inputs and records the outcome in order", async
   ]);
 });
 
-test("a failed ready audit reports the running candidate and waits for its exit", async () => {
-  const exited = Promise.withResolvers<number>();
-  const reported = Promise.withResolvers<void>();
-  const { port, events } = updateFixture("result:ready", exited.promise);
-  const report = port.report;
-  port.report = (code, state) => {
-    report(code, state);
-    reported.resolve();
-  };
-  let completed = false;
-  const result = workplaceUpdateFlow({ check: false }, port).then((code) => {
-    completed = true;
-    return code;
+for (const { reportFails, exitCode, expected } of [
+  { reportFails: false, exitCode: 0, expected: 1 },
+  { reportFails: true, exitCode: 0, expected: 1 },
+  { reportFails: true, exitCode: 7, expected: 7 },
+]) {
+  test(`a failed ready audit waits for exit ${exitCode} (report fails: ${reportFails})`, async () => {
+    const exited = Promise.withResolvers<number>();
+    const reported = Promise.withResolvers<void>();
+    const { port, events } = updateFixture("result:ready", exited.promise);
+    const report = port.report;
+    port.report = (code, state) => {
+      report(code, state);
+      reported.resolve();
+      if (reportFails && code === "workplace-result-audit-failed")
+        throw new Error("fixture stdout failure");
+    };
+    let completed = false;
+    const result = workplaceUpdateFlow({ check: false }, port).then((code) => {
+      completed = true;
+      return code;
+    });
+    await reported.promise;
+    await Promise.resolve();
+    assert.equal(completed, false);
+    assert.deepEqual(events.slice(-3), [
+      "launch",
+      "result:ready",
+      "error:workplace-result-audit-failed:ready",
+    ]);
+    exited.resolve(exitCode);
+    assert.equal(await result, expected);
   });
-  await reported.promise;
-  await Promise.resolve();
-  assert.equal(completed, false);
-  assert.deepEqual(events.slice(-3), [
-    "launch",
-    "result:ready",
-    "error:workplace-result-audit-failed:ready",
-  ]);
-  exited.resolve(0);
-  assert.equal(await result, 1);
-});
+}
 
 test("check-only does not audit, test, stop or start", async () => {
   const { port, events } = updateFixture();
@@ -714,6 +722,7 @@ type Scenario =
   | "shared backup busy"
   | "ready audit failed"
   | "ready report failed"
+  | "resume controls"
   | "legacy status"
   | "secret test refused"
   | "secret test keychain"
@@ -935,6 +944,8 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
             "fixture already occupied",
           );
         if (scenario !== "ready report failed") exited.resolve(0);
+        const firstRef =
+          scenario === "resume controls" ? "G1-1\nfixture" : "G1-1";
         const status: WorkplaceUpdateStatus = {
           ...oldStatus!,
           root: checkout,
@@ -942,15 +953,21 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
           instance: "new-instance",
           pid,
           stopping: false,
-          resume: ["G1-1", "G1-2", "G1-3"],
+          resume: [firstRef, "G1-2", "G1-3"],
           resumeDetails: [
             {
-              ref: "G1-1",
+              ref: firstRef,
               holdCode: "repair-failed",
-              heldAt: "2026-12-20T01:00:00.000Z",
+              heldAt:
+                scenario === "resume controls"
+                  ? "2026-12-20T01:00:00.000Z\nfixture"
+                  : "2026-12-20T01:00:00.000Z",
               originalHold: {
                 code: "actor-failed",
-                at: "2026-12-20T00:30:00.000Z",
+                at:
+                  scenario === "resume controls"
+                    ? "2026-12-20T00:30:00.000Z\nfixture"
+                    : "2026-12-20T00:30:00.000Z",
               },
               repairDraft: {
                 id: "00000000-0000-4000-8000-000000000001",
@@ -1784,6 +1801,21 @@ test("update warns once when ready output fails and preserves the ready outcome"
   assert.doesNotMatch(
     result.output,
     /監査を書き込めませんでした|workplace-update-failed/,
+  );
+});
+
+test("update keeps control characters in resume fields on one line", async () => {
+  const result = await commandFixture("resume controls", false);
+  assert.equal(result.result, 0, result.output);
+  assert.ok(result.output.includes("再開できる Task G1-1\\u000afixture  bun "));
+  assert.ok(result.output.includes("task-resume $'G1-1\\U0000000afixture'\n"));
+  assert.ok(
+    result.output.includes("停止時刻 2026-12-20T01:00:00.000Z\\u000afixture\n"),
+  );
+  assert.ok(
+    result.output.includes(
+      "元の停止時刻 2026-12-20T00:30:00.000Z\\u000afixture\n",
+    ),
   );
 });
 
