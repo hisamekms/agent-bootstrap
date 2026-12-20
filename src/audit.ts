@@ -34,6 +34,7 @@ import {
 } from "./sandbox-runtime.ts";
 import { PROFILE_NAMES, type ProfileName } from "./sandbox-profiles.ts";
 import { OUTBOUND_CREDENTIAL_RULES } from "./outbound-screen.ts";
+import { projectName } from "./config/layers.ts";
 
 interface AuditMount {
   readonly name: string;
@@ -131,7 +132,11 @@ type AuditDetail =
       readonly volumeName?: string;
       readonly mounts?: readonly AuditMount[];
     }
-  | { readonly volumeName: string; readonly reused?: boolean }
+  | {
+      readonly volumeName: string;
+      readonly backend?: "encrypted-image";
+      readonly reused?: boolean;
+    }
   | { readonly plainHosts: readonly string[] }
   | { readonly mounts: readonly AuditMount[] }
   | {
@@ -1248,15 +1253,24 @@ function parseAuditDetail(
       operation === "volume.create" &&
       kind === "operation.finished" &&
       outcome === "ok";
-    const detail = dataFields(
-      value,
-      recordsReuse ? ["volumeName", "reused"] : ["volumeName"],
-    );
-    if (role !== "Concierge" || !isConciergeVolumeName(detail.volumeName))
+    const { volumeName, backend, reused } = dataFields(value, [
+      "volumeName",
+      ...(operation === "volume.create" ? ["backend"] : []),
+      ...(recordsReuse ? ["reused"] : []),
+    ]);
+    if (role !== "Concierge") return invalidEvent();
+    if (backend === "encrypted-image") {
+      if (typeof volumeName !== "string" || !projectName.test(volumeName))
+        return invalidEvent();
+    } else if (backend !== undefined || !isConciergeVolumeName(volumeName)) {
       return invalidEvent();
-    if (!recordsReuse) return { volumeName: detail.volumeName };
-    if (typeof detail.reused !== "boolean") return invalidEvent();
-    return { volumeName: detail.volumeName, reused: detail.reused };
+    }
+    if (recordsReuse && typeof reused !== "boolean") return invalidEvent();
+    return {
+      volumeName,
+      ...(backend === "encrypted-image" && { backend }),
+      ...(typeof reused === "boolean" && { reused }),
+    };
   }
   if (
     stored &&

@@ -94,12 +94,7 @@ import {
   parseWorkplaceUpdateArgs,
   runWorkplaceUpdate,
 } from "./workplace-update.ts";
-import {
-  applySetup,
-  authorizedAgentWarning,
-  SetupError,
-  setupPlan,
-} from "./setup.ts";
+import { applySetup, SetupError, setupPlan } from "./setup.ts";
 
 type Exit = keyof typeof exitCodes;
 
@@ -659,7 +654,6 @@ ${workplaceUpdateHelp.json}
         return usage();
       const allowNetwork = rest.includes("--allow-network");
       const yes = rest.includes("--yes");
-      if (yes && allowNetwork) io.stderr.write(`${authorizedAgentWarning}\n`);
       const plan = await setupPlan(
         root,
         rest.includes("--profiles"),
@@ -679,6 +673,30 @@ ${workplaceUpdateHelp.json}
       const prepareVolume = hasVolumeChanges(volume);
       const setupCommand = `agent-bootstrap setup${options.target ? ` --target ${shellWord(options.target)}` : ""}`;
       const networkFlag = ` --allow-network${rest.includes("--profiles") ? " --profiles" : ""}`;
+      if (prepareVolume && host.platform !== "darwin")
+        return fail(
+          1,
+          "Preparing an encrypted Concierge volume requires macOS and Keychain.",
+          `Run ${setupCommand}${allowNetwork ? networkFlag : ""} on the macOS host.`,
+        );
+      const actions = [
+        ...(volume?.writeDefinition
+          ? ["add the Concierge volume definition to the user config"]
+          : []),
+        ...(volume?.writeMount
+          ? ["add a Concierge rw mount to local.json"]
+          : []),
+        ...(volume?.createImage
+          ? ["create an encrypted disk image and a Keychain item"]
+          : []),
+        ...(allowNetwork
+          ? ["authorize network access and build VM images"]
+          : []),
+      ].join(", ");
+      if (yes && actions)
+        io.stderr.write(
+          `Warning: use --yes only with explicit operator authorization to ${actions}.\n`,
+        );
       if (prepareVolume && !yes && !io.isTTY) {
         const next = `Review the plan, then run ${setupCommand}${allowNetwork ? networkFlag : ""} from an operator terminal or pass --yes with operator authorization.`;
         print({ mode: "plan", ...plan, next });
@@ -693,15 +711,7 @@ ${workplaceUpdateHelp.json}
             "Review agent-bootstrap setup --json and obtain operator authorization.",
           );
         io.stderr.write(`${JSON.stringify(plan, null, 2)}\n`);
-        if (
-          (await io.prompt(
-            allowNetwork
-              ? prepareVolume
-                ? 'Type "setup" to prepare the Concierge volume, authorize network access and build VM images: '
-                : 'Type "setup" to authorize network access and sequential VM image builds: '
-              : 'Type "setup" to prepare the encrypted Concierge volume: ',
-          )) !== "setup"
-        )
+        if ((await io.prompt(`Type "setup" to ${actions}: `)) !== "setup")
           return fail(
             1,
             "Setup confirmation did not match.",

@@ -125,9 +125,6 @@ export function buildOutputTail(stderr: string | undefined): string {
     : "";
 }
 
-export const authorizedAgentWarning =
-  "Warning: use --yes only when the operator explicitly authorized network access and image builds.";
-
 export async function applySetup(
   root: string,
   host: Host,
