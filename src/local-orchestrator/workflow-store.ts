@@ -386,6 +386,10 @@ type WorkflowEvent =
   | "task.approval-carried"
   | "task.auto-merge-sampled"
   | "task.auto-merge-sample-returned"
+  | "conductor.execution-started"
+  | "conductor.effect-authorized"
+  | "conductor.result-applied"
+  | "conductor.execution-finished"
   | "task.base-updated";
 
 export interface WorkflowAudit {

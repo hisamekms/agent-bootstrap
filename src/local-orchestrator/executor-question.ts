@@ -39,6 +39,7 @@ type QuestionRecord = {
 };
 
 type QuestionEvent = {
+  eventId: string;
   kind:
     | "task.question-asked"
     | "task.question-planner-started"
@@ -116,7 +117,7 @@ export function executorQuestionRejection(
 export function executorQuestion(db: Connection, state: V2Task) {
   const asked = db
     .query<QuestionEvent>(
-      `SELECT kind, at, data FROM events WHERE subject_kind = 'task'
+      `SELECT id AS eventId, kind, at, data FROM events WHERE subject_kind = 'task'
       AND subject_id = ? AND kind = 'task.question-asked' ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId);
@@ -152,6 +153,7 @@ export function executorQuestion(db: Connection, state: V2Task) {
     });
   return {
     ...record,
+    eventId: asked.eventId,
     askedAt: asked.at,
     lastProgressAt: event?.at ?? asked.at,
     reason: escalated?.reason ?? status?.reason ?? record.reason,

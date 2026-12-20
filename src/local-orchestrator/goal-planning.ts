@@ -1,3 +1,4 @@
+import { conductorResult } from "./conductor-execution.ts";
 import type { Diagnosis } from "./investigator.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -59,7 +60,7 @@ export async function planGoal(
   store: OrchestratorStore,
   currentMain: ReadCurrentMain,
   planner: GoalPlanner,
-  turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningTurn"]>>,
+  turn: NonNullable<ReturnType<OrchestratorStore["nextGoalPlanningCandidate"]>>,
   canContinue: () => boolean,
   scan?: CredentialScanner,
   invalidBudget?: true,
@@ -77,6 +78,7 @@ export async function planGoal(
     { field, rule }: RejectionDetails = {},
   ) =>
     store.workflowWrite((db, audit) => {
+      conductorResult(store, "failed");
       const discarded = store.v2GoalDiscardRequested(goal.id);
       audit.append("goal.planner-rejected", "goal", goal.id, {
         ...details,
@@ -115,7 +117,8 @@ export async function planGoal(
     reject(null, "goal-note-handoff-withheld", true);
     return true;
   }
-  const note = store.getGoalNote(goal.id)!;
+  const note = store.loadGoalPlanningTurn(turn)?.note;
+  if (!note) return false;
   let main: string;
   try {
     main = await currentMain({ fresh: true });
@@ -161,6 +164,7 @@ export async function planGoal(
     reject(executionId, reason, turn.attempts === 1, mismatch);
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
+    store.authorizeConductorEffect();
     result = await planner.run({
       goalId: goal.id,
       executionId,
@@ -194,6 +198,7 @@ export async function planGoal(
       throw error;
     return fail("planner-actor-failed");
   }
+  conductorResult(store);
   if (store.v2GoalDiscardRequested(goal.id)) return fail("goal-discarding");
   if (!canContinue()) return false;
   const parsed = parsePlannerAnswer(result.answer, {

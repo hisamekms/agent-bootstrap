@@ -1,3 +1,4 @@
+import { conductorReserved } from "./conductor-execution.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import type { Connection } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
@@ -694,7 +695,9 @@ export function appendTerminalTaskNotes(
   audit: WorkflowAudit,
   goalId: string,
   taskId: string,
+  reservedBy?: string,
 ) {
+  if (conductorReserved(db, { goalId }, reservedBy)) return true;
   const note = readGoalNote(db, goalId);
   if (!note) return true;
   const archived = new Set(

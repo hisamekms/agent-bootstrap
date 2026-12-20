@@ -234,6 +234,7 @@ for (const entry of mergeCases) {
 
 const question: NonNullable<Facts["question"]> = {
   id: "question",
+  eventId: "question-event",
   attempt: 1,
   executionId: null,
   question: null,
