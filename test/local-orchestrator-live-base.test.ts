@@ -104,6 +104,7 @@ async function fixture(
       "Concierge",
       randomUUID(),
       true,
+      "a".repeat(64),
     );
     const mount = join(root, "target-state", "snapshots", sessionId);
     await mkdir(mount, { recursive: true, mode: 0o700 });

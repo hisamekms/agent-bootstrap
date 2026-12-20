@@ -964,7 +964,7 @@ waiter goes first.
 Recovery can still claim an exclusive lease to reconcile a durable
 host-check block.
 
-Workplace の drain 中は、キューに入った独占待ちの順番も更新する。
+スケジューラーが 1 回の処理で起動済みの作業の完了を待つ間は、キューに入った独占待ちの順番も更新する。
 heartbeat の更新は最後の枠の要求から 60 秒で止まり、順番は約 70 秒で失効する。
 同じプロセス内では独占枠を待ち続け、次の poll で順番が再び有効になる。
 
@@ -1209,7 +1209,8 @@ Workplace with the original `MSB_HOME` in that case.
 旧セッションが active のままなら、その版の `agent-bootstrap --target <path> reconcile` を
 実行し、表示された件数で確認する。続けてその版の Workplace を起動し、未完了の
 Conductor 実行の復旧を済ませる。現行版の `reconcile` でセッションを閉じた場合も、
-Conductor 実行の復旧は更新前の版で行う。Workplace を正常に停止してから新版を起動する。
+Conductor 実行の復旧は更新前の版で行う。更新前の版の Workplace を正常に停止してから新版を起動する。
+強制終了するとダイジェストのない active セッションが残り、新版の起動が再び止まる。
 
 If startup reports `conductor-previous-resources-active`, check the VM names,
 reservation paths and volume names shown with the error. Use the same

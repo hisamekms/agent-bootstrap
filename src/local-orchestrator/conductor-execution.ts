@@ -2,9 +2,9 @@ import { pendingDecisionAskBack } from "./decision-ask-back-store.ts";
 import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
-import { v2Task, type V2Task } from "./workflow-store.ts";
+import { v2Task, type V2Task, type WorkflowAudit } from "./workflow-store.ts";
 import { isBoundaryStop, type BoundaryStop } from "./stop-reasons.ts";
-import type { WorkflowAudit } from "./workflow-store.ts";
+import { ContractError } from "./model.ts";
 import type {
   VmJobObservation,
   VmJobSnapshot,
@@ -48,6 +48,16 @@ export type VerifyConductorOwner = (
   launcherStopped?: true,
   msbHomeDigest?: string | null,
 ) => Promise<boolean>;
+
+export function validateConductorMsbHomeDigest(
+  digest: string | undefined,
+  required: boolean,
+) {
+  if (!required && digest === undefined) return;
+  if (typeof digest !== "string" || !/^[a-f0-9]{64}$/i.test(digest))
+    throw new ContractError();
+  return digest.toLowerCase();
+}
 
 export class ConductorRecoveryError extends Error {
   readonly code = "conductor-previous-resources-active";
