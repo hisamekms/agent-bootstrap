@@ -37,7 +37,7 @@ The operator updates local main. In opted-in projects the trusted host publishes
 
 ## setup
 
-Stage SHA-256-pinned guest artifacts and build the locked Concierge and Bun images.
+Stage SHA-256-pinned guest artifacts and build the locked images. Pass --profiles to include db, browser, and bun-glibc.
 
 **Prerequisites**  
 Use doctor to prepare Bun, mise, Microsandbox 0.7.16, checkout dependencies, and a Microsandbox home. The home must be owned by the current user, have no group or other write permissions, and have an absolute real path of at most 40 bytes. The default is $HOME/.msb. Override it with microsandbox.home in the user config or with MSB_HOME, which takes precedence.
