@@ -170,7 +170,11 @@ export async function workplaceUpdateFlow<
       port.audit(operation, "result", "ready");
     } catch {
       auditFailed = true;
-      port.report("workplace-result-audit-failed", state);
+      try {
+        port.report("workplace-result-audit-failed", state);
+      } catch {
+        // Keep the verified launcher alive if the warning cannot be displayed.
+      }
     }
     try {
       reportReady?.();
@@ -851,17 +855,19 @@ export async function runWorkplaceUpdate(
               );
               for (const ref of running.resume) {
                 emit(
-                  `再開できる Task ${ref}  ${candidateCommand} --target ${shellWord(repoRoot)} task-resume ${shellWord(ref)}`,
+                  `再開できる Task ${escapeTerminalControls(ref)}  ${candidateCommand} --target ${shellWord(repoRoot)} task-resume ${shellWord(ref)}`,
                 );
                 const detail = details.get(ref);
                 if (!detail) continue;
                 const { holdCode, heldAt, originalHold, repairDraft } = detail;
                 emit(
-                  `  停止理由 ${failureLabel(holdCode) ?? holdReason(holdCode)}  停止時刻 ${heldAt}`,
+                  `  停止理由 ${failureLabel(holdCode) ?? holdReason(holdCode)}  停止時刻 ${escapeTerminalControls(heldAt)}`,
                 );
                 if (originalHold) {
                   const { code, at } = originalHold;
-                  const time = at ? `  元の停止時刻 ${at}` : "";
+                  const time = at
+                    ? `  元の停止時刻 ${escapeTerminalControls(at)}`
+                    : "";
                   emit(
                     `  元の停止理由 ${failureLabel(code) ?? holdReason(code)}${time}`,
                   );
