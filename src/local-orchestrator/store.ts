@@ -8,6 +8,7 @@ import {
   conductorReserved,
   conductorReservationIndexSchema,
   conductorExecutionFinished,
+  interruptConductorVmWait,
   conductorRuntimeId,
   reservedConductorExecutions,
   ConductorExecution,
@@ -16,6 +17,7 @@ import {
   StaleConductorExecution,
   type ConductorCompletion,
   type ConductorTarget,
+  type ConductorVmWaitEnd,
   type VerifyConductorOwner,
 } from "./conductor-execution.ts";
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
@@ -2664,6 +2666,7 @@ export class OrchestratorStore {
           conductorExecutionFinished(db, subject, id, executionId)
         )
           continue;
+        interruptConductorVmWait(db, audit, subject, id, executionId);
         audit.append("conductor.execution-finished", subject, id, {
           executionId,
           work,
@@ -2782,6 +2785,7 @@ export class OrchestratorStore {
   settleConductorExecution(
     execution: ConductorExecution,
     completion: ConductorCompletion,
+    endedVmWait?: ConductorVmWaitEnd,
   ) {
     if (execution.id !== completion.executionId) return false;
     try {
@@ -2818,6 +2822,13 @@ export class OrchestratorStore {
               reason,
             }
           : completion;
+        if (endedVmWait)
+          audit.append(
+            "conductor.vm-slot-wait-ended",
+            execution.subject,
+            execution.subjectId,
+            endedVmWait,
+          );
         audit.append(
           "conductor.execution-finished",
           execution.subject,

@@ -4,6 +4,12 @@ import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
 import { v2Task, type V2Task } from "./workflow-store.ts";
 import { isBoundaryStop, type BoundaryStop } from "./stop-reasons.ts";
+import type { WorkflowAudit } from "./workflow-store.ts";
+import type {
+  VmJobObservation,
+  VmJobSnapshot,
+  VmJobWaitReason,
+} from "./vm-job.ts";
 
 export type ConductorWork =
   | "stage"
@@ -194,6 +200,57 @@ export type ConductorCompletion =
     }
   | { executionId: string; outcome: "discarded"; reason: string };
 
+export type ConductorVmPhase =
+  "job" | "executor-defer" | "provisioner" | "worker";
+export type ConductorVmWaitReason =
+  | VmJobWaitReason
+  | "earlier-preparation"
+  | "scheduler-slot-order"
+  | "overtake-limit"
+  | "pool-unavailable";
+
+export type ConductorVmSlotEvidence = {
+  executionId: string;
+  phase: ConductorVmPhase;
+  waitId: string | null;
+  reason: ConductorVmWaitReason | null;
+  snapshot: VmJobSnapshot;
+  waitedMs: number;
+  overtakes: number;
+};
+
+export type ConductorVmWaitEnd = ConductorVmSlotEvidence & {
+  outcome: "ready" | "cancelled" | "drain" | "stopped" | "failed";
+};
+
+export function interruptConductorVmWait(
+  db: Connection,
+  audit: WorkflowAudit,
+  subject: "task" | "goal",
+  id: string,
+  executionId: string,
+) {
+  const last = db
+    .query<{ kind: string; data: string }>(
+      `SELECT kind, json_remove(data, '$.overtakenBy') AS data FROM events
+     WHERE subject_kind = ? AND subject_id = ? AND json_extract(data, '$.executionId') = ?
+       AND kind IN ('conductor.vm-slot-waiting', 'conductor.vm-slot-overtaken',
+                    'conductor.vm-slot-acquired', 'conductor.vm-slot-wait-ended')
+     ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(subject, id, executionId);
+  if (
+    last?.kind !== "conductor.vm-slot-waiting" &&
+    last?.kind !== "conductor.vm-slot-overtaken"
+  )
+    return;
+  // The crash time is unknown. Keep the last observed wait duration.
+  audit.append("conductor.vm-slot-wait-ended", subject, id, {
+    ...(JSON.parse(last.data) as ConductorVmSlotEvidence),
+    outcome: "runtime-restarted",
+  });
+}
+
 export class ConductorExecution {
   expected: ReturnType<typeof version>;
   status: "preparing" | "running" | "waiting-for-slot" = "preparing";
@@ -203,12 +260,19 @@ export class ConductorExecution {
   boundaryReason?: BoundaryStop;
   questionDurationMs?: number;
   admissionClosed = false;
+  vmJobObservation: VmJobObservation | undefined;
   readonly abort = new AbortController();
   readonly subject: "task" | "goal";
   readonly subjectId: string;
 
   readonly id: string;
   readonly target: ConductorTarget;
+
+  takeVmJobObservation() {
+    const observation = this.vmJobObservation;
+    this.vmJobObservation = undefined;
+    return observation;
+  }
 
   constructor(id: string, target: ConductorTarget, db: Connection) {
     this.id = id;

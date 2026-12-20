@@ -1799,7 +1799,8 @@ export async function startConcierge(
               conductorWaiters.get(id)?.waiter.pending === true,
             tryVmJobSlot(profile, failOnConfigError) {
               if (isStopping() || !canStartWork()) return;
-              const { id } = store.requireConductorExecution();
+              const execution = store.requireConductorExecution();
+              const { id } = execution;
               try {
                 let request = conductorWaiters.get(id);
                 if (!request) {
@@ -1809,6 +1810,7 @@ export async function startConcierge(
                   keepConductorTurnDuringDrain(request.waiter);
                 }
                 const release = request.tryStart(profile);
+                execution.vmJobObservation = request.waiter.observation;
                 noteConductorWait(
                   profile,
                   release ? undefined : request.waiter.waitReason(),
