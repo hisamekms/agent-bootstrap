@@ -1,7 +1,15 @@
 import type { InboxItem } from "./inbox.ts";
 import { shellWord } from "./secret-test-record.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { ownedMicrosandboxReservations } from "../microsandbox-name.ts";
+import {
+  microsandboxNameReservation,
+  microsandboxOwnerAlive,
+  ownedMicrosandboxReservations,
+} from "../microsandbox-name.ts";
+import {
+  ConductorRecoveryError,
+  type VerifyConductorOwner,
+} from "./conductor-execution.ts";
 import { PublishError } from "../publish/port.ts";
 import { lockPublisher } from "../publish/lock.ts";
 import { tryIdleVmJobs, vmJobHeld } from "./vm-job.ts";
@@ -62,6 +70,33 @@ export function workplaceOwnershipProbe(
     sandboxes: await ownedMicrosandboxReservations(home, pid),
     leases: volumes.map((volume) => volume.hasLeaseForPid(pid)).includes(true),
   });
+}
+
+export function conductorOwnerVerifier(
+  home: string,
+  volumes: Readonly<Record<string, { hasLeaseForPid(pid: number): boolean }>>,
+  ownerAlive = microsandboxOwnerAlive,
+): VerifyConductorOwner {
+  return async (pid, launcherStopped) => {
+    let resources: ConductorRecoveryError["resources"];
+    try {
+      if (!launcherStopped && pid !== process.pid && ownerAlive(pid))
+        return false;
+      resources = {
+        reservations: (await ownedMicrosandboxReservations(home, pid)).map(
+          (vm) => ({ vm, path: microsandboxNameReservation(home, vm) }),
+        ),
+        volumes: Object.entries(volumes)
+          .filter(([, volume]) => volume.hasLeaseForPid(pid))
+          .map(([name]) => name),
+      };
+    } catch {
+      throw new ConductorRecoveryError(pid);
+    }
+    if (resources.reservations.length || resources.volumes.length)
+      throw new ConductorRecoveryError(pid, resources);
+    return true;
+  };
 }
 
 export class WorkplaceAdmissionClosed extends Error {

@@ -99,6 +99,8 @@ import {
   vmJobHeld,
 } from "../src/local-orchestrator/vm-job.ts";
 import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
+import { conductorOwnerVerifier } from "../src/local-orchestrator/workplace-update-control.ts";
+import { microsandboxNameReservation } from "../src/microsandbox-name.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
   HostAuditError,
@@ -2060,6 +2062,173 @@ test("Concierge refuses further Planner work after a failed execution audit writ
   });
 });
 
+for (const operatorReconcile of [false, true]) {
+  test(`v2 Workplace checks the old scheduler's ownership before startup (reconciled=${operatorReconcile})`, async (t) => {
+    await fixture(async (repoRoot, store, target) => {
+      const pid = 12_345;
+      const previousSession = randomUUID();
+      const previousExecution = randomUUID();
+      const goalId = randomUUID();
+      const at = new Date().toISOString();
+      store.workflowWrite((db, audit) => {
+        db.query(
+          `INSERT INTO actor_sessions (id, actor, runtime_id, status, session_kind, started_at)
+          VALUES (?, 'Concierge', ?, 'active', 'scheduler', ?)`,
+        ).run(previousSession, randomUUID(), at);
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, session_id, data)
+          VALUES (?, ?, 'session.started', 'session', ?, ?, ?)`,
+        ).run(
+          randomUUID(),
+          at,
+          previousSession,
+          previousSession,
+          JSON.stringify({ pid }),
+        );
+        audit.append("conductor.execution-started", "goal", goalId, {
+          executionId: previousExecution,
+          pid,
+          // Exercise the older PID-only journal records on the operator path.
+          ...(!operatorReconcile && { sessionId: previousSession }),
+          work: "plan",
+          version: { task: null, note: null, trigger: null },
+        });
+      });
+      const home = join(dirname(repoRoot), "msb-fixture");
+      await mkdir(home, { mode: 0o700 });
+      const vm = "fixture-planner";
+      const reservation = microsandboxNameReservation(home, vm);
+      let lease = operatorReconcile;
+      let livenessChecks = 0;
+      let lookupFailure = "ESRCH";
+      if (operatorReconcile) {
+        await writeFile(
+          reservation,
+          JSON.stringify({
+            kind: "sandbox",
+            pid,
+            created: true,
+            label:
+              "agent-bootstrap-create=11111111-1111-1111-1111-111111111111",
+          }),
+          { mode: 0o600 },
+        );
+      }
+      const originalKill = process.kill;
+      t.mock.method(
+        process,
+        "kill",
+        (owner: number, signal?: number | NodeJS.Signals) => {
+          if (owner !== pid || signal !== 0) return originalKill(owner, signal);
+          livenessChecks++;
+          throw Object.assign(new Error("fixture process lookup"), {
+            code: lookupFailure,
+          });
+        },
+      );
+      const verifyOwner = conductorOwnerVerifier(home, {
+        "fixture-volume": {
+          hasLeaseForPid: (owner) => lease && owner === pid,
+        },
+      });
+      const noHostCall = async () => assert.fail("unexpected host operation");
+      const order: string[] = [];
+      for (const method of [
+        "recoverConductorSessions",
+        "recoverConductorExecutions",
+        "recoverInterruptedV2Executions",
+      ] as const) {
+        const real = store[method];
+        t.mock.method(store, method, (...args: unknown[]) => {
+          order.push(method);
+          return Reflect.apply(real, store, args);
+        });
+      }
+      const run = (stop: AbortController) =>
+        startFixtureConcierge(
+          {
+            store,
+            config: { version: 1, workflow: "v2" },
+            baseImage: ALPINE_3_23.reference,
+            auth,
+            install,
+            snapshot: snapshotConciergeRepo,
+            host: {
+              prepareConciergeVolume: noHostCall,
+              runConcierge: noHostCall,
+              runPlanner: noHostCall,
+              runReviewer: noHostCall,
+            },
+          },
+          {
+            repoRoot,
+            target,
+            model,
+            schedulerOnly: true,
+            signal: stop.signal,
+            verifyConductorOwner: verifyOwner,
+            onSchedulerReady() {
+              order.push("ready");
+              stop.abort();
+            },
+          },
+        );
+      const settled = () =>
+        store
+          .listEvents({ subjectId: goalId, limit: 20 })
+          .find(({ kind }) => kind === "conductor.execution-finished");
+      if (operatorReconcile) {
+        const reportsResources = (error: unknown) => {
+          const message = conciergeFailure("launch Workplace", error);
+          for (const detail of [
+            "conductor-previous-resources-active",
+            vm,
+            reservation,
+            "fixture-volume",
+            "Recover after a crash",
+          ])
+            assert.ok(message.includes(detail), message);
+          return true;
+        };
+        await assert.rejects(run(new AbortController()), reportsResources);
+        assert.deepEqual(order, ["recoverConductorSessions"]);
+        assert.deepEqual(store.reconciliationPreview().sessions, [
+          previousSession,
+        ]);
+        store.reconcile(store.reconciliationPreview());
+        lookupFailure = "EPERM";
+        assert.equal(await verifyOwner(pid), false);
+        livenessChecks = 0;
+        order.length = 0;
+        await assert.rejects(run(new AbortController()), reportsResources);
+        assert.deepEqual(order, [
+          "recoverConductorSessions",
+          "recoverConductorExecutions",
+        ]);
+        assert.equal(settled(), undefined);
+        assert.equal(livenessChecks, 0);
+        await rm(reservation);
+        lease = false;
+        order.length = 0;
+      }
+      assert.equal((await run(new AbortController())).outcome, "ok");
+      assert.deepEqual(order, [
+        "recoverConductorSessions",
+        "recoverConductorExecutions",
+        "recoverInterruptedV2Executions",
+        "ready",
+      ]);
+      assert.deepEqual(store.reconciliationPreview().sessions, []);
+      assert.equal(livenessChecks, operatorReconcile ? 0 : 1);
+      assert.partialDeepStrictEqual(settled()?.data, {
+        executionId: previousExecution,
+        outcome: "interrupted",
+        reason: "runtime-restarted",
+      });
+    });
+  });
+}
+
 for (const scenario of [
   "stop",
   "drain failure",
@@ -3283,8 +3452,131 @@ for (const harness of ["claude", "codex"] as const) {
 }
 
 test(
-  "v2 Workplace scheduler runs a Task without booting the interactive Concierge",
+  "v2 Workplace backs off when Goal planning cannot read fresh main",
   { timeout: 10_000 },
+  async (t) => {
+    await fixture(async (repoRoot, store, target) => {
+      store.configureWorkflow("v2");
+      const goal = store.proposeGoal(
+        {
+          title: "Plan after main is available",
+          description: "",
+          acceptance: ["Read the current main"],
+          scope: {
+            paths: ["README.md"],
+            actors: ["Executor"],
+            profiles: ["base"],
+            maxTasks: 1,
+            budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
+          },
+        },
+        { kind: "operator" },
+      );
+      const { goalId } = store.decide(goal.id, {
+        digest: goal.digest,
+        decision: "approve",
+        answerer: { kind: "human" },
+      });
+      assert.deepEqual(store.listTasks(goalId!), []);
+
+      let now = 0;
+      let reads = 0;
+      let wake: (() => void) | undefined;
+      let idle = Promise.withResolvers<void>();
+      const stop = new AbortController();
+      const noHostCall = async () => assert.fail("unexpected host operation");
+      t.mock.method(performance, "now", () => now);
+      t.mock.timers.enable({ apis: ["setInterval"] });
+      const running = startFixtureConcierge(
+        {
+          store,
+          config: { version: 1, workflow: "v2" },
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          createLiveBase(options) {
+            const base = new LiveBase(options);
+            const current = base.current.bind(base);
+            base.current = async (request) => {
+              if (request?.fresh) {
+                reads++;
+                throw new Error("fixture fresh main unavailable");
+              }
+              return current(request);
+            };
+            return base;
+          },
+          host: {
+            prepareConciergeVolume: noHostCall,
+            runConcierge: noHostCall,
+            runPlanner: noHostCall,
+            runReviewer: noHostCall,
+          },
+        },
+        {
+          repoRoot,
+          target,
+          model,
+          schedulerOnly: true,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8_000)]),
+          registerConductorWake: (callback) => {
+            wake = callback;
+          },
+          onScheduledWork(busy) {
+            if (!busy) idle.resolve();
+          },
+        },
+      );
+      const earlyExit = running.then(() =>
+        assert.fail("scheduler stopped early"),
+      );
+      async function nextPoll(elapsedMs: number) {
+        idle = Promise.withResolvers<void>();
+        now += elapsedMs;
+        t.mock.timers.tick(elapsedMs);
+        await Promise.race([idle.promise, earlyExit]);
+      }
+      const assertTurns = (expected: number) => {
+        assert.equal(reads, expected);
+        const events = store.listEvents({ subjectId: goalId!, limit: 50 });
+        for (const kind of [
+          "conductor.execution-started",
+          "conductor.execution-finished",
+        ])
+          assert.equal(
+            events.filter((event) => event.kind === kind).length,
+            expected,
+          );
+        assert.ok(
+          !events.some(({ kind }) => kind === "goal.planner-authorized"),
+        );
+      };
+      try {
+        await Promise.race([idle.promise, earlyExit]);
+        assertTurns(1);
+        await nextPoll(1_000);
+        assertTurns(1);
+        await nextPoll(13_999);
+        assertTurns(1);
+        await nextPoll(1);
+        assertTurns(2);
+        idle = Promise.withResolvers<void>();
+        wake!();
+        await Promise.race([idle.promise, earlyExit]);
+        assertTurns(3);
+      } finally {
+        stop.abort();
+        await running;
+        t.mock.timers.reset();
+      }
+    });
+  },
+);
+
+test(
+  "v2 Workplace scheduler drains a running Task and starts its next stage after reopening",
+  { timeout: 15_000 },
   async () => {
     await fixture(async (repoRoot, store, target) => {
       await writeFile(join(repoRoot, "README.md"), "Worker context");
@@ -3307,11 +3599,12 @@ test(
         },
         { kind: "operator" },
       );
-      store.decide(goal.id, {
+      const { goalId } = store.decide(goal.id, {
         digest: goal.digest,
         decision: "approve",
         answerer: { kind: "human" },
       });
+      const taskId = store.listTasks(goalId!)[0]!.id;
       writePrivateConfig(
         join(target.configDirectory, "local.json"),
         configRoot(target.env),
@@ -3337,15 +3630,23 @@ test(
       assert.equal(layers.config.concierge?.idleMinutes, 15);
       const stop = new AbortController();
       let workerCalls = 0;
+      let verificationCalls = 0;
+      let accepting = true;
+      let busy = false;
+      let wake: ((admissionOpen?: boolean) => void) | undefined;
+      const started = Promise.withResolvers<void>();
+      const finishWorker = Promise.withResolvers<void>();
+      const idle = Promise.withResolvers<void>();
+      const stopAtTimeout = AbortSignal.timeout(12_000);
       const noHostCall = async () => assert.fail("unexpected host operation");
-      const result = await startConcierge(
+      const running = startConcierge(
         {
           store,
           config: layers.config,
-          checkConfiguration: {
-            gitDir: join(target.directory, "repository.git"),
-            readLocal: () => ({ checks: layers.local.checks }),
-          },
+          verification: configuredVerification({
+            profile: "base",
+            argv: ["fixture-check"],
+          }),
           createLiveBase: ({ publish: _publish, ...options }) =>
             new LiveBase(options),
           baseImage: ALPINE_3_23.reference,
@@ -3364,30 +3665,323 @@ test(
             runConcierge: noHostCall,
             runPlanner: noHostCall,
             runReviewer: noHostCall,
-            runVerification: noHostCall,
-            async runWorker(_plan, id) {
-              workerCalls++;
+            async runVerification(_plan, id) {
+              verificationCalls++;
               stop.abort();
               return { id: id!, outcome: "cancelled" };
             },
+            async runWorker(_plan, id) {
+              workerCalls++;
+              started.resolve();
+              await finishWorker.promise;
+              return {
+                id: id!,
+                outcome: "ok",
+                artifacts: {
+                  files: [],
+                  tree: writeWorkspaceTar([
+                    {
+                      path: "README.md",
+                      data: Buffer.from("Worker finished the fixture.\n"),
+                      linkname: "",
+                      mode: 0o644,
+                      type: "file",
+                    },
+                  ]),
+                },
+              };
+            },
           },
         },
-        { repoRoot, target, model, schedulerOnly: true, signal: stop.signal },
+        {
+          repoRoot,
+          target,
+          model,
+          schedulerOnly: true,
+          signal: AbortSignal.any([stop.signal, stopAtTimeout]),
+          canStartWork: () => accepting,
+          registerConductorWake: (callback) => {
+            wake = callback;
+          },
+          onScheduledWork(value) {
+            busy = value;
+            if (!value && !accepting) idle.resolve();
+          },
+        },
       );
-      assert.equal(result.outcome, "ok");
+      let sessionId: string;
+      try {
+        const earlyExit = running.then(() =>
+          assert.fail("scheduler stopped early"),
+        );
+        await Promise.race([started.promise, earlyExit]);
+        assert.equal(busy, true);
+        accepting = false;
+        wake!(false);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(busy, true);
+        assert.equal(verificationCalls, 0);
+        finishWorker.resolve();
+        await Promise.race([idle.promise, earlyExit]);
+        assert.equal(busy, false);
+        assert.equal(verificationCalls, 0);
+        assert.equal(store.v2Task(taskId)?.stage, "check");
+        assert.ok(
+          store
+            .listEvents({ limit: 100 })
+            .some(
+              ({ kind, data }) =>
+                kind === "conductor.execution-finished" &&
+                (data as { version: { task?: { stage: string } } }).version.task
+                  ?.stage === "check",
+            ),
+        );
+        accepting = true;
+        wake!(true);
+        const result = await running;
+        assert.equal(result.outcome, "ok");
+        sessionId = result.sessionId;
+      } finally {
+        finishWorker.resolve();
+        stop.abort();
+        await running;
+      }
       assert.equal(workerCalls, 1);
+      assert.equal(verificationCalls, 1, JSON.stringify(store.v2Task(taskId)));
       const kinds = store.listEvents({ limit: 100 }).map(({ kind }) => kind);
       assert.ok(kinds.includes("conductor.base"));
       assert.deepEqual(
         store
-          .listEvents({ subjectId: result.sessionId, limit: 20 })
+          .listEvents({ subjectId: sessionId, limit: 20 })
           .find(({ kind }) => kind === "session.started")?.data,
-        { actor: "Concierge", sessionKind: "scheduler" },
+        { actor: "Concierge", sessionKind: "scheduler", pid: process.pid },
       );
       assert.deepEqual(store.reconciliationPreview().sessions, []);
     });
   },
 );
+
+for (const mode of ["verification", "review"] as const) {
+  test(
+    `D20 Workplace restarts a pinned ${mode} stage after stopping its VM`,
+    { timeout: 18_000 },
+    async () => {
+      await fixture(async (repoRoot, store, target) => {
+        await writeFile(join(repoRoot, "README.md"), "Worker context\n");
+        fixtureGit(repoRoot, "add", "README.md");
+        fixtureGit(repoRoot, "commit", "-m", "Worker context");
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
+        store.configureWorkflow("v2");
+        const proposal = store.proposeGoal(
+          {
+            title: "Resume validation on the saved candidate",
+            description: "",
+            acceptance: ["Update the README"],
+            scope: {
+              paths: ["README.md"],
+              actors: ["Executor"],
+              profiles: ["base"],
+              maxTasks: 1,
+              budgets: {
+                maxExecutionMs: 10_000,
+                maxRetries: 1,
+                maxTokens: 500,
+              },
+            },
+          },
+          { kind: "operator" },
+        );
+        const { goalId } = store.decide(proposal.id, {
+          digest: proposal.digest,
+          decision: "approve",
+          answerer: { kind: "human" },
+        });
+        const taskId = store.listTasks(goalId!)[0]!.id;
+        const heldStage = mode === "verification" ? "check" : "ai-review";
+        const nextStage =
+          mode === "verification" ? "ai-review" : "human-review";
+        const entered = Promise.withResolvers<AbortSignal>();
+        const calls = { worker: 0, verification: 0, review: 0 };
+        const waitForStop = async (signal: AbortSignal | undefined) => {
+          assert.ok(signal);
+          entered.resolve(signal);
+          if (!signal.aborted)
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true }),
+            );
+        };
+        const unavailable = async () =>
+          assert.fail("unexpected host operation");
+        const host: ConciergeDeps["host"] = {
+          prepareConciergeVolume: unavailable,
+          runConcierge: unavailable,
+          runPlanner: unavailable,
+          async runWorker(_plan, id) {
+            calls.worker++;
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: {
+                files: [],
+                tree: writeWorkspaceTar([
+                  {
+                    path: "README.md",
+                    data: Buffer.from("The Worker saved a candidate.\n"),
+                    mode: 0o644,
+                    linkname: "",
+                    type: "file",
+                  },
+                ]),
+              },
+            };
+          },
+          async runVerification(plan, id) {
+            calls.verification++;
+            if (mode === "verification" && calls.verification === 1) {
+              await waitForStop(plan.command.signal);
+              return {
+                id: id!,
+                outcome: "cancelled",
+                infrastructureFailure: {},
+              };
+            }
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from('{"review":"pass"}'),
+            };
+          },
+          async runReviewer(plan, id) {
+            calls.review++;
+            if (mode === "review" && calls.review === 1) {
+              await waitForStop(plan.command.signal);
+              return { id: id!, outcome: "cancelled" };
+            }
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from(
+                claudeResult({ result: '{"review":"pass"}' }),
+              ),
+            };
+          },
+        };
+        const deps = {
+          config: { version: 1, workflow: "v2" },
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          host,
+        } as const;
+        const launch = {
+          repoRoot,
+          target,
+          model,
+          schedulerOnly: true,
+        } as const;
+        const stop = new AbortController();
+        const running = startFixtureConcierge(
+          { ...deps, store },
+          {
+            ...launch,
+            signal: AbortSignal.any([stop.signal, AbortSignal.timeout(7_000)]),
+          },
+        );
+        try {
+          const vmSignal = await Promise.race([
+            entered.promise,
+            running.then(() => assert.fail(`${mode} never started`)),
+          ]);
+          assert.equal(vmSignal.aborted, false);
+          stop.abort();
+          assert.equal((await running).outcome, "ok");
+          assert.equal(vmSignal.aborted, true);
+        } finally {
+          stop.abort();
+          await running;
+        }
+        const pinned = store.v2Task(taskId)!;
+        assert.equal(pinned.stage, heldStage);
+        assert.equal(pinned.holdReason, null);
+        assert.ok(pinned.candidateCommit && pinned.candidateDigest);
+        assert.partialDeepStrictEqual(
+          store.recentTaskExecutions(taskId).find((run) => run.mode === mode),
+          {
+            status: "failed",
+            result: { code: "interrupted", stoppedByConductor: true },
+          },
+        );
+        const journal = new IntegrationJournal(
+          join(
+            target.directory,
+            "integrations",
+            taskId,
+            `v2-${pinned.journalAttempt}`,
+          ),
+          taskId,
+        );
+        assert.equal((await journal.read()).at(-1)?.kind, `${mode}.authorized`);
+        const checks = () =>
+          store.workflowRead((db) =>
+            db
+              .query<{ status: string }>(
+                "SELECT status FROM check_runs WHERE task_id = ? ORDER BY rowid",
+              )
+              .all(taskId)
+              .map(({ status }) => status),
+          );
+        assert.deepEqual(
+          checks(),
+          mode === "verification" ? ["interrupted"] : ["passed"],
+        );
+
+        const reopened = OrchestratorStore.open(
+          join(dirname(repoRoot), "state.db"),
+          null,
+        );
+        const stopped = new AbortController();
+        try {
+          const result = await startFixtureConcierge(
+            { ...deps, store: reopened },
+            {
+              ...launch,
+              signal: AbortSignal.any([
+                stopped.signal,
+                AbortSignal.timeout(7_000),
+              ]),
+              wakeTaskPublisher() {
+                const current = reopened.v2Task(taskId)!;
+                if (current.stage === nextStage || current.holdReason)
+                  stopped.abort();
+              },
+            },
+          );
+          assert.equal(result.outcome, "ok");
+          const resumed = reopened.v2Task(taskId)!;
+          assert.equal(resumed.stage, nextStage, JSON.stringify(resumed));
+          assert.equal(resumed.holdReason, null);
+          assert.equal(resumed.candidateCommit, pinned.candidateCommit);
+          assert.equal(resumed.candidateDigest, pinned.candidateDigest);
+          assert.equal(resumed.journalAttempt, pinned.journalAttempt + 1);
+          assert.deepEqual(
+            calls,
+            mode === "verification"
+              ? { worker: 1, verification: 2, review: 0 }
+              : { worker: 1, verification: 1, review: 2 },
+          );
+          assert.deepEqual(
+            checks(),
+            mode === "verification" ? ["interrupted", "passed"] : ["passed"],
+          );
+        } finally {
+          stopped.abort();
+          reopened.close();
+        }
+      });
+    },
+  );
+}
 
 for (const scenario of [
   "cached",

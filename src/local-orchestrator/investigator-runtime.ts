@@ -1,5 +1,7 @@
 import {
   conductorResult,
+  recordConductorBoundary,
+  type ConductorExecution,
   StaleConductorExecution,
   type DispatchConductorWork,
 } from "./conductor-execution.ts";
@@ -159,6 +161,7 @@ function finishWorkplaceRepair(
     executionId: string;
   },
   fixed: boolean,
+  expected?: ConductorExecution,
 ) {
   return store.workflowWrite((db, audit) => {
     if (
@@ -211,7 +214,7 @@ function finishWorkplaceRepair(
       executionId,
     );
     return true;
-  });
+  }, expected);
 }
 
 function mustPropagate(error: unknown) {
@@ -283,11 +286,12 @@ export async function tickInvestigator(
   );
   async function startWorkplaceRepair(
     restart: Parameters<typeof finishWorkplaceRepair>[1],
+    execution?: ConductorExecution,
   ) {
     if (!canStart()) return false;
     const repairWorkplace = options.workplaceRepair;
     if (!repairWorkplace?.available())
-      return finishWorkplaceRepair(store, restart, false);
+      return finishWorkplaceRepair(store, restart, false, execution);
     const ready = store.workflowWrite((db, audit) => {
       const current = v2Task(db, restart.taskId);
       const repair = latestRepair(db, restart.taskId);
@@ -309,17 +313,17 @@ export async function tickInvestigator(
         action: workplaceAction,
       });
       return true;
-    });
-    if (!ready) return finishWorkplaceRepair(store, restart, false);
+    }, execution);
+    if (!ready) return finishWorkplaceRepair(store, restart, false, execution);
     let fixed = false;
     try {
-      store.authorizeConductorEffect();
+      if (execution) store.authorizeConductorEffect(true, execution);
       fixed = await repairWorkplace.restart(restart.executionId);
     } catch (error) {
       if (mustPropagate(error)) throw error;
     }
     conductorResult(store, fixed ? undefined : "failed");
-    return finishWorkplaceRepair(store, restart, fixed);
+    return finishWorkplaceRepair(store, restart, fixed, execution);
   }
 
   if (pendingRestart && !taskBusy?.(pendingRestart.taskId)) {
@@ -333,8 +337,10 @@ export async function tickInvestigator(
     if (
       state &&
       (dispatch
-        ? await dispatch({ work: "investigate", task: state }, trySlot, () =>
-            startWorkplaceRepair(pendingRestart),
+        ? await dispatch(
+            { work: "investigate", task: state },
+            trySlot,
+            (_, execution) => startWorkplaceRepair(pendingRestart, execution),
           )
         : await startWorkplaceRepair(pendingRestart))
     )
@@ -491,9 +497,18 @@ export async function tickInvestigator(
   async function runWork(
     { state, context, roundLimit, attachment }: (typeof pending)[number],
     acquire: () => Promise<(() => void) | undefined>,
+    execution?: ConductorExecution,
   ) {
     if (state.holdReason === "investigator-replan")
-      return replan(options, state, now, acquire, canContinue, canStart);
+      return replan(
+        options,
+        state,
+        now,
+        acquire,
+        canContinue,
+        canStart,
+        execution,
+      );
     const { stop, cause, run } = context;
     let workplaceRestart:
       Parameters<typeof finishWorkplaceRepair>[1] | undefined;
@@ -503,8 +518,9 @@ export async function tickInvestigator(
       elapsedMs: number,
       failure?: string,
       canResume = false,
-    ) =>
-      store.workflowWrite((db, audit) => {
+    ) => {
+      if (failure) recordConductorBoundary(store, failure);
+      return store.workflowWrite((db, audit) => {
         if (
           v2Task(db, state.taskId)?.revision !== state.revision ||
           v2InvestigatorRun(db, state)?.executionId !== launch.executionId ||
@@ -913,7 +929,8 @@ export async function tickInvestigator(
           investigatorOriginalHold: state.holdReason!,
           ...(roundTripLimitReached && { roundTrips: roundLimit }),
         });
-      });
+      }, execution);
+    };
 
     if (run) return finish(run, "failed", 0, "investigator-interrupted");
     if (!investigate || !canStart()) return false;
@@ -975,7 +992,7 @@ export async function tickInvestigator(
           holdReason: "repair-failed",
           investigatorOriginalHold: state.holdReason!,
         });
-      });
+      }, execution);
     }
     if (!note) return false;
     let release: (() => void) | undefined;
@@ -983,16 +1000,22 @@ export async function tickInvestigator(
       release = await acquire();
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
-      return !!store.transitionV2Task(state.taskId, state.revision, {
-        stage: state.stage,
-        reason: "config-invalid",
-        holdReason: "config-invalid",
-        investigatorOriginalHold: state.holdReason!,
-      });
+      return !!store.transitionV2Task(
+        state.taskId,
+        state.revision,
+        {
+          stage: state.stage,
+          reason: "config-invalid",
+          holdReason: "config-invalid",
+          investigatorOriginalHold: state.holdReason!,
+        },
+        execution,
+      );
     }
     if (!release) return false;
     let transitioned: boolean;
     try {
+      if (!canStart()) return false;
       const executionId = randomUUID();
       const launch = {
         revision: state.revision,
@@ -1001,45 +1024,52 @@ export async function tickInvestigator(
         attachment,
         ...(context.repair && !attachment && { repair: context.repair }),
       };
-      const authorized = store.workflowWrite((db, audit) => {
-        if (
-          v2Task(db, state.taskId)?.revision !== state.revision ||
-          v2InvestigatorRun(db, state) ||
-          store.hostCheckJob() ||
-          goalWaiting(store, state.goalId) ||
-          goalNoteBoundaryHold(db, state.goalId) ||
-          store.v2GoalDiscardRequested(state.goalId) ||
-          hasLiveWork(db, state.taskId) ||
-          (launch.repair &&
-            repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS)
-        )
-          return false;
-        const result = recordV2RecoveryAttempt(
-          db,
-          audit,
-          state.taskId,
-          budget,
-          {
-            kind: "investigator-call",
-            cause,
-          },
-        );
-        if (!result.ok) return false;
-        audit.append("task.investigator-started", "task", state.taskId, launch);
-        if (launch.repair)
-          recordRepair(
+      const recordStart = () =>
+        canStart() &&
+        store.workflowWrite((db, audit) => {
+          if (
+            v2Task(db, state.taskId)?.revision !== state.revision ||
+            v2InvestigatorRun(db, state) ||
+            store.hostCheckJob() ||
+            goalWaiting(store, state.goalId) ||
+            goalNoteBoundaryHold(db, state.goalId) ||
+            store.v2GoalDiscardRequested(state.goalId) ||
+            hasLiveWork(db, state.taskId) ||
+            (launch.repair &&
+              repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS)
+          )
+            return false;
+          const result = recordV2RecoveryAttempt(
+            db,
             audit,
-            state,
-            launch.repair,
-            { status: "investigating" },
-            executionId,
+            state.taskId,
+            budget,
+            {
+              kind: "investigator-call",
+              cause,
+            },
           );
-        return true;
-      });
-      if (!authorized) return false;
+          if (!result.ok) return false;
+          audit.append(
+            "task.investigator-started",
+            "task",
+            state.taskId,
+            launch,
+          );
+          if (launch.repair)
+            recordRepair(
+              audit,
+              state,
+              launch.repair,
+              { status: "investigating" },
+              executionId,
+            );
+          return true;
+        }, execution);
       const started = durationNow();
       let result: DiagnosisResult | "failed" = "failed";
       let failure: string | undefined;
+      let recorded = false;
       try {
         const executionTrace = store.workflowRead((db) =>
           db
@@ -1124,7 +1154,11 @@ export async function tickInvestigator(
         } catch (error) {
           throw new GoalPlannerFailure(credentialHoldReason(error));
         }
-        store.authorizeConductorEffect();
+        // Evidence preparation can outlast a drain and reopening. Only
+        // charge the attempt once this reservation can still launch.
+        if (!recordStart()) return false;
+        recorded = true;
+        if (execution) store.authorizeConductorEffect(true, execution);
         const answer = await investigate(input);
         try {
           const sources: string[] = typeof answer === "string" ? [answer] : [];
@@ -1159,6 +1193,10 @@ export async function tickInvestigator(
             humanRepairPrerequisite(error.code))
         )
           failure = error.code;
+        if (failure) recordConductorBoundary(store, failure, execution);
+        // A preparation failure still needs a durable outcome while
+        // admission is open.
+        if (!recorded && !recordStart()) return false;
       }
       const recommended =
         result !== "failed" && result.ok && result.diagnosis.recommended;
@@ -1182,7 +1220,7 @@ export async function tickInvestigator(
       release();
     }
     if (workplaceRestart && canStart())
-      return startWorkplaceRepair(workplaceRestart);
+      return startWorkplaceRepair(workplaceRestart, execution);
     return transitioned;
   }
 
@@ -1223,7 +1261,7 @@ export async function tickInvestigator(
             }),
           },
           trySlot,
-          (acquire) => runWork(candidate, acquire),
+          (acquire, execution) => runWork(candidate, acquire, execution),
         )
       : await runWork(candidate, async () => trySlot());
     if (changed) return true;
@@ -1238,6 +1276,7 @@ async function replan(
   trySlot: () => Promise<(() => void) | undefined>,
   canContinue: () => boolean,
   canStart = canContinue,
+  conductorExecution?: ConductorExecution,
 ) {
   const { store, goalPlanner: planner, scan, currentMain } = options;
   const pending = store.workflowRead((db) => ({
@@ -1247,8 +1286,9 @@ async function replan(
   }));
   const diagnosis = pending.recorded?.diagnosis;
   let authorizedExecution: string | undefined;
-  const fail = (reason: string) =>
-    store.workflowWrite((db, audit) => {
+  const fail = (reason: string) => {
+    recordConductorBoundary(store, reason);
+    return store.workflowWrite((db, audit) => {
       if (
         v2Task(db, state.taskId)?.revision !== state.revision ||
         (authorizedExecution &&
@@ -1282,7 +1322,8 @@ async function replan(
             ? reason
             : "investigator-human",
       });
-    });
+    }, conductorExecution);
+  };
   if (pending.attempts >= REPLAN_ATTEMPT_LIMIT)
     return fail("replan-retry-limit");
   if (!planner || !diagnosis) return fail("replacement-requires-human");
@@ -1297,7 +1338,7 @@ async function replan(
   }
   if (!release) return false;
   try {
-    if (!store.prepareGoalHandoffs(state.goalId))
+    if (!store.prepareGoalHandoffs(state.goalId, conductorExecution))
       return fail("goal-note-handoff-withheld");
     const goal = store.getGoal(state.goalId);
     const note = store.getGoalNote(state.goalId);
@@ -1331,7 +1372,7 @@ async function replan(
         executionId,
       });
       return true;
-    });
+    }, conductorExecution);
     if (!authorized) return false;
     authorizedExecution = executionId;
     function waitForMain() {
@@ -1352,7 +1393,7 @@ async function replan(
               retryAtMs: now() + BASE_RETRY_MS,
             },
           );
-        });
+        }, conductorExecution);
       }
       return true;
     }
@@ -1362,10 +1403,12 @@ async function replan(
       revision: state.revision,
       diagnosis,
     };
-    store.authorizeConductorEffect();
+    if (conductorExecution)
+      store.authorizeConductorEffect(true, conductorExecution);
     const result = await planner.run({
       goalId: state.goalId,
       executionId,
+      ...(conductorExecution && { conductorExecution }),
       main,
       note,
       replan: replacement,
@@ -1424,6 +1467,8 @@ async function replan(
     if (!canContinue()) return true;
     if (!current) return waitForMain();
     if (current !== main) return fail("stale-planner-answer");
+    if (conductorExecution)
+      store.assertConductorExecutionCurrent(conductorExecution);
     const reason = store.recordPlannerTask(
       goal.id,
       executionId,

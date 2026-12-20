@@ -3,6 +3,7 @@ import {
   type RunDecisionAskBack,
 } from "../src/local-orchestrator/decision-ask-back.ts";
 import {
+  reservedConductorExecutions,
   StaleConductorExecution,
   type ConductorCompletion,
 } from "../src/local-orchestrator/conductor-execution.ts";
@@ -78,7 +79,10 @@ import {
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
 import type { ExecResult } from "../src/sandbox-runtime.ts";
-import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
+import {
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
 import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -187,10 +191,15 @@ type Options = {
   allowConcurrentSlots?: boolean;
   runWorker?: (taskId: string) => Promise<void>;
   onCompletion?: (completion: ConductorCompletion) => void;
+  onExecutionError?: (error: unknown) => void;
+  onTaskError?: (taskId: string, code: string) => void;
+  onOpen?: () => Promise<void>;
+  cancelVmWait?: () => void;
   workerObservation?: (id: string, observed: ActorResult) => void;
   revisionPin?: () => typeof pin;
   verifyObservation?: (id: string, observed: ActorResult) => void;
   onJournalRead?: () => void;
+  onReadV2Journal?: () => Promise<void>;
   onJournalNoteRead?: () => Promise<void>;
   readRecoverySettings?: NonNullable<
     ConstructorParameters<
@@ -305,8 +314,15 @@ function fixture(options: Options = {}) {
       ...(options.askDecisionAuthor && {
         askDecisionAuthor: options.askDecisionAuthor,
       }),
-      onTaskError: (taskId, code) => errors.push({ taskId, code }),
+      onTaskError: (taskId, code) => {
+        errors.push({ taskId, code });
+        options.onTaskError?.(taskId, code);
+      },
       ...(options.onCompletion && { onCompletion: options.onCompletion }),
+      ...(options.onExecutionError && {
+        onExecutionError: options.onExecutionError,
+      }),
+      ...(options.cancelVmWait && { cancelVmWait: options.cancelVmWait }),
       ...(options.clock && { clock: options.clock }),
       readChecks: () =>
         options.resolvedChecksDigest
@@ -338,6 +354,7 @@ function fixture(options: Options = {}) {
       }),
       tasks: {
         async readV2Journal(id, attempt) {
+          if (options.onReadV2Journal) await options.onReadV2Journal();
           return [...(journals.get(`${id}:${attempt}`) ?? [])];
         },
         readV2RecoverySettings: () => options.readRecoverySettings?.(),
@@ -353,6 +370,7 @@ function fixture(options: Options = {}) {
           return !options.branchCollision;
         },
         async openV2(task, target) {
+          if (options.onOpen) await options.onOpen();
           const { base, candidate, digest } = currentPin;
           const pin = { base, candidate, digest };
           const key = `${task.id}:${target.attempt}`;
@@ -1311,6 +1329,22 @@ for (const [ticks, tail] of [
   });
 }
 
+test("D20 restart keeps a genuine recorded Reviewer concern", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  const run = interruptedActor(f, "review");
+  f.journal().push(
+    { kind: "review.authorized", ...pin, at },
+    { kind: "review.submitted", run, digest, review: "concern", at },
+  );
+  assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.stage().holdReason, "review-concern");
+  assert.ok(!f.calls.includes("review"));
+});
+
 test("a persistent Task error holds only that Task and leaves another Goal runnable", async () => {
   using f = fixture();
   const { store } = f;
@@ -1868,6 +1902,7 @@ test("D20 tick returns while a Worker holds its lease and discards a late result
           tokens: 525,
           usage: { input: 500, output: 25, cacheCreation: 0, cacheRead: 0 },
           invocationId: "fixture-worker-invocation",
+          code: "credential-leak",
         });
     },
     runWorker: async () => {
@@ -1923,6 +1958,12 @@ test("D20 tick returns while a Worker holds its lease and discards a late result
     outcome: "discarded",
     reason: "task-version-changed",
   });
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 60 })
+      .find(({ kind }) => kind === "conductor.execution-finished")?.data,
+    { boundaryReason: "credential-leak" },
+  );
   assert.equal(f.slotHeld(f.taskId), false);
   await conductor.tickAndWait();
   assert.equal(f.stage().journalAttempt, changed.journalAttempt + 1);
@@ -1930,6 +1971,316 @@ test("D20 tick returns while a Worker holds its lease and discards a late result
   await conductor.tickAndWait();
   assert.equal(workers, 2);
   assert.equal(f.stage().stage, "check");
+});
+
+test("D20 stop wins against an execution still preparing its Task", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  using f = fixture({
+    async onOpen() {
+      signal = f.store.requireConductorExecution().abort.signal;
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tick();
+  await entered.promise;
+  const stopped = conductor.stop();
+  try {
+    assert.equal(signal?.aborted, true);
+    assert.equal(conductor.executions.length, 1);
+    assert.equal(await conductor.tick(), false);
+    assert.equal(f.slotRequests(), 0);
+  } finally {
+    release.resolve();
+    await stopped;
+  }
+  assert.deepEqual(conductor.executions, []);
+  assert.equal(f.calls.includes("worker"), false);
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 40 })
+      .find(({ kind }) => kind === "conductor.execution-finished")?.data,
+    { outcome: "interrupted" },
+  );
+});
+
+test("D20 drain returns exclusive waiters in order and keeps a running reservation on reopen", async () => {
+  const queued = new Set<string>();
+  const admitted = new Set<string>();
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const workers: string[] = [];
+  const completions: ConductorCompletion[] = [];
+  let running: string | undefined;
+  using f = fixture({
+    splitExecutorVmJobs: true,
+    executorMayProvision: true,
+    onCompletion: (completion) => completions.push(completion),
+    vmJobs: {
+      poll: (run) => run(),
+      conductor: () => () => {},
+      executor({ profile }) {
+        const id = f.store.requireConductorExecution().subjectId;
+        if (admitted.has(id)) return () => {};
+        assert.equal(
+          profile,
+          undefined,
+          "Provisioner requests an exclusive lease",
+        );
+        queued.add(id);
+      },
+      cancelExecutorWait() {
+        const id = f.store.requireConductorExecution().subjectId;
+        assert.ok(queued.delete(id));
+      },
+    },
+    async runWorker(id) {
+      workers.push(id);
+      if (id === running) {
+        entered.resolve();
+        await finish.promise;
+      }
+    },
+  });
+  const second = f.store.listTasks(
+    approveAnotherGoal(f, "Second waiting Task"),
+  )[0]!.id;
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    for (let step = 0; step < 4; step++) await conductor.tickAndWait();
+    assert.deepEqual([...queued], [f.taskId, second]);
+    const waiting = conductor.executions;
+    assert.ok(waiting.every(({ status }) => status === "waiting-for-slot"));
+    running = f.store.listTasks(
+      approveAnotherGoal(f, "Task running during drain"),
+    )[0]!.id;
+    admitted.add(running);
+    await conductor.tickAndWait();
+    await conductor.tick();
+    await entered.promise;
+    const active = conductor.executions.find(
+      ({ taskId }) => taskId === running,
+    )!;
+    const done = conductor.waitForCompletion(active.executionId);
+    conductor.admissionChanged(false);
+    await conductor.tick();
+    assert.deepEqual([...queued], []);
+    assert.deepEqual(conductor.executions, [active]);
+    for (const { executionId } of waiting)
+      assert.deepEqual(
+        completions.find((event) => event.executionId === executionId),
+        {
+          executionId,
+          outcome: "interrupted",
+          reason: "workplace-drain-active",
+        },
+      );
+    conductor.admissionChanged(true);
+    assert.equal(await conductor.tick(), false);
+    assert.deepEqual(conductor.executions, [active]);
+    assert.deepEqual(workers, [running]);
+    finish.resolve();
+    await done;
+    assert.equal(f.store.v2Task(running)?.stage, "check");
+
+    admitted.add(f.taskId);
+    admitted.add(second);
+    for (let step = 0; step < 12 && workers.length < 3; step++)
+      await conductor.tickAndWait();
+    assert.deepEqual(workers, [running, f.taskId, second]);
+    assert.equal(
+      f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage?.attempts ?? 0,
+      0,
+    );
+  } finally {
+    finish.resolve();
+    await conductor.stop();
+  }
+});
+
+test("D20 stop waits for the running lease after another reservation fails to clean up", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const failure = new HostAuditError("fixture");
+  let running: string | undefined;
+  using f = fixture({
+    splitExecutorVmJobs: true,
+    vmJobs: {
+      poll: (run) => run(),
+      conductor: () => () => {},
+      executor: () =>
+        f.store.requireConductorExecution().subjectId === running
+          ? () => {}
+          : undefined,
+      cancelExecutorWait() {
+        throw failure;
+      },
+    },
+    async runWorker() {
+      entered.resolve();
+      await finish.promise;
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    await conductor.tickAndWait();
+    await conductor.tickAndWait();
+    assert.equal(conductor.hasWaitingExecutorVm, true);
+    running = f.store.listTasks(
+      approveAnotherGoal(f, "Task cleaning up at stop"),
+    )[0]!.id;
+    await conductor.tickAndWait();
+    await conductor.tick();
+    await entered.promise;
+    const stopped = conductor.stop();
+    let rejected = false;
+    const checked = assert.rejects(stopped, (error) => {
+      rejected = true;
+      return error instanceof AggregateError && error.errors.includes(failure);
+    });
+    try {
+      await setImmediate();
+      assert.equal(rejected, false);
+      assert.equal(f.slotHeld(running), true);
+    } finally {
+      finish.resolve();
+      await checked;
+    }
+    assert.equal(f.slotHeld(running), false);
+    assert.deepEqual(conductor.executions, []);
+  } finally {
+    finish.resolve();
+    await conductor.stop().catch(() => {});
+  }
+});
+
+test("D20 onTaskError timers can write after the reporting execution ends", async () => {
+  const written = Promise.withResolvers<void>();
+  let taskError = false;
+  using f = fixture({
+    async onOpen() {
+      throw new Error("fixture-open-failed");
+    },
+    onTaskError() {
+      taskError = true;
+      void setImmediate()
+        .then(() => {
+          assert.equal(f.store.currentConductorExecution, undefined);
+          f.store.workflowWrite((db) =>
+            db.exec("CREATE TEMP TABLE scheduler_wake (recorded INTEGER)"),
+          );
+        })
+        .then(written.resolve, written.reject);
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tickAndWait();
+  assert.equal(taskError, true);
+  await written.promise;
+  assert.equal(f.stage().holdReason, "conductor-error");
+});
+
+test("D20 restart verifies the old owner before resuming a durable Task stage", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const session = f.store.startSession("Concierge", randomUUID(), "scheduler");
+  const previous = f.store.reserveConductorExecution(randomUUID(), {
+    work: "stage",
+    task: f.stage(),
+  })!;
+  reservedConductorExecutions.delete(previous.id);
+  using reopened = openTestStore(f.filename);
+  const { store } = reopened;
+  const settled = () =>
+    store
+      .listEvents({ subjectId: f.taskId, limit: 50 })
+      .filter(
+        ({ kind, data }) =>
+          kind === "conductor.execution-finished" &&
+          (data as { executionId: string }).executionId === previous.id,
+      );
+  await store.recoverConductorSessions(async () => false);
+  assert.deepEqual(store.reconciliationPreview().sessions, [session.id]);
+  await store.recoverConductorExecutions(async () =>
+    assert.fail("scheduler still active"),
+  );
+  assert.deepEqual(settled(), []);
+  await store.recoverConductorSessions(async (pid) => {
+    assert.equal(pid, process.pid);
+    return true;
+  });
+  assert.deepEqual(store.reconciliationPreview().sessions, []);
+  await assert.rejects(
+    store.recoverConductorExecutions(async (pid) => {
+      assert.equal(pid, process.pid);
+      return false;
+    }),
+    /conductor-previous-resources-active/,
+  );
+  assert.deepEqual(settled(), []);
+  await store.recoverConductorExecutions(async () => true);
+  await store.recoverConductorExecutions(async () =>
+    assert.fail("already reconciled"),
+  );
+  assert.equal(settled().length, 1);
+  assert.partialDeepStrictEqual(settled()[0]!.data, {
+    outcome: "interrupted",
+    reason: "runtime-restarted",
+  });
+  await f.conductor(store).tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+});
+
+test("D20 restart respects the Goal Planner's durable two-attempt limit", async () => {
+  let calls = 0;
+  using f = fixture({
+    registerInitialTask: true,
+    investigator: {
+      goalPlanner: {
+        contains: async () => false,
+        async run() {
+          calls++;
+          throw new HostAuditError("fixture");
+        },
+      },
+    },
+  });
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "plan",
+    reason: "fixture-paused",
+    holdReason: "fixture-paused",
+  });
+  const goalId = approveAnotherGoal(f, "Goal interrupted twice");
+  for (let count = 1; count <= 2; count++) {
+    using session = openTestStore(f.filename);
+    const { store } = session;
+    const conductor = f.conductor(store);
+    // Model losing the closing Conductor audit at the crash.
+    store.workflowRead((db) =>
+      db.exec(`CREATE TEMP TRIGGER refuse_finish BEFORE INSERT ON events
+      WHEN NEW.kind = 'conductor.execution-finished'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+    );
+    await assert.rejects(conductor.tick(), { code: "write-failed" });
+    assert.equal(calls, count);
+    using recovered = openTestStore(f.filename);
+    await recovered.store.recoverConductorExecutions(async () => true);
+  }
+  using restarted = openTestStore(f.filename);
+  await f.conductor(restarted.store).tick();
+  assert.equal(calls, 2);
+  assert.partialDeepStrictEqual(
+    restarted.store
+      .listEvents({ subjectId: goalId, limit: 50 })
+      .find(({ kind }) => kind === "goal.v2-held")?.data,
+    { reason: "planner-interrupted" },
+  );
 });
 
 test("D20 invalidates a parked stage before it requests another lease", async () => {
@@ -2137,9 +2488,11 @@ for (const failure of [
   "conductor.execution-started",
   "conductor.effect-authorized",
   "conductor.result-applied",
+  "conductor.execution-finished",
 ]) {
   test(`D20 fails closed when ${failure} cannot be recorded`, async () => {
-    using f = fixture();
+    const reported = Promise.withResolvers<unknown>();
+    using f = fixture({ onExecutionError: reported.resolve });
     const conductor = f.conductor(undefined, undefined, true);
     await conductor.tickAndWait();
     const before = f.stage();
@@ -2154,18 +2507,43 @@ for (const failure of [
       await assert.rejects(conductor.tick(), { code: "write-failed" });
     } else {
       await conductor.tick();
-      const [work] = conductor.executions;
-      const failed = work
-        ? conductor.waitForCompletion(work.executionId)
-        : conductor.tick();
-      await assert.rejects(failed, { code: "write-failed" });
+      const error = await reported.promise;
+      assert.ok(error instanceof OrchestratorStoreError);
+      assert.equal(error.code, "write-failed");
+      assert.equal(await conductor.tick(), false);
+      await assert.rejects(conductor.stop(), AggregateError);
     }
-    assert.equal(f.stage().revision, before.revision);
-    assert.equal(f.stage().stage, "implement");
+    if (failure === "conductor.execution-finished") {
+      assert.equal(f.stage().stage, "check");
+      assert.deepEqual(conductor.executions, []);
+      const checked = f.store
+        .listEvents({ subjectId: f.taskId, limit: 50 })
+        .find(
+          ({ kind, data }) =>
+            kind === "conductor.execution-started" &&
+            (data as { version: { task: { stage: string } } }).version.task
+              .stage === "implement",
+        );
+      assert.ok(checked);
+      assert.ok(
+        !f.store
+          .listEvents({ subjectId: f.taskId, limit: 50 })
+          .some(
+            ({ kind, data }) =>
+              kind === "conductor.execution-finished" &&
+              (data as { executionId: string }).executionId ===
+                (checked.data as { executionId: string }).executionId,
+          ),
+      );
+    } else {
+      assert.equal(f.stage().revision, before.revision);
+      assert.equal(f.stage().stage, "implement");
+    }
     assert.equal(f.slotHeld(f.taskId), false);
     assert.equal(
       f.calls.includes("worker"),
-      failure === "conductor.result-applied",
+      failure === "conductor.result-applied" ||
+        failure === "conductor.execution-finished",
     );
     assert.equal(f.calls.includes("verify"), false);
   });
@@ -2237,11 +2615,11 @@ test("D20 serializes Planner work for a Goal and discards an answer to an edited
     investigator: {
       goalPlanner: {
         contains: async () => false,
-        async run({ executionId }) {
+        async run() {
           starts++;
           entered.resolve();
           await release.promise;
-          return { invocationId: executionId, answer: "{}" };
+          throw new GoalPlannerFailure("credential-leak", true);
         },
       },
     },
@@ -2285,6 +2663,12 @@ test("D20 serializes Planner work for a Goal and discards an answer to an edited
       reason: "goal-trigger-changed",
     },
   ]);
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: goalId, limit: 50 })
+      .find(({ kind }) => kind === "conductor.execution-finished")?.data,
+    { boundaryReason: "credential-leak" },
+  );
   assert.equal(f.slotHeld(goalId), false);
   assert.equal(f.store.nextGoalPlanningTurn()?.attempts, 0);
 });
@@ -5118,6 +5502,45 @@ test("D20 closes a stale ask-back by its request while subsequent requests conti
   });
 });
 
+test("D20 restart closes a started decision clarification without sending it again", async () => {
+  let sends = 0;
+  using f = fixture({
+    async askDecisionAuthor() {
+      sends++;
+      throw new HostAuditError("fixture");
+    },
+  });
+  const target = holdExecutorQuestion(
+    f.store,
+    f.taskId,
+    "Which format should we use?",
+  );
+  assert.equal(await queueDecisionAskBack(f.store, target, ""), null);
+  f.store.workflowRead((db) =>
+    db.exec(`CREATE TEMP TRIGGER refuse_finish BEFORE INSERT ON events
+    WHEN NEW.kind = 'conductor.execution-finished'
+    BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+  );
+  await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+  assert.equal(sends, 1);
+  using restarted = openTestStore(f.filename);
+  await restarted.store.recoverConductorExecutions(async () => true);
+  await f.conductor(restarted.store).tick();
+  assert.equal(sends, 1);
+  assert.equal(
+    restarted.store.v2TaskOperatorView(f.taskId)?.question?.canAnswer,
+    true,
+  );
+  const finished = restarted.store
+    .listEvents({ subjectId: f.taskId, limit: 30 })
+    .filter(({ kind }) => kind === "decision.ask-back-finished");
+  assert.equal(finished.length, 1);
+  assert.partialDeepStrictEqual(finished[0]?.data, {
+    questionId: target.questionId,
+    failure: "failed",
+  });
+});
+
 for (const expired of [false, true]) {
   test(`D20 closes an ${expired ? "expired" : "obsolete"} ask-back before reserving another turn`, async (t) => {
     const now = Date.now();
@@ -5285,9 +5708,12 @@ for (const edit of [
 }
 
 test("Planner authorization is durable before launch and a charged turn is not replayed", async () => {
+  let now = Date.now();
   using f = fixture({
+    clock: () => now,
     questions: [routineQuestion],
     plannerQuestion: async () => {
+      now += 31;
       throw new HostAuditError("fixture");
     },
   });
@@ -5311,6 +5737,84 @@ test("Planner authorization is durable before launch and a charged turn is not r
     "planner-interrupted",
   );
   assert.equal(f.calls.filter((call) => call === "ask-planner").length, 1);
+  assert.equal(
+    restarted.store.v2TaskOperatorView(f.taskId)?.recoveryUsage?.elapsedMs,
+    31,
+  );
+});
+
+test("D20 records question time when a Task revision invalidates the answer", async () => {
+  let now = Date.now();
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  using f = fixture({
+    clock: () => now,
+    questions: [routineQuestion],
+    async plannerQuestion() {
+      entered.resolve();
+      await answer.promise;
+      throw new StaleConductorExecution("task-version-changed");
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tickAndWait();
+  await conductor.tick();
+  await entered.promise;
+  const [work] = conductor.executions;
+  const finished = conductor.waitForCompletion(work!.executionId);
+  try {
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "implement",
+      reason: "operator-resume",
+    });
+  } finally {
+    now += 19;
+    answer.resolve();
+    await finished;
+  }
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 50 })
+      .find(({ kind }) => kind === "conductor.execution-finished")?.data,
+    { outcome: "discarded", questionDurationMs: 19 },
+  );
+});
+
+test("D20 finishes a valid question answer with Workplace admission closed", async () => {
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  using f = fixture({
+    questions: [routineQuestion],
+    async plannerQuestion() {
+      entered.resolve();
+      await resume.promise;
+      return { kind: "answer", text: "Use the base order." };
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  await conductor.tickAndWait();
+  await conductor.tick();
+  await entered.promise;
+  const [work] = conductor.executions;
+  const result = conductor.waitForCompletion(work!.executionId);
+  try {
+    conductor.admissionChanged(false);
+    assert.equal(await conductor.tick(), false);
+  } finally {
+    resume.resolve();
+    await result;
+  }
+  assert.equal(
+    f.store.v2TaskOperatorView(f.taskId)?.question?.writer,
+    "planner",
+  );
+  assert.equal(f.slotHeld(), false);
+  assert.deepEqual(conductor.executions, []);
+  assert.equal(await conductor.tick(), false);
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+  await conductor.stop();
 });
 
 test("task-answer requires a TTY and records CLI provenance", async () => {
@@ -5933,12 +6437,19 @@ for (const enabled of [true, false]) {
       },
     };
     holdForDiagnosis(env);
+    if (!enabled)
+      env.store.workflowRead((db) =>
+        db.exec(`CREATE TEMP TRIGGER refuse_finish BEFORE INSERT ON events
+          WHEN NEW.kind = 'conductor.execution-finished'
+          BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+      );
     await assert.rejects(
       env.conductor(env.store, investigator).tick(),
-      HostAuditError,
+      enabled ? HostAuditError : { code: "write-failed" },
     );
     const slots = env.slotRequests();
     using reopened = openTestStore(env.filename);
+    await reopened.store.recoverConductorExecutions(async () => true);
     const restarted = env.conductor(
       reopened.store,
       enabled ? investigator : undefined,
@@ -5948,6 +6459,12 @@ for (const enabled of [true, false]) {
     assert.equal(env.slotRequests(), slots);
     assert.equal(env.stage().holdReason, "investigator-human");
     assert.equal(routing(env)?.reason, "investigator-failed");
+    assert.partialDeepStrictEqual(
+      reopened.store
+        .listEvents({ subjectId: env.taskId, limit: 30 })
+        .find(({ kind }) => kind === "task.investigator-finished")?.data,
+      { failure: "investigator-interrupted" },
+    );
     assert.equal(
       env.store.v2TaskOperatorView(env.taskId)?.investigator,
       undefined,
@@ -6029,6 +6546,73 @@ test("an admitted Investigator records a stage retry during the drain", async ()
   open = true;
   await conductor.tick();
   assert.ok(env.calls.includes("worker"));
+});
+
+test("D20 drain cancels Investigator evidence preparation without charging or handing off the diagnosis", async () => {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const completions: ConductorCompletion[] = [];
+  let calls = 0;
+  using env = fixture({
+    onCompletion: (completion) => completions.push(completion),
+    async onReadV2Journal() {
+      reading.resolve();
+      await release.promise;
+    },
+    investigator: {
+      async investigate() {
+        calls++;
+        return diagnose("retry-stage", "environment");
+      },
+    },
+  });
+  const conductor = env.conductor(undefined, undefined, true);
+  const starts = () =>
+    env.store
+      .listEvents({ subjectId: env.taskId, limit: 50 })
+      .filter(({ kind }) => kind === "task.investigator-started");
+  const diagnosisAttempts = () =>
+    env.store.workflowRead(
+      (db) =>
+        v2RecoverySnapshot(db, env.taskId)?.attempts.filter(
+          ({ kind }) => kind === "investigator-call",
+        ).length ?? 0,
+    );
+  try {
+    await conductor.tickAndWait();
+    holdForDiagnosis(env, "env-missing");
+    await conductor.tick();
+    const [preparation] = conductor.executions;
+    const completed = conductor.waitForCompletion(preparation!.executionId);
+    await reading.promise;
+    assert.equal(conductor.executions[0]?.status, "preparing");
+    assert.equal(starts().length, 0);
+    conductor.admissionChanged(false);
+    await conductor.tick();
+    conductor.admissionChanged(true);
+    release.resolve();
+    assert.equal(await completed, false);
+    assert.deepEqual(completions.at(-1), {
+      executionId: preparation!.executionId,
+      outcome: "interrupted",
+      reason: "workplace-drain-active",
+    });
+    assert.equal(calls, 0);
+    assert.equal(starts().length, 0);
+    assert.equal(diagnosisAttempts(), 0);
+    assert.equal(routing(env), undefined);
+    assert.equal(env.stage().holdReason, "env-missing");
+    assert.equal(env.slotHeld(), false);
+
+    assert.equal(await conductor.tickAndWait(), true);
+    assert.equal(calls, 1);
+    assert.equal(starts().length, 1);
+    assert.equal(diagnosisAttempts(), 1);
+    assert.equal(routing(env)?.action, "retry-stage");
+  } finally {
+    release.resolve();
+    await conductor.stop();
+  }
 });
 
 test("a Concierge repair is authorized during the drain and starts after reopening", async () => {
@@ -8002,6 +8586,101 @@ for (const change of ["shutdown", "withdraw", "candidate"] as const) {
         f.stage().candidateCommit,
       );
     }
+  });
+}
+
+test("D20 environment preparation cannot authorize a build with lost execution context", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, { profile: "bun" });
+  const conductor = await implement(f);
+  let built = false;
+  f.execution.prepareEnvironment = async (_commit, _profile, assertCurrent) => {
+    const expected = f.store.requireConductorExecution();
+    f.store.withoutConductorExecution(() => {
+      assert.throws(
+        () => f.store.authorizeConductorEffect(),
+        /execution-context-missing/,
+      );
+      assert.throws(
+        () =>
+          f.store.workflowWrite(() => {
+            built = true;
+          }, expected),
+        /execution-context-missing/,
+      );
+      assertCurrent();
+      built = true;
+    });
+  };
+  await conductor.tick();
+  assert.equal(built, false);
+  assert.equal(f.slotHeld(), false);
+  assert.equal(f.store.v2HostCheckRequest(f.taskId), null);
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 50 })
+      .find(({ kind }) => kind === "conductor.execution-finished")?.data,
+    { outcome: "discarded", reason: "execution-context-missing" },
+  );
+});
+
+for (const phase of ["plan", "check"] as const) {
+  test(`D20 cannot write the ${phase} authorization after losing execution context`, async (t) => {
+    let dropContext = false;
+    let injected = false;
+    using f = fixture({
+      onCurrentMain() {
+        if (phase === "plan") dropContext = true;
+      },
+      onCurrentCandidate() {
+        if (phase === "check" && f.stage().stage === "check")
+          dropContext = true;
+      },
+    });
+    const realWrite = f.store.conductorWrite.bind(f.store);
+    const conductor = f.conductor(undefined, undefined, true);
+    if (phase === "check") {
+      await conductor.tickAndWait();
+      await conductor.tickAndWait();
+    }
+    const before = f.stage();
+    t.mock.method(
+      f.store,
+      "conductorWrite",
+      (
+        ...[write, expected]: Parameters<OrchestratorStore["conductorWrite"]>
+      ) => {
+        if (!dropContext) return realWrite(write, expected);
+        dropContext = false;
+        injected = true;
+        return f.store.withoutConductorExecution(() =>
+          realWrite(write, expected),
+        );
+      },
+    );
+    await conductor.tickAndWait();
+    assert.equal(injected, true);
+    assert.deepEqual(f.stage(), before);
+    assert.equal(
+      f.calls.includes(phase === "plan" ? "initialize" : "verify"),
+      false,
+    );
+    const events = f.store.listEvents({ subjectId: f.taskId, limit: 50 });
+    assert.equal(
+      events.some(
+        ({ kind }) =>
+          kind ===
+          (phase === "plan"
+            ? "task.verification-pinned"
+            : "check.vm-authorized"),
+      ),
+      false,
+    );
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "conductor.execution-finished")?.data,
+      { outcome: "discarded", reason: "execution-context-missing" },
+    );
+    await conductor.stop();
   });
 }
 

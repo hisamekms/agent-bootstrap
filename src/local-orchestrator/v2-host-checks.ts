@@ -1,4 +1,5 @@
 import type { LocalGitIntegration } from "../git-integration.ts";
+import type { ConductorExecution } from "./conductor-execution.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
 import {
   detectCheckApproval,
@@ -244,6 +245,7 @@ export async function recordV2HostSkips(
   plan: Awaited<ReturnType<typeof planV2HostChecks>>,
   scan: CredentialScanner,
   current: () => boolean,
+  conductorExecution?: ConductorExecution,
 ) {
   const bindingDigest = contentDigest(binding);
   const skipped = [
@@ -298,7 +300,7 @@ export async function recordV2HostSkips(
         taskId: state.taskId,
       });
       finishCheckRun(db, audit, { runId: id, status: "skipped", result });
-    });
+    }, conductorExecution);
   }
 }
 
@@ -383,6 +385,7 @@ export async function runV2HostChecks({
   scan,
   current,
   canStart,
+  conductorExecution,
 }: {
   store: OrchestratorStore;
   state: V2Task;
@@ -397,11 +400,12 @@ export async function runV2HostChecks({
   execution: V2HostCheckExecution;
   scan: CredentialScanner;
   current: () => boolean;
+  conductorExecution?: ConductorExecution;
 }): Promise<BatchResult> {
   const gates: GateResult[] = [];
   let batchId: string | undefined;
   const lapse = (status: "stale" | "drift") => {
-    if (batchId) store.lapseV2HostChecks(state, batchId);
+    if (batchId) store.lapseV2HostChecks(state, batchId, conductorExecution);
     return { status, gates };
   };
   try {
@@ -470,6 +474,7 @@ export async function runV2HostChecks({
             authorization,
             declarationName: declaration.name,
           },
+          conductorExecution,
         );
       } catch (error) {
         if (
@@ -540,12 +545,19 @@ export async function runV2HostChecks({
         pinDigest: request.pin.digest,
         ...(code === boundary && { classification: "boundary-violation" }),
       });
-      const block = store.finishV2HostCheck(state, runId, outcome, tampered, {
-        status,
-        result,
-        last: index === plan.required.length - 1,
-        ...(drift && { approvalInputsChanged: true }),
-      });
+      const block = store.finishV2HostCheck(
+        state,
+        runId,
+        outcome,
+        tampered,
+        {
+          status,
+          result,
+          last: index === plan.required.length - 1,
+          ...(drift && { approvalInputsChanged: true }),
+        },
+        conductorExecution,
+      );
       if (block) return { status: "blocked", gates };
       if (boundary) return { status: "boundary", reason: boundary, gates };
       if (drift)

@@ -1,5 +1,6 @@
 import {
   conductorResult,
+  recordConductorBoundary,
   StaleConductorExecution,
   type ConductorExecution,
   type ConductorTarget,
@@ -186,6 +187,7 @@ class CheckRecoveryExhausted extends Error {}
 type StageFailure = {
   id: string;
   code: string;
+  stoppedByConductor?: true;
   usageLimited?: boolean;
   evidence?: Pick<
     NonNullable<ActorResult["networkTransient"]>["evidence"],
@@ -266,6 +268,7 @@ export type ReadExecutorVmConfiguration = (profile: ProfileName) => {
 type ExecutorVmSlotRequest = { readonly profile: ProfileName | undefined };
 
 interface ConductorOptions extends InvestigatorOptions {
+  sessionId?: string;
   tasks: ConductorTasks;
   /** An absent profile requests exclusive admission for Check or provisioning. */
   tryVmJobSlot: (
@@ -280,6 +283,7 @@ interface ConductorOptions extends InvestigatorOptions {
     request: ExecutorVmSlotRequest,
   ) => (() => void) | undefined;
   cancelExecutorVmWait?: (request: ExecutorVmSlotRequest) => void;
+  cancelVmWait?: () => void;
   executorVmConfiguration?: ReadExecutorVmConfiguration;
   canContinue?: () => boolean;
   canStartWork?: () => boolean;
@@ -302,7 +306,9 @@ interface ConductorOptions extends InvestigatorOptions {
   pacingMaxWaitMs?: number | undefined;
   observeHostRecovery?: () => HostRecoveryObservations;
   onTaskError?: (taskId: string, code: string) => void;
-  onCompletion?: (completion: ConductorCompletion) => void;
+  onCompletion?: (completion: ConductorCompletion, changed: boolean) => void;
+  onExecutionError?: (error: unknown) => void;
+  onWake?: () => void;
 }
 
 function workTail(events: readonly IntegrationEvent[]) {
@@ -412,7 +418,7 @@ class ConductorTurn {
   #poll: ((cancel: ExecutorVmWaitEnd) => boolean) | undefined;
 
   start(run: () => Promise<boolean>) {
-    this.completion = run();
+    this.completion = Promise.resolve().then(run);
     void this.completion.then(
       (changed) => this.#step.resolve(changed),
       (error) => this.#step.reject(error),
@@ -457,8 +463,10 @@ export class Conductor {
   readonly #recoveryConfigError: ConfigError | undefined;
   #reportedRecoveryConfigError = false;
   readonly #turns = new Map<string, ConductorTurn>();
-  readonly #completionErrors: unknown[] = [];
+  readonly #executionErrors: unknown[] = [];
+  #admissionOpen = true;
   #stopping = false;
+  #stopped: Promise<void> | undefined;
   readonly #activeRecovery = new Map<
     string,
     { state: V2Task; startedAt: number }
@@ -524,16 +532,19 @@ export class Conductor {
     return this.#schedule(false);
   }
 
-  // The current Workplace loop waits for a scheduling turn before polling
-  // again. It can switch to tick() when it consumes completion wakeups.
+  // Synchronous scheduling turns are also useful to local fixtures.
   tickAndWait(): Promise<boolean> {
     return this.#schedule(true);
   }
 
   #schedule(wait: boolean) {
-    this.#pending ??= this.#tick(wait).finally(() => {
-      this.#pending = undefined;
-    });
+    this.#pending ??= this.#options.store.withoutConductorExecution(() =>
+      Promise.resolve()
+        .then(() => this.#tick(wait))
+        .finally(() => {
+          this.#pending = undefined;
+        }),
+    );
     return this.#pending;
   }
 
@@ -585,74 +596,136 @@ export class Conductor {
     run: (turn: ConductorTurn) => Promise<boolean>,
   ) {
     if (
+      !this.#canStart() ||
       (target.task && this.#taskBusy(target.task.taskId)) ||
       (target.goalId && this.#goalBusy(target.goalId))
     )
       return false;
     const { store } = this.#options;
-    const execution = store.reserveConductorExecution(randomUUID(), target);
+    const execution = store.reserveConductorExecution(
+      randomUUID(),
+      target,
+      this.#options.sessionId,
+    );
     if (!execution) return false;
     const turn = new ConductorTurn(execution);
     this.#turns.set(execution.id, turn);
     const step = turn.start(async () => {
       let changed = false;
+      let failure: { error: unknown } | undefined;
       try {
-        changed = await store.runConductorExecution(execution, () => run(turn));
+        changed = await store.runConductorExecution(execution, () =>
+          this.#canStart() ? run(turn) : false,
+        );
       } catch (error) {
-        if (error instanceof StaleConductorExecution)
+        if (error instanceof StaleConductorExecution) {
+          if (error.message === "workplace-drain-active")
+            execution.admissionClosed = true;
           execution.outcome = "interrupted";
-        else {
+        } else {
           execution.outcome = "failed";
-          throw error;
+          failure = { error };
         }
-      } finally {
-        let settled: ConductorCompletion | false;
-        try {
-          const completion = {
-            executionId: execution.id,
-            outcome: turn.interrupted
-              ? ("interrupted" as const)
+      }
+      let settled: ConductorCompletion | false = false;
+      try {
+        settled = store.settleConductorExecution(execution, {
+          executionId: execution.id,
+          ...(execution.admissionClosed && {
+            reason: "workplace-drain-active" as const,
+          }),
+          outcome:
+            turn.interrupted || execution.admissionClosed
+              ? "interrupted"
               : (execution.outcome ??
                 (changed || execution.status === "running"
                   ? "succeeded"
                   : "interrupted")),
-          };
-          settled = store.settleConductorExecution(execution, completion);
-        } finally {
-          this.#turns.delete(execution.id);
+        });
+      } catch (error) {
+        failure = { error };
+      } finally {
+        this.#turns.delete(execution.id);
+      }
+      if (!failure && settled) {
+        try {
+          const result = settled;
+          store.withoutConductorExecution(() =>
+            this.#options.onCompletion?.(result, changed),
+          );
+        } catch (error) {
+          failure = { error };
         }
-        if (settled) this.#options.onCompletion?.(settled);
+      }
+      if (failure) {
+        const { error } = failure;
+        if (!wait) {
+          this.#executionErrors.push(error);
+          store.withoutConductorExecution(() =>
+            this.#options.onExecutionError?.(error),
+          );
+        }
+        throw error;
       }
       return changed;
     });
     if (wait) return step;
     void step.catch(() => {});
-    void turn.completion.catch((error) => this.#completionErrors.push(error));
     return true;
   }
 
-  async stop() {
-    this.#stopping = true;
-    try {
-      await this.#pending;
-    } finally {
-      await this.#cancelWaitingTurns();
-      await Promise.all(
-        Array.from(this.#turns.values(), (turn) => turn.completion),
-      );
+  admissionChanged(open: boolean) {
+    this.#admissionOpen = open;
+    if (!open) this.#markDraining();
+  }
+
+  #markDraining() {
+    for (const { execution } of this.#turns.values()) {
+      if (execution.status !== "running") execution.admissionClosed = true;
     }
   }
 
-  async #cancelWaitingTurns(reason: ExecutorVmWaitEnd = true) {
-    const errors: unknown[] = [];
-    for (const turn of this.#turns.values()) {
-      if (!turn.waiting) continue;
-      try {
-        await this.#resume(turn, true, reason);
-      } catch (error) {
-        errors.push(error);
-      }
+  stop() {
+    this.#stopping = true;
+    if (!this.#stopped) {
+      const stopped = Promise.withResolvers<void>();
+      this.#stopped = stopped.promise;
+      this.#options.store.withoutConductorExecution(() => {
+        void this.#finishStop().then(stopped.resolve, stopped.reject);
+      });
     }
+    return this.#stopped;
+  }
+
+  async #finishStop() {
+    const turns = [...this.#turns.values()];
+    for (const turn of turns) {
+      turn.interrupted = true;
+      turn.execution.abort.abort();
+    }
+    const results = await Promise.allSettled([
+      this.#pending,
+      this.#cancelWaitingTurns(true, false),
+      ...turns.map((turn) => turn.completion),
+    ]);
+    const errors = new Set(this.#executionErrors);
+    for (const result of results)
+      if (result.status === "rejected") errors.add(result.reason);
+    if (errors.size)
+      throw new AggregateError([...errors], "Conductor stop failed");
+  }
+
+  async #cancelWaitingTurns(reason: ExecutorVmWaitEnd, wait = true) {
+    const waiting = [...this.#turns.values()].filter(
+      (turn) =>
+        turn.waiting && (reason === true || turn.execution.admissionClosed),
+    );
+    const results = await Promise.allSettled(
+      waiting.map((turn) => this.#resume(turn, wait, reason)),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
     if (errors.length)
       throw new AggregateError(errors, "Executor VM wait cleanup failed");
   }
@@ -664,17 +737,17 @@ export class Conductor {
   }
 
   async #tick(wait: boolean) {
-    if (this.#completionErrors.length) throw this.#completionErrors.shift();
+    if (this.#executionErrors.length) return false;
     if (this.#recoveryConfigError) {
       if (this.#reportedRecoveryConfigError) return false;
       this.#reportedRecoveryConfigError = true;
       throw this.#recoveryConfigError;
     }
     if (!this.#canContinue()) return false;
-    if (!this.#canStart()) {
+    if (!this.#canStart()) this.#markDraining();
+    if (this.hasWaitingVm)
       await this.#cancelWaitingTurns("workplace-drain-active");
-      return false;
-    }
+    if (!this.#canStart()) return false;
     // Preserve the existing selection policy until VM scheduling is connected.
     if (Array.from(this.#turns.values()).some((turn) => !turn.waiting))
       return false;
@@ -711,7 +784,7 @@ export class Conductor {
     const dispatch: DispatchConductorWork = async (target, acquire, work) => {
       if (this.#ordinaryVmWait()) return false;
       return this.#launch(target, waitForWork, (turn) =>
-        work(() => this.#waitForVm(turn, acquire)),
+        work(() => this.#waitForVm(turn, acquire), turn.execution),
       );
     };
     if (
@@ -875,9 +948,10 @@ export class Conductor {
           waitForWork,
           async (turn) => {
             try {
+              store.requireConductorExecution(turn.execution);
               if (
                 store.workflowRead((db) => v2SlotReleased(db, taskId)) &&
-                !store.workflowWrite((db, audit) => {
+                !store.conductorWrite((db, audit) => {
                   if (
                     v2Task(db, taskId)?.revision !== revision ||
                     store.hostCheckJob() ||
@@ -889,7 +963,7 @@ export class Conductor {
                     revision,
                   });
                   return true;
-                })
+                }, turn.execution)
               )
                 return false;
               await this.#tickTask(
@@ -915,6 +989,7 @@ export class Conductor {
                 taskId,
                 error,
                 slotConfigError,
+                turn.execution,
               );
               if (!stop) {
                 transitioned = true;
@@ -979,6 +1054,7 @@ export class Conductor {
               this.#options.scan,
               invalidBudget,
               () => this.#canStart(),
+              work.execution,
             );
           let release: (() => void) | undefined;
           try {
@@ -1006,7 +1082,12 @@ export class Conductor {
     poll: () => T | null | undefined,
   ): Promise<T | undefined> {
     const { store } = this.#options;
-    store.assertConductorExecutionCurrent();
+    if (!this.#canStart()) {
+      turn.interrupted = true;
+      turn.execution.admissionClosed ||= this.#canContinue();
+      return;
+    }
+    store.assertConductorExecutionCurrent(turn.execution);
     const ready = poll();
     if (ready !== undefined) return ready ?? undefined;
     turn.ordinaryWait = true;
@@ -1015,10 +1096,11 @@ export class Conductor {
         try {
           if (cancel) {
             turn.interrupted = true;
+            this.#options.cancelVmWait?.();
             resolve(undefined);
             return true;
           }
-          store.assertConductorExecutionCurrent();
+          store.assertConductorExecutionCurrent(turn.execution);
           const resumed = poll();
           if (resumed === undefined) return false;
           resolve(resumed ?? undefined);
@@ -1027,6 +1109,7 @@ export class Conductor {
         }
         return true;
       });
+      store.withoutConductorExecution(() => this.#options.onWake?.());
     });
   }
 
@@ -1034,6 +1117,7 @@ export class Conductor {
     taskId: string,
     error: unknown,
     slotConfigError?: ConfigError,
+    execution?: ConductorExecution,
   ) {
     const { onTaskError, store } = this.#options;
     conductorResult(store, "failed");
@@ -1041,7 +1125,7 @@ export class Conductor {
       error instanceof ConfigError
         ? "config-invalid"
         : conductorErrorCode(error);
-    onTaskError?.(taskId, code);
+    store.withoutConductorExecution(() => onTaskError?.(taskId, code));
     if (
       code === "write-failed" ||
       code === "closed" ||
@@ -1060,15 +1144,20 @@ export class Conductor {
       return true;
     if (
       !current ||
-      !store.transitionV2Task(taskId, current.revision, {
-        stage: current.stage,
-        reason: code,
-        holdReason:
-          slotConfigError && slotConfigError === error
-            ? "config-invalid"
-            : "conductor-error",
-        stop: classifyStop({ code }, this.#now()),
-      })
+      !store.transitionV2Task(
+        taskId,
+        current.revision,
+        {
+          stage: current.stage,
+          reason: code,
+          holdReason:
+            slotConfigError && slotConfigError === error
+              ? "config-invalid"
+              : "conductor-error",
+          stop: classifyStop({ code }, this.#now()),
+        },
+        execution,
+      )
     )
       throw error;
     return false;
@@ -1205,7 +1294,7 @@ export class Conductor {
       checks = pinned ? pinned.baseChecks : this.#options.readChecks?.();
     } catch (error) {
       if (error instanceof BaseCheckConfigurationError) {
-        store.workflowWrite((db, audit) => {
+        store.conductorWrite((db, audit) => {
           if (v2Task(db, task.id)?.revision !== state.revision) return null;
           audit.append(
             "task.check-config-invalid",
@@ -1237,7 +1326,7 @@ export class Conductor {
           `Invalid candidate Check declaration. ${error.message}`,
         ]);
       else
-        store.transitionV2Task(
+        store.transitionConductorTask(
           task.id,
           state.revision,
           restartV2CheckChange(state),
@@ -1275,7 +1364,7 @@ export class Conductor {
         store.workflowRead((db) => v2CheckGateEvidence(db, state))) &&
       store.v2MergeVersions(state).checkVersion !== state.checkDigest
     ) {
-      store.transitionV2Task(
+      store.transitionConductorTask(
         task.id,
         state.revision,
         restartV2CheckChange(state),
@@ -1290,7 +1379,7 @@ export class Conductor {
         checkedUnder &&
         checkedUnder !== store.v2ReviewRulesVersion(state.goalId)
       ) {
-        store.transitionV2Task(
+        store.transitionConductorTask(
           task.id,
           state.revision,
           restartV2CheckChange(state),
@@ -1325,6 +1414,7 @@ export class Conductor {
       (state.stage === "check" || state.stage === "ai-review") &&
       [
         "operator-resume",
+        "interrupted",
         "conductor-stale-result",
         "pr-content-changed",
         "pr-description-unreviewed",
@@ -1369,6 +1459,7 @@ export class Conductor {
         branch: state.branch,
         base: state.baseMainCommit,
         attempt: state.journalAttempt,
+        conductorExecution: turn.execution,
         ...(admitExecutorVm && { admitExecutorVm }),
         ...(checks && { checkProtectedPaths: checks.protectedPaths }),
         ...(rebase && { previousBase: rebase.previousBase }),
@@ -1428,7 +1519,7 @@ export class Conductor {
             pin.digest !== tail.digest))
       )
         throw new Error("candidate-mismatch");
-      store.transitionV2Task(task.id, state.revision, {
+      store.transitionConductorTask(task.id, state.revision, {
         stage: state.stage,
         reason: resolving
           ? "environment-resolution-resumed"
@@ -1447,7 +1538,7 @@ export class Conductor {
         (uncertain(tail) && tail.kind !== "environment.resolve-authorized")) &&
       this.#interruptedBeforeExecutorVm(state, priorFailure.id)
     ) {
-      store.transitionV2Task(task.id, state.revision, {
+      store.transitionConductorTask(task.id, state.revision, {
         stage: state.stage,
         reason: "executor-vm-not-started",
         ...(tail &&
@@ -1455,6 +1546,16 @@ export class Conductor {
             journalAttempt: state.journalAttempt + 1,
           }),
       });
+      return;
+    }
+    if (
+      priorFailure?.code === "interrupted" &&
+      priorFailure.stoppedByConductor &&
+      (state.stage === "check" || state.stage === "ai-review") &&
+      state.candidateCommit &&
+      state.candidateDigest
+    ) {
+      await this.#restartInterrupted(task, state, { keepPinnedStage: true });
       return;
     }
     if (
@@ -1477,12 +1578,10 @@ export class Conductor {
         !this.#revisionFeedback(state, tail)
           ? { event: tail, flow: attempt.flow }
           : undefined;
-      await this.#restartInterrupted(
-        task,
-        state,
+      await this.#restartInterrupted(task, state, {
         reuseCandidate,
-        !!admitExecutorVm,
-      );
+        splitVmJobs: !!admitExecutorVm,
+      });
       return;
     }
     if (!this.#canStart()) return;
@@ -1493,7 +1592,7 @@ export class Conductor {
     }
     if (
       state.stage === "ai-review" &&
-      (await store.prepareV2CarriedReview(state))
+      (await store.prepareV2CarriedReview(state, turn.execution))
     )
       return;
     if (!this.#canStart()) return;
@@ -1524,6 +1623,7 @@ export class Conductor {
           task.id,
           state.revision,
           admitExecutorVm ? true : undefined,
+          turn.execution,
         )
       )
         return;
@@ -1592,9 +1692,11 @@ export class Conductor {
           !store.canContinueV2Executor(task.id, state.revision, executionId)
         )
           throw new ExecutorVmStartCancelled();
-        store.assertConductorExecutionCurrent();
-        if (!this.#canStart())
+        store.assertConductorExecutionCurrent(turn.execution);
+        if (!this.#canStart()) {
+          turn.execution.admissionClosed = true;
           throw new ExecutorVmStartCancelled("workplace-drain-active");
+        }
       };
       const assertCurrent = () => {
         assertTaskCurrent();
@@ -1614,7 +1716,7 @@ export class Conductor {
         if (phase === "worker" && workerPrompt() !== preparedPrompt) {
           // The current journal already describes the old preparation. Fence
           // its execution and preserve its evidence before scheduling again.
-          const retry = store.transitionV2Task(task.id, state.revision, {
+          const retry = store.transitionConductorTask(task.id, state.revision, {
             stage: state.stage,
             reason: "executor-prompt-changed",
             journalAttempt: state.journalAttempt + 1,
@@ -1642,6 +1744,7 @@ export class Conductor {
               state.revision,
               phase,
               executionId,
+              turn.execution,
             )
           )
             throw new ExecutorVmStartCancelled();
@@ -1690,6 +1793,7 @@ export class Conductor {
             }
             return true;
           });
+          store.withoutConductorExecution(() => this.#options.onWake?.());
         },
       );
     };
@@ -1707,7 +1811,7 @@ export class Conductor {
       !store.workflowRead((db) => taskStageStalled(db, taskId, stage))
     )
       return false;
-    return store.workflowWrite((db, audit) => {
+    return store.conductorWrite((db, audit) => {
       if (
         v2Task(db, taskId)?.revision !== revision ||
         !isStartableV2Task(db, taskId, store.v2GoalConcurrency) ||
@@ -1731,7 +1835,7 @@ export class Conductor {
     const now = this.#durationNow();
     const durationMs = Math.floor(now - active.startedAt);
     if (!(durationMs > 0)) return;
-    this.#options.store.workflowWrite((db, audit) =>
+    this.#options.store.conductorWrite((db, audit) =>
       recordV2RecoveryDuration(db, audit, active.state, durationMs),
     );
     active.startedAt += durationMs;
@@ -1760,7 +1864,7 @@ export class Conductor {
       },
       now,
     );
-    this.#options.store.transitionV2Task(state.taskId, state.revision, {
+    this.#options.store.transitionConductorTask(state.taskId, state.revision, {
       stage: state.stage,
       reason: stop.code,
       holdReason: stop.code,
@@ -1780,7 +1884,12 @@ export class Conductor {
   }
 
   #canStart() {
-    return this.#canContinue() && this.#options.canStartWork?.() !== false;
+    return (
+      this.#canContinue() &&
+      this.#admissionOpen &&
+      this.#options.canStartWork?.() !== false &&
+      !this.#options.store.currentConductorExecution?.admissionClosed
+    );
   }
 
   #retryableStagePause(code: string) {
@@ -1796,9 +1905,11 @@ export class Conductor {
     checkRunId?: string,
   ) {
     const result = decide(state, event, task.content.budgets);
-    this.#finishActiveRecovery(state.taskId);
     const { store } = this.#options;
-    return store.workflowWrite((db, audit) => {
+    const execution = store.requireConductorExecution();
+    recordConductorBoundary(store, result.reason);
+    this.#finishActiveRecovery(state.taskId);
+    return store.conductorWrite((db, audit) => {
       if (
         v2Task(db, task.id)?.revision !== state.revision ||
         ((checkRunId ||
@@ -1821,7 +1932,7 @@ export class Conductor {
         holdReason: result.hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
       });
-    });
+    }, execution);
   }
 
   #pacing(db: Connection, taskId: string): PacingResolution | null {
@@ -1937,7 +2048,7 @@ export class Conductor {
 
   #recordPacingStart(task: Task, state: V2Task) {
     const { store } = this.#options;
-    return store.workflowWrite((db, audit) => {
+    return store.conductorWrite((db, audit) => {
       if (v2Task(db, task.id)?.revision !== state.revision) return false;
       const pinned = db
         .query<{ at: string; reason: PacingStartReason | null }>(
@@ -1970,7 +2081,9 @@ export class Conductor {
 
   async #plan(task: Task, state: V2Task) {
     const { store, tasks, currentMain } = this.#options;
-    if (!store.beginV2Stage(task.id, state.revision)) return;
+    const execution = store.requireConductorExecution();
+    if (!store.beginV2Stage(task.id, state.revision, undefined, execution))
+      return;
     if (!state.baseMainCommit) {
       let baseMainCommit: string;
       try {
@@ -1979,10 +2092,11 @@ export class Conductor {
           finishingWork: true,
         });
       } catch {
+        if (!this.#canStart()) return;
         this.#advance(task, state, actorFailed("base-unavailable"));
         return;
       }
-      if (!this.#canContinue()) return;
+      if (!this.#canStart()) return;
       const verificationDigest = tasks.readV2VerificationDigest();
       const configuration = this.#options.checkConfiguration;
       const checks = this.#options.readChecks?.();
@@ -1992,7 +2106,7 @@ export class Conductor {
       }
       const checkDigest = checks?.digest ?? verificationDigest ?? null;
       const branch = taskBranch(task.id);
-      const planned = store.workflowWrite((db, audit) => {
+      const planned = store.conductorWrite((db, audit) => {
         if (v2Task(db, task.id)?.revision !== state.revision) return null;
         const pacing = this.#pacing(db, task.id);
         if (pacing?.decision.action === "wait") return null;
@@ -2018,13 +2132,13 @@ export class Conductor {
           baseMainCommit,
           checkDigest,
         });
-      });
+      }, execution);
       if (!planned) return;
       state = planned;
     }
     if (!state.branch || !state.baseMainCommit)
       throw new Error("missing-v2-base");
-    if (!this.#canContinue()) return;
+    if (!this.#canStart()) return;
     let initialized: boolean;
     try {
       store.authorizeConductorEffect();
@@ -2099,11 +2213,13 @@ export class Conductor {
           id: string;
           status: string;
           code: string | null;
+          stoppedByConductor: number | null;
           paths: string | null;
           transient: string | null;
           failureClass: string | null;
         }>(
           `SELECT x.id, x.status, json_extract(x.result_json, '$.code') AS code,
+                json_extract(x.result_json, '$.stoppedByConductor') AS stoppedByConductor,
                 json_extract(x.result_json, '$.rejectedPaths') AS paths,
                 COALESCE(
                   json_extract(x.result_json, '$.networkTransient.evidence'),
@@ -2158,6 +2274,7 @@ export class Conductor {
           : undefined;
       return {
         id: row.id,
+        ...(row.stoppedByConductor === 1 && { stoppedByConductor: true }),
         code: paths
           ? rejectedCode(paths)
           : row.failureClass === "auth" &&
@@ -2197,6 +2314,8 @@ export class Conductor {
   }
 
   #recordActorFailure(task: Task, state: V2Task, failure: StageFailure) {
+    recordConductorBoundary(this.#options.store, failure.code);
+    if (failure.code === "interrupted" && !this.#canContinue()) return;
     if (
       state.stage === "implement" &&
       failure.code === "invalid-commit-subject"
@@ -2226,7 +2345,7 @@ export class Conductor {
 
   #holdExpiredRecovery(state: V2Task) {
     const { store } = this.#options;
-    return store.workflowWrite((db, audit) => {
+    return store.conductorWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return false;
       const snapshot = v2RecoverySnapshot(db, state.taskId);
       const usage = assessRecoveryBudget(
@@ -2273,7 +2392,7 @@ export class Conductor {
   ) {
     const { store } = this.#options;
     this.#finishActiveRecovery(state.taskId);
-    store.workflowWrite((db, audit) => {
+    store.conductorWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       before?.(db, audit);
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
@@ -2390,7 +2509,7 @@ export class Conductor {
     const deadlineMs = now + this.#recoveryDeadlineMs;
     this.#finishActiveRecovery(state.taskId);
     const retryFields = { journalAttempt: state.journalAttempt + 1 };
-    store.workflowWrite((db, audit) => {
+    store.conductorWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       if (run)
         finishCheckRun(db, audit, {
@@ -2572,13 +2691,17 @@ export class Conductor {
   ) {
     if (pin.base !== state.baseMainCommit)
       throw new Error("candidate-mismatch");
-    return this.#options.store.transitionV2Task(state.taskId, state.revision, {
-      stage: state.stage,
-      reason,
-      holdReason: reason,
-      ...pinFields(pin),
-      patchId: null,
-    });
+    return this.#options.store.transitionConductorTask(
+      state.taskId,
+      state.revision,
+      {
+        stage: state.stage,
+        reason,
+        holdReason: reason,
+        ...pinFields(pin),
+        patchId: null,
+      },
+    );
   }
 
   async #implement(
@@ -2609,7 +2732,7 @@ export class Conductor {
         );
         return;
       }
-      const ready = store.workflowWrite((db, audit) => {
+      const ready = store.conductorWrite((db, audit) => {
         if (
           !this.#canContinue() ||
           v2Task(db, task.id)?.revision !== state.revision
@@ -2625,7 +2748,7 @@ export class Conductor {
       if (!ready) return;
     }
     let resolutionHeld = false;
-    store.authorizeConductorEffect();
+    store.authorizeConductorEffect(!splitVmJobs);
     const worker = await runTaskActor(
       store,
       task,
@@ -2780,8 +2903,9 @@ export class Conductor {
     );
   }
 
-  #interruptStaleCheck(state: V2Task, runId: string) {
-    this.#options.store.interruptStaleConductorCheck(state, runId);
+  #interruptStaleCheck(state: V2Task, runId: string, stopped = false) {
+    const { store } = this.#options;
+    store.interruptStaleConductorCheck(state, runId, stopped);
   }
 
   #finishCheck(
@@ -2925,6 +3049,7 @@ export class Conductor {
     config: ReturnType<typeof pinnedCheckConfiguration> | undefined,
   ) {
     const { store } = this.#options;
+    const execution = store.requireConductorExecution();
     const { flow } = attempt;
     const verify = flow.verify;
     const commit = state.candidateCommit;
@@ -2937,7 +3062,7 @@ export class Conductor {
         this.#advance(task, state, actorFailed(rejectedCode(paths)));
         return;
       }
-      store.workflowWrite((db, audit) => {
+      store.conductorWrite((db, audit) => {
         if (v2Task(db, task.id)?.revision === state.revision)
           recordFootprint(db, audit, {
             kind: "actual",
@@ -2971,7 +3096,7 @@ export class Conductor {
       return;
     }
     const previous = this.#runningCheck(task.id);
-    const runId = store.workflowWrite((db, audit) => {
+    const runId = store.conductorWrite((db, audit) => {
       if (
         !this.#canContinue() ||
         v2Task(db, task.id)?.revision !== state.revision
@@ -3010,8 +3135,9 @@ export class Conductor {
         reviewRuleVersion: store.v2ReviewRulesVersion(task.goalId),
       });
       return id;
-    });
+    }, execution);
     if (!runId) return;
+    let stopped = false;
     try {
       store.authorizeConductorEffect();
       const checked = await runTaskActor(
@@ -3028,6 +3154,8 @@ export class Conductor {
         },
         { v2: true },
       );
+      stopped = checked.stoppedByConductor === true;
+      if (stopped) return;
       conductorResult(store, checked.failure ? "failed" : undefined);
       const events = await attempt.journal.read();
       const result = workTail(events);
@@ -3052,7 +3180,7 @@ export class Conductor {
         },
       );
     } finally {
-      this.#interruptStaleCheck(state, runId);
+      this.#interruptStaleCheck(state, runId, stopped);
     }
   }
 
@@ -3099,6 +3227,7 @@ export class Conductor {
       checkConfiguration,
       scan = builtInCredentialScanner,
     } = this.#options;
+    const conductorExecution = store.requireConductorExecution();
     const { base, candidate: head } = pin;
     const gitDir = checkConfiguration!.gitDir;
     const reviewRuleVersion = store.v2ReviewRulesVersion(state.goalId);
@@ -3124,10 +3253,14 @@ export class Conductor {
       this.#advance(task, state, actorFailed("no-gates"));
       return;
     }
-    const current = () =>
-      this.#canContinue() &&
-      store.v2Task(task.id)?.revision === state.revision &&
-      !store.v2GoalDiscardRequested(state.goalId);
+    const current = () => {
+      store.requireConductorExecution(conductorExecution);
+      return (
+        this.#canContinue() &&
+        store.v2Task(task.id)?.revision === state.revision &&
+        !store.v2GoalDiscardRequested(state.goalId)
+      );
+    };
     const execution = attempt.flow.v2HostChecks;
     const hostPlan = await planV2HostChecks(
       store,
@@ -3156,13 +3289,15 @@ export class Conductor {
       if (!bindingCurrent()) return;
       if (checks.profile && execution?.prepareEnvironment) {
         try {
-          store.authorizeConductorEffect();
+          store.authorizeConductorEffect(true, conductorExecution);
           await execution.prepareEnvironment(head, checks.profile, () => {
+            store.requireConductorExecution(conductorExecution);
             if (!bindingCurrent()) throw new CheckStartCancelled();
-            store.assertConductorExecutionCurrent();
+            store.assertConductorExecutionCurrent(conductorExecution);
           });
         } catch (error) {
           if (
+            error instanceof StaleConductorExecution ||
             error instanceof HostAuditError ||
             error instanceof OrchestratorStoreError
           )
@@ -3232,6 +3367,7 @@ export class Conductor {
       hostPlan,
       scan,
       current,
+      conductorExecution,
     );
     if (skipBlocked) {
       this.#holdFeedback(task, state, skipBlocked, skipBlocked);
@@ -3239,7 +3375,7 @@ export class Conductor {
     }
     const runner = attempt.flow.verificationCheckRunner;
     if (!runner) throw new Error("missing-v2-check-runner");
-    const recover = store.workflowWrite((db, audit) => {
+    const recover = store.conductorWrite((db, audit) => {
       if (
         !this.#canContinue() ||
         v2Task(db, task.id)?.revision !== state.revision
@@ -3300,7 +3436,7 @@ export class Conductor {
                 head,
               );
             if (runsInVm && run.rerun) this.#chargeRecovery(state.taskId);
-            const runId = store.workflowWrite((db, audit) => {
+            const runId = store.conductorWrite((db, audit) => {
               if (
                 !this.#canContinue() ||
                 v2Task(db, task.id)?.revision !== state.revision
@@ -3357,7 +3493,7 @@ export class Conductor {
                   ...binding,
                 });
               return id;
-            });
+            }, conductorExecution);
             if (!runId) {
               if (store.v2Task(task.id)?.holdReason === "task-budget")
                 throw new CheckRecoveryExhausted();
@@ -3371,8 +3507,15 @@ export class Conductor {
             return runId;
           },
           finish: (id, status, result) => {
+            if (
+              result &&
+              typeof result === "object" &&
+              "code" in result &&
+              result.code === "credential-leak"
+            )
+              recordConductorBoundary(store, result.code);
             conductorResult(store);
-            const finished = store.workflowWrite((db, audit) => {
+            const finished = store.conductorWrite((db, audit) => {
               if (!finishCheckRun(db, audit, { runId: id, status, result }))
                 return false;
               if (flakyRecovery?.id === id) {
@@ -3384,7 +3527,7 @@ export class Conductor {
                 flakyRecovery = undefined;
               }
               return true;
-            });
+            }, conductorExecution);
             if (!finished && status === "skipped") return false;
             activeRunId = undefined;
             return finished;
@@ -3392,7 +3535,12 @@ export class Conductor {
         },
       });
     } catch (error) {
-      if (activeRunId) this.#interruptStaleCheck(state, activeRunId);
+      if (activeRunId)
+        this.#interruptStaleCheck(
+          state,
+          activeRunId,
+          conductorExecution.abort.signal.aborted,
+        );
       if (error instanceof StaleConductorExecution) throw error;
       if (error instanceof CheckRecoveryExhausted) return;
       if (error instanceof CheckSkipEvidenceError) {
@@ -3534,6 +3682,7 @@ export class Conductor {
             ...hostInputs,
             authorization: hostAuthorization,
             execution,
+            conductorExecution,
             scan,
             current: bindingCurrent,
             ...(this.#options.canStartWork && {
@@ -4006,6 +4155,7 @@ export class Conductor {
       },
       { v2: true },
     );
+    if (reviewed.stoppedByConductor) return;
     conductorResult(
       this.#options.store,
       reviewed.failure ? "failed" : undefined,
@@ -4063,7 +4213,7 @@ export class Conductor {
         };
       });
     if (pending) {
-      this.#options.store.transitionV2Task(task.id, state.revision, {
+      this.#options.store.transitionConductorTask(task.id, state.revision, {
         stage: state.stage,
         reason: "question-pending",
       });
@@ -4088,10 +4238,10 @@ export class Conductor {
     const { store, askPlanner, scan } = this.#options;
     const taskId = state.taskId;
     const write = <T>(run: (db: Connection, audit: WorkflowAudit) => T) =>
-      store.workflowWrite((db, audit) => {
+      store.conductorWrite((db, audit) => {
         if (v2Task(db, taskId)?.revision === state.revision)
           return run(db, audit);
-      });
+      }, turn.execution);
     const escalate = (
       reason: Parameters<typeof escalateQuestion>[4],
       text?: string,
@@ -4109,7 +4259,7 @@ export class Conductor {
       escalate(pending.reason ?? "planner-interrupted");
       return;
     }
-    if (!store.prepareGoalHandoffs(state.goalId)) return;
+    if (!store.prepareGoalHandoffs(state.goalId, turn.execution)) return;
     const note = store.getGoalNote(state.goalId);
     const { question, cause } = pending;
     const { baseMainCommit } = state;
@@ -4160,7 +4310,7 @@ export class Conductor {
       const authorized = write((db, audit) => {
         const current = executorQuestion(db, state);
         if (
-          !this.#canContinue() ||
+          !this.#canStart() ||
           store.hostCheckJob() ||
           !current?.pending ||
           current.id !== pending.id ||
@@ -4197,7 +4347,7 @@ export class Conductor {
         | "invalid-answer"
         | undefined;
       try {
-        store.authorizeConductorEffect();
+        store.authorizeConductorEffect(true, turn.execution);
         raw = await askPlanner({
           taskId,
           executionId,
@@ -4222,11 +4372,13 @@ export class Conductor {
                   error.code === "credential-leak"
                 ? "credential-leak"
                 : "planner-failed";
+      } finally {
+        store.recordConductorQuestionDuration(
+          turn.execution,
+          state,
+          Math.max(0, Math.floor(this.#durationNow() - startedAt)),
+        );
       }
-      const durationMs = Math.max(
-        0,
-        Math.floor(this.#durationNow() - startedAt),
-      );
       if (!reason) {
         try {
           const sources = strictSources(raw);
@@ -4236,11 +4388,12 @@ export class Conductor {
           reason = credentialHoldReason(error);
         }
       }
+      if (reason) recordConductorBoundary(store, reason);
+      if (reason && reason !== "credential-leak" && !this.#canContinue())
+        return;
       conductorResult(store, reason ? "failed" : undefined);
       if (
-        store.settleEditedConductorQuestion((db, audit) => {
-          if (durationMs)
-            recordV2RecoveryDuration(db, audit, state, durationMs);
+        store.settleEditedConductorQuestion(turn.execution, (db, audit) => {
           if (reason === "credential-leak") hold(db, audit, "credential-leak");
           else
             escalateQuestion(
@@ -4255,7 +4408,6 @@ export class Conductor {
         return;
       const parsed = parsePlannerQuestionAnswer(raw);
       write((db, audit) => {
-        if (durationMs) recordV2RecoveryDuration(db, audit, state, durationMs);
         if (reason === "credential-leak")
           return hold(db, audit, "credential-leak");
         const snapshot =
@@ -4317,11 +4469,20 @@ export class Conductor {
   async #restartInterrupted(
     task: Task,
     state: V2Task,
-    reuseCandidate?: {
-      event: Extract<IntegrationEvent, { kind: "candidate.created" }>;
-      flow: Attempt["flow"];
-    },
-    splitVmJobs = false,
+    {
+      reuseCandidate,
+      splitVmJobs,
+      keepPinnedStage,
+    }: {
+      reuseCandidate?:
+        | {
+            event: Extract<IntegrationEvent, { kind: "candidate.created" }>;
+            flow: Attempt["flow"];
+          }
+        | undefined;
+      splitVmJobs?: boolean;
+      keepPinnedStage?: true;
+    } = {},
   ) {
     const limitReached =
       state.stage === "implement"
@@ -4368,14 +4529,18 @@ export class Conductor {
       state,
       {
         type: "interrupted",
-        restartImplementation: !reuseCandidate,
+        restartImplementation: !reuseCandidate && !keepPinnedStage,
         limitReached,
       },
       this.#runningCheck(task.id),
       "interrupted",
       undefined,
       undefined,
-      limitReached || reuseCandidate ? {} : this.#freshAttempt(state),
+      limitReached || reuseCandidate
+        ? {}
+        : keepPinnedStage
+          ? { journalAttempt: state.journalAttempt + 1 }
+          : this.#freshAttempt(state),
     );
   }
 

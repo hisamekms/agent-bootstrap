@@ -1052,13 +1052,17 @@ agent-bootstrap concierge --continue
 
 ## Recover after a crash
 
-After confirming the launcher has stopped, run the operator CLI from a
-host terminal. If you use an explicit database, pass the same `--db`
-you use for the other operator commands.
+Workplace automatically recovers a scheduler session when its journal has
+an owner PID, that process has exited, and the ownership checks find no
+remaining VM reservations or volume leases. It records unfinished Conductor
+work as interrupted before resuming Tasks. Started Investigator runs and
+Planner answers to Executor questions go to the operator. The Publisher
+checks the remote state of unfinished operations before attempting them again.
 
-The session slot records unfinished work even after a crash. It does
-not establish that its owner has exited, so Workplace leaves crash
-recovery to the operator who can verify that the launcher has stopped.
+If Workplace reports `session-busy` after a crash, confirm that the old
+launcher has stopped. Run the operator CLI with the same target and database
+as Workplace. This also covers older scheduler sessions without a recorded
+PID and cases where the system has reused the PID.
 
 ```sh
 agent-bootstrap reconcile
@@ -1070,7 +1074,24 @@ in the prompt. The transaction ends the sessions and marks unfinished executions
 failed with code `interrupted`. The CLI prints the affected
 records. Reconciliation performs no replay and leaves pending proposals
 available for operator review. If the preview changes before confirmation,
-run the command again to see the current records.
+run the command again to see the current records. For a scheduler session
+ended by this command, Workplace accepts the recorded confirmation that the
+old launcher stopped and still checks for its resources before recording the
+unfinished work as interrupted.
+
+If startup reports `conductor-previous-resources-active`, check the VM names,
+reservation paths and volume names shown with the error. Use the same
+`MSB_HOME` as the old launcher. Stop all launchers and confirm that backend
+work has stopped and the listed VMs are absent, using the host's Microsandbox
+management procedure if cleanup is needed. Remove only the corresponding
+`.agent-bootstrap-create-*` files after confirming absence. See
+[Sandbox profiles](../sandbox-profiles.md) for reservation recovery. Check any
+listed volume with `agent-bootstrap volume status <name>`. After confirming
+that its VMs and other users, including volume shells, have stopped, clear a
+stale lease with `agent-bootstrap volume detach <name> --force`. Run
+`reconcile` if the old session remains, then start Workplace again. If the
+ownership check could not be read, check access to the original `MSB_HOME`
+and volume lease records before retrying.
 
 For an interrupted or uncertain integration, reconciliation also checks the
 private Goal branch and integration journal. It records success when the ref

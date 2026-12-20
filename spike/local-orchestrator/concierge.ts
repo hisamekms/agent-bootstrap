@@ -82,10 +82,12 @@ import {
   watchWorkplaceUpdate,
 } from "../../src/local-orchestrator/workplace-release.ts";
 import {
+  conductorOwnerVerifier,
   createWorkplaceUpdateControl,
   workplaceAdmissionNotices,
   workplaceOwnershipProbe,
 } from "../../src/local-orchestrator/workplace-update-control.ts";
+import { ConductorRecoveryError } from "../../src/local-orchestrator/conductor-execution.ts";
 import {
   readWorkplacePreflight,
   workplacePreflightBinding,
@@ -231,6 +233,25 @@ export function conciergeFailure(stage: string, error: unknown): string {
     return withCause(`volume/${error.code}`, error.next);
   if (error instanceof MsbHomeError)
     return withCause("runtime-home-invalid", error.next);
+  if (error instanceof ConductorRecoveryError) {
+    const { pid, resources } = error;
+    const blockers = resources
+      ? [
+          ...resources.reservations.map(
+            ({ vm, path }) =>
+              `VM ${JSON.stringify(vm)}, reservation ${JSON.stringify(path)}`,
+          ),
+          ...resources.volumes.map(
+            (name) => `Volume lease ${JSON.stringify(name)}`,
+          ),
+        ]
+      : ["The old launcher or its resource ownership could not be ruled out."];
+    return [
+      `${message} (${error.code}, PID ${pid})`,
+      ...blockers.map(escapeTerminalControls),
+      "next: Confirm the old launcher and any listed VMs have stopped. Follow Recover after a crash in docs/local-orchestrator/running.md to clear stale reservations and volume leases, then run agent-bootstrap reconcile with the same target if a session remains and retry Workplace.",
+    ].join("\n");
+  }
   if (error instanceof AuditStoreError)
     return withCause(
       `audit-store/${error.code}`,
@@ -387,7 +408,6 @@ export function prepareConciergeState(
   store.enableV2Runtime();
   store.configureGoalPublishing(publish);
   store.assertWorkflowV2Startup();
-  store.recoverInterruptedV2Executions();
 }
 
 async function launchConcierge(
@@ -601,7 +621,7 @@ async function launchConcierge(
   let research: ResearchService | undefined;
   let readLiveBase: (() => Promise<string>) | undefined;
   let taskPublisher: TaskPublisher | undefined;
-  let wakeConductor: (() => void) | undefined;
+  let wakeConductor: ((admissionOpen?: boolean) => void) | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
   const sessionIds: string[] = [];
   let schedulerSessionId: string | undefined;
@@ -1139,7 +1159,21 @@ async function launchConcierge(
           registerConductorWake(wake) {
             wakeConductor = wake;
           },
+          verifyConductorOwner: conductorOwnerVerifier(
+            home,
+            Object.fromEntries(
+              Object.entries(effective.config.volumes ?? {}).map(
+                ([name, definition]) => [
+                  name,
+                  new Volume(definition, userStateDirectory(target.env)),
+                ],
+              ),
+            ),
+          ),
           wakeTaskPublisher: () => taskPublisher?.wake(),
+          onConductorReady: () => {
+            if (!workplace) taskPublisher?.start();
+          },
           onLiveBase(current) {
             readLiveBase = current;
           },
@@ -1206,7 +1240,7 @@ async function launchConcierge(
         changed(open) {
           researchForSession.admissionChanged();
           taskPublisher?.wake();
-          if (open) wakeConductor?.();
+          wakeConductor?.(open);
         },
         ownership: workplaceOwnershipProbe(
           home,
@@ -1219,7 +1253,6 @@ async function launchConcierge(
       });
       update = control;
       workplace.registerUpdate(control);
-      taskPublisher.start(workplace.signal);
       result = await runRecyclingWorkplace(
         {
           ...apiOptions,
@@ -1274,6 +1307,7 @@ async function launchConcierge(
                   onSchedulerReady: () => {
                     control.recover();
                     schedulerReady = true;
+                    taskPublisher?.start(signal);
                   },
                   onRunnerDrain: (drain) => {
                     runnerDrain = drain;
@@ -1327,7 +1361,6 @@ async function launchConcierge(
       process.on("SIGINT", interrupt);
       process.on("SIGTERM", terminate);
       if (directStop) process.on("SIGHUP", hangup);
-      taskPublisher.start();
       result = await launchSession(
         directStop ? { signal: directStop.signal } : undefined,
       );
