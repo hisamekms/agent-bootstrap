@@ -228,7 +228,7 @@ test("Concierge secret grants require one private writable mount without env", (
     legacy.env,
   );
   for (const [mounts, reason, next] of [
-    [{}, /exactly one declared mount/, /local\.json/],
+    [{}, /exactly one declared mount/, /setup --target/],
     [{ history: { ...conciergeMount, mode: "ro" } }, /writable/, /read-write/],
     [
       { history: { ...conciergeMount, actors: ["Executor"] } },

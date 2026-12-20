@@ -59,7 +59,14 @@ targets with different Research grants can keep their own passes.
 
 ## Encrypted volumes and mounts
 
-Declare each volume under `volumes` in the user config. A definition has
+For Concierge history in secret-file mode, run
+`agent-bootstrap setup --target <path>` from an operator terminal. Setup
+creates the project's dedicated AES-256 APFS image, provisions its
+passphrase in Keychain, and adds the user volume definition and a private
+read-write Concierge mount without `env`. A noninteractive run shows the
+plan. Pass `--yes` with operator authorization to apply it.
+
+For other volumes, declare each volume under `volumes` in the user config. A definition has
 an absolute sparse image path, a Keychain service and
 `"attach": "while-running"`. Run `agent-bootstrap volume init <name>`
 to create the encrypted APFS image and provision its passphrase.

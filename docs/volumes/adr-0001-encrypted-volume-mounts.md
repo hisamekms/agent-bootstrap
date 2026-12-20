@@ -53,6 +53,7 @@ Volumes are defined only in the user config:
 - The volume is attached while any lease exists and detached after the
   last lease.
 - After `doctor`, `detach --force` recovers a stale lease.
+- `setup --target <path>` automatically provisions a dedicated encrypted Concierge volume and its private project mount using `init`.
 
 ### V2. Mounts are declared
 

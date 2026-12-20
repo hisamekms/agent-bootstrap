@@ -480,8 +480,8 @@ export class Volume {
     );
   }
 
-  #attach() {
-    const { image, keychainService } = this.#config;
+  #verifyImage() {
+    const { image } = this.#config;
     const info = lstatSync(image, { throwIfNoEntry: false });
     if (
       !info?.isFile() ||
@@ -504,15 +504,37 @@ export class Volume {
         "The disk image could not be verified as encrypted.",
         "Configure a user-owned encrypted APFS image and retry.",
       );
-    privateDirectory(this.mount, `${this.#subject} mount point`);
-    const key = this.#run(security, [
+  }
+
+  #keychainItem(password = false) {
+    return this.#run(security, [
       "find-generic-password",
       "-a",
       this.#account,
       "-s",
-      keychainService,
-      "-w",
+      this.#config.keychainService,
+      ...(password ? ["-w"] : []),
     ]);
+  }
+
+  /** Check an existing image and Keychain item without attaching or reading the passphrase. */
+  checkProvisioned() {
+    this.#verifyImage();
+    const item = this.#keychainItem();
+    item.stdout.fill(0);
+    if (item.status !== 0)
+      throw this.#error(
+        "volume-detached",
+        "The image exists but its Keychain item could not be confirmed.",
+        "Unlock the login Keychain and check the existing volume's Keychain item before retrying setup.",
+      );
+  }
+
+  #attach() {
+    const { image } = this.#config;
+    this.#verifyImage();
+    privateDirectory(this.mount, `${this.#subject} mount point`);
+    const key = this.#keychainItem(true);
     let input: Buffer | undefined;
     try {
       const passphrase = key.stdout.subarray(
@@ -938,7 +960,7 @@ export class Volume {
     };
   }
 
-  init() {
+  init(directory?: string) {
     const { image, keychainService } = this.#config;
     const uid = process.getuid?.();
     const gid = process.getgid?.();
@@ -960,13 +982,8 @@ export class Volume {
           "The image already exists or its parent is unavailable.",
           "Choose an unused image location in an existing directory.",
         );
-      const probe = this.#run(security, [
-        "find-generic-password",
-        "-a",
-        this.#account,
-        "-s",
-        keychainService,
-      ]);
+      const probe = this.#keychainItem();
+      probe.stdout.fill(0);
       if (probe.status !== 44)
         throw this.#error(
           "config-invalid",
@@ -1032,7 +1049,11 @@ export class Volume {
         command.fill(0);
       }
       this.#attach();
-      this.#detach();
+      try {
+        if (directory !== undefined) this.directory(directory, true);
+      } finally {
+        this.#detach();
+      }
     });
   }
 

@@ -1,7 +1,13 @@
 import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import { CODEX, codexBinaryPath } from "../src/codex-exec.ts";
-import { mkdtempDisposableSync, realpathSync } from "node:fs";
+import {
+  fstatSync,
+  mkdtempDisposableSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { addProject } from "../src/config/projects.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
@@ -30,6 +36,8 @@ import {
 import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
 import { type Check, type Host } from "../src/onboarding/prerequisites.ts";
 import { applySetup, setupPlan } from "../src/onboarding/setup.ts";
+import { SqliteAudit } from "../src/audit.ts";
+import { Volume } from "../src/volumes/volume.ts";
 import {
   ALPINE_3_23,
   DEBIAN_TRIXIE,
@@ -45,6 +53,7 @@ import {
   projectStateDirectory,
   privatePath,
   userConfigPath,
+  loadConfig,
 } from "../src/config/layers.ts";
 import { recordSecretTestPass } from "../src/local-orchestrator/secret-test-record.ts";
 import {
@@ -1404,6 +1413,341 @@ describe("agent-bootstrap", () => {
       new RegExp("require --allow-network"),
     );
     assert.deepEqual(calls, []);
+  });
+
+  test("target setup previews and provisions separate audited Concierge volumes with fake macOS tools", async () => {
+    using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
+    const root = await prepareFixture(temp.path);
+    const { host, calls } = fakeHost(root);
+    const targets = ["first project", "second project"].map((entry, index) => {
+      const repo = initConfigRepo(join(root, entry));
+      const project = addProject(
+        repo,
+        index === 0 ? "first" : "second",
+        host.env,
+      );
+      const local = join(
+        projectConfigDirectory(project.name, host.env),
+        "local.json",
+      );
+      const audit = join(
+        projectStateDirectory(project.name, host.env),
+        "audit.sqlite",
+      );
+      return { project, repo, local, audit };
+    });
+    const user = userConfigPath(host.env);
+    writePrivateConfig(user, configRoot(host.env), {
+      version: 1,
+      language: { output: "ja" },
+      claude: { auth: "external" },
+      secrets: { fixture: { keychainService: "fixture-tool" } },
+    });
+    for (const { local } of targets)
+      writePrivateConfig(local, configRoot(host.env), {
+        version: 1,
+        secretEnv: { TOOL_TOKEN: { secret: "fixture", actors: ["Concierge"] } },
+      });
+    const diskCalls: string[] = [];
+    const keys = new Map<string, string>();
+    const mounts = new Map<string, string>();
+    const mountDirectories = new Map<string, string>();
+    host.openVolume = (definition, state, name) => {
+      const { image, keychainService } = definition;
+      const volume = new Volume(
+        definition,
+        state,
+        (file, args, input) => {
+          const [action] = args;
+          diskCalls.push(action!);
+          const result = (status = 0, value = "") => ({
+            status,
+            stdout: Buffer.from(value),
+          });
+          if (file.endsWith("/plutil"))
+            return result(
+              0,
+              JSON.stringify({
+                images: Array.from(mounts, ([image, mount]) => ({
+                  "image-path": image,
+                  "system-entities": [
+                    { "mount-point": mount, "dev-entry": "/dev/disk99s1" },
+                  ],
+                })),
+              }),
+            );
+          if (action === "find-generic-password") {
+            const key = keys.get(keychainService);
+            return key
+              ? result(0, args.includes("-w") ? key + "\n" : "")
+              : result(44);
+          }
+          if (action === "-i") {
+            const target = targets.find(({ project }) =>
+              name.includes(project.id),
+            )!;
+            const audit = new SqliteAudit(target.audit, { readonly: true });
+            try {
+              const last = audit.readSince({}).at(-1);
+              assert.ok(last?.table === "audit_events");
+              assert.equal(last.kind, "operation.allowed");
+              assert.deepEqual(last.detail, { volumeName: name });
+            } finally {
+              audit.close();
+            }
+            const key = input?.toString().match(/-w ([0-9a-f]{64})\n$/)?.[1];
+            assert.ok(key);
+            keys.set(keychainService, key);
+          }
+          if (action === "create") {
+            assert.ok(args.includes("APFS") && args.includes("AES-256"));
+            assert.equal(input?.toString(), keys.get(keychainService) + "\0");
+            assert.ok(
+              args.every((arg) => !arg.includes(keys.get(keychainService)!)),
+            );
+            writeFileSync(image, "", { flag: "wx", mode: 0o600 });
+          }
+          if (action === "isencrypted") return result(0, "encrypted: YES\n");
+          if (action === "attach") {
+            const mount = args[args.indexOf("-mountpoint") + 1]!;
+            mounts.set(image, mount);
+            mountDirectories.set(name, mount);
+          }
+          if (action === "detach") mounts.delete(image);
+          return result();
+        },
+        {
+          volume: name,
+          mountIo: { rootStat: fstatSync, deviceNumber: () => statSyncDevice },
+        },
+      );
+      const statSyncDevice = statSync(root).dev;
+      return volume;
+    };
+
+    for (const [index, target] of targets.entries()) {
+      const args = ["setup", "--target", target.repo, "--json"];
+      const before = await readFile(user, "utf8");
+      const preview = await invoke(args, root, host);
+      assert.equal(preview.code, 0, preview.stdout);
+      const plan = JSON.parse(preview.stdout);
+      assert.equal(plan.mode, "plan");
+      assert.equal(plan.conciergeVolume.createImage, true);
+      assert.match(plan.next, /--yes/);
+      assert.equal(await readFile(user, "utf8"), before);
+      assert.equal(keys.size, index);
+      const output =
+        index === 0
+          ? await invoke([...args, "--yes"], root, host)
+          : await invoke(args, root, host, {
+              isTTY: true,
+              prompt: (question) => {
+                assert.match(question, /encrypted Concierge volume/);
+                return "setup";
+              },
+            });
+      assert.equal(output.code, 0, output.stdout + output.stderr);
+      assert.equal(JSON.parse(output.stdout).mode, "applied");
+      const { name, directory } = plan.conciergeVolume;
+      const config = loadConfig(host.env, dirname(target.local)).config;
+      const [mount] = Object.values(config.mounts ?? {});
+      assert.deepEqual(mount, {
+        actors: ["Concierge"],
+        mode: "rw",
+        path: "/mnt/concierge-history",
+        dir: directory,
+        volume: name,
+      });
+      assert.deepEqual(config.language, { output: "ja" });
+      assert.equal((await stat(user)).mode & 0o777, 0o600);
+      assert.equal((await stat(target.local)).mode & 0o777, 0o600);
+      const mountRoot = mountDirectories.get(name)!;
+      for (const path of [mountRoot, join(mountRoot, directory)]) {
+        const info = await stat(path);
+        assert.ok(info.isDirectory());
+        assert.equal(info.uid, process.getuid?.());
+        assert.equal(info.mode & 0o777, 0o700);
+      }
+      const audit = new SqliteAudit(target.audit, { readonly: true });
+      try {
+        const rows = audit
+          .readSince({})
+          .filter((entry) => entry.table === "audit_events");
+        assert.deepEqual(
+          rows.map(({ kind, operation, detail }) => [kind, operation, detail]),
+          [
+            ["operation.requested", "volume.create", { volumeName: name }],
+            ["operation.allowed", "volume.create", { volumeName: name }],
+            [
+              "operation.finished",
+              "volume.create",
+              { volumeName: name, reused: false },
+            ],
+          ],
+        );
+        for (const key of keys.values())
+          assert.equal(
+            (output.stdout + output.stderr + JSON.stringify(rows)).includes(
+              key,
+            ),
+            false,
+          );
+      } finally {
+        audit.close();
+      }
+      const inodes = await Promise.all(
+        [user, target.local, config.volumes![name]!.image].map((file) =>
+          stat(file),
+        ),
+      );
+      const previousCalls = diskCalls.length;
+      const again = await invoke([...args, "--yes"], root, host);
+      assert.equal(again.code, 0, again.stdout);
+      assert.deepEqual(diskCalls.slice(previousCalls), [
+        "isencrypted",
+        "find-generic-password",
+      ]);
+      assert.deepEqual(
+        (
+          await Promise.all(
+            [user, target.local, config.volumes![name]!.image].map((file) =>
+              stat(file),
+            ),
+          )
+        ).map(({ ino }) => ino),
+        inodes.map(({ ino }) => ino),
+      );
+    }
+    assert.equal(keys.size, 2);
+    assert.equal(mountDirectories.size, 2);
+    assert.equal(diskCalls.filter((action) => action === "create").length, 2);
+    const first = targets[0]!;
+    const args = ["setup", "--target", first.repo, "--yes", "--json"];
+    const local = JSON.parse(await readFile(first.local, "utf8"));
+    delete local.mounts;
+    writePrivateConfig(first.local, configRoot(host.env), local);
+    const resumed = await invoke(args, root, host);
+    assert.equal(resumed.code, 0, resumed.stdout);
+    const repair = JSON.parse(resumed.stdout).result.conciergeVolume;
+    assert.equal(repair.writeMount, true);
+    assert.equal(repair.writeDefinition, false);
+    assert.equal(repair.createImage, false);
+    assert.equal(diskCalls.filter((action) => action === "create").length, 2);
+
+    // A remaining image with a missing Keychain item needs operator recovery.
+    keys.delete(repair.keychainService);
+    const bytes = await readFile(first.local);
+    const missingKey = await invoke(args, root, host);
+    assert.equal(missingKey.code, 1);
+    assert.match(
+      JSON.parse(missingKey.stdout).next,
+      /existing volume's Keychain item/,
+    );
+    assert.deepEqual(await readFile(first.local), bytes);
+    assert.deepEqual(calls, []);
+  });
+
+  test("target setup preserves partial and conflicting volume configuration", async () => {
+    using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
+    const root = await prepareFixture(temp.path);
+    const { host } = fakeHost(root);
+    const repo = initConfigRepo(join(root, "target"));
+    const project = addProject(repo, undefined, host.env);
+    const local = join(
+      projectConfigDirectory(project.name, host.env),
+      "local.json",
+    );
+    const user = userConfigPath(host.env);
+    const args = ["setup", "--target", repo, "--json"];
+    const { conciergeVolume } = JSON.parse(
+      (await invoke(args, root, host)).stdout,
+    );
+    const { name, image } = conciergeVolume;
+    const definition = {
+      image,
+      keychainService: `agent-bootstrap.${name}`,
+      attach: "while-running",
+    };
+    const config = { version: 1, volumes: { [name]: definition } };
+    writePrivateConfig(user, configRoot(host.env), config);
+    const audit = join(
+      projectStateDirectory(project.name, host.env),
+      "audit.sqlite",
+    );
+    await mkdir(dirname(audit), { recursive: true, mode: 0o700 });
+    await writeFile(audit, "invalid audit", { mode: 0o600 });
+    host.openVolume = (definition, state) =>
+      new Volume(definition, state, () =>
+        assert.fail("unexpected disk or Keychain command"),
+      );
+    const failed = await invoke([...args, "--yes"], root, host);
+    assert.equal(failed.code, 1);
+    assert.match(failed.stdout, /could not record the volume operation/);
+    await assert.rejects(stat(local), { code: "ENOENT" });
+
+    const other = addProject(
+      initConfigRepo(join(root, "other")),
+      undefined,
+      host.env,
+    );
+    const otherLocal = join(
+      projectConfigDirectory(other.name, host.env),
+      "local.json",
+    );
+    writePrivateConfig(otherLocal, configRoot(host.env), {
+      version: 1,
+      mounts: {
+        existing: {
+          volume: name,
+          dir: "different",
+          path: "/mnt/different",
+          actors: ["Planner"],
+          mode: "ro",
+        },
+      },
+    });
+    const conflict = await invoke([...args, "--yes"], root, host);
+    assert.equal(conflict.code, 1);
+    assert.match(JSON.parse(conflict.stdout).next, /project other/);
+    await assert.rejects(stat(local), { code: "ENOENT" });
+    assert.deepEqual(JSON.parse(await readFile(user, "utf8")), config);
+
+    writePrivateConfig(otherLocal, configRoot(host.env), { version: 1 });
+    writePrivateConfig(local, configRoot(host.env), {
+      version: 1,
+      mounts: {
+        history: {
+          volume: name,
+          dir: "history",
+          path: "/mnt/history",
+          actors: ["Concierge"],
+          mode: "rw",
+        },
+      },
+    });
+    host.openVolume = (definition, state, name) =>
+      new Volume(
+        definition,
+        state,
+        () => ({ status: 0, stdout: Buffer.from('{"images":[]}') }),
+        { volume: name },
+      );
+    const doctor = await invoke(
+      ["doctor", "--target", repo, "--json"],
+      root,
+      host,
+    );
+    const missingImage = (JSON.parse(doctor.stdout) as Check[]).find(
+      ({ id }: Check) => id === `volumes.${name}`,
+    );
+    assert.equal(missingImage?.detail, "The image is missing.");
+    assert.match(missingImage.fix[0] ?? "", /setup --target /);
+    const repair = JSON.parse(
+      (await invoke(args, root, host)).stdout,
+    ).conciergeVolume;
+    assert.equal(repair.createImage, true);
+    assert.equal(repair.writeDefinition, false);
+    assert.equal(repair.writeMount, false);
   });
 
   test("setup refuses a mismatching build and preserves the lock", async () => {

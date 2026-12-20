@@ -42,23 +42,24 @@ export const helpTopics = {
   },
   setup: {
     purpose:
-      "Stage SHA-256-pinned guest artifacts and build the locked images. Pass --profiles to include db, browser, and bun-glibc.",
+      "Prepare a registered target's dedicated encrypted Concierge volume, stage SHA-256-pinned guest artifacts and build the locked images. Pass --profiles to include db, browser, and bun-glibc.",
     prerequisites:
       "Use doctor to prepare Bun, mise, Microsandbox 0.7.16, checkout dependencies, and a Microsandbox home. The home must be owned by the current user, have no group or other write permissions, and have an absolute real path of at most 40 bytes. The default is $HOME/.msb. Override it with microsandbox.home in the user config or with MSB_HOME, which takes precedence.",
     commands: [
       'mkdir -m 700 -p "$HOME/.msb"',
       "mise --no-config --no-env --no-hooks install microsandbox@0.7.16",
       "agent-bootstrap setup --json",
+      "agent-bootstrap setup --target <path>",
       "agent-bootstrap setup --allow-network",
       "agent-bootstrap setup --allow-network --profiles",
       ...configureClaude,
       provisionKeychain,
     ],
     output:
-      "Default setup prints pinned URLs, hashes and image references. Applying setup downloads missing inputs and builds missing images sequentially. Additional secret-file packages are included when the effective configuration grants a secret. Use --target to select a registered project's configuration. Build VMs use an audited gateway limited to recipe destinations. The browser build uses a pinned Debian base and signed, hash-pinned snapshot metadata. Setup lists the build audit database and allowlist for each profile. A digest mismatch stops setup before the image is published under its locked reference.",
+      "With --target, setup prepares the registered project's dedicated Concierge volume on macOS. It adds a user volume definition and a private read-write mount for Concierge alone, creates the AES-256 APFS image, and stores its passphrase in Keychain. A noninteractive run without --yes prints the plan. With --allow-network, setup downloads missing pinned inputs and builds missing images sequentially. Additional secret-file packages are included when the effective configuration grants a secret. Build VMs use an audited gateway limited to recipe destinations. The browser build uses a pinned Debian base and signed, hash-pinned snapshot metadata. Setup lists the build audit database and allowlist for each profile. A digest mismatch stops setup before the image is published under its locked reference.",
     next: "API-key mode is the default. Enter the API key at the Keychain prompt, then run agent-bootstrap doctor.",
     human:
-      "Authorize network access and VM builds. Agents may pass --allow-network --yes only with explicit authorization. Provision Keychain from the operator terminal.",
+      "Authorize Concierge volume preparation and, when requested, network access and VM builds. Agents may pass --yes only with explicit authorization. Provision the Claude API key from the operator terminal if needed.",
   },
   environment: {
     purpose: "Build, inspect or prune a registered target's Bun environment.",
@@ -266,7 +267,7 @@ export const helpTopics = {
     purpose:
       "Manage encrypted volumes and open an audited operator shell for a declared mount.",
     prerequisites:
-      "Define volumes in the user config. The shell requires an operator terminal.",
+      "Use setup --target <path> to prepare the dedicated Concierge volume. Define other volumes in the user config. The shell requires an operator terminal.",
     commands: [
       "agent-bootstrap volume init <name>",
       "agent-bootstrap volume status <name>",
@@ -414,7 +415,7 @@ export const onboardingOutputs = {
   setup: {
     usage:
       "setup [--target <path>] [--allow-network] [--yes] [--profiles] [--json]",
-    json: "{ mode, artifacts, images, keychain, next } and result when applied. Output paths are relative to the bootstrap checkout.",
+    json: "{ mode, artifacts, images, keychain, next }, conciergeVolume for an explicit target, and result when applied. Artifact paths are relative to the bootstrap checkout.",
   },
   environment: {
     usage:

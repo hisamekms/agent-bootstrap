@@ -37,7 +37,7 @@ The operator updates local main. In opted-in projects the trusted host publishes
 
 ## setup
 
-Stage SHA-256-pinned guest artifacts and build the locked images. Pass --profiles to include db, browser, and bun-glibc.
+Prepare a registered target's dedicated encrypted Concierge volume, stage SHA-256-pinned guest artifacts and build the locked images. Pass --profiles to include db, browser, and bun-glibc.
 
 **Prerequisites**  
 Use doctor to prepare Bun, mise, Microsandbox 0.7.16, checkout dependencies, and a Microsandbox home. The home must be owned by the current user, have no group or other write permissions, and have an absolute real path of at most 40 bytes. The default is $HOME/.msb. Override it with microsandbox.home in the user config or with MSB_HOME, which takes precedence.
@@ -46,6 +46,7 @@ Use doctor to prepare Bun, mise, Microsandbox 0.7.16, checkout dependencies, and
 mkdir -m 700 -p "$HOME/.msb"
 mise --no-config --no-env --no-hooks install microsandbox@0.7.16
 agent-bootstrap setup --json
+agent-bootstrap setup --target <path>
 agent-bootstrap setup --allow-network
 agent-bootstrap setup --allow-network --profiles
 agent-bootstrap config edit
@@ -53,13 +54,13 @@ security add-generic-password -s agent-bootstrap-claude -a "$(id -un)" -w
 ```
 
 **Expected output**  
-Default setup prints pinned URLs, hashes and image references. Applying setup downloads missing inputs and builds missing images sequentially. Additional secret-file packages are included when the effective configuration grants a secret. Use --target to select a registered project's configuration. Build VMs use an audited gateway limited to recipe destinations. The browser build uses a pinned Debian base and signed, hash-pinned snapshot metadata. Setup lists the build audit database and allowlist for each profile. A digest mismatch stops setup before the image is published under its locked reference.
+With --target, setup prepares the registered project's dedicated Concierge volume on macOS. It adds a user volume definition and a private read-write mount for Concierge alone, creates the AES-256 APFS image, and stores its passphrase in Keychain. A noninteractive run without --yes prints the plan. With --allow-network, setup downloads missing pinned inputs and builds missing images sequentially. Additional secret-file packages are included when the effective configuration grants a secret. Build VMs use an audited gateway limited to recipe destinations. The browser build uses a pinned Debian base and signed, hash-pinned snapshot metadata. Setup lists the build audit database and allowlist for each profile. A digest mismatch stops setup before the image is published under its locked reference.
 
 **Next action**  
 API-key mode is the default. Enter the API key at the Keychain prompt, then run agent-bootstrap doctor.
 
 **Human involvement**  
-Authorize network access and VM builds. Agents may pass --allow-network --yes only with explicit authorization. Provision Keychain from the operator terminal.
+Authorize Concierge volume preparation and, when requested, network access and VM builds. Agents may pass --yes only with explicit authorization. Provision the Claude API key from the operator terminal if needed.
 
 ## environment
 
@@ -368,7 +369,7 @@ The operator updates local main. In opted-in projects the trusted host publishes
 Manage encrypted volumes and open an audited operator shell for a declared mount.
 
 **Prerequisites**  
-Define volumes in the user config. The shell requires an operator terminal.
+Use setup --target <path> to prepare the dedicated Concierge volume. Define other volumes in the user config. The shell requires an operator terminal.
 
 ```sh
 agent-bootstrap volume init <name>
@@ -415,7 +416,7 @@ Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records b
 - `agent-bootstrap help [topic] [--json] | help --agent` → { topics, commands, exitCodes }
 - `agent-bootstrap doctor [--target <path>] [--claude-auth <api-key|external>] [--json] | doctor --workflow-v1 [--json]` → Array of checks with layer sources, actor harnesses, and Sign in with ChatGPT grant presence. Exit 3 also returns the array. The next action goes to stderr. With --workflow-v1, an array of registered projects with read-only history counts, local evidence to reconcile, and a read status.
 - `agent-bootstrap codex authorize | codex forget [--json]` → Grant management on the macOS host. Authorize requires a TTY and browser consent. JSON success is { status }.
-- `agent-bootstrap setup [--target <path>] [--allow-network] [--yes] [--profiles] [--json]` → { mode, artifacts, images, keychain, next } and result when applied. Output paths are relative to the bootstrap checkout.
+- `agent-bootstrap setup [--target <path>] [--allow-network] [--yes] [--profiles] [--json]` → { mode, artifacts, images, keychain, next }, conciergeVolume for an explicit target, and result when applied. Artifact paths are relative to the bootstrap checkout.
 - `agent-bootstrap environment build --target <path> --allow-network | environment status --target <path> [--json] | environment prune --target <path> [--keep <count>] [--max-age-days <days>]` → Build reports key, cacheHit, size and any warning. Status reports key, state, hasLock and size. Prune reports removed keys.
 - `agent-bootstrap concierge [--target <path>] [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--json]` → { status, next } after an interactive TTY session. Transcript goes to stderr.
 - `agent-bootstrap workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge [--dev-bridge-host-checks] [--dev-bridge-port <n>] [--dev-bridge-allow-origin <https-origin>]]` → Text output includes the loopback URL with --dev-bridge and a second, remote URL with --dev-bridge-allow-origin.
