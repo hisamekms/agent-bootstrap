@@ -7577,9 +7577,9 @@ test("Workplace update keeps the same repair draft after a repeat hold", async (
   const draft = OrchestratorStore.readRepairDrafts(env.filename, {
     limit: 1,
   })[0];
-  assert.ok(draft);
-  const reference = { id: draft.id, title };
-  assert.deepEqual(store.workplaceUpdateResumable()[0]?.repairDraft, reference);
+  assert.ok(draft && !("withheld" in draft));
+  assert.equal(draft.draft.title, title);
+  assert.deepEqual(store.workplaceUpdateResumable()[0]?.repairDraft, draft);
 
   store.resumeV2Task(taskId, firstHold.revision, "cli");
   holdForDiagnosis(env);
@@ -7588,7 +7588,7 @@ test("Workplace update keeps the same repair draft after a repeat hold", async (
   assert.equal(repeatHold.holdReason, "investigator-human");
   assert.equal(routing(env)?.reason, "repeat-hold");
   assert.equal(diagnoses, 1);
-  assert.deepEqual(store.workplaceUpdateResumable()[0]?.repairDraft, reference);
+  assert.deepEqual(store.workplaceUpdateResumable()[0]?.repairDraft, draft);
 
   store.resumeV2Task(taskId, repeatHold.revision, "cli");
   holdForDiagnosis(env, "secret-test-required");

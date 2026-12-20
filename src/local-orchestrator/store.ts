@@ -13861,7 +13861,7 @@ ${result.tail}`,
             })
           )
             return [];
-          const repairDraft = repairDraftForHold(this.#db, state);
+          const repairDraft = repairDraftForHold(this.#db, state, task.goalId);
           const originalHold = investigatorOriginalHoldDetails(this.#db, state);
           return [
             {

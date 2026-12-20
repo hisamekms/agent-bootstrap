@@ -172,7 +172,15 @@ export async function workplaceUpdateFlow<
       auditFailed = true;
       port.report("workplace-result-audit-failed", state);
     }
-    reportReady?.();
+    try {
+      reportReady?.();
+    } catch {
+      try {
+        port.report("workplace-ready-report-failed", state);
+      } catch {
+        // A warning can also fail if the output stream is unavailable.
+      }
+    }
     // This command still owns the verified launcher's lifeline.
     return (await exited) || Number(auditFailed);
   } catch (error) {
@@ -859,13 +867,16 @@ export async function runWorkplaceUpdate(
                   );
                 }
                 if (repairDraft) {
-                  const title =
-                    "withheld" in repairDraft
-                      ? "件名は検査で伏せています"
-                      : escapeTerminalControls(repairDraft.title);
-                  emit(
-                    `  修理案 ${title}（repair-drafts ID ${repairDraft.id}）`,
-                  );
+                  if ("withheld" in repairDraft) {
+                    emit("  修理案あり（伏せた）");
+                  } else {
+                    const title = escapeTerminalControls(repairDraft.title)
+                      .replaceAll("「", "\\u300c")
+                      .replaceAll("」", "\\u300d");
+                    emit(
+                      `  修理案 repair-drafts ID ${escapeTerminalControls(repairDraft.id)} 「${title}」`,
+                    );
+                  }
                 }
               }
             },
@@ -884,7 +895,13 @@ export async function runWorkplaceUpdate(
         );
         return;
       }
-      if (state === "ready") {
+      if (code === "workplace-ready-report-failed") {
+        io.stderr.write(
+          "警告: Workplace の起動後の案内を表示できませんでした。\n",
+        );
+        return;
+      }
+      if (code === "workplace-result-audit-failed" && state === "ready") {
         emit(
           `${code}  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。`,
         );
