@@ -81,17 +81,15 @@ export function conductorOwnerVerifier(
   const canonicalHome = realpathSync(home);
   const digest = digestCanonicalHome(canonicalHome);
   return async (pid, launcherStopped, previousDigest) => {
-    if (previousDigest === undefined)
-      throw new ConductorRecoveryError(pid, undefined, "missing-home");
-    const legacy = previousDigest === null;
-    if (!legacy && digest !== previousDigest)
-      throw new ConductorRecoveryError(pid, undefined, "different-home");
+    if (digest !== previousDigest)
+      throw new ConductorRecoveryError(
+        pid,
+        undefined,
+        previousDigest == null ? "missing-home" : "different-home",
+      );
     let resources: ConductorRecoveryError["resources"];
     try {
-      if (
-        (legacy || (!launcherStopped && pid !== process.pid)) &&
-        ownerAlive(pid)
-      )
+      if (!launcherStopped && pid !== process.pid && ownerAlive(pid))
         return false;
       resources = {
         reservations: (

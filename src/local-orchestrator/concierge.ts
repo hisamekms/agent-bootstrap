@@ -314,13 +314,12 @@ export interface ConciergeDeps {
   ) => Promise<Pick<HostApiServer, "close">>;
 }
 
-export interface ConciergeOptions {
+interface ConciergeLaunchOptions {
   readonly repoRoot: string;
   readonly target?: Awaited<ReturnType<typeof resolveTarget>>;
   readonly model: string;
   readonly mode?: PermissionMode;
   readonly continue?: boolean;
-  readonly schedulerOnly?: true;
   readonly onSchedulerReady?: () => void;
   readonly onConductorReady?: () => void;
   readonly canStartWork?: () => boolean;
@@ -346,7 +345,6 @@ export interface ConciergeOptions {
     wake: ((admissionOpen?: boolean) => void) | undefined,
   ) => void;
   readonly verifyConductorOwner?: VerifyConductorOwner;
-  readonly conductorMsbHomeDigest?: string;
   readonly wakeTaskPublisher?: () => void;
   readonly onRunnerDrain?: (
     drain: Promise<void>,
@@ -354,6 +352,18 @@ export interface ConciergeOptions {
   ) => void;
   readonly signal?: AbortSignal;
 }
+
+export type ConciergeOptions = ConciergeLaunchOptions &
+  (
+    | {
+        readonly schedulerOnly?: true | undefined;
+        readonly conductorMsbHomeDigest: string;
+      }
+    | {
+        readonly schedulerOnly?: undefined;
+        readonly conductorMsbHomeDigest?: undefined;
+      }
+  );
 
 function exited(child: ReturnType<typeof spawn>): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -1264,11 +1274,20 @@ export async function startConcierge(
   }
   options.signal?.throwIfAborted();
   const invocationId = randomUUID();
-  const sessionId = store.startSession(
-    "Concierge",
-    invocationId,
-    schedulerOnly ? "scheduler" : interactiveOnly ? "interactive" : true,
-    options.conductorMsbHomeDigest,
+  const sessionId = (
+    schedulerOnly
+      ? store.startSession(
+          "Concierge",
+          invocationId,
+          "scheduler",
+          options.conductorMsbHomeDigest,
+        )
+      : store.startSession(
+          "Concierge",
+          invocationId,
+          interactiveOnly ? "interactive" : true,
+          options.conductorMsbHomeDigest,
+        )
   ).id;
   let snapshotDir: string | undefined;
   let secretDelivery: SecretFileDelivery | undefined;

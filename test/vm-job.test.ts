@@ -724,18 +724,18 @@ test("a busy waiter skips a locked heartbeat and keeps its turn across a long dr
   }
 });
 
-test("a hung drain stops refreshing its turn 60 s after its last attempt", async (t) => {
+test("a drain past the heartbeat cap keeps waiting and refreshes its turn on the next poll", async (t) => {
   using state = fixture();
   state.configure({ slots: 2 });
   const release = tryStartVmJob(state.env, shared);
   assert.ok(release);
   const waiter = createExclusiveVmJobWaiter(state.env);
-  const hung = Promise.withResolvers<void>();
+  const drained = Promise.withResolvers<void>();
   const now = Date.now();
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
   const poll = waiter.poll(async () => {
     assert.equal(waiter.tryStart(), undefined);
-    await hung.promise;
+    await drained.promise;
   });
   try {
     // Within the bridge, the turn stays fresh and blocks shared starts.
@@ -749,8 +749,20 @@ test("a hung drain stops refreshing its turn 60 s after its last attempt", async
     assert.ok(next);
     next();
     assert.equal(waiter.pending, true);
+
+    drained.resolve();
+    await poll;
+    await waiter.poll(async () => {
+      assert.equal(waiter.tryStart(), undefined);
+    });
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    release();
+    const exclusive = waiter.tryStart();
+    assert.ok(exclusive);
+    exclusive();
+    assert.equal(waiter.pending, false);
   } finally {
-    hung.resolve();
+    drained.resolve();
     await poll.catch(() => {});
     release();
     waiter.cancel();
