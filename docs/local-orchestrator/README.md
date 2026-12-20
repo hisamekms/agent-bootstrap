@@ -99,5 +99,9 @@ Goals with a pending Task proposal or only withdrawn Tasks appear in operator
 attention.
 
 A Concierge session with a pending drain closes when its runner finishes.
-If the launcher exits before it can write the closing record, run the operator
-CLI's `reconcile` command after verifying that the old launcher is stopped.
+After a crash, Workplace can recover a scheduler session whose recorded owner
+has exited and whose VM reservations and volume leases are clear. When
+Workplace needs an operator confirmation, confirm the old launcher stopped
+and run `agent-bootstrap reconcile` with the same target. See
+[Recover after a crash](running.md#recover-after-a-crash) for the procedure
+when resources remain.

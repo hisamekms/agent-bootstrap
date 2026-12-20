@@ -82,11 +82,12 @@ import {
   watchWorkplaceUpdate,
 } from "../../src/local-orchestrator/workplace-release.ts";
 import {
+  conductorOwnerVerifier,
   createWorkplaceUpdateControl,
   workplaceAdmissionNotices,
   workplaceOwnershipProbe,
 } from "../../src/local-orchestrator/workplace-update-control.ts";
-import { processAlive } from "../../src/local-orchestrator/workplace-update-state.ts";
+import { ConductorRecoveryError } from "../../src/local-orchestrator/conductor-execution.ts";
 import {
   readWorkplacePreflight,
   workplacePreflightBinding,
@@ -232,6 +233,25 @@ export function conciergeFailure(stage: string, error: unknown): string {
     return withCause(`volume/${error.code}`, error.next);
   if (error instanceof MsbHomeError)
     return withCause("runtime-home-invalid", error.next);
+  if (error instanceof ConductorRecoveryError) {
+    const { pid, resources } = error;
+    const blockers = resources
+      ? [
+          ...resources.reservations.map(
+            ({ vm, path }) =>
+              `VM ${JSON.stringify(vm)}, reservation ${JSON.stringify(path)}`,
+          ),
+          ...resources.volumes.map(
+            (name) => `Volume lease ${JSON.stringify(name)}`,
+          ),
+        ]
+      : ["The old launcher or its resource ownership could not be ruled out."];
+    return [
+      `${message} (${error.code}, PID ${pid})`,
+      ...blockers.map(escapeTerminalControls),
+      "next: Confirm the old launcher and any listed VMs have stopped. Follow Recover after a crash in docs/local-orchestrator/running.md to clear stale reservations and volume leases, then run agent-bootstrap reconcile with the same target if a session remains and retry Workplace.",
+    ].join("\n");
+  }
   if (error instanceof AuditStoreError)
     return withCause(
       `audit-store/${error.code}`,
@@ -1139,18 +1159,17 @@ async function launchConcierge(
           registerConductorWake(wake) {
             wakeConductor = wake;
           },
-          async verifyConductorOwner(pid) {
-            if (pid !== process.pid && processAlive(pid)) return false;
-            const { sandboxes, leases } = await workplaceOwnershipProbe(
-              home,
-              Object.values(effective.config.volumes ?? {}).map(
-                (definition) =>
+          verifyConductorOwner: conductorOwnerVerifier(
+            home,
+            Object.fromEntries(
+              Object.entries(effective.config.volumes ?? {}).map(
+                ([name, definition]) => [
+                  name,
                   new Volume(definition, userStateDirectory(target.env)),
+                ],
               ),
-              pid,
-            )();
-            return !sandboxes.length && !leases;
-          },
+            ),
+          ),
           wakeTaskPublisher: () => taskPublisher?.wake(),
           onConductorReady: () => {
             if (!workplace) taskPublisher?.start();

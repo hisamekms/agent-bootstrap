@@ -79,7 +79,10 @@ import {
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
 import type { ExecResult } from "../src/sandbox-runtime.ts";
-import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
+import {
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
 import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -196,6 +199,7 @@ type Options = {
   revisionPin?: () => typeof pin;
   verifyObservation?: (id: string, observed: ActorResult) => void;
   onJournalRead?: () => void;
+  onReadV2Journal?: () => Promise<void>;
   onJournalNoteRead?: () => Promise<void>;
   readRecoverySettings?: NonNullable<
     ConstructorParameters<
@@ -350,6 +354,7 @@ function fixture(options: Options = {}) {
       }),
       tasks: {
         async readV2Journal(id, attempt) {
+          if (options.onReadV2Journal) await options.onReadV2Journal();
           return [...(journals.get(`${id}:${attempt}`) ?? [])];
         },
         readV2RecoverySettings: () => options.readRecoverySettings?.(),
@@ -1323,6 +1328,22 @@ for (const [ticks, tail] of [
     assert.equal(f.calls.at(-1), "worker");
   });
 }
+
+test("D20 restart keeps a genuine recorded Reviewer concern", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  const run = interruptedActor(f, "review");
+  f.journal().push(
+    { kind: "review.authorized", ...pin, at },
+    { kind: "review.submitted", run, digest, review: "concern", at },
+  );
+  assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.stage().holdReason, "review-concern");
+  assert.ok(!f.calls.includes("review"));
+});
 
 test("a persistent Task error holds only that Task and leaves another Goal runnable", async () => {
   using f = fixture();
@@ -6527,6 +6548,73 @@ test("an admitted Investigator records a stage retry during the drain", async ()
   assert.ok(env.calls.includes("worker"));
 });
 
+test("D20 drain cancels Investigator evidence preparation without charging or handing off the diagnosis", async () => {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const completions: ConductorCompletion[] = [];
+  let calls = 0;
+  using env = fixture({
+    onCompletion: (completion) => completions.push(completion),
+    async onReadV2Journal() {
+      reading.resolve();
+      await release.promise;
+    },
+    investigator: {
+      async investigate() {
+        calls++;
+        return diagnose("retry-stage", "environment");
+      },
+    },
+  });
+  const conductor = env.conductor(undefined, undefined, true);
+  const starts = () =>
+    env.store
+      .listEvents({ subjectId: env.taskId, limit: 50 })
+      .filter(({ kind }) => kind === "task.investigator-started");
+  const diagnosisAttempts = () =>
+    env.store.workflowRead(
+      (db) =>
+        v2RecoverySnapshot(db, env.taskId)?.attempts.filter(
+          ({ kind }) => kind === "investigator-call",
+        ).length ?? 0,
+    );
+  try {
+    await conductor.tickAndWait();
+    holdForDiagnosis(env, "env-missing");
+    await conductor.tick();
+    const [preparation] = conductor.executions;
+    const completed = conductor.waitForCompletion(preparation!.executionId);
+    await reading.promise;
+    assert.equal(conductor.executions[0]?.status, "preparing");
+    assert.equal(starts().length, 0);
+    conductor.admissionChanged(false);
+    await conductor.tick();
+    conductor.admissionChanged(true);
+    release.resolve();
+    assert.equal(await completed, false);
+    assert.deepEqual(completions.at(-1), {
+      executionId: preparation!.executionId,
+      outcome: "interrupted",
+      reason: "workplace-drain-active",
+    });
+    assert.equal(calls, 0);
+    assert.equal(starts().length, 0);
+    assert.equal(diagnosisAttempts(), 0);
+    assert.equal(routing(env), undefined);
+    assert.equal(env.stage().holdReason, "env-missing");
+    assert.equal(env.slotHeld(), false);
+
+    assert.equal(await conductor.tickAndWait(), true);
+    assert.equal(calls, 1);
+    assert.equal(starts().length, 1);
+    assert.equal(diagnosisAttempts(), 1);
+    assert.equal(routing(env)?.action, "retry-stage");
+  } finally {
+    release.resolve();
+    await conductor.stop();
+  }
+});
+
 test("a Concierge repair is authorized during the drain and starts after reopening", async () => {
   let open = true;
   let restarts = 0;
@@ -8535,6 +8623,66 @@ test("D20 environment preparation cannot authorize a build with lost execution c
     { outcome: "discarded", reason: "execution-context-missing" },
   );
 });
+
+for (const phase of ["plan", "check"] as const) {
+  test(`D20 cannot write the ${phase} authorization after losing execution context`, async (t) => {
+    let dropContext = false;
+    let injected = false;
+    using f = fixture({
+      onCurrentMain() {
+        if (phase === "plan") dropContext = true;
+      },
+      onCurrentCandidate() {
+        if (phase === "check" && f.stage().stage === "check")
+          dropContext = true;
+      },
+    });
+    const realWrite = f.store.conductorWrite.bind(f.store);
+    const conductor = f.conductor(undefined, undefined, true);
+    if (phase === "check") {
+      await conductor.tickAndWait();
+      await conductor.tickAndWait();
+    }
+    const before = f.stage();
+    t.mock.method(
+      f.store,
+      "conductorWrite",
+      (
+        ...[write, expected]: Parameters<OrchestratorStore["conductorWrite"]>
+      ) => {
+        if (!dropContext) return realWrite(write, expected);
+        dropContext = false;
+        injected = true;
+        return f.store.withoutConductorExecution(() =>
+          realWrite(write, expected),
+        );
+      },
+    );
+    await conductor.tickAndWait();
+    assert.equal(injected, true);
+    assert.deepEqual(f.stage(), before);
+    assert.equal(
+      f.calls.includes(phase === "plan" ? "initialize" : "verify"),
+      false,
+    );
+    const events = f.store.listEvents({ subjectId: f.taskId, limit: 50 });
+    assert.equal(
+      events.some(
+        ({ kind }) =>
+          kind ===
+          (phase === "plan"
+            ? "task.verification-pinned"
+            : "check.vm-authorized"),
+      ),
+      false,
+    );
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "conductor.execution-finished")?.data,
+      { outcome: "discarded", reason: "execution-context-missing" },
+    );
+    await conductor.stop();
+  });
+}
 
 test("v2 host approval precedes VM commands and host gates follow private declaration order", async () => {
   using repo = checkRepository();

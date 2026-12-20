@@ -259,14 +259,16 @@ export async function tickDecisionAskBack(
     const current = store.decisionAskBackTarget(kind, id);
     return current?.questionId === questionId ? current : undefined;
   };
-  const finish = (result: Result) =>
-    store.workflowWrite((db, audit) =>
-      finishDecisionAskBack(
-        db,
-        audit,
-        request,
-        deadline <= audit.at ? { failure: "timed-out" } : result,
-      ),
+  const finish = (result: Result, expected?: ConductorExecution) =>
+    store.workflowWrite(
+      (db, audit) =>
+        finishDecisionAskBack(
+          db,
+          audit,
+          request,
+          deadline <= audit.at ? { failure: "timed-out" } : result,
+        ),
+      expected,
     );
   if (deadline <= new Date().toISOString())
     return finish({ failure: "timed-out" });
@@ -287,19 +289,19 @@ export async function tickDecisionAskBack(
       release = await acquire();
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
-      return finish({ failure: "config-invalid" });
+      return finish({ failure: "config-invalid" }, conductorExecution);
     }
     if (!release) {
       if (deadline <= new Date().toISOString())
-        return finish({ failure: "timed-out" });
-      return !target() && finish({ failure: "failed" });
+        return finish({ failure: "timed-out" }, conductorExecution);
+      return !target() && finish({ failure: "failed" }, conductorExecution);
     }
     try {
       if (!canStart()) return false;
       if (deadline <= new Date().toISOString())
-        return finish({ failure: "timed-out" });
+        return finish({ failure: "timed-out" }, conductorExecution);
       const current = target();
-      if (!current) return finish({ failure: "failed" });
+      if (!current) return finish({ failure: "failed" }, conductorExecution);
       const claimed = store.workflowWrite((db, audit) => {
         if (
           deadline <= audit.at ||
@@ -357,7 +359,7 @@ export async function tickDecisionAskBack(
       conductorResult(store, "failure" in result ? "failed" : undefined);
       if (conductorExecution)
         store.assertConductorExecutionCurrent(conductorExecution);
-      return finish(result);
+      return finish(result, conductorExecution);
     } finally {
       release();
     }

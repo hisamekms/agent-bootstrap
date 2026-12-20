@@ -122,11 +122,11 @@ export async function planGoal(
     reject(null, turn.reason ?? "planner-interrupted", true);
     return true;
   }
-  if (!store.prepareGoalHandoffs(goal.id)) {
+  if (!store.prepareGoalHandoffs(goal.id, conductorExecution)) {
     reject(null, "goal-note-handoff-withheld", true);
     return true;
   }
-  const note = store.loadGoalPlanningTurn(turn)?.note;
+  const note = store.loadGoalPlanningTurn(turn, conductorExecution)?.note;
   if (!note) return false;
   let main: string;
   try {

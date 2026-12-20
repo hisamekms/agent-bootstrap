@@ -11,6 +11,7 @@ import {
   conductorErrorCode,
   type ReadExecutorVmConfiguration,
 } from "./conductor-runtime.ts";
+import type { VerifyConductorOwner } from "./conductor-execution.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import {
   createConciergeEventChannel,
@@ -343,7 +344,7 @@ export interface ConciergeOptions {
   readonly registerConductorWake?: (
     wake: ((admissionOpen?: boolean) => void) | undefined,
   ) => void;
-  readonly verifyConductorOwner?: (pid: number) => Promise<boolean>;
+  readonly verifyConductorOwner?: VerifyConductorOwner;
   readonly wakeTaskPublisher?: () => void;
   readonly onRunnerDrain?: (
     drain: Promise<void>,
@@ -1638,6 +1639,13 @@ export async function startConcierge(
     };
     let executorDeferredForExclusiveTurn = false;
     let nextConductorTick = 0;
+    const idleConductorPollMs = 15_000;
+    const conductorPollDelay = () =>
+      conductor?.hasWaitingVm ||
+      conductorWaiter?.pending ||
+      conductorWaiter?.waitingForSharedSlot
+        ? 1_000
+        : idleConductorPollMs;
     let wakeRevision = 0;
     let drainRequested = false;
     let conciergeStarted = false;
@@ -1672,6 +1680,7 @@ export async function startConcierge(
     conductor =
       !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
+            sessionId,
             pacingMaxWaitMs: config.pacing?.maxWaitMs,
             store,
             tasks,
@@ -1789,12 +1798,17 @@ export async function startConcierge(
             onWake: wake,
             onCompletion(completion, changed) {
               options.wakeTaskPublisher?.();
-              if (changed || completion.outcome === "discarded") wake();
+              if (
+                changed ||
+                completion.outcome === "discarded" ||
+                completion.reason === "workplace-drain-active"
+              )
+                wake();
               else {
                 // A turn that left its candidate runnable can have the same
                 // prerequisite missing on every poll, for example fresh main.
                 wakeRevision++;
-                nextConductorTick = performance.now() + 1_000;
+                nextConductorTick = performance.now() + conductorPollDelay();
                 scheduleDrain();
               }
             },
@@ -1838,12 +1852,7 @@ export async function startConcierge(
           nextConductorTick =
             transitioned || executorDeferredForExclusiveTurn
               ? 0
-              : performance.now() +
-                (current.hasWaitingVm ||
-                conductorWaiter?.pending ||
-                conductorWaiter?.waitingForSharedSlot
-                  ? 1_000
-                  : 15_000);
+              : performance.now() + conductorPollDelay();
         drainRequested ||= transitioned;
         if (transitioned) options.wakeTaskPublisher?.();
       } catch (error) {

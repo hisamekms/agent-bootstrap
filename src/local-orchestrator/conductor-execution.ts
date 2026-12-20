@@ -21,6 +21,28 @@ export type ConductorTarget = {
   attempt?: number;
 };
 
+export type VerifyConductorOwner = (
+  pid: number,
+  launcherStopped?: true,
+) => Promise<boolean>;
+
+export class ConductorRecoveryError extends Error {
+  readonly code = "conductor-previous-resources-active";
+  readonly pid: number;
+  readonly resources:
+    | {
+        reservations: readonly { vm: string; path: string }[];
+        volumes: readonly string[];
+      }
+    | undefined;
+
+  constructor(pid: number, resources?: ConductorRecoveryError["resources"]) {
+    super("conductor-previous-resources-active");
+    this.pid = pid;
+    this.resources = resources;
+  }
+}
+
 function taskVersion(task: V2Task) {
   return {
     stage: task.stage,

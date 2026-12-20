@@ -10,10 +10,12 @@ import {
   conductorRuntimeId,
   reservedConductorExecutions,
   ConductorExecution,
+  ConductorRecoveryError,
   recordConductorBoundary,
   StaleConductorExecution,
   type ConductorCompletion,
   type ConductorTarget,
+  type VerifyConductorOwner,
 } from "./conductor-execution.ts";
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
@@ -2511,7 +2513,11 @@ export class OrchestratorStore {
     return execution;
   }
 
-  reserveConductorExecution(id: string, target: ConductorTarget) {
+  reserveConductorExecution(
+    id: string,
+    target: ConductorTarget,
+    sessionId?: string,
+  ) {
     const reserved = this.#workflowWrite((db, audit) => {
       if (
         conductorReserved(db, {
@@ -2530,6 +2536,7 @@ export class OrchestratorStore {
           executionId: id,
           runtimeId: conductorRuntimeId,
           pid: process.pid,
+          ...(sessionId && { sessionId }),
           reservedGoalId: target.goalId ?? null,
           work: target.work,
           goalId: target.goalId ?? target.task?.goalId,
@@ -2543,9 +2550,7 @@ export class OrchestratorStore {
     return reserved;
   }
 
-  async recoverConductorExecutions(
-    verifyStopped: (pid: number) => Promise<boolean>,
-  ) {
+  async recoverConductorExecutions(verifyStopped: VerifyConductorOwner) {
     const schedulerActive = (db: Connection) =>
       db
         .query(
@@ -2560,8 +2565,24 @@ export class OrchestratorStore {
           subject: "task" | "goal";
           id: string;
           data: string;
+          launcherStopped: number;
         }>(
-          `SELECT s.subject_kind AS subject, s.subject_id AS id, s.data
+          // Early Conductor records carry only a PID. Match the scheduler
+          // session enclosing the start event rather than trusting PID alone.
+          `SELECT s.subject_kind AS subject, s.subject_id AS id, s.data,
+           EXISTS (
+             SELECT 1 FROM events b
+             JOIN actor_sessions a ON a.id = b.session_id
+             JOIN events e ON e.session_id = b.session_id
+             WHERE b.kind = 'session.started' AND b.rowid < s.rowid
+               AND a.actor = 'Concierge' AND a.session_kind <> 'interactive'
+               AND e.kind = 'session.ended' AND e.rowid > s.rowid
+               AND json_extract(e.data, '$.code') = 'interrupted'
+               AND json_extract(e.data, '$.origin') IN ('operator', 'host')
+               AND json_extract(b.data, '$.pid') = json_extract(s.data, '$.pid')
+               AND (json_extract(s.data, '$.sessionId') IS NULL
+                 OR json_extract(s.data, '$.sessionId') = b.session_id)
+           ) AS launcherStopped
          FROM events s WHERE s.kind = 'conductor.execution-started'
            AND NOT EXISTS (
              SELECT 1 FROM events f
@@ -2584,12 +2605,18 @@ export class OrchestratorStore {
           ({ executionId }) => !reservedConductorExecutions.has(executionId),
         ),
     );
-    const owners = new Set(
-      unfinished.flatMap(({ pid }) => (pid === undefined ? [] : [pid])),
-    );
-    for (const pid of owners) {
-      if (!Number.isSafeInteger(pid) || pid < 1 || !(await verifyStopped(pid)))
-        throw new Error("conductor-previous-resources-active");
+    const owners = new Map<number, boolean>();
+    for (const { pid, launcherStopped } of unfinished) {
+      if (pid !== undefined)
+        owners.set(pid, !!launcherStopped && owners.get(pid) !== false);
+    }
+    for (const [pid, confirmed] of owners) {
+      if (
+        !Number.isSafeInteger(pid) ||
+        pid < 1 ||
+        !(await verifyStopped(pid, confirmed ? true : undefined))
+      )
+        throw new ConductorRecoveryError(pid);
     }
     if (!unfinished.length) return;
     this.#workflowWrite((db, audit) => {
@@ -2631,9 +2658,7 @@ export class OrchestratorStore {
     });
   }
 
-  async recoverConductorSessions(
-    verifyStopped: (pid: number) => Promise<boolean>,
-  ) {
+  async recoverConductorSessions(verifyStopped: VerifyConductorOwner) {
     const sessions = this.#read(() =>
       this.#db
         .query<{ id: string; pid: number }>(
@@ -2847,7 +2872,7 @@ export class OrchestratorStore {
 
   fenceDiscardedConductorAttempt(state: V2Task) {
     if (!state.baseMainCommit || state.stage === "plan") return false;
-    return this.workflowWrite((db, audit) => {
+    return this.conductorWrite((db, audit) => {
       const result = db
         .query(
           `SELECT 1 FROM events f WHERE f.subject_kind = 'task' AND f.subject_id = ?
@@ -2874,6 +2899,13 @@ export class OrchestratorStore {
           : { journalAttempt: state.journalAttempt + 1 }),
       });
     });
+  }
+
+  conductorWrite<T>(
+    write: (db: Connection, audit: WorkflowAudit) => T,
+    expected?: ConductorExecution,
+  ): T {
+    return this.workflowWrite(write, this.requireConductorExecution(expected));
   }
 
   /** Workflow records and their audit events share the journal transaction. */
@@ -3436,7 +3468,7 @@ export class OrchestratorStore {
   }
 
   /** True defers the review actor to the publisher or to the next tick. */
-  async prepareV2CarriedReview(state: V2Task) {
+  async prepareV2CarriedReview(state: V2Task, expected?: ConductorExecution) {
     const carry = this.workflowRead((db) =>
       this.#v2CarriedReviewState(db, state),
     );
@@ -3467,7 +3499,7 @@ export class OrchestratorStore {
         stage: "ai-review",
         reason: "carry-review-pending",
       });
-    });
+    }, expected);
     // A stale write leaves the carry decision to the next conductor tick.
     return true;
   }
@@ -3698,10 +3730,31 @@ export class OrchestratorStore {
     return githubPullRequestUrl(record?.repository, state.prNumber);
   }
 
-  transitionV2Task(taskId: string, revision: number, change: V2TaskChange) {
-    if (change.holdReason) recordConductorBoundary(this, change.holdReason);
-    return this.workflowWrite((db, audit) =>
-      transitionV2Task(db, audit, taskId, revision, change),
+  transitionV2Task(
+    taskId: string,
+    revision: number,
+    change: V2TaskChange,
+    expected?: ConductorExecution,
+  ) {
+    if (change.holdReason)
+      recordConductorBoundary(this, change.holdReason, expected);
+    return this.workflowWrite(
+      (db, audit) => transitionV2Task(db, audit, taskId, revision, change),
+      expected,
+    );
+  }
+
+  transitionConductorTask(
+    taskId: string,
+    revision: number,
+    change: V2TaskChange,
+    expected?: ConductorExecution,
+  ) {
+    return this.transitionV2Task(
+      taskId,
+      revision,
+      change,
+      this.requireConductorExecution(expected),
     );
   }
 
@@ -4451,6 +4504,7 @@ export class OrchestratorStore {
     taskId: string,
     revision: number,
     splitExecutorVm?: true,
+    expected?: ConductorExecution,
   ): boolean {
     return this.workflowWrite((db, audit) => {
       const task = v2Task(db, taskId);
@@ -4490,7 +4544,7 @@ export class OrchestratorStore {
           );
       }
       return true;
-    });
+    }, expected);
   }
 
   #currentV2ExecutorStage(
@@ -4533,6 +4587,7 @@ export class OrchestratorStore {
     revision: number,
     phase: "worker" | "provisioner",
     executionId: string,
+    expected?: ConductorExecution,
   ): boolean {
     return this.workflowWrite((_db, audit) => {
       const state = this.#currentV2ExecutorStage(taskId, revision, executionId);
@@ -4544,7 +4599,7 @@ export class OrchestratorStore {
         executionId,
       });
       return true;
-    });
+    }, expected);
   }
 
   beginCheckRun(input: Parameters<typeof beginCheckRun>[2]) {
@@ -4996,15 +5051,18 @@ export class OrchestratorStore {
     candidate: NonNullable<
       ReturnType<OrchestratorStore["nextGoalPlanningCandidate"]>
     >,
+    expected?: ConductorExecution,
   ) {
     const { goal } = candidate;
     const id = goal.id;
     const note =
       this.getGoalNote(id) ??
-      this.workflowWrite((db, audit) =>
-        this.#goalNoteSeedRefused(db, id)
-          ? null
-          : seedGoalNote(db, audit, goal),
+      this.workflowWrite(
+        (db, audit) =>
+          this.#goalNoteSeedRefused(db, id)
+            ? null
+            : seedGoalNote(db, audit, goal),
+        expected,
       );
     return note ? { ...candidate, note } : undefined;
   }
@@ -5024,7 +5082,7 @@ export class OrchestratorStore {
     );
   }
 
-  prepareGoalHandoffs(goalId: string) {
+  prepareGoalHandoffs(goalId: string, expected?: ConductorExecution) {
     return this.workflowWrite((db, audit) => {
       if (v2GoalDiscardOrigin(db, goalId)) return false;
       const tasks = db
@@ -5044,7 +5102,7 @@ export class OrchestratorStore {
         )
           return false;
       return true;
-    });
+    }, expected);
   }
 
   selectedGoalHandoffs(taskId: string): readonly string[] {
@@ -9959,6 +10017,7 @@ export class OrchestratorStore {
     pin: HostCheckContent["hostCheck"],
     run: CheckRunStart,
     options: V2HostCheckStart,
+    expected?: ConductorExecution,
   ) {
     return this.workflowWrite((db, audit) => {
       this.#assertGoalNotDiscarding(state.goalId);
@@ -9983,7 +10042,7 @@ export class OrchestratorStore {
       );
       if (!runId) throw new OrchestratorStoreError("approval-forbidden");
       return runId;
-    });
+    }, expected);
   }
 
   finishV2HostCheck(
@@ -9992,6 +10051,7 @@ export class OrchestratorStore {
     outcome: HostCheckOutcome,
     tampered: boolean,
     options: V2HostCheckFinish,
+    expected?: ConductorExecution,
   ) {
     return this.workflowWrite((db, audit) => {
       const current = this.#hostCheckJob();
@@ -10015,10 +10075,14 @@ export class OrchestratorStore {
       );
       if (!result) throw new OrchestratorStoreError("invalid-transition");
       return result.blockedReason;
-    });
+    }, expected);
   }
 
-  lapseV2HostChecks(state: V2Task, batchId: string) {
+  lapseV2HostChecks(
+    state: V2Task,
+    batchId: string,
+    expected?: ConductorExecution,
+  ) {
     return this.workflowWrite((db, audit) => {
       const current = this.#hostCheckJob();
       if (
@@ -10032,7 +10096,7 @@ export class OrchestratorStore {
         !lapseV2HostChecks(db, audit, current)
       )
         throw new OrchestratorStoreError("invalid-transition");
-    });
+    }, expected);
   }
 
   interruptV2HostChecks(state: V2Task, batchId: string) {
