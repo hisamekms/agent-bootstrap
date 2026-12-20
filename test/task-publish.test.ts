@@ -10,7 +10,14 @@ import {
   renderTaskPullRequest,
   pullRequestContentDigest,
 } from "../src/publish/pr-content.ts";
-import type { TaskRecoveryBudget } from "../src/local-orchestrator/stop-reasons.ts";
+import {
+  fixedStops,
+  type StopInput,
+  type TaskRecoveryBudget,
+} from "../src/local-orchestrator/stop-reasons.ts";
+import { stages } from "../src/local-orchestrator/conductor.ts";
+import { saveExecutorQuestion } from "../src/local-orchestrator/executor-question.ts";
+import type { V2TaskWaitKind } from "../src/local-orchestrator/v2-task-operator-view.ts";
 import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
 import {
   IntegrationJournal,
@@ -49,6 +56,7 @@ import {
   isPendingDecision,
 } from "../src/local-orchestrator/operator-attention.ts";
 import {
+  goalStatuses,
   operatorGoal,
   operatorGoalList,
   operatorInbox,
@@ -532,6 +540,356 @@ function fixture(sibling?: {
     },
   };
 }
+
+type InboxFixture = ReturnType<typeof fixture>;
+type Wait = NonNullable<
+  NonNullable<ReturnType<InboxFixture["store"]["v2TaskOperatorView"]>>["wait"]
+>;
+
+async function assertTaskInbox(
+  f: InboxFixture,
+  wait: Wait | undefined,
+  seen = false,
+) {
+  const source = { store: f.store, target: "test" };
+  const matches = ({
+    kind,
+    subject,
+  }: Pick<ReturnType<typeof projectInbox>[number], "kind" | "subject">) =>
+    subject.taskId === f.taskId &&
+    (kind === "task-v2-held" ||
+      kind === "task-v2-review" ||
+      kind === "task-v2-merge");
+  const operator = projectOperatorInbox(source).filter(matches);
+  const concierge = (await conciergeInbox(source)).filter(matches);
+  const expectedCount = Number(wait?.nextAutomatic === null);
+  assert.equal(operator.length, expectedCount);
+  assert.deepEqual(
+    concierge.map(({ id }) => id),
+    operator.map(({ id }) => id),
+  );
+  for (const item of [...operator, ...concierge]) {
+    assert.equal(item.weight, "action");
+    assert.equal(item.state, seen ? "seen" : "open");
+  }
+  return operator[0];
+}
+
+test("Inbox follows the wait for every Conductor stage", async () => {
+  for (const stage of stages) {
+    using f = fixture();
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      baseMainCommit: main,
+      candidateCommit: candidate,
+      reason: "fixture",
+    });
+    assert.equal(f.stage().stage, stage);
+    await assertTaskInbox(f, f.store.v2TaskOperatorView(f.taskId)!.wait);
+  }
+});
+
+const recoverableHoldCodes = {
+  "rate-limited": true,
+  "rate-limit": true,
+  "transient-stage-retry": true,
+  "host-network-outage": true,
+} satisfies Record<Exclude<StopInput["code"], keyof typeof fixedStops>, true>;
+
+test("Inbox follows all classified holds, legacy aliases and unknown codes", async () => {
+  using f = fixture();
+  // The journal stores free-form reasons from actors and older releases.
+  // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
+  for (const holdReason of [
+    ...Object.keys(fixedStops),
+    ...Object.keys(recoverableHoldCodes),
+    "future-actor-error",
+  ]) {
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: holdReason === "check-approval-required" ? "check" : "implement",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+      reason: holdReason,
+      holdReason,
+    });
+    const { wait } = f.store.v2TaskOperatorView(f.taskId)!;
+    assert.ok(wait, holdReason);
+    assert.equal(
+      wait.nextAutomatic === null,
+      holdReason !== "investigator-replan" && holdReason !== "withdraw-pending",
+      holdReason,
+    );
+    await assertTaskInbox(f, wait);
+  }
+});
+
+test("Inbox treats base-unavailable as an automatic retry only during planning", async () => {
+  using f = fixture();
+  for (const stage of stages) {
+    if (stage === "done" || stage === "withdrawn") continue;
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      reason: "base-unavailable",
+      holdReason: "base-unavailable",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    });
+    const { wait } = f.store.v2TaskOperatorView(f.taskId)!;
+    assert.equal(wait?.waitingFor, "base-unavailable", stage);
+    assert.equal(
+      wait.nextAutomatic,
+      stage === "plan" ? "base-retry" : null,
+      stage,
+    );
+    assert.equal(
+      f.store.goalTurnFacts([f.goalId]).get(f.goalId)?.heldTasks,
+      stage === "plan" ? 0 : 1,
+      stage,
+    );
+    await assertTaskInbox(f, wait);
+  }
+});
+
+async function prepareMergeWait(f: InboxFixture) {
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+}
+
+const waitCases = {
+  publisher: { human: false, setup: (f) => f.ready() },
+  "human-review": {
+    human: true,
+    async setup(f) {
+      f.ready();
+      await f.publisher().tick();
+    },
+  },
+  "human-merge": { human: true, setup: prepareMergeWait },
+  "merge-authorization": {
+    human: true,
+    async setup(f) {
+      goalSwitch(f, "squash");
+      f.provider.baseEnforcement = async () => "unknown";
+      await prepareMergeWait(f);
+    },
+  },
+  "merge-queue": {
+    human: false,
+    setup(f) {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "merge-queue",
+        baseMainCommit: main,
+        candidateCommit: candidate,
+        reason: "fixture",
+      });
+    },
+  },
+  "host-merge": {
+    human: false,
+    async setup(f) {
+      await prepareMergeWait(f);
+      f.authorizeMerge();
+    },
+  },
+  "remote-checks": {
+    human: false,
+    setup: (f) => recordInboxMergeWait(f, "checks-pending"),
+  },
+  "merge-fence": {
+    human: false,
+    setup: (f) => recordInboxMergeWait(f, "merge-fence"),
+  },
+  "merge-commit-pending": {
+    human: false,
+    setup(f) {
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.merge-commit-pending", "task", f.taskId, {
+          number: prIdentity.number,
+          deadline: Date.now() + 60_000,
+        }),
+      );
+    },
+  },
+  investigator: {
+    human: false,
+    setup(f) {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "implement",
+        baseMainCommit: main,
+        reason: "no-changes",
+        holdReason: "no-changes",
+      });
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-started", "task", f.taskId, {
+          revision: f.stage().revision,
+          executionId: "fixture",
+          attachment: false,
+        }),
+      );
+    },
+  },
+  planner: { human: false, setup: (f) => recordInboxQuestion(f, false) },
+  "operator-answer": {
+    human: true,
+    setup: (f) => recordInboxQuestion(f, true),
+  },
+  "retry-time": { human: false, setup: (f) => recordInboxRecovery(f, false) },
+  "network-recovery": {
+    human: false,
+    setup: (f) => recordInboxRecovery(f, true),
+  },
+} satisfies Record<
+  V2TaskWaitKind,
+  { human: boolean; setup: (f: InboxFixture) => void | Promise<void> }
+>;
+
+async function recordInboxMergeWait(f: InboxFixture, reason: string) {
+  await prepareMergeWait(f);
+  f.authorizeMerge();
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.merge-wait", "task", f.taskId, {
+      revision: f.stage().revision,
+      deadline: new Date(Date.now() + 60_000).toISOString(),
+      reason,
+    }),
+  );
+}
+
+function recordInboxQuestion(f: InboxFixture, human: boolean) {
+  const state = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: main,
+    reason: "fixture",
+    holdReason: human ? "executor-question" : null,
+  })!;
+  f.store.workflowWrite((db, audit) =>
+    saveExecutorQuestion(db, audit, state, {
+      kind: human ? "specification" : "routine",
+      text: "Which default should the guide document?",
+      evidence: "Two defaults are documented.",
+      target: "docs/guide.md",
+    }),
+  );
+}
+
+function recordInboxRecovery(f: InboxFixture, network: boolean) {
+  const now = Date.now();
+  const holdReason = network ? "host-network-outage" : "rate-limited";
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: main,
+    reason: holdReason,
+    holdReason,
+    recoveryWait: {
+      startedAtMs: now,
+      stop: {
+        kind: "recoverable",
+        code: holdReason,
+        deadlineMs: now + 60_000,
+        condition: network
+          ? { kind: "condition", outageEventId: "fixture" }
+          : {
+              kind: "time",
+              retryAtMs: now + 15_000,
+              hostResponseId: "fixture",
+            },
+      },
+    },
+  });
+}
+
+for (const [kind, { human, setup }] of Object.entries(waitCases)) {
+  test(`Inbox follows the ${kind} wait`, async () => {
+    using f = fixture();
+    await setup(f);
+    const { wait } = f.store.v2TaskOperatorView(f.taskId)!;
+    assert.equal(wait?.waitingFor, kind);
+    assert.equal(wait?.nextAutomatic === null, human);
+    const item = await assertTaskInbox(f, wait);
+    if (item) {
+      f.store.markInboxSeen([item.id]);
+      await assertTaskInbox(f, wait, true);
+    }
+  });
+}
+
+test("Inbox removes a hold while a host repair is active and shows it when repair fails", async () => {
+  using f = fixture();
+  const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "check",
+    baseMainCommit: main,
+    candidateCommit: candidate,
+    reason: "verification-infrastructure",
+    holdReason: "verification-infrastructure",
+  })!;
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.repair-state", "task", f.taskId, {
+      revision: held.revision,
+      cause: "infrastructure",
+      status: "investigating",
+    }),
+  );
+  const wait = () => f.store.v2TaskOperatorView(f.taskId)!.wait;
+  assert.equal(wait()?.nextAutomatic, "repair-result");
+  await assertTaskInbox(f, wait());
+  f.store.transitionV2Task(f.taskId, held.revision, {
+    stage: "check",
+    reason: "repair-failed",
+    holdReason: "repair-failed",
+  });
+  assert.equal(wait()?.nextAutomatic, null);
+  await assertTaskInbox(f, wait());
+});
+
+test("Goal inbox separates the active hold from automatic work and terminal states", async () => {
+  // Goal has no v2 wait view. Its public status includes the derived
+  // "discarding" state while the persisted status is still "active".
+  for (const status of goalStatuses) {
+    using f = fixture();
+    const source = { store: f.store, target: "test" };
+    const goalOnly = ({
+      subject,
+    }: Pick<ReturnType<typeof projectInbox>[number], "subject">) =>
+      subject.goalId === f.goalId && !subject.taskId;
+    const assertGoalInbox = async (human: boolean) => {
+      for (const items of [
+        projectOperatorInbox(source),
+        await conciergeInbox(source),
+      ]) {
+        assert.equal(
+          items.filter(goalOnly).some(({ weight }) => weight === "action"),
+          human,
+          status,
+        );
+      }
+    };
+    await assertGoalInbox(false);
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("goal.v2-held", "goal", f.goalId, {
+        reason: "invalid-answer",
+      }),
+    );
+    await assertGoalInbox(true);
+    if (status === "discarding") {
+      f.ready();
+      await f.publisher().tick();
+      const goal = f.store.getGoal(f.goalId)!;
+      f.store.discardV2Goal(goal.id, goal.ref, "operator-ui");
+      await assertTaskInbox(f, f.store.v2TaskOperatorView(f.taskId)!.wait);
+    } else if (status !== "active") {
+      f.store.workflowWrite((db) =>
+        db
+          .query("UPDATE goals SET status = ? WHERE id = ?")
+          .run(status, f.goalId),
+      );
+    }
+    assert.equal(operatorGoal(f.store, f.goalId)?.status, status);
+    await assertGoalInbox(status === "active");
+  }
+});
 
 test("Task publication audits each mutation, includes review evidence, and completes the Goal after a human merge", async () => {
   using f = fixture();
@@ -5046,7 +5404,7 @@ test("skip-only prechecks preserve the remote-enforcement wait and dedupe", asyn
     wait: { waitingFor: "merge-queue" },
     merge: { authorized: true, lastPrecheck: { matched: true } },
   });
-  assert.equal(mergeInboxItem()?.weight, "info");
+  assert.equal(mergeInboxItem(), undefined);
 });
 
 test("an ai-tier Goal with the switch off waits for human review and a separate merge authorization", async () => {

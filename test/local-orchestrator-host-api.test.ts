@@ -1058,7 +1058,16 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     assert.equal(task.id, taskId);
     return task.v2;
   };
+  const inbox = async () => {
+    const { isError, data } = await client.call("get_inbox");
+    assert.equal(isError, false);
+    return data.items.filter(
+      ({ subject }: { subject: { taskId?: string } }) =>
+        subject.taskId === taskId,
+    );
+  };
   assert.deepEqual(await read(), { stage: "plan", holdReason: null });
+  assert.deepEqual(await inbox(), []);
   store.workflowWrite((db, audit) =>
     transitionV2Task(db, audit, taskId, 1, {
       stage: "plan",
@@ -1073,6 +1082,9 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
   assert.equal(typeof held.wait.since, "string");
   assert.equal(held.wait.nextAutomatic, null);
   assert.deepEqual(Object.keys(held).sort(), ["holdReason", "stage", "wait"]);
+  assert.partialDeepStrictEqual(await inbox(), [
+    { kind: "task-v2-held", weight: "action" },
+  ]);
 
   const head = "a".repeat(40);
   const base = "b".repeat(40);
@@ -1081,6 +1093,39 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     () => ({ checkVersion }),
     () => undefined,
   );
+  const review = store.transitionV2Task(
+    taskId,
+    store.v2Task(taskId)!.revision,
+    {
+      stage: "human-review",
+      reason: "review-pass",
+      holdReason: null,
+      candidateCommit: head,
+      baseMainCommit: base,
+      checkDigest: checkVersion,
+      prNumber: 7,
+    },
+  )!;
+  assert.equal((await read()).wait.waitingFor, "publisher");
+  assert.deepEqual(await inbox(), []);
+  store.workflowWrite((_db, audit) =>
+    audit.append("task.publish-ready", "task", taskId, {
+      number: review.prNumber,
+      base,
+      head,
+      journalAttempt: review.journalAttempt,
+      checkVersion,
+    }),
+  );
+  assert.equal((await read()).wait.nextAutomatic, null);
+  const reviewId = `task-v2-review:${taskId}:${review.revision}`;
+  assert.partialDeepStrictEqual(await inbox(), [
+    { id: reviewId, kind: "task-v2-review", state: "open", weight: "action" },
+  ]);
+  store.markInboxSeen([reviewId]);
+  assert.partialDeepStrictEqual(await inbox(), [
+    { id: reviewId, state: "seen", weight: "action" },
+  ]);
   const merge = store.transitionV2Task(taskId, store.v2Task(taskId)!.revision, {
     stage: "merge-queue",
     reason: "approved",
@@ -1091,6 +1136,7 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     prNumber: 7,
   })!;
   assert.equal((await read()).wait.waitingFor, "merge-queue");
+  assert.deepEqual(await inbox(), []);
   store.workflowWrite((db, audit) => {
     audit.append("task.operator-action", "task", taskId, {
       action: "approve",
@@ -1130,6 +1176,9 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     prUrl: "https://github.com/example/guide/pull/7",
   });
   assert.equal(reviewReads, 0);
+  assert.partialDeepStrictEqual(await inbox(), [
+    { kind: "task-v2-merge", state: "open", weight: "action" },
+  ]);
 });
 
 test("v1 get_goal Tasks have no v2 field", async (t) => {

@@ -2225,6 +2225,9 @@ export function isStartableV2Task(
   );
 }
 
+export const v2PlanBaseHold = (s: string) =>
+  `(${s}.stage = 'plan' AND ${s}.hold_reason = 'base-unavailable')`;
+
 export function retryableV2PlanIds(
   db: Connection,
   before: string,
@@ -2233,7 +2236,7 @@ export function retryableV2PlanIds(
   return db
     .query<{ taskId: string }>(
       `${firstV2Tasks()}
-    AND s.stage = 'plan' AND s.hold_reason = 'base-unavailable' AND s.updated_at <= ?
+    AND ${v2PlanBaseHold("s")} AND s.updated_at <= ?
     ORDER BY coalesce(s.released, s.registered), t.rowid`,
     )
     .all(maxActiveTasksPerGoal, before);

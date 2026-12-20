@@ -843,14 +843,27 @@ test("fresh-main failures persist a hold and honor the backoff across a restart"
   using f = fixture(options);
   await f.conductor().tick();
   assert.equal(f.stage().holdReason, "base-unavailable");
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId)?.wait, {
+    waitingFor: "base-unavailable",
+    nextAutomatic: "base-retry",
+  });
+  assert.equal(f.store.v2HoldOwnedByAi(f.taskId), true);
+  assert.equal(f.store.goalTurnFacts([f.goalId]).get(f.goalId)?.heldTasks, 0);
+  const source = { store: f.store, target: "fixture" };
+  assert.ok(
+    projectOperatorInbox(source).every(
+      ({ subject }) => subject.taskId !== f.taskId,
+    ),
+  );
+  assert.equal(operatorNow(source).yourTurn.count, 0);
   assert.equal(f.store.nextStartableV2Task(), null);
   const heldAt = Date.parse(f.stage().updatedAt);
   const resumed = f.conductor();
   options.mainUnavailable = false;
-  now = heldAt + 14_999;
+  now = heldAt + BASE_RETRY_MS - 1;
   await resumed.tick();
   assert.deepEqual(f.calls, ["current-main"]);
-  now = heldAt + 15_000;
+  now = heldAt + BASE_RETRY_MS;
   await resumed.tick();
   assert.deepEqual(f.calls, ["current-main", "current-main", "initialize"]);
   assert.equal(f.stage().stage, "implement");
@@ -7093,7 +7106,7 @@ for (const [hold, cause] of [
   ["verification-infrastructure", "infrastructure"],
   ["flaky", "flaky"],
 ] as const) {
-  test(`Repair investigates ${cause} and moves declined recovery to the banner`, async () => {
+  test(`Repair investigates ${cause} and shows declined recovery in the banner and inbox`, async () => {
     let calls = 0;
     using env = fixture({
       investigator: {
@@ -7101,11 +7114,17 @@ for (const [hold, cause] of [
           calls++;
           assert.equal(input.repair, cause);
           assert.equal(operatorNow(source).repairs[0]?.status, "investigating");
+          assert.equal(holdItem(), undefined);
           return diagnose("human", cause);
         },
       },
     });
     const source = { store: env.store, target: "fixture" };
+    const holdItem = () =>
+      projectOperatorInbox(source).find(
+        ({ kind, subject }) =>
+          kind === "task-v2-held" && subject.taskId === env.taskId,
+      );
     holdForDiagnosis(env, hold);
     const conductor = env.conductor();
     await Promise.all([conductor.tick(), conductor.tick()]);
@@ -7118,9 +7137,16 @@ for (const [hold, cause] of [
       { reason: "recommended-human", count: 1 },
     ]);
     assert.equal(now.yourTurn.count, 0);
-    assert.ok(
-      !projectOperatorInbox(source).some(({ kind }) => kind === "task-v2-held"),
+    assert.equal(
+      env.store.v2TaskOperatorView(env.taskId)?.wait?.nextAutomatic,
+      null,
     );
+    assert.partialDeepStrictEqual(holdItem(), {
+      id: `task-v2-held:${env.taskId}:${env.stage().revision}`,
+      title: `Task ${env.store.getTask(env.taskId)!.ref} が止まっています（修理を諦めた）`,
+      state: "open",
+      weight: "action",
+    });
     assert.equal(await conductor.tick(), false);
   });
 }

@@ -551,23 +551,27 @@ export function operatorInbox(
 ) {
   return items.map((item) => {
     if (item.state !== "resolved") {
-      const target =
-        item.kind === "goal-v2-held" && item.subject.goalId
-          ? store.decisionAskBackTarget("goal", item.subject.goalId)
-          : item.kind === "task-v2-held" && item.subject.taskId
-            ? store.decisionAskBackTarget("task", item.subject.taskId)
-            : undefined;
-      if (
-        target &&
-        (target.kind === "task" ||
-          item.id === `goal-v2-held:${target.questionId}`)
-      ) {
-        return {
-          ...item,
-          askBack: store.workflowRead((db) =>
-            decisionAskBackProgress(db, target),
-          ),
-        };
+      try {
+        const target =
+          item.kind === "goal-v2-held" && item.subject.goalId
+            ? store.decisionAskBackTarget("goal", item.subject.goalId)
+            : item.kind === "task-v2-held" && item.subject.taskId
+              ? store.decisionAskBackTarget("task", item.subject.taskId)
+              : undefined;
+        if (
+          target &&
+          (target.kind === "task" ||
+            item.id === `goal-v2-held:${target.questionId}`)
+        ) {
+          return {
+            ...item,
+            askBack: store.workflowRead((db) =>
+              decisionAskBackProgress(db, target),
+            ),
+          };
+        }
+      } catch {
+        console.warn("受付箱で保留項目の聞き返し情報を読み取れませんでした。");
       }
     }
     if (
