@@ -1,12 +1,14 @@
 import { selectsCodex } from "../local-orchestrator/codex-executor.ts";
 import { join } from "node:path";
 import { loadConfig, readLayer } from "../config/layers.ts";
+import { ConfigError } from "../config/messages.ts";
 import { resolveMsbHome } from "../config/msb-home.ts";
 import { buildSandboxPlan } from "../image-build-sandbox.ts";
 import { ALPINE_3_23, recipeFor } from "../image-recipes.ts";
 import { escapeTerminalControls } from "../local-orchestrator/analysis.ts";
 import { resolveConfigTarget } from "../local-orchestrator/target.ts";
 import { offlineMiseEnv } from "../mise-tools.ts";
+import { planConciergeVolume } from "./concierge-volume.ts";
 import {
   allProfiles,
   artifacts,
@@ -30,11 +32,30 @@ export async function setupPlan(
   extended: boolean,
   env = process.env,
   targetPath?: string,
+  harnesses?: Host["actorHarnesses"],
 ) {
   const selected = extended ? allProfiles : defaultProfiles;
   const lock = await readLock(root);
-  const target = await resolveConfigTarget(targetPath, root, env);
-  const { config } = loadConfig(env, target?.configDirectory);
+  const target = await resolveConfigTarget(targetPath, root, env, {
+    readonly: true,
+  });
+  const volume =
+    targetPath !== undefined && target
+      ? (() => {
+          try {
+            return planConciergeVolume(target, harnesses);
+          } catch (error) {
+            if (error instanceof ConfigError) throw error;
+            throw new SetupError(
+              "Setup could not inspect the Concierge volume configuration.",
+              "Check access to the private configuration, state directory and image path, then rerun setup for the same target.",
+            );
+          }
+        })()
+      : undefined;
+  const { config } =
+    volume ??
+    loadConfig(env, target?.configDirectory, harnesses, { readonly: true });
   const includeSecrets = Object.keys(config.secretEnv ?? {}).length > 0;
   const inputs = artifacts(
     selected,
@@ -59,6 +80,7 @@ export async function setupPlan(
     };
   });
   return {
+    ...(volume?.plan && { conciergeVolume: volume.plan }),
     artifacts: await Promise.all(
       inputs.map(async (item) => ({
         ...item,

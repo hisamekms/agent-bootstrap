@@ -65,6 +65,8 @@ import {
   Volume,
 } from "../volumes/volume.ts";
 import { resolveTarget } from "../local-orchestrator/target.ts";
+import { shellWord } from "../local-orchestrator/secret-test-record.ts";
+import { applyConciergeVolume, hasVolumeChanges } from "./concierge-volume.ts";
 import { parseConciergeArgs } from "../local-orchestrator/concierge.ts";
 import {
   parseWorkplaceArgs,
@@ -657,21 +659,33 @@ ${workplaceUpdateHelp.json}
         return usage();
       const allowNetwork = rest.includes("--allow-network");
       const yes = rest.includes("--yes");
-      if (yes) io.stderr.write(`${authorizedAgentWarning}\n`);
+      if (yes && allowNetwork) io.stderr.write(`${authorizedAgentWarning}\n`);
       const plan = await setupPlan(
         root,
         rest.includes("--profiles"),
         host.env,
         options.target,
+        host.actorHarnesses,
       ).catch((error: unknown) => {
-        if (error instanceof ConfigError) throw error;
+        if (error instanceof ConfigError || error instanceof SetupError)
+          throw error;
         throw new SetupError(
           "The setup plan could not load the required profile lock.",
           "Restore the checked-in lock and matching recipes.",
           3,
         );
       });
-      if (allowNetwork && !yes) {
+      const volume = plan.conciergeVolume;
+      const prepareVolume = hasVolumeChanges(volume);
+      const setupCommand = `agent-bootstrap setup${options.target ? ` --target ${shellWord(options.target)}` : ""}`;
+      const networkFlag = ` --allow-network${rest.includes("--profiles") ? " --profiles" : ""}`;
+      if (prepareVolume && !yes && !io.isTTY) {
+        const next = `Review the plan, then run ${setupCommand}${allowNetwork ? networkFlag : ""} from an operator terminal or pass --yes with operator authorization.`;
+        print({ mode: "plan", ...plan, next });
+        if (!json) hint(next);
+        return allowNetwork ? 1 : 0;
+      }
+      if ((allowNetwork || prepareVolume) && !yes) {
         if (!io.isTTY)
           return fail(
             1,
@@ -681,25 +695,48 @@ ${workplaceUpdateHelp.json}
         io.stderr.write(`${JSON.stringify(plan, null, 2)}\n`);
         if (
           (await io.prompt(
-            'Type "setup" to authorize network access and sequential VM image builds: ',
+            allowNetwork
+              ? prepareVolume
+                ? 'Type "setup" to prepare the Concierge volume, authorize network access and build VM images: '
+                : 'Type "setup" to authorize network access and sequential VM image builds: '
+              : 'Type "setup" to prepare the encrypted Concierge volume: ',
           )) !== "setup"
         )
           return fail(
             1,
             "Setup confirmation did not match.",
-            "Review the plan and rerun agent-bootstrap setup --allow-network when ready.",
+            `Review the plan and rerun ${setupCommand}${allowNetwork ? networkFlag : ""} when ready.`,
           );
       }
-      if (!allowNetwork) {
-        const next = `Review the plan, then run agent-bootstrap setup --allow-network${rest.includes("--profiles") ? " --profiles" : ""}${options.target ? " with the same target" : ""} when authorized.`;
+      const conciergeVolume =
+        volume && options.target && (prepareVolume || yes || io.isTTY)
+          ? await applyConciergeVolume(
+              await resolveTarget(options.target, root, host.env, {
+                readonly: true,
+              }),
+              host,
+              volume,
+            )
+          : undefined;
+      if (!allowNetwork && !conciergeVolume) {
+        const next = `Review the plan, then run ${setupCommand}${networkFlag} when authorized.`;
         print({ mode: "plan", ...plan, next });
         if (!json) hint(next);
         return 0;
       }
-      const result = await applySetup(root, host, plan, allowNetwork);
-      const next =
-        "Provision the Keychain item from an operator terminal if needed, then run agent-bootstrap doctor.";
-      print({ mode: "applied", ...plan, result, next });
+      const result = allowNetwork
+        ? await applySetup(root, host, plan, allowNetwork)
+        : {};
+      const doctor = `agent-bootstrap doctor${options.target ? ` --target ${shellWord(options.target)}` : ""}`;
+      const next = allowNetwork
+        ? `Provision the Claude API Keychain item from an operator terminal if needed, then run ${doctor}.`
+        : `Run ${doctor}. To prepare missing guest artifacts and images, review ${setupCommand}${networkFlag}.`;
+      print({
+        mode: "applied",
+        ...plan,
+        result: { ...result, ...(conciergeVolume && { conciergeVolume }) },
+        next,
+      });
       if (!json) hint(next);
       return 0;
     }

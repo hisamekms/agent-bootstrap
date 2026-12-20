@@ -31,11 +31,13 @@ import {
 } from "../volumes/volume.ts";
 import {
   loadConfig,
+  hasConciergeSecret,
   targetVerificationProfile,
   missing,
   privatePath,
   readLayer,
   type Layer,
+  type VolumeDefinition,
 } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import type { HostCheckDeclaration } from "../local-orchestrator/host-checks.ts";
@@ -47,6 +49,7 @@ import {
   hasSecretTestPass,
   secretCommitMessageRequired,
   secretTestCommand,
+  shellWord,
 } from "../local-orchestrator/secret-test-record.ts";
 import { CLAUDE_CODE } from "../claude-code.ts";
 import {
@@ -117,6 +120,11 @@ export interface Host {
   bun: string;
   env: NodeJS.ProcessEnv;
   actorHarnesses?: LocalActorHarnesses;
+  openVolume?(
+    definition: VolumeDefinition,
+    state: string,
+    name: string,
+  ): Volume;
   command(
     file: string,
     args: readonly string[],
@@ -132,6 +140,8 @@ export const systemHost: Host = {
   arch: process.arch,
   bun: process.versions.bun ?? "",
   env: process.env,
+  openVolume: (definition, state, name) =>
+    new Volume(definition, state, undefined, { volume: name }),
   command(file, args, env, timeout = 15_000, signal) {
     // Always discard Keychain metadata too. Never request the password.
     if (file === "/usr/bin/security") {
@@ -1253,17 +1263,29 @@ export async function doctor(
           false,
         );
     }
-    if (host === systemHost && host.platform === "darwin") {
+    if (host.openVolume && host.platform === "darwin") {
+      const targetMounts = Object.values(effective.config.mounts ?? {});
+      const conciergeSecret = hasConciergeSecret(effective.config);
       for (const [name, definition] of Object.entries(
         effective.config.volumes ?? {},
       )) {
+        const volumeMounts = targetMounts.filter(
+          (mount) => mount.volume === name,
+        );
+        if (concierge && !volumeMounts.length) continue;
+        const usedByConcierge = volumeMounts.some((mount) =>
+          mount.actors.includes("Concierge"),
+        );
+        const setupNext =
+          layers?.directory && usedByConcierge && conciergeSecret
+            ? `Run agent-bootstrap setup --target ${shellWord(secretTestTarget)}.`
+            : undefined;
         try {
           const image = await stat(definition.image).catch(() => undefined);
-          const volume = new Volume(
+          const volume = host.openVolume(
             definition,
             userStateDirectory(host.env),
-            undefined,
-            { volume: name },
+            name,
           );
           const status = volume.status({
             readonly: options?.workplaceUpdate === true,
@@ -1293,7 +1315,7 @@ export async function doctor(
                     ]
                   : image?.isFile()
                     ? []
-                    : [`Run agent-bootstrap volume init ${name}.`],
+                    : [setupNext ?? `Run agent-bootstrap volume init ${name}.`],
             ),
           );
         } catch (error) {

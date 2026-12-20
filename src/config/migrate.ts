@@ -209,6 +209,9 @@ function checkLeases(stateRoot: string) {
     if (!exists(root)) continue;
     privatePath(root, stateRoot);
     for (const entry of readdirSync(root)) {
+      // The volume store uses 24 hex digits for lease directories and
+      // also holds sparse images created by setup.
+      if (subdirectory === "volumes" && !/^[a-f0-9]{24}$/.test(entry)) continue;
       const directory = join(root, entry);
       privatePath(directory, stateRoot);
       checkDatabase(

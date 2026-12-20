@@ -643,6 +643,56 @@ export class HostAuditError extends Error {
   }
 }
 
+export async function auditConciergeVolume<
+  T extends { reused: boolean } | void,
+>(
+  audit: Pick<HostObservabilityAudit, "append" | "isV5Writable">,
+  volumeName: string,
+  operation: "volume.create" | "volume.remove",
+  effect: () => T | Promise<T>,
+): Promise<T> {
+  const invocationId = randomUUID();
+  const ensureAudit = () => {
+    if (!audit.isV5Writable) throw new HostAuditError(invocationId);
+  };
+  const append = async (
+    event: Pick<AuditInput, "kind" | "outcome" | "detail">,
+  ) => {
+    ensureAudit();
+    try {
+      await audit.append({
+        ...event,
+        invocationId,
+        role: "Concierge",
+        operation,
+      });
+    } catch {
+      throw new HostAuditError(invocationId);
+    }
+    ensureAudit();
+  };
+  await append({ kind: "operation.requested", detail: { volumeName } });
+  await append({ kind: "operation.allowed", detail: { volumeName } });
+  ensureAudit();
+  let result: T;
+  try {
+    result = await effect();
+  } catch (error) {
+    await append({
+      kind: "operation.finished",
+      outcome: "failed",
+      detail: { volumeName },
+    });
+    throw error;
+  }
+  await append({
+    kind: "operation.finished",
+    outcome: "ok",
+    detail: { volumeName, ...(result ? { reused: result.reused } : {}) },
+  });
+  return result;
+}
+
 function scopeRequestText(bytes: Uint8Array): string[] {
   try {
     const value = JSON.parse(
@@ -1616,46 +1666,7 @@ export class TrustedHost {
         : !this.#sandbox.removeVolume)
     )
       throw new SandboxRuntimeError("unsupported");
-    const invocationId = randomUUID();
-    const ensureAudit = () => {
-      if (!audit.isV5Writable) throw new HostAuditError(invocationId);
-    };
-    const append = async (
-      event: Pick<AuditInput, "kind" | "outcome" | "detail">,
-    ) => {
-      ensureAudit();
-      try {
-        await audit.append({
-          ...event,
-          invocationId,
-          role: "Concierge",
-          operation,
-        });
-      } catch {
-        throw new HostAuditError(invocationId);
-      }
-      ensureAudit();
-    };
-    await append({ kind: "operation.requested", detail: { volumeName } });
-    await append({ kind: "operation.allowed", detail: { volumeName } });
-    ensureAudit();
-    let result: T;
-    try {
-      result = await effect();
-    } catch (error) {
-      await append({
-        kind: "operation.finished",
-        outcome: "failed",
-        detail: { volumeName },
-      });
-      throw error;
-    }
-    await append({
-      kind: "operation.finished",
-      outcome: "ok",
-      detail: { volumeName, ...(result ? { reused: result.reused } : {}) },
-    });
-    return result;
+    return auditConciergeVolume(audit, volumeName, operation, effect);
   }
 
   #readOnly(
