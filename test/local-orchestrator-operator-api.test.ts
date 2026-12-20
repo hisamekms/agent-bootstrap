@@ -3429,12 +3429,49 @@ test(
           method: "concierge.notice",
           params: { code: "recycle-started" },
         });
+        assert.deepEqual(await client.next(), {
+          method: "concierge.draftQueue",
+          params: { drafts: [], phase: "restarting" },
+        });
         assert.deepEqual(
           (await client.request("concierge.resize", { cols: 80, rows: 24 }))
             .error,
           { code: "terminal-restarting" },
         );
         assert.deepEqual(terminal.terminalSize, size);
+        terminal.setVmWait({
+          detail: "VM slot busy",
+          runningActors: ["Executor"],
+        });
+        assert.deepEqual(await client.next(), {
+          method: "concierge.draftQueue",
+          params: {
+            drafts: [],
+            phase: "restarting",
+            vmWait: { detail: "VM slot busy", runningActors: ["Executor"] },
+          },
+        });
+        assert.deepEqual(
+          (await client.request("concierge.draft", { text: "keep this draft" }))
+            .result,
+          { characters: 15, queued: true },
+        );
+        const reconnect = await operatorClient(path, "");
+        try {
+          assert.partialDeepStrictEqual(
+            (await reconnect.request("concierge.attach")).result,
+            {
+              status: "terminal-restarting",
+              draftQueue: {
+                drafts: ["keep this draft"],
+                phase: "restarting",
+                vmWait: { detail: "VM slot busy", runningActors: ["Executor"] },
+              },
+            },
+          );
+        } finally {
+          reconnect.socket.destroy();
+        }
         assert.deepEqual(sizes, []);
       } finally {
         client.socket.destroy();

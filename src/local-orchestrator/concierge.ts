@@ -1918,6 +1918,7 @@ export async function startConcierge(
         const tryBootSlot =
           bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
         let lastReason: string | undefined;
+        let nextActivityCheck = 0;
         try {
           for (;;) {
             if (!canStartWork()) throw new WorkplaceAdmissionClosed();
@@ -1926,6 +1927,20 @@ export async function startConcierge(
             const reason = bootWaiter?.waitReason() ?? vmJobWaitReason(env);
             if (reason !== lastReason)
               deps.note?.(`Waiting to start Concierge. ${reason}`);
+            if (
+              options.terminal &&
+              (reason !== lastReason || Date.now() >= nextActivityCheck)
+            ) {
+              options.terminal.setVmWait({
+                detail: reason,
+                runningActors: [
+                  ...new Set(
+                    store.runningExecutionRows().map(({ actor }) => actor),
+                  ),
+                ],
+              });
+              nextActivityCheck = Date.now() + 1000;
+            }
             lastReason = reason;
             await delay(250, undefined, { signal: options.signal });
           }
@@ -1933,6 +1948,8 @@ export async function startConcierge(
           if (error instanceof ConfigError)
             deps.note?.(`${error.message}\nnext: ${error.next}`);
           throw error;
+        } finally {
+          options.terminal?.setVmWait();
         }
       }
       if (!conciergeVariable) await host.prepareConciergeVolume(stateVolume);

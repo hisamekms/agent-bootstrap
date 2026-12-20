@@ -201,6 +201,7 @@ import {
 import {
   SIGNAL_BLOCK_REASONS,
   type ConciergeDraftFailureReason,
+  type ConciergeDraftQueueStatus,
   type SignalBlockReason,
 } from "./concierge-terminal.ts";
 import {
@@ -5410,7 +5411,7 @@ export class OrchestratorStore {
   recordConciergeDraftQueued(
     sha256: string,
     characters: number,
-    status: "ready" | "terminal-idle",
+    status: ConciergeDraftQueueStatus,
     waitMs: number,
   ): void {
     this.#write((at) => {
