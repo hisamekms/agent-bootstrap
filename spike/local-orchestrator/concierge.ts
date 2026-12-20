@@ -249,7 +249,7 @@ export function conciergeFailure(stage: string, error: unknown): string {
           : "launcher PID";
       return [
         `${message} (${error.code}, missing ${missing})`,
-        "next: Confirm the old launcher and its VMs have stopped. Use the previous compatible release with the original MSB_HOME and the same target and database. Run that release's agent-bootstrap reconcile if the session is still active, then start its Workplace to recover unfinished Conductor work. Stop it normally before starting the updated Workplace. Follow Recover after a crash in docs/local-orchestrator/running.md.",
+        "next: Confirm the old launcher and its VMs have stopped. Use a previous compatible release (#334 / 3c09c65 or later, before #341 / 76370c7) with the original MSB_HOME and the same target and database. If the session is still active, run that release's agent-bootstrap --target <path> reconcile and confirm the displayed count. Then start its Workplace to recover unfinished Conductor work. Stop it normally before starting the updated Workplace. Follow Recover after a crash in docs/local-orchestrator/running.md.",
       ].join("\n");
     }
     if (ownershipProblem === "different-home")

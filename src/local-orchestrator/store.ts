@@ -17,6 +17,7 @@ import {
   type ConductorCompletion,
   type ConductorTarget,
   type VerifyConductorOwner,
+  validateConductorMsbHomeDigest,
 } from "./conductor-execution.ts";
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
@@ -2711,6 +2712,8 @@ export class OrchestratorStore {
         .all(),
     );
     for (const { id, pid, msbHomeDigest } of sessions) {
+      if (msbHomeDigest === null)
+        throw new ConductorRecoveryError(pid, undefined, "missing-home");
       if (pid < 1 || !(await verifyStopped(pid, undefined, msbHomeDigest)))
         continue;
       this.#write((at) => {
@@ -13172,13 +13175,12 @@ ${result.tail}`,
     const sessionKind = typeof exclusive === "boolean" ? "resident" : exclusive;
     if (sessionKind !== "resident" && kind !== "Concierge")
       throw new ContractError();
-    if (
-      sessionKind === "scheduler" &&
-      (typeof msbHomeDigest !== "string" ||
-        !/^[a-f0-9]{64}$/.test(msbHomeDigest))
-    )
-      throw new ContractError();
     const ownsWork = exclusive === true || exclusive === "scheduler";
+    const ownsConductorWork = ownsWork && kind === "Concierge";
+    const digest = validateConductorMsbHomeDigest(
+      msbHomeDigest,
+      ownsConductorWork,
+    );
     const { id, scrubbed } = this.#write((at) => {
       if (
         exclusive &&
@@ -13200,9 +13202,7 @@ ${result.tail}`,
       )
         throw new OrchestratorStoreError("session-busy");
       const scrubbed =
-        ownsWork &&
-        kind === "Concierge" &&
-        this.#recoverInterruptedResearch(at);
+        ownsConductorWork && this.#recoverInterruptedResearch(at);
       const id = randomUUID();
       this.#run(
         `INSERT INTO actor_sessions (id, actor, runtime_id, status, started_at, session_kind)
@@ -13221,11 +13221,10 @@ ${result.tail}`,
         {
           actor: kind,
           ...(sessionKind !== "resident" && { sessionKind }),
-          ...(ownsWork &&
-            kind === "Concierge" && {
-              pid: process.pid,
-              ...(msbHomeDigest !== undefined && { msbHomeDigest }),
-            }),
+          ...(ownsConductorWork && {
+            pid: process.pid,
+            msbHomeDigest: digest,
+          }),
         },
         { sessionId: id },
       );

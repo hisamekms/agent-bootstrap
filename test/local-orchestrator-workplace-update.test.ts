@@ -192,8 +192,12 @@ for (const { reportFails, exitCode, expected } of [
     const reported = Promise.withResolvers<void>();
     const { port, events } = updateFixture("result:ready", exited.promise);
     const report = port.report;
-    port.report = (code, state) => {
+    port.report = (code, state, output?: "stderr") => {
       report(code, state);
+      if (output === "stderr") {
+        events.push("stderr");
+        return;
+      }
       reported.resolve();
       if (reportFails && code === "workplace-result-audit-failed")
         throw new Error("fixture stdout failure");
@@ -206,10 +210,13 @@ for (const { reportFails, exitCode, expected } of [
     await reported.promise;
     await Promise.resolve();
     assert.equal(completed, false);
-    assert.deepEqual(events.slice(-3), [
+    assert.deepEqual(events.slice(reportFails ? -5 : -3), [
       "launch",
       "result:ready",
       "error:workplace-result-audit-failed:ready",
+      ...(reportFails
+        ? ["error:workplace-result-audit-failed:ready", "stderr"]
+        : []),
     ]);
     exited.resolve(exitCode);
     assert.equal(await result, expected);
@@ -721,6 +728,7 @@ type Scenario =
   | "shared backup"
   | "shared backup busy"
   | "ready audit failed"
+  | "ready audit and report failed"
   | "ready report failed"
   | "resume controls"
   | "legacy status"
@@ -938,7 +946,10 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
     ...control,
     async status() {
       if (launchArgs) {
-        if (scenario === "ready audit failed")
+        if (
+          scenario === "ready audit failed" ||
+          scenario === "ready audit and report failed"
+        )
           writeFileSync(
             operationFile("result.json"),
             "fixture already occupied",
@@ -1022,6 +1033,11 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
     conciergeTTY: true,
     stdout: {
       write(chunk) {
+        if (
+          scenario === "ready audit and report failed" &&
+          chunk.startsWith("workplace-result-audit-failed")
+        )
+          throw new Error("fixture stdout failure");
         if (
           scenario === "ready report failed" &&
           chunk.includes("再開できる Task")
@@ -1786,6 +1802,17 @@ test("update reports the ready launcher when only the result audit fails", async
     /起動結果を確認してください|bin\/agent-bootstrap\.ts workplace /,
   );
   assert.equal(result.launchAborted, false);
+});
+
+test("update reports the ready audit failure once on stderr when stdout fails", async () => {
+  const result = await commandFixture("ready audit and report failed", false);
+  assert.equal(result.result, 1, result.output);
+  assert.equal(result.launchAborted, false);
+  assert.doesNotMatch(result.output, /workplace-result-audit-failed/);
+  assert.equal(
+    result.warnings,
+    "workplace-result-audit-failed  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。\n",
+  );
 });
 
 test("update warns once when ready output fails and preserves the ready outcome", async () => {

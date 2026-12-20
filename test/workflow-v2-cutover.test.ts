@@ -566,7 +566,11 @@ for (const readFailed of [false, true]) {
             runReviewer: unexpected,
           },
         },
-        { repoRoot: root, model: "fixture" },
+        {
+          repoRoot: root,
+          model: "fixture",
+          conductorMsbHomeDigest: "a".repeat(64),
+        },
       ),
       expected,
     );

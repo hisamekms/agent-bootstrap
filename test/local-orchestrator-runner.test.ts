@@ -301,7 +301,7 @@ test("approved Goal decompositions survive reopens before and after enqueue", as
       : null;
     assert.equal(originalId !== null, enqueueBeforeRestart);
     // A crashed launch can leave an active session for the operator to reconcile.
-    state.store.startSession("Concierge", "old-runtime", true);
+    state.store.startSession("Concierge", "old-runtime", true, "a".repeat(64));
     state.store.close();
 
     using reopened = openTestStore(state.filename);
@@ -310,7 +310,7 @@ test("approved Goal decompositions survive reopens before and after enqueue", as
     assert.equal(interrupted.sessions.length, 1);
     assert.deepEqual(interrupted.executions, []);
     store.reconcile(interrupted);
-    store.startSession("Concierge", "new-runtime", true);
+    store.startSession("Concierge", "new-runtime", true, "a".repeat(64));
     const calls: string[] = [];
     const work = runner(store, {
       context: async (commit) => {

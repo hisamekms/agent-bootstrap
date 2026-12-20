@@ -85,7 +85,10 @@ import {
   LiveBase,
   LIVE_BASE_ON_DEMAND_MS,
 } from "../src/local-orchestrator/live-base.ts";
-import { validateGoalContent } from "../src/local-orchestrator/model.ts";
+import {
+  ContractError,
+  validateGoalContent,
+} from "../src/local-orchestrator/model.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import { ResearchService } from "../src/local-orchestrator/research.ts";
@@ -265,7 +268,12 @@ async function fixture<T>(
 
 function startFixtureConcierge(
   deps: ConciergeDeps,
-  options: Parameters<typeof startConcierge>[1],
+  options: Omit<
+    Parameters<typeof startConcierge>[1],
+    "conductorMsbHomeDigest"
+  > & {
+    conductorMsbHomeDigest?: string;
+  },
 ) {
   const unavailable = async () =>
     assert.fail("unexpected Worker or Verification");
@@ -308,9 +316,58 @@ function startFixtureConcierge(
           deps.createLiveBase?.(live) ?? new LiveBase(live),
       }),
     },
-    options,
+    {
+      ...options,
+      conductorMsbHomeDigest:
+        options.conductorMsbHomeDigest ?? fixtureMsbHomeDigest,
+    },
   );
 }
+
+test("Concierge rejects missing and invalid ownership digests before startup writes", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    const unavailable = async () => assert.fail("unexpected startup operation");
+    const deps: ConciergeDeps = {
+      store,
+      config: { version: 1 },
+      baseImage: ALPINE_3_23.reference,
+      auth,
+      install,
+      snapshot: unavailable,
+      host: {
+        prepareConciergeVolume: unavailable,
+        runConcierge: unavailable,
+        runPlanner: unavailable,
+        runReviewer: unavailable,
+      },
+    };
+    const options = { repoRoot, target, model };
+    const before = store.listEvents({ limit: 10 });
+    for (const launch of [
+      options,
+      { ...options, conductorMsbHomeDigest: "a".repeat(63) },
+      { ...options, schedulerOnly: true },
+      {
+        ...options,
+        schedulerOnly: true,
+        conductorMsbHomeDigest: "g".repeat(64),
+      },
+      {
+        ...options,
+        workplaceSignal: new AbortController().signal,
+        conductorMsbHomeDigest: "",
+      },
+    ]) {
+      await assert.rejects(
+        Reflect.apply(startConcierge, undefined, [deps, launch]),
+        ContractError,
+      );
+      assert.equal(store.v2Runtime, false);
+      assert.deepEqual(store.reconciliationPreview().sessions, []);
+      assert.deepEqual(store.listEvents({ limit: 10 }), before);
+    }
+  });
+});
 
 test("input-less VM gates fail before startup for both default and explicit v2", async () => {
   await fixture(async (repoRoot, store, target) => {
@@ -370,7 +427,12 @@ test("input-less VM gates fail before startup for both default and explicit v2",
             runReviewer: unavailable,
           },
         },
-        { repoRoot, target, model },
+        {
+          repoRoot,
+          target,
+          model,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
+        },
       );
       await assert.rejects(
         running,
@@ -1943,7 +2005,13 @@ for (const drainTimesOut of [false, true])
             assert.equal(other.recoverInterruptedV2Executions(), 0);
             assert.equal(other.getExecution(id)?.status, "running");
             assert.throws(
-              () => other.startSession("Concierge", "second-launcher", true),
+              () =>
+                other.startSession(
+                  "Concierge",
+                  "second-launcher",
+                  true,
+                  fixtureMsbHomeDigest,
+                ),
               {
                 code: "session-busy",
               },
@@ -2071,11 +2139,16 @@ test("Concierge refuses further Planner work after a failed execution audit writ
   });
 });
 
-for (const mode of ["recorded", "reconciled", "legacy"] as const) {
-  test(`v2 Workplace checks the old scheduler's ownership before startup (${mode})`, async (t) => {
+for (const mode of [
+  "recorded",
+  "reconciled",
+  "legacy",
+  "legacy-resident",
+] as const) {
+  test(`v2 Workplace checks the old session's ownership before startup (${mode})`, async (t) => {
     await fixture(async (repoRoot, store, target) => {
       const operatorReconcile = mode === "reconciled";
-      const legacy = mode === "legacy";
+      const legacy = mode === "legacy" || mode === "legacy-resident";
       const pid = 12_345;
       const previousSession = randomUUID();
       const previousExecution = randomUUID();
@@ -2095,8 +2168,13 @@ for (const mode of ["recorded", "reconciled", "legacy"] as const) {
       store.workflowWrite((db, audit) => {
         db.query(
           `INSERT INTO actor_sessions (id, actor, runtime_id, status, session_kind, started_at)
-          VALUES (?, 'Concierge', ?, 'active', 'scheduler', ?)`,
-        ).run(previousSession, randomUUID(), at);
+          VALUES (?, 'Concierge', ?, 'active', ?, ?)`,
+        ).run(
+          previousSession,
+          randomUUID(),
+          mode === "legacy-resident" ? "resident" : "scheduler",
+          at,
+        );
         db.query(
           `INSERT INTO events (id, at, kind, subject_kind, subject_id, session_id, data)
           VALUES (?, ?, 'session.started', 'session', ?, ?, ?)`,
@@ -2214,16 +2292,19 @@ for (const mode of ["recorded", "reconciled", "legacy"] as const) {
           assert.match(message, /missing MSB_HOME digest/);
           assert.match(
             message,
-            /previous compatible release.*original MSB_HOME.*same target and database/,
+            /previous compatible release.*3c09c65.*76370c7.*original MSB_HOME.*same target and database/,
           );
           assert.match(
             message,
-            /agent-bootstrap reconcile.*start its Workplace.*Stop it normally/,
+            /agent-bootstrap --target <path> reconcile.*start its Workplace.*Stop it normally/,
           );
           return true;
         };
         // Even an empty resource directory and a stopped PID cannot establish ownership.
-        await assert.rejects(run(new AbortController()), reportsMissingDigest);
+        await assert.rejects(
+          run(new AbortController(), async () => true),
+          reportsMissingDigest,
+        );
         assert.deepEqual(order, ["recoverConductorSessions"]);
         assert.deepEqual(store.reconciliationPreview().sessions, [
           previousSession,
@@ -3313,7 +3394,12 @@ test("Concierge refuses explicit v1 without replacing a persisted v2 Task hold",
             runReviewer: unavailable,
           },
         },
-        { repoRoot, target, model },
+        {
+          repoRoot,
+          target,
+          model,
+          conductorMsbHomeDigest: fixtureMsbHomeDigest,
+        },
       ),
       /workflow-v1-removed.*local.json/,
     );
@@ -3535,7 +3621,12 @@ for (const harness of ["claude", "codex"] as const) {
               },
             },
           },
-          { repoRoot, target, model },
+          {
+            repoRoot,
+            target,
+            model,
+            conductorMsbHomeDigest: fixtureMsbHomeDigest,
+          },
         );
         assert.equal(resumed, true);
       });

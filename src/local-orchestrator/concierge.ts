@@ -11,7 +11,10 @@ import {
   conductorErrorCode,
   type ReadExecutorVmConfiguration,
 } from "./conductor-runtime.ts";
-import type { VerifyConductorOwner } from "./conductor-execution.ts";
+import {
+  validateConductorMsbHomeDigest,
+  type VerifyConductorOwner,
+} from "./conductor-execution.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import {
   createConciergeEventChannel,
@@ -361,7 +364,8 @@ export type ConciergeOptions = ConciergeLaunchOptions &
       }
     | {
         readonly schedulerOnly?: undefined;
-        readonly conductorMsbHomeDigest?: undefined;
+        readonly workplaceSignal: AbortSignal;
+        readonly conductorMsbHomeDigest?: string;
       }
   );
 
@@ -1055,6 +1059,10 @@ export async function startConcierge(
   requireWorkflowV2(config.workflow, options.target?.project.name);
   const schedulerOnly = options.schedulerOnly === true;
   const interactiveOnly = !schedulerOnly && !!options.workplaceSignal;
+  validateConductorMsbHomeDigest(
+    options.conductorMsbHomeDigest,
+    !interactiveOnly,
+  );
   store.enableV2Runtime();
   if (!interactiveOnly) store.assertWorkflowV2Startup();
   const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
@@ -1355,8 +1363,11 @@ export async function startConcierge(
     if (activeDrain) void waiter.whileBusy(() => activeDrain).catch(() => {});
   };
   const cancelConductorWait = (executionId: string) => {
-    conductorWaiters.get(executionId)?.waiter.cancel();
-    conductorWaiters.delete(executionId);
+    try {
+      conductorWaiters.get(executionId)?.waiter.cancel();
+    } finally {
+      conductorWaiters.delete(executionId);
+    }
   };
   const cancelConductorWaits = () => {
     for (const id of conductorWaiters.keys()) cancelConductorWait(id);

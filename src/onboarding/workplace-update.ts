@@ -121,6 +121,7 @@ export async function workplaceUpdateFlow<
     report(
       code: string,
       state: "running" | "unknown" | "stopped" | "starting" | "ready",
+      output?: "stderr",
     ): void;
   },
 ) {
@@ -173,7 +174,11 @@ export async function workplaceUpdateFlow<
       try {
         port.report("workplace-result-audit-failed", state);
       } catch {
-        // Keep the verified launcher alive if the warning cannot be displayed.
+        try {
+          port.report("workplace-result-audit-failed", state, "stderr");
+        } catch {
+          // Keep the verified launcher alive if both output streams fail.
+        }
       }
     }
     try {
@@ -894,7 +899,7 @@ export async function runWorkplaceUpdate(
         throw error;
       }
     },
-    report(code, state) {
+    report(code, state, output) {
       if (code === "workplace-drain-reopen-unconfirmed") {
         emit(
           `${code}  受付の再開を確認できません。Workplace の「いま」と期限を確認し、必要なら ${cancelCommand} を実行してください。`,
@@ -908,9 +913,9 @@ export async function runWorkplaceUpdate(
         return;
       }
       if (code === "workplace-result-audit-failed" && state === "ready") {
-        emit(
-          `${code}  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。`,
-        );
+        const message = `${code}  候補版の Workplace は稼働中です。入れ替え結果の監査を書き込めませんでした。`;
+        if (output === "stderr") io.stderr.write(message + "\n");
+        else emit(message);
         return;
       }
       const message =
