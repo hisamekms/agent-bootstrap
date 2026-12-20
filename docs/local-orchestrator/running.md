@@ -220,6 +220,11 @@ for the registered target from an operator terminal.
 agent-bootstrap setup --target <path>
 ```
 
+Before running `setup --target` to prepare the Concierge volume, update the
+target Workplace to a version that includes PR #333. Once preparation starts,
+even if it fails, that target cannot run a version predating #333; rolling it
+back is not supported.
+
 Setup prepares a volume only when the target's effective `secretEnv`
 grants Concierge a secret file. It adds the encrypted volume to the user
 config and a read-write mount in the target's private `local.json` for

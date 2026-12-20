@@ -64,6 +64,7 @@ import {
 } from "../src/sandbox-runtime.ts";
 import {
   HostAuditError,
+  auditConciergeVolume,
   ResearcherAuthUnavailableError,
   ResearcherCallerTimeError,
   TrustedHost,
@@ -6107,6 +6108,58 @@ test("Concierge volume operations refuse side effects without durable request an
           : host.removeConciergeVolume("lo-session");
       await assert.rejects(result, HostAuditError);
     }
+  }
+});
+
+test("volume audit validation rejects incompatible backends before effects", async (t) => {
+  const filename = fixture(t);
+  const audit = new SqliteAudit(filename);
+  try {
+    const base = { invocationId: randomUUID(), role: "Concierge" } as const;
+    const invalid = [
+      {
+        operation: "volume.remove",
+        detail: { volumeName: "lo-session", backend: "encrypted-image" },
+      },
+      {
+        operation: "volume.create",
+        detail: { volumeName: "bad name", backend: "encrypted-image" },
+      },
+      { operation: "volume.create", detail: { volumeName: "project-volume" } },
+      {
+        operation: "volume.create",
+        detail: { volumeName: "lo-session", backend: "unknown" },
+      },
+    ] as const;
+    let effects = 0;
+    for (const { operation, detail } of invalid) {
+      assert.throws(
+        () =>
+          audit.append({
+            ...base,
+            kind: "operation.requested",
+            operation,
+            detail,
+          } as Parameters<typeof audit.append>[0]),
+        /invalid-event/,
+      );
+      await assert.rejects(
+        auditConciergeVolume(
+          audit,
+          detail as { volumeName: string; backend?: "encrypted-image" },
+          operation,
+          () => {
+            effects += 1;
+            return { reused: false };
+          },
+        ),
+        HostAuditError,
+      );
+    }
+    assert.equal(effects, 0);
+    assert.deepEqual(audit.readSince({}), []);
+  } finally {
+    audit.close();
   }
 });
 

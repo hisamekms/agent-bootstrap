@@ -66,6 +66,11 @@ passphrase in Keychain, and add the user volume definition and a private
 read-write Concierge mount without `env`. A noninteractive run shows the
 plan. Pass `--yes` with operator authorization to apply it.
 
+Before setup starts preparing this volume, update the target Workplace to a
+version that includes PR #333. Once preparation starts, even if it fails, the
+target cannot run a version predating #333 because that version cannot open
+the audit database; rolling back is not supported.
+
 For other volumes, declare each volume under `volumes` in the user config. A definition has
 an absolute sparse image path, a Keychain service and
 `"attach": "while-running"`. Run `agent-bootstrap volume init <name>`
