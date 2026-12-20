@@ -3771,7 +3771,7 @@ for (const scenario of [
             if (
               withdrawAtOneSlot &&
               current?.holdReason === "withdraw-pending" &&
-              store.recentTaskExecutions(task.id)[0]?.status === "failed"
+              store.recentTaskExecutions(task.id)[0]?.finishedAt
             )
               withdrawnAtOneSlot.resolve();
             if (
@@ -3811,6 +3811,18 @@ for (const scenario of [
                   withdrawnAtOneSlot.promise,
                   unexpectedExit,
                 ]);
+                assert.partialDeepStrictEqual(
+                  store.recentTaskExecutions(task.id)[0],
+                  { status: "failed", result: { code: "interrupted" } },
+                );
+                const completion = store
+                  .listEvents({ subjectId: task.id, limit: 30 })
+                  .find(({ kind }) => kind === "conductor.execution-finished");
+                assert.partialDeepStrictEqual(completion?.data, {
+                  outcome: "discarded",
+                  reason: "task-version-changed",
+                });
+                assert.equal(workerCalls, 0);
                 registerAnotherTask();
               }
               configureSlots(2);

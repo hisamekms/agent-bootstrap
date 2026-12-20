@@ -1,3 +1,4 @@
+import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -279,4 +280,11 @@ export function claudeResult(fields: {
       !Array.isArray(structured) && { structured_output: structured }),
     ...fields,
   });
+}
+
+// Existing stage-by-stage tests use the same wait boundary as Workplace.
+export class WaitingConductor extends Conductor {
+  override tick() {
+    return this.tickAndWait();
+  }
 }
