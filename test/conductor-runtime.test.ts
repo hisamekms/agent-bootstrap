@@ -81,7 +81,7 @@ import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
 import type { ExecResult } from "../src/sandbox-runtime.ts";
 import {
   OrchestratorStoreError,
-  type OrchestratorStore,
+  OrchestratorStore,
 } from "../src/local-orchestrator/store.ts";
 import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
@@ -7547,6 +7547,54 @@ test("Repair records a local ab Task draft and never registers it", async () => 
   assert.equal(env.stage().holdReason, "stage-retry-limit");
   assert.equal(limited.yourTurn.count, 1);
   assert.equal(limited.repairBanner, null);
+});
+
+test("Workplace update keeps the same repair draft after a repeat hold", async () => {
+  const title = "Keep the host audit intact";
+  let diagnoses = 0;
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        diagnoses++;
+        return {
+          ...diagnose("human", "ab-code"),
+          repairDraft: {
+            title,
+            objective: "Handle an unavailable cache",
+            acceptance: ["Record the cache error's cause"],
+            trustBoundary: "touches",
+          },
+        };
+      },
+    },
+  });
+  const { store, taskId } = env;
+  const conductor = env.conductor();
+  holdForDiagnosis(env);
+  await conductor.tick();
+  const firstHold = env.stage();
+  assert.equal(firstHold.holdReason, "repair-failed");
+  const draft = OrchestratorStore.readRepairDrafts(env.filename, {
+    limit: 1,
+  })[0];
+  assert.ok(draft);
+  const reference = { id: draft.id, title };
+  assert.deepEqual(store.workplaceUpdateResumable()[0]?.repairDraft, reference);
+
+  store.resumeV2Task(taskId, firstHold.revision, "cli");
+  holdForDiagnosis(env);
+  await conductor.tick();
+  const repeatHold = env.stage();
+  assert.equal(repeatHold.holdReason, "investigator-human");
+  assert.equal(routing(env)?.reason, "repeat-hold");
+  assert.equal(diagnoses, 1);
+  assert.deepEqual(store.workplaceUpdateResumable()[0]?.repairDraft, reference);
+
+  store.resumeV2Task(taskId, repeatHold.revision, "cli");
+  holdForDiagnosis(env, "secret-test-required");
+  const unrelated = store.workplaceUpdateResumable()[0];
+  assert.equal(unrelated?.holdCode, "secret-test-required");
+  assert.equal(unrelated.repairDraft, undefined);
 });
 
 test("Repair allows repeated failures up to a durable per-Task limit", async () => {

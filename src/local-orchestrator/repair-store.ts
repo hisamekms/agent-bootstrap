@@ -5,6 +5,7 @@ import {
   type RepairClass,
   type RepairDraft,
 } from "./investigator.ts";
+import { currentV2Diagnosis } from "./investigator-store.ts";
 import type { Connection } from "./store.ts";
 import { classifyStop, type StopReason } from "./stop-reasons.ts";
 import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
@@ -148,6 +149,31 @@ type RepairRecord = RepairState & {
 export interface RepairDraftQuery {
   since?: { id: string } | { at: string };
   limit: number;
+}
+
+export function repairDraftForHold(db: Connection, state: V2Task) {
+  const find = db.query<{ id: string; data: string }>(
+    `SELECT id, data FROM events
+       WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.repair-state'
+         AND CASE WHEN json_valid(data) THEN
+           (json_extract(data, '$.revision') = ? OR json_extract(data, '$.executionId') = ?)
+           AND json_extract(data, '$.status') = 'failed'
+           AND json_type(data, '$.draft') = 'object' ELSE 0 END
+       ORDER BY rowid DESC LIMIT 1`,
+  );
+  let row = find.get(state.taskId, state.revision, null);
+  if (!row && state.holdReason === "investigator-human") {
+    // A repeat-hold carries the original diagnosis's execution, across resume.
+    const diagnosis = currentV2Diagnosis(db, state);
+    if (
+      diagnosis?.decision.reason === "repeat-hold" &&
+      diagnosis.revision === state.revision - 1 &&
+      diagnosis.executionId
+    )
+      row = find.get(state.taskId, null, diagnosis.executionId);
+  }
+  const draft = row && parseRepairDraft(row.data)?.draft;
+  if (row && draft) return { id: row.id, title: draft.title };
 }
 
 function parseRepairDraft(

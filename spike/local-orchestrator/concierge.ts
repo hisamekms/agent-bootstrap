@@ -98,7 +98,10 @@ import {
   resolveClaudeModel,
   userStateDirectory,
 } from "../../src/local-orchestrator/claude-config.ts";
-import { matchesResearchCredential } from "../../src/local-orchestrator/credential-scan.ts";
+import {
+  createCredentialScanner,
+  matchesResearchCredential,
+} from "../../src/local-orchestrator/credential-scan.ts";
 import { ResearchService } from "../../src/local-orchestrator/research.ts";
 import { readKeychainSecretWithoutPrompt } from "../../src/secret-file.ts";
 import { createClaudePolicy } from "../../src/local-orchestrator/claude-policy.ts";
@@ -1220,6 +1223,7 @@ async function launchConcierge(
         args: launchArgs,
         env: target.env,
         store,
+        scan: createCredentialScanner(effective, undefined, () => {}),
         directory,
         signal: workplace.signal,
         ready: () => schedulerReady,

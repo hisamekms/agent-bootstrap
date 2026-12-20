@@ -932,7 +932,36 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
           instance: "new-instance",
           pid,
           stopping: false,
-          resume: ["G1-1"],
+          resume: ["G1-1", "G1-2", "G1-3"],
+          resumeDetails: [
+            {
+              ref: "G1-1",
+              holdCode: "repair-failed",
+              heldAt: "2026-12-20T01:00:00.000Z",
+              originalHold: {
+                code: "actor-failed",
+                at: "2026-12-20T00:30:00.000Z",
+              },
+              repairDraft: {
+                id: "00000000-0000-4000-8000-000000000001",
+                title: "復旧処理を修正する\n追加の案内に見せかけた行",
+              },
+            },
+            {
+              ref: "G1-2",
+              holdCode: "secret-test-required",
+              heldAt: "2026-12-20T02:00:00.000Z",
+            },
+            {
+              ref: "G1-3",
+              holdCode: "repair-failed",
+              heldAt: "2026-12-20T03:00:00.000Z",
+              repairDraft: {
+                id: "00000000-0000-4000-8000-000000000003",
+                withheld: true as const,
+              },
+            },
+          ],
         };
       }
       oldStatus = await control.status();
@@ -965,6 +994,12 @@ async function commandFixture(scenario: Scenario, wire: boolean) {
     conciergeTTY: true,
     stdout: {
       write(chunk) {
+        if (scenario === "migration" && chunk.includes("再開できる Task"))
+          assert.equal(
+            JSON.parse(readFileSync(operationFile("result.json"), "utf8"))
+              .outcome,
+            "ready",
+          );
         output += chunk;
       },
     },
@@ -1284,7 +1319,7 @@ test("a source change uses matching operator evidence and current pass records i
   assert.match((await noticeAt(90_003, "available")).next, /--check$/);
 });
 
-test("update blockers show each journal source and resume only eligible v2 holds", () => {
+test("update blockers show each journal source and resume only eligible v2 holds", async (t) => {
   using fixture = orchestratorFixture("update-blockers-");
   const { store } = fixture;
   store.enableV2Runtime();
@@ -1333,14 +1368,107 @@ test("update blockers show each journal source and resume only eligible v2 holds
           answerer: { kind: "human" },
         }).taskId!;
   const task = store.v2Task(id)!;
-  store.transitionV2Task(id, task.revision, {
+  const heldAt = Date.parse("2026-12-20T00:30:00.000Z");
+  t.mock.timers.enable({ apis: ["Date"], now: heldAt });
+  t.after(() => t.mock.timers.reset());
+  const firstHold = store.transitionV2Task(id, task.revision, {
     stage: task.stage,
     holdReason: "secret-test-required",
     reason: "fixture",
+  })!;
+  assert.deepEqual(store.workplaceUpdateResumable(), [
+    {
+      ref: "G1-1",
+      holdCode: "secret-test-required",
+      heldAt: firstHold.updatedAt,
+    },
+  ]);
+  t.mock.timers.setTime(heldAt + 30 * 60_000);
+  const failedHold = store.transitionV2Task(id, firstHold.revision, {
+    stage: task.stage,
+    holdReason: "repair-failed",
+    reason: "fixture",
+    investigatorOriginalHold: firstHold.holdReason!,
+  })!;
+  const draft = {
+    title: "復旧処理を修正する",
+    objective: "再開できるようにする",
+    acceptance: ["停止の原因を取り除く"],
+    trustBoundary: "clear",
+    suggestedIntegration: "auto-merge",
+  };
+  const draftId = store.workflowWrite((_db, audit) =>
+    audit.append("task.repair-state", "task", id, {
+      revision: failedHold.revision,
+      status: "failed",
+      reason: "fixture",
+      draft,
+    }),
+  );
+  assert.deepEqual(store.workplaceUpdateResumable(), [
+    {
+      ref: "G1-1",
+      holdCode: "repair-failed",
+      heldAt: failedHold.updatedAt,
+      originalHold: { code: "secret-test-required", at: firstHold.updatedAt },
+      repairDraft: { id: draftId, title: draft.title },
+    },
+  ]);
+  const scanned: (readonly (string | Uint8Array)[])[] = [];
+  const control = createWorkplaceUpdateControl({
+    root: "/running",
+    commit: "1".repeat(40),
+    args: [],
+    env: configEnv(fixture.root),
+    store,
+    directory: fixture.root,
+    signal: new AbortController().signal,
+    ready: () => true,
+    busy: () => [],
+    stop() {},
+    async ownership() {
+      return { sandboxes: [], leases: false };
+    },
+    async scan(...sources) {
+      scanned.push(sources);
+      throw new Error("fixture scan refusal");
+    },
   });
-  assert.deepEqual(store.workplaceUpdateResumable(), ["G1-1"]);
-  const afterHold = store.v2Task(id)!;
-  store.transitionV2Task(id, afterHold.revision, {
+  const [status, overlappingStatus] = await Promise.all([
+    control.status(),
+    control.status(),
+  ]);
+  assert.deepEqual(overlappingStatus.resumeDetails, status.resumeDetails);
+  assert.deepEqual(
+    (await control.status()).resumeDetails,
+    status.resumeDetails,
+  );
+  assert.deepEqual(scanned, [
+    [draft.title, JSON.stringify({ title: draft.title })],
+  ]);
+  assert.deepEqual(status.resume, ["G1-1"]);
+  assert.deepEqual(status.resumeDetails, [
+    {
+      ref: "G1-1",
+      holdCode: "repair-failed",
+      heldAt: failedHold.updatedAt,
+      originalHold: { code: "secret-test-required", at: firstHold.updatedAt },
+      repairDraft: { id: draftId, withheld: true },
+    },
+  ]);
+  const nextHold = store.transitionV2Task(id, failedHold.revision, {
+    stage: task.stage,
+    holdReason: "secret-test-required",
+    reason: "fixture",
+  })!;
+  assert.deepEqual(store.workplaceUpdateResumable(), [
+    {
+      ref: "G1-1",
+      holdCode: "secret-test-required",
+      heldAt: nextHold.updatedAt,
+    },
+  ]);
+  store.transitionV2Task(id, nextHold.revision, {
     stage: task.stage,
     holdReason: "executor-question",
     reason: "fixture",
@@ -1412,6 +1540,44 @@ test("update confirms and backs up the stopped DBs before launching a schema upg
     result.output.includes(
       `bun --no-env-file --no-install ${result.checkout}/bin/agent-bootstrap.ts --target ${result.target} task-resume G1-1`,
     ),
+  );
+  const withDraft = result.output.slice(
+    result.output.indexOf("再開できる Task G1-1"),
+    result.output.indexOf("再開できる Task G1-2"),
+  );
+  assert.match(
+    withDraft,
+    /停止理由 修理を諦めた  停止時刻 2026-12-20T01:00:00\.000Z/,
+  );
+  assert.match(
+    withDraft,
+    /元の停止理由 エージェントの実行エラー  元の停止時刻 2026-12-20T00:30:00\.000Z/,
+  );
+  assert.ok(
+    withDraft.includes(
+      "修理案 復旧処理を修正する\\u000a追加の案内に見せかけた行（repair-drafts ID 00000000-0000-4000-8000-000000000001）",
+    ),
+  );
+  const withoutDraft = result.output.slice(
+    result.output.indexOf("再開できる Task G1-2"),
+    result.output.indexOf("再開できる Task G1-3"),
+  );
+  assert.match(
+    withoutDraft,
+    /停止理由 シークレットの動作確認が必要  停止時刻 2026-12-20T02:00:00\.000Z/,
+  );
+  assert.doesNotMatch(withoutDraft, /修理案|元の停止/);
+  const withheldDraft = result.output.slice(
+    result.output.indexOf("再開できる Task G1-3"),
+  );
+  assert.ok(
+    withheldDraft.includes(
+      "修理案 件名は検査で伏せています（repair-drafts ID 00000000-0000-4000-8000-000000000003）",
+    ),
+  );
+  assert.match(
+    result.output,
+    /「再開可能」は再開操作を受け付けるという意味で、停止原因が解消したことは保証しません。/,
   );
 });
 

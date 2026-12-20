@@ -39,12 +39,14 @@ import {
   consecutiveDiagnosisReplans,
   plannerCreatedTask,
   investigatorOriginalHold,
+  investigatorOriginalHoldDetails,
   replanAuthorized,
   currentV2Diagnosis,
   v2InvestigatorRun,
 } from "./investigator-store.ts";
 import {
   listRepairDrafts,
+  repairDraftForHold,
   repairInProgress,
   repairOwnsHold,
   type RepairDraftQuery,
@@ -13846,17 +13848,30 @@ ${result.tail}`,
             !state ||
             !task ||
             this.goalWorkflow(task.goalId) !== "v2" ||
+            !state.holdReason ||
             !resumableV2Hold(state)
           )
             return [];
-          return v2TaskActionStateError("resume", {
-            state,
-            revision: state.revision,
-            goalDiscarding: false,
-            hostCheckPresent: this.#hostCheckJob() !== null,
-          })
-            ? []
-            : [task.ref ?? id];
+          if (
+            v2TaskActionStateError("resume", {
+              state,
+              revision: state.revision,
+              goalDiscarding: false,
+              hostCheckPresent: this.#hostCheckJob() !== null,
+            })
+          )
+            return [];
+          const repairDraft = repairDraftForHold(this.#db, state);
+          const originalHold = investigatorOriginalHoldDetails(this.#db, state);
+          return [
+            {
+              ref: task.ref ?? id,
+              holdCode: state.holdReason,
+              heldAt: state.updatedAt,
+              ...(originalHold && { originalHold }),
+              ...(repairDraft && { repairDraft }),
+            },
+          ];
         }),
     );
   }
