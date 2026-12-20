@@ -22,14 +22,15 @@ import type {
   v2ReviewTierEvidence,
 } from "./workflow-store.ts";
 
-type OperatorViewFacts = {
-  state: V2Task;
+type OperatorViewFacts<Hold extends string> = {
+  state: V2Task & { holdReason: Hold | null };
   includeMergeReview: boolean;
   configuredMergeMethod: PublishConfig["mergeMethod"];
   goalMergeMethod: AutoMerge | undefined;
   mergedObservation: ReturnType<typeof v2HeldMerge>;
   checkApproval: ReturnType<typeof v2CheckApprovalRequest>;
   recoveryWait: ReturnType<typeof v2RecoveryWait>;
+  repairInProgress?: boolean;
   recoveryUsage: ReturnType<typeof v2RecordedRecoveryUsage>;
   question: ReturnType<typeof executorQuestion>;
   investigator: ReturnType<typeof v2InvestigatorRun>;
@@ -61,7 +62,7 @@ type OperatorViewFacts = {
 };
 
 /** Projects recorded facts for display. The host still checks every action. */
-export function buildV2TaskOperatorView({
+export function buildV2TaskOperatorView<Hold extends string>({
   state,
   includeMergeReview,
   configuredMergeMethod,
@@ -69,6 +70,7 @@ export function buildV2TaskOperatorView({
   mergedObservation,
   checkApproval,
   recoveryWait,
+  repairInProgress,
   recoveryUsage,
   question,
   investigator,
@@ -87,7 +89,7 @@ export function buildV2TaskOperatorView({
   reviewTierEvidence,
   pullRequestUrl,
   lastStageProgressAt,
-}: OperatorViewFacts) {
+}: OperatorViewFacts<Hold>) {
   const remoteEnforcementUnverified =
     !!authorization &&
     authorization.trigger !== "human" &&
@@ -155,6 +157,7 @@ export function buildV2TaskOperatorView({
       : null;
   const wait = (() => {
     const { stage, holdReason, updatedAt } = state;
+    if (stage === "done" || stage === "withdrawn") return null;
     if (mergeCommitPending) {
       const { at, deadline, number, prUrl } = mergeCommitPending;
       const url = prUrl ?? pullRequestUrl;
@@ -167,7 +170,7 @@ export function buildV2TaskOperatorView({
         nextAutomatic: "merge-queue-check",
         prNumber: number,
         ...(url && { prUrl: url }),
-      };
+      } as const;
     }
     if (investigator && !investigator.attachment)
       return {
@@ -175,7 +178,7 @@ export function buildV2TaskOperatorView({
         lastProgressAt: investigator.at,
         waitingFor: "investigator",
         nextAutomatic: "investigator-result",
-      };
+      } as const;
     const planner = question && question.pending && !holdReason;
     const operator = holdReason === "executor-question";
     const publish =
@@ -191,6 +194,16 @@ export function buildV2TaskOperatorView({
     )
       return null;
     const recovery = recoveryWait?.stop.condition;
+    const automaticHold =
+      holdReason === "withdraw-pending"
+        ? "withdraw-task-pr"
+        : holdReason === "investigator-replan"
+          ? "investigator-replan"
+          : stage === "plan" && holdReason === "base-unavailable"
+            ? "base-retry"
+            : repairInProgress
+              ? "repair-result"
+              : null;
     return {
       since: operator
         ? (question?.lastProgressAt ?? updatedAt)
@@ -234,23 +247,24 @@ export function buildV2TaskOperatorView({
         ? recovery?.kind === "time"
           ? new Date(recovery.retryAtMs).toISOString()
           : "host-network-check"
-        : planner
-          ? question.started
-            ? "planner-result"
-            : "planner-turn"
-          : publish
-            ? "publish-task-pr"
-            : !holdReason && hostAuthorized
-              ? "host-merge"
-              : stage === "merge-queue" && !holdReason && !mergeReady
-                ? "merge-queue-check"
-                : null,
+        : (automaticHold ??
+          (planner
+            ? question.started
+              ? "planner-result"
+              : "planner-turn"
+            : publish
+              ? "publish-task-pr"
+              : !holdReason && hostAuthorized
+                ? "host-merge"
+                : stage === "merge-queue" && !holdReason && !mergeReady
+                  ? "merge-queue-check"
+                  : null)),
       ...(mergeReady &&
         state.prNumber && {
           prNumber: state.prNumber,
           ...(pullRequestUrl && { prUrl: pullRequestUrl }),
         }),
-    };
+    } as const;
   })();
   return {
     needsMergeReview:
@@ -306,3 +320,9 @@ export function buildV2TaskOperatorView({
     },
   };
 }
+
+// The journal can carry arbitrary hold codes. Instantiate the projection
+// without them to retain the finite set of dedicated wait kinds.
+export type V2TaskWaitKind = NonNullable<
+  ReturnType<typeof buildV2TaskOperatorView<never>>["view"]["wait"]
+>["waitingFor"];

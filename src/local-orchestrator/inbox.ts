@@ -53,7 +53,6 @@ type Kind =
   | "task-running";
 
 export interface InboxRow {
-  info?: number;
   id: string;
   kind: Exclude<
     Kind,
@@ -215,7 +214,19 @@ export async function conciergeInbox(
       entry,
       plannerAsk: pendingPlannerAsk(source.store, entry),
     }))
-    .filter(({ entry, plannerAsk }) => entry.state === "open" || plannerAsk);
+    // Seen tracks delivery. An unresolved v2 decision can still need an answer.
+    .filter(
+      ({ entry, plannerAsk }) =>
+        entry.state === "open" ||
+        plannerAsk ||
+        (entry.state === "seen" &&
+          entry.weight === "action" &&
+          (entry.kind === "task-v2-review" ||
+            entry.kind === "task-v2-merge" ||
+            entry.kind === "task-v2-held" ||
+            entry.kind === "goal-v2-held" ||
+            entry.kind === "goal-dependency-cancelled")),
+    );
   const proposals = pending.flatMap(({ entry: { kind, subject } }) => {
     if (
       !subject.proposalId ||
@@ -424,6 +435,12 @@ export function projectInbox(
           ? `Task ${task}`
           : `Goal ${goalRef ?? goalId?.slice(0, 8)}`;
         const code = row.code;
+        if (isTask && code === "check-approval-required") {
+          title = `${subject} · 検査定義の変更`;
+          workplaceNext = "Task 詳細で検査定義の変更を確認してください。";
+          next = `show ${taskId}`;
+          break;
+        }
         if (isTask && (code === "auth-required" || code === "usage-limit")) {
           title =
             code === "auth-required"
@@ -488,12 +505,6 @@ export function projectInbox(
         const carried = row.approvalCarriedFrom
           ? ` (carried from ${escapeTerminalControls(row.approvalCarriedFrom)})`
           : "";
-        if (row.info) {
-          weight = "info";
-          title = `Task ${task} の PR #${row.prNumber} の自動マージ待ち${carried}`;
-          next = "ホストがマージ条件を確認しています。";
-          break;
-        }
         title = `Task ${task} の PR #${row.prNumber} のマージを承認してください${row.code === "remote-enforcement-unverified" ? " (remote-enforcement-unverified)" : ""}${carried}`;
         next = `Workplace で Task を開くか、CLI の \`agent-bootstrap task-merge ${shellWord(task ?? "")} <squash|merge>\` でホストのマージを承認できます。GitHub でのマージも可能です。`;
         break;

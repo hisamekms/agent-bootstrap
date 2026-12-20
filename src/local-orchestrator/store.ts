@@ -46,6 +46,7 @@ import {
 } from "./investigator-store.ts";
 import {
   listRepairDrafts,
+  repairInProgress,
   repairOwnsHold,
   type RepairDraftQuery,
 } from "./repair-store.ts";
@@ -165,6 +166,7 @@ import {
   v2RejectedMergeMethod,
   v2UnresolvedMergeIntents,
   v2PublishReady,
+  v2PlanBaseHold,
   v2PublishEvidence,
   workflowSchema,
   type V2TaskChange,
@@ -1526,10 +1528,12 @@ const executionAgentColumns = ["harness", "model"]
 const eventColumns =
   "id, at, kind, subject_kind AS subjectKind, subject_id AS subjectId, session_id AS sessionId, execution_id AS executionId, data";
 
-// A v2 hold the host or the Investigator is still working on: a replan, a
-// recovery wait with an automatic retry, or an unattached Investigator run.
-const v2AiHold = (s: string) => `(${s}.hold_reason = 'investigator-replan'
-  OR ${repairOwnsHold(s)}
+// A v2 hold the host or the Investigator is still working on.
+const v2AutomaticHold = (
+  s: string,
+) => `(${s}.hold_reason = 'investigator-replan'
+  OR ${v2PlanBaseHold(s)}
+  OR ${repairInProgress(s)}
   OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
       WHERE e.subject_kind = 'task' AND e.subject_id = ${s}.task_id
         AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object'
@@ -1542,6 +1546,8 @@ const v2AiHold = (s: string) => `(${s}.hold_reason = 'investigator-replan'
           WHERE finished.subject_kind = 'task' AND finished.subject_id = ${s}.task_id
             AND finished.kind = 'task.investigator-finished'
             AND json_extract(finished.data, '$.revision') = ${s}.revision)))`;
+const v2AiHold = (s: string) =>
+  `(${s}.hold_reason = 'repair-failed' OR ${v2AutomaticHold(s)})`;
 
 // The action count and inbox share the same resolution and budget predicates.
 const laterTaskStatus = `EXISTS (
@@ -3626,6 +3632,13 @@ export class OrchestratorStore {
       const carryPending = this.v2CarriedReviewPending(db, state);
       const checkApproval = v2CheckApprovalRequest(db, state);
       const recoveryWait = v2RecoveryWait(db, state);
+      const repairing =
+        !!state.holdReason &&
+        !!db
+          .query(
+            `SELECT 1 FROM task_stages s WHERE s.task_id = ? AND ${repairInProgress("s")}`,
+          )
+          .get(state.taskId);
       const recoveryUsage = v2RecordedRecoveryUsage(db, state.taskId);
       const question = executorQuestion(db, state);
       const investigator = v2InvestigatorRun(db, state);
@@ -3705,6 +3718,7 @@ export class OrchestratorStore {
         mergedObservation,
         checkApproval,
         recoveryWait,
+        repairInProgress: repairing,
         recoveryUsage,
         question,
         investigator,
@@ -15981,62 +15995,105 @@ ${result.tail}`,
       const waits = problemsOnly
         ? []
         : this.#db
-            .query<{ taskId: string }>(
-              `SELECT s.task_id AS taskId FROM task_stages s
+            .query<
+              Pick<
+                V2Task,
+                | "taskId"
+                | "revision"
+                | "stage"
+                | "holdReason"
+                | "updatedAt"
+                | "prNumber"
+              >
+            >(
+              `SELECT s.task_id AS taskId, s.revision, s.stage,
+                 s.hold_reason AS holdReason, s.updated_at AS updatedAt,
+                 s.pr_number AS prNumber
+               FROM task_stages s
                JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
                JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
-               WHERE s.hold_reason IS NULL AND s.pr_number IS NOT NULL
-                 AND s.stage IN ('human-review', 'merge-queue')`,
+               WHERE s.stage NOT IN ('done', 'withdrawn')`,
             )
             .all()
-            .flatMap(({ taskId }) => {
-              try {
-                const state = v2Task(this.#db, taskId);
-                if (!state?.prNumber || state.holdReason) return [];
-                const workflow = this.#v2TaskOperatorView(
-                  taskId,
-                  false,
-                  inputs,
-                );
-                if (!workflow) return [];
-                const { wait, merge, mergeReady } = workflow;
-                const { revision } = state;
-                const ready =
-                  wait?.waitingFor === "human-review" ||
-                  (mergeReady &&
-                    (merge?.trigger !== "human" ||
-                      wait?.waitingFor === "human-merge"));
-                if (ready && workflow.stage === "merge-queue")
-                  taskMerges?.set(
-                    `task-v2-merge:${taskId}:${revision}`,
-                    merge?.actions
-                      ? { revision, actions: merge.actions }
-                      : null,
+            .flatMap(
+              ({
+                taskId,
+                revision,
+                stage,
+                holdReason,
+                updatedAt,
+                prNumber,
+              }) => {
+                try {
+                  const workflow = this.#v2TaskOperatorView(
+                    taskId,
+                    false,
+                    inputs,
                   );
-                return ready
-                  ? [
-                      {
-                        taskId,
-                        revision,
-                        prUrl: this.#v2TaskPullRequestUrl(this.#db, state),
-                        approvalCarriedFrom: merge?.approvalCarriedFrom,
-                        info:
-                          wait?.nextAutomatic === "host-merge" &&
-                          merge?.trigger !== "human"
-                            ? 1
-                            : 0,
-                        action:
-                          wait?.waitingFor === "human-merge" ||
-                          wait?.waitingFor === "merge-authorization",
-                        reason: wait && "reason" in wait ? wait.reason : null,
-                      },
-                    ]
-                  : [];
-              } catch {
-                // A Task's display data must not take down the inbox.
-                return [];
-              }
-            });
+                  if (workflow?.wait?.nextAutomatic !== null) return [];
+                  const { wait, merge, revision, holdReason } = workflow;
+                  const kind = holdReason
+                    ? "task-v2-held"
+                    : wait.waitingFor === "human-review"
+                      ? "task-v2-review"
+                      : wait.waitingFor === "human-merge" ||
+                          wait.waitingFor === "merge-authorization"
+                        ? "task-v2-merge"
+                        : "task-v2-held";
+                  if (kind === "task-v2-merge")
+                    taskMerges?.set(
+                      `task-v2-merge:${taskId}:${revision}`,
+                      merge?.actions
+                        ? { revision, actions: merge.actions }
+                        : null,
+                    );
+                  return [
+                    {
+                      taskId,
+                      revision,
+                      kind,
+                      at: wait.since,
+                      prUrl:
+                        kind === "task-v2-review"
+                          ? this.#v2TaskPullRequestUrl(this.#db, workflow)
+                          : "prUrl" in wait
+                            ? wait.prUrl
+                            : undefined,
+                      approvalCarriedFrom: merge?.approvalCarriedFrom,
+                      reason:
+                        holdReason ??
+                        ("reason" in wait ? wait.reason : wait.waitingFor),
+                    },
+                  ];
+                } catch {
+                  console.warn(
+                    `受付箱で Task ${taskId}（${stage}）の待機情報を読み取れませんでした。`,
+                  );
+                  // A hold still has a stable identity if optional details fail to load.
+                  if (
+                    !holdReason ||
+                    holdReason === "withdraw-pending" ||
+                    this.#db
+                      .query(
+                        `SELECT 1 FROM task_stages s
+                       WHERE s.task_id = ? AND s.revision = ? AND ${v2AutomaticHold("s")}`,
+                      )
+                      .get(taskId, revision) ||
+                    v2MergeCommitPending(this.#db, taskId, prNumber)
+                  )
+                    return [];
+                  return [
+                    {
+                      taskId,
+                      revision,
+                      kind: "task-v2-held",
+                      at: updatedAt,
+                      reason: holdReason,
+                    },
+                  ];
+                }
+              },
+            );
       return this.#db
         .query<InboxRow>(
           `
@@ -16118,14 +16175,17 @@ ${result.tail}`,
                  0, s.hold_reason, NULL, 0, NULL, NULL
           FROM task_stages s JOIN tasks t ON t.id = s.task_id
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
-          WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+          JOIN goals g ON g.id = s.goal_id
+          WHERE (?3 OR (?1 AND g.status <> 'active'))
+            AND s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
             AND NOT ${repairOwnsHold("s")}
             AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
           UNION ALL
-          SELECT CASE s.stage WHEN 'human-review' THEN 'task-v2-review' ELSE 'task-v2-merge' END,
-                 CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
-                 NULL, NULL, NULL, 0, json_extract(wait.value, '$.reason'), NULL,
-                 coalesce(json_extract(wait.value, '$.info'), 0), NULL, NULL
+          SELECT json_extract(wait.value, '$.kind'),
+                 CAST(s.revision AS TEXT), json_extract(wait.value, '$.at'), s.goal_id, s.task_id,
+                 NULL, NULL, CASE WHEN s.hold_reason IS NOT NULL THEN
+                   (SELECT json_extract(t.content_json, '$.title') FROM tasks t WHERE t.id = s.task_id)
+                 END, 0, json_extract(wait.value, '$.reason'), NULL, 0, NULL, NULL
           FROM json_each(?5) AS wait
           JOIN task_stages s ON s.task_id = json_extract(wait.value, '$.taskId')
             AND s.revision = json_extract(wait.value, '$.revision')
@@ -16223,7 +16283,7 @@ ${result.tail}`,
         SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running',
                                                  'task-v2-held', 'task-v2-review', 'task-v2-merge')
                                    THEN taskId || ':' ELSE '' END || version AS id,
-               kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code, info,
+               kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code,
                rejectedCount, rejectedPathsJson, workflow,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId

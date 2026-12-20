@@ -8,8 +8,10 @@ import {
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
 import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.ts";
+import { conciergeInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   operatorProblems,
+  projectOperatorInbox,
   readOperatorTask,
   v2HoldGuidance,
 } from "../src/local-orchestrator/operator-read.ts";
@@ -166,6 +168,127 @@ test("Workplace shows Investigator activity and preserves the Operator hold duri
     },
   );
   assert.deepEqual(reply?.workflow?.diagnosis, { decision });
+});
+
+test("Inbox keeps a human hold when stored recovery details cannot be read", async (t) => {
+  using fixture = orchestratorFixture("conductor-store-");
+  const { store } = fixture;
+  const { first } = registerV2Task(store);
+  const warn = t.mock.method(console, "warn", () => {});
+  const source = { store, target: "fixture" };
+  const setHold = (
+    holdReason: string,
+    stage: "plan" | "implement" = "implement",
+  ) =>
+    store.transitionV2Task(first.id, store.v2Task(first.id)!.revision, {
+      stage,
+      reason: holdReason,
+      holdReason,
+      baseMainCommit: base,
+    })!;
+  const held = setHold("task-budget");
+  // SQLite accepts JSON null, but this table normally stores a recovery snapshot.
+  store.workflowWrite((db) =>
+    db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(first.id),
+  );
+  assert.throws(() => store.v2TaskOperatorView(first.id), {
+    code: "read-failed",
+  });
+  const id = `task-v2-held:${first.id}:${held.revision}`;
+  const item = projectOperatorInbox(source).find((entry) => entry.id === id);
+  assert.partialDeepStrictEqual(item, { at: held.updatedAt, weight: "action" });
+  assert.ok((await conciergeInbox(source)).some((entry) => entry.id === id));
+
+  setHold("base-unavailable", "plan");
+  assert.ok(
+    projectOperatorInbox(source).every(
+      ({ subject }) => subject.taskId !== first.id,
+    ),
+  );
+  const laterBaseHold = setHold("base-unavailable");
+  assert.ok(
+    projectOperatorInbox(source).some(
+      ({ id }) => id === `task-v2-held:${first.id}:${laterBaseHold.revision}`,
+    ),
+  );
+
+  for (const code of [
+    "withdraw-pending",
+    "investigator-replan",
+    "env-missing",
+  ]) {
+    const state = setHold(code);
+    if (code === "env-missing")
+      store.workflowWrite((_db, audit) =>
+        audit.append("task.repair-state", "task", first.id, {
+          revision: state.revision,
+          cause: "environment",
+          status: "investigating",
+        }),
+      );
+    assert.ok(
+      projectOperatorInbox(source).every(
+        ({ subject }) => subject.taskId !== first.id,
+      ),
+      code,
+    );
+  }
+
+  for (const stage of ["human-review", "merge-queue"] as const) {
+    store.transitionV2Task(first.id, store.v2Task(first.id)!.revision, {
+      stage,
+      reason: "fixture",
+      holdReason: null,
+      candidateCommit: "b".repeat(40),
+    });
+    const previousCalls = warn.mock.callCount();
+    assert.ok(
+      projectOperatorInbox(source).every(
+        ({ subject }) => subject.taskId !== first.id,
+      ),
+    );
+    assert.deepEqual(warn.mock.calls[previousCalls]?.arguments, [
+      `受付箱で Task ${first.id}（${stage}）の待機情報を読み取れませんでした。`,
+    ]);
+  }
+});
+
+test("Unreadable question details do not remove the Task hold from either inbox", async (t) => {
+  using fixture = orchestratorFixture("conductor-store-");
+  const { store } = fixture;
+  const { first } = registerV2Task(store);
+  t.mock.method(console, "warn", () => {});
+  const held = store.transitionV2Task(first.id, 0, {
+    stage: "implement",
+    reason: "executor-question",
+    holdReason: "executor-question",
+    baseMainCommit: base,
+  })!;
+  store.workflowWrite((db, audit) =>
+    db
+      .query(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+              VALUES ('broken-question', ?, 'task.question-asked', 'task', ?, 'null')`,
+      )
+      .run(audit.at, first.id),
+  );
+  assert.throws(() => store.v2TaskOperatorView(first.id), {
+    code: "read-failed",
+  });
+  const source = { store, target: "fixture" };
+  const id = `task-v2-held:${first.id}:${held.revision}`;
+  for (const items of [
+    projectOperatorInbox(source),
+    await conciergeInbox(source),
+  ])
+    assert.partialDeepStrictEqual(
+      items.find((item) => item.id === id),
+      {
+        kind: "task-v2-held",
+        state: "open",
+        weight: "action",
+      },
+    );
 });
 
 test("v2 registration records Goal workflow, footprint and initial Task proposal", () => {
@@ -835,7 +958,7 @@ test("v2 execution creation requires the host, a matching stage and a runnable T
   }
 });
 
-test("aggregate Check approval evidence drops the patch, paths, then definition diff", () => {
+test("aggregate Check approval evidence drops the patch, paths, then definition diff", async () => {
   using f = orchestratorFixture("conductor-store-");
   const { first } = registerV2Task(f.store);
   const held = f.store.transitionV2Task(
@@ -932,6 +1055,21 @@ test("aggregate Check approval evidence drops the patch, paths, then definition 
       inputPatchOmitted: true,
     },
   );
+  const source = { store: f.store, target: "test" };
+  const id = `task-v2-held:${first.id}:${held.revision}`;
+  for (const items of [
+    projectOperatorInbox(source),
+    await conciergeInbox(source),
+  ])
+    assert.partialDeepStrictEqual(
+      items.find((item) => item.id === id),
+      {
+        kind: "task-v2-held",
+        title: `Task ${first.ref} · 検査定義の変更`,
+        state: "open",
+        weight: "action",
+      },
+    );
 });
 
 test("an exhausted v2 journal cannot reserve a retry note for attempt 64", () => {
