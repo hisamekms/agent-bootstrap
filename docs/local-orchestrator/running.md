@@ -1349,6 +1349,10 @@ to Task PRs in that Goal. Update the project's tier rule through
 `agent-bootstrap config edit --project <name>` in the target's private
 `local.json`.
 
+The [D7 revision](adr-0006-five-stage-workflow.md#d7-人のレビューはリスクの階層で分ける)
+specifies a private `review.autoMerge.goalDefault` for new v2 Goals.
+Until that revision is implemented, use the per-Goal setting above.
+
 ```json
 {
   "version": 1,
