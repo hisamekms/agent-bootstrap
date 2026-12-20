@@ -1007,8 +1007,22 @@ ol {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.decision-card[data-decision-id]:focus-within {
-  border-color: var(--action);
+.decision-focus-label {
+  display: none;
+  align-self: flex-start;
+  justify-self: start;
+  padding: var(--space-part) var(--space-group);
+  border-radius: var(--radius-part);
+  background: var(--action-soft);
+  color: var(--action);
+  font: var(--type-meta-strong);
+}
+.card[data-decision-id]:has(> .decision-focus-label):focus-within {
+  outline: 3px solid var(--action);
+  box-shadow: 0 0 0 calc(3px + var(--space-hairline)) var(--action-soft);
+}
+.card:focus-within > .decision-focus-label {
+  display: block;
 }
 .hold-consultation {
   margin-block-start: var(--space-group);
