@@ -1008,7 +1008,7 @@ ol {
   white-space: nowrap;
 }
 .decision-focus-label {
-  display: none;
+  visibility: hidden;
   align-self: flex-start;
   justify-self: start;
   padding: var(--space-part) var(--space-group);
@@ -1021,8 +1021,18 @@ ol {
   outline: 3px solid var(--action);
   box-shadow: 0 0 0 calc(3px + var(--space-hairline)) var(--action-soft);
 }
-.card:focus-within > .decision-focus-label {
-  display: block;
+.card:focus-within:not(
+    :has(
+      :is(
+        input,
+        textarea,
+        select,
+        [contenteditable]:not([contenteditable="false"])
+      ):focus
+    )
+  )
+  > .decision-focus-label {
+  visibility: visible;
 }
 .hold-consultation {
   margin-block-start: var(--space-group);

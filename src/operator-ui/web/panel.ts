@@ -1399,6 +1399,7 @@ export function createInboxPanel(
     focusKey: string;
     undo: () => void;
     sending: boolean;
+    restoreSelection: boolean;
     completed?: Receipt;
   };
   const pendingAnswers = new Map<string, PendingAnswer>();
@@ -1521,6 +1522,11 @@ export function createInboxPanel(
       details.click();
     } else if (event.key === "y" || event.key === "n") {
       if (event.repeat) return;
+      if (index < 0) {
+        event.preventDefault();
+        focusCard(card);
+        return;
+      }
       const id = card.dataset.decisionId;
       const key = event.key === "y" ? "approve" : "reject";
       const button = Array.from(
@@ -1559,10 +1565,22 @@ export function createInboxPanel(
     return `『${answerTitle(item)}』${ref ? `（${ref}）` : ""}`;
   }
 
-  function reportAnswerSuccess(message: string) {
-    results.append(textElement("p", message, "notice"));
-    const notices = Array.from(results.querySelectorAll(".notice"));
+  function appendAnswerNotice(notice: HTMLElement) {
+    results.append(notice);
+    const notices = Array.from(
+      results.querySelectorAll(`.${notice.className}`),
+    );
     for (const notice of notices.slice(0, -5)) notice.remove();
+  }
+
+  function clearAnswerFailure(item: PanelInboxItem) {
+    answerFailures.delete(item.id);
+    for (const notice of results.querySelectorAll<HTMLElement>(
+      "[data-answer-failure-id]",
+    ))
+      if (notice.dataset.answerFailureId === item.id) notice.remove();
+    for (const { node } of cards.get(item.id)?.values() ?? [])
+      node.querySelector("[data-answer-failure-id]")?.remove();
   }
 
   function reportAnswerFailure(
@@ -1571,16 +1589,20 @@ export function createInboxPanel(
     status = results,
   ) {
     const reason = answerError(code);
+    clearAnswerFailure(item);
     if (pendingAnswers.has(item.id)) answerFailures.set(item.id, reason);
-    else if (status !== results)
-      status.append(textElement("p", reason, "status-error"));
-    results.append(
-      textElement(
-        "p",
-        `${answerSubject(item)}の回答に失敗しました。 ${reason}`,
-        "status-error",
-      ),
+    else if (status !== results) {
+      const error = textElement("p", reason, "status-error");
+      error.dataset.answerFailureId = item.id;
+      status.append(error);
+    }
+    const notice = textElement(
+      "p",
+      `${answerSubject(item)}の回答に失敗しました。 ${reason}`,
+      "status-error",
     );
+    notice.dataset.answerFailureId = item.id;
+    appendAnswerNotice(notice);
   }
 
   function updateCountdowns() {
@@ -1601,7 +1623,8 @@ export function createInboxPanel(
   }
 
   function updateUnloadWarning() {
-    if ([...pendingAnswers.values()].some((answer) => !answer.sending))
+    // The undo deadline can expire before the serialized write reaches the host.
+    if (pendingAnswers.size)
       window.addEventListener("beforeunload", warnBeforeUnload);
     else window.removeEventListener("beforeunload", warnBeforeUnload);
   }
@@ -1623,7 +1646,9 @@ export function createInboxPanel(
       const deadline = Date.now() + 10_000;
       const pending = new Set(
         rows.map((receipt) => {
-          const { id } = receipt.item;
+          const { item } = receipt;
+          const proposal = "answer" in item ? item.answer : undefined;
+          const { id } = item;
           const answer: PendingAnswer = {
             receipt,
             deadline,
@@ -1631,6 +1656,8 @@ export function createInboxPanel(
             focusKey: `answer-row:${revision}:${id}`,
             undo() {
               if (answer.sending || !pending.delete(answer)) return;
+              if (proposal && answer.restoreSelection)
+                chosen.set(proposal.id, proposal.digest);
               if (!pending.size) {
                 clearTimeout(timer);
                 clearInterval(countdown);
@@ -1640,6 +1667,9 @@ export function createInboxPanel(
               if (queueVisible) focusCard(findInboxFocus(`card:${id}`));
             },
             sending: false,
+            restoreSelection:
+              proposal !== undefined &&
+              chosen.get(proposal.id) === proposal.digest,
           };
           return answer;
         }),
@@ -1676,7 +1706,6 @@ export function createInboxPanel(
             active.parentElement?.focus({ preventScroll: true });
           }
         }
-        updateUnloadWarning();
         revision++;
         renderCurrent();
         void enqueueAnswer(async () => {
@@ -1685,15 +1714,21 @@ export function createInboxPanel(
             await apply(items);
             for (const answer of pending) {
               const receipt = answer.completed;
-              if (!receipt) continue;
               const { item, decision } = answer.receipt;
+              if (!receipt) {
+                // Proposal writes report each outcome in sendNow, including failures.
+                if (decision === undefined) clearAnswerFailure(item);
+                continue;
+              }
               const verb =
                 decision === "reject" || receipt.text.startsWith("却下 · ")
                   ? "を却下しました。"
                   : decision === "approve"
                     ? "を承認しました。"
                     : `に回答しました（${receipt.text}）。`;
-              reportAnswerSuccess(answerSubject(item) + verb);
+              appendAnswerNotice(
+                textElement("p", answerSubject(item) + verb, "notice"),
+              );
             }
           } catch (error) {
             const code =
@@ -1708,7 +1743,6 @@ export function createInboxPanel(
       for (const answer of pending) {
         const { item } = answer.receipt;
         pendingAnswers.set(item.id, answer);
-        answerFailures.delete(item.id);
         if ("answer" in item) chosen.delete(item.answer.id);
       }
       updateUnloadWarning();
@@ -1932,6 +1966,7 @@ export function createInboxPanel(
               ? "作業は保留のままです。"
               : await (response?.next() ?? "承認後の処理に進みます。"),
           );
+        else clearAnswerFailure(item);
         let notice = `${answerSubject(item)}を${decision === "approve" ? "承認" : "却下"}しました。`;
         if (decision === "approve" && answer.kind === "goal") {
           try {
@@ -1947,7 +1982,7 @@ export function createInboxPanel(
             onGoalApproved(item, approved.goalRef);
           } catch {
             if (pending)
-              results.append(
+              appendAnswerNotice(
                 textElement(
                   "p",
                   `${answerSubject(item)}の Goal 参照を取得できませんでした。`,
@@ -1957,7 +1992,7 @@ export function createInboxPanel(
             else notice += " Goal の参照を取得できませんでした。";
           }
         }
-        if (!pending) reportAnswerSuccess(notice);
+        if (!pending) appendAnswerNotice(textElement("p", notice, "notice"));
       }
     } catch (error) {
       const code = error instanceof Error ? error.message : "write-failed";
@@ -2006,7 +2041,7 @@ export function createInboxPanel(
         : pinned.length > 1
           ? `${pinned.length} 件を承認します。`
           : `「${title}」を${integration ? "統合" : "承認"}します。`;
-    const msg = textElement("bdi", message, "q");
+    const msg = textElement("bdi", message);
     const protectedEvidence = group("div", "stack");
     protectedEvidence.hidden = true;
     let acknowledgeProtected: string | undefined;
@@ -2052,13 +2087,12 @@ export function createInboxPanel(
       return button;
     }
     const feedback = status === results ? group("div", "stack") : status;
-    if (feedback !== status) feedback.hidden = true;
+    if (feedback !== status) feedback.setAttribute("role", "status");
     const strip = group(
       "div",
       rejectOnly ? "confirm reject" : "confirm",
-      msg,
+      group("div", "q", msg, ...(feedback === status ? [] : [feedback])),
       protectedEvidence,
-      ...(feedback === status ? [] : [feedback]),
       cancel,
       ...(decline ? [decline] : []),
       submit,
@@ -2141,7 +2175,6 @@ export function createInboxPanel(
         feedback.replaceChildren(
           ...errors.map((error) => textElement("p", error, "warning")),
         );
-        if (feedback !== status) feedback.hidden = errors.length === 0;
         submit.disabled = errors.length > 0;
         submit.hidden = errors.includes(withheldApproval);
       });
@@ -2231,6 +2264,7 @@ export function createInboxPanel(
     next: string,
   ) {
     if (!queue) return;
+    clearAnswerFailure(item);
     const receipt = { item, kind, question, text, next };
     receipts.delete(item.id);
     receipts.set(item.id, receipt);
@@ -4009,8 +4043,13 @@ export function createInboxPanel(
       });
       updateSelection = () => {
         checkbox.checked = chosen.get(answer.id) === answer.digest;
+        // Leave room to restore selections while their answers can be undone.
+        const restorable = [...pendingAnswers.values()].filter(
+          (pending) => pending.restoreSelection && !pending.sending,
+        ).length;
         checkbox.disabled =
-          !canApprove() || (!checkbox.checked && chosen.size >= 20);
+          !canApprove() ||
+          (!checkbox.checked && chosen.size + restorable >= 20);
         checkbox.hidden = approvalWithheld;
       };
       updateSelection();
@@ -4651,6 +4690,7 @@ export function createInboxPanel(
                   failure,
                   "decision-answer-error status-error",
                 );
+                error.dataset.answerFailureId = item.id;
                 error.setAttribute("role", "status");
                 node.prepend(error);
               }
