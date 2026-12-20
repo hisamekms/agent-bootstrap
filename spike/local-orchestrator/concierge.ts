@@ -86,6 +86,7 @@ import {
   workplaceAdmissionNotices,
   workplaceOwnershipProbe,
 } from "../../src/local-orchestrator/workplace-update-control.ts";
+import { processAlive } from "../../src/local-orchestrator/workplace-update-state.ts";
 import {
   readWorkplacePreflight,
   workplacePreflightBinding,
@@ -387,7 +388,6 @@ export function prepareConciergeState(
   store.enableV2Runtime();
   store.configureGoalPublishing(publish);
   store.assertWorkflowV2Startup();
-  store.recoverInterruptedV2Executions();
 }
 
 async function launchConcierge(
@@ -601,7 +601,7 @@ async function launchConcierge(
   let research: ResearchService | undefined;
   let readLiveBase: (() => Promise<string>) | undefined;
   let taskPublisher: TaskPublisher | undefined;
-  let wakeConductor: (() => void) | undefined;
+  let wakeConductor: ((admissionOpen?: boolean) => void) | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
   const sessionIds: string[] = [];
   let schedulerSessionId: string | undefined;
@@ -1139,7 +1139,22 @@ async function launchConcierge(
           registerConductorWake(wake) {
             wakeConductor = wake;
           },
+          async verifyConductorOwner(pid) {
+            if (pid !== process.pid && processAlive(pid)) return false;
+            const { sandboxes, leases } = await workplaceOwnershipProbe(
+              home,
+              Object.values(effective.config.volumes ?? {}).map(
+                (definition) =>
+                  new Volume(definition, userStateDirectory(target.env)),
+              ),
+              pid,
+            )();
+            return !sandboxes.length && !leases;
+          },
           wakeTaskPublisher: () => taskPublisher?.wake(),
+          onConductorReady: () => {
+            if (!workplace) taskPublisher?.start();
+          },
           onLiveBase(current) {
             readLiveBase = current;
           },
@@ -1206,7 +1221,7 @@ async function launchConcierge(
         changed(open) {
           researchForSession.admissionChanged();
           taskPublisher?.wake();
-          if (open) wakeConductor?.();
+          wakeConductor?.(open);
         },
         ownership: workplaceOwnershipProbe(
           home,
@@ -1219,7 +1234,6 @@ async function launchConcierge(
       });
       update = control;
       workplace.registerUpdate(control);
-      taskPublisher.start(workplace.signal);
       result = await runRecyclingWorkplace(
         {
           ...apiOptions,
@@ -1274,6 +1288,7 @@ async function launchConcierge(
                   onSchedulerReady: () => {
                     control.recover();
                     schedulerReady = true;
+                    taskPublisher?.start(signal);
                   },
                   onRunnerDrain: (drain) => {
                     runnerDrain = drain;
@@ -1327,7 +1342,6 @@ async function launchConcierge(
       process.on("SIGINT", interrupt);
       process.on("SIGTERM", terminate);
       if (directStop) process.on("SIGHUP", hangup);
-      taskPublisher.start();
       result = await launchSession(
         directStop ? { signal: directStop.signal } : undefined,
       );

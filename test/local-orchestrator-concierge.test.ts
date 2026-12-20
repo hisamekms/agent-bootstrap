@@ -3382,7 +3382,7 @@ test(
         store
           .listEvents({ subjectId: result.sessionId, limit: 20 })
           .find(({ kind }) => kind === "session.started")?.data,
-        { actor: "Concierge", sessionKind: "scheduler" },
+        { actor: "Concierge", sessionKind: "scheduler", pid: process.pid },
       );
       assert.deepEqual(store.reconciliationPreview().sessions, []);
     });

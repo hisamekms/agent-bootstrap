@@ -1,4 +1,5 @@
 import { ConfigError } from "../config/messages.ts";
+import { recordConductorBoundary } from "./conductor-execution.ts";
 import { replanAuthorized, v2InvestigatorRun } from "./investigator-store.ts";
 import { executorQuestion } from "./executor-question.ts";
 import {
@@ -1774,6 +1775,7 @@ export class ActorRunner {
       reason: "credential-leak" | "scan-incomplete",
     ) => {
       if (reason === "scan-incomplete") return new GoalPlannerFailure(reason);
+      recordConductorBoundary(store, reason, input.conductorExecution);
       store.workflowWrite((db, audit) => {
         if (
           !store.v2GoalDiscardRequested(input.goalId) &&
@@ -1783,7 +1785,7 @@ export class ActorRunner {
             executionId,
             reason,
           });
-      });
+      }, input.conductorExecution);
       return new GoalPlannerFailure(reason, true);
     };
     const screen = async (...sources: (string | Uint8Array)[]) => {
@@ -2002,8 +2004,10 @@ export class ActorRunner {
             }),
           });
         return null;
-      });
+      }, input.conductorExecution);
       if (authorized) throw new GoalPlannerFailure(authorized);
+      if (input.conductorExecution)
+        store.assertConductorExecutionCurrent(input.conductorExecution);
       try {
         return await runPlanner(
           plan,

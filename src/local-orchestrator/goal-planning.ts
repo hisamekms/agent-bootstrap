@@ -1,4 +1,9 @@
-import { conductorResult } from "./conductor-execution.ts";
+import {
+  conductorResult,
+  recordConductorBoundary,
+  StaleConductorExecution,
+  type ConductorExecution,
+} from "./conductor-execution.ts";
 import type { Diagnosis } from "./investigator.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -30,6 +35,7 @@ import type { ReadCurrentMain } from "./live-base.ts";
 export type GoalPlannerInput = {
   goalId: string;
   executionId: string;
+  conductorExecution?: ConductorExecution;
   main: string;
   replan?: { taskId: string; revision: number; diagnosis: Diagnosis };
   note: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
@@ -65,6 +71,7 @@ export async function planGoal(
   scan?: CredentialScanner,
   invalidBudget?: true,
   canStart = canContinue,
+  conductorExecution?: ConductorExecution,
 ) {
   const { goal, event } = turn;
   if (store.v2GoalDiscardRequested(goal.id)) return true;
@@ -76,8 +83,9 @@ export async function planGoal(
     reason: string,
     last: boolean,
     { field, rule }: RejectionDetails = {},
-  ) =>
-    store.workflowWrite((db, audit) => {
+  ) => {
+    recordConductorBoundary(store, reason, conductorExecution);
+    return store.workflowWrite((db, audit) => {
       conductorResult(store, "failed");
       const discarded = store.v2GoalDiscardRequested(goal.id);
       audit.append("goal.planner-rejected", "goal", goal.id, {
@@ -106,7 +114,8 @@ export async function planGoal(
         audit.append("goal.v2-held", "goal", goal.id, { ...details, reason });
       }
       return true;
-    });
+    }, conductorExecution);
+  };
 
   if (invalidBudget) return reject(null, "config-invalid", true);
   if (turn.attempts >= 2) {
@@ -151,7 +160,7 @@ export async function planGoal(
       attempt: state.attempts + 1,
     });
     return true;
-  });
+  }, conductorExecution);
   if (!authorized) return true;
 
   const candidates = store.workflowRead((db) =>
@@ -164,10 +173,12 @@ export async function planGoal(
     reject(executionId, reason, turn.attempts === 1, mismatch);
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
-    store.authorizeConductorEffect();
+    if (conductorExecution)
+      store.authorizeConductorEffect(true, conductorExecution);
     result = await planner.run({
       goalId: goal.id,
       executionId,
+      ...(conductorExecution && { conductorExecution }),
       main,
       note,
       request: {
@@ -191,6 +202,7 @@ export async function planGoal(
       return true;
     }
     if (
+      error instanceof StaleConductorExecution ||
       error instanceof HostAuditError ||
       (error instanceof OrchestratorStoreError &&
         ["write-failed", "closed", "read-failed"].includes(error.code))
@@ -199,8 +211,6 @@ export async function planGoal(
     return fail("planner-actor-failed");
   }
   conductorResult(store);
-  if (store.v2GoalDiscardRequested(goal.id)) return fail("goal-discarding");
-  if (!canContinue()) return false;
   const parsed = parsePlannerAnswer(result.answer, {
     scan: builtInCredentialMatch,
     criterionIds: criteria.map(({ id }) => id),
@@ -215,6 +225,8 @@ export async function planGoal(
   });
   if (!parsed.ok && parsed.error === "credential-leak")
     return fail(parsed.error);
+  if (store.v2GoalDiscardRequested(goal.id)) return fail("goal-discarding");
+  if (!canContinue()) return false;
   if (
     store.workflowRead((db) => planningTrigger(db, goal.id)) !== event ||
     store.getGoalNote(goal.id)?.version !== note.version
@@ -243,6 +255,8 @@ export async function planGoal(
     }
     if (!canContinue()) return false;
     if (current !== main) return fail("completion-main-changed");
+    if (conductorExecution)
+      store.assertConductorExecutionCurrent(conductorExecution);
     return (
       store.completeV2Goal(goal.id, {
         main,
@@ -278,6 +292,8 @@ export async function planGoal(
   }
   if (!canContinue()) return false;
   if (answer.kind === "propose-decision") {
+    if (conductorExecution)
+      store.assertConductorExecutionCurrent(conductorExecution);
     const reason = store.recordPlannerDecisionRequest(
       goal.id,
       executionId,
@@ -295,6 +311,8 @@ export async function planGoal(
     );
     for (const task of planned) await planner.validateTask?.(task, main);
     if (!canContinue()) return false;
+    if (conductorExecution)
+      store.assertConductorExecutionCurrent(conductorExecution);
     const reason = store.recordPlannerTask(
       goal.id,
       executionId,

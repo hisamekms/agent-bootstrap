@@ -7,7 +7,9 @@ import {
 } from "./decision-ask-back-store.ts";
 import {
   conductorResult,
+  recordConductorBoundary,
   StaleConductorExecution,
+  type ConductorExecution,
   type DispatchConductorWork,
 } from "./conductor-execution.ts";
 import { ConfigError } from "../config/messages.ts";
@@ -275,7 +277,10 @@ export async function tickDecisionAskBack(
     if (!current || deadline <= new Date().toISOString()) return null;
     return trySlot(current);
   };
-  const execute = async (acquire: () => Promise<(() => void) | undefined>) => {
+  const execute = async (
+    acquire: () => Promise<(() => void) | undefined>,
+    conductorExecution?: ConductorExecution,
+  ) => {
     if (!canStart() || store.hostCheckJob()) return false;
     let release: (() => void) | undefined;
     try {
@@ -290,6 +295,7 @@ export async function tickDecisionAskBack(
       return !target() && finish({ failure: "failed" });
     }
     try {
+      if (!canStart()) return false;
       if (deadline <= new Date().toISOString())
         return finish({ failure: "timed-out" });
       const current = target();
@@ -302,11 +308,12 @@ export async function tickDecisionAskBack(
           return false;
         audit.append(started, kind, id, details);
         return true;
-      });
+      }, conductorExecution);
       if (!claimed) return false;
       let result: Result;
       try {
-        store.authorizeConductorEffect();
+        if (conductorExecution)
+          store.authorizeConductorEffect(true, conductorExecution);
         const answer = await run({
           ...current,
           executionId,
@@ -325,7 +332,7 @@ export async function tickDecisionAskBack(
                 ...detail,
               });
               return true;
-            });
+            }, conductorExecution);
             if (!authorized) throw new DecisionAskBackError("failed");
           },
         });
@@ -346,7 +353,10 @@ export async function tickDecisionAskBack(
             error instanceof DecisionAskBackError ? error.code : "failed",
         };
       }
+      if ("failure" in result) recordConductorBoundary(store, result.failure);
       conductorResult(store, "failure" in result ? "failed" : undefined);
+      if (conductorExecution)
+        store.assertConductorExecutionCurrent(conductorExecution);
       return finish(result);
     } finally {
       release();

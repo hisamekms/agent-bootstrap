@@ -1,11 +1,16 @@
-import { finishDecisionAskBack } from "./decision-ask-back-store.ts";
+import {
+  decisionAskBackRequested,
+  finishDecisionAskBack,
+} from "./decision-ask-back-store.ts";
 import { readClaudeRunMetrics } from "../claude-code.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   conductorReserved,
+  conductorExecutionFinished,
   conductorRuntimeId,
   reservedConductorExecutions,
   ConductorExecution,
+  recordConductorBoundary,
   StaleConductorExecution,
   type ConductorCompletion,
   type ConductorTarget,
@@ -119,6 +124,7 @@ import {
   beginV2Stage,
   finishCheckRun,
   finishV2RecoveryWait,
+  recordV2RecoveryDuration,
   resetV2RecoveryBudget,
   v2RecoveryWait,
   v2RecordedRecoveryUsage,
@@ -2478,6 +2484,11 @@ export class OrchestratorStore {
   }
 
   readonly #conductorExecution = new AsyncLocalStorage<ConductorExecution>();
+  #wakeConductor: (() => void) | undefined;
+
+  setConductorWake(wake: (() => void) | undefined) {
+    this.#wakeConductor = wake;
+  }
 
   get currentConductorExecution() {
     return this.#conductorExecution.getStore();
@@ -2485,6 +2496,19 @@ export class OrchestratorStore {
 
   runConductorExecution<T>(execution: ConductorExecution, work: () => T): T {
     return this.#conductorExecution.run(execution, work);
+  }
+
+  withoutConductorExecution<T>(work: () => T): T {
+    return this.#conductorExecution.exit(work);
+  }
+
+  requireConductorExecution(expected?: ConductorExecution) {
+    const execution = this.currentConductorExecution;
+    if (!execution || (expected && execution !== expected)) {
+      if (expected) expected.discardReason = "execution-context-missing";
+      throw new StaleConductorExecution("execution-context-missing");
+    }
+    return execution;
   }
 
   reserveConductorExecution(id: string, target: ConductorTarget) {
@@ -2505,6 +2529,7 @@ export class OrchestratorStore {
         {
           executionId: id,
           runtimeId: conductorRuntimeId,
+          pid: process.pid,
           reservedGoalId: target.goalId ?? null,
           work: target.work,
           goalId: target.goalId ?? target.task?.goalId,
@@ -2518,9 +2543,161 @@ export class OrchestratorStore {
     return reserved;
   }
 
-  authorizeConductorEffect(running = true) {
-    const execution = this.currentConductorExecution;
-    if (!execution) return;
+  async recoverConductorExecutions(
+    verifyStopped: (pid: number) => Promise<boolean>,
+  ) {
+    const schedulerActive = (db: Connection) =>
+      db
+        .query(
+          `SELECT 1 FROM actor_sessions WHERE actor = 'Concierge'
+        AND status = 'active' AND session_kind <> 'interactive' LIMIT 1`,
+        )
+        .get() !== null;
+    if (this.workflowRead(schedulerActive)) return;
+    const unfinished = this.workflowRead((db) =>
+      db
+        .query<{
+          subject: "task" | "goal";
+          id: string;
+          data: string;
+        }>(
+          `SELECT s.subject_kind AS subject, s.subject_id AS id, s.data
+         FROM events s WHERE s.kind = 'conductor.execution-started'
+           AND NOT EXISTS (
+             SELECT 1 FROM events f
+             WHERE f.kind = 'conductor.execution-finished'
+               AND f.subject_kind = s.subject_kind AND f.subject_id = s.subject_id
+               AND json_extract(f.data, '$.executionId') = json_extract(s.data, '$.executionId')
+           ) ORDER BY s.rowid`,
+        )
+        .all()
+        .map(({ data, ...row }) => ({
+          ...row,
+          ...(JSON.parse(data) as {
+            executionId: string;
+            pid?: number;
+            work: ConductorTarget["work"];
+            version: ConductorExecution["expected"];
+          }),
+        }))
+        .filter(
+          ({ executionId }) => !reservedConductorExecutions.has(executionId),
+        ),
+    );
+    const owners = new Set(
+      unfinished.flatMap(({ pid }) => (pid === undefined ? [] : [pid])),
+    );
+    for (const pid of owners) {
+      if (!Number.isSafeInteger(pid) || pid < 1 || !(await verifyStopped(pid)))
+        throw new Error("conductor-previous-resources-active");
+    }
+    if (!unfinished.length) return;
+    this.#workflowWrite((db, audit) => {
+      // A competing launcher may have started while ownership was checked.
+      if (schedulerActive(db)) return;
+      for (const { subject, id, executionId, work, version } of unfinished) {
+        if (
+          reservedConductorExecutions.has(executionId) ||
+          conductorExecutionFinished(db, subject, id, executionId)
+        )
+          continue;
+        audit.append("conductor.execution-finished", subject, id, {
+          executionId,
+          work,
+          version,
+          outcome: "interrupted",
+          reason: "runtime-restarted",
+        });
+        if (work !== "decision-ask-back" || !version.trigger) continue;
+        const pending = db
+          .query(
+            `SELECT 1 FROM events r JOIN events s ON s.subject_kind = r.subject_kind
+             AND s.subject_id = r.subject_id
+             AND s.kind = 'decision.ask-back-started'
+             AND json_extract(s.data, '$.executionId') = json_extract(r.data, '$.executionId')
+           WHERE r.id = ? AND r.kind = ?`,
+          )
+          .get(version.trigger, decisionAskBackRequested);
+        if (pending)
+          finishDecisionAskBack(
+            db,
+            audit,
+            { kind: subject, id, eventId: version.trigger },
+            {
+              failure: "failed",
+            },
+          );
+      }
+    });
+  }
+
+  async recoverConductorSessions(
+    verifyStopped: (pid: number) => Promise<boolean>,
+  ) {
+    const sessions = this.#read(() =>
+      this.#db
+        .query<{ id: string; pid: number }>(
+          `SELECT s.id, json_extract(e.data, '$.pid') AS pid
+         FROM actor_sessions s JOIN events e ON e.session_id = s.id
+         WHERE s.actor = 'Concierge' AND s.status = 'active'
+           AND s.session_kind <> 'interactive' AND e.kind = 'session.started'
+           AND json_type(e.data, '$.pid') = 'integer'`,
+        )
+        .all(),
+    );
+    for (const { id, pid } of sessions) {
+      if (pid < 1 || !(await verifyStopped(pid))) continue;
+      this.#write((at) => {
+        const ended = this.#db
+          .query(
+            "UPDATE actor_sessions SET status = 'ended', ended_at = ? WHERE id = ? AND status = 'active'",
+          )
+          .run(at, id);
+        if (!ended.changes) return;
+        this.#event(
+          at,
+          "session.ended",
+          "session",
+          id,
+          {
+            code: "interrupted",
+            origin: "host",
+          },
+          { sessionId: id },
+        );
+        const requests = this.#db
+          .query<{ id: string }>(
+            `UPDATE executions SET status = 'failed', finished_at = ?,
+            result_json = '{"code":"interrupted"}'
+           WHERE status IN ('queued', 'running')
+             AND json_extract(requested_by_json, '$.kind') = 'actor'
+             AND json_extract(requested_by_json, '$.sessionId') = ?
+           RETURNING id`,
+          )
+          .all(at, id);
+        for (const { id: executionId } of requests)
+          this.#event(
+            at,
+            "execution.finished",
+            "execution",
+            executionId,
+            {
+              status: "failed",
+              code: "interrupted",
+              origin: "host",
+            },
+            { sessionId: id, executionId },
+          );
+      });
+    }
+  }
+
+  authorizeConductorEffect(running = true, expected?: ConductorExecution) {
+    const execution = this.requireConductorExecution(expected);
+    if (execution.admissionClosed)
+      throw new StaleConductorExecution("workplace-drain-active");
+    if (execution.abort.signal.aborted)
+      throw new StaleConductorExecution("interrupted");
     this.workflowWrite((_db, audit) => {
       audit.append(
         "conductor.effect-authorized",
@@ -2532,7 +2709,7 @@ export class OrchestratorStore {
           version: execution.expected,
         },
       );
-    });
+    }, execution);
     if (running) execution.status = "running";
   }
 
@@ -2543,14 +2720,15 @@ export class OrchestratorStore {
     if (execution.id !== completion.executionId) return false;
     try {
       return this.#workflowWrite((db, audit) => {
-        const recorded = db
-          .query(
-            `SELECT 1 FROM events WHERE subject_kind = ? AND subject_id = ?
-          AND kind = 'conductor.execution-finished'
-          AND json_extract(data, '$.executionId') = ?`,
+        if (
+          conductorExecutionFinished(
+            db,
+            execution.subject,
+            execution.subjectId,
+            execution.id,
           )
-          .get(execution.subject, execution.subjectId, execution.id);
-        if (recorded) return false;
+        )
+          return false;
         const reason = execution.staleReason(db);
         if (
           reason &&
@@ -2582,6 +2760,13 @@ export class OrchestratorStore {
             ...settled,
             work: execution.target.work,
             version: execution.expected,
+            ...(reason &&
+              execution.boundaryReason && {
+                boundaryReason: execution.boundaryReason,
+              }),
+            ...(execution.questionDurationMs && {
+              questionDurationMs: execution.questionDurationMs,
+            }),
           },
         );
         return settled;
@@ -2591,14 +2776,15 @@ export class OrchestratorStore {
     }
   }
 
-  assertConductorExecutionCurrent() {
-    const execution = this.currentConductorExecution;
-    if (execution) this.workflowRead((db) => execution.assertCurrent(db));
+  assertConductorExecutionCurrent(expected?: ConductorExecution) {
+    const execution = this.requireConductorExecution(expected);
+    this.workflowRead((db) => execution.assertCurrent(db));
   }
 
-  interruptStaleConductorCheck(state: V2Task, runId: string) {
+  interruptStaleConductorCheck(state: V2Task, runId: string, stopping = false) {
     return this.#workflowWrite((db, audit) => {
       if (
+        !stopping &&
         !this.v2GoalDiscardRequested(state.goalId) &&
         v2Task(db, state.taskId)?.revision === state.revision
       )
@@ -2613,10 +2799,11 @@ export class OrchestratorStore {
   }
 
   settleEditedConductorQuestion(
+    expected: ConductorExecution,
     escalate: (db: Connection, audit: WorkflowAudit) => void,
   ) {
-    const execution = this.currentConductorExecution;
-    if (execution?.target.work !== "question") return false;
+    const execution = this.requireConductorExecution(expected);
+    if (execution.target.work !== "question") return false;
     const changed = this.#workflowWrite((db, audit) => {
       if (execution.staleReason(db) !== "goal-note-version-changed")
         return false;
@@ -2642,6 +2829,20 @@ export class OrchestratorStore {
     });
     if (changed) execution.discardReason = "goal-note-human-edited";
     return changed;
+  }
+
+  recordConductorQuestionDuration(
+    expected: ConductorExecution,
+    state: V2Task,
+    durationMs: number,
+  ) {
+    this.requireConductorExecution(expected);
+    expected.questionDurationMs = durationMs;
+    if (!durationMs) return;
+    this.#workflowWrite((db, audit) => {
+      if (expected.mismatch(db) !== "task-version-changed")
+        recordV2RecoveryDuration(db, audit, state, durationMs);
+    });
   }
 
   fenceDiscardedConductorAttempt(state: V2Task) {
@@ -2676,8 +2877,13 @@ export class OrchestratorStore {
   }
 
   /** Workflow records and their audit events share the journal transaction. */
-  workflowWrite<T>(write: (db: Connection, audit: WorkflowAudit) => T): T {
-    const execution = this.currentConductorExecution;
+  workflowWrite<T>(
+    write: (db: Connection, audit: WorkflowAudit) => T,
+    expected?: ConductorExecution,
+  ): T {
+    const execution = expected
+      ? this.requireConductorExecution(expected)
+      : this.currentConductorExecution;
     if (!execution) return this.#workflowWrite(write);
     const { result, next } = this.#workflowWrite((db, audit) => {
       execution.assertCurrent(db);
@@ -3493,6 +3699,7 @@ export class OrchestratorStore {
   }
 
   transitionV2Task(taskId: string, revision: number, change: V2TaskChange) {
+    if (change.holdReason) recordConductorBoundary(this, change.holdReason);
     return this.workflowWrite((db, audit) =>
       transitionV2Task(db, audit, taskId, revision, change),
     );
@@ -7345,7 +7552,9 @@ export class OrchestratorStore {
     answer: ProposalAnswer,
     expectedRule?: ExpectedDecisionRule,
   ): DecisionReceipt {
-    return this.#decide(proposalId, answer, expectedRule, undefined);
+    const receipt = this.#decide(proposalId, answer, expectedRule, undefined);
+    if (receipt.goalId || receipt.taskId) this.#wakeConductor?.();
+    return receipt;
   }
 
   async decideAsync(
@@ -7378,7 +7587,9 @@ export class OrchestratorStore {
         }
       }
     }
-    return this.#decide(proposalId, answer, expectedRule, localMain);
+    const receipt = this.#decide(proposalId, answer, expectedRule, localMain);
+    if (receipt.goalId || receipt.taskId) this.#wakeConductor?.();
+    return receipt;
   }
 
   #goalProposalSnapshotCommit(id: string): string | null {
@@ -12826,7 +13037,11 @@ ${result.tail}`,
         "session.started",
         "session",
         id,
-        { actor: kind, ...(sessionKind !== "resident" && { sessionKind }) },
+        {
+          actor: kind,
+          ...(sessionKind !== "resident" && { sessionKind }),
+          ...(ownsWork && kind === "Concierge" && { pid: process.pid }),
+        },
         { sessionId: id },
       );
       return { id, scrubbed };

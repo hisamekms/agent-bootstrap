@@ -105,6 +105,7 @@ import type {
   ConciergePlan,
   TrustedHost,
   TrustedHostRunOptions,
+  VerificationPlan,
   WorkerPlan,
 } from "../trusted-host.ts";
 import type { ExecutionContext } from "../execution-context.ts";
@@ -319,6 +320,7 @@ export interface ConciergeOptions {
   readonly continue?: boolean;
   readonly schedulerOnly?: true;
   readonly onSchedulerReady?: () => void;
+  readonly onConductorReady?: () => void;
   readonly canStartWork?: () => boolean;
   readonly onScheduledWork?: (busy: boolean) => void;
   readonly onBaseRefresh?: (busy: boolean) => void;
@@ -338,7 +340,10 @@ export interface ConciergeOptions {
   ) => void;
   readonly onTerminalReady?: () => void;
   readonly onTerminalEnded?: () => void;
-  readonly registerConductorWake?: (wake: (() => void) | undefined) => void;
+  readonly registerConductorWake?: (
+    wake: ((admissionOpen?: boolean) => void) | undefined,
+  ) => void;
+  readonly verifyConductorOwner?: (pid: number) => Promise<boolean>;
   readonly wakeTaskPublisher?: () => void;
   readonly onRunnerDrain?: (
     drain: Promise<void>,
@@ -1159,7 +1164,7 @@ export async function startConcierge(
     secretHarness("Investigator") ??
     (auth.mode === "external" ? undefined : harness);
   const executor = codexOptions ? undefined : secretHarness("Executor");
-  function runActor<P extends WorkerPlan | ReviewerPlan, T>(
+  function runActor<P extends WorkerPlan | ReviewerPlan | VerificationPlan, T>(
     run: (
       plan: P,
       id?: string,
@@ -1173,6 +1178,19 @@ export async function startConcierge(
       context?: ExecutionContext,
       runOptions?: TrustedHostRunOptions,
     ): Promise<T> => {
+      const execution = store.currentConductorExecution;
+      if (execution) {
+        const signal = plan.command.signal;
+        plan = {
+          ...plan,
+          command: {
+            ...plan.command,
+            signal: signal
+              ? AbortSignal.any([signal, execution.abort.signal])
+              : execution.abort.signal,
+          },
+        };
+      }
       const researchOptions =
         deps.research && plan.command.researchArgv
           ? { ...runOptions, research: deps.research }
@@ -1186,7 +1204,10 @@ export async function startConcierge(
           variable,
           baseImage,
           target.repoRoot,
-          (secret) => run(plan, id, context, { ...researchOptions, ...secret }),
+          (secret) => {
+            if (execution) store.assertConductorExecutionCurrent(execution);
+            return run(plan, id, context, { ...researchOptions, ...secret });
+          },
           deps.readSecret,
           deps.retainSecret,
           deps.openSecretDelivery && { openDelivery: deps.openSecretDelivery },
@@ -1227,6 +1248,15 @@ export async function startConcierge(
     );
     while (store.hostCheckJob())
       await delay(250, undefined, { signal: options.signal });
+  }
+  if (!interactiveOnly) {
+    const verifyOwner = options.verifyConductorOwner;
+    if (verifyOwner)
+      await store.recoverConductorSessions(
+        async (pid) => pid !== process.pid && verifyOwner(pid),
+      );
+    await store.recoverConductorExecutions(verifyOwner ?? (async () => false));
+    store.recoverInterruptedV2Executions();
   }
   options.signal?.throwIfAborted();
   const invocationId = randomUUID();
@@ -1281,6 +1311,9 @@ export async function startConcierge(
     weightedConductorWaiter ??
     (!interactiveOnly ? deps.hostCheckPaths?.exclusiveWaiter?.() : undefined);
   let conductor: Conductor | undefined;
+  const stopConductor = () => {
+    void conductor?.stop().catch(() => {});
+  };
   let stopping = false;
   const isStopping = () => stopping || options.signal?.aborted === true;
   let failure: { error: unknown } | undefined;
@@ -1412,7 +1445,7 @@ export async function startConcierge(
             host: {
               runWorker: runActor(host.runWorker.bind(host)),
               runReviewer,
-              runVerification: host.runVerification.bind(host),
+              runVerification: runActor(host.runVerification.bind(host)),
             },
             ...(config.mounts && { reviewerMounts: config.mounts }),
             allowsWorkSession: () =>
@@ -1604,6 +1637,38 @@ export async function startConcierge(
       conductorWaitReasons.set(profile, reason);
     };
     let executorDeferredForExclusiveTurn = false;
+    let nextConductorTick = 0;
+    let wakeRevision = 0;
+    let drainRequested = false;
+    let conciergeStarted = false;
+    const schedulerFailed = Promise.withResolvers<void>();
+    const wake = (admissionOpen?: boolean) =>
+      store.withoutConductorExecution(() => {
+        if (admissionOpen !== undefined)
+          conductor?.admissionChanged(admissionOpen);
+        wakeRevision++;
+        nextConductorTick = 0;
+        scheduleDrain();
+      });
+    const wakeOnRelease = (release: (() => void) | undefined) =>
+      release &&
+      (() => {
+        store.withoutConductorExecution(() => {
+          release();
+          wake();
+        });
+      });
+    const failScheduler = () => {
+      if (drainFailed) return;
+      drainFailed = true;
+      hostCheckWaiter?.cancel();
+      actorWaiter?.cancel();
+      conductorWaiter?.cancel();
+      executorWaiter?.cancel();
+      console.error("concierge-runner-failed");
+      schedulerFailed.resolve();
+      stopConductor();
+    };
     conductor =
       !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
@@ -1681,7 +1746,7 @@ export async function startConcierge(
                     profile,
                     release ? undefined : executorWaiter.waitReason(),
                   );
-                  return release;
+                  return wakeOnRelease(release);
                 } catch (error) {
                   if (error instanceof ConfigError)
                     deps.note?.(`${error.message}\nnext: ${error.next}`);
@@ -1694,10 +1759,11 @@ export async function startConcierge(
               executorVmConfiguration: deps.executorVmConfiguration,
             }),
             ...(conductorWaiter && { pollVmJobs: conductorWaiter.poll }),
+            ...(conductorWaiter && { cancelVmWait: conductorWaiter.cancel }),
             tryVmJobSlot(profile, failOnConfigError) {
               if (isStopping() || !canStartWork()) return;
               try {
-                if (!conductorWaiter) return tryVmJobSlot();
+                if (!conductorWaiter) return wakeOnRelease(tryVmJobSlot());
                 const release = weightedConductorWaiter
                   ? weightedConductorWaiter.tryStart(profile)
                   : conductorWaiter.tryStart(undefined);
@@ -1705,7 +1771,7 @@ export async function startConcierge(
                   profile,
                   release ? undefined : conductorWaiter.waitReason(),
                 );
-                return release;
+                return wakeOnRelease(release);
               } catch (error) {
                 if (!(error instanceof ConfigError)) throw error;
                 deps.note?.(`${error.message}\nnext: ${error.next}`);
@@ -1720,16 +1786,36 @@ export async function startConcierge(
             }),
             onTaskError: (taskId, code) =>
               console.error("concierge-conductor-task-failed", taskId, code),
+            onWake: wake,
+            onCompletion(completion, changed) {
+              options.wakeTaskPublisher?.();
+              if (changed || completion.outcome === "discarded") wake();
+              else {
+                // A turn that left its candidate runnable can have the same
+                // prerequisite missing on every poll, for example fresh main.
+                wakeRevision++;
+                nextConductorTick = performance.now() + 1_000;
+                scheduleDrain();
+              }
+            },
+            onExecutionError(error) {
+              console.error(
+                "concierge-conductor-execution-failed",
+                conductorErrorCode(error),
+              );
+              failScheduler();
+            },
           })
         : undefined;
-    let nextConductorTick = 0;
-    let drainRequested = false;
-    let conciergeStarted = false;
-    const schedulerFailed = Promise.withResolvers<void>();
     const runScheduledWork = async () => {
       const pollActors = () =>
         actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
-      if (canStartWork())
+      if (
+        canStartWork() &&
+        !conductor?.executions.some(
+          ({ status }) => status !== "waiting-for-slot",
+        )
+      )
         await (hostCheckWaiter
           ? hostCheckWaiter.poll(pollActors)
           : pollActors());
@@ -1746,16 +1832,18 @@ export async function startConcierge(
         const current = conductor;
         const hasWork = current.hasWaitingVm || store.hasV2Work();
         if (!hasWork) conductorWaiter?.cancel();
-        const transitioned = hasWork && (await current.tickAndWait());
-        nextConductorTick =
-          transitioned || executorDeferredForExclusiveTurn
-            ? 0
-            : performance.now() +
-              (current.hasWaitingVm ||
-              conductorWaiter?.pending ||
-              conductorWaiter?.waitingForSharedSlot
-                ? 1_000
-                : 15_000);
+        const beforeTick = wakeRevision;
+        const transitioned = hasWork && (await current.tick());
+        if (wakeRevision === beforeTick)
+          nextConductorTick =
+            transitioned || executorDeferredForExclusiveTurn
+              ? 0
+              : performance.now() +
+                (current.hasWaitingVm ||
+                conductorWaiter?.pending ||
+                conductorWaiter?.waitingForSharedSlot
+                  ? 1_000
+                  : 15_000);
         drainRequested ||= transitioned;
         if (transitioned) options.wakeTaskPublisher?.();
       } catch (error) {
@@ -1782,7 +1870,11 @@ export async function startConcierge(
         hostCheckWaiter?.cancel();
         actorWaiter?.cancel();
         conductorWaiter?.cancel();
-        if (!conductor?.hasWaitingVm) return;
+        if (!conductor?.hasWaitingVm) {
+          if (!drain)
+            options.onScheduledWork?.(Boolean(conductor?.executions.length));
+          return;
+        }
       }
       drainRequested = true;
       if (drain) return;
@@ -1794,28 +1886,20 @@ export async function startConcierge(
             ? drainWithTurns()
             : undefined,
         )
-        .finally(() => options.onScheduledWork?.(false));
-      void drain.then(
-        () => {
-          drain = undefined;
-          if (drainRequested && !isStopping()) scheduleDrain();
-        },
-        () => {
-          drainFailed = true;
-          hostCheckWaiter?.cancel();
-          actorWaiter?.cancel();
-          conductorWaiter?.cancel();
-          executorWaiter?.cancel();
-          console.error("concierge-runner-failed");
-          schedulerFailed.resolve();
-        },
-      );
+        .finally(() =>
+          options.onScheduledWork?.(Boolean(conductor?.executions.length)),
+        );
+      void drain.then(() => {
+        drain = undefined;
+        if (drainRequested && !isStopping()) scheduleDrain();
+      }, failScheduler);
     };
-    if (conductor)
-      options.registerConductorWake?.(() => {
-        nextConductorTick = 0;
-        scheduleDrain();
-      });
+    if (conductor) {
+      options.signal?.addEventListener("abort", stopConductor, { once: true });
+      store.setConductorWake(wake);
+      options.registerConductorWake?.(wake);
+      options.onConductorReady?.();
+    }
     // A pending stage can hold the scheduler's drain open past its threshold.
     if (!interactiveOnly) {
       const observe = () => {
@@ -2109,6 +2193,21 @@ export async function startConcierge(
     failure = { error };
   } finally {
     stopping = true;
+    options.signal?.removeEventListener("abort", stopConductor);
+    const activeDrain = drain;
+    if (conductor) {
+      const stopped = conductor.stop();
+      if (activeDrain || conductor.executions.length || drainFailed)
+        drain = Promise.allSettled([activeDrain, stopped]).then((results) => {
+          const errors = results.flatMap((result) =>
+            result.status === "rejected" ? [result.reason] : [],
+          );
+          if (errors.length) throw new AggregateError(errors);
+        });
+      else drain = stopped;
+      // Cleanup may await another service before it reaches this drain.
+      void drain.catch(() => {});
+    }
     hostCheckWaiter?.cancel();
     bootWaiter?.cancel();
     actorWaiter?.cancel();
@@ -2149,7 +2248,10 @@ export async function startConcierge(
             failure.error instanceof SandboxRuntimeError &&
             failure.error.cleanupFailed
           )));
-    if (!interactiveOnly) options.registerConductorWake?.(undefined);
+    if (conductor) {
+      store.setConductorWake(undefined);
+      options.registerConductorWake?.(undefined);
+    }
     const endSession = (drainFailed = false) =>
       store.endSession(sessionId, {
         mode,
@@ -2169,18 +2271,6 @@ export async function startConcierge(
               ? { code }
               : {}),
       });
-    if (conductor) {
-      const current = conductor;
-      const activeDrain = drain;
-      if (activeDrain || current.hasWaitingVm)
-        drain = (async () => {
-          try {
-            await activeDrain;
-          } finally {
-            await current.stop();
-          }
-        })();
-    }
     const v2DrainCleanup = drain ? Promise.withResolvers<void>() : undefined;
     if (v2DrainCleanup && drain) {
       // The active session owns the execution until the drain and its closing audit settle.

@@ -78,6 +78,23 @@ function version(db: Connection, target: ConductorTarget) {
 export const conductorRuntimeId = randomUUID();
 export const reservedConductorExecutions = new Set<string>();
 
+export function conductorExecutionFinished(
+  db: Connection,
+  subject: "task" | "goal",
+  id: string,
+  executionId: string,
+) {
+  return (
+    db
+      .query(
+        `SELECT 1 FROM events WHERE subject_kind = ? AND subject_id = ?
+      AND kind = 'conductor.execution-finished'
+      AND json_extract(data, '$.executionId') = ?`,
+      )
+      .get(subject, id, executionId) !== null
+  );
+}
+
 export function conductorReserved(
   db: Connection,
   {
@@ -106,7 +123,11 @@ export class StaleConductorExecution extends Error {}
 export type ConductorOutcome = "succeeded" | "failed" | "interrupted";
 
 export type ConductorCompletion =
-  | { executionId: string; outcome: ConductorOutcome }
+  | {
+      executionId: string;
+      outcome: ConductorOutcome;
+      reason?: "workplace-drain-active";
+    }
   | { executionId: string; outcome: "discarded"; reason: string };
 
 export class ConductorExecution {
@@ -115,6 +136,10 @@ export class ConductorExecution {
   applyingResult = false;
   outcome?: ConductorOutcome;
   discardReason?: string;
+  boundaryReason?: "credential-leak";
+  questionDurationMs?: number;
+  admissionClosed = false;
+  readonly abort = new AbortController();
   readonly subject: "task" | "goal";
   readonly subjectId: string;
 
@@ -185,7 +210,10 @@ export type RequestConductorSlot = () => (() => void) | null | undefined;
 export type DispatchConductorWork = (
   target: ConductorTarget,
   acquire: RequestConductorSlot,
-  work: (trySlot: () => Promise<(() => void) | undefined>) => Promise<boolean>,
+  work: (
+    trySlot: () => Promise<(() => void) | undefined>,
+    execution: ConductorExecution,
+  ) => Promise<boolean>,
 ) => Promise<boolean>;
 
 export function conductorResult(
@@ -196,4 +224,14 @@ export function conductorResult(
   if (!execution) return;
   execution.applyingResult = true;
   if (outcome) execution.outcome = outcome;
+}
+
+export function recordConductorBoundary(
+  store: OrchestratorStore,
+  reason: string,
+  expected?: ConductorExecution,
+) {
+  const execution = expected ?? store.currentConductorExecution;
+  if (execution && reason === "credential-leak")
+    execution.boundaryReason = reason;
 }
