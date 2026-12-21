@@ -21,6 +21,7 @@ type Subscription = ReturnType<DeviceRegistry["subscriptions"]>[number];
 type Delivery = {
   pending: Map<string, { count: number; due: number; reminders: Set<string> }>;
   lastSend: Map<string, number>;
+  inFlightReminders: Map<string, readonly string[]>;
   wake?: { at: number; cancel(): void };
 };
 
@@ -81,20 +82,23 @@ export function createPushNotifier({
   const deliveries = kinds.map<{ kind: NotificationKind; state: Delivery }>(
     (kind) => ({
       kind,
-      state: { pending: new Map(), lastSend: new Map() },
+      state: {
+        pending: new Map(),
+        lastSend: new Map(),
+        inFlightReminders: new Map(),
+      },
     }),
   );
   let baselineAt: number | undefined;
   let subscriptionCheck: { active: boolean; until: number } | undefined;
   let closed = false;
   let decisions = 0;
-  let readReminderInbox:
-    InboxReminderObservation["readCurrentInbox"] | undefined;
+  let reminderObservation: InboxReminderObservation | undefined;
 
   function resetBaseline() {
     baselineAt = undefined;
     seen.clear();
-    readReminderInbox = undefined;
+    reminderObservation = undefined;
     for (const { state } of deliveries) {
       state.wake?.cancel();
       delete state.wake;
@@ -135,7 +139,7 @@ export function createPushNotifier({
   function currentDecisions() {
     const ids = new Set<string>();
     let count = 0;
-    for (const item of readReminderInbox?.() ?? []) {
+    for (const item of reminderObservation?.readCurrentInbox() ?? []) {
       if (classify(item) !== "decision") continue;
       count++;
       if (item.reminder) ids.add(item.reminder.id);
@@ -156,8 +160,8 @@ export function createPushNotifier({
       cancel: setTimer(
         () => {
           delete state.wake;
-          if (closed || stopping()) return;
           try {
+            if (closed || stopping()) return;
             const at = now();
             const enabled = new Map(
               registry
@@ -173,14 +177,21 @@ export function createPushNotifier({
                 continue;
               }
               if (pending.due > at) continue;
+              if (state.inFlightReminders.has(id)) {
+                pending.due = at + Math.max(1, debounceMs);
+                continue;
+              }
               let count = kind === "decision" ? decisions : pending.count;
+              let liveReminders: string[] = [];
               if (pending.reminders.size) {
                 try {
                   // The last poll may have omitted a still-open wait beyond the inbox limit.
                   const { count: liveCount, ids } = (live ??=
                     currentDecisions());
-                  if ([...pending.reminders].some((id) => ids.has(id)))
-                    count = liveCount;
+                  liveReminders = [...pending.reminders].filter((id) =>
+                    ids.has(id),
+                  );
+                  if (liveReminders.length) count = liveCount;
                   else if (!pending.count) count = 0;
                 } catch {
                   pending.due = at + Math.max(1, debounceMs);
@@ -190,12 +201,18 @@ export function createPushNotifier({
               state.pending.delete(id);
               if (count > 0) {
                 state.lastSend.set(id, at);
+                const observation = reminderObservation;
+                if (liveReminders.length)
+                  state.inFlightReminders.set(id, liveReminders);
                 void send(subscription, kind, count)
                   .then((result) => {
+                    if (result === "sent" && liveReminders.length)
+                      observation?.markDelivered?.(liveReminders);
                     if (result === "failed" && !closed)
                       console.warn("Web Push delivery failed");
                   })
-                  .catch(() => {});
+                  .catch(() => {})
+                  .finally(() => state.inFlightReminders.delete(id));
               }
             }
             schedule(kind, state);
@@ -236,7 +253,7 @@ export function createPushNotifier({
           baselineAt === undefined ? undefined : baselineAt - baselineTolerance;
         baselineAt ??= at;
         const counts = { decision: 0, failure: 0, completion: 0 };
-        const newReminders: string[] = [];
+        const newReminders = new Set<string>();
         decisions = 0;
         for (const item of items) {
           const kind = classify(item);
@@ -247,7 +264,7 @@ export function createPushNotifier({
             item.reminder &&
             reminders?.ids.has(item.reminder.id)
           )
-            newReminders.push(item.reminder.id);
+            newReminders.add(item.reminder.id);
           if (
             cutoff !== undefined &&
             !seen.has(item.id) &&
@@ -259,8 +276,7 @@ export function createPushNotifier({
             counts[kind]++;
           seen.add(item.id);
         }
-        if (newReminders.length)
-          readReminderInbox = reminders?.readCurrentInbox;
+        if (newReminders.size) reminderObservation = reminders;
         for (const { kind, state } of deliveries) {
           for (const [id, sentAt] of state.lastSend)
             if (at - sentAt >= minIntervalMs) state.lastSend.delete(id);
@@ -272,17 +288,23 @@ export function createPushNotifier({
           for (const id of state.pending.keys())
             if (!enabled.has(id)) state.pending.delete(id);
           const count = counts[kind];
-          const fresh = kind === "decision" ? newReminders : [];
+          const fresh = kind === "decision" ? [...newReminders] : [];
           if (count || fresh.length) {
             for (const id of enabled) {
+              const inFlight = state.inFlightReminders.get(id);
+              const unqueued = inFlight
+                ? fresh.filter((reminder) => !inFlight.includes(reminder))
+                : fresh;
+              if (!count && !unqueued.length) continue;
               const pending = state.pending.get(id);
               if (pending) {
                 pending.count = Math.min(999, pending.count + count);
-                for (const reminder of fresh) pending.reminders.add(reminder);
+                for (const reminder of unqueued)
+                  pending.reminders.add(reminder);
               } else
                 state.pending.set(id, {
                   count: Math.min(999, count),
-                  reminders: new Set(fresh),
+                  reminders: new Set(unqueued),
                   due: Math.max(
                     at + debounceMs,
                     (state.lastSend.get(id) ?? -Infinity) + minIntervalMs,

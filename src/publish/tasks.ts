@@ -2015,6 +2015,10 @@ export class TaskPublisher {
         record?.(audit);
         if (ready)
           audit.append("task.publish-ready", "task", state.taskId, {
+            awaitingHuman:
+              state.stage === "human-review" &&
+              !carried &&
+              evaluation?.tier.tier !== "ai",
             number: pr.number,
             head: pr.head,
             base: state.baseMainCommit,
@@ -2388,8 +2392,16 @@ export class TaskPublisher {
       return;
     }
     if (!approval.ready) {
-      this.#write(state, (audit) => {
+      this.#write(state, (audit, db) => {
+        const current = v2MergeAuthorization(
+          db,
+          state,
+          { ...versions, goalAutoMerge: store.goalAutoMerge(state.goalId) },
+          approval,
+        );
         audit.append("task.merge-ready", "task", state.taskId, {
+          awaitingHuman:
+            !current || v2RejectedMergeMethod(db, state.taskId, current.id),
           approvalId: approval.id,
           number: pr.number,
           head: pr.head,

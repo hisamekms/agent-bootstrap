@@ -123,7 +123,6 @@ import { slowExecution, type SlowExecution } from "./slow-execution.ts";
 import {
   OrchestratorStoreError,
   goalTasksComplete,
-  permitsPanelAnswer,
   type GoalDiscardBinding,
   type GoalTimelineEvent,
   type OrchestratorStore,
@@ -614,13 +613,8 @@ export function operatorInbox(
       return item;
     const proposal = store.getProposalDetails(id);
     if (proposal?.status !== "pending") return item;
-    const approve =
-      proposal.kind !== "host-check" &&
-      permitsPanelAnswer(proposal.origin, proposal, "approve");
-    const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
-    const takeover = proposal.policy === "agent" && (!approve || !reject);
-    if (!approve && !reject && !takeover) return item;
-    const agentFailed = takeover ? store.exhaustedAgentApproval(id) : null;
+    const answer = store.proposalPanelAnswer(proposal);
+    if (!answer.approve && !answer.reject && !answer.takeover) return item;
     const title =
       proposal.kind === "integration" || proposal.kind === "host-check"
         ? store.getTask(proposal.content.taskId)?.content.title
@@ -640,13 +634,10 @@ export function operatorInbox(
           humanReviewRequired: true as const,
         }),
         agentGates: GATES.filter((gate) => policies?.[gate] === "agent"),
-        approve,
+        ...answer,
         ...(proposal.kind === "host-check" && {
           approveReason: "host-check-detail-required" as const,
         }),
-        reject,
-        ...(takeover && { takeover: true as const }),
-        ...(agentFailed && { agentFailed }),
       },
     };
   });
