@@ -9401,7 +9401,7 @@ function hostGateFixture(
     canStartWork?: () => boolean;
     vmDefinitions?: readonly object[];
     profile?: ProfileName;
-  } = {},
+  } & Pick<Options, "clock" | "reviewerObservation"> = {},
 ) {
   const order: string[] = [];
   const declaration = {
@@ -9501,6 +9501,10 @@ function hostGateFixture(
     checkConfiguration: config,
     candidatePin: repo.candidatePin,
     currentMain: repo.main,
+    ...(options.clock && { clock: options.clock }),
+    ...(options.reviewerObservation && {
+      reviewerObservation: options.reviewerObservation,
+    }),
     ...(options.canStartWork && { canStartWork: options.canStartWork }),
     ...(options.revisionPin && { revisionPin: options.revisionPin }),
     v2HostChecks: execution,
@@ -9601,11 +9605,50 @@ function recordCleanFixtureRebase(
   });
 }
 
+function fixtureReviewRetry() {
+  let now = Date.parse(at);
+  let firstReview = true;
+  const clock = () => now;
+  const fail = transientWorker(clock);
+  return {
+    options: {
+      clock,
+      reviewerObservation(id: string, observed: ActorResult) {
+        if (!firstReview) return;
+        firstReview = false;
+        fail(id, observed);
+      },
+    },
+    async finish(
+      conductor: ReturnType<ReturnType<typeof fixture>["conductor"]>,
+      store: OrchestratorStore,
+      taskId: string,
+    ) {
+      const { journalAttempt, baseMainCommit, candidateCommit } =
+        store.v2Task(taskId)!;
+      await conductor.tick();
+      assert.equal(store.v2Task(taskId)?.holdReason, "transient-stage-retry");
+      now += 30_000;
+      await conductor.tick();
+      await conductor.tick();
+      assert.partialDeepStrictEqual(store.v2Task(taskId), {
+        stage: "human-review",
+        holdReason: null,
+        baseMainCommit,
+        candidateCommit,
+        journalAttempt: journalAttempt + 1,
+      });
+    },
+  };
+}
+
 for (const related of [false, true]) {
   const movement = related ? "related" : "unrelated";
   test(`host Check request survives Workplace restart and ${movement} main movement`, async () => {
     using repo = checkRepository();
+    const reviewRetry = fixtureReviewRetry();
     using f = hostGateFixture(repo, {
+      ...reviewRetry.options,
       vmDefinitions: [],
       inputs: ["grading/launch.sh"],
       triggers: ["docs/example.md"],
@@ -9646,6 +9689,7 @@ for (const related of [false, true]) {
         .filter(({ kind }) => kind === "host-check.v2-requested").length,
       1,
     );
+    await reviewRetry.finish(restarted, store, f.taskId);
     recordCleanFixtureRebase(store, f, repo);
     await restarted.tick();
     const events = store.listEvents({ subjectId: f.taskId, limit: 100 });
@@ -9706,6 +9750,7 @@ for (const related of [false, true]) {
       using repo = checkRepository(
         hold === "check-approval-required" ? "input" : "none",
       );
+      const reviewRetry = fixtureReviewRetry();
       using f = fixture({
         candidatePin: repo.candidatePin,
         currentMain: repo.main,
@@ -9713,6 +9758,7 @@ for (const related of [false, true]) {
           questions: [{ ...routineQuestion, kind: "specification" }],
         }),
         ...(hold === "check-approval-required" && {
+          ...reviewRetry.options,
           checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
           runCheck: async () => checkExit(),
         }),
@@ -9804,6 +9850,7 @@ for (const related of [false, true]) {
         baseMainCommit: repo.base,
       });
       if (hold === "check-approval-required") {
+        await reviewRetry.finish(restarted, store, f.taskId);
         recordCleanFixtureRebase(store, f, repo);
         await restarted.tick();
         const renewed = store.v2TaskOperatorView(f.taskId)?.checkApproval;
@@ -9859,6 +9906,87 @@ for (const related of [false, true]) {
     });
   }
 }
+
+test("CheckApproval survives an infrastructure check-retry on the same candidate", async () => {
+  using repo = checkRepository("input");
+  let checks = 0;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    async runCheck() {
+      if (++checks === 1) throw new Error("fixture runner failure");
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const approved = f.store.v2TaskOperatorView(f.taskId)?.checkApproval;
+  assert.ok(approved);
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    approved.revision,
+    "approve-checks",
+    "operator-ui",
+  );
+  const { journalAttempt } = f.stage();
+  await conductor.tick();
+  assert.equal(f.stageEvents().at(-1).reason, "check-retry");
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    holdReason: null,
+    candidateCommit: approved.head,
+    baseMainCommit: approved.base,
+    journalAttempt: journalAttempt + 1,
+  });
+  await conductor.tick();
+  assert.equal(checks, 2);
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.checkApproval, undefined);
+});
+
+test("CheckApproval is unnecessary when main already has the approved Check definition", async () => {
+  using repo = checkRepository("definition");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    currentMain: repo.main,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    runCheck: async () => checkExit(),
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const approved = f.store.v2TaskOperatorView(f.taskId)?.checkApproval;
+  assert.ok(approved);
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    approved.revision,
+    "approve-checks",
+    "operator-ui",
+  );
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+
+  const file = ".agent-bootstrap/project.json";
+  repo.advanceMain(file, repo.readAt(approved.head, file));
+  recordCleanFixtureRebase(f.store, f, repo);
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "ai-review",
+    holdReason: null,
+    baseMainCommit: repo.main(),
+  });
+  const events = f.store.listEvents({ subjectId: f.taskId, limit: 100 });
+  assert.equal(
+    events.filter(({ kind }) => kind === "task.check-approval-required").length,
+    1,
+  );
+  assert.ok(
+    events.every(
+      ({ kind }) =>
+        kind !== "task.check-approval-carried" &&
+        kind !== "task.check-approval-lapsed",
+    ),
+  );
+});
 
 for (const kind of ["host", "check-approval"] as const) {
   test(`a failed ${kind} carry audit prevents Check execution after rebase`, async () => {

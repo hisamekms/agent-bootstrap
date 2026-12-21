@@ -3779,7 +3779,9 @@ export class Conductor {
       checkDefinitionVersion: approval.approvalDigest,
       reviewRuleVersion,
     };
-    const approved = store.workflowRead((db) => v2ApprovedChecks(db, state));
+    const approved = approval.required
+      ? store.workflowRead((db) => v2ApprovedChecks(db, state))
+      : undefined;
     const rebased = approved?.lineage === "rebase" ? approved : undefined;
     let rebaseComparison: CheckApprovalComparison | undefined;
     if (
@@ -3816,10 +3818,11 @@ export class Conductor {
       );
     }
     if (
-      rebaseComparison ||
-      (approval.required &&
-        !rebased &&
-        (!approved || !matchesCheckApprovalBinding(approved.binding, binding)))
+      approval.required &&
+      (rebaseComparison ||
+        (!rebased &&
+          (!approved ||
+            !matchesCheckApprovalBinding(approved.binding, binding))))
     ) {
       await this.#requestCheckApproval(
         task,

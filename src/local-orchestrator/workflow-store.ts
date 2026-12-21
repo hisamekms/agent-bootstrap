@@ -1554,8 +1554,8 @@ export function v2CheckApprovalRequest(db: Connection, state: V2Task) {
     : request;
 }
 
-// The trusted stage history distinguishes clean rebases from new candidate
-// generations, including after restart and across consecutive rebases.
+// Retries can advance the journal attempt while keeping the pinned candidate.
+// A new base or head must come from a clean rebase to keep this lineage.
 export function v2CheckApprovalLineage(
   db: Connection,
   state: V2Task,
@@ -1574,14 +1574,14 @@ export function v2CheckApprovalLineage(
     .all(approvalId, state.taskId);
   let { base, head } = source;
   let attempt = sourceAttempt;
+  let rebased = false;
   for (const { data } of transitions) {
     const next = JSON.parse(data);
-    if (
-      next.base === base &&
-      next.candidate === head &&
-      next.attempt === attempt
-    )
+    if (next.base === base && next.candidate === head) {
+      if (!Number.isSafeInteger(next.attempt) || next.attempt < attempt) return;
+      attempt = next.attempt;
       continue;
+    }
     if (
       next.reason !== "clean-rebase" ||
       next.to !== "check" ||
@@ -1594,13 +1594,14 @@ export function v2CheckApprovalLineage(
     base = next.base;
     head = next.candidate;
     attempt = next.attempt;
+    rebased = true;
   }
   if (
     base === state.baseMainCommit &&
     head === state.candidateCommit &&
     attempt === state.journalAttempt
   )
-    return attempt === sourceAttempt ? "same" : "rebase";
+    return rebased ? "rebase" : "same";
 }
 
 export function v2ApprovedChecks(db: Connection, state: V2Task) {

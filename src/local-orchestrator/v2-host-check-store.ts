@@ -315,7 +315,10 @@ function hostApprovalRebase(
       anchor,
       anchor.attempt,
     );
-    if (lineage) return true;
+    // A recorded carry covers its own attempt. A retry after that host
+    // batch needs another clean rebase before using the same approval.
+    if (lineage)
+      return lineage === "rebase" || anchor.attempt === state.journalAttempt;
   }
   return (
     v2CheckApprovalLineage(
