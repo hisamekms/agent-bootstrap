@@ -579,6 +579,14 @@ test("the worker shows malformed pushes and routes notification clicks", async (
   runInNewContext(new TextDecoder().decode(worker.body), {
     URL,
     location: { origin },
+    navigator: {
+      async setAppBadge(count: number) {
+        calls.push(count);
+      },
+      async clearAppBadge() {
+        calls.push("clear-badge");
+      },
+    },
     addEventListener: (type: string, listener: (event: object) => void) =>
       listeners.set(type, listener),
     registration: {
@@ -620,11 +628,19 @@ test("the worker shows malformed pushes and routes notification clicks", async (
   await emit("push", {
     data: { json: () => ({ v: 1, k: "auth-renewal", n: 1, t: "decisions" }) },
   });
+  await emit("push", {
+    data: {
+      json: () => ({ v: 1, k: "decision", n: 2, t: "decisions", b: 2, h: 5 }),
+    },
+  });
+  await emit("push", {
+    data: { json: () => ({ v: 1, k: "failure", n: 1, t: "problems", b: 0 }) },
+  });
   const click = (view: string) =>
     emit("notificationclick", {
       notification: { data: { view }, close: () => calls.push("close") },
     });
-  await click("problems");
+  await click("decisions");
   windows = [windows[0]!];
   await click("//other.example");
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
@@ -646,9 +662,29 @@ test("the worker shows malformed pushes and routes notification clicks", async (
         renotify: true,
       },
     },
+    {
+      title: "判断待ち 2 件（いちばん古いもの 5 時間）",
+      options: {
+        body: "",
+        tag: "decision-digest",
+        data: { view: "decisions" },
+        renotify: true,
+      },
+    },
+    2,
+    {
+      title: "Workplace",
+      options: {
+        body: "新たに失敗した Task が 1 件あります",
+        tag: "failure",
+        data: { view: "problems" },
+        renotify: true,
+      },
+    },
+    "clear-badge",
     "close",
     "focus",
-    { type: "workplace-open", view: "problems" },
+    { type: "workplace-open", view: "decisions" },
     "close",
     "/?view=goals",
   ]);

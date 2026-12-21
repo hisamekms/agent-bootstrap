@@ -351,6 +351,7 @@ type WorkflowEvent =
   | "task.stall-detected"
   | "task.stall-cleared"
   | "inbox.human-wait-reminded"
+  | "inbox.human-wait-digest"
   | "project.stall-outage-detected"
   | "project.stall-outage-cleared"
   | "task.investigator-started"

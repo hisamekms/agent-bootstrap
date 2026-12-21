@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { parseConfig } from "../src/config/layers.ts";
-import { humanWaitReminderEvent } from "../src/local-orchestrator/human-wait-reminder.ts";
 import {
+  humanWaitReminderEvent,
+  legacyHumanWaitReminderStages,
+} from "../src/local-orchestrator/human-wait-reminder.ts";
+import {
+  collectHumanWaitDigest,
+  countHumanWaits,
   formatInboxItem,
   projectInbox,
   remindHumanWaits,
@@ -87,7 +92,7 @@ function holdTask(
   })!;
 }
 
-test("reminds once after twelve hours, including seen waits and across reopens", () => {
+test("reminds once per stage, including seen waits and across reopens", () => {
   using fixture = orchestratorFixture("human-wait-");
   const { store } = fixture;
   const source = { store, target: fixture.root };
@@ -112,10 +117,23 @@ test("reminds once after twelve hours, including seen waits and across reopens",
   const first = Math.min(...original.map(({ at }) => Date.parse(at!)));
   const last = Math.max(...original.map(({ at }) => Date.parse(at!)));
   store.markInboxSeen(original.map(({ id }) => id));
-  let now = first + 12 * hour - 1;
+  let now = first + hour - 1;
   const clock = () => now;
-  assert.equal(remindHumanWaits(source, 0, clock).size, 0);
+  assert.equal(remindHumanWaits(source, undefined, clock).size, 0);
 
+  for (const hours of [1, 4]) {
+    using restarted = openTestStore(fixture.filename);
+    now = last + hours * hour;
+    assert.equal(
+      remindHumanWaits(source, undefined, clock).size,
+      original.length,
+    );
+    assert.equal(
+      remindHumanWaits({ ...source, store: restarted.store }, undefined, clock)
+        .size,
+      0,
+    );
+  }
   using restarted = openTestStore(fixture.filename);
   const reopened = { ...source, store: restarted.store };
   now = last + 12 * hour;
@@ -149,21 +167,112 @@ test("reminds once after twelve hours, including seen waits and across reopens",
           )
           .get(humanWaitReminderEvent)!.count,
     ),
-    6,
+    18,
   );
 });
 
-test("uses the configured threshold and starts over only for a new wait", () => {
-  const threshold = parseConfig(
-    { version: 1, humanWaitReminderMs: hour },
-    "local",
-  ).humanWaitReminderMs;
-  assert.equal(threshold, hour);
-  assert.throws(() =>
-    parseConfig({ version: 1, humanWaitReminderMs: hour }, "user"),
+test("a Task whose automatic repair failed counts as a human wait", () => {
+  using fixture = orchestratorFixture("human-wait-repair-failed-");
+  const { store } = fixture;
+  const goalId = registerGoal(store);
+  const { taskId } = registerTask(store, goalId, "Task");
+  const held = holdTask(store, taskId, "repair-failed");
+  const source = { store, target: fixture.root };
+  const start = Date.parse(held.updatedAt);
+  assert.equal(store.v2HoldOwnedByAi(taskId), true);
+  assert.equal(countHumanWaits(source), 1);
+  assert.deepEqual(
+    collectHumanWaitDigest(source, "2026-12-21T09:00", start + 5 * hour),
+    { count: 1, oldestHours: 5 },
   );
+  for (const hours of [1, 4, 12]) {
+    const issued = remindHumanWaits(
+      source,
+      undefined,
+      () => start + hours * hour,
+    );
+    assert.equal(issued.size, 1);
+    const [item] = projectInbox(source);
+    assert.equal(item?.subject.taskId, taskId);
+    assert.ok(item.reminder && issued.has(item.reminder.id));
+  }
+});
+
+test("an old audit receipt counts for the stages elapsed at the time", () => {
+  using fixture = orchestratorFixture("human-wait-legacy-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  store.proposeGoal(goalContent, operator);
+  const item = projectInbox(source)[0]!;
+  const start = Date.parse(item.at!);
+  store.workflowWrite((_db, audit) => {
+    audit.append(humanWaitReminderEvent, "project", "project", {
+      waitId: item.id,
+      waitedMs: 6 * hour,
+    });
+  });
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + 6 * hour).size,
+    0,
+  );
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + 12 * hour).size,
+    1,
+  );
+});
+
+test("the legacy reminder setting accepts non-negative milliseconds only in local config", () => {
+  for (const ms of [0, 6 * hour]) {
+    const config = { version: 1, humanWaitReminderMs: ms };
+    assert.equal(parseConfig(config, "local").humanWaitReminderMs, ms);
+    assert.throws(() => parseConfig(config, "user"));
+  }
   assert.throws(() =>
     parseConfig({ version: 1, humanWaitReminderMs: -1 }, "local"),
+  );
+});
+
+test("the legacy reminder setting derives three stages or uses the defaults", () => {
+  const minute = 60_000;
+  for (const [ms, stages] of [
+    [undefined, undefined],
+    [0, undefined],
+    [6 * hour, [hour, 4 * hour, 6 * hour]],
+    [hour, [20 * minute, 40 * minute, hour]],
+    [1, [1, 2, 3]],
+  ] as const)
+    assert.deepEqual(legacyHumanWaitReminderStages(ms), stages);
+});
+
+test("uses the configured threshold and starts over only for a new wait", () => {
+  const stages = [hour, 2 * hour, 3 * hour];
+  const config = parseConfig(
+    {
+      version: 1,
+      humanWaitReminderStagesMs: stages,
+      humanWaitDigestTimes: ["08:15", "20:30"],
+    },
+    "local",
+  );
+  assert.deepEqual(config.humanWaitReminderStagesMs, stages);
+  assert.deepEqual(config.humanWaitDigestTimes, ["08:15", "20:30"]);
+  assert.deepEqual(
+    parseConfig({ version: 1, humanWaitDigestTimes: [] }, "local")
+      .humanWaitDigestTimes,
+    [],
+  );
+  for (const invalid of [
+    { humanWaitReminderStagesMs: [hour] },
+    { humanWaitReminderStagesMs: [hour, hour, 3 * hour] },
+    { humanWaitDigestTimes: ["24:00"] },
+    { humanWaitDigestTimes: ["08:15", "08:15"] },
+  ])
+    assert.throws(() => parseConfig({ version: 1, ...invalid }, "local"));
+  assert.throws(() =>
+    parseConfig({ version: 1, humanWaitReminderStagesMs: stages }, "user"),
+  );
+  assert.throws(() =>
+    parseConfig({ version: 1, humanWaitDigestTimes: [] }, "user"),
   );
   using fixture = orchestratorFixture("human-wait-new-");
   const { store } = fixture;
@@ -173,7 +282,8 @@ test("uses the configured threshold and starts over only for a new wait", () => 
   const first = holdTask(store, taskId, "needs-scope");
   holdTask(store, taskId, "needs-scope", "hold-metadata-updated");
   let now = Date.parse(first.updatedAt) + hour - 1;
-  const remind = () => remindHumanWaits(source, threshold, () => now);
+  const remind = () =>
+    remindHumanWaits(source, config.humanWaitReminderStagesMs, () => now);
   assert.equal(remind().size, 0);
   now++;
   assert.equal(remind().size, 1);
@@ -204,6 +314,14 @@ test("skips answered proposals and released holds even after their deadlines", (
     operator,
   );
   assert.equal(projectInbox(source).length, 2);
+  assert.equal(
+    remindHumanWaits(
+      source,
+      undefined,
+      () => Date.parse(held.updatedAt) + 2 * hour,
+    ).size,
+    2,
+  );
   approve(store, proposal);
   holdTask(store, taskId, null);
   assert.equal(

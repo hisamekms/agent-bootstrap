@@ -56,6 +56,7 @@ export function createPushNotifier({
   minIntervalMs = 120_000,
   setTimer = timer,
   stopping = () => false,
+  readBadgeCount,
 }: {
   registry: Pick<
     DeviceRegistry,
@@ -72,6 +73,7 @@ export function createPushNotifier({
   minIntervalMs?: number;
   setTimer?: (callback: () => void, delay: number) => () => void;
   stopping?: () => boolean;
+  readBadgeCount?: () => number;
 }) {
   const seen = new Set<string>();
   const testing = new Set<string>();
@@ -104,12 +106,19 @@ export function createPushNotifier({
     subscription: Subscription,
     kind: PushKind,
     count: number,
+    oldestHours?: number,
   ): Promise<PushResult> {
     try {
       if (closed || stopping()) return "failed";
+      let badgeCount: number | undefined;
+      try {
+        badgeCount = oldestHours === undefined ? readBadgeCount?.() : count;
+      } catch {
+        // A failed count read must not suppress an existing notification.
+      }
       const result = await sendPush({
         subscription,
-        payload: pushPayload(kind, count),
+        payload: pushPayload(kind, count, badgeCount, oldestHours),
         keys,
         subject,
         fetch,
@@ -285,6 +294,18 @@ export function createPushNotifier({
         }
       } catch {
         // A journal or timer failure must not interrupt inbox polling.
+      }
+    },
+    sendDigest({ count, oldestHours }: { count: number; oldestHours: number }) {
+      if (!count || closed || stopping()) return;
+      for (const subscription of registry.subscriptions()) {
+        if (subscription.settings.decision)
+          void send(subscription, "decision", count, oldestHours).then(
+            (result) => {
+              if (result === "failed" && !closed)
+                console.warn("Web Push delivery failed");
+            },
+          );
       }
     },
     observeAuthNotices(items: readonly OperatorInboxItem[]) {
