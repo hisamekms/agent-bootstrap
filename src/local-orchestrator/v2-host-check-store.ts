@@ -251,6 +251,7 @@ function directApprovals(
         if (
           !request ||
           request.previousPinUnavailable ||
+          request.binding.reviewRuleVersion !== binding.reviewRuleVersion ||
           contentDigest(request) !== requestDigest ||
           !matchesCheckApprovalBinding(
             request.binding,
@@ -262,8 +263,7 @@ function directApprovals(
           request.attempt === state.journalAttempt &&
           request.binding.base === binding.base &&
           request.binding.checkDefinitionVersion ===
-            binding.checkDefinitionVersion &&
-          request.binding.reviewRuleVersion === binding.reviewRuleVersion;
+            binding.checkDefinitionVersion;
         const rebase =
           request.attempt < state.journalAttempt &&
           hostApprovalRebase(db, state, approvalId, request);
