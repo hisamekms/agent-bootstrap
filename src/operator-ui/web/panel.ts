@@ -1421,6 +1421,7 @@ export function createInboxPanel(
   let lastDecisionId: string | undefined;
   let onHome = true;
   const cardChange = queue && element("home-decision-change");
+  let cardChangeCount = 0;
   let focusingAutomatically = false;
   const narrow = queue && window.matchMedia?.("(max-width: 840px)");
   const compactList = queue && element("decision-compact");
@@ -1474,8 +1475,13 @@ export function createInboxPanel(
   }
 
   if (queue)
-    for (const root of [inbox, compactList])
-      for (const type of ["pointerdown", "click", "focusin", "input", "change"])
+    for (const root of [inbox, compactList]) {
+      root?.addEventListener(
+        "pointerdown",
+        ({ target }) => rememberDecision(target),
+        true,
+      );
+      for (const type of ["click", "focusin", "input", "change"])
         root?.addEventListener(
           type,
           ({ target }) => {
@@ -1487,6 +1493,7 @@ export function createInboxPanel(
           },
           true,
         );
+    }
 
   function updateDecisionLimit() {
     const limited = narrow?.matches && !showAll;
@@ -1513,9 +1520,8 @@ export function createInboxPanel(
         const title = first
           .querySelector(".decision-question")
           ?.textContent?.trim();
-        cardChange.textContent = title
-          ? `次の判断を表示しました。 ${title}`
-          : "次の判断を表示しました。";
+        const notice = `次の判断を表示しました（差し替え ${++cardChangeCount} 回目）。`;
+        cardChange.textContent = title ? `${notice} ${title}` : notice;
       }
     } else clearCardChange();
     const focusWillHide =
