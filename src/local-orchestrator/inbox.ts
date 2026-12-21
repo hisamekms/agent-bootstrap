@@ -53,6 +53,7 @@ type Kind =
   | "task-v2-auto-merge-sample"
   | "task-v2-already-applied"
   | "task-v2-merge-queue-notice"
+  | "task-v2-advisory-notice"
   | "goal-v2-held"
   | "execution-over-budget"
   | "pr-merge"
@@ -684,6 +685,17 @@ function readInbox(
         weight = "info";
         title = `Task ${task} はマージキューからの連続 3 回の clean rebase により、次にマージキューへ入ったときに優先されます`;
         next = "ホストが新しい先頭で検査を通し直します。";
+        break;
+      case "task-v2-advisory-notice":
+        weight = "info";
+        title =
+          row.code === "credential-leak"
+            ? `Task ${task} の助言検査で認証情報を検出しました`
+            : row.code === "scan-incomplete"
+              ? `Task ${task} の助言検査で認証情報の検査を完了できませんでした`
+              : `Task ${task} の助言検査で問題が見つかりました`;
+        next = `show ${taskId}`;
+        workplaceNext = "Task の記録で助言検査の結果を確認できます。";
         break;
       case "task-v2-auto-merge-sample":
         weight = "info";

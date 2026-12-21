@@ -293,6 +293,7 @@ export interface ConciergeDeps {
     agentHome: string;
     auditRoot: string;
     tryJobSlot: () => (() => void) | undefined;
+    tryAdvisoryJobSlot?: (onDemand: () => void) => (() => void) | undefined;
     tryRecoverySlot: () => (() => void) | undefined;
     exclusiveWaiter?: (
       weight?: ProfileResources,
@@ -1564,10 +1565,14 @@ export async function startConcierge(
             ...(deps.hostCheckPaths && {
               hostCheckRun: {
                 agentHome: deps.hostCheckPaths.agentHome,
-                tryJobSlot: hostCheckWaiter
-                  ? () =>
-                      isStopping() ? undefined : hostCheckWaiter.tryStart()
-                  : deps.hostCheckPaths.tryJobSlot,
+                tryJobSlot: () => {
+                  if (isStopping()) return;
+                  const release = hostCheckWaiter
+                    ? hostCheckWaiter.tryStart()
+                    : deps.hostCheckPaths?.tryJobSlot();
+                  if (!release) conductor?.yieldAdvisorySlot();
+                  return release;
+                },
                 configFiles: [
                   join(target.configDirectory, "local.json"),
                   userConfigPath(env),
@@ -1612,7 +1617,9 @@ export async function startConcierge(
       tryVmJobSlot: () => {
         if (isStopping() || !canStartWork()) return;
         try {
-          return actorWaiter ? actorWaiter.tryStart() : tryVmJobSlot();
+          const release = actorWaiter ? actorWaiter.tryStart() : tryVmJobSlot();
+          if (!release) conductor?.yieldAdvisorySlot();
+          return release;
         } catch (error) {
           if (error instanceof ConfigError)
             deps.note?.(`${error.message}\nnext: ${error.next}`);
@@ -1808,6 +1815,15 @@ export async function startConcierge(
             cancelVmWait: cancelConductorWait,
             hasExclusiveVmWait: (id) =>
               conductorWaiters.get(id)?.waiter.pending === true,
+            tryAdvisoryVmSlot: () => {
+              if (!canStartWork() || isStopping()) return;
+              const probe = deps.hostCheckPaths?.tryAdvisoryJobSlot;
+              return wakeOnRelease(
+                probe
+                  ? probe(() => conductor?.yieldAdvisorySlot())
+                  : tryVmJobSlot(),
+              );
+            },
             tryVmJobSlot(profile, failOnConfigError) {
               if (isStopping() || !canStartWork()) return;
               const execution = store.requireConductorExecution();
@@ -1892,7 +1908,8 @@ export async function startConcierge(
         canStartWork() &&
         (scheduledVmSlots > 1 ||
           !conductor?.executions.some(
-            ({ status }) => status !== "waiting-for-slot",
+            ({ status, work }) =>
+              work !== "advisory-check" && status !== "waiting-for-slot",
           ))
       )
         await (hostCheckWaiter
@@ -1908,7 +1925,10 @@ export async function startConcierge(
         return;
       try {
         const current = conductor;
-        const hasWork = current.hasWaitingVm || store.hasV2Work();
+        const hasWork =
+          current.hasWaitingVm ||
+          store.hasV2Work() ||
+          current.hasPendingAdvisoryChecks;
         for (const { waiter } of conductorWaiters.values()) waiter.refresh();
         const beforeTick = wakeRevision;
         const transitioned = hasWork && (await current.tick());
