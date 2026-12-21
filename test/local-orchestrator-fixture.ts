@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
@@ -19,6 +21,45 @@ export function openTestStore(
     options,
   );
   return { store, [Symbol.dispose]: () => store.close() };
+}
+
+const testSchedulerHome = "a".repeat(64);
+
+export function startTestScheduler(store: OrchestratorStore) {
+  store.startSession("Concierge", randomUUID(), "scheduler", testSchedulerHome);
+}
+
+export async function reopenAfterSchedulerStop(
+  fixture: Pick<ReturnType<typeof orchestratorFixture>, "filename" | "store">,
+) {
+  const sessions = fixture.store.reconciliationPreview().sessions;
+  assert.equal(sessions.length, 1);
+  fixture.store.close();
+  const reopened = openTestStore(fixture.filename);
+  const { store } = reopened;
+  try {
+    store.configureWorkflow("v2");
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
+    const verifyOwner = (pid: number, digest?: string | null) => {
+      // Both launchers live in this test process. The old Conductor has drained.
+      assert.equal(pid, process.pid);
+      assert.equal(digest, testSchedulerHome);
+      return true;
+    };
+    await store.recoverConductorSessions(async (pid, _, digest) =>
+      verifyOwner(pid, digest),
+    );
+    assert.deepEqual(store.reconciliationPreview().sessions, []);
+    await store.recoverConductorExecutions(async (pid, stopped, digest) => {
+      assert.equal(stopped, true);
+      return verifyOwner(pid, digest);
+    });
+    store.recoverInterruptedV2Executions();
+    return reopened;
+  } catch (error) {
+    reopened[Symbol.dispose]();
+    throw error;
+  }
 }
 
 export function orchestratorFixture(
