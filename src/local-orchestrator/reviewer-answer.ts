@@ -5,6 +5,8 @@ import {
   parseClaudeCodeResult,
 } from "../claude-code.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
+import { ClaudeRunError } from "./claude-errors.ts";
+import { strictSources } from "./proposal-screening.ts";
 import {
   incompleteReviewAnswerFacts,
   LEGACY_REVIEW_ANSWER_LIMIT_BYTES,
@@ -21,6 +23,71 @@ export function reviewerCaptureLimit(answer: string): number {
     : REVIEW_ANSWER_LIMIT_BYTES;
 }
 
+function reviewerResponseText(harness: RoleHarness, response: Uint8Array) {
+  const result =
+    harness.harness === "claude" ? parseClaudeCodeResult(response) : null;
+  return result
+    ? result.text === "" && result.structuredOutput !== undefined
+      ? JSON.stringify(result.structuredOutput)
+      : result.text
+    : Buffer.from(response).toString();
+}
+
+function reviewerTextContainsCredential(text: string) {
+  const normalized = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+  return [text, normalized, stripDefaultIgnorable(normalized)].some(
+    containsCredentialToken,
+  );
+}
+
+function decodedReviewAnswer(answer: string) {
+  const trimmed = answer.trim();
+  const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/.exec(trimmed);
+  try {
+    return JSON.parse(fence?.[1] ?? trimmed) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+export function reviewConcernSources(notes?: string, rawAnswer?: string) {
+  return [
+    ...(notes ? [notes] : []),
+    ...(rawAnswer
+      ? [
+          rawAnswer,
+          ...strictSources(decodedReviewAnswer(rawAnswer)),
+          ...strictSources(reviewConcernText(rawAnswer)),
+        ]
+      : []),
+  ];
+}
+
+export function reviewConcernText(answer: string) {
+  const decoded = decodedReviewAnswer(answer);
+  if (decoded === undefined) return answer.trim() || undefined;
+  if (
+    decoded &&
+    typeof decoded === "object" &&
+    "notes" in decoded &&
+    typeof decoded.notes === "string"
+  )
+    return decoded.notes.trim() || undefined;
+}
+
+export function v2ReviewerResponseSources(
+  harness: RoleHarness,
+  response: Uint8Array,
+) {
+  const text = reviewerResponseText(harness, response);
+  // Screen before clipping or selecting a later correction.
+  if (reviewerTextContainsCredential(text))
+    throw new ClaudeRunError("credential-leak");
+  return reviewConcernSources(undefined, text);
+}
+
 export function rawReviewerAnswer(
   harness: RoleHarness,
   response: Uint8Array | undefined,
@@ -34,22 +101,8 @@ export function rawReviewerAnswer(
     response.byteLength > REVIEW_ANSWER_LIMIT_BYTES
   )
     return undefined;
-  const result =
-    harness.harness === "claude" ? parseClaudeCodeResult(response) : null;
-  const text = result
-    ? result.text === "" && result.structuredOutput !== undefined
-      ? JSON.stringify(result.structuredOutput)
-      : result.text
-    : Buffer.from(response).toString();
-  if (v2) {
-    const normalized = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
-      String.fromCharCode(Number.parseInt(hex, 16)),
-    );
-    const stripped = stripDefaultIgnorable(normalized);
-    // Check before clipping so a token cannot be cut below the match length.
-    if ([text, normalized, stripped].some(containsCredentialToken))
-      return undefined;
-  }
+  const text = reviewerResponseText(harness, response);
+  if (v2 && reviewerTextContainsCredential(text)) return undefined;
   const bytes = Buffer.from(text);
   // Streaming decode preserves complete code points at the byte boundary.
   return new TextDecoder("utf-8", { ignoreBOM: true }).decode(

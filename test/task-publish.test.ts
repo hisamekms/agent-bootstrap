@@ -1096,6 +1096,18 @@ const waitCases = {
       );
     },
   },
+  "review-concern": {
+    human: false,
+    setup(f) {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "ai-review",
+        baseMainCommit: main,
+        candidateCommit: candidate,
+        reason: "review-concern",
+        holdReason: "review-concern",
+      });
+    },
+  },
   planner: { human: false, setup: (f) => recordInboxQuestion(f, false) },
   "operator-answer": {
     human: true,

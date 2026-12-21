@@ -16,7 +16,11 @@ import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
 import type { DecisionAskCard } from "./decision-ask-card.ts";
-import { reviewerCaptureLimit } from "./reviewer-answer.ts";
+import {
+  reviewConcernSources,
+  reviewerCaptureLimit,
+} from "./reviewer-answer.ts";
+import { v2ReviewConcernEvidence } from "./investigator-store.ts";
 import { hostCheckExposure } from "./host-checks.ts";
 import {
   publishFailure,
@@ -2759,10 +2763,35 @@ export async function readOperatorTask(
     task.workflow?.stage ?? null,
     scan,
   );
-  const { failure, ...detail } = task;
-  const question = detail.workflow?.question;
+  const { failure, workflow, ...detail } = task;
+  let heldReviewFindings: ReviewFindings | undefined;
+  if (
+    workflow?.holdReason === "investigator-human" &&
+    workflow.originalHoldReason === "review-concern"
+  ) {
+    const state = store.v2Task(task.id);
+    if (state?.revision === workflow.revision) {
+      const { notes, rawAnswer, findings } = store.workflowRead((db) =>
+        v2ReviewConcernEvidence(db, state),
+      );
+      if (findings) {
+        heldReviewFindings = withheldField;
+        try {
+          const text = escapeMultilineText(normalizeModelNote(findings));
+          const sources = [...reviewConcernSources(notes, rawAnswer), text];
+          await builtInCredentialScanner(...sources);
+          if (scan && scan !== builtInCredentialScanner) await scan(...sources);
+          if (Buffer.byteLength(text) <= 16 * 1024)
+            heldReviewFindings = { text, masked: false };
+        } catch {
+          // Keep the decision card available when its evidence cannot be shown.
+        }
+      }
+    }
+  }
+  const question = workflow?.question;
   const questionReviewPaths = scopeAskHumanReviewPaths(store, question?.card);
-  const tier = detail.workflow?.reviewTier;
+  const tier = workflow?.reviewTier;
   if (tier) {
     try {
       await checkWorkplaceText(scan, ...tier.paths);
@@ -2771,8 +2800,8 @@ export async function readOperatorTask(
       tier.paths = [];
     }
   }
-  const merge = detail.workflow?.merge;
-  if (merge && detail.workflow) {
+  const merge = workflow?.merge;
+  if (merge) {
     const { humanReviewPaths, protectedPaths, reviewDigest, ...summary } =
       merge;
     try {
@@ -2780,7 +2809,7 @@ export async function readOperatorTask(
         scan,
         ...strictSources({ humanReviewPaths, protectedPaths }),
       );
-      detail.workflow.merge = {
+      workflow.merge = {
         ...summary,
         ...(reviewDigest && { reviewDigest }),
         ...(humanReviewPaths && {
@@ -2791,15 +2820,12 @@ export async function readOperatorTask(
         }),
       };
     } catch {
-      detail.workflow.merge = summary;
+      workflow.merge = summary;
     }
   }
-  if (detail.workflow?.diagnosis) {
-    const diagnosis = await screenTaskDiagnosis(
-      detail.workflow.diagnosis,
-      scan,
-    );
-    if (diagnosis) detail.workflow.diagnosis = diagnosis;
+  if (workflow?.diagnosis) {
+    const diagnosis = await screenTaskDiagnosis(workflow.diagnosis, scan);
+    if (diagnosis) workflow.diagnosis = diagnosis;
   }
   const failureExecution = failure
     ? taskActorFailureExecution(
@@ -2894,8 +2920,7 @@ export async function readOperatorTask(
           ? null
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
-  const { baseMainCommit, candidateCommit, candidateDigest } =
-    detail.workflow ?? {};
+  const { baseMainCommit, candidateCommit, candidateDigest } = workflow ?? {};
   const rawGrants =
     detail.workflowVersion === "v2"
       ? baseMainCommit && candidateCommit && candidateDigest
@@ -2926,7 +2951,7 @@ export async function readOperatorTask(
     }
   }
   const outsideTask =
-    detail.workflow &&
+    workflow &&
     hostCheckPathPreview(
       rawGrants
         .map(({ path }) => path)
@@ -2963,14 +2988,18 @@ export async function readOperatorTask(
   });
   return {
     ...detail,
-    ...(detail.workflow &&
-      question &&
-      questionReviewPaths && {
-        workflow: {
-          ...detail.workflow,
-          question: { ...question, humanReviewPaths: questionReviewPaths },
-        },
-      }),
+    ...(workflow && {
+      workflow: {
+        ...workflow,
+        ...(question &&
+          questionReviewPaths && {
+            question: { ...question, humanReviewPaths: questionReviewPaths },
+          }),
+        ...(heldReviewFindings !== undefined && {
+          reviewFindings: heldReviewFindings,
+        }),
+      },
+    }),
     ...(heldCheckRun && { heldCheckRun }),
     retryHistory,
     timeline,

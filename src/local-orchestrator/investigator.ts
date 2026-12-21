@@ -161,7 +161,7 @@ export type DiagnosisDecision =
   | { readonly action: "replan"; readonly reason: "recommended-replan" }
   | {
       readonly action: "retry-stage";
-      readonly reason: "recommended-retry-stage";
+      readonly reason: "recommended-retry-stage" | "unknown-review-concern";
       readonly stageRetries: number;
     }
   | {
@@ -259,6 +259,7 @@ export interface InvestigatorInput {
   note: GoalNote;
   trace: unknown;
   checks: unknown;
+  reviewFindings?: string;
   guestOutput: string | null;
   repair?: "stalled" | RepairClass;
 }
