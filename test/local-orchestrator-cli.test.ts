@@ -12,6 +12,7 @@ import {
 } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
+import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import {
   canonicalJson,
   contentDigest,
@@ -1645,6 +1646,39 @@ test("CLI shows retirement progress, rejects forged supersedes, and has no retir
   assert.deepEqual(refused.questions, []);
   assert.match(refused.stderr, /workflow-v1-removed/);
   assert.equal(store.getProposal(pending.id)?.status, "pending");
+});
+
+test("task-review rebuild parses and confirms the collision recovery revision", async () => {
+  using state = orchestratorFixture("lo-cli-rebuild-");
+  const { store } = state;
+  store.configureNextTaskSource({ next: goalAcceptanceTask });
+  store.configureWorkflow("v2");
+  const proposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  const { id, ref } = store.listTasks(goalId!)[0]!;
+  const held = store.transitionV2Task(id, store.v2Task(id)!.revision, {
+    stage: "implement",
+    baseMainCommit: "a".repeat(40),
+    holdReason: "collision-limit",
+    collisions: 3,
+    reason: "collision-limit",
+  })!;
+  const phrase = `task-rebuild ${ref} ${held.revision}`;
+  const result = await cli(state, ["task-review", ref, "rebuild"], {
+    isTTY: true,
+    answer: () => phrase,
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
+  assert.partialDeepStrictEqual(store.v2Task(id), {
+    holdReason: null,
+    collisions: 3,
+    journalAttempt: held.journalAttempt + 1,
+  });
 });
 
 test("Task merge authorization requires a terminal", async () => {

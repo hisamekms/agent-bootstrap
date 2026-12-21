@@ -968,8 +968,8 @@ for (const [code, label, why] of [
   ],
   [
     "collision-limit",
-    "変更の衝突の上限に達した",
-    "変更の衝突から自動で回復できる回数の上限に達しました。Task の実行の記録を確認してください。",
+    "同じ Task で通算 3 回の衝突に到達",
+    "同じ Task で rebase の衝突が通算 3 回に達しました。Task の実行の記録を確認してください。",
   ],
   [
     "replan-limit",
@@ -1076,6 +1076,7 @@ const holdLabels: ReadonlyMap<string, string> = new Map([
   ["needs-human", "人の判断待ち"],
   ["executor-question", "Executor の質問"],
   ["repair-failed", "修理を諦めた"],
+  ["base-import-failed", "最新の main を取り込めない"],
   ["question-session-unavailable", "Executor の会話を再開できない"],
   ["merged-unbound", "ホストの承認に結びついていないマージ"],
   ["merge-method-not-allowed", "マージ方式が許可されていない"],

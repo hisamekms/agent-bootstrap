@@ -127,7 +127,7 @@ import {
   type CheckConfiguration,
 } from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
-import { decide } from "./conductor.ts";
+import { decide, type ConductorDecision } from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
@@ -159,6 +159,7 @@ import {
   transitionV2Task,
   v2Task,
   v2ChecksCurrent,
+  v2CollisionRebuildPending,
   v2CheckGateEvidence,
   v2CheckApprovalRequest,
   type V2Task,
@@ -4152,6 +4153,7 @@ export class OrchestratorStore {
     oneOf(action, [
       "approve",
       "revise",
+      "rebuild",
       "withdraw",
       "resume",
       "accept-merged",
@@ -4243,6 +4245,8 @@ export class OrchestratorStore {
         heldMergeObserved: Boolean(observed),
       });
       if (decisionError) throw new OrchestratorStoreError(decisionError);
+      if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
+        throw new OrchestratorStoreError("merge-in-flight");
       const approvalVersions =
         action === "approve" ? this.v2MergeVersions(state) : undefined;
       const approvalTier = approvalVersions
@@ -4264,6 +4268,9 @@ export class OrchestratorStore {
           head: state.candidateCommit,
           base: state.baseMainCommit,
           prNumber: state.prNumber,
+          ...(action === "rebuild" && {
+            journalAttempt: state.journalAttempt + 1,
+          }),
           ...(approvalVersions && {
             journalAttempt: state.journalAttempt,
             checkVersion: state.checkDigest,
@@ -4329,22 +4336,39 @@ export class OrchestratorStore {
       }
       if (action === "withdraw")
         return requestV2TaskWithdrawal(db, audit, state, "operator-withdraw");
-      const result = decide(
-        state,
-        { type: action === "approve" ? "operator-approve" : "operator-revise" },
-        task.content.budgets,
-      );
+      if (action === "rebuild" && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
+        audit.append("task.work-session-reset-requested", "task", task.id, {
+          revision: revision + 1,
+          reason: "collision-limit",
+          decision: "operator-rebuild",
+        });
+      const result: ConductorDecision =
+        action === "rebuild"
+          ? {
+              stage: "implement",
+              reason: "operator-rebuild",
+              roundTripDelta: 0,
+            }
+          : decide(
+              state,
+              {
+                type:
+                  action === "approve" ? "operator-approve" : "operator-revise",
+              },
+              task.content.budgets,
+            );
       const changed = transitionV2Task(db, audit, task.id, revision, {
         stage: result.stage,
         reason: result.reason,
         holdReason: result.hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
-        ...(action === "revise" && {
+        ...((action === "revise" || action === "rebuild") && {
           journalAttempt: state.journalAttempt + 1,
           candidateCommit: null,
           candidateDigest: null,
           patchId: null,
         }),
+        ...(action === "rebuild" && { checkDigest: null }),
       });
       if (merge !== undefined) {
         if (
@@ -4509,6 +4533,12 @@ export class OrchestratorStore {
         this.v2MergeVersions(current),
         "operator-resume",
       );
+    if (v2CollisionRebuildPending(db, current))
+      return transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "operator-resume",
+        holdReason: null,
+      });
     if (
       stage === "implement" &&
       (current.holdReason === "environment-resolve-interrupted" ||

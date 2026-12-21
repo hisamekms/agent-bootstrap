@@ -1342,7 +1342,7 @@ export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
     WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
       AND json_extract(data, '$.to') = 'implement'
       AND (json_extract(data, '$.from') IS NOT 'implement'
-        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix'))
+        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild'))
     ORDER BY rowid DESC LIMIT 1
   `,
       )
@@ -1750,7 +1750,7 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
      ) AS ready FROM events a
      WHERE a.subject_id = ? AND (
        a.kind = 'task.rule-approval' OR a.kind = 'task.approval-invalidated' OR
-       (a.kind = 'task.operator-action' AND json_extract(a.data, '$.action') IN ('approve', 'revise', 'withdraw'))
+       (a.kind = 'task.operator-action' AND json_extract(a.data, '$.action') IN ('approve', 'revise', 'rebuild', 'withdraw'))
      ) ORDER BY a.rowid DESC LIMIT 1`,
     )
     .get(taskId);
@@ -2097,6 +2097,23 @@ export function v2BaseFenced(
 }
 
 export const cleanRebasePriorityThreshold = 3;
+
+// Bind the request to its new attempt until the Conductor pins a fresh base.
+export function v2CollisionRebuildPending(db: Connection, state: V2Task) {
+  return (
+    state.stage === "implement" &&
+    db
+      .query<{ kind: string }>(
+        `SELECT kind FROM events WHERE subject_id = ?1
+          AND json_extract(data, '$.journalAttempt') = ?2 AND (
+            (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
+            (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
+          )
+          ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(state.taskId, state.journalAttempt)?.kind === "task.operator-action"
+  );
+}
 
 // Before base-updated included the source stage, the next stage transition
 // (written in the same transaction) recorded it in "from".
