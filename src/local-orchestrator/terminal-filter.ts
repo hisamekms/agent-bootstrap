@@ -19,13 +19,14 @@ function neededControl(byte: number): boolean {
 
 export function createTerminalFilter(
   onWaitingTitle?: (waiting: boolean) => void,
+  onProgressCleared?: () => void,
 ) {
   let state: State = "text";
   const sequence = new Uint8Array(sequenceLimit);
   let length = 0;
   let intermediate = false;
   let osc = false;
-  let titlePrefix: "" | "0" | "0;" | undefined;
+  let oscPrefix: string | undefined;
   let waitingTitle: boolean | undefined;
   const utf8 = new Uint8Array(4);
   let utf8Length = 0;
@@ -36,24 +37,32 @@ export function createTerminalFilter(
   function beginString(isOsc: boolean) {
     state = "string";
     osc = isOsc;
-    titlePrefix = osc && onWaitingTitle ? "" : undefined;
+    oscPrefix = osc && (onWaitingTitle || onProgressCleared) ? "" : undefined;
     waitingTitle = undefined;
   }
 
-  function observeTitleCharacter(character: string) {
-    // OSC 0 carries the title. Only its first character is needed to
-    // recognize Claude Code's waiting marker. The entire OSC is discarded.
-    if (titlePrefix === "" && character === "0") titlePrefix = "0";
-    else if (titlePrefix === "0" && character === ";") titlePrefix = "0;";
-    else {
-      if (titlePrefix === "0;") waitingTitle = character === "✳";
-      titlePrefix = undefined;
+  function observeOscCharacter(character: string) {
+    if (oscPrefix === undefined) return;
+    // OSC 0 only needs the first title character. OSC 9;4;0 optionally
+    // includes a percentage. Keep a bounded prefix and discard every OSC.
+    if (oscPrefix === "0;") {
+      waitingTitle = character === "✳";
+      oscPrefix = undefined;
+      return;
     }
+    const prefix = oscPrefix + character;
+    oscPrefix =
+      "0;".startsWith(prefix) ||
+      "9;4;0".startsWith(prefix) ||
+      /^9;4;0;[0-9]{0,3}$/u.test(prefix)
+        ? prefix
+        : undefined;
   }
 
   function finishString() {
     state = "text";
     if (waitingTitle !== undefined) onWaitingTitle?.(waitingTitle);
+    else if (oscPrefix?.startsWith("9;4;0")) onProgressCleared?.();
   }
 
   return {
@@ -78,11 +87,11 @@ export function createTerminalFilter(
                 output.set(utf8.subarray(0, size), written);
                 written += size;
               } else if (state === "string-escape") {
-                titlePrefix = waitingTitle = undefined;
+                oscPrefix = waitingTitle = undefined;
                 state = "string";
               } else if (state === "string") {
-                if (titlePrefix !== undefined)
-                  observeTitleCharacter(
+                if (oscPrefix !== undefined)
+                  observeOscCharacter(
                     titleDecoder.decode(utf8.subarray(0, size)),
                   );
               } else {
@@ -95,7 +104,7 @@ export function createTerminalFilter(
           } else {
             // Reprocess the byte that interrupted the UTF-8 sequence.
             remaining = utf8Length = 0;
-            titlePrefix = waitingTitle = undefined;
+            oscPrefix = waitingTitle = undefined;
           }
         }
         // Uint8Array writes to xterm.js are UTF-8 decoded before parsing.
@@ -113,7 +122,7 @@ export function createTerminalFilter(
           continue;
         }
         if (state === "string-escape") {
-          titlePrefix = waitingTitle = undefined;
+          oscPrefix = waitingTitle = undefined;
           state = "string";
         }
         if (state === "string") {
@@ -125,12 +134,12 @@ export function createTerminalFilter(
             finishString();
           else if (byte === escape) state = "string-escape";
           else if (
+            oscPrefix !== undefined &&
             !encodedC1 &&
             byte >= 0x20 &&
-            byte <= 0x7e &&
-            titlePrefix !== undefined
+            byte <= 0x7e
           )
-            observeTitleCharacter(String.fromCharCode(byte));
+            observeOscCharacter(String.fromCharCode(byte));
           continue;
         }
         if (byte === escape) {

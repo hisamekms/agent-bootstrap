@@ -5008,13 +5008,14 @@ test("the Workplace menu preserves the settings confirmation and Escape dismisse
   const close = new TestElement("button");
   conversation.append(close, elements.get("terminal")!);
   const html = (node: TestElement) => node as unknown as HTMLElement;
+  const narrow = Object.assign(new EventTarget(), { matches: false });
   const concierge = createConciergeWindow(
     html(conversation),
     html(fab),
     html(close),
     html(new TestElement()),
     html(new TestElement()),
-    Object.assign(new EventTarget(), { matches: false }),
+    narrow,
     () => {},
     () => close.focus(),
   );
@@ -5081,10 +5082,31 @@ test("the Workplace menu preserves the settings confirmation and Escape dismisse
   escape();
   assert.equal(conversation.hidden, true);
   assert.equal(document.activeElement, fab);
+
+  // A modal Concierge covers the confirmation without dismissing it.
+  more.click();
+  settingsItem.click();
+  workplace.click();
+  click("workplace:stop", settingsStop);
+  await settle();
+  const coveredConfirm = findAction("workplace:stop:confirm", settingsStop);
+  assert.ok(coveredConfirm);
+  narrow.matches = true;
+  concierge.open();
+  assert.equal(document.activeElement, close);
+  escape();
+  assert.equal(conversation.hidden, true);
+  assert.equal(document.activeElement, fab);
+  assert.equal(
+    findAction("workplace:stop:confirm", settingsStop),
+    coveredConfirm,
+  );
+  escape();
+  assert.equal(findAction("workplace:stop:confirm", settingsStop), undefined);
   await settle();
 });
 
-test("the Workplace menu closes its own preview and stays closed while a stop is awaiting a response", async (t) => {
+test("the Workplace menu closes its own preview and disables all-stop during and after a stop request", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -5140,15 +5162,24 @@ test("the Workplace menu closes its own preview and stays closed while a stop is
   const confirmation = findAction("workplace:stop:confirm", stop);
   click("workplace:stop:confirm", stop);
   more.click();
+  assert.equal(menu.hidden, false);
+  assert.equal(more.getAttribute("aria-expanded"), "true");
+  more.click();
   menuKey(more, "ArrowUp");
-  assert.equal(menu.hidden, true);
-  assert.equal(more.getAttribute("aria-expanded"), "false");
+  assert.equal(menu.hidden, false);
+  assert.equal(document.activeElement, stopItem);
+  assert.equal(stopItem.getAttribute("aria-disabled"), "true");
+  assert.match(
+    elements.get("workplace-stop-description")!.textContent,
+    /停止を適用しています/,
+  );
+  stopItem.click();
+  assert.equal(menu.hidden, false);
   assert.equal(findAction("workplace:stop:confirm", stop), confirmation);
 
   response.resolve({ stopping: true });
   await settle();
   assert.equal(findAction("workplace:stop:confirm", stop), undefined);
-  more.click();
   assert.equal(menu.hidden, false);
   menuKey(menu, "End");
   assert.equal(document.activeElement, stopItem);
@@ -5165,14 +5196,68 @@ test("the Workplace menu closes its own preview and stays closed while a stop is
     "workplace.stop",
   ]);
   host.disconnect();
+  host.connect(false);
+  await settle();
+  assert.equal(stopItem.getAttribute("aria-disabled"), "true");
+  goalStop(/Workplace を終了しています/);
+  const settingsStop = findAction(
+    "workplace:stop",
+    elements.get("workplace-settings-stop")!,
+  )!;
+  assert.equal(settingsStop.disabled, true);
   host.sessionEnded();
   goalStop(/Workplace は終了しました/);
+  assert.equal(settingsStop.disabled, true);
+  await settle();
+});
+
+test("a successful device reconnect enables all-stop for the new Workplace", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as WorkplaceChannel);
+  host.connect(true);
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click("goal-G1", goals);
+  await settle();
+  const stopItem = elements.get("workplace-stop-open")!;
+  elements.get("workplace-more")!.click();
+  stopItem.click();
+  await settle();
+  click("workplace:stop:confirm", elements.get("workplace-stop")!);
+  await settle();
+  assert.equal(stopItem.getAttribute("aria-disabled"), "true");
+
+  host.disconnect();
+  assert.equal(stopItem.getAttribute("aria-disabled"), "true");
+  host.connect(true);
+  await settle();
+  assert.equal(stopItem.getAttribute("aria-disabled"), null);
+  assert.match(
+    elements.get("workplace-stop-description")!.textContent,
+    /実行中の Task と Concierge を停止します/,
+  );
   assert.equal(
     findAction("workplace:stop", elements.get("workplace-settings-stop")!)!
       .disabled,
-    true,
+    false,
   );
-  await settle();
+  const { menu } = operationsMenu(goals, "Goal");
+  assert.equal(
+    operationItem(menu, "Workplace を全停止").getAttribute("aria-disabled"),
+    null,
+  );
 });
 
 test("changing screens discards stop and build previews", async (t) => {
@@ -5261,6 +5346,7 @@ test("confirmed stop and build failures remain visible across navigation", async
   let pending: PromiseWithResolvers<never> | undefined;
   let preview: PromiseWithResolvers<never> | undefined;
   let building = false;
+  let statusReads = 0;
   const host = createHostPanel({
     socket: { readyState: 1 },
     async request<M extends keyof Methods>(
@@ -5271,6 +5357,7 @@ test("confirmed stop and build failures remain visible across navigation", async
         if (preview) return preview.promise;
         return { runningTasks: 0, revision: "1" };
       }
+      if (method === "environment.status") statusReads++;
       if (method === "environment.status" && building)
         return {
           ...methods[method](params),
@@ -5379,6 +5466,16 @@ test("confirmed stop and build failures remain visible across navigation", async
   preview.reject(new Error("read-failed"));
   await settle();
   assert.doesNotMatch(settingsStop.visibleText, stopFailure);
+
+  // A hidden preview failure still refreshes the current screen.
+  preview = Promise.withResolvers<never>();
+  click("workplace:stop", settingsStop);
+  settingsStop.hidden = true;
+  const beforeFailure = statusReads;
+  preview.reject(new Error("read-failed"));
+  await settle();
+  assert.ok(statusReads > beforeFailure);
+  assert.equal(notice.textContent, "");
 });
 
 test("Task detail shows Verification verdicts and keeps earlier output collapsed", async (t) => {

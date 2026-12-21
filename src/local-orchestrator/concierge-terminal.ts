@@ -223,9 +223,9 @@ export function createConciergeTerminalHub({
   draftWaitMs?: number;
   schedule?: (fn: () => void, ms: number) => () => void;
 } = {}) {
-  let responseTitle: "waiting" | "responding" | undefined;
+  let responseTitle: "waiting" | "responding" | "finished" | undefined;
   let responseNotices: ("response-started" | "response-finished")[] = [];
-  let filter = createTerminalFilter(observeTitle);
+  let filter = createTerminalFilter(observeTitle, observeProgressCleared);
   const replay = Buffer.alloc(replayLimit);
   const clients = new Set<TerminalClient>();
   let cursor = 0;
@@ -347,15 +347,27 @@ export function createConciergeTerminalHub({
     } else if (waiting) {
       responseTitle = "waiting";
       if (previous === "responding") responseNotices.push("response-finished");
-    } else if (previous === "waiting") {
+    } else if (previous === undefined || previous === "waiting") {
       responseTitle = "responding";
       responseNotices.push("response-started");
     }
   }
 
+  function observeProgressCleared() {
+    if (
+      !attachmentReady ||
+      hub.status !== "ready" ||
+      responseTitle !== "responding"
+    )
+      return;
+    // Claude may still send busy titles before returning to its waiting title.
+    responseTitle = "finished";
+    responseNotices.push("response-finished");
+  }
+
   function resetFilter() {
     responseTitle = undefined;
-    filter = createTerminalFilter(observeTitle);
+    filter = createTerminalFilter(observeTitle, observeProgressCleared);
   }
 
   function publishOutput(bytes: Uint8Array) {

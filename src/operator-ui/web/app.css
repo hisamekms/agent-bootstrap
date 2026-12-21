@@ -1615,6 +1615,7 @@ pre,
   position: absolute;
   inset-block-start: 100%;
   inset-inline-end: var(--space-group);
+  z-index: 6;
   width: max-content;
   max-width: calc(100% - 2 * var(--space-group));
   padding: var(--space-part);

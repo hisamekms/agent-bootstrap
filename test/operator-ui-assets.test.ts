@@ -275,6 +275,22 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(css, /#screen-back\s*\{[^}]*min-height:\s*44px/);
 });
 
+test("the Workplace menu is painted above a pending stop confirmation", async () => {
+  const css = await readFile(
+    new URL("../src/operator-ui/web/app.css", import.meta.url),
+    "utf8",
+  );
+  const menuLayer = css.match(
+    /#workplace-menu\s*\{[^}]*\bz-index:\s*(-?\d+)\s*;/,
+  )?.[1];
+  const stopLayer = css.match(
+    /\.workplace-stop \.confirm,[^{]*\{[^}]*\bz-index:\s*(-?\d+)\s*;/,
+  )?.[1];
+  assert.ok(menuLayer, "the menu has an explicit z-index");
+  assert.ok(stopLayer, "the stop confirmation has an explicit z-index");
+  assert.ok(Number(menuLayer) > Number(stopLayer));
+});
+
 test("decision evidence shifts into a bottom sheet at the Workplace width", async () => {
   const css = await readFile(
     new URL("../src/operator-ui/web/app.css", import.meta.url),
@@ -619,6 +635,7 @@ test("the worker shows malformed pushes and routes notification clicks", async (
 
 function setupConcierge(narrow = false) {
   const viewport = Object.assign(new EventTarget(), {
+    scale: 1,
     width: 390,
     height: 844,
     offsetLeft: 0,
@@ -886,10 +903,32 @@ test("the Concierge yields Escape to main-area menus and confirmations", () => {
   assert.equal(ui.ownerDocument.activeElement, ui.host);
 });
 
-test("the Concierge FAB marks only responses that start and finish while closed", () => {
+test("the Concierge keeps its viewport size during pinch zoom", () => {
+  const ui = setupConcierge(true);
+  ui.controls.open();
+  const { styles } = ui.conversation;
+  for (const scale of [1.5, 2]) {
+    Object.assign(ui.viewport, {
+      scale,
+      width: 390 / scale,
+      height: 844 / scale,
+      offsetLeft: 15,
+    });
+    ui.viewport.dispatchEvent(new Event("resize"));
+    ui.viewport.dispatchEvent(new Event("scroll"));
+    assert.equal(styles.get("--concierge-width"), "390px");
+    assert.equal(styles.get("--concierge-height"), "844px");
+    assert.equal(styles.get("--concierge-left"), "0px");
+  }
+  Object.assign(ui.viewport, { scale: 1, width: 400, offsetLeft: 0 });
+  ui.viewport.dispatchEvent(new Event("resize"));
+  assert.equal(styles.get("--concierge-width"), "400px");
+});
+
+test("the Concierge FAB marks a response if the window is closed at completion", () => {
   const ui = setupConcierge();
   for (const code of [
-    "response-finished",
+    "response-started",
     "terminal-ready",
     "input-transferred",
     "concierge-idle",
@@ -903,23 +942,16 @@ test("the Concierge FAB marks only responses that start and finish while closed"
   ui.controls.notice("response-started");
   ui.close.click();
   ui.controls.notice("response-finished");
-  assert.equal(ui.pip.hidden, true);
+  assert.equal(ui.pip.hidden, false);
 
+  // Opening mid-response clears the earlier unread dot.
   ui.controls.notice("response-started");
   ui.fab.click();
+  ui.controls.notice("response-finished");
   ui.close.click();
-  ui.controls.notice("response-finished");
   assert.equal(ui.pip.hidden, true);
 
-  ui.controls.notice("response-started");
-  ui.controls.resetResponse();
-  ui.controls.notice("response-finished");
-  assert.equal(ui.pip.hidden, true);
-
-  ui.controls.notice("response-started");
-  assert.equal(ui.pip.hidden, true);
-  ui.controls.notice("response-finished");
-  ui.controls.notice("response-started");
+  // A client can receive the finish of a response it did not see start.
   ui.controls.notice("response-finished");
   assert.equal(ui.pip.hidden, false);
   assert.equal(
