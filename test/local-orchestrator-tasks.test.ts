@@ -13348,6 +13348,9 @@ for (const scenario of [
   "secret-capture-timeout",
   "research-route-token",
   "invalid",
+  "repeat-invalid",
+  "repeat-too-large",
+  "invalid-without-capture",
   "owner-mismatch",
   "credential",
   "stored-screen-incomplete",
@@ -13507,6 +13510,14 @@ for (const scenario of [
       const taskId = store.nextStartableV2Task()!.taskId;
       const stage = () => store.v2Task(taskId)!;
       const progress = scenario.startsWith("progress");
+      const noRecoveryCapture = scenario === "invalid-without-capture";
+      const repeatedSessionFailure =
+        scenario === "repeat-invalid" || noRecoveryCapture
+          ? "session-state-invalid"
+          : scenario === "repeat-too-large"
+            ? "session-state-too-large"
+            : undefined;
+      let diagnoses = 0;
       const asksQuestion = scenario.startsWith("question-");
       const repairsQuestion =
         scenario === "question-card-repaired" ||
@@ -13596,6 +13607,26 @@ for (const scenario of [
       const makeConductor = (database: OrchestratorStore) =>
         new Conductor({
           store: database,
+          ...(repeatedSessionFailure && {
+            async investigate(input) {
+              diagnoses++;
+              assert.equal(input.taskId, taskId);
+              assert.match(
+                JSON.stringify(input.trace),
+                new RegExp(repeatedSessionFailure),
+              );
+              return {
+                class: "task-content",
+                recommended:
+                  scenario === "repeat-too-large"
+                    ? "executor-fix"
+                    : "retry-stage",
+                evidence: [
+                  { kind: "trace", ref: "Repeated session restore failure" },
+                ],
+              };
+            },
+          }),
           ...(asksQuestion && {
             askPlanner: (input) =>
               new ActorRunner({
@@ -13906,6 +13937,7 @@ for (const scenario of [
                     '{"name":"changed-grading-input"}';
                 if (
                   (progress && workers.length === 1) ||
+                  (repeatedSessionFailure && workers.length <= 2) ||
                   (checkpointFeedback && workers.length === 2) ||
                   holdAfterCheckpoint
                 ) {
@@ -14020,11 +14052,14 @@ for (const scenario of [
                         ? Buffer.from("session-state-capture-timeout\n")
                         : undefined;
                 const workSession =
-                  scenario.startsWith("secret-capture-") && workers.length === 1
-                    ? firstCapture
-                    : Buffer.from(
-                        `projects/-workspace/${sessionId}.jsonl\n${JSON.stringify({ text })}\n`,
-                      );
+                  noRecoveryCapture && workers.length === 2
+                    ? undefined
+                    : scenario.startsWith("secret-capture-") &&
+                        workers.length === 1
+                      ? firstCapture
+                      : Buffer.from(
+                          `projects/-workspace/${sessionId}.jsonl\n${JSON.stringify({ text })}\n`,
+                        );
                 return {
                   id: id!,
                   outcome: "ok",
@@ -14135,6 +14170,103 @@ for (const scenario of [
         ).read();
       const conductor = makeConductor(store);
       await conductor.tick();
+      if (repeatedSessionFailure) {
+        const corruptSnapshot = () =>
+          writeFileSync(
+            snapshotPath(),
+            repeatedSessionFailure === "session-state-too-large"
+              ? Buffer.alloc(WORK_SESSION_MAX_BYTES + 1024)
+              : "broken snapshot",
+          );
+        await conductor.tick();
+        assert.equal(workers.length, 1);
+        corruptSnapshot();
+        await conductor.tick();
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "implement",
+          holdReason: null,
+          roundTrips: 0,
+        });
+        assert.equal(workers.length, 2);
+        assert.equal(workers[1]?.restored, false);
+        assert.notEqual(workers[1]?.sessionId, workers[0]?.sessionId);
+        assert.partialDeepStrictEqual(
+          audit("task.work-session-authorized")?.data,
+          {
+            mode: "fresh",
+            reason: repeatedSessionFailure,
+          },
+        );
+        if (noRecoveryCapture) {
+          assert.partialDeepStrictEqual(
+            audit("task.work-session-capture")?.data,
+            { reason: "session-state-missing" },
+          );
+          await conductor.tick();
+          assert.equal(workers.length, 3);
+          assert.equal(workers[2]?.restored, false);
+          assert.partialDeepStrictEqual(stage(), {
+            stage: "check",
+            holdReason: null,
+            roundTrips: 0,
+          });
+          assert.equal(diagnoses, 0);
+          return;
+        }
+        corruptSnapshot();
+        if (repeatedSessionFailure === "session-state-too-large") {
+          using interrupted = openTestStore(fixture.filename);
+          interrupted.store.finishExecution = (id) => {
+            throw new HostAuditError(id);
+          };
+          await assert.rejects(
+            makeConductor(interrupted.store).tick(),
+            HostAuditError,
+          );
+          assert.partialDeepStrictEqual(
+            audit("task.work-session-restore-failed")?.data,
+            { reason: repeatedSessionFailure },
+          );
+          assert.equal(stage().holdReason, null);
+          assert.equal(existsSync(snapshotPath()), false);
+          // Recreate the disk state of a stop after the audit and before discard.
+          corruptSnapshot();
+        }
+        using reopened = openTestStore(fixture.filename);
+        reopened.store.recoverInterruptedV2Executions();
+        const resumed = makeConductor(reopened.store);
+        await resumed.tick();
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "implement",
+          holdReason: repeatedSessionFailure,
+          roundTrips: 0,
+        });
+        assert.equal(diagnoses, 0);
+        assert.equal(
+          existsSync(snapshotPath()),
+          repeatedSessionFailure === "session-state-too-large",
+        );
+        await resumed.tick();
+        assert.equal(diagnoses, 1);
+        const roundTrips =
+          repeatedSessionFailure === "session-state-too-large" ? 1 : 0;
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "implement",
+          holdReason: null,
+          roundTrips,
+        });
+        assert.equal(workers.length, 2);
+        await resumed.tick();
+        assert.equal(workers.length, 3);
+        assert.equal(workers[2]?.restored, false);
+        assert.notEqual(workers[2]?.sessionId, workers[1]?.sessionId);
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "check",
+          holdReason: null,
+          roundTrips,
+        });
+        return;
+      }
       if (asksQuestion) {
         await conductor.tick();
         assert.equal(slotHeld, false);

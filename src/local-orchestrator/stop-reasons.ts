@@ -215,6 +215,8 @@ export const fixedStops = {
   "scope-request-unrecorded": "diagnosable",
   "session-busy": "diagnosable",
   "session-ended": "diagnosable",
+  "session-state-invalid": "diagnosable",
+  "session-state-too-large": "diagnosable",
   "shell-disabled": "diagnosable",
   "stale-base": "diagnosable",
   "task-constraints": "diagnosable",
