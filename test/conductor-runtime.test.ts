@@ -7220,6 +7220,33 @@ test("Conductor commits the limit hand-off before asking for an Investigator slo
   }
 });
 
+test("Investigator only attaches a diagnosis to a collision-limit hold", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("executor-fix");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  const held = holdForDiagnosis(env, "collision-limit", env.taskId, {
+    collisions: 3,
+  });
+  assert.equal(await conductor.tick(), true);
+  assert.deepEqual(env.stage(), held);
+  assert.deepEqual(routing(env), {
+    action: "human",
+    reason: "collision-limit",
+  });
+  assert.equal(
+    env.store.v2TaskOperatorView(env.taskId)?.diagnosis?.diagnosis?.recommended,
+    "executor-fix",
+  );
+  assert.equal(await conductor.tick(), false);
+  assert.deepEqual(env.feedback, []);
+});
+
 function secondInvestigatorTask(env: InvestigatorFixture) {
   const original = env.store.getTask(env.taskId)!;
   const proposal = env.store.proposeTask(

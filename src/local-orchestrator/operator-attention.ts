@@ -968,8 +968,8 @@ for (const [code, label, why] of [
   ],
   [
     "collision-limit",
-    "変更の衝突の上限に達した",
-    "変更の衝突から自動で回復できる回数の上限に達しました。Task の実行の記録を確認してください。",
+    "同じ Task で通算 3 回の衝突に到達",
+    "同じ Task で rebase の衝突が通算 3 回に達しました。Task の実行の記録を確認してください。",
   ],
   [
     "replan-limit",

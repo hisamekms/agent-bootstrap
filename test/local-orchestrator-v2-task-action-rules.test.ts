@@ -42,6 +42,7 @@ const stateFacts: StateFacts = {
 const actions = {
   approve: discarding,
   revise: discarding,
+  rebuild: discarding,
   withdraw: null,
   resume: null,
   "accept-merged": null,
@@ -57,7 +58,7 @@ for (const action of Object.keys(actions) as V2TaskAction[]) {
     Partial<StateFacts>,
     typeof invalid | typeof discarding | null,
   ][] = [
-    ["current Task", {}, null],
+    ["current Task", {}, action === "rebuild" ? invalid : null],
     ["no v2 state", { state: null }, invalid],
     ["stale revision", { revision: 3 }, invalid],
     ["done", { state: { ...currentState, stage: "done" } }, invalid],
@@ -84,6 +85,16 @@ for (const action of Object.keys(actions) as V2TaskAction[]) {
     });
   }
 }
+
+test("rebuild is available from a collision-limit hold", () => {
+  assert.equal(
+    v2TaskActionStateError("rebuild", {
+      ...stateFacts,
+      state: { ...currentState, holdReason: "collision-limit" },
+    }),
+    null,
+  );
+});
 
 type ActionFacts = Parameters<typeof v2TaskActionDecision>[1];
 const reviewState = {
@@ -168,6 +179,12 @@ const withdrawalAndResume: [V2TaskAction, ...ActionCase][] = [
     invalid,
   ],
   ["resume", "without a hold", {}, invalid],
+  [
+    "resume",
+    "a collision hold during implementation",
+    { state: { ...implement, holdReason: "collision-limit" } },
+    invalid,
+  ],
   [
     "resume",
     "waiting for an Executor answer",

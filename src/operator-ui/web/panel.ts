@@ -81,7 +81,10 @@ import {
   taskStopHold,
   workerNoChangesReason,
 } from "../../local-orchestrator/operator-attention.ts";
-import { v2TaskActionStateError } from "../../local-orchestrator/v2-task-action-rules.ts";
+import {
+  resumableV2Hold,
+  v2TaskActionStateError,
+} from "../../local-orchestrator/v2-task-action-rules.ts";
 import {
   goalPublishConfirmation,
   goalPrOpenGuidance,
@@ -8371,7 +8374,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "budget-exceeded": "実行予算を超過",
     "checkpoint-limit": "中間保存の上限に到達",
     "clean-rebase-limit": "rebase の上限に到達",
-    "collision-limit": "競合の上限に到達",
+    "collision-limit": "同じ Task で通算 3 回の衝突に到達",
     "interrupted-limit": "中断からの再試行上限に到達",
     "journal-attempt-limit": "実行の試行上限に到達",
     "replan-limit": "計画の見直し上限に到達",
@@ -9035,7 +9038,7 @@ function taskWorkflowControls(
   const { revision } = workflow;
   async function applyReview(
     label: string,
-    action: "resume" | "accept-merged",
+    action: "resume" | "rebuild" | "accept-merged",
   ) {
     const apply = async () => {
       await channel.request("task.review", {
@@ -9085,6 +9088,47 @@ function taskWorkflowControls(
   const displayWait = workflow.wait;
   if (workflow.holdReason === "executor-question" && workflow.question?.pending)
     return displayWait ? taskWaitFacts(displayWait) : undefined;
+  if (workflow.holdReason === "collision-limit") {
+    const feedback = textElement("p", "", "meta");
+    feedback.setAttribute("role", "status");
+    const label = "main に合わせて作り直す";
+    const rebuild = action(
+      label,
+      `collision-rebuild:${task.id}`,
+      () => {
+        rebuild.disabled = true;
+        void applyReview(label, "rebuild")
+          .catch((error: unknown) => {
+            feedback.textContent = taskChangeError(error);
+          })
+          .finally(() => {
+            rebuild.disabled = false;
+          });
+      },
+      "btn primary",
+    );
+    return group(
+      "section",
+      "card stack",
+      sectionTitle("同じ Task で通算 3 回の衝突に到達"),
+      textElement(
+        "p",
+        "作り直すと、Executor は最新の main から実装を始めます。衝突回数は保持され、新しい変更は人のレビューを通ります。",
+      ),
+      rebuild,
+      feedback,
+      ...(resumableV2Hold(workflow)
+        ? [
+            textElement(
+              "p",
+              "「再開」は今の変更で rebase をもう 1 回だけ試します。再び衝突すると同じ保留に戻ります。",
+              "meta",
+            ),
+            ...resumeControls("再開"),
+          ]
+        : []),
+    );
+  }
   if (workflow.holdReason === "merged-unbound") {
     const feedback = textElement("p", "", "meta");
     feedback.setAttribute("role", "status");
@@ -9296,6 +9340,8 @@ function taskWorkflowControls(
     const canResume =
       scopeHold ||
       investigatorOperatorHolds.has(hold) ||
+      (workflow.stage === "implement" &&
+        (hold === "base-unavailable" || hold === "base-import-failed")) ||
       [
         "approval-stale",
         "rebase-empty",

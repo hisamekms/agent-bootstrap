@@ -603,6 +603,7 @@ export interface Methods extends GoalPublishMethods {
       | { action: "approve"; merge: "squash" | "merge"; reviewDigest: string }
       | {
           action:
+            | "rebuild"
             | "withdraw"
             | "resume"
             | "accept-merged"

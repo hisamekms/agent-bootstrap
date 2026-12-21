@@ -1022,6 +1022,7 @@ export async function taskReviewAction(
     const choice = oneOf(action, [
       "approve",
       "revise",
+      "rebuild",
       "withdraw",
       "resume",
       "accept-merged",

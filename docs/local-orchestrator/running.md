@@ -1309,9 +1309,16 @@ in one feedback bundle. AI review waits for the gates to pass. When the
 AI Reviewer requests changes, the bundle combines their findings and
 advisory Check results for the reviewed candidate. A Task holds for the
 operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Rebase
-collisions use a separate counter per Task. The first two return the Task to
-implementation. On the third collision, Workplace shows a `collision-limit`
-hold in the inbox and the Executor stays idle for that Task.
+collisions accumulate on the same Task, including during human review.
+The first two return the Task to implementation. At three cumulative
+collisions on the same Task, Workplace shows a `collision-limit` hold in
+the inbox and the Executor stays idle. In the Task details,
+**main に合わせて作り直す** (`task-review <task> rebuild`) starts a fresh
+Executor session from the latest main, keeps the collision count, and
+sends the new candidate through Check, AI review, and human review.
+For a hold during human review or in the merge queue, **再開**
+(`task-resume <task>`) tries rebase once with the current candidate.
+If it collides again, the Task returns to the same hold.
 
 v2 では、Task の受け入れ条件に `criterion-2: …` のように書かれた ID を、
 AI レビューに渡した Goal ノートの条件 ID と照合して、その Task の担当条件を決めます。

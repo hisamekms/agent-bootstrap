@@ -70,10 +70,15 @@ and the approval still satisfies the carry-over rules. A clean-rebase
 rerun spends one Task recovery attempt. The third consecutive rerun
 notifies the operator and gives the Task merge-queue priority. An exhausted
 budget holds as `task-budget`. The host records the conflicting paths for each
-collision. The first two collisions return the Task to implementation. On
-the third collision for the same Task, the host holds it as `collision-limit`
-and Workplace shows the hold in the inbox. After a collision, a new candidate
-requires human review even in `ai-tier` mode.
+collision. Workplace shows a `collision-limit` hold at three cumulative
+collisions on the same Task, including collisions during human review.
+The first two collisions return the Task to implementation. At the hold,
+choose **main に合わせて作り直す** or run `task-review <task> rebuild` to
+start the Executor from the latest main and keep the collision count. The new
+candidate goes through human review again, including in `ai-tier` mode.
+For a hold during human review or in the merge queue, **再開**
+(`task-resume <task>`) retries rebase once with the current candidate.
+Another collision returns the Task to the same hold.
 
 Workplace watches an existing PR even while its Task is back in
 implementation or verification. A closed PR, an untrusted head, or armed

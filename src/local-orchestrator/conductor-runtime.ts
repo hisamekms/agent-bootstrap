@@ -152,6 +152,7 @@ import {
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
   v2RecoverySnapshot,
+  v2CollisionRebuildPending,
   v2RebaseSourceStage,
   type RecoveryWait,
   boundV2CheckApprovalRequest,
@@ -251,6 +252,7 @@ type Attempt = Pick<OpenedAttempt, "flow" | "patchId"> & {
 type ConductorTasks = Pick<
   V2TaskExecutor,
   | "initializeV2"
+  | "importV2Base"
   | "readV2VerificationDigest"
   | "readV2RecoverySettings"
   | "readV2Journal"
@@ -1684,6 +1686,52 @@ export class Conductor {
       return;
     }
     if (store.fenceDiscardedConductorAttempt(state)) return;
+    if (store.workflowRead((db) => v2CollisionRebuildPending(db, state))) {
+      let base: string;
+      try {
+        base = await this.#options.currentMain({
+          fresh: true,
+          finishingWork: true,
+        });
+      } catch {
+        if (this.#canStart())
+          this.#advance(task, state, actorFailed("base-unavailable"));
+        return;
+      }
+      if (!this.#canStart()) return;
+      if (tasks.importV2Base) {
+        store.authorizeConductorEffect(false, turn.execution);
+        try {
+          await tasks.importV2Base(base);
+        } catch (error) {
+          if (this.#canStart())
+            this.#advance(
+              task,
+              state,
+              actorFailed(taskHostFailure(error, "base-import-failed")),
+            );
+          return;
+        }
+      }
+      if (!this.#canStart()) return;
+      store.conductorWrite((db, audit) => {
+        if (v2Task(db, task.id)?.revision !== state.revision) return null;
+        audit.append("task.base-updated", "task", task.id, {
+          stage: state.stage,
+          previousBase: state.baseMainCommit,
+          base,
+          head: null,
+          rebuild: true,
+          journalAttempt: state.journalAttempt,
+        });
+        return transitionV2Task(db, audit, task.id, state.revision, {
+          stage: "implement",
+          reason: "rebuild-base-pinned",
+          baseMainCommit: base,
+        });
+      }, turn.execution);
+      return;
+    }
     if (store.workflowRead((db) => store.v2CarriedReviewPending(db, state)))
       return;
     const lastStageReason = this.#lastStageReason(task.id);

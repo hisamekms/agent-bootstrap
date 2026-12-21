@@ -8,6 +8,7 @@ import type {
 export type V2TaskAction =
   | "approve"
   | "revise"
+  | "rebuild"
   | "withdraw"
   | "resume"
   | "accept-merged"
@@ -51,6 +52,8 @@ export function v2TaskActionStateError(
     state.revision !== facts.revision ||
     state.stage === "done" ||
     state.stage === "withdrawn" ||
+    (action === "rebuild" &&
+      (state.holdReason !== "collision-limit" || state.stage === "plan")) ||
     state.holdReason === "withdraw-pending" ||
     facts.hostCheckPresent
   )
@@ -91,6 +94,9 @@ export function resumableV2Hold({
     !!holdReason &&
     holdReason !== "executor-question" &&
     holdReason !== "merged-unbound" &&
+    (holdReason !== "collision-limit" ||
+      stage === "human-review" ||
+      stage === "merge-queue") &&
     !(
       stage === "check" &&
       (holdReason === "credential-leak" || holdReason === "scan-incomplete")

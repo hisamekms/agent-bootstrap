@@ -372,6 +372,7 @@ export interface V2TaskExecutor {
     attempt: number,
   ): Promise<readonly IntegrationEvent[]>;
   initializeV2(task: Task, target: V2TaskBranch): Promise<boolean>;
+  importV2Base?(base: string): Promise<void>;
   openV2(
     task: Task,
     target: V2TaskBranch & {
@@ -1168,9 +1169,14 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             state &&
             store.workflowRead((db) =>
               db
-                .query<{ kind: string; reason: string }>(
+                .query<{
+                  kind: string;
+                  reason: string;
+                  decision: string | null;
+                }>(
                   `
-              SELECT kind, json_extract(data, '$.reason') AS reason FROM events
+              SELECT kind, json_extract(data, '$.reason') AS reason,
+                json_extract(data, '$.decision') AS decision FROM events
               WHERE subject_kind = 'task' AND subject_id = ?
                 AND kind IN ('task.work-session-reset-requested', 'task.work-session-reset')
               ORDER BY rowid DESC LIMIT 1
@@ -1182,7 +1188,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             await sessions.discard(sessionId);
             auditSession("task.work-session-reset", id, {
               reason: reset.reason,
-              decision: "operator-resume",
+              decision: reset.decision ?? "operator-resume",
             });
           }
           if (adapter) {
@@ -2259,6 +2265,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         throw error;
       }
       return true;
+    },
+    async importV2Base(base) {
+      await importGoalBase(repoRoot, repository, base, "target");
     },
     async openV2(
       task,
