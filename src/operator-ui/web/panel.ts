@@ -108,6 +108,7 @@ import {
   formatTimestamp,
   formatTokens,
   linkedRecordRefIndex,
+  isHumanDecision,
   pendingDecisions,
   groupProblems,
   validScopeRequest,
@@ -15623,10 +15624,10 @@ export function createHostPanel(
   }
 
   function updateDecisionCounts(human: PanelInboxItem[]) {
-    const count = human.length;
+    const count = human.filter(isHumanDecision).length;
     decisionHeading.textContent = `あなたの判断（${count} 件）`;
-    compactToggle.hidden = !count;
-    if (!count && compact) setCompact(false);
+    compactToggle.hidden = !human.length;
+    if (!human.length && compact) setCompact(false);
     restoreFocus(
       compactList,
       () =>

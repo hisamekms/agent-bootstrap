@@ -8738,8 +8738,22 @@ for (const code of ["auth-required", "usage-limit"]) {
     holdForDiagnosis(env, "env-missing");
     await env.conductor().tick();
     assert.equal(env.stage().holdReason, code);
-    const now = operatorNow({ store: env.store, target: "fixture" });
-    assert.equal(now.yourTurn.count, 1);
+    const source = { store: env.store, target: "fixture" };
+    const prerequisite = projectOperatorInbox(source).find(
+      ({ kind, subject }) =>
+        kind === "task-v2-held" && subject.taskId === env.taskId,
+    );
+    assert.ok(prerequisite);
+    assert.equal(prerequisite.weight, "action");
+    assert.equal(prerequisite.state, "open");
+    assert.equal(
+      prerequisite.workplaceNext,
+      code === "usage-limit"
+        ? "使用量が回復したら Task を再開してください。"
+        : "モデルにログインして Task を再開してください。",
+    );
+    const now = operatorNow(source);
+    assert.equal(now.yourTurn.count, code === "usage-limit" ? 0 : 1);
     assert.equal(now.repairBanner, null);
   });
 }

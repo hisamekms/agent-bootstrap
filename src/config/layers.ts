@@ -994,6 +994,7 @@ function validateHumanWaitReminder(
         );
     } else if (
       !Array.isArray(value) ||
+      value.length > 8 ||
       value.some(
         (time) =>
           typeof time !== "string" ||
@@ -1001,7 +1002,11 @@ function validateHumanWaitReminder(
       ) ||
       new Set(value).size !== value.length
     )
-      invalid(key, "Expected distinct local times in HH:MM format.", next);
+      invalid(
+        key,
+        "Expected up to eight distinct local times in HH:MM format.",
+        next,
+      );
   }
 }
 

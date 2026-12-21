@@ -1,8 +1,9 @@
+import type {
+  HumanWaitDigest,
+  HumanWaitSummary,
+} from "../../local-orchestrator/inbox.ts";
 import type { InboxReminderObservation } from "../../local-orchestrator/operator-api.ts";
-import {
-  aiPending,
-  isPendingDecision,
-} from "../../local-orchestrator/operator-attention.ts";
+import { isHumanDecision } from "../../local-orchestrator/operator-attention.ts";
 import type { operatorInbox } from "../../local-orchestrator/operator-read.ts";
 import type { DeviceRegistry } from "./devices.ts";
 import {
@@ -19,7 +20,15 @@ const testInterval = 30_000;
 type OperatorInboxItem = ReturnType<typeof operatorInbox>[number];
 type Subscription = ReturnType<DeviceRegistry["subscriptions"]>[number];
 type Delivery = {
-  pending: Map<string, { count: number; due: number; reminders: Set<string> }>;
+  pending: Map<
+    string,
+    {
+      count: number;
+      due: number;
+      reminders: Set<string>;
+      digest?: HumanWaitDigest;
+    }
+  >;
   lastSend: Map<string, number>;
   inFlightReminders: Map<string, readonly string[]>;
   wake?: { at: number; cancel(): void };
@@ -28,15 +37,10 @@ type Delivery = {
 export function classify(
   item: OperatorInboxItem,
 ): NotificationKind | undefined {
-  if (
-    item.kind === "auth-renewal" ||
-    (item.kind === "workplace-update" && item.id.endsWith(":unknown"))
-  )
-    return;
   if (item.kind === "task-failed" && item.state !== "resolved")
     return "failure";
   if (item.kind === "goal-completed") return "completion";
-  if (isPendingDecision(item) && !aiPending(item)) return "decision";
+  if (isHumanDecision(item)) return "decision";
 }
 
 function timer(callback: () => void, delay: number) {
@@ -58,6 +62,7 @@ export function createPushNotifier({
   setTimer = timer,
   stopping = () => false,
   readBadgeCount,
+  readDigestSummary,
 }: {
   registry: Pick<
     DeviceRegistry,
@@ -75,6 +80,7 @@ export function createPushNotifier({
   setTimer?: (callback: () => void, delay: number) => () => void;
   stopping?: () => boolean;
   readBadgeCount?: () => number;
+  readDigestSummary?: (now: number) => HumanWaitSummary;
 }) {
   const seen = new Set<string>();
   const testing = new Set<string>();
@@ -110,23 +116,33 @@ export function createPushNotifier({
     subscription: Subscription,
     kind: PushKind,
     count: number,
-    oldestHours?: number,
+    digest?: HumanWaitDigest,
   ): Promise<PushResult> {
     try {
       if (closed || stopping()) return "failed";
       let badgeCount: number | undefined;
       try {
-        badgeCount = oldestHours === undefined ? readBadgeCount?.() : count;
+        badgeCount = digest ? count : readBadgeCount?.();
       } catch {
         // A failed count read must not suppress an existing notification.
       }
+      const at = now();
       const result = await sendPush({
         subscription,
-        payload: pushPayload(kind, count, badgeCount, oldestHours),
+        payload: pushPayload(
+          kind,
+          count,
+          badgeCount,
+          digest?.oldestHours,
+          digest && digest.oldestHours === undefined ? true : undefined,
+        ),
         keys,
         subject,
         fetch,
-        now: now(),
+        now: at,
+        ...(digest && {
+          ttl: Math.max(0, Math.floor((digest.expiresAt - at) / 1000)),
+        }),
       });
       if (result === "gone" && !closed && !stopping())
         registry.removeSubscription(subscription.id, "gone", subscription);
@@ -145,6 +161,36 @@ export function createPushNotifier({
       if (item.reminder) ids.add(item.reminder.id);
     }
     return { count, ids };
+  }
+
+  function deliverDigest(
+    state: Delivery,
+    subscription: Subscription,
+    digest: HumanWaitDigest,
+    at: number,
+  ) {
+    const { id } = subscription;
+    state.lastSend.set(id, at);
+    const pending = state.pending.get(id);
+    if (pending) {
+      delete pending.digest;
+      if (pending.count || pending.reminders.size)
+        pending.due = Math.max(pending.due, at + minIntervalMs);
+      else state.pending.delete(id);
+    }
+    void send(subscription, "decision", digest.count, digest).then((result) => {
+      if (result === "failed" && !closed)
+        console.warn("Web Push delivery failed");
+    });
+  }
+
+  function currentDigestSummary(at: number) {
+    try {
+      return readDigestSummary?.(at) ?? null;
+    } catch {
+      // Keep the audited snapshot if the current inbox cannot be read.
+      return null;
+    }
   }
 
   function schedule(kind: NotificationKind, state: Delivery) {
@@ -170,6 +216,7 @@ export function createPushNotifier({
                 .map((subscription) => [subscription.id, subscription]),
             );
             let live: ReturnType<typeof currentDecisions> | undefined;
+            let digestSummary: HumanWaitSummary | null | undefined;
             for (const [id, pending] of state.pending) {
               const subscription = enabled.get(id);
               if (!subscription) {
@@ -177,6 +224,19 @@ export function createPushNotifier({
                 continue;
               }
               if (pending.due > at) continue;
+              const { digest } = pending;
+              if (digest && at < digest.expiresAt) {
+                if (digestSummary === undefined)
+                  digestSummary = currentDigestSummary(at);
+                const current = digestSummary
+                  ? { ...digestSummary, expiresAt: digest.expiresAt }
+                  : digest;
+                if (current.count)
+                  deliverDigest(state, subscription, current, at);
+                else state.pending.delete(id);
+                continue;
+              }
+              delete pending.digest;
               if (state.inFlightReminders.has(id)) {
                 pending.due = at + Math.max(1, debounceMs);
                 continue;
@@ -318,17 +378,27 @@ export function createPushNotifier({
         // A journal or timer failure must not interrupt inbox polling.
       }
     },
-    sendDigest({ count, oldestHours }: { count: number; oldestHours: number }) {
-      if (!count || closed || stopping()) return;
+    sendDigest(digest: HumanWaitDigest) {
+      const at = now();
+      if (!digest.count || at >= digest.expiresAt || closed || stopping())
+        return;
+      const { state } = deliveries[0]!;
       for (const subscription of registry.subscriptions()) {
-        if (subscription.settings.decision)
-          void send(subscription, "decision", count, oldestHours).then(
-            (result) => {
-              if (result === "failed" && !closed)
-                console.warn("Web Push delivery failed");
-            },
-          );
+        if (!subscription.settings.decision) continue;
+        const { id } = subscription;
+        const due = (state.lastSend.get(id) ?? -Infinity) + minIntervalMs;
+        if (due <= at) {
+          deliverDigest(state, subscription, digest, at);
+        } else if (due < digest.expiresAt) {
+          const pending = state.pending.get(id) ?? {
+            count: 0,
+            reminders: new Set<string>(),
+            due,
+          };
+          state.pending.set(id, { ...pending, due, digest });
+        }
       }
+      schedule("decision", state);
     },
     observeAuthNotices(items: readonly OperatorInboxItem[]) {
       if (!items.length || closed || stopping()) return;

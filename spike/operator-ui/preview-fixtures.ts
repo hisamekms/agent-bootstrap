@@ -1,5 +1,5 @@
 import {
-  aiPending,
+  isHumanDecision,
   environmentMissingReason,
   failureGuide,
 } from "../../src/local-orchestrator/operator-attention.ts";
@@ -2467,9 +2467,7 @@ export function createPreviewMethods(
     const at = Date.now();
     const dayMs = 86_400_000;
     const elapsed = (start: string) => Math.max(0, at - Date.parse(start));
-    const pending = pendingDecisions(methods["inbox.list"]({})).filter(
-      (item) => !aiPending(item),
-    );
+    const pending = methods["inbox.list"]({}).filter(isHumanDecision);
     const waits = pending.flatMap(({ at }) =>
       at === null ? [] : [elapsed(at)],
     );
@@ -3136,9 +3134,7 @@ export function createPreviewMethods(
     },
     "decision.declineScope": () => ({}),
     "inbox.humanWaitCount": () => ({
-      count: pendingDecisions(methods["inbox.list"]({})).filter(
-        (item) => !aiPending(item),
-      ).length,
+      count: methods["inbox.list"]({}).filter(isHumanDecision).length,
     }),
     "inbox.list": ({ includeResolved }) => [
       ...pullRequestRows(),
