@@ -512,7 +512,6 @@ if (channel) {
     reconnect.disabled = true;
     lastSize = undefined;
     terminalOwner = false;
-    conciergeWindow.resetResponse();
     resetTerminalTouch();
     term.reset();
     terminalNotice.textContent = "";
@@ -582,7 +581,7 @@ if (channel) {
         .then(() => {
           if (!current()) return;
           connectionState("connected", "接続中");
-          panel.connect();
+          panel.connect(isDevice);
           connected = true;
           retry.reset();
           if (pendingView) {
