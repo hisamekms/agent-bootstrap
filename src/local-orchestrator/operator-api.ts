@@ -894,6 +894,7 @@ export async function hostCheckRequestDisplay(
     exposure,
     carryOverNotice,
     previousPinUnavailable,
+    rebaseComparison,
   } = request;
   const display = {
     revision,
@@ -947,6 +948,7 @@ export async function hostCheckRequestDisplay(
     exposure,
     ...(carryOverNotice && { carryOverNotice }),
     ...(previousPinUnavailable && { previousPinUnavailable }),
+    ...(rebaseComparison && { rebaseComparison }),
     ...(pin.carryOverDiff && {
       carryOverDiff: previewHostCheckCarryOverDiff(pin.carryOverDiff),
     }),

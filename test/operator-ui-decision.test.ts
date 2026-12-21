@@ -8494,13 +8494,18 @@ test("Workplace shows pinned host Checks and requires exposure acknowledgement o
     exposure: "Runs on the host",
   };
   const requests: unknown[] = [];
-  const render = (allowHostChecks: boolean, previousPinUnavailable?: true) =>
+  const render = (
+    allowHostChecks: boolean,
+    previousPinUnavailable?: true,
+    rebaseComparison?: typeof hostCheckRequest.rebaseComparison,
+  ) =>
     checkApprovalControls(
       {
         ...task,
         hostCheckRequest: {
           ...hostCheckRequest,
           ...(previousPinUnavailable && { previousPinUnavailable }),
+          ...(rebaseComparison && { rebaseComparison }),
         },
         workflow: {
           ...task.workflow!,
@@ -8531,6 +8536,20 @@ test("Workplace shows pinned host Checks and requires exposure acknowledgement o
   assert.match(unavailable.visibleText, /承認内容を再確認/);
   assert.equal(findAction(key, unavailable)?.disabled, true);
   assert.equal(findAction(exposure, unavailable)?.disabled, true);
+  const renewed = render(true, undefined, {
+    approvalId: "previous-check",
+    previousHead: "c".repeat(40),
+    previousDigest: "d".repeat(64),
+    currentDigest: "e".repeat(64),
+    reason: "approval-subject-changed",
+    changedPaths: ["grading/fixture.sh"],
+    patch: "-previous fixture\n+current fixture",
+    omitted: false,
+  });
+  assert.match(
+    renewed.visibleText,
+    /前回の承認が切れました。.*前回の承認から変わった検査入力.*grading\/fixture\.sh.*-previous fixture.*\+current fixture/s,
+  );
   const enabled = render(true);
   assert.match(enabled.visibleText, /host-smoke.*bun.*test/s);
   assert.match(enabled.visibleText, /Runs on the host/);

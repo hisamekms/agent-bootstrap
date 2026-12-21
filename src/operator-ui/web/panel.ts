@@ -97,6 +97,7 @@ import {
   type PublishFailure,
 } from "../../publish/port.ts";
 import type { PanelAnswer } from "../../local-orchestrator/proposal-answer.ts";
+import type { CheckApprovalComparison } from "../../local-orchestrator/check-approval-comparison.ts";
 import type { WorkplaceChannel } from "./channel.ts";
 import {
   aiPending,
@@ -3572,6 +3573,13 @@ export function createInboxPanel(
             summary.append(facts([["変更", taskMergeReviewPaths(merge)]]));
         } else if (workflow.checkApproval) {
           const check = workflow.checkApproval;
+          if (check.rebaseComparison)
+            summary.append(
+              textElement(
+                "p",
+                checkApprovalLapseReason(check.rebaseComparison),
+              ),
+            );
           if (check.inputsChanged.length)
             summary.append(
               facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
@@ -3626,7 +3634,14 @@ export function createInboxPanel(
           if (previous.field) previousField.replaceChildren(previous.field);
           summary.append(
             facts([
-              ["理由", "ホストで検査を実行する前に承認が必要です。"],
+              [
+                "理由",
+                task.hostCheckRequest.rebaseComparison
+                  ? checkApprovalLapseReason(
+                      task.hostCheckRequest.rebaseComparison,
+                    )
+                  : "ホストで検査を実行する前に承認が必要です。",
+              ],
               [
                 "何を",
                 task.hostCheckRequest.checks.map(({ name }) => name).join("、"),
@@ -8760,6 +8775,7 @@ function taskHostCheckForm(
     carryOverDiff,
     carryOverNotice,
     previousPinUnavailable,
+    rebaseComparison,
     protectedPaths,
   } = request;
   const acknowledge = textElement("input", "", "check");
@@ -8838,6 +8854,9 @@ function taskHostCheckForm(
     "div",
     "stack",
     sectionTitle("ホスト検査の承認"),
+    ...(rebaseComparison
+      ? checkApprovalRebaseEvidence(rebaseComparison, candidate)
+      : []),
     ...checks.map((check) =>
       group(
         "div",
@@ -8877,7 +8896,7 @@ function taskHostCheckForm(
     facts([
       ["基点", textElement("code", base)],
       ["候補", textElement("code", candidate)],
-      ...(carryOverDiff
+      ...(carryOverDiff && !rebaseComparison
         ? [
             [
               "前回の承認からの変更ファイル",
@@ -9365,12 +9384,66 @@ function taskWorkflowControls(
   );
 }
 
+function checkApprovalLapseReason(comparison: CheckApprovalComparison) {
+  return {
+    "approval-subject-changed":
+      "rebase で検査定義または入力が変わったため、前回の承認が切れました。",
+    "approval-subject-unavailable":
+      "rebase の前後で検査入力の一致を確認できなかったため、前回の承認が切れました。",
+    "approval-already-lapsed": "前回の承認は、以前の rebase で切れています。",
+    "approval-carry-over-disabled":
+      "ホスト検査の設定で承認の引き継ぎが許可されていません。",
+  }[comparison.reason];
+}
+
+function checkApprovalRebaseEvidence(
+  comparison: CheckApprovalComparison,
+  head: string,
+) {
+  return [
+    textElement("p", checkApprovalLapseReason(comparison)),
+    ...(comparison.changedPaths.length
+      ? [
+          textElement("h4", "前回の承認から変わった検査入力"),
+          proposalList(comparison.changedPaths.map(escapeTerminalControls)),
+        ]
+      : []),
+    ...(comparison.patch !== null
+      ? [
+          textElement(
+            "pre",
+            comparison.patch.split("\n").map(escapeTerminalControls).join("\n"),
+          ),
+        ]
+      : []),
+    ...(comparison.omitted
+      ? [
+          textElement(
+            "p",
+            "前回の承認との差分の一部を表示できません。",
+            "meta",
+          ),
+          ...diffHint(
+            gitDiffCommand(
+              comparison.previousHead,
+              head,
+              comparison.changedPaths,
+            ),
+          ),
+        ]
+      : []),
+  ];
+}
+
 function checkDefinitionEvidence(
   request: NonNullable<NonNullable<TaskDetail["workflow"]>["checkApproval"]>,
 ) {
   const displayDiff = (text: string) =>
     text.split("\n").map(escapeTerminalControls).join("\n");
   return [
+    ...(request.rebaseComparison
+      ? checkApprovalRebaseEvidence(request.rebaseComparison, request.head)
+      : []),
     facts([
       ["基点", request.base],
       ["候補", request.head],

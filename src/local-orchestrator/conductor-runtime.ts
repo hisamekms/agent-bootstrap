@@ -73,16 +73,23 @@ import {
   type TaskRecoveryBudget,
 } from "./stop-reasons.ts";
 import { executorWorkSessionId } from "../work-session.ts";
-import { gradingInputPatch } from "./check-inputs.ts";
+import { gradingInputChanges, gradingInputPatch } from "./check-inputs.ts";
+import {
+  checkApprovalComparison,
+  checkApprovalComparisonAudit,
+  type CheckApprovalComparison,
+} from "./check-approval-comparison.ts";
 import {
   BaseCheckConfigurationError,
   CandidateCheckDeclarationError,
+  checkApprovalInputPatterns,
   detectCheckApproval,
   matchesCheckApprovalBinding,
   pinnedCheckConfiguration,
   type CheckApprovalBinding,
   type CheckConfiguration,
 } from "./check-approval.ts";
+import { CHECK_DEFINITION_FILE } from "./checks.ts";
 import {
   CheckRunner,
   CheckSkipEvidenceError,
@@ -94,7 +101,7 @@ import {
   builtInCredentialScanner,
   credentialHoldReason,
 } from "./credential-scan.ts";
-import { contentDigest } from "./model.ts";
+import { canonicalJson, contentDigest } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import type { ChangedPath } from "./host-checks.ts";
 import { ConfigError } from "../config/messages.ts";
@@ -3772,13 +3779,91 @@ export class Conductor {
       checkDefinitionVersion: approval.approvalDigest,
       reviewRuleVersion,
     };
-    const approved = store.workflowRead((db) => v2ApprovedChecks(db, task.id));
+    const approved = store.workflowRead((db) => v2ApprovedChecks(db, state));
+    const rebased = approved?.lineage === "rebase" ? approved : undefined;
+    let rebaseComparison: CheckApprovalComparison | undefined;
     if (
-      approval.required &&
-      (!approved || !matchesCheckApprovalBinding(approved, binding))
+      rebased &&
+      rebased.binding.checkDefinitionVersion !== binding.checkDefinitionVersion
     ) {
-      await this.#requestCheckApproval(task, state, config, approval, binding);
+      const previous = rebased.binding;
+      const paths = await (async () => {
+        const previousConfig = pinnedCheckConfiguration(
+          checkConfiguration!,
+          previous.base,
+          previous.head,
+        );
+        return gradingInputChanges(gitDir, previous.head, head, [
+          ...checkApprovalInputPatterns(previousConfig),
+          ...checkApprovalInputPatterns(config),
+          ...(previousConfig.configVersion !== config.configVersion
+            ? [CHECK_DEFINITION_FILE]
+            : []),
+        ]);
+      })().catch(() => undefined);
+      rebaseComparison = await checkApprovalComparison(
+        gitDir,
+        head,
+        {
+          approvalId: rebased.approvalId,
+          previousHead: previous.head,
+          previousDigest: previous.checkDefinitionVersion,
+          currentDigest: binding.checkDefinitionVersion,
+          reason: "approval-subject-changed",
+        },
+        paths ?? [],
+        paths === undefined,
+      );
+    }
+    if (
+      rebaseComparison ||
+      (approval.required &&
+        !rebased &&
+        (!approved || !matchesCheckApprovalBinding(approved.binding, binding)))
+    ) {
+      await this.#requestCheckApproval(
+        task,
+        state,
+        config,
+        approval,
+        binding,
+        rebaseComparison,
+      );
       return;
+    }
+    if (rebased) {
+      if (!this.#canContinue()) return;
+      const authorized = store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, task.id)?.revision !== state.revision ||
+          v2ApprovedChecks(db, state)?.approvalId !== rebased.approvalId
+        )
+          return false;
+        const evidence = {
+          ...binding,
+          approvalId: rebased.approvalId,
+          previousBase: rebased.binding.base,
+          previousHead: rebased.binding.head,
+          previousDigest: rebased.binding.checkDefinitionVersion,
+          currentDigest: binding.checkDefinitionVersion,
+        };
+        if (
+          !db
+            .query(
+              `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+           AND kind = 'task.check-approval-carried' AND data = ?`,
+            )
+            .get(task.id, canonicalJson(evidence))
+        )
+          audit.append(
+            "task.check-approval-carried",
+            "task",
+            task.id,
+            evidence,
+          );
+        return true;
+      }, conductorExecution);
+      if (!authorized) return;
     }
     const checks = approval.required
       ? config.candidateChecks
@@ -3802,6 +3887,7 @@ export class Conductor {
       binding,
       checks,
       execution,
+      gitDir,
     );
     const bindingCurrent = () => {
       if (!current()) return false;
@@ -4244,6 +4330,7 @@ export class Conductor {
           binding,
           checks,
           execution,
+          gitDir,
         ).catch(() => undefined);
         if (latest && !latest.required.length) {
           this.#advance(task, state, { type: "check-approved" });
@@ -4331,6 +4418,11 @@ export class Conductor {
         this.#options.scan ?? builtInCredentialScanner,
         evidence,
       );
+      if (request.rebaseComparison?.patch)
+        await screenHostCheckEvidence(
+          this.#options.scan ?? builtInCredentialScanner,
+          request.rebaseComparison.patch,
+        );
     } catch (error) {
       if (current())
         this.#advance(task, state, actorFailed(credentialHoldReason(error)));
@@ -4352,6 +4444,7 @@ export class Conductor {
     config: ReturnType<typeof pinnedCheckConfiguration>,
     approval: Awaited<ReturnType<typeof detectCheckApproval>>,
     binding: CheckApprovalBinding,
+    rebaseComparison?: CheckApprovalComparison,
   ) {
     const { checkConfiguration, scan = builtInCredentialScanner } =
       this.#options;
@@ -4379,14 +4472,17 @@ export class Conductor {
       inputsOmitted: approval.inputsChanged.length - inputsChanged.length,
       inputPatch: patchFits ? inputPatch : null,
       inputPatchOmitted: approval.inputsChanged.length > 0 && !patchFits,
+      ...(rebaseComparison && { rebaseComparison }),
     };
     try {
       const json = JSON.stringify({
         ...diff,
         inputsChanged: approval.inputsChanged,
       });
-      await builtInCredentialScanner(json, patch ?? "");
-      if (scan !== builtInCredentialScanner) await scan(json, patch ?? "");
+      const previousPatch = rebaseComparison?.patch ?? "";
+      await builtInCredentialScanner(json, patch ?? "", previousPatch);
+      if (scan !== builtInCredentialScanner)
+        await scan(json, patch ?? "", previousPatch);
     } catch (error) {
       this.#advance(task, state, actorFailed(credentialHoldReason(error)));
       return;
@@ -4408,6 +4504,11 @@ export class Conductor {
           { ...request, ...diff },
           approval.inputsChanged,
         );
+        if (rebaseComparison)
+          audit.append("task.check-approval-lapsed", "task", task.id, {
+            ...binding,
+            ...checkApprovalComparisonAudit(rebaseComparison),
+          });
         audit.append("task.check-approval-required", "task", task.id, {
           ...request,
           diffDigest: contentDigest({
