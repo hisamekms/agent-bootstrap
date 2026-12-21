@@ -1272,8 +1272,10 @@ After a gate fails, the Conductor returns its results for that candidate
 in one feedback bundle. AI review waits for the gates to pass. When the
 AI Reviewer requests changes, the bundle combines their findings and
 advisory Check results for the reviewed candidate. A Task holds for the
-operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Collisions
-use a separate counter.
+operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Rebase
+collisions use a separate counter per Task. The first two return the Task to
+implementation. On the third collision, Workplace shows a `collision-limit`
+hold in the inbox and the Executor stays idle for that Task.
 
 v2 では、Task の受け入れ条件に `criterion-2: …` のように書かれた ID を、
 AI レビューに渡した Goal ノートの条件 ID と照合して、その Task の担当条件を決めます。
@@ -1538,8 +1540,9 @@ Until that revision is implemented, use the per-Goal setting above.
 `human-only` is the project default. With `ai-tier` and the Goal switch on,
 human review is still required for human-review paths, Check protected paths
 and grading inputs, a CheckApproval in the current attempt, a diff the host
-cannot read, or a diff exceeding either configured limit. The host counts
-additions plus deletions from Git. Omitted limits are unlimited. A line
+cannot read, a diff exceeding either configured limit, or a Task that has
+had a rebase collision. The host counts additions plus deletions from Git.
+Omitted limits are unlimited. A line
 limit routes binary changes to human review because their line count is
 unavailable. Changes outside the predicted footprint are recorded.
 Workplace shows the tier and the reasons on the Task.
@@ -1552,7 +1555,8 @@ The `repository-control-paths` reason always requires human review for
 Both sides of a rename are checked. Other reasons
 include `ai-review-unavailable` for missing AI review evidence,
 `check-evidence-unavailable` for missing evidence under the current Check
-configuration, `rule-approval-void` for a voided rule approval, and
+configuration, `rule-approval-void` for a voided rule approval,
+`rebase-collision` when the Task has had a rebase collision, and
 `human-approval-not-carried` if a human-approved Task needs another review
 after rebasing even though it qualifies for the AI tier.
 
