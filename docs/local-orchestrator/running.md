@@ -328,7 +328,7 @@ slot as the TTY launcher. For integration and host-check proposals,
 the pinned file list, one file's diff, and its candidate content.
 
 With `--dev-bridge`, open the private loopback URL printed at startup.
-Keep the URL private. Workplace opens on the **Goal** list. Use the round
+Keep the URL private. Workplace opens on the home screen. Use the round
 **Concierge を開く** button at the bottom right to open the terminal. It
 opens full screen at 840px or less and in a floating window on wider screens.
 In full screen, **閉じる** takes focus when the window opens. Tap the terminal
@@ -352,9 +352,11 @@ since your last visit. **すべての Goal** shows each Goal's status and
 progress, with search and **実行中**, **待ち**, and **完了** filters.
 Publishing again, retrying a Task, completing a merged Goal, and cancelling
 a closed-PR Goal use the same confirmations as elsewhere in Workplace.
-In Goal detail, use **← Goal 一覧** to go back or the **Goal**
-selector to switch directly to another Goal. **いま注意が必要なこと** shows
-current failures and decisions with their available actions. **Task の流れ**
+In Goal detail, use **← ホーム** or **← すべての Goal** to return to the screen
+you opened it from. Goal details opened directly return to the home screen.
+Use the **Goal** selector to switch directly to another Goal.
+**いま注意が必要なこと** shows current failures and decisions with their
+available actions. **Task の流れ**
 shows the Tasks in order. Select a row to open Task detail. The tabs below
 the flow provide Goal operations, delegation settings, history, and scope.
 When the Goal is ready to export, **ブランチを書き出す** opens a

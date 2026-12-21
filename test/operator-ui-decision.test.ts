@@ -44,11 +44,12 @@ import {
   workplaceStopControls,
 } from "../src/operator-ui/web/panel.ts";
 import type { WorkplaceChannel } from "../src/operator-ui/web/channel.ts";
-import type {
-  ViewHistory,
-  ViewHistoryState,
+import {
+  viewState,
+  type ViewHistory,
+  type ViewHistoryState,
 } from "../src/operator-ui/web/view-history.ts";
-import { viewFromPath } from "../src/operator-ui/web/view-path.ts";
+import { restoreView, viewFromPath } from "../src/operator-ui/web/view-path.ts";
 import {
   aiPending,
   countYourTurn,
@@ -2535,6 +2536,7 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   entries = [reading, priority];
   await host.refresh();
   elements.get("decision-compact-toggle")!.click();
+  findAction("show-more-decisions", inbox)!.click();
   findAction(
     `compact-decision:${priority.id}`,
     elements.get("decision-compact"),
@@ -2545,6 +2547,63 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   host.show("home");
   await settle();
   assert.equal(findAction(`card:${reading.id}`, inbox)!.hidden, true);
+});
+
+test("a narrow compact queue shares the pinned decision with the cards", async (t) => {
+  const { elements, inbox, findAction } = hostDocument(t);
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const reading = row(first, "reading");
+  reading.at = "2026-11-26T10:00:00Z";
+  const priority = row(first, "priority");
+  priority.at = "2026-11-26T09:00:00Z";
+  let entries = [reading];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+
+  const list = elements.get("decision-compact")!;
+  const compactRows = () =>
+    list.children.map((row) => [row.dataset.compactDecisionId, row.hidden]);
+  const toggle = elements.get("decision-compact-toggle")!;
+  toggle.click();
+  assert.equal(list.hidden, false);
+  assert.deepEqual(compactRows(), [[reading.id, false]]);
+  entries = [reading, priority];
+  await host.refresh();
+  assert.deepEqual(compactRows(), [
+    [priority.id, true],
+    [reading.id, false],
+  ]);
+
+  toggle.click();
+  assert.equal(findAction(`card:${reading.id}`, inbox)?.hidden, false);
+  assert.equal(findAction(`card:${priority.id}`, inbox)?.hidden, true);
+  toggle.click();
+  assert.deepEqual(compactRows(), [
+    [priority.id, true],
+    [reading.id, false],
+  ]);
+
+  entries = [priority];
+  await host.refresh();
+  assert.deepEqual(compactRows(), [[priority.id, false]]);
+  assert.match(
+    elements.get("home-decision-change")!.textContent,
+    /^次の判断を表示しました。/,
+  );
+  toggle.click();
+  assert.equal(findAction(`card:${priority.id}`, inbox)?.hidden, false);
 });
 
 test("a narrow home keeps an unfinished answer visible when decisions are reordered", async (t) => {
@@ -6435,9 +6494,9 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
   elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
+  click("goal-G25", goals);
+  await settle();
   async function openTask(number: number) {
-    click("goal-G25", goals);
-    await settle();
     click(`task-G25-${number}`, goals);
     await settle();
     openWorkFold(goals, `task-record:task-G25-${number}`);
@@ -6451,7 +6510,7 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
   );
   assert.notEqual(goals.querySelector(".elapsed")?.visibleText, "—");
   for (const number of [4, 5, 6, 7]) {
-    click("back-list", goals);
+    elements.get("screen-back")!.click();
     await settle();
     await openTask(number);
     if (number === 4) assert.match(goals.visibleText, /合格runtime/);
@@ -9894,6 +9953,7 @@ function sessionHistory(onBack?: () => void) {
     history,
     screens,
     paths,
+    currentState: () => structuredClone(entries[index]),
     get index() {
       return index;
     },
@@ -9935,14 +9995,26 @@ test("Goal and problem screens return to their parent without adding history ent
   const goals = elements.get("goal-content")!;
   host.connect();
   await settle();
-  const homeGoal = elements.get("home-goal-rows")!.querySelector(".home-goal")!;
-  homeGoal.click();
+  click("home-goal:goal-G1", elements.get("home-goal-rows")!);
   await settle();
   assert.equal(elements.get("screen-navigation")!.hidden, true);
   assert.equal(findAction("back-list", goals)?.textContent, "← ホーム");
+  click("task-G1-7", goals);
+  await settle();
+  assert.equal(elements.get("screen-navigation")!.hidden, false);
+  assert.equal(screenBack.textContent, "← Goal 詳細");
+  assert.equal(
+    goals.querySelector(".crumbs")?.querySelector("button, a"),
+    undefined,
+  );
+  screenBack.click();
+  await settle();
+  assert.equal(session.index, 1);
+  assert.equal(session.paths[session.index], "/goals/G1");
+  assert.equal(findAction("back-list", goals)?.textContent, "← ホーム");
   click("back-list", goals);
   assert.equal(session.index, 0);
-  assert.equal(session.paths.length, 2);
+  assert.equal(session.paths.length, 3);
 
   elements.get("home-all-goals")!.click();
   await settle();
@@ -9955,7 +10027,13 @@ test("Goal and problem screens return to their parent without adding history ent
   assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
   click("task-G1-7", goals);
   await settle();
-  click("back-goal", goals);
+  assert.equal(elements.get("screen-navigation")!.hidden, false);
+  assert.equal(screenBack.textContent, "← Goal 詳細");
+  assert.equal(
+    goals.querySelector(".crumbs")?.querySelector("button, a"),
+    undefined,
+  );
+  screenBack.click();
   await settle();
   assert.equal(session.index, 2);
   assert.equal(session.paths.at(-1), "/tasks/G1-7");
@@ -10007,6 +10085,77 @@ test("Goal and problem screens return to their parent without adding history ent
   assert.equal(elements.get("home")!.hidden, false);
   assert.deepEqual(session.paths, ["/", "/problems"]);
   assert.equal(session.index, 0);
+});
+
+test("a reloaded Task returns to its Goal even when the Goal's parent is detached", async (t) => {
+  const { click, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const session = sessionHistory(() => session.back(host));
+  const goal = methods["goal.get"]({ id: "G1" });
+  const task = methods["task.get"]({ id: "G1-7" });
+  const goalView = { tab: "goals", goalId: goal.id } as const;
+  const parent = {
+    workplaceParent: "goals",
+    workplaceParentDetached: true,
+  } as const;
+  session.history.push(viewState({ tab: "goals" }), "/goals");
+  session.history.push(
+    viewState(goalView, { workplaceParent: "goals" }),
+    "/goals/G1",
+  );
+  session.history.push(viewState(goalView, parent), "/goals/G1");
+  session.history.push(
+    viewState(
+      { ...goalView, taskId: task.id },
+      { ...parent, workplaceSourceBack: true },
+    ),
+    "/tasks/G1-7",
+  );
+  const initialState = session.currentState();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+    undefined,
+    restoreView(initialState, "/tasks/G1-7"),
+    initialState,
+  );
+  const screenBack = elements.get("screen-back")!;
+  const goals = elements.get("goal-content")!;
+  assert.equal(screenBack.textContent, "← Goal 詳細");
+  host.connect();
+  await settle();
+  assert.equal(goals.querySelector("h1")?.visibleText, task.title);
+  assert.equal(screenBack.textContent, "← Goal 詳細");
+  assert.equal(
+    goals.querySelector(".crumbs")?.querySelector("button, a"),
+    undefined,
+  );
+  screenBack.click();
+  await settle();
+  assert.equal(goals.querySelector("h1")?.visibleText, goal.title);
+  assert.equal(session.index, 2);
+  click("back-list", goals);
+  await settle();
+  assert.equal(session.index, 2);
+  assert.deepEqual(session.paths, [
+    "/goals",
+    "/goals/G1",
+    "/goals",
+    "/tasks/G1-7",
+  ]);
 });
 
 test("direct links to settings, problems and Goal details return to home in place", (t) => {
@@ -10239,6 +10388,8 @@ test("a deep link keeps its screen before connecting and resolves refs and ids i
 
   host.show({ tab: "goals", taskId: "G1-7" });
   assert.deepEqual(session.paths, ["/goals/G1", "/tasks/G1-7"]);
+  const screenBack = elements.get("screen-back")!;
+  assert.equal(screenBack.textContent, "← ホーム");
   await settle();
   const task = methods["task.get"]({ id: "G1-7" });
   assert.deepEqual(session.screens(), [
@@ -10252,6 +10403,10 @@ test("a deep link keeps its screen before connecting and resolves refs and ids i
   );
   await host.refresh();
   assert.deepEqual(reads, ["goal-G1", "task-G94-1", "G1-7", task.id]);
+  assert.equal(screenBack.textContent, "← Goal 詳細");
+  screenBack.click();
+  await settle();
+  assert.deepEqual(session.paths, ["/goals/G1", "/goals/G1"]);
 });
 
 test("a host-check deep link keeps its path while deferring the proposal read", async (t) => {

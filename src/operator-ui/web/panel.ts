@@ -1450,6 +1450,9 @@ export function createInboxPanel(
     const card = node?.closest<HTMLElement>("[data-decision-id]");
     if (card && keyboardCards.includes(card) && !card.closest("[hidden]"))
       lastDecisionId = card.dataset.decisionId;
+    const row = node?.closest<HTMLElement>("[data-compact-decision-id]");
+    if (row && !row.closest("[hidden]"))
+      lastDecisionId = row.dataset.compactDecisionId;
   }
 
   if (queue)
@@ -1463,7 +1466,11 @@ export function createInboxPanel(
   function updateDecisionLimit() {
     const limited = narrow?.matches && !showAll;
     const active = document.activeElement;
-    const compactCards = Array.from(compactList?.children ?? []);
+    const compactRows = Array.from(
+      compactList?.querySelectorAll<HTMLElement>(
+        "[data-compact-decision-id]",
+      ) ?? [],
+    );
     const previousId = lastDecisionId;
     const remembered = keyboardCards.find(
       (card) => card.dataset.decisionId === previousId,
@@ -1474,8 +1481,9 @@ export function createInboxPanel(
         keyboardCards.find((card) => evidence?.isOpenFor(card)) ??
         keyboardCards[0])
       : undefined;
-    if (first && onHome && queueVisible) {
-      lastDecisionId = first.dataset.decisionId;
+    const firstId = first?.dataset.decisionId;
+    if (first && onHome) {
+      lastDecisionId = firstId;
       if (cardChange && previousId && !remembered) {
         clearCardChange();
         const title = first
@@ -1490,11 +1498,16 @@ export function createInboxPanel(
     const focusWillHide =
       limited &&
       (keyboardCards.some((card) => card !== first && card.contains(active)) ||
-        compactCards.slice(1).some((card) => card.contains(active)));
+        compactRows.some(
+          (row) =>
+            row.dataset.compactDecisionId !== firstId && row.contains(active),
+        ));
     for (const card of keyboardCards)
       card.hidden = Boolean(limited && card !== first);
-    for (const [index, card] of compactCards.entries())
-      (card as HTMLElement).hidden = Boolean(limited && index > 0);
+    for (const row of compactRows)
+      row.hidden = Boolean(
+        limited && row.dataset.compactDecisionId !== firstId,
+      );
     const remaining = keyboardCards.length - 1;
     more.textContent = showAll
       ? "最初の 1 件だけ見る"
@@ -4667,8 +4680,9 @@ export function createInboxPanel(
       overview = onHome,
     ) {
       const wasVisible = queueVisible;
+      const wasOnHome = onHome;
       queueVisible = visible;
-      if (!overview && onHome) {
+      if (!overview && wasOnHome) {
         showAll = false;
         lastDecisionId = undefined;
         clearCardChange();
@@ -4684,7 +4698,9 @@ export function createInboxPanel(
           ".decision-decline[aria-expanded=true]",
         ))
           button.click();
-      } else if (!wasVisible) updateDecisionLimit();
+      }
+      if (overview && (!wasOnHome || (visible && !wasVisible)))
+        updateDecisionLimit();
       updateControls();
     },
     cancelConfirmation(root: HTMLElement) {
@@ -5755,7 +5771,7 @@ function decisionRow(
   prefix: string,
 ) {
   const title = decisionQuestionText(question);
-  return workplaceRow(
+  const row = workplaceRow(
     `${prefix}:${item.id}`,
     "yours",
     kind,
@@ -5764,6 +5780,8 @@ function decisionRow(
     item.at,
     open,
   );
+  row.dataset.compactDecisionId = item.id;
+  return row;
 }
 
 function goalSection(title: string, children: Node[]) {
@@ -14761,7 +14779,15 @@ export function createHostPanel(
     );
   }
 
+  function taskBackGoal() {
+    return (
+      view.goalId ??
+      (lastTask?.id === view.taskId ? lastTask?.goalId : undefined)
+    );
+  }
+
   function backLabel() {
+    if (view.taskId) return taskBackGoal() ? "← Goal 詳細" : "← ホーム";
     switch (navigationContext.workplaceParent) {
       case "goals":
         return "← すべての Goal";
@@ -14774,6 +14800,12 @@ export function createHostPanel(
 
   function goBack() {
     if (closeSettings()) return;
+    if (view.taskId) {
+      const goalId = taskBackGoal();
+      if (goalId) returnToSource({ tab: "goals", goalId });
+      else navigate({ tab: "home" }, undefined, false, "replace");
+      return;
+    }
     const { workplaceParent, workplaceParentDetached } = navigationContext;
     if (workplaceParent && !workplaceParentDetached && viewHistory?.back)
       viewHistory.back();
@@ -15035,49 +15067,21 @@ export function createHostPanel(
     if (!current.goalId && !current.taskId) return [];
     if (!current.taskId)
       return [action(backLabel(), "back-list", goBack, "link self-start")];
-    const nav = group(
-      "nav",
-      "crumbs",
-      action(
-        "Goal 一覧",
-        "back-list",
-        () => {
-          navigate({ tab: "goals" });
-          screenBack.focus();
-        },
-        "link",
-      ),
-    );
-    nav.setAttribute("aria-label", "現在地");
-    function separator() {
-      const node = textElement("span", "›");
-      node.setAttribute("aria-hidden", "true");
-      nav.append(node);
-    }
+    const location = group("div", "crumbs");
     const goalId = task?.goalId ?? current.goalId;
-    const title = goalTitle(goalId);
-    if (current.taskId && goalId) {
-      separator();
-      const back = action(
-        "",
-        "back-goal",
-        () => returnToSource({ tab: "goals", goalId }),
-        "link",
-      );
-      back.append(
+    if (goalId) {
+      const separator = textElement("span", "›");
+      separator.setAttribute("aria-hidden", "true");
+      location.append(
         ...refNodes(task?.goalRef),
-        textElement("bdi", title ?? "Goal 詳細"),
+        textElement("bdi", goalTitle(goalId) ?? "Goal 詳細"),
+        separator,
       );
-      nav.append(back);
     }
-    separator();
-    const here = textElement(
-      "bdi",
-      task?.title ?? title ?? (current.taskId ? "Task 詳細" : "Goal 詳細"),
-    );
+    const here = textElement("bdi", task?.title ?? "Task 詳細");
     here.setAttribute("aria-current", "page");
-    nav.append(...refNodes(task?.ref), here);
-    return [nav];
+    location.append(...refNodes(task?.ref), here);
+    return [location];
   }
 
   function pathFor(next: View) {
@@ -15199,10 +15203,10 @@ export function createHostPanel(
             : []),
           empty(disconnected ? "ホストに接続されていません。" : "読み込み中…"),
         );
-        if (view.goalId || view.taskId)
+        if (view.goalId && !view.taskId)
           contents.querySelector("button")?.focus();
       }
-      if (!view.goalId && !view.taskId) screenBack.focus();
+      if (!view.goalId || view.taskId) screenBack.focus();
     }
     void refresh();
   }
@@ -15961,6 +15965,7 @@ export function createHostPanel(
           if (viewKey(resolved) !== historyKey) view = resolved;
           if (view !== current || pathFor(view) !== historyPath)
             recordView(view, "replace");
+          if (loadedTask) screenBack.textContent = backLabel();
         }
         updateHostCheck?.();
         if (reads.some(({ status }) => status === "rejected"))
