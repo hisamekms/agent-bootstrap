@@ -69,10 +69,15 @@ versions, Goal setting revision, and AI tier still match. A human approval can c
 and the approval still satisfies the carry-over rules. A clean-rebase
 rerun spends one Task recovery attempt. The third consecutive rerun
 notifies the operator and gives the Task merge-queue priority. An exhausted
-budget holds as `task-budget`. A collision returns the Task to
-implementation and records the conflicting paths. Workplace watches an existing PR even while
-its Task is back in implementation or verification. A closed PR, an untrusted
-head, or armed auto-merge puts the Task on hold. If Git and GitHub disagree
+budget holds as `task-budget`. The host records the conflicting paths for each
+collision. The first two collisions return the Task to implementation. On
+the third collision for the same Task, the host holds it as `collision-limit`
+and Workplace shows the hold in the inbox. After a collision, a new candidate
+requires human review even in `ai-tier` mode.
+
+Workplace watches an existing PR even while its Task is back in
+implementation or verification. A closed PR, an untrusted head, or armed
+auto-merge puts the Task on hold. If Git and GitHub disagree
 about an open PR's head, Workplace retries before holding the Task.
 
 If the diff is empty or already on main, Workplace records the result,

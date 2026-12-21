@@ -9192,6 +9192,7 @@ function taskWorkflowControls(
         "size-limit": "変更量の上限を超過",
         "diff-unavailable": "差分を確認できない",
         "rule-approval-void": "Goal の自動マージ設定が変更された",
+        "rebase-collision": "rebase で変更が衝突した",
         "human-approval-not-carried": "rebase 後に人の承認を引き継げなかった",
         "ai-review-unavailable": "AI レビューの記録を確認できない",
         "check-evidence-unavailable":

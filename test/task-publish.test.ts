@@ -6492,12 +6492,7 @@ test("a PR that changes head during close receives no success acknowledgement", 
   );
 });
 
-test("a stale-base collision returns to implementation with audited paths", async () => {
-  using f = fixture();
-  f.ready();
-  await f.publisher().tick();
-  f.action("approve");
-  f.main(newMain);
+function injectRebaseCollision(f: ReturnType<typeof fixture>) {
   f.git.rebase = async (_, onto, authorize) => {
     authorize();
     return {
@@ -6507,20 +6502,127 @@ test("a stale-base collision returns to implementation with audited paths", asyn
       files: ["docs/guide.md"],
     };
   };
-  await f.publisher().tick();
-  assert.partialDeepStrictEqual(f.stage(), {
-    stage: "implement",
-    baseMainCommit: newMain,
-    candidateCommit: null,
-    collisions: 1,
-    roundTrips: 0,
-  });
-  assert.partialDeepStrictEqual(
-    f.events().find(({ kind }) => kind === "collision.recorded")?.data,
-    {
-      files: ["docs/guide.md"],
-    },
+}
+
+test("three stale-base collisions hold the Task before the Executor can run again", async () => {
+  using f = fixture();
+  injectRebaseCollision(f);
+  const publisher = f.publisher();
+  let base = main;
+  for (const [index, onto] of [newMain, mergedHead, "1".repeat(40)].entries()) {
+    const head = [candidate, "2".repeat(40), "3".repeat(40)][index]!;
+    f.ready(base, head);
+    await publisher.tick();
+    f.action("approve");
+    f.main(onto);
+    if (index < 2) {
+      await publisher.tick();
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "implement",
+        holdReason: null,
+        baseMainCommit: onto,
+        candidateCommit: null,
+        collisions: index + 1,
+        roundTrips: 0,
+      });
+    }
+    base = onto;
+  }
+
+  const before = f.stage();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER refuse_collision_hold BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.stage-changed'
+      AND json_extract(NEW.data, '$.hold') = 'collision-limit'
+    BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;
+  `),
   );
+  await assert.rejects(publisher.tick(), { code: "write-failed" });
+  assert.deepEqual(f.stage(), before);
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "collision.recorded").length,
+    2,
+  );
+  using reopened = openTestStore(f.filename);
+  const restarted = f.publisher(reopened.store);
+  await restarted.tick();
+  const held = f.stage();
+  assert.deepEqual(held, {
+    ...before,
+    holdReason: "collision-limit",
+    collisions: 3,
+    revision: before.revision + 1,
+    updatedAt: held.updatedAt,
+  });
+  const events = f.events();
+  assert.partialDeepStrictEqual(events[0], {
+    kind: "task.stage-changed",
+    data: { from: "merge-queue", to: "merge-queue", hold: "collision-limit" },
+  });
+  const collisions = events.filter(({ kind }) => kind === "collision.recorded");
+  assert.equal(collisions.length, 3);
+  for (const { data } of collisions)
+    assert.partialDeepStrictEqual(data, { files: ["docs/guide.md"] });
+  assert.partialDeepStrictEqual(
+    projectInbox({ store: f.store, target: "test" }).find(
+      ({ kind }) => kind === "task-v2-held",
+    ),
+    { weight: "action", subject: { taskId: f.taskId } },
+  );
+  assert.equal(f.store.nextStartableV2Task(), null);
+  const runs: string[] = [];
+  await reviewConductor(f, runs).tick();
+  await restarted.tick();
+  assert.deepEqual(runs, []);
+  assert.deepEqual(f.mergeCalls, []);
+  assert.deepEqual(f.stage(), held);
+});
+
+test("an ai-tier replacement after a stale-base collision waits for human review", async () => {
+  using f = fixture();
+  const { repo, base, configuration } = await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "merge-queue");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.review-tier")?.data,
+    { tier: "ai" },
+  );
+
+  repo.git("switch", "--quiet", "-c", "advanced", base);
+  repo.write("guide", "main update\n");
+  const onto = repo.commit("docs: update main");
+  repo.write("guide", "resolved update\n");
+  const head = repo.commit(subject);
+  await importGoalBase(repo.checkout, configuration.gitDir, head);
+  injectRebaseCollision(f);
+  f.main(onto);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "implement");
+
+  f.ready(onto, head);
+  recordConfiguredCheck(f);
+  recordReviewPass(f);
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    reviewTier: { tier: "human", reasons: ["rebase-collision"] },
+    wait: { waitingFor: "human-review" },
+  });
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.rule-approval").length,
+    1,
+  );
+  assert.deepEqual(f.mergeCalls, []);
+  f.action("approve");
+  await publisher.tick();
+  assert.deepEqual(f.mergeCalls, [
+    { number: prIdentity.number, method: "squash", head },
+  ]);
 });
 
 test("a Task without configured commit rules still gets a conventional PR title", async () => {

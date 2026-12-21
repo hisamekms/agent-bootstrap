@@ -65,6 +65,7 @@ import {
 } from "../local-orchestrator/tasks.ts";
 import {
   cleanRebasePriorityThreshold,
+  collisionLimit,
   recordCollision,
   recordV2RecoveryAttempt,
   v2AlreadyApplied,
@@ -3283,7 +3284,8 @@ export class TaskPublisher {
             }),
           });
       }
-      if (!clean)
+      const collisions = state.collisions + Number(!clean);
+      if (!clean) {
         recordCollision(db, audit, {
           taskId: state.taskId,
           baseMainCommit: state.baseMainCommit,
@@ -3291,6 +3293,19 @@ export class TaskPublisher {
           candidateCommit: state.candidateCommit,
           files: result.files,
         });
+        if (collisions >= collisionLimit) {
+          rebase.result(
+            { base: main, head: null, result: result.result },
+            audit,
+          );
+          return transitionV2Task(db, audit, state.taskId, state.revision, {
+            stage: state.stage,
+            reason: "collision-limit",
+            holdReason: "collision-limit",
+            collisions,
+          });
+        }
+      }
       const head = clean ? result.rebasedCommit : null;
       const approval =
         clean && state.stage === "merge-queue"
@@ -3342,7 +3357,7 @@ export class TaskPublisher {
         candidateDigest: clean ? result.digest! : null,
         patchId: clean ? result.patchIdAfter : null,
         journalAttempt: state.journalAttempt + 1,
-        collisions: state.collisions + Number(!clean),
+        collisions,
       });
     });
     if (changed) this.#o.wakeConductor?.();
