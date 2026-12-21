@@ -26,7 +26,7 @@ import {
   shellWord,
 } from "./secret-test-record.ts";
 import { holdReason, researcherUnavailable } from "./operator-attention.ts";
-import type { OrchestratorStore } from "./store.ts";
+import type { Connection, OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
 const week = 7 * 24 * 60 * 60 * 1000;
@@ -427,35 +427,43 @@ export function countHumanWaits(source: InboxSource) {
   );
 }
 
+function summarizeHumanWaits(source: InboxSource, db: Connection, now: number) {
+  const { items, rows } = readInbox(source, { now, limit: -1 });
+  let count = 0;
+  let oldestMs: number | undefined;
+  for (const item of items) {
+    const row = rows.get(item.id);
+    if (!isHumanWait(source.store, item)) continue;
+    count++;
+    const wait = humanWait(db, source.store, item, row);
+    if (wait) oldestMs = Math.max(oldestMs ?? 0, now - Date.parse(wait.since));
+  }
+  return {
+    count,
+    ...(oldestMs !== undefined && {
+      oldestHours: Math.floor(oldestMs / hourMs),
+    }),
+  };
+}
+
+export function readHumanWaitSummary(source: InboxSource, now: number) {
+  return source.store.workflowRead((db) =>
+    db.transaction(() => summarizeHumanWaits(source, db, now)).deferred(),
+  );
+}
+
 export function collectHumanWaitDigest(
   source: InboxSource,
   slot: string,
   now: number,
 ) {
-  return source.store.observeHumanWaitDigest(slot, (db) => {
-    const { items, rows } = readInbox(source, { now, limit: -1 });
-    let count = 0;
-    let oldestMs: number | undefined;
-    for (const item of items) {
-      const row = rows.get(item.id);
-      if (!isHumanWait(source.store, item)) continue;
-      count++;
-      const wait = humanWait(db, source.store, item, row);
-      if (wait)
-        oldestMs = Math.max(oldestMs ?? 0, now - Date.parse(wait.since));
-    }
-    return {
-      count,
-      ...(oldestMs !== undefined && {
-        oldestHours: Math.floor(oldestMs / hourMs),
-      }),
-    };
-  });
+  return source.store.observeHumanWaitDigest(slot, (db) =>
+    summarizeHumanWaits(source, db, now),
+  );
 }
 
-export type HumanWaitDigest = {
-  count: number;
-  oldestHours?: number;
+export type HumanWaitSummary = ReturnType<typeof summarizeHumanWaits>;
+export type HumanWaitDigest = HumanWaitSummary & {
   expiresAt: number;
 };
 

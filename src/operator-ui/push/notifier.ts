@@ -1,4 +1,7 @@
-import type { HumanWaitDigest } from "../../local-orchestrator/inbox.ts";
+import type {
+  HumanWaitDigest,
+  HumanWaitSummary,
+} from "../../local-orchestrator/inbox.ts";
 import type { InboxReminderObservation } from "../../local-orchestrator/operator-api.ts";
 import { isHumanDecision } from "../../local-orchestrator/operator-attention.ts";
 import type { operatorInbox } from "../../local-orchestrator/operator-read.ts";
@@ -59,6 +62,7 @@ export function createPushNotifier({
   setTimer = timer,
   stopping = () => false,
   readBadgeCount,
+  readDigestSummary,
 }: {
   registry: Pick<
     DeviceRegistry,
@@ -76,6 +80,7 @@ export function createPushNotifier({
   setTimer?: (callback: () => void, delay: number) => () => void;
   stopping?: () => boolean;
   readBadgeCount?: () => number;
+  readDigestSummary?: (now: number) => HumanWaitSummary;
 }) {
   const seen = new Set<string>();
   const testing = new Set<string>();
@@ -179,6 +184,15 @@ export function createPushNotifier({
     });
   }
 
+  function currentDigestSummary(at: number) {
+    try {
+      return readDigestSummary?.(at) ?? null;
+    } catch {
+      // Keep the audited snapshot if the current inbox cannot be read.
+      return null;
+    }
+  }
+
   function schedule(kind: NotificationKind, state: Delivery) {
     let due = Infinity;
     for (const pending of state.pending.values())
@@ -202,6 +216,7 @@ export function createPushNotifier({
                 .map((subscription) => [subscription.id, subscription]),
             );
             let live: ReturnType<typeof currentDecisions> | undefined;
+            let digestSummary: HumanWaitSummary | null | undefined;
             for (const [id, pending] of state.pending) {
               const subscription = enabled.get(id);
               if (!subscription) {
@@ -211,7 +226,14 @@ export function createPushNotifier({
               if (pending.due > at) continue;
               const { digest } = pending;
               if (digest && at < digest.expiresAt) {
-                deliverDigest(state, subscription, digest, at);
+                if (digestSummary === undefined)
+                  digestSummary = currentDigestSummary(at);
+                const current = digestSummary
+                  ? { ...digestSummary, expiresAt: digest.expiresAt }
+                  : digest;
+                if (current.count)
+                  deliverDigest(state, subscription, current, at);
+                else state.pending.delete(id);
                 continue;
               }
               delete pending.digest;
