@@ -39,3 +39,40 @@ test("Conductor refuses to advance held work and only resumes held work", () => 
     "check",
   );
 });
+
+const interruptedCheck = { stage: "check", roundTrips: 2 } as const;
+const interruptionLimits = { maxRetries: 4 };
+
+test("Conductor keeps an interrupted check in Check without consuming a round trip", () => {
+  assert.deepEqual(
+    decide(interruptedCheck, { type: "interrupted" }, interruptionLimits),
+    { stage: "check", reason: "interrupted", roundTripDelta: 0 },
+  );
+});
+
+test("Conductor returns an interrupted check to Implement when restart is requested", () => {
+  assert.deepEqual(
+    decide(
+      interruptedCheck,
+      { type: "interrupted", restartImplementation: true },
+      interruptionLimits,
+    ),
+    { stage: "implement", reason: "interrupted", roundTripDelta: 0 },
+  );
+});
+
+test("Conductor preserves a held check and its hold when restart is requested", () => {
+  assert.deepEqual(
+    decide(
+      { ...interruptedCheck, holdReason: "verification-infrastructure" },
+      { type: "interrupted", restartImplementation: true },
+      interruptionLimits,
+    ),
+    {
+      stage: "check",
+      hold: "verification-infrastructure",
+      reason: "interrupted",
+      roundTripDelta: 0,
+    },
+  );
+});
