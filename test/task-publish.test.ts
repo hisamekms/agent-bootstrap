@@ -20,6 +20,10 @@ import { saveExecutorQuestion } from "../src/local-orchestrator/executor-questio
 import type { V2TaskWaitKind } from "../src/local-orchestrator/v2-task-operator-view.ts";
 import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
 import {
+  checkDigest as conductorCheckVersion,
+  fixture as conductorFixture,
+} from "./conductor-fixture.ts";
+import {
   IntegrationJournal,
   type IntegrationEvent,
 } from "../src/integration-journal.ts";
@@ -309,7 +313,7 @@ function fixture(sibling?: {
     },
     async mergePullRequest(_, number, method, head, mergeMessage) {
       expectedStep("merge");
-      assert.equal(events()[1]?.kind, "task.merge-precheck");
+      assert.equal(events(auditStore)[1]?.kind, "task.merge-precheck");
       assert.ok(pull);
       assert.equal(pull.number, number);
       assert.equal(pull.head, head);
@@ -545,6 +549,270 @@ type InboxFixture = ReturnType<typeof fixture>;
 type Wait = NonNullable<
   NonNullable<ReturnType<InboxFixture["store"]["v2TaskOperatorView"]>>["wait"]
 >;
+
+function traceEventInserts(
+  store: InboxFixture["store"],
+  failAt = Number.POSITIVE_INFINITY,
+) {
+  const trace = { inserts: [] as string[], phase: "plan", interrupted: false };
+  store.workflowRead((db) => {
+    // Bun SQLite's function records attempted writes even when the transaction
+    // rolls back. The TEMP trigger disappears when this connection closes.
+    const sqlite = db as typeof db & {
+      function(
+        name: string,
+        callback: (kind: string, data: string) => number,
+      ): void;
+    };
+    sqlite.function("crash_sweep", (kind, data) => {
+      // The interrupted writer stays unavailable until the current turn ends.
+      if (trace.interrupted) return 1;
+      const { step, to } = JSON.parse(data) as { step?: string; to?: string };
+      const detail = step ?? to;
+      trace.inserts.push(
+        `${trace.phase}: ${kind}${detail ? `/${detail}` : ""}`,
+      );
+      trace.interrupted = trace.inserts.length === failAt;
+      return Number(trace.interrupted);
+    });
+    db.exec(`
+      CREATE TEMP TRIGGER crash_sweep_event BEFORE INSERT ON events
+      WHEN crash_sweep(NEW.kind, NEW.data)
+      BEGIN SELECT RAISE(ABORT, 'injected event write failure'); END;
+    `);
+  });
+  return trace;
+}
+
+async function driveCrashSweep(
+  local: ReturnType<typeof conductorFixture>,
+  remote: InboxFixture,
+  store: InboxFixture["store"],
+  trace?: ReturnType<typeof traceEventInserts>,
+) {
+  const { taskId } = local;
+  assert.equal(remote.taskId, taskId);
+  remote.observeAuditFrom(store);
+  const conductor = local.conductor(store);
+  remote.checkVersion(conductorCheckVersion);
+  remote.verificationVersion(conductorCheckVersion);
+  const publisher = remote.publisher(store);
+  for (let turn = 0; turn < 20; turn++) {
+    const state = store.v2Task(taskId)!;
+    if (state.stage === "done") break;
+    if (trace) trace.phase = state.stage;
+    const view = store.v2TaskOperatorView(taskId)!;
+    const wait = view.wait?.waitingFor;
+    try {
+      if (wait === "human-review") {
+        store.operatorV2TaskAction(
+          taskId,
+          state.revision,
+          "approve",
+          "operator-ui",
+        );
+      } else if (wait === "human-merge") {
+        store.operatorV2TaskMerge(
+          taskId,
+          state.revision,
+          "squash",
+          "operator-ui",
+          view.merge?.reviewDigest,
+        );
+      } else if (view.wait?.nextAutomatic === null) {
+        break;
+      } else if (
+        state.stage === "human-review" ||
+        state.stage === "merge-queue"
+      ) {
+        await publisher.tick();
+      } else {
+        await conductor.tick();
+      }
+    } catch (error) {
+      // The PR transaction appends audit rows inside a workflowRead callback.
+      if (
+        !trace?.interrupted ||
+        !(error instanceof OrchestratorStoreError) ||
+        !["write-failed", "read-failed"].includes(error.code)
+      )
+        throw error;
+    }
+    if (trace?.interrupted) return;
+  }
+  const state = store.v2Task(taskId)!;
+  const inbox = projectOperatorInbox({ store, target: "crash-sweep" }).filter(
+    ({ subject, weight, state }) =>
+      subject.taskId === taskId && weight === "action" && state === "open",
+  );
+  return { state, inbox };
+}
+
+function assertCrashSweepAudit(
+  remote: InboxFixture,
+  store: InboxFixture["store"],
+) {
+  const events = remote.events(store).map(({ kind, data }) => ({
+    kind,
+    data: data as { step?: string; operationId?: string; state?: string },
+  }));
+  const pr = remote.pr();
+  const merged = Number(pr?.state === "merged");
+  const remoteCalls = (step: string) =>
+    remote.mutations.filter((mutation) => mutation === step).length;
+  for (const step of ["push", "create-pr", "merge"]) {
+    assert.ok(remoteCalls(step) <= 1, `${step}: duplicate remote operation`);
+  }
+  assert.equal(Number(remote.branchHead() !== null), remoteCalls("push"));
+  assert.equal(Number(pr !== null), remoteCalls("create-pr"));
+  assert.equal(merged, remoteCalls("merge"));
+  const outcomes = [
+    {
+      step: "push",
+      count: remoteCalls("push"),
+      evidence: { remoteHead: remote.branchHead() },
+    },
+    {
+      step: "create-pr",
+      count: remoteCalls("create-pr"),
+      evidence: { number: pr?.number, remoteHead: pr?.head, state: "open" },
+    },
+    {
+      step: "merge",
+      count: merged,
+      evidence: {
+        number: pr?.number,
+        remoteHead: pr?.head,
+        mergeCommit: pr?.mergeCommit,
+        state: "merged",
+        intentMatched: true,
+      },
+    },
+    {
+      step: "observe-merge",
+      count: merged,
+      evidence: {
+        number: pr?.number,
+        remoteHead: pr?.head,
+        mergeCommit: pr?.mergeCommit,
+        state: "merged",
+      },
+    },
+  ];
+  for (const { step, count, evidence } of outcomes) {
+    const authorizations = events.filter(
+      ({ kind, data }) =>
+        kind === "task.publish-authorized" && data.step === step,
+    );
+    assert.equal(
+      authorizations.length,
+      count,
+      `${step}: unexpected authorization count`,
+    );
+    assert.ok(
+      !events.some(
+        ({ kind, data }) =>
+          kind === "task.publish-failed" && data.step === step,
+      ),
+    );
+    const results = events.filter(
+      (event) =>
+        event.kind === "task.publish-result" && event.data.step === step,
+    );
+    // The merge command acknowledgement can be lost. Its reconciled result
+    // still needs to match the same intent and remote merge.
+    const acknowledgements =
+      step === "merge"
+        ? results.filter(({ data }) => data.state === "accepted")
+        : [];
+    assert.ok(acknowledgements.length <= remoteCalls("merge"));
+    const settlements = results.filter(
+      (result) => !acknowledgements.includes(result),
+    );
+    assert.equal(
+      settlements.length,
+      count,
+      `${step}: remote operation and audit disagree`,
+    );
+    for (const result of results) {
+      assert.ok(result.data.operationId);
+      assert.equal(
+        result.data.operationId,
+        authorizations[0]?.data.operationId,
+        `${step}: mismatched authorization`,
+      );
+      assert.ok(events.indexOf(result) < events.indexOf(authorizations[0]!));
+      assert.partialDeepStrictEqual(
+        result.data,
+        acknowledgements.includes(result)
+          ? { number: pr?.number, head: pr?.head, accepted: true }
+          : evidence,
+      );
+    }
+  }
+}
+
+test(
+  "Task crash sweep from plan through merge",
+  { timeout: 60_000 },
+  async (t) => {
+    using baseline = conductorFixture();
+    const original = fixture({ db: baseline, goalId: baseline.goalId });
+    const trace = traceEventInserts(baseline.store);
+    const run = await driveCrashSweep(
+      baseline,
+      original,
+      baseline.store,
+      trace,
+    );
+    assert.equal(run?.state.stage, "done");
+    assert.deepEqual(
+      original.mutations.filter((step) => step !== "export"),
+      ["push", "create-pr", "merge"],
+    );
+    assertCrashSweepAudit(original, baseline.store);
+
+    for (const [index, event] of trace.inserts.entries()) {
+      const ordinal = index + 1;
+      await t.test(`INSERT #${ordinal} ${event}`, async () => {
+        using local = conductorFixture();
+        const remote = fixture({ db: local, goalId: local.goalId });
+        const fault = traceEventInserts(local.store, ordinal);
+        await driveCrashSweep(local, remote, local.store, fault);
+        assert.ok(fault.interrupted, "the target INSERT was not reached");
+        assert.deepEqual(fault.inserts, trace.inserts.slice(0, ordinal));
+        local.store.close();
+
+        using reopened = openTestStore(local.filename);
+        const { store } = reopened;
+        store.configureWorkflow("v2");
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
+        await store.recoverConductorExecutions(async () => true);
+        store.recoverInterruptedV2Executions();
+        const result = await driveCrashSweep(local, remote, store);
+        assert.ok(result);
+        const { state, inbox } = result;
+        assert.ok(
+          state.stage === "done" || inbox.length,
+          `Task stalled at ${state.stage} (hold: ${state.holdReason})`,
+        );
+        if (state.stage === "done") {
+          assert.equal(store.getTask(local.taskId)?.status, "succeeded");
+          assert.equal(remote.pr()?.state, "merged");
+        } else {
+          assert.equal(
+            store.v2TaskOperatorView(local.taskId)?.wait?.nextAutomatic,
+            null,
+          );
+        }
+        assertCrashSweepAudit(remote, store);
+      });
+    }
+    t.diagnostic(
+      `Replayed ${trace.inserts.length} event INSERT failure points`,
+    );
+  },
+);
 
 async function assertTaskInbox(
   f: InboxFixture,
