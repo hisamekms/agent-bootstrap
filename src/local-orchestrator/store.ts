@@ -3478,21 +3478,35 @@ export class OrchestratorStore {
     const { approvedCheck, voided, predicted, checksCurrent } =
       this.workflowRead((db) => ({
         checksCurrent: v2ChecksCurrent(db, state, versions),
+        // Approval evidence pinned to the candidate survives same-candidate retries.
         approvedCheck: !!db
           .query(
             `SELECT 1 FROM events e WHERE e.subject_id = ?1
-        AND e.kind = 'task.operator-action' AND json_extract(e.data, '$.action') = 'approve-checks'
+        AND e.subject_kind = 'task'
         AND (
-          json_extract(e.data, '$.journalAttempt') = ?2 OR
-          (json_extract(e.data, '$.journalAttempt') IS NULL AND EXISTS (
-            SELECT 1 FROM events stage WHERE stage.subject_id = e.subject_id
-              AND stage.kind = 'task.stage-changed'
-              AND json_extract(stage.data, '$.revision') = json_extract(e.data, '$.revision')
-              AND json_extract(stage.data, '$.attempt') = ?2
-          ))
+          (e.kind = 'task.operator-action' AND json_extract(e.data, '$.action') = 'approve-checks'
+            AND (
+              json_extract(e.data, '$.journalAttempt') = ?2 OR
+              (json_extract(e.data, '$.checkApproval.base') = ?3
+                AND json_extract(e.data, '$.checkApproval.head') = ?4) OR
+              (json_extract(e.data, '$.journalAttempt') IS NULL AND EXISTS (
+                SELECT 1 FROM events stage WHERE stage.subject_id = e.subject_id
+                  AND stage.kind = 'task.stage-changed'
+                  AND json_extract(stage.data, '$.revision') = json_extract(e.data, '$.revision')
+                  AND json_extract(stage.data, '$.attempt') = ?2
+              ))
+            ))
+          OR (e.kind = 'task.check-approval-carried'
+            AND json_extract(e.data, '$.base') = ?3
+            AND json_extract(e.data, '$.head') = ?4)
         ) LIMIT 1`,
           )
-          .get(state.taskId, state.journalAttempt),
+          .get(
+            state.taskId,
+            state.journalAttempt,
+            state.baseMainCommit,
+            state.candidateCommit,
+          ),
         voided: this.#v2ApprovalVoided(db, state),
         predicted: db
           .query<{ paths: string }>(
