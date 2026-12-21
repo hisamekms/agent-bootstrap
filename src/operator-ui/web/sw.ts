@@ -1,3 +1,4 @@
+import { updateAppBadge, type AppBadge } from "./app-badge.ts";
 import { notificationFor, notificationView } from "./notification-text.ts";
 
 type LifetimeEvent = { waitUntil(work: Promise<unknown>): void };
@@ -9,6 +10,7 @@ type WindowClient = {
 
 const worker = globalThis as unknown as {
   location: Location;
+  navigator?: AppBadge;
   skipWaiting(): Promise<void>;
   clients: {
     claim(): Promise<void>;
@@ -51,11 +53,17 @@ worker.addEventListener("push", (event) => {
   } catch {
     // Malformed pushes still show a visible notification.
   }
+  const { title, options, badgeCount } = notificationFor(payload);
   event.waitUntil(
-    worker.registration.showNotification("Workplace", {
-      ...notificationFor(payload),
-      renotify: true,
-    }),
+    Promise.all([
+      worker.registration.showNotification(title, {
+        ...options,
+        renotify: true,
+      }),
+      badgeCount === undefined
+        ? undefined
+        : updateAppBadge(worker.navigator, badgeCount),
+    ]),
   );
 });
 worker.addEventListener("notificationclick", (event) => {

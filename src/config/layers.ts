@@ -197,6 +197,8 @@ export interface Config {
   pacing?: PacingSettings;
   stall?: StallSettings;
   humanWaitReminderMs?: number;
+  humanWaitReminderStagesMs?: readonly number[];
+  humanWaitDigestTimes?: readonly string[];
   checks?: ChecksConfig;
   actors?: { Executor?: Harness };
   codex?: { model?: string; auth?: "siwc"; workSession?: boolean };
@@ -957,15 +959,50 @@ function validateHumanWaitReminder(
   layer: Layer,
   next: ConfigFix,
 ) {
-  if (!Object.hasOwn(settings, "humanWaitReminderMs")) return;
-  const key = "humanWaitReminderMs";
-  if (layer !== "local")
-    invalid(key, "Allowed only in private local.json.", next);
-  const { humanWaitReminderMs: value } = settings as {
-    humanWaitReminderMs: unknown;
-  };
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-    invalid(key, "Expected a non-negative integer in milliseconds.", next);
+  const values = settings as Record<string, unknown>;
+  for (const key of [
+    "humanWaitReminderMs",
+    "humanWaitReminderStagesMs",
+    "humanWaitDigestTimes",
+  ] as const) {
+    if (!Object.hasOwn(values, key)) continue;
+    if (layer !== "local")
+      invalid(key, "Allowed only in private local.json.", next);
+    const value = values[key];
+    if (key === "humanWaitReminderMs") {
+      if (
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+      )
+        invalid(key, "Expected a non-negative integer in milliseconds.", next);
+    } else if (key === "humanWaitReminderStagesMs") {
+      if (
+        !Array.isArray(value) ||
+        value.length !== 3 ||
+        value.some(
+          (ms, index) =>
+            !Number.isSafeInteger(ms) ||
+            ms < 1 ||
+            (index > 0 && ms <= value[index - 1]),
+        )
+      )
+        invalid(
+          key,
+          "Expected three increasing positive integers in milliseconds.",
+          next,
+        );
+    } else if (
+      !Array.isArray(value) ||
+      value.some(
+        (time) =>
+          typeof time !== "string" ||
+          !/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(time),
+      ) ||
+      new Set(value).size !== value.length
+    )
+      invalid(key, "Expected distinct local times in HH:MM format.", next);
+  }
 }
 
 function privateReviewKey(value: unknown) {
@@ -1086,6 +1123,8 @@ export function parseConfig(
       "pacing",
       "stall",
       "humanWaitReminderMs",
+      "humanWaitReminderStagesMs",
+      "humanWaitDigestTimes",
     );
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
@@ -1837,9 +1876,15 @@ export function mergeConfig(
     config.stall = local.stall;
     sources.stall = "local";
   }
-  if (local.humanWaitReminderMs !== undefined) {
-    config.humanWaitReminderMs = local.humanWaitReminderMs;
-    sources.humanWaitReminderMs = "local";
+  for (const key of [
+    "humanWaitReminderMs",
+    "humanWaitReminderStagesMs",
+    "humanWaitDigestTimes",
+  ] as const) {
+    if (local[key] !== undefined) {
+      Object.assign(config, { [key]: local[key] });
+      sources[key] = "local";
+    }
   }
   if (local.recovery) {
     config.recovery = local.recovery;

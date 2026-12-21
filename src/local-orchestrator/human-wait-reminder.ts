@@ -4,7 +4,24 @@ import { isPendingDecision } from "./operator-attention.ts";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { v2LatestReviewDecision } from "./workflow-store.ts";
 
-export const defaultHumanWaitReminderMs = 12 * 60 * 60_000;
+export const hourMs = 60 * 60_000;
+export const defaultHumanWaitReminderStagesMs = [
+  hourMs,
+  4 * hourMs,
+  12 * hourMs,
+];
+export const defaultHumanWaitDigestTimes = ["09:00", "21:00"];
+export const humanWaitDigestEvent = "inbox.human-wait-digest";
+export function legacyHumanWaitReminderStages(ms: number | undefined) {
+  if (!ms) return undefined;
+  const last = Math.max(3, ms);
+  return [
+    Math.min(hourMs, Math.floor(last / 3)),
+    Math.min(4 * hourMs, last - Math.ceil(last / 3)),
+    last,
+  ];
+}
+
 export const humanWaitReminderEvent = "inbox.human-wait-reminded";
 
 type Wait = {
@@ -15,7 +32,11 @@ type Wait = {
   subjectId: string;
 };
 
-export type HumanWaitReminderObservation = { wait: Wait; waitedMs: number };
+export type HumanWaitReminderObservation = {
+  wait: Wait;
+  waitedMs: number;
+  stage: number;
+};
 
 export type HumanWaitReminder = {
   id: string;
@@ -64,13 +85,25 @@ function taskHoldStart(db: Connection, taskId: string) {
     .get(taskId);
 }
 
+export function isHumanWait(store: OrchestratorStore, item: InboxItem) {
+  if (
+    !isPendingDecision(item) ||
+    item.kind === "auth-renewal" ||
+    (item.kind === "workplace-update" && item.id.endsWith(":unknown"))
+  )
+    return false;
+  // Inbox rows already exclude Task holds with a next automatic action.
+  const { proposalId } = item.subject;
+  return !proposalId || !store.proposalAwaitsAgentApproval(proposalId);
+}
+
 export function humanWait(
   db: Connection,
   store: OrchestratorStore,
   item: InboxItem,
   row?: InboxRow,
 ): Wait | undefined {
-  if (!item.at || !isPendingDecision(item)) return;
+  if (!item.at || !isHumanWait(store, item)) return;
   const { taskId, goalId, proposalId } = item.subject;
   let start: { id: string; at: string } | null | undefined;
   if (
@@ -79,7 +112,6 @@ export function humanWait(
       item.kind === "task-registration" ||
       row?.code === "pending-task-proposal")
   ) {
-    if (store.proposalAwaitsAgentApproval(proposalId)) return;
     if (store.exhaustedAgentApproval(proposalId))
       start = db
         .query<{ id: string; at: string }>(
@@ -115,10 +147,11 @@ export function humanWait(
 
 export function humanWaitReceipt(db: Connection, wait: Wait) {
   return db
-    .query<Omit<HumanWaitReminder, "text">>(
-      `SELECT id, at, json_extract(data, '$.waitedMs') AS waitedMs FROM events
+    .query<Omit<HumanWaitReminder, "text"> & { stage: number | null }>(
+      `SELECT id, at, json_extract(data, '$.waitedMs') AS waitedMs,
+       json_extract(data, '$.stage') AS stage FROM events
      WHERE subject_id = ? AND subject_kind = ? AND kind = ?
-       AND json_extract(data, '$.waitId') = ? LIMIT 1`,
+       AND json_extract(data, '$.waitId') = ? ORDER BY rowid DESC LIMIT 1`,
     )
     .get(wait.subjectId, wait.subject, humanWaitReminderEvent, wait.key);
 }

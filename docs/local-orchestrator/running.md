@@ -650,35 +650,60 @@ skipped during shutdown.
 
 On each device, **設定 → 通知** has separate toggles for decisions awaiting
 your answer (**判断待ち**), Task failures (**Task の失敗**), and Goal
-completions (**Goal の完了**). Workplace groups new items of each kind for
-10 seconds and sends at most one notification per device and kind every
-two minutes. New-item notifications cover events observed while Workplace
-is running.
+completions (**Goal の完了**). Workplace groups new items and decision
+reminders for 10 seconds and sends at most one of these notifications per
+device and kind every two minutes. New-item notifications cover events
+observed while Workplace is running. Scheduled decision digests follow
+their own schedule and are exempt from the two-minute limit.
 
-The Mac sends an encrypted payload containing the notification kind, count,
-view, and schema version to the push service in the subscription (Apple's
-`web.push.apple.com` on iOS). The request also includes the VAPID public key
-and the allowed origin as the VAPID `sub` claim. The VAPID keys are stored in
-`operator/push/vapid.json` in the project state directory with mode `0600`.
+The Mac sends an encrypted payload to the push service in the subscription
+(Apple's `web.push.apple.com` on iOS). The payload includes the notification
+kind, count, view, and schema version. It also includes the total number of
+pending human decisions for the app badge (`b`) when the count is available.
+Scheduled digests include the age of the oldest wait in whole hours (`h`).
+The request also includes the VAPID public key and the allowed origin as
+the VAPID `sub` claim. The VAPID keys are stored in `operator/push/vapid.json`
+in the project state directory with mode `0600`.
 
-### 長く続く判断待ちの再通知
+### 判断待ちの再通知・バッジ・まとめ
 
-Workplace は、受付箱に出た人の判断待ちが 12 時間続くと、同じ保留に
-一度だけ再通知を出します。Executor の質問、ホスト検査や CheckApproval、
-範囲の確認、Goal の保留、認証失敗で止まった Task などが対象です。
-受付箱のカードに Goal や Task の参照と題名、保留の種類、再通知時点の待ち時間が
-出ます。端末で「判断待ち」の通知を有効にしている場合は、既存どおり件数を通知し、
-通知から開いた判断待ちの画面で詳しい内容を確認できます。
+Workplace は、受付箱に出た人の判断待ちが 1 時間、4 時間、12 時間続いた時点で
+再通知します。Executor の質問、ホスト検査や CheckApproval、範囲の確認、
+Goal の保留などが対象です。受付箱のカードに Goal や Task の参照と題名、保留の
+種類、最後に再通知した時点の待ち時間を表示します。
 
-時間は保留が出た時点から数えます。Workplace を起動し直すと、期限を過ぎた
-未回答の保留も次の確認で対象になります。Workplace は約 1 分ごとに確認し、
-再通知を出す前に `inbox.human-wait-reminded` を監査に残します。
-回答済みの保留や再通知を記録済みの保留は再通知されません。同じ Task が
-再び保留に入った場合は、新しい保留の時刻から数えます。
+Workplace は約 1 分ごとに確認し、再通知の段階を `inbox.human-wait-reminded`
+として送信前に監査へ記録します。回答すると残りの再通知は止まります。
+同じ Task が新たに保留に入れば、その時刻から数え直します。
+Workplace の停止中に複数の段階を過ぎた場合は、再起動後に到達済みの最新の段階だけを
+確認します。旧版で記録した再通知も、当時の経過時間までの段階に反映します。
 
-対象プロジェクトの非公開の `local.json` に `"humanWaitReminderMs": 21600000`
-を指定すると 6 時間に変わります。値の単位はミリ秒です。省略時と `0` は
-どちらも既定の 12 時間です。
+対応する端末では、Workplace のアプリアイコンに判断待ちの件数を表示します。
+プッシュの受信時と Workplace の画面更新時に件数を合わせ、0 件で消えます。
+アプリを閉じている間は、次のプッシュを受け取るまで、前回の件数が表示されます。
+
+ホストの現地時刻で毎日 09:00 と 21:00 に、判断待ちがあれば
+「判断待ち N 件（いちばん古いもの X 時間）」を端末ごとに 1 通送ります。
+時間は切り捨てて表示し、通知を押すとホームの判断待ちを開きます。
+まとめは `inbox.human-wait-digest` を送信前に記録します。Workplace がその時刻に
+停止していた場合は、次回の予定時刻に送ります。
+再通知とまとめは、登録済み端末の **判断待ち** の設定に従い、夜間も送信します。
+
+設定を変えるには、対象プロジェクトの非公開の `local.json` に次の項目を指定します。
+再通知の段階はミリ秒で、値の小さい順に 3 つ指定します。まとめの時刻は
+24 時間表記で指定し、`[]` で停止できます。
+
+```json
+{
+  "version": 1,
+  "humanWaitReminderStagesMs": [7200000, 21600000, 43200000],
+  "humanWaitDigestTimes": ["08:30", "20:30"]
+}
+```
+
+旧設定の `humanWaitReminderMs` に正の値がある場合は、その値を最後の段階とし、
+最初の 2 段階を待ち時間に合わせて早めます。3 ミリ秒未満の値は、
+段階を 3 つ設けるため 3 ミリ秒に切り上げます。新しい設定を指定すると優先されます。
 
 ### 認証の更新を知らせる
 

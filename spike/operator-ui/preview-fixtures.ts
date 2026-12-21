@@ -3135,6 +3135,11 @@ export function createPreviewMethods(
       return {};
     },
     "decision.declineScope": () => ({}),
+    "inbox.humanWaitCount": () => ({
+      count: pendingDecisions(methods["inbox.list"]({})).filter(
+        (item) => !aiPending(item),
+      ).length,
+    }),
     "inbox.list": ({ includeResolved }) => [
       ...pullRequestRows(),
       ...tasks.flatMap((entry): PanelInboxItem[] => {

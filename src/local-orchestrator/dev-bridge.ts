@@ -79,6 +79,7 @@ export function parseAllowedOrigin(value: string): {
 
 export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "inbox.list",
+  "inbox.humanWaitCount",
   "inbox.markSeen",
   "inbox.returnSample",
   "inbox.subscribe",

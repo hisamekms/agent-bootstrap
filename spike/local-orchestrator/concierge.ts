@@ -1,3 +1,4 @@
+import { legacyHumanWaitReminderStages } from "../../src/local-orchestrator/human-wait-reminder.ts";
 import { refreshV2HostCheckRequest } from "../../src/local-orchestrator/v2-host-checks.ts";
 import type { TaskEnvironmentOptions } from "../../src/local-orchestrator/task-environment.ts";
 import { DEFAULT_TASK_RECOVERY_BUDGET } from "../../src/local-orchestrator/stop-reasons.ts";
@@ -1310,8 +1311,16 @@ async function launchConcierge(
             configDirectory,
             target.env,
           ),
-          humanWaitReminderThreshold: () =>
-            readLayer("local", configDirectory, target.env).humanWaitReminderMs,
+          humanWaitReminderStages: () => {
+            const local = readLayer("local", configDirectory, target.env);
+            return (
+              local.humanWaitReminderStagesMs ??
+              legacyHumanWaitReminderStages(local.humanWaitReminderMs)
+            );
+          },
+          humanWaitDigestTimes: () =>
+            readLayer("local", configDirectory, target.env)
+              .humanWaitDigestTimes,
           bootstrapRoot,
           mode,
           initialResume: flags.continue,

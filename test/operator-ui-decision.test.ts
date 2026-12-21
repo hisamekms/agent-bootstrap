@@ -2356,6 +2356,61 @@ function fixtureNow(
   };
 }
 
+test("Workplace refresh updates and clears its application badge when supported", async (t) => {
+  hostDocument(t);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const badges: (number | "clear")[] = [];
+  const browser = {
+    async setAppBadge(count: number) {
+      badges.push(count);
+    },
+    async clearAppBadge() {
+      badges.push("clear");
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: browser,
+  });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else Reflect.deleteProperty(globalThis, "navigator");
+  });
+
+  let count = 3;
+  const badgeRequests: unknown[] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.humanWaitCount") {
+      badgeRequests.push(params);
+      return { count } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const panel = createHostPanel(channel);
+  panel.connect();
+  await settle();
+  assert.deepEqual(badgeRequests, [{}]);
+  assert.deepEqual(badges, [3]);
+
+  count = 0;
+  await panel.refresh();
+  assert.deepEqual(badgeRequests, [{}, {}]);
+  assert.deepEqual(badges, [3, "clear"]);
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {},
+  });
+  await panel.refresh();
+  assert.deepEqual(badgeRequests, [{}, {}]);
+  assert.deepEqual(badges, [3, "clear"]);
+});
+
 test("Home sorts human decisions and compact decisions keep full Task refs", async (t) => {
   const { elements, findAction, click, inbox } = hostDocument(t);
   const rows = Array.from({ length: 6 }, (_, index): PanelInboxItem => {

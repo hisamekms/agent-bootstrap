@@ -512,6 +512,10 @@ export interface Methods extends GoalPublishMethods {
     };
     result: { queued: true };
   };
+  "inbox.humanWaitCount": {
+    params: Record<string, never>;
+    result: { count: number };
+  };
   "inbox.list": {
     params: { includeResolved?: boolean };
     result: PanelInboxItem[];
@@ -1610,6 +1614,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         value.queued === true &&
         count(value.revision)
       );
+    case "inbox.humanWaitCount":
+      return record(value) && keys(value, ["count"]) && count(value.count);
     case "inbox.list":
       return (
         Array.isArray(value) &&

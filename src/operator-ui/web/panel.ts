@@ -1,3 +1,4 @@
+import { updateAppBadge } from "./app-badge.ts";
 import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
 import { workflowActivityPanel } from "./workflow-activity-panel.ts";
@@ -4861,14 +4862,19 @@ export function createInboxPanel(
               surface: "decisions",
               ...(!flat && { goalTitle: goalTitle(item.subject.goalId) ?? "" }),
             });
-            if (item.reminder && !node.querySelector(".decision-reminder")) {
-              const reminder = textElement(
+            const reminder = node.querySelector(".decision-reminder");
+            if (!item.reminder) {
+              reminder?.remove();
+            } else if (!reminder) {
+              const note = textElement(
                 "p",
                 item.reminder.text,
                 "meta decision-reminder",
               );
-              reminder.setAttribute("role", "status");
-              node.prepend(reminder);
+              note.setAttribute("role", "status");
+              node.prepend(note);
+            } else if (reminder.textContent !== item.reminder.text) {
+              reminder.textContent = item.reminder.text;
             }
             if (queue) {
               node.tabIndex = -1;
@@ -15641,6 +15647,7 @@ export function createHostPanel(
           projectStatus,
           humanHistory,
           adoptedRules,
+          appBadge,
         ] = await Promise.allSettled([
           refreshBadges || loadWork
             ? channel.request("inbox.list", {})
@@ -15683,10 +15690,15 @@ export function createHostPanel(
           decisionTab || improvementOverview
             ? channel.request("decision.adoptedRules", {})
             : undefined,
+          typeof navigator.setAppBadge === "function"
+            ? channel.request("inbox.humanWaitCount", {})
+            : undefined,
           section === "delegation" ? outputLanguage?.load() : undefined,
           section === "delegation" ? workflowActivity?.load() : undefined,
         ] as const);
         if (disconnected || socket !== channel.socket) continue;
+        if (appBadge.status === "fulfilled" && appBadge.value)
+          void updateAppBadge(navigator, appBadge.value.count);
         if (itemResult.status === "fulfilled" && itemResult.value) {
           items = itemResult.value;
           const activeIds = new Set(items.map(({ id }) => id));

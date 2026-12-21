@@ -19,6 +19,7 @@ import {
   type ConciergeTerminalHub,
 } from "./concierge-terminal.ts";
 import { parseAllowedOrigin, startDevBridge } from "./dev-bridge.ts";
+import { countHumanWaits, createHumanWaitDigestPoll } from "./inbox.ts";
 import { listenOperatorApi } from "./operator-api.ts";
 import type { InvestigatorOptions } from "./investigator-runtime.ts";
 
@@ -42,7 +43,9 @@ export function parseWorkplaceArgs(args: readonly string[]) {
   };
 }
 
-type WorkplaceOptions = Parameters<typeof listenOperatorApi>[0];
+type WorkplaceOptions = Parameters<typeof listenOperatorApi>[0] & {
+  humanWaitDigestTimes?: () => readonly string[] | undefined;
+};
 type WorkplaceBridge = Pick<
   Parameters<typeof startDevBridge>[0],
   "allowHostChecks" | "port" | "allowOrigin"
@@ -93,6 +96,7 @@ export async function runWorkplace<T>(
             subject: origin,
             fetch: dev.pushFetch ?? globalThis.fetch,
             stopping,
+            readBadgeCount: () => countHumanWaits(options),
           });
           return {
             registry,
@@ -101,13 +105,17 @@ export async function runWorkplace<T>(
             stopping,
           };
         })();
+  const pollDigest = createHumanWaitDigestPoll(
+    options,
+    options.humanWaitDigestTimes,
+  );
   let api: Awaited<ReturnType<typeof listenOperatorApi>> | undefined;
   let bridge: ReturnType<typeof startDevBridge> | undefined;
   try {
     api = await listenOperatorApi({
       ...options,
-      humanWaitReminderThreshold:
-        options.humanWaitReminderThreshold ?? (() => undefined),
+      humanWaitReminderStages:
+        options.humanWaitReminderStages ?? (() => undefined),
       ...(workplace && {
         workplace: {
           ...workplace,
@@ -138,6 +146,10 @@ export async function runWorkplace<T>(
               devices.notifier.observeAuthNotices(
                 options.authNotices?.(Date.now()) ?? [],
               );
+              if (!writesStopped && !workplace?.signal.aborted) {
+                const digest = pollDigest();
+                if (digest) devices.notifier.sendDigest(digest);
+              }
             },
             observeInboxActive: devices.notifier.active,
           }
