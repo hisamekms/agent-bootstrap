@@ -44,7 +44,9 @@ export async function sendPush({
     const defaults = delivery[payload.k];
     const body = encryptPushPayload({
       plaintext: Buffer.from(
-        JSON.stringify(pushPayload(payload.k, payload.n, payload.b, payload.h)),
+        JSON.stringify(
+          pushPayload(payload.k, payload.n, payload.b, payload.h, payload.d),
+        ),
       ),
       uaPublic: decodeBase64Url(subscription.p256dh, 65),
       authSecret: decodeBase64Url(subscription.auth, 16),
@@ -59,9 +61,9 @@ export async function sendPush({
           ? {}
           : {
               Topic:
-                payload.h === undefined
-                  ? pushTopic(payload.k)
-                  : "decision-digest",
+                payload.d || payload.h !== undefined
+                  ? "decision-digest"
+                  : pushTopic(payload.k),
             }),
         "Content-Encoding": "aes128gcm",
         "Content-Type": "application/octet-stream",

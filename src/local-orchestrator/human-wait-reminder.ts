@@ -1,6 +1,6 @@
 import type { InboxItem, InboxRow } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
-import { aiPending, isPendingDecision } from "./operator-attention.ts";
+import { isHumanDecision } from "./operator-attention.ts";
 import type { Connection, OrchestratorStore } from "./store.ts";
 
 export const hourMs = 60 * 60_000;
@@ -65,7 +65,7 @@ export type HumanWaitReminder = {
   text: string;
 };
 
-const recoveryHolds = [
+export const recoveryHolds = [
   "usage-limit",
   "rate-limited",
   "rate-limit",
@@ -273,26 +273,17 @@ function taskWaitStart(db: Connection, taskId: string) {
     .get(taskId, JSON.stringify(recoveryHolds))!;
 }
 
-export function isHumanWait(
-  store: OrchestratorStore,
-  item: InboxItem,
-  row?: InboxRow,
-) {
-  if (
-    !isPendingDecision(item) ||
-    item.kind === "auth-renewal" ||
-    (item.kind === "workplace-update" && item.id.endsWith(":unknown")) ||
-    ((item.kind === "task-v2-held" || item.kind === "goal-v2-held") &&
-      recoveryHolds.includes(row?.code ?? ""))
-  )
-    return false;
+export function isHumanWait(store: OrchestratorStore, item: InboxItem) {
+  if (!isHumanDecision(item)) return false;
   const { proposalId } = item.subject;
   if (!proposalId) return true;
   const proposal = store.getProposalDetails(proposalId);
-  return !(
-    store.proposalAwaitsAgentApproval(proposalId) ||
-    (proposal &&
-      aiPending({ ...item, answer: store.proposalPanelAnswer(proposal) }))
+  return (
+    !proposal ||
+    isHumanDecision({
+      ...item,
+      answer: store.proposalPanelAnswer(proposal),
+    })
   );
 }
 
@@ -302,7 +293,7 @@ export function humanWait(
   item: InboxItem,
   row?: InboxRow,
 ): Wait | undefined {
-  if (!item.at || !isHumanWait(store, item, row)) return;
+  if (!item.at || !isHumanWait(store, item)) return;
   const { taskId, goalId, proposalId } = item.subject;
   if (
     taskId &&

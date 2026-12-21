@@ -10,13 +10,19 @@ import {
 import {
   collectHumanWaitDigest,
   countHumanWaits,
+  createHumanWaitDigestPoll,
   formatInboxItem,
   projectInbox,
   remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { aiPending } from "../src/local-orchestrator/operator-attention.ts";
-import { projectOperatorInbox } from "../src/local-orchestrator/operator-read.ts";
+import {
+  operatorNow,
+  projectOperatorInbox,
+} from "../src/local-orchestrator/operator-read.ts";
+import { classify } from "../src/operator-ui/push/notifier.ts";
+import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import {
   appendLegacyFixtureEvent,
@@ -324,6 +330,7 @@ test("uses the configured threshold and starts over only for a new wait", () => 
     { humanWaitReminderStagesMs: [hour, hour, 3 * hour] },
     { humanWaitDigestTimes: ["24:00"] },
     { humanWaitDigestTimes: ["08:15", "08:15"] },
+    { humanWaitDigestTimes: Array.from({ length: 9 }, (_, i) => `0${i}:00`) },
   ])
     assert.throws(() => parseConfig({ version: 1, ...invalid }, "local"));
   assert.throws(() =>
@@ -516,6 +523,12 @@ test("a recovery hold is excluded and downtime produces only the highest stage",
   const held = holdTask(store, task.taskId, "needs-scope");
   const clock = () => Date.parse(held.updatedAt) + 20 * hour;
   assert.equal(countHumanWaits(source), 1);
+  assert.equal(
+    projectOperatorInbox(source).filter((item) => classify(item) === "decision")
+      .length,
+    1,
+  );
+  assert.equal(operatorNow(source).yourTurn.count, 1);
   assert.equal(remindHumanWaits(source, undefined, clock).size, 1);
   assert.equal(remindHumanWaits(source, undefined, clock).size, 0);
   const [receipt] = store
@@ -655,4 +668,107 @@ test("invalid local reminder settings warn and fall back to the default schedule
     1,
   );
   assert.equal(warning.mock.callCount(), 1);
+});
+
+test("preview badge, home, push classification and digest use the same decision count", () => {
+  using fixture = orchestratorFixture("human-wait-preview-");
+  const preview = createPreviewMethods(
+    () => {},
+    () => {},
+    true,
+  );
+  const previewRows = preview["inbox.list"]({});
+  const sample = {
+    ...previewRows[0]!,
+    subject: {},
+    state: "open",
+    weight: "action",
+    at: null,
+  } as const;
+  const rows: typeof previewRows = [
+    ...previewRows,
+    { ...sample, id: "workplace-update:unknown", kind: "workplace-update" },
+    { ...sample, id: "usage-limit", kind: "task-v2-held", recoveryWait: true },
+    { ...sample, id: "auth-renewal", kind: "auth-renewal" },
+  ];
+  preview["inbox.list"] = () => [...rows];
+  const source = {
+    store: fixture.store,
+    target: fixture.root,
+    // Carry over each preview answer without looking it up in the empty test store.
+    workplaceUpdates: () =>
+      rows.map(
+        ({ subject: { proposalId: _proposalId, ...subject }, ...item }) => ({
+          ...item,
+          subject,
+        }),
+      ),
+  };
+  const count = preview["inbox.humanWaitCount"]({}).count;
+  assert.ok(count > 0 && count < rows.length);
+  assert.equal(preview["workplace.now"]({}).yourTurn.count, count);
+  assert.equal(
+    rows.filter((item) => classify(item) === "decision").length,
+    count,
+  );
+  assert.equal(countHumanWaits(source), count);
+  assert.equal(
+    collectHumanWaitDigest(source, "2026-12-21T09:00", Date.now())?.count,
+    count,
+  );
+});
+
+test("invalid digest settings warn and fall back to the default slots", (t) => {
+  using fixture = orchestratorFixture("human-wait-digest-config-");
+  const source = {
+    store: fixture.store,
+    target: fixture.root,
+    secretTests: () => [
+      { variable: "FIXTURE_KEY", version: "1", passed: false },
+    ],
+  };
+  const warning = t.mock.method(console, "warn", () => {});
+  let config = '{"version":1,';
+  let at = new Date(2026, 11, 21, 9).getTime();
+  const poll = createHumanWaitDigestPoll(
+    source,
+    () => parseConfig(JSON.parse(config), "local").humanWaitDigestTimes,
+    () => at,
+  );
+  assert.deepEqual(poll(), { count: 1, expiresAt: at + 12 * hour });
+  at += 60_000;
+  assert.equal(poll(), undefined);
+  assert.equal(warning.mock.callCount(), 1);
+  config = JSON.stringify({ version: 1, humanWaitDigestTimes: ["10:30"] });
+  at = new Date(2026, 11, 21, 10, 30).getTime();
+  assert.deepEqual(poll(), { count: 1, expiresAt: at + 24 * hour });
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test("a digest can catch up across midnight through three hours after its slot", () => {
+  using fixture = orchestratorFixture("human-wait-digest-midnight-");
+  const source = {
+    store: fixture.store,
+    target: fixture.root,
+    secretTests: () => [
+      { variable: "FIXTURE_KEY", version: "1", passed: false },
+    ],
+  };
+  let at = new Date(2026, 11, 22, 2, 30, 0, 1).getTime();
+  const times = () => ["23:30", "12:00"];
+  assert.equal(createHumanWaitDigestPoll(source, times, () => at)(), undefined);
+  at -= 1;
+  assert.deepEqual(createHumanWaitDigestPoll(source, times, () => at)(), {
+    count: 1,
+    expiresAt: new Date(2026, 11, 22, 12).getTime(),
+  });
+  using reopened = openTestStore(fixture.filename);
+  assert.equal(
+    createHumanWaitDigestPoll(
+      { ...source, store: reopened.store },
+      times,
+      () => at,
+    )(),
+    undefined,
+  );
 });

@@ -71,15 +71,14 @@ import type { EffectivePolicy, RuleGate } from "./delegation.ts";
 import { allowsPath, GATES, goalBranch, type Policy } from "./model.ts";
 import type { VerificationStepResult } from "./verification-steps.ts";
 import {
-  aiPending,
   countYourTurn,
+  isHumanDecision,
   environmentMissingReason,
   environmentUpdateDisabledReason,
   environmentUpdateOutOfScopeNext,
   failureGuide,
   failureLabel,
   failureReason,
-  isPendingDecision,
   legacyRecordsOnV2Message,
   researcherUnavailable,
   verificationInfrastructureReason,
@@ -1278,7 +1277,7 @@ export function operatorNow(
 ) {
   const inbox = projectOperatorInbox(source, { now, limit: inboxLimit + 1 });
   const items = inbox.slice(0, inboxLimit).filter((item) => {
-    if (!isPendingDecision(item) || aiPending(item)) return false;
+    if (!isHumanDecision(item)) return false;
     if (item.kind !== "task-v2-held" || !item.subject.taskId) return true;
     const { taskId } = item.subject;
     return (

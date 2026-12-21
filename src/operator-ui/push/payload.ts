@@ -15,6 +15,7 @@ export function pushPayload(
   count: number,
   badgeCount?: number,
   oldestHours?: number,
+  digestWithoutAge?: true,
 ) {
   return {
     v: 1 as const,
@@ -28,6 +29,7 @@ export function pushPayload(
       oldestHours !== undefined &&
       Number.isSafeInteger(oldestHours) &&
       oldestHours >= 0 && { h: oldestHours }),
+    ...(kind === "decision" && digestWithoutAge && { d: true as const }),
   };
 }
 

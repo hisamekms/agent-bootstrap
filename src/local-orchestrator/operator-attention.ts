@@ -36,6 +36,16 @@ export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
   return items.filter(isPendingDecision);
 }
 
+export function isHumanDecision(item: DecisionItem) {
+  return (
+    isPendingDecision(item) &&
+    !aiPending(item) &&
+    !item.recoveryWait &&
+    item.kind !== "auth-renewal" &&
+    !(item.kind === "workplace-update" && item.id.endsWith(":unknown"))
+  );
+}
+
 export function taskStopHold(code: string) {
   return ![
     "merged-unbound",
