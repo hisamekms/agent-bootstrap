@@ -7,13 +7,14 @@ import {
   type CheckApprovalBinding,
   type CheckConfiguration,
 } from "./check-approval.ts";
-import { gradingInputDigest } from "./check-inputs.ts";
+import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
+import { checkApprovalComparison } from "./check-approval-comparison.ts";
 import {
   planChecks,
   type CheckRunStart,
   type HostCheckRequest,
 } from "./check-runner.ts";
-import type { ResolvedChecks } from "./checks.ts";
+import { CHECK_DEFINITION_FILE, type ResolvedChecks } from "./checks.ts";
 import {
   builtInCredentialScanner,
   credentialHoldReason,
@@ -32,13 +33,17 @@ import {
   hostCheckDigest,
   hostCheckExposure,
   hostCheckRequirement,
+  matchesHostCheckPath,
   readHostCheckPin,
   validateHostCheckHome,
   type HostCheckDeclaration,
 } from "./host-checks.ts";
 import { contentDigest } from "./model.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
-import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
+import type {
+  V2HostCheckPin,
+  V2HostCheckRequest,
+} from "./v2-host-check-store.ts";
 import {
   beginCheckRun,
   finishCheckRun,
@@ -90,6 +95,7 @@ export async function planV2HostChecks(
   binding: CheckApprovalBinding,
   checks: ResolvedChecks,
   inputs: V2HostCheckInputs | undefined,
+  gitDir: string,
 ) {
   const { base, head } = binding;
   const { hostRequests } = planChecks(checks, point, head);
@@ -163,6 +169,7 @@ export async function planV2HostChecks(
     },
     async pin() {
       const { archive, protectedPaths } = await pinInputs();
+      const source = store.v2HostCheckCarryOverSource(state, binding);
       const pin = await hostCheckApproval(
         { base, candidate: head },
         ordered,
@@ -172,32 +179,143 @@ export async function planV2HostChecks(
           ? undefined
           : {
               git: inputs.git,
-              source: () => store.v2HostCheckCarryOverSource(state, binding),
+              source: () => source,
               compareAllChecks: true,
             },
+      );
+      const definitionDigest = checks.digest;
+      const subjectChecks = await Promise.all(
+        pin.checks.map(async (check, index) => {
+          if (!check.carryOver) return;
+          const {
+            since: _since,
+            comparisonOnly: _comparisonOnly,
+            ...inputs
+          } = check.carryOver;
+          const { gate } = ordered[index]!;
+          return {
+            declarationDigest: check.declarationDigest,
+            gradingDigest: await gradingInputDigest(
+              gitDir,
+              head,
+              gate.inputs,
+              gate.digest,
+            ),
+            ...inputs,
+          };
+        }),
+      );
+      const subjectDigest = subjectChecks.every((check) => check !== undefined)
+        ? contentDigest({ definitionDigest, checks: subjectChecks })
+        : undefined;
+      const approvedInputs: V2HostCheckPin = {
+        ...pin,
+        definitionDigest,
+        ...(subjectDigest && { subjectDigest }),
+        checks: pin.checks.map((check, index) => {
+          const { declaration, gate } = ordered[index]!;
+          return {
+            ...check,
+            timeoutMs: declaration.timeoutMs,
+            ...(declaration.triggers && { triggers: declaration.triggers }),
+            inputs: gate.inputs,
+          };
+        }),
+      };
+      const carries = ordered.every(
+        ({ declaration }) => declaration.approvalCarryOver,
+      );
+      const rebaseComparison = await compareRebasedHostApproval(
+        gitDir,
+        inputs.git,
+        head,
+        approvedInputs,
+        carries,
+        source,
       );
       const request: V2HostCheckRequest = {
         type: "host-check",
         binding,
         attempt: state.journalAttempt,
-        pin: {
-          ...pin,
-          checks: pin.checks.map((check, index) => ({
-            ...check,
-            timeoutMs: ordered[index]!.declaration.timeoutMs,
-          })),
-        },
+        pin: approvedInputs,
         exposure: hostCheckExposure,
-        ...(ordered.every(
-          ({ declaration }) => declaration.approvalCarryOver,
-        ) && {
+        ...(rebaseComparison && { rebaseComparison }),
+        ...(carries && {
           carryOverNotice:
-            "This approval may carry over to revisions in this Task attempt on the same base if the approved inputs are unchanged.",
+            "This approval may carry over to revisions in this Task attempt or after a clean rebase if the approved inputs are unchanged.",
         }),
       };
       return { request, archive };
     },
   };
+}
+
+async function compareRebasedHostApproval(
+  gitDir: string,
+  git: V2HostCheckInputs["git"],
+  head: string,
+  current: V2HostCheckPin,
+  carries: boolean,
+  source: ReturnType<OrchestratorStore["v2HostCheckCarryOverSource"]>,
+) {
+  const previous = source?.rebase;
+  if (!source || !previous) return;
+  const previousDigest = previous.subjectDigest ?? null;
+  const currentDigest = current.subjectDigest ?? null;
+  if (
+    carries &&
+    !source.lapsed &&
+    currentDigest &&
+    previousDigest === currentDigest
+  )
+    return;
+  const checks = [...previous.checks, ...current.checks];
+  const [declared, triggered] = await Promise.allSettled([
+    gradingInputChanges(gitDir, source.candidate, head, [
+      ...checks.flatMap(({ inputs }) => inputs ?? []),
+      ...(current.definitionDigest !== previous.definitionDigest
+        ? [CHECK_DEFINITION_FILE]
+        : []),
+    ]),
+    git
+      .commitTreeChanges(source.candidate, head)
+      .then((changes) =>
+        changes
+          .filter(
+            ({ path, oldMode, newMode }) =>
+              checks.some(({ triggers }) =>
+                matchesHostCheckPath(triggers, path),
+              ) ||
+              [oldMode, newMode].some(
+                (mode) => mode !== "000000" && mode !== "100644",
+              ),
+          )
+          .map(({ path }) => path),
+      ),
+  ]);
+  return checkApprovalComparison(
+    gitDir,
+    head,
+    {
+      approvalId: source.proposalId,
+      previousHead: source.candidate,
+      previousDigest,
+      currentDigest,
+      reason:
+        !previousDigest || !currentDigest
+          ? "approval-subject-unavailable"
+          : previousDigest !== currentDigest
+            ? "approval-subject-changed"
+            : source.lapsed
+              ? "approval-already-lapsed"
+              : "approval-carry-over-disabled",
+    },
+    [
+      ...(declared.status === "fulfilled" ? declared.value : []),
+      ...(triggered.status === "fulfilled" ? triggered.value : []),
+    ],
+    declared.status === "rejected" || triggered.status === "rejected",
+  );
 }
 
 export async function refreshV2HostCheckRequest(
@@ -226,7 +344,14 @@ export async function refreshV2HostCheckRequest(
     checkDefinitionVersion: approval.approvalDigest,
     reviewRuleVersion: store.v2ReviewRulesVersion(state.goalId),
   };
-  const plan = await planV2HostChecks(store, state, binding, checks, inputs);
+  const plan = await planV2HostChecks(
+    store,
+    state,
+    binding,
+    checks,
+    inputs,
+    config.gitDir,
+  );
   if (!plan.required.length || !plan.pin) return;
   const { request } = await plan.pin();
   return { ...request, revision: state.revision };
@@ -426,6 +551,7 @@ export async function runV2HostChecks({
           binding,
           checks,
           execution,
+          gitDir,
         );
         if (!latest.required.length || !latest.pinInputs) return null;
         const { archive, protectedPaths } = await latest.pinInputs();

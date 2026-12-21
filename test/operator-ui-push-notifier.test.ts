@@ -5,6 +5,7 @@ import {
   countHumanWaits,
   createHumanWaitDigestPoll,
   inboxLimit,
+  pendingHumanWaitReminders,
   remindHumanWaits,
   type InboxItem,
 } from "../src/local-orchestrator/inbox.ts";
@@ -678,6 +679,108 @@ test("the Operator API observer delivers off-page reminders once and skips answe
     await clock.advance(9_000);
     assert.deepEqual(topics, ["decision"]);
     assert.equal(remindHumanWaits(source, [12 * hour], clock.now).size, 0);
+  } finally {
+    notifier.close();
+  }
+});
+
+test("an audited reminder survives zero subscriptions and a restart during debounce", async () => {
+  using fixture = orchestratorFixture("push-reminder-retry-");
+  const clock = fakeClock();
+  const source = { store: fixture.store, target: fixture.root };
+  const registry = createDeviceRegistry({
+    store: source.store,
+    now: clock.now,
+  });
+  source.store.proposeGoal(
+    {
+      title: "Goal",
+      description: "",
+      acceptance: ["Pass"],
+      scope: {
+        paths: ["src/"],
+        profiles: ["base"],
+        actors: ["Executor"],
+        maxTasks: 1,
+        budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
+      },
+    },
+    { kind: "operator" },
+  );
+  await clock.advance(3_600_000 + 1_000);
+  assert.equal(registry.hasSubscriptions(), false);
+  const issued = remindHumanWaits(source, undefined, clock.now);
+  assert.equal(issued.size, 1);
+  assert.deepEqual(pendingHumanWaitReminders(source), issued);
+
+  const device = registry.redeem(registry.issuePairingCode().code);
+  assert.ok(device.ok);
+  assert.ok(
+    registry.setSubscription(device.id, {
+      endpoint: "https://web.push.apple.com/test",
+      p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+      auth: Buffer.alloc(16, 2).toString("base64url"),
+    }),
+  );
+  let sends = 0;
+  let failTimerRead = false;
+  const createNotifier = (devices: typeof registry) =>
+    createPushNotifier({
+      registry: {
+        ...devices,
+        subscriptions() {
+          if (failTimerRead)
+            throw new Error("device journal temporarily unavailable");
+          return devices.subscriptions();
+        },
+      },
+      keys: loadOrCreateVapidKeys(fixture.root),
+      subject: "https://workplace.example.ts.net",
+      ...clock,
+      debounceMs: 10,
+      minIntervalMs: 20,
+      fetch: async () => {
+        sends++;
+        return new Response(null, { status: 201 });
+      },
+    });
+  const observe = (
+    current: typeof source,
+    notifier: ReturnType<typeof createNotifier>,
+  ) =>
+    observeOperatorInbox(
+      current,
+      notifier.observe,
+      projectOperatorInbox(current),
+      pendingHumanWaitReminders(current),
+    );
+
+  const original = createNotifier(registry);
+  observe(source, original);
+  original.close();
+  await clock.advance(10);
+  assert.equal(sends, 0);
+
+  using reopened = openTestStore(fixture.filename);
+  const reloaded = { ...source, store: reopened.store };
+  const notifier = createNotifier(
+    createDeviceRegistry({ store: reloaded.store, now: clock.now }),
+  );
+  try {
+    assert.deepEqual(pendingHumanWaitReminders(reloaded), issued);
+    observe(reloaded, notifier);
+    failTimerRead = true;
+    await clock.advance(10);
+    assert.equal(sends, 0);
+    assert.deepEqual(pendingHumanWaitReminders(reloaded), issued);
+    failTimerRead = false;
+    observe(reloaded, notifier);
+    await clock.advance(10);
+    assert.equal(sends, 1);
+    assert.equal(pendingHumanWaitReminders(reloaded).size, 0);
+    observe(reloaded, notifier);
+    await clock.advance(30);
+    assert.equal(sends, 1);
   } finally {
     notifier.close();
   }
