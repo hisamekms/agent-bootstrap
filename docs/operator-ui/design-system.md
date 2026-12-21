@@ -107,6 +107,6 @@ ANSI のマゼンタには `--terminal-magenta`（dark `#c3b4d6`、light `#734f8
 
 ## 変更の確かめ方
 
-1. `bun spike/operator-ui/preview.ts --port <n>` を実行する。表示された URL を開く。
+1. `bun spike/operator-ui/preview.ts --port <n>` を実行する。表示された URL を開く。Tailscale 経由では `--allow-origin https://<host>:<port>` を加え、`tailscale serve --bg --https=<port> http://127.0.0.1:<port>` で接続する（443 では origin のポートを省く）。
 2. 表示幅を 390px と 1440px にする。設定の「表示」で light と dark を切り替え、両方の幅で見る。
 3. Goal 一覧、Goal 詳細、Task 詳細を開く。見出し、行の折り返し、主ボタン、開閉、記録を見る。設定の切り替えと Concierge ドロワーも確かめる。

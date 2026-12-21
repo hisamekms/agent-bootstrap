@@ -434,6 +434,94 @@ test("preview serves the Workplace shell at app paths", async (t) => {
   }
 });
 
+test("preview accepts only explicitly allowed proxy hosts and origins", async (t) => {
+  type ServeOptions = {
+    fetch(
+      request: Request,
+      server: {
+        port: number;
+        upgrade(request: Request, options: unknown): boolean;
+      },
+    ): Response | undefined;
+  };
+  const { Bun } = globalThis as unknown as {
+    Bun: {
+      serve(options: ServeOptions): {
+        port: number;
+        upgrade(request: Request, options: unknown): boolean;
+        stop(): Promise<void>;
+      };
+    };
+  };
+  const server = {
+    port: 8050,
+    upgrade() {
+      return false;
+    },
+    async stop() {},
+  };
+  const serve = t.mock.method(Bun, "serve", () => server);
+  const preview = await startWorkplacePreview(0, [
+    "https://preview.example.ts.net",
+    "https://preview-alt.example.ts.net:8443",
+  ]);
+  try {
+    assert.deepEqual(preview.urls, [
+      `https://preview.example.ts.net/#${new URL(preview.url).hash.slice(1)}`,
+      `https://preview-alt.example.ts.net:8443/#${new URL(preview.url).hash.slice(1)}`,
+    ]);
+    const { fetch } = serve.mock.calls[0]!.arguments[0]!;
+    const request = (host: string, origin?: string) =>
+      fetch(
+        {
+          url: `https://preview.example.ts.net${origin ? "/ws" : "/"}`,
+          method: "GET",
+          headers: new Headers({
+            host,
+            ...(origin ? { origin, upgrade: "websocket" } : {}),
+          }),
+        } as Request,
+        server,
+      )!;
+    assert.equal(request("preview.example.ts.net").status, 200);
+    const shell = request("preview.example.ts.net");
+    assert.match(
+      shell.headers.get("content-security-policy") ?? "",
+      /connect-src 'self' wss:\/\/preview\.example\.ts\.net(?:;|\s)/,
+    );
+    assert.match(
+      shell.headers.get("content-security-policy") ?? "",
+      /manifest-src 'self'; worker-src 'self'/,
+    );
+    assert.equal(
+      request("preview.example.ts.net", "https://preview.example.ts.net")
+        .status,
+      400,
+    );
+    assert.equal(
+      request(
+        "preview-alt.example.ts.net:8443",
+        "https://preview-alt.example.ts.net:8443",
+      ).status,
+      400,
+    );
+    assert.match(
+      request("preview-alt.example.ts.net:8443").headers.get(
+        "content-security-policy",
+      ) ?? "",
+      /wss:\/\/preview-alt\.example\.ts\.net:8443/,
+    );
+    assert.equal(
+      request("preview.example.ts.net", "https://other.example.ts.net").status,
+      403,
+    );
+    assert.equal(request("other.example.ts.net").status, 403);
+    assert.equal(request("preview-alt.example.ts.net").status, 403);
+  } finally {
+    await preview.close();
+  }
+});
+
 test(
   "preview serves the Workplace and answers an authenticated inbox request",
   { timeout: 5000 },
@@ -457,7 +545,7 @@ test(
       assert.match(index.headers.get("content-type") ?? "", /^text\/html/);
       assert.equal(
         index.headers.get("content-security-policy"),
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       );
       assert.match(
         await index.text(),
