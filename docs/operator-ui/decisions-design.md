@@ -15,7 +15,10 @@ document records what the operator needs, the layout chosen from three
 previews, and the host changes that layout needs.
 
 Run `bun spike/operator-ui/preview.ts [--port <n>]` and open the printed
-URL to try Workplace with in-memory examples.
+URL to try Workplace with in-memory examples. For Tailscale, add
+`--port <port> --allow-origin https://<host>:<port>` and run
+`tailscale serve --bg --https=<port> http://127.0.0.1:<port>`. Omit the
+origin port when serving on 443.
 
 ## What the operator needs
 
