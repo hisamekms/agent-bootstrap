@@ -1,19 +1,156 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { formatCoverage, modelBased, pureAdapter } from "domaintrail/testing";
+import * as fc from "fast-check";
+import { taskFlowCommands } from "../src/local-orchestrator/task-flow.ts";
 import { Workflow } from "../src/generated/domain/index.ts";
 import {
   register,
   Workflow as WorkflowTests,
 } from "./generated/domain/index.ts";
 
+const taskId = Workflow.makeTaskId("task-flow-test");
+if (!taskId.ok) throw new Error("invalid-test-task-id");
+const plan: Workflow.PlanTaskFlow = {
+  id: taskId.value,
+  state: "Plan",
+  roundTrips: 0,
+  hold: "",
+};
+const check: Workflow.CheckTaskFlow = { ...plan, state: "Check" };
+
 register(
-  WorkflowTests.contract({
-    make: {
-      TaskId: Workflow.makeTaskId,
-      GoalId: Workflow.makeGoalId,
-      HoldCode: Workflow.makeHoldCode,
-      BranchName: Workflow.makeBranchName,
-      CommitId: Workflow.makeCommitId,
-      Digest64: Workflow.makeDigest64,
-      JournalAttempt: Workflow.makeJournalAttempt,
+  WorkflowTests.contract(
+    {
+      TaskFlow: taskFlowCommands,
+      make: {
+        TaskId: Workflow.makeTaskId,
+        GoalId: Workflow.makeGoalId,
+        HoldCode: Workflow.makeHoldCode,
+        BranchName: Workflow.makeBranchName,
+        CommitId: Workflow.makeCommitId,
+        Digest64: Workflow.makeDigest64,
+        JournalAttempt: Workflow.makeJournalAttempt,
+      },
     },
-  }),
+    {
+      examples: {
+        TaskFlow: {
+          commands: {
+            checkPassed: [[{ ...check, hold: "verification-infrastructure" }]],
+            checkFailed: [
+              [{ ...check, roundTrips: 2 }, { maxRetries: 3 }],
+              [{ ...check, roundTrips: 5 }, { maxRetries: 7 }],
+            ],
+          },
+        },
+      },
+    },
+  ),
 );
+
+// The sequence runner needs a create step. Restore snapshots at the test
+// boundary, including holds that the host can record outside TaskFlow.
+const activeStages = [
+  "Plan",
+  "Implement",
+  "Check",
+  "AiReview",
+  "HumanReview",
+  "MergeQueue",
+] as const satisfies readonly Workflow.TaskFlow["state"][];
+
+function restoreSnapshot(snapshot: Workflow.TaskFlow) {
+  return {
+    ok: true,
+    value: { [snapshot.state]: { aggregate: snapshot, events: {} } },
+    snapshot,
+  } as const;
+}
+
+type SnapshotRestored = {
+  command: "restoreSnapshot";
+  params: Workflow.TaskFlow;
+  result: ReturnType<typeof restoreSnapshot>;
+};
+
+function isSnapshotRestored(value: unknown): value is SnapshotRestored {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "command" in value &&
+    value.command === "restoreSnapshot"
+  );
+}
+
+const generated = WorkflowTests.TaskFlowModelSpec;
+const sequenceSpec = {
+  ...generated,
+  commands: {
+    ...generated.commands,
+    restoreSnapshot: {
+      create: true,
+      params: fc.record({
+        id: fc.constant(plan.id),
+        state: fc.constantFrom(...activeStages),
+        roundTrips: fc.integer({ min: 0, max: 7 }),
+        hold: fc.constantFrom("", "base-unavailable", "path-violation"),
+      }),
+      idFromParams: (snapshot: Workflow.TaskFlow) => snapshot.id,
+      available: () => true,
+      outcomes: activeStages.map((stage) => ({
+        name: stage,
+        targetState: stage,
+      })),
+    },
+    actorFailed: {
+      ...generated.commands.actorFailed,
+      params: fc.constantFrom(
+        { code: "base-unavailable" },
+        { code: "path-violation" },
+      ),
+    },
+  },
+  isTransition(
+    value: unknown,
+  ): value is Workflow.TaskFlowTransition | SnapshotRestored {
+    return isSnapshotRestored(value) || generated.isTransition(value);
+  },
+  validate(transition: Workflow.TaskFlowTransition | SnapshotRestored) {
+    if (transition.command !== "restoreSnapshot")
+      return generated.validate(transition);
+    assert.deepEqual(transition.result.snapshot, transition.params);
+    return { ok: true } as const;
+  },
+  aggregateOf(
+    result: Workflow.TaskFlowTransition["result"] | SnapshotRestored["result"],
+  ) {
+    return "snapshot" in result
+      ? result.snapshot
+      : generated.aggregateOf(result);
+  },
+  eventsOf(
+    result: Workflow.TaskFlowTransition["result"] | SnapshotRestored["result"],
+  ) {
+    return "snapshot" in result ? [] : generated.eventsOf(result);
+  },
+};
+
+test("TaskFlow covers reachable command sequences and requirement failures", async () => {
+  const adapter = pureAdapter(
+    { ...taskFlowCommands, restoreSnapshot },
+    sequenceSpec,
+  );
+  const report = await modelBased(sequenceSpec, adapter, {
+    seed: 42,
+    runs: 6000,
+    maxCommands: 24,
+  });
+  assert.deepEqual(
+    report.coverage
+      .filter(({ status }) => status !== "verified")
+      .map(({ id }) => id),
+    [],
+    formatCoverage(report),
+  );
+});
