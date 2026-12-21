@@ -1310,6 +1310,8 @@ async function launchConcierge(
             configDirectory,
             target.env,
           ),
+          humanWaitReminderThreshold: () =>
+            readLayer("local", configDirectory, target.env).humanWaitReminderMs,
           bootstrapRoot,
           mode,
           initialResume: flags.continue,

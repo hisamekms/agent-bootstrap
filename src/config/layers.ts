@@ -196,6 +196,7 @@ export interface Config {
   recovery?: RecoverySettings;
   pacing?: PacingSettings;
   stall?: StallSettings;
+  humanWaitReminderMs?: number;
   checks?: ChecksConfig;
   actors?: { Executor?: Harness };
   codex?: { model?: string; auth?: "siwc"; workSession?: boolean };
@@ -951,6 +952,22 @@ function validateStall(settings: object, layer: Layer, next: ConfigFix) {
   }
 }
 
+function validateHumanWaitReminder(
+  settings: object,
+  layer: Layer,
+  next: ConfigFix,
+) {
+  if (!Object.hasOwn(settings, "humanWaitReminderMs")) return;
+  const key = "humanWaitReminderMs";
+  if (layer !== "local")
+    invalid(key, "Allowed only in private local.json.", next);
+  const { humanWaitReminderMs: value } = settings as {
+    humanWaitReminderMs: unknown;
+  };
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    invalid(key, "Expected a non-negative integer in milliseconds.", next);
+}
+
 function privateReviewKey(value: unknown) {
   return value && typeof value === "object" && Object.hasOwn(value, "autoMerge")
     ? "review.autoMerge"
@@ -1068,6 +1085,7 @@ export function parseConfig(
       "recovery",
       "pacing",
       "stall",
+      "humanWaitReminderMs",
     );
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
@@ -1105,6 +1123,7 @@ export function parseConfig(
   validateRecovery(raw, layer, next);
   validatePacing(raw, layer, next);
   validateStall(raw, layer, next);
+  validateHumanWaitReminder(raw, layer, next);
   let checks: ChecksConfig | undefined;
   if (Object.hasOwn(raw, "checks")) {
     try {
@@ -1801,6 +1820,7 @@ export function mergeConfig(
       validateRecovery(settings, layer, next);
       validatePacing(settings, layer, next);
       validateStall(settings, layer, next);
+      validateHumanWaitReminder(settings, layer, next);
     }
   }
   if (Object.hasOwn(user, "checks"))
@@ -1816,6 +1836,10 @@ export function mergeConfig(
   if (local.stall) {
     config.stall = local.stall;
     sources.stall = "local";
+  }
+  if (local.humanWaitReminderMs !== undefined) {
+    config.humanWaitReminderMs = local.humanWaitReminderMs;
+    sources.humanWaitReminderMs = "local";
   }
   if (local.recovery) {
     config.recovery = local.recovery;

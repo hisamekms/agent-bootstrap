@@ -63,6 +63,7 @@ import {
   changedInboxIds,
   inboxLimit,
   inboxSnapshot,
+  remindHumanWaits,
   type InboxSource,
 } from "./inbox.ts";
 import {
@@ -129,6 +130,11 @@ import {
 import type { createWorkplaceUpdateControl } from "./workplace-update-control.ts";
 import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
 
+export interface InboxReminderObservation {
+  ids: ReadonlySet<string>;
+  readCurrentInbox: () => ReturnType<typeof operatorInbox>;
+}
+
 interface OperatorApiOptions extends InboxSource {
   stateDirectory: string;
   /** The target's private local.json, fingerprinted when actions stop. */
@@ -143,8 +149,12 @@ interface OperatorApiOptions extends InboxSource {
   scan?: CredentialScanner;
   maxLineBytes?: number;
   pollMs?: number;
-  observeInbox?: (items: ReturnType<typeof operatorInbox>) => void;
+  observeInbox?: (
+    items: ReturnType<typeof operatorInbox>,
+    reminders?: InboxReminderObservation,
+  ) => void;
   observeInboxActive?: () => boolean;
+  humanWaitReminderThreshold?: () => number | undefined;
   terminal?: ConciergeTerminalHub;
   workplaceUpdate?: ReturnType<typeof createWorkplaceUpdateControl>;
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
@@ -1818,6 +1828,27 @@ export async function dispatchOperatorProposalFiles(
   }
 }
 
+export function observeOperatorInbox(
+  source: InboxSource,
+  observe: NonNullable<OperatorApiOptions["observeInbox"]>,
+  items: ReturnType<typeof operatorInbox>,
+  reminders: ReadonlySet<string>,
+) {
+  const readCurrentInbox = () => projectOperatorInbox(source, { limit: -1 });
+  if (reminders.size && items.length === inboxLimit) {
+    const visible = new Set(items.map(({ id }) => id));
+    const additional = readCurrentInbox().filter(
+      ({ id, reminder }) =>
+        reminder && reminders.has(reminder.id) && !visible.has(id),
+    );
+    items = [...items, ...additional];
+  }
+  observe(
+    items,
+    reminders.size ? { ids: reminders, readCurrentInbox } : undefined,
+  );
+}
+
 export async function listenOperatorApi(options: OperatorApiOptions) {
   const { stateDirectory, store, scan, terminal } = options;
   const maxLine = integer(options.maxLineBytes ?? 64 * 1024, 1, 1024 * 1024);
@@ -2414,6 +2445,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       unlinkSync(path);
   }
   let timer: ReturnType<typeof setInterval> | undefined;
+  let nextReminderPoll = 0;
   let closing: Promise<void> | undefined;
   function close() {
     closing ??= new Promise<void>((resolve, reject) => {
@@ -2470,6 +2502,23 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       } catch {
         observe = undefined;
       }
+      let reminders: ReadonlySet<string> = new Set<string>();
+      if (
+        options.humanWaitReminderThreshold &&
+        !writesStopped &&
+        !options.workplace?.signal.aborted &&
+        performance.now() >= nextReminderPoll
+      ) {
+        nextReminderPoll = performance.now() + 60_000;
+        try {
+          reminders = remindHumanWaits(
+            options,
+            options.humanWaitReminderThreshold(),
+          );
+        } catch {
+          // A failed settings or journal read will be retried on the next poll.
+        }
+      }
       if (!subscribed && !observe) return;
       let items: ReturnType<typeof project>;
       try {
@@ -2478,7 +2527,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         return;
       }
       try {
-        observe?.(items);
+        if (observe) observeOperatorInbox(options, observe, items, reminders);
       } catch {
         // The observer must not stop client notifications.
       }

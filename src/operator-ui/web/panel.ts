@@ -4861,6 +4861,15 @@ export function createInboxPanel(
               surface: "decisions",
               ...(!flat && { goalTitle: goalTitle(item.subject.goalId) ?? "" }),
             });
+            if (item.reminder && !node.querySelector(".decision-reminder")) {
+              const reminder = textElement(
+                "p",
+                item.reminder.text,
+                "meta decision-reminder",
+              );
+              reminder.setAttribute("role", "status");
+              node.prepend(reminder);
+            }
             if (queue) {
               node.tabIndex = -1;
               node.dataset.decisionId = item.id;
