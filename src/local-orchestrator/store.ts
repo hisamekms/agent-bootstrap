@@ -67,6 +67,7 @@ import {
   answerExecutorQuestion,
   escalateQuestion,
   executorQuestion,
+  plannerQuestionAnswers,
 } from "./executor-question.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
 import {
@@ -3878,8 +3879,12 @@ export class OrchestratorStore {
         pullRequestUrl,
         lastStageProgressAt,
       });
+      const plannerAnswers = inbox
+        ? []
+        : plannerQuestionAnswers(db, state.taskId);
       return {
         ...view,
+        ...(plannerAnswers.length > 0 && { plannerAnswers }),
         ...(merge && {
           merge: {
             ...merge,

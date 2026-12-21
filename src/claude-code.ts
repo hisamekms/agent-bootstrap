@@ -1,5 +1,8 @@
 import { reviewCriteriaTransportSchema } from "./local-orchestrator/review-criteria.ts";
-import { plannerQuestionTransportSchema } from "./local-orchestrator/question-schema.ts";
+import {
+  plannerClarificationTransportSchema,
+  plannerQuestionTransportSchema,
+} from "./local-orchestrator/question-schema.ts";
 import { investigatorAnswerTransportSchema } from "./local-orchestrator/investigator.ts";
 import { plannerAnswerTransportSchema } from "./local-orchestrator/planner-answer.ts";
 import { randomUUID } from "node:crypto";
@@ -288,6 +291,7 @@ const roleTools = {
 export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
   "goal-turn": JSON.stringify(plannerAnswerTransportSchema),
   "executor-question": JSON.stringify(plannerQuestionTransportSchema),
+  "decision-clarification": JSON.stringify(plannerClarificationTransportSchema),
   investigator: JSON.stringify(investigatorAnswerTransportSchema),
   review: JSON.stringify({
     type: "object",
@@ -950,6 +954,7 @@ function buildClaudeCodeCommand(
             schema === "tasks" ||
             schema === "goal-turn" ||
             schema === "executor-question" ||
+            schema === "decision-clarification" ||
             schema === "investigator"))
       ))
   )
@@ -1032,10 +1037,12 @@ function buildClaudeCodeCommand(
 ${workerScopeRequestInstruction}'`
           : promptAssignment;
   const worker = task.role === "Worker";
-  const readOnlyCheckout =
-    task.role === "Reviewer" ||
-    (task.role === "Planner" &&
-      (schema === "goal-turn" || schema === "executor-question"));
+  const plannerWorkspace =
+    task.role === "Planner" &&
+    (schema === "goal-turn" ||
+      schema === "executor-question" ||
+      schema === "decision-clarification");
+  const readOnlyCheckout = task.role === "Reviewer" || plannerWorkspace;
   const reviewSession =
     task.role === "Reviewer" &&
     schema === "review" &&
@@ -1046,9 +1053,7 @@ ${workerScopeRequestInstruction}'`
       ? !task.secretFileProbe || !task.workSession.resume
       : reviewSession ||
         // Secret-file Planner runs keep no persistent state.
-        (task.role === "Planner" &&
-          (schema === "goal-turn" || schema === "executor-question") &&
-          !secretFile))
+        (plannerWorkspace && !secretFile))
       ? guestWorkSession(
           "claude",
           task.workSession,
