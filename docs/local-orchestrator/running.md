@@ -328,10 +328,12 @@ slot as the TTY launcher. For integration and host-check proposals,
 the pinned file list, one file's diff, and its candidate content.
 
 With `--dev-bridge`, open the private loopback URL printed at startup.
-Keep the URL private. Workplace opens on the **Goal** list. The Concierge
-terminal is in a drawer on the right. **Concierge をたたむ** collapses it to
-a rail, and **Concierge を開く** expands it. Your choice is saved in the
-browser. On narrow screens, the open drawer overlays the work area.
+Keep the URL private. Workplace opens on the **Goal** list. Use the round
+**Concierge を開く** button at the bottom right to open the terminal. It
+opens full screen at 840px or less and in a floating window on wider screens.
+The terminal takes focus as it opens. Use **閉じる** or press `Esc` inside
+the window to close it and return focus to the button. The terminal contents
+and session stay available. Reloading starts with the window closed.
 
 The Workplace tab keeps the link token in `sessionStorage` until the tab
 closes or Workplace restarts. Reloading the tab uses the stored token to
@@ -397,12 +399,16 @@ The **問題** tab offers **やり直す** when a failed Task can be retried.
 Confirming resets the Task's budget window and queues the same work.
 **Goal を取り消す** requires a separate confirmation bound to the branch
 head. If the Goal changes, review the updated Goal before confirming again.
-**Concierge に相談** pastes a draft and moves focus to the terminal.
+**Concierge に相談** hands off a draft and opens the terminal when the draft
+is ready for input.
 
-`F6` moves focus between the work area and the terminal or its collapsed
-drawer button. It collapses an open overlay when returning to the work area
-on narrow screens.
-`Esc` closes the activity popover first.
+`F6` moves focus between the work area and the Concierge terminal, or its
+button when the window is closed. In the full-screen terminal, `F6` closes
+the window and returns focus to the button.
+`Esc` in the work area gives menus, confirmations and decision evidence
+priority. With the floating window open, an otherwise unhandled `Esc`
+outside an input field closes it. In the Concierge terminal, `Esc` closes
+the window before the keystroke reaches the session.
 Open **Settings > Workplace** for environment status, including the key, lock
 and size. The **いま** pill's label includes **環境を準備中** during a build.
 For a missing or stale environment, **環境を作る** previews the network

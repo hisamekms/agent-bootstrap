@@ -133,12 +133,13 @@ second layer.
 ### P6. The browser UI
 
 - The host panel is the main work area and opens on the Goal list.
-  The xterm.js terminal is in a collapsible drawer on the right. The
-  drawer overlays the work area on narrow screens and remembers the
-  operator's open or collapsed preference in the browser.
-- `F6` moves focus between the regions, landing on the drawer button
-  when it is collapsed. The terminal reserves this shortcut for
-  Workplace navigation.
+  The round **Concierge を開く** button at the bottom right opens the
+  xterm.js terminal. It opens full screen at 840px or less and in a floating
+  window on wider screens. Reloading starts with the window closed.
+- `F6` moves focus between the host panel and the terminal, or the Concierge
+  button when the window is closed. From the full-screen terminal, `F6`
+  closes the window and moves focus to the button. Workplace handles
+  this shortcut.
 - The host panel shows, from host data only:
   - `action` items first, then `info` items, from `inbox.subscribe`;
   - a status line with Goal and Task counts;

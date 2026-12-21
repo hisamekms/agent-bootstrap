@@ -3,10 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
-import {
-  createConciergeDrawer,
-  createDrawerResizer,
-} from "../src/operator-ui/web/drawer.ts";
+import { createConciergeWindow } from "../src/operator-ui/web/concierge-window.ts";
 
 test("the workplace serves self-contained assets under its strict CSP", async () => {
   const assets = await loadWorkplaceAssets();
@@ -76,15 +73,14 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(html, /id="decisions"[^>]*hidden/);
   assert.doesNotMatch(html, /id="now"[^>]*hidden/);
   assert.ok(html.indexOf('id="host"') < html.indexOf('id="conversation"'));
-  assert.match(html, /id="drawer-backdrop" aria-hidden="true" hidden/);
-  assert.match(html, /<aside id="conversation" aria-label="Concierge"/);
+  assert.doesNotMatch(html, /id="drawer-(?:backdrop|resizer|toggle)"/);
   assert.match(
     html,
-    /<aside id="conversation"[^>]*>\s*<div\s+id="drawer-resizer"\s+role="separator"\s+aria-orientation="vertical"\s+aria-label="Concierge の幅"\s+aria-controls="conversation"\s+tabindex="0"\s+aria-valuemin="280"\s+aria-valuemax="\d+"\s+aria-valuenow="\d+"[^>]*><\/div>\s*<header>/,
+    /<button\s+type="button"[^>]*id="concierge-fab"[^>]*aria-label="Concierge を開く"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"[^>]*aria-controls="conversation"[^>]*>\s*<svg[^]*?id="concierge-pip"[^>]*hidden/,
   );
   assert.match(
     html,
-    /<button\s+type="button"[^>]*id="drawer-toggle"[^>]*aria-label="Concierge をたたむ"[^>]*aria-expanded="true"[^>]*aria-controls="conversation-content"/,
+    /<section\s+id="conversation"\s+role="dialog"\s+aria-labelledby="concierge-title"\s+hidden\s*>\s*<header>\s*<h2 id="concierge-title">Concierge<\/h2>\s*<button[^>]*id="concierge-close"[^>]*>\s*閉じる/,
   );
   assert.match(
     html,
@@ -186,24 +182,38 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     css,
     /#conversation-content\s*\{[^}]*padding:\s*var\(--space-group\)/,
   );
-  const mobileDrawer = css.match(
-    /@media\s*\(max-width:\s*840px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/,
-  );
-  assert.ok(mobileDrawer?.[1]);
-  const desktopDrawer = css.replace(mobileDrawer[0], "");
+  assert.doesNotMatch(css, /--conversation-(?:rail|width)|drawer-resizer/);
   assert.match(
-    desktopDrawer,
-    /#workplace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*auto\s*[;}]/,
+    css,
+    /#concierge-fab\s*\{[^}]*position:\s*fixed[^}]*inline-size:\s*var\(--size-concierge-fab\)[^}]*block-size:\s*var\(--size-concierge-fab\)[^}]*border-radius:\s*50%/,
   );
-  assert.doesNotMatch(
-    desktopDrawer,
-    /#conversation(?::not\(\[data-collapsed=["']?true["']?\]\))?\s*\{[^}]*position:\s*absolute/,
-  );
+  const desktopWindow = css.match(/#conversation\s*\{([^}]*)\}/)?.[1];
+  assert.ok(desktopWindow);
+  for (const declaration of [
+    /position:\s*fixed/,
+    /inline-size:\s*420px/,
+    /block-size:\s*560px/,
+  ])
+    assert.match(desktopWindow, declaration);
+  const mobileWindow = css.match(
+    /@media\s*\(max-width:\s*840px\)\s*\{\s*#conversation\s*\{([^}]*)\}/,
+  )?.[1];
+  assert.ok(mobileWindow);
+  for (const declaration of [
+    /inset:\s*0/,
+    /inline-size:\s*auto/,
+    /block-size:\s*auto/,
+  ])
+    assert.match(mobileWindow, declaration);
   assert.match(
-    mobileDrawer[1],
-    /#workplace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*var\(--conversation-rail\)\s*[;}]/,
+    css,
+    /\.content\s*\{[^}]*[;\s]padding-block-end:\s*var\(--space-fab-clearance\)/,
   );
-  assert.match(mobileDrawer[1], /#conversation\s*\{[^}]*position:\s*absolute/);
+  // The Goal detail view removes the outer content padding.
+  assert.match(
+    css,
+    /(?:^|[{}])\.goal-detail\s*\{[^}]*[;\s]padding:\s*var\(--space-card\)\s*var\(--space-card\)\s*var\(--space-fab-clearance\)(?:;|})/,
+  );
   for (const selector of [/\.tabbar/, /#conversation\s*>\s*header/])
     assert.match(
       css,
@@ -245,7 +255,14 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
       ...body!.matchAll(/(?:^|(?<=;))\s*([\w-]+):\s*([^;]+)/g),
     ].map(
       ([, property, value]) =>
-        [property!, value!.trim().replace(/\s+/g, " ")] as const,
+        [
+          property!,
+          value!
+            .trim()
+            .replace(/\s+/g, " ")
+            .replace(/\(\s+/g, "(")
+            .replace(/\s+\)/g, ")"),
+        ] as const,
     ),
   }));
   const tokens = {
@@ -255,6 +272,8 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
     "--space-inline": "12px",
     "--space-card": "16px",
     "--space-section": "32px",
+    "--space-fab-clearance":
+      "calc(var(--size-concierge-fab) + 2 * var(--space-card))",
     "--type-screen": "600 20px/1.4 var(--font)",
     "--type-heading": "600 16px/1.4 var(--font)",
     "--type-body": "400 14px/1.6 var(--font)",
@@ -267,6 +286,7 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
     "--radius-sheet": "12px",
     "--radius-round": "999px",
     "--size-row": "56px",
+    "--size-concierge-fab": "56px",
     "--size-primary-button": "120px",
   };
   const root = rules[0];
@@ -304,7 +324,6 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
     ".record-event .record-time { padding-top: 1px }",
     ".pairing-code { font: 600 24px/1.4 var(--mono) }",
     "#pairing input { font: 400 16px/1.4 var(--font) }",
-    ".rail-pip { line-height: 16px }",
   ]);
   for (const { selector, declarations } of rules) {
     for (const [property, value] of declarations) {
@@ -537,248 +556,25 @@ test("the worker shows malformed pushes and routes notification clicks", async (
   ]);
 });
 
-function setupResizer(savedWidth?: string, overlayMode = false) {
-  class ResizerElement extends EventTarget {
+function setupConcierge(narrow = false) {
+  const ownerDocument = Object.assign(new EventTarget(), {
+    activeElement: null as ConciergeElement | null,
+    defaultView: new EventTarget(),
+  });
+
+  class ConciergeElement extends EventTarget {
+    readonly ownerDocument = ownerDocument;
     readonly attributes = new Map<string, string>();
-    readonly properties = new Map<string, string>();
-    readonly dataset: Record<string, string> = {};
-    readonly style = {
-      setProperty: (name: string, value: string) =>
-        this.properties.set(name, value),
-      removeProperty: (name: string) => this.properties.delete(name),
-    };
-    readonly classes = new Set<string>();
-    readonly classList = {
-      add: (name: string) => this.classes.add(name),
-      remove: (name: string) => this.classes.delete(name),
-    };
-    hidden = false;
-    capturedPointer: number | undefined;
-
-    getBoundingClientRect() {
-      return { width: 340, right: viewport };
-    }
-
-    setAttribute(name: string, value: string) {
-      this.attributes.set(name, value);
-    }
-
-    setPointerCapture(id: number) {
-      this.capturedPointer = id;
-    }
-
-    hasPointerCapture(id: number) {
-      return this.capturedPointer === id;
-    }
-
-    releasePointerCapture() {
-      this.capturedPointer = undefined;
-    }
-
-    asElement() {
-      return this as unknown as HTMLElement;
-    }
-  }
-
-  let viewport = 1001;
-  let fits = 0;
-  const writes: [string, string][] = [];
-  const drawer = new ResizerElement();
-  const separator = new ResizerElement();
-  const workplace = new ResizerElement();
-  const media = Object.assign(new EventTarget(), { matches: overlayMode });
-  const controls = createDrawerResizer(
-    drawer.asElement(),
-    separator.asElement(),
-    workplace.asElement(),
-    media,
-    () => fits++,
-    () => ({
-      getItem: (key) =>
-        key === "workplace-concierge-width" ? (savedWidth ?? null) : null,
-      setItem: (key, value) => writes.push([key, value]),
-    }),
-    () => viewport,
-  );
-
-  return {
-    drawer,
-    separator,
-    workplace,
-    writes,
-    get fits() {
-      return fits;
-    },
-    key(key: string, shiftKey = false) {
-      const event = Object.assign(new Event("keydown", { cancelable: true }), {
-        key,
-        shiftKey,
-      });
-      separator.dispatchEvent(event);
-      return event.defaultPrevented;
-    },
-    pointer(type: string, props: Partial<PointerEvent> = {}) {
-      separator.dispatchEvent(
-        Object.assign(
-          new Event(type),
-          { pointerId: 1, button: 0, isPrimary: true },
-          props,
-        ),
-      );
-    },
-    resizeViewport(width: number) {
-      viewport = width;
-      controls.update();
-    },
-    overlay(matches: boolean) {
-      media.matches = matches;
-      media.dispatchEvent(new Event("change"));
-    },
-    check(width: number | undefined, now: number, max = 441) {
-      assert.equal(
-        drawer.properties.get("--conversation-width"),
-        width === undefined ? undefined : `${width}px`,
-      );
-      assert.equal(separator.attributes.get("aria-valuemin"), "280");
-      assert.equal(separator.attributes.get("aria-valuemax"), String(max));
-      assert.equal(separator.attributes.get("aria-valuenow"), String(now));
-      assert.equal(
-        separator.attributes.get("aria-valuetext"),
-        `${now} ピクセル`,
-      );
-    },
-  };
-}
-
-test("the Concierge separator supports keyboard sizing and persists changed widths", () => {
-  const resizer = setupResizer();
-  resizer.check(undefined, 340);
-  assert.equal(resizer.key("Enter"), false);
-  assert.ok(resizer.key("ArrowLeft"));
-  resizer.check(356, 356);
-  assert.ok(resizer.key("ArrowRight", true));
-  resizer.check(292, 292);
-  assert.ok(resizer.key("Home"));
-  resizer.check(280, 280);
-  assert.ok(resizer.key("ArrowRight"));
-  assert.ok(resizer.key("End"));
-  resizer.check(441, 441);
-  resizer.drawer.dataset.collapsed = "true";
-  assert.equal(resizer.key("Home"), false);
-  resizer.drawer.dataset.collapsed = "false";
-  resizer.drawer.hidden = true;
-  assert.equal(resizer.key("Home"), false);
-  assert.equal(resizer.fits, 4);
-  assert.deepEqual(
-    resizer.writes,
-    ["356", "292", "280", "441"].map((width) => [
-      "workplace-concierge-width",
-      width,
-    ]),
-  );
-});
-
-test("the Concierge separator restores and clamps saved widths only on desktop", () => {
-  for (const invalid of [
-    "",
-    "0",
-    "-1",
-    "440px",
-    "NaN",
-    "Infinity",
-    "9007199254740992",
-  ])
-    setupResizer(invalid).check(undefined, 340);
-  setupResizer("200").check(280, 280);
-  // Side by side, the drawer leaves the main column at least 560px.
-  setupResizer("750").check(441, 441);
-  const wide = setupResizer("900");
-  wide.check(441, 441);
-  wide.resizeViewport(1600);
-  wide.check(900, 900, 960);
-  wide.resizeViewport(841);
-  wide.check(281, 281, 281);
-  assert.deepEqual(wide.writes, []);
-  const resizer = setupResizer("550", true);
-  resizer.check(undefined, 340, 601);
-  assert.equal(resizer.key("End"), false);
-  assert.equal(resizer.fits, 0);
-  resizer.overlay(false);
-  resizer.check(441, 441);
-  resizer.resizeViewport(901);
-  resizer.check(341, 341, 341);
-  resizer.overlay(true);
-  resizer.resizeViewport(400);
-  resizer.check(undefined, 280, 280);
-  resizer.resizeViewport(1001);
-  resizer.overlay(false);
-  resizer.check(441, 441);
-  assert.equal(resizer.fits, 4);
-  assert.deepEqual(resizer.writes, []);
-});
-
-test("the Concierge separator tracks a captured primary pointer and saves on drag completion", () => {
-  const resizer = setupResizer();
-  resizer.pointer("pointerdown", { button: 2 });
-  resizer.pointer("pointerdown", { isPrimary: false });
-  assert.equal(resizer.separator.capturedPointer, undefined);
-  resizer.pointer("pointerdown", { clientX: 655 });
-  assert.equal(resizer.separator.capturedPointer, 1);
-  assert.ok(resizer.workplace.classes.has("drawer-resizing"));
-  resizer.pointer("pointermove", { pointerId: 2, clientX: 580 });
-  resizer.check(undefined, 340);
-  resizer.pointer("pointermove", { clientX: 580 });
-  resizer.check(415, 415);
-  resizer.pointer("pointermove", { clientX: 990 });
-  resizer.check(280, 280);
-  assert.deepEqual(resizer.writes, []);
-  resizer.pointer("pointerup");
-  resizer.pointer("lostpointercapture");
-  assert.equal(resizer.separator.capturedPointer, undefined);
-  assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
-
-  resizer.pointer("pointerdown", { clientX: 721 });
-  resizer.pointer("pointermove", { clientX: 100 });
-  resizer.check(441, 441);
-  resizer.separator.releasePointerCapture();
-  resizer.pointer("lostpointercapture");
-  assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
-  assert.equal(resizer.fits, 3);
-  assert.deepEqual(resizer.writes, [
-    ["workplace-concierge-width", "280"],
-    ["workplace-concierge-width", "441"],
-  ]);
-
-  resizer.pointer("pointerdown", { clientX: 400 });
-  resizer.pointer("pointermove", { clientX: 450 });
-  resizer.check(391, 391);
-  resizer.drawer.dataset.collapsed = "true";
-  resizer.resizeViewport(1001);
-  assert.equal(resizer.separator.capturedPointer, undefined);
-  assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
-  resizer.pointer("pointermove", { clientX: 300 });
-  assert.equal(resizer.drawer.properties.get("--conversation-width"), "391px");
-  assert.deepEqual(resizer.writes.at(-1), ["workplace-concierge-width", "391"]);
-});
-
-test("Concierge drawer restores the saved choice only on desktop and persists user actions", () => {
-  class DrawerElement extends EventTarget {
-    readonly dataset: Record<string, string> = {};
-    readonly attributes = new Map<string, string>();
-    readonly glyph = { textContent: "" };
-    title = "";
     hidden = false;
     inert = false;
-    focused = false;
-    readonly ownerDocument = { activeElement: null };
-    header?: EventTarget;
+    title = "";
+    textContent = "";
+    children: ConciergeElement[] = [];
+    readonly tag: string;
 
-    querySelector(selector: string) {
-      return selector === "header" ? this.header : this.glyph;
-    }
-
-    contains(target: DrawerElement | null) {
-      return target === this;
+    constructor(tag = "") {
+      super();
+      this.tag = tag;
     }
 
     setAttribute(name: string, value: string) {
@@ -786,7 +582,22 @@ test("Concierge drawer restores the saved choice only on desktop and persists us
     }
 
     focus() {
-      this.focused = true;
+      assert.equal(this.hidden, false);
+      ownerDocument.activeElement = this;
+    }
+
+    contains(target: ConciergeElement | null): boolean {
+      return (
+        this === target || this.children.some((child) => child.contains(target))
+      );
+    }
+
+    closest(selector: string) {
+      return selector.split(", ").includes(this.tag) ? this : null;
+    }
+
+    click() {
+      this.dispatchEvent(new Event("click"));
     }
 
     asElement() {
@@ -794,174 +605,182 @@ test("Concierge drawer restores the saved choice only on desktop and persists us
     }
   }
 
-  const saved = new Map<string, string>();
-  const storage = () => ({
-    getItem: (key: string) => saved.get(key) ?? null,
-    setItem: (key: string, value: string) => saved.set(key, value),
-  });
-  function setup(overlayMode: boolean) {
-    const drawer = new DrawerElement();
-    const content = new DrawerElement();
-    const button = new DrawerElement();
-    const host = new DrawerElement();
-    const backdrop = new DrawerElement();
-    const header = (drawer.header = new EventTarget());
-    const media = Object.assign(new EventTarget(), { matches: overlayMode });
-    let fitted = 0;
-    const controls = createConciergeDrawer(
-      drawer.asElement(),
-      content.asElement(),
-      button.asElement(),
-      host.asElement(),
-      backdrop.asElement(),
-      media,
-      (collapsed) => {
-        if (!collapsed) fitted++;
-      },
-      storage,
-    );
-    return {
-      click: () => button.dispatchEvent(new Event("click")),
-      open: controls.open,
-      close: controls.close,
-      hide(hidden: boolean) {
-        drawer.hidden = hidden;
-        controls.updateOverlay();
-      },
-      escape(target = header) {
-        const event = Object.assign(
-          new Event("keydown", { cancelable: true }),
-          {
-            key: "Escape",
+  const conversation = new ConciergeElement();
+  const fab = new ConciergeElement();
+  const close = new ConciergeElement();
+  const pip = new ConciergeElement();
+  const host = new ConciergeElement();
+  const input = new ConciergeElement("textarea");
+  const menu = new ConciergeElement("button");
+  const field = new ConciergeElement("input");
+  conversation.children = [close, input];
+  host.children = [menu, field];
+  conversation.hidden = pip.hidden = true;
+  fab.setAttribute("aria-expanded", "false");
+  const media = Object.assign(new EventTarget(), { matches: narrow });
+  let fits = 0;
+  const controls = createConciergeWindow(
+    conversation.asElement(),
+    fab.asElement(),
+    close.asElement(),
+    pip.asElement(),
+    host.asElement(),
+    media,
+    () => {
+      assert.equal(conversation.hidden, false);
+      fits++;
+      input.focus();
+    },
+  );
+  return {
+    controls,
+    conversation,
+    fab,
+    close,
+    pip,
+    host,
+    input,
+    menu,
+    field,
+    ownerDocument,
+    get fits() {
+      return fits;
+    },
+    resize(narrow: boolean) {
+      media.matches = narrow;
+      media.dispatchEvent(new Event("change"));
+    },
+    escape(isComposing = false) {
+      let stopped = false;
+      const event = Object.assign(
+        new Event("keydown", { bubbles: true, cancelable: true }),
+        {
+          key: "Escape",
+          isComposing,
+          stopPropagation() {
+            stopped = true;
           },
-        );
-        target.dispatchEvent(event);
-        return event.defaultPrevented;
-      },
-      outsideClick: () => backdrop.dispatchEvent(new Event("click")),
-      check(collapsed: boolean, expectedFits: number) {
-        const label = collapsed ? "Concierge を開く" : "Concierge をたたむ";
-        assert.equal(controls.collapsed, collapsed);
-        assert.equal(content.hidden, collapsed);
-        assert.equal(drawer.dataset.collapsed, String(collapsed));
-        assert.equal(
-          button.attributes.get("aria-expanded"),
-          String(!collapsed),
-        );
-        assert.equal(button.attributes.get("aria-label"), label);
-        assert.equal(button.title, label);
-        assert.equal(button.glyph.textContent, collapsed ? "←" : "→");
-        assert.equal(fitted, expectedFits);
-        const overlayOpen = overlayMode && !collapsed && !drawer.hidden;
-        assert.equal(host.inert, overlayOpen);
-        assert.equal(backdrop.hidden, !overlayOpen);
-      },
-      button,
-      content,
-    };
-  }
+        },
+      );
+      // EventTarget has no DOM ancestry. Follow the keyboard event's path.
+      const target = ownerDocument.activeElement;
+      if (conversation.contains(target)) conversation.dispatchEvent(event);
+      if (!stopped) target?.dispatchEvent(event);
+      if (!stopped) ownerDocument.dispatchEvent(event);
+      if (!stopped) ownerDocument.defaultView.dispatchEvent(event);
+      return event.defaultPrevented;
+    },
+  };
+}
 
-  setup(true).check(true, 0);
-  const desktop = setup(false);
-  desktop.check(false, 1);
-  desktop.click();
-  desktop.check(true, 1);
-  assert.ok(desktop.button.focused);
-  const reloaded = setup(false);
-  reloaded.check(true, 0);
-  reloaded.open();
-  reloaded.check(false, 1);
-  setup(false).check(false, 1);
-  const overlay = setup(true);
-  overlay.check(true, 0);
-  setup(false).check(false, 1);
-  overlay.open();
-  overlay.check(false, 1);
-  overlay.close();
-  overlay.check(true, 1);
-  setup(false).check(true, 0);
-  overlay.click();
-  overlay.hide(true);
-  overlay.check(false, 2);
-  setup(false).check(false, 1);
-  overlay.hide(false);
-  overlay.check(false, 2);
-  assert.equal(overlay.escape(overlay.content), false);
-  overlay.check(false, 2);
-  assert.equal(overlay.escape(), true);
-  overlay.check(true, 2);
-  assert.ok(overlay.button.focused);
-  setup(false).check(true, 0);
-  overlay.open();
-  overlay.button.focused = false;
-  overlay.outsideClick();
-  overlay.check(true, 3);
-  assert.ok(overlay.button.focused);
-  setup(false).check(true, 0);
-  assert.equal(reloaded.escape(), false);
-  reloaded.check(false, 1);
+test("the Concierge FAB opens a non-modal window and closing it returns focus", () => {
+  const ui = setupConcierge();
+  assert.equal(ui.conversation.hidden, true);
+  assert.equal(ui.fab.hidden, false);
+  assert.equal(ui.escape(), false);
+  ui.fab.click();
+  assert.equal(ui.fab.hidden, true);
+  assert.equal(ui.fab.attributes.get("aria-expanded"), "true");
+  assert.equal(ui.fits, 1);
+  assert.equal(ui.ownerDocument.activeElement, ui.input);
+  assert.equal(ui.host.inert, false);
+  assert.equal(ui.conversation.attributes.get("aria-modal"), "false");
+  ui.close.click();
+  assert.equal(ui.conversation.hidden, true);
+  assert.equal(ui.fab.hidden, false);
+  assert.equal(ui.fab.attributes.get("aria-expanded"), "false");
+  assert.equal(ui.ownerDocument.activeElement, ui.fab);
+
+  ui.fab.click();
+  assert.equal(ui.fits, 2);
+  assert.equal(ui.ownerDocument.activeElement, ui.input);
+  let terminalKeys = 0;
+  ui.input.addEventListener("keydown", () => terminalKeys++);
+  assert.equal(ui.escape(true), false);
+  assert.equal(terminalKeys, 1);
+  assert.equal(ui.conversation.hidden, false);
+  assert.equal(ui.escape(), true);
+  assert.equal(terminalKeys, 1);
+  assert.equal(ui.conversation.hidden, true);
+  assert.equal(ui.ownerDocument.activeElement, ui.fab);
 });
 
-test("the closed Concierge rail counts new notices and output until opened", () => {
-  class Node extends EventTarget {
-    readonly dataset: Record<string, string> = {};
-    readonly attributes = new Map<string, string>();
-    title = "";
-    hidden = false;
-    inert = false;
-    textContent = "";
-    readonly ownerDocument = { activeElement: null };
-    readonly parts = new Map<string, Node>();
-    querySelector(selector: string) {
-      return this.parts.get(selector) ?? null;
-    }
-    contains() {
-      return false;
-    }
-    setAttribute(name: string, value: string) {
-      this.attributes.set(name, value);
-    }
-    focus() {}
-  }
-  const [drawer, content, toggle, host, backdrop] = Array.from(
-    { length: 5 },
-    () => new Node(),
-  ) as Node[];
-  const glyph = new Node();
-  const pip = new Node();
-  toggle!.parts.set(".drawer-glyph", glyph);
-  toggle!.parts.set(".rail-pip", pip);
-  const saved = new Map([["workplace-concierge-collapsed", "true"]]);
-  const controls = createConciergeDrawer(
-    drawer as unknown as HTMLElement,
-    content as unknown as HTMLElement,
-    toggle as unknown as HTMLElement,
-    host as unknown as HTMLElement,
-    backdrop as unknown as HTMLElement,
-    Object.assign(new EventTarget(), { matches: false }),
-    () => {},
-    () => ({
-      getItem: (key: string) => saved.get(key) ?? null,
-      setItem: (key: string, value: string) => saved.set(key, value),
-    }),
+test("full-screen Concierge makes the main content inert only while open", () => {
+  const ui = setupConcierge(true);
+  assert.equal(ui.host.inert, false);
+  ui.fab.click();
+  assert.equal(ui.host.inert, true);
+  assert.equal(ui.conversation.attributes.get("aria-modal"), "true");
+  assert.equal(ui.ownerDocument.activeElement, ui.input);
+
+  ui.resize(false);
+  assert.equal(ui.host.inert, false);
+  ui.host.focus();
+  ui.resize(true);
+  assert.equal(ui.host.inert, true);
+  assert.equal(ui.ownerDocument.activeElement, ui.input);
+  assert.equal(ui.escape(), true);
+  assert.equal(ui.host.inert, false);
+  assert.equal(ui.ownerDocument.activeElement, ui.fab);
+});
+
+test("the floating Concierge yields Escape to main-area menus, confirmations and input", () => {
+  const ui = setupConcierge();
+  ui.fab.click();
+
+  let menuOpen = true;
+  ui.menu.addEventListener("keydown", (event) => {
+    event.preventDefault();
+    menuOpen = false;
+  });
+  ui.menu.focus();
+  assert.equal(ui.escape(), true);
+  assert.equal(menuOpen, false);
+  assert.equal(ui.conversation.hidden, false);
+  assert.equal(ui.ownerDocument.activeElement, ui.menu);
+
+  let confirming = true;
+  ui.ownerDocument.addEventListener(
+    "keydown",
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      confirming = false;
+    },
+    { once: true },
   );
-  assert.equal(controls.collapsed, true);
-  assert.equal(pip.hidden, true);
-  controls.notice("output");
-  controls.notice("output");
-  controls.notice("notice");
-  assert.equal(pip.hidden, false);
-  assert.equal(pip.textContent, "2");
+  ui.host.focus();
+  assert.equal(ui.escape(), true);
+  assert.equal(confirming, false);
+  assert.equal(ui.conversation.hidden, false);
+  assert.equal(ui.ownerDocument.activeElement, ui.host);
+
+  ui.field.focus();
+  assert.equal(ui.escape(), false);
+  assert.equal(ui.conversation.hidden, false);
+  assert.equal(ui.ownerDocument.activeElement, ui.field);
+
+  ui.host.focus();
+  assert.equal(ui.escape(), true);
+  assert.equal(ui.conversation.hidden, true);
+  assert.equal(ui.ownerDocument.activeElement, ui.fab);
+});
+
+test("the Concierge FAB counts new notices and output until opened", () => {
+  const ui = setupConcierge();
+  ui.controls.notice("output");
+  ui.controls.notice("output");
+  ui.controls.notice("notice");
+  assert.equal(ui.pip.hidden, false);
+  assert.equal(ui.pip.textContent, "2");
   assert.equal(
-    toggle!.attributes.get("aria-label"),
+    ui.fab.attributes.get("aria-label"),
     "Concierge を開く（新しい知らせ 2 件）",
   );
-  controls.open();
-  assert.equal(pip.hidden, true);
-  assert.equal(toggle!.attributes.get("aria-label"), "Concierge をたたむ");
-  controls.notice("notice");
-  assert.equal(pip.hidden, true);
-  controls.close();
-  assert.equal(pip.hidden, true);
-  assert.equal(toggle!.attributes.get("aria-label"), "Concierge を開く");
+  ui.fab.click();
+  assert.equal(ui.pip.hidden, true);
+  ui.controls.notice("notice");
+  ui.close.click();
+  assert.equal(ui.pip.hidden, true);
+  assert.equal(ui.fab.attributes.get("aria-label"), "Concierge を開く");
 });

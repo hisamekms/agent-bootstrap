@@ -34,9 +34,10 @@ One window holds two regions:
   pending decisions, running and failed work, Goal progress, diffs,
   and available actions. The host renders it from its own state.
   Model text never renders here unescaped.
-- **Conversation.** The interactive Concierge session is in a collapsible
-  drawer on the right. Its embedded terminal attaches to the
-  `msb exec -t` PTY used by the launcher.
+- **Conversation.** The round **Concierge を開く** button at the bottom right
+  opens the interactive terminal full screen at 840px or less and in a
+  floating window on wider screens. Reloading starts with the window closed.
+  The terminal attaches to the `msb exec -t` PTY used by the launcher.
 
 The operator answers gates in the host panel and talks to the Concierge
 in the conversation. Nothing requires a second terminal. The TTY CLI
@@ -162,6 +163,6 @@ Phase 2 settles the first three; see [phase-2-design.md](phase-2-design.md).
 
 - PTY ownership: settled. Bun's `Bun.spawn` `terminal` option gives the
   host a PTY; no helper is needed (P1, P2).
-- Focus between regions: settled. `F6` moves focus and is never sent to
-  the Concierge (P6).
+- Focus between regions: settled. Workplace handles `F6` to move focus
+  between the host panel and the terminal or its button when closed (P6).
 - `info` items: settled. They appear only in the host panel (P6).
