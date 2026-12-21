@@ -22,12 +22,12 @@ import {
 import { installTerminalTouch } from "./terminal-touch.ts";
 import { clearSessionToken, readSessionToken } from "./session-token.ts";
 import { browserViewHistory, type View } from "./view-history.ts";
-import { viewFromNotification, viewFromPath, viewPath } from "./view-path.ts";
+import { restoreView, viewFromNotification, viewPath } from "./view-path.ts";
 
 const token = readSessionToken(location.hash);
 const url = new URL(location.href);
 const initialView: View = viewFromNotification(url.searchParams.get("view")) ??
-  viewFromPath(url.pathname) ?? { tab: "home" };
+  restoreView(history.state, url.pathname) ?? { tab: "home" };
 let pendingView: View | undefined = initialView.hostCheck
   ? initialView
   : undefined;

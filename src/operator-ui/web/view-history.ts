@@ -39,10 +39,13 @@ export type HostCheckView = {
 export type View = BaseView & { hostCheck?: HostCheckView };
 
 type ParentScreen = Extract<Screen, "home" | "goals" | "improvements">;
-export type ViewHistoryState = {
-  workplaceView: View;
+export type ViewHistoryContext = {
   workplaceParent?: ParentScreen;
+  workplaceParentDetached?: true;
+  workplaceSourceBack?: true;
+  workplaceSettingsBack?: true;
 };
+export type ViewHistoryState = { workplaceView: View } & ViewHistoryContext;
 export type ViewHistory = {
   push(state: ViewHistoryState, path: WorkplacePath): void;
   replace(state: ViewHistoryState, path: WorkplacePath): void;
@@ -162,22 +165,39 @@ export function parentScreen(from: View, to: View): ParentScreen | undefined {
   if (acceptsParent(to, from.tab)) return from.tab;
 }
 
-export function parentFromState(
-  state: unknown,
-  view: View,
-): ParentScreen | undefined {
-  const parent = record(state)?.workplaceParent;
-  if (
+export function historyContext(state: unknown, view: View): ViewHistoryContext {
+  const entry = record(state);
+  const parent = entry?.workplaceParent;
+  const { settings, ...base } = view;
+  const source = base.hostCheck?.back ?? base;
+  const { taskId, ...primary } = source;
+  const hasParent =
+    (!taskId || primary.goalId) &&
     (parent === "home" || parent === "goals" || parent === "improvements") &&
-    acceptsParent(view, parent)
-  )
-    return parent;
+    acceptsParent(primary, parent);
+  return {
+    ...(hasParent && {
+      workplaceParent: parent,
+      ...(entry?.workplaceParentDetached === true && {
+        workplaceParentDetached: true,
+      }),
+    }),
+    ...((base.hostCheck || (base.taskId && base.goalId)) &&
+      entry?.workplaceSourceBack === true && { workplaceSourceBack: true }),
+    ...(settings &&
+      entry?.workplaceSettingsBack === true && {
+        workplaceSettingsBack: true,
+      }),
+  };
 }
 
-export function viewState(view: View, parent?: ParentScreen): ViewHistoryState {
+export function viewState(
+  view: View,
+  context?: ViewHistoryContext,
+): ViewHistoryState {
   return {
     workplaceView: normalize(view),
-    ...(parent && acceptsParent(view, parent) && { workplaceParent: parent }),
+    ...historyContext(context, view),
   };
 }
 

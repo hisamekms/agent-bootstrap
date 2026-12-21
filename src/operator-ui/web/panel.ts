@@ -135,7 +135,7 @@ import {
 import { icon, visual, workStateMark } from "./icons.ts";
 import {
   normalize,
-  parentFromState,
+  historyContext,
   parentScreen,
   screens,
   viewKey,
@@ -146,6 +146,7 @@ import {
   type Screen,
   type View,
   type ViewHistory,
+  type ViewHistoryContext,
 } from "./view-history.ts";
 import { restoreView, viewPath } from "./view-path.ts";
 import {
@@ -1420,6 +1421,7 @@ export function createInboxPanel(
   let lastDecisionId: string | undefined;
   let onHome = true;
   const cardChange = queue && element("home-decision-change");
+  let cardChangeTimer: ReturnType<typeof setTimeout> | undefined;
   const narrow = queue && window.matchMedia?.("(max-width: 840px)");
   const compactList = queue && element("decision-compact");
   if (compactList) compactList.hidden = true;
@@ -1430,12 +1432,17 @@ export function createInboxPanel(
     () => {
       showAll = !showAll;
       lastDecisionId = undefined;
-      if (cardChange) cardChange.textContent = "";
+      clearCardChange();
       updateDecisionLimit();
     },
     "link self-start",
   );
   more.setAttribute("aria-controls", "home-human-cards decision-compact");
+
+  function clearCardChange() {
+    clearTimeout(cardChangeTimer);
+    if (cardChange) cardChange.textContent = "";
+  }
 
   function rememberDecision(target: EventTarget | null) {
     if (!(target instanceof Node)) return;
@@ -1469,9 +1476,17 @@ export function createInboxPanel(
       : undefined;
     if (first && onHome && queueVisible) {
       lastDecisionId = first.dataset.decisionId;
-      if (cardChange && previousId && !remembered)
-        cardChange.textContent = "次の判断を表示しました。";
-    } else if (cardChange) cardChange.textContent = "";
+      if (cardChange && previousId && !remembered) {
+        clearCardChange();
+        const title = first
+          .querySelector(".decision-question")
+          ?.textContent?.trim();
+        cardChange.textContent = title
+          ? `次の判断を表示しました。 ${title}`
+          : "次の判断を表示しました。";
+        cardChangeTimer = setTimeout(clearCardChange, 3000);
+      }
+    } else clearCardChange();
     const focusWillHide =
       limited &&
       (keyboardCards.some((card) => card !== first && card.contains(active)) ||
@@ -4656,7 +4671,7 @@ export function createInboxPanel(
       if (!overview && onHome) {
         showAll = false;
         lastDecisionId = undefined;
-        if (cardChange) cardChange.textContent = "";
+        clearCardChange();
       }
       onHome = overview;
       const returning = activeTab && !onDecisionsTab;
@@ -13308,8 +13323,9 @@ export function createHostPanel(
   // pushed twice, and the screen restored from history until it has loaded.
   let historyKey = viewKey(view);
   let historyPath: string = viewPath(view);
-  let returnScreen =
-    initialView && parentFromState(initialHistoryState, initialView);
+  let navigationContext = initialView
+    ? historyContext(initialHistoryState, initialView)
+    : {};
   let restoredView: View | undefined;
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
@@ -14615,9 +14631,12 @@ export function createHostPanel(
       leaveWorkplaceSettings();
       if (section === "workplace") notice.textContent = "";
     }
+    recordView(
+      { ...view, settings: section },
+      settings && record === "push" ? "replace" : record,
+    );
     settings = section;
     view.settings = section;
-    recordView(view, record);
     updateVisibility();
     element(`settings-${section}`).focus();
     if (section === "notifications") openNotifications();
@@ -14645,22 +14664,34 @@ export function createHostPanel(
 
   function closeSettings() {
     if (!settings) return false;
+    if (navigationContext.workplaceSettingsBack && viewHistory?.back)
+      viewHistory.back();
+    else {
+      if (navigationContext.workplaceSettingsBack)
+        navigationContext = detachedParent();
+      finishCloseSettings("replace");
+    }
+    return true;
+  }
+
+  function finishCloseSettings(record: "none" | "replace") {
     closeStop(false);
     leaveWorkplaceSettings();
     settings = undefined;
     delete view.settings;
-    recordView(view, "push");
+    recordView(view, record);
     updateVisibility();
     const target =
       settingsTrigger?.isConnected && !settingsTrigger.closest("[hidden]")
         ? settingsTrigger
         : homeVisible()
           ? decisionHeading
-          : screenBack;
+          : view.goalId && !view.taskId
+            ? (operationTargets(workContent())("back-list") ?? screenBack)
+            : screenBack;
     target.focus({ preventScroll: true });
     settingsTrigger = undefined;
     void refresh(false);
-    return true;
   }
 
   function leaveWorkplaceSettings() {
@@ -14739,7 +14770,7 @@ export function createHostPanel(
   }
 
   function backLabel() {
-    switch (returnScreen) {
+    switch (navigationContext.workplaceParent) {
       case "goals":
         return "← すべての Goal";
       case "improvements":
@@ -14751,8 +14782,11 @@ export function createHostPanel(
 
   function goBack() {
     if (closeSettings()) return;
-    if (returnScreen && viewHistory?.back) viewHistory.back();
-    else navigate({ tab: returnScreen ?? "home" }, undefined, false, "replace");
+    const { workplaceParent, workplaceParentDetached } = navigationContext;
+    if (workplaceParent && !workplaceParentDetached && viewHistory?.back)
+      viewHistory.back();
+    else
+      navigate({ tab: workplaceParent ?? "home" }, undefined, false, "replace");
   }
 
   screenBack.addEventListener("click", goBack);
@@ -15029,7 +15063,7 @@ export function createHostPanel(
       const back = action(
         "",
         "back-goal",
-        () => navigate({ tab: "goals", goalId }),
+        () => returnToSource({ tab: "goals", goalId }),
         "link",
       );
       back.append(
@@ -15066,11 +15100,42 @@ export function createHostPanel(
     const key = viewKey(next);
     if (record === "replace" || (record === "push" && key !== historyKey)) {
       const path = pathFor(next);
-      if (record === "push") returnScreen = parentScreen(view, next);
-      viewHistory?.[record](viewState(next, returnScreen), path);
+      if (record === "push") navigationContext = contextForPush(next);
+      navigationContext = historyContext(navigationContext, next);
+      viewHistory?.[record](viewState(next, navigationContext), path);
       historyPath = path;
     }
     historyKey = key;
+  }
+
+  function contextForPush(next: View): ViewHistoryContext {
+    const { settings: nextSettings, ...base } = next;
+    if (nextSettings && !view.settings && viewKey(base) === viewKey(view))
+      return { ...navigationContext, workplaceSettingsBack: true };
+    if (
+      !view.settings &&
+      ((next.taskId &&
+        !view.taskId &&
+        next.goalId &&
+        next.goalId === view.goalId) ||
+        (next.hostCheck && viewKey(next.hostCheck.back) === viewKey(view)))
+    )
+      return { ...navigationContext, workplaceSourceBack: true };
+    const parent = parentScreen(view, next);
+    return parent ? { workplaceParent: parent } : {};
+  }
+
+  function detachedParent(): ViewHistoryContext {
+    const { workplaceParent } = navigationContext;
+    return workplaceParent
+      ? { workplaceParent, workplaceParentDetached: true }
+      : {};
+  }
+
+  function returnToSource(next: View, decisionId?: string, replace = false) {
+    if (!replace && navigationContext.workplaceSourceBack && viewHistory?.back)
+      viewHistory.back();
+    else navigate(next, decisionId, false, "replace", detachedParent());
   }
 
   function navigate(
@@ -15078,13 +15143,15 @@ export function createHostPanel(
     decisionId?: string,
     fromGoalSwitcher = false,
     record: "push" | "replace" | "none" = "push",
+    replacementContext: ViewHistoryContext = {},
   ) {
     if (next.settings) {
       const { settings: _settings, ...base } = next;
       next = base;
     }
     closeMenu();
-    if (record === "replace" && !fromGoalSwitcher) returnScreen = undefined;
+    if (record === "replace" && !fromGoalSwitcher)
+      navigationContext = replacementContext;
     recordView(next, record);
     restoredView = undefined;
     closeStop(false);
@@ -15170,12 +15237,11 @@ export function createHostPanel(
     };
     const current: View = { tab: "home", hostCheck };
     const panel = element("host-check-detail");
-    const goBack = (record: "push" | "replace" = "push") =>
-      navigate(
+    const returnFromCheck = (answered = false) =>
+      returnToSource(
         back,
         back.tab === "home" ? source.itemId : undefined,
-        false,
-        record,
+        answered,
       );
     const backButton = action(
       back.tab === "goals"
@@ -15184,7 +15250,7 @@ export function createHostPanel(
           : "← Goal"
         : "← 戻る",
       "host-check:back",
-      () => goBack(),
+      () => returnFromCheck(),
       "link",
     );
     inbox?.cancelConfirmation(element("home"));
@@ -15237,7 +15303,7 @@ export function createHostPanel(
               ? "ホスト検査の承認を記録しました。"
               : "ホスト検査の却下を記録しました。";
           // The answered check is not a screen to come back to.
-          goBack("replace");
+          returnFromCheck(true);
         },
       );
       updateHostCheck = form.update;
@@ -16424,9 +16490,25 @@ export function createHostPanel(
       navigate({ tab: "home" }, undefined, false, "replace");
       return;
     }
-    returnScreen = parentFromState(state, restored);
+    navigationContext = historyContext(state, restored);
     historyPath = path ?? pathFor(restored);
+    const { settings: _settings, ...base } = view;
+    if (settings && !restored.settings && viewKey(restored) === viewKey(base)) {
+      finishCloseSettings("none");
+      return;
+    }
+    const focusCheck =
+      !restored.settings &&
+      view.hostCheck &&
+      viewKey(view.hostCheck.back) === viewKey(restored)
+        ? view.hostCheck.itemId
+        : undefined;
     showView(restored, "none");
+    if (focusCheck) {
+      pendingFocus = focusCheck;
+      setCompact(false);
+      focusDecision();
+    }
     if (restored.goalId || restored.taskId) restoredView = view;
   }
 

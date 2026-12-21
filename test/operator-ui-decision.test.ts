@@ -2479,6 +2479,7 @@ test("home limits narrow decisions and keeps shortcuts on visible cards", async 
 
 test("a narrow home keeps an untouched card until it disappears", async (t) => {
   const { elements, inbox, findAction } = hostDocument(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   Object.assign(window, {
     matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
   });
@@ -2486,6 +2487,10 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   reading.at = "2026-11-26T10:00:00Z";
   const priority = row(first, "priority");
   priority.at = "2026-11-26T09:00:00Z";
+  assert.ok("answer" in reading && reading.answer.kind === "goal");
+  assert.ok("answer" in priority && priority.answer.kind === "goal");
+  reading.answer.title = "Goal A の登録";
+  priority.answer.title = "Goal B の登録";
   let entries = [reading];
   const channel = goalChannel([]);
   const request = channel.request.bind(channel);
@@ -2515,13 +2520,18 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   await host.refresh();
   assert.equal(findAction(`card:${reading.id}`, inbox), undefined);
   assert.equal(firstCard?.hidden, false);
-  assert.equal(
-    elements.get("home-decision-change")!.textContent,
-    "次の判断を表示しました。",
-  );
+  const change = elements.get("home-decision-change")!;
+  assert.match(change.textContent, /^次の判断を表示しました。.*Goal B/);
 
+  t.mock.timers.tick(2000);
   entries = [reading];
   await host.refresh();
+  assert.equal(findAction(`card:${reading.id}`, inbox)?.hidden, false);
+  assert.match(change.textContent, /^次の判断を表示しました。.*Goal A/);
+  t.mock.timers.tick(1000);
+  assert.match(change.textContent, /^次の判断を表示しました。/);
+  t.mock.timers.tick(2000);
+  assert.equal(change.textContent, "");
   entries = [reading, priority];
   await host.refresh();
   elements.get("decision-compact-toggle")!.click();
@@ -5227,6 +5237,7 @@ test("a successful device reconnect enables all-stop for the new Workplace", asy
     },
   } as WorkplaceChannel);
   host.connect(true);
+  elements.get("workplace-menu-goals")!.click();
   await settle();
   const goals = elements.get("goal-content")!;
   click("goal-G1", goals);
@@ -6115,21 +6126,27 @@ test("Goal detail opens its host-check proposal and explains when approval is di
   assert.ok(proposal.kind === "host-check" && proposal.title);
   assert.notEqual(proposal.title, goal.title);
   const requests: Array<[string, unknown]> = [];
-  const host = createHostPanel({
-    socket: { readyState: 1 },
-    allowHostChecks: false,
-    async request<M extends keyof Methods>(
-      method: M,
-      params: Methods[M]["params"],
-    ) {
-      requests.push([method, params]);
-      if (method === "inbox.list")
-        return methods["inbox.list"]({}).filter(
-          (item) => item.kind !== "host-check",
-        ) as Methods[M]["result"];
-      return methods[method](params);
-    },
-  } as unknown as WorkplaceChannel);
+  const session = sessionHistory(() => session.back(host));
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      allowHostChecks: false,
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        requests.push([method, params]);
+        if (method === "inbox.list")
+          return methods["inbox.list"]({}).filter(
+            (item) => item.kind !== "host-check",
+          ) as Methods[M]["result"];
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
   host.connect();
   elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -6147,6 +6164,9 @@ test("Goal detail opens its host-check proposal and explains when approval is di
   assert.ok(detail.visibleText.includes(proposal.title));
   click("host-check:back", detail);
   await settle();
+  assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
+  assert.equal(session.paths[session.index], "/goals/G25");
+  assert.equal(session.paths.length, 4);
   click(action, goals);
   await settle();
   assert.ok(detail.visibleText.includes(proposal.title));
@@ -6172,6 +6192,12 @@ test("Goal detail opens its host-check proposal and explains when approval is di
     [["proposal.answer", { ...next.proposal, decision: "reject" }]],
   );
   assert.equal(goals.hidden, false);
+  assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
+  click("back-list", goals);
+  await settle();
+  assert.equal(goals.querySelector("h2")?.textContent, "すべての Goal");
+  assert.equal(session.paths[session.index], "/goals");
+  assert.equal(session.paths.length, 4);
 });
 
 test("Task detail opens the host-check decision and sends protected paths for combined approval", async (t) => {
@@ -9927,10 +9953,25 @@ test("Goal and problem screens return to their parent without adding history ent
   session.forward(host);
   await settle();
   assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
+  click("task-G1-7", goals);
+  await settle();
+  click("back-goal", goals);
+  await settle();
+  assert.equal(session.index, 2);
+  assert.equal(session.paths.at(-1), "/tasks/G1-7");
+  assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
+  elements.get("workplace-menu-settings")!.click();
+  await settle();
+  assert.equal(screenBack.textContent, "← 戻る");
+  screenBack.click();
+  await settle();
+  assert.equal(session.index, 2);
+  assert.equal(session.paths.at(-1), "/settings/delegation");
+  assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
   click("back-list", goals);
   await settle();
   assert.equal(goals.querySelector("h2")?.textContent, "すべての Goal");
-  assert.equal(session.paths.length, 3);
+  assert.equal(session.paths.length, 4);
   assert.equal(session.index, 1);
   screenBack.click();
   await settle();
@@ -9941,11 +9982,18 @@ test("Goal and problem screens return to their parent without adding history ent
   elements.get("problem-list-open")!.click();
   await settle();
   assert.equal(screenBack.textContent, "← 改善と修理の記録");
+  elements.get("workplace-menu-settings")!.click();
+  await settle();
+  screenBack.click();
+  await settle();
+  assert.equal(session.index, 2);
+  assert.equal(elements.get("problem-list")!.hidden, false);
+  assert.equal(screenBack.textContent, "← 改善と修理の記録");
   screenBack.click();
   await settle();
   assert.equal(elements.get("improvement-overview")!.hidden, false);
   assert.equal(session.index, 1);
-  assert.equal(session.paths.length, 3);
+  assert.equal(session.paths.length, 4);
   session.forward(host);
   await settle();
   assert.equal(screenBack.textContent, "← 改善と修理の記録");
@@ -9961,9 +10009,9 @@ test("Goal and problem screens return to their parent without adding history ent
   assert.equal(session.index, 0);
 });
 
-test("direct links to problems and Goal details return to home in place", async (t) => {
+test("direct links to settings, problems and Goal details return to home in place", (t) => {
   const { click, elements } = hostDocument(t);
-  const session = sessionHistory();
+  const session = sessionHistory(() => session.back(host));
   const host = createHostPanel(
     undefined,
     undefined,
@@ -9975,10 +10023,33 @@ test("direct links to problems and Goal details return to home in place", async 
   click("back-list", elements.get("goal-content")!);
   assert.equal(elements.get("home")!.hidden, false);
   assert.deepEqual(session.paths, ["/"]);
+  host.restore(null, "/settings/display");
+  elements.get("screen-back")!.click();
+  assert.equal(elements.get("home")!.hidden, false);
+  assert.deepEqual(session.paths, ["/"]);
   host.restore(null, "/problems");
   elements.get("screen-back")!.click();
   assert.equal(elements.get("home")!.hidden, false);
   assert.deepEqual(session.paths, ["/"]);
+});
+
+test("opening and closing settings repeatedly leaves one forward entry", (t) => {
+  const { elements } = hostDocument(t);
+  const session = sessionHistory(() => session.back(host));
+  const host = createHostPanel(
+    undefined,
+    undefined,
+    undefined,
+    session.history,
+  );
+  for (let i = 0; i < 2; i++) {
+    elements.get("workplace-menu-settings")!.click();
+    elements.get("settings-display")!.click();
+    elements.get("screen-back")!.click();
+    assert.equal(elements.get("home")!.hidden, false);
+    assert.equal(session.index, 0);
+    assert.deepEqual(session.paths, ["/", "/settings/display"]);
+  }
 });
 
 test("browser back and forward move between Goal list, Goal, Task, and home screens", async (t) => {
@@ -9988,7 +10059,7 @@ test("browser back and forward move between Goal list, Goal, Task, and home scre
     () => {},
   );
   const requests: (keyof Methods)[] = [];
-  const session = sessionHistory();
+  const session = sessionHistory(() => session.back(host));
   const host = createHostPanel(
     {
       socket: { readyState: 1 },
@@ -10084,19 +10155,19 @@ test("browser back and forward move between Goal list, Goal, Task, and home scre
     "/",
     "/history",
     "/problems",
-    "/settings/delegation",
     "/settings/display",
-    "/problems",
   ]);
-  session.back(host);
-  assert.equal(elements.get("display-settings")!.hidden, false);
-  session.back(host);
-  assert.equal(elements.get("delegation")!.hidden, false);
-  session.forward(host);
-  session.forward(host);
+  assert.equal(session.index, 4);
   assert.equal(elements.get("settings")!.hidden, true);
+  session.back(host);
+  assert.equal(elements.get("decision-history-view")!.hidden, false);
+  session.forward(host);
   assert.equal(elements.get("problem-list")!.hidden, false);
-  assert.equal(session.screens().length, 8);
+  session.forward(host);
+  assert.equal(elements.get("display-settings")!.hidden, false);
+  elements.get("screen-back")!.click();
+  assert.equal(elements.get("problem-list")!.hidden, false);
+  assert.equal(session.screens().length, 6);
   assert.ok(!requests.includes("goal.discard"));
 });
 
@@ -10227,7 +10298,7 @@ test("a host-check deep link keeps its path while deferring the proposal read", 
   assert.ok(requests.includes("proposal.get"));
   assert.deepEqual(session.paths, [path]);
   click("host-check:back", detail);
-  assert.deepEqual(session.paths, [path, "/"]);
+  assert.deepEqual(session.paths, ["/"]);
 });
 
 test("browser history falls back to home for unknown screens and Goal list for missing records", async (t) => {

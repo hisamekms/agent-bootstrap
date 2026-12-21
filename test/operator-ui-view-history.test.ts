@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   browserViewHistory,
+  historyContext,
   viewFromState,
   viewKey,
   viewState,
@@ -179,4 +180,29 @@ test("history restores a legacy problems entry inside improvements", () => {
     tab: "improvements",
     problems: true,
   });
+});
+
+test("history preserves the parent through a Task, host check and settings", () => {
+  const goal = { tab: "goals", goalId: "goal-G1" } as const;
+  const task = { ...goal, taskId: "task-G1-7" };
+  const check = {
+    tab: "home",
+    hostCheck: { id: "p", digest, back: goal },
+  } as const;
+  const context = {
+    workplaceParent: "goals",
+    workplaceSourceBack: true,
+    workplaceSettingsBack: true,
+  } as const;
+  for (const view of [task, check]) {
+    const settings = { ...view, settings: "display" } as const;
+    const state = structuredClone(viewState(settings, context));
+    assert.deepEqual(historyContext(state, viewFromState(state)!), context);
+    assert.deepEqual(historyContext(state, goal), { workplaceParent: "goals" });
+  }
+  const detached = {
+    workplaceParent: "goals",
+    workplaceParentDetached: true,
+  } as const;
+  assert.deepEqual(historyContext(viewState(goal, detached), goal), detached);
 });
