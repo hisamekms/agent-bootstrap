@@ -8377,6 +8377,32 @@ test("closing Goal settings cancels confirmations and permits a refresh", async 
   assert.equal(findAction(`base:${goal.id}:confirm`, goals), undefined);
 });
 
+test("Workplace shows screened review findings in the held Task controls", (t) => {
+  decisionDocument(t);
+  const task = createPreviewMethods(
+    () => {},
+    () => {},
+  )["task.get"]({ id: "task-G1-4" });
+  const controls = taskWorkflowControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "ai-review",
+        holdReason: "investigator-human",
+        originalHoldReason: "review-concern",
+        reviewFindings: { text: "空の入力で記録が失われます。", masked: false },
+      },
+    },
+    { request: async () => assert.fail("rendering sends no request") },
+    () => {},
+  );
+  assert.match(
+    (controls as unknown as TestElement).visibleText,
+    /Reviewer の指摘.*空の入力で記録が失われます。/s,
+  );
+});
+
 for (const stage of [
   "implement",
   "check",

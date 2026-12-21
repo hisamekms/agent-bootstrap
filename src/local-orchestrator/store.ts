@@ -1545,6 +1545,7 @@ const eventColumns =
 const v2AutomaticHold = (
   s: string,
 ) => `(${s}.hold_reason IN ('investigator-replan', 'scope-replan')
+  OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern')
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
   OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e

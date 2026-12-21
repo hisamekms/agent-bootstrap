@@ -369,7 +369,7 @@ Goal ごとに合計 3 回まで。人の再開、Workplace の
   Investigator の診断・修理・計画し直しと、それぞれの上限は既存の経路が持つ。
   `ab-code` の下書きも Investigator が今も作る。当番は `unknown-class` などで既存の下書きがなく、
   D2 の条件を満たすときに下書きを補う。
-- [ADR 0006 D19](adr-0006-five-stage-workflow.md#d19-止まった理由を-4-つに分け自動の回復に-task-ごとの総予算を置く)の
+- [ADR 0006 D19](adr-0006-five-stage-workflow.md#d19-止まった理由を分類し自動の回復に-task-ごとの総予算を置く)の
   停止種別、検証済みの自動再開条件、上限は先に適用する。D1 はそのうち固定 `human-only` の
   内訳であり、当番の使用分は総予算に入る。再発の判定は段階・対象・証拠で行う。
 - [v2 の担い手と回復](v2-actors-and-recovery.md)の知識の範囲、Goal ノートの来歴、質問待ちで
