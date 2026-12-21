@@ -22,6 +22,7 @@ import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
 import {
   checkDigest as conductorCheckVersion,
   fixture as conductorFixture,
+  startAdvisoryEnvironment,
 } from "./conductor-fixture.ts";
 import {
   IntegrationJournal,
@@ -1885,6 +1886,67 @@ test("a pending Task proposal prevents Goal completion and shows operator attent
   await f.publisher().tick();
   assert.equal(f.store.getGoal(f.goalId)?.status, "active");
 });
+
+for (const finish of ["merge", "withdraw"] as const) {
+  test(`mid-advisory Task publication can open a PR and ${finish}`, async () => {
+    using f = fixture();
+    f.ready();
+    const reservation = f.store.reserveConductorExecution(randomUUID(), {
+      work: "advisory-check",
+      task: f.stage(),
+    })!;
+    const { runId, environment } = f.store.runConductorExecution(
+      reservation,
+      () => {
+        const runId = f.store.beginCheckRun({
+          taskId: f.taskId,
+          name: "advice",
+          location: "verification-vm",
+          mode: "advisory",
+          point: "before-ai-review",
+          commit: candidate,
+        });
+        f.store.conductorWrite((_db, audit) =>
+          audit.append("check.advisory-attempt", "task", f.taskId, {
+            runId,
+            conductorExecutionId: reservation.id,
+          }),
+        );
+        return {
+          runId,
+          environment: startAdvisoryEnvironment(f.store, f.taskId),
+        };
+      },
+    );
+    try {
+      const publisher = f.publisher();
+      await publisher.tick();
+      assert.deepEqual(f.mutations, ["export", "push", "create-pr"]);
+      if (finish === "merge") {
+        f.action("approve", undefined, "squash");
+        await publisher.tick();
+        assert.equal(f.stage().stage, "done");
+        assert.equal(f.mergeCalls.length, 1);
+      } else {
+        f.action("withdraw");
+        await publisher.tick();
+        assert.equal(f.stage().stage, "withdrawn");
+        assert.equal(f.pr()?.state, "closed");
+        assert.equal(f.branchHead(), null);
+      }
+      assert.equal(f.store.getExecution(environment)?.status, "running");
+    } finally {
+      f.store.finishExecution(environment, "succeeded");
+      f.store.workflowWrite((db, audit) =>
+        finishCheckRun(db, audit, { runId, status: "interrupted" }),
+      );
+      f.store.settleConductorExecution(reservation, {
+        executionId: reservation.id,
+        outcome: "interrupted",
+      });
+    }
+  });
+}
 
 test("withdrawal closes the PR and a withdrawn-only Goal returns to planning", async () => {
   using f = fixture();

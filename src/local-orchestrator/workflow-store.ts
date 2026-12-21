@@ -303,6 +303,10 @@ type WorkflowEvent =
   | "check.run-started"
   | "check.run-finished"
   | "check.vm-authorized"
+  | "check.advisory-queued"
+  | "check.advisory-attempt"
+  | "check.advisory-settled"
+  | "check.advisory-notice"
   | "host-check.v2-requested"
   | "host-check.v2-decided"
   | "host-check.v2-carried-over"
@@ -1525,7 +1529,6 @@ export function v2AdvisoryChecks(
       state.candidateCommit,
       state.candidateDigest,
     );
-  if (!evidence) return [];
   return db
     .query<{
       name: string;
@@ -1534,11 +1537,27 @@ export function v2AdvisoryChecks(
       result: string;
     }>(
       `SELECT check_name AS name, location, status, result_json AS result FROM check_runs
-         WHERE task_id = ? AND commit_oid = ? AND mode = 'advisory' AND point = 'before-ai-review'
-         AND status NOT IN ('running', 'skipped')
-         AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid`,
+         WHERE task_id = ?1 AND mode = 'advisory' AND point = 'before-ai-review'
+         AND status NOT IN ('running', 'skipped', 'interrupted')
+         AND (
+           (commit_oid = ?2 AND id IN (SELECT value FROM json_each(?3)))
+           OR id IN (
+             SELECT json_extract(f.data, '$.runId') FROM events f
+             JOIN events q ON q.id = json_extract(f.data, '$.jobId')
+             WHERE f.kind = 'check.advisory-settled' AND f.subject_kind = 'task'
+               AND f.subject_id = ?1 AND json_extract(q.data, '$.binding.head') = ?2
+               AND json_extract(q.data, '$.candidateDigest') = ?4
+               AND json_extract(q.data, '$.binding.checkDefinitionVersion') = ?5
+           )
+         ) ORDER BY rowid`,
     )
-    .all(state.taskId, state.candidateCommit, evidence.ids)
+    .all(
+      state.taskId,
+      state.candidateCommit,
+      evidence?.ids ?? "[]",
+      state.candidateDigest,
+      state.checkDigest,
+    )
     .map(({ result, ...run }) => {
       const { exitCode = null, lastLines = [] } = JSON.parse(result ?? "{}");
       return { ...run, exitCode, tail: lastLines.join("\n") };
@@ -2296,7 +2315,7 @@ function firstV2Tasks() {
       ) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
-          AND e.status IN ('queued', 'running')
+          AND e.status IN ('queued', 'running') AND e.mode <> 'advisory-check'
       )`;
 }
 

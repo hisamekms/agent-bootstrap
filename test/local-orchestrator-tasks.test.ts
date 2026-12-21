@@ -5817,6 +5817,7 @@ for (const scenario of [
 
 for (const scenario of [
   "cached",
+  "cached-advisory-boundary",
   "command-not-found",
   "env-lock-mismatch",
   "env-output-collision",
@@ -5827,8 +5828,9 @@ for (const scenario of [
     gitTestOptions,
     async () => {
       const profile = "bun-glibc";
+      const passingGate = scenario.startsWith("cached");
       const cached =
-        scenario === "cached" ||
+        passingGate ||
         scenario === "command-not-found" ||
         scenario === "env-output-collision";
       using state = orchestratorFixture("lo-v2-check-env-", undefined, profile);
@@ -5921,7 +5923,10 @@ for (const scenario of [
           requireAudit(id) {
             assert.partialDeepStrictEqual(store.getExecution(id), {
               status: "running",
-              mode: "verification",
+              mode:
+                store.v2Task(taskId)?.stage === "check"
+                  ? "verification"
+                  : "advisory-check",
               taskId,
             });
             executions.add(id);
@@ -5975,15 +5980,28 @@ for (const scenario of [
             assert.deepEqual(plan.sandbox.environment?.archive, archive);
             if (scenario === "env-output-collision")
               throw new EnvironmentError(scenario);
+            if (
+              scenario === "cached-advisory-boundary" &&
+              plan.command.argv.includes("advice")
+            ) {
+              const current = store.v2Task(taskId)!;
+              store.withoutConductorExecution(() =>
+                store.transitionV2Task(taskId, current.revision, {
+                  stage: "check",
+                  reason: "fixture-recheck",
+                }),
+              );
+              return { id, outcome: "failed", code: "credential-leak" };
+            }
             return {
               id,
-              outcome: scenario === "cached" ? "ok" : "failed",
+              outcome: passingGate ? "ok" : "failed",
               checkResult: {
                 status: "exited",
-                exitCode: scenario === "cached" ? 0 : 127,
+                exitCode: passingGate ? 0 : 127,
                 stdout: Buffer.alloc(0),
                 stderr: Buffer.from(
-                  scenario === "cached" ? "" : "sh: oxlint: command not found",
+                  passingGate ? "" : "sh: oxlint: command not found",
                 ),
               },
             };
@@ -6013,6 +6031,17 @@ for (const scenario of [
                     argv: ["bun", "run", "verify"],
                     inputs: ["package.json"],
                   },
+                  ...(passingGate
+                    ? [
+                        {
+                          name: "advice",
+                          where: "verification-vm",
+                          mode: "advisory",
+                          when: ["before-ai-review"],
+                          argv: ["bun", "run", "advice"],
+                        },
+                      ]
+                    : []),
                 ],
               },
               "local",
@@ -6031,7 +6060,7 @@ for (const scenario of [
       const [executionId] = executions;
       assert.partialDeepStrictEqual(store.getExecution(executionId!), {
         status:
-          scenario === "cached" || scenario === "command-not-found"
+          passingGate || scenario === "command-not-found"
             ? "succeeded"
             : "failed",
         result: { phase: "check", tokens: 0 },
@@ -6046,9 +6075,30 @@ for (const scenario of [
       assert.equal(runs.length, 1);
       const run = runs[0]!;
       const result = JSON.parse(run.result_json);
-      if (scenario === "cached") {
+      if (passingGate) {
         assert.equal(store.v2Task(taskId)?.stage, "ai-review");
         assert.equal(run.status, "passed");
+        store.transitionV2Task(taskId, stage!.revision, {
+          stage: "human-review",
+          reason: "fixture-review-passed",
+          holdReason: null,
+        });
+        assert.equal(await conductor.tickAndWait(), true);
+        assert.equal(verificationRuns, 2);
+        assert.equal(executions.size, 2);
+        const detected = scenario === "cached-advisory-boundary";
+        assert.partialDeepStrictEqual(store.v2Task(taskId), {
+          stage: detected ? "check" : "human-review",
+          holdReason: detected ? "credential-leak" : null,
+        });
+        const advisory = store.workflowRead((db) =>
+          db
+            .query(
+              "SELECT status FROM check_runs WHERE task_id = ? AND mode = 'advisory'",
+            )
+            .get(taskId),
+        );
+        assert.deepEqual(advisory, { status: detected ? "error" : "passed" });
       } else if (scenario === "command-not-found") {
         assert.equal(
           store.v2Task(taskId)?.holdReason,
@@ -14947,11 +14997,11 @@ for (const scenario of [
       );
       assert.match(
         secondRevision.feedback ?? "",
-        /"type":"advisory-check".*"tail":"advisory evidence"/,
+        /"type":"advisory-check","name":"advisory","status":"pending"/,
       );
       assert.doesNotMatch(
         secondRevision.feedback ?? "",
-        /"type":"failed-check"|gate evidence/,
+        /"type":"failed-check"|gate evidence|advisory evidence/,
       );
       assert.equal(
         secondRevision.feedback?.match(/BEGIN FEEDBACK DATA/g)?.length,

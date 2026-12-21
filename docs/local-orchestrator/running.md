@@ -1307,7 +1307,9 @@ target's private repository.
 After a gate fails, the Conductor returns its results for that candidate
 in one feedback bundle. AI review waits for the gates to pass. When the
 AI Reviewer requests changes, the bundle combines their findings and
-advisory Check results for the reviewed candidate. A Task holds for the
+any advisory Check results available for the reviewed candidate at that
+point. The bundle lists unfinished advisory Checks by name with a `pending`
+status. A Task holds for the
 operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Rebase
 collisions accumulate on the same Task, including during human review.
 The first two return the Task to implementation. At three cumulative
@@ -3037,7 +3039,7 @@ Goals closed by older versions retain their historical status.
 
 ### v2 Checks and CheckApproval
 
-Before AI review, v2 runs the `before-ai-review` Checks on the pinned
+Before AI review, v2 runs the `before-ai-review` gates on the pinned
 candidate. The host reads Check definitions from the Task's base declaration
 and private `local.json`. Projects without configured Checks use legacy
 verification. A project with configured Checks and no gate at this point
@@ -3047,15 +3049,32 @@ trigger-free Verification-VM gate. Verification-VM Checks match `triggers`
 against the candidate diff from the pinned base. A VM Check runs if any of its
 grading inputs changed. A VM Check outside its triggers and grading inputs is
 recorded as `skipped` with `no-trigger`. If the diff is unavailable, triggers
-skip no Checks. Host gates still require pinned inputs and approval. Gates
-run before advisories, which are skipped if a VM gate still fails after any
-retry.
+skip no Checks. Host gates still require pinned inputs and approval.
+
 A Task passes Check only after at least one gate ran and all executed gates
 passed. If the only gates are host gates and triggers skip all of them,
 the Task holds at `gates-skipped`. A retry on the same candidate gives the
 same result; change the Check configuration or withdraw the Task.
 A configuration that sets `triggers` on every Verification-VM gate at a point
 no longer loads; add a trigger-free gate or remove the triggers.
+
+For `checks.definitions`, use `mode: "advisory"` with
+`where: "verification-vm"` and `when: ["before-ai-review"]` to collect feedback
+outside the Task stages. Once the gates pass, the scheduler records the
+pending checks and proceeds to AI review. It probes for an idle VM slot
+after considering foreground work, without entering the VM wait queue.
+If foreground work needs the slot, the scheduler cancels the advisory
+command and retries it when the slot is idle. Cleanup finishes before the
+lease is released. Pending checks survive a restart. If the candidate
+changes, only the current candidate is eligible. A completed CheckRun can
+be reused for the same Task, Git tree, profile and check definition.
+Advisory failures appear in the Workplace inbox and Task timeline, with the
+result stored in the CheckRun. Ordinary failures leave the Task stage and
+retry budget alone. A credential match or incomplete credential scan sends
+the current candidate back to Check on a hard stop. The existing Check
+hold prevents resuming that candidate. Workplace still shows the boundary
+notice for a finished Task, during withdrawal or Goal discard, or while
+the Task is held at `merged-unbound`.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show

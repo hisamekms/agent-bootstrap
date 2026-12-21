@@ -1,3 +1,4 @@
+import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { type RunDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
 import { type ConductorCompletion } from "../src/local-orchestrator/conductor-execution.ts";
 import { WaitingConductor } from "./local-orchestrator-fixture.ts";
@@ -29,6 +30,26 @@ export const checkDigest = "d".repeat(64);
 export const patchId = "e".repeat(40);
 export const at = "2026-12-06T00:00:00.000Z";
 export const pin = { base, candidate, digest };
+export function startAdvisoryEnvironment(
+  store: OrchestratorStore,
+  taskId: string,
+) {
+  const { id } = store.createExecution({
+    actor: "Reviewer",
+    mode: "advisory-check",
+    requestedBy: { kind: "host" },
+    taskId,
+  });
+  store.startExecution(id);
+  store.recordTaskEnvironment(id, {
+    kind: "environment.started",
+    invocationId: randomUUID(),
+    key: checkDigest,
+    cacheHit: true,
+  });
+  return id;
+}
+
 export type Options = {
   investigator?: Pick<
     ConstructorParameters<typeof Conductor>[0],
@@ -114,6 +135,7 @@ export type Options = {
   checkConfiguration?: CheckConfiguration;
   candidatePin?: typeof pin;
   runCheck?: VerificationCheckRunner["run"];
+  allowAdvisorySlot?: () => boolean;
   v2HostChecks?: V2HostCheckExecution;
   scan?: CredentialScanner;
 };
@@ -250,6 +272,10 @@ export function fixture(options: Options = {}) {
           if (value === "elsewhere/credential-marker")
             throw new ClaudeRunError("credential-leak");
         }),
+      tryAdvisoryVmSlot() {
+        if (options.allowAdvisorySlot?.() === false || heldSlots.size) return;
+        return holdSlot(store, vmJobs ? vmJobs.conductor() : () => {});
+      },
       tryVmJobSlot(profile, failOnConfigError) {
         slotRequests++;
         options.onSlotRequest?.(profile, failOnConfigError);

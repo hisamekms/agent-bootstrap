@@ -152,8 +152,9 @@ function hasLiveWork(db: Connection, taskId: string) {
   return !!db
     .query(
       `SELECT 1 WHERE EXISTS (SELECT 1 FROM executions
-      WHERE task_id = ?1 AND status IN ('queued', 'running'))
-      OR EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running')`,
+      WHERE task_id = ?1 AND status IN ('queued', 'running') AND mode <> 'advisory-check')
+      OR EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running'
+        AND mode <> 'advisory')`,
     )
     .get(taskId);
 }

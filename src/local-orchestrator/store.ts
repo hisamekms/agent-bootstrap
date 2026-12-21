@@ -1791,6 +1791,8 @@ const taskTimelineTaskKinds = [
   "task.budget-exceeded",
   "task.scope-requested",
   "task.review-feedback",
+  "check.run-finished",
+  "check.advisory-notice",
   "host-check.started",
   "host-check.finished",
   "host-check.passed",
@@ -2683,6 +2685,17 @@ export class OrchestratorStore {
           outcome: "interrupted",
           reason: "runtime-restarted",
         });
+        if (work === "advisory-check")
+          for (const { id: runId } of db
+            .query<{ id: string }>(
+              `SELECT r.id FROM events e JOIN check_runs r
+                 ON r.id = json_extract(e.data, '$.runId')
+               WHERE e.subject_id = ? AND e.kind = 'check.advisory-attempt'
+                 AND json_extract(e.data, '$.conductorExecutionId') = ?
+                 AND r.status = 'running'`,
+            )
+            .all(id, executionId))
+            finishCheckRun(db, audit, { runId, status: "interrupted" });
         if (reservedGoalId) releasedGoals.add(reservedGoalId);
         if (work !== "decision-ask-back" || !version.trigger) continue;
         const pending = db
@@ -8653,6 +8666,7 @@ export class OrchestratorStore {
         this.#isResearcherExecution(callerExecutionId) ||
         callerActor === "Researcher" ||
         caller?.mode === "verification" ||
+        caller?.mode === "advisory-check" ||
         (!caller &&
           (callerActor !== "Concierge" ||
             request.goalId !== undefined ||
@@ -12743,7 +12757,30 @@ ${result.tail}`,
           throw new OrchestratorStoreError("invalid-transition");
       }
       const v2 = task && goalWorkflow(this.#db, task.goalId) === "v2";
-      if (v2) {
+      if (mode === "advisory-check") {
+        const execution = this.requireConductorExecution();
+        if (
+          !v2 ||
+          actor !== "Reviewer" ||
+          origin.kind !== "host" ||
+          execution.target.work !== "advisory-check" ||
+          execution.subjectId !== taskId
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        execution.assertCurrent(this.#db);
+        if (
+          !this.#db
+            .query(
+              `SELECT 1 FROM events e JOIN check_runs r
+             ON r.id = json_extract(e.data, '$.runId')
+           WHERE e.subject_id = ? AND e.kind = 'check.advisory-attempt'
+             AND json_extract(e.data, '$.conductorExecutionId') = ?
+             AND r.status = 'running'`,
+            )
+            .get(taskId, execution.id)
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+      } else if (v2) {
         const stage =
           actor === "Executor" && mode === "task"
             ? "implement"
@@ -13111,6 +13148,7 @@ ${result.tail}`,
         row.actor === "Concierge" ||
         row.actor === "Researcher" ||
         row.mode === "verification" ||
+        row.mode === "advisory-check" ||
         !validInstructionLayersRecord(
           instructionLayers,
           row.actor === "Executor" ? "Worker" : row.actor,
@@ -15308,7 +15346,9 @@ ${result.tail}`,
       if (
         row.status !== "running" ||
         !row.taskId ||
-        (row.mode !== "task" && row.mode !== "verification") ||
+        (row.mode !== "task" &&
+          row.mode !== "verification" &&
+          row.mode !== "advisory-check") ||
         (detail.key === undefined
           ? detail.cacheHit ||
             (event.kind === "environment.finished" && !event.failure)
@@ -15443,7 +15483,10 @@ ${result.tail}`,
       const own = this.#db
         .query<Row>(
           `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
-           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})`,
+           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})
+             AND (e.kind <> 'check.run-finished' OR (
+               json_extract(e.data, '$.mode') = 'advisory' AND json_extract(e.data, '$.location') = 'verification-vm'
+             ))`,
         )
         .all(id);
       const runs = this.#db
@@ -16413,6 +16456,19 @@ ${result.tail}`,
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
           UNION ALL
+          SELECT 'task-v2-advisory-notice', e.id, e.at, t.goal_id, t.id,
+                 NULL, NULL, NULL, 0, json_extract(e.data, '$.code'), NULL, 1, e.position, NULL
+          FROM (
+            SELECT e.*, e.rowid AS position, row_number() OVER (
+              PARTITION BY subject_id, json_extract(data, '$.head'), json_extract(data, '$.name')
+              ORDER BY CASE json_extract(data, '$.code')
+                WHEN 'credential-leak' THEN 0 WHEN 'scan-incomplete' THEN 1 ELSE 2 END, e.rowid
+            ) AS noticeRank
+            FROM events e WHERE kind = 'check.advisory-notice' AND subject_kind = 'task' AND at >= ?2
+              AND json_extract(data, '$.retry') IS NOT 1
+          ) e JOIN tasks t ON t.id = e.subject_id
+          WHERE e.noticeRank = 1
+          UNION ALL
           SELECT 'task-v2-auto-merge-sample', e.id, e.at, t.goal_id, t.id,
                  NULL, NULL, NULL, EXISTS (
                    SELECT 1 FROM events r WHERE r.subject_id = t.id
@@ -16458,7 +16514,7 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
+          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice', 'task-v2-advisory-notice') THEN 0
             WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN (history.goalId IS NOT NULL AND g.status IS NOT 'active')
@@ -16487,7 +16543,9 @@ ${result.tail}`,
           } AS rank
           FROM items WHERE (?1 OR NOT resolved)
             AND (resolved OR kind <> 'integration' OR workflow IS NOT 'v2')
-            AND (resolved OR kind = 'task-v2-held' OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
+            AND (resolved OR kind = 'task-v2-held'
+              OR (kind = 'task-v2-advisory-notice' AND code IN ('credential-leak', 'scan-incomplete'))
+              OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
         SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running',

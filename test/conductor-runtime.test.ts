@@ -1,3 +1,4 @@
+import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
 import {
   reservedConductorExecutions,
@@ -133,6 +134,7 @@ import {
   pin,
   type Options,
   fixture,
+  startAdvisoryEnvironment,
 } from "./conductor-fixture.ts";
 
 test("a Task prepared before Workplace admission closes remains unstarted", async () => {
@@ -4299,6 +4301,10 @@ function checkRepository(
       write("docs/example.md", "New candidate");
       return commit();
     },
+    sameTreeHead() {
+      git("commit", "--allow-empty", "-qm", "Same tree");
+      return git("rev-parse", "HEAD");
+    },
     [Symbol.dispose]() {
       rmSync(root, { recursive: true, force: true });
     },
@@ -4571,7 +4577,7 @@ for (const scenario of [
       infra: ["check", "stage-retry-limit", ["error", "error", "error"]],
       boundary: ["check", "credential-leak", ["error", "skipped"]],
       "scan-incomplete": ["check", "scan-incomplete", ["error"]],
-      "no-gates": ["check", "no-gates", ["passed"]],
+      "no-gates": ["check", "no-gates", []],
     }[scenario];
     assert.deepEqual(
       [
@@ -11584,6 +11590,15 @@ for (const scenario of [
     assert.equal(f.stage().stage, hostOnly ? "check" : "ai-review");
     assert.equal(f.stage().holdReason, hostOnly ? "gates-skipped" : null);
     assert.deepEqual(f.order, hostOnly ? [] : ["vm"]);
+    if (scenario === "vm-advisory") {
+      assert.equal(
+        recordedChecks(f).some(({ name }) => name === triggeredVm.name),
+        false,
+      );
+      await conductor.tick();
+      assert.equal(f.stage().stage, "human-review");
+      await conductor.tick();
+    }
     const location = scenario.startsWith("host-") ? "host" : "verification-vm";
     const name = location === "host" ? nativeGate.name : triggeredVm.name;
     assert.partialDeepStrictEqual(
@@ -11657,6 +11672,497 @@ for (const scenario of [
     );
   });
 }
+
+test("advisory VM Checks wait for idle capacity and survive a scheduler restart", async () => {
+  using repo = checkRepository();
+  let idleSlot = false;
+  let interruptFirstRun = true;
+  const started = Promise.withResolvers<void>();
+  const commands: string[] = [];
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: {
+      gitDir: repo.gitDir,
+      readLocal: () => ({
+        checks: parseChecksConfig(
+          {
+            definitions: [
+              vmGate,
+              { ...vmGate, name: "advice", mode: "advisory", argv: ["advice"] },
+            ],
+          },
+          "local",
+        ),
+      }),
+    },
+    allowAdvisorySlot: () => idleSlot,
+    async runCheck({ command }) {
+      commands.push(command.argv[0]!);
+      if (command.argv[0] === "advice" && interruptFirstRun) {
+        interruptFirstRun = false;
+        const interrupted = Promise.withResolvers<void>();
+        command.signal.addEventListener("abort", () => interrupted.resolve(), {
+          once: true,
+        });
+        started.resolve();
+        await interrupted.promise;
+      }
+      return checkExit(command.argv[0] === "advice" ? 1 : 0);
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(commands, ["test-fixture"]);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(await conductor.tick(), false);
+  assert.deepEqual(commands, ["test-fixture"]);
+  await conductor.stop();
+
+  using reopened = openTestStore(f.filename);
+  const restarted = f.conductor(reopened.store, undefined, true);
+  assert.equal(restarted.hasPendingAdvisoryChecks, true);
+  idleSlot = true;
+  assert.equal(await restarted.tick(), true);
+  await started.promise;
+  await restarted.stop();
+  assert.equal(f.slotHeld(), false);
+
+  const resumed = f.conductor(reopened.store);
+  assert.equal(await resumed.tick(), true);
+  assert.equal(reopened.store.v2Task(f.taskId)?.stage, "human-review");
+  assert.equal(await resumed.tick(), false);
+  assert.deepEqual(commands, ["test-fixture", "advice", "advice"]);
+  assert.deepEqual(
+    recordedChecks(f).map(({ mode, status }) => [mode, status]),
+    [
+      ["gate", "passed"],
+      ["advisory", "interrupted"],
+      ["advisory", "failed"],
+    ],
+  );
+  reopened.store.workflowWrite((_db, audit) => {
+    audit.append("check.advisory-notice", "task", f.taskId, {
+      head: repo.candidatePin.candidate,
+      name: "advice",
+      code: "check-failed",
+    });
+  });
+  const [notice, duplicate] = advisoryNotices(f);
+  assert.equal(duplicate, undefined);
+  assert.equal(notice?.weight, "info");
+  assert.match(notice?.title ?? "", /助言検査/);
+  assert.ok(
+    reopened.store
+      .taskTimelineEvents(f.taskId)
+      .events.some(
+        ({ kind, data }) =>
+          kind === "check.advisory-notice" && data.code === "check-failed",
+      ),
+  );
+});
+
+function advisoryChecksConfig(gitDir: string, flaky?: "retry-once") {
+  return {
+    gitDir,
+    readLocal: () => ({
+      checks: parseChecksConfig(
+        {
+          definitions: [
+            vmGate,
+            {
+              ...vmGate,
+              name: "advice",
+              mode: "advisory",
+              argv: ["advice"],
+              ...(flaky && { flaky }),
+            },
+          ],
+        },
+        "local",
+      ),
+    }),
+  };
+}
+
+function advisoryNotices(f: ReturnType<typeof fixture>) {
+  return projectInbox({ store: f.store, target: "test" }).filter(
+    ({ kind }) => kind === "task-v2-advisory-notice",
+  );
+}
+
+for (const retryExit of [0, 1] as const) {
+  const status = retryExit === 0 ? "passed" : "failed";
+  test(`a flaky advisory Check reports its final result when the retry ${status === "passed" ? "passes" : "fails"}`, async () => {
+    using repo = checkRepository();
+    let attempts = 0;
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      checkConfiguration: advisoryChecksConfig(repo.gitDir, "retry-once"),
+      async runCheck({ command }) {
+        if (command.argv[0] !== "advice") return checkExit();
+        return checkExit(++attempts === 1 ? 1 : retryExit);
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(await conductor.tick(), true);
+    assert.equal(await conductor.tick(), false);
+    assert.equal(attempts, 2);
+    assert.equal(f.stage().holdReason, null);
+    assert.deepEqual(
+      recordedChecks(f)
+        .filter(({ mode }) => mode === "advisory")
+        .map(({ status, rerun }) => [status, rerun]),
+      [
+        ["failed", 0],
+        [status, 1],
+      ],
+    );
+    const timeline = f.store.taskTimelineEvents(f.taskId).events;
+    assert.ok(
+      timeline.some(
+        ({ kind, data }) =>
+          kind === "check.run-finished" &&
+          data.name === "advice" &&
+          data.status === "failed",
+      ),
+    );
+    const notices = timeline.filter(
+      ({ kind }) => kind === "check.advisory-notice",
+    );
+    assert.equal(notices.length, retryExit);
+    assert.equal(advisoryNotices(f).length, retryExit);
+    if (retryExit === 0) {
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("check.advisory-notice", "task", f.taskId, {
+          head: repo.candidatePin.candidate,
+          name: "advice",
+          code: "check-failed",
+          retry: true,
+        }),
+      );
+      assert.deepEqual(advisoryNotices(f), []);
+    }
+  });
+}
+
+test("a flaky advisory Check resumes only the retry after restart", async () => {
+  using repo = checkRepository();
+  const retryStarted = Promise.withResolvers<void>();
+  let attempts = 0;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir, "retry-once"),
+    async runCheck({ command }) {
+      if (command.argv[0] !== "advice") return checkExit();
+      if (++attempts === 1) return checkExit(1);
+      if (attempts === 2) {
+        await new Promise<void>((resolve) => {
+          command.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+          retryStarted.resolve();
+        });
+      }
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  const background = f.conductor(f.store, undefined, true);
+  assert.equal(await background.tick(), true);
+  await retryStarted.promise;
+  assert.equal(attempts, 2);
+  assert.deepEqual(advisoryNotices(f), []);
+  await background.stop();
+  assert.deepEqual(advisoryNotices(f), []);
+
+  using reopened = openTestStore(f.filename);
+  const restarted = f.conductor(reopened.store);
+  assert.equal(restarted.hasPendingAdvisoryChecks, true);
+  assert.equal(await restarted.tick(), true);
+  assert.equal(await restarted.tick(), false);
+  assert.equal(attempts, 3);
+  assert.equal(reopened.store.v2Task(f.taskId)?.holdReason, null);
+  assert.deepEqual(
+    recordedChecks(f)
+      .filter(({ mode }) => mode === "advisory")
+      .map(({ status, rerun }) => [status, rerun]),
+    [
+      ["failed", 0],
+      ["interrupted", 1],
+      ["passed", 1],
+    ],
+  );
+  assert.deepEqual(advisoryNotices(f), []);
+});
+
+for (const scenario of [
+  "human-review",
+  "merge-queue",
+  "done",
+  "withdraw-pending",
+  "goal-discard",
+  "goal-discard-with-merge-intent",
+  "merged-unbound",
+] as const) {
+  test(`advisory credential boundary respects the current Task state in ${scenario}`, async () => {
+    using repo = checkRepository();
+    const verdict = Promise.withResolvers<ExecResult>();
+    const started = Promise.withResolvers<void>();
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      checkConfiguration: advisoryChecksConfig(repo.gitDir),
+      async runCheck({ command }) {
+        if (command.argv[0] !== "advice") return checkExit();
+        started.resolve();
+        return verdict.promise;
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    await conductor.tick();
+    const background = f.conductor(f.store, undefined, true);
+    assert.equal(await background.tick(), true);
+    await started.promise;
+    const active = background.executions[0]!;
+    try {
+      if (
+        scenario === "merge-queue" ||
+        scenario === "goal-discard-with-merge-intent"
+      )
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "merge-queue",
+          reason: "fixture-review-approved",
+          prNumber: 1,
+        });
+      if (scenario === "done")
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "done",
+          reason: "fixture-merged",
+        });
+      if (scenario === "merged-unbound")
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "human-review",
+          reason: "merged-unbound",
+          holdReason: "merged-unbound",
+        });
+      if (scenario === "withdraw-pending")
+        f.store.operatorV2TaskAction(
+          f.taskId,
+          f.stage().revision,
+          "withdraw",
+          "operator-ui",
+        );
+      if (scenario === "goal-discard-with-merge-intent")
+        f.store.workflowWrite((_db, audit) =>
+          audit.append("task.publish-authorized", "task", f.taskId, {
+            step: "merge",
+            operationId: randomUUID(),
+            number: 1,
+            method: "squash",
+            base: repo.candidatePin.base,
+            head: repo.candidatePin.candidate,
+            destination: {
+              remote: "origin",
+              repository: "example/docs",
+              base: "main",
+              branch: "ab/fixture",
+            },
+          }),
+        );
+      if (
+        scenario === "goal-discard" ||
+        scenario === "goal-discard-with-merge-intent"
+      ) {
+        const goal = f.store.getGoal(f.goalId)!;
+        assert.equal(
+          f.store.discardV2Goal(goal.id, goal.ref, "operator-ui").status,
+          "discarding",
+        );
+        assert.equal(
+          f.stage().holdReason,
+          scenario === "goal-discard" ? "withdraw-pending" : null,
+        );
+        background.yieldAdvisorySlot();
+      }
+
+      const before = f.stage();
+      const code =
+        scenario === "merge-queue" ? "scan-incomplete" : "credential-leak";
+      if (code === "scan-incomplete")
+        verdict.reject(new CredentialScanIncomplete());
+      else verdict.resolve(checkExit(0, `Bearer ${"x".repeat(24)}`));
+      await background.waitForCompletion(active.executionId);
+
+      if (scenario === "human-review" || scenario === "merge-queue") {
+        const held = f.stage();
+        assert.partialDeepStrictEqual(held, {
+          stage: "check",
+          holdReason: code,
+        });
+        assert.throws(
+          () => f.store.resumeV2Task(f.taskId, held.revision, "operator-ui"),
+          {
+            code: "invalid-transition",
+          },
+        );
+        assert.deepEqual(f.stage(), held);
+      } else {
+        assert.deepEqual(f.stage(), before);
+      }
+      assert.equal(f.stage().roundTrips, 0);
+      const [notice] = advisoryNotices(f);
+      assert.equal(notice?.weight, "info");
+      assert.match(notice?.title ?? "", /認証情報/);
+      assert.equal(recordedChecks(f).at(-1)?.code, code);
+    } finally {
+      verdict.resolve(checkExit());
+      await background.stop();
+    }
+  });
+}
+
+test("a live advisory environment yields when the same Task starts AI review", async () => {
+  using repo = checkRepository();
+  const started = Promise.withResolvers<string>();
+  const options: Options = {
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async runCheck({ command }) {
+      if (command.argv[0] !== "advice") return checkExit();
+      const id = startAdvisoryEnvironment(f.store, f.taskId);
+      try {
+        const interrupted = Promise.withResolvers<void>();
+        command.signal.addEventListener("abort", () => interrupted.resolve(), {
+          once: true,
+        });
+        started.resolve(id);
+        await interrupted.promise;
+        return checkExit();
+      } finally {
+        f.store.finishExecution(id, "failed", { code: "interrupted" });
+      }
+    },
+  };
+  using f = fixture(options);
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  const background = f.conductor(f.store, undefined, true);
+  assert.equal(await background.tick(), true);
+  const environment = await started.promise;
+  const active = background.executions[0]!;
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "ai-review",
+    reason: "operator-resume",
+    journalAttempt: f.stage().journalAttempt + 1,
+  });
+  assert.equal(f.store.getExecution(environment)?.status, "running");
+  assert.equal(f.store.nextStartableV2Task()?.taskId, f.taskId);
+  options.noSlot = true;
+  await background.tick();
+  await background.waitForCompletion(active.executionId);
+  options.noSlot = false;
+  await background.tickAndWait();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(recordedChecks(f).at(-1)?.status, "interrupted");
+});
+
+test("an unexpected advisory preparation failure leaves another Task runnable", async () => {
+  using repo = checkRepository();
+  let failOpen = false;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async onOpen() {
+      if (failOpen) throw new Error("fixture journal IO failed");
+    },
+    async runCheck() {
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  failOpen = true;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(advisoryNotices(f).length, 1);
+  failOpen = false;
+  const goal = approveAnotherGoal(f, "Task after advisory preparation failure");
+  const [other] = f.store.listTasks(goal);
+  await conductor.tick();
+  assert.equal(f.store.v2Task(other!.id)?.stage, "implement");
+});
+
+test("a completed advisory Check is reused for a new head with the same tree", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, {
+    vmDefinitions: [vmGate, { ...vmGate, name: "advice", mode: "advisory" }],
+    advisory: true,
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm", "vm"]);
+
+  const head = repo.sameTreeHead();
+  const queued = f.store
+    .listEvents({ subjectId: f.taskId, limit: 100 })
+    .find(({ kind }) => kind === "check.advisory-queued");
+  assert.ok(queued);
+  const old = queued.data as { binding: Record<string, unknown> };
+  const state = f.stage();
+  f.store.transitionV2Task(f.taskId, state.revision, {
+    stage: "human-review",
+    reason: "fixture-candidate-update",
+    candidateCommit: head,
+    holdReason: state.holdReason,
+  });
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-queued", "task", f.taskId, {
+      ...old,
+      binding: { ...old.binding, head },
+    }),
+  );
+  assert.equal(await conductor.tick(), true);
+  assert.deepEqual(f.order, ["vm", "vm"]);
+  assert.ok(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .some(
+        ({ kind, data }) =>
+          kind === "check.advisory-settled" &&
+          (data as { status?: string }).status === "reused",
+      ),
+  );
+});
+
+test("an advisory for a replaced candidate never takes a slot", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, {
+    vmDefinitions: [vmGate, { ...vmGate, name: "advice", mode: "advisory" }],
+    advisory: true,
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(conductor.hasPendingAdvisoryChecks, true);
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "check",
+    reason: "fixture-rebase",
+    candidateCommit: repo.commitHead(),
+    holdReason: "check-approval-required",
+  });
+  assert.equal(conductor.hasPendingAdvisoryChecks, false);
+  assert.equal(await conductor.tick(), false);
+  assert.deepEqual(f.order, ["vm"]);
+});
 
 test("v2 rechecks a stale skip binding and treats the first execution as a first run", async () => {
   using repo = checkRepository();

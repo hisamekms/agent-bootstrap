@@ -417,6 +417,7 @@ export type EnsureTaskEnvironment = (input: {
   commit: string;
   profile: ProfileName | undefined;
   executionId: string | undefined;
+  signal?: AbortSignal;
 }) => Promise<{ environment: SandboxEnvironment; release(): void } | undefined>;
 
 export const environmentLockMismatchNote =
