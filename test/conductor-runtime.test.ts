@@ -121,6 +121,10 @@ import {
 } from "../src/local-orchestrator/tasks.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
+import {
+  latestHostOutageProbe,
+  v2AttemptJournalName,
+} from "../src/local-orchestrator/host-outage-probe.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
 import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
@@ -275,6 +279,11 @@ function fixture(options: Options = {}) {
     const taskId = state()!.taskId;
     const stage = () => store.v2Task(taskId)!;
     const journals = new Map<string, IntegrationEvent[]>();
+    const journalKey = (id: string, attempt: number, probeId?: string) =>
+      store.workflowRead(
+        (db) =>
+          `${id}:${v2AttemptJournalName(db, id, attempt, probeId).slice(3)}`,
+      );
     const calls: string[] = [];
     const errors: { taskId: string; code: string }[] = [];
     const heldSlots = new Set<string>();
@@ -364,7 +373,7 @@ function fixture(options: Options = {}) {
       tasks: {
         async readV2Journal(id, attempt) {
           if (options.onReadV2Journal) await options.onReadV2Journal();
-          return [...(journals.get(`${id}:${attempt}`) ?? [])];
+          return [...(journals.get(journalKey(id, attempt)) ?? [])];
         },
         readV2RecoverySettings: () => options.readRecoverySettings?.(),
         readV2VerificationDigest: () =>
@@ -382,7 +391,11 @@ function fixture(options: Options = {}) {
           if (options.onOpen) await options.onOpen();
           const { base, candidate, digest } = currentPin;
           const pin = { base, candidate, digest };
-          const key = `${task.id}:${target.attempt}`;
+          const key = journalKey(
+            task.id,
+            target.attempt,
+            target.conductorExecution?.hostOutageProbe?.executionId,
+          );
           const events = journals.get(key) ?? [];
           journals.set(key, events);
           if (target.resumePin && !events.length) {
@@ -632,7 +645,7 @@ function fixture(options: Options = {}) {
           .map(({ data }) => JSON.parse(data)),
       );
     const journal = (attempt = 0) => {
-      const key = `${taskId}:${attempt}`;
+      const key = journalKey(taskId, attempt);
       if (!journals.has(key)) journals.set(key, []);
       return journals.get(key)!;
     };
@@ -5543,6 +5556,298 @@ function transientWorker(now: () => number) {
     if (classified.kind === "network-transient")
       observed.networkTransient = classified;
   };
+}
+
+function addOutageTask(f: ReturnType<typeof fixture>, title: string) {
+  const receipt = f.store.proposeTask(
+    { ...goalAcceptanceTask(f.store.getGoal(f.goalId)!), title },
+    { kind: "host" },
+  );
+  assert.equal(receipt.status, "registered");
+  return receipt.taskId;
+}
+
+async function detectOutage(
+  f: ReturnType<typeof fixture>,
+  conductor: ReturnType<ReturnType<typeof fixture>["conductor"]>,
+  clock: () => number,
+) {
+  const sibling = addOutageTask(f, "Second network failure");
+  for (let turn = 0; turn < 4; turn++) await conductor.tick();
+  for (const id of [f.taskId, sibling])
+    assert.equal(f.store.v2Task(id)?.holdReason, "transient-stage-retry");
+  assert.equal(
+    f.store.observeTaskStalls({}, () => Math.max(Date.now(), clock())),
+    true,
+  );
+  assert.ok(observeHostRecovery(f.store).outage);
+  return sibling;
+}
+
+test("host outage probes grow their interval without rewriting failed executions or charging recovery", async () => {
+  let now = Date.now();
+  let online = false;
+  let probing = false;
+  const failed: string[] = [];
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation(id, observed) {
+      if (online) return;
+      failed.push(id);
+      if (probing) now += 1_000;
+      transientWorker(() => now)(id, observed);
+    },
+  });
+  const initial = f.conductor();
+  const sibling = await detectOutage(f, initial, () => now);
+  const retained = addOutageTask(f, "Wait for host recovery");
+  assert.equal(await initial.tick(), true);
+  assert.equal(f.store.v2Task(retained)?.holdReason, "host-network-outage");
+  const original = f.store.v2TaskOperatorView(f.taskId)!;
+  const originalAttempt = f.stage().journalAttempt;
+  const due = original.recoveryWait?.stop.condition;
+  assert.equal(due?.kind, "time");
+  now = due.retryAtMs;
+  probing = true;
+  let conductor = initial;
+  using restarting = openTestStore(f.filename, undefined, {
+    maxActiveTasksPerGoal: 3,
+  });
+  restarting.store.configureWorkflow("v2");
+  for (const delay of [120_000, 60_000, 120_000]) {
+    assert.equal(await conductor.tick(), true);
+    const probe = f.store.workflowRead(latestHostOutageProbe)!;
+    assert.equal(probe.retryAtMs, now + delay);
+    assert.equal(f.stage().holdReason, "transient-stage-retry");
+    assert.equal(f.stage().journalAttempt, originalAttempt);
+    assert.equal(f.stage().roundTrips, 0);
+    assert.deepEqual(
+      f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage,
+      original.recoveryUsage,
+    );
+    assert.equal(
+      f.store.observeTaskStalls({}, () => now),
+      false,
+    );
+    // Reopen before the next deadline, including after the original retry windows.
+    conductor = f.conductor(restarting.store);
+    now += delay - 1;
+    assert.equal(await conductor.tick(), false);
+    now++;
+  }
+  online = true;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().stage, "check");
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+  assert.equal(
+    f.store.observeTaskStalls({}, () => now),
+    false,
+  );
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: "project", limit: 20 })
+      .find(({ kind }) => kind === "project.stall-outage-cleared")?.data,
+    { reason: "probe-succeeded" },
+  );
+  for (const id of failed)
+    assert.equal(f.store.getExecution(id)?.status, "failed");
+  assert.equal(failed.length, 5);
+  assert.deepEqual(
+    f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage,
+    original.recoveryUsage,
+  );
+  await conductor.tick();
+  await conductor.tick();
+  for (const id of [sibling, retained])
+    assert.equal(f.store.v2Task(id)?.holdReason, null);
+  assert.equal(
+    f.store
+      .listEvents({ subjectId: "project", limit: 20 })
+      .filter(({ kind }) => kind === "project.stall-outage-probe-started")
+      .length,
+    4,
+  );
+});
+
+for (const wired of [false, true]) {
+  test(`a 25-second host outage permits the first retry at 30 seconds (wired=${wired})`, async () => {
+    let now = Date.now();
+    let online = false;
+    const successful: number[] = [];
+    using f = fixture({
+      clock: () => now,
+      ...(wired && { observedRecovery: true }),
+      goalConcurrency: 3,
+      workerObservation(id, observed) {
+        if (online) successful.push(now);
+        else transientWorker(() => now)(id, observed);
+      },
+    });
+    const conductor = f.conductor();
+    await detectOutage(f, conductor, () => now);
+    const start = now;
+    now = start + 25_000;
+    online = true;
+    assert.equal(await conductor.tick(), false);
+    now = start + 30_000;
+    await conductor.tick();
+    if (!wired) {
+      await conductor.tick();
+      await conductor.tick();
+    }
+    assert.deepEqual(successful, [start + 30_000]);
+  });
+}
+
+test("a second Task keeps its original retry time during a short staggered outage", async () => {
+  const start = Date.now();
+  let now = start;
+  const executed: string[] = [];
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation(id, observed) {
+      executed.push(id);
+      if (executed.length === 2) now = start + 10_000;
+      if (now < start + 35_000) transientWorker(() => now)(id, observed);
+    },
+  });
+  const conductor = f.conductor();
+  const sibling = await detectOutage(f, conductor, () => now);
+  now = start + 30_000;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.getExecution(executed[2]!)?.status, "failed");
+  now = start + 39_999;
+  assert.equal(await conductor.tick(), false);
+  now++;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.getExecution(executed[3]!)?.status, "succeeded");
+  assert.equal(f.store.v2Task(sibling)?.stage, "check");
+});
+
+test("host outage probe intervals cap at ten minutes and expire to the Operator", async () => {
+  let now = Date.now();
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation: transientWorker(() => now),
+  });
+  const conductor = f.conductor();
+  const sibling = await detectOutage(f, conductor, () => now);
+  const retained = addOutageTask(f, "Hold until the deadline");
+  assert.equal(await conductor.tick(), true);
+  const deadline = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait!.stop
+    .deadlineMs;
+  now += 30_000;
+  for (const interval of [
+    120_000, 60_000, 120_000, 240_000, 480_000, 600_000, 600_000,
+  ]) {
+    assert.equal(await conductor.tick(), true);
+    assert.equal(
+      f.store.workflowRead(latestHostOutageProbe)?.retryAtMs,
+      now + interval,
+    );
+    now += interval;
+  }
+  assert.equal(f.calls.filter((call) => call === "worker").length, 9);
+  now = Math.max(
+    deadline,
+    f.store.v2TaskOperatorView(retained)!.recoveryWait!.stop.deadlineMs,
+  );
+  for (let turn = 0; turn < 3; turn++)
+    assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "recovery-deadline-passed");
+  assert.equal(f.store.v2Task(sibling)?.holdReason, "recovery-deadline-passed");
+  assert.equal(
+    f.store.v2Task(retained)?.holdReason,
+    "recovery-deadline-passed",
+  );
+  assert.equal(f.calls.filter((call) => call === "worker").length, 9);
+});
+
+test("a running host outage probe keeps its exclusive reservation on another connection", async () => {
+  let now = Date.now();
+  let probing = false;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    async runWorker() {
+      if (probing) {
+        entered.resolve();
+        await release.promise;
+      }
+    },
+    workerObservation: transientWorker(() => now),
+  });
+  const conductor = f.conductor();
+  await detectOutage(f, conductor, () => now);
+  probing = true;
+  now += 30_000;
+  const active = conductor.tick();
+  try {
+    await entered.promise;
+    using reopened = openTestStore(f.filename);
+    assert.equal(await f.conductor(reopened.store).tick(), false);
+    assert.equal(f.calls.filter((call) => call === "worker").length, 3);
+  } finally {
+    release.resolve();
+    await active;
+  }
+});
+
+for (const auditPhase of ["started", "finished"] as const) {
+  test(`host outage probe fails closed when its ${auditPhase} audit cannot be written`, async () => {
+    let now = Date.now();
+    let online = false;
+    using f = fixture({
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      workerObservation(id, observed) {
+        if (!online) transientWorker(() => now)(id, observed);
+      },
+    });
+    const conductor = f.conductor();
+    await detectOutage(f, conductor, () => now);
+    f.store.workflowRead((db) =>
+      db.exec(`
+        CREATE TEMP TRIGGER reject_probe_audit BEFORE INSERT ON events
+        WHEN NEW.kind = 'project.stall-outage-probe-${auditPhase}'
+        BEGIN SELECT RAISE(ABORT, 'injected probe audit failure'); END
+      `),
+    );
+    now += 30_000;
+    online = true;
+    await assert.rejects(conductor.tick(), { code: "write-failed" });
+    assert.equal(
+      f.calls.filter((call) => call === "worker").length,
+      auditPhase === "started" ? 2 : 3,
+    );
+    assert.ok(observeHostRecovery(f.store).outage);
+    assert.equal(f.stage().stage, "implement");
+    if (auditPhase === "started") {
+      assert.equal(f.stage().holdReason, "transient-stage-retry");
+      return;
+    }
+    using reopened = openTestStore(f.filename);
+    reopened.store.configureWorkflow("v2");
+    await reopened.store.recoverConductorExecutions(async () => true);
+    const restarted = f.conductor(reopened.store);
+    assert.equal(await restarted.tick(), true);
+    assert.equal(f.stage().holdReason, "transient-stage-retry");
+    assert.equal(await restarted.tick(), false);
+    assert.equal(f.calls.filter((call) => call === "worker").length, 3);
+    now += 120_000;
+    assert.equal(await restarted.tick(), true);
+    assert.equal(f.calls.filter((call) => call === "worker").length, 4);
+  });
 }
 
 test("only host network evidence retries the failed stage and the wait releases its slot", async () => {

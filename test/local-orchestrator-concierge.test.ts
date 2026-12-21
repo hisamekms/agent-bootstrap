@@ -5212,11 +5212,17 @@ test("the Workplace scheduler resumes a Task after the stall monitor clears a ho
       );
       assert.equal(store.observeTaskStalls(), false);
 
-      store.workflowWrite((db) =>
+      store.workflowWrite((db, audit) =>
         db
-          .query("UPDATE executions SET status = 'succeeded' WHERE id = ?")
-          .run(faults[0]!),
+          .query(
+            `INSERT INTO executions
+          (id, actor, mode, requested_by_json, goal_id, task_id, status, result_json, finished_at)
+          SELECT ?, actor, mode, requested_by_json, goal_id, task_id, 'succeeded', '{}', ?
+          FROM executions WHERE id = ?`,
+          )
+          .run(randomUUID(), audit.at, faults[0]!),
       );
+      assert.equal(store.getExecution(faults[0]!)?.status, "failed");
       assert.equal(store.observeTaskStalls(), true);
       wake?.();
       await Promise.race([resumed.promise, exited]);

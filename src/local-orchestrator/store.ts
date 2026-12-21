@@ -2940,6 +2940,11 @@ export class OrchestratorStore {
           AND json_extract(f.data, '$.work') = 'stage'
           AND json_extract(f.data, '$.version.task.stage') = ?
           AND json_extract(f.data, '$.version.task.attempt') = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM events p WHERE p.subject_kind = 'project' AND p.subject_id = 'project'
+              AND p.kind = 'project.stall-outage-probe-started'
+              AND json_extract(p.data, '$.executionId') = json_extract(f.data, '$.executionId')
+          )
           AND EXISTS (
             SELECT 1 FROM events a WHERE a.subject_kind = f.subject_kind
               AND a.subject_id = f.subject_id AND a.kind = 'conductor.effect-authorized'
@@ -12679,12 +12684,19 @@ ${result.tail}`,
         approvalProposalId,
         id,
       );
+    const probe = this.currentConductorExecution?.hostOutageProbe;
     this.#event(
       at,
       "execution.queued",
       "execution",
       id,
-      { actor, goalId, taskId },
+      {
+        actor,
+        goalId,
+        taskId,
+        ...(probe &&
+          taskId === probe.taskId && { hostOutageProbeId: probe.executionId }),
+      },
       { ...origin, executionId: id },
     );
     return freeze({ id, status: "queued" as const });

@@ -36,7 +36,19 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
-import { readStalls, taskStageStalled } from "./stall-detection.ts";
+import {
+  readHostNetworkRecovery,
+  readStalls,
+  recordHostNetworkProbeRecovery,
+  taskStageStalled,
+} from "./stall-detection.ts";
+import {
+  finishHostOutageProbe,
+  hostOutageProbeReady,
+  latestHostOutageProbe,
+  successfulProbeExecution,
+  type HostOutageProbe,
+} from "./host-outage-probe.ts";
 import { randomUUID } from "node:crypto";
 import { ExecutorVmStartCancelled, type VmJobSnapshot } from "./vm-job.ts";
 import { EnvironmentError } from "../environments/adapter.ts";
@@ -1032,7 +1044,25 @@ export class Conductor {
     )
       return true;
     if (!this.#canStart()) return false;
-    for (const { state, wait } of store.waitingV2Tasks()) {
+    const latestProbe = store.workflowRead(latestHostOutageProbe);
+    if (latestProbe && !latestProbe.finished && latestProbe.ownerFinished) {
+      const changed = store.workflowWrite((db, audit) => {
+        const current = latestHostOutageProbe(db);
+        if (!current || current.finished || !current.ownerFinished)
+          return false;
+        finishHostOutageProbe(
+          db,
+          audit,
+          current.probe,
+          this.#now(),
+          "interrupted",
+        );
+        return true;
+      });
+      if (changed) return true;
+    }
+    const waiting = store.waitingV2Tasks();
+    for (const { state, wait } of waiting) {
       if (this.#taskBusy(state.taskId)) continue;
       const now = this.#now();
       const result = evaluateResume(
@@ -1062,6 +1092,12 @@ export class Conductor {
       });
       if (changed) return true;
     }
+    const outage = observation?.outage;
+    if (
+      outage &&
+      (await this.#probeHostOutage(outage, latestProbe, waiting, waitForWork))
+    )
+      return true;
     const canContinueInvestigator = () =>
       this.#canContinue() &&
       !store.hostCheckJob() &&
@@ -1308,6 +1344,173 @@ export class Conductor {
     return transitioned;
   }
 
+  async #probeHostOutage(
+    outage: NonNullable<HostRecoveryObservations["outage"]>,
+    latest: ReturnType<typeof latestHostOutageProbe>,
+    waiting: ReturnType<OrchestratorStore["waitingV2Tasks"]>,
+    waitForWork: boolean,
+  ) {
+    const { store, tryVmJobSlot } = this.#options;
+    if (store.hostCheckJob()) return false;
+    const goalCanRun = (db: Connection, goalId: string) =>
+      !store.v2GoalDiscardRequested(goalId) &&
+      !goalNoteBoundaryHold(db, goalId) &&
+      store
+        .goalDependencies(goalId)
+        .every(({ status, released }) => status === "done" || released);
+    const now = this.#now();
+    const candidate = waiting
+      .filter(
+        ({ state, wait }) =>
+          wait.stop.code === "transient-stage-retry" &&
+          wait.stop.condition.kind === "time" &&
+          wait.stop.condition.retryAtMs <= now &&
+          now >= wait.startedAtMs &&
+          !this.#taskBusy(state.taskId) &&
+          hostOutageProbeReady(
+            latest,
+            outage.id,
+            state.taskId,
+            wait.stop.condition.retryAtMs,
+            now,
+          ),
+      )
+      .sort(
+        (a, b) =>
+          a.wait.startedAtMs - b.wait.startedAtMs ||
+          Number(b.state.taskId === latest?.probe.taskId) -
+            Number(a.state.taskId === latest?.probe.taskId),
+      )
+      .find(
+        ({ state, wait }) =>
+          now <
+            Math.min(
+              wait.stop.deadlineMs,
+              outage.observedAtMs + this.#recoveryDeadlineMs,
+            ) &&
+          (wait.retryFields?.journalAttempt ?? state.journalAttempt + 1) <=
+            MAX_V2_JOURNAL_ATTEMPT &&
+          store.workflowRead((db) => goalCanRun(db, state.goalId)),
+      );
+    if (!candidate) return false;
+    const { state, wait } = candidate;
+    if (wait.stop.condition.kind !== "time") return false;
+    const { retryAtMs } = wait.stop.condition;
+    const task = store.getTask(state.taskId);
+    if (!task) return false;
+    return this.#launch(
+      { work: "stage", task: state },
+      waitForWork,
+      async (turn) => {
+        const started = store.conductorWrite((db, audit) => {
+          if (
+            readHostNetworkRecovery(db).outage?.id !== outage.id ||
+            v2Task(db, state.taskId)?.revision !== state.revision ||
+            store.hostCheckJob() ||
+            !goalCanRun(db, state.goalId)
+          )
+            return null;
+          const previous = latestHostOutageProbe(db);
+          const continuing = previous?.probe.outageEventId === outage.id;
+          const startedAtMs = this.#now();
+          if (
+            !hostOutageProbeReady(
+              previous,
+              outage.id,
+              state.taskId,
+              retryAtMs,
+              startedAtMs,
+            )
+          )
+            return null;
+          const outageDeadlineMs =
+            outage.observedAtMs + this.#recoveryDeadlineMs;
+          const deadlineMs = Math.min(wait.stop.deadlineMs, outageDeadlineMs);
+          if (startedAtMs >= deadlineMs) return null;
+          const probe: HostOutageProbe = {
+            executionId: turn.execution.id,
+            outageEventId: outage.id,
+            taskId: state.taskId,
+            revision: state.revision + 1,
+            previousAttempt: state.journalAttempt,
+            journalAttempt:
+              wait.retryFields?.journalAttempt ?? state.journalAttempt + 1,
+            wait,
+            outageDeadlineMs,
+            deadlineMs,
+            ordinal: continuing
+              ? previous.probe.ordinal + 1
+              : retryAtMs - wait.startedAtMs >= 120_000
+                ? 2
+                : 1,
+          };
+          audit.append(
+            "project.stall-outage-probe-started",
+            "project",
+            "project",
+            probe,
+          );
+          const changed = transitionV2Task(
+            db,
+            audit,
+            state.taskId,
+            state.revision,
+            {
+              stage: state.stage,
+              reason: "host-outage-probe-started",
+              holdReason: null,
+              journalAttempt: probe.journalAttempt,
+            },
+          );
+          return changed && { probe, changed };
+        }, turn.execution);
+        if (!started) return false;
+        turn.execution.hostOutageProbe = started.probe;
+        try {
+          await this.#tickTask(
+            task,
+            started.changed,
+            tryVmJobSlot,
+            undefined,
+            turn,
+          );
+        } catch (error) {
+          const code = conductorErrorCode(error);
+          if (
+            error instanceof StaleConductorExecution ||
+            error instanceof HostAuditError ||
+            error instanceof IntegrationJournalWriteError ||
+            code === "write-failed" ||
+            code === "closed"
+          )
+            throw error;
+          if (classifyStop({ code }, this.#now()).kind === "boundary-violation")
+            this.#handleTaskError(task.id, error, undefined, turn.execution);
+        }
+        store.conductorWrite((db, audit) => {
+          const latest = latestHostOutageProbe(db);
+          if (
+            latest?.probe.executionId === started.probe.executionId &&
+            !latest.finished
+          ) {
+            const current = v2Task(db, state.taskId);
+            finishHostOutageProbe(
+              db,
+              audit,
+              started.probe,
+              this.#now(),
+              "failed",
+              undefined,
+              current?.journalAttempt === started.probe.journalAttempt &&
+                current.revision !== started.probe.revision,
+            );
+          }
+        }, turn.execution);
+        return true;
+      },
+    );
+  }
+
   #launchGoal(
     candidate: NonNullable<
       ReturnType<OrchestratorStore["nextGoalPlanningCandidate"]>
@@ -1508,6 +1711,13 @@ export class Conductor {
       this.#recordVmWait(turn, phase, reason, snapshot);
       return undefined;
     };
+    const probe = turn.execution.hostOutageProbe;
+    if (
+      probe
+        ? this.#now() >= probe.deadlineMs
+        : this.#options.observeHostRecovery?.().outage
+    )
+      return null;
     if (slots === 1 && !turn.waiting && this.#ordinaryVmWait())
       return block("scheduler-slot-order");
     const { store, hasExclusiveVmWait, onWake } = this.#options;
@@ -1673,6 +1883,7 @@ export class Conductor {
       state.stage === "implement" &&
       store.workflowRead((db) => executorQuestion(db, state));
     if (question && question.pending) {
+      if (turn.execution.hostOutageProbe) return;
       await this.#answerQuestion(state, question, tryVmJobSlot, outage, turn);
       return;
     }
@@ -1895,15 +2106,16 @@ export class Conductor {
     const rebasedCandidate =
       rebase?.head != null && rebase.head === state.candidateCommit;
     const recovering =
-      recoveryReason === "check-retry" ||
-      recoveryReason === "recovery-resumed" ||
-      recoveryReason === "investigator-stage-retry" ||
-      recoveryReason === "investigator-restart-task-vm" ||
-      recoveryReason === "investigator-resume-task" ||
-      recoveryReason === "investigator-release-slot" ||
-      (rebasedCandidate &&
-        rebase.stage === "merge-queue" &&
-        (state.stage === "check" || state.stage === "ai-review"));
+      !turn.execution.hostOutageProbe &&
+      (recoveryReason === "check-retry" ||
+        recoveryReason === "recovery-resumed" ||
+        recoveryReason === "investigator-stage-retry" ||
+        recoveryReason === "investigator-restart-task-vm" ||
+        recoveryReason === "investigator-resume-task" ||
+        recoveryReason === "investigator-release-slot" ||
+        (rebasedCandidate &&
+          rebase.stage === "merge-queue" &&
+          (state.stage === "check" || state.stage === "ai-review")));
     const resumingPinnedStage =
       (state.stage === "check" || state.stage === "ai-review") &&
       [
@@ -1916,6 +2128,7 @@ export class Conductor {
         "check-binding-changed",
         "recovery-resumed",
         "host-recovery-resumed",
+        "host-outage-probe-started",
         "check-retry",
         "goal-note-scan-retry",
         "investigator-stage-retry",
@@ -2139,6 +2352,11 @@ export class Conductor {
     if (!admitExecutorVm && !release) return;
     try {
       if (!this.#canStart()) return;
+      if (
+        turn.execution.hostOutageProbe &&
+        this.#now() >= turn.execution.hostOutageProbe.deadlineMs
+      )
+        return;
       if (!recovering && this.#holdStalledTask(state)) return;
       if (
         !store.beginV2Stage(
@@ -2459,6 +2677,52 @@ export class Conductor {
         return null;
       }
       before?.(db, audit);
+      const probe = execution.hostOutageProbe;
+      if (probe) {
+        const now = this.#now();
+        const success =
+          now < probe.deadlineMs &&
+          !result.hold &&
+          result.roundTripDelta === 0 &&
+          successfulProbeExecution(db, probe);
+        if (success) {
+          finishHostOutageProbe(db, audit, probe, now, "succeeded", success);
+          finishV2RecoveryWait(
+            db,
+            audit,
+            state.taskId,
+            probe.wait,
+            now,
+            "resume",
+          );
+          recordHostNetworkProbeRecovery(
+            db,
+            audit,
+            probe.outageEventId,
+            success,
+            now,
+          );
+        } else {
+          const stop =
+            event.type === "actor-failed" &&
+            classifyStop({ code: event.code }, 0);
+          if (
+            !stop ||
+            (stop.kind !== "boundary-violation" &&
+              !(stop.kind === "human-only" && !stop.diagnosable))
+          )
+            return null;
+          finishHostOutageProbe(
+            db,
+            audit,
+            probe,
+            now,
+            "failed",
+            undefined,
+            true,
+          );
+        }
+      }
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...fields,
         stage: result.stage,
@@ -2929,6 +3193,7 @@ export class Conductor {
     store.conductorWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       before?.(db, audit);
+      if (store.currentConductorExecution?.hostOutageProbe) return;
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",
@@ -3052,6 +3317,7 @@ export class Conductor {
           result: { code: failure.code },
           executionId: failure.id,
         });
+      if (store.currentConductorExecution?.hostOutageProbe) return;
       if (hostResponse || failure.usageLimited) {
         const input: StopInput = {
           code: "rate-limited",
@@ -3969,7 +4235,9 @@ export class Conductor {
                 base,
                 head,
               );
-            if (runsInVm && run.rerun) this.#chargeRecovery(state.taskId);
+            const chargeRetry =
+              runsInVm && run.rerun && !conductorExecution.hostOutageProbe;
+            if (chargeRetry) this.#chargeRecovery(state.taskId);
             const runId = store.conductorWrite((db, audit) => {
               if (
                 !this.#canContinue() ||
@@ -3984,7 +4252,7 @@ export class Conductor {
                 )
                   return null;
               }
-              if (runsInVm && run.rerun) {
+              if (chargeRetry) {
                 const result = recordV2RecoveryAttempt(
                   db,
                   audit,
@@ -4033,7 +4301,7 @@ export class Conductor {
                 throw new CheckRecoveryExhausted();
               throw new CheckStartCancelled();
             }
-            if (runsInVm && run.rerun && !this.#activeRecovery.has(task.id))
+            if (chargeRetry && !this.#activeRecovery.has(task.id))
               flakyRecovery = { id: runId, startedAt: this.#durationNow() };
             if (run.mode === "advisory" && !run.skipped)
               advisoryRunIds.set(run.name, runId);
@@ -4746,7 +5014,12 @@ export class Conductor {
             executorQuestionRejection(db, task.id, checkpoint.attempt),
         };
       });
-    if (pending) {
+    if (
+      pending &&
+      this.#options.store.currentConductorExecution?.hostOutageProbe
+    ) {
+      this.#advance(task, state, { type: "checkpoint-saved" });
+    } else if (pending) {
       this.#options.store.transitionConductorTask(task.id, state.revision, {
         stage: state.stage,
         reason: "question-pending",

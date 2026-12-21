@@ -6,6 +6,7 @@ import {
   type StallStage,
 } from "./stall-settings.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
+import { latestHostOutageProbe } from "./host-outage-probe.ts";
 
 export const stallPollMs = 15_000;
 const faultWindowMs = 30 * 60_000;
@@ -137,6 +138,11 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
             AND e.kind = 'host-check.started' AND json_extract(e.data, '$.proposalId') = r.proposal_id
           ORDER BY e.rowid DESC LIMIT 1)
       END AS admittedAt, CASE WHEN faultAt BETWEEN ?1 AND ?2 AND faultAt >= coalesce(progressAt, '')
+        AND (fault IS NOT 'host-network' OR faultAt > coalesce((
+          SELECT at FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
+            AND kind = 'project.stall-outage-cleared' AND json_extract(data, '$.reason') = 'probe-succeeded'
+          ORDER BY rowid DESC LIMIT 1
+        ), ''))
         AND (waitingForDetectedOutage OR hold IS NULL OR
           hold IN ('transient-stage-retry', 'host-error', 'actor-failed', 'conductor-error'))
         THEN fault END AS currentFault
@@ -165,8 +171,14 @@ type StallEvent = { id: string; kind: string; at: string; data: string };
 
 export function readHostNetworkRecovery(db: Connection) {
   const events = db
-    .query<{ id: string; kind: string; observedAt: string }>(
-      `SELECT id, kind, coalesce(json_extract(data, '$.observedAt'), at) AS observedAt
+    .query<{
+      id: string;
+      kind: string;
+      observedAt: string;
+      reason: string | null;
+    }>(
+      `SELECT id, kind, coalesce(json_extract(data, '$.observedAt'), at) AS observedAt,
+        json_extract(data, '$.reason') AS reason
       FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
         AND kind IN ('project.stall-outage-detected', 'project.stall-outage-cleared')
         AND json_extract(data, '$.cause') = 'host-network'
@@ -175,18 +187,36 @@ export function readHostNetworkRecovery(db: Connection) {
     .all();
   let outage: { id: string; observedAtMs: number } | undefined;
   const recoveredOutageEventIds: string[] = [];
-  for (const { id, kind, observedAt } of events) {
+  for (const { id, kind, observedAt, reason } of events) {
     if (kind === "project.stall-outage-detected") {
       const observedAtMs = Date.parse(observedAt);
       outage = Number.isSafeInteger(observedAtMs)
         ? { id, observedAtMs }
         : undefined;
     } else if (outage) {
-      recoveredOutageEventIds.push(outage.id);
+      if (reason !== "probe-deadline-passed")
+        recoveredOutageEventIds.push(outage.id);
       outage = undefined;
     }
   }
   return { ...(outage && { outage }), recoveredOutageEventIds };
+}
+
+export function recordHostNetworkProbeRecovery(
+  db: Connection,
+  audit: WorkflowAudit,
+  outageEventId: string,
+  executionId: string,
+  now: number,
+) {
+  if (readHostNetworkRecovery(db).outage?.id !== outageEventId) return;
+  audit.append("project.stall-outage-cleared", "project", "project", {
+    cause: "host-network",
+    outageEventId,
+    reason: "probe-succeeded",
+    executionId,
+    observedAt: new Date(now).toISOString(),
+  });
 }
 
 export function readStalls(db: Connection, currentOnly = false) {
@@ -270,7 +300,17 @@ export function planStallEvents(
   const rows = observations(db, now, currentOnly).filter(
     ({ taskId }) => !isWaitingForDependency(taskId),
   );
-  const cause = sharedOutage(rows);
+  const outage =
+    current.outage?.cause === "host-network"
+      ? readHostNetworkRecovery(db).outage
+      : undefined;
+  const latest = outage && latestHostOutageProbe(db);
+  const probe =
+    latest?.probe.outageEventId === outage?.id ? latest?.probe : undefined;
+  // While the probe cycle is live, lack of a recent fault is not evidence
+  // of recovery. A successful stage records clearance with its execution.
+  const cause =
+    probe && now < probe.outageDeadlineMs ? "host-network" : sharedOutage(rows);
   const observedAt = new Date(now).toISOString();
   if (current.outage && current.outage.cause !== cause)
     events.push([
@@ -280,6 +320,7 @@ export function planStallEvents(
       {
         cause: current.outage.cause,
         observedAt,
+        ...(probe && { reason: "probe-deadline-passed" }),
       },
     ]);
   if (cause && current.outage?.cause !== cause)

@@ -1750,15 +1750,21 @@ and restart Workplace.
 
 Workplace shows when a wait started, what will resume it, and its deadline.
 Waiting releases the VM slot. Workplace uses the stall monitor's audited
-`host-network` detection and clearance events for host outages. For usage
-limits it uses the reset time recorded on the failed execution. The
-Conductor records the resumption and clears the hold in one transaction.
+`host-network` detection and clearance events for host outages. During an
+outage, the Conductor runs one scheduled transient stage retry at a time
+to check recovery. After the two regular retry opportunities, it waits
+1 minute, then 2, then 4, doubling up to 10 minutes between runs. These runs
+use no retry, round-trip, or Task recovery budget. The Conductor audits
+each start and result, clears the outage on a successful execution, and
+records each resumption with its hold removal in one transaction.
 
 `recovery.deadlineMs` applies to waits for host outages, provider usage
 resets, and transient stage retries. The default is 30 minutes and the
 maximum is 24 hours. A usage limit that resets in hours goes to the
 Operator unless the configured deadline allows enough time for the reset.
 A usage limit without a verified reset time also goes to the Operator.
+Current CLI adapters do not record a reset time. Production usage-limit
+failures go to the Operator until `usage-limit-reset-capture` is implemented.
 An expired wait becomes a `recovery-deadline-passed` hold. The Operator
 can also resume before the deadline to cancel the wait. The wait and budget
 holds have a resume action in Workplace. Review `task.recovery-attempt`,

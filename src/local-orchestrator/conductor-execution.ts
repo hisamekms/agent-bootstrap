@@ -5,6 +5,7 @@ import { planningTrigger } from "./goal-planning-store.ts";
 import { v2Task, type V2Task, type WorkflowAudit } from "./workflow-store.ts";
 import { isBoundaryStop, type BoundaryStop } from "./stop-reasons.ts";
 import { ContractError } from "./model.ts";
+import type { HostOutageProbe } from "./host-outage-probe.ts";
 import type {
   VmJobObservation,
   VmJobSnapshot,
@@ -275,6 +276,7 @@ export class ConductorExecution {
   outcome?: ConductorOutcome;
   discardReason?: string;
   boundaryReason?: BoundaryStop;
+  hostOutageProbe?: HostOutageProbe;
   questionDurationMs?: number;
   admissionClosed = false;
   vmJobObservation: VmJobObservation | undefined;

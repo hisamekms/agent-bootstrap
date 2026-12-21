@@ -5,6 +5,7 @@ import {
   matchesAuthorizedPrDigests,
 } from "../integration-journal.ts";
 import type { OrchestratorStore } from "../local-orchestrator/store.ts";
+import { v2AttemptJournalName } from "../local-orchestrator/host-outage-probe.ts";
 import type {
   V2Task,
   v2MergeApproval,
@@ -85,7 +86,13 @@ export async function reviewedPrDescription(
       directory,
       "integrations",
       state.taskId,
-      `v2-${pass?.attempt ?? state.journalAttempt}`,
+      store.workflowRead((db) =>
+        v2AttemptJournalName(
+          db,
+          state.taskId,
+          pass?.attempt ?? state.journalAttempt,
+        ),
+      ),
     ),
     state.taskId,
   );

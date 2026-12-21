@@ -5,6 +5,7 @@ import {
   StaleConductorExecution,
   type ConductorExecution,
 } from "./conductor-execution.ts";
+import { v2AttemptJournalName } from "./host-outage-probe.ts";
 import { renderTaskPullRequest } from "../publish/pr-content.ts";
 import { assignedReviewCriteria } from "./review-criteria.ts";
 import { PublishError } from "../publish/port.ts";
@@ -2236,7 +2237,12 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
     readV2RecoverySettings: () => readProjectRecoverySettings(directory),
     readV2Journal(taskId, attempt) {
       return new IntegrationJournal(
-        join(directory, "integrations", taskId, `v2-${attempt}`),
+        join(
+          directory,
+          "integrations",
+          taskId,
+          store.workflowRead((db) => v2AttemptJournalName(db, taskId, attempt)),
+        ),
         taskId,
         { requireAudit: true },
       ).read();
@@ -2290,7 +2296,17 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       await git.assertTaskBranchBase(task.id, base);
       const root = join(directory, "integrations");
       const taskRoot = join(root, task.id);
-      const attemptRoot = join(taskRoot, `v2-${attempt}`);
+      const attemptRoot = join(
+        taskRoot,
+        store.workflowRead((db) =>
+          v2AttemptJournalName(
+            db,
+            task.id,
+            attempt,
+            conductorExecution.hostOutageProbe?.executionId,
+          ),
+        ),
+      );
       await privateDirectory(root);
       await privateDirectory(taskRoot);
       await privateDirectory(attemptRoot);
@@ -2302,7 +2318,10 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       // Find the latest recorded Executor environment for this pinned base.
       let continuationEnvironment;
       for (let prior = attempt - 1; prior >= 0; prior--) {
-        const priorRoot = join(taskRoot, `v2-${prior}`);
+        const priorRoot = join(
+          taskRoot,
+          store.workflowRead((db) => v2AttemptJournalName(db, task.id, prior)),
+        );
         try {
           await lstat(priorRoot);
         } catch (error) {
