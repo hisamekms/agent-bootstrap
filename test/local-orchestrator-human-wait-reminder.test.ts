@@ -229,11 +229,12 @@ test("a failed Investigator repair starts the human wait at handoff", () => {
       },
     );
   });
+  holdTask(store, taskId, "env-missing", "investigator-workplace-restart");
   const handedBack = holdTask(
     store,
     taskId,
     "repair-failed",
-    "repair-attempts-exhausted",
+    "repair-action-failed",
   );
   const start = Date.parse(handedBack.updatedAt);
   assert.equal(
@@ -529,87 +530,101 @@ test("a recovery hold is excluded and downtime produces only the highest stage",
   );
 });
 
-test("a delegated integration starts waiting when the approval runs are exhausted", () => {
-  using fixture = orchestratorFixture("human-wait-agent-");
-  const { store } = fixture;
-  const source = { store, target: fixture.root };
-  const host = { kind: "host" } as const;
-  store.configureWorkflow("v1");
-  const { goalId } = approve(store, store.proposeGoal(goalContent, operator));
-  assert.ok(goalId);
-  const pin = {
-    base: "a".repeat(40),
-    candidate: "b".repeat(40),
-    digest: "c".repeat(64),
-  };
-  store.recordGoalCommit(goalId, pin.base, "base");
-  store.setProjectDefaults({ integration: "agent" }, operator);
-  const { taskId } = registerTask(store, goalId, "Delegated integration");
-  assert.ok(store.claimTask(taskId));
-  const verification = store.createExecution({
-    actor: "Reviewer",
-    mode: "verification",
-    requestedBy: host,
-    taskId,
-  });
-  store.startExecution(verification.id);
-  store.finishExecution(verification.id, "succeeded", { pin });
-  const review = store.createExecution({
-    actor: "Reviewer",
-    mode: "review",
-    requestedBy: host,
-    taskId,
-  });
-  store.startExecution(review.id);
-  store.finishExecution(review.id, "succeeded", { review: "pass", pin });
-  const proposal = store.proposeIntegration(
-    {
-      ...pin,
-      taskId,
-      goalId,
-      branch: goalBranch(goalId),
-      changedPaths: ["src/a.ts"],
-      review: { result: "pass" },
-      verified: true,
-      symlinks: [],
-    },
-    review.id,
-  );
-  let finishedAt = 0;
-  for (const attempt of [1, 2]) {
-    const execution = store.createExecution({
+for (const legacyAfterHandoff of [false, true]) {
+  test(`a delegated integration uses the human handoff and ignores earlier receipts (${legacyAfterHandoff ? "with" : "without"} a legacy receipt after handoff)`, () => {
+    using fixture = orchestratorFixture("human-wait-agent-");
+    const { store } = fixture;
+    const source = { store, target: fixture.root };
+    const host = { kind: "host" } as const;
+    store.configureWorkflow("v1");
+    const { goalId } = approve(store, store.proposeGoal(goalContent, operator));
+    assert.ok(goalId);
+    const pin = {
+      base: "a".repeat(40),
+      candidate: "b".repeat(40),
+      digest: "c".repeat(64),
+    };
+    store.recordGoalCommit(goalId, pin.base, "base");
+    store.setProjectDefaults({ integration: "agent" }, operator);
+    const { taskId } = registerTask(store, goalId, "Delegated integration");
+    assert.ok(store.claimTask(taskId));
+    const verification = store.createExecution({
       actor: "Reviewer",
-      mode: "approval",
+      mode: "verification",
       requestedBy: host,
-      goalId,
       taskId,
-      approvalProposalId: proposal.id,
     });
-    store.startExecution(execution.id);
-    const item = projectOperatorInbox(source).find(
-      ({ subject }) => subject.proposalId === proposal.id,
+    store.startExecution(verification.id);
+    store.finishExecution(verification.id, "succeeded", { pin });
+    const review = store.createExecution({
+      actor: "Reviewer",
+      mode: "review",
+      requestedBy: host,
+      taskId,
+    });
+    store.startExecution(review.id);
+    store.finishExecution(review.id, "succeeded", { review: "pass", pin });
+    const proposal = store.proposeIntegration(
+      {
+        ...pin,
+        taskId,
+        goalId,
+        branch: goalBranch(goalId),
+        changedPaths: ["src/a.ts"],
+        review: { result: "pass" },
+        verified: true,
+        symlinks: [],
+      },
+      review.id,
     );
-    assert.ok(item && aiPending(item));
-    assert.equal(countHumanWaits(source), 0, `attempt ${attempt}`);
+    const legacyWaitId = projectInbox(source).find(
+      ({ subject }) => subject.proposalId === proposal.id,
+    )!.id;
+    const legacyReceipt = () =>
+      store.workflowWrite((_db, audit) =>
+        audit.append(humanWaitReminderEvent, "task", taskId, {
+          waitId: legacyWaitId,
+          waitedMs: 12 * hour,
+        }),
+      );
+    let finishedAt = 0;
+    for (const attempt of [1, 2]) {
+      const execution = store.createExecution({
+        actor: "Reviewer",
+        mode: "approval",
+        requestedBy: host,
+        goalId,
+        taskId,
+        approvalProposalId: proposal.id,
+      });
+      store.startExecution(execution.id);
+      const item = projectOperatorInbox(source).find(
+        ({ subject }) => subject.proposalId === proposal.id,
+      );
+      assert.ok(item && aiPending(item));
+      assert.equal(countHumanWaits(source), 0, `attempt ${attempt}`);
+      assert.equal(
+        remindHumanWaits(source, undefined, () => Date.now() + 12 * hour).size,
+        0,
+      );
+      if (attempt === 2) legacyReceipt();
+      store.finishExecution(execution.id, "failed", {
+        code: "contract-violation",
+      });
+      finishedAt = Date.parse(store.getExecution(execution.id)!.finishedAt!);
+    }
+    if (legacyAfterHandoff) legacyReceipt();
+    assert.equal(countHumanWaits(source), 1);
     assert.equal(
-      remindHumanWaits(source, undefined, () => Date.now() + 12 * hour).size,
+      remindHumanWaits(source, undefined, () => finishedAt + hour - 1).size,
       0,
     );
-    store.finishExecution(execution.id, "failed", {
-      code: "contract-violation",
-    });
-    finishedAt = Date.parse(store.getExecution(execution.id)!.finishedAt!);
-  }
-  assert.equal(countHumanWaits(source), 1);
-  assert.equal(
-    remindHumanWaits(source, undefined, () => finishedAt + hour - 1).size,
-    0,
-  );
-  assert.equal(
-    remindHumanWaits(source, undefined, () => finishedAt + hour).size,
-    1,
-  );
-});
+    assert.equal(
+      remindHumanWaits(source, undefined, () => finishedAt + hour).size,
+      legacyAfterHandoff ? 0 : 1,
+    );
+  });
+}
 
 test("invalid local reminder settings warn and fall back to the default schedule", (t) => {
   using fixture = orchestratorFixture("human-wait-config-fallback-");
