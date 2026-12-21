@@ -26,11 +26,13 @@ export function latestHostOutageProbe(db: Connection) {
       start: string;
       retryAtMs: number | null;
       finished: number;
+      result: string | null;
       ownerFinished: number;
     }>(
       `
       SELECT start.data AS start, json_extract(finish.data, '$.retryAtMs') AS retryAtMs,
-        finish.id IS NOT NULL AS finished, EXISTS (
+        finish.id IS NOT NULL AS finished,
+        json_extract(finish.data, '$.result') AS result, EXISTS (
           SELECT 1 FROM events e
           WHERE e.subject_kind = 'task' AND e.subject_id = json_extract(start.data, '$.taskId')
             AND e.kind = 'conductor.execution-finished'
@@ -71,40 +73,28 @@ export function hostOutageProbeReady(
   );
 }
 
-export type CompletedProbeVerdict = {
-  executionId: string;
-  mode: "review" | "verification";
-};
-
-/** A validated stage verdict can establish recovery when its execution records an unfavorable result. */
-export function completedProbeExecution(
+/** Only a completed Executor or Reviewer execution can confirm connectivity. */
+export function networkRecoveredByProbe(
   db: Connection,
   { executionId, taskId }: HostOutageProbe,
-  verdict?: CompletedProbeVerdict,
+  reviewConcernId?: string,
 ) {
   return db
     .query<{ id: string }>(
       `
     SELECT x.id FROM executions x JOIN events q ON q.subject_id = x.id
-    WHERE x.task_id = ?1
-      AND x.mode IN ('task', 'verification', 'review')
+    WHERE x.task_id = ?1 AND x.mode IN ('task', 'review')
       AND q.subject_kind = 'execution' AND q.kind = 'execution.queued'
       AND json_extract(q.data, '$.hostOutageProbeId') = ?2
-      AND ((?3 IS NULL AND x.status = 'succeeded') OR (
-        x.id = ?3 AND x.mode = ?4 AND x.status = 'failed'
-        AND json_extract(x.result_json, '$.code') = CASE ?4
-          WHEN 'review' THEN 'review-concern' ELSE 'verification-failed' END
+      AND (x.status = 'succeeded' OR (
+        x.id = ?3 AND x.mode = 'review' AND x.status = 'failed'
+        AND json_extract(x.result_json, '$.code') = 'review-concern'
         AND json_type(x.result_json, '$.networkTransient') IS NULL
       ))
     ORDER BY q.rowid DESC LIMIT 1
   `,
     )
-    .get(
-      taskId,
-      executionId,
-      verdict?.executionId ?? null,
-      verdict?.mode ?? null,
-    )?.id;
+    .get(taskId, executionId, reviewConcernId ?? null)?.id;
 }
 
 export function finishHostOutageProbe(
@@ -112,9 +102,16 @@ export function finishHostOutageProbe(
   audit: WorkflowAudit,
   probe: HostOutageProbe,
   now: number,
-  result: "failed" | "interrupted" | "succeeded",
+  result:
+    | "failed"
+    | "interrupted"
+    | "offline-check-passed"
+    | "stage-failed"
+    | "succeeded",
   successfulExecutionId?: string,
-  retainJournal = result === "succeeded",
+  retainJournal = result === "succeeded" ||
+    result === "stage-failed" ||
+    result === "offline-check-passed",
 ) {
   const delayMs =
     probe.ordinal === 1
@@ -127,7 +124,10 @@ export function finishHostOutageProbe(
     journalAttempt: probe.journalAttempt,
     result,
     ...(retainJournal && { retainJournal }),
-    ...(result !== "succeeded" && { retryAtMs: now + delayMs }),
+    ...(result !== "succeeded" &&
+      result !== "stage-failed" && {
+        retryAtMs: now + delayMs,
+      }),
     ...(successfulExecutionId && { successfulExecutionId }),
   });
   if (retainJournal) return;

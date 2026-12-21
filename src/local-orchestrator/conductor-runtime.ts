@@ -39,15 +39,15 @@ import {
 import {
   readHostNetworkRecovery,
   readStalls,
-  recordHostNetworkProbeRecovery,
+  endHostNetworkOutageFromProbe,
   taskStageStalled,
+  type HostNetworkProbeEvidence,
 } from "./stall-detection.ts";
 import {
   finishHostOutageProbe,
   hostOutageProbeReady,
   latestHostOutageProbe,
-  completedProbeExecution,
-  type CompletedProbeVerdict,
+  networkRecoveredByProbe,
   type HostOutageProbe,
 } from "./host-outage-probe.ts";
 import { randomUUID } from "node:crypto";
@@ -1505,8 +1505,7 @@ export class Conductor {
             code === "closed"
           )
             throw error;
-          if (classifyStop({ code }, this.#now()).kind === "boundary-violation")
-            this.#handleTaskError(task.id, error, undefined, turn.execution);
+          this.#handleTaskError(task.id, error, undefined, turn.execution);
         }
         store.conductorWrite((db, audit) => {
           const latest = latestHostOutageProbe(db);
@@ -1860,6 +1859,7 @@ export class Conductor {
       error instanceof IntegrationJournalWriteError
     )
       throw error;
+    const stop = classifyStop({ code }, this.#now());
     const current = store.v2Task(taskId);
     if (current?.holdReason === "host-check-interrupted") return true;
     if (
@@ -1871,20 +1871,25 @@ export class Conductor {
       return true;
     if (
       !current ||
-      !store.transitionV2Task(
-        taskId,
-        current.revision,
-        {
+      !store.workflowWrite((db, audit) => {
+        if (v2Task(db, taskId)?.revision !== current.revision) return null;
+        const probe = execution?.hostOutageProbe;
+        if (
+          probe &&
+          stop.kind !== "boundary-violation" &&
+          !latestHostOutageProbe(db)?.finished
+        )
+          this.#finishProbeStage(db, audit, probe, { stageFailure: code });
+        return transitionV2Task(db, audit, taskId, current.revision, {
           stage: current.stage,
           reason: code,
           holdReason:
             slotConfigError && slotConfigError === error
               ? "config-invalid"
               : "conductor-error",
-          stop: classifyStop({ code }, this.#now()),
-        },
-        execution,
-      )
+          stop,
+        });
+      }, execution)
     )
       throw error;
     return false;
@@ -2686,10 +2691,10 @@ export class Conductor {
     before?: (db: Connection, audit: WorkflowAudit) => void,
     {
       checkRunId,
-      probeVerdict,
+      reviewConcernId,
     }: {
       checkRunId?: string;
-      probeVerdict?: CompletedProbeVerdict;
+      reviewConcernId?: string;
     } = {},
   ) {
     const result = decide(state, event, task.content.budgets);
@@ -2714,50 +2719,39 @@ export class Conductor {
       }
       const probe = execution.hostOutageProbe;
       if (probe) {
-        const now = this.#now();
-        const success = completedProbeExecution(db, probe, probeVerdict);
-        if (success) {
-          finishHostOutageProbe(db, audit, probe, now, "succeeded", success);
-          finishV2RecoveryWait(
-            db,
-            audit,
-            state.taskId,
-            probe.wait,
-            now,
-            "resume",
-          );
-          recordHostNetworkProbeRecovery(
-            db,
-            audit,
-            probe.outageEventId,
-            success,
-            now,
-          );
-        } else {
-          const stop =
-            event.type === "actor-failed" &&
-            classifyStop({ code: event.code }, 0);
-          if (
-            !stop ||
-            (stop.kind !== "boundary-violation" &&
-              !(stop.kind === "human-only" && !stop.diagnosable))
-          ) {
-            if (checkRunId)
-              finishCheckRun(db, audit, {
-                runId: checkRunId,
-                status: "interrupted",
-              });
-            return null;
-          }
+        const recovered = networkRecoveredByProbe(db, probe, reviewConcernId);
+        const boundary =
+          event.type === "actor-failed" &&
+          classifyStop({ code: event.code }, 0).kind === "boundary-violation";
+        if (boundary) {
           finishHostOutageProbe(
             db,
             audit,
             probe,
-            now,
+            this.#now(),
             "failed",
             undefined,
             true,
           );
+        } else if (recovered) {
+          this.#finishProbeStage(db, audit, probe, { executionId: recovered });
+        } else if (
+          result.roundTripDelta ||
+          (event.type === "actor-failed" &&
+            !this.#retryableStagePause(event.code))
+        ) {
+          this.#finishProbeStage(db, audit, probe, {
+            stageFailure: result.reason,
+          });
+        } else if (event.type === "check-passed") {
+          this.#finishProbeStage(db, audit, probe);
+        } else {
+          if (checkRunId)
+            finishCheckRun(db, audit, {
+              runId: checkRunId,
+              status: "interrupted",
+            });
+          return null;
         }
       }
       before?.(db, audit);
@@ -2765,13 +2759,40 @@ export class Conductor {
         ...fields,
         stage: result.stage,
         reason: result.reason,
-        holdReason:
-          probe && result.hold === "round-trip-limit"
-            ? null
-            : (result.hold ?? null),
-        roundTrips: state.roundTrips + (probe ? 0 : result.roundTripDelta),
+        holdReason: result.hold ?? null,
+        roundTrips: state.roundTrips + result.roundTripDelta,
       });
     }, execution);
+  }
+
+  #finishProbeStage(
+    db: Connection,
+    audit: WorkflowAudit,
+    probe: HostOutageProbe,
+    evidence?: HostNetworkProbeEvidence,
+  ) {
+    const now = this.#now();
+    finishHostOutageProbe(
+      db,
+      audit,
+      probe,
+      now,
+      !evidence
+        ? "offline-check-passed"
+        : "stageFailure" in evidence
+          ? "stage-failed"
+          : "succeeded",
+      evidence && "executionId" in evidence ? evidence.executionId : undefined,
+    );
+    finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "resume");
+    if (evidence)
+      endHostNetworkOutageFromProbe(
+        db,
+        audit,
+        probe.outageEventId,
+        evidence,
+        now,
+      );
   }
 
   #pacing(db: Connection, taskId: string): PacingResolution | null {
@@ -3234,7 +3255,11 @@ export class Conductor {
     store.conductorWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       before?.(db, audit);
-      if (store.currentConductorExecution?.hostOutageProbe) return;
+      const probe = store.currentConductorExecution?.hostOutageProbe;
+      if (probe)
+        this.#finishProbeStage(db, audit, probe, {
+          stageFailure: "verification-infrastructure",
+        });
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",
@@ -3329,7 +3354,13 @@ export class Conductor {
     run: { id: string } | null,
   ) {
     const { store } = this.#options;
+    const probe = store.currentConductorExecution?.hostOutageProbe;
+    const probeNetworkFailure =
+      probe &&
+      failure.evidence &&
+      classifyStop({ code: failure.code }, 0).kind !== "boundary-violation";
     if (
+      !probeNetworkFailure &&
       ![
         "actor-failed",
         "host-error",
@@ -3340,9 +3371,9 @@ export class Conductor {
       ].includes(failure.code)
     )
       return false;
-    const hostResponse = this.#options
-      .observeHostRecovery?.()
-      .usageLimit?.(failure.id);
+    const hostResponse = !probeNetworkFailure
+      ? this.#options.observeHostRecovery?.().usageLimit?.(failure.id)
+      : undefined;
     if (!hostResponse && !failure.usageLimited && !failure.evidence)
       return false;
     const now = this.#now();
@@ -3358,7 +3389,11 @@ export class Conductor {
           result: { code: failure.code },
           executionId: failure.id,
         });
-      if (store.currentConductorExecution?.hostOutageProbe) return;
+      if (probeNetworkFailure) return;
+      if (probe)
+        this.#finishProbeStage(db, audit, probe, {
+          stageFailure: failure.code,
+        });
       if (hostResponse || failure.usageLimited) {
         const input: StopInput = {
           code: "rate-limited",
@@ -3792,14 +3827,7 @@ export class Conductor {
             ...(executionId !== undefined && { executionId }),
           });
       },
-      {
-        ...(run && { checkRunId: run.id }),
-        ...(executionId &&
-          status === "failed" &&
-          event.type === "check-failed" && {
-            probeVerdict: { executionId, mode: "verification" },
-          }),
-      },
+      run ? { checkRunId: run.id } : {},
     );
   }
 
@@ -4907,6 +4935,15 @@ export class Conductor {
     )
       throw new Error("candidate-mismatch");
     const execution = this.#reviewerExecution(task, result.run, "review");
+    if (this.#options.store.currentConductorExecution?.hostOutageProbe) {
+      const failure = this.#stageFailure(state);
+      if (
+        failure?.id === result.run &&
+        failure.evidence &&
+        this.#recoverActorFailure(state, failure, null)
+      )
+        return;
+    }
     const evidence = execution.result;
     const code =
       evidence && typeof evidence === "object" && "code" in evidence
@@ -4947,7 +4984,7 @@ export class Conductor {
     }
     if (result.review !== "revise") {
       this.#advance(task, state, { type: "review-concern" }, {}, undefined, {
-        probeVerdict: { executionId: result.run, mode: "review" },
+        reviewConcernId: result.run,
       });
       return;
     }

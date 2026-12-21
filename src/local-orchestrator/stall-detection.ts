@@ -147,7 +147,8 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
       END AS admittedAt, CASE WHEN faultAt BETWEEN ?1 AND ?2 AND faultAt >= coalesce(progressAt, '')
         AND (fault IS NOT 'host-network' OR faultAt > coalesce((
           SELECT at FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
-            AND kind = 'project.stall-outage-cleared' AND json_extract(data, '$.reason') = 'probe-succeeded'
+            AND kind = 'project.stall-outage-cleared'
+            AND json_extract(data, '$.reason') IN ('probe-succeeded', 'probe-stage-failed')
           ORDER BY rowid DESC LIMIT 1
         ), ''))
         AND (waitingForDetectedOutage OR hold IS NULL OR
@@ -209,19 +210,23 @@ export function readHostNetworkRecovery(db: Connection) {
   return { ...(outage && { outage }), recoveredOutageEventIds };
 }
 
-export function recordHostNetworkProbeRecovery(
+export type HostNetworkProbeEvidence =
+  { executionId: string } | { stageFailure: string };
+
+export function endHostNetworkOutageFromProbe(
   db: Connection,
   audit: WorkflowAudit,
   outageEventId: string,
-  executionId: string,
+  evidence: HostNetworkProbeEvidence,
   now: number,
 ) {
   if (readHostNetworkRecovery(db).outage?.id !== outageEventId) return;
   audit.append("project.stall-outage-cleared", "project", "project", {
     cause: "host-network",
     outageEventId,
-    reason: "probe-succeeded",
-    executionId,
+    reason:
+      "executionId" in evidence ? "probe-succeeded" : "probe-stage-failed",
+    ...evidence,
     observedAt: new Date(now).toISOString(),
   });
 }
@@ -335,11 +340,13 @@ export function planStallEvents(
       : undefined;
   const latest = outage && latestHostOutageProbe(db);
   // While the probe cycle is live, lack of a recent fault is not evidence
-  // of recovery. A successful stage records clearance with its execution.
+  // of recovery. An offline success can leave the outage active even
+  // when there is no remaining retry candidate.
   const probeDeadlineMs =
     latest &&
     latest.probe.outageEventId === outage?.id &&
     (!latest.finished ||
+      latest.result === "offline-check-passed" ||
       hasOutageProbeCandidate(db, now, isWaitingForDependency))
       ? latest.probe.outageDeadlineMs
       : undefined;

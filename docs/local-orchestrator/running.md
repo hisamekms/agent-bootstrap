@@ -1801,15 +1801,24 @@ Waiting releases the VM slot. Workplace uses the stall monitor's audited
 `host-network` detection and clearance events for host outages. During an
 outage, the Conductor runs one scheduled transient stage retry at a time
 to check recovery. After the two regular retry opportunities, it waits
-1 minute, then 2, then 4, doubling up to 10 minutes between runs. These runs
-use no retry, round-trip, or Task recovery budget. The Conductor audits
-each start and result. A completed Reviewer concern or Verification
-failure also clears the outage when the execution has no evidence of a
-network fault. The Conductor applies the verdict and records each
-resumption with its hold removal in one transaction. Executors already
-waiting for a VM release their reservations and wait for the outage to clear.
-When a probe has finished and no eligible retries remain, the stall monitor
-reevaluates the outage from the available Task evidence.
+1 minute, then 2, then 4, doubling up to 10 minutes between runs. The
+Conductor audits each start and result. Network failures leave the retry
+pending. Boundary failures retain their existing stops. Both use no round
+trips. A failed Check or a Reviewer concern or revision request counts as a
+normal round trip and holds the Task at `round-trip-limit` when it reaches
+the limit.
+
+A completed Executor or Reviewer call can confirm connectivity, including a
+Reviewer concern with a completed provider response. Offline Verification
+can advance the Task while the outage remains active. A non-network failure
+with no evidence of renewed connectivity ends the outage wait early and
+records `probe-stage-failed` with the underlying reason. The Conductor
+then handles the stage failure under the ordinary rules. It records
+unexpected exceptions with their reason codes and fences discarded attempts
+before reusing a journal. The probe result, outage decision, and resulting
+Task transition share a transaction. Executors waiting for a VM release
+their reservations during the outage. If the retry candidates are withdrawn,
+the stall monitor reevaluates the available Task evidence.
 
 `recovery.deadlineMs` applies to waits for host outages, provider usage
 resets, and transient stage retries. The default is 30 minutes and the

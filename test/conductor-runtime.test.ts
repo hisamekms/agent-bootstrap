@@ -5289,7 +5289,7 @@ test("host outage probes grow their interval without rewriting failed executions
   );
 });
 
-test("a host outage probe adopts a successful Reviewer revise without charging a round trip", async () => {
+test("a host outage probe charges Reviewer revise and preserves the round-trip limit", async () => {
   let now = Date.now();
   let online = false;
   let reviewed: string | undefined;
@@ -5305,7 +5305,7 @@ test("a host outage probe adopts a successful Reviewer revise without charging a
     },
   });
   const conductor = f.conductor();
-  const sibling = await detectOutage(f, conductor, () => now, 4);
+  await detectOutage(f, conductor, () => now, 4);
   const retained = addOutageTask(f, "Wait for Reviewer recovery");
   assert.equal(await conductor.tick(), true);
   assert.equal(f.store.v2Task(retained)?.holdReason, "host-network-outage");
@@ -5319,14 +5319,14 @@ test("a host outage probe adopts a successful Reviewer revise without charging a
   )!;
   assert.partialDeepStrictEqual(task, {
     stage: "implement",
-    roundTrips: 0,
-    holdReason: null,
+    roundTrips: 1,
+    holdReason: "round-trip-limit",
   });
   assert.ok(f.store.workflowRead((db) => v2CheckFeedback(db, task)));
   await conductor.tick();
   await conductor.tick();
-  for (const id of [f.taskId, sibling, retained])
-    assert.equal(f.store.v2Task(id)?.holdReason, null);
+  assert.equal(f.store.v2Task(retained)?.holdReason, null);
+  assert.equal(f.store.v2Task(task.taskId)?.holdReason, "round-trip-limit");
 });
 
 test("a host outage probe adopts a successful candidate after the wait deadline", async () => {
@@ -5465,7 +5465,7 @@ for (const phase of [
   });
 }
 
-test("a host outage probe preserves a Reviewer concern and resumes the other Task", async () => {
+test("a host outage probe charges a Reviewer concern and resumes the other Task", async () => {
   let now = Date.now();
   let online = false;
   const reviewed: string[] = [];
@@ -5490,7 +5490,7 @@ test("a host outage probe preserves a Reviewer concern and resumes the other Tas
   assert.partialDeepStrictEqual(subject, {
     stage: "ai-review",
     holdReason: "review-concern",
-    roundTrips: 0,
+    roundTrips: 1,
   });
   assert.equal(f.store.getExecution(reviewed[2]!)?.status, "failed");
   assert.equal(observeHostRecovery(f.store).outage, undefined);
@@ -5506,58 +5506,220 @@ test("a host outage probe preserves a Reviewer concern and resumes the other Tas
   assert.equal(reviewed.length, 4);
 });
 
-test("a host outage probe preserves a completed unsuccessful Verification", async () => {
+for (const [check, name] of [
+  [
+    "pass",
+    "an offline Verification pass advances the Task without clearing the outage",
+  ],
+  [
+    "revise",
+    "a Verification failure ends the outage early and holds at the round-trip limit",
+  ],
+  [
+    "infra",
+    "a Verification infrastructure failure ends the outage and uses the ordinary retry",
+  ],
+] as const) {
+  test(name, async () => {
+    let now = Date.now();
+    let workersOffline = false;
+    let verificationOffline = true;
+    const options: Options = {
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      maxRetries: 1,
+      workerObservation(id, observed) {
+        if (workersOffline) transientWorker(() => now)(id, observed);
+      },
+      verifyObservation(id, observed) {
+        if (verificationOffline) transientWorker(() => now)(id, observed);
+      },
+    };
+    using f = fixture(options);
+    const conductor = f.conductor();
+    for (let turn = 0; turn < 3; turn++) await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      holdReason: "transient-stage-retry",
+    });
+    const peers = [
+      addOutageTask(f, "First Executor network fault"),
+      addOutageTask(f, "Second Executor network fault"),
+    ];
+    const retry = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait!.stop
+      .condition;
+    assert.ok(retry.kind === "time");
+    now += 100;
+    workersOffline = true;
+    for (let turn = 0; turn < 4; turn++) await conductor.tick();
+    assert.equal(
+      f.store.observeTaskStalls({}, () => Math.max(Date.now(), now)),
+      true,
+    );
+    now = retry.retryAtMs;
+    options.check = check;
+    verificationOffline = false;
+    assert.equal(await conductor.tick(), true);
+    if (check === "pass") {
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "ai-review",
+        roundTrips: 0,
+        holdReason: null,
+      });
+      assert.ok(observeHostRecovery(f.store).outage);
+      assert.equal(
+        f.store.observeTaskStalls({}, () => now),
+        false,
+      );
+      assert.ok(observeHostRecovery(f.store).outage);
+      now += 100;
+      workersOffline = false;
+      assert.equal(await conductor.tick(), true);
+      assert.equal(observeHostRecovery(f.store).outage, undefined);
+      return;
+    }
+    assert.equal(observeHostRecovery(f.store).outage, undefined);
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: "project", limit: 30 })
+        .find(({ kind }) => kind === "project.stall-outage-cleared")?.data,
+      {
+        reason: "probe-stage-failed",
+        stageFailure:
+          check === "infra" ? "verification-infrastructure" : "check-failed",
+      },
+    );
+    if (check === "infra") {
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "check",
+        roundTrips: 0,
+        holdReason: null,
+      });
+      return;
+    }
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      roundTrips: 1,
+      holdReason: "round-trip-limit",
+    });
+    assert.ok(f.store.workflowRead((db) => v2CheckFeedback(db, f.stage())));
+    now += 100;
+    await conductor.tick();
+    await conductor.tick();
+    for (const id of peers) assert.equal(f.store.v2Task(id)?.holdReason, null);
+  });
+}
+
+test("a non-boundary probe exception records its reason and ends the outage", async () => {
   let now = Date.now();
-  let workersOffline = false;
-  let verificationOffline = true;
-  const options: Options = {
+  let probing = false;
+  using f = fixture({
     clock: () => now,
     observedRecovery: true,
     goalConcurrency: 3,
-    maxRetries: 1,
-    workerObservation(id, observed) {
-      if (workersOffline) transientWorker(() => now)(id, observed);
+    workerObservation: transientWorker(() => now),
+    async onOpen() {
+      if (probing) throw new Error("verification-config-changed");
     },
-    verifyObservation(id, observed) {
-      if (verificationOffline) transientWorker(() => now)(id, observed);
-    },
-  };
-  using f = fixture(options);
+  });
   const conductor = f.conductor();
-  for (let turn = 0; turn < 3; turn++) await conductor.tick();
-  assert.partialDeepStrictEqual(f.stage(), {
-    stage: "check",
-    holdReason: "transient-stage-retry",
-  });
-  const peers = [
-    addOutageTask(f, "First Executor network fault"),
-    addOutageTask(f, "Second Executor network fault"),
-  ];
-  const retry = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait!.stop
-    .condition;
-  assert.ok(retry.kind === "time");
-  now += 100;
-  workersOffline = true;
-  for (let turn = 0; turn < 4; turn++) await conductor.tick();
-  assert.equal(
-    f.store.observeTaskStalls({}, () => now),
-    true,
-  );
-  now = retry.retryAtMs;
-  options.check = "revise";
-  verificationOffline = false;
+  await detectOutage(f, conductor, () => now);
+  now += 30_000;
+  probing = true;
   assert.equal(await conductor.tick(), true);
-  assert.partialDeepStrictEqual(f.stage(), {
-    stage: "implement",
-    roundTrips: 0,
-    holdReason: null,
-  });
-  assert.ok(f.store.workflowRead((db) => v2CheckFeedback(db, f.stage())));
+  const { probe } = f.store.workflowRead(latestHostOutageProbe)!;
+  assert.equal(f.store.v2Task(probe.taskId)?.holdReason, "conductor-error");
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: probe.taskId, limit: 30 })
+      .find(
+        ({ kind, data }) =>
+          kind === "task.stage-changed" &&
+          data !== null &&
+          typeof data === "object" &&
+          "reason" in data &&
+          data.reason === "verification-config-changed",
+      )?.data,
+    { reason: "verification-config-changed" },
+  );
   assert.equal(observeHostRecovery(f.store).outage, undefined);
-  now += 100;
+});
+
+test("a discarded outage probe fences the journal attempt before another Worker runs", async () => {
+  let now = Date.now();
+  let probing = false;
+  const entered = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation: transientWorker(() => now),
+    async runWorker(taskId) {
+      if (probing) {
+        entered.resolve(taskId);
+        await release.promise;
+      }
+    },
+  });
+  const conductor = f.conductor();
+  const sibling = await detectOutage(f, conductor, () => now);
+  probing = true;
+  now += 30_000;
+  const active = conductor.tick();
+  const taskId = await entered.promise;
+  let attempt: number;
+  try {
+    const task = f.store.v2Task(taskId)!;
+    attempt = task.journalAttempt;
+    assert.ok(
+      f.store.transitionV2Task(taskId, task.revision, {
+        stage: task.stage,
+        reason: "operator-resume",
+      }),
+    );
+  } finally {
+    release.resolve();
+    await active;
+    probing = false;
+  }
+  const { probe } = f.store.workflowRead(latestHostOutageProbe)!;
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: taskId, limit: 30 })
+      .find(
+        ({ kind, data }) =>
+          kind === "conductor.execution-finished" &&
+          data !== null &&
+          typeof data === "object" &&
+          "executionId" in data &&
+          data.executionId === probe.executionId,
+      )?.data,
+    { executionId: probe.executionId, outcome: "discarded" },
+  );
+  const otherId = taskId === f.taskId ? sibling : f.taskId;
+  const other = f.store.v2Task(otherId)!;
+  assert.ok(
+    f.store.operatorV2TaskAction(
+      otherId,
+      other.revision,
+      "withdraw",
+      "operator-ui",
+    ),
+  );
   await conductor.tick();
-  await conductor.tick();
-  for (const id of peers) assert.equal(f.store.v2Task(id)?.holdReason, null);
+  f.store.observeTaskStalls({}, () => now);
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+  const workerCalls = f.calls.filter((call) => call === "worker").length;
+  for (
+    let turn = 0;
+    turn < 3 && f.store.v2Task(taskId)?.journalAttempt === attempt;
+    turn++
+  )
+    await conductor.tick();
+  assert.equal(f.store.v2Task(taskId)?.journalAttempt, attempt + 1);
+  assert.equal(f.calls.filter((call) => call === "worker").length, workerCalls);
 });
 
 test("the next host outage probe tries a different Task after a network failure", async () => {
@@ -5836,7 +5998,7 @@ test("a running host outage probe keeps its exclusive reservation on another con
   }
 });
 
-for (const auditPhase of ["started", "finished"] as const) {
+for (const auditPhase of ["started", "finished", "clearance"] as const) {
   test(`host outage probe fails closed when its ${auditPhase} audit cannot be written`, async () => {
     let now = Date.now();
     let online = false;
@@ -5853,7 +6015,11 @@ for (const auditPhase of ["started", "finished"] as const) {
     f.store.workflowRead((db) =>
       db.exec(`
         CREATE TEMP TRIGGER reject_probe_audit BEFORE INSERT ON events
-        WHEN NEW.kind = 'project.stall-outage-probe-${auditPhase}'
+        WHEN NEW.kind = '${
+          auditPhase === "clearance"
+            ? "project.stall-outage-cleared"
+            : `project.stall-outage-probe-${auditPhase}`
+        }'
         BEGIN SELECT RAISE(ABORT, 'injected probe audit failure'); END
       `),
     );

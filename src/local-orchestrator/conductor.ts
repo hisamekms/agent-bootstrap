@@ -89,7 +89,11 @@ const rules: Partial<
     "rule-approve": { stage: "merge-queue" },
     "review-pass": { stage: "human-review" },
     "review-revise": { stage: "implement", roundTripDelta: 1 },
-    "review-concern": { stage: "ai-review", hold: "review-concern" },
+    "review-concern": {
+      stage: "ai-review",
+      hold: "review-concern",
+      roundTripDelta: 1,
+    },
   },
   "human-review": {
     "pr-opened": { stage: "human-review" },

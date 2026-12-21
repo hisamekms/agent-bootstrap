@@ -20,7 +20,7 @@ const cases: Case[] = [
   ["ai-review", "review-pass", "human-review"],
   ["ai-review", "rule-approve", "merge-queue"],
   ["ai-review", "review-revise", "implement", 1],
-  ["ai-review", "review-concern", "ai-review", 0, "review-concern"],
+  ["ai-review", "review-concern", "ai-review", 1, "review-concern"],
   ["human-review", "pr-opened", "human-review"],
   ["human-review", "operator-approve", "merge-queue"],
   ["human-review", "rule-approve", "merge-queue"],
