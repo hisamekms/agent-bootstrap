@@ -49,6 +49,7 @@ export {
   countYourTurn,
   goalListGroup,
   groupProblems,
+  isHumanDecision,
   pendingDecisions,
 } from "../../local-orchestrator/operator-attention.ts";
 import type {

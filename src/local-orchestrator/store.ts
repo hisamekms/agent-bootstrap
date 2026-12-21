@@ -3063,7 +3063,7 @@ export class OrchestratorStore {
 
   observeHumanWaitDigest(
     slot: string,
-    observe: (db: Connection) => { count: number; oldestHours: number },
+    observe: (db: Connection) => { count: number; oldestHours?: number },
   ) {
     const { version, digest } = this.workflowRead((db) => ({
       version: this.#dataVersion(),

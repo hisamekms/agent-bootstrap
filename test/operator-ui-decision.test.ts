@@ -2211,7 +2211,7 @@ test("an open Workplace updates an auth renewal card after expiry edits and midn
     authNotices: watchAuthRenewalNotices("fixture", directory, env),
   };
   let now = new Date(2026, 11, 15, 12).getTime();
-  const { inbox } = hostDocument(t);
+  const { elements, inbox } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -2229,6 +2229,10 @@ test("an open Workplace updates an auth renewal card after expiry edits and midn
   panel.connect();
   await settle();
   assert.match(inbox.visibleText, /2026-12-20（あと 5 日）/);
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（0 件）",
+  );
 
   let revision = operatorActivityRevision(source, now);
   // Mirror the activity.changed refresh without a socket.

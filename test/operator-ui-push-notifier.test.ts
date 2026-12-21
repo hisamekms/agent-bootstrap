@@ -47,8 +47,7 @@ function item(
   };
 }
 
-function fakeClock() {
-  let at = Date.now();
+function fakeClock(at = Date.now()) {
   const timers = new Map<() => void, number>();
   return {
     now: () => at,
@@ -788,8 +787,10 @@ test("an audited reminder survives zero subscriptions and a restart during debou
 
 test("the local-time digest sends one decision push per opted-in device and slot", async () => {
   using fixture = orchestratorFixture("push-digest-");
-  let at = new Date(2026, 11, 21, 8, 14).getTime();
-  const now = () => at;
+  const clock = fakeClock(new Date(2026, 11, 21, 8, 14).getTime());
+  const { now } = clock;
+  const advanceTo = (hours: number, minutes: number) =>
+    clock.advance(new Date(2026, 11, 21, hours, minutes).getTime() - now());
   const registry = createDeviceRegistry({ store: fixture.store, now });
   const ua = createECDH("prime256v1");
   const p256dh = ua.generateKeys().toString("base64url");
@@ -820,13 +821,14 @@ test("the local-time digest sends one decision push per opted-in device and slot
     registry,
     keys: loadOrCreateVapidKeys(fixture.root),
     subject: "https://workplace.example.ts.net",
-    now,
+    ...clock,
     readBadgeCount: () => countHumanWaits(source),
     async fetch(endpoint, { body, headers }) {
       assert.ok(body instanceof Uint8Array);
       deliveries.push([
         endpoint.pathname,
         new Headers(headers).get("Topic"),
+        new Headers(headers).get("TTL"),
         JSON.parse(
           decryptPushPayload({
             body: Buffer.from(body),
@@ -845,7 +847,7 @@ test("the local-time digest sends one decision push per opted-in device and slot
     if (digest) notifier.sendDigest(digest);
   };
   try {
-    at = new Date(2026, 11, 21, 8, 15).getTime();
+    await advanceTo(8, 15);
     notify();
     assert.deepEqual(deliveries, []);
     const proposal = fixture.store.proposeGoal(
@@ -870,14 +872,22 @@ test("the local-time digest sends one decision push per opted-in device and slot
       );
     });
     assert.equal(countHumanWaits(source), 1);
-    at = new Date(2026, 11, 21, 20, 29).getTime();
+    await advanceTo(20, 29);
     notify();
     assert.deepEqual(deliveries, []);
-    at += 60_000;
+    await advanceTo(21, 0);
     notify(createHumanWaitDigestPoll(source, () => [], now));
     assert.deepEqual(deliveries, []);
+    const reminders = remindHumanWaits(source, undefined, now);
+    assert.equal(reminders.size, 1);
+    observeOperatorInbox(
+      source,
+      notifier.observe,
+      projectOperatorInbox(source),
+      reminders,
+    );
     notify();
-    at += 20_000;
+    await clock.advance(20_000);
     notify();
     using reopened = openTestStore(fixture.filename);
     notify(
@@ -891,8 +901,31 @@ test("the local-time digest sends one decision push per opted-in device and slot
       [
         "/phone",
         "decision-digest",
-        { v: 1, k: "decision", n: 1, t: "decisions", b: 1, h: 3 },
+        "40500",
+        { v: 1, k: "decision", n: 1, t: "decisions", b: 1, h: 4 },
       ],
+    ]);
+    await clock.advance(99_999);
+    assert.equal(deliveries.length, 1);
+    await clock.advance(1);
+    assert.deepEqual(deliveries[1], [
+      "/phone",
+      "decision",
+      "3600",
+      { v: 1, k: "decision", n: 1, t: "decisions", b: 1 },
+    ]);
+    assert.equal(reminders.size, 0);
+
+    // A digest queued after a decision push waits for the same interval.
+    notifier.sendDigest({ count: 1, expiresAt: now() + 3_600_000 });
+    await clock.advance(119_999);
+    assert.equal(deliveries.length, 2);
+    await clock.advance(1);
+    assert.deepEqual(deliveries[2], [
+      "/phone",
+      "decision-digest",
+      "3480",
+      { v: 1, k: "decision", n: 1, t: "decisions", b: 1, d: true },
     ]);
     // A non-decision push also carries the current badge count, including zero.
     fixture.store.decide(proposal.id, {
@@ -906,8 +939,8 @@ test("the local-time digest sends one decision push per opted-in device and slot
       .find(({ endpoint }) => endpoint.endsWith("/phone"));
     assert.ok(phone);
     assert.equal(await notifier.sendTest(phone.id), "sent");
-    assert.deepEqual(deliveries.slice(1), [
-      ["/phone", "test", { v: 1, k: "test", n: 1, t: "goals", b: 0 }],
+    assert.deepEqual(deliveries.slice(3), [
+      ["/phone", "test", "3600", { v: 1, k: "test", n: 1, t: "goals", b: 0 }],
     ]);
   } finally {
     notifier.close();
