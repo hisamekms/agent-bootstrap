@@ -657,6 +657,9 @@ const DIAGNOSTIC_NOTES = new Set(
     sha256(note),
   ),
 );
+export function isReviewerDiagnosticNote(note: string) {
+  return DIAGNOSTIC_NOTES.has(sha256(note));
+}
 const verificationOutputHeading = "Untrusted Verification output";
 const verificationHeadings = new Set([
   verificationOutputHeading,

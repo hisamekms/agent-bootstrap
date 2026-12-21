@@ -23,7 +23,7 @@ export interface FeedbackBundleInput {
   readonly failedChecks: readonly FailedCheckSummary[];
   /** The structured AI Reviewer answer. */
   readonly review?: {
-    readonly review: "pass" | "revise";
+    readonly review: "pass" | "revise" | "concern";
     readonly notes?: string;
     readonly criterionOverride?: true;
   };
@@ -100,7 +100,7 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
   for (const [type, value] of [
     [
       "ai-review",
-      input.review?.review === "revise" ? input.review.notes : undefined,
+      input.review?.review !== "pass" ? input.review?.notes : undefined,
     ],
     ["human-revise", input.humanReviseNote],
     ["integration-collision", input.integrationCollision],
