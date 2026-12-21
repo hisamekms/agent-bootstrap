@@ -40,14 +40,13 @@ test("Claude CLI result fixtures retain subtype and classify reported failures",
   for (const [fixture, classification, subtype] of fixtures) {
     const claude = parseClaudeCodeResult(Buffer.from(fixture), true);
     assert.ok(claude?.isError);
-    assert.partialDeepStrictEqual(
-      await captureActorFailure({ claude, exitCode: 1 }),
-      {
-        class: classification,
-        subtype,
-        exitCode: 1,
-      },
-    );
+    const failure = await captureActorFailure({ claude, exitCode: 1 });
+    assert.partialDeepStrictEqual(failure, {
+      class: classification,
+      subtype,
+      exitCode: 1,
+    });
+    assert.equal(failure.resetAtMs, undefined);
   }
   const garbage = Buffer.from("not JSON");
   assert.equal(parseClaudeCodeResult(garbage, true), null);
@@ -77,6 +76,17 @@ test("Codex classifies the last stderr line and prioritizes a timeout", async ()
     (await captureActorFailure({ stderr, timedOut: true })).class,
     "timeout",
   );
+});
+
+test("Codex CLI diagnostics do not supply a reset time from an unverified field", async () => {
+  const failure = await captureActorFailure({
+    fallback: Buffer.from(
+      `ERROR: unexpected status 429: {"message":"usage limit exceeded","resetAtMs":${Date.now() + 60_000}}`,
+    ),
+    exitCode: 1,
+  });
+  assert.equal(failure.class, "usage-limit");
+  assert.equal(failure.resetAtMs, undefined);
 });
 
 test("failure stderr is a UTF-8 tail of at most 2 KiB without terminal controls", async () => {

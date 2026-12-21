@@ -657,13 +657,25 @@ test("a failed provider turn is voided with a fixed error category", async () =>
       },
     };
   };
-  const reason = async (turn: object) => {
-    const result = await new CodexAppServerCoordinator({
+  const runTurn = (turn: object) =>
+    new CodexAppServerCoordinator({
       ...direct(async () => lines(turn)),
       timeoutMs: 1000,
     }).turn({ prompt: "fixture", tools: COORDINATOR_TOOLS }, randomUUID());
+  const reason = async (turn: object) => {
+    const result = await runTurn(turn);
     return result.call === null ? result.reason : "call";
   };
+  assert.deepEqual(
+    await runTurn({
+      status: "failed",
+      error: {
+        codexErrorInfo: "usageLimitExceeded",
+        resetAtMs: Date.now() + 60_000,
+      },
+    }),
+    { call: null, reason: "turn-failed/usageLimitExceeded" },
+  );
   assert.equal(
     await reason({
       status: "failed",

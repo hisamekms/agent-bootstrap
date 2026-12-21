@@ -1816,8 +1816,11 @@ resets, and transient stage retries. The default is 30 minutes and the
 maximum is 24 hours. A usage limit that resets in hours goes to the
 Operator unless the configured deadline allows enough time for the reset.
 A usage limit without a verified reset time also goes to the Operator.
-Current CLI adapters do not record a reset time. Production usage-limit
-failures go to the Operator until `usage-limit-reset-capture` is implemented.
+The Conductor schedules a wait when the failed execution records a verified
+reset time after the start of the wait and before its deadline. The
+repository's Codex evidence identifies the usage-limit category but supplies
+no reset-time format. The Claude Code fixture gives a time of day without a
+date or time zone. Those failures go to the Operator.
 An expired wait becomes a `recovery-deadline-passed` hold. The Operator
 can use the resume action in Workplace to cancel a wait before its
 deadline. During a host network outage, that action preserves a scheduled

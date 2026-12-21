@@ -6047,17 +6047,20 @@ for (const result of ["resumes", "expires to human", "fails closed"] as const) {
   });
 }
 
-for (const reset of [
-  "verified",
-  "unknown",
-  "invalid",
-  "too-late",
-  "expired",
+for (const [reset, offsetMs] of [
+  ["verified", 1_000],
+  ["unknown", undefined],
+  ["invalid", 1_000.5],
+  ["past", -1],
+  ["now", 0],
+  ["too-late", 2 * 3_600_000],
+  ["too-far", 8 * 86_400_000],
+  ["expired", 1_000],
 ] as const) {
   test(`usage limit reset evidence: ${reset}`, async () => {
     let now = Date.parse(at);
     let failedExecutionId: string | undefined;
-    const resetAtMs = now + (reset === "too-late" ? 2 * 3_600_000 : 1_000);
+    const resetAtMs = offsetMs === undefined ? undefined : now + offsetMs;
     const options: Options = {
       clock: () => now,
       observedRecovery: true,
@@ -6066,10 +6069,7 @@ for (const reset of [
         observed.outcome = "failed";
         observed.failure = {
           class: "usage-limit",
-          tail: "Reset in 1 second",
-          ...(reset !== "unknown" && {
-            resetAtMs: reset === "invalid" ? resetAtMs + 0.5 : resetAtMs,
-          }),
+          ...(resetAtMs !== undefined && { resetAtMs }),
         };
       },
     };

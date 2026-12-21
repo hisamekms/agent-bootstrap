@@ -403,7 +403,8 @@ export function classifyStop(
       hostResponseId.trim() &&
       typeof retryAtMs === "number" &&
       Number.isSafeInteger(retryAtMs) &&
-      (code === "transient-stage-retry" || retryAtMs < deadlineMs)
+      (code === "transient-stage-retry" ||
+        (nowMs < retryAtMs && retryAtMs < deadlineMs))
     ) {
       return {
         kind: "recoverable",
