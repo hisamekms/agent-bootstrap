@@ -13337,6 +13337,7 @@ test("Planner workspace imports the pinned main tree before any Task and cleans 
 
 for (const scenario of [
   "resume",
+  "collision-rebuild",
   "missing",
   "too-large",
   "secret-too-large",
@@ -13409,6 +13410,7 @@ for (const scenario of [
       git("add", ".");
       git("commit", "-m", "fixture");
       const base = git("rev-parse", "HEAD");
+      let currentMain = base;
       const { store } = fixture;
       store.configureNextTaskSource({ next: goalAcceptanceTask });
       store.configureWorkflow("v2");
@@ -13824,6 +13826,17 @@ for (const scenario of [
             },
             host: {
               async runWorker(plan, id, _context, runOptions) {
+                if (scenario === "collision-rebuild" && workers.length === 1) {
+                  assert.equal(existsSync(snapshotPath()), false);
+                  assert.equal(
+                    git(
+                      `--git-dir=${plan.sandbox.repository!.gitDir}`,
+                      "rev-parse",
+                      "HEAD",
+                    ),
+                    currentMain,
+                  );
+                }
                 const file = (path: string) =>
                   plan.sandbox.readOnlyFiles?.find((file) => file.path === path)
                     ?.bytes;
@@ -14120,7 +14133,7 @@ for (const scenario of [
               },
             },
           }),
-          currentMain: async () => base,
+          currentMain: async () => currentMain,
           tryVmJobSlot: () => {
             assert.equal(slotHeld, false);
             slotHeld = true;
@@ -14419,6 +14432,44 @@ for (const scenario of [
         return;
       }
       await conductor.tick();
+      if (scenario === "collision-rebuild") {
+        assert.equal(stage().stage, "check", errors.join(", "));
+        assert.equal(workers.length, 1);
+        assert.ok(existsSync(snapshotPath()));
+        const taskGit = localGit(directory, taskBranch(taskId));
+        await taskGit.assertTaskBranchBase(taskId, base);
+        writeFileSync(join(repoRoot, "docs/a.md"), "Latest main\n");
+        git("add", "docs/a.md");
+        git("commit", "-m", "advance main");
+        currentMain = git("rev-parse", "HEAD");
+        const held = store.transitionV2Task(taskId, stage().revision, {
+          stage: "human-review",
+          reason: "collision-limit",
+          holdReason: "collision-limit",
+          collisions: 3,
+        })!;
+        store.operatorV2TaskAction(taskId, held.revision, "rebuild", "cli");
+        assert.partialDeepStrictEqual(
+          audit("task.work-session-reset-requested")?.data,
+          {
+            reason: "collision-limit",
+            decision: "operator-rebuild",
+          },
+        );
+        await conductor.tick();
+        assert.equal(stage().baseMainCommit, currentMain);
+        assert.equal(workers.length, 1);
+        await conductor.tick();
+        assert.equal(stage().stage, "check", errors.join(", "));
+        assert.equal(workers.length, 2);
+        assert.equal(workers[1]?.restored, false);
+        await taskGit.assertTaskBranchBase(taskId, currentMain);
+        assert.partialDeepStrictEqual(audit("task.work-session-reset")?.data, {
+          reason: "collision-limit",
+          decision: "operator-rebuild",
+        });
+        return;
+      }
       if (scenario === "stale-task-stage") {
         assert.equal(stage().holdReason, "conductor-error");
         assert.deepEqual(errors, ["stale-task-stage"]);

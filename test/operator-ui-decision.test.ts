@@ -41,6 +41,7 @@ import {
   goalNoteSection,
   goalPublishPanel,
   problemActions,
+  taskWorkflowControls,
   workplaceStopControls,
 } from "../src/operator-ui/web/panel.ts";
 import type { WorkplaceChannel } from "../src/operator-ui/web/channel.ts";
@@ -8375,6 +8376,82 @@ test("closing Goal settings cancels confirmations and permits a refresh", async 
   assert.equal(goals.querySelector("[data-operator-confirming]"), undefined);
   assert.equal(findAction(`base:${goal.id}:confirm`, goals), undefined);
 });
+
+for (const stage of [
+  "implement",
+  "check",
+  "ai-review",
+  "human-review",
+  "merge-queue",
+] as const) {
+  test(`Workplace offers collision-limit recovery during ${stage}`, async (t) => {
+    const { click } = decisionDocument(t);
+    const task = createPreviewMethods(
+      () => {},
+      () => {},
+    )["task.get"]({
+      id: "task-G1-4",
+    });
+    const publishing = stage === "human-review" || stage === "merge-queue";
+    const revision = 42;
+    const requests: unknown[] = [];
+    const controls = taskWorkflowControls(
+      {
+        ...task,
+        workflow: {
+          ...task.workflow!,
+          stage,
+          revision,
+          holdReason: "collision-limit",
+          ...(!publishing && {
+            originalHoldReason:
+              stage === "implement" ? "base-import-failed" : "base-unavailable",
+          }),
+          wait: {
+            waitingFor: "collision-limit",
+            since: "2026-12-06T00:00:00.000Z",
+            lastProgressAt: "2026-12-06T00:00:00.000Z",
+            nextAutomatic: null,
+          },
+        },
+      },
+      {
+        async request(method, params) {
+          requests.push({ method, params });
+          return {} as never;
+        },
+      },
+      () => {},
+    ) as unknown as TestElement;
+    assert.match(controls.visibleText, /待機開始/);
+    assert.match(controls.visibleText, /Operator の操作を待つ/);
+    if (publishing) {
+      assert.match(controls.visibleText, /rebase をもう 1 回だけ試します/);
+      assert.doesNotMatch(controls.visibleText, /元の保留理由|止まった段階/);
+    } else {
+      assert.match(controls.visibleText, /止まった段階をやり直します/);
+      assert.doesNotMatch(controls.visibleText, /rebase をもう 1 回/);
+      const reason =
+        stage === "implement"
+          ? /元の保留理由 · 最新の main を取り込めない/
+          : /元の保留理由 · ベースをまだ読めない/;
+      assert.match(controls.visibleText, reason);
+    }
+    click(`collision-rebuild:${task.id}`, controls);
+    click(`recovery-resume:${task.id}`, controls);
+    await settle();
+    assert.deepEqual(requests, [
+      {
+        method: "task.review",
+        params: { id: task.id, revision, action: "rebuild" },
+      },
+      {
+        method: "task.review",
+        params: { id: task.id, revision, action: "resume" },
+      },
+    ]);
+  });
+}
 
 test("Workplace explains a host Check archive mismatch and offers resume", (t) => {
   const { findAction } = decisionDocument(t);

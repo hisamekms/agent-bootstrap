@@ -7312,6 +7312,118 @@ test("Conductor commits the limit hand-off before asking for an Investigator slo
   }
 });
 
+test("Investigator only attaches a diagnosis to a collision-limit hold", async () => {
+  using env = fixture({
+    investigator: {
+      async investigate() {
+        return diagnose("executor-fix");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  const held = holdForDiagnosis(env, "collision-limit", env.taskId, {
+    collisions: 3,
+  });
+  assert.equal(await conductor.tick(), true);
+  assert.deepEqual(env.stage(), held);
+  assert.deepEqual(routing(env), {
+    action: "human",
+    reason: "collision-limit",
+  });
+  assert.equal(
+    env.store.v2TaskOperatorView(env.taskId)?.diagnosis?.diagnosis?.recommended,
+    "executor-fix",
+  );
+  assert.equal(await conductor.tick(), false);
+  assert.deepEqual(env.feedback, []);
+});
+
+test("collision rebuild resumes base preparation and retries a later Check without rebuilding again", async () => {
+  const latest = "f".repeat(40);
+  let mainUnavailable = false;
+  let importUnavailable = true;
+  let main = base;
+  const imports: string[] = [];
+  using env = fixture({
+    currentMain() {
+      if (mainUnavailable) throw new Error("fixture main unavailable");
+      return main;
+    },
+    async importV2Base(commit) {
+      imports.push(commit);
+      if (importUnavailable) throw new Error("fixture import unavailable");
+    },
+    investigator: {
+      async investigate() {
+        return diagnose("human");
+      },
+    },
+  });
+  const conductor = env.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const held = holdForDiagnosis(env, "collision-limit", env.taskId, {
+    collisions: 3,
+  });
+  assert.equal(held.stage, "check");
+  env.store.operatorV2TaskAction(env.taskId, held.revision, "rebuild", "cli");
+  const attempt = env.stage().journalAttempt;
+  const workerRuns = () => env.calls.filter((call) => call === "worker").length;
+  mainUnavailable = true;
+  for (const failure of ["base-unavailable", "base-import-failed"] as const) {
+    await conductor.tick();
+    assert.partialDeepStrictEqual(env.stage(), {
+      stage: "implement",
+      holdReason: failure,
+      baseMainCommit: base,
+      journalAttempt: attempt,
+    });
+    await conductor.tick();
+    assert.equal(env.stage().holdReason, "collision-limit");
+    assert.equal(
+      env.store.v2TaskOperatorView(env.taskId)?.originalHoldReason,
+      failure,
+    );
+    assert.equal(workerRuns(), 1);
+    env.store.resumeV2Task(env.taskId, env.stage().revision, "cli");
+    assert.equal(env.stage().journalAttempt, attempt);
+    mainUnavailable = false;
+    main = latest;
+  }
+  importUnavailable = false;
+  const freshPin = { ...pin, base: latest, candidate: "1".repeat(40) };
+  env.changePin(freshPin);
+  await conductor.tick();
+  assert.deepEqual(imports, [latest, latest]);
+  assert.equal(env.calls.filter((call) => call === "current-main").length, 4);
+  assert.equal(env.stage().baseMainCommit, latest);
+  assert.equal(workerRuns(), 1);
+  await conductor.tick();
+  assert.equal(workerRuns(), 2);
+  assert.equal(env.stage().stage, "check");
+  const failed = holdForDiagnosis(env, "verification-infrastructure");
+  await conductor.tick();
+  assert.equal(env.stage().holdReason, "collision-limit");
+  assert.equal(
+    env.store.v2TaskOperatorView(env.taskId)?.originalHoldReason,
+    "verification-infrastructure",
+  );
+  env.store.resumeV2Task(env.taskId, env.stage().revision, "cli");
+  assert.partialDeepStrictEqual(env.stage(), {
+    stage: "check",
+    holdReason: null,
+    collisions: 3,
+    candidateCommit: failed.candidateCommit,
+    journalAttempt: failed.journalAttempt + 1,
+  });
+  await conductor.tick();
+  assert.equal(env.stage().stage, "ai-review");
+  assert.equal(env.stage().candidateCommit, freshPin.candidate);
+  assert.equal(workerRuns(), 2);
+  assert.equal(env.calls.filter((call) => call === "verify").length, 1);
+});
+
 function secondInvestigatorTask(env: InvestigatorFixture) {
   const original = env.store.getTask(env.taskId)!;
   const proposal = env.store.proposeTask(
