@@ -680,8 +680,10 @@ ol {
   position: absolute;
   top: 0;
   right: 0;
-  background: var(--attention-soft);
-  color: var(--attention);
+  inline-size: var(--space-group);
+  block-size: var(--space-group);
+  border-radius: 50%;
+  background: var(--attention);
 }
 #conversation {
   position: fixed;
@@ -768,12 +770,19 @@ ol {
 }
 @media (max-width: 840px) {
   #conversation {
-    inset: 0;
-    inline-size: auto;
-    block-size: auto;
+    inset: var(--concierge-top, 0) 0 0 var(--concierge-left, 0);
+    inline-size: var(--concierge-width, auto);
+    block-size: var(--concierge-height, auto);
     max-block-size: none;
     border: 0;
     border-radius: 0;
+  }
+  #conversation-content > :first-child {
+    max-block-size: calc(var(--concierge-height, 100dvh) / 3);
+    overflow: auto;
+  }
+  #terminal-notice:not(:empty) {
+    margin: 0 0 var(--space-group);
   }
 }
 #host {

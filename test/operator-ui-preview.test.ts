@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { test } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
@@ -431,6 +433,33 @@ test("preview serves the Workplace shell at app paths", async (t) => {
     assert.equal(get("/tasks/a/b").status, 404);
   } finally {
     await preview.close();
+  }
+});
+
+test("the preview CLI reports usage for invalid origin arguments", () => {
+  const preview = fileURLToPath(
+    new URL("../spike/operator-ui/preview.ts", import.meta.url),
+  );
+  for (const args of [
+    [],
+    ["--port", "8050"],
+    ["not-an-origin"],
+    ["http://preview.example.ts.net"],
+    ["https://preview.example.ts.net/path"],
+    ["https://user@preview.example.ts.net"],
+  ]) {
+    const result = spawnSync(
+      process.execPath,
+      [preview, "--allow-origin", ...args],
+      { encoding: "utf8" },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 2);
+    assert.match(
+      result.stderr,
+      /^Usage: bun spike\/operator-ui\/preview\.ts [^\n]+\n$/,
+    );
+    assert.equal(result.stdout, "");
   }
 });
 

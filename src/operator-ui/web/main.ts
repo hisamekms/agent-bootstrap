@@ -96,7 +96,6 @@ const credentials = token
 
 const workplace = element("workplace");
 const conversation = element("conversation");
-const conversationContent = element("conversation-content");
 const conciergeFab = element("concierge-fab");
 const terminal = element("terminal");
 const host = element("host");
@@ -136,8 +135,8 @@ const conciergeWindow = createConciergeWindow(
     // xterm may still need to measure its cells after being opened hidden.
     term.resize(term.cols, term.rows);
     fitTerminal();
-    term.focus();
   },
+  () => term.focus(),
 );
 
 function focusOtherRegion(event: KeyboardEvent) {
@@ -160,8 +159,8 @@ term.attachCustomKeyEventHandler((event) => {
 document.addEventListener("keydown", (event) => {
   if (!workplace.hidden && event.key === "F6") focusOtherRegion(event);
 });
-conversationContent.addEventListener("click", () => {
-  if (!conversationContent.contains(document.activeElement)) term.focus();
+terminal.addEventListener("click", () => {
+  if (!terminal.contains(document.activeElement)) term.focus();
 });
 host.addEventListener("click", () => {
   if (!host.contains(document.activeElement))
@@ -178,13 +177,6 @@ type TerminalState =
   | "unavailable"
   | "restarting";
 let terminalOwner = false;
-const terminalSettleMs = 250;
-let terminalReplayUntil = Infinity;
-/** Output after attachment settles is new; the redraw right after it is not. */
-function settleReplay() {
-  if (terminalReplayUntil === Infinity)
-    terminalReplayUntil = performance.now() + terminalSettleMs;
-}
 let terminalState: TerminalState = "attaching";
 const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
@@ -232,7 +224,6 @@ function terminalAttached({
 }: Methods["concierge.attach"]["result"]) {
   terminalOwner = true;
   term.write(decodeBase64(replay));
-  settleReplay();
   lastSize = undefined;
   showDraftQueue(draftQueue);
   setTerminalState(
@@ -384,8 +375,6 @@ function openChannel() {
         break;
       case "concierge.output":
         term.write(decodeBase64(params.data));
-        if (performance.now() >= terminalReplayUntil)
-          conciergeWindow.notice("output");
         break;
       case "concierge.exit":
         showDraftQueue();
@@ -399,7 +388,7 @@ function openChannel() {
         showDraftQueue(params);
         break;
       case "concierge.notice":
-        if (params.code !== "terminal-ready") conciergeWindow.notice("notice");
+        conciergeWindow.notice(params.code);
         switch (params.code) {
           case "input-transferred":
             transferInput();
@@ -415,7 +404,6 @@ function openChannel() {
             break;
           case "terminal-ready":
           case "recycle-finished":
-            settleReplay();
             setTerminalState(terminalOwner ? "interactive" : "read-only");
             lastSize = undefined;
             fitTerminal();
@@ -524,8 +512,7 @@ if (channel) {
     reconnect.disabled = true;
     lastSize = undefined;
     terminalOwner = false;
-    // Initial terminal output can include the redraw triggered by attachment.
-    terminalReplayUntil = Infinity;
+    conciergeWindow.resetResponse();
     resetTerminalTouch();
     term.reset();
     terminalNotice.textContent = "";
@@ -634,7 +621,6 @@ if (channel) {
         })
         .catch(() => {
           if (current()) {
-            settleReplay();
             setTerminalState("unavailable");
             terminalNotice.textContent = "Concierge に接続できませんでした。";
           }
@@ -703,14 +689,20 @@ if (channel) {
 }
 
 document.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || event.isComposing) return;
-  if (event.key === "Escape" && panel.closeStop()) {
+  if (
+    event.key !== "Escape" ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    terminal.contains(document.activeElement)
+  )
+    return;
+  if (panel.closeStop()) {
     event.preventDefault();
     event.stopPropagation();
     return;
   }
   if (
-    event.key === "Escape" &&
     !conversation.contains(document.activeElement) &&
     !document.activeElement?.closest(
       "input, textarea, select, [contenteditable]:not([contenteditable=false])",

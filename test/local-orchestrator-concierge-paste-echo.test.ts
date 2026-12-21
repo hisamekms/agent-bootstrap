@@ -68,10 +68,53 @@ for (const name of idleCaptures) {
     hub.abortLifecycleSignal(true);
     assert.deepEqual(writes, [fixture.pasted]);
   });
+
+  test(`${name} reports a response after a live OSC 0 title leaves and returns to waiting`, () => {
+    const { hub } = terminal(fixture);
+    const notices: string[] = [];
+    const replay = hub.attach((event) => {
+      if (event.method === "concierge.notice") notices.push(event.params.code);
+    });
+    assert.equal(Buffer.from(replay, "base64").includes("\x1b]0;"), false);
+    const waiting = fixture.startup.split("\x1b]0;")[1]?.split("\x07")[0];
+    assert.ok(typeof waiting === "string" && waiting.startsWith("✳"));
+    const title = (text: string) => `\x1b]0;${text}\x07`;
+    const data = (text: string) => hub.data(Buffer.from(text));
+    function splitTitle(text: string) {
+      for (const byte of Buffer.from(title(text))) hub.data(Buffer.of(byte));
+    }
+
+    hub.resize(100, 30);
+    data(fixture.startup);
+    data(title(waiting));
+    data("✶ Thinking…");
+    data("\x1b]9;4;3;\x07\x1b]9;4;0;\x07");
+    assert.deepEqual(notices, []);
+
+    splitTitle("⠋ Claude Code");
+    data(title("⠙ Claude Code"));
+    assert.deepEqual(notices, ["response-started"]);
+    splitTitle(waiting);
+    data(title(waiting));
+    assert.deepEqual(notices, ["response-started", "response-finished"]);
+  });
 }
 
 const idle = capture("idle-120x36.json");
 const sync = capture("idle-120x36-sync.json");
+
+test("the first waiting title after startup does not complete a response", () => {
+  const { hub } = terminal({
+    ...idle,
+    startup: "\x1b]0;Starting Claude Code\x07",
+  });
+  const notices: string[] = [];
+  hub.attach((event) => {
+    if (event.method === "concierge.notice") notices.push(event.params.code);
+  });
+  hub.data(Buffer.from(idle.startup));
+  assert.deepEqual(notices, []);
+});
 
 test("assistant text above a narrow input box still allows Enter", () => {
   const fixture = capture("idle-50x36.json");

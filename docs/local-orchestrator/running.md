@@ -331,9 +331,13 @@ With `--dev-bridge`, open the private loopback URL printed at startup.
 Keep the URL private. Workplace opens on the **Goal** list. Use the round
 **Concierge を開く** button at the bottom right to open the terminal. It
 opens full screen at 840px or less and in a floating window on wider screens.
-The terminal takes focus as it opens. Use **閉じる** or press `Esc` inside
-the window to close it and return focus to the button. The terminal contents
-and session stay available. Reloading starts with the window closed.
+In full screen, **閉じる** takes focus when the window opens. Tap the terminal
+to type. In the floating window, the terminal takes focus as it opens.
+Use **閉じる** or press `Esc` while focus is in the window header to close
+the window. Focus returns to **Concierge を開く** only if it was inside the
+window when it closed. The terminal contents and session stay available.
+Reloading starts with the window closed. A dot on the button means a Concierge
+response started and finished while the window was closed.
 
 The Workplace tab keeps the link token in `sessionStorage` until the tab
 closes or Workplace restarts. Reloading the tab uses the stored token to
@@ -405,10 +409,10 @@ is ready for input.
 `F6` moves focus between the work area and the Concierge terminal, or its
 button when the window is closed. In the full-screen terminal, `F6` closes
 the window and returns focus to the button.
-`Esc` in the work area gives menus, confirmations and decision evidence
-priority. With the floating window open, an otherwise unhandled `Esc`
-outside an input field closes it. In the Concierge terminal, `Esc` closes
-the window before the keystroke reaches the session.
+The Concierge terminal passes `Esc` to the session. In the work area,
+menus, confirmations and decision evidence handle `Esc` when applicable.
+An open Workplace shutdown confirmation handles `Esc` before the
+Concierge window header does.
 Open **Settings > Workplace** for environment status, including the key, lock
 and size. The **いま** pill's label includes **環境を準備中** during a build.
 For a missing or stale environment, **環境を作る** previews the network

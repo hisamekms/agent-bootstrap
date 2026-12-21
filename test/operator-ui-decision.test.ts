@@ -8692,11 +8692,11 @@ test("the lifetime notice opens Concierge with a handoff draft and disappears wh
     close as unknown as HTMLElement,
     new TestElement() as unknown as HTMLElement,
     new TestElement() as unknown as HTMLElement,
-    Object.assign(new EventTarget(), { matches: true }),
+    Object.assign(new EventTarget(), { matches: false }),
     () => {
       assert.equal(conversation.hidden, false);
-      input.focus();
     },
+    () => input.focus(),
   );
   const drafts: string[] = [];
   const host = createHostPanel(

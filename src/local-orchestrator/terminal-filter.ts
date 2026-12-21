@@ -2,6 +2,7 @@ const sequenceLimit = 4 * 1024;
 const escape = 0x1b;
 const bell = 0x07;
 const stringTerminator = 0x9c;
+const titleDecoder = new TextDecoder();
 
 type State =
   | "text"
@@ -16,17 +17,44 @@ function neededControl(byte: number): boolean {
   return byte === 0x08 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
 }
 
-export function createTerminalFilter() {
+export function createTerminalFilter(
+  onWaitingTitle?: (waiting: boolean) => void,
+) {
   let state: State = "text";
   const sequence = new Uint8Array(sequenceLimit);
   let length = 0;
   let intermediate = false;
   let osc = false;
+  let titlePrefix: "" | "0" | "0;" | undefined;
+  let waitingTitle: boolean | undefined;
   const utf8 = new Uint8Array(4);
   let utf8Length = 0;
   let remaining = 0;
   let min = 0x80;
   let max = 0xbf;
+
+  function beginString(isOsc: boolean) {
+    state = "string";
+    osc = isOsc;
+    titlePrefix = osc && onWaitingTitle ? "" : undefined;
+    waitingTitle = undefined;
+  }
+
+  function observeTitleCharacter(character: string) {
+    // OSC 0 carries the title. Only its first character is needed to
+    // recognize Claude Code's waiting marker. The entire OSC is discarded.
+    if (titlePrefix === "" && character === "0") titlePrefix = "0";
+    else if (titlePrefix === "0" && character === ";") titlePrefix = "0;";
+    else {
+      if (titlePrefix === "0;") waitingTitle = character === "✳";
+      titlePrefix = undefined;
+    }
+  }
+
+  function finishString() {
+    state = "text";
+    if (waitingTitle !== undefined) onWaitingTitle?.(waitingTitle);
+  }
 
   return {
     push(chunk: Uint8Array): Uint8Array {
@@ -50,8 +78,14 @@ export function createTerminalFilter() {
                 output.set(utf8.subarray(0, size), written);
                 written += size;
               } else if (state === "string-escape") {
+                titlePrefix = waitingTitle = undefined;
                 state = "string";
-              } else if (state !== "string") {
+              } else if (state === "string") {
+                if (titlePrefix !== undefined)
+                  observeTitleCharacter(
+                    titleDecoder.decode(utf8.subarray(0, size)),
+                  );
+              } else {
                 state = "text";
                 length = 0;
               }
@@ -61,6 +95,7 @@ export function createTerminalFilter() {
           } else {
             // Reprocess the byte that interrupted the UTF-8 sequence.
             remaining = utf8Length = 0;
+            titlePrefix = waitingTitle = undefined;
           }
         }
         // Uint8Array writes to xterm.js are UTF-8 decoded before parsing.
@@ -74,18 +109,28 @@ export function createTerminalFilter() {
           continue;
         }
         if (state === "string-escape" && byte === 0x5c) {
-          state = "text";
+          finishString();
           continue;
         }
-        if (state === "string-escape") state = "string";
+        if (state === "string-escape") {
+          titlePrefix = waitingTitle = undefined;
+          state = "string";
+        }
         if (state === "string") {
           // Stream-discard the body at any size. Raw C1 bytes cannot end it.
           if (
             (osc && byte === bell) ||
             (encodedC1 && byte === stringTerminator)
           )
-            state = "text";
+            finishString();
           else if (byte === escape) state = "string-escape";
+          else if (
+            !encodedC1 &&
+            byte >= 0x20 &&
+            byte <= 0x7e &&
+            titlePrefix !== undefined
+          )
+            observeTitleCharacter(String.fromCharCode(byte));
           continue;
         }
         if (byte === escape) {
@@ -96,8 +141,7 @@ export function createTerminalFilter() {
         if (encodedC1) {
           length = 0;
           if ([0x90, 0x98, 0x9d, 0x9e, 0x9f].includes(byte)) {
-            state = "string";
-            osc = byte === 0x9d;
+            beginString(byte === 0x9d);
           } else if (byte === 0x9b) state = "discard-csi";
           else if (state === "csi") state = "discard-csi";
           continue;
@@ -125,8 +169,7 @@ export function createTerminalFilter() {
               intermediate = false;
               state = "csi";
             } else if ([0x5d, 0x50, 0x5f, 0x5e, 0x58].includes(byte)) {
-              state = "string";
-              osc = byte === 0x5d;
+              beginString(byte === 0x5d);
             } else {
               state =
                 byte >= 0x20 && byte <= 0x2f ? "escape-intermediate" : "text";
