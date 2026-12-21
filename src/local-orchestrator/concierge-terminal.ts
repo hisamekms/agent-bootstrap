@@ -4,6 +4,13 @@ import {
   type TerminalExit,
   type TerminalSink,
 } from "../sandbox-runtime.ts";
+import {
+  advanceResponse,
+  responseGraceMs,
+  type ResponseInput,
+  type ResponseNotice,
+  type ResponseState,
+} from "./concierge-response-tracker.ts";
 import { isLifecycleSignalId } from "./memory.ts";
 import type { ActorKind } from "./model.ts";
 import { createTerminalFilter } from "./terminal-filter.ts";
@@ -131,8 +138,7 @@ export type SignalBlockReason = (typeof SIGNAL_BLOCK_REASONS)[number];
 
 export type ConciergeNoticeCode =
   | "input-transferred"
-  | "response-started"
-  | "response-finished"
+  | ResponseNotice
   | "terminal-ready"
   | "draft-failed"
   | "input-discarded"
@@ -223,9 +229,15 @@ export function createConciergeTerminalHub({
   draftWaitMs?: number;
   schedule?: (fn: () => void, ms: number) => () => void;
 } = {}) {
-  let responseTitle: "waiting" | "responding" | "finished" | undefined;
-  let responseNotices: ("response-started" | "response-finished")[] = [];
-  let filter = createTerminalFilter(observeTitle, observeProgressCleared);
+  let responseState: ResponseState = "inactive";
+  let cancelResponseGrace: (() => void) | undefined;
+  let responseNotices: ResponseNotice[] = [];
+  const filterOptions = {
+    onTitle: (title: string) => queueResponseNotice({ type: "title", title }),
+    onProgress: (state: number) =>
+      queueResponseNotice({ type: "progress", state }),
+  };
+  let filter = createTerminalFilter(filterOptions);
   const replay = Buffer.alloc(replayLimit);
   const clients = new Set<TerminalClient>();
   let cursor = 0;
@@ -340,34 +352,36 @@ export function createConciergeTerminalHub({
       client({ method: "concierge.notice", params: { code } });
   }
 
-  function observeTitle(waiting: boolean) {
-    const previous = responseTitle;
-    if (!attachmentReady || hub.status !== "ready") {
-      responseTitle = waiting ? "waiting" : undefined;
-    } else if (waiting) {
-      responseTitle = "waiting";
-      if (previous === "responding") responseNotices.push("response-finished");
-    } else if (previous === undefined || previous === "waiting") {
-      responseTitle = "responding";
-      responseNotices.push("response-started");
+  function updateResponse(input: ResponseInput) {
+    const [next, code] = advanceResponse(responseState, input);
+    if (next !== responseState) {
+      cancelResponseGrace?.();
+      cancelResponseGrace = undefined;
+      responseState = next;
+      if (next === "cleared") {
+        cancelResponseGrace = schedule(() => {
+          cancelResponseGrace = undefined;
+          const finished = updateResponse({ type: "grace-elapsed" });
+          if (finished) notice(finished);
+        }, responseGraceMs);
+      }
     }
+    return code;
   }
 
-  function observeProgressCleared() {
-    if (
-      !attachmentReady ||
-      hub.status !== "ready" ||
-      responseTitle !== "responding"
-    )
-      return;
-    // Claude may still send busy titles before returning to its waiting title.
-    responseTitle = "finished";
-    responseNotices.push("response-finished");
+  function queueResponseNotice(input: ResponseInput) {
+    const code = updateResponse(input);
+    if (code) responseNotices.push(code);
   }
 
   function resetFilter() {
-    responseTitle = undefined;
-    filter = createTerminalFilter(observeTitle, observeProgressCleared);
+    updateResponse({ type: "reset" });
+    filter = createTerminalFilter(filterOptions);
+  }
+
+  function readyResponse() {
+    if (attachmentReady && hub.status === "ready")
+      updateResponse({ type: "ready" });
   }
 
   function publishOutput(bytes: Uint8Array) {
@@ -655,6 +669,7 @@ export function createConciergeTerminalHub({
   function exit(result: TerminalExit) {
     if (exited) return;
     exited = true;
+    resetFilter();
     attached = undefined;
     inputSeenUsable = false;
     owner = undefined;
@@ -737,6 +752,7 @@ export function createConciergeTerminalHub({
     },
     beginIdleShutdown() {
       idling = true;
+      updateResponse({ type: "reset" });
       publishDraftQueue();
     },
     get hasOnDemandInput() {
@@ -764,11 +780,13 @@ export function createConciergeTerminalHub({
     },
     finishRecycle() {
       restarting = false;
+      readyResponse();
       notice("recycle-finished");
       publishDraftQueue();
       tryFlushInput();
     },
     stopSession(preserveOnDemandInput = false, notify = true) {
+      resetFilter();
       attached = undefined;
       starting = restarting = false;
       vmWait = undefined;
@@ -890,6 +908,7 @@ export function createConciergeTerminalHub({
       inputSeenUsable = false;
       attached = attachment;
       attachmentReady = false;
+      updateResponse({ type: "reset" });
       const { cols, rows } = hub.terminalSize;
       screen.resize(attachedSize.cols, attachedSize.rows);
       screen.reset();
@@ -907,8 +926,10 @@ export function createConciergeTerminalHub({
       lastInputAt = lastOutputAt = now();
       const finished = (result: TerminalExit) => {
         if (attached !== attachment) return;
-        if (managed) attached = undefined;
-        else exit(result);
+        if (managed) {
+          resetFilter();
+          attached = undefined;
+        } else exit(result);
       };
       void attachment.finished.then(finished, () =>
         finished({ exitCode: null }),
@@ -932,6 +953,7 @@ export function createConciergeTerminalHub({
       }
       starting = false;
       attachmentReady = true;
+      readyResponse();
       publishDraftQueue();
       tryFlushInput();
     },

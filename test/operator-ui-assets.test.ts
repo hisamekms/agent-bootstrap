@@ -184,7 +184,10 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     /\.workplace-stop \.confirm,\s*\.workplace-stop [^{]+\{[^}]*position:\s*absolute/,
   );
   assert.match(css, /\.proposal-text\s*\{[^}]*white-space:\s*pre-wrap/);
-  assert.match(css, /\.xterm-helper-textarea\b/);
+  assert.match(
+    css,
+    /#terminal \.xterm-helper-textarea\s*\{[^}]*font:\s*var\(--type-heading\)/,
+  );
   const narrowWorkplace = css.match(
     /@container\s+workplace\s*\(width\s*<=\s*520px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/,
   );
@@ -280,14 +283,16 @@ test("the Workplace menu is painted above a pending stop confirmation", async ()
     new URL("../src/operator-ui/web/app.css", import.meta.url),
     "utf8",
   );
-  const menuLayer = css.match(
-    /#workplace-menu\s*\{[^}]*\bz-index:\s*(-?\d+)\s*;/,
-  )?.[1];
-  const stopLayer = css.match(
-    /\.workplace-stop \.confirm,[^{]*\{[^}]*\bz-index:\s*(-?\d+)\s*;/,
-  )?.[1];
-  assert.ok(menuLayer, "the menu has an explicit z-index");
-  assert.ok(stopLayer, "the stop confirmation has an explicit z-index");
+  assert.match(
+    css,
+    /#workplace-menu\s*\{[^}]*\bz-index:\s*var\(--layer-workplace-menu\)/,
+  );
+  assert.match(
+    css,
+    /\.workplace-stop \.confirm,[^{]*\{[^}]*\bz-index:\s*var\(--layer-confirm\)/,
+  );
+  const menuLayer = css.match(/--layer-workplace-menu:\s*(\d+);/)?.[1];
+  const stopLayer = css.match(/--layer-confirm:\s*(\d+);/)?.[1];
   assert.ok(Number(menuLayer) > Number(stopLayer));
 });
 
@@ -846,6 +851,7 @@ test("the Concierge uses the visible mobile viewport as the keyboard opens and p
   assert.equal(styles.get("--concierge-left"), "0px");
 
   ui.input.focus();
+  ui.viewport.scale = 1.005;
   ui.viewport.height = 480;
   ui.viewport.dispatchEvent(new Event("resize"));
   assert.equal(styles.get("--concierge-height"), "480px");

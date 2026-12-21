@@ -25,6 +25,9 @@
   --size-row: 56px;
   --size-concierge-fab: 56px;
   --size-primary-button: 120px;
+  --layer-menu: 5;
+  --layer-confirm: 5;
+  --layer-workplace-menu: 6;
   font: var(--type-body);
   color: var(--text);
   background: var(--bg);
@@ -102,7 +105,7 @@
   display: flex;
   gap: var(--space-group);
   min-height: 45px;
-  z-index: 5;
+  z-index: var(--layer-confirm);
 }
 .workplace-brand {
   display: flex;
@@ -739,6 +742,10 @@ ol {
   position: relative;
   min-height: 0;
   overflow: hidden;
+}
+#terminal .xterm-helper-textarea {
+  /* Keep Safari from zooming when xterm focuses its input. */
+  font: var(--type-heading);
 }
 @media (pointer: coarse) {
   #terminal {
@@ -1615,7 +1622,7 @@ pre,
   position: absolute;
   inset-block-start: 100%;
   inset-inline-end: var(--space-group);
-  z-index: 6;
+  z-index: var(--layer-workplace-menu);
   width: max-content;
   max-width: calc(100% - 2 * var(--space-group));
   padding: var(--space-part);
@@ -1660,7 +1667,7 @@ pre,
   position: absolute;
   inset-block-start: 100%;
   inset-inline-end: var(--space-group);
-  z-index: 5;
+  z-index: var(--layer-confirm);
   width: min(520px, calc(100% - 2 * var(--space-group)));
   max-height: 68dvh;
   overflow: auto;
@@ -2589,7 +2596,7 @@ code.diff-viewer-path,
 }
 .work-menu {
   position: absolute;
-  z-index: 5;
+  z-index: var(--layer-menu);
   inset: calc(100% + var(--space-part)) 0 auto auto;
   box-sizing: border-box;
   width: max-content;

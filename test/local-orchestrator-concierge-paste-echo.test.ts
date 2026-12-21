@@ -88,7 +88,7 @@ for (const name of idleCaptures) {
     data(fixture.startup);
     data(title(waiting));
     data("✶ Thinking…");
-    data("\x1b]9;4;3;\x07\x1b]9;4;0;\x07");
+    data("\x1b]9;4;0;\x07");
     assert.deepEqual(notices, []);
 
     splitTitle("⠋ Claude Code");
@@ -103,63 +103,120 @@ for (const name of idleCaptures) {
 const idle = capture("idle-120x36.json");
 const sync = capture("idle-120x36-sync.json");
 
-test("the first waiting title after startup does not complete a response", () => {
-  const hub = createConciergeTerminalHub({ managed: true });
+const busy = "\x1b]0;⠋ Claude Code\x07";
+const waiting = "\x1b]0;✳ Claude Code\x07";
+const progress = "\x1b]9;4;1;10\x07";
+const clear = "\x1b]9;4;0;\x1b\\";
+const attachment = {
+  terminal: { write() {}, resize() {} },
+  finished: new Promise<never>(() => {}),
+};
+
+function responseTerminal() {
+  let time = 0;
+  const timers = new Map<() => void, number>();
+  const hub = createConciergeTerminalHub({
+    managed: true,
+    schedule(callback, ms) {
+      timers.set(callback, time + ms);
+      return () => {
+        timers.delete(callback);
+      };
+    },
+  });
   const notices: string[] = [];
   hub.attach((event) => {
     if (event.method === "concierge.notice") notices.push(event.params.code);
   });
-  hub.start(
-    { terminal: { write() {}, resize() {} }, finished: new Promise(() => {}) },
-    () => hub.data(Buffer.from("\x1b]0;Starting Claude Code\x07")),
-  );
-  hub.data(Buffer.from(idle.startup));
+  return {
+    hub,
+    notices,
+    data(text: string) {
+      for (const byte of Buffer.from(text)) hub.data(Buffer.of(byte));
+    },
+    advance(ms: number) {
+      time += ms;
+      for (const [callback, due] of timers) {
+        if (due <= time) {
+          timers.delete(callback);
+          callback();
+        }
+      }
+    },
+  };
+}
+
+test("the first waiting title after readiness does not complete startup output", () => {
+  const { hub, notices, data, advance } = responseTerminal();
+  data(waiting);
+  hub.start(attachment);
+  data("\x1b]0;Starting Claude Code\x07" + progress + clear);
+  advance(1_500);
+  data(waiting);
   assert.deepEqual(notices, []);
 });
 
-for (const progressFirst of [true, false]) {
-  test(`the first response after recycle finishes once via ${progressFirst ? "OSC progress" : "the waiting title"}`, () => {
-    const { hub } = terminal(idle);
-    const notices: string[] = [];
-    hub.attach((event) => {
-      if (event.method === "concierge.notice") notices.push(event.params.code);
-    });
-    hub.beginRecycle();
-    hub.start({
-      terminal: { write() {}, resize() {} },
-      finished: new Promise(() => {}),
-    });
-    hub.finishRecycle();
-    const busy = "\x1b]0;⠋ Claude Code\x07";
-    const waiting = "\x1b]0;✳ Claude Code\x07";
-    const progress = "\x1b]9;4;0;\x1b\\";
-    const data = (value: string) => {
-      for (const byte of Buffer.from(value)) hub.data(Buffer.of(byte));
-    };
-    data(busy);
-    data("\x1b]9;4;3;\x07");
-    const start = ["recycle-started", "recycle-finished", "response-started"];
-    assert.deepEqual(notices, start);
-    data(progressFirst ? progress : waiting);
-    assert.deepEqual(notices, [...start, "response-finished"]);
-    if (progressFirst) data(busy);
-    data(progressFirst ? waiting : progress);
-    assert.deepEqual(notices, [...start, "response-finished"]);
+test("progress starts another response after a grace-based finish without a waiting title", () => {
+  const { hub, notices, data, advance } = responseTerminal();
+  hub.start(attachment);
+  data(waiting + busy + progress + clear);
+  advance(1_499);
+  data(clear);
+  assert.deepEqual(notices, ["response-started"]);
+  advance(1);
+  data(busy);
+  assert.deepEqual(notices, ["response-started", "response-finished"]);
+  data(progress + clear);
+  assert.deepEqual(notices, [
+    "response-started",
+    "response-finished",
+    "response-started",
+  ]);
+  advance(1_500);
+  data(waiting + clear);
+  advance(1_500);
+  assert.deepEqual(notices, [
+    "response-started",
+    "response-finished",
+    "response-started",
+    "response-finished",
+  ]);
+  assert.equal(
+    hub.attach(() => {}),
+    "",
+  );
+});
 
-    data(busy + "\x1b]9;4;0\x07" + waiting);
-    assert.deepEqual(notices, [
-      ...start,
-      "response-finished",
-      "response-started",
-      "response-finished",
-    ]);
-    const replay = Buffer.from(
-      hub.attach(() => {}),
-      "base64",
-    );
-    assert.equal(replay.includes("\x1b]"), false);
-  });
-}
+test("active progress cancels a clear during a response", () => {
+  const { hub, notices, data, advance } = responseTerminal();
+  hub.start(attachment);
+  data(waiting + busy + progress + clear);
+  advance(1_000);
+  data(progress + busy);
+  advance(1_500);
+  assert.deepEqual(notices, ["response-started"]);
+  data(clear + waiting + waiting);
+  advance(1_500);
+  assert.deepEqual(notices, ["response-started", "response-finished"]);
+});
+
+test("recycling cancels an outstanding clear and waits for a fresh waiting title", () => {
+  const { hub, notices, data, advance } = responseTerminal();
+  hub.start(attachment);
+  data(waiting + busy + clear);
+  hub.beginRecycle();
+  hub.start(attachment, () => hub.finishRecycle());
+  data(busy + clear + waiting);
+  advance(1_500);
+  const prior = ["response-started", "recycle-started", "recycle-finished"];
+  assert.deepEqual(notices, prior);
+  data(busy + waiting);
+  assert.deepEqual(notices, [
+    ...prior,
+    "response-started",
+    "response-finished",
+  ]);
+});
 
 test("assistant text above a narrow input box still allows Enter", () => {
   const fixture = capture("idle-50x36.json");

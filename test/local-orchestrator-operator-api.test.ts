@@ -2024,6 +2024,7 @@ test(
           "base64",
         ),
       });
+      terminal.data(Buffer.from("\x1b]0;✳ Claude Code\x07"));
       terminal.data(Buffer.from("\x1b]0;⠋ Claude Code\x1b\\first"));
       assert.deepEqual(await first.next(), {
         method: "concierge.output",

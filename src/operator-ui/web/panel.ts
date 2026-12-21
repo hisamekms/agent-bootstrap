@@ -12291,14 +12291,12 @@ export function environmentControls(
   ];
 }
 
-type WorkplaceStopState = "failed" | "applying" | "stopping";
-
 export function workplaceStopControls(
   channel: OperatorRequest,
   refresh: ActionRefresh,
   focusConcierge = () => {},
   externalStart?: ConfirmationTrigger,
-  onStopState?: (state: WorkplaceStopState) => void,
+  applyStop: (apply: () => Promise<void>) => Promise<void> = (apply) => apply(),
 ) {
   return confirmedAction(
     "Workplace を終える",
@@ -12322,16 +12320,10 @@ export function workplaceStopControls(
             : []),
         ],
         controls: [handoffDraft(channel, focusConcierge)],
-        apply: async (confirm) => {
-          onStopState?.("applying");
-          try {
+        apply: (confirm) =>
+          applyStop(async () => {
             await channel.request("workplace.stop", { confirm, revision });
-          } catch (error) {
-            onStopState?.("failed");
-            throw error;
-          }
-          onStopState?.("stopping");
-        },
+          }),
       };
     },
     refresh,
@@ -14980,11 +14972,17 @@ export function createHostPanel(
 
   settingsStopRoot.hidden = !channel;
   if (channel) {
-    const onStopState = (state: WorkplaceStopState) => {
-      stopsApplying += state === "applying" ? 1 : -1;
-      stopping ||= state === "stopping";
-      updateStopItems();
-    };
+    async function applyStop(apply: () => Promise<void>) {
+      stopsApplying++;
+      try {
+        updateStopItems();
+        await apply();
+        stopping = true;
+      } finally {
+        stopsApplying--;
+        updateStopItems();
+      }
+    }
     const refreshStop: ActionRefresh = (message, unseen, reload = true) => {
       updateStopItems();
       announceUnseen(message, unseen);
@@ -14996,7 +14994,7 @@ export function createHostPanel(
         refreshStop,
         focusConcierge,
         { button: stopItem, onStart: closeMenu, restoreFocus: focusMore },
-        onStopState,
+        applyStop,
       ),
     );
     settingsStopRoot.replaceChildren(
@@ -15005,7 +15003,7 @@ export function createHostPanel(
         refreshStop,
         focusConcierge,
         undefined,
-        onStopState,
+        applyStop,
       ),
     );
   }
@@ -16541,9 +16539,9 @@ export function createHostPanel(
     show(screen: Screen | View) {
       showView(typeof screen === "string" ? { tab: screen } : screen, "push");
     },
-    connect(device = false) {
+    connect(isDeviceConnection = false) {
       // A stopping Workplace rejects new device sessions.
-      if (disconnected && device) stopping = false;
+      if (disconnected && isDeviceConnection) stopping = false;
       disconnected = false;
       updateStopItems();
       if (settings === "memory") void memory?.search();
