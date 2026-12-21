@@ -104,17 +104,62 @@ const idle = capture("idle-120x36.json");
 const sync = capture("idle-120x36-sync.json");
 
 test("the first waiting title after startup does not complete a response", () => {
-  const { hub } = terminal({
-    ...idle,
-    startup: "\x1b]0;Starting Claude Code\x07",
-  });
+  const hub = createConciergeTerminalHub({ managed: true });
   const notices: string[] = [];
   hub.attach((event) => {
     if (event.method === "concierge.notice") notices.push(event.params.code);
   });
+  hub.start(
+    { terminal: { write() {}, resize() {} }, finished: new Promise(() => {}) },
+    () => hub.data(Buffer.from("\x1b]0;Starting Claude Code\x07")),
+  );
   hub.data(Buffer.from(idle.startup));
   assert.deepEqual(notices, []);
 });
+
+for (const progressFirst of [true, false]) {
+  test(`the first response after recycle finishes once via ${progressFirst ? "OSC progress" : "the waiting title"}`, () => {
+    const { hub } = terminal(idle);
+    const notices: string[] = [];
+    hub.attach((event) => {
+      if (event.method === "concierge.notice") notices.push(event.params.code);
+    });
+    hub.beginRecycle();
+    hub.start({
+      terminal: { write() {}, resize() {} },
+      finished: new Promise(() => {}),
+    });
+    hub.finishRecycle();
+    const busy = "\x1b]0;⠋ Claude Code\x07";
+    const waiting = "\x1b]0;✳ Claude Code\x07";
+    const progress = "\x1b]9;4;0;\x1b\\";
+    const data = (value: string) => {
+      for (const byte of Buffer.from(value)) hub.data(Buffer.of(byte));
+    };
+    data(busy);
+    data("\x1b]9;4;3;\x07");
+    const start = ["recycle-started", "recycle-finished", "response-started"];
+    assert.deepEqual(notices, start);
+    data(progressFirst ? progress : waiting);
+    assert.deepEqual(notices, [...start, "response-finished"]);
+    if (progressFirst) data(busy);
+    data(progressFirst ? waiting : progress);
+    assert.deepEqual(notices, [...start, "response-finished"]);
+
+    data(busy + "\x1b]9;4;0\x07" + waiting);
+    assert.deepEqual(notices, [
+      ...start,
+      "response-finished",
+      "response-started",
+      "response-finished",
+    ]);
+    const replay = Buffer.from(
+      hub.attach(() => {}),
+      "base64",
+    );
+    assert.equal(replay.includes("\x1b]"), false);
+  });
+}
 
 test("assistant text above a narrow input box still allows Enter", () => {
   const fixture = capture("idle-50x36.json");

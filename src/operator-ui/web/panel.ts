@@ -10496,7 +10496,10 @@ function confirmedAction(
     const code = error instanceof Error ? error.message : "";
     const lost = unseen(panel);
     reset();
-    if (lost && !applied) return;
+    if (lost && !applied) {
+      refresh(undefined, false, true, true);
+      return;
+    }
     // The confirm button is gone: keep focus on the way back to a fresh preview.
     if (!lost && (applied || externalStart)) focusStart();
     status.hidden = false;
@@ -12153,12 +12156,14 @@ export function environmentControls(
   ];
 }
 
+type WorkplaceStopState = "failed" | "applying" | "stopping";
+
 export function workplaceStopControls(
   channel: OperatorRequest,
   refresh: ActionRefresh,
   focusConcierge = () => {},
   externalStart?: ConfirmationTrigger,
-  onStopping?: () => void,
+  onStopState?: (state: WorkplaceStopState) => void,
 ) {
   return confirmedAction(
     "Workplace を終える",
@@ -12183,8 +12188,14 @@ export function workplaceStopControls(
         ],
         controls: [handoffDraft(channel, focusConcierge)],
         apply: async (confirm) => {
-          await channel.request("workplace.stop", { confirm, revision });
-          onStopping?.();
+          onStopState?.("applying");
+          try {
+            await channel.request("workplace.stop", { confirm, revision });
+          } catch (error) {
+            onStopState?.("failed");
+            throw error;
+          }
+          onStopState?.("stopping");
         },
       };
     },
@@ -14422,12 +14433,14 @@ export function createHostPanel(
   const stopDescription = element("workplace-stop-description");
   const stopRoot = element("workplace-stop");
   const settingsStopRoot = element("workplace-settings-stop");
+  let stopsApplying = 0;
   let stopping = false;
   let ended = false;
 
   function stopUnavailable() {
     if (ended) return "Workplace は終了しました。";
     if (stopping) return "Workplace を終了しています。";
+    if (stopsApplying) return "Workplace の停止を適用しています。";
     if (disconnected) return "ホストに接続されていません。";
     return "";
   }
@@ -14460,7 +14473,6 @@ export function createHostPanel(
   }
   function openMenu(last = false) {
     closeStopAt(stopRoot, false);
-    if (stopRoot.querySelector("[data-operator-confirming]")) return;
     menu.hidden = false;
     more.setAttribute("aria-expanded", "true");
     menuItems.at(last ? -1 : 0)?.focus();
@@ -14513,12 +14525,18 @@ export function createHostPanel(
       event.defaultPrevented
     )
       return;
+    const active = document.activeElement;
+    const conversation = document.getElementById("conversation");
+    if (
+      conversation?.getAttribute("aria-modal") === "true" &&
+      conversation.contains(active)
+    )
+      return;
     if (!menu.hidden) {
       closeMenu(true);
       event.preventDefault();
       return;
     }
-    const active = document.activeElement;
     if (document.getElementById("terminal")?.contains(active)) return;
     if (closeStop()) {
       event.preventDefault();
@@ -14526,7 +14544,7 @@ export function createHostPanel(
       return;
     }
     if (
-      !document.getElementById("conversation")?.contains(active) &&
+      !conversation?.contains(active) &&
       !active?.closest(
         "input, textarea, select, [contenteditable]:not([contenteditable=false])",
       ) &&
@@ -14567,8 +14585,10 @@ export function createHostPanel(
 
   settingsStopRoot.hidden = !channel;
   if (channel) {
-    const onStopping = () => {
-      stopping = true;
+    const onStopState = (state: WorkplaceStopState) => {
+      stopsApplying += state === "applying" ? 1 : -1;
+      stopping ||= state === "stopping";
+      updateStopItems();
     };
     const refreshStop: ActionRefresh = (message, unseen, reload = true) => {
       updateStopItems();
@@ -14581,7 +14601,7 @@ export function createHostPanel(
         refreshStop,
         focusConcierge,
         { button: stopItem, onStart: closeMenu, restoreFocus: focusMore },
-        onStopping,
+        onStopState,
       ),
     );
     settingsStopRoot.replaceChildren(
@@ -14590,7 +14610,7 @@ export function createHostPanel(
         refreshStop,
         focusConcierge,
         undefined,
-        onStopping,
+        onStopState,
       ),
     );
   }
@@ -16042,8 +16062,9 @@ export function createHostPanel(
     show(screen: Tab | View) {
       showView(typeof screen === "string" ? { tab: screen } : screen, "push");
     },
-    connect() {
-      if (disconnected) stopping = false;
+    connect(device = false) {
+      // A stopping Workplace rejects new device sessions.
+      if (disconnected && device) stopping = false;
       disconnected = false;
       updateStopItems();
       if (settings === "memory") void memory?.search();

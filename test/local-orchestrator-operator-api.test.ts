@@ -2024,10 +2024,14 @@ test(
           "base64",
         ),
       });
-      terminal.data(Buffer.from("\x1b]0;title\x1b\\first"));
+      terminal.data(Buffer.from("\x1b]0;⠋ Claude Code\x1b\\first"));
       assert.deepEqual(await first.next(), {
         method: "concierge.output",
         params: { data: Buffer.from("first").toString("base64") },
+      });
+      assert.deepEqual(await first.next(), {
+        method: "concierge.notice",
+        params: { code: "response-started" },
       });
       const input = Buffer.alloc(16 * 1024, 0xff);
       assert.deepEqual(
@@ -2082,13 +2086,19 @@ test(
         {},
       );
       assert.deepEqual(inputs, [input, Buffer.from("a")]);
-      terminal.data(Buffer.from("both"));
+      terminal.data(Buffer.from("both\x1b]0;✳ Claude Code\x07"));
       const output = {
         method: "concierge.output",
         params: { data: "Ym90aA==" },
       };
       assert.deepEqual(await first.next(), output);
       assert.deepEqual(await second.next(), output);
+      for (const client of [first, second]) {
+        assert.deepEqual(await client.next(), {
+          method: "concierge.notice",
+          params: { code: "response-finished" },
+        });
+      }
       resolve({ exitCode: 7 });
       for (const client of [first, second]) {
         assert.deepEqual(await client.next(), {

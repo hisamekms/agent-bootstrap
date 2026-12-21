@@ -12,7 +12,6 @@ export function createConciergeWindow(
 ) {
   const { ownerDocument } = conversation;
   const viewport = ownerDocument.defaultView?.visualViewport;
-  let responseStartedWhileClosed = false;
 
   function setUnread(unread: boolean) {
     const label = unread
@@ -24,7 +23,7 @@ export function createConciergeWindow(
   }
 
   function fitViewport() {
-    if (!narrow.matches || conversation.hidden || !viewport) return;
+    if (!narrow.matches || conversation.hidden || viewport?.scale !== 1) return;
     const { offsetLeft, offsetTop, width, height } = viewport;
     conversation.style.setProperty("--concierge-left", `${offsetLeft}px`);
     conversation.style.setProperty("--concierge-top", `${offsetTop}px`);
@@ -44,7 +43,6 @@ export function createConciergeWindow(
       conversation.hidden = false;
       fab.hidden = true;
       fab.setAttribute("aria-expanded", "true");
-      responseStartedWhileClosed = false;
       setUnread(false);
       updateModal();
       fitTerminal();
@@ -73,7 +71,7 @@ export function createConciergeWindow(
   viewport?.addEventListener("resize", fitViewport);
   viewport?.addEventListener("scroll", fitViewport);
 
-  // The main area handles confirmations at document level before we see Escape.
+  // The main area handles Escape first unless Concierge is modal.
   ownerDocument.defaultView?.addEventListener("keydown", (event) => {
     if (
       conversation.hidden ||
@@ -91,16 +89,8 @@ export function createConciergeWindow(
   return {
     open,
     close,
-    resetResponse() {
-      responseStartedWhileClosed = false;
-    },
     notice(code: ConciergeNoticeCode) {
-      if (code === "response-started") {
-        responseStartedWhileClosed = Boolean(conversation.hidden);
-      } else if (code === "response-finished") {
-        if (responseStartedWhileClosed && conversation.hidden) setUnread(true);
-        responseStartedWhileClosed = false;
-      }
+      if (code === "response-finished" && conversation.hidden) setUnread(true);
     },
   };
 }
