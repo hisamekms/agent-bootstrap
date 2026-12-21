@@ -311,11 +311,23 @@ export function taskEnvironment(
     }
   };
   const ensure = async (
-    { commit, profile, executionId }: Parameters<EnsureTaskEnvironment>[0],
+    {
+      commit,
+      profile,
+      executionId,
+      signal,
+    }: Parameters<EnsureTaskEnvironment>[0],
     authorizeBuild?: () => Promise<void>,
   ) => {
     if (!executionId) throw new EnvironmentError();
-    const { host } = options;
+    const host = signal
+      ? {
+          ...options.host,
+          signal: options.host.signal
+            ? AbortSignal.any([options.host.signal, signal])
+            : signal,
+        }
+      : options.host;
     options.requireAudit(executionId);
     const invocationId = randomUUID();
     const started = performance.now();
@@ -384,6 +396,7 @@ export function taskEnvironment(
           if (!cacheHit) {
             assertCurrent();
             await authorizeBuild?.();
+            signal?.throwIfAborted();
             assertCurrent();
             options.requireAudit(executionId);
             const result = await buildEnvironmentPlan(

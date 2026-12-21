@@ -1790,6 +1790,8 @@ const taskTimelineTaskKinds = [
   "task.budget-exceeded",
   "task.scope-requested",
   "task.review-feedback",
+  "check.run-finished",
+  "check.advisory-notice",
   "host-check.started",
   "host-check.finished",
   "host-check.passed",
@@ -2682,6 +2684,17 @@ export class OrchestratorStore {
           outcome: "interrupted",
           reason: "runtime-restarted",
         });
+        if (work === "advisory-check")
+          for (const { id: runId } of db
+            .query<{ id: string }>(
+              `SELECT r.id FROM events e JOIN check_runs r
+                 ON r.id = json_extract(e.data, '$.runId')
+               WHERE e.subject_id = ? AND e.kind = 'check.advisory-attempt'
+                 AND json_extract(e.data, '$.conductorExecutionId') = ?
+                 AND r.status = 'running'`,
+            )
+            .all(id, executionId))
+            finishCheckRun(db, audit, { runId, status: "interrupted" });
         if (reservedGoalId) releasedGoals.add(reservedGoalId);
         if (work !== "decision-ask-back" || !version.trigger) continue;
         const pending = db
@@ -8649,6 +8662,7 @@ export class OrchestratorStore {
         this.#isResearcherExecution(callerExecutionId) ||
         callerActor === "Researcher" ||
         caller?.mode === "verification" ||
+        caller?.mode === "advisory-check" ||
         (!caller &&
           (callerActor !== "Concierge" ||
             request.goalId !== undefined ||
@@ -12729,7 +12743,30 @@ ${result.tail}`,
           throw new OrchestratorStoreError("invalid-transition");
       }
       const v2 = task && goalWorkflow(this.#db, task.goalId) === "v2";
-      if (v2) {
+      if (mode === "advisory-check") {
+        const execution = this.requireConductorExecution();
+        if (
+          !v2 ||
+          actor !== "Reviewer" ||
+          origin.kind !== "host" ||
+          execution.target.work !== "advisory-check" ||
+          execution.subjectId !== taskId
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        execution.assertCurrent(this.#db);
+        if (
+          !this.#db
+            .query(
+              `SELECT 1 FROM events e JOIN check_runs r
+             ON r.id = json_extract(e.data, '$.runId')
+           WHERE e.subject_id = ? AND e.kind = 'check.advisory-attempt'
+             AND json_extract(e.data, '$.conductorExecutionId') = ?
+             AND r.status = 'running'`,
+            )
+            .get(taskId, execution.id)
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+      } else if (v2) {
         const stage =
           actor === "Executor" && mode === "task"
             ? "implement"
@@ -13097,6 +13134,7 @@ ${result.tail}`,
         row.actor === "Concierge" ||
         row.actor === "Researcher" ||
         row.mode === "verification" ||
+        row.mode === "advisory-check" ||
         !validInstructionLayersRecord(
           instructionLayers,
           row.actor === "Executor" ? "Worker" : row.actor,
@@ -15294,7 +15332,9 @@ ${result.tail}`,
       if (
         row.status !== "running" ||
         !row.taskId ||
-        (row.mode !== "task" && row.mode !== "verification") ||
+        (row.mode !== "task" &&
+          row.mode !== "verification" &&
+          row.mode !== "advisory-check") ||
         (detail.key === undefined
           ? detail.cacheHit ||
             (event.kind === "environment.finished" && !event.failure)
@@ -15429,7 +15469,10 @@ ${result.tail}`,
       const own = this.#db
         .query<Row>(
           `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
-           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})`,
+           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})
+             AND (e.kind <> 'check.run-finished' OR (
+               json_extract(e.data, '$.mode') = 'advisory' AND json_extract(e.data, '$.location') = 'verification-vm'
+             ))`,
         )
         .all(id);
       const runs = this.#db

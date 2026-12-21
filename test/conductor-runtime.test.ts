@@ -3841,6 +3841,10 @@ function checkRepository(
       write("docs/example.md", "New candidate");
       return commit();
     },
+    sameTreeHead() {
+      git("commit", "--allow-empty", "-qm", "Same tree");
+      return git("rev-parse", "HEAD");
+    },
     [Symbol.dispose]() {
       rmSync(root, { recursive: true, force: true });
     },
@@ -4113,7 +4117,7 @@ for (const scenario of [
       infra: ["check", "stage-retry-limit", ["error", "error", "error"]],
       boundary: ["check", "credential-leak", ["error", "skipped"]],
       "scan-incomplete": ["check", "scan-incomplete", ["error"]],
-      "no-gates": ["check", "no-gates", ["passed"]],
+      "no-gates": ["check", "no-gates", []],
     }[scenario];
     assert.deepEqual(
       [
@@ -11126,6 +11130,15 @@ for (const scenario of [
     assert.equal(f.stage().stage, hostOnly ? "check" : "ai-review");
     assert.equal(f.stage().holdReason, hostOnly ? "gates-skipped" : null);
     assert.deepEqual(f.order, hostOnly ? [] : ["vm"]);
+    if (scenario === "vm-advisory") {
+      assert.equal(
+        recordedChecks(f).some(({ name }) => name === triggeredVm.name),
+        false,
+      );
+      await conductor.tick();
+      assert.equal(f.stage().stage, "human-review");
+      await conductor.tick();
+    }
     const location = scenario.startsWith("host-") ? "host" : "verification-vm";
     const name = location === "host" ? nativeGate.name : triggeredVm.name;
     assert.partialDeepStrictEqual(
@@ -11199,6 +11212,149 @@ for (const scenario of [
     );
   });
 }
+
+test("advisory VM Checks wait for idle capacity and survive a scheduler restart", async () => {
+  using repo = checkRepository();
+  let idleSlot = false;
+  let interruptFirstRun = true;
+  const started = Promise.withResolvers<void>();
+  const commands: string[] = [];
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: {
+      gitDir: repo.gitDir,
+      readLocal: () => ({
+        checks: parseChecksConfig(
+          {
+            definitions: [
+              vmGate,
+              { ...vmGate, name: "advice", mode: "advisory", argv: ["advice"] },
+            ],
+          },
+          "local",
+        ),
+      }),
+    },
+    allowAdvisorySlot: () => idleSlot,
+    async runCheck({ command }) {
+      commands.push(command.argv[0]!);
+      if (command.argv[0] === "advice" && interruptFirstRun) {
+        interruptFirstRun = false;
+        const interrupted = Promise.withResolvers<void>();
+        command.signal.addEventListener("abort", () => interrupted.resolve(), {
+          once: true,
+        });
+        started.resolve();
+        await interrupted.promise;
+      }
+      return checkExit(command.argv[0] === "advice" ? 1 : 0);
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(commands, ["test-fixture"]);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(await conductor.tick(), false);
+  assert.deepEqual(commands, ["test-fixture"]);
+  await conductor.stop();
+
+  using reopened = openTestStore(f.filename);
+  const restarted = f.conductor(reopened.store, undefined, true);
+  assert.equal(restarted.hasPendingAdvisoryChecks, true);
+  idleSlot = true;
+  assert.equal(await restarted.tick(), true);
+  await started.promise;
+  await restarted.stop();
+  assert.equal(f.slotHeld(), false);
+
+  const resumed = f.conductor(reopened.store);
+  assert.equal(await resumed.tick(), true);
+  assert.equal(reopened.store.v2Task(f.taskId)?.stage, "human-review");
+  assert.equal(await resumed.tick(), false);
+  assert.deepEqual(commands, ["test-fixture", "advice", "advice"]);
+  assert.deepEqual(
+    recordedChecks(f).map(({ mode, status }) => [mode, status]),
+    [
+      ["gate", "passed"],
+      ["advisory", "interrupted"],
+      ["advisory", "failed"],
+    ],
+  );
+  assert.ok(
+    reopened.store
+      .taskTimelineEvents(f.taskId)
+      .events.some(
+        ({ kind, data }) =>
+          kind === "check.advisory-notice" && data.code === "check-failed",
+      ),
+  );
+});
+
+test("a completed advisory Check is reused for a new head with the same tree", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, {
+    vmDefinitions: [vmGate, { ...vmGate, name: "advice", mode: "advisory" }],
+    advisory: true,
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.deepEqual(f.order, ["vm", "vm"]);
+
+  const head = repo.sameTreeHead();
+  const queued = f.store
+    .listEvents({ subjectId: f.taskId, limit: 100 })
+    .find(({ kind }) => kind === "check.advisory-queued");
+  assert.ok(queued);
+  const old = queued.data as { binding: Record<string, unknown> };
+  const state = f.stage();
+  f.store.transitionV2Task(f.taskId, state.revision, {
+    stage: "human-review",
+    reason: "fixture-candidate-update",
+    candidateCommit: head,
+    holdReason: state.holdReason,
+  });
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-queued", "task", f.taskId, {
+      ...old,
+      binding: { ...old.binding, head },
+    }),
+  );
+  assert.equal(await conductor.tick(), true);
+  assert.deepEqual(f.order, ["vm", "vm"]);
+  assert.ok(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .some(
+        ({ kind, data }) =>
+          kind === "check.advisory-settled" &&
+          (data as { status?: string }).status === "reused",
+      ),
+  );
+});
+
+test("an advisory for a replaced candidate never takes a slot", async () => {
+  using repo = checkRepository();
+  using f = hostGateFixture(repo, {
+    vmDefinitions: [vmGate, { ...vmGate, name: "advice", mode: "advisory" }],
+    advisory: true,
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(conductor.hasPendingAdvisoryChecks, true);
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "check",
+    reason: "fixture-rebase",
+    candidateCommit: repo.commitHead(),
+    holdReason: "check-approval-required",
+  });
+  assert.equal(conductor.hasPendingAdvisoryChecks, false);
+  assert.equal(await conductor.tick(), false);
+  assert.deepEqual(f.order, ["vm"]);
+});
 
 test("v2 rechecks a stale skip binding and treats the first execution as a first run", async () => {
   using repo = checkRepository();

@@ -2663,7 +2663,9 @@ function actorFailureDisplay(
 ): ActorFailureDisplay | undefined {
   if (!failure || !execution) return;
   const role =
-    execution.mode === "verification" ? "Verification" : execution.actor;
+    execution.mode === "verification" || execution.mode === "advisory-check"
+      ? "Verification"
+      : execution.actor;
   return {
     ...failure,
     label: `${role} の実行に失敗（${actorFailureLabels[failure.class]}）`,
@@ -4092,6 +4094,30 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
         });
         break;
       }
+      case "check.run-finished": {
+        if (data.mode !== "advisory" || data.location !== "verification-vm")
+          break;
+        const status =
+          data.status === "passed"
+            ? "を通った"
+            : data.status === "skipped"
+              ? "を省いた"
+              : data.status === "interrupted"
+                ? "を中断した"
+                : "で問題が見つかった";
+        add(at, {
+          tone: data.status === "passed" ? "success" : "neutral",
+          text: `助言検査「${timelineText(data.name, 80)}」${status}`,
+        });
+        break;
+      }
+      case "check.advisory-notice":
+        if (data.runId === undefined)
+          add(at, {
+            tone: "neutral",
+            text: `助言検査「${timelineText(data.name, 80)}」の準備に失敗した`,
+          });
+        break;
       case "host-check.started":
         add(at, {
           tone: "neutral",

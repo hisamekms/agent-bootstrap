@@ -1,3 +1,4 @@
+import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { pendingDecisionAskBack } from "./decision-ask-back-store.ts";
 import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
@@ -13,6 +14,7 @@ import type {
 
 export type ConductorWork =
   | "stage"
+  | "advisory-check"
   | "plan"
   | "question"
   | "decision-ask-back"
@@ -184,6 +186,7 @@ export function conductorReserved(
           SELECT subject_kind, subject_id, json_extract(data, '$.executionId') AS reservation
           FROM events WHERE kind = 'conductor.execution-started'
             AND subject_kind = 'task' AND subject_id = ?1
+            AND json_extract(data, '$.work') IS NOT 'advisory-check'
           UNION ALL
           SELECT subject_kind, subject_id, json_extract(data, '$.executionId') AS reservation
           FROM events WHERE kind = 'conductor.execution-started'
@@ -312,7 +315,20 @@ export class ConductorExecution {
 
   mismatch(db: Connection) {
     const current = this.readVersion(db);
-    if (!sameTask(current.task, this.expected.task))
+    const advisory = this.target.work === "advisory-check";
+    if (
+      advisory
+        ? !current.task ||
+          !["ai-review", "human-review", "merge-queue", "done"].includes(
+            current.task.stage,
+          ) ||
+          current.task.base !== this.expected.task?.base ||
+          current.task.head !== this.expected.task?.head ||
+          !!db
+            .query(`SELECT 1 WHERE ${v2GoalDiscardAuthorized("?")}`)
+            .get(this.target.task!.goalId)
+        : !sameTask(current.task, this.expected.task)
+    )
       return "task-version-changed";
     if (current.trigger !== this.expected.trigger)
       return "goal-trigger-changed";

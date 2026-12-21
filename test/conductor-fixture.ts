@@ -111,6 +111,7 @@ export type Options = {
   checkConfiguration?: CheckConfiguration;
   candidatePin?: typeof pin;
   runCheck?: VerificationCheckRunner["run"];
+  allowAdvisorySlot?: () => boolean;
   v2HostChecks?: V2HostCheckExecution;
   scan?: CredentialScanner;
 };
@@ -247,6 +248,10 @@ export function fixture(options: Options = {}) {
           if (value === "elsewhere/credential-marker")
             throw new ClaudeRunError("credential-leak");
         }),
+      tryAdvisoryVmSlot() {
+        if (options.allowAdvisorySlot?.() === false || heldSlots.size) return;
+        return holdSlot(store, vmJobs ? vmJobs.conductor() : () => {});
+      },
       tryVmJobSlot(profile, failOnConfigError) {
         slotRequests++;
         options.onSlotRequest?.(profile, failOnConfigError);

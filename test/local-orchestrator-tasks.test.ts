@@ -5921,7 +5921,10 @@ for (const scenario of [
           requireAudit(id) {
             assert.partialDeepStrictEqual(store.getExecution(id), {
               status: "running",
-              mode: "verification",
+              mode:
+                store.v2Task(taskId)?.stage === "check"
+                  ? "verification"
+                  : "advisory-check",
               taskId,
             });
             executions.add(id);
@@ -6013,6 +6016,17 @@ for (const scenario of [
                     argv: ["bun", "run", "verify"],
                     inputs: ["package.json"],
                   },
+                  ...(scenario === "cached"
+                    ? [
+                        {
+                          name: "advice",
+                          where: "verification-vm",
+                          mode: "advisory",
+                          when: ["before-ai-review"],
+                          argv: ["bun", "run", "advice"],
+                        },
+                      ]
+                    : []),
                 ],
               },
               "local",
@@ -6049,6 +6063,23 @@ for (const scenario of [
       if (scenario === "cached") {
         assert.equal(store.v2Task(taskId)?.stage, "ai-review");
         assert.equal(run.status, "passed");
+        store.transitionV2Task(taskId, stage!.revision, {
+          stage: "human-review",
+          reason: "fixture-review-passed",
+          holdReason: null,
+        });
+        assert.equal(await conductor.tickAndWait(), true);
+        assert.equal(verificationRuns, 2);
+        assert.equal(executions.size, 2);
+        assert.equal(store.v2Task(taskId)?.stage, "human-review");
+        const advisory = store.workflowRead((db) =>
+          db
+            .query(
+              "SELECT status FROM check_runs WHERE task_id = ? AND mode = 'advisory'",
+            )
+            .get(taskId),
+        );
+        assert.deepEqual(advisory, { status: "passed" });
       } else if (scenario === "command-not-found") {
         assert.equal(
           store.v2Task(taskId)?.holdReason,
@@ -14897,13 +14928,9 @@ for (const scenario of [
         secondRevision.feedback ?? "",
         /"type":"ai-review","text":"Tighten the example"/,
       );
-      assert.match(
-        secondRevision.feedback ?? "",
-        /"type":"advisory-check".*"tail":"advisory evidence"/,
-      );
       assert.doesNotMatch(
         secondRevision.feedback ?? "",
-        /"type":"failed-check"|gate evidence/,
+        /"type":"failed-check"|gate evidence|advisory evidence/,
       );
       assert.equal(
         secondRevision.feedback?.match(/BEGIN FEEDBACK DATA/g)?.length,
