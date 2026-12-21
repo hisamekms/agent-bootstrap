@@ -193,6 +193,7 @@ export const fixedStops = {
   "host-error": "diagnosable",
   "investigator-human": "human-only",
   "investigator-replan": "human-only",
+  "scope-replan": "scope-recovery",
   "repair-failed": "human-only",
   stalled: "diagnosable",
   environment: "diagnosable",
@@ -258,6 +259,7 @@ export const fixedStops = {
   "interrupted-limit": "budget-exhausted",
   "journal-attempt-limit": "budget-exhausted",
   "replan-limit": "budget-exhausted",
+  "replan-retry-limit": "budget-exhausted",
   "revision-limit": "budget-exhausted",
   "round-trip-limit": "budget-exhausted",
   "stage-retry-limit": "budget-exhausted",
@@ -324,6 +326,10 @@ export type StopReason =
       readonly kind: "human-only";
       readonly code: FixedStopOf<"diagnosable">;
       readonly diagnosable: true;
+    }
+  | {
+      readonly kind: "scope-recovery";
+      readonly code: "needs-scope" | FixedStopOf<"scope-recovery">;
     }
   | {
       readonly kind: "budget-exhausted";
