@@ -1,7 +1,4 @@
-import {
-  queueDecisionAskBack,
-  type RunDecisionAskBack,
-} from "../src/local-orchestrator/decision-ask-back.ts";
+import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
 import {
   reservedConductorExecutions,
   StaleConductorExecution,
@@ -42,7 +39,6 @@ import { runCli } from "../src/local-orchestrator/cli.ts";
 import { configEnv } from "./config-fixture.ts";
 import { githubGh } from "../src/publish/github-gh.ts";
 import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
-
 import { HostAuditError } from "../src/trusted-host.ts";
 import { EnvironmentError } from "../src/environments/adapter.ts";
 import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
@@ -61,7 +57,6 @@ import {
   recordGoalWorkflow,
   saveExecutorCheckpoint,
 } from "../src/local-orchestrator/workflow-store.ts";
-import { WorkerCheckpointSaved } from "../src/reviewed-integration.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
 import { execFileSync } from "node:child_process";
 import {
@@ -74,11 +69,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { CheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
-import {
-  VerificationCheckError,
-  type VerificationCheckRunner,
-} from "../src/local-orchestrator/check-runner.ts";
+import { VerificationCheckError } from "../src/local-orchestrator/check-runner.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
 import type { ExecResult } from "../src/sandbox-runtime.ts";
@@ -105,573 +96,35 @@ import {
 import { ConfigError } from "../src/config/messages.ts";
 import type { ProfileName } from "../src/sandbox-profiles.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
-import {
-  IntegrationJournalWriteError,
-  type IntegrationEvent,
-} from "../src/integration-journal.ts";
+import { IntegrationJournalWriteError } from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
-import {
-  CredentialScanIncomplete,
-  type CredentialScanner,
-} from "../src/local-orchestrator/credential-scan.ts";
+import { CredentialScanIncomplete } from "../src/local-orchestrator/credential-scan.ts";
 import { classifyTransientFailure } from "../src/transient-failure.ts";
 import {
   createV2HostCheckInputs,
   type ActorResult,
 } from "../src/local-orchestrator/tasks.ts";
-import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
 import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
   goalAcceptanceTask,
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
-import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
 import {
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
-
-const base = "a".repeat(40);
-const candidate = "b".repeat(40);
-const digest = "c".repeat(64);
-const checkDigest = "d".repeat(64);
-const patchId = "e".repeat(40);
-const at = "2026-12-06T00:00:00.000Z";
-const pin = { base, candidate, digest };
-type Options = {
-  investigator?: Pick<
-    ConstructorParameters<typeof Conductor>[0],
-    "investigate" | "goalPlanner" | "workplaceRepair"
-  >;
-  maxRetries?: number;
-  questions?: CapturedQuestion[];
-  askDecisionAuthor?: RunDecisionAskBack;
-  plannerQuestion?: NonNullable<
-    ConstructorParameters<typeof Conductor>[0]["askPlanner"]
-  >;
-  paths?: string[];
-  profile?: "bun";
-  changes?: ScopeChange[];
-  check?: "pass" | "revise" | "infra";
-  review?: "pass" | "revise" | "concern";
-  verification?: boolean;
-  verificationFingerprint?: string;
-  onCurrentCandidate?: () => void;
-  resolvedChecksDigest?: string;
-  noSlot?: boolean;
-  onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
-  canStartWork?: () => boolean;
-  onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
-  executorMayProvision?: boolean;
-  runProvisioner?: () => Promise<void>;
-  pacingMaxWaitMs?: number;
-  splitExecutorVmJobs?: true;
-  deferExecutorVmForExclusiveTurn?: () => boolean;
-  registerInitialTask?: true;
-  vmJobs?: {
-    poll: NonNullable<ConstructorParameters<typeof Conductor>[0]["pollVmJobs"]>;
-    conductor: (profile?: ProfileName) => (() => void) | undefined;
-    executor: NonNullable<
-      ConstructorParameters<typeof Conductor>[0]["tryExecutorVmSlot"]
-    >;
-    cancelExecutorWait: NonNullable<
-      ConstructorParameters<typeof Conductor>[0]["cancelExecutorVmWait"]
-    >;
-  };
-  branchCollision?: boolean;
-  branchError?: Error;
-  workerError?: Error;
-  allowConcurrentSlots?: boolean;
-  goalConcurrency?: number;
-  vmSlots?: number;
-  projectConcurrency?: number;
-  runWorker?: (taskId: string) => Promise<void>;
-  onCompletion?: (completion: ConductorCompletion) => void;
-  onExecutionError?: (error: unknown) => void;
-  onTaskError?: (taskId: string, code: string) => void;
-  onOpen?: () => Promise<void>;
-  cancelVmWait?: (executionId: string) => void;
-  hasExclusiveVmWait?: (executionId: string) => boolean;
-  workerObservation?: (id: string, observed: ActorResult) => void;
-  revisionPin?: () => typeof pin;
-  verifyObservation?: (id: string, observed: ActorResult) => void;
-  onJournalRead?: () => void;
-  onReadV2Journal?: () => Promise<void>;
-  onJournalNoteRead?: () => Promise<void>;
-  readRecoverySettings?: NonNullable<
-    ConstructorParameters<
-      typeof Conductor
-    >[0]["tasks"]["readV2RecoverySettings"]
-  >;
-  reviewerObservation?: (id: string, observed: ActorResult) => void;
-  recovery?: Pick<
-    ConstructorParameters<typeof Conductor>[0],
-    "recoveryBudget" | "recoveryDeadlineMs" | "observeHostRecovery"
-  >;
-  mainUnavailable?: boolean;
-  resolve?: boolean;
-  stopAfterResolve?: boolean;
-  clock?: () => number;
-  rejectionEvidence?: Uint8Array;
-  checkConfiguration?: CheckConfiguration;
-  candidatePin?: typeof pin;
-  runCheck?: VerificationCheckRunner["run"];
-  v2HostChecks?: V2HostCheckExecution;
-  scan?: CredentialScanner;
-};
-
-function fixture(options: Options = {}) {
-  const database = orchestratorFixture(
-    "conductor-",
-    undefined,
-    options.profile,
-    options.goalConcurrency === undefined
-      ? undefined
-      : { maxActiveTasksPerGoal: options.goalConcurrency },
-  );
-  const { store } = database;
-  let currentPin = options.candidatePin ?? pin;
-  const feedback: string[] = [];
-
-  try {
-    if (!options.registerInitialTask)
-      store.configureNextTaskSource({ next: goalAcceptanceTask });
-    store.configureWorkflow("v2");
-    const goal = store.proposeGoal(
-      {
-        title: "Update the docs",
-        description: "",
-        acceptance: ["Explain the fixture"],
-        scope: {
-          actors: ["Executor"],
-          profiles: [options.profile ?? "base"],
-          paths: options.paths ?? ["docs/"],
-          maxTasks: 3,
-          budgets: {
-            maxRetries: options.maxRetries ?? 3,
-            maxTokens: 500,
-            maxExecutionMs: 1000,
-          },
-        },
-      },
-      { kind: "operator" },
-    );
-    const { goalId } = store.decide(goal.id, {
-      decision: "approve",
-      answerer: { kind: "human" },
-      digest: goal.digest,
-    });
-    if (options.registerInitialTask) {
-      const task = store.proposeTask(
-        goalAcceptanceTask(store.getGoal(goalId!)!),
-        { kind: "host" },
-      );
-      assert.equal(task.status, "registered");
-    }
-    const state = () => store.nextStartableV2Task();
-    const taskId = state()!.taskId;
-    const stage = () => store.v2Task(taskId)!;
-    const journals = new Map<string, IntegrationEvent[]>();
-    const calls: string[] = [];
-    const errors: { taskId: string; code: string }[] = [];
-    const heldSlots = new Set<string>();
-    const slotHeld = (owner = taskId) => heldSlots.has(owner);
-    let slotRequests = 0;
-    let canContinue = true;
-    const questionTurns = options.questions?.slice() ?? [];
-    const { vmJobs } = options;
-    const holdSlot = (release: (() => void) | undefined) => {
-      if (!release) return;
-      const owner = store.currentConductorExecution?.subjectId ?? taskId;
-      assert.equal(heldSlots.has(owner), false);
-      if (!options.allowConcurrentSlots) assert.equal(heldSlots.size, 0);
-      heldSlots.add(owner);
-      return () => {
-        assert.ok(heldSlots.delete(owner));
-        release();
-      };
-    };
-    const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
-      store,
-      ...options.recovery,
-      ...options.investigator,
-      splitExecutorVmJobs: () => options.splitExecutorVmJobs === true,
-      vmSlots: () => options.vmSlots ?? 1,
-      projectConcurrency: () => options.projectConcurrency,
-      pacingMaxWaitMs: options.pacingMaxWaitMs,
-      ...(options.deferExecutorVmForExclusiveTurn && {
-        deferExecutorVmForExclusiveTurn:
-          options.deferExecutorVmForExclusiveTurn,
-      }),
-      ...(options.checkConfiguration && {
-        checkConfiguration: options.checkConfiguration,
-      }),
-      canContinue: () => canContinue,
-      ...(options.plannerQuestion && {
-        async askPlanner(input) {
-          assert.equal(slotHeld(input.taskId), true);
-          calls.push("ask-planner");
-          return options.plannerQuestion!(input);
-        },
-      }),
-      ...(options.askDecisionAuthor && {
-        askDecisionAuthor: options.askDecisionAuthor,
-      }),
-      onTaskError: (taskId, code) => {
-        errors.push({ taskId, code });
-        options.onTaskError?.(taskId, code);
-      },
-      ...(options.onCompletion && { onCompletion: options.onCompletion }),
-      ...(options.onExecutionError && {
-        onExecutionError: options.onExecutionError,
-      }),
-      ...(options.cancelVmWait && { cancelVmWait: options.cancelVmWait }),
-      ...(options.hasExclusiveVmWait && {
-        hasExclusiveVmWait: options.hasExclusiveVmWait,
-      }),
-      ...(options.clock && { clock: options.clock }),
-      readChecks: () =>
-        options.resolvedChecksDigest
-          ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
-          : null,
-      async currentMain(fresh) {
-        assert.equal(fresh?.fresh, true);
-        options.onCurrentMain?.(fresh);
-        calls.push("current-main");
-        if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
-        return currentPin.base;
-      },
-      scan:
-        options.scan ??
-        (async (value) => {
-          if (value === "elsewhere/credential-marker")
-            throw new ClaudeRunError("credential-leak");
-        }),
-      tryVmJobSlot(profile, failOnConfigError) {
-        slotRequests++;
-        options.onSlotRequest?.(profile, failOnConfigError);
-        if (options.noSlot) return;
-        return holdSlot(vmJobs ? vmJobs.conductor(profile) : () => {});
-      },
-      ...(vmJobs && {
-        pollVmJobs: vmJobs.poll,
-        tryExecutorVmSlot: (request) => holdSlot(vmJobs.executor(request)),
-        cancelExecutorVmWait: vmJobs.cancelExecutorWait,
-      }),
-      tasks: {
-        async readV2Journal(id, attempt) {
-          if (options.onReadV2Journal) await options.onReadV2Journal();
-          return [...(journals.get(`${id}:${attempt}`) ?? [])];
-        },
-        readV2RecoverySettings: () => options.readRecoverySettings?.(),
-        readV2VerificationDigest: () =>
-          options.verification === false
-            ? undefined
-            : (options.verificationFingerprint ?? checkDigest),
-        async initializeV2(task, target) {
-          assert.equal(target.branch, `lo/task-${task.id.slice(0, 8)}`);
-          assert.equal(target.base, currentPin.base);
-          calls.push("initialize");
-          if (options.branchError) throw options.branchError;
-          return !options.branchCollision;
-        },
-        async openV2(task, target) {
-          if (options.onOpen) await options.onOpen();
-          const { base, candidate, digest } = currentPin;
-          const pin = { base, candidate, digest };
-          const key = `${task.id}:${target.attempt}`;
-          const events = journals.get(key) ?? [];
-          journals.set(key, events);
-          if (target.resumePin && !events.length) {
-            assert.deepEqual(target.resumePin, pin);
-            events.push({ kind: "candidate.created", candidate, digest, at });
-          }
-          return {
-            ...(options.executorMayProvision && { executorMayProvision: true }),
-            patchId: async () => patchId,
-            journal: {
-              read: async () => {
-                options.onJournalRead?.();
-                return [...events];
-              },
-              ...(options.rejectionEvidence && {
-                readNote: async (hash) => {
-                  assert.equal(hash, digest);
-                  await options.onJournalNoteRead?.();
-                  return options.rejectionEvidence!;
-                },
-              }),
-            },
-            flow: {
-              ...(options.v2HostChecks && {
-                v2HostChecks: options.v2HostChecks,
-              }),
-              ...(options.runCheck && {
-                verificationCheckRunner: {
-                  async run(request) {
-                    assert.equal(slotHeld(task.id), true);
-                    assert.equal(request.commit, candidate);
-                    assert.equal(request.sandbox.verification, true);
-                    assert.ok(
-                      store
-                        .listEvents({ subjectId: task.id, limit: 2 })
-                        .some(({ kind }) => kind === "check.vm-authorized"),
-                    );
-                    calls.push("configured-check");
-                    return options.runCheck!(request);
-                  },
-                },
-              }),
-              async worker(
-                run,
-                revise,
-                observed,
-                checkFeedback,
-                diagnosisFeedback,
-              ) {
-                const admit = target.admitExecutorVm;
-                if (admit) {
-                  events.push({ kind: "requested", base, target: digest, at });
-                  if (options.executorMayProvision) {
-                    const provisioner = await admit("provisioner", run);
-                    using _provisionerLease = {
-                      [Symbol.dispose]: provisioner.release,
-                    };
-                    provisioner.assertCurrent();
-                    calls.push("provisioner");
-                    await options.runProvisioner?.();
-                  }
-                }
-                const lease = await admit?.("worker", run);
-                using _slotLease = lease && { [Symbol.dispose]: lease.release };
-                lease?.assertCurrent();
-                if (diagnosisFeedback) feedback.push(diagnosisFeedback.notes);
-                if (checkFeedback) {
-                  assert.deepEqual(checkFeedback.pin, pin);
-                  feedback.push(checkFeedback.notes);
-                }
-
-                assert.equal(slotHeld(task.id), true);
-                assert.equal(store.getExecution(run)?.status, "running");
-                assert.equal(store.getTask(task.id)?.status, "registered");
-                if (options.workerError) throw options.workerError;
-                calls.push(revise ? "revise" : "worker");
-                if (options.runWorker) await options.runWorker(task.id);
-                options.workerObservation?.(run, observed);
-                const question = questionTurns.shift();
-                if (question) {
-                  const state = store.v2Task(task.id)!;
-                  store.workflowWrite((db, audit) => {
-                    saveExecutorCheckpoint(db, audit, state, base, null, run);
-                    saveExecutorQuestion(db, audit, state, question, run);
-                  });
-                  throw new WorkerCheckpointSaved();
-                }
-                if (observed.outcome === "failed")
-                  throw new Error("fixture worker failure");
-                if (revise && options.revisionPin)
-                  currentPin = options.revisionPin();
-                events.push({
-                  kind: "candidate.created",
-                  candidate: currentPin.candidate,
-                  digest: currentPin.digest,
-                  at,
-                });
-                return currentPin;
-              },
-              async verify(run, observed) {
-                assert.equal(slotHeld(task.id), true);
-                assert.equal(store.getExecution(run)?.status, "running");
-                calls.push("verify");
-                events.push({ kind: "verification.authorized", ...pin, at });
-                options.verifyObservation?.(run, observed);
-                if (observed.outcome === "failed") {
-                  observed.code = "verification-infrastructure";
-                  events.push({
-                    kind: "verification.finished",
-                    run,
-                    digest,
-                    review: "concern",
-                    failure: "infrastructure",
-                    at,
-                  });
-                  return false;
-                }
-                const review = options.check ?? "pass";
-                if (review === "infra") {
-                  observed.code = "verification-infrastructure";
-                  events.push({
-                    kind: "verification.finished",
-                    run,
-                    digest,
-                    review: "concern",
-                    failure: "infrastructure",
-                    at,
-                  });
-                } else {
-                  events.push({
-                    kind: "verification.finished",
-                    run,
-                    digest,
-                    review,
-                    at,
-                  });
-                }
-                return review === "pass";
-              },
-              async review(run, observed) {
-                assert.equal(slotHeld(task.id), true);
-                assert.equal(store.getExecution(run)?.status, "running");
-                calls.push("review");
-                events.push({ kind: "review.authorized", ...pin, at });
-                options.reviewerObservation?.(run, observed);
-                if (observed.outcome === "failed")
-                  throw new Error("fixture reviewer failure");
-                const review = options.review ?? "pass";
-                if (review === "concern") {
-                  const retryRun = randomUUID();
-                  events.push(
-                    {
-                      kind: "review.answer",
-                      run,
-                      digest,
-                      at,
-                      evidence: {
-                        attempt: 1,
-                        result: "invalid",
-                        reason: "notes-too-long",
-                        answerBytes: 3013,
-                        verdict: "revise",
-                      },
-                    },
-                    {
-                      kind: "review.answer",
-                      run,
-                      digest,
-                      at,
-                      evidence: {
-                        attempt: 2,
-                        result: "requested",
-                        retryRun,
-                      },
-                    },
-                    {
-                      kind: "review.answer",
-                      run,
-                      digest,
-                      at,
-                      evidence: {
-                        attempt: 2,
-                        result: "rejected",
-                        reason: "verdict-changed",
-                        retryRun,
-                      },
-                    },
-                  );
-                }
-                events.push({
-                  kind: "review.submitted",
-                  run,
-                  digest,
-                  review,
-                  at,
-                });
-                return { ...pin, review };
-              },
-              async reject() {
-                calls.push("reject");
-                events.push({
-                  kind: "candidate.rejected",
-                  digest,
-                  notes: digest,
-                  at,
-                });
-              },
-              async changes() {
-                return (
-                  options.changes ?? [
-                    { path: "docs/example.md", newMode: "100644" },
-                  ]
-                );
-              },
-              async currentCandidate() {
-                options.onCurrentCandidate?.();
-                return pin;
-              },
-              ...(options.resolve && {
-                async resolve() {
-                  calls.push("resolve");
-                  events.push({
-                    kind: "candidate.created",
-                    candidate,
-                    digest,
-                    resolved: true,
-                    at,
-                  });
-                  if (options.stopAfterResolve) canContinue = false;
-                },
-              }),
-              async journalScopeGrant(granted, grant) {
-                events.push({ kind: "scope.granted", ...granted, grant, at });
-              },
-            },
-          };
-        },
-      },
-    };
-    const stageEvents = () =>
-      store.workflowRead((db) =>
-        db
-          .query<{ data: string }>(
-            "SELECT data FROM events WHERE kind = 'task.stage-changed' AND subject_id = ? ORDER BY rowid",
-          )
-          .all(taskId)
-          .map(({ data }) => JSON.parse(data)),
-      );
-    const journal = (attempt = 0) => {
-      const key = `${taskId}:${attempt}`;
-      if (!journals.has(key)) journals.set(key, []);
-      return journals.get(key)!;
-    };
-    return {
-      ...database,
-      goalId: goalId!,
-      taskId,
-      stage,
-      stageEvents,
-      calls,
-      slotRequests: () => slotRequests,
-      slotHeld,
-      errors,
-      feedback,
-      changePin(next: typeof pin) {
-        currentPin = next;
-      },
-      journal,
-      stopScheduling: () => {
-        canContinue = false;
-      },
-      resumeScheduling: () => {
-        canContinue = true;
-      },
-      conductor: (
-        activeStore = store,
-        investigator?: Options["investigator"],
-        detached = false,
-      ) =>
-        new (detached ? Conductor : WaitingConductor)({
-          ...optionsForRuntime,
-          store: activeStore,
-          ...(options.canStartWork && { canStartWork: options.canStartWork }),
-          ...investigator,
-        }),
-    };
-  } catch (error) {
-    database[Symbol.dispose]();
-    throw error;
-  }
-}
+import {
+  base,
+  candidate,
+  digest,
+  checkDigest,
+  patchId,
+  at,
+  pin,
+  type Options,
+  fixture,
+} from "./conductor-fixture.ts";
 
 test("a Task prepared before Workplace admission closes remains unstarted", async () => {
   let open = true;
