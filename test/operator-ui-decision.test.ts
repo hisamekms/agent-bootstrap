@@ -2537,14 +2537,22 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   assert.equal(findAction(`card:${reading.id}`, inbox), undefined);
   assert.equal(firstCard?.hidden, false);
   const change = elements.get("home-decision-change")!;
-  assert.match(change.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(change.textContent, /^次の判断を表示しました（.*Goal B/);
 
   t.mock.timers.tick(3001);
-  assert.match(change.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(change.textContent, /^次の判断を表示しました（.*Goal B/);
+  const beforeScroll = change.textContent;
+  const touch = Object.assign(new Event("pointerdown", { bubbles: true }), {
+    pointerType: "touch",
+  });
+  // The fixture does not propagate pointer events to ancestors.
+  Object.defineProperty(touch, "target", { value: firstCard });
+  inbox.dispatchEvent(touch);
+  assert.equal(change.textContent, beforeScroll);
   entries = [reading];
   await host.refresh();
   assert.equal(findAction(`card:${reading.id}`, inbox)?.hidden, false);
-  assert.match(change.textContent, /^次の判断を表示しました。.*Goal A/);
+  assert.match(change.textContent, /^次の判断を表示しました（.*Goal A/);
   const focus = new Event("focusin", { bubbles: true });
   Object.defineProperty(focus, "target", {
     value: findAction(`card:${reading.id}`, inbox),
@@ -2565,6 +2573,49 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   host.show("home");
   await settle();
   assert.equal(findAction(`card:${reading.id}`, inbox)!.hidden, true);
+});
+
+test("a narrow home changes the replacement notice when answering one of two decisions with the same title", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const a = row(first, "a");
+  const b = row(first, "b");
+  let entries = [b];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+
+  entries = [a];
+  await host.refresh();
+  const notice = elements.get("home-decision-change")!;
+  const before = notice.textContent;
+  assert.match(before, /^次の判断を表示しました.*Title/);
+  entries = [a, b];
+  await host.refresh();
+  const nextCard = findAction(`card:${b.id}`, inbox)!;
+  assert.equal(nextCard.hidden, true);
+  assert.equal(notice.textContent, before);
+
+  click(`approve:${a.id}`, inbox);
+  try {
+    assert.equal(nextCard.hidden, false);
+    assert.match(notice.textContent, /^次の判断を表示しました.*Title/);
+    assert.notEqual(notice.textContent, before);
+  } finally {
+    click(`undo-answer:${a.id}`, inbox);
+    await settle();
+  }
 });
 
 test("a narrow home keeps the replacement notice through automatic focus changes", async (t) => {
@@ -2627,13 +2678,13 @@ test("a narrow home keeps the replacement notice through automatic focus changes
   assert.equal(nextCard.hidden, false);
   assert.equal(document.activeElement, nextCard);
   t.mock.timers.tick(3001);
-  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(notice.textContent, /^次の判断を表示しました（.*Goal B/);
 
   entries = [answered, next, later];
   await host.refresh();
   assert.equal(findAction(`card:${later.id}`, inbox)?.hidden, true);
   assert.equal(document.activeElement, nextCard);
-  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(notice.textContent, /^次の判断を表示しました（.*Goal B/);
   click(`undo-answer:${answered.id}`, inbox);
   await settle();
   assert.equal(
@@ -2646,13 +2697,13 @@ test("a narrow home keeps the replacement notice through automatic focus changes
   click(`approve:${answered.id}`, inbox);
   t.mock.timers.tick(10_001);
   assert.equal(document.activeElement, nextCard);
-  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(notice.textContent, /^次の判断を表示しました（.*Goal B/);
   await settle();
   assert.deepEqual(writes, [
     { id: "answered", digest: first, decision: "approve" },
   ]);
   assert.equal(document.activeElement, nextCard);
-  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(notice.textContent, /^次の判断を表示しました（.*Goal B/);
 
   const key = Object.assign(new Event("keydown", { cancelable: true }), {
     key: "j",
@@ -2703,14 +2754,14 @@ test("a narrow home clears the replacement notice when a failed answer restores 
   assert.equal(nextCard.hidden, true);
   click(`approve:${answered.id}`, inbox);
   assert.equal(nextCard.hidden, false);
-  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(notice.textContent, /^次の判断を表示しました（.*Goal B/);
 
   findAction(`undo-answer:${answered.id}`, inbox)!.focus();
   t.mock.timers.tick(10_000);
   const sending = inbox.querySelector(".decision-answer-row")!;
   assert.match(sending.visibleText, /送信中/);
   assert.equal(document.activeElement, sending);
-  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  assert.match(notice.textContent, /^次の判断を表示しました（.*Goal B/);
   await settle();
 
   const restored = findAction(`card:${answered.id}`, inbox)!;
@@ -2845,7 +2896,7 @@ test("a narrow compact queue shares the pinned decision with the cards", async (
   assert.deepEqual(compactRows(), [[priority.id, false]]);
   assert.match(
     elements.get("home-decision-change")!.textContent,
-    /^次の判断を表示しました。/,
+    /^次の判断を表示しました（/,
   );
   toggle.click();
   assert.equal(findAction(`card:${priority.id}`, inbox)?.hidden, false);
