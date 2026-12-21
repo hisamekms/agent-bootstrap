@@ -22,12 +22,12 @@ import {
 import { installTerminalTouch } from "./terminal-touch.ts";
 import { clearSessionToken, readSessionToken } from "./session-token.ts";
 import { browserViewHistory, type View } from "./view-history.ts";
-import { viewFromNotification, viewFromPath, viewPath } from "./view-path.ts";
+import { restoreView, viewFromNotification, viewPath } from "./view-path.ts";
 
 const token = readSessionToken(location.hash);
 const url = new URL(location.href);
 const initialView: View = viewFromNotification(url.searchParams.get("view")) ??
-  viewFromPath(url.pathname) ?? { tab: "now" };
+  restoreView(history.state, url.pathname) ?? { tab: "home" };
 let pendingView: View | undefined = initialView.hostCheck
   ? initialView
   : undefined;
@@ -460,6 +460,7 @@ const panel = createHostPanel(
   browserViewHistory(history),
   takeConciergeInput,
   initialView,
+  history.state,
 );
 // Entries hold only the screen; the token stays out of the URL and the state.
 // Each screen sets its own scroll position.

@@ -134,8 +134,7 @@ and `approver`.
 
 `activity.get` includes `queuedAt` when an execution's enqueue time or a
 Task's registration or retry time is available. Registered Task rows also
-include `waitingFor` when prerequisites remain. The 「いま」 popover uses
-these fields to show queue age and unmet dependencies.
+include `waitingFor` when prerequisites remain.
 
 ## Workflow v2 read models
 
@@ -304,7 +303,7 @@ host-generated bracketed paste, without a line break or Enter.
 
 ## レビューの答え直しの確認
 
-Workplace の「改善」にある「レビューの答え直し」には、最初の判定を読み取れず
+Workplace の「改善と修理の記録」にある「レビューの答え直し」には、最初の判定を読み取れず
 答え直しの合格を受理した記録のうち、まだ確認されていない件数が表示されます。
 Task 参照は新しい順に最大 50 件を表示し、同じ Task は一度だけ表示します。
 一覧に収まらない Task の件数と、Task 参照を表示できない記録の件数も表示します。

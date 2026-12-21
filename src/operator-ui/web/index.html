@@ -108,6 +108,15 @@
             </button>
             <button
               type="button"
+              id="workplace-menu-activity"
+              class="link"
+              role="menuitem"
+              tabindex="-1"
+            >
+              最近の動き
+            </button>
+            <button
+              type="button"
               id="workplace-menu-settings"
               class="link"
               role="menuitem"
@@ -134,87 +143,36 @@
           </div>
           <div id="workplace-stop" class="workplace-stop"></div>
         </div>
-        <div class="tabbar">
-          <div id="host-tabs" role="tablist" aria-label="作業の状況">
-            <button
-              type="button"
-              id="tab-now"
-              class="tab"
-              role="tab"
-              aria-selected="true"
-              aria-controls="now"
-            >
-              いま
-            </button>
-            <button
-              type="button"
-              id="tab-decisions"
-              class="tab"
-              role="tab"
-              aria-selected="false"
-              aria-controls="decisions"
-              tabindex="-1"
-            >
-              判断 <span id="badge-decisions" class="count attention"></span>
-            </button>
-            <button
-              type="button"
-              id="tab-goals"
-              class="tab"
-              role="tab"
-              aria-selected="false"
-              aria-controls="goals"
-              tabindex="-1"
-            >
-              Goal
-            </button>
-            <button
-              type="button"
-              id="tab-improvements"
-              class="tab"
-              role="tab"
-              aria-selected="false"
-              aria-controls="improvements"
-              tabindex="-1"
-            >
-              改善
-            </button>
-          </div>
-          <button
-            type="button"
-            id="settings-back"
-            class="link"
-            aria-label="設定を閉じて戻る"
-            hidden
-          >
-            ← 設定
-          </button>
+        <div class="screen-navigation" id="screen-navigation" hidden>
+          <button type="button" id="screen-back" class="link">← 戻る</button>
         </div>
         <div class="notices">
           <p id="inbox-notice" role="status"></p>
           <div id="memory-handoff-notice" hidden></div>
           <div id="concierge-lifecycle-notice" hidden></div>
         </div>
-        <div
-          id="now"
-          class="content"
-          role="tabpanel"
-          tabindex="0"
-          aria-labelledby="tab-now"
-        >
-          <div class="col" id="now-content"></div>
-        </div>
-        <div
-          id="decisions"
-          role="tabpanel"
-          tabindex="0"
-          aria-labelledby="tab-decisions"
-          hidden
-        >
+        <section id="activity" class="content" aria-label="最近の動き" hidden>
+          <div class="col stack" id="activity-content">
+            <h2 class="title large">最近の動き</h2>
+          </div>
+        </section>
+        <section id="home" tabindex="-1" aria-label="ホーム">
           <div id="inbox" class="content">
-            <div class="col">
-              <div id="decision-queue" class="stack">
+            <div id="home-layout" class="col">
+              <section
+                id="decision-queue"
+                class="stack"
+                aria-labelledby="home-decisions-heading"
+              >
+                <h2
+                  id="home-decisions-heading"
+                  class="title home-heading"
+                  tabindex="-1"
+                >
+                  あなたの判断
+                </h2>
                 <div id="answer-results" role="status"></div>
+                <p id="home-decision-change" class="meta" role="status"></p>
                 <p id="empty-inbox" class="card empty" hidden>
                   判断待ちはありません。
                 </p>
@@ -229,16 +187,37 @@
                   詰めた一覧
                 </button>
                 <div id="inbox-items"></div>
+                <p id="home-decisions-truncated" class="meta" hidden>
+                  一部の判断を省略しています。
+                </p>
                 <ul id="decision-compact" class="stack" hidden></ul>
                 <button type="button" id="decision-history-open" class="link">
                   AI が判断したもの ›
                 </button>
+              </section>
+              <div id="home-overview" class="stack">
+                <section class="stack" aria-labelledby="home-goals-heading">
+                  <h2 id="home-goals-heading" class="title home-heading">
+                    動いている Goal
+                  </h2>
+                  <div id="home-goal-rows"></div>
+                  <button
+                    type="button"
+                    id="home-all-goals"
+                    class="link self-start"
+                  >
+                    すべての Goal ›
+                  </button>
+                </section>
+                <section
+                  id="home-problems"
+                  class="stack"
+                  aria-label="問題"
+                  hidden
+                ></section>
               </div>
               <section id="host-check-detail" class="stack" hidden></section>
               <section id="decision-history-view" class="stack" hidden>
-                <button type="button" id="decision-history-back" class="link">
-                  ← 判断待ち
-                </button>
                 <label class="stack">
                   履歴の検索
                   <input
@@ -252,17 +231,17 @@
             </div>
           </div>
           <div id="answer-batch" class="batchbar" hidden></div>
-        </div>
-        <div
+        </section>
+        <section
           id="improvements"
           class="content"
-          role="tabpanel"
-          tabindex="0"
-          aria-labelledby="tab-improvements"
+          aria-label="改善と修理の記録"
           hidden
         >
           <div class="col">
             <section id="improvement-overview" class="stack">
+              <h2 class="title large">改善と修理の記録</h2>
+              <div id="improvement-pace" class="stack" hidden></div>
               <section id="decision-candidates" class="stack" hidden></section>
               <section id="review-corrections" class="stack" hidden>
                 <h3 class="section-title">レビューの答え直し</h3>
@@ -318,27 +297,14 @@
               </section>
             </section>
             <section id="problem-list" class="stack" hidden>
-              <button
-                type="button"
-                id="problem-list-back"
-                class="link self-start"
-              >
-                ← 改善
-              </button>
+              <h2 id="problem-list-heading" class="title large">問題</h2>
               <div id="problem-content" class="stack"></div>
             </section>
           </div>
-        </div>
-        <div
-          id="goals"
-          class="content"
-          role="tabpanel"
-          tabindex="0"
-          aria-labelledby="tab-goals"
-          hidden
-        >
+        </section>
+        <section id="goals" class="content" aria-label="Goal" hidden>
           <div class="col" id="goal-content"></div>
-        </div>
+        </section>
         <section id="settings" class="content" aria-label="設定" hidden>
           <div class="col settings">
             <nav class="setnav" aria-label="設定の項目">

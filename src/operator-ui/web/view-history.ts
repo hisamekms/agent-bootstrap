@@ -1,11 +1,11 @@
 // Browser history entries for the host panel's screens. Entries carry only
-// the screen (tab and record ids), never the connection token, and a restored
+// the screen and record ids, never the connection token, and a restored
 // entry is validated before the panel uses it.
 
 import type { WorkplacePath } from "./view-path.ts";
 
-export const tabs = ["now", "decisions", "goals", "improvements"] as const;
-export type Tab = (typeof tabs)[number];
+export const screens = ["home", "goals", "improvements", "activity"] as const;
+export type Screen = (typeof screens)[number];
 
 export const settingsSectionNames = [
   "delegation",
@@ -22,7 +22,7 @@ function isSettingsSection(value: unknown): value is SettingsSection {
 }
 
 export type BaseView = {
-  tab: Tab;
+  tab: Screen;
   goalId?: string;
   taskId?: string;
   history?: true;
@@ -38,10 +38,18 @@ export type HostCheckView = {
 };
 export type View = BaseView & { hostCheck?: HostCheckView };
 
-export type ViewHistoryState = { workplaceView: View };
+type ParentScreen = Extract<Screen, "home" | "goals" | "improvements">;
+export type ViewHistoryContext = {
+  workplaceParent?: ParentScreen;
+  workplaceParentDetached?: true;
+  workplaceSourceBack?: true;
+  workplaceSettingsBack?: true;
+};
+export type ViewHistoryState = { workplaceView: View } & ViewHistoryContext;
 export type ViewHistory = {
   push(state: ViewHistoryState, path: WorkplacePath): void;
   replace(state: ViewHistoryState, path: WorkplacePath): void;
+  back?(): void;
 };
 
 const maxId = 256;
@@ -71,8 +79,12 @@ function baseView(value: unknown): BaseView | undefined {
   const entry = record(value);
   if (!entry) return;
   const legacyProblems = entry.tab === "problems";
-  const tab = legacyProblems ? "improvements" : (entry.tab as Tab);
-  if (!tabs.includes(tab)) return;
+  const tab = legacyProblems
+    ? "improvements"
+    : entry.tab === "now" || entry.tab === "decisions"
+      ? "home"
+      : (entry.tab as Screen);
+  if (!screens.includes(tab)) return;
   const goalId = optionalId(entry, "goalId");
   const taskId = optionalId(entry, "taskId");
   if (!goalId.ok || !taskId.ok) return;
@@ -81,7 +93,7 @@ function baseView(value: unknown): BaseView | undefined {
   const settings = entry.settings;
   if (settings !== undefined && !isSettingsSection(settings)) return;
   if (tab !== "goals" && (goalId.value || taskId.value)) return;
-  if (tab !== "decisions" && entry.history) return;
+  if (tab !== "home" && entry.history) return;
   if (tab !== "improvements" && entry.problems) return;
   return normalize({
     tab,
@@ -139,8 +151,54 @@ export function viewKey(view: View) {
   return JSON.stringify(normalize(view));
 }
 
-export function viewState(view: View): ViewHistoryState {
-  return { workplaceView: normalize(view) };
+function acceptsParent(view: View, parent: ParentScreen) {
+  if (view.settings || view.hostCheck || view.taskId) return false;
+  if (parent === "goals") return view.tab === "goals" && Boolean(view.goalId);
+  if (parent === "improvements") return Boolean(view.problems);
+  return view.tab !== "home" || Boolean(view.history);
+}
+
+export function parentScreen(from: View, to: View): ParentScreen | undefined {
+  // A parent must be the preceding history entry so Back can traverse to it.
+  if (from.settings || from.hostCheck || from.goalId || from.taskId) return;
+  if (from.history || from.problems || from.tab === "activity") return;
+  if (acceptsParent(to, from.tab)) return from.tab;
+}
+
+export function historyContext(state: unknown, view: View): ViewHistoryContext {
+  const entry = record(state);
+  const parent = entry?.workplaceParent;
+  const { settings, ...base } = view;
+  const source = base.hostCheck?.back ?? base;
+  const { taskId, ...primary } = source;
+  const hasParent =
+    (!taskId || primary.goalId) &&
+    (parent === "home" || parent === "goals" || parent === "improvements") &&
+    acceptsParent(primary, parent);
+  return {
+    ...(hasParent && {
+      workplaceParent: parent,
+      ...(entry?.workplaceParentDetached === true && {
+        workplaceParentDetached: true,
+      }),
+    }),
+    ...((base.hostCheck || (base.taskId && base.goalId)) &&
+      entry?.workplaceSourceBack === true && { workplaceSourceBack: true }),
+    ...(settings &&
+      entry?.workplaceSettingsBack === true && {
+        workplaceSettingsBack: true,
+      }),
+  };
+}
+
+export function viewState(
+  view: View,
+  context?: ViewHistoryContext,
+): ViewHistoryState {
+  return {
+    workplaceView: normalize(view),
+    ...historyContext(context, view),
+  };
 }
 
 /** Reads a history entry's screen; anything unexpected yields undefined. */
@@ -151,8 +209,7 @@ export function viewFromState(state: unknown): View | undefined {
   const base = baseView({ ...value, hostCheck: undefined });
   if (!base) return;
   if (value.hostCheck === undefined) return base;
-  if (base.tab !== "decisions" || base.goalId || base.taskId || base.history)
-    return;
+  if (base.tab !== "home" || base.goalId || base.taskId || base.history) return;
   const hostCheck = hostCheckView(value.hostCheck);
   return hostCheck && { ...base, hostCheck };
 }
@@ -165,6 +222,9 @@ export function browserViewHistory(history: History): ViewHistory {
     },
     replace(state, path) {
       history.replaceState(state, "", path);
+    },
+    back() {
+      history.back();
     },
   };
 }

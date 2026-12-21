@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   browserViewHistory,
+  historyContext,
   viewFromState,
   viewKey,
   viewState,
@@ -12,29 +13,29 @@ const digest = "a".repeat(64);
 
 test("history entries keep only the screen and read back unchanged", () => {
   for (const view of [
-    { tab: "now" },
+    { tab: "activity" },
     { tab: "goals" },
     { tab: "goals", goalId: "goal-G1" },
     { tab: "goals", goalId: "goal-G1", taskId: "task-G1-7" },
     { tab: "goals", taskId: "task-G1-7" },
-    { tab: "decisions" },
-    { tab: "decisions", history: true },
+    { tab: "home" },
+    { tab: "home", history: true },
     { tab: "improvements" },
     { tab: "improvements", problems: true },
     { tab: "improvements", problems: true, settings: "connection" },
     { tab: "goals", goalId: "goal-G1", settings: "memory" },
     {
-      tab: "decisions",
+      tab: "home",
       hostCheck: {
         id: "proposal-host-check-1",
         digest,
         itemId: "inbox-proposal-host-check-1",
-        back: { tab: "decisions" },
+        back: { tab: "home" },
       },
       settings: "display",
     },
     {
-      tab: "decisions",
+      tab: "home",
       hostCheck: {
         id: "proposal-host-check-2",
         digest,
@@ -76,13 +77,13 @@ test("the same screen has the same key regardless of field order", () => {
     viewKey({ tab: "goals", goalId: "g", taskId: "t" }),
   );
   assert.notEqual(
-    viewKey({ tab: "decisions" }),
-    viewKey({ tab: "decisions", history: true }),
+    viewKey({ tab: "home" }),
+    viewKey({ tab: "home", history: true }),
   );
 });
 
 test("unexpected history state is rejected", () => {
-  const back = { tab: "decisions" };
+  const back = { tab: "home" };
   for (const state of [
     undefined,
     null,
@@ -102,31 +103,31 @@ test("unexpected history state is rejected", () => {
     { workplaceView: { tab: "goals", settings: "other" } },
     { workplaceView: { tab: "goals", settings: true } },
     { workplaceView: { tab: "goals", history: true } },
-    { workplaceView: { tab: "decisions", history: "yes" } },
-    { workplaceView: { tab: "decisions", goalId: "goal-G1" } },
+    { workplaceView: { tab: "home", history: "yes" } },
+    { workplaceView: { tab: "home", goalId: "goal-G1" } },
     { workplaceView: { tab: "problems", taskId: "task-1" } },
-    { workplaceView: { tab: "now", problems: true } },
+    { workplaceView: { tab: "activity", problems: true } },
     { workplaceView: { tab: "improvements", problems: "yes" } },
-    { workplaceView: { tab: "decisions", hostCheck: true } },
+    { workplaceView: { tab: "home", hostCheck: true } },
     { workplaceView: { tab: "goals", hostCheck: { id: "p", digest, back } } },
     {
       workplaceView: {
-        tab: "decisions",
+        tab: "home",
         history: true,
         hostCheck: { id: "p", digest, back },
       },
     },
-    { workplaceView: { tab: "decisions", hostCheck: { id: "p", back } } },
-    { workplaceView: { tab: "decisions", hostCheck: { id: "p", digest } } },
+    { workplaceView: { tab: "home", hostCheck: { id: "p", back } } },
+    { workplaceView: { tab: "home", hostCheck: { id: "p", digest } } },
     {
       workplaceView: {
-        tab: "decisions",
+        tab: "home",
         hostCheck: { id: "p", digest, back: { tab: "other" } },
       },
     },
     {
       workplaceView: {
-        tab: "decisions",
+        tab: "home",
         hostCheck: { id: "p", digest, itemId: 3, back },
       },
     },
@@ -137,18 +138,18 @@ test("unexpected history state is rejected", () => {
 test("a host check opened from another one returns where the first returned", () => {
   const nested = viewFromState({
     workplaceView: {
-      tab: "decisions",
+      tab: "home",
       hostCheck: {
         id: "p",
         digest,
-        back: { tab: "decisions", hostCheck: { id: "q", digest, back: {} } },
+        back: { tab: "home", hostCheck: { id: "q", digest, back: {} } },
       },
     },
   });
   // The back screen is a plain screen; a nested check is not kept.
   assert.deepEqual(nested, {
-    tab: "decisions",
-    hostCheck: { id: "p", digest, back: { tab: "decisions" } },
+    tab: "home",
+    hostCheck: { id: "p", digest, back: { tab: "home" } },
   });
 });
 
@@ -179,4 +180,29 @@ test("history restores a legacy problems entry inside improvements", () => {
     tab: "improvements",
     problems: true,
   });
+});
+
+test("history preserves the parent through a Task, host check and settings", () => {
+  const goal = { tab: "goals", goalId: "goal-G1" } as const;
+  const task = { ...goal, taskId: "task-G1-7" };
+  const check = {
+    tab: "home",
+    hostCheck: { id: "p", digest, back: goal },
+  } as const;
+  const context = {
+    workplaceParent: "goals",
+    workplaceSourceBack: true,
+    workplaceSettingsBack: true,
+  } as const;
+  for (const view of [task, check]) {
+    const settings = { ...view, settings: "display" } as const;
+    const state = structuredClone(viewState(settings, context));
+    assert.deepEqual(historyContext(state, viewFromState(state)!), context);
+    assert.deepEqual(historyContext(state, goal), { workplaceParent: "goals" });
+  }
+  const detached = {
+    workplaceParent: "goals",
+    workplaceParentDetached: true,
+  } as const;
+  assert.deepEqual(historyContext(viewState(goal, detached), goal), detached);
 });

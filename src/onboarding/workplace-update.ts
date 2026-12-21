@@ -312,7 +312,7 @@ export async function cancelWorkplaceUpdate(
     return 0;
   } catch {
     io.stderr.write(
-      "入れ替え待ちの取り消しを確認できません。Workplace の「いま」と受付停止の期限を確認してください。\n",
+      "入れ替え待ちの取り消しを確認できません。Workplace のホームで「あなたの判断」にある「Workplace の更新」を探し、受付停止の期限を確認してください。\n",
     );
     return 1;
   }
@@ -902,7 +902,7 @@ export async function runWorkplaceUpdate(
     report(code, state, output) {
       if (code === "workplace-drain-reopen-unconfirmed") {
         emit(
-          `${code}  受付の再開を確認できません。Workplace の「いま」と期限を確認し、必要なら ${cancelCommand} を実行してください。`,
+          `${code}  受付の再開を確認できません。Workplace のホームで「あなたの判断」にある「Workplace の更新」を探し、受付停止の期限を確認してください。必要なら ${cancelCommand} を実行してください。`,
         );
         return;
       }

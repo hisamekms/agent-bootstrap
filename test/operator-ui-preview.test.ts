@@ -416,6 +416,9 @@ test("preview serves the Workplace shell at app paths", async (t) => {
       "/now",
       "/decisions",
       "/goals/",
+      "/activity",
+      "/history",
+      "/settings/display",
       "/improvements",
       "/problems",
     ])

@@ -1,6 +1,6 @@
 # Operator UI: answering and delegating decisions
 
-4 画面と共通の表示文言は [Workplace の 4 画面と言葉](workplace-screens.md) を参照。
+現行の画面と共通の表示文言は [Workplace の画面と言葉](workplace-screens.md) を参照。
 
 - Status: proposed
 - Date: 2026-11-25
@@ -60,7 +60,7 @@ handle `Esc` first.
 | 判断待ち | Waiting decisions, batch approval, and the decisions the AI made recently.          |
 | 問題     | Failed Tasks, out-of-scope changes, budget overruns, and actions for affected work. |
 
-この旧 3 タブ構成は workplace-screens.md で置き換え予定。
+現在の構成は [ホームの仕様](workplace-screens.md#ホーム) を参照。
 
 - **Goal detail:** A list link and Goal selector sit above the Goal ref,
   title, progress counts, and an estimate of remaining time when available.

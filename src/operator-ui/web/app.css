@@ -95,7 +95,7 @@
   color-scheme: light;
 }
 .workplace-header,
-.tabbar {
+.screen-navigation {
   padding-inline: var(--space-group);
   background: var(--surface);
   border-bottom: 1px solid var(--line);
@@ -115,34 +115,15 @@
 .workplace-name {
   font: var(--type-heading);
 }
-.tabbar {
-  flex-wrap: wrap;
-  display: flex;
-  align-items: stretch;
-  min-height: 45px;
-  gap: var(--space-hairline);
-}
-.tab {
-  white-space: nowrap;
-  appearance: none;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: none;
-  color: var(--text-2);
-  font: var(--type-body);
-  padding: 0 var(--space-group);
+.screen-navigation {
+  grid-row: 2;
   display: flex;
   align-items: center;
-  gap: var(--space-part);
-  cursor: pointer;
-  height: 44px;
 }
-.tab:hover {
-  color: var(--text);
-}
-.tab[aria-selected="true"] {
-  color: var(--text);
-  border-bottom-color: var(--action);
+#screen-back {
+  min-height: 44px;
+  padding-inline: var(--space-group);
+  font: var(--type-body-strong);
 }
 .count {
   display: inline-flex;
@@ -802,7 +783,6 @@ ol {
   min-height: 0;
   overflow-wrap: anywhere;
 }
-#host-tabs,
 .toolbar-actions {
   display: flex;
   gap: var(--space-hairline);
@@ -810,13 +790,6 @@ ol {
 }
 .workplace-header > .toolbar-actions {
   margin-inline-start: auto;
-}
-#settings-back {
-  align-self: center;
-  height: 44px;
-  padding: 0 var(--space-group);
-  font: var(--type-body-strong);
-  color: var(--text);
 }
 .count:empty,
 .notices p:empty,
@@ -826,6 +799,7 @@ ol {
   display: none;
 }
 .notices {
+  grid-row: 3;
   color: var(--attention);
   background: var(--surface);
   font: var(--type-body);
@@ -859,7 +833,11 @@ ol {
   scroll-padding-block-end: var(--space-fab-clearance);
   scrollbar-gutter: stable;
 }
-#decisions {
+#host > .content,
+#home {
+  grid-row: 4;
+}
+#home {
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   min-height: 0;
@@ -868,11 +846,56 @@ ol {
   grid-area: 1 / 1;
   min-inline-size: 0;
 }
+#home-layout[data-overview="true"] {
+  gap: var(--space-section);
+  align-items: stretch;
+}
+.home-heading {
+  font: var(--type-heading);
+}
+#home-overview {
+  align-content: start;
+  gap: var(--space-section);
+}
+@media (width > 840px) {
+  #home:not(:has(> .decision-evidence:not([hidden])))
+    #home-layout[data-overview="true"] {
+    display: grid;
+    max-inline-size: 1320px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.home-problem-heading {
+  margin: 0;
+}
+.home-problem-band {
+  display: grid;
+  gap: var(--space-part);
+  width: 100%;
+  padding: var(--space-group) var(--space-inline);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-control);
+  background: var(--danger-soft);
+  color: var(--danger);
+  text-align: start;
+  font: var(--type-body);
+  cursor: pointer;
+}
+.home-problem-band:hover {
+  border-color: currentColor;
+  box-shadow: var(--shadow);
+}
+.home-problem-latest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-part) var(--space-group);
+}
 #answer-batch {
   grid-area: 2 / 1;
   padding-inline-end: var(--space-fab-clearance);
 }
-#decisions:has(> .decision-evidence:not([hidden])) {
+#home:has(> .decision-evidence:not([hidden])) {
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
 }
 .decision-evidence {
@@ -1020,7 +1043,7 @@ ol {
   margin-block-start: var(--space-group);
 }
 @container workplace (width <= 700px) {
-  #decisions:has(> .decision-evidence:not([hidden])) {
+  #home:has(> .decision-evidence:not([hidden])) {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
   }
@@ -1034,13 +1057,10 @@ ol {
     justify-content: start;
   }
 }
-#decisions[data-history="true"] .batchbar {
-  display: none;
-}
-#decision-history-open,
-#decision-history-back {
+#decision-history-open {
   justify-self: start;
 }
+#home-decision-change:empty,
 #inbox-items:empty,
 .decision-warnings:empty,
 .decision-command-status:empty,
@@ -1537,10 +1557,6 @@ pre,
   }
 }
 @media (max-width: 720px) {
-  .tab,
-  #settings-back {
-    padding-inline: var(--space-part);
-  }
   .iconbtn {
     width: 32px;
   }
@@ -1589,6 +1605,19 @@ pre,
   }
 }
 
+#workplace-more {
+  position: relative;
+}
+#workplace-more[data-pending-improvements]::after {
+  position: absolute;
+  inset-block-start: var(--space-part);
+  inset-inline-end: var(--space-part);
+  inline-size: var(--space-group);
+  block-size: var(--space-group);
+  border-radius: 50%;
+  background: var(--attention);
+  content: "";
+}
 #workplace-menu {
   position: absolute;
   inset-block-start: 100%;
@@ -3191,8 +3220,7 @@ code.diff-viewer-path,
   text-decoration: line-through;
 }
 
-.now-chips,
-.now-pace-head {
+.now-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -3219,6 +3247,61 @@ code.diff-viewer-path,
   font: var(--type-body);
   text-align: start;
   cursor: pointer;
+}
+#home-goal-rows {
+  container: home-goals / inline-size;
+}
+.home-goal {
+  grid-template-columns: auto auto minmax(0, 1fr) minmax(6ch, auto) minmax(
+      0,
+      13ch
+    );
+  align-items: center;
+  gap: var(--space-group);
+}
+.home-goal-name,
+.home-goal-stage {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-goal-name {
+  font: var(--type-body-strong);
+}
+.home-goal-count {
+  display: grid;
+  gap: var(--space-part);
+  white-space: nowrap;
+  text-align: center;
+}
+.home-goal-bar {
+  display: block;
+  height: var(--space-hairline);
+  background: var(--neutral-soft);
+  border-radius: var(--radius-part);
+  overflow: hidden;
+}
+.home-goal-fill {
+  display: block;
+  height: 100%;
+  background: var(--done);
+}
+.home-goal-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-part);
+  white-space: nowrap;
+}
+@container home-goals (width <= 560px) {
+  .home-goal {
+    grid-template-columns: auto auto auto minmax(0, 1fr);
+    row-gap: var(--space-part);
+  }
+  .home-goal-name {
+    grid-area: 2 / 1 / 3 / -1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 .now-goal:hover,
 .now-history-row:hover {
