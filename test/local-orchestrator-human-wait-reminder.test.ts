@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { parseConfig } from "../src/config/layers.ts";
-import { humanWaitReminderEvent } from "../src/local-orchestrator/human-wait-reminder.ts";
+import {
+  humanWaitReminderEvent,
+  legacyHumanWaitReminderStages,
+} from "../src/local-orchestrator/human-wait-reminder.ts";
 import {
   collectHumanWaitDigest,
   countHumanWaits,
@@ -216,6 +219,29 @@ test("an old audit receipt counts for the stages elapsed at the time", () => {
     remindHumanWaits(source, undefined, () => start + 12 * hour).size,
     1,
   );
+});
+
+test("the legacy reminder setting accepts non-negative milliseconds only in local config", () => {
+  for (const ms of [0, 6 * hour]) {
+    const config = { version: 1, humanWaitReminderMs: ms };
+    assert.equal(parseConfig(config, "local").humanWaitReminderMs, ms);
+    assert.throws(() => parseConfig(config, "user"));
+  }
+  assert.throws(() =>
+    parseConfig({ version: 1, humanWaitReminderMs: -1 }, "local"),
+  );
+});
+
+test("the legacy reminder setting derives three stages or uses the defaults", () => {
+  const minute = 60_000;
+  for (const [ms, stages] of [
+    [undefined, undefined],
+    [0, undefined],
+    [6 * hour, [hour, 4 * hour, 6 * hour]],
+    [hour, [20 * minute, 40 * minute, hour]],
+    [1, [1, 2, 3]],
+  ] as const)
+    assert.deepEqual(legacyHumanWaitReminderStages(ms), stages);
 });
 
 test("uses the configured threshold and starts over only for a new wait", () => {

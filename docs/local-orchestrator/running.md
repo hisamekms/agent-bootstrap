@@ -650,16 +650,20 @@ skipped during shutdown.
 
 On each device, **設定 → 通知** has separate toggles for decisions awaiting
 your answer (**判断待ち**), Task failures (**Task の失敗**), and Goal
-completions (**Goal の完了**). Workplace groups new items of each kind for
-10 seconds and sends at most one notification per device and kind every
-two minutes. New-item notifications cover events observed while Workplace
-is running.
+completions (**Goal の完了**). Workplace groups new items and decision
+reminders for 10 seconds and sends at most one of these notifications per
+device and kind every two minutes. New-item notifications cover events
+observed while Workplace is running. Scheduled decision digests follow
+their own schedule and are exempt from the two-minute limit.
 
-The Mac sends an encrypted payload containing the notification kind, count,
-view, and schema version to the push service in the subscription (Apple's
-`web.push.apple.com` on iOS). The request also includes the VAPID public key
-and the allowed origin as the VAPID `sub` claim. The VAPID keys are stored in
-`operator/push/vapid.json` in the project state directory with mode `0600`.
+The Mac sends an encrypted payload to the push service in the subscription
+(Apple's `web.push.apple.com` on iOS). The payload includes the notification
+kind, count, view, and schema version. It also includes the total number of
+pending human decisions for the app badge (`b`) when the count is available.
+Scheduled digests include the age of the oldest wait in whole hours (`h`).
+The request also includes the VAPID public key and the allowed origin as
+the VAPID `sub` claim. The VAPID keys are stored in `operator/push/vapid.json`
+in the project state directory with mode `0600`.
 
 ### 判断待ちの再通知・バッジ・まとめ
 
