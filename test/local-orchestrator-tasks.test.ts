@@ -13422,6 +13422,7 @@ for (const scenario of [
   "question-answer",
   "question-card-repaired",
   "question-card-exhausted",
+  "question-overturn",
   "question-checkout-fallback",
   "question-unverified-citation",
   "question-run-failure",
@@ -13938,7 +13939,19 @@ for (const scenario of [
                     /Working text 1/,
                   );
                 }
-                if (asksQuestion && !repairsQuestion && workers.length) {
+                if (scenario === "question-overturn" && workers.length === 2) {
+                  assert.ok(plan.command.workSession?.restore);
+                  assert.match(
+                    file("goal-note.txt")?.toString() ?? "",
+                    /"text":"Write the second example."/,
+                  );
+                  assert.match(
+                    Buffer.from(
+                      file("operator-instruction.txt") ?? [],
+                    ).toString(),
+                    /Write the second example\./,
+                  );
+                } else if (asksQuestion && !repairsQuestion && workers.length) {
                   assert.equal(slotHeld, true);
                   assert.equal(plannerCalls, 1);
                   assert.match(
@@ -14443,6 +14456,28 @@ for (const scenario of [
           ),
           /agent-bootstrap-progress/,
         );
+        if (scenario === "question-overturn") {
+          const [entry] = reopened.store.plannerAnswerHistory().entries;
+          assert.ok(entry);
+          const before = stage();
+          assert.deepEqual(
+            await dispatchPolicy(
+              reopened.store,
+              "decision.overturnPlannerAnswer",
+              {
+                taskRef: entry.taskRef,
+                answerEventId: entry.answerEventId,
+                text: "Write the second example.",
+              },
+            ),
+            { result: { delivery: "revision" } },
+          );
+          await resumed.tick();
+          assert.equal(workers.length, 3, stage().holdReason ?? undefined);
+          assert.equal(workers[2]?.sessionId, workers[0]?.sessionId);
+          assert.equal(stage().stage, "check");
+          assert.equal(stage().roundTrips, before.roundTrips + 1);
+        }
         return;
       }
       if (noteScanActor) {

@@ -17,6 +17,19 @@ import {
 export const QUESTION_MAX_BYTES = 2048;
 export const QUESTION_ANSWER_MAX_BYTES = 2048;
 
+export const plannerQuestionBases = [
+  "repo-doc",
+  "existing-behavior",
+  "acceptance-criteria",
+  "implementation-means",
+  "goal-note",
+] as const;
+export type PlannerQuestionBasis = (typeof plannerQuestionBases)[number];
+export const plannerQuestionGroundingFields = {
+  basis: enumField(...plannerQuestionBases),
+  citations: arrayField(stringField(512), 8, 1),
+} as const;
+
 const executorQuestionFields = {
   kind: enumField(
     "routine",
@@ -26,6 +39,7 @@ const executorQuestionFields = {
     "host-check",
     "secrets",
   ),
+  basis: plannerQuestionGroundingFields.basis,
   target: stringField(256),
   evidence: stringField(1024),
   text: stringField(1024),
@@ -35,11 +49,13 @@ const executorQuestionWithCard = {
   card: decisionAskCardSchema,
 };
 const executorQuestionSchema = {
-  ...objectField({ question: objectField(executorQuestionWithCard) }),
+  ...objectField({ question: objectField(executorQuestionWithCard, "basis") }),
   maxJsonBytes: QUESTION_MAX_BYTES,
 };
 const storedExecutorQuestionSchema = {
-  ...objectField({ question: objectField(executorQuestionWithCard, "card") }),
+  ...objectField({
+    question: objectField(executorQuestionWithCard, "card", "basis"),
+  }),
   maxJsonBytes: QUESTION_MAX_BYTES,
 };
 
@@ -51,16 +67,6 @@ export const plannerClarificationTransportSchema = toTransportSchema(
   plannerClarificationSchema,
 );
 
-export const plannerQuestionGroundingFields = {
-  basis: enumField(
-    "repo-doc",
-    "existing-behavior",
-    "acceptance-criteria",
-    "implementation-means",
-    "goal-note",
-  ),
-  citations: arrayField(stringField(512), 8, 1),
-} as const;
 const plannerGroundingSchema = objectField(plannerQuestionGroundingFields);
 export type PlannerQuestionGrounding = AnswerValue<
   typeof plannerGroundingSchema

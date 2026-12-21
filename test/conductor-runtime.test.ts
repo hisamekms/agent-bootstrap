@@ -6160,6 +6160,66 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
   assert.deepEqual(f.calls.slice(-3), ["worker", "ask-planner", "worker"]);
 });
 
+test("questions in a human-routed Planner basis go straight to the operator", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, basis: "repo-doc" }],
+    plannerQuestion: async () => assert.fail("Planner must not be called"),
+  });
+  f.store.setPlannerQuestionRouting("repo-doc", true);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    holdReason: "executor-question",
+    question: { canAnswer: true, reason: "planner-basis-ask-human" },
+  });
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .some(({ kind }) => kind === "task.question-planner-started"),
+  );
+});
+
+for (const question of [
+  routineQuestion,
+  { ...routineQuestion, basis: "repo-doc" },
+] as const) {
+  test(`a question with ${"basis" in question ? "a different" : "no suggested"} basis stays delegated when another basis is human-routed`, async () => {
+    using f = fixture({
+      questions: [question],
+      plannerQuestion: async () => plannerAnswer(),
+    });
+    f.store.setPlannerQuestionRouting("goal-note", true);
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(
+      f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers?.length,
+      1,
+    );
+  });
+}
+
+test("a Planner answer is escalated if its confirmed basis is human-routed", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, basis: "existing-behavior" }],
+    plannerQuestion: async () => plannerAnswer(),
+  });
+  f.store.setPlannerQuestionRouting("repo-doc", true);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.ok(f.calls.includes("ask-planner"));
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    holdReason: "executor-question",
+    question: { canAnswer: true, reason: "planner-basis-ask-human" },
+  });
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers, undefined);
+});
+
 test("an invalid VM budget holds a pending Executor question before Planner launch", async () => {
   let invalidBudget = false;
   using f = fixture({

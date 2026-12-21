@@ -18,11 +18,13 @@ const rules: Partial<
 > = {
   plan: { started: { stage: "implement" } },
   implement: {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "checkpoint-saved": { stage: "implement" },
     "candidate-pinned": { stage: "check" },
     "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
   },
   check: {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "check-approved": { stage: "check" },
     "check-retry": { stage: "check" },
     "check-passed": { stage: "ai-review" },
@@ -30,18 +32,21 @@ const rules: Partial<
     "check-infra": { stage: "check", hold: "verification-infrastructure" },
   },
   "ai-review": {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "rule-approve": { stage: "merge-queue" },
     "review-pass": { stage: "human-review" },
     "review-revise": { stage: "implement", roundTripDelta: 1 },
     "review-concern": { stage: "ai-review", hold: "review-concern" },
   },
   "human-review": {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "pr-opened": { stage: "human-review" },
     "operator-approve": { stage: "merge-queue" },
     "rule-approve": { stage: "merge-queue" },
     "operator-revise": { stage: "implement", roundTripDelta: 1 },
   },
   "merge-queue": {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "approval-void": { stage: "human-review" },
     "operator-revise": { stage: "implement", roundTripDelta: 1 },
     "pr-merged": { stage: "done" },
@@ -130,6 +135,7 @@ const events = {
   "approval-void": { type: "approval-void" },
   "operator-approve": { type: "operator-approve" },
   "operator-revise": { type: "operator-revise" },
+  "planner-overturned": { type: "planner-overturned" },
   "operator-withdraw": { type: "operator-withdraw" },
   "operator-resume": { type: "operator-resume" },
   "pr-opened": { type: "pr-opened" },

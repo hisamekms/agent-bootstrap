@@ -53,6 +53,7 @@ import { EnvironmentError } from "../environments/adapter.ts";
 import type { ExecutorVmAdmission } from "./task-environment.ts";
 import {
   answerExecutorQuestion,
+  plannerQuestionAsksHuman,
   escalateQuestion,
   executorQuestion,
   executorQuestionRejection,
@@ -3385,7 +3386,7 @@ export class Conductor {
          WHERE subject_kind = 'task' AND subject_id = ?
            AND kind = 'task.stage-changed'
            AND (json_extract(data, '$.from') IS NOT json_extract(data, '$.to')
-             OR json_extract(data, '$.reason') = 'check-binding-changed')
+             OR json_extract(data, '$.reason') IN ('check-binding-changed', 'planner-overturned'))
          ORDER BY rowid DESC LIMIT 1`,
       )
       .get(state.taskId);
@@ -5398,6 +5399,14 @@ export class Conductor {
       escalate(pending.reason ?? "planner-interrupted");
       return;
     }
+    if (
+      store.workflowRead((db) =>
+        plannerQuestionAsksHuman(db, pending.question?.basis),
+      )
+    ) {
+      escalate("planner-basis-ask-human");
+      return;
+    }
     if (!store.prepareGoalHandoffs(state.goalId, turn.execution)) return;
     const note = store.getGoalNote(state.goalId);
     const { question, cause } = pending;
@@ -5458,6 +5467,16 @@ export class Conductor {
           current.started
         )
           return false;
+        if (plannerQuestionAsksHuman(db, question.basis)) {
+          escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-basis-ask-human",
+          );
+          return false;
+        }
         const budget = recordV2RecoveryAttempt(
           db,
           audit,
@@ -5583,6 +5602,14 @@ export class Conductor {
             pending.id,
             "planner-escalated",
             parsed.text,
+          );
+        if (plannerQuestionAsksHuman(db, parsed.basis))
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-basis-ask-human",
           );
         const result = answerExecutorQuestion(
           db,

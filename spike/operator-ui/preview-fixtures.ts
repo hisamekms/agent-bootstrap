@@ -1,3 +1,4 @@
+import { plannerQuestionBases } from "../../src/local-orchestrator/question-schema.ts";
 import {
   isHumanDecision,
   environmentMissingReason,
@@ -2829,6 +2830,20 @@ export function createPreviewMethods(
   const memoryVersions = new Map([["preference/review", 1]]);
   const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
+    "decision.plannerAnswers": () => ({
+      entries: [],
+      stats: plannerQuestionBases.map((basis) => ({
+        basis,
+        total: 0,
+        overturned: 0,
+        askHuman: false,
+      })),
+    }),
+    "decision.overturnPlannerAnswer": () => {
+      throw new Error("invalid-transition");
+    },
+    "settings.setPlannerQuestionRouting": () => ({ ok: true }),
+
     "decision.askBack": ({ kind, id, questionId }) => {
       const row = rows.find(
         (item) =>

@@ -43,7 +43,12 @@ import {
   plannerStructuredAskSchema,
 } from "../../local-orchestrator/planner-answer.ts";
 import { matchesAnswer } from "../../local-orchestrator/policy-answer-schema.ts";
-import { plannerQuestionGroundingFields } from "../../local-orchestrator/question-schema.ts";
+import {
+  plannerQuestionBases,
+  plannerQuestionGroundingFields,
+  type PlannerQuestionBasis,
+} from "../../local-orchestrator/question-schema.ts";
+import type { PlannerAnswerHistory } from "../../local-orchestrator/executor-question.ts";
 import { legacyRecordsOnV2Message } from "../../local-orchestrator/operator-attention.ts";
 export {
   aiPending,
@@ -481,6 +486,18 @@ export interface Methods extends GoalPublishMethods {
     result: SettingsReceipt;
   };
   "decision.history": { params: { limit?: number }; result: AgentDecision[] };
+  "decision.plannerAnswers": {
+    params: { before?: number };
+    result: PlannerAnswerHistory;
+  };
+  "decision.overturnPlannerAnswer": {
+    params: { taskRef: string; answerEventId: string; text: string };
+    result: { delivery: "revision" | "planning" };
+  };
+  "settings.setPlannerQuestionRouting": {
+    params: { basis: PlannerQuestionBasis; askHuman: boolean };
+    result: SettingsReceipt;
+  };
   "decision.humanHistory": {
     params: Record<string, never>;
     result: DecisionSnapshot;
@@ -1540,6 +1557,64 @@ function validReviewTier(value: unknown) {
 
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
+    case "decision.plannerAnswers":
+      return (
+        record(value) &&
+        keys(value, ["entries", "stats", "nextBefore"]) &&
+        (value.nextBefore === undefined || count(value.nextBefore, 1)) &&
+        Array.isArray(value.entries) &&
+        value.entries.length <= 20 &&
+        value.entries.every(
+          (entry) =>
+            record(entry) &&
+            keys(entry, [
+              "answerEventId",
+              "id",
+              "taskRef",
+              "at",
+              "questionText",
+              "text",
+              "basis",
+              "citations",
+              "overturned",
+              "canOverturn",
+            ]) &&
+            taskId(entry.answerEventId) &&
+            taskId(entry.id) &&
+            taskRef(entry.taskRef) &&
+            timelineTime(entry.at) &&
+            typeof entry.questionText === "string" &&
+            count(entry.questionText.length, 1, 2048) &&
+            typeof entry.text === "string" &&
+            count(entry.text.length, 1, 2048) &&
+            matchesAnswer(plannerQuestionGroundingFields.basis, entry.basis) &&
+            matchesAnswer(
+              plannerQuestionGroundingFields.citations,
+              entry.citations,
+            ) &&
+            typeof entry.overturned === "boolean" &&
+            typeof entry.canOverturn === "boolean" &&
+            (!entry.overturned || !entry.canOverturn),
+        ) &&
+        Array.isArray(value.stats) &&
+        value.stats.length === plannerQuestionBases.length &&
+        value.stats.every(
+          (entry, index) =>
+            record(entry) &&
+            keys(entry, ["basis", "total", "overturned", "askHuman"]) &&
+            entry.basis === plannerQuestionBases[index] &&
+            typeof entry.total === "number" &&
+            count(entry.total) &&
+            count(entry.overturned, 0, entry.total) &&
+            typeof entry.askHuman === "boolean",
+        )
+      );
+    case "decision.overturnPlannerAnswer":
+      return (
+        record(value) &&
+        keys(value, ["delivery"]) &&
+        (value.delivery === "revision" || value.delivery === "planning")
+      );
     case "decision.humanHistory": {
       if (!record(value)) return false;
       const {

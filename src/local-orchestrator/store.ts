@@ -68,8 +68,15 @@ import {
   escalateQuestion,
   executorQuestion,
   plannerQuestionAnswers,
+  plannerAnswerHistory,
+  plannerQuestionHumanBases,
+  replacePlannerAnswer,
 } from "./executor-question.ts";
-import { validQuestionAnswerText } from "./question-schema.ts";
+import {
+  plannerQuestionBases,
+  validQuestionAnswerText,
+  type PlannerQuestionBasis,
+} from "./question-schema.ts";
 import {
   adoptedDecisionRules,
   classifyDecision,
@@ -92,6 +99,8 @@ import {
   goalNoteBoundaryHold,
   goalBoundaryHoldRecord,
   goalPlanningSchema,
+  goalCompletionHistorySchema,
+  pendingPlannerAnswerCorrections,
   goalNoteArchiveSchema,
   GOAL_NOTE_SCAN_LIMIT,
   holdForIncompletePlannerScan,
@@ -2394,6 +2403,7 @@ export class OrchestratorStore {
           if (version < 26) connection.exec(workflowSchema);
           if (version < 27) connection.exec(goalPlanningSchema);
           connection.exec(goalNoteArchiveSchema);
+          connection.exec(goalCompletionHistorySchema);
           if (version < 27) {
             const at = new Date().toISOString();
             const audit: WorkflowAudit = {
@@ -4019,6 +4029,106 @@ export class OrchestratorStore {
     });
   }
 
+  plannerAnswerHistory(before?: number) {
+    return this.workflowRead((db) =>
+      db.transaction(() => plannerAnswerHistory(db, before)).deferred(),
+    );
+  }
+
+  setPlannerQuestionRouting(basis: PlannerQuestionBasis, askHuman: boolean) {
+    oneOf(basis, plannerQuestionBases);
+    if (typeof askHuman !== "boolean") throw new ContractError();
+    return this.workflowWrite((db, audit) => {
+      if (plannerQuestionHumanBases(db).has(basis) !== askHuman)
+        audit.append(
+          "project.planner-question-routing-set",
+          "project",
+          "project",
+          {
+            basis,
+            askHuman,
+            origin: "operator-ui",
+          },
+        );
+    });
+  }
+
+  overturnPlannerAnswer(taskKey: string, answerEventId: string, text: string) {
+    if (!validQuestionAnswerText(text)) throw new ContractError();
+    validateRetryNote(text);
+    if (builtInCredentialMatch(text) || containsCredentialToken(text))
+      return { ok: false as const, error: "credential-leak" as const };
+    return this.workflowWrite((db, audit) => {
+      this.#assertNoRunningV2HostCheck();
+      const taskId = this.#taskId(identifier(taskKey));
+      const state = v2Task(db, taskId);
+      const goal = state && this.#goal(state.goalId);
+      if (
+        !state ||
+        !goal ||
+        this.#hostCheckJob() ||
+        (goal.status !== "active" && goal.status !== "done")
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#assertGoalNotDiscarding(goal.id);
+      const merged = state.stage === "done";
+      if (
+        !merged &&
+        (goal.status !== "active" ||
+          state.stage === "withdrawn" ||
+          state.stage === "plan" ||
+          state.holdReason ||
+          state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT)
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (!merged && v2UnresolvedMergeIntents(db, taskId).length)
+        throw new OrchestratorStoreError("merge-in-flight");
+      const correction = replacePlannerAnswer(
+        db,
+        audit,
+        state,
+        identifier(answerEventId),
+        text,
+      );
+      if (!correction) throw new OrchestratorStoreError("invalid-transition");
+      if (!correction.ok) return correction;
+      if (merged) {
+        if (goal.status === "done") {
+          audit.append("goal.planner-correction-reopened", "goal", goal.id, {
+            correctionId: correction.correctionId,
+          });
+          db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(
+            goal.id,
+          );
+        }
+        return { ok: true as const, delivery: "planning" as const };
+      }
+      const budgets = taskRecord(required(this.#task(taskId))).content.budgets;
+      const revised = decide(state, { type: "planner-overturned" }, budgets);
+      db.query(
+        "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
+      ).run(
+        taskId,
+        state.journalAttempt + 1,
+        `Apply the operator's corrected answer in the current Goal note (question record ${correction.questionId}).
+
+${text}`,
+      );
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: revised.stage,
+        reason: revised.reason,
+        holdReason: revised.hold ?? null,
+        roundTrips: state.roundTrips + revised.roundTripDelta,
+        journalAttempt: state.journalAttempt + 1,
+        candidateCommit: null,
+        candidateDigest: null,
+        patchId: null,
+        checkDigest: null,
+      });
+      return { ok: true as const, delivery: "revision" as const };
+    });
+  }
+
   #v2MergeReview(state: V2Task, display = false) {
     const { candidateCommit: head, baseMainCommit: base } = state;
     try {
@@ -5406,7 +5516,8 @@ export class OrchestratorStore {
         readGoalNote(db, goalId)?.version !== evidence.noteVersion ||
         this.#goalWaiting(goalId) ||
         this.#hostCheckJob() ||
-        goalNoteBoundaryHold(db, goalId)
+        goalNoteBoundaryHold(db, goalId) ||
+        pendingPlannerAnswerCorrections(db, goalId).length > 0
       )
         return false;
       const { evidence: refs, ...metadata } = evidence;
@@ -5415,8 +5526,9 @@ export class OrchestratorStore {
         criteria: refs.length,
         evidenceDigest: contentDigest(refs),
       });
-      db.query("INSERT INTO goal_completion_evidence VALUES (?, ?)").run(
+      db.query("INSERT INTO goal_completion_history VALUES (?, ?, ?)").run(
         goalId,
+        evidence.noteVersion,
         JSON.stringify(evidence),
       );
       db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
@@ -5701,14 +5813,20 @@ export class OrchestratorStore {
             predictedOverlaps++;
         }
       }
+      const corrections = replacement
+        ? []
+        : pendingPlannerAnswerCorrections(db, goalId);
       const pending = receipts.filter(({ status }) => status === "pending");
       audit.append("goal.planner-settled", "goal", goalId, {
         triggerEventId: answer.triggerEventId,
         executionId,
         invocationId,
         proposalId: receipt.id,
-        ...(receipts.length > 1 && {
+        ...((receipts.length > 1 || corrections.length > 0) && {
           proposalIds: receipts.map(({ id }) => id),
+        }),
+        ...(corrections.length > 0 && {
+          correctionIds: corrections.map(({ id }) => id),
         }),
         ...(receipts.filter(({ status }) => status === "registered").length >
           1 && {
@@ -15974,7 +16092,8 @@ ${result.tail}`,
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
-          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen')
+          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen',
+          'decision.planner-overturned', 'project.planner-question-routing-set')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
           OR (subject_kind = 'task'
             AND kind IN ('task.stage-changed', 'task.publish-ready', 'task.merge-ready')

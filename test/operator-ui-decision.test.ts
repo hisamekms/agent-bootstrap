@@ -1,3 +1,4 @@
+import { plannerQuestionBases } from "../src/local-orchestrator/question-schema.ts";
 import { failureGuide } from "../src/local-orchestrator/operator-attention.ts";
 import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
 import { outputLanguageSetting } from "../src/operator-ui/web/output-language-setting.ts";
@@ -2160,6 +2161,7 @@ function hostDocument(t: TestContext) {
     "improvement-pace",
     "host-check-detail",
     "decision-history-view",
+    "planner-answer-history",
     "decision-history-open",
     "decision-history",
     "decision-history-search",
@@ -4149,6 +4151,111 @@ test("AI decision history opens from the home and returns to the decisions", asy
   search.value = "g22-1";
   search.dispatchEvent(new Event("input"));
   assert.match(results.visibleText, /G22-1/);
+});
+
+test("Planner history lets an operator revise an answer and route its basis to humans", async (t) => {
+  const { elements } = hostDocument(t);
+  const answers = elements.get("planner-answer-history")!;
+  const answerEventId = "12822200-0000-4000-8000-000000000001";
+  const taskRef = "G3-1";
+  let overturned = false;
+  let askHuman = false;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method === "decision.overturnPlannerAnswer") {
+        assert.deepEqual(params, {
+          taskRef,
+          answerEventId,
+          text: "降順にします。",
+        });
+        overturned = true;
+        return { delivery: "revision" };
+      }
+      if (method === "settings.setPlannerQuestionRouting") {
+        assert.deepEqual(params, { basis: "repo-doc", askHuman: true });
+        askHuman = true;
+        return { ok: true };
+      }
+      if (method === "decision.plannerAnswers")
+        return {
+          entries: [
+            {
+              id: "12822200-0000-4000-8000-000000000002",
+              answerEventId,
+              taskRef,
+              overturned,
+              canOverturn: !overturned,
+              at: "2026-12-21T00:00:00.000Z",
+              questionText: "どの順序ですか？",
+              text: "昇順にします。",
+              basis: "repo-doc",
+              citations: ["docs/example.md:3"],
+            },
+          ],
+          stats: plannerQuestionBases.map((basis) => ({
+            basis,
+            total: basis === "repo-doc" ? 3 : 0,
+            overturned: basis === "repo-doc" && overturned ? 1 : 0,
+            askHuman: basis === "repo-doc" && askHuman,
+          })),
+        };
+      if (method === "activity.get")
+        return { running: [], queued: [], queuedCount: 0, yourTurn: 0 };
+      if (
+        method === "policy.get" ||
+        method === "settings.getProjectInstructions"
+      )
+        return null;
+      if (method === "environment.status") return { state: "disabled" };
+      return [];
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  await settle();
+  elements.get("decision-history-open")!.click();
+  await settle();
+  assert.match(
+    answers.visibleText,
+    /Planner が答えた質問.*G3-1.*どの順序ですか？.*昇順にします。.*リポジトリの文書.*docs\/example\.md:3/,
+  );
+  answers
+    .find((node) => node.tag === "button" && node.textContent === "見直す")!
+    .click();
+  const input = answers.find((node) => node.tag === "textarea")!;
+  assert.equal(document.activeElement, input);
+  input.value = "降順にします。";
+  answers
+    .find((node) => node.tag === "form")!
+    .dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.ok(overturned);
+  assert.match(
+    answers.visibleText,
+    /Task を差し戻しました。.*人が回答を修正済み/,
+  );
+  assert.ok(
+    !answers.find(
+      (node) => node.tag === "button" && node.textContent === "見直す",
+    ),
+  );
+
+  answers
+    .find(
+      (node) =>
+        node.tag === "button" && node.textContent === "根拠別の割合と設定",
+    )!
+    .click();
+  await settle();
+  const delegation = elements.get("delegation")!;
+  assert.match(delegation.visibleText, /見直し 1 \/ 3 件（33%）/);
+  byName(delegation, "リポジトリの文書 · 人に聞く")!.click();
+  await settle();
+  assert.ok(askHuman);
+  assert.ok(byName(delegation, "リポジトリの文書 · Planner に任せる"));
 });
 
 test("slow runs surface on the next poll without changing the Goal group", async (t) => {

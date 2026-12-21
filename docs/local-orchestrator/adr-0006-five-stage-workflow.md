@@ -509,7 +509,11 @@ Task が終わってから、その時点の main を基に次の計画を作る
    `ai-judgment`）に記録する。同じトランザクションで `policy.gray-allowed` に
    根拠の分類と引用のダイジェストを残す。監査に失敗した回答は Executor に渡さない。
    PR 本文と Workplace の Task 詳細に質問、回答、根拠を表示し、監査をルール候補に載せる。
-   Operator が回答を覆す操作は後続の `planner-answer-overturn` で扱う。
+   Workplace の「AI が判断したもの」から Operator が回答を見直すと、最新の Goal ノートの
+   QA と決定を人の正本に置き換え、`decision.planner-overturned` に元の回答と新しい正本を結ぶ参照を残す。
+   マージ前は同じ WorkSession に差し戻し、Task の往復を 1 回使う。マージ後は次の計画の入力にし、
+   Planner が修正する Task を作る。完了済みの Goal もこの計画のために再開する。
+   Workplace の設定「任せ方」で根拠別の見直し件数と割合を確認し、カテゴリごとに「人に聞く」を選べる。
 6. **質問の答えを待つ前に、VM の枠を返す。** Executor は会話の状態を保存して VM を止め、
    答えが来たら同じ WorkSession を再開する（D16）。枠が 1 つの環境でも、Planner が
    起動できて、質問から戻れるようにする。

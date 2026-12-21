@@ -9,7 +9,10 @@ import {
   queueDecisionAskBack,
 } from "./decision-ask-back.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
-import { validQuestionAnswerText } from "./question-schema.ts";
+import {
+  plannerQuestionBases,
+  validQuestionAnswerText,
+} from "./question-schema.ts";
 import {
   validDecisionDestination,
   type DecisionStreak,
@@ -478,6 +481,8 @@ const shutdownBlockedMethods = new Set([
   "task.review",
   "task.merge",
   "task.answerQuestion",
+  "decision.overturnPlannerAnswer",
+  "settings.setPlannerQuestionRouting",
   "decision.askBack",
   "task.answerHostCheck",
   "hostCheck.clearInterrupted",
@@ -1500,6 +1505,46 @@ export async function dispatchPolicy(
         );
         return { result: history };
       }
+      case "decision.plannerAnswers": {
+        const { before } = fields(params, ["before"]);
+        const page = store.plannerAnswerHistory(
+          before === undefined
+            ? undefined
+            : integer(before, 1, Number.MAX_SAFE_INTEGER),
+        );
+        await checkWorkplaceText(scan, ...page.entries.flatMap(strictSources));
+        return { result: page };
+      }
+      case "settings.setPlannerQuestionRouting": {
+        const { basis, askHuman } = fields(params, ["basis", "askHuman"]);
+        if (typeof askHuman !== "boolean") throw new ContractError();
+        store.setPlannerQuestionRouting(
+          oneOf(basis, plannerQuestionBases),
+          askHuman,
+        );
+        break;
+      }
+      case "decision.overturnPlannerAnswer": {
+        const { taskRef, answerEventId, text } = fields(params, [
+          "taskRef",
+          "answerEventId",
+          "text",
+        ]);
+        const task = identifier(taskRef);
+        const answer = identifier(answerEventId);
+        if (!validQuestionAnswerText(text)) throw new ContractError();
+        try {
+          await checkWorkplaceText(scan, text);
+        } catch (error) {
+          return failure(credentialHoldReason(error));
+        }
+        const saved = store.overturnPlannerAnswer(task, answer, text);
+        return saved.ok
+          ? { result: { delivery: saved.delivery } }
+          : failure(
+              saved.error === "credential-leak" ? saved.error : "write-failed",
+            );
+      }
       case "decision.humanHistory": {
         fields(params, []);
         const {
@@ -1792,6 +1837,7 @@ export async function dispatchPolicy(
       method === "policy.get" ||
         method === "decision.history" ||
         method === "decision.humanHistory" ||
+        method === "decision.plannerAnswers" ||
         method === "decision.adoptedRules" ||
         method === "activity.workflow" ||
         method === "settings.getProjectInstructions" ||
@@ -2034,6 +2080,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "goal.releaseDependency":
         case "goal.discard":
           return operatorAction(store, method, params, options.taskPublisher);
+        case "decision.overturnPlannerAnswer": {
+          const reply = (await dispatchPolicy(store, method, params, scan))!;
+          if ("result" in reply) options.taskPublisher?.wake();
+          return reply;
+        }
         case "task.answerQuestion":
           return taskQuestionAction(store, params, "operator-ui", scan);
         case "decision.askBack": {
