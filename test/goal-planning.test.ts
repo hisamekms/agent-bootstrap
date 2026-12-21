@@ -623,89 +623,97 @@ test("the configured scanner screens assembled Planner rationale before writing 
   assert.deepEqual(f.store.listTasks(id), []);
 });
 
-test("long-running Goals rotate old rationale, handoffs and review findings with provenance", async () => {
-  using f = fixture();
-  const id = register(f.store, {
-    ...goalContent,
-    scope: { ...goalContent.scope, maxTasks: 80 },
-  });
-  for (let i = 0; i < 55; i++) {
-    await turn(f.store, async (input) => answer(input, nextTask()));
-    const taskId = f.store
-      .listTasks(id)
-      .find(({ status }) => status === "registered")!.id;
-    f.store.workflowWrite((db, audit) =>
-      transitionV2Task(db, audit, taskId, f.store.v2Task(taskId)!.revision, {
-        stage: "ai-review",
-        reason: "check-passed",
-        baseMainCommit: main,
-        candidateCommit: candidate,
-        candidateDigest: "d".repeat(64),
-      }),
-    );
-    const { id: executionId } = f.store.createExecution({
-      actor: "Reviewer",
-      mode: "review",
-      taskId,
-      requestedBy: { kind: "host" },
+test(
+  "long-running Goals rotate old rationale, handoffs and review findings with provenance",
+  // This fixture persists 55 rounds of planning and review evidence to SQLite.
+  { timeout: 30_000 },
+  async () => {
+    using f = fixture();
+    const id = register(f.store, {
+      ...goalContent,
+      scope: { ...goalContent.scope, maxTasks: 80 },
     });
-    f.store.startExecution(executionId);
-    f.store.finishExecution(executionId, "succeeded");
-    f.store.workflowWrite((db, audit) => {
-      const state = f.store.v2Task(taskId)!;
-      saveExecutorCheckpoint(
-        db,
-        audit,
-        { ...state, baseMainCommit: main },
-        candidate,
-        frameExecutorProgress(
-          Buffer.from(
-            JSON.stringify({
-              verified: "x".repeat(1950),
-              remaining: "",
-              next: "Continue",
-            }),
-          ),
-        )!,
-        randomUUID(),
+    for (let i = 0; i < 55; i++) {
+      await turn(f.store, async (input) => answer(input, nextTask()));
+      const taskId = f.store
+        .listTasks(id)
+        .find(({ status }) => status === "registered")!.id;
+      f.store.workflowWrite((db, audit) =>
+        transitionV2Task(db, audit, taskId, f.store.v2Task(taskId)!.revision, {
+          stage: "ai-review",
+          reason: "check-passed",
+          baseMainCommit: main,
+          candidateCommit: candidate,
+          candidateDigest: "d".repeat(64),
+        }),
       );
-      const revision = state.revision + 1;
-      saveV2CheckEvidence(db, taskId, revision, "feedback", {
-        notes:
-          "{broken JSON on one line}\n" +
-          JSON.stringify({ type: "ai-review", text: "Preserve this finding" }),
+      const { id: executionId } = f.store.createExecution({
+        actor: "Reviewer",
+        mode: "review",
+        taskId,
+        requestedBy: { kind: "host" },
       });
-      audit.append("task.review-feedback", "task", taskId, {
-        revision,
-        executionId,
+      f.store.startExecution(executionId);
+      f.store.finishExecution(executionId, "succeeded");
+      f.store.workflowWrite((db, audit) => {
+        const state = f.store.v2Task(taskId)!;
+        saveExecutorCheckpoint(
+          db,
+          audit,
+          { ...state, baseMainCommit: main },
+          candidate,
+          frameExecutorProgress(
+            Buffer.from(
+              JSON.stringify({
+                verified: "x".repeat(1950),
+                remaining: "",
+                next: "Continue",
+              }),
+            ),
+          )!,
+          randomUUID(),
+        );
+        const revision = state.revision + 1;
+        saveV2CheckEvidence(db, taskId, revision, "feedback", {
+          notes:
+            "{broken JSON on one line}\n" +
+            JSON.stringify({
+              type: "ai-review",
+              text: "Preserve this finding",
+            }),
+        });
+        audit.append("task.review-feedback", "task", taskId, {
+          revision,
+          executionId,
+        });
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: "withdrawn",
+          reason: "operator-withdraw",
+        });
       });
-      transitionV2Task(db, audit, taskId, state.revision, {
-        stage: "withdrawn",
-        reason: "operator-withdraw",
-      });
-    });
-  }
-  const note = f.store.getGoalNote(id)!;
-  assert.equal(note.sections["plan-rationale"].length, 32);
-  assert.equal(note.sections["settled-review-findings"].length, 32);
-  assert.ok(note.sections["findings-handoff"].length < 55);
-  assert.ok(note.archive && note.archive.count > 4);
-  assert.match(note.archive.digest, /^[a-f0-9]{64}$/);
-  const planner = sliceForActor(note, "planner");
-  assert.deepEqual(planner.archive, note.archive);
-  assert.equal(sliceForActor(note, "reviewer").archive, undefined);
-  const version = note.version;
-  assert.ok(f.store.prepareGoalHandoffs(id));
-  assert.equal(f.store.getGoalNote(id)?.version, version);
-  const archive = f.store.workflowRead((db) =>
-    db
-      .query<{ json: string }>(
-        "SELECT entries_json AS json FROM goal_note_archives WHERE goal_id = ? ORDER BY version LIMIT 1",
-      )
-      .get(id),
-  );
-  assert.ok(JSON.parse(archive!.json)[0].entry.provenance.sourceRecordId);
-});
+    }
+    const note = f.store.getGoalNote(id)!;
+    assert.equal(note.sections["plan-rationale"].length, 32);
+    assert.equal(note.sections["settled-review-findings"].length, 32);
+    assert.ok(note.sections["findings-handoff"].length < 55);
+    assert.ok(note.archive && note.archive.count > 4);
+    assert.match(note.archive.digest, /^[a-f0-9]{64}$/);
+    const planner = sliceForActor(note, "planner");
+    assert.deepEqual(planner.archive, note.archive);
+    assert.equal(sliceForActor(note, "reviewer").archive, undefined);
+    const version = note.version;
+    assert.ok(f.store.prepareGoalHandoffs(id));
+    assert.equal(f.store.getGoalNote(id)?.version, version);
+    const archive = f.store.workflowRead((db) =>
+      db
+        .query<{ json: string }>(
+          "SELECT entries_json AS json FROM goal_note_archives WHERE goal_id = ? ORDER BY version LIMIT 1",
+        )
+        .get(id),
+    );
+    assert.ok(JSON.parse(archive!.json)[0].entry.provenance.sourceRecordId);
+  },
+);
 
 test("Planner adoption links a withdrawn Task's progress to only the selected Executor", async () => {
   using f = fixture();
