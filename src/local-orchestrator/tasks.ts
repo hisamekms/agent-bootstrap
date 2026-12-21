@@ -247,6 +247,7 @@ import {
   rawReviewerAnswer,
   rejectedTaskReviewerOutput,
   taskReviewerOutput,
+  v2ReviewerResponseSources,
 } from "./reviewer-answer.ts";
 import {
   OrchestratorStoreError,
@@ -858,6 +859,8 @@ export function createTaskExecutor(
       throw new TaskStageStopped();
     };
     let reviewerResponse: Uint8Array | undefined;
+    let originalReviewerResponse: Uint8Array | undefined;
+    let rejectedCorrection = false;
     let firstReviewerMetrics: ReturnType<typeof actorRunMetrics> | undefined;
     let verificationResult: ActorResult = {};
     const scanCandidate = scan ?? (v2 ? builtInCredentialScanner : undefined);
@@ -903,10 +906,11 @@ export function createTaskExecutor(
       }),
       ...(options.protectedPaths && { protectedPaths: options.protectedPaths }),
     });
+    const advisoryCheck = conductorExecution?.target.work === "advisory-check";
     const startVerificationExecution = () => {
       const { id } = store.createExecution({
         actor: "Reviewer",
-        mode: "verification",
+        mode: advisoryCheck ? "advisory-check" : "verification",
         taskId: task.id,
         requestedBy: { kind: "host" },
       });
@@ -917,14 +921,22 @@ export function createTaskExecutor(
       id: string,
       succeeded: boolean,
       code?: string,
-    ) =>
-      store.finishExecution(id, succeeded ? "succeeded" : "failed", {
-        phase: "check",
-        ...(code && { code }),
-        tokens: 0,
-        usage: emptyTokenUsage,
-        ...readClaudeRunMetrics(null),
-      });
+    ) => {
+      try {
+        store.finishExecution(id, succeeded ? "succeeded" : "failed", {
+          phase: "check",
+          ...(code && { code }),
+          tokens: 0,
+          usage: emptyTokenUsage,
+          ...readClaudeRunMetrics(null),
+        });
+      } catch (error) {
+        // The store recorded the stale execution. The advisory recorder still
+        // needs the VM outcome to handle credential findings.
+        if (!advisoryCheck || !(error instanceof StaleConductorExecution))
+          throw error;
+      }
+    };
     // Read once so the prompts and the audit record use the same language.
     const languageChoice = store.outputLanguageChoice();
     const language = languageChoice?.language;
@@ -1427,10 +1439,20 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           });
           if (run.response) {
             try {
-              await scanCandidate?.(
-                run.response,
-                parseClaudeCodeResult(run.response)?.text ?? "",
-              );
+              if (v2) {
+                const sources = v2ReviewerResponseSources(
+                  reviewer,
+                  run.response,
+                );
+                await builtInCredentialScanner(run.response, ...sources);
+                if (scan && scan !== builtInCredentialScanner)
+                  await scan(run.response, ...sources);
+              } else {
+                await scanCandidate?.(
+                  run.response,
+                  parseClaudeCodeResult(run.response)?.text ?? "",
+                );
+              }
             } catch (error) {
               if (
                 !v2 ||
@@ -1452,6 +1474,8 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               !cliResult?.isError)
           )
             reviewerResponse = cliResult?.isError ? undefined : run.response;
+          if (v2 && !context?.retryOfExecutionId)
+            originalReviewerResponse = reviewerResponse;
           // The retry has a separate host invocation, but the Task's
           // review execution is still linked to the original journal run.
           if (context?.retryOfExecutionId) {
@@ -1758,6 +1782,8 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               ...evidence,
             }),
           );
+          if (v2 && evidence.attempt === 2 && evidence.result === "rejected")
+            rejectedCorrection = true;
         },
         ...(!Object.values(options.reviewerMounts ?? {}).some(({ actors }) =>
           actors.includes("Reviewer"),
@@ -1914,7 +1940,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         },
         verificationCheckRunner: {
           async run({ commit, command, sandbox, outsideTimeout }) {
-            const { candidate } = await integration.currentCandidate();
+            const candidate = advisoryCheck
+              ? conductorExecution?.target.task?.candidateCommit
+              : (await integration.currentCandidate()).candidate;
             if (commit !== candidate)
               throw new GitIntegrationError("stale-base");
             if (command.signal.aborted)
@@ -1928,12 +1956,24 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               if (ensureEnvironment) {
                 const id = (executionId = startVerificationExecution());
                 const provision = () =>
-                  ensureEnvironment({
-                    role: "Verification",
-                    commit,
-                    profile: sandbox.profile,
-                    executionId: id,
-                  });
+                  ensureEnvironment(
+                    {
+                      role: "Verification",
+                      commit,
+                      profile: sandbox.profile,
+                      executionId: id,
+                      ...(advisoryCheck && {
+                        signal: command.signal,
+                      }),
+                    },
+                    advisoryCheck
+                      ? async () =>
+                          store.authorizeConductorEffect(
+                            true,
+                            conductorExecution,
+                          )
+                      : undefined,
+                  );
                 // Like the legacy path, provisioning is not part of the Check
                 // command timeout; a slow build is not a runner timeout.
                 held = await (outsideTimeout
@@ -2048,11 +2088,19 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       async review(id, observed) {
         reviewerResult = observed;
         reviewerResponse = undefined;
+        originalReviewerResponse = undefined;
+        rejectedCorrection = false;
         const result = await integration.reviewCandidate(id);
         const note = (await journal.read()).at(-2);
         const rawAnswer =
           result.review === "concern"
-            ? rawReviewerAnswer(reviewer, reviewerResponse, v2)
+            ? rawReviewerAnswer(
+                reviewer,
+                rejectedCorrection
+                  ? originalReviewerResponse
+                  : reviewerResponse,
+                v2,
+              )
             : undefined;
         return {
           ...result,

@@ -8298,6 +8298,8 @@ function taskWaitFacts(
     "planner-result": "Planner の結果を受け取る",
     investigator: "Investigator の診断",
     "investigator-result": "Investigator の診断結果を受け取る",
+    "review-concern": "レビューの指摘の確認",
+    "review-concern-recovery": "レビューの指摘を自動で処理",
     "investigator-replan": "Investigator の再計画",
     "repair-result": "修理の結果を受け取る",
     "withdraw-task-pr": "Task の PR を閉じる",
@@ -8384,6 +8386,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "investigator-failed": "調査を完了できなかった",
     "invalid-diagnosis": "診断の形式が不正",
     "unknown-class": "原因を分類できなかった",
+    "unknown-review-concern": "レビューの指摘を分類できず、再レビューする",
     "repeat-replacement-class": "計画の見直し後に同じ種類の問題が発生",
     "replacement-requires-human": "計画の見直しに人の判断が必要",
     "executor-session-unavailable": "Executor の会話を利用できない",
@@ -9351,6 +9354,14 @@ export function taskWorkflowControls(
             ),
           ];
     if (originalHold) message.push(originalHold);
+    if (workflow.reviewFindings !== undefined)
+      message.push(
+        modelNoteBlock(
+          workflow.reviewFindings,
+          `hold:${task.id}:${workflow.revision}`,
+          new Set(),
+        ),
+      );
     if (scopeHold)
       message.push(
         textElement(

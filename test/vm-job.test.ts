@@ -28,6 +28,7 @@ import {
   createVmJobWaiter,
   tryLockVmJob,
   tryStartVmJob,
+  tryStartAdvisoryVmJob,
   vmJobHeld,
   withVmJob,
 } from "../src/local-orchestrator/vm-job.ts";
@@ -92,6 +93,24 @@ test("defaults to slot zero and status inspection leaves unused state absent", (
     release();
   }
   assert.deepEqual(held(state.env), [false]);
+});
+
+test("an idle advisory lease yields to shared foreground demand", async () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const demand = Promise.withResolvers<void>();
+  const release = tryStartAdvisoryVmJob(state.env, demand.resolve);
+  assert.ok(release);
+  try {
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    await demand.promise;
+  } finally {
+    release();
+  }
+  assert.equal(tryStartAdvisoryVmJob(state.env, demand.resolve), undefined);
+  const foreground = tryStartVmJob(state.env, shared);
+  assert.ok(foreground);
+  foreground();
 });
 
 test("two slots admit two jobs and reuse the first free slot", () => {

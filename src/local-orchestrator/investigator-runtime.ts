@@ -52,8 +52,11 @@ import {
   replanRetry,
   v2Diagnosis,
   v2InvestigatorRun,
+  v2PriorReviewConcern,
+  v2ReviewConcernEvidence,
   type InvestigatorRun,
 } from "./investigator-store.ts";
+import { reviewConcernSources } from "./reviewer-answer.ts";
 import type { ReadCurrentMain } from "./live-base.ts";
 import { contentDigest, ContractError, type TaskContent } from "./model.ts";
 import { parsePlannerAnswer } from "./planner-answer.ts";
@@ -141,8 +144,9 @@ function hasLiveWork(db: Connection, taskId: string) {
   return !!db
     .query(
       `SELECT 1 WHERE EXISTS (SELECT 1 FROM executions
-      WHERE task_id = ?1 AND status IN ('queued', 'running'))
-      OR EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running')`,
+      WHERE task_id = ?1 AND status IN ('queued', 'running') AND mode <> 'advisory-check')
+      OR EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running'
+        AND mode <> 'advisory')`,
     )
     .get(taskId);
 }
@@ -360,10 +364,19 @@ export async function tickInvestigator(
         const state = v2Task(db, taskId);
         if (!state) return [];
         const run = v2InvestigatorRun(db, state);
+        const reviewConcern =
+          state.stage === "ai-review" && state.holdReason === "review-concern"
+            ? {
+                ...v2ReviewConcernEvidence(db, state),
+                repeated: v2PriorReviewConcern(db, state),
+              }
+            : undefined;
         const hostCause = hostRepairCause(state.holdReason);
         if (
           !run &&
-          ((!investigate && state.holdReason !== "investigator-replan") ||
+          ((!investigate &&
+            state.holdReason !== "investigator-replan" &&
+            !reviewConcern) ||
             goalNoteBoundaryHold(db, state.goalId) ||
             goalWaiting(store, state.goalId) ||
             v2RecoveryWait(db, state) ||
@@ -400,6 +413,7 @@ export async function tickInvestigator(
             context: {
               ...held,
               run,
+              reviewConcern,
               repair,
               replacedTaskDiagnosis: diagnosisOrigin(db, state),
               mayReplaceTask:
@@ -407,11 +421,15 @@ export async function tickInvestigator(
                 retryableStages.has(state.stage) &&
                 !!goalPlanner &&
                 plannerCreatedTask(db, state.taskId),
-              stageRetries: snapshot.attempts.filter(
-                ({ kind, cause }) =>
-                  kind === "investigator-stage-retry" &&
-                  cause.stage === state.stage,
-              ).length,
+              stageRetries: reviewConcern
+                ? 0
+                : snapshot.attempts.filter(
+                    ({ kind, cause }) =>
+                      kind === "investigator-stage-retry" &&
+                      cause.stage === state.stage &&
+                      (cause.stage !== "ai-review" ||
+                        cause.target !== "review-concern"),
+                  ).length,
               exhausted: !!assessRecoveryBudget(budget, snapshot).exhaustion,
             },
           },
@@ -422,7 +440,7 @@ export async function tickInvestigator(
   const pending = candidates.flatMap(({ state, context }) => {
     if (state.holdReason === "investigator-replan")
       return [{ state, context, roundLimit: 0, attachment: false }];
-    const { stop, cause, prior, run } = context;
+    const { stop, cause, prior, run, reviewConcern } = context;
     if (prior[0]?.revision === state.revision) return [];
     const task = store.getTask(state.taskId);
     if (!task) return [];
@@ -439,6 +457,8 @@ export async function tickInvestigator(
     let attachment =
       stop.kind === "budget-exhausted" && stop.code !== "task-budget";
     if (!run) {
+      if (reviewConcern?.repeated)
+        return [{ state, context, roundLimit, attachment }];
       if (!eligible && !attachment) return [];
       if (eligible && (context.exhausted || limit)) {
         // Commit the Operator hold before asking for a slot on a later tick.
@@ -464,7 +484,7 @@ export async function tickInvestigator(
       const repeated = prior.find((entry) =>
         sameRecoveryCause(entry.cause, cause),
       );
-      if (repeated && !context.repair) {
+      if (repeated && !context.repair && !reviewConcern) {
         if (attachment) return [];
         const changed = store.workflowWrite((db, audit) => {
           if (v2Task(db, state.taskId)?.revision !== state.revision) return;
@@ -507,7 +527,67 @@ export async function tickInvestigator(
         canStart,
         execution,
       );
-    const { stop, cause, run } = context;
+    const { stop, cause, run, reviewConcern } = context;
+    const reviewSources = reviewConcernSources(
+      reviewConcern?.notes,
+      reviewConcern?.rawAnswer,
+    );
+    if (
+      !run &&
+      reviewConcern &&
+      (reviewConcern.repeated || !reviewConcern.findings || !investigate)
+    ) {
+      if (!canStart()) return false;
+      let boundary: string | undefined;
+      try {
+        if (reviewSources.length) {
+          await builtInCredentialScanner(...reviewSources);
+          if (scan && scan !== builtInCredentialScanner)
+            await scan(...reviewSources);
+        }
+      } catch (error) {
+        boundary = credentialHoldReason(error);
+      }
+      if (!canStart()) return false;
+      if (boundary) recordConductorBoundary(store, boundary, execution);
+      return store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          goalWaiting(store, state.goalId) ||
+          goalNoteBoundaryHold(db, state.goalId) ||
+          hasLiveWork(db, state.taskId)
+        )
+          return false;
+        let hold: string | null = boundary ?? null;
+        if (!hold) {
+          if (reviewConcern.repeated || reviewConcern.findings)
+            hold = "investigator-human";
+          else if (state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT)
+            hold = "journal-attempt-limit";
+          else if (
+            !recordV2RecoveryAttempt(db, audit, state.taskId, budget, {
+              kind: "investigator-stage-retry",
+              cause,
+            }).ok
+          )
+            hold = "task-budget";
+        }
+        return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason:
+            hold === "investigator-human"
+              ? reviewConcern.repeated
+                ? "repeat-hold"
+                : "investigator-unavailable"
+              : (hold ?? "investigator-stage-retry"),
+          holdReason: hold,
+          ...(hold
+            ? { investigatorOriginalHold: state.holdReason! }
+            : { journalAttempt: state.journalAttempt + 1 }),
+        });
+      }, execution);
+    }
     let workplaceRestart:
       Parameters<typeof finishWorkplaceRepair>[1] | undefined;
     const finish = (
@@ -567,10 +647,17 @@ export async function tickInvestigator(
           investigate &&
           !attachment &&
           diagnosis?.class !== "task-content" &&
+          !(reviewConcern && diagnosis?.class === "unknown") &&
           retryableStages.has(state.stage)
             ? (launch.repair ?? detectedRepair)
             : undefined;
         let decision = routeDiagnosis(result, routing);
+        if (reviewConcern && decision.reason === "unknown-class")
+          decision = {
+            action: "retry-stage",
+            reason: "unknown-review-concern",
+            stageRetries: 1,
+          };
         const prerequisite = failure && humanRepairPrerequisite(failure);
         const proposedRepair = repairAction(diagnosis?.recommended);
         const atRepairLimit =
@@ -859,6 +946,9 @@ export async function tickInvestigator(
                 };
               }),
             ...(diagnosis && { diagnosis }),
+            ...(reviewConcern?.findings && {
+              review: { review: "concern", notes: reviewConcern.findings },
+            }),
           });
           saveV2CheckEvidence(
             db,
@@ -1143,11 +1233,17 @@ export async function tickInvestigator(
           trace,
           checks,
           guestOutput,
+          ...(reviewConcern?.findings && {
+            reviewFindings: reviewConcern.findings,
+          }),
           ...(launch.repair &&
             launch.repair !== "ab-code" && { repair: launch.repair }),
         };
         try {
-          const sources = strictSources({ trace, checks, guestOutput });
+          const sources = [
+            ...strictSources({ trace, checks, guestOutput }),
+            ...reviewSources,
+          ];
           await builtInCredentialScanner(...sources);
           await scan?.(...sources);
         } catch (error) {

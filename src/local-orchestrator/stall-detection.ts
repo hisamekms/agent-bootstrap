@@ -54,7 +54,7 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
         (SELECT c.started_at FROM events e JOIN check_runs c ON c.id = json_extract(e.data, '$.runId')
           WHERE e.subject_id = t.id AND e.subject_kind = 'task' AND e.kind = 'check.run-started'
             AND e.rowid > change.rowid AND c.task_id = t.id AND c.status = 'running'
-            AND c.rerun = 1 AND c.commit_oid = s.candidate_commit
+            AND c.mode = 'gate' AND c.rerun = 1 AND c.commit_oid = s.candidate_commit
           ORDER BY e.rowid DESC LIMIT 1) AS checkRetryStart,
         EXISTS (SELECT 1 FROM events e WHERE e.subject_id = t.id AND e.kind = 'task.publish-ready'
           AND json_extract(e.data, '$.head') = s.candidate_commit
@@ -73,8 +73,9 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
         legacy.at AS legacyStart, json_extract(legacy.data, '$.code') AS legacyCode,
         running.started_at AS executionStart, running.mode AS executionMode,
         (SELECT max(e.at) FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
-          AND (e.kind IN ('task.candidate-created', 'task.checkpoint-saved', 'task.base-updated', 'check.run-finished',
-            'host-check.finished', 'host-check.v2-finished') OR (e.kind = 'task.stage-changed'
+          AND (e.kind IN ('task.candidate-created', 'task.checkpoint-saved', 'task.base-updated', 'host-check.finished', 'host-check.v2-finished')
+            OR (e.kind = 'check.run-finished' AND json_extract(e.data, '$.mode') IS NOT 'advisory')
+            OR (e.kind = 'task.stage-changed'
               AND json_extract(e.data, '$.from') IS NOT json_extract(e.data, '$.to')))) AS progressAt,
         (SELECT max(x.finished_at) FROM executions x WHERE x.task_id = t.id
           AND x.mode = 'verification' AND x.status IN ('succeeded', 'failed', 'timed-out')) AS verificationAt,
@@ -203,10 +204,11 @@ export function taskStageStalled(
       AND json_extract(e.data, '$.stage') = ?2
       AND NOT EXISTS (SELECT 1 FROM events later WHERE later.subject_kind = 'task'
         AND later.subject_id = ?1 AND later.rowid > e.rowid
-        AND later.kind IN ('task.stage-changed', 'task.stage-started', 'task.candidate-created',
-          'task.checkpoint-saved', 'task.base-updated', 'check.run-finished', 'check.run-started',
-          'host-check.finished', 'host-check.v2-finished'))
-      AND NOT EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running')`,
+        AND (later.kind IN ('task.stage-changed', 'task.stage-started', 'task.candidate-created',
+          'task.checkpoint-saved', 'task.base-updated', 'host-check.finished', 'host-check.v2-finished')
+        OR (later.kind IN ('check.run-finished', 'check.run-started')
+          AND json_extract(later.data, '$.mode') IS NOT 'advisory')))
+      AND NOT EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running' AND mode = 'gate')`,
     )
     .get(taskId, stage);
 }

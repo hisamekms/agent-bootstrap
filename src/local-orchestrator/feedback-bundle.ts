@@ -23,13 +23,14 @@ export interface FeedbackBundleInput {
   readonly failedChecks: readonly FailedCheckSummary[];
   /** The structured AI Reviewer answer. */
   readonly review?: {
-    readonly review: "pass" | "revise";
+    readonly review: "pass" | "revise" | "concern";
     readonly notes?: string;
     readonly criterionOverride?: true;
   };
   readonly advisoryChecks?: readonly (FailedCheckSummary & {
     readonly status: string;
   })[];
+  readonly pendingAdvisoryChecks?: readonly string[];
   readonly diagnosis?: Diagnosis;
   readonly humanReviseNote?: string;
   readonly integrationCollision?: string;
@@ -99,7 +100,7 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
   for (const [type, value] of [
     [
       "ai-review",
-      input.review?.review === "revise" ? input.review.notes : undefined,
+      input.review?.review !== "pass" ? input.review?.notes : undefined,
     ],
     ["human-revise", input.humanReviseNote],
     ["integration-collision", input.integrationCollision],
@@ -155,6 +156,16 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
       withoutTail: dataLine({ ...metadata, tailTruncated: true }),
     };
   });
+  for (const name of input.pendingAdvisoryChecks ?? []) {
+    const bounded = prefix(stripVTControlCharacters(name), 256);
+    truncated ||= bounded.truncated;
+    const record = dataLine({
+      type: "advisory-check",
+      name: bounded.text,
+      status: "pending",
+    });
+    checks.push({ full: record, withoutTail: record });
+  }
   checks.sort((a, b) => (a.full < b.full ? -1 : a.full > b.full ? 1 : 0));
   const selected: string[] = [];
   for (const { full, withoutTail } of checks) {

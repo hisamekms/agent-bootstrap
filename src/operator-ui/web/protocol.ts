@@ -2080,6 +2080,13 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
       return (
         record(value) &&
         validTaskDecisionCard(value.workflow) &&
+        validModelNoteField(
+          value.workflow,
+          "reviewFindings",
+          record(value.workflow) &&
+            value.workflow.holdReason === "investigator-human" &&
+            value.workflow.originalHoldReason === "review-concern",
+        ) &&
         validFields(value) &&
         validFields(
           value.failure,
