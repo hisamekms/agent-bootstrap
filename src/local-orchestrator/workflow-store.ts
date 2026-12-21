@@ -341,6 +341,7 @@ type WorkflowEvent =
   | "task.progress-withheld"
   | "task.work-session-authorized"
   | "task.work-session-capture"
+  | "task.work-session-restore-failed"
   | "task.work-session-withheld"
   | "task.checks-passed"
   | "task.verification-pinned"

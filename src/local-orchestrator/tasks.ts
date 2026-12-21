@@ -692,6 +692,12 @@ export async function candidateDiffStat(
 }
 
 class TaskError extends Error {}
+
+function isInvalidSessionState(reason: string | undefined) {
+  return (
+    reason === "session-state-invalid" || reason === "session-state-too-large"
+  );
+}
 class TaskStageStopped extends Error {}
 class ExecutorCheckpointLimitError extends Error {
   readonly code = "checkpoint-limit";
@@ -1200,6 +1206,26 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                   ? "credential-leak"
                   : "scan-incomplete",
               );
+            }
+            if (!resumingQuestion && isInvalidSessionState(restored.reason)) {
+              const previous = store.workflowRead((db) =>
+                db
+                  .query<{ reason: string | null }>(
+                    `SELECT json_extract(data, '$.reason') AS reason FROM events
+                     WHERE subject_kind = 'task' AND subject_id = ?1
+                       AND (kind = 'task.work-session-authorized'
+                         OR (kind = 'task.stage-changed'
+                           AND json_extract(data, '$.reason') = 'operator-resume'))
+                     ORDER BY rowid DESC LIMIT 1`,
+                  )
+                  .get(task.id),
+              );
+              if (isInvalidSessionState(previous?.reason ?? undefined)) {
+                auditSession("task.work-session-restore-failed", id, {
+                  reason: restored.reason,
+                });
+                throw new TaskError(restored.reason);
+              }
             }
             command = worker.command({
               ...workerInput,
@@ -2984,7 +3010,8 @@ export async function runTaskActor<T>(
             error.code === "stale-base"))
           ? error.code
           : error instanceof TaskError &&
-              error.message === "question-session-unavailable"
+              (error.message === "question-session-unavailable" ||
+                isInvalidSessionState(error.message))
             ? error.message
             : observed.outcome === "ok" && mode === "task"
               ? "candidate-failed"
@@ -3004,6 +3031,8 @@ export async function runTaskActor<T>(
       preflightViolations = error.violations;
     if (error instanceof WorkerNeedsScopeError)
       scopeRequest = error.scopeRequest;
+    if (error instanceof EnvironmentError && error.code === "env-fetch-failed")
+      observed.networkTransient = error.networkTransient;
     if (error instanceof SecretTestRequiredError) next = error.next;
     if (error instanceof InstructionLayerError) next = error.next;
     if (error instanceof DeclarationError) next = error.message;

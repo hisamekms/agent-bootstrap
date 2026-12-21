@@ -6990,6 +6990,89 @@ function routing(env: InvestigatorFixture, taskId = env.taskId) {
   return env.store.workflowRead((db) => v2Diagnosis(db, taskId)?.decision);
 }
 
+for (const hasEvidence of [true, false]) {
+  test(`Executor environment preparation handles ${hasEvidence ? "a host-observed fetch failure" : "a build failure without host evidence"}`, async () => {
+    let now = Date.parse(at);
+    let builds = 0;
+    let diagnoses = 0;
+    const code = hasEvidence ? "env-fetch-failed" : "env-build-failed";
+    using env = fixture({
+      clock: () => now,
+      profile: "bun",
+      splitExecutorVmJobs: true,
+      executorMayProvision: true,
+      async runProvisioner() {
+        if (++builds > 1) return;
+        const error = new EnvironmentError(code);
+        if (hasEvidence) {
+          const observed: ActorResult = {};
+          transientWorker(() => now)(randomUUID(), observed);
+          assert.ok(observed.networkTransient);
+          error.networkTransient = observed.networkTransient;
+        }
+        throw error;
+      },
+      investigator: {
+        async investigate(input) {
+          diagnoses++;
+          assert.match(JSON.stringify(input.trace), new RegExp(code));
+          return diagnose("human", "environment");
+        },
+      },
+    });
+    const conductor = env.conductor();
+    await conductor.tick();
+    const { journalAttempt } = env.stage();
+    await conductor.tick();
+    assert.partialDeepStrictEqual(env.stage(), {
+      stage: "implement",
+      holdReason: hasEvidence ? "transient-stage-retry" : code,
+      roundTrips: 0,
+    });
+    assert.equal(builds, 1);
+    assert.equal(diagnoses, 0);
+    assert.ok(!env.calls.includes("worker"));
+    if (hasEvidence) {
+      now += 30_000;
+      await conductor.tick();
+      await conductor.tick();
+      assert.partialDeepStrictEqual(env.stage(), {
+        stage: "check",
+        holdReason: null,
+        roundTrips: 0,
+        journalAttempt: journalAttempt + 1,
+      });
+      assert.equal(builds, 2);
+      assert.equal(diagnoses, 0);
+      assert.deepEqual(
+        recoveryEvents(env, "task.recovery-attempt").map(({ kind }) => kind),
+        ["transient-stage-retry"],
+      );
+    } else {
+      await conductor.tick();
+      assert.equal(diagnoses, 1);
+      assert.equal(builds, 1);
+      assert.deepEqual(routing(env), {
+        action: "human",
+        reason: "recommended-human",
+      });
+      assert.partialDeepStrictEqual(env.stage(), {
+        holdReason: "repair-failed",
+        roundTrips: 0,
+        journalAttempt,
+      });
+      assert.ok(
+        projectOperatorInbox({ store: env.store, target: "fixture" }).some(
+          ({ kind, subject, weight }) =>
+            kind === "task-v2-held" &&
+            subject.taskId === env.taskId &&
+            weight === "action",
+        ),
+      );
+    }
+  });
+}
+
 test("Investigator adds screened feedback and resumes the Executor's Task and WorkSession", async () => {
   let calls = 0;
   const env = fixture();
@@ -7027,6 +7110,8 @@ test("Investigator adds screened feedback and resumes the Executor's Task and Wo
     );
     await conductor.tick();
     assert.match(env.feedback[0] ?? "", /"type":"diagnosis"/);
+    assert.equal(env.stage().stage, "check");
+    assert.equal(env.stage().roundTrips, 1);
     assert.equal(calls, 1);
   } finally {
     env[Symbol.dispose]();
@@ -7036,6 +7121,9 @@ test("Investigator adds screened feedback and resumes the Executor's Task and Wo
 test("Investigator retry is separately budgeted, and the same hold goes to the Operator", async () => {
   let calls = 0;
   const env = fixture({
+    workerObservation(_, observed) {
+      observed.outcome = "failed";
+    },
     investigator: {
       async investigate() {
         calls++;
@@ -7046,10 +7134,13 @@ test("Investigator retry is separately budgeted, and the same hold goes to the O
   try {
     const conductor = env.conductor();
     await conductor.tick();
-    const held = holdForDiagnosis(env);
+    await conductor.tick();
+    const held = env.stage();
+    assert.equal(held.holdReason, "actor-failed");
     await conductor.tick();
     assert.equal(env.stage().stage, "implement");
     assert.equal(env.stage().holdReason, null);
+    assert.equal(env.stage().roundTrips, 0);
     assert.equal(env.stage().journalAttempt, held.journalAttempt + 1);
     assert.deepEqual(
       env.store.workflowRead((db) =>
@@ -7057,10 +7148,13 @@ test("Investigator retry is separately budgeted, and the same hold goes to the O
       ),
       ["investigator-call", "investigator-stage-retry"],
     );
-    holdForDiagnosis(env);
+    await conductor.tick();
+    assert.equal(env.stage().holdReason, "actor-failed");
     await conductor.tick();
     assert.equal(env.stage().holdReason, "investigator-human");
     assert.equal(routing(env)?.reason, "repeat-hold");
+    assert.equal(env.stage().roundTrips, 0);
+    assert.equal(env.calls.filter((call) => call === "worker").length, 2);
     assert.equal(calls, 1);
   } finally {
     env[Symbol.dispose]();
@@ -7724,6 +7818,8 @@ test("D20 defers a sibling's withdrawal handoff during an Investigator replan", 
 
 test("Investigator replans twice, then notifies the Operator, and a Goal merge resets the count", async () => {
   let calls = 0;
+  let plannerCalls = 0;
+  const planner = replacementPlanner();
   const answers = [
     diagnose("replan"),
     diagnose("replan"),
@@ -7735,7 +7831,13 @@ test("Investigator replans twice, then notifies the Operator, and a Goal merge r
       async investigate() {
         return answers[calls++];
       },
-      goalPlanner: replacementPlanner(),
+      goalPlanner: {
+        ...planner,
+        async run(input) {
+          plannerCalls++;
+          return planner.run(input);
+        },
+      },
     },
   });
   markPlannerTask(env);
@@ -7778,6 +7880,7 @@ test("Investigator replans twice, then notifies the Operator, and a Goal merge r
   await conductor.tick();
   assert.equal(store.v2Task(taskId)?.holdReason, "replan-limit");
   assert.equal(calls, 4);
+  assert.equal(plannerCalls, 2);
   const state = store.v2Task(taskId)!;
   store.transitionV2Task(taskId, state.revision, {
     stage: "done",
