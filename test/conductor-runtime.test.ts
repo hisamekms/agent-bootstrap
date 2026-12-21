@@ -1,7 +1,4 @@
-import {
-  queueDecisionAskBack,
-  type RunDecisionAskBack,
-} from "../src/local-orchestrator/decision-ask-back.ts";
+import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
 import {
   reservedConductorExecutions,
   StaleConductorExecution,
@@ -42,7 +39,6 @@ import { runCli } from "../src/local-orchestrator/cli.ts";
 import { configEnv } from "./config-fixture.ts";
 import { githubGh } from "../src/publish/github-gh.ts";
 import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
-
 import { HostAuditError } from "../src/trusted-host.ts";
 import { EnvironmentError } from "../src/environments/adapter.ts";
 import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
@@ -61,7 +57,6 @@ import {
   recordGoalWorkflow,
   saveExecutorCheckpoint,
 } from "../src/local-orchestrator/workflow-store.ts";
-import { WorkerCheckpointSaved } from "../src/reviewed-integration.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
 import { execFileSync } from "node:child_process";
 import {
@@ -74,11 +69,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { CheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
-import {
-  VerificationCheckError,
-  type VerificationCheckRunner,
-} from "../src/local-orchestrator/check-runner.ts";
+import { VerificationCheckError } from "../src/local-orchestrator/check-runner.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
 import type { ExecResult } from "../src/sandbox-runtime.ts";
@@ -105,591 +96,37 @@ import {
 import { ConfigError } from "../src/config/messages.ts";
 import type { ProfileName } from "../src/sandbox-profiles.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
-import {
-  IntegrationJournalWriteError,
-  type IntegrationEvent,
-} from "../src/integration-journal.ts";
+import { IntegrationJournalWriteError } from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
-import {
-  CredentialScanIncomplete,
-  type CredentialScanner,
-} from "../src/local-orchestrator/credential-scan.ts";
+import { CredentialScanIncomplete } from "../src/local-orchestrator/credential-scan.ts";
 import { classifyTransientFailure } from "../src/transient-failure.ts";
 import {
   createV2HostCheckInputs,
   type ActorResult,
 } from "../src/local-orchestrator/tasks.ts";
-import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
-import {
-  latestHostOutageProbe,
-  v2AttemptJournalName,
-} from "../src/local-orchestrator/host-outage-probe.ts";
+import { latestHostOutageProbe } from "../src/local-orchestrator/host-outage-probe.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
 import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
   goalAcceptanceTask,
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
-import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
 import {
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
-
-const base = "a".repeat(40);
-const candidate = "b".repeat(40);
-const digest = "c".repeat(64);
-const checkDigest = "d".repeat(64);
-const patchId = "e".repeat(40);
-const at = "2026-12-06T00:00:00.000Z";
-const pin = { base, candidate, digest };
-type Options = {
-  investigator?: Pick<
-    ConstructorParameters<typeof Conductor>[0],
-    "investigate" | "goalPlanner" | "workplaceRepair"
-  >;
-  maxRetries?: number;
-  questions?: CapturedQuestion[];
-  askDecisionAuthor?: RunDecisionAskBack;
-  plannerQuestion?: NonNullable<
-    ConstructorParameters<typeof Conductor>[0]["askPlanner"]
-  >;
-  paths?: string[];
-  profile?: "bun";
-  changes?: ScopeChange[];
-  check?: "pass" | "revise" | "infra";
-  review?: "pass" | "revise" | "concern";
-  verification?: boolean;
-  verificationFingerprint?: string;
-  onCurrentCandidate?: () => void;
-  resolvedChecksDigest?: string;
-  noSlot?: boolean;
-  onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
-  canStartWork?: () => boolean;
-  onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
-  executorMayProvision?: boolean;
-  runProvisioner?: () => Promise<void>;
-  pacingMaxWaitMs?: number;
-  splitExecutorVmJobs?: true;
-  deferExecutorVmForExclusiveTurn?: () => boolean;
-  registerInitialTask?: true;
-  vmJobs?: {
-    poll: NonNullable<ConstructorParameters<typeof Conductor>[0]["pollVmJobs"]>;
-    conductor: (profile?: ProfileName) => (() => void) | undefined;
-    executor: NonNullable<
-      ConstructorParameters<typeof Conductor>[0]["tryExecutorVmSlot"]
-    >;
-    cancelExecutorWait: NonNullable<
-      ConstructorParameters<typeof Conductor>[0]["cancelExecutorVmWait"]
-    >;
-  };
-  branchCollision?: boolean;
-  branchError?: Error;
-  workerError?: Error;
-  allowConcurrentSlots?: boolean;
-  goalConcurrency?: number;
-  vmSlots?: number;
-  projectConcurrency?: number;
-  runWorker?: (taskId: string) => Promise<void>;
-  onCompletion?: (completion: ConductorCompletion) => void;
-  onExecutionError?: (error: unknown) => void;
-  onTaskError?: (taskId: string, code: string) => void;
-  onOpen?: () => Promise<void>;
-  cancelVmWait?: (executionId: string) => void;
-  hasExclusiveVmWait?: (executionId: string) => boolean;
-  workerObservation?: (id: string, observed: ActorResult) => void;
-  revisionPin?: () => typeof pin;
-  verifyObservation?: (id: string, observed: ActorResult) => void;
-  onJournalRead?: () => void;
-  onReadV2Journal?: () => Promise<void>;
-  onJournalNoteRead?: () => Promise<void>;
-  readRecoverySettings?: NonNullable<
-    ConstructorParameters<
-      typeof Conductor
-    >[0]["tasks"]["readV2RecoverySettings"]
-  >;
-  reviewerObservation?: (id: string, observed: ActorResult) => void;
-  recovery?: Pick<
-    ConstructorParameters<typeof Conductor>[0],
-    "recoveryBudget" | "recoveryDeadlineMs" | "observeHostRecovery"
-  >;
-  observedRecovery?: true;
-  mainUnavailable?: boolean;
-  resolve?: boolean;
-  stopAfterResolve?: boolean;
-  clock?: () => number;
-  rejectionEvidence?: Uint8Array;
-  checkConfiguration?: CheckConfiguration;
-  candidatePin?: typeof pin;
-  runCheck?: VerificationCheckRunner["run"];
-  v2HostChecks?: V2HostCheckExecution;
-  scan?: CredentialScanner;
-};
-
-function fixture(options: Options = {}) {
-  const database = orchestratorFixture(
-    "conductor-",
-    undefined,
-    options.profile,
-    options.goalConcurrency === undefined
-      ? undefined
-      : { maxActiveTasksPerGoal: options.goalConcurrency },
-  );
-  const { store } = database;
-  let currentPin = options.candidatePin ?? pin;
-  const feedback: string[] = [];
-
-  try {
-    if (!options.registerInitialTask)
-      store.configureNextTaskSource({ next: goalAcceptanceTask });
-    store.configureWorkflow("v2");
-    const goal = store.proposeGoal(
-      {
-        title: "Update the docs",
-        description: "",
-        acceptance: ["Explain the fixture"],
-        scope: {
-          actors: ["Executor"],
-          profiles: [options.profile ?? "base"],
-          paths: options.paths ?? ["docs/"],
-          maxTasks: 3,
-          budgets: {
-            maxRetries: options.maxRetries ?? 3,
-            maxTokens: 500,
-            maxExecutionMs: 1000,
-          },
-        },
-      },
-      { kind: "operator" },
-    );
-    const { goalId } = store.decide(goal.id, {
-      decision: "approve",
-      answerer: { kind: "human" },
-      digest: goal.digest,
-    });
-    if (options.registerInitialTask) {
-      const task = store.proposeTask(
-        goalAcceptanceTask(store.getGoal(goalId!)!),
-        { kind: "host" },
-      );
-      assert.equal(task.status, "registered");
-    }
-    const state = () => store.nextStartableV2Task();
-    const taskId = state()!.taskId;
-    const stage = () => store.v2Task(taskId)!;
-    const journals = new Map<string, IntegrationEvent[]>();
-    const journalKey = (id: string, attempt: number, probeId?: string) =>
-      store.workflowRead(
-        (db) =>
-          `${id}:${v2AttemptJournalName(db, id, attempt, probeId).slice(3)}`,
-      );
-    const calls: string[] = [];
-    const errors: { taskId: string; code: string }[] = [];
-    const heldSlots = new Set<string>();
-    const slotHeld = (owner = taskId) => heldSlots.has(owner);
-    let slotRequests = 0;
-    let canContinue = true;
-    const questionTurns = options.questions?.slice() ?? [];
-    const { vmJobs } = options;
-    const holdSlot = (release: (() => void) | undefined) => {
-      if (!release) return;
-      const owner = store.currentConductorExecution?.subjectId ?? taskId;
-      assert.equal(heldSlots.has(owner), false);
-      if (!options.allowConcurrentSlots) assert.equal(heldSlots.size, 0);
-      heldSlots.add(owner);
-      return () => {
-        assert.ok(heldSlots.delete(owner));
-        release();
-      };
-    };
-    const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
-      store,
-      ...options.recovery,
-      ...options.investigator,
-      splitExecutorVmJobs: () => options.splitExecutorVmJobs === true,
-      vmSlots: () => options.vmSlots ?? 1,
-      projectConcurrency: () => options.projectConcurrency,
-      pacingMaxWaitMs: options.pacingMaxWaitMs,
-      ...(options.deferExecutorVmForExclusiveTurn && {
-        deferExecutorVmForExclusiveTurn:
-          options.deferExecutorVmForExclusiveTurn,
-      }),
-      ...(options.checkConfiguration && {
-        checkConfiguration: options.checkConfiguration,
-      }),
-      canContinue: () => canContinue,
-      ...(options.plannerQuestion && {
-        async askPlanner(input) {
-          assert.equal(slotHeld(input.taskId), true);
-          calls.push("ask-planner");
-          return options.plannerQuestion!(input);
-        },
-      }),
-      ...(options.askDecisionAuthor && {
-        askDecisionAuthor: options.askDecisionAuthor,
-      }),
-      onTaskError: (taskId, code) => {
-        errors.push({ taskId, code });
-        options.onTaskError?.(taskId, code);
-      },
-      ...(options.onCompletion && { onCompletion: options.onCompletion }),
-      ...(options.onExecutionError && {
-        onExecutionError: options.onExecutionError,
-      }),
-      ...(options.cancelVmWait && { cancelVmWait: options.cancelVmWait }),
-      ...(options.hasExclusiveVmWait && {
-        hasExclusiveVmWait: options.hasExclusiveVmWait,
-      }),
-      ...(options.clock && { clock: options.clock }),
-      readChecks: () =>
-        options.resolvedChecksDigest
-          ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
-          : null,
-      async currentMain(fresh) {
-        assert.equal(fresh?.fresh, true);
-        options.onCurrentMain?.(fresh);
-        calls.push("current-main");
-        if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
-        return currentPin.base;
-      },
-      scan:
-        options.scan ??
-        (async (value) => {
-          if (value === "elsewhere/credential-marker")
-            throw new ClaudeRunError("credential-leak");
-        }),
-      tryVmJobSlot(profile, failOnConfigError) {
-        slotRequests++;
-        options.onSlotRequest?.(profile, failOnConfigError);
-        if (options.noSlot) return;
-        return holdSlot(vmJobs ? vmJobs.conductor(profile) : () => {});
-      },
-      ...(vmJobs && {
-        pollVmJobs: vmJobs.poll,
-        tryExecutorVmSlot: (request) => holdSlot(vmJobs.executor(request)),
-        cancelExecutorVmWait: vmJobs.cancelExecutorWait,
-      }),
-      tasks: {
-        async readV2Journal(id, attempt) {
-          if (options.onReadV2Journal) await options.onReadV2Journal();
-          return [...(journals.get(journalKey(id, attempt)) ?? [])];
-        },
-        readV2RecoverySettings: () => options.readRecoverySettings?.(),
-        readV2VerificationDigest: () =>
-          options.verification === false
-            ? undefined
-            : (options.verificationFingerprint ?? checkDigest),
-        async initializeV2(task, target) {
-          assert.equal(target.branch, `lo/task-${task.id.slice(0, 8)}`);
-          assert.equal(target.base, currentPin.base);
-          calls.push("initialize");
-          if (options.branchError) throw options.branchError;
-          return !options.branchCollision;
-        },
-        async openV2(task, target) {
-          if (options.onOpen) await options.onOpen();
-          const { base, candidate, digest } = currentPin;
-          const pin = { base, candidate, digest };
-          const key = journalKey(
-            task.id,
-            target.attempt,
-            target.conductorExecution?.hostOutageProbe?.executionId,
-          );
-          const events = journals.get(key) ?? [];
-          journals.set(key, events);
-          if (target.resumePin && !events.length) {
-            assert.deepEqual(target.resumePin, pin);
-            events.push({ kind: "candidate.created", candidate, digest, at });
-          }
-          return {
-            ...(options.executorMayProvision && { executorMayProvision: true }),
-            patchId: async () => patchId,
-            journal: {
-              read: async () => {
-                options.onJournalRead?.();
-                return [...events];
-              },
-              ...(options.rejectionEvidence && {
-                readNote: async (hash) => {
-                  assert.equal(hash, digest);
-                  await options.onJournalNoteRead?.();
-                  return options.rejectionEvidence!;
-                },
-              }),
-            },
-            flow: {
-              ...(options.v2HostChecks && {
-                v2HostChecks: options.v2HostChecks,
-              }),
-              ...(options.runCheck && {
-                verificationCheckRunner: {
-                  async run(request) {
-                    assert.equal(slotHeld(task.id), true);
-                    assert.equal(request.commit, candidate);
-                    assert.equal(request.sandbox.verification, true);
-                    assert.ok(
-                      store
-                        .listEvents({ subjectId: task.id, limit: 2 })
-                        .some(({ kind }) => kind === "check.vm-authorized"),
-                    );
-                    calls.push("configured-check");
-                    return options.runCheck!(request);
-                  },
-                },
-              }),
-              async worker(
-                run,
-                revise,
-                observed,
-                checkFeedback,
-                diagnosisFeedback,
-              ) {
-                const admit = target.admitExecutorVm;
-                if (admit) {
-                  events.push({ kind: "requested", base, target: digest, at });
-                  if (options.executorMayProvision) {
-                    const provisioner = await admit("provisioner", run);
-                    using _provisionerLease = {
-                      [Symbol.dispose]: provisioner.release,
-                    };
-                    provisioner.assertCurrent();
-                    calls.push("provisioner");
-                    await options.runProvisioner?.();
-                  }
-                }
-                const lease = await admit?.("worker", run);
-                using _slotLease = lease && { [Symbol.dispose]: lease.release };
-                lease?.assertCurrent();
-                if (diagnosisFeedback) feedback.push(diagnosisFeedback.notes);
-                if (checkFeedback) {
-                  assert.deepEqual(checkFeedback.pin, pin);
-                  feedback.push(checkFeedback.notes);
-                }
-
-                assert.equal(slotHeld(task.id), true);
-                assert.equal(store.getExecution(run)?.status, "running");
-                assert.equal(store.getTask(task.id)?.status, "registered");
-                if (options.workerError) throw options.workerError;
-                calls.push(revise ? "revise" : "worker");
-                if (options.runWorker) await options.runWorker(task.id);
-                options.workerObservation?.(run, observed);
-                const question = questionTurns.shift();
-                if (question) {
-                  const state = store.v2Task(task.id)!;
-                  store.workflowWrite((db, audit) => {
-                    saveExecutorCheckpoint(db, audit, state, base, null, run);
-                    saveExecutorQuestion(db, audit, state, question, run);
-                  });
-                  throw new WorkerCheckpointSaved();
-                }
-                if (observed.outcome === "failed")
-                  throw new Error("fixture worker failure");
-                if (revise && options.revisionPin)
-                  currentPin = options.revisionPin();
-                events.push({
-                  kind: "candidate.created",
-                  candidate: currentPin.candidate,
-                  digest: currentPin.digest,
-                  at,
-                });
-                return currentPin;
-              },
-              async verify(run, observed) {
-                assert.equal(slotHeld(task.id), true);
-                assert.equal(store.getExecution(run)?.status, "running");
-                calls.push("verify");
-                events.push({ kind: "verification.authorized", ...pin, at });
-                options.verifyObservation?.(run, observed);
-                if (observed.outcome === "failed") {
-                  observed.code = "verification-infrastructure";
-                  events.push({
-                    kind: "verification.finished",
-                    run,
-                    digest,
-                    review: "concern",
-                    failure: "infrastructure",
-                    at,
-                  });
-                  return false;
-                }
-                const review = options.check ?? "pass";
-                if (review === "infra") {
-                  observed.code = "verification-infrastructure";
-                  events.push({
-                    kind: "verification.finished",
-                    run,
-                    digest,
-                    review: "concern",
-                    failure: "infrastructure",
-                    at,
-                  });
-                } else {
-                  events.push({
-                    kind: "verification.finished",
-                    run,
-                    digest,
-                    review,
-                    at,
-                  });
-                }
-                return review === "pass";
-              },
-              async review(run, observed) {
-                assert.equal(slotHeld(task.id), true);
-                assert.equal(store.getExecution(run)?.status, "running");
-                calls.push("review");
-                events.push({ kind: "review.authorized", ...pin, at });
-                options.reviewerObservation?.(run, observed);
-                if (observed.outcome === "failed")
-                  throw new Error("fixture reviewer failure");
-                const review = options.review ?? "pass";
-                if (review === "concern") {
-                  const retryRun = randomUUID();
-                  events.push(
-                    {
-                      kind: "review.answer",
-                      run,
-                      digest,
-                      at,
-                      evidence: {
-                        attempt: 1,
-                        result: "invalid",
-                        reason: "notes-too-long",
-                        answerBytes: 3013,
-                        verdict: "revise",
-                      },
-                    },
-                    {
-                      kind: "review.answer",
-                      run,
-                      digest,
-                      at,
-                      evidence: {
-                        attempt: 2,
-                        result: "requested",
-                        retryRun,
-                      },
-                    },
-                    {
-                      kind: "review.answer",
-                      run,
-                      digest,
-                      at,
-                      evidence: {
-                        attempt: 2,
-                        result: "rejected",
-                        reason: "verdict-changed",
-                        retryRun,
-                      },
-                    },
-                  );
-                }
-                events.push({
-                  kind: "review.submitted",
-                  run,
-                  digest,
-                  review,
-                  at,
-                });
-                return { ...pin, review };
-              },
-              async reject() {
-                calls.push("reject");
-                events.push({
-                  kind: "candidate.rejected",
-                  digest,
-                  notes: digest,
-                  at,
-                });
-              },
-              async changes() {
-                return (
-                  options.changes ?? [
-                    { path: "docs/example.md", newMode: "100644" },
-                  ]
-                );
-              },
-              async currentCandidate() {
-                options.onCurrentCandidate?.();
-                return pin;
-              },
-              ...(options.resolve && {
-                async resolve() {
-                  calls.push("resolve");
-                  events.push({
-                    kind: "candidate.created",
-                    candidate,
-                    digest,
-                    resolved: true,
-                    at,
-                  });
-                  if (options.stopAfterResolve) canContinue = false;
-                },
-              }),
-              async journalScopeGrant(granted, grant) {
-                events.push({ kind: "scope.granted", ...granted, grant, at });
-              },
-            },
-          };
-        },
-      },
-    };
-    const stageEvents = () =>
-      store.workflowRead((db) =>
-        db
-          .query<{ data: string }>(
-            "SELECT data FROM events WHERE kind = 'task.stage-changed' AND subject_id = ? ORDER BY rowid",
-          )
-          .all(taskId)
-          .map(({ data }) => JSON.parse(data)),
-      );
-    const journal = (attempt = 0) => {
-      const key = journalKey(taskId, attempt);
-      if (!journals.has(key)) journals.set(key, []);
-      return journals.get(key)!;
-    };
-    return {
-      ...database,
-      goalId: goalId!,
-      taskId,
-      stage,
-      stageEvents,
-      calls,
-      slotRequests: () => slotRequests,
-      slotHeld,
-      errors,
-      feedback,
-      changePin(next: typeof pin) {
-        currentPin = next;
-      },
-      journal,
-      stopScheduling: () => {
-        canContinue = false;
-      },
-      resumeScheduling: () => {
-        canContinue = true;
-      },
-      conductor: (
-        activeStore = store,
-        investigator?: Options["investigator"],
-        detached = false,
-      ) =>
-        new (detached ? Conductor : WaitingConductor)({
-          ...optionsForRuntime,
-          store: activeStore,
-          ...(options.observedRecovery && {
-            observeHostRecovery: () => observeHostRecovery(activeStore),
-          }),
-          ...(options.canStartWork && { canStartWork: options.canStartWork }),
-          ...investigator,
-        }),
-    };
-  } catch (error) {
-    database[Symbol.dispose]();
-    throw error;
-  }
-}
+import {
+  base,
+  candidate,
+  digest,
+  checkDigest,
+  patchId,
+  at,
+  pin,
+  type Options,
+  fixture,
+} from "./conductor-fixture.ts";
 
 test("a Task prepared before Workplace admission closes remains unstarted", async () => {
   let open = true;
@@ -5571,9 +5008,10 @@ async function detectOutage(
   f: ReturnType<typeof fixture>,
   conductor: ReturnType<ReturnType<typeof fixture>["conductor"]>,
   clock: () => number,
+  stageTurns = 2,
 ) {
   const sibling = addOutageTask(f, "Second network failure");
-  for (let turn = 0; turn < 4; turn++) await conductor.tick();
+  for (let turn = 0; turn < 2 * stageTurns; turn++) await conductor.tick();
   for (const id of [f.taskId, sibling])
     assert.equal(f.store.v2Task(id)?.holdReason, "transient-stage-retry");
   assert.equal(
@@ -5606,7 +5044,15 @@ test("host outage probes grow their interval without rewriting failed executions
   assert.equal(await initial.tick(), true);
   assert.equal(f.store.v2Task(retained)?.holdReason, "host-network-outage");
   const original = f.store.v2TaskOperatorView(f.taskId)!;
-  const originalAttempt = f.stage().journalAttempt;
+  const waiting = new Map(
+    [f.taskId, sibling].map((id) => [
+      id,
+      {
+        state: f.store.v2Task(id)!,
+        usage: f.store.v2TaskOperatorView(id)?.recoveryUsage,
+      },
+    ]),
+  );
   const due = original.recoveryWait?.stop.condition;
   assert.equal(due?.kind, "time");
   now = due.retryAtMs;
@@ -5619,13 +5065,15 @@ test("host outage probes grow their interval without rewriting failed executions
   for (const delay of [120_000, 60_000, 120_000]) {
     assert.equal(await conductor.tick(), true);
     const probe = f.store.workflowRead(latestHostOutageProbe)!;
+    const attempted = f.store.v2Task(probe.probe.taskId)!;
+    const original = waiting.get(attempted.taskId)!;
     assert.equal(probe.retryAtMs, now + delay);
-    assert.equal(f.stage().holdReason, "transient-stage-retry");
-    assert.equal(f.stage().journalAttempt, originalAttempt);
-    assert.equal(f.stage().roundTrips, 0);
+    assert.equal(attempted.holdReason, "transient-stage-retry");
+    assert.equal(attempted.journalAttempt, original.state.journalAttempt);
+    assert.equal(attempted.roundTrips, 0);
     assert.deepEqual(
-      f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage,
-      original.recoveryUsage,
+      f.store.v2TaskOperatorView(attempted.taskId)?.recoveryUsage,
+      original.usage,
     );
     assert.equal(
       f.store.observeTaskStalls({}, () => now),
@@ -5639,7 +5087,8 @@ test("host outage probes grow their interval without rewriting failed executions
   }
   online = true;
   assert.equal(await conductor.tick(), true);
-  assert.equal(f.stage().stage, "check");
+  const succeeded = f.store.workflowRead(latestHostOutageProbe)!.probe.taskId;
+  assert.equal(f.store.v2Task(succeeded)?.stage, "check");
   assert.equal(observeHostRecovery(f.store).outage, undefined);
   assert.equal(
     f.store.observeTaskStalls({}, () => now),
@@ -5654,10 +5103,11 @@ test("host outage probes grow their interval without rewriting failed executions
   for (const id of failed)
     assert.equal(f.store.getExecution(id)?.status, "failed");
   assert.equal(failed.length, 5);
-  assert.deepEqual(
-    f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage,
-    original.recoveryUsage,
-  );
+  for (const [id, original] of waiting)
+    assert.deepEqual(
+      f.store.v2TaskOperatorView(id)?.recoveryUsage,
+      original.usage,
+    );
   await conductor.tick();
   await conductor.tick();
   for (const id of [sibling, retained])
@@ -5670,6 +5120,401 @@ test("host outage probes grow their interval without rewriting failed executions
     4,
   );
 });
+
+test("a host outage probe adopts a successful Reviewer revise without charging a round trip", async () => {
+  let now = Date.now();
+  let online = false;
+  let reviewed: string | undefined;
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    maxRetries: 1,
+    review: "revise",
+    reviewerObservation(id, observed) {
+      if (online) reviewed = id;
+      else transientWorker(() => now)(id, observed);
+    },
+  });
+  const conductor = f.conductor();
+  const sibling = await detectOutage(f, conductor, () => now, 4);
+  const retained = addOutageTask(f, "Wait for Reviewer recovery");
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(retained)?.holdReason, "host-network-outage");
+  now += 30_000;
+  online = true;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.getExecution(reviewed!)?.status, "succeeded");
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+  const task = f.store.v2Task(
+    f.store.workflowRead(latestHostOutageProbe)!.probe.taskId,
+  )!;
+  assert.partialDeepStrictEqual(task, {
+    stage: "implement",
+    roundTrips: 0,
+    holdReason: null,
+  });
+  assert.ok(f.store.workflowRead((db) => v2CheckFeedback(db, task)));
+  await conductor.tick();
+  await conductor.tick();
+  for (const id of [f.taskId, sibling, retained])
+    assert.equal(f.store.v2Task(id)?.holdReason, null);
+});
+
+test("a host outage probe adopts a successful candidate after the wait deadline", async () => {
+  let now = Date.now();
+  let finishAt: number | undefined;
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation(id, observed) {
+      if (finishAt !== undefined) now = finishAt;
+      else transientWorker(() => now)(id, observed);
+    },
+  });
+  const conductor = f.conductor();
+  const sibling = await detectOutage(f, conductor, () => now);
+  const retained = addOutageTask(f, "Expire while Executor is working");
+  await conductor.tick();
+  finishAt =
+    Math.max(
+      ...[f.taskId, sibling, retained].map(
+        (id) => f.store.v2TaskOperatorView(id)!.recoveryWait!.stop.deadlineMs,
+      ),
+    ) + 1;
+  now += 30_000;
+  assert.equal(await conductor.tick(), true);
+  const completed = f.store.workflowRead(latestHostOutageProbe)!.probe.taskId;
+  assert.partialDeepStrictEqual(f.store.v2Task(completed), {
+    stage: "check",
+    candidateCommit: candidate,
+    holdReason: null,
+  });
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: completed, limit: 20 })
+      .find(({ kind }) => kind === "task.recovery-wait-finished")?.data,
+    { result: "resume" },
+  );
+  await conductor.tick();
+  await conductor.tick();
+  for (const id of [f.taskId, sibling, retained].filter(
+    (id) => id !== completed,
+  ))
+    assert.equal(f.store.v2Task(id)?.holdReason, "recovery-deadline-passed");
+});
+
+for (const phase of [
+  "between phases",
+  "waiting for Worker VM",
+  "while acquiring Worker VM",
+] as const) {
+  test(`a split Executor outage probe expires ${phase} and releases the turn`, async () => {
+    let now = Date.now();
+    let deadline: number | undefined;
+    let workerQueued = false;
+    let cancellations = 0;
+    let expiredLeaseReleases = 0;
+    using f = fixture({
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      vmSlots: 2,
+      splitExecutorVmJobs: true,
+      executorMayProvision: true,
+      workerObservation: transientWorker(() => now),
+      async runProvisioner() {
+        if (deadline !== undefined && phase === "between phases")
+          now = deadline;
+      },
+      vmJobs: {
+        poll: (run) => run(),
+        conductor: () => () => {},
+        executor({ profile }) {
+          if (
+            deadline !== undefined &&
+            phase === "waiting for Worker VM" &&
+            profile
+          ) {
+            workerQueued = true;
+            return;
+          }
+          if (
+            deadline !== undefined &&
+            phase === "while acquiring Worker VM" &&
+            profile
+          ) {
+            now = deadline;
+            return () => {
+              expiredLeaseReleases++;
+            };
+          }
+          return () => {};
+        },
+        cancelExecutorWait() {
+          cancellations++;
+          workerQueued = false;
+        },
+      },
+    });
+    const initial = f.conductor();
+    await detectOutage(f, initial, () => now);
+    deadline = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait!.stop
+      .deadlineMs;
+    now += 30_000;
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      assert.equal(
+        await conductor.tickAndWait(),
+        phase !== "waiting for Worker VM",
+      );
+      if (phase === "waiting for Worker VM") {
+        assert.equal(workerQueued, true);
+        assert.equal(conductor.hasWaitingExecutorVm, true);
+        now = deadline;
+        for (let turn = 0; turn < 3 && conductor.executions.length; turn++)
+          await conductor.tickAndWait();
+      }
+      const probe = f.store.workflowRead(latestHostOutageProbe)!;
+      assert.equal(probe.finished, 1);
+      assert.deepEqual(conductor.executions, []);
+      assert.equal(workerQueued, false);
+      assert.equal(cancellations, 1);
+      assert.equal(
+        expiredLeaseReleases,
+        Number(phase === "while acquiring Worker VM"),
+      );
+      assert.equal(
+        f.store.v2Task(probe.probe.taskId)?.holdReason,
+        "recovery-deadline-passed",
+      );
+      assert.equal(f.calls.filter((call) => call === "worker").length, 2);
+    } finally {
+      await conductor.stop();
+    }
+  });
+}
+
+test("a host outage probe preserves a Reviewer concern and resumes the other Task", async () => {
+  let now = Date.now();
+  let online = false;
+  const reviewed: string[] = [];
+  const options: Options = {
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    reviewerObservation(id, observed) {
+      reviewed.push(id);
+      if (!online) transientWorker(() => now)(id, observed);
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await detectOutage(f, conductor, () => now, 4);
+  now += 30_000;
+  online = true;
+  options.review = "concern";
+  assert.equal(await conductor.tick(), true);
+  const probed = f.store.workflowRead(latestHostOutageProbe)!.probe.taskId;
+  const subject = f.store.v2Task(probed)!;
+  assert.partialDeepStrictEqual(subject, {
+    stage: "ai-review",
+    holdReason: "review-concern",
+    roundTrips: 0,
+  });
+  assert.equal(f.store.getExecution(reviewed[2]!)?.status, "failed");
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+  const peer = f.store.listTasks(f.goalId).find(({ id }) => id !== probed)!;
+  options.review = "pass";
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(peer.id)?.holdReason, null);
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(peer.id)?.stage, "human-review");
+  assert.equal(await conductor.tick(), false);
+  assert.equal(f.store.v2Task(probed)?.holdReason, "review-concern");
+  assert.equal(f.store.v2Task(probed)?.revision, subject.revision);
+  assert.equal(reviewed.length, 4);
+});
+
+test("a host outage probe preserves a completed unsuccessful Verification", async () => {
+  let now = Date.now();
+  let workersOffline = false;
+  let verificationOffline = true;
+  const options: Options = {
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    maxRetries: 1,
+    workerObservation(id, observed) {
+      if (workersOffline) transientWorker(() => now)(id, observed);
+    },
+    verifyObservation(id, observed) {
+      if (verificationOffline) transientWorker(() => now)(id, observed);
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  for (let turn = 0; turn < 3; turn++) await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    holdReason: "transient-stage-retry",
+  });
+  const peers = [
+    addOutageTask(f, "First Executor network fault"),
+    addOutageTask(f, "Second Executor network fault"),
+  ];
+  const retry = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait!.stop
+    .condition;
+  assert.ok(retry.kind === "time");
+  now += 100;
+  workersOffline = true;
+  for (let turn = 0; turn < 4; turn++) await conductor.tick();
+  assert.equal(
+    f.store.observeTaskStalls({}, () => now),
+    true,
+  );
+  now = retry.retryAtMs;
+  options.check = "revise";
+  verificationOffline = false;
+  assert.equal(await conductor.tick(), true);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    roundTrips: 0,
+    holdReason: null,
+  });
+  assert.ok(f.store.workflowRead((db) => v2CheckFeedback(db, f.stage())));
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+  now += 100;
+  await conductor.tick();
+  await conductor.tick();
+  for (const id of peers) assert.equal(f.store.v2Task(id)?.holdReason, null);
+});
+
+test("the next host outage probe tries a different Task after a network failure", async () => {
+  let now = Date.now();
+  let online = false;
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation(id, observed) {
+      if (!online) transientWorker(() => now)(id, observed);
+    },
+  });
+  const conductor = f.conductor();
+  await detectOutage(f, conductor, () => now);
+  now += 30_000;
+  assert.equal(await conductor.tick(), true);
+  const first = f.store.workflowRead(latestHostOutageProbe)!;
+  assert.equal(
+    f.store.v2Task(first.probe.taskId)?.holdReason,
+    "transient-stage-retry",
+  );
+  assert.ok(observeHostRecovery(f.store).outage);
+  now = first.retryAtMs!;
+  online = true;
+  assert.equal(await conductor.tick(), true);
+  const second = f.store.workflowRead(latestHostOutageProbe)!;
+  assert.notEqual(second.probe.taskId, first.probe.taskId);
+  assert.equal(f.store.v2Task(second.probe.taskId)?.stage, "check");
+  assert.equal(observeHostRecovery(f.store).outage, undefined);
+});
+
+for (const exclusive of [true, false]) {
+  test(`a parked split Executor gives way to a host outage probe (${exclusive ? "exclusive" : "shared"} wait)`, async () => {
+    let now = Date.now();
+    let blocked: string | undefined;
+    let queued = false;
+    let cancellations = 0;
+    let online = false;
+    using f = fixture({
+      observedRecovery: true,
+      goalConcurrency: 3,
+      vmSlots: 2,
+      splitExecutorVmJobs: true,
+      executorMayProvision: exclusive,
+      deferExecutorVmForExclusiveTurn: () => exclusive && queued,
+      clock: () => now,
+      workerObservation(id, observed) {
+        if (!online) transientWorker(() => now)(id, observed);
+      },
+      vmJobs: {
+        poll: (run) => run(),
+        conductor: () => () => {},
+        executor({ profile }) {
+          if (f.store.requireConductorExecution().subjectId === blocked) {
+            assert.equal(profile, exclusive ? undefined : "base");
+            queued = true;
+            return;
+          }
+          if (!exclusive || !queued) return () => {};
+        },
+        cancelExecutorWait() {
+          assert.equal(f.store.requireConductorExecution().subjectId, blocked);
+          assert.equal(queued, true);
+          queued = false;
+          cancellations++;
+        },
+      },
+    });
+    const conductor = f.conductor();
+    const park = async (id: string) => {
+      blocked = id;
+      assert.equal(await conductor.tickAndWait(), true);
+      assert.equal(await conductor.tickAndWait(), false);
+      assert.equal(queued, true);
+      assert.equal(conductor.hasWaitingExecutorVm, true);
+    };
+    try {
+      if (!exclusive) await park(f.taskId);
+      const failed = [
+        exclusive ? f.taskId : addOutageTask(f, "First network failure"),
+        addOutageTask(f, "Second network failure"),
+      ];
+      for (let turn = 0; turn < 4; turn++) await conductor.tickAndWait();
+      for (const id of failed)
+        assert.equal(f.store.v2Task(id)?.holdReason, "transient-stage-retry");
+      if (exclusive)
+        await park(addOutageTask(f, "Wait for the exclusive slot"));
+      const waiting = blocked!;
+      assert.equal(queued, true);
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("project.stall-outage-detected", "project", "project", {
+          cause: "host-network",
+          observedAt: new Date(now).toISOString(),
+        }),
+      );
+      now += 30_000;
+      online = true;
+      assert.equal(await conductor.tickAndWait(), true);
+      assert.equal(cancellations, 1);
+      assert.equal(queued, false);
+      assert.deepEqual(conductor.executions, []);
+      assert.equal(f.store.v2Task(waiting)?.holdReason, "host-network-outage");
+      const probe = f.store.workflowRead(latestHostOutageProbe)!;
+      assert.equal(probe.finished, 1);
+      assert.ok(failed.includes(probe.probe.taskId));
+      assert.equal(f.store.v2Task(probe.probe.taskId)?.stage, "check");
+      assert.equal(observeHostRecovery(f.store).outage, undefined);
+
+      blocked = undefined;
+      for (
+        let turn = 0;
+        turn < 8 && f.store.v2Task(waiting)?.stage !== "check";
+        turn++
+      )
+        await conductor.tickAndWait();
+      assert.partialDeepStrictEqual(f.store.v2Task(waiting), {
+        stage: "check",
+        holdReason: null,
+      });
+    } finally {
+      await conductor.stop();
+    }
+  });
+}
 
 for (const wired of [false, true]) {
   test(`a 25-second host outage permits the first retry at 30 seconds (wired=${wired})`, async () => {

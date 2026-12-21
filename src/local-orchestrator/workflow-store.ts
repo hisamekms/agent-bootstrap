@@ -350,6 +350,7 @@ type WorkflowEvent =
   | "task.candidate-created"
   | "task.stall-detected"
   | "task.stall-cleared"
+  | "inbox.human-wait-reminded"
   | "project.stall-outage-detected"
   | "project.stall-outage-cleared"
   | "project.stall-outage-probe-started"

@@ -71,22 +71,40 @@ export function hostOutageProbeReady(
   );
 }
 
-export function successfulProbeExecution(
+export type CompletedProbeVerdict = {
+  executionId: string;
+  mode: "review" | "verification";
+};
+
+/** A validated stage verdict can establish recovery when its execution records an unfavorable result. */
+export function completedProbeExecution(
   db: Connection,
   { executionId, taskId }: HostOutageProbe,
+  verdict?: CompletedProbeVerdict,
 ) {
   return db
     .query<{ id: string }>(
       `
     SELECT x.id FROM executions x JOIN events q ON q.subject_id = x.id
-    WHERE x.task_id = ? AND x.status = 'succeeded'
+    WHERE x.task_id = ?1
       AND x.mode IN ('task', 'verification', 'review')
       AND q.subject_kind = 'execution' AND q.kind = 'execution.queued'
-      AND json_extract(q.data, '$.hostOutageProbeId') = ?
+      AND json_extract(q.data, '$.hostOutageProbeId') = ?2
+      AND ((?3 IS NULL AND x.status = 'succeeded') OR (
+        x.id = ?3 AND x.mode = ?4 AND x.status = 'failed'
+        AND json_extract(x.result_json, '$.code') = CASE ?4
+          WHEN 'review' THEN 'review-concern' ELSE 'verification-failed' END
+        AND json_type(x.result_json, '$.networkTransient') IS NULL
+      ))
     ORDER BY q.rowid DESC LIMIT 1
   `,
     )
-    .get(taskId, executionId)?.id;
+    .get(
+      taskId,
+      executionId,
+      verdict?.executionId ?? null,
+      verdict?.mode ?? null,
+    )?.id;
 }
 
 export function finishHostOutageProbe(

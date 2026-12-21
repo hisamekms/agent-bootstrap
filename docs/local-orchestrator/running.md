@@ -652,14 +652,33 @@ On each device, **設定 → 通知** has separate toggles for decisions awaitin
 your answer (**判断待ち**), Task failures (**Task の失敗**), and Goal
 completions (**Goal の完了**). Workplace groups new items of each kind for
 10 seconds and sends at most one notification per device and kind every
-two minutes. Events that occur while Workplace is stopped do not trigger
-notifications.
+two minutes. New-item notifications cover events observed while Workplace
+is running.
 
 The Mac sends an encrypted payload containing the notification kind, count,
 view, and schema version to the push service in the subscription (Apple's
 `web.push.apple.com` on iOS). The request also includes the VAPID public key
 and the allowed origin as the VAPID `sub` claim. The VAPID keys are stored in
 `operator/push/vapid.json` in the project state directory with mode `0600`.
+
+### 長く続く判断待ちの再通知
+
+Workplace は、受付箱に出た人の判断待ちが 12 時間続くと、同じ保留に
+一度だけ再通知を出します。Executor の質問、ホスト検査や CheckApproval、
+範囲の確認、Goal の保留、認証失敗で止まった Task などが対象です。
+受付箱のカードに Goal や Task の参照と題名、保留の種類、再通知時点の待ち時間が
+出ます。端末で「判断待ち」の通知を有効にしている場合は、既存どおり件数を通知し、
+通知から開いた判断待ちの画面で詳しい内容を確認できます。
+
+時間は保留が出た時点から数えます。Workplace を起動し直すと、期限を過ぎた
+未回答の保留も次の確認で対象になります。Workplace は約 1 分ごとに確認し、
+再通知を出す前に `inbox.human-wait-reminded` を監査に残します。
+回答済みの保留や再通知を記録済みの保留は再通知されません。同じ Task が
+再び保留に入った場合は、新しい保留の時刻から数えます。
+
+対象プロジェクトの非公開の `local.json` に `"humanWaitReminderMs": 21600000`
+を指定すると 6 時間に変わります。値の単位はミリ秒です。省略時と `0` は
+どちらも既定の 12 時間です。
 
 ### 認証の更新を知らせる
 
@@ -1755,8 +1774,11 @@ outage, the Conductor runs one scheduled transient stage retry at a time
 to check recovery. After the two regular retry opportunities, it waits
 1 minute, then 2, then 4, doubling up to 10 minutes between runs. These runs
 use no retry, round-trip, or Task recovery budget. The Conductor audits
-each start and result, clears the outage on a successful execution, and
-records each resumption with its hold removal in one transaction.
+each start and result. A completed Reviewer concern or Verification
+failure also clears the outage when the execution has no evidence of a
+network fault. The Conductor applies the verdict and records each
+resumption with its hold removal in one transaction. Executors already
+waiting for a VM release their reservations and wait for the outage to clear.
 
 `recovery.deadlineMs` applies to waits for host outages, provider usage
 resets, and transient stage retries. The default is 30 minutes and the

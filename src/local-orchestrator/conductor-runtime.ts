@@ -46,7 +46,8 @@ import {
   finishHostOutageProbe,
   hostOutageProbeReady,
   latestHostOutageProbe,
-  successfulProbeExecution,
+  completedProbeExecution,
+  type CompletedProbeVerdict,
   type HostOutageProbe,
 } from "./host-outage-probe.ts";
 import { randomUUID } from "node:crypto";
@@ -454,6 +455,7 @@ class ConductorTurn {
   vmBlocked = false;
   overtakes = 0;
   vmWait: VmSlotWait | undefined;
+  executorVmOutage?: HostRecoveryObservations["outage"];
   hostProbeNeedsVm = false;
   readonly hostProbes = new Map<string, ConductorExecution>();
 
@@ -967,9 +969,24 @@ export class Conductor {
         }
       }
     }
+    const observation = this.#options.observeHostRecovery?.();
+    const outage = observation?.outage;
+    if (outage) {
+      // Release queued Executor reservations before a probe requests a lease.
+      for (const turn of this.#turns.values()) {
+        if (
+          !turn.waiting ||
+          turn.ordinaryWait ||
+          turn.execution.hostOutageProbe
+        )
+          continue;
+        turn.executorVmOutage = outage;
+        turn.vmBlocked = false;
+        await this.#resume(turn, true, true);
+      }
+    }
     // Completions wake the scheduler when there is room to evaluate more work.
     if (!this.#hasCapacity(slots)) return false;
-    const observation = this.#options.observeHostRecovery?.();
     if (slots > 1) {
       const poll = () => this.#tickScheduledWork(observation, wait, slots);
       return this.#options.pollVmJobs?.(poll) ?? poll();
@@ -1359,6 +1376,10 @@ export class Conductor {
         .goalDependencies(goalId)
         .every(({ status, released }) => status === "done" || released);
     const now = this.#now();
+    const previousTask =
+      latest?.probe.outageEventId === outage.id
+        ? latest.probe.taskId
+        : undefined;
     const candidate = waiting
       .filter(
         ({ state, wait }) =>
@@ -1377,9 +1398,9 @@ export class Conductor {
       )
       .sort(
         (a, b) =>
-          a.wait.startedAtMs - b.wait.startedAtMs ||
-          Number(b.state.taskId === latest?.probe.taskId) -
-            Number(a.state.taskId === latest?.probe.taskId),
+          Number(a.state.taskId === previousTask) -
+            Number(b.state.taskId === previousTask) ||
+          a.wait.startedAtMs - b.wait.startedAtMs,
       )
       .find(
         ({ state, wait }) =>
@@ -1712,12 +1733,14 @@ export class Conductor {
       return undefined;
     };
     const probe = turn.execution.hostOutageProbe;
-    if (
-      probe
-        ? this.#now() >= probe.deadlineMs
-        : this.#options.observeHostRecovery?.().outage
-    )
+    const outage = !probe && this.#options.observeHostRecovery?.().outage;
+    if (outage) {
+      if (phase === "provisioner" || phase === "worker")
+        turn.executorVmOutage = outage;
+      turn.vmBlocked = false;
       return null;
+    }
+    if (probe && this.#now() >= probe.deadlineMs) return null;
     if (slots === 1 && !turn.waiting && this.#ordinaryVmWait())
       return block("scheduler-slot-order");
     const { store, hasExclusiveVmWait, onWake } = this.#options;
@@ -2381,6 +2404,7 @@ export class Conductor {
             state,
             attempt,
             tail,
+            turn,
             admitExecutorVm !== undefined,
           );
           break;
@@ -2425,6 +2449,7 @@ export class Conductor {
       ]);
     const preparedVm = vmInputs();
     const preparedPrompt = workerPrompt();
+    const probe = turn.execution.hostOutageProbe;
     return async (phase, executionId) => {
       const assertTaskCurrent = () => {
         if (
@@ -2481,9 +2506,12 @@ export class Conductor {
             ? tryExecutorVmSlot(request)
             : trySlot(request.profile, true),
         );
+        if (release === null) throw new ExecutorVmStartCancelled();
         if (!release) return;
         try {
           assertCurrent();
+          if (probe && this.#now() >= probe.deadlineMs)
+            throw new ExecutorVmStartCancelled();
           if (
             !store.authorizeV2ExecutorVm(
               task.id,
@@ -2605,6 +2633,7 @@ export class Conductor {
     state: V2Task,
     outage: NonNullable<HostRecoveryObservations["outage"]>,
     resumeRecovery = false,
+    journalAttempt = state.journalAttempt,
   ) {
     const now = this.#now();
     const stop = classifyStop(
@@ -2620,6 +2649,7 @@ export class Conductor {
       stage: state.stage,
       reason: stop.code,
       holdReason: stop.code,
+      journalAttempt,
       stop,
       ...(stop.kind === "recoverable" && {
         recoveryWait: {
@@ -2654,7 +2684,13 @@ export class Conductor {
     event: ConductorEvent,
     fields: TransitionFields = {},
     before?: (db: Connection, audit: WorkflowAudit) => void,
-    checkRunId?: string,
+    {
+      checkRunId,
+      probeVerdict,
+    }: {
+      checkRunId?: string;
+      probeVerdict?: CompletedProbeVerdict;
+    } = {},
   ) {
     const result = decide(state, event, task.content.budgets);
     const { store } = this.#options;
@@ -2676,15 +2712,10 @@ export class Conductor {
           });
         return null;
       }
-      before?.(db, audit);
       const probe = execution.hostOutageProbe;
       if (probe) {
         const now = this.#now();
-        const success =
-          now < probe.deadlineMs &&
-          !result.hold &&
-          result.roundTripDelta === 0 &&
-          successfulProbeExecution(db, probe);
+        const success = completedProbeExecution(db, probe, probeVerdict);
         if (success) {
           finishHostOutageProbe(db, audit, probe, now, "succeeded", success);
           finishV2RecoveryWait(
@@ -2710,8 +2741,14 @@ export class Conductor {
             !stop ||
             (stop.kind !== "boundary-violation" &&
               !(stop.kind === "human-only" && !stop.diagnosable))
-          )
+          ) {
+            if (checkRunId)
+              finishCheckRun(db, audit, {
+                runId: checkRunId,
+                status: "interrupted",
+              });
             return null;
+          }
           finishHostOutageProbe(
             db,
             audit,
@@ -2723,12 +2760,16 @@ export class Conductor {
           );
         }
       }
+      before?.(db, audit);
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...fields,
         stage: result.stage,
         reason: result.reason,
-        holdReason: result.hold ?? null,
-        roundTrips: state.roundTrips + result.roundTripDelta,
+        holdReason:
+          probe && result.hold === "round-trip-limit"
+            ? null
+            : (result.hold ?? null),
+        roundTrips: state.roundTrips + (probe ? 0 : result.roundTripDelta),
       });
     }, execution);
   }
@@ -3508,7 +3549,8 @@ export class Conductor {
     task: Task,
     state: V2Task,
     attempt: Attempt,
-    tail?: IntegrationEvent,
+    tail: IntegrationEvent | undefined,
+    turn: ConductorTurn,
     splitVmJobs = false,
   ) {
     const { store } = this.#options;
@@ -3635,6 +3677,22 @@ export class Conductor {
     conductorResult(store, worker.failure ? "failed" : undefined);
     if (worker.failure) {
       if (resolutionHeld) return;
+      if (worker.failure === "interrupted" && turn.executorVmOutage) {
+        const latest = workTail(await attempt.journal.read());
+        const resumeRecovery = this.#activeRecovery.has(task.id);
+        this.#finishActiveRecovery(task.id);
+        this.#waitForHostOutage(
+          state,
+          turn.executorVmOutage,
+          resumeRecovery,
+          latest &&
+            latest.kind !== "environment.resolve-authorized" &&
+            uncertain(latest)
+            ? state.journalAttempt + 1
+            : state.journalAttempt,
+        );
+        return;
+      }
       if (
         splitVmJobs &&
         (worker.failure === "interrupted" ||
@@ -3734,7 +3792,14 @@ export class Conductor {
             ...(executionId !== undefined && { executionId }),
           });
       },
-      run?.id,
+      {
+        ...(run && { checkRunId: run.id }),
+        ...(executionId &&
+          status === "failed" &&
+          event.type === "check-failed" && {
+            probeVerdict: { executionId, mode: "verification" },
+          }),
+      },
     );
   }
 
@@ -4881,7 +4946,9 @@ export class Conductor {
       return;
     }
     if (result.review !== "revise") {
-      this.#advance(task, state, { type: "review-concern" });
+      this.#advance(task, state, { type: "review-concern" }, {}, undefined, {
+        probeVerdict: { executionId: result.run, mode: "review" },
+      });
       return;
     }
     const noted = events[events.lastIndexOf(result) - 1];
