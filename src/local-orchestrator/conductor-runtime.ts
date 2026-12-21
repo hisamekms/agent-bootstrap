@@ -101,7 +101,7 @@ import {
   builtInCredentialScanner,
   credentialHoldReason,
 } from "./credential-scan.ts";
-import { canonicalJson, contentDigest } from "./model.ts";
+import { contentDigest } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import type { ChangedPath } from "./host-checks.ts";
 import { ConfigError } from "../config/messages.ts";
@@ -3868,6 +3868,7 @@ export class Conductor {
     if (
       approval.required &&
       (rebaseComparison ||
+        (rebased && rebased.binding.reviewRuleVersion !== reviewRuleVersion) ||
         (!rebased &&
           (!approved ||
             !matchesCheckApprovalBinding(approved.binding, binding))))
@@ -3887,7 +3888,8 @@ export class Conductor {
       const authorized = store.workflowWrite((db, audit) => {
         if (
           v2Task(db, task.id)?.revision !== state.revision ||
-          v2ApprovedChecks(db, state)?.approvalId !== rebased.approvalId
+          v2ApprovedChecks(db, state)?.approvalId !== rebased.approvalId ||
+          store.v2ReviewRulesVersion(state.goalId) !== reviewRuleVersion
         )
           return false;
         const evidence = {
@@ -3902,9 +3904,11 @@ export class Conductor {
           !db
             .query(
               `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
-           AND kind = 'task.check-approval-carried' AND data = ?`,
+           AND kind = 'task.check-approval-carried'
+           AND json_extract(data, '$.approvalId') = ?
+           AND json_extract(data, '$.head') = ?`,
             )
-            .get(task.id, canonicalJson(evidence))
+            .get(task.id, rebased.approvalId, head)
         )
           audit.append(
             "task.check-approval-carried",

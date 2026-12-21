@@ -10012,6 +10012,17 @@ for (const related of [false, true]) {
       });
       if (hold === "check-approval-required") {
         await reviewRetry.finish(restarted, store, f.taskId);
+        const reviewTier = () => {
+          const state = store.v2Task(f.taskId)!;
+          return store.evaluateV2ReviewTier(
+            state,
+            repo.gitDir,
+            store.v2MergeVersions(state),
+            store.workflowRead((db) => store.v2ReviewRun(db, state)),
+          );
+        };
+        const beforeRebase = await reviewTier();
+        assert.ok(beforeRebase.reasons.includes("check-approval"));
         await publishFixtureRebase(store, f, repo);
         await restarted.tick();
         const renewed = store.v2TaskOperatorView(f.taskId)?.checkApproval;
@@ -10063,9 +10074,153 @@ for (const related of [false, true]) {
           holdReason: null,
           baseMainCommit: repo.main(),
         });
+        if (!related) {
+          await restarted.tick();
+          const state = store.v2Task(f.taskId)!;
+          assert.equal(state.stage, "human-review");
+          const afterRebase = await reviewTier();
+          assert.deepEqual(afterRebase.reasons, beforeRebase.reasons);
+        }
       }
     });
   }
+}
+
+test(
+  "CheckApproval requests approval again after a clean rebase under changed review rules",
+  { timeout: 15_000 },
+  async () => {
+    using repo = checkRepository("input");
+    let checks = 0;
+    let humanPaths: string[] = [];
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      currentMain: repo.main,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async runCheck() {
+        checks++;
+        return checkExit();
+      },
+    });
+    f.store.configureHumanReview(
+      goalHumanReviewReader(f.root, () => humanPaths),
+    );
+    const conductor = await implement(f);
+    await conductor.tick();
+    const approved = f.store.v2TaskOperatorView(f.taskId)?.checkApproval;
+    assert.ok(approved);
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      approved.revision,
+      "approve-checks",
+      "operator-ui",
+    );
+    await conductor.tick();
+    assert.equal(checks, 1);
+    await conductor.tick();
+    assert.equal(f.stage().stage, "human-review");
+
+    humanPaths = ["docs/elsewhere.md"];
+    repo.advanceMain("README.md", "Moved main");
+    await publishFixtureRebase(f.store, f, repo);
+    await conductor.tick();
+    const renewed = f.store.v2TaskOperatorView(f.taskId)?.checkApproval;
+    assert.ok(renewed);
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    assert.equal(renewed.base, repo.main());
+    assert.equal(
+      renewed.checkDefinitionVersion,
+      approved.checkDefinitionVersion,
+    );
+    assert.notEqual(renewed.reviewRuleVersion, approved.reviewRuleVersion);
+    assert.equal(checks, 1);
+    const events = f.store.listEvents({ subjectId: f.taskId, limit: 100 });
+    assert.ok(
+      events.every(({ kind }) => kind !== "task.check-approval-carried"),
+    );
+  },
+);
+
+for (const movement of [
+  "trigger",
+  "unrelated",
+  "no triggers",
+  "review rules",
+] as const) {
+  test(
+    `host Check rebase compares real Git trees with ${movement} movement`,
+    { timeout: 15_000 },
+    async () => {
+      using repo = checkRepository();
+      let humanPaths: string[] = [];
+      using f = hostGateFixture(repo, {
+        vmDefinitions: [],
+        ...(movement !== "no triggers" && {
+          triggers: ["docs/example.md", "grading/launch.sh"],
+        }),
+        carryOver: true,
+      });
+      const repository = await ensurePrivateRepository(f.root);
+      await importGoalBase(repo.root, repository, repo.candidatePin.candidate);
+      f.execution.git = localGit(f.root, "candidate");
+      f.store.configureHumanReview(
+        goalHumanReviewReader(f.root, () => humanPaths),
+      );
+      const conductor = await implement(f);
+      await conductor.tick();
+      const approved = await f.answer();
+      assert.ok(approved.pin.subjectDigest);
+      await conductor.tick();
+      assert.deepEqual(f.order, ["native"]);
+      await conductor.tick();
+      assert.equal(f.stage().stage, "human-review");
+
+      if (movement === "review rules") humanPaths = ["docs/elsewhere.md"];
+      const path = movement === "trigger" ? "grading/launch.sh" : "README.md";
+      repo.advanceMain(path, "Moved main");
+      await publishFixtureRebase(f.store, f, repo);
+      await conductor.tick();
+      const renewed = f.store.v2HostCheckRequest(f.taskId);
+      const events = f.store.listEvents({ subjectId: f.taskId, limit: 100 });
+      const carry = events.find(
+        ({ kind }) => kind === "host-check.v2-carried-over",
+      );
+      if (movement === "unrelated") {
+        assert.equal(renewed, null);
+        assert.partialDeepStrictEqual(f.stage(), {
+          stage: "ai-review",
+          holdReason: null,
+        });
+        assert.deepEqual(f.order, ["native", "native"]);
+        assert.partialDeepStrictEqual(carry?.data, {
+          previousDigest: approved.pin.subjectDigest,
+          currentDigest: approved.pin.subjectDigest,
+        });
+      } else {
+        assert.ok(renewed?.pin.subjectDigest);
+        assert.equal(f.stage().holdReason, "host-check-required");
+        assert.equal(renewed.binding.base, repo.main());
+        assert.deepEqual(f.order, ["native"]);
+        assert.equal(carry, undefined);
+        if (movement === "review rules") {
+          assert.equal(renewed.pin.subjectDigest, approved.pin.subjectDigest);
+          assert.notEqual(
+            renewed.binding.reviewRuleVersion,
+            approved.binding.reviewRuleVersion,
+          );
+        } else {
+          assert.notEqual(
+            renewed.pin.subjectDigest,
+            approved.pin.subjectDigest,
+          );
+          assert.partialDeepStrictEqual(renewed.rebaseComparison, {
+            reason: "approval-subject-changed",
+            changedPaths: [path],
+          });
+        }
+      }
+    },
+  );
 }
 
 test("CheckApproval survives an infrastructure check-retry on the same candidate", async () => {

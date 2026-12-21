@@ -11,9 +11,12 @@
     "lo": "bun run src/local-orchestrator/cli.ts",
     "concierge": "bun run spike/local-orchestrator/concierge.ts",
     "build": "tsc -p tsconfig.build.json",
-    "lint": "oxlint src test && bun --bun stylelint 'src/**/*.css'",
+    "lint": "oxlint --ignore-path .prettierignore src test && bun --bun stylelint 'src/**/*.css'",
     "typecheck": "bun check -p tsconfig.json",
-    "verify": "bun fmt --check && bun lint && bun typecheck && bun run build && bun test"
+    "check:model": "node scripts/domaintrail.ts check",
+    "generate": "node scripts/domaintrail.ts generate",
+    "check:generated": "node scripts/domaintrail.ts check-generated",
+    "verify": "bun fmt --check && bun run check:generated && bun run check:model && bun lint && bun typecheck && bun run build && bun test"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
