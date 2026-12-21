@@ -5752,7 +5752,7 @@ function detailFold(
 type WorkOperation = {
   label: string;
   target?: HTMLElement | undefined;
-  reason?: string | undefined;
+  reason?: string | (() => string) | undefined;
   danger?: boolean;
   run?: boolean;
 };
@@ -5818,7 +5818,8 @@ function workMenu(
   const updateItems: (() => void)[] = [];
   function entry({ label, target, reason, run }: WorkOperation) {
     function unavailable() {
-      if (reason) return reason;
+      const message = typeof reason === "function" ? reason() : reason;
+      if (message) return message;
       if (!target?.isConnected || target.hidden) return "現在は使えません";
       if (
         target.closest("[data-operator-confirming]") ||
@@ -6761,7 +6762,7 @@ function goalDetail(
   publication: HTMLElement,
   opened: Set<string>,
   openTaskRecord: (taskId: string) => void,
-  stop: HTMLElement | undefined,
+  stop: WorkOperation,
   summary: {
     status: GoalListStatus;
     prs: number[];
@@ -6899,13 +6900,7 @@ function goalDetail(
   const root = group("div", "goal-detail work-detail", main);
   root.dataset.goalRef = goal.ref;
   const operations = goalOperations(root, goal);
-  if (stop)
-    operations.push({
-      label: "Workplace を全停止",
-      target: stop,
-      danger: true,
-      run: true,
-    });
+  operations.push(stop);
   header.append(workMenu(root, "Goal", goal.id, operations));
   return [root];
 }
@@ -10364,7 +10359,13 @@ function confirmedAction(
   start.dataset.focusKey = key;
   const focusStart = externalStart?.restoreFocus ?? (() => start.focus());
   start.addEventListener("click", () => {
-    if (start.disabled || start.hidden) return;
+    if (
+      start.disabled ||
+      start.hidden ||
+      start.getAttribute("aria-disabled") === "true" ||
+      cancelPendingAction.has(panel)
+    )
+      return;
     externalStart?.onStart();
     let applying = false;
     const cancelPending = () => {
@@ -10374,7 +10375,7 @@ function confirmedAction(
       return true;
     };
     cancelPendingAction.set(panel, cancelPending);
-    start.disabled = true;
+    if (!externalStart) start.disabled = true;
     options?.onConfirming(true);
     panel.dataset.operatorConfirming = "true";
     status.hidden = true;
@@ -10483,7 +10484,7 @@ function confirmedAction(
     confirmation.replaceChildren();
     confirmation.className = "";
     confirmation.hidden = true;
-    start.disabled = false;
+    if (!externalStart) start.disabled = false;
     options?.onConfirming(false);
     if (options) start.hidden = !options.available();
     delete panel.dataset.operatorConfirming;
@@ -12157,6 +12158,7 @@ export function workplaceStopControls(
   refresh: ActionRefresh,
   focusConcierge = () => {},
   externalStart?: ConfirmationTrigger,
+  onStopping?: () => void,
 ) {
   return confirmedAction(
     "Workplace を終える",
@@ -12180,8 +12182,10 @@ export function workplaceStopControls(
             : []),
         ],
         controls: [handoffDraft(channel, focusConcierge)],
-        apply: (confirm) =>
-          channel.request("workplace.stop", { confirm, revision }),
+        apply: async (confirm) => {
+          await channel.request("workplace.stop", { confirm, revision });
+          onStopping?.();
+        },
       };
     },
     refresh,
@@ -14415,7 +14419,31 @@ export function createHostPanel(
   const more = element("workplace-more");
   const menu = element("workplace-menu");
   const stopItem = element("workplace-stop-open") as HTMLButtonElement;
-  stopItem.disabled = !channel;
+  const stopDescription = element("workplace-stop-description");
+  const stopRoot = element("workplace-stop");
+  const settingsStopRoot = element("workplace-settings-stop");
+  let stopping = false;
+  let ended = false;
+
+  function stopUnavailable() {
+    if (ended) return "Workplace は終了しました。";
+    if (stopping) return "Workplace を終了しています。";
+    if (disconnected) return "ホストに接続されていません。";
+    return "";
+  }
+
+  function updateStopItems() {
+    const reason = stopUnavailable();
+    if (reason) stopItem.setAttribute("aria-disabled", "true");
+    else stopItem.removeAttribute("aria-disabled");
+    stopDescription.textContent =
+      reason || "実行中の Task と Concierge を停止します。";
+    const settingsStop = settingsStopRoot.querySelector("button");
+    if (settingsStop)
+      settingsStop.disabled =
+        Boolean(reason) ||
+        Boolean(settingsStop.closest("[data-operator-confirming]"));
+  }
 
   const goalsItem = element("workplace-menu-goals");
   const improvementsItem = element("workplace-menu-improvements");
@@ -14424,17 +14452,18 @@ export function createHostPanel(
   function focusMore() {
     more.focus({ preventScroll: true });
   }
-  function closeMenu() {
+  function closeMenu(restore = false) {
     if (menu.hidden) return;
     menu.hidden = true;
     more.setAttribute("aria-expanded", "false");
-    focusMore();
+    if (restore) focusMore();
   }
   function openMenu(last = false) {
-    closeStop(false);
+    closeStopAt(stopRoot, false);
+    if (stopRoot.querySelector("[data-operator-confirming]")) return;
     menu.hidden = false;
     more.setAttribute("aria-expanded", "true");
-    (last ? (stopItem.disabled ? settingsItem : stopItem) : goalsItem).focus();
+    menuItems.at(last ? -1 : 0)?.focus();
   }
   more.addEventListener("click", () => {
     if (menu.hidden) openMenu();
@@ -14446,13 +14475,23 @@ export function createHostPanel(
   ] as const) {
     item.addEventListener("click", () => {
       navigate({ tab });
-      focusMore();
     });
   }
   settingsItem.addEventListener("click", () => {
     closeMenu();
-    openSettings("delegation", more);
+    if (settings) element(`settings-${settings}`).focus();
+    else openSettings("delegation", more);
   });
+  function menuFocusOut({ relatedTarget }: FocusEvent) {
+    if (
+      relatedTarget instanceof Node &&
+      !menu.contains(relatedTarget) &&
+      !more.contains(relatedTarget)
+    )
+      closeMenu();
+  }
+  more.addEventListener("focusout", menuFocusOut);
+  menu.addEventListener("focusout", menuFocusOut);
   document.addEventListener(
     "click",
     (event) => {
@@ -14468,14 +14507,32 @@ export function createHostPanel(
   );
   document.addEventListener("keydown", (event) => {
     if (
-      menu.hidden ||
       event.key !== "Escape" ||
       event.isComposing ||
+      event.keyCode === 229 ||
       event.defaultPrevented
     )
       return;
-    closeMenu();
-    event.preventDefault();
+    if (!menu.hidden) {
+      closeMenu(true);
+      event.preventDefault();
+      return;
+    }
+    const active = document.activeElement;
+    if (document.getElementById("terminal")?.contains(active)) return;
+    if (closeStop()) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (
+      !document.getElementById("conversation")?.contains(active) &&
+      !active?.closest(
+        "input, textarea, select, [contenteditable]:not([contenteditable=false])",
+      ) &&
+      closeSettings()
+    )
+      event.preventDefault();
   });
   function menuKeys(event: KeyboardEvent) {
     if (event.isComposing || event.defaultPrevented) return;
@@ -14492,65 +14549,73 @@ export function createHostPanel(
       const last = key === "ArrowUp" || key === "End";
       if (menu.hidden) openMenu(last);
       else {
-        const available = menuItems.filter(
-          (item) => item !== stopItem || !stopItem.disabled,
-        );
-        const current = available.indexOf(
+        const current = menuItems.indexOf(
           document.activeElement as HTMLElement,
         );
         const index =
           current < 0 || key === "Home" || key === "End"
             ? last
-              ? available.length - 1
+              ? menuItems.length - 1
               : 0
-            : (current + available.length + (last ? -1 : 1)) % available.length;
-        available[index]?.focus();
+            : (current + menuItems.length + (last ? -1 : 1)) % menuItems.length;
+        menuItems[index]?.focus();
       }
     }
   }
   more.addEventListener("keydown", menuKeys);
   menu.addEventListener("keydown", menuKeys);
 
-  const stopRoot = element("workplace-stop");
-  const settingsStopRoot = element("workplace-settings-stop");
   settingsStopRoot.hidden = !channel;
   if (channel) {
+    const onStopping = () => {
+      stopping = true;
+    };
     const refreshStop: ActionRefresh = (message, unseen, reload = true) => {
+      updateStopItems();
       announceUnseen(message, unseen);
       if (reload) void refresh(false);
     };
     stopRoot.replaceChildren(
-      workplaceStopControls(channel, refreshStop, focusConcierge, {
-        button: stopItem,
-        onStart: closeMenu,
-        restoreFocus: focusMore,
-      }),
+      workplaceStopControls(
+        channel,
+        refreshStop,
+        focusConcierge,
+        { button: stopItem, onStart: closeMenu, restoreFocus: focusMore },
+        onStopping,
+      ),
     );
     settingsStopRoot.replaceChildren(
-      workplaceStopControls(channel, refreshStop, focusConcierge),
+      workplaceStopControls(
+        channel,
+        refreshStop,
+        focusConcierge,
+        undefined,
+        onStopping,
+      ),
     );
+  }
+  updateStopItems();
+
+  function closeStopAt(root: HTMLElement, restore: boolean) {
+    const panel = root.querySelector<HTMLElement>("[data-operator-confirming]");
+    if (panel) {
+      if (!cancelPendingAction.get(panel)?.()) return false;
+    } else {
+      const status = root.querySelector<HTMLElement>("p.meta");
+      if (!status || status.hidden) return false;
+      status.hidden = true;
+    }
+    if (restore) {
+      if (root === stopRoot) focusMore();
+      else root.querySelector("button")?.focus({ preventScroll: true });
+    }
+    return true;
   }
 
   function closeStop(restore = true) {
-    let closed = false;
-    for (const root of [stopRoot, settingsStopRoot]) {
-      const panel = root.querySelector<HTMLElement>(
-        "[data-operator-confirming]",
-      );
-      if (panel) {
-        if (!cancelPendingAction.get(panel)?.()) continue;
-      } else {
-        const status = root.querySelector<HTMLElement>("p.meta");
-        if (!status || status.hidden) continue;
-        status.hidden = true;
-      }
-      closed = true;
-      if (restore) {
-        if (root === stopRoot) focusMore();
-        else root.querySelector("button")?.focus({ preventScroll: true });
-      }
-    }
-    return closed;
+    const headerClosed = closeStopAt(stopRoot, restore);
+    const settingsClosed = closeStopAt(settingsStopRoot, restore);
+    return headerClosed || settingsClosed;
   }
 
   function breadcrumb(current: View, task?: TaskDetail) {
@@ -15720,7 +15785,17 @@ export function createHostPanel(
                   openTask(taskId);
                   focusTaskRecord = true;
                 },
-                stopItem,
+                {
+                  label: "Workplace を全停止",
+                  target: stopItem,
+                  reason: () =>
+                    stopUnavailable() ||
+                    (stopRoot.querySelector("[data-operator-confirming]")
+                      ? "Workplace の停止を確認中です。"
+                      : ""),
+                  danger: true,
+                  run: true,
+                },
                 goalSummary,
               );
             },
@@ -15968,7 +16043,9 @@ export function createHostPanel(
       showView(typeof screen === "string" ? { tab: screen } : screen, "push");
     },
     connect() {
+      if (disconnected) stopping = false;
       disconnected = false;
+      updateStopItems();
       if (settings === "memory") void memory?.search();
       inbox?.invalidate();
       if (view.hostCheck) showView(view, "none");
@@ -15979,17 +16056,18 @@ export function createHostPanel(
       if (failureWake !== undefined) previousView = "";
       clearFailureWake();
       disconnected = true;
+      updateStopItems();
       showHandoff();
       showConciergeLifecycle();
       updateHostCheck?.();
     },
     sessionEnded() {
+      ended = true;
       showHandoff();
       showConciergeLifecycle();
       closeStop(false);
       closeMenu();
-      stopItem.disabled = true;
-      settingsStopRoot.querySelector("button")?.setAttribute("disabled", "");
+      updateStopItems();
       notice.textContent = "Workplace は終了しました。";
     },
   };

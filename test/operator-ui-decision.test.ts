@@ -2086,6 +2086,9 @@ function hostDocument(t: TestContext) {
     "workplace-menu-improvements",
     "workplace-menu-settings",
     "workplace-stop-open",
+    "workplace-stop-description",
+    "conversation",
+    "terminal",
     "settings",
     "host-tabs",
     "connection",
@@ -2152,6 +2155,9 @@ function hostDocument(t: TestContext) {
     elements.get("workplace-menu-settings")!,
     elements.get("workplace-stop-open")!,
   );
+  elements
+    .get("workplace-stop-open")!
+    .append(elements.get("workplace-stop-description")!);
   new TestElement().append(
     elements.get("workplace-more")!,
     menu,
@@ -4335,76 +4341,98 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   click("workplace:stop:cancel", stop);
 });
 
-test("the Workplace menu restores focus on dismissal and opens the existing screens", async (t) => {
+function menuKey(target: EventTarget, key: string) {
+  return target.dispatchEvent(
+    Object.assign(new Event("keydown", { cancelable: true }), { key }),
+  );
+}
+
+test("the Workplace menu includes the disabled stop item in keyboard navigation", (t) => {
   const { elements } = hostDocument(t);
-  const host = createHostPanel();
+  createHostPanel();
   const more = elements.get("workplace-more")!;
   const menu = elements.get("workplace-menu")!;
   const goals = elements.get("workplace-menu-goals")!;
   const improvements = elements.get("workplace-menu-improvements")!;
-  const settings = elements.get("workplace-menu-settings")!;
-  const keydown = (target: EventTarget, key: string) =>
-    target.dispatchEvent(
-      Object.assign(new Event("keydown", { cancelable: true }), { key }),
-    );
+  const stopItem = elements.get("workplace-stop-open")!;
 
   assert.equal(menu.hidden, true);
   more.click();
   assert.equal(menu.hidden, false);
   assert.equal(more.getAttribute("aria-expanded"), "true");
   assert.equal(document.activeElement, goals);
-  keydown(menu, "ArrowDown");
+  menuKey(menu, "ArrowDown");
   assert.equal(document.activeElement, improvements);
-  keydown(menu, "End");
-  assert.equal(document.activeElement, settings);
-  keydown(menu, "ArrowDown");
+  menuKey(menu, "End");
+  assert.equal(document.activeElement, stopItem);
+  assert.equal(stopItem.getAttribute("aria-disabled"), "true");
+  assert.equal(stopItem.disabled, false);
+  assert.match(
+    elements.get("workplace-stop-description")!.textContent,
+    /接続されていません/,
+  );
+  stopItem.click();
+  assert.equal(menu.hidden, false);
+  menuKey(menu, "ArrowDown");
   assert.equal(document.activeElement, goals);
-  keydown(menu, "ArrowUp");
-  assert.equal(document.activeElement, settings);
-  menu.focus();
-  keydown(menu, "ArrowUp");
-  assert.equal(document.activeElement, settings);
-  menu.focus();
-  keydown(menu, "ArrowDown");
-  assert.equal(document.activeElement, goals);
-  assert.equal(keydown(document, "Escape"), false);
+  menuKey(menu, "ArrowUp");
+  assert.equal(document.activeElement, stopItem);
+  assert.equal(menuKey(document, "Escape"), false);
   assert.equal(menu.hidden, true);
   assert.equal(more.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, more);
 
-  keydown(more, "ArrowUp");
-  assert.equal(document.activeElement, settings);
-  for (const target of [goals, elements.get("tab-now")!]) {
+  menuKey(more, "ArrowUp");
+  assert.equal(document.activeElement, stopItem);
+  assert.equal(menuKey(menu, "Tab"), true);
+  assert.equal(menu.hidden, true);
+});
+
+test("the Workplace menu leaves focus with the new target on focusout, outside clicks, and navigation", async (t) => {
+  const { elements } = hostDocument(t);
+  const host = createHostPanel();
+  const more = elements.get("workplace-more")!;
+  const menu = elements.get("workplace-menu")!;
+  const goals = elements.get("workplace-menu-goals")!;
+  const improvements = elements.get("workplace-menu-improvements")!;
+  const input = new TestElement("input");
+  more.click();
+  const focusOut = (target: TestElement, relatedTarget: TestElement) => {
+    relatedTarget.focus();
+    target.dispatchEvent(
+      Object.assign(new Event("focusout"), { relatedTarget }),
+    );
+  };
+  focusOut(menu, more);
+  assert.equal(menu.hidden, false);
+  focusOut(more, goals);
+  assert.equal(menu.hidden, false);
+  focusOut(menu, input);
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, input);
+
+  more.click();
+  for (const target of [goals, input]) {
+    target.focus();
     const click = new Event("click");
     Object.defineProperty(click, "target", { value: target });
     document.dispatchEvent(click);
     assert.equal(menu.hidden, target !== goals);
   }
-  assert.equal(document.activeElement, more);
-  more.click();
-  more.click();
-  assert.equal(menu.hidden, true);
-  assert.equal(document.activeElement, more);
+  assert.equal(document.activeElement, input);
 
   more.click();
   goals.click();
   assert.equal(elements.get("goals")!.hidden, false);
   assert.equal(menu.hidden, true);
-  assert.equal(document.activeElement, more);
+  assert.equal(document.activeElement, elements.get("tab-goals"));
   more.click();
   improvements.click();
   assert.equal(elements.get("improvements")!.hidden, false);
   more.click();
-  settings.click();
-  assert.equal(elements.get("delegation")!.hidden, false);
-  more.click();
-  elements.get("settings-delegation")!.focus();
-  assert.equal(keydown(document, "Escape"), false);
+  host.show("now");
   assert.equal(menu.hidden, true);
-  assert.equal(document.activeElement, more);
-  assert.equal(elements.get("delegation")!.hidden, false);
-  assert.equal(host.closeSettings(), true);
-  assert.equal(document.activeElement, more);
+  assert.equal(document.activeElement, elements.get("tab-now"));
   await settle();
 });
 
@@ -4415,7 +4443,7 @@ test("selecting all-stop in the Workplace menu opens the existing confirmation",
     () => {},
     () => {},
   );
-  createHostPanel({
+  const host = createHostPanel({
     socket: { readyState: 1 },
     async request<M extends keyof Methods>(
       method: M,
@@ -4427,6 +4455,8 @@ test("selecting all-stop in the Workplace menu opens the existing confirmation",
       return methods[method](params);
     },
   } as WorkplaceChannel);
+  host.connect();
+  await settle();
   const more = elements.get("workplace-more")!;
   const menu = elements.get("workplace-menu")!;
   const stopItem = elements.get("workplace-stop-open")!;
@@ -4442,7 +4472,6 @@ test("selecting all-stop in the Workplace menu opens the existing confirmation",
   stopItem.click();
   assert.equal(menu.hidden, true);
   assert.equal(more.getAttribute("aria-expanded"), "false");
-  assert.equal(document.activeElement, more);
   await settle();
   assert.match(stop.visibleText, /実行中の Task が 2 件あります/);
   assert.ok(findAction("workplace:stop:confirm", stop));
@@ -4457,6 +4486,186 @@ test("selecting all-stop in the Workplace menu opens the existing confirmation",
   click("workplace:stop:cancel", stop);
   assert.equal(findAction("workplace:stop:confirm", stop), undefined);
   assert.equal(document.activeElement, more);
+  await settle();
+});
+
+test("the Workplace menu preserves the settings confirmation and Escape dismisses each layer in order", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const conversation = Object.assign(elements.get("conversation")!, {
+    ownerDocument: Object.assign(document, { defaultView: window }),
+    hidden: true,
+  });
+  const fab = new TestElement("button");
+  const close = new TestElement("button");
+  conversation.append(close, elements.get("terminal")!);
+  const html = (node: TestElement) => node as unknown as HTMLElement;
+  const concierge = createConciergeWindow(
+    html(conversation),
+    html(fab),
+    html(close),
+    html(new TestElement()),
+    html(new TestElement()),
+    Object.assign(new EventTarget(), { matches: false }),
+    () => {},
+    () => close.focus(),
+  );
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as WorkplaceChannel);
+  host.connect();
+  await settle();
+  concierge.open();
+
+  const more = elements.get("workplace-more")!;
+  const menu = elements.get("workplace-menu")!;
+  const settingsItem = elements.get("workplace-menu-settings")!;
+  const settings = elements.get("settings")!;
+  const workplace = elements.get("settings-workplace")!;
+  const settingsStop = elements.get("workplace-settings-stop")!;
+  more.click();
+  settingsItem.click();
+  assert.equal(elements.get("delegation")!.hidden, false);
+  workplace.click();
+  click("workplace:stop", settingsStop);
+  await settle();
+  const confirm = findAction("workplace:stop:confirm", settingsStop);
+  assert.ok(confirm);
+
+  more.click();
+  assert.equal(findAction("workplace:stop:confirm", settingsStop), confirm);
+  settingsItem.click();
+  assert.equal(elements.get("workplace-settings")!.hidden, false);
+  assert.equal(document.activeElement, workplace);
+  assert.equal(findAction("workplace:stop:confirm", settingsStop), confirm);
+  more.click();
+
+  // The fixture dispatches separately to document and window.
+  const escape = () => {
+    const event = Object.assign(new Event("keydown", { cancelable: true }), {
+      key: "Escape",
+    });
+    document.dispatchEvent(event);
+    if (!event.cancelBubble) window.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+  };
+  escape();
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, more);
+  assert.equal(findAction("workplace:stop:confirm", settingsStop), confirm);
+  escape();
+  assert.equal(findAction("workplace:stop:confirm", settingsStop), undefined);
+  assert.equal(
+    document.activeElement,
+    findAction("workplace:stop", settingsStop),
+  );
+  assert.equal(settings.hidden, false);
+  escape();
+  assert.equal(settings.hidden, true);
+  assert.equal(conversation.hidden, false);
+  close.focus();
+  escape();
+  assert.equal(conversation.hidden, true);
+  assert.equal(document.activeElement, fab);
+  await settle();
+});
+
+test("the Workplace menu closes its own preview and stays closed while a stop is awaiting a response", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const response = Promise.withResolvers<Methods["workplace.stop"]["result"]>();
+  const calls: string[] = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method.startsWith("workplace.stop")) calls.push(method);
+      if (method === "workplace.stop") return response.promise;
+      return methods[method](params);
+    },
+  } as WorkplaceChannel);
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click("goal-G1", goals);
+  await settle();
+  const more = elements.get("workplace-more")!;
+  const menu = elements.get("workplace-menu")!;
+  const stop = elements.get("workplace-stop")!;
+  const stopItem = elements.get("workplace-stop-open")!;
+  const goalStop = (expected: RegExp) => {
+    const { trigger, menu } = operationsMenu(goals, "Goal");
+    const action = operationItem(menu, "Workplace を全停止");
+    assert.equal(action.getAttribute("aria-disabled"), "true");
+    assert.match(action.parent!.visibleText, expected);
+    action.click();
+    assert.equal(menu.hidden, false);
+    menuKey(trigger.parent!, "Escape");
+  };
+
+  host.disconnect();
+  goalStop(/ホストに接続されていません/);
+  host.connect();
+  await settle();
+  more.click();
+  stopItem.click();
+  await settle();
+  assert.ok(findAction("workplace:stop:confirm", stop));
+  goalStop(/Workplace の停止を確認中/);
+  more.click();
+  assert.equal(menu.hidden, false);
+  assert.equal(findAction("workplace:stop:confirm", stop), undefined);
+  stopItem.click();
+  await settle();
+  const confirmation = findAction("workplace:stop:confirm", stop);
+  click("workplace:stop:confirm", stop);
+  more.click();
+  menuKey(more, "ArrowUp");
+  assert.equal(menu.hidden, true);
+  assert.equal(more.getAttribute("aria-expanded"), "false");
+  assert.equal(findAction("workplace:stop:confirm", stop), confirmation);
+
+  response.resolve({ stopping: true });
+  await settle();
+  assert.equal(findAction("workplace:stop:confirm", stop), undefined);
+  more.click();
+  assert.equal(menu.hidden, false);
+  menuKey(menu, "End");
+  assert.equal(document.activeElement, stopItem);
+  assert.equal(stopItem.getAttribute("aria-disabled"), "true");
+  assert.match(
+    elements.get("workplace-stop-description")!.textContent,
+    /終了しています/,
+  );
+  stopItem.click();
+  assert.equal(menu.hidden, false);
+  assert.deepEqual(calls, [
+    "workplace.stopPreview",
+    "workplace.stopPreview",
+    "workplace.stop",
+  ]);
+  host.disconnect();
+  host.sessionEnded();
+  goalStop(/Workplace は終了しました/);
+  assert.equal(
+    findAction("workplace:stop", elements.get("workplace-settings-stop")!)!
+      .disabled,
+    true,
+  );
   await settle();
 });
 

@@ -688,30 +688,6 @@ if (channel) {
   }
 }
 
-document.addEventListener("keydown", (event) => {
-  if (
-    event.key !== "Escape" ||
-    event.defaultPrevented ||
-    event.isComposing ||
-    event.keyCode === 229 ||
-    terminal.contains(document.activeElement)
-  )
-    return;
-  if (panel.closeStop()) {
-    event.preventDefault();
-    event.stopPropagation();
-    return;
-  }
-  if (
-    !conversation.contains(document.activeElement) &&
-    !document.activeElement?.closest(
-      "input, textarea, select, [contenteditable]:not([contenteditable=false])",
-    )
-  ) {
-    if (panel.closeSettings()) event.preventDefault();
-  }
-});
-
 const themeKey = "workplace-theme";
 const themes = ["system", "light", "dark"] as const;
 type Theme = (typeof themes)[number];
