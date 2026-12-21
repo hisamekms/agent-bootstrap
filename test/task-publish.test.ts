@@ -53,6 +53,7 @@ import {
 import {
   conciergeInbox,
   projectInbox,
+  remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
 import {
   aiPending,
@@ -106,6 +107,7 @@ import {
   type TaskPublishGit,
 } from "../src/publish/tasks.ts";
 import {
+  appendLegacyFixtureEvent,
   orchestratorFixture,
   openTestStore,
   reopenAfterSchedulerStop,
@@ -5152,7 +5154,7 @@ for (const sampled of [false, true]) {
 for (const method of ["off", "merge", "squash"] as const) {
   test(`switching a rule-approved Goal to ${method} voids the approval and opens human review`, async () => {
     using f = fixture();
-    await prepareAiTier(f);
+    const { repo, base, head, configuration } = await prepareAiTier(f);
     goalSwitch(f, "squash");
     const publisher = f.publisher();
     await publisher.tick();
@@ -5177,6 +5179,57 @@ for (const method of ["off", "merge", "squash"] as const) {
       f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier,
       "human",
     );
+    if (method !== "off") return;
+
+    const source = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const waiting = f.stage();
+    assert.equal(waiting.baseMainCommit, base);
+    assert.equal(waiting.candidateCommit, head);
+    assert.equal(
+      f.events().filter(({ kind }) => kind === "task.publish-ready").length,
+      1,
+    );
+    const start = Date.parse(waiting.updatedAt);
+    const remind = (elapsed: number) =>
+      remindHumanWaits(source, undefined, () => start + elapsed);
+    assert.equal(remind(hour - 1).size, 0);
+    const issued = remind(hour);
+    assert.equal(issued.size, 1);
+
+    repo.git("switch", "--quiet", "-c", "unrelated-main", base);
+    repo.write("unrelated", "upstream\n");
+    const onto = repo.commit("docs: advance main");
+    await importGoalBase(repo.checkout, configuration.gitDir, onto);
+    const local = localGit(f.root, taskBranch(f.taskId));
+    await local.initializePrivateBranch(base, f.taskId);
+    await local.pinTaskCandidate(f.taskId, base, head);
+    f.git.rebase = taskPublishGit(f.root, repo.checkout).rebase;
+    const conductor = reviewConductor(f, [], base, head, configuration.gitDir);
+    f.main(onto);
+    await publisher.tick();
+    assert.equal(f.stage().stage, "check");
+    await conductor.tick();
+    await conductor.tick();
+    await publisher.tick();
+
+    assert.equal(f.stage().baseMainCommit, onto);
+    assert.notEqual(f.stage().candidateCommit, head);
+    const item = projectInbox(source).find(
+      ({ kind }) => kind === "task-v2-review",
+    );
+    assert.ok(item?.reminder && issued.has(item.reminder.id));
+    for (const threshold of [4 * hour, 12 * hour]) {
+      assert.equal(remind(threshold - 1).size, 0);
+      assert.equal(remind(threshold).size, 1);
+      assert.equal(remind(threshold).size, 0);
+    }
+    const receipts = f
+      .events()
+      .filter(({ kind }) => kind === "inbox.human-wait-reminded");
+    assert.equal(receipts.length, 3);
+    for (const receipt of receipts)
+      assert.partialDeepStrictEqual(receipt.data, { since: waiting.updatedAt });
   });
 }
 
@@ -5681,6 +5734,257 @@ test("a v2 Goal switch uses the operator's revision-bound confirmation and ignor
   assert.equal(operatorGoal(f.store, f.goalId)?.publish.autoMerge, "squash");
 });
 
+test("a resumed review wait keeps its deadline across a clean rebase", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const conductor = reviewConductor(f, []);
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "foreign-head",
+    holdReason: "foreign-head",
+  });
+  assert.equal(f.stage().holdReason, "foreign-head");
+  f.action("resume");
+  const resumedAt = f.stage().updatedAt;
+  const start = Date.parse(resumedAt);
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  const remind = (elapsed: number) =>
+    remindHumanWaits(source, undefined, () => start + elapsed);
+  assert.equal(remind(hour - 1).size, 0);
+  const first = remind(hour);
+  assert.equal(first.size, 1);
+
+  f.main(newMain);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "check");
+  await conductor.tick();
+  await conductor.tick();
+  await publisher.tick();
+  assert.equal(f.stage().baseMainCommit, newMain);
+  const review = projectInbox(source).find(
+    ({ kind }) => kind === "task-v2-review",
+  );
+  assert.ok(review?.reminder && first.has(review.reminder.id));
+  assert.equal(remind(4 * hour - 1).size, 0);
+  assert.equal(remind(4 * hour).size, 1);
+  assert.equal(remind(12 * hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: resumedAt,
+    thresholdMs: 12 * hour,
+  });
+});
+
+test("an already published review can become human after resuming a hold", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  assert.partialDeepStrictEqual(ready.data, { awaitingHuman: false });
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "foreign-head",
+    holdReason: "foreign-head",
+  });
+  f.action("resume");
+  goalSwitch(f, "off");
+  await publisher.tick();
+
+  const source = { store: f.store, target: f.root };
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  assert.equal(
+    f.events().find(({ kind }) => kind === "task.publish-ready")?.id,
+    ready.id,
+  );
+  const tier = f.events().find(({ kind }) => kind === "task.review-tier")!;
+  assert.partialDeepStrictEqual(tier.data, { tier: "human" });
+  const hour = 3_600_000;
+  const start = Date.parse(tier.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  const receipt = f
+    .events()
+    .find(({ kind }) => kind === "inbox.human-wait-reminded");
+  assert.partialDeepStrictEqual(receipt?.data, {
+    waitId: `task-human-wait:${tier.id}`,
+    since: tier.at,
+    thresholdMs: hour,
+  });
+});
+
+test("a review wait excludes the Investigator's Workplace restart repair", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const repairingAt = new Date(Date.now() - 5 * hour).toISOString();
+  f.store.workflowWrite((db) => {
+    const revision = f.stage().revision;
+    for (const [index, reason] of [
+      "host-error",
+      "investigator-workplace-restart",
+      "repair-action-fixed",
+    ].entries()) {
+      appendLegacyFixtureEvent(
+        db,
+        repairingAt,
+        "task.stage-changed",
+        "task",
+        f.taskId,
+        {
+          to: "implement",
+          hold: "host-error",
+          revision: revision + index,
+          reason,
+        },
+      );
+    }
+  });
+  f.ready();
+  await f.publisher().tick();
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  const start = Date.parse(ready.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: ready.at,
+    thresholdMs: hour,
+  });
+});
+
+test("a review wait starts after the Investigator solves an earlier hold", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const old = new Date(Date.now() - 5 * hour).toISOString();
+  f.store.workflowWrite((db) => {
+    // Older histories can record the Investigator's transition without a start.
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", f.taskId, {
+      to: "implement",
+      hold: "actor-failed",
+      revision: f.stage().revision,
+      stop: { kind: "human-only", diagnosable: true },
+    });
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", f.taskId, {
+      to: "implement",
+      reason: "investigator-stage-retry",
+      revision: f.stage().revision + 1,
+    });
+  });
+  f.ready();
+  await f.publisher().tick();
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  const start = Date.parse(ready.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: ready.at,
+    thresholdMs: hour,
+  });
+});
+
+for (const reason of [
+  "remote-checks-failed",
+  "remote-enforcement-unverified",
+] as const) {
+  test(`a Goal auto-merge starts a human wait at ${reason}`, async () => {
+    using f = fixture();
+    const source = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const publisher = f.publisher(undefined, undefined, true, 6 * hour);
+    f.provider.baseEnforcement = async () => "unknown";
+    goalSwitch(f, "squash");
+    f.ready();
+    await publisher.tick();
+    f.action("approve");
+    if (reason === "remote-checks-failed") {
+      const approval = f
+        .events()
+        .find(({ kind }) => kind === "task.operator-action")!;
+      // Before awaitingHuman was recorded, the Goal setting identified automatic merges.
+      f.store.workflowWrite((db) =>
+        appendLegacyFixtureEvent(
+          db,
+          new Date(Date.now() - 5 * hour).toISOString(),
+          "task.merge-ready",
+          "task",
+          f.taskId,
+          {
+            approvalId: approval.id,
+            number: f.pr()!.number,
+            head: f.pr()!.head,
+            base: f.pr()!.baseHead,
+          },
+        ),
+      );
+    }
+    f.prState({ mergeable: "blocked", checks: "pending" });
+    await publisher.tick();
+    const ready = f.events().find(({ kind }) => kind === "task.merge-ready")!;
+    if (reason === "remote-enforcement-unverified")
+      assert.partialDeepStrictEqual(ready.data, { awaitingHuman: false });
+    assert.ok(
+      !projectInbox(source).some(
+        ({ kind }) => kind === "task-v2-merge" || kind === "task-v2-held",
+      ),
+    );
+    f.advanceClock(4 * hour);
+    f.prState(
+      reason === "remote-checks-failed"
+        ? { mergeable: "blocked", checks: "failed" }
+        : { mergeable: "clean", checks: "passed" },
+    );
+    await publisher.tick();
+    const wait = f
+      .events()
+      .find(
+        ({ kind, data }) =>
+          kind ===
+            (reason === "remote-checks-failed"
+              ? "task.stage-changed"
+              : "task.merge-precheck") &&
+          (data as { reason?: string }).reason === reason,
+      )!;
+    assert.ok(
+      projectInbox(source).some(
+        ({ kind }) =>
+          kind ===
+          (reason === "remote-checks-failed"
+            ? "task-v2-held"
+            : "task-v2-merge"),
+      ),
+    );
+    const start = Date.parse(wait.at);
+    assert.ok(start > Date.parse(ready.at));
+    assert.equal(
+      remindHumanWaits(source, undefined, () => start + hour - 1).size,
+      0,
+    );
+    assert.equal(
+      remindHumanWaits(source, undefined, () => start + hour).size,
+      1,
+    );
+    assert.partialDeepStrictEqual(f.events()[0]?.data, {
+      since: wait.at,
+      thresholdMs: hour,
+    });
+  });
+}
+
 for (const trigger of ["rule", "goal-auto-merge"] as const) {
   test(`unverified base protection waits for explicit authorization of a ${trigger} merge`, async () => {
     using f = fixture();
@@ -6010,7 +6314,35 @@ for (const outcome of [
       await conductor.tick();
       assert.equal(f.stage().stage, stage);
     }
+    const reminderSource = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const reminderThresholds = () =>
+      f
+        .events()
+        .filter(({ kind }) => kind === "inbox.human-wait-reminded")
+        .map(({ data }) => (data as { thresholdMs: number }).thresholdMs);
     await publisher.tick();
+    if (outcome === "human-approve-only") {
+      assert.ok(
+        projectInbox(reminderSource).some(
+          ({ kind, subject }) =>
+            kind === "task-v2-review" && subject.taskId === f.taskId,
+        ),
+      );
+      const reviewAt = Date.parse(
+        f.events().find(({ kind }) => kind === "task.publish-ready")!.at,
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => reviewAt + hour - 1)
+          .size,
+        0,
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => reviewAt + hour).size,
+        1,
+      );
+      assert.deepEqual(reminderThresholds(), [hour]);
+    }
     sibling.action("approve", undefined, "squash");
     sibling.prState({ mergeable: "blocked" });
     if (humanApproval)
@@ -6024,6 +6356,34 @@ for (const outcome of [
     if (humanApproval) f.prState({ mergeable: "blocked" });
     await publisher.tick();
     assert.equal(f.stage().stage, "merge-queue");
+    let mergeWaitAt = 0;
+    if (outcome === "human-approve-only") {
+      const ready = f.events().find(({ kind }) => kind === "task.merge-ready")!;
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "merge-queue",
+        reason: "foreign-head",
+        holdReason: "foreign-head",
+      });
+      f.action("resume");
+      const resumedAt = f.stage().updatedAt;
+      mergeWaitAt = Date.parse(resumedAt);
+      assert.equal(
+        f.events().find(({ kind }) => kind === "task.merge-ready")?.id,
+        ready.id,
+      );
+      assert.ok(
+        projectInbox(reminderSource).some(
+          ({ kind, subject }) =>
+            kind === "task-v2-merge" && subject.taskId === f.taskId,
+        ),
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => mergeWaitAt + hour)
+          .size,
+        1,
+      );
+      assert.deepEqual(reminderThresholds(), [hour, hour]);
+    }
     sibling.prState({ mergeable: "clean" });
     f.advanceClock(61_000);
     await publisher.tick();
@@ -6335,6 +6695,50 @@ for (const outcome of [
         assert.ok(
           !f.events().some(({ kind }) => kind === "task.merge-authorized"),
         );
+        if (outcome === "human-approve-only") {
+          await publisher.tick();
+          assert.equal(
+            f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+            "human-merge",
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 4 * hour - 1,
+            ).size,
+            0,
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 4 * hour,
+            ).size,
+            1,
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 12 * hour,
+            ).size,
+            1,
+          );
+          const receipts = f
+            .events()
+            .filter(({ kind }) => kind === "inbox.human-wait-reminded");
+          for (const receipt of receipts.slice(0, 3))
+            assert.partialDeepStrictEqual(receipt.data, {
+              since: new Date(mergeWaitAt).toISOString(),
+            });
+          assert.deepEqual(reminderThresholds(), [
+            12 * hour,
+            4 * hour,
+            hour,
+            hour,
+          ]);
+        }
         if (!switchOffAfterApproval) goalSwitch(f, "squash");
         if (outcome !== "human-approve-only-strict") {
           await publisher.tick();
@@ -8638,10 +9042,13 @@ for (const related of [false, true]) {
       assert.equal(item.kind, related ? "task-v2-review" : "task-v2-merge");
       if (related) {
         assert.equal(view.wait?.waitingFor, "human-review");
-        // 現状の記録。approval-carry-over では Check 入力の変更時に再承認を求める。
         assert.partialDeepStrictEqual(view.reviewTier, {
           tier: "human",
-          reasons: ["project-human-only", "goal-auto-merge-off"],
+          reasons: [
+            "project-human-only",
+            "goal-auto-merge-off",
+            "human-approval-not-carried",
+          ],
         });
         assert.ok(
           !f.events(store).some(({ kind }) => kind === "task.approval-carried"),

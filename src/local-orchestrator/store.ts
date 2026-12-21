@@ -25,6 +25,7 @@ import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import {
   humanWaitDigestEvent,
   humanWaitReminderEvent,
+  humanWaitDeliveryEvent,
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
@@ -3026,19 +3027,35 @@ export class OrchestratorStore {
       try {
         // An answer or another observer may have committed since the inbox read.
         if (this.#dataVersion() !== version) return issued;
-        for (const { wait, waitedMs, stage } of due)
+        for (const { wait, waitedMs, thresholdMs } of due)
           issued.add(
             audit.append(humanWaitReminderEvent, wait.subject, wait.subjectId, {
               waitId: wait.key,
               kind: wait.kind,
               since: wait.since,
               waitedMs,
-              stage,
+              thresholdMs,
             }),
           );
         return issued;
       } catch {
         // A failed diagnostic append rolls back without quarantining the writer.
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
+  }
+
+  recordHumanWaitDelivery(ids: readonly string[]) {
+    this.#workflowWrite((db, audit) => {
+      try {
+        const delivered = db.query(
+          "SELECT 1 FROM events WHERE subject_id = ? AND kind = ?",
+        );
+        for (const id of ids) {
+          if (!delivered.get(id, humanWaitDeliveryEvent))
+            audit.append(humanWaitDeliveryEvent, "project", id, {});
+        }
+      } catch {
         throw new OrchestratorStoreError("write-failed");
       }
     }, true);
@@ -4505,6 +4522,7 @@ export class OrchestratorStore {
       );
       if (approval?.ready)
         audit.append("task.merge-ready", "task", taskId, {
+          awaitingHuman: true,
           approvalId: approval.id,
           number: resumed.prNumber,
           head: resumed.candidateCommit,
@@ -10150,7 +10168,9 @@ export class OrchestratorStore {
         !matchesCheckApprovalBinding(request.binding, input.binding) ||
         this.#v2ReviewRulesVersion() !== request.binding.reviewRuleVersion ||
         input.digest !== request.pin.digest ||
-        input.pin.digest !== request.pin.digest
+        input.pin.digest !== request.pin.digest ||
+        (request.pin.subjectDigest !== undefined &&
+          request.pin.subjectDigest !== input.pin.subjectDigest)
       )
         throw new OrchestratorStoreError("stale-digest");
       const { revision: _revision, ...evidence } = request;
@@ -14556,6 +14576,25 @@ ${result.tail}`,
       }
       return results;
     });
+  }
+
+  proposalPanelAnswer(
+    proposal: NonNullable<ReturnType<OrchestratorStore["getProposalDetails"]>>,
+  ) {
+    const approve =
+      proposal.kind !== "host-check" &&
+      permitsPanelAnswer(proposal.origin, proposal, "approve");
+    const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
+    const takeover = proposal.policy === "agent" && (!approve || !reject);
+    const agentFailed = takeover
+      ? this.exhaustedAgentApproval(proposal.id)
+      : null;
+    return {
+      approve,
+      reject,
+      ...(takeover && { takeover: true as const }),
+      ...(agentFailed && { agentFailed }),
+    };
   }
 
   getProposalDetails(

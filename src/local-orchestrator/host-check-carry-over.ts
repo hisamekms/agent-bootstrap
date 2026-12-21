@@ -98,10 +98,17 @@ async function carryOverEvidence(
   try {
     tree = await git.commitTreeEntries(candidate);
     source = context.source();
-    if (source)
-      changes = await git.commitTreeChanges(source.candidate, candidate);
   } catch {
     return { evidence };
+  }
+  if (source) {
+    try {
+      changes = await git.commitTreeChanges(source.candidate, candidate);
+    } catch {
+      if (!context.compareAllChecks) return { evidence };
+      // The tree fingerprint is available even when a display diff is missing.
+      source = undefined;
+    }
   }
 
   try {

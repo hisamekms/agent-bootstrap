@@ -339,5 +339,14 @@ Rejection sends the candidate back to implementation and spends one round
 trip. Merge stays a separate v2 decision. When every required host check
 opts in, the host can carry over a direct approval within the same Task
 attempt and base, subject to the input comparisons above and the current
-Check and review rules. The exclusive job slot, audit, tamper checks and
+Check and review rules. It can also carry approval across a clean rebase
+recorded in the Task's stage history, including when retries kept the
+same base and candidate before the rebase. The host compares the saved
+approval subject digest with the digest for the rebased candidate. This
+covers the Check definitions, declared inputs and trigger paths, executable
+identity, environment archive and protected paths. The host records both
+digests before running a host check with carried approval. If the digest
+changes or cannot be verified, Workplace requests approval again and shows
+the reason and any available input paths and diff from the approved
+candidate. The exclusive job slot, audit, tamper checks and
 `hostCheck.clearInterrupted` recovery action also apply to v2.

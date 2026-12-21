@@ -5,6 +5,10 @@ import {
 } from "./check-approval.ts";
 import type { CheckRunStart } from "./check-runner.ts";
 import { matchesHostCheckCarryOver } from "./host-check-carry-over.ts";
+import {
+  checkApprovalComparisonAudit,
+  type CheckApprovalComparison,
+} from "./check-approval-comparison.ts";
 import type { HostCheckOutcome } from "./host-check-run.ts";
 import type { HostCheckContent } from "./host-checks.ts";
 import { canonicalJson, ContractError, contentDigest } from "./model.ts";
@@ -14,15 +18,21 @@ import {
   finishCheckRun,
   saveV2CheckEvidence,
   transitionV2Task,
+  v2CheckApprovalLineage,
   v2Task,
   type V2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
 type ApprovalPin = HostCheckContent["hostCheck"];
+type ComparablePin = ApprovalPin & { subjectDigest?: string };
 export type V2HostCheckPin = Omit<ApprovalPin, "checks"> & {
+  subjectDigest?: string;
+  definitionDigest?: string;
   checks: readonly (ApprovalPin["checks"][number] & {
     readonly timeoutMs: number;
+    readonly triggers?: readonly string[];
+    readonly inputs?: readonly string[];
   })[];
 };
 
@@ -34,6 +44,7 @@ export interface V2HostCheckRequest {
   exposure: string;
   carryOverNotice?: string | undefined;
   previousPinUnavailable?: true;
+  rebaseComparison?: CheckApprovalComparison;
 }
 
 export type V2HostCheckAnswer = {
@@ -42,7 +53,7 @@ export type V2HostCheckAnswer = {
   digest: string;
   acknowledgeExposure: boolean;
   binding: CheckApprovalBinding;
-  pin: ApprovalPin;
+  pin: V2HostCheckPin;
 };
 
 export type V2HostCheckAuthorization = {
@@ -53,6 +64,8 @@ export type V2HostCheckAuthorization = {
 
 type DirectApproval = V2HostCheckAuthorization & {
   request: V2HostCheckRequest;
+  rebased: boolean;
+  lapsed: boolean;
 };
 
 export type V2HostCheckStart = {
@@ -123,11 +136,19 @@ export function saveV2HostCheckRequest(
     throw new ContractError();
   const revision = state.revision + 1;
   saveV2CheckEvidence(db, state.taskId, revision, "approval", request);
+  if (request.rebaseComparison)
+    audit.append("host-check.v2-approval-lapsed", "task", state.taskId, {
+      ...request.binding,
+      ...checkApprovalComparisonAudit(request.rebaseComparison),
+    });
   audit.append("host-check.v2-requested", "task", state.taskId, {
     revision,
     ...request.binding,
     journalAttempt: request.attempt,
     digest: request.pin.digest,
+    ...(request.pin.subjectDigest && {
+      subjectDigest: request.pin.subjectDigest,
+    }),
     requestDigest: contentDigest(request),
   });
 }
@@ -165,6 +186,9 @@ export function recordV2HostCheckDecision(
     ...request.binding,
     journalAttempt: state.journalAttempt,
     digest: request.pin.digest,
+    ...(request.pin.subjectDigest && {
+      subjectDigest: request.pin.subjectDigest,
+    }),
     requestDigest: contentDigest(request),
     acknowledgeExposure,
   });
@@ -181,21 +205,24 @@ function directApprovals(
       requestRevision: number;
       requestDigest: string;
       decisionData: string;
+      lapsed: number;
     }>(
       `SELECT a.id AS approvalId,
          json_extract(a.data, '$.requestRevision') AS requestRevision,
          json_extract(a.data, '$.requestDigest') AS requestDigest,
-         a.data AS decisionData
+         a.data AS decisionData,
+         EXISTS (
+           SELECT 1 FROM events lost
+           WHERE lost.kind = 'host-check.v2-approval-lapsed'
+             AND lost.subject_kind = 'task' AND lost.subject_id = ?1
+             AND json_extract(lost.data, '$.approvalId') = a.id
+         ) AS lapsed
        FROM events a
        WHERE a.kind = 'host-check.v2-decided' AND a.subject_kind = 'task' AND a.subject_id = ?1
          AND json_extract(a.data, '$.decision') = 'approve'
          AND json_extract(a.data, '$.origin') = 'operator-ui'
          AND json_extract(a.data, '$.answerer.kind') = 'human'
          AND json_extract(a.data, '$.acknowledgeExposure') = 1
-         AND json_extract(a.data, '$.base') = ?2
-         AND json_extract(a.data, '$.journalAttempt') = ?3
-         AND json_extract(a.data, '$.checkDefinitionVersion') = ?4
-         AND json_extract(a.data, '$.reviewRuleVersion') = ?5
          AND NOT EXISTS (
            SELECT 1 FROM events b
            WHERE b.subject_kind = 'task' AND b.subject_id = ?1
@@ -205,36 +232,116 @@ function directApprovals(
                OR (b.kind = 'host-check.v2-settled'
                  AND json_extract(b.data, '$.status') IN ('interrupted', 'tampered', 'host-fault', 'credentials'))
                OR (b.kind = 'host-check.v2-decided'
-                 AND json_extract(b.data, '$.decision') = 'reject'
-                 AND json_extract(b.data, '$.base') = ?2
-                 AND json_extract(b.data, '$.journalAttempt') = ?3)
+                 AND (json_extract(b.data, '$.decision') = 'reject'
+                   OR json_extract(a.data, '$.journalAttempt') < ?2))
              )
          )
        ORDER BY a.rowid DESC`,
     )
-    .all(
-      state.taskId,
-      binding.base,
-      state.journalAttempt,
-      binding.checkDefinitionVersion,
-      binding.reviewRuleVersion,
-    )
-    .flatMap(({ approvalId, requestRevision, requestDigest, decisionData }) => {
-      const request = requestAtRevision(db, state.taskId, requestRevision);
-      return request &&
-        !request.previousPinUnavailable &&
-        contentDigest(request) === requestDigest &&
-        matchesCheckApprovalBinding(request.binding, JSON.parse(decisionData))
-        ? [{ approvalId, requestRevision, request }]
-        : [];
-    });
+    .all(state.taskId, state.journalAttempt)
+    .flatMap(
+      ({
+        approvalId,
+        requestRevision,
+        requestDigest,
+        decisionData,
+        lapsed,
+      }) => {
+        const request = requestAtRevision(db, state.taskId, requestRevision);
+        if (
+          !request ||
+          request.previousPinUnavailable ||
+          contentDigest(request) !== requestDigest ||
+          !matchesCheckApprovalBinding(
+            request.binding,
+            JSON.parse(decisionData),
+          )
+        )
+          return [];
+        const sameAttempt =
+          request.attempt === state.journalAttempt &&
+          request.binding.base === binding.base &&
+          request.binding.checkDefinitionVersion ===
+            binding.checkDefinitionVersion &&
+          request.binding.reviewRuleVersion === binding.reviewRuleVersion;
+        const rebase =
+          request.attempt < state.journalAttempt &&
+          hostApprovalRebase(db, state, approvalId, request);
+        return sameAttempt || rebase
+          ? [
+              {
+                approvalId,
+                requestRevision,
+                request,
+                rebased: !!rebase,
+                lapsed: lapsed === 1,
+              },
+            ]
+          : [];
+      },
+    );
 }
 
-function carryOverSource({ approvalId, request }: DirectApproval) {
+function hostApprovalRebase(
+  db: Connection,
+  state: V2Task,
+  approvalId: string,
+  request: V2HostCheckRequest,
+) {
+  const anchor = db
+    .query<{
+      id: string;
+      base: string;
+      head: string;
+      attempt: number;
+    }>(
+      `SELECT carry.id, json_extract(carry.data, '$.base') AS base,
+       json_extract(carry.data, '$.head') AS head,
+       json_extract(carry.data, '$.journalAttempt') AS attempt
+     FROM events approval JOIN events carry
+       ON carry.subject_kind = 'task' AND carry.subject_id = approval.subject_id
+       AND carry.rowid > approval.rowid AND carry.kind = 'host-check.v2-carried-over'
+     WHERE approval.id = ? AND approval.subject_id = ?
+       AND json_extract(carry.data, '$.approvalId') = approval.id
+       AND json_extract(carry.data, '$.currentDigest') = ?
+     ORDER BY carry.rowid DESC LIMIT 1`,
+    )
+    .get(approvalId, state.taskId, request.pin.subjectDigest ?? null);
+  if (anchor) {
+    const lineage = v2CheckApprovalLineage(
+      db,
+      state,
+      anchor.id,
+      anchor,
+      anchor.attempt,
+    );
+    // A recorded carry covers its own attempt. A retry after that host
+    // batch needs another clean rebase before using the same approval.
+    if (lineage)
+      return lineage === "rebase" || anchor.attempt === state.journalAttempt;
+  }
+  return (
+    v2CheckApprovalLineage(
+      db,
+      state,
+      approvalId,
+      request.binding,
+      request.attempt,
+    ) === "rebase"
+  );
+}
+
+function carryOverSource({
+  approvalId,
+  request,
+  rebased,
+  lapsed,
+}: DirectApproval) {
   return {
     proposalId: approvalId,
     candidate: request.binding.head,
     checks: request.pin.checks,
+    ...(rebased && { rebase: request.pin, lapsed }),
   };
 }
 
@@ -287,7 +394,7 @@ export function v2HostCheckAuthorization(
   db: Connection,
   state: V2Task,
   binding: CheckApprovalBinding,
-  pin: ApprovalPin,
+  pin: ComparablePin,
 ): V2HostCheckAuthorization | undefined {
   if (!matchesCandidate(state, binding) || state.holdReason) return;
   const approvals = directApprovals(db, state, binding);
@@ -299,10 +406,13 @@ export function v2HostCheckAuthorization(
     )
     .get(state.taskId);
   const direct = approvals.find(
-    ({ approvalId, request, requestRevision }) =>
+    ({ approvalId, request, requestRevision, rebased }) =>
+      !rebased &&
       latestDecision?.id === approvalId &&
       requestRevision < state.revision &&
       request.pin.digest === pin.digest &&
+      (request.pin.subjectDigest === undefined ||
+        request.pin.subjectDigest === pin.subjectDigest) &&
       matchesCheckApprovalBinding(request.binding, binding) &&
       !previouslyStarted(db, state, binding, pin, approvalId),
   );
@@ -314,9 +424,21 @@ export function v2HostCheckAuthorization(
   const latest = approvals[0];
   if (
     !latest ||
-    latest.request.binding.head === binding.head ||
-    !pin.carryOverDiff ||
-    !matchesHostCheckCarryOver(pin, carryOverSource(latest)) ||
+    latest.lapsed ||
+    ((latest.rebased || latest.request.pin.subjectDigest !== undefined) &&
+      (pin.subjectDigest === undefined ||
+        latest.request.pin.subjectDigest !== pin.subjectDigest)) ||
+    (!latest.rebased &&
+      (latest.request.binding.head === binding.head ||
+        !pin.carryOverDiff ||
+        !matchesHostCheckCarryOver(pin, carryOverSource(latest)))) ||
+    (latest.rebased &&
+      (pin.checks.some(
+        ({ carryOver }) => !carryOver || carryOver.comparisonOnly,
+      ) ||
+        latest.request.pin.checks.some(
+          ({ carryOver }) => !carryOver || carryOver.comparisonOnly,
+        ))) ||
     previouslyStarted(db, state, binding, pin)
   )
     return;
@@ -411,7 +533,7 @@ export function startV2HostCheck(
   audit: WorkflowAudit,
   state: V2Task,
   binding: CheckApprovalBinding,
-  pin: ApprovalPin,
+  pin: ComparablePin,
   run: CheckRunStart,
   options: V2HostCheckStart,
   currentJob: Job | undefined,
@@ -473,6 +595,9 @@ export function startV2HostCheck(
   const runId = beginCheckRun(db, audit, { ...run, taskId: state.taskId });
   const proposalId = batchId ?? runId;
   if (index === 0 && carriedOverFrom) {
+    const source = directApprovals(db, state, binding).find(
+      ({ approvalId }) => approvalId === carriedOverFrom,
+    );
     const changedPaths: string[] = [];
     const carry = {
       proposalId,
@@ -482,6 +607,8 @@ export function startV2HostCheck(
       journalAttempt: state.journalAttempt,
       revision: state.revision,
       digest: pin.digest,
+      previousDigest: source?.request.pin.subjectDigest ?? null,
+      currentDigest: pin.subjectDigest ?? null,
       changedPaths,
     };
     let truncated = pin.carryOverDiff?.truncated ?? false;

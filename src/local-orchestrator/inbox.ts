@@ -8,6 +8,7 @@ import {
   isHumanWait,
   humanWait,
   humanWaitReceipt,
+  humanWaitSchedule,
   humanWaitText,
   type HumanWaitReminder,
 } from "./human-wait-reminder.ts";
@@ -379,35 +380,49 @@ export function remindHumanWaits(
   const { store } = source;
   return store.observeHumanWaitReminders((db) => {
     const { items, rows } = readInbox(source, { now, limit: -1 });
+    const observed = new Set<string>();
     return items.flatMap((item) => {
       const wait = humanWait(db, store, item, rows.get(item.id));
-      if (!wait) return [];
+      if (!wait || observed.has(wait.key)) return [];
+      observed.add(wait.key);
       const waitedMs = now - Date.parse(wait.since);
       // After downtime, issue only the latest elapsed stage.
       const stage = stages.findLastIndex((threshold) => waitedMs >= threshold);
       if (stage < 0) return [];
-      const receipt = humanWaitReceipt(db, wait);
-      if (
-        receipt &&
-        (receipt.stage === null
-          ? receipt.waitedMs >= stages[stage]!
-          : receipt.stage >= stage)
-      )
-        return [];
-      return [{ wait, waitedMs, stage }];
+      const thresholdMs = stages[stage]!;
+      if (humanWaitReceipt(db, wait, stage, thresholdMs)) return [];
+      return [{ wait, waitedMs, thresholdMs }];
     });
   });
+}
+
+export function pendingHumanWaitReminders(source: InboxSource) {
+  const { store } = source;
+  return store.workflowRead((db) =>
+    db
+      .transaction(() => {
+        const { items, rows } = readInbox(source, { limit: -1 });
+        const pending = new Set<string>();
+        for (const item of items) {
+          const wait = humanWait(db, store, item, rows.get(item.id));
+          const receipt = wait && humanWaitReceipt(db, wait);
+          if (receipt?.pendingDelivery) pending.add(receipt.id);
+        }
+        return pending;
+      })
+      .deferred(),
+  );
 }
 
 export function countHumanWaits(source: InboxSource) {
   return source.store.workflowRead((db) =>
     db
-      .transaction(
-        () =>
-          readInbox(source, { limit: -1 }).items.filter((item) =>
-            isHumanWait(source.store, item),
-          ).length,
-      )
+      .transaction(() => {
+        const { items, rows } = readInbox(source, { limit: -1 });
+        return items.filter((item) =>
+          isHumanWait(source.store, item, rows.get(item.id)),
+        ).length;
+      })
       .deferred(),
   );
 }
@@ -422,9 +437,10 @@ export function collectHumanWaitDigest(
     let count = 0;
     let oldestMs = 0;
     for (const item of items) {
-      if (!isHumanWait(source.store, item)) continue;
+      const row = rows.get(item.id);
+      if (!isHumanWait(source.store, item, row)) continue;
       count++;
-      const wait = humanWait(db, source.store, item, rows.get(item.id));
+      const wait = humanWait(db, source.store, item, row);
       if (wait) oldestMs = Math.max(oldestMs, now - Date.parse(wait.since));
     }
     return { count, oldestHours: Math.floor(oldestMs / hourMs) };
@@ -437,6 +453,10 @@ export function createHumanWaitDigestPoll(
   clock = Date.now,
 ) {
   let checked: string | undefined;
+  const readTimes = humanWaitSchedule(
+    times,
+    "local.json の判断待ちまとめ設定を読み取れないため、既定の時刻を使います。",
+  );
   return () => {
     const now = clock();
     const date = new Date(now);
@@ -444,7 +464,7 @@ export function createHumanWaitDigestPoll(
     const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
     const slot = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${time}`;
     if (slot === checked) return;
-    const digest = (times?.() ?? defaultHumanWaitDigestTimes).includes(time)
+    const digest = (readTimes() ?? defaultHumanWaitDigestTimes).includes(time)
       ? collectHumanWaitDigest(source, slot, now)
       : undefined;
     checked = slot;
