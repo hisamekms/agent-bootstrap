@@ -234,15 +234,27 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   ])
     assert.match(desktopWindow, declaration);
   const mobileWindow = css.match(
-    /@media\s*\(max-width:\s*840px\)\s*\{\s*#conversation\s*\{([^}]*)\}/,
+    /@media\s*\(max-width:\s*840px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/,
   )?.[1];
   assert.ok(mobileWindow);
+  const mobileConversation = mobileWindow.match(
+    /#conversation\s*\{([^}]*)\}/,
+  )?.[1];
+  assert.ok(mobileConversation);
   for (const declaration of [
-    /inset:\s*0/,
-    /inline-size:\s*auto/,
-    /block-size:\s*auto/,
+    /inset:\s*var\(--concierge-top,\s*0\)\s*0 0 var\(--concierge-left,\s*0\)/,
+    /inline-size:\s*var\(--concierge-width,\s*auto\)/,
+    /block-size:\s*var\(--concierge-height,\s*auto\)/,
   ])
-    assert.match(mobileWindow, declaration);
+    assert.match(mobileConversation, declaration);
+  assert.match(
+    mobileWindow,
+    /#conversation-content\s*>\s*:first-child\s*\{[^}]*overflow:\s*auto/,
+  );
+  assert.match(
+    mobileWindow,
+    /#terminal-notice:not\(:empty\)\s*\{[^}]*margin:\s*0 0 var\(--space-group\)/,
+  );
   assert.match(
     css,
     /\.content\s*\{[^}]*[;\s]padding-block-end:\s*var\(--space-fab-clearance\)/,
@@ -595,9 +607,15 @@ test("the worker shows malformed pushes and routes notification clicks", async (
 });
 
 function setupConcierge(narrow = false) {
+  const viewport = Object.assign(new EventTarget(), {
+    width: 390,
+    height: 844,
+    offsetLeft: 0,
+    offsetTop: 0,
+  });
   const ownerDocument = Object.assign(new EventTarget(), {
     activeElement: null as ConciergeElement | null,
-    defaultView: new EventTarget(),
+    defaultView: Object.assign(new EventTarget(), { visualViewport: viewport }),
   });
 
   class ConciergeElement extends EventTarget {
@@ -606,8 +624,13 @@ function setupConcierge(narrow = false) {
     hidden = false;
     inert = false;
     title = "";
-    textContent = "";
+    parentElement: ConciergeElement | null = null;
     children: ConciergeElement[] = [];
+    readonly style = {
+      setProperty: (name: string, value: string) =>
+        this.styles.set(name, value),
+    };
+    readonly styles = new Map<string, string>();
     readonly tag: string;
 
     constructor(tag = "") {
@@ -630,8 +653,9 @@ function setupConcierge(narrow = false) {
       );
     }
 
-    closest(selector: string) {
-      return selector.split(", ").includes(this.tag) ? this : null;
+    append(...children: ConciergeElement[]) {
+      for (const child of children) child.parentElement = this;
+      this.children.push(...children);
     }
 
     click() {
@@ -651,8 +675,10 @@ function setupConcierge(narrow = false) {
   const input = new ConciergeElement("textarea");
   const menu = new ConciergeElement("button");
   const field = new ConciergeElement("input");
-  conversation.children = [close, input];
-  host.children = [menu, field];
+  const header = new ConciergeElement("header");
+  header.append(close);
+  conversation.append(header, input);
+  host.append(menu, field);
   conversation.hidden = pip.hidden = true;
   fab.setAttribute("aria-expanded", "false");
   const media = Object.assign(new EventTarget(), { matches: narrow });
@@ -667,8 +693,8 @@ function setupConcierge(narrow = false) {
     () => {
       assert.equal(conversation.hidden, false);
       fits++;
-      input.focus();
     },
+    () => input.focus(),
   );
   return {
     controls,
@@ -681,6 +707,7 @@ function setupConcierge(narrow = false) {
     menu,
     field,
     ownerDocument,
+    viewport,
     get fits() {
       return fits;
     },
@@ -688,13 +715,14 @@ function setupConcierge(narrow = false) {
       media.matches = narrow;
       media.dispatchEvent(new Event("change"));
     },
-    escape(isComposing = false) {
+    escape({ isComposing = false, keyCode = 27 } = {}) {
       let stopped = false;
       const event = Object.assign(
         new Event("keydown", { bubbles: true, cancelable: true }),
         {
           key: "Escape",
           isComposing,
+          keyCode,
           stopPropagation() {
             stopped = true;
           },
@@ -734,13 +762,30 @@ test("the Concierge FAB opens a non-modal window and closing it returns focus", 
   assert.equal(ui.ownerDocument.activeElement, ui.input);
   let terminalKeys = 0;
   ui.input.addEventListener("keydown", () => terminalKeys++);
-  assert.equal(ui.escape(true), false);
+  assert.equal(ui.escape(), false);
   assert.equal(terminalKeys, 1);
+  assert.equal(ui.conversation.hidden, false);
+  assert.equal(ui.ownerDocument.activeElement, ui.input);
+
+  ui.close.focus();
+  assert.equal(ui.escape({ isComposing: true }), false);
+  assert.equal(ui.escape({ keyCode: 229 }), false);
   assert.equal(ui.conversation.hidden, false);
   assert.equal(ui.escape(), true);
   assert.equal(terminalKeys, 1);
   assert.equal(ui.conversation.hidden, true);
   assert.equal(ui.ownerDocument.activeElement, ui.fab);
+});
+
+test("opening an already visible Concierge focuses input only at wide widths", () => {
+  for (const narrow of [false, true]) {
+    const ui = setupConcierge(narrow);
+    ui.controls.open();
+    ui.close.focus();
+    ui.controls.open();
+    assert.equal(ui.ownerDocument.activeElement, narrow ? ui.close : ui.input);
+    assert.equal(ui.fits, 1);
+  }
 });
 
 test("full-screen Concierge makes the main content inert only while open", () => {
@@ -749,20 +794,46 @@ test("full-screen Concierge makes the main content inert only while open", () =>
   ui.fab.click();
   assert.equal(ui.host.inert, true);
   assert.equal(ui.conversation.attributes.get("aria-modal"), "true");
-  assert.equal(ui.ownerDocument.activeElement, ui.input);
+  assert.equal(ui.ownerDocument.activeElement, ui.close);
 
   ui.resize(false);
   assert.equal(ui.host.inert, false);
   ui.host.focus();
   ui.resize(true);
   assert.equal(ui.host.inert, true);
-  assert.equal(ui.ownerDocument.activeElement, ui.input);
+  assert.equal(ui.ownerDocument.activeElement, ui.close);
   assert.equal(ui.escape(), true);
   assert.equal(ui.host.inert, false);
   assert.equal(ui.ownerDocument.activeElement, ui.fab);
 });
 
-test("the floating Concierge yields Escape to main-area menus, confirmations and input", () => {
+test("the Concierge uses the visible mobile viewport as the keyboard opens and pans", () => {
+  const ui = setupConcierge(true);
+  ui.fab.click();
+  assert.equal(ui.ownerDocument.activeElement, ui.close);
+  const { styles } = ui.conversation;
+  assert.equal(styles.get("--concierge-height"), "844px");
+  assert.equal(styles.get("--concierge-width"), "390px");
+  assert.equal(styles.get("--concierge-top"), "0px");
+  assert.equal(styles.get("--concierge-left"), "0px");
+
+  ui.input.focus();
+  ui.viewport.height = 480;
+  ui.viewport.dispatchEvent(new Event("resize"));
+  assert.equal(styles.get("--concierge-height"), "480px");
+  assert.equal(ui.ownerDocument.activeElement, ui.input);
+  ui.viewport.offsetTop = 112;
+  ui.viewport.dispatchEvent(new Event("scroll"));
+  assert.equal(styles.get("--concierge-top"), "112px");
+
+  ui.viewport.height = 844;
+  ui.viewport.offsetTop = 0;
+  ui.viewport.dispatchEvent(new Event("resize"));
+  assert.equal(styles.get("--concierge-height"), "844px");
+  assert.equal(styles.get("--concierge-top"), "0px");
+});
+
+test("the Concierge yields Escape to main-area menus and confirmations", () => {
   const ui = setupConcierge();
   ui.fab.click();
 
@@ -782,16 +853,14 @@ test("the floating Concierge yields Escape to main-area menus, confirmations and
     "keydown",
     (event) => {
       event.preventDefault();
-      event.stopPropagation();
       confirming = false;
     },
     { once: true },
   );
-  ui.host.focus();
+  ui.close.focus();
   assert.equal(ui.escape(), true);
   assert.equal(confirming, false);
   assert.equal(ui.conversation.hidden, false);
-  assert.equal(ui.ownerDocument.activeElement, ui.host);
 
   ui.field.focus();
   assert.equal(ui.escape(), false);
@@ -799,26 +868,54 @@ test("the floating Concierge yields Escape to main-area menus, confirmations and
   assert.equal(ui.ownerDocument.activeElement, ui.field);
 
   ui.host.focus();
-  assert.equal(ui.escape(), true);
+  assert.equal(ui.escape(), false);
+  assert.equal(ui.conversation.hidden, false);
+  ui.controls.close();
   assert.equal(ui.conversation.hidden, true);
-  assert.equal(ui.ownerDocument.activeElement, ui.fab);
+  assert.equal(ui.ownerDocument.activeElement, ui.host);
 });
 
-test("the Concierge FAB counts new notices and output until opened", () => {
+test("the Concierge FAB marks only responses that start and finish while closed", () => {
   const ui = setupConcierge();
-  ui.controls.notice("output");
-  ui.controls.notice("output");
-  ui.controls.notice("notice");
+  for (const code of [
+    "response-finished",
+    "terminal-ready",
+    "input-transferred",
+    "concierge-idle",
+    "host-signal",
+    "recycle-finished",
+  ] as const)
+    ui.controls.notice(code);
+  assert.equal(ui.pip.hidden, true);
+
+  ui.fab.click();
+  ui.controls.notice("response-started");
+  ui.close.click();
+  ui.controls.notice("response-finished");
+  assert.equal(ui.pip.hidden, true);
+
+  ui.controls.notice("response-started");
+  ui.fab.click();
+  ui.close.click();
+  ui.controls.notice("response-finished");
+  assert.equal(ui.pip.hidden, true);
+
+  ui.controls.notice("response-started");
+  ui.controls.resetResponse();
+  ui.controls.notice("response-finished");
+  assert.equal(ui.pip.hidden, true);
+
+  ui.controls.notice("response-started");
+  assert.equal(ui.pip.hidden, true);
+  ui.controls.notice("response-finished");
+  ui.controls.notice("response-started");
+  ui.controls.notice("response-finished");
   assert.equal(ui.pip.hidden, false);
-  assert.equal(ui.pip.textContent, "2");
   assert.equal(
     ui.fab.attributes.get("aria-label"),
-    "Concierge を開く（新しい知らせ 2 件）",
+    "Concierge を開く（新しい応答あり）",
   );
   ui.fab.click();
-  assert.equal(ui.pip.hidden, true);
-  ui.controls.notice("notice");
-  ui.close.click();
   assert.equal(ui.pip.hidden, true);
   assert.equal(ui.fab.attributes.get("aria-label"), "Concierge を開く");
 });

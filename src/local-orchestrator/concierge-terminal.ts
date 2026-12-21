@@ -131,6 +131,8 @@ export type SignalBlockReason = (typeof SIGNAL_BLOCK_REASONS)[number];
 
 export type ConciergeNoticeCode =
   | "input-transferred"
+  | "response-started"
+  | "response-finished"
   | "terminal-ready"
   | "draft-failed"
   | "input-discarded"
@@ -221,7 +223,9 @@ export function createConciergeTerminalHub({
   draftWaitMs?: number;
   schedule?: (fn: () => void, ms: number) => () => void;
 } = {}) {
-  let filter = createTerminalFilter();
+  let responseTitle: "waiting" | "responding" | undefined;
+  let responseNotices: ("response-started" | "response-finished")[] = [];
+  let filter = createTerminalFilter(observeTitle);
   const replay = Buffer.alloc(replayLimit);
   const clients = new Set<TerminalClient>();
   let cursor = 0;
@@ -334,6 +338,24 @@ export function createConciergeTerminalHub({
   function notice(code: ConciergeNoticeCode) {
     for (const client of clients)
       client({ method: "concierge.notice", params: { code } });
+  }
+
+  function observeTitle(waiting: boolean) {
+    const previous = responseTitle;
+    if (!attachmentReady || hub.status !== "ready") {
+      responseTitle = waiting ? "waiting" : undefined;
+    } else if (waiting) {
+      responseTitle = "waiting";
+      if (previous === "responding") responseNotices.push("response-finished");
+    } else if (previous === "waiting") {
+      responseTitle = "responding";
+      responseNotices.push("response-started");
+    }
+  }
+
+  function resetFilter() {
+    responseTitle = undefined;
+    filter = createTerminalFilter(observeTitle);
   }
 
   function publishOutput(bytes: Uint8Array) {
@@ -673,7 +695,7 @@ export function createConciergeTerminalHub({
       stopped = false;
       idling = false;
       inputSeenUsable = false;
-      filter = createTerminalFilter();
+      resetFilter();
       startupBytes = 0;
       screen.reset();
     },
@@ -721,7 +743,7 @@ export function createConciergeTerminalHub({
         0,
       );
       scheduleInputTimeout();
-      filter = createTerminalFilter();
+      resetFilter();
       hub.data(Buffer.from("\r\n\x1b[0m--- Concierge VM restart ---\r\n"));
       screen.reset();
       startupBytes = 0;
@@ -923,28 +945,32 @@ export function createConciergeTerminalHub({
         paste.overflow = paste.outputBytes > outputLimit;
       }
       const filtered = filter.push(chunk);
-      if (!filtered.length) return;
-      awaitingPasteOutput = false;
-      if (submittedDraft) pendingDraft = submittedDraft = false;
-      const output = Buffer.from(filtered).toString();
-      if (paste && paste.output.length < outputLimit)
-        paste.output += output.slice(0, outputLimit - paste.output.length);
-      if (startupBytes !== undefined)
-        startupBytes = Math.min(
-          replayLimit + 1,
-          startupBytes + filtered.length,
-        );
-      else
-        screen.write(
-          output,
-          paste && !paste.overflow && !paste.resized && !paste.dialogSeen
-            ? (row) => {
-                paste.dialogSeen ||= hasDialogMarker(row);
-              }
-            : undefined,
-        );
-      publishOutput(filtered);
-      tryFlushInput();
+      const notices = responseNotices;
+      if (notices.length) responseNotices = [];
+      if (filtered.length) {
+        awaitingPasteOutput = false;
+        if (submittedDraft) pendingDraft = submittedDraft = false;
+        const output = Buffer.from(filtered).toString();
+        if (paste && paste.output.length < outputLimit)
+          paste.output += output.slice(0, outputLimit - paste.output.length);
+        if (startupBytes !== undefined)
+          startupBytes = Math.min(
+            replayLimit + 1,
+            startupBytes + filtered.length,
+          );
+        else
+          screen.write(
+            output,
+            paste && !paste.overflow && !paste.resized && !paste.dialogSeen
+              ? (row) => {
+                  paste.dialogSeen ||= hasDialogMarker(row);
+                }
+              : undefined,
+          );
+        publishOutput(filtered);
+      }
+      for (const code of notices) notice(code);
+      if (filtered.length) tryFlushInput();
     },
     attach(client: TerminalClient) {
       const previous = owner;

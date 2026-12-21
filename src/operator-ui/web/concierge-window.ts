@@ -1,3 +1,5 @@
+import type { ConciergeNoticeCode } from "../../local-orchestrator/concierge-terminal.ts";
+
 export function createConciergeWindow(
   conversation: HTMLElement,
   fab: HTMLElement,
@@ -5,46 +7,60 @@ export function createConciergeWindow(
   pip: HTMLElement,
   host: HTMLElement,
   narrow: Pick<MediaQueryList, "matches" | "addEventListener">,
+  fitTerminal: () => void,
   focusInput: () => void,
 ) {
   const { ownerDocument } = conversation;
-  let unseenNotices = 0;
-  let unseenOutput = false;
+  const viewport = ownerDocument.defaultView?.visualViewport;
+  let responseStartedWhileClosed = false;
 
-  function updateBadge() {
-    const count = unseenNotices + Number(unseenOutput);
-    const label = count
-      ? `Concierge を開く（新しい知らせ ${count} 件）`
+  function setUnread(unread: boolean) {
+    const label = unread
+      ? "Concierge を開く（新しい応答あり）"
       : "Concierge を開く";
     fab.setAttribute("aria-label", label);
     fab.title = label;
-    pip.hidden = count === 0;
-    pip.textContent = count > 99 ? "99+" : String(count);
+    pip.hidden = !unread;
+  }
+
+  function fitViewport() {
+    if (!narrow.matches || conversation.hidden || !viewport) return;
+    const { offsetLeft, offsetTop, width, height } = viewport;
+    conversation.style.setProperty("--concierge-left", `${offsetLeft}px`);
+    conversation.style.setProperty("--concierge-top", `${offsetTop}px`);
+    conversation.style.setProperty("--concierge-width", `${width}px`);
+    conversation.style.setProperty("--concierge-height", `${height}px`);
   }
 
   function updateModal() {
     const modal = narrow.matches && !conversation.hidden;
     host.inert = modal;
     conversation.setAttribute("aria-modal", String(modal));
+    fitViewport();
   }
 
   function open() {
-    conversation.hidden = false;
-    fab.hidden = true;
-    fab.setAttribute("aria-expanded", "true");
-    unseenNotices = 0;
-    unseenOutput = false;
-    updateBadge();
-    updateModal();
-    focusInput();
+    if (conversation.hidden) {
+      conversation.hidden = false;
+      fab.hidden = true;
+      fab.setAttribute("aria-expanded", "true");
+      responseStartedWhileClosed = false;
+      setUnread(false);
+      updateModal();
+      fitTerminal();
+      if (narrow.matches) closeButton.focus({ preventScroll: true });
+    }
+    if (!narrow.matches) focusInput();
   }
 
   function close() {
+    if (conversation.hidden) return;
+    const restoreFocus = conversation.contains(ownerDocument.activeElement);
     conversation.hidden = true;
     fab.hidden = false;
     fab.setAttribute("aria-expanded", "false");
     updateModal();
-    fab.focus({ preventScroll: true });
+    if (restoreFocus) fab.focus({ preventScroll: true });
   }
 
   fab.addEventListener("click", open);
@@ -52,42 +68,39 @@ export function createConciergeWindow(
   narrow.addEventListener("change", () => {
     updateModal();
     if (host.inert && !conversation.contains(ownerDocument.activeElement))
-      focusInput();
+      closeButton.focus({ preventScroll: true });
   });
-  function dismissOnEscape(event: KeyboardEvent) {
+  viewport?.addEventListener("resize", fitViewport);
+  viewport?.addEventListener("scroll", fitViewport);
+
+  // The main area handles confirmations at document level before we see Escape.
+  ownerDocument.defaultView?.addEventListener("keydown", (event) => {
     if (
       conversation.hidden ||
       event.key !== "Escape" ||
       event.defaultPrevented ||
-      event.isComposing
+      event.isComposing ||
+      event.keyCode === 229 ||
+      !closeButton.parentElement?.contains(ownerDocument.activeElement)
     )
       return;
     event.preventDefault();
-    event.stopPropagation();
     close();
-  }
-
-  // Inside the window, handle Escape before xterm can forward it to the guest.
-  conversation.addEventListener("keydown", dismissOnEscape, { capture: true });
-  // From the main area, let its controls and document-level handlers go first.
-  ownerDocument.defaultView?.addEventListener("keydown", (event) => {
-    if (
-      event.key === "Escape" &&
-      !ownerDocument.activeElement?.closest(
-        "input, textarea, select, [contenteditable]:not([contenteditable=false])",
-      )
-    )
-      dismissOnEscape(event);
   });
 
   return {
     open,
     close,
-    notice(kind: "notice" | "output") {
-      if (!conversation.hidden) return;
-      if (kind === "output") unseenOutput = true;
-      else unseenNotices++;
-      updateBadge();
+    resetResponse() {
+      responseStartedWhileClosed = false;
+    },
+    notice(code: ConciergeNoticeCode) {
+      if (code === "response-started") {
+        responseStartedWhileClosed = Boolean(conversation.hidden);
+      } else if (code === "response-finished") {
+        if (responseStartedWhileClosed && conversation.hidden) setUnread(true);
+        responseStartedWhileClosed = false;
+      }
     },
   };
 }

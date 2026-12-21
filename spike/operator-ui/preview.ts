@@ -72,28 +72,19 @@ declare const Bun: {
   }): PreviewServer;
 };
 
+function previewOrigin(value: string) {
+  const origin = URL.parse(value);
+  if (origin?.protocol === "https:" && origin.origin === value) return origin;
+}
+
 export async function startWorkplacePreview(
   port = 0,
   allowOrigins: readonly string[] = [],
 ) {
   const origins = new Map<string, URL>();
   for (const value of allowOrigins) {
-    let origin: URL;
-    try {
-      origin = new URL(value);
-    } catch {
-      throw new Error(`Invalid preview origin: ${value}`);
-    }
-    if (
-      origin.protocol !== "https:" ||
-      origin.origin !== value ||
-      origin.username ||
-      origin.password ||
-      origin.pathname !== "/" ||
-      origin.search ||
-      origin.hash
-    )
-      throw new Error(`Invalid preview origin: ${value}`);
+    const origin = previewOrigin(value);
+    if (!origin) throw new Error(`Invalid preview origin: ${value}`);
     origins.set(origin.host, origin);
   }
   const assets = await loadWorkplaceAssets();
@@ -324,7 +315,10 @@ if ((import.meta as ImportMeta & { main?: boolean }).main) {
     if (args[index] === "--port" && /^\d{1,5}$/.test(args[index + 1] ?? "")) {
       port = Number(args[++index]);
       if (port > 65535) invalid = true;
-    } else if (args[index] === "--allow-origin" && args[index + 1]) {
+    } else if (
+      args[index] === "--allow-origin" &&
+      previewOrigin(args[index + 1] ?? "")
+    ) {
       allowOrigins.push(args[++index]!);
     } else invalid = true;
   }

@@ -45,10 +45,14 @@ A rough estimate is acceptable for 3 and 4 for now.
 
 Workplace opens on **Goal**. The round **Concierge を開く** button at the
 bottom right opens the Concierge terminal. It opens full screen at 840px or
-less and in a floating window on wider screens. **閉じる** or `Esc` inside
-the window closes it and returns focus to the button. The session continues.
-While focus is in the work area, its menus, confirmations and decision
-evidence handle `Esc` first.
+less and focuses **閉じる**. On wider screens it opens in a floating window
+and focuses the terminal. The terminal passes `Esc` to the session.
+`F6` leaves the terminal for the work area, or closes the window and
+returns to **Concierge を開く** in full screen. Use **閉じる** or press
+`Esc` with focus in the header to close the window. Closing returns focus
+to **Concierge を開く** only if focus was inside the window. The session
+continues. Menus, confirmations and decision evidence in the work area
+handle `Esc` first.
 
 | Tab      | Content                                                                             |
 | -------- | ----------------------------------------------------------------------------------- |
