@@ -7,7 +7,10 @@ import {
 import { WaitingConductor } from "./local-orchestrator-fixture.ts";
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
-import { taskHostCheckAction } from "../src/local-orchestrator/operator-api.ts";
+import {
+  hostCheckRequestDisplay,
+  taskHostCheckAction,
+} from "../src/local-orchestrator/operator-api.ts";
 import {
   emptyHostCheckOutcome,
   type HostCheckOutcome,
@@ -9655,6 +9658,12 @@ for (const related of [false, true]) {
     const previousInputs = request.pin.checks[0]?.carryOver;
     const renewedInputs = renewed.pin.checks[0]?.carryOver;
     assert.ok(previousInputs && renewedInputs);
+    // A rebase loses the prior approval as a source of comparison evidence.
+    assert.equal(renewedInputs.since, undefined);
+    assert.equal(renewed.pin.carryOverDiff, undefined);
+    const display = await hostCheckRequestDisplay(renewed);
+    assert.equal(display.checks[0]?.carryOver, undefined);
+    assert.equal(display.carryOverDiff, undefined);
     assert.equal(
       renewedInputs.environmentArchiveDigest !==
         previousInputs.environmentArchiveDigest,
@@ -9794,7 +9803,17 @@ for (const related of [false, true]) {
           renewed.configVersion !== view.checkApproval.configVersion,
           related,
         );
-        assert.equal(renewed.base, repo.main());
+        // The displayed diff still compares the rebased candidate with main.
+        // It does not describe the change from the previous approval.
+        assert.equal(renewed.definitionDiff, null);
+        assert.deepEqual(renewed, {
+          ...view.checkApproval,
+          base: repo.main(),
+          head: store.v2Task(f.taskId)?.candidateCommit,
+          revision: store.v2Task(f.taskId)?.revision,
+          configVersion: renewed.configVersion,
+          checkDefinitionVersion: renewed.checkDefinitionVersion,
+        });
         assertPendingTask(store, f.taskId);
         const response = await taskReviewAction(
           store,
