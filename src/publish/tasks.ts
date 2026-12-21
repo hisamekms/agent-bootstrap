@@ -515,6 +515,7 @@ export class TaskPublisher {
           `SELECT s.task_id AS id, (EXISTS (
               SELECT 1 FROM executions e WHERE e.task_id = s.task_id
                 AND e.status IN ('queued','running')
+                AND (e.mode <> 'advisory-check' OR ${v2GoalDiscardAuthorized("g.id")})
             ) OR EXISTS (
               SELECT 1 FROM check_runs c WHERE c.task_id = s.task_id
                 AND c.status = 'running' AND ${v2GoalDiscardAuthorized("g.id")}
@@ -899,6 +900,7 @@ export class TaskPublisher {
            AND NOT EXISTS (
              SELECT 1 FROM executions WHERE task_id = s.task_id
                AND status IN ('queued','running')
+               AND (mode <> 'advisory-check' OR ${v2GoalDiscardAuthorized("s.goal_id")})
            )
            AND (f.rowid IS NULL OR
                 json_extract(f.data, '$.failedAt') + json_extract(f.data, '$.retryDelayMs') <= ?)
@@ -1319,9 +1321,10 @@ export class TaskPublisher {
               db
                 .query(
                   `SELECT 1 FROM executions WHERE task_id = ?
-                AND status IN ('queued','running') LIMIT 1`,
+                AND status IN ('queued','running')
+                AND (mode <> 'advisory-check' OR ${v2GoalDiscardAuthorized("?2")}) LIMIT 1`,
                 )
-                .get(state.taskId)
+                .get(state.taskId, state.goalId)
             )
               throw new ChangedTask();
             store.assertGoalScheduling(state.goalId, "withdraw");

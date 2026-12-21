@@ -2313,7 +2313,7 @@ function firstV2Tasks() {
       ) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
-          AND e.status IN ('queued', 'running')
+          AND e.status IN ('queued', 'running') AND e.mode <> 'advisory-check'
       )`;
 }
 

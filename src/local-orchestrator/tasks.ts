@@ -917,14 +917,22 @@ export function createTaskExecutor(
       id: string,
       succeeded: boolean,
       code?: string,
-    ) =>
-      store.finishExecution(id, succeeded ? "succeeded" : "failed", {
-        phase: "check",
-        ...(code && { code }),
-        tokens: 0,
-        usage: emptyTokenUsage,
-        ...readClaudeRunMetrics(null),
-      });
+    ) => {
+      try {
+        store.finishExecution(id, succeeded ? "succeeded" : "failed", {
+          phase: "check",
+          ...(code && { code }),
+          tokens: 0,
+          usage: emptyTokenUsage,
+          ...readClaudeRunMetrics(null),
+        });
+      } catch (error) {
+        // The store recorded the stale execution. The advisory recorder still
+        // needs the VM outcome to handle credential findings.
+        if (!advisoryCheck || !(error instanceof StaleConductorExecution))
+          throw error;
+      }
+    };
     // Read once so the prompts and the audit record use the same language.
     const languageChoice = store.outputLanguageChoice();
     const language = languageChoice?.language;

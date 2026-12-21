@@ -1308,7 +1308,8 @@ After a gate fails, the Conductor returns its results for that candidate
 in one feedback bundle. AI review waits for the gates to pass. When the
 AI Reviewer requests changes, the bundle combines their findings and
 any advisory Check results available for the reviewed candidate at that
-point. A Task holds for the
+point. The bundle lists unfinished advisory Checks by name with a `pending`
+status. A Task holds for the
 operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Rebase
 collisions accumulate on the same Task, including during human review.
 The first two return the Task to implementation. At three cumulative
@@ -3067,8 +3068,13 @@ command and retries it when the slot is idle. Cleanup finishes before the
 lease is released. Pending checks survive a restart. If the candidate
 changes, only the current candidate is eligible. A completed CheckRun can
 be reused for the same Task, Git tree, profile and check definition.
-Advisory failures appear in the Workplace Task timeline and the CheckRun
-record. They leave the Task stage and retry budget alone.
+Advisory failures appear in the Workplace inbox and Task timeline, with the
+result stored in the CheckRun. Ordinary failures leave the Task stage and
+retry budget alone. A credential match or incomplete credential scan sends
+the current candidate back to Check on a hard stop. The existing Check
+hold prevents resuming that candidate. Workplace still shows the boundary
+notice for a finished Task, during withdrawal or Goal discard, or while
+the Task is held at `merged-unbound`.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show

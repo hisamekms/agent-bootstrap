@@ -16442,6 +16442,19 @@ ${result.tail}`,
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
           UNION ALL
+          SELECT 'task-v2-advisory-notice', e.id, e.at, t.goal_id, t.id,
+                 NULL, NULL, NULL, 0, json_extract(e.data, '$.code'), NULL, 1, e.position, NULL
+          FROM (
+            SELECT e.*, e.rowid AS position, row_number() OVER (
+              PARTITION BY subject_id, json_extract(data, '$.head'), json_extract(data, '$.name')
+              ORDER BY CASE json_extract(data, '$.code')
+                WHEN 'credential-leak' THEN 0 WHEN 'scan-incomplete' THEN 1 ELSE 2 END, e.rowid
+            ) AS noticeRank
+            FROM events e WHERE kind = 'check.advisory-notice' AND subject_kind = 'task' AND at >= ?2
+              AND json_extract(data, '$.retry') IS NOT 1
+          ) e JOIN tasks t ON t.id = e.subject_id
+          WHERE e.noticeRank = 1
+          UNION ALL
           SELECT 'task-v2-auto-merge-sample', e.id, e.at, t.goal_id, t.id,
                  NULL, NULL, NULL, EXISTS (
                    SELECT 1 FROM events r WHERE r.subject_id = t.id
@@ -16487,7 +16500,7 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
+          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice', 'task-v2-advisory-notice') THEN 0
             WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN (history.goalId IS NOT NULL AND g.status IS NOT 'active')
@@ -16516,7 +16529,9 @@ ${result.tail}`,
           } AS rank
           FROM items WHERE (?1 OR NOT resolved)
             AND (resolved OR kind <> 'integration' OR workflow IS NOT 'v2')
-            AND (resolved OR kind = 'task-v2-held' OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
+            AND (resolved OR kind = 'task-v2-held'
+              OR (kind = 'task-v2-advisory-notice' AND code IN ('credential-leak', 'scan-incomplete'))
+              OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
         SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running',

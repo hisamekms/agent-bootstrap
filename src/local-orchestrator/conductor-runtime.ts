@@ -3,6 +3,7 @@ import {
   runningAdvisoryAttempts,
   nextAdvisoryCheck,
   previousAdvisoryResult,
+  pendingAdvisoryCheckNames,
   settleAdvisoryCheck,
   type AdvisoryCheck,
 } from "./v2-advisory-checks.ts";
@@ -1397,27 +1398,34 @@ export class Conductor {
               checkConfiguration,
             );
           } catch (error) {
-            if (!(
-              error instanceof GitIntegrationError ||
-              error instanceof InstructionLayerError ||
-              error instanceof CheckSkipEvidenceError ||
-              error instanceof ConfigError
-            ))
+            const failure = conductorErrorCode(error);
+            if (
+              error instanceof HostAuditError ||
+              error instanceof IntegrationJournalWriteError ||
+              failure === "write-failed" ||
+              failure === "closed"
+            )
               throw error;
+            if (error instanceof CheckSkipEvidenceError) {
+              return this.#recordAdvisoryBoundary(
+                job,
+                execution,
+                error.code,
+                (_db, audit) => {
+                  settleAdvisoryCheck(audit, job, { status: "cancelled" });
+                  return true;
+                },
+              );
+            }
             if (execution.abort.signal.aborted || !this.#canStart())
               return false;
-            const code =
-              error instanceof CheckSkipEvidenceError
-                ? error.code
-                : "advisory-preparation-failed";
-            recordConductorBoundary(store, code, execution);
             return store.conductorWrite((db, audit) => {
               if (!nextAdvisoryCheck(db, job.id)) return false;
               settleAdvisoryCheck(audit, job, { status: "cancelled" });
               audit.append("check.advisory-notice", "task", task.id, {
                 head: job.binding.head,
                 name: job.name,
-                code,
+                code: "advisory-preparation-failed",
               });
               return true;
             }, execution);
@@ -1432,6 +1440,54 @@ export class Conductor {
       releaseSlot();
       throw error;
     }
+  }
+
+  #recordAdvisoryBoundary(
+    job: AdvisoryCheck,
+    execution: ConductorExecution,
+    code: "credential-leak" | "scan-incomplete",
+    record: (db: Connection, audit: WorkflowAudit) => boolean,
+    runId?: string,
+  ) {
+    const { store } = this.#options;
+    recordConductorBoundary(store, code, execution);
+    // A foreground stage can change while verification is shutting down.
+    // Record the boundary even if the execution can no longer apply results.
+    return store.withoutConductorExecution(() =>
+      store.workflowWrite((db, audit) => {
+        if (!record(db, audit)) return false;
+        audit.append("check.advisory-notice", "task", job.taskId, {
+          name: job.name,
+          head: job.binding.head,
+          code,
+          ...(runId && { runId }),
+        });
+        const current = v2Task(db, job.taskId);
+        if (
+          current &&
+          current.stage !== "done" &&
+          current.stage !== "withdrawn" &&
+          current.baseMainCommit === job.binding.base &&
+          current.candidateCommit === job.binding.head &&
+          current.candidateDigest === job.candidateDigest &&
+          current.holdReason !== "withdraw-pending" &&
+          current.holdReason !== "merged-unbound" &&
+          !store.v2GoalDiscardRequested(current.goalId)
+        ) {
+          const reason =
+            current.holdReason === "credential-leak"
+              ? current.holdReason
+              : code;
+          if (current.stage !== "check" || current.holdReason !== reason)
+            transitionV2Task(db, audit, current.taskId, current.revision, {
+              stage: "check",
+              reason,
+              holdReason: reason,
+            });
+        }
+        return true;
+      }),
+    );
   }
 
   async #runAdvisoryCheck(
@@ -1513,14 +1569,23 @@ export class Conductor {
       previousAdvisoryResult(db, job, tree),
     );
     if (previous) {
-      store.conductorWrite((_db, audit) =>
+      const reuse = (_db: Connection, audit: WorkflowAudit) => {
         settleAdvisoryCheck(audit, job, {
           status: "reused",
           tree,
           runId: previous.runId,
-        }),
-      );
-      return true;
+        });
+        return true;
+      };
+      return previous.boundary
+        ? this.#recordAdvisoryBoundary(
+            job,
+            execution,
+            previous.boundary,
+            reuse,
+            previous.runId,
+          )
+        : store.conductorWrite(reuse, execution);
     }
 
     const priorResult =
@@ -1592,8 +1657,30 @@ export class Conductor {
               classification?: string;
             };
             const boundary = classification === "boundary-violation";
-            if (boundary) recordConductorBoundary(store, code, execution);
-            if (!boundary && !current()) throw new CheckStartCancelled();
+            if (
+              boundary &&
+              (code === "credential-leak" || code === "scan-incomplete")
+            ) {
+              const finished = this.#recordAdvisoryBoundary(
+                job,
+                execution,
+                code,
+                (db, audit) => {
+                  if (!finishCheckRun(db, audit, { runId, status, result }))
+                    return false;
+                  settleAdvisoryCheck(audit, job, {
+                    status: "completed",
+                    tree,
+                    runId,
+                  });
+                  return true;
+                },
+                runId,
+              );
+              activeRunId = undefined;
+              return finished;
+            }
+            if (!current()) throw new CheckStartCancelled();
             const retry =
               check.flaky === "retry-once" &&
               (status === "failed" || status === "timed-out") &&
@@ -1602,19 +1689,18 @@ export class Conductor {
             const finished = store.conductorWrite((db, audit) => {
               if (!finishCheckRun(db, audit, { runId, status, result }))
                 return false;
-              if (!retry)
-                settleAdvisoryCheck(audit, job, {
-                  status: "completed",
-                  tree,
-                  runId,
-                });
+              if (retry) return true;
+              settleAdvisoryCheck(audit, job, {
+                status: "completed",
+                tree,
+                runId,
+              });
               if (status !== "passed" && status !== "skipped")
                 audit.append("check.advisory-notice", "task", task.id, {
                   head,
                   runId,
                   name: job.name,
                   code,
-                  retry,
                 });
               return true;
             });
@@ -4985,6 +5071,7 @@ export class Conductor {
       await this.#screenFeedback(
         bundle,
         feedback.review?.notes ?? "",
+        ...(feedback.pendingAdvisoryChecks ?? []),
         ...[
           ...feedback.failedChecks,
           ...(feedback.advisoryChecks ?? []),
@@ -5129,9 +5216,10 @@ export class Conductor {
             "utf8",
           )
         : undefined;
-    const advisoryChecks = this.#options.store.workflowRead((db) =>
-      v2AdvisoryChecks(db, state),
-    );
+    const advisory = this.#options.store.workflowRead((db) => ({
+      advisoryChecks: v2AdvisoryChecks(db, state),
+      pendingAdvisoryChecks: pendingAdvisoryCheckNames(db, task.id),
+    }));
     const bundle = await this.#revisionBundle(task, state, {
       failedChecks: [],
       review: {
@@ -5141,7 +5229,7 @@ export class Conductor {
           criterionOverride: true,
         }),
       },
-      advisoryChecks,
+      ...advisory,
     });
     if (bundle === undefined || !this.#canContinue()) return;
     const criterionId = result.unmetCriterionIds?.[0];

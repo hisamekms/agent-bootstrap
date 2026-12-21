@@ -17,6 +17,7 @@ const pending = `
   FROM task_stages s CROSS JOIN events q INDEXED BY events_subject ON q.subject_id = s.task_id
   WHERE q.kind = 'check.advisory-queued' AND q.subject_kind = 'task'
     AND NOT ${v2GoalDiscardAuthorized("s.goal_id")}
+    AND s.hold_reason IS NOT 'credential-leak' AND s.hold_reason IS NOT 'scan-incomplete'
     AND s.stage IN ('ai-review', 'human-review', 'merge-queue', 'done')
     AND s.base_main_commit = json_extract(q.data, '$.binding.base')
     AND s.candidate_commit = json_extract(q.data, '$.binding.head')
@@ -46,6 +47,16 @@ export function nextAdvisoryCheck(db: Connection, id?: string) {
   return { ...JSON.parse(data), ...job } as AdvisoryCheck;
 }
 
+export function pendingAdvisoryCheckNames(db: Connection, taskId: string) {
+  return db
+    .query<{ name: string }>(
+      `SELECT json_extract(q.data, '$.name') AS name ${pending}
+     AND q.subject_id = ? ORDER BY name`,
+    )
+    .all(taskId)
+    .map(({ name }) => name);
+}
+
 export function settleAdvisoryCheck(
   audit: WorkflowAudit,
   { id, taskId, name, definition, binding: { head } }: AdvisoryCheck,
@@ -69,8 +80,13 @@ export function previousAdvisoryResult(
   tree: string,
 ) {
   return db
-    .query<{ runId: string }>(
-      `SELECT r.id AS runId FROM events e
+    .query<{
+      runId: string;
+      boundary: "credential-leak" | "scan-incomplete" | null;
+    }>(
+      `SELECT r.id AS runId, CASE
+          WHEN json_extract(r.result_json, '$.classification') = 'boundary-violation'
+          THEN json_extract(r.result_json, '$.code') END AS boundary FROM events e
        JOIN check_runs r ON r.id = json_extract(e.data, '$.runId')
        WHERE e.kind = 'check.advisory-settled' AND e.subject_id = ?
          AND json_extract(e.data, '$.definition') = ?
