@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { resumeAction, WorkplaceChannel } from "./channel.ts";
 import { action, element, group, textElement } from "./dom.ts";
-import { createConciergeDrawer, createDrawerResizer } from "./drawer.ts";
+import { createConciergeWindow } from "./concierge-window.ts";
 import {
   createNotificationSettings,
   readDeviceStatus,
@@ -97,7 +97,7 @@ const credentials = token
 const workplace = element("workplace");
 const conversation = element("conversation");
 const conversationContent = element("conversation-content");
-const drawerToggle = element("drawer-toggle");
+const conciergeFab = element("concierge-fab");
 const terminal = element("terminal");
 const host = element("host");
 const connection = element("connection");
@@ -125,52 +125,40 @@ const fit = new FitAddon();
 term.loadAddon(fit);
 term.open(terminal);
 
-const overlay = matchMedia("(max-width: 840px)");
-const drawerResizer = createDrawerResizer(
+const conciergeWindow = createConciergeWindow(
   conversation,
-  element("drawer-resizer"),
-  workplace,
-  overlay,
-  () => requestAnimationFrame(fitTerminal),
-);
-window.addEventListener("resize", drawerResizer.update);
-const drawer = createConciergeDrawer(
-  conversation,
-  conversationContent,
-  drawerToggle,
+  conciergeFab,
+  element("concierge-close"),
+  element("concierge-pip"),
   host,
-  element("drawer-backdrop"),
-  overlay,
-  (collapsed) => {
-    drawerResizer.update();
-    if (!collapsed) requestAnimationFrame(fitTerminal);
+  matchMedia("(max-width: 840px)"),
+  () => {
+    // xterm may still need to measure its cells after being opened hidden.
+    term.resize(term.cols, term.rows);
+    fitTerminal();
+    term.focus();
   },
 );
 
-function focusOtherRegion(event: KeyboardEvent, fromTerminal: boolean) {
+function focusOtherRegion(event: KeyboardEvent) {
   event.preventDefault();
   event.stopPropagation();
   if (event.type !== "keydown" || event.repeat) return;
-  if (fromTerminal || conversation.hidden) {
-    if (host.inert) drawer.close();
+  const active = document.activeElement;
+  if (host.inert) conciergeWindow.close();
+  else if (active === conciergeFab || conversation.contains(active))
     host.focus();
-  } else if (drawer.collapsed) drawerToggle.focus();
+  else if (conversation.hidden) conciergeFab.focus();
   else term.focus();
 }
 
 term.attachCustomKeyEventHandler((event) => {
-  if (event.key === "Escape" && event.type === "keydown" && panel.closeStop()) {
-    event.preventDefault();
-    event.stopPropagation();
-    return false;
-  }
   if (event.key !== "F6") return true;
-  focusOtherRegion(event, true);
+  focusOtherRegion(event);
   return false;
 });
 document.addEventListener("keydown", (event) => {
-  if (!workplace.hidden && event.key === "F6")
-    focusOtherRegion(event, conversation.contains(document.activeElement));
+  if (!workplace.hidden && event.key === "F6") focusOtherRegion(event);
 });
 conversationContent.addEventListener("click", () => {
   if (!conversationContent.contains(document.activeElement)) term.focus();
@@ -225,7 +213,7 @@ function setTerminalState(state: TerminalState) {
 }
 
 function fitTerminal() {
-  if (!conversation.hidden && !drawer.collapsed) fit.fit();
+  if (!conversation.hidden) fit.fit();
   if (!channel || !terminalAcceptsInput()) return;
   const size = clampSize(term.cols, term.rows);
   if (size.cols === lastSize?.cols && size.rows === lastSize.rows) return;
@@ -396,7 +384,8 @@ function openChannel() {
         break;
       case "concierge.output":
         term.write(decodeBase64(params.data));
-        if (performance.now() >= terminalReplayUntil) drawer.notice("output");
+        if (performance.now() >= terminalReplayUntil)
+          conciergeWindow.notice("output");
         break;
       case "concierge.exit":
         showDraftQueue();
@@ -410,7 +399,7 @@ function openChannel() {
         showDraftQueue(params);
         break;
       case "concierge.notice":
-        if (params.code !== "terminal-ready") drawer.notice("notice");
+        if (params.code !== "terminal-ready") conciergeWindow.notice("notice");
         switch (params.code) {
           case "input-transferred":
             transferInput();
@@ -478,10 +467,7 @@ const channel = credentials ? openChannel() : undefined;
 const notifications = createNotificationSettings(channel, worker);
 const panel = createHostPanel(
   channel,
-  () => {
-    drawer.open();
-    term.focus();
-  },
+  conciergeWindow.open,
   notifications.open,
   browserViewHistory(history),
   takeConciergeInput,

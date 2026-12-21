@@ -43,10 +43,12 @@ A rough estimate is acceptable for 3 and 4 for now.
 
 ## Layout
 
-Workplace opens on **Goal**. The Concierge terminal occupies a collapsible
-right-hand drawer. On narrow screens the drawer starts collapsed and opens
-over the panel. Click the exposed panel strip or press Escape from the
-drawer header to close it.
+Workplace opens on **Goal**. The round **Concierge を開く** button at the
+bottom right opens the Concierge terminal. It opens full screen at 840px or
+less and in a floating window on wider screens. **閉じる** or `Esc` inside
+the window closes it and returns focus to the button. The session continues.
+While focus is in the work area, its menus, confirmations and decision
+evidence handle `Esc` first.
 
 | Tab      | Content                                                                             |
 | -------- | ----------------------------------------------------------------------------------- |

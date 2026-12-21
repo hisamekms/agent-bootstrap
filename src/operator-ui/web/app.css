@@ -15,11 +15,15 @@
   --space-inline: 12px;
   --space-card: 16px;
   --space-section: 32px;
+  --space-fab-clearance: calc(
+    var(--size-concierge-fab) + 2 * var(--space-card)
+  );
   --radius-part: 4px;
   --radius-control: 8px;
   --radius-sheet: 12px;
   --radius-round: 999px;
   --size-row: 56px;
+  --size-concierge-fab: 56px;
   --size-primary-button: 120px;
   font: var(--type-body);
   color: var(--text);
@@ -629,116 +633,64 @@ ol {
   list-style: none;
 }
 #workplace {
-  --conversation-rail: 48px;
-  position: relative;
-  display: grid;
-  /* On desktop, the drawer takes its own column and the main column fills the rest. */
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
 }
+#concierge-fab {
+  position: fixed;
+  z-index: 4;
+  bottom: var(--space-card);
+  right: var(--space-card);
+  display: grid;
+  place-items: center;
+  inline-size: var(--size-concierge-fab);
+  block-size: var(--size-concierge-fab);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--action-bg);
+  color: var(--on-action);
+  box-shadow: var(--shadow);
+  cursor: pointer;
+}
+#concierge-fab:hover {
+  background: var(--action);
+  color: var(--bg);
+}
+#concierge-pip {
+  position: absolute;
+  top: 0;
+  right: 0;
+  background: var(--attention-soft);
+  color: var(--attention);
+}
 #conversation {
-  position: relative;
-  min-height: 0;
+  position: fixed;
+  z-index: 10;
+  bottom: var(--space-card);
+  right: var(--space-card);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  inline-size: var(--conversation-width, clamp(340px, 27vw, 380px));
-  /* Keep the main column at least 560px wide; drawer.ts clamps the same way. */
-  max-inline-size: max(280px, calc(100vw - 560px));
+  inline-size: 420px;
+  block-size: 560px;
+  max-block-size: calc(100% - 2 * var(--space-card));
+  overflow: hidden;
   background: var(--surface);
-  border-inline-start: 1px solid var(--line);
-}
-#conversation[data-collapsed="true"] {
-  inline-size: var(--conversation-rail);
-  background: var(--raised);
-}
-#drawer-toggle {
-  position: relative;
-}
-#drawer-toggle .rail-icon,
-#conversation[data-collapsed="true"] #drawer-toggle .drawer-glyph {
-  display: none;
-}
-#conversation[data-collapsed="true"] #drawer-toggle {
-  width: 40px;
-  height: 40px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background: var(--surface);
-  color: var(--text);
-}
-#conversation[data-collapsed="true"] #drawer-toggle .rail-icon {
-  display: block;
-}
-.rail-pip {
-  position: absolute;
-  top: -5px;
-  right: -5px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 var(--space-hairline);
-  box-sizing: border-box;
-  border-radius: var(--radius-round);
-  background: var(--action-soft);
-  color: var(--action);
-  font: var(--type-meta-strong);
-  /* stylelint-disable-next-line declaration-property-value-disallowed-list -- 例外: 高さ 16px のバッジで文字を縦に中央へ置く（docs/operator-ui/design-system.md） */
-  line-height: 16px;
-  text-align: center;
-}
-.rail-pip[hidden] {
-  display: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sheet);
+  box-shadow: var(--shadow);
 }
 #conversation > header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-group);
   min-height: 45px;
-  padding: 0 var(--space-group) 0 var(--space-card);
+  padding: var(--space-part) var(--space-card);
   border-bottom: 1px solid var(--line);
 }
-#conversation[data-collapsed="true"] > header {
-  flex-direction: column;
-  justify-content: flex-start;
-  gap: var(--space-inline);
-  padding: var(--space-group) 0 0;
-  border-bottom: 0;
-}
-.drawer-title {
-  flex: 1;
+#concierge-title {
   font: var(--type-body-strong);
-}
-#conversation[data-collapsed="true"] .drawer-title {
-  flex: none;
-  writing-mode: vertical-rl;
-  letter-spacing: 2px;
-  color: var(--text-2);
-  font: var(--type-meta);
-}
-#drawer-toggle {
-  flex: none;
-}
-#drawer-resizer {
-  position: absolute;
-  z-index: 1;
-  inset-block: 0;
-  inset-inline-start: 0;
-  inline-size: 8px;
-  cursor: col-resize;
-  touch-action: none;
-}
-#drawer-resizer:hover,
-#drawer-resizer:focus-visible,
-#workplace.drawer-resizing #drawer-resizer {
-  box-shadow: inset 2px 0 var(--text-3);
-}
-#workplace.drawer-resizing {
-  cursor: col-resize;
-  user-select: none;
-}
-#conversation[data-collapsed="true"] #drawer-resizer {
-  display: none;
 }
 #conversation-content {
   display: grid;
@@ -796,33 +748,20 @@ ol {
   }
 }
 @media (max-width: 840px) {
-  #drawer-resizer {
-    display: none;
-  }
-  #workplace {
-    grid-template-columns: minmax(0, 1fr) var(--conversation-rail);
-  }
-  #drawer-backdrop {
-    position: absolute;
-    z-index: 9;
-    inset: 0;
-  }
   #conversation {
-    position: absolute;
-    z-index: 10;
-    inset-block: 0;
-    inset-inline-end: 0;
-    max-inline-size: calc(100% - var(--conversation-rail));
-    box-shadow: var(--shadow);
-  }
-  #conversation[data-collapsed="true"] {
-    box-shadow: none;
+    inset: 0;
+    inline-size: auto;
+    block-size: auto;
+    max-block-size: none;
+    border: 0;
+    border-radius: 0;
   }
 }
 #host {
   --workplace-ref-width: calc(2 * var(--space-section));
   container: workplace / inline-size;
   display: grid;
+  height: 100%;
   grid-template-rows: auto auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
@@ -878,6 +817,8 @@ ol {
   overflow: auto;
   min-height: 0;
   padding: var(--space-card);
+  padding-block-end: var(--space-fab-clearance);
+  scroll-padding-block-end: var(--space-fab-clearance);
   scrollbar-gutter: stable;
 }
 #decisions {
@@ -891,6 +832,7 @@ ol {
 }
 #answer-batch {
   grid-area: 2 / 1;
+  padding-inline-end: var(--space-fab-clearance);
 }
 #decisions:has(> .decision-evidence:not([hidden])) {
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
@@ -918,6 +860,8 @@ ol {
   overflow: auto;
   overscroll-behavior: contain;
   padding: var(--space-card);
+  padding-block-end: var(--space-fab-clearance);
+  scroll-padding-block-end: var(--space-fab-clearance);
 }
 .decision-question {
   min-inline-size: 0;
@@ -1249,7 +1193,7 @@ pre,
   display: flex;
   flex-direction: column;
   gap: var(--space-section);
-  padding: var(--space-card) var(--space-card) var(--space-section);
+  padding: var(--space-card) var(--space-card) var(--space-fab-clearance);
   box-sizing: border-box;
 }
 .goal-detail a {
@@ -3149,9 +3093,6 @@ code.diff-viewer-path,
 }
 .task-detail .banner-danger {
   box-shadow: 0 0 0 1px var(--line);
-}
-#conversation[data-collapsed="true"] #drawer-toggle {
-  order: -1;
 }
 .decision-previous {
   justify-self: start;

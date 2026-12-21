@@ -56,14 +56,15 @@ ANSI のマゼンタには `--terminal-magenta`（dark `#c3b4d6`、light `#734f8
 
 ### 間隔
 
-| トークン           | 値     | 使いどころ                           |
-| ------------------ | ------ | ------------------------------------ |
-| `--space-hairline` | `2px`  | バッジの内側など、小さな部品の微調整 |
-| `--space-part`     | `4px`  | 同じものの部品どうし                 |
-| `--space-group`    | `8px`  | 見出しと中身、関係の深いリストどうし |
-| `--space-inline`   | `12px` | 一行の中の並び                       |
-| `--space-card`     | `16px` | カードやパネルの内側                 |
-| `--space-section`  | `32px` | 独立したまとまりの区切り             |
+| トークン                | 値                                 | 使いどころ                             |
+| ----------------------- | ---------------------------------- | -------------------------------------- |
+| `--space-hairline`      | `2px`                              | バッジの内側など、小さな部品の微調整   |
+| `--space-part`          | `4px`                              | 同じものの部品どうし                   |
+| `--space-group`         | `8px`                              | 見出しと中身、関係の深いリストどうし   |
+| `--space-inline`        | `12px`                             | 一行の中の並び                         |
+| `--space-card`          | `16px`                             | カードやパネルの内側                   |
+| `--space-section`       | `32px`                             | 独立したまとまりの区切り               |
+| `--space-fab-clearance` | FAB の直径と `--space-card` 2 つ分 | FAB と本文の操作が重ならないための余白 |
 
 ### 角
 
@@ -76,10 +77,11 @@ ANSI のマゼンタには `--terminal-magenta`（dark `#c3b4d6`、light `#734f8
 
 ### 寸法
 
-| トークン                | 値      | 使いどころ            |
-| ----------------------- | ------- | --------------------- |
-| `--size-row`            | `56px`  | Goal・Task の行の高さ |
-| `--size-primary-button` | `120px` | 主ボタンとその列の幅  |
+| トークン                | 値      | 使いどころ                  |
+| ----------------------- | ------- | --------------------------- |
+| `--size-row`            | `56px`  | Goal・Task の行の高さ       |
+| `--size-concierge-fab`  | `56px`  | Concierge を開く FAB の直径 |
+| `--size-primary-button` | `120px` | 主ボタンとその列の幅        |
 
 ## 使い方のルール
 
@@ -103,10 +105,9 @@ ANSI のマゼンタには `--terminal-magenta`（dark `#c3b4d6`、light `#734f8
 | `.record-event .record-time` | `padding-top: 1px`               | 時刻と記録本文の文字の位置をそろえる                                |
 | `.pairing-code`              | `font: 600 24px/1.4 var(--mono)` | 入力先に写すコードを大きく見せる                                    |
 | `#pairing input`             | `font: 400 16px/1.4 var(--font)` | iPhone の Safari で入力欄に触れたとき、画面が拡大されないようにする |
-| `.rail-pip`                  | `line-height: 16px`              | 高さ 16px のバッジで文字を縦に中央へ置く                            |
 
 ## 変更の確かめ方
 
 1. `bun spike/operator-ui/preview.ts --port <n>` を実行する。表示された URL を開く。Tailscale 経由では `--allow-origin https://<host>:<port>` を加え、`tailscale serve --bg --https=<port> http://127.0.0.1:<port>` で接続する（443 では origin のポートを省く）。
 2. 表示幅を 390px と 1440px にする。設定の「表示」で light と dark を切り替え、両方の幅で見る。
-3. Goal 一覧、Goal 詳細、Task 詳細を開く。見出し、行の折り返し、主ボタン、開閉、記録を見る。設定の切り替えと Concierge ドロワーも確かめる。
+3. Goal 一覧、Goal 詳細、Task 詳細を開く。見出し、行の折り返し、主ボタン、開閉、記録を見る。設定の切り替えと、右下の FAB から Concierge を開閉できることも確かめる。

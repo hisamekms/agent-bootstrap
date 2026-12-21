@@ -28,6 +28,7 @@ import {
   projectInstructionsEditor,
 } from "../src/operator-ui/web/delegation-panel.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
+import { createConciergeWindow } from "../src/operator-ui/web/concierge-window.ts";
 import {
   checkApprovalControls,
   createHostPanel,
@@ -8514,7 +8515,7 @@ test("memory view marks a Concierge version seen and preserves an edit on confli
   );
 });
 
-test("the lifetime notice offers a fixed handoff draft and disappears when the signal clears", async (t) => {
+test("the lifetime notice opens Concierge with a handoff draft and disappears when the signal clears", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -8522,7 +8523,26 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
   );
   const activity = methods["activity.get"]({});
   let handoffDue: Activity["handoffDue"];
-  let focus = 0;
+  const conversation = Object.assign(new TestElement(), {
+    ownerDocument: document,
+    hidden: true,
+  });
+  const fab = new TestElement("button");
+  const close = new TestElement("button");
+  const input = new TestElement("textarea");
+  conversation.append(close, input);
+  const concierge = createConciergeWindow(
+    conversation as unknown as HTMLElement,
+    fab as unknown as HTMLElement,
+    close as unknown as HTMLElement,
+    new TestElement() as unknown as HTMLElement,
+    new TestElement() as unknown as HTMLElement,
+    Object.assign(new EventTarget(), { matches: true }),
+    () => {
+      assert.equal(conversation.hidden, false);
+      input.focus();
+    },
+  );
   const drafts: string[] = [];
   const host = createHostPanel(
     {
@@ -8540,7 +8560,7 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
         return methods[method](params);
       },
     } as unknown as WorkplaceChannel,
-    () => focus++,
+    concierge.open,
   );
   const notice = elements.get("memory-handoff-notice")!;
   notice.hidden = true;
@@ -8551,16 +8571,22 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
   await host.refresh();
   assert.match(notice.visibleText, /Concierge の終了予定/);
   assert.deepEqual(drafts, []);
+  assert.equal(conversation.hidden, true);
   click("memory:handoff-draft", notice);
   await settle();
   assert.deepEqual(drafts, [
     "【ホストからの引き継ぎリマインダー】残作業と次の手順を handoff に保存してください。",
   ]);
-  assert.equal(focus, 1);
+  assert.equal(conversation.hidden, false);
+  assert.equal(fab.hidden, true);
+  assert.equal(document.activeElement, input);
   assert.match(notice.visibleText, /Enter を押して送信/);
+  close.click();
+  assert.equal(document.activeElement, fab);
   click("memory:handoff-draft", notice);
   await settle();
-  assert.equal(focus, 2);
+  assert.equal(conversation.hidden, false);
+  assert.equal(document.activeElement, input);
   assert.match(notice.visibleText, /下書きを送信待ちに追加しました。/);
   handoffDue = undefined;
   await host.refresh();
