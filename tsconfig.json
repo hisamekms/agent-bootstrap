@@ -15,6 +15,7 @@
     "src/**/*.ts",
     "test/**/*.ts",
     "bin/**/*.ts",
+    "scripts/domaintrail.ts",
     "spike/images/build-profile.ts",
     "spike/local-orchestrator/concierge.ts",
     "spike/local-orchestrator/verification-steps-smoke.ts"
