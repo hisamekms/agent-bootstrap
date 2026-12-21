@@ -3507,6 +3507,7 @@ export class OrchestratorStore {
       reasons.push("goal-auto-merge-off");
     if (approvedCheck) reasons.push("check-approval");
     if (voided) reasons.push("rule-approval-void");
+    if (state.collisions > 0) reasons.push("rebase-collision");
     if (!reviewRun) reasons.push("ai-review-unavailable");
     if (!checksCurrent) reasons.push("check-evidence-unavailable");
     try {

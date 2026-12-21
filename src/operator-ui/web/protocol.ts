@@ -1523,6 +1523,7 @@ function validReviewTier(value: unknown) {
         "size-limit",
         "diff-unavailable",
         "rule-approval-void",
+        "rebase-collision",
         "human-approval-not-carried",
         "ai-review-unavailable",
         "check-evidence-unavailable",

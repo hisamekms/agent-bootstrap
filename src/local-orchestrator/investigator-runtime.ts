@@ -83,6 +83,7 @@ import {
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import type { Connection } from "./store.ts";
 import {
+  collisionLimit,
   plannerActiveTasks,
   MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
@@ -119,7 +120,6 @@ export interface InvestigatorOptions {
   };
 }
 
-const COLLISION_LIMIT = 3;
 const REPLAN_ATTEMPT_LIMIT = 2;
 // These normally describe unheld transitions. Leave their
 // recovery to the host even if a recorded Task carries one as a hold.
@@ -432,7 +432,7 @@ export async function tickInvestigator(
         ? stop.code
         : state.roundTrips >= roundLimit
           ? "round-trip-limit"
-          : state.collisions >= COLLISION_LIMIT
+          : state.collisions >= collisionLimit
             ? "collision-limit"
             : null;
     const eligible = stop.kind === "human-only" && stop.diagnosable;
@@ -536,7 +536,7 @@ export async function tickInvestigator(
           roundTrips: state.roundTrips,
           roundTripLimit: roundLimit,
           collisions: state.collisions,
-          collisionLimit: COLLISION_LIMIT,
+          collisionLimit,
           stageRetries: context.stageRetries,
           stageRetryLimit: INVESTIGATOR_STAGE_RETRY_LIMIT,
           consecutiveReplans: consecutiveDiagnosisReplans(db, state.goalId),
@@ -606,7 +606,7 @@ export async function tickInvestigator(
             diagnosis.class !== "unknown" &&
             !routing.taskBudgetExhausted &&
             state.roundTrips < roundLimit &&
-            state.collisions < COLLISION_LIMIT
+            state.collisions < collisionLimit
           ) {
             if (
               repairActionUsage(db, state.taskId, proposedRepair).attempts >=

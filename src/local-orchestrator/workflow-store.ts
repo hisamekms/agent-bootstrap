@@ -586,6 +586,8 @@ type CollisionInput = {
   extraRoundTrips?: number;
 };
 
+export const collisionLimit = 3;
+
 export function recordCollision(
   db: Connection,
   audit: WorkflowAudit,
@@ -1722,7 +1724,8 @@ export function v2MergeApproval(
       versions.humanPathPolicyUnavailable ||
       (observedRuleApprovalId !== undefined
         ? approval.id !== observedRuleApprovalId
-        : !isTaskMergeMethod(versions.goalAutoMerge?.method) ||
+        : state.collisions > 0 ||
+          !isTaskMergeMethod(versions.goalAutoMerge?.method) ||
           data.goalAutoMergeRevision !== versions.goalAutoMerge?.revision)
     )
       return null;
