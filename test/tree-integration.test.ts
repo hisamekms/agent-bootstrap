@@ -1094,21 +1094,21 @@ test(
   },
 );
 
-test("advisory Task paths ignore a collected scope signal from a zero-change Worker", async (t) => {
+test("advisory Task paths preserve a zero-change Worker's scope request even for a planned file", async (t) => {
   const f = await fixture(t, { advisoryTaskPaths: ["src/"] });
   f.edits.push(async () => {});
   f.signal(
     Buffer.from(
-      '{"outcome":"needs-scope","paths":["README.md"],"reason":"Update the docs"}',
+      '{"outcome":"needs-scope","paths":["src/example.ts"],"reason":"Update the docs"}',
     ),
   );
-  await assert.rejects(f.flow.prepareCandidate(), { code: "no-changes" });
+  await assert.rejects(f.flow.prepareCandidate(), { code: "needs-scope" });
   const events = await f.journal.read();
   assert.partialDeepStrictEqual(events.at(-1), {
-    kind: "denied",
-    reason: "no-changes",
+    kind: "scope.requested",
+    status: "valid",
+    paths: ["src/example.ts"],
   });
-  assert.ok(!events.some(({ kind }) => kind === "scope.requested"));
 });
 
 test("missing, invalid UTF-8, empty and oversized Worker proposals get a host subject", async (t) => {

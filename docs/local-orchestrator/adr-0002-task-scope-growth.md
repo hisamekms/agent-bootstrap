@@ -132,8 +132,9 @@ v2 では Task の `paths` は触る見込みを示す。Planner は引き続き
 認証情報、危険な Git の変更、監査の書き込みの失敗など、既存の停止条件は適用する。
 
 既存の `scopeGrowthOff` や委任の設定は引き続き読み込む。v2 の編集を止める理由に
-これらの設定や `needs-scope` は使わない。旧経路の Worker に対する規則は
-従来どおりとする。
+これらの設定は使わない。v2 の `needs-scope` は Conductor が差し戻しまたは計画し直しに
+振り分ける（[ADR 0006 D15](adr-0006-five-stage-workflow.md#d15-保留になった-task-は-investigator-が診断しconductor-が振り分ける)）。
+旧経路の Worker に対する規則は従来どおりとする。
 
 ## v2 の Task 登録（2026-12-11）
 

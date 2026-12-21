@@ -1,6 +1,157 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateScopeRequest } from "../src/local-orchestrator/scope-request.ts";
+import type {
+  GoalNote,
+  GoalNoteProvenance,
+} from "../src/local-orchestrator/goal-note.ts";
+import {
+  requestsExcludedScope,
+  validateScopeRequest,
+} from "../src/local-orchestrator/scope-request.ts";
+
+function noteWithDecision(text: string, canonical = true): GoalNote {
+  const provenance: GoalNoteProvenance = {
+    writer: canonical ? "human" : "planner",
+    trust: canonical ? "canonical" : "ai-judgment",
+    sourceRecordId: "decision",
+    executionId: null,
+    taskId: null,
+    timestampMs: 0,
+  };
+  return {
+    goalId: "goal",
+    version: 1,
+    digest: "a".repeat(64),
+    sections: {
+      "purpose-acceptance": [],
+      decisions: [{ text, provenance, change: "scope", sources: [] }],
+      qa: [],
+      "plan-rationale": [],
+      "findings-handoff": [],
+      "settled-review-findings": [],
+    },
+  };
+}
+
+test("recognizes explicit exclusions in headings, lists, and sentences", () => {
+  for (const text of [
+    "## 範囲外\n\n- 署名\n- 監査",
+    "範囲外:\n1. 監査\n2. 署名",
+    "署名・監査・ハッシュは範囲外（別の Goal で扱う）",
+    "署名は範囲外（別の Goal で扱う。実施時期は未定）。",
+    "署名は範囲外とします。",
+    "署名の変更は範囲外",
+    "  - 署名の修正は対象外です (separate Goal)",
+    "Out of scope: signature",
+  ]) {
+    assert.equal(
+      requestsExcludedScope(noteWithDecision(text), {
+        paths: ["src/signature.ts"],
+        reason: "Required by the Task",
+      }),
+      true,
+      text,
+    );
+  }
+  for (const text of [
+    "範囲外：`src/audit/`",
+    "範囲外：`src/audit/`（別の Goal で扱う）",
+    "### 対象外\n- `src/audit/**`",
+  ]) {
+    const note = noteWithDecision(text);
+    assert.equal(
+      requestsExcludedScope(note, {
+        paths: ["src/audit/events.ts"],
+        reason: "",
+      }),
+      true,
+      text,
+    );
+    assert.equal(
+      requestsExcludedScope(note, {
+        paths: ["src/auditing/events.ts"],
+        reason: "",
+      }),
+      false,
+      text,
+    );
+  }
+});
+
+test("does not infer exclusions from nearby lists, negations, or Planner text", () => {
+  const request = { paths: ["src/signature.ts"], reason: "" };
+  for (const text of [
+    "## 範囲外\n- 監査\n\n## 範囲内\n- 署名",
+    "範囲外:\n- 監査\n\n実装する項目\n- 署名",
+    "署名の変更は範囲外ではありません。",
+    "署名は範囲外ですか。",
+  ]) {
+    assert.equal(
+      requestsExcludedScope(noteWithDecision(text), request),
+      false,
+      text,
+    );
+  }
+  assert.equal(
+    requestsExcludedScope(noteWithDecision("署名は範囲外", false), request),
+    false,
+  );
+});
+
+test("matches coordinated areas, phrases in reasons, and camel-case paths", () => {
+  for (const [text, path, reason] of [
+    ["署名と監査は範囲外", "src/signature.ts", ""],
+    ["署名や監査は範囲外", "src/audit.ts", ""],
+    ["署名および監査は範囲外", "src/signature.ts", ""],
+    ["署名及び監査は範囲外", "src/audit.ts", ""],
+    ["署名/監査は範囲外", "src/audit.ts", ""],
+    ["Out of scope: signature / audit", "src/audit.ts", ""],
+    [
+      "ワークフローは範囲外",
+      "src/update.ts",
+      "ワークフローも編集する必要があります",
+    ],
+    ["サーバーは範囲外", "src/update.ts", "サーバーの変更が必要です"],
+    ["公開 API は範囲外", "src/update.ts", "公開 api にフィールドを追加します"],
+    ["依存関係の更新は範囲外", "src/update.ts", "依存関係の更新が必要です"],
+    [
+      "Out of scope: release workflow",
+      "src/update.ts",
+      "Update the Release Workflow",
+    ],
+    [
+      "Out of scope: release workflow",
+      "src/update.ts",
+      "Update releaseWorkflow",
+    ],
+    ["監査は範囲外", "src/auditLog.ts", ""],
+    ["監査は範囲外", "src/update.ts", "UpdateAuditLog is affected"],
+  ] as const) {
+    assert.equal(
+      requestsExcludedScope(noteWithDecision(text), { paths: [path], reason }),
+      true,
+      `${text} · ${path} · ${reason}`,
+    );
+  }
+  for (const [text, path, reason] of [
+    ["監査は範囲外", "src/auditing.ts", "The auditing feature is affected"],
+    ["Out of scope: `src/audit/`", "src/note.ts", "Update another file"],
+    ["範囲外: src/audit/", "src/auditing/events.ts", ""],
+    ["範囲外: `src/署名/監査/`", "src/signature.ts", ""],
+    ["ワークフローは範囲外", "src/update.ts", "UI を変更する必要があります"],
+    [
+      "Out of scope: release workflow",
+      "src/update.ts",
+      "Update the testing workflow",
+    ],
+  ] as const) {
+    assert.equal(
+      requestsExcludedScope(noteWithDecision(text), { paths: [path], reason }),
+      false,
+      `${text} · ${path} · ${reason}`,
+    );
+  }
+});
 
 const outcome = "needs-scope";
 const token = "sk-ant-" + "a".repeat(40);

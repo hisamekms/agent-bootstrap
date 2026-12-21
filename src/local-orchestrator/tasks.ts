@@ -372,6 +372,12 @@ export interface V2TaskExecutor {
     taskId: string,
     attempt: number,
   ): Promise<readonly IntegrationEvent[]>;
+  readV2Note?(
+    taskId: string,
+    attempt: number,
+    digest: string,
+    limit: number,
+  ): Promise<Uint8Array>;
   initializeV2(task: Task, target: V2TaskBranch): Promise<boolean>;
   importV2Base?(base: string): Promise<void>;
   openV2(
@@ -949,7 +955,7 @@ export function createTaskExecutor(
       prompt:
         "Edit in place under /workspace. Task paths are the plan and Goal paths describe the Goal’s intent. Start with Task paths. " +
         (v2
-          ? "Treat Task paths as an estimate. If the acceptance criteria require other files, edit them in the same Task, including human-review and protected paths. The host uses the actual diff to decide whether the candidate needs human approval before merge. Write a commit message explaining why each change outside the Task or Goal paths is needed. "
+          ? "Treat Task paths as an estimate. If the acceptance criteria require other files, edit them in the same Task, including human-review and protected paths. Respect explicit exclusions in the Goal note. The host uses the actual diff to decide whether the candidate needs human approval before merge. Write a commit message explaining why each change outside the Task or Goal paths is needed. "
           : "Read /review/human-path-rules.json before editing outside the Task paths. When scopeGrowthOff is true, scope growth is off: request scope for any file outside the Task paths instead of editing it. Otherwise, follow the needs-scope rules below before editing other files. Write a commit message explaining any changes outside the Task or Goal paths. ") +
         "Add or remove dependencies only when necessary. " +
         (operatorInstruction
@@ -1864,7 +1870,13 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                 checkFeedback.notes,
               ])
             : state && diagnosisFeedback
-              ? contentDigest([state.roundTrips, diagnosisFeedback])
+              ? contentDigest([
+                  state.roundTrips,
+                  {
+                    ...diagnosisFeedback,
+                    previous: diagnosisFeedback.previous ?? null,
+                  },
+                ])
               : undefined;
         const pin = await (
           revise
@@ -2335,6 +2347,13 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
         taskId,
         { requireAudit: true },
       ).read();
+    },
+    readV2Note(taskId, attempt, digest, limit) {
+      return new IntegrationJournal(
+        join(directory, "integrations", taskId, `v2-${attempt}`),
+        taskId,
+        { requireAudit: true },
+      ).readNote(digest, limit);
     },
     async initializeV2(task, { branch, base }) {
       if (branch !== taskBranch(task.id))
@@ -3130,7 +3149,6 @@ export async function runTaskActor<T>(
     )
       failure = "actor-failed";
   }
-  // An old Executor result may supply a scope request without a candidate.
   if (failure) recordConductorBoundary(store, failure);
   if (
     failure &&
@@ -3140,7 +3158,6 @@ export async function runTaskActor<T>(
     stopSignal?.aborted
   )
     failure = "interrupted";
-  if (ctx.v2 && failure === "needs-scope") failure = "no-changes";
   if (failure === "needs-scope") {
     let humanReviewPaths: readonly string[] | undefined;
     try {
@@ -3152,14 +3169,19 @@ export async function runTaskActor<T>(
     try {
       const recorded =
         scopeRequest &&
-        store.recordTaskScopeRequest(id, {
-          attempt: retries,
-          executionId,
-          ...scopeRequest,
-          ...(humanReviewPaths && { humanReviewPaths }),
-        });
+        store.recordTaskScopeRequest(
+          id,
+          {
+            attempt: retries,
+            executionId,
+            ...scopeRequest,
+            ...(humanReviewPaths && { humanReviewPaths }),
+          },
+          ctx.v2 ? { v2: true } : undefined,
+        );
       if (!recorded) failure = "no-changes";
-    } catch {
+    } catch (error) {
+      if (ctx.v2) throw error;
       failure = "no-changes";
     }
   }
@@ -3198,7 +3220,7 @@ export async function runTaskActor<T>(
       ? { next: unsafeInputSymlinkNext }
       : failure === "no-changes"
         ? { next: workerNoChangesReason }
-        : failure === "needs-scope"
+        : failure === "needs-scope" && !ctx.v2
           ? { next: workerNeedsScopeReason }
           : failure === "env-update-disabled"
             ? { next: environmentUpdateDisabledReason }
