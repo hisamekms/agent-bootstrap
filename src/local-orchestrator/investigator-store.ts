@@ -210,7 +210,7 @@ export function v2ReviewConcernEvidence(db: Connection, state: V2Task) {
      WHERE json_extract(result_json, '$.code') = 'review-concern'
        AND json_extract(result_json, '$.pin.base') = ?2
        AND json_extract(result_json, '$.pin.candidate') = ?3
-       AND json_extract(result_json, '$.pin.digest') = ?4`,
+       AND json_extract(result_json, '$.pin.digest') IS ?4`,
     )
     .get(
       state.taskId,
@@ -221,11 +221,10 @@ export function v2ReviewConcernEvidence(db: Connection, state: V2Task) {
   const notes = typeof row?.notes === "string" ? row.notes : undefined;
   const rawAnswer =
     typeof row?.rawAnswer === "string" ? row.rawAnswer : undefined;
-  const findings =
-    notes?.trim() && !isReviewerDiagnosticNote(notes)
-      ? notes
-      : rawAnswer && reviewConcernText(rawAnswer);
-  return { notes, rawAnswer, findings: findings || undefined };
+  const reviewNotes =
+    notes?.trim() && !isReviewerDiagnosticNote(notes) ? notes : undefined;
+  const findings = reviewNotes ?? (rawAnswer && reviewConcernText(rawAnswer));
+  return { notes, rawAnswer, findings: findings || undefined, reviewNotes };
 }
 
 export function v2PriorReviewConcern(db: Connection, state: V2Task) {
@@ -238,7 +237,7 @@ export function v2PriorReviewConcern(db: Connection, state: V2Task) {
        AND json_extract(data, '$.attempt') < ?2
        AND json_extract(data, '$.base') = ?3
        AND json_extract(data, '$.candidate') = ?4
-       AND json_extract(data, '$.candidateDigest') = ?5 LIMIT 1`,
+       AND json_extract(data, '$.candidateDigest') IS ?5 LIMIT 1`,
     )
     .get(
       state.taskId,

@@ -3,6 +3,7 @@ import {
   type AutoMerge,
   type PublishConfig,
 } from "../publish/port.ts";
+import { reviewConcernRecoveryPending } from "./stop-reasons.ts";
 import type { executorQuestion } from "./executor-question.ts";
 import type {
   currentV2Diagnosis,
@@ -179,7 +180,11 @@ export function buildV2TaskOperatorView<Hold extends string>({
         waitingFor: "investigator",
         nextAutomatic: "investigator-result",
       } as const;
-    if (stage === "ai-review" && holdReason === "review-concern")
+    if (
+      stage === "ai-review" &&
+      holdReason === "review-concern" &&
+      reviewConcernRecoveryPending(updatedAt)
+    )
       return {
         since: updatedAt,
         lastProgressAt: updatedAt,

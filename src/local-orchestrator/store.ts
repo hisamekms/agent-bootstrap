@@ -187,6 +187,7 @@ import {
   v2CheckFeedback,
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
+import { REVIEW_CONCERN_RECOVERY_MS } from "./stop-reasons.ts";
 import { buildV2TaskOperatorView } from "./v2-task-operator-view.ts";
 import { workflowV1Removed } from "./workflow-runtime.ts";
 import { projectWorkflowV1 } from "./workflow-v1-diagnosis.ts";
@@ -1544,7 +1545,8 @@ const eventColumns =
 const v2AutomaticHold = (
   s: string,
 ) => `(${s}.hold_reason = 'investigator-replan'
-  OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern')
+  OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern'
+      AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
   OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e

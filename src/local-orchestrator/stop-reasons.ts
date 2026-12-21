@@ -39,6 +39,15 @@ export const DEFAULT_TASK_RECOVERY_BUDGET: TaskRecoveryBudget = {
   maxElapsedMs: 6 * 60 * 60 * 1000,
 };
 export const DEFAULT_RECOVERY_DEADLINE_MS = 30 * 60 * 1000;
+export const REVIEW_CONCERN_RECOVERY_MS = 60 * 60 * 1000;
+
+export function reviewConcernRecoveryPending(
+  updatedAt: string,
+  now = Date.now(),
+) {
+  return now < Date.parse(updatedAt) + REVIEW_CONCERN_RECOVERY_MS;
+}
+
 export const CHECK_INFRASTRUCTURE_RETRIES = 2;
 export const BASE_RETRY_MS = 15_000;
 
