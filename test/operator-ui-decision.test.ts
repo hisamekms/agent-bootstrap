@@ -8939,8 +8939,12 @@ test("Workplace shows the Investigator wait, evidence as text and the actual rou
   );
 });
 
-for (const holdReason of ["needs-scope", "investigator-human"] as const) {
-  test(`Workplace offers resume for the legacy v2 scope hold ${holdReason}`, async (t) => {
+for (const holdReason of [
+  "needs-scope",
+  "investigator-human",
+  "replan-retry-limit",
+] as const) {
+  test(`Workplace offers resume for the v2 scope hold ${holdReason}`, async (t) => {
     decisionDocument(t);
     const methods = createPreviewMethods(
       () => {},
@@ -8951,8 +8955,10 @@ for (const holdReason of ["needs-scope", "investigator-human"] as const) {
       ...task.workflow!,
       stage: "implement" as const,
       holdReason,
-      ...(holdReason === "investigator-human" && {
+      ...(holdReason !== "needs-scope" && {
         originalHoldReason: "needs-scope",
+      }),
+      ...(holdReason === "investigator-human" && {
         diagnosis: {
           decision: { action: "human", reason: "recommended-human" },
         } as const,
@@ -8969,15 +8975,23 @@ for (const holdReason of ["needs-scope", "investigator-human"] as const) {
       },
       () => {},
     ) as unknown as TestElement;
-    assert.match(
-      panel.visibleText,
-      /同じ Task で範囲外のファイルも編集できます/,
-    );
-    assert.match(panel.visibleText, /マージの前に人が確認します/);
-    assert.doesNotMatch(
-      panel.visibleText,
-      /recommended-human|needs-scope|計画し直す|範囲を足さずに取り下げる/,
-    );
+    if (holdReason === "replan-retry-limit") {
+      assert.match(panel.visibleText, /計画し直しの再試行上限に達した/);
+      assert.doesNotMatch(
+        panel.visibleText,
+        /同じ Task で範囲外のファイルも編集できます/,
+      );
+    } else {
+      assert.match(
+        panel.visibleText,
+        /同じ Task で範囲外のファイルも編集できます/,
+      );
+      assert.match(panel.visibleText, /マージの前に人が確認します/);
+      assert.doesNotMatch(
+        panel.visibleText,
+        /recommended-human|needs-scope|計画し直す|範囲を足さずに取り下げる/,
+      );
+    }
     if (holdReason === "investigator-human") {
       assert.match(panel.visibleText, /振り分けの理由調査役が人の判断を推奨/);
       assert.match(panel.visibleText, /元の保留理由 · 範囲外のファイルが必要/);

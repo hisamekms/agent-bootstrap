@@ -13337,6 +13337,7 @@ test("Planner workspace imports the pinned main tree before any Task and cleans 
 
 for (const scenario of [
   "resume",
+  "needs-scope",
   "collision-rebuild",
   "missing",
   "too-large",
@@ -13915,6 +13916,11 @@ for (const scenario of [
                 const workspace = {
                   "docs/a.md": `Working text ${workers.length}\n`,
                 } as Record<string, string>;
+                const requestScope =
+                  scenario === "needs-scope" && workers.length === 1;
+                if (requestScope) workspace["docs/a.md"] = "Base text\n";
+                if (scenario === "needs-scope" && !requestScope)
+                  workspace["extra.md"] = "Required example\n";
                 if (environment) {
                   assert.deepEqual(
                     plan.sandbox.environment?.archive,
@@ -14067,7 +14073,19 @@ for (const scenario of [
                   workers.length === 2
                     ? { workSessionDiscard: "research-route-token" as const }
                     : workSession && { workSession }),
-                  artifacts: { files: [], tree },
+                  artifacts: {
+                    files: [],
+                    tree,
+                    ...(requestScope && {
+                      scopeRequest: Buffer.from(
+                        JSON.stringify({
+                          outcome: "needs-scope",
+                          paths: ["extra.md"],
+                          reason: "Add the example.",
+                        }),
+                      ),
+                    }),
+                  },
                 };
               },
               async runVerification(plan, id) {
@@ -14170,6 +14188,36 @@ for (const scenario of [
         ).read();
       const conductor = makeConductor(store);
       await conductor.tick();
+      if (scenario === "needs-scope") {
+        const session = stage().workSessionId;
+        await conductor.tick();
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "implement",
+          holdReason: null,
+          workSessionId: session,
+          roundTrips: 1,
+        });
+        assert.partialDeepStrictEqual(audit("task.scope-routed")?.data, {
+          action: "reply",
+        });
+        await makeConductor(store).tick();
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "check",
+          holdReason: null,
+          workSessionId: session,
+          roundTrips: 1,
+        });
+        assert.ok(stage().candidateCommit);
+        assert.equal(workers.length, 2);
+        assert.partialDeepStrictEqual(workers[1], {
+          sessionId: workers[0]?.sessionId,
+          restored: true,
+          feedback:
+            "Task の paths は見積もり。必要なら編集してよい。人の承認が要るかは host が差分で決める",
+        });
+        assert.equal(reviews, 0);
+        return;
+      }
       if (repeatedSessionFailure) {
         const corruptSnapshot = () =>
           writeFileSync(

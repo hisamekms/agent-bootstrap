@@ -9,6 +9,42 @@ import type { Diagnosis, DiagnosisDecision } from "./investigator.ts";
 import type { RepairCause } from "./repair-store.ts";
 import type { Connection } from "./store.ts";
 import type { V2Task } from "./workflow-store.ts";
+import type { ScopeRequestEvidence } from "./scope-request.ts";
+
+export function scopeRequestForExecution(
+  db: Connection,
+  taskId: string,
+  executionId: string,
+) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
+      AND kind = 'task.scope-requested' AND execution_id = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId, executionId);
+  return row ? (JSON.parse(row.data) as ScopeRequestEvidence) : undefined;
+}
+
+export function scopeRoute(db: Connection, state: V2Task) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
+      AND kind = 'task.scope-routed' AND json_extract(data, '$.revision') = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId, state.revision);
+  return row
+    ? (JSON.parse(row.data) as {
+        executionId: string;
+        action: "reply" | "replan" | "human";
+      })
+    : undefined;
+}
+
+export function replanHold(code: string | null) {
+  return code === "investigator-replan" || code === "scope-replan";
+}
 
 export type InvestigatorRun = {
   at: string;
@@ -293,7 +329,8 @@ export function replanAuthorized(
     .query(
       `SELECT 1 FROM task_stages s JOIN events e ON e.subject_id = s.task_id
       JOIN tasks t ON t.id = s.task_id JOIN goals g ON g.id = s.goal_id
-      WHERE t.status = 'registered' AND g.status = 'active' AND s.task_id = ? AND s.revision = ? AND s.hold_reason = 'investigator-replan'
+      WHERE t.status = 'registered' AND g.status = 'active' AND s.task_id = ? AND s.revision = ?
+        AND s.hold_reason IN ('investigator-replan', 'scope-replan')
         AND e.kind = 'task.diagnosis-replan-authorized' AND e.subject_kind = 'task'
         AND json_extract(e.data, '$.revision') = s.revision
         AND json_extract(e.data, '$.executionId') = ?

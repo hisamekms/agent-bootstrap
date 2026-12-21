@@ -5543,6 +5543,7 @@ function taskFlowNote(
   if (task.status === "succeeded") return task.completionNote ?? "コミットのみ";
   if (task.status === "cancelled") return task.retired ? "取り下げ済み" : "";
   if (workflowHoldReason === "repair-failed") return "修理を諦めた";
+  if (workflowHoldReason === "scope-replan") return "計画し直し中";
   if (workflowHoldReason === "investigator-replan") return "修理中";
   if (
     workflowHoldReason === "transient-stage-retry" &&
@@ -8299,6 +8300,7 @@ function taskWaitFacts(
     investigator: "Investigator の診断",
     "investigator-result": "Investigator の診断結果を受け取る",
     "investigator-replan": "Investigator の再計画",
+    "scope-replan": "Planner による計画し直し",
     "repair-result": "修理の結果を受け取る",
     "withdraw-task-pr": "Task の PR を閉じる",
     "host-network-check": "ホストが通信の復旧を確認",
@@ -8340,6 +8342,7 @@ const investigatorOperatorHolds = new Set([
   "revision-limit",
   "collision-limit",
   "replan-limit",
+  "replan-retry-limit",
   "task-budget",
   "stage-retry-limit",
 ]);
@@ -9356,6 +9359,7 @@ export function taskWorkflowControls(
         "remote-merge-queue",
       ].includes(hold) ||
       hold === "investigator-replan" ||
+      hold === "scope-replan" ||
       hold === "recovery-deadline-passed";
     if (workflow.question?.pending && hold === "credential-leak")
       return group(
@@ -9577,7 +9581,7 @@ function taskDetail(
   const diagnosing = task.workflow?.investigator?.attachment === false;
   const hold = task.workflow?.holdReason;
   const investigatorHandoff = investigatorOperatorHolds.has(hold ?? "");
-  const replanning = hold === "investigator-replan";
+  const replanning = hold === "investigator-replan" || hold === "scope-replan";
   const current =
     ownBlock ||
     (nowTask?.state === "human" && hold && hold !== "merged-unbound")
@@ -14043,7 +14047,10 @@ export function createHostPanel(
         }
       }
       for (const task of tasks) {
-        if (task.workflowHoldReason === "investigator-replan")
+        if (
+          task.workflowHoldReason === "scope-replan" ||
+          task.workflowHoldReason === "investigator-replan"
+        )
           repairing.set(task.ref, "修理中");
         else if (
           task.workflowHoldReason !== "repair-failed" &&
@@ -14062,7 +14069,10 @@ export function createHostPanel(
         if (!taskRef || terminal.has(taskRef)) continue;
         if (problem.kind === "task-failed") failed.add(taskRef);
         if (problem.kind !== "task-v2-held") continue;
-        if (problem.code === "investigator-replan")
+        if (
+          problem.code === "scope-replan" ||
+          problem.code === "investigator-replan"
+        )
           repairing.set(taskRef, "修理中");
         else if (
           problem.code !== "repair-failed" &&

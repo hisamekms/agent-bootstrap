@@ -158,7 +158,8 @@ export function taskWorkState(
   if (workflowHoldReason === "repair-failed") return "failed";
   if (
     workflowHoldOwner === "ai" ||
-    workflowHoldReason === "investigator-replan"
+    workflowHoldReason === "investigator-replan" ||
+    workflowHoldReason === "scope-replan"
   )
     return "ai";
   if (blocked || status === "failed" || workflowHoldReason === "stalled")

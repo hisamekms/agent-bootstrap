@@ -37,7 +37,12 @@ export type GoalPlannerInput = {
   executionId: string;
   conductorExecution?: ConductorExecution;
   main: string;
-  replan?: { taskId: string; revision: number; diagnosis: Diagnosis };
+  replan?: {
+    taskId: string;
+    revision: number;
+    diagnosis: Diagnosis;
+    scopeRequest?: { paths: readonly string[]; reason: string };
+  };
   note: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
   request: ReturnType<typeof plannerActiveTasks> & {
     readNoteVersion: number;

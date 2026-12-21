@@ -75,6 +75,7 @@ import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
   EXECUTOR_REPORT_LIMIT_BYTES,
   IntegrationJournal,
+  IntegrationJournalWriteError,
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
   VERIFICATION_NOTE_LIMIT_BYTES,
@@ -1234,16 +1235,15 @@ export class ReviewedIntegration {
     base: string,
     artifacts: WorkerRun["artifacts"],
   ): Promise<WorkerNoChangesError> {
-    if (
-      this.#plan.advisoryTaskPaths ||
-      (!artifacts?.scopeRequest && !artifacts?.scopeRequestUnavailable)
-    )
+    if (!artifacts?.scopeRequest && !artifacts?.scopeRequestUnavailable)
       return new WorkerNoChangesError();
     try {
       const signal = artifacts.scopeRequest
         ? await validateScopeRequest(
             artifacts.scopeRequest,
-            this.#plan.scopeRequestPaths ?? this.#plan.tree?.scope,
+            this.#plan.advisoryTaskPaths
+              ? []
+              : (this.#plan.scopeRequestPaths ?? this.#plan.tree?.scope),
             parseLsTree(await this.#git.listTree(base)).keys(),
             this.#plan.scanCandidate,
             this.#plan.scopeRequestHumanPaths,
@@ -1270,7 +1270,11 @@ export class ReviewedIntegration {
         notes: reasonDigest,
       });
       return new WorkerNeedsScopeError(evidence);
-    } catch {
+    } catch (error) {
+      if (this.#plan.advisoryTaskPaths) {
+        if (error instanceof IntegrationJournalWriteError) throw error;
+        throw new IntegrationJournalWriteError(error);
+      }
       try {
         await append({
           kind: "scope.requested",
@@ -2316,7 +2320,7 @@ export class ReviewedIntegration {
         const reason =
           failure ?? (collected ? "no-changes" : "collection-failed");
         await this.#denyWorker(append, reason);
-        // A successful legacy Worker with zero changes can supply scope evidence.
+        // A successful Worker with zero changes can supply scope evidence.
         if (reason === "no-changes")
           throw await this.#recordScopeRequest(append, base, worker.artifacts);
         throw new Error("Worker did not produce an eligible change");

@@ -97,6 +97,22 @@ function decideBeforeMigration(
       roundTripDelta: 0,
     };
   }
+  if (type === "scope-requested") {
+    if (stage !== "implement") throw invalid();
+    if (
+      event.requestedBefore ||
+      event.excluded ||
+      !event.hasJournalRoom ||
+      roundTrips + 1 >= limit
+    )
+      return {
+        stage,
+        reason: type,
+        roundTripDelta: 0,
+        hold: event.replanLimitReached ? "replan-limit" : "scope-replan",
+      };
+    return { stage, reason: type, roundTripDelta: 1 };
+  }
   const rule = rules[stage]?.[type];
   if (!rule) throw invalid();
   const roundTripDelta = rule.roundTripDelta ?? 0;
@@ -118,6 +134,13 @@ const events = {
   "checkpoint-saved": { type: "checkpoint-saved" },
   "candidate-pinned": { type: "candidate-pinned" },
   "candidate-rejected": { type: "candidate-rejected" },
+  "scope-requested": {
+    type: "scope-requested",
+    requestedBefore: false,
+    excluded: false,
+    hasJournalRoom: true,
+    replanLimitReached: false,
+  },
   "check-approved": { type: "check-approved" },
   "check-retry": { type: "check-retry" },
   "check-passed": { type: "check-passed" },
@@ -153,6 +176,14 @@ const holdReasons = [
 
 const scenarios: ConductorEvent[] = [
   ...Object.values(events),
+  { ...events["scope-requested"], requestedBefore: true },
+  { ...events["scope-requested"], excluded: true },
+  { ...events["scope-requested"], hasJournalRoom: false },
+  {
+    ...events["scope-requested"],
+    requestedBefore: true,
+    replanLimitReached: true,
+  },
   { type: "actor-failed", code: "unknown failure code" },
   { type: "actor-failed", code: "" },
 ];
