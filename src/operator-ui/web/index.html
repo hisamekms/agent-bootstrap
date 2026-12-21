@@ -16,6 +16,126 @@
     <section id="pairing" aria-label="ペアリング" hidden></section>
     <main id="workplace">
       <section id="host" aria-label="作業の状況" tabindex="-1">
+        <div class="workplace-header">
+          <div class="workplace-brand">
+            <span class="workplace-name">Workplace</span>
+            <span
+              id="connection"
+              role="img"
+              aria-label="接続しています"
+              title="接続しています"
+            >
+              <span
+                class="dot"
+                id="connection-dot"
+                data-state="connecting"
+                aria-hidden="true"
+              ></span>
+              <span id="connection-label" aria-hidden="true">接続中…</span>
+            </span>
+          </div>
+          <div class="toolbar-actions">
+            <button
+              type="button"
+              id="history-search-open"
+              class="iconbtn"
+              aria-label="履歴を検索"
+              title="履歴を検索"
+              aria-controls="decision-history-view"
+            >
+              <svg
+                class="icon"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                aria-hidden="true"
+              >
+                <circle cx="10.5" cy="10.5" r="6.5"></circle>
+                <path d="m16 16 4 4"></path>
+              </svg>
+            </button>
+            <button
+              type="button"
+              id="workplace-more"
+              class="iconbtn"
+              aria-label="その他"
+              title="その他"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="workplace-menu"
+            >
+              <svg
+                class="icon"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <circle cx="5" cy="12" r="2"></circle>
+                <circle cx="12" cy="12" r="2"></circle>
+                <circle cx="19" cy="12" r="2"></circle>
+              </svg>
+            </button>
+          </div>
+          <div
+            id="workplace-menu"
+            role="menu"
+            aria-labelledby="workplace-more"
+            tabindex="-1"
+            hidden
+          >
+            <button
+              type="button"
+              id="workplace-menu-goals"
+              class="link"
+              role="menuitem"
+              tabindex="-1"
+            >
+              すべての Goal
+            </button>
+            <button
+              type="button"
+              id="workplace-menu-improvements"
+              class="link"
+              role="menuitem"
+              tabindex="-1"
+            >
+              改善と修理の記録
+            </button>
+            <button
+              type="button"
+              id="workplace-menu-settings"
+              class="link"
+              role="menuitem"
+              tabindex="-1"
+            >
+              設定
+            </button>
+            <hr role="separator" />
+            <div id="workplace-menu-stop" role="none">
+              <button
+                type="button"
+                id="workplace-stop-open"
+                class="link"
+                role="menuitem"
+                tabindex="-1"
+                aria-describedby="workplace-stop-description"
+                disabled
+              >
+                Workplace を全停止…
+              </button>
+              <span id="workplace-stop-description"
+                >実行中の Task と Concierge を停止します。</span
+              >
+            </div>
+          </div>
+          <div id="workplace-stop" class="workplace-stop"></div>
+        </div>
         <div class="tabbar">
           <div id="host-tabs" role="tablist" aria-label="作業の状況">
             <button
@@ -71,57 +191,6 @@
           >
             ← 設定
           </button>
-          <div class="toolbar-actions">
-            <span
-              id="connection"
-              role="img"
-              aria-label="接続しています"
-              title="接続しています"
-            >
-              <span
-                class="dot"
-                id="connection-dot"
-                data-state="connecting"
-                aria-hidden="true"
-              ></span>
-            </span>
-            <div id="workplace-stop" class="workplace-stop"></div>
-            <button
-              type="button"
-              id="history-search-open"
-              class="link toolbar-button"
-              aria-controls="decision-history-view"
-            >
-              履歴の検索
-            </button>
-            <button
-              type="button"
-              class="iconbtn"
-              id="settings-toggle"
-              aria-label="設定"
-              title="設定"
-              aria-pressed="false"
-              aria-controls="settings"
-            >
-              <svg
-                class="icon"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="3"></circle>
-                <path
-                  d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"
-                ></path>
-              </svg>
-            </button>
-          </div>
         </div>
         <div class="notices">
           <p id="inbox-notice" role="status"></p>
@@ -349,6 +418,7 @@
             <section id="workplace-settings" class="setpanel" hidden>
               <h2 class="title large">Workplace</h2>
               <div id="workplace-controls" class="card stack"></div>
+              <div id="workplace-settings-stop" class="card stack"></div>
             </section>
           </div>
         </section>

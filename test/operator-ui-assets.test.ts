@@ -98,17 +98,41 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     "answer-results",
   ])
     assert.match(html, new RegExp(`id="${id}" role="status"`));
+  const header = html.match(
+    /class="workplace-header">([\s\S]*?)<div class="tabbar">/,
+  )?.[1];
+  assert.ok(header);
   assert.match(
-    html,
-    /id="settings-toggle"[^>]*aria-pressed="false"[^>]*aria-controls="settings"/,
+    header,
+    /class="workplace-name">Workplace<\/span>[\s\S]*?id="connection"[\s\S]*?id="connection-label"[\s\S]*?class="toolbar-actions">[\s\S]*?id="history-search-open"[\s\S]*?id="workplace-more"/,
+  );
+  assert.doesNotMatch(header, /settings-toggle|stop-button/);
+  assert.match(
+    header,
+    /id="history-search-open"[^>]*aria-label="履歴を検索"[^>]*aria-controls="decision-history-view"[^>]*>\s*<svg/,
   );
   assert.match(
-    html,
-    /class="toolbar-actions">[\s\S]*?id="connection"[\s\S]*?id="workplace-stop"[\s\S]*?id="history-search-open"/,
+    header,
+    /id="workplace-more"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="workplace-menu"/,
+  );
+  const menu = header.match(
+    /id="workplace-menu"[^>]*role="menu"[^>]*tabindex="-1"[^>]*hidden\s*>([\s\S]*?)id="workplace-stop"/,
+  )?.[1];
+  assert.ok(menu);
+  assert.deepEqual(
+    Array.from(
+      menu.matchAll(/role="menuitem"[^>]*>\s*([^<]+?)\s*<\/button>/g),
+      ([, label]) => label,
+    ),
+    ["すべての Goal", "改善と修理の記録", "設定", "Workplace を全停止…"],
   );
   assert.match(
-    html,
-    /id="history-search-open"[^>]*aria-controls="decision-history-view"/,
+    menu,
+    /role="separator"[\s\S]*?id="workplace-stop-open"[^>]*aria-describedby="workplace-stop-description"/,
+  );
+  assert.match(
+    menu,
+    /id="workplace-stop-description"\s*>\s*実行中の Task と Concierge を停止します。/,
   );
   assert.ok(!html.includes('id="fullscreen"'));
   const connection = html.match(/<span\b[^>]*id="connection"[^>]*>/)?.[0];
@@ -120,7 +144,7 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(html, /<button[^>]*id="settings-workplace"[^>]*>\s*Workplace/);
   assert.match(
     html,
-    /<section[^>]*id="workplace-settings"[^>]*>[\s\S]*?id="workplace-controls"/,
+    /<section[^>]*id="workplace-settings"[^>]*>[\s\S]*?id="workplace-controls"[\s\S]*?id="workplace-settings-stop"/,
   );
   assert.match(html, /id="theme-system" aria-pressed="true"/);
   for (const id of [
@@ -149,6 +173,20 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     /(?:createElement|setAttribute)\(["']style["']|\beval\s*\(|\bnew Function\s*\(/,
   );
   const css = read("/app.css", "text/css; charset=utf-8");
+  assert.match(
+    css,
+    /\.workplace-header\s*>\s*\.toolbar-actions\s*\{[^}]*margin-inline-start:\s*auto/,
+  );
+  assert.match(header, /id="workplace-stop"\s+class="workplace-stop"/);
+  assert.match(
+    css,
+    /\.workplace-stop,\s*\.workplace-stop\s*>\s*\.stack\s*\{[^}]*display:\s*contents/,
+  );
+  assert.match(css, /\.workplace-header\s*\{[^}]*position:\s*relative/);
+  assert.match(
+    css,
+    /\.workplace-stop \.confirm,\s*\.workplace-stop [^{]+\{[^}]*position:\s*absolute/,
+  );
   assert.match(css, /\.proposal-text\s*\{[^}]*white-space:\s*pre-wrap/);
   assert.match(css, /\.xterm-helper-textarea\b/);
   const narrowWorkplace = css.match(

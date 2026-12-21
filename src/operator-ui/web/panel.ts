@@ -10323,6 +10323,12 @@ function labelGoalNextConfirmation(
   }
 }
 
+type ConfirmationTrigger = {
+  button: HTMLButtonElement;
+  onStart: () => void;
+  restoreFocus: () => void;
+};
+
 function confirmedAction(
   label: string,
   key: string,
@@ -10342,7 +10348,8 @@ function confirmedAction(
     available: () => boolean;
     onConfirming: (confirming: boolean) => void;
   },
-  startClass?: string,
+  startClass = "btn secondary",
+  externalStart?: ConfirmationTrigger,
 ) {
   const panel = group(
     "div",
@@ -10351,121 +10358,118 @@ function confirmedAction(
   const status = textElement("p", "", "meta");
   status.setAttribute("role", "status");
   status.hidden = true;
-  const start = action(
-    label,
-    key,
-    () => {
-      if (start.disabled || start.hidden) return;
-      let applying = false;
-      const cancelPending = () => {
-        if (applying) return false;
-        reset();
-        refresh(undefined, false, true, true);
-        return true;
-      };
-      cancelPendingAction.set(panel, cancelPending);
-      start.disabled = true;
-      options?.onConfirming(true);
-      panel.dataset.operatorConfirming = "true";
-      status.hidden = true;
-      void getPreview()
-        .then((preview) => {
-          const {
-            lines,
-            controls,
-            phrase,
-            typedRef,
-            titleInput,
-            submitLabel,
-            danger,
-            apply,
-          } = preview;
-          if (cancelPendingAction.get(panel) !== cancelPending) return;
-          const title = titleInput
-            ? document.createElement("input")
-            : undefined;
-          if (title) {
-            title.type = "text";
-            title.setAttribute("aria-label", "PR タイトル");
-            title.autocomplete = "off";
-            title.maxLength = commitSubjectLimit * 2;
-          }
-          const ref = typedRef ? document.createElement("input") : undefined;
-          if (ref) {
-            ref.type = "text";
-            ref.autocomplete = "off";
-            ref.spellcheck = false;
-          }
-          const cancel = action("戻る", `${key}:cancel`, () => {
-            if (cancelPending()) start.focus();
-          });
-          const submit = action(
-            submitLabel ?? label,
-            `${key}:confirm`,
-            () => {
-              if (submit.disabled || (ref && ref.value !== typedRef)) return;
-              applying = true;
-              submit.disabled = cancel.disabled = true;
-              if (ref) ref.disabled = true;
-              void apply(
-                ref?.value ?? phrase ?? label,
-                title?.value || undefined,
-              )
-                .then(() => {
-                  reset();
-                  refresh();
-                })
-                .catch((error: unknown) => failed(error, true));
-            },
-            danger ? "btn danger" : "btn primary",
-          );
-          if (ref) {
-            submit.disabled = true;
-            ref.addEventListener("input", () => {
-              submit.disabled = applying || ref.value !== typedRef;
-            });
-          }
-          labelGoalNextConfirmation(start, cancel, submit);
-          confirmation.className = danger ? "confirm reject" : "confirm";
-          confirmation.hidden = false;
-          confirmation.append(
-            ...lines.map((line) => textElement("p", line)),
-            ...(controls ?? []),
-            ...(ref
-              ? [
-                  group(
-                    "label",
-                    "stack",
-                    textElement("span", `確認のため ${typedRef} を入力`),
-                    ref,
-                  ),
-                ]
-              : []),
-            ...(title
-              ? [
-                  group(
-                    "label",
-                    "stack",
-                    textElement("span", "PR タイトル"),
-                    title,
-                  ),
-                ]
-              : []),
-            group("div", "actions", cancel, submit),
-          );
-          (ref ?? title ?? cancel).focus();
-        })
-        .catch((error: unknown) => {
-          if (cancelPendingAction.get(panel) === cancelPending) failed(error);
+  const start =
+    externalStart?.button ?? textElement("button", label, startClass);
+  start.type = "button";
+  start.dataset.focusKey = key;
+  const focusStart = externalStart?.restoreFocus ?? (() => start.focus());
+  start.addEventListener("click", () => {
+    if (start.disabled || start.hidden) return;
+    externalStart?.onStart();
+    let applying = false;
+    const cancelPending = () => {
+      if (applying) return false;
+      reset();
+      refresh(undefined, false, true, true);
+      return true;
+    };
+    cancelPendingAction.set(panel, cancelPending);
+    start.disabled = true;
+    options?.onConfirming(true);
+    panel.dataset.operatorConfirming = "true";
+    status.hidden = true;
+    void getPreview()
+      .then((preview) => {
+        const {
+          lines,
+          controls,
+          phrase,
+          typedRef,
+          titleInput,
+          submitLabel,
+          danger,
+          apply,
+        } = preview;
+        if (cancelPendingAction.get(panel) !== cancelPending) return;
+        const title = titleInput ? document.createElement("input") : undefined;
+        if (title) {
+          title.type = "text";
+          title.setAttribute("aria-label", "PR タイトル");
+          title.autocomplete = "off";
+          title.maxLength = commitSubjectLimit * 2;
+        }
+        const ref = typedRef ? document.createElement("input") : undefined;
+        if (ref) {
+          ref.type = "text";
+          ref.autocomplete = "off";
+          ref.spellcheck = false;
+        }
+        const cancel = action("戻る", `${key}:cancel`, () => {
+          if (cancelPending()) focusStart();
         });
-    },
-    startClass,
-  );
+        const submit = action(
+          submitLabel ?? label,
+          `${key}:confirm`,
+          () => {
+            if (submit.disabled || (ref && ref.value !== typedRef)) return;
+            applying = true;
+            submit.disabled = cancel.disabled = true;
+            if (ref) ref.disabled = true;
+            void apply(ref?.value ?? phrase ?? label, title?.value || undefined)
+              .then(() => {
+                reset();
+                refresh();
+              })
+              .catch((error: unknown) => failed(error, true));
+          },
+          danger ? "btn danger" : "btn primary",
+        );
+        if (ref) {
+          submit.disabled = true;
+          ref.addEventListener("input", () => {
+            submit.disabled = applying || ref.value !== typedRef;
+          });
+        }
+        labelGoalNextConfirmation(start, cancel, submit);
+        confirmation.className = danger ? "confirm reject" : "confirm";
+        confirmation.hidden = false;
+        confirmation.append(
+          ...lines.map((line) => textElement("p", line)),
+          ...(controls ?? []),
+          ...(ref
+            ? [
+                group(
+                  "label",
+                  "stack",
+                  textElement("span", `確認のため ${typedRef} を入力`),
+                  ref,
+                ),
+              ]
+            : []),
+          ...(title
+            ? [
+                group(
+                  "label",
+                  "stack",
+                  textElement("span", "PR タイトル"),
+                  title,
+                ),
+              ]
+            : []),
+          group("div", "actions", cancel, submit),
+        );
+        (ref ?? title ?? cancel).focus();
+      })
+      .catch((error: unknown) => {
+        if (cancelPendingAction.get(panel) === cancelPending) failed(error);
+      });
+  });
   const confirmation = group("div", "");
   confirmation.setAttribute("role", "group");
   confirmation.setAttribute("aria-label", "操作の確認");
   confirmation.hidden = true;
-  panel.append(start, status, confirmation);
+  if (!externalStart) panel.append(start);
+  panel.append(status, confirmation);
   if (options) {
     start.hidden = !options.available();
     options.changeSource.addEventListener("change", () => {
@@ -10493,7 +10497,7 @@ function confirmedAction(
     reset();
     if (lost && !applied) return;
     // The confirm button is gone: keep focus on the way back to a fresh preview.
-    if (applied && !lost) start.focus();
+    if (!lost && (applied || externalStart)) focusStart();
     status.hidden = false;
     if (
       applied &&
@@ -12152,10 +12156,10 @@ export function workplaceStopControls(
   channel: OperatorRequest,
   refresh: ActionRefresh,
   focusConcierge = () => {},
-  label = "Workplace を終える",
+  externalStart?: ConfirmationTrigger,
 ) {
   return confirmedAction(
-    label,
+    "Workplace を終える",
     "workplace:stop",
     async () => {
       const { runningTasks, revision } = await channel.request(
@@ -12182,7 +12186,8 @@ export function workplaceStopControls(
     },
     refresh,
     undefined,
-    label === "全停止" ? "link toolbar-button stop-button" : undefined,
+    undefined,
+    externalStart,
   );
 }
 
@@ -14261,10 +14266,6 @@ export function createHostPanel(
     element("host-tabs").hidden = Boolean(settings);
     element("settings-back").hidden = !settings;
     element("settings").hidden = !settings;
-    element("settings-toggle").setAttribute(
-      "aria-pressed",
-      String(Boolean(settings)),
-    );
     for (const [key, id] of Object.entries(settingsSections)) {
       const nav = element(`settings-${key}`);
       if (key === settings) nav.setAttribute("aria-current", "page");
@@ -14405,52 +14406,151 @@ export function createHostPanel(
     );
   }
 
-  element("settings-toggle").addEventListener("click", () => {
-    if (!closeSettings()) openSettings("delegation");
-  });
   element("settings-back").addEventListener("click", closeSettings);
   for (const key of Object.keys(settingsSections) as SettingsSection[])
     element(`settings-${key}`).addEventListener("click", () =>
       openSettings(key),
     );
 
+  const more = element("workplace-more");
+  const menu = element("workplace-menu");
+  const stopItem = element("workplace-stop-open") as HTMLButtonElement;
+  stopItem.disabled = !channel;
+
+  const goalsItem = element("workplace-menu-goals");
+  const improvementsItem = element("workplace-menu-improvements");
+  const settingsItem = element("workplace-menu-settings");
+  const menuItems = [goalsItem, improvementsItem, settingsItem, stopItem];
+  function focusMore() {
+    more.focus({ preventScroll: true });
+  }
+  function closeMenu() {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    more.setAttribute("aria-expanded", "false");
+    focusMore();
+  }
+  function openMenu(last = false) {
+    closeStop(false);
+    menu.hidden = false;
+    more.setAttribute("aria-expanded", "true");
+    (last ? (stopItem.disabled ? settingsItem : stopItem) : goalsItem).focus();
+  }
+  more.addEventListener("click", () => {
+    if (menu.hidden) openMenu();
+    else closeMenu();
+  });
+  for (const [item, tab] of [
+    [goalsItem, "goals"],
+    [improvementsItem, "improvements"],
+  ] as const) {
+    item.addEventListener("click", () => {
+      navigate({ tab });
+      focusMore();
+    });
+  }
+  settingsItem.addEventListener("click", () => {
+    closeMenu();
+    openSettings("delegation", more);
+  });
+  document.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (menu.contains(target) || more.contains(target))
+      )
+        return;
+      closeMenu();
+    },
+    true,
+  );
+  document.addEventListener("keydown", (event) => {
+    if (
+      menu.hidden ||
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented
+    )
+      return;
+    closeMenu();
+    event.preventDefault();
+  });
+  function menuKeys(event: KeyboardEvent) {
+    if (event.isComposing || event.defaultPrevented) return;
+    const { key } = event;
+    if (key === "Tab" && !menu.hidden) {
+      closeMenu();
+    } else if (
+      key === "ArrowDown" ||
+      key === "ArrowUp" ||
+      key === "Home" ||
+      key === "End"
+    ) {
+      event.preventDefault();
+      const last = key === "ArrowUp" || key === "End";
+      if (menu.hidden) openMenu(last);
+      else {
+        const available = menuItems.filter(
+          (item) => item !== stopItem || !stopItem.disabled,
+        );
+        const current = available.indexOf(
+          document.activeElement as HTMLElement,
+        );
+        const index =
+          current < 0 || key === "Home" || key === "End"
+            ? last
+              ? available.length - 1
+              : 0
+            : (current + available.length + (last ? -1 : 1)) % available.length;
+        available[index]?.focus();
+      }
+    }
+  }
+  more.addEventListener("keydown", menuKeys);
+  menu.addEventListener("keydown", menuKeys);
+
   const stopRoot = element("workplace-stop");
-  if (channel)
+  const settingsStopRoot = element("workplace-settings-stop");
+  settingsStopRoot.hidden = !channel;
+  if (channel) {
+    const refreshStop: ActionRefresh = (message, unseen, reload = true) => {
+      announceUnseen(message, unseen);
+      if (reload) void refresh(false);
+    };
     stopRoot.replaceChildren(
-      workplaceStopControls(
-        channel,
-        (message, unseen, reload = true) => {
-          announceUnseen(message, unseen);
-          if (reload) void refresh(false);
-        },
-        focusConcierge,
-        "全停止",
-      ),
+      workplaceStopControls(channel, refreshStop, focusConcierge, {
+        button: stopItem,
+        onStart: closeMenu,
+        restoreFocus: focusMore,
+      }),
     );
-  else {
-    const stop = textElement(
-      "button",
-      "全停止",
-      "link toolbar-button stop-button",
+    settingsStopRoot.replaceChildren(
+      workplaceStopControls(channel, refreshStop, focusConcierge),
     );
-    stop.disabled = true;
-    stopRoot.replaceChildren(stop);
   }
 
   function closeStop(restore = true) {
-    const panel = stopRoot.querySelector<HTMLElement>(
-      "[data-operator-confirming]",
-    );
-    if (panel) {
-      if (!cancelPendingAction.get(panel)?.()) return false;
-    } else {
-      const status = stopRoot.querySelector<HTMLElement>("p.meta");
-      if (!status || status.hidden) return false;
-      status.hidden = true;
+    let closed = false;
+    for (const root of [stopRoot, settingsStopRoot]) {
+      const panel = root.querySelector<HTMLElement>(
+        "[data-operator-confirming]",
+      );
+      if (panel) {
+        if (!cancelPendingAction.get(panel)?.()) continue;
+      } else {
+        const status = root.querySelector<HTMLElement>("p.meta");
+        if (!status || status.hidden) continue;
+        status.hidden = true;
+      }
+      closed = true;
+      if (restore) {
+        if (root === stopRoot) focusMore();
+        else root.querySelector("button")?.focus({ preventScroll: true });
+      }
     }
-    if (restore)
-      stopRoot.querySelector("button")?.focus({ preventScroll: true });
-    return true;
+    return closed;
   }
 
   function breadcrumb(current: View, task?: TaskDetail) {
@@ -14534,6 +14634,7 @@ export function createHostPanel(
       const { settings: _settings, ...base } = next;
       next = base;
     }
+    closeMenu();
     recordView(next, record);
     restoredView = undefined;
     closeStop(false);
@@ -15619,7 +15720,7 @@ export function createHostPanel(
                   openTask(taskId);
                   focusTaskRecord = true;
                 },
-                operationTargets(stopRoot)("workplace:stop"),
+                stopItem,
                 goalSummary,
               );
             },
@@ -15886,7 +15987,9 @@ export function createHostPanel(
       showHandoff();
       showConciergeLifecycle();
       closeStop(false);
-      stopRoot.querySelector("button")?.setAttribute("disabled", "");
+      closeMenu();
+      stopItem.disabled = true;
+      settingsStopRoot.querySelector("button")?.setAttribute("disabled", "");
       notice.textContent = "Workplace は終了しました。";
     },
   };

@@ -226,7 +226,7 @@ read path and its response. They do not replace stored proposal content.
 Other Workplace reads that repeat those values still screen them before
 sending them to the browser.
 
-The header dot reports connection status. Open Settings with the gear and
+The header shows a dot and short connection status. Open Settings from the 「その他」 menu and
 select 「接続」 for the project, its path relative to the configured
 repository root, and the reconnect control. Settings > Workplace contains
 the environment status, 「環境を作る」, and 「Workplace を終える」. Both actions
