@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createECDH } from "node:crypto";
 import { test } from "node:test";
 import {
+  countHumanWaits,
+  createHumanWaitDigestPoll,
   inboxLimit,
   remindHumanWaits,
   type InboxItem,
@@ -654,7 +656,7 @@ test("the Operator API observer delivers off-page reminders once and skips answe
   }
   try {
     poll();
-    const first = remindHumanWaits(source, undefined, clock.now);
+    const first = remindHumanWaits(source, [12 * hour], clock.now);
     assert.equal(first.size, 1);
     poll(first);
     await clock.advance(1_000);
@@ -663,7 +665,7 @@ test("the Operator API observer delivers off-page reminders once and skips answe
     assert.deepEqual(topics, ["decision"]);
 
     await clock.advance(hour);
-    const second = remindHumanWaits(source, undefined, clock.now);
+    const second = remindHumanWaits(source, [12 * hour], clock.now);
     assert.equal(second.size, 1);
     poll(second);
     await clock.advance(1_000);
@@ -675,7 +677,135 @@ test("the Operator API observer delivers off-page reminders once and skips answe
     });
     await clock.advance(9_000);
     assert.deepEqual(topics, ["decision"]);
-    assert.equal(remindHumanWaits(source, undefined, clock.now).size, 0);
+    assert.equal(remindHumanWaits(source, [12 * hour], clock.now).size, 0);
+  } finally {
+    notifier.close();
+  }
+});
+
+test("the local-time digest sends one decision push per opted-in device and slot", async () => {
+  using fixture = orchestratorFixture("push-digest-");
+  let at = new Date(2026, 11, 21, 8, 14).getTime();
+  const now = () => at;
+  const registry = createDeviceRegistry({ store: fixture.store, now });
+  const ua = createECDH("prime256v1");
+  const p256dh = ua.generateKeys().toString("base64url");
+  const authSecret = Buffer.alloc(16, 65);
+  for (const name of ["phone", "tablet"]) {
+    const device = registry.redeem(registry.issuePairingCode().code, name);
+    assert.ok(device.ok);
+    assert.ok(
+      registry.setSubscription(device.id, {
+        endpoint: `https://fcm.googleapis.com/${name}`,
+        p256dh,
+        auth: authSecret.toString("base64url"),
+      }),
+    );
+    if (name === "tablet")
+      assert.ok(
+        registry.setSettings(device.id, {
+          decision: false,
+          failure: true,
+          completion: true,
+        }),
+      );
+  }
+
+  const deliveries: unknown[] = [];
+  const source = { store: fixture.store, target: fixture.root };
+  const notifier = createPushNotifier({
+    registry,
+    keys: loadOrCreateVapidKeys(fixture.root),
+    subject: "https://workplace.example.ts.net",
+    now,
+    readBadgeCount: () => countHumanWaits(source),
+    async fetch(endpoint, { body, headers }) {
+      assert.ok(body instanceof Uint8Array);
+      deliveries.push([
+        endpoint.pathname,
+        new Headers(headers).get("Topic"),
+        JSON.parse(
+          decryptPushPayload({
+            body: Buffer.from(body),
+            uaPrivate: ua.getPrivateKey(),
+            authSecret,
+          }).toString(),
+        ),
+      ]);
+      return new Response(null, { status: 201 });
+    },
+  });
+  const times = () => ["08:15", "20:30"];
+  const poll = createHumanWaitDigestPoll(source, times, now);
+  const notify = (check = poll) => {
+    const digest = check();
+    if (digest) notifier.sendDigest(digest);
+  };
+  try {
+    at = new Date(2026, 11, 21, 8, 15).getTime();
+    notify();
+    assert.deepEqual(deliveries, []);
+    const proposal = fixture.store.proposeGoal(
+      {
+        title: markers[0]!,
+        description: "",
+        acceptance: ["Pass"],
+        scope: {
+          paths: ["src/"],
+          profiles: ["base"],
+          actors: ["Executor"],
+          maxTasks: 4,
+          budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
+        },
+      },
+      { kind: "operator" },
+    );
+    fixture.store.workflowWrite((db) => {
+      db.query("UPDATE proposals SET created_at = ? WHERE id = ?").run(
+        new Date(2026, 11, 21, 17, 0).toISOString(),
+        proposal.id,
+      );
+    });
+    assert.equal(countHumanWaits(source), 1);
+    at = new Date(2026, 11, 21, 20, 29).getTime();
+    notify();
+    assert.deepEqual(deliveries, []);
+    at += 60_000;
+    notify(createHumanWaitDigestPoll(source, () => [], now));
+    assert.deepEqual(deliveries, []);
+    notify();
+    at += 20_000;
+    notify();
+    using reopened = openTestStore(fixture.filename);
+    notify(
+      createHumanWaitDigestPoll(
+        { ...source, store: reopened.store },
+        times,
+        now,
+      ),
+    );
+    assert.deepEqual(deliveries, [
+      [
+        "/phone",
+        "decision-digest",
+        { v: 1, k: "decision", n: 1, t: "decisions", b: 1, h: 3 },
+      ],
+    ]);
+    // A non-decision push also carries the current badge count, including zero.
+    fixture.store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.equal(countHumanWaits(source), 0);
+    const phone = registry
+      .subscriptions()
+      .find(({ endpoint }) => endpoint.endsWith("/phone"));
+    assert.ok(phone);
+    assert.equal(await notifier.sendTest(phone.id), "sent");
+    assert.deepEqual(deliveries.slice(1), [
+      ["/phone", "test", { v: 1, k: "test", n: 1, t: "goals", b: 0 }],
+    ]);
   } finally {
     notifier.close();
   }

@@ -52,6 +52,7 @@ export type Options = {
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
+  currentMain?: () => string;
   onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
   canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
@@ -251,7 +252,7 @@ export function fixture(options: Options = {}) {
         options.onCurrentMain?.(fresh);
         calls.push("current-main");
         if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
-        return currentPin.base;
+        return options.currentMain?.() ?? currentPin.base;
       },
       scan:
         options.scan ??
@@ -328,7 +329,7 @@ export function fixture(options: Options = {}) {
                 verificationCheckRunner: {
                   async run(request) {
                     assert.equal(slotHeld(task.id), true);
-                    assert.equal(request.commit, candidate);
+                    assert.equal(request.commit, pin.candidate);
                     assert.equal(request.sandbox.verification, true);
                     assert.ok(
                       store

@@ -61,6 +61,7 @@ import {
 } from "./credential-scan.ts";
 import {
   changedInboxIds,
+  countHumanWaits,
   inboxLimit,
   inboxSnapshot,
   remindHumanWaits,
@@ -154,7 +155,7 @@ interface OperatorApiOptions extends InboxSource {
     reminders?: InboxReminderObservation,
   ) => void;
   observeInboxActive?: () => boolean;
-  humanWaitReminderThreshold?: () => number | undefined;
+  humanWaitReminderStages?: () => readonly number[] | undefined;
   terminal?: ConciergeTerminalHub;
   workplaceUpdate?: ReturnType<typeof createWorkplaceUpdateControl>;
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
@@ -2094,6 +2095,9 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "activity.subscribe":
           fields(params, []);
           return { result: { subscribed: true } };
+        case "inbox.humanWaitCount":
+          fields(params, []);
+          return { result: { count: countHumanWaits(options) } };
         case "inbox.list":
         case "problem.list": {
           const { includeResolved } = fields(params, ["includeResolved"]);
@@ -2504,7 +2508,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       }
       let reminders: ReadonlySet<string> = new Set<string>();
       if (
-        options.humanWaitReminderThreshold &&
+        options.humanWaitReminderStages &&
         !writesStopped &&
         !options.workplace?.signal.aborted &&
         performance.now() >= nextReminderPoll
@@ -2513,7 +2517,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         try {
           reminders = remindHumanWaits(
             options,
-            options.humanWaitReminderThreshold(),
+            options.humanWaitReminderStages(),
           );
         } catch {
           // A failed settings or journal read will be retried on the next poll.

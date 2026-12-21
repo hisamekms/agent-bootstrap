@@ -1,11 +1,18 @@
 import type { Connection } from "./store.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
+import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
 import {
   stallThresholdsMs,
   type StallSettings,
   type StallStage,
 } from "./stall-settings.ts";
-import type { WorkflowAudit } from "./workflow-store.ts";
+import {
+  MAX_V2_JOURNAL_ATTEMPT,
+  v2RecoveryWait,
+  v2Task,
+  waitingV2TaskIds,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
 import { latestHostOutageProbe } from "./host-outage-probe.ts";
 
 export const stallPollMs = 15_000;
@@ -288,6 +295,28 @@ function sharedOutage(rows: readonly Observation[]): OutageCause | null {
     : null;
 }
 
+function hasOutageProbeCandidate(
+  db: Connection,
+  now: number,
+  isWaitingForDependency: (taskId: string) => boolean,
+) {
+  return waitingV2TaskIds(db).some(({ taskId }) => {
+    const state = v2Task(db, taskId);
+    if (state?.holdReason !== "transient-stage-retry") return false;
+    const wait = v2RecoveryWait(db, state);
+    return (
+      wait?.stop.code === "transient-stage-retry" &&
+      wait.stop.condition.kind === "time" &&
+      Math.max(now, wait.startedAtMs, wait.stop.condition.retryAtMs) <
+        wait.stop.deadlineMs &&
+      (wait.retryFields?.journalAttempt ?? state.journalAttempt + 1) <=
+        MAX_V2_JOURNAL_ATTEMPT &&
+      !goalNoteBoundaryHold(db, state.goalId) &&
+      !isWaitingForDependency(taskId)
+    );
+  });
+}
+
 export function planStallEvents(
   db: Connection,
   settings: StallSettings,
@@ -305,12 +334,19 @@ export function planStallEvents(
       ? readHostNetworkRecovery(db).outage
       : undefined;
   const latest = outage && latestHostOutageProbe(db);
-  const probe =
-    latest?.probe.outageEventId === outage?.id ? latest?.probe : undefined;
   // While the probe cycle is live, lack of a recent fault is not evidence
   // of recovery. A successful stage records clearance with its execution.
+  const probeDeadlineMs =
+    latest &&
+    latest.probe.outageEventId === outage?.id &&
+    (!latest.finished ||
+      hasOutageProbeCandidate(db, now, isWaitingForDependency))
+      ? latest.probe.outageDeadlineMs
+      : undefined;
   const cause =
-    probe && now < probe.outageDeadlineMs ? "host-network" : sharedOutage(rows);
+    probeDeadlineMs !== undefined && now < probeDeadlineMs
+      ? "host-network"
+      : sharedOutage(rows);
   const observedAt = new Date(now).toISOString();
   if (current.outage && current.outage.cause !== cause)
     events.push([
@@ -320,7 +356,9 @@ export function planStallEvents(
       {
         cause: current.outage.cause,
         observedAt,
-        ...(probe && { reason: "probe-deadline-passed" }),
+        ...(probeDeadlineMs !== undefined && {
+          reason: "probe-deadline-passed",
+        }),
       },
     ]);
   if (cause && current.outage?.cause !== cause)
