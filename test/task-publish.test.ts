@@ -8947,10 +8947,13 @@ for (const related of [false, true]) {
       assert.equal(item.kind, related ? "task-v2-review" : "task-v2-merge");
       if (related) {
         assert.equal(view.wait?.waitingFor, "human-review");
-        // The existing human tier keeps its policy reasons after rebase.
         assert.partialDeepStrictEqual(view.reviewTier, {
           tier: "human",
-          reasons: ["project-human-only", "goal-auto-merge-off"],
+          reasons: [
+            "project-human-only",
+            "goal-auto-merge-off",
+            "human-approval-not-carried",
+          ],
         });
         assert.ok(
           !f.events(store).some(({ kind }) => kind === "task.approval-carried"),

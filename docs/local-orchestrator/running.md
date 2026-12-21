@@ -3122,7 +3122,10 @@ delegation changes, Goal auto-merge, approval and answer actions, and
 project instruction updates.
 Eligible checks that opt into `approvalCarryOver` can reuse a direct human
 approval on a revised candidate in the same Task attempt and on the same
-base. A host gate outside the triggers is skipped with `no-trigger`.
+base. In v2 the host can also carry it across a clean rebase when the
+approved inputs still match. When a rebase changes the approved inputs,
+Workplace shows the reason, the changed input paths and the diff from the
+approved candidate. A host gate outside the triggers is skipped with `no-trigger`.
 In both v1 and v2 configurations, host advisory Checks are skipped with
 `host-check-advisory` and host Check definitions reject `flaky: "retry-once"`.
 

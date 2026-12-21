@@ -10168,7 +10168,9 @@ export class OrchestratorStore {
         !matchesCheckApprovalBinding(request.binding, input.binding) ||
         this.#v2ReviewRulesVersion() !== request.binding.reviewRuleVersion ||
         input.digest !== request.pin.digest ||
-        input.pin.digest !== request.pin.digest
+        input.pin.digest !== request.pin.digest ||
+        (request.pin.subjectDigest !== undefined &&
+          request.pin.subjectDigest !== input.pin.subjectDigest)
       )
         throw new OrchestratorStoreError("stale-digest");
       const { revision: _revision, ...evidence } = request;

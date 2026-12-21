@@ -609,6 +609,66 @@ test("v2 host carry-over binds Task attempt and base and invalidates the direct 
   assert.equal(state().holdReason, "host-check-fault");
 });
 
+test("v2 host carry-over requires a new clean rebase after retrying a carried batch", () => {
+  using env = fixture();
+  const { store, taskId, state } = env;
+  const original = env.request();
+  const approval = {
+    ...original,
+    pin: { ...original.pin, subjectDigest: digest },
+  };
+  env.open(approval);
+  env.answer(approval);
+
+  const next = env.request(revised, ["host"], 1);
+  const binding = { ...next.binding, base: "0".repeat(40) };
+  const pin = { ...next.pin, subjectDigest: digest };
+  store.transitionV2Task(taskId, state().revision, {
+    stage: "check",
+    reason: "clean-rebase",
+    baseMainCommit: binding.base,
+    candidateCommit: binding.head,
+    journalAttempt: 1,
+  });
+  const authorization = store.v2HostCheckAuthorization(state(), binding, pin);
+  assert.ok(authorization?.carriedOverFrom);
+  const runId = store.beginV2HostCheck(state(), binding, pin, run(next), {
+    index: 0,
+    msbHome: null,
+    authorization,
+  });
+  store.finishV2HostCheck(state(), runId, pass, false, {
+    status: "passed",
+    result: { code: "passed" },
+    last: true,
+  });
+  store.transitionV2Task(taskId, state().revision, {
+    stage: "check",
+    reason: "check-retry",
+    journalAttempt: 2,
+  });
+  assert.equal(
+    store.v2HostCheckAuthorization(state(), binding, pin),
+    undefined,
+  );
+
+  const rebased = { ...binding, base: "1".repeat(40), head: "2".repeat(40) };
+  store.transitionV2Task(taskId, state().revision, {
+    stage: "check",
+    reason: "clean-rebase",
+    baseMainCommit: rebased.base,
+    candidateCommit: rebased.head,
+    journalAttempt: 3,
+  });
+  assert.deepEqual(
+    store.v2HostCheckAuthorization(state(), rebased, {
+      ...pin,
+      digest: stderrDigest,
+    }),
+    authorization,
+  );
+});
+
 test("v2 host start rolls back consumption and the run if its audit event fails", () => {
   using env = fixture();
   const { store, state } = env;
