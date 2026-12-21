@@ -1208,15 +1208,29 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               );
             }
             if (!resumingQuestion && isInvalidSessionState(restored.reason)) {
+              // Authorization precedes VM admission. Count a fresh launch
+              // only if that execution also captured a usable transcript.
               const previous = store.workflowRead((db) =>
                 db
                   .query<{ reason: string | null }>(
-                    `SELECT json_extract(data, '$.reason') AS reason FROM events
-                     WHERE subject_kind = 'task' AND subject_id = ?1
-                       AND (kind = 'task.work-session-authorized'
-                         OR (kind = 'task.stage-changed'
-                           AND json_extract(data, '$.reason') = 'operator-resume'))
-                     ORDER BY rowid DESC LIMIT 1`,
+                    `SELECT CASE WHEN e.kind = 'task.work-session-authorized'
+                       AND EXISTS (
+                         SELECT 1 FROM events c
+                         WHERE c.subject_kind = 'task' AND c.subject_id = e.subject_id
+                           AND c.kind = 'task.work-session-capture' AND c.rowid > e.rowid
+                           AND json_extract(c.data, '$.executionId') = json_extract(e.data, '$.executionId')
+                           AND json_extract(c.data, '$.status') = 'screened'
+                       ) THEN json_extract(e.data, '$.reason') END AS reason
+                     FROM events e
+                     WHERE e.subject_kind = 'task' AND e.subject_id = ?1
+                       AND (e.kind = 'task.work-session-authorized'
+                         OR (e.kind = 'task.stage-changed'
+                           AND json_extract(e.data, '$.reason') IN (
+                             'operator-resume', 'investigator-stage-retry',
+                             'investigator-executor-fix', 'investigator-restart-task-vm',
+                             'investigator-resume-task', 'investigator-release-slot'
+                           )))
+                     ORDER BY e.rowid DESC LIMIT 1`,
                   )
                   .get(task.id),
               );
@@ -1224,6 +1238,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                 auditSession("task.work-session-restore-failed", id, {
                   reason: restored.reason,
                 });
+                await sessions.discard(sessionId);
                 throw new TaskError(restored.reason);
               }
             }
@@ -1240,7 +1255,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             });
             if (
               restored.reason === "session-state-mode-mismatch" ||
-              restored.reason === "session-state-too-large"
+              isInvalidSessionState(restored.reason)
             )
               await sessions.discard(sessionId);
             if (
