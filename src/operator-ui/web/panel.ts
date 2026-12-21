@@ -81,10 +81,7 @@ import {
   taskStopHold,
   workerNoChangesReason,
 } from "../../local-orchestrator/operator-attention.ts";
-import {
-  resumableV2Hold,
-  v2TaskActionStateError,
-} from "../../local-orchestrator/v2-task-action-rules.ts";
+import { v2TaskActionStateError } from "../../local-orchestrator/v2-task-action-rules.ts";
 import {
   goalPublishConfirmation,
   goalPrOpenGuidance,
@@ -8296,6 +8293,7 @@ function taskWaitFacts(
     "network-recovery": "ネットワークの復旧",
     "base-unavailable": "最新の main の取得",
     "base-retry": "ホストが最新の main の取得を再試行",
+    "collision-limit": "Operator の操作",
     "planner-turn": "Planner を起動",
     "planner-result": "Planner の結果を受け取る",
     investigator: "Investigator の診断",
@@ -9027,7 +9025,7 @@ function v2TaskWithdrawalControls(
   return area;
 }
 
-function taskWorkflowControls(
+export function taskWorkflowControls(
   task: TaskDetail,
   channel: OperatorRequest,
   refresh: () => void,
@@ -9086,9 +9084,18 @@ function taskWorkflowControls(
     return [resume, feedback];
   };
   const displayWait = workflow.wait;
+  const originalHold = workflow.originalHoldReason
+    ? textElement(
+        "p",
+        `元の保留理由 · ${holdReason(workflow.originalHoldReason)}`,
+        "meta",
+      )
+    : undefined;
   if (workflow.holdReason === "executor-question" && workflow.question?.pending)
     return displayWait ? taskWaitFacts(displayWait) : undefined;
   if (workflow.holdReason === "collision-limit") {
+    const publishing =
+      workflow.stage === "human-review" || workflow.stage === "merge-queue";
     const feedback = textElement("p", "", "meta");
     feedback.setAttribute("role", "status");
     const label = "main に合わせて作り直す";
@@ -9111,22 +9118,22 @@ function taskWorkflowControls(
       "section",
       "card stack",
       sectionTitle("同じ Task で通算 3 回の衝突に到達"),
+      ...(originalHold ? [originalHold] : []),
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
       textElement(
         "p",
         "作り直すと、Executor は最新の main から実装を始めます。衝突回数は保持され、新しい変更は人のレビューを通ります。",
       ),
       rebuild,
       feedback,
-      ...(resumableV2Hold(workflow)
-        ? [
-            textElement(
-              "p",
-              "「再開」は今の変更で rebase をもう 1 回だけ試します。再び衝突すると同じ保留に戻ります。",
-              "meta",
-            ),
-            ...resumeControls("再開"),
-          ]
-        : []),
+      textElement(
+        "p",
+        publishing
+          ? "「再開」は今の変更で rebase をもう 1 回だけ試します。再び衝突すると同じ保留に戻ります。"
+          : "「再開」は止まった段階をやり直します。",
+        "meta",
+      ),
+      ...resumeControls("再開"),
     );
   }
   if (workflow.holdReason === "merged-unbound") {
@@ -9319,14 +9326,7 @@ function taskWorkflowControls(
               "meta",
             ),
           ];
-    if (workflow.originalHoldReason)
-      message.push(
-        textElement(
-          "p",
-          `元の保留理由 · ${holdReason(workflow.originalHoldReason, "理由を確認できません")}`,
-          "meta",
-        ),
-      );
+    if (originalHold) message.push(originalHold);
     if (scopeHold)
       message.push(
         textElement(

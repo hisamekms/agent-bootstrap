@@ -78,7 +78,10 @@ start the Executor from the latest main and keep the collision count. The new
 candidate goes through human review again, including in `ai-tier` mode.
 For a hold during human review or in the merge queue, **再開**
 (`task-resume <task>`) retries rebase once with the current candidate.
-Another collision returns the Task to the same hold.
+Another collision returns the Task to the same hold. If Investigator applies
+the hold to a failure during implementation, Check, or AI review, **再開**
+retries the stage that stopped. If the rebuild is still waiting to pin its
+base, **再開** retries obtaining the latest main first.
 
 Workplace watches an existing PR even while its Task is back in
 implementation or verification. A closed PR, an untrusted head, or armed

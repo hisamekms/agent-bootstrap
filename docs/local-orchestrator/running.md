@@ -1318,7 +1318,10 @@ Executor session from the latest main, keeps the collision count, and
 sends the new candidate through Check, AI review, and human review.
 For a hold during human review or in the merge queue, **再開**
 (`task-resume <task>`) tries rebase once with the current candidate.
-If it collides again, the Task returns to the same hold.
+If it collides again, the Task returns to the same hold. If Investigator
+applies the hold to a failure during implementation, Check, or AI review,
+**再開** retries the stage that stopped. When the rebuild is waiting to pin
+its base, **再開** first retries obtaining the latest main.
 
 v2 では、Task の受け入れ条件に `criterion-2: …` のように書かれた ID を、
 AI レビューに渡した Goal ノートの条件 ID と照合して、その Task の担当条件を決めます。

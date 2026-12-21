@@ -183,7 +183,7 @@ const withdrawalAndResume: [V2TaskAction, ...ActionCase][] = [
     "resume",
     "a collision hold during implementation",
     { state: { ...implement, holdReason: "collision-limit" } },
-    invalid,
+    null,
   ],
   [
     "resume",

@@ -94,9 +94,6 @@ export function resumableV2Hold({
     !!holdReason &&
     holdReason !== "executor-question" &&
     holdReason !== "merged-unbound" &&
-    (holdReason !== "collision-limit" ||
-      stage === "human-review" ||
-      stage === "merge-queue") &&
     !(
       stage === "check" &&
       (holdReason === "credential-leak" || holdReason === "scan-incomplete")
