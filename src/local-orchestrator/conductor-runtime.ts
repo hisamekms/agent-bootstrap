@@ -1764,11 +1764,14 @@ export class Conductor {
         db
           .query<{ reason: string }>(
             `
-          SELECT CASE WHEN json_extract(data, '$.detail') = 'scanner-error'
+          SELECT CASE WHEN kind = 'task.work-session-restore-failed'
+             THEN json_extract(data, '$.reason')
+             WHEN json_extract(data, '$.detail') = 'scanner-error'
              OR json_extract(data, '$.reason') = 'scan-incomplete'
              THEN 'scan-incomplete' ELSE 'credential-leak' END AS reason FROM events
           WHERE subject_kind = 'task' AND subject_id = ?
-            AND kind IN ('task.work-session-withheld', 'task.progress-withheld')
+            AND kind IN ('task.work-session-withheld', 'task.progress-withheld',
+              'task.work-session-restore-failed')
             AND json_extract(data, '$.revision') = ? ORDER BY rowid DESC LIMIT 1
         `,
           )
@@ -3079,6 +3082,7 @@ export class Conductor {
   ) {
     const { store } = this.#options;
     if (
+      !(failure.code === "env-fetch-failed" && failure.evidence) &&
       ![
         "actor-failed",
         "host-error",

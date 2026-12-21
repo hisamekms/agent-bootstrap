@@ -17,6 +17,10 @@ import type { ProfileLockEntry } from "../profile-lock.ts";
 import type { ProfileResourceOverrides } from "../sandbox-profiles.ts";
 import type { HostGateway } from "../trusted-host.ts";
 import {
+  classifyTransientFailure,
+  readTransientNetworkEvidence,
+} from "../transient-failure.ts";
+import {
   EnvironmentError,
   GATEWAY_STOPS,
   identifyEnvironment,
@@ -504,6 +508,24 @@ export async function provisionEnvironment(
     const network = networkEvidence(
       audit.readExecution(invocationId).networkEvents,
     );
+    if (
+      failure instanceof CommandFailure &&
+      failure.canBeFetch &&
+      failure.code !== "env-lock-mismatch" &&
+      failure.exitCode !== null &&
+      !signal?.aborted
+    ) {
+      const transient = classifyTransientFailure(
+        { outcome: "failed", timedOut: false, failureClass: "exit-nonzero" },
+        readTransientNetworkEvidence(audit, invocationId, gateway?.quarantined),
+        Date.now(),
+        "egress",
+      );
+      if (transient.kind === "network-transient") {
+        failure = new EnvironmentError("env-fetch-failed");
+        failure.networkTransient = transient;
+      }
+    }
     if (
       failure instanceof CommandFailure &&
       failure.canBeFetch &&

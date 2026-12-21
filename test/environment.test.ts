@@ -1129,9 +1129,75 @@ test("Provisioner classifies Bun download errors as fetch failures without a gat
   ]) {
     const { error, body } = await failingInstall(t, undefined, stderr);
     assert.equal(error.code, "env-fetch-failed", stderr);
+    assert.equal(error.networkTransient, undefined);
     assert.equal(error.gatewayStopped, undefined);
     assert.equal(body.gatewayStopped, undefined);
   }
+});
+
+test("Provisioner reports transient evidence from an audited registry connection failure", async (t) => {
+  const { env, store } = await fixture(t);
+  await assert.rejects(
+    provisionEnvironment(input, {
+      env,
+      store,
+      msbHome: env.XDG_STATE_HOME,
+      async run(args) {
+        if (args[0] === "list") return { code: 0, stdout: "[]" };
+        return {
+          code:
+            args[0] === "exec" &&
+            args.join(" ").includes("--network-concurrency")
+              ? 1
+              : 0,
+          stdout: "",
+        };
+      },
+      async openGateway({ policy, executionId, audit, sandboxLabel }) {
+        return {
+          socksPort: 19100,
+          dnsPort: 19153,
+          username: "fake",
+          password: "fixture",
+          quarantined: false,
+          async close() {
+            const identity = {
+              invocationId: executionId,
+              sandboxId: sandboxLabel,
+              connectionId: randomUUID(),
+            };
+            await audit.appendNetwork({
+              ...identity,
+              destinationIp: "203.0.113.1",
+              destinationPort: 443,
+              channel: "egress",
+              hostname: "registry.npmjs.org",
+              decision: "allow",
+              policyId: policy.policyId,
+              reasonCode: "allowlisted-host",
+            });
+            await audit.appendNetworkFinished({
+              ...identity,
+              result: "connect-failed",
+              endReason: "error",
+              durationMs: 1,
+              bytesSent: 0,
+              bytesReceived: 0,
+            });
+          },
+        };
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof EnvironmentError);
+      assert.equal(error.code, "env-fetch-failed");
+      assert.partialDeepStrictEqual(error.networkTransient, {
+        kind: "network-transient",
+        evidence: { connectFailed: 1 },
+      });
+      return true;
+    },
+  );
 });
 
 test("environment enabled is a private boolean and local settings override the user", () => {

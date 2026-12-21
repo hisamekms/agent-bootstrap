@@ -1767,10 +1767,44 @@ for (const scenario of [
     let attempts = 0;
     const run: GoalPlanner["run"] = async (input) => {
       attempts++;
+      if (scenario === "missing-criterion")
+        assert.equal(
+          input.request.previousFailure,
+          attempts === 1 ? undefined : "criterion-coverage",
+        );
       return answer(input, completion(kind, ref));
     };
-    await turn(f.store, run, contains);
-    if (!valid) await turn(f.store, run, contains);
+    if (scenario === "missing-criterion") {
+      const conductor = new Conductor({
+        store: f.store,
+        tasks: {
+          readV2VerificationDigest: () => "f".repeat(64),
+          initializeV2: async () =>
+            assert.fail("unexpected Task initialization"),
+          openV2: async () => assert.fail("unexpected Task opening"),
+        },
+        currentMain: async () => main,
+        tryVmJobSlot: () => () => {},
+        goalPlanner: { run, contains },
+      });
+      assert.equal(await conductor.tick(), true);
+      assert.equal(f.store.getGoal(id)?.status, "active");
+      assert.equal(await conductor.tick(), true);
+      assert.equal(await conductor.tick(), false);
+      const events = f.store.listEvents({ subjectId: id, limit: 30 });
+      assert.equal(
+        events.filter(({ kind }) => kind === "goal.planner-authorized").length,
+        2,
+      );
+      const holds = events.filter(({ kind }) => kind === "goal.v2-held");
+      assert.equal(holds.length, 1);
+      assert.partialDeepStrictEqual(holds[0]?.data, {
+        reason: "criterion-coverage",
+      });
+    } else {
+      await turn(f.store, run, contains);
+      if (!valid) await turn(f.store, run, contains);
+    }
     assert.equal(attempts, valid ? 1 : 2);
     assert.equal(f.store.getGoal(id)?.status, valid ? "done" : "active");
     assert.equal(

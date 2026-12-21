@@ -693,6 +693,12 @@ export async function candidateDiffStat(
 }
 
 class TaskError extends Error {}
+
+function isInvalidSessionState(reason: string | undefined) {
+  return (
+    reason === "session-state-invalid" || reason === "session-state-too-large"
+  );
+}
 class TaskStageStopped extends Error {}
 class ExecutorCheckpointLimitError extends Error {
   readonly code = "checkpoint-limit";
@@ -1207,6 +1213,41 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                   : "scan-incomplete",
               );
             }
+            if (!resumingQuestion && isInvalidSessionState(restored.reason)) {
+              // Authorization precedes VM admission. Count a fresh launch
+              // only if that execution also captured a usable transcript.
+              const previous = store.workflowRead((db) =>
+                db
+                  .query<{ reason: string | null }>(
+                    `SELECT CASE WHEN e.kind = 'task.work-session-authorized'
+                       AND EXISTS (
+                         SELECT 1 FROM events c
+                         WHERE c.subject_kind = 'task' AND c.subject_id = e.subject_id
+                           AND c.kind = 'task.work-session-capture' AND c.rowid > e.rowid
+                           AND json_extract(c.data, '$.executionId') = json_extract(e.data, '$.executionId')
+                           AND json_extract(c.data, '$.status') = 'screened'
+                       ) THEN json_extract(e.data, '$.reason') END AS reason
+                     FROM events e
+                     WHERE e.subject_kind = 'task' AND e.subject_id = ?1
+                       AND (e.kind = 'task.work-session-authorized'
+                         OR (e.kind = 'task.stage-changed'
+                           AND json_extract(e.data, '$.reason') IN (
+                             'operator-resume', 'investigator-stage-retry',
+                             'investigator-executor-fix', 'investigator-restart-task-vm',
+                             'investigator-resume-task', 'investigator-release-slot'
+                           )))
+                     ORDER BY e.rowid DESC LIMIT 1`,
+                  )
+                  .get(task.id),
+              );
+              if (isInvalidSessionState(previous?.reason ?? undefined)) {
+                auditSession("task.work-session-restore-failed", id, {
+                  reason: restored.reason,
+                });
+                await sessions.discard(sessionId);
+                throw new TaskError(restored.reason);
+              }
+            }
             command = worker.command({
               ...workerInput,
               workSession: restored.launch,
@@ -1220,7 +1261,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             });
             if (
               restored.reason === "session-state-mode-mismatch" ||
-              restored.reason === "session-state-too-large"
+              isInvalidSessionState(restored.reason)
             )
               await sessions.discard(sessionId);
             if (
@@ -2993,7 +3034,8 @@ export async function runTaskActor<T>(
             error.code === "stale-base"))
           ? error.code
           : error instanceof TaskError &&
-              error.message === "question-session-unavailable"
+              (error.message === "question-session-unavailable" ||
+                isInvalidSessionState(error.message))
             ? error.message
             : observed.outcome === "ok" && mode === "task"
               ? "candidate-failed"
@@ -3013,6 +3055,8 @@ export async function runTaskActor<T>(
       preflightViolations = error.violations;
     if (error instanceof WorkerNeedsScopeError)
       scopeRequest = error.scopeRequest;
+    if (error instanceof EnvironmentError && error.code === "env-fetch-failed")
+      observed.networkTransient = error.networkTransient;
     if (error instanceof SecretTestRequiredError) next = error.next;
     if (error instanceof InstructionLayerError) next = error.next;
     if (error instanceof DeclarationError) next = error.message;
