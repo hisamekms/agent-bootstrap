@@ -91,16 +91,33 @@
   --shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(20, 20, 20, .04);
   color-scheme: light;
 }
+.workplace-header,
 .tabbar {
+  padding-inline: var(--space-group);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.workplace-header {
   position: relative;
+  display: flex;
+  gap: var(--space-group);
+  min-height: 45px;
+  z-index: 5;
+}
+.workplace-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+.workplace-name {
+  font: var(--type-heading);
+}
+.tabbar {
   flex-wrap: wrap;
   display: flex;
   align-items: stretch;
   min-height: 45px;
   gap: var(--space-hairline);
-  padding: 0 var(--space-group) 0 var(--space-group);
-  background: var(--surface);
-  border-bottom: 1px solid var(--line);
 }
 .tab {
   white-space: nowrap;
@@ -155,10 +172,12 @@
   color: var(--text);
 }
 #connection {
-  width: 36px;
-  height: 36px;
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-group);
+  color: var(--text-2);
+  font: var(--type-meta);
+  white-space: nowrap;
 }
 .dot {
   width: 10px;
@@ -553,7 +572,7 @@
   color: var(--text-2);
   font: var(--type-meta);
 }
-.iconbtn[aria-pressed="true"] {
+.iconbtn[aria-expanded="true"] {
   background: var(--action-soft);
   color: var(--action);
 }
@@ -762,7 +781,7 @@ ol {
   container: workplace / inline-size;
   display: grid;
   height: 100%;
-  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   overflow-wrap: anywhere;
@@ -772,6 +791,9 @@ ol {
   display: flex;
   gap: var(--space-hairline);
   align-items: center;
+}
+.workplace-header > .toolbar-actions {
+  margin-inline-start: auto;
 }
 #settings-back {
   align-self: center;
@@ -1503,8 +1525,7 @@ pre,
   #settings-back {
     padding-inline: var(--space-part);
   }
-  .iconbtn,
-  #connection {
+  .iconbtn {
     width: 32px;
   }
   .settings {
@@ -1552,16 +1573,46 @@ pre,
   }
 }
 
-.toolbar-actions {
-  margin-inline-start: auto;
+#workplace-menu {
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-end: var(--space-group);
+  width: max-content;
+  max-width: calc(100% - 2 * var(--space-group));
+  padding: var(--space-part);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  box-shadow: var(--shadow);
 }
-.toolbar-button {
-  min-height: 36px;
-  padding-inline: var(--space-group);
-  white-space: nowrap;
+#workplace-menu [role="menuitem"] {
+  display: block;
+  width: 100%;
+  padding: var(--space-group) var(--space-inline);
+  border-radius: var(--radius-control);
+  color: var(--text);
+  text-align: start;
 }
-.stop-button {
+#workplace-menu [role="menuitem"]:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+#workplace-menu hr {
+  margin: var(--space-part) 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+#workplace-menu #workplace-stop-open {
   color: var(--danger);
+}
+#workplace-stop-description {
+  display: block;
+  padding: 0 var(--space-inline) var(--space-group);
+  color: var(--text-2);
+  font: var(--type-meta);
+}
+.workplace-stop,
+.workplace-stop > .stack {
+  display: contents;
 }
 .workplace-stop .confirm,
 .workplace-stop p[role="status"]:not([hidden]) {
@@ -1646,11 +1697,6 @@ pre,
   color: var(--action);
 }
 @container workplace (width <= 520px) {
-  .toolbar-actions {
-    order: -1;
-    flex-basis: 100%;
-    justify-content: end;
-  }
   .workplace-row {
     grid-template-columns:
       16px var(--workplace-ref-width) minmax(0, 1fr)

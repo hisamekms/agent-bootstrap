@@ -488,6 +488,11 @@ function connectionState(
   element("connection-dot").dataset.state = state;
   connection.title = label;
   connection.setAttribute("aria-label", label);
+  element("connection-label").textContent = {
+    connecting: "接続中…",
+    connected: "接続済み",
+    disconnected: "未接続",
+  }[state];
   element("connection-state").textContent = label;
 }
 

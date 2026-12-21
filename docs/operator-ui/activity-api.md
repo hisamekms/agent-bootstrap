@@ -280,7 +280,7 @@ build from Settings > Workplace.
 
 `workplace.stopPreview` reports the running Task count and a revision
 bound to the set of running Tasks. `workplace.stop` takes that revision
-and the confirmation `Workplace を終える` from Settings > Workplace.
+and the confirmation `Workplace を終える` from the header menu or Settings > Workplace.
 Once authorized, the launcher starts its graceful shutdown. The loopback
 connection closes with an application code that tells the page the session
 ended.
