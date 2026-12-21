@@ -53,6 +53,7 @@ import {
 import {
   conciergeInbox,
   projectInbox,
+  remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
 import {
   aiPending,
@@ -106,6 +107,7 @@ import {
   type TaskPublishGit,
 } from "../src/publish/tasks.ts";
 import {
+  appendLegacyFixtureEvent,
   orchestratorFixture,
   openTestStore,
 } from "./local-orchestrator-fixture.ts";
@@ -5586,6 +5588,129 @@ test("a v2 Goal switch uses the operator's revision-bound confirmation and ignor
   assert.equal(operatorGoal(f.store, f.goalId)?.publish.autoMerge, "squash");
 });
 
+test("a review wait starts after the Investigator solves an earlier hold", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const old = new Date(Date.now() - 5 * hour).toISOString();
+  f.store.workflowWrite((db) => {
+    // Older histories can record the Investigator's transition without a start.
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", f.taskId, {
+      to: "implement",
+      hold: "actor-failed",
+      revision: f.stage().revision,
+      stop: { kind: "human-only", diagnosable: true },
+    });
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", f.taskId, {
+      to: "implement",
+      reason: "investigator-stage-retry",
+      revision: f.stage().revision + 1,
+    });
+  });
+  f.ready();
+  await f.publisher().tick();
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  const start = Date.parse(ready.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: ready.at,
+    thresholdMs: hour,
+  });
+});
+
+for (const reason of [
+  "remote-checks-failed",
+  "remote-enforcement-unverified",
+] as const) {
+  test(`a Goal auto-merge starts a human wait at ${reason}`, async () => {
+    using f = fixture();
+    const source = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const publisher = f.publisher(undefined, undefined, true, 6 * hour);
+    f.provider.baseEnforcement = async () => "unknown";
+    goalSwitch(f, "squash");
+    f.ready();
+    await publisher.tick();
+    f.action("approve");
+    if (reason === "remote-checks-failed") {
+      const approval = f
+        .events()
+        .find(({ kind }) => kind === "task.operator-action")!;
+      // Before awaitingHuman was recorded, the Goal setting identified automatic merges.
+      f.store.workflowWrite((db) =>
+        appendLegacyFixtureEvent(
+          db,
+          new Date(Date.now() - 5 * hour).toISOString(),
+          "task.merge-ready",
+          "task",
+          f.taskId,
+          {
+            approvalId: approval.id,
+            number: f.pr()!.number,
+            head: f.pr()!.head,
+            base: f.pr()!.baseHead,
+          },
+        ),
+      );
+    }
+    f.prState({ mergeable: "blocked", checks: "pending" });
+    await publisher.tick();
+    const ready = f.events().find(({ kind }) => kind === "task.merge-ready")!;
+    if (reason === "remote-enforcement-unverified")
+      assert.partialDeepStrictEqual(ready.data, { awaitingHuman: false });
+    assert.ok(
+      !projectInbox(source).some(
+        ({ kind }) => kind === "task-v2-merge" || kind === "task-v2-held",
+      ),
+    );
+    f.advanceClock(4 * hour);
+    f.prState(
+      reason === "remote-checks-failed"
+        ? { mergeable: "blocked", checks: "failed" }
+        : { mergeable: "clean", checks: "passed" },
+    );
+    await publisher.tick();
+    const wait = f
+      .events()
+      .find(
+        ({ kind, data }) =>
+          kind ===
+            (reason === "remote-checks-failed"
+              ? "task.stage-changed"
+              : "task.merge-precheck") &&
+          (data as { reason?: string }).reason === reason,
+      )!;
+    assert.ok(
+      projectInbox(source).some(
+        ({ kind }) =>
+          kind ===
+          (reason === "remote-checks-failed"
+            ? "task-v2-held"
+            : "task-v2-merge"),
+      ),
+    );
+    const start = Date.parse(wait.at);
+    assert.ok(start > Date.parse(ready.at));
+    assert.equal(
+      remindHumanWaits(source, undefined, () => start + hour - 1).size,
+      0,
+    );
+    assert.equal(
+      remindHumanWaits(source, undefined, () => start + hour).size,
+      1,
+    );
+    assert.partialDeepStrictEqual(f.events()[0]?.data, {
+      since: wait.at,
+      thresholdMs: hour,
+    });
+  });
+}
+
 for (const trigger of ["rule", "goal-auto-merge"] as const) {
   test(`unverified base protection waits for explicit authorization of a ${trigger} merge`, async () => {
     using f = fixture();
@@ -5915,7 +6040,35 @@ for (const outcome of [
       await conductor.tick();
       assert.equal(f.stage().stage, stage);
     }
+    const reminderSource = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const reminderThresholds = () =>
+      f
+        .events()
+        .filter(({ kind }) => kind === "inbox.human-wait-reminded")
+        .map(({ data }) => (data as { thresholdMs: number }).thresholdMs);
     await publisher.tick();
+    if (outcome === "human-approve-only") {
+      assert.ok(
+        projectInbox(reminderSource).some(
+          ({ kind, subject }) =>
+            kind === "task-v2-review" && subject.taskId === f.taskId,
+        ),
+      );
+      const reviewAt = Date.parse(
+        f.events().find(({ kind }) => kind === "task.publish-ready")!.at,
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => reviewAt + hour - 1)
+          .size,
+        0,
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => reviewAt + hour).size,
+        1,
+      );
+      assert.deepEqual(reminderThresholds(), [hour]);
+    }
     sibling.action("approve", undefined, "squash");
     sibling.prState({ mergeable: "blocked" });
     if (humanApproval)
@@ -5929,6 +6082,23 @@ for (const outcome of [
     if (humanApproval) f.prState({ mergeable: "blocked" });
     await publisher.tick();
     assert.equal(f.stage().stage, "merge-queue");
+    let mergeWaitAt = 0;
+    if (outcome === "human-approve-only") {
+      const ready = f.events().find(({ kind }) => kind === "task.merge-ready")!;
+      mergeWaitAt = Date.parse(ready.at);
+      assert.ok(
+        projectInbox(reminderSource).some(
+          ({ kind, subject }) =>
+            kind === "task-v2-merge" && subject.taskId === f.taskId,
+        ),
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => mergeWaitAt + hour)
+          .size,
+        1,
+      );
+      assert.deepEqual(reminderThresholds(), [hour, hour]);
+    }
     sibling.prState({ mergeable: "clean" });
     f.advanceClock(61_000);
     await publisher.tick();
@@ -6240,6 +6410,43 @@ for (const outcome of [
         assert.ok(
           !f.events().some(({ kind }) => kind === "task.merge-authorized"),
         );
+        if (outcome === "human-approve-only") {
+          await publisher.tick();
+          assert.equal(
+            f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+            "human-merge",
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 4 * hour - 1,
+            ).size,
+            0,
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 4 * hour,
+            ).size,
+            1,
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 12 * hour,
+            ).size,
+            1,
+          );
+          assert.deepEqual(reminderThresholds(), [
+            12 * hour,
+            4 * hour,
+            hour,
+            hour,
+          ]);
+        }
         if (!switchOffAfterApproval) goalSwitch(f, "squash");
         if (outcome !== "human-approve-only-strict") {
           await publisher.tick();
