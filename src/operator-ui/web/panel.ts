@@ -1421,7 +1421,7 @@ export function createInboxPanel(
   let lastDecisionId: string | undefined;
   let onHome = true;
   const cardChange = queue && element("home-decision-change");
-  let cardChangeTimer: ReturnType<typeof setTimeout> | undefined;
+  let focusingAutomatically = false;
   const narrow = queue && window.matchMedia?.("(max-width: 840px)");
   const compactList = queue && element("decision-compact");
   if (compactList) compactList.hidden = true;
@@ -1440,28 +1440,53 @@ export function createInboxPanel(
   more.setAttribute("aria-controls", "home-human-cards decision-compact");
 
   function clearCardChange() {
-    clearTimeout(cardChangeTimer);
     if (cardChange) cardChange.textContent = "";
+  }
+
+  function withAutomaticFocus(update: () => void) {
+    const wasFocusingAutomatically = focusingAutomatically;
+    focusingAutomatically = true;
+    try {
+      update();
+    } finally {
+      focusingAutomatically = wasFocusingAutomatically;
+    }
+  }
+
+  function restoreDecisionFocus(...args: Parameters<typeof restoreFocus>) {
+    withAutomaticFocus(() => restoreFocus(...args));
   }
 
   function rememberDecision(target: EventTarget | null) {
     if (!(target instanceof Node)) return;
     const node = target instanceof HTMLElement ? target : target.parentElement;
     const card = node?.closest<HTMLElement>("[data-decision-id]");
-    if (card && keyboardCards.includes(card) && !card.closest("[hidden]"))
-      lastDecisionId = card.dataset.decisionId;
     const row = node?.closest<HTMLElement>("[data-compact-decision-id]");
-    if (row && !row.closest("[hidden]"))
-      lastDecisionId = row.dataset.compactDecisionId;
+    const id =
+      card && keyboardCards.includes(card) && !card.closest("[hidden]")
+        ? card.dataset.decisionId
+        : row && !row.closest("[hidden]")
+          ? row.dataset.compactDecisionId
+          : undefined;
+    if (!id) return false;
+    lastDecisionId = id;
+    return true;
   }
 
   if (queue)
-    for (const type of ["pointerdown", "focusin", "input", "change"])
-      inbox.addEventListener(
-        type,
-        ({ target }) => rememberDecision(target),
-        true,
-      );
+    for (const root of [inbox, compactList])
+      for (const type of ["pointerdown", "click", "focusin", "input", "change"])
+        root?.addEventListener(
+          type,
+          ({ target }) => {
+            if (
+              rememberDecision(target) &&
+              !(type === "focusin" && focusingAutomatically)
+            )
+              clearCardChange();
+          },
+          true,
+        );
 
   function updateDecisionLimit() {
     const limited = narrow?.matches && !showAll;
@@ -1485,14 +1510,12 @@ export function createInboxPanel(
     if (first && onHome) {
       lastDecisionId = firstId;
       if (cardChange && previousId && !remembered) {
-        clearCardChange();
         const title = first
           .querySelector(".decision-question")
           ?.textContent?.trim();
         cardChange.textContent = title
           ? `次の判断を表示しました。 ${title}`
           : "次の判断を表示しました。";
-        cardChangeTimer = setTimeout(clearCardChange, 3000);
       }
     } else clearCardChange();
     const focusWillHide =
@@ -1614,6 +1637,7 @@ export function createInboxPanel(
       const step = event.key === "j" ? 1 : -1;
       const next = index < 0 && step < 0 ? cards.length - 1 : index + step;
       event.preventDefault();
+      clearCardChange();
       focusCard(cards[Math.max(0, Math.min(next, cards.length - 1))]);
       return;
     }
@@ -1749,6 +1773,7 @@ export function createInboxPanel(
         resolve();
         return;
       }
+      clearCardChange();
       const index = visibleDecisionCards().findIndex(
         ({ dataset }) => dataset.decisionId === first.item.id,
       );
@@ -1765,6 +1790,7 @@ export function createInboxPanel(
             focusKey: `answer-row:${revision}:${id}`,
             undo() {
               if (answer.sending || !pending.delete(answer)) return;
+              clearCardChange();
               if (proposal && answer.restoreSelection)
                 chosen.set(proposal.id, proposal.digest);
               if (!pending.size) {
@@ -1798,9 +1824,15 @@ export function createInboxPanel(
         }
         updateUnloadWarning();
         revision++;
-        if (focusedId) lastDecisionId = focusedId;
+        if (focusedId) {
+          if (lastDecisionId !== focusedId) clearCardChange();
+          lastDecisionId = focusedId;
+        }
         renderCurrent();
-        if (focusedId) findInboxFocus(`card:${focusedId}`)?.focus();
+        if (focusedId)
+          withAutomaticFocus(() =>
+            findInboxFocus(`card:${focusedId}`)?.focus(),
+          );
       }
       const countdown = setInterval(updateCountdowns, 1000);
       const timer = setTimeout(() => {
@@ -1866,9 +1898,11 @@ export function createInboxPanel(
       renderCurrent();
       if (queueVisible) {
         const cards = visibleDecisionCards();
-        focusCard(
-          (index < 0 ? undefined : (cards[index] ?? cards.at(-1))) ??
-            findInboxFocus(`undo-answer:${first.item.id}`),
+        withAutomaticFocus(() =>
+          focusCard(
+            (index < 0 ? undefined : (cards[index] ?? cards.at(-1))) ??
+              findInboxFocus(`undo-answer:${first.item.id}`),
+          ),
         );
       }
     });
@@ -4477,7 +4511,7 @@ export function createInboxPanel(
               scope.replaceChildren(decisionScope(paths));
           }
         }
-        restoreFocus(warnings, () =>
+        restoreDecisionFocus(warnings, () =>
           warnings.replaceChildren(
             ...proposalDependencies(proposal),
             ...proposalWarnings(proposal, answer?.agentGates ?? [], item.id),
@@ -4655,8 +4689,10 @@ export function createInboxPanel(
     card,
     openedSections,
     revealDecision(node: HTMLElement) {
-      if (!node.closest("[hidden]")) return;
-      showAll = true;
+      if (!narrow?.matches || showAll) return;
+      const card = node.closest<HTMLElement>("[data-decision-id]");
+      if (!card?.hidden || !keyboardCards.includes(card)) return;
+      lastDecisionId = card.dataset.decisionId;
       updateDecisionLimit();
     },
     setCompact(compact: boolean) {
@@ -4778,7 +4814,7 @@ export function createInboxPanel(
       // Moving cards into their new order can blur the focused input.
       if (lastDecisionId === undefined)
         rememberDecision(document.activeElement);
-      restoreFocus(
+      restoreDecisionFocus(
         inbox,
         () => {
           unwatch(inbox);
@@ -4800,6 +4836,7 @@ export function createInboxPanel(
                 (queue.waitingTasks(b) ?? 0) - (queue.waitingTasks(a) ?? 0) ||
                 decisionWaitingSince(a) - decisionWaitingSince(b),
             );
+          // The compact list restores its focus within the same update.
           queue?.updateCounts(human);
           keyboardCards = [];
           function renderCard(

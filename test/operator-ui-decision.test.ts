@@ -2524,14 +2524,17 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   const change = elements.get("home-decision-change")!;
   assert.match(change.textContent, /^次の判断を表示しました。.*Goal B/);
 
-  t.mock.timers.tick(2000);
+  t.mock.timers.tick(3001);
+  assert.match(change.textContent, /^次の判断を表示しました。.*Goal B/);
   entries = [reading];
   await host.refresh();
   assert.equal(findAction(`card:${reading.id}`, inbox)?.hidden, false);
   assert.match(change.textContent, /^次の判断を表示しました。.*Goal A/);
-  t.mock.timers.tick(1000);
-  assert.match(change.textContent, /^次の判断を表示しました。/);
-  t.mock.timers.tick(2000);
+  const focus = new Event("focusin", { bubbles: true });
+  Object.defineProperty(focus, "target", {
+    value: findAction(`card:${reading.id}`, inbox),
+  });
+  inbox.dispatchEvent(focus);
   assert.equal(change.textContent, "");
   entries = [reading, priority];
   await host.refresh();
@@ -2547,6 +2550,233 @@ test("a narrow home keeps an untouched card until it disappears", async (t) => {
   host.show("home");
   await settle();
   assert.equal(findAction(`card:${reading.id}`, inbox)!.hidden, true);
+});
+
+test("a narrow home keeps the replacement notice through automatic focus changes", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const focus = TestElement.prototype.focus;
+  t.mock.method(TestElement.prototype, "focus", function (this: TestElement) {
+    if (Object.is(document.activeElement, this)) return;
+    focus.call(this);
+    // The fixture does not propagate focus events to ancestors.
+    if (!inbox.contains(this)) return;
+    const event = new Event("focusin", { bubbles: true });
+    Object.defineProperty(event, "target", { value: this });
+    inbox.dispatchEvent(event);
+  });
+  const answered = row(first, "answered");
+  const next = row(first, "next");
+  next.at = "2026-11-27T00:00:00Z";
+  assert.ok("answer" in next);
+  next.answer.title = "Goal B の登録";
+  const later = row(first, "later");
+  later.at = "2026-11-28T00:00:00Z";
+  let entries = [answered, next];
+  const writes: Methods["proposal.answer"]["params"][] = [];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.answer") {
+      const answer = params as Methods["proposal.answer"]["params"];
+      writes.push(answer);
+      entries = entries.filter(
+        ({ subject }) => subject.proposalId !== answer.id,
+      );
+      return { id: answer.id, ok: true } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+
+  const replace = inbox.replaceChildren.bind(inbox);
+  inbox.replaceChildren = (...nodes) => {
+    // Moving a focused card into the rebuilt list blurs it in the browser.
+    if (document.activeElement?.closest("[data-decision-id]"))
+      Object.assign(document, { activeElement: null });
+    replace(...nodes);
+  };
+  const nextCard = findAction(`card:${next.id}`, inbox)!;
+  const notice = elements.get("home-decision-change")!;
+  assert.equal(nextCard.hidden, true);
+  click(`approve:${answered.id}`, inbox);
+  assert.equal(nextCard.hidden, false);
+  assert.equal(document.activeElement, nextCard);
+  t.mock.timers.tick(3001);
+  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+
+  entries = [answered, next, later];
+  await host.refresh();
+  assert.equal(findAction(`card:${later.id}`, inbox)?.hidden, true);
+  assert.equal(document.activeElement, nextCard);
+  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  click(`undo-answer:${answered.id}`, inbox);
+  await settle();
+  assert.equal(
+    document.activeElement,
+    findAction(`card:${answered.id}`, inbox),
+  );
+  assert.equal(notice.textContent, "");
+  assert.deepEqual(writes, []);
+
+  click(`approve:${answered.id}`, inbox);
+  t.mock.timers.tick(10_001);
+  assert.equal(document.activeElement, nextCard);
+  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  await settle();
+  assert.deepEqual(writes, [
+    { id: "answered", digest: first, decision: "approve" },
+  ]);
+  assert.equal(document.activeElement, nextCard);
+  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+
+  const key = Object.assign(new Event("keydown", { cancelable: true }), {
+    key: "j",
+  });
+  Object.defineProperty(key, "target", { value: nextCard });
+  elements.get("home")!.dispatchEvent(key);
+  assert.equal(key.defaultPrevented, true);
+  assert.equal(notice.textContent, "");
+});
+
+test("a narrow home clears the replacement notice when a failed answer restores its card", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const answered = row(first, "answered");
+  const next = row(first, "next");
+  next.at = "2026-11-27T00:00:00Z";
+  assert.ok("answer" in next);
+  next.answer.title = "Goal B の登録";
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list")
+      return [answered, next] as Methods[M]["result"];
+    if (method === "proposal.answer")
+      return {
+        id: "answered",
+        error: { code: "invalid-transition" },
+      } as Methods[M]["result"];
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  await settle();
+
+  const replace = inbox.replaceChildren.bind(inbox);
+  inbox.replaceChildren = (...nodes) => {
+    if (document.activeElement?.closest(".decision-answer-row"))
+      Object.assign(document, { activeElement: null });
+    replace(...nodes);
+  };
+  const notice = elements.get("home-decision-change")!;
+  const nextCard = findAction(`card:${next.id}`, inbox)!;
+  assert.equal(nextCard.hidden, true);
+  click(`approve:${answered.id}`, inbox);
+  assert.equal(nextCard.hidden, false);
+  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+
+  findAction(`undo-answer:${answered.id}`, inbox)!.focus();
+  t.mock.timers.tick(10_000);
+  const sending = inbox.querySelector(".decision-answer-row")!;
+  assert.match(sending.visibleText, /送信中/);
+  assert.equal(document.activeElement, sending);
+  assert.match(notice.textContent, /^次の判断を表示しました。.*Goal B/);
+  await settle();
+
+  const restored = findAction(`card:${answered.id}`, inbox)!;
+  assert.match(restored.visibleText, /すでに判断待ちではありません/);
+  assert.equal(restored.hidden, false);
+  assert.equal(nextCard.hidden, true);
+  assert.equal(document.activeElement, restored);
+  assert.equal(notice.textContent, "");
+});
+
+test("a narrow home shows only the source card when returning from a host check", async (t) => {
+  const { elements, inbox, findAction, click } = hostDocument(t);
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const source = methods["inbox.list"]({}).find(
+    ({ kind }) => kind === "host-check",
+  )!;
+  assert.ok("answer" in source && source.answer.kind === "host-check");
+  const check = { ...source, at: "2026-11-27T00:00:00Z" };
+  const entries = ["first", "second"].map((id) => {
+    const entry = row(first, id);
+    entry.subject = { ...source.subject, proposalId: id };
+    return entry;
+  });
+  let rows: PanelInboxItem[] = [check];
+  methods["inbox.list"] = () => rows;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    allowHostChecks: true,
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  await settle();
+
+  const visibleCards = () =>
+    inbox
+      .querySelectorAll("[data-decision-id]")
+      .filter(({ hidden }) => !hidden)
+      .map(({ dataset }) => dataset.decisionId);
+  rows = [...entries, check];
+  await host.refresh();
+  assert.equal(
+    inbox.querySelectorAll("[data-decision-id]")[2]?.dataset.decisionId,
+    check.id,
+  );
+  assert.deepEqual(visibleCards(), [check.id]);
+  host.show({
+    tab: "home",
+    hostCheck: {
+      id: check.answer.id,
+      digest: check.answer.digest,
+      back: { tab: "home" },
+      itemId: check.id,
+    },
+  });
+  await settle();
+  const detail = elements.get("host-check-detail")!;
+  assert.equal(detail.hidden, false);
+  assert.equal(elements.get("decision-queue")!.hidden, true);
+
+  click("host-check:back", detail);
+  await settle();
+  assert.equal(detail.hidden, true);
+  assert.deepEqual(visibleCards(), [source.id]);
+  const more = findAction("show-more-decisions", inbox)!;
+  assert.equal(more.getAttribute("aria-expanded"), "false");
+  assert.equal(more.textContent, "残り 2 件を見る");
+  assert.equal(
+    document.activeElement,
+    findAction(`detail:${source.id}`, inbox),
+  );
 });
 
 test("a narrow compact queue shares the pinned decision with the cards", async (t) => {

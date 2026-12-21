@@ -1060,7 +1060,13 @@ ol {
 #decision-history-open {
   justify-self: start;
 }
-#home-decision-change:empty,
+#home-decision-change {
+  min-height: 1lh;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 #inbox-items:empty,
 .decision-warnings:empty,
 .decision-command-status:empty,
