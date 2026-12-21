@@ -116,15 +116,76 @@ function ref(label: string) {
   return textElement("span", label, "ref");
 }
 
+function goalWorkState(goal: NowGoal): WorkState {
+  if (goal.state === "dependency-wait") return "waiting";
+  if (goal.state === "planning") return "ai";
+  return (
+    goal.tasks
+      .map(({ state }) => nowTaskStates[state])
+      .filter((state) => state !== "cancelled")
+      .sort(compareWorkStates)[0] ?? "waiting"
+  );
+}
+
+export function homeGoalRow(
+  goal: NowGoal,
+  open: () => void,
+  progress?: { done: number; total: number },
+) {
+  const { done, total } = progress ?? {
+    done: goal.tasks.filter(({ state }) => state === "done").length,
+    total: goal.tasks.length,
+  };
+  const state = goalWorkState(goal);
+  const current =
+    goal.runningTasks[0] ??
+    goal.tasks.find((task) => nowTaskStates[task.state] === state);
+  const stage =
+    goal.state === "planning"
+      ? "計画中"
+      : goal.state === "dependency-wait"
+        ? `${goal.waitingFor.map(({ ref }) => ref).join("、")} 待ち`
+        : current?.state === "running"
+          ? (nowTaskNote(current) ?? stages[current.stage] ?? "実行中")
+          : current?.state === "stalled"
+            ? "動きなし"
+            : current && (nowTaskNote(current) ?? workStateLabel(state));
+  const fill = textElement("span", "", "home-goal-fill");
+  fill.style.inlineSize = `${total ? (done / total) * 100 : 0}%`;
+  const bar = group("span", "home-goal-bar", fill);
+  bar.setAttribute("aria-hidden", "true");
+  const count = textElement("span", `${done} / ${total}`, "meta");
+  count.setAttribute("aria-label", `Task ${done} 件完了、全 ${total} 件`);
+  const button = action("", `home-goal:${goal.id}`, open, "now-goal home-goal");
+  const title = textElement("bdi", goal.title, "home-goal-name");
+  title.title = goal.title;
+  const mark = workStateMark(state);
+  mark.setAttribute("aria-hidden", "true");
+  const status = group(
+    "span",
+    "home-goal-status meta",
+    mark,
+    textElement("span", workStateLabel(state)),
+  );
+  const stageLabel = textElement(
+    "span",
+    stage ?? "順番待ち",
+    "home-goal-stage meta",
+  );
+  stageLabel.title = stageLabel.textContent;
+  button.append(
+    ref(goal.ref),
+    status,
+    title,
+    group("span", "home-goal-count", count, bar),
+    stageLabel,
+  );
+  return group("li", "", button);
+}
+
 function goalRow(goal: NowGoal, open: () => void) {
   const { tasks, runningTasks, state } = goal;
-  const goalState =
-    state === "active"
-      ? (tasks
-          .map(({ state }) => nowTaskStates[state])
-          .filter((state) => state !== "cancelled")
-          .sort(compareWorkStates)[0] ?? "waiting")
-      : "waiting";
+  const goalState = goalWorkState(goal);
   const cells = group(
     "span",
     "now-task-cells",
@@ -311,11 +372,7 @@ function sparkline(daily: Pace["daily"]) {
   return svg;
 }
 
-function paceSection(
-  pace: Pace,
-  improvements: number,
-  openImprovements: () => void,
-) {
+export function paceSection(pace: Pace) {
   const { completed, straightThrough } = pace.daily.reduce(
     (total, day) => ({
       completed: total.completed + day.completed,
@@ -326,7 +383,7 @@ function paceSection(
   const rate = completed ? straightThrough / completed : null;
   const { medianDurationMs: duration, medianHumanWaitMs: wait } = pace;
   const hasRates = rate !== null || pace.previousWeek.rate !== null;
-  if (!hasRates && duration === null && !improvements) return [];
+  if (!hasRates && duration === null) return [];
   const cards: HTMLElement[] = [];
   if (hasRates)
     cards.push(
@@ -376,21 +433,7 @@ function paceSection(
     group(
       "section",
       "stack",
-      group(
-        "div",
-        "now-pace-head",
-        sectionTitle("ペース"),
-        ...(improvements
-          ? [
-              action(
-                `改善 ${improvements}`,
-                "now-improvements",
-                openImprovements,
-                "chip now-chip-button",
-              ),
-            ]
-          : []),
-      ),
+      sectionTitle("ペース"),
       ...(cards.length ? [group("div", "now-pace", ...cards)] : []),
       ...(pace.truncated
         ? [textElement("p", "一部の Task で集計しています。", "meta")]
@@ -399,29 +442,18 @@ function paceSection(
   ];
 }
 
-export function nowContents(
+export function activityContents(
   now: Now,
-  decisions: HTMLElement[],
   aiActive: boolean,
-  improvements: number,
   openGoal: (id: string) => void,
   openHistory: (entry: HistoryEntry) => void,
-  openImprovements: () => void,
 ) {
-  const { yourTurn, goals, sinceLastVisit: recent, repairCount } = now;
+  const { goals, sinceLastVisit: recent, repairCount } = now;
   const history =
     recent && historyKinds.some((kind) => recent[kind].count)
       ? recentChanges(recent, openHistory)
       : undefined;
   const chips = group("div", "now-chips");
-  if (yourTurn.count)
-    chips.append(
-      textElement("span", `あなたの番 ${yourTurn.count}`, "chip attention"),
-    );
-  if (goals.entries.length)
-    chips.append(
-      textElement("span", `動いている ${goals.entries.length}`, "chip neutral"),
-    );
   if (history && recent) {
     const hours = Math.max(
       0,
@@ -459,18 +491,7 @@ export function nowContents(
 
   const result: HTMLElement[] = [];
   if (chips.childElementCount) result.push(chips);
-  if (yourTurn.count)
-    result.push(
-      group(
-        "section",
-        "stack",
-        sectionTitle("あなたの番"),
-        group("ul", "stack", ...decisions),
-        ...(yourTurn.truncated || decisions.length < yourTurn.count
-          ? [textElement("p", "一部の判断を省略しています。", "meta")]
-          : []),
-      ),
-    );
+  if (history) result.push(history.details);
   if (goals.entries.length)
     result.push(
       group(
@@ -489,7 +510,5 @@ export function nowContents(
           : []),
       ),
     );
-  if (history) result.push(history.details);
-  result.push(...paceSection(now.pace, improvements, openImprovements));
   return result;
 }

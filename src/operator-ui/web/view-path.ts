@@ -27,12 +27,12 @@ export function viewPath(
     const id = pathId(view.hostCheck.id);
     const digest = pathId(view.hostCheck.digest);
     if (id && digest) {
-      const path: WorkplacePath = `/decisions/host-checks/${encodeURIComponent(id)}/${encodeURIComponent(digest)}`;
+      const path: WorkplacePath = `/host-checks/${encodeURIComponent(id)}/${encodeURIComponent(digest)}`;
       if (path.length <= maxPath) return path;
     }
-    return "/decisions";
+    return "/";
   }
-  if (view.history) return "/decisions/history";
+  if (view.history) return "/history";
   if (view.problems) return "/problems";
   if (view.taskId) {
     const key = pathId(refs.taskRef) ?? pathId(view.taskId);
@@ -41,7 +41,7 @@ export function viewPath(
     const key = pathId(refs.goalRef) ?? pathId(view.goalId);
     if (key) return `/goals/${encodeURIComponent(key)}`;
   }
-  return `/${view.tab}`;
+  return view.tab === "home" ? "/" : `/${view.tab}`;
 }
 
 export function viewFromPath(
@@ -58,11 +58,24 @@ export function viewFromPath(
     pathname.length > 2 && pathname.endsWith("/")
       ? pathname.slice(0, -1)
       : pathname;
-  const [tab, key, proposal, digest, ...extra] = path.slice(1).split("/");
+  const segments = path.slice(1).split("/");
+  // Older bookmarked decision URLs use a prefix the home no longer needs.
+  if (
+    segments[0] === "decisions" &&
+    ((segments[1] === "history" && segments.length === 2) ||
+      (segments[1] === "host-checks" && segments.length === 4))
+  )
+    segments.shift();
+  const [tab, key, digest] = segments;
   let candidate: unknown;
-  if (key === undefined) {
-    candidate = { tab: tab === "" ? "now" : tab };
-  } else if (key && proposal === undefined) {
+  if (segments.length === 1) {
+    candidate =
+      tab === "history"
+        ? { tab: "home", history: true }
+        : tab === "settings"
+          ? { tab: "home", settings: "delegation" }
+          : { tab: tab || "home" };
+  } else if (key && segments.length === 2) {
     if (tab === "goals" || tab === "tasks") {
       const id = decodeId(key);
       if (id)
@@ -70,24 +83,16 @@ export function viewFromPath(
           tab: "goals",
           [tab === "goals" ? "goalId" : "taskId"]: id,
         };
-    } else if (tab === "decisions" && key === "history") {
-      candidate = { tab, history: true };
     } else if (tab === "settings") {
-      candidate = { tab: "goals", settings: key };
+      candidate = { tab: "home", settings: key };
     }
-  } else if (
-    tab === "decisions" &&
-    key === "host-checks" &&
-    proposal &&
-    digest &&
-    extra.length === 0
-  ) {
+  } else if (tab === "host-checks" && key && digest && segments.length === 3) {
     candidate = {
-      tab,
+      tab: "home",
       hostCheck: {
-        id: decodeId(proposal),
+        id: decodeId(key),
         digest: decodeId(digest),
-        back: { tab },
+        back: { tab: "home" },
       },
     };
   }
@@ -98,7 +103,14 @@ export function viewFromPath(
 }
 
 export function viewFromNotification(value: unknown): View | undefined {
-  return viewFromState({ workplaceView: { tab: notificationView(value) } });
+  switch (notificationView(value)) {
+    case "decisions":
+      return { tab: "home" };
+    case "goals":
+      return { tab: "goals" };
+    case "problems":
+      return { tab: "improvements", problems: true };
+  }
 }
 
 export function restoreView(state: unknown, path?: string): View | undefined {

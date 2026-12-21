@@ -316,6 +316,9 @@ export function decisionEvidence(root: HTMLElement) {
 
   return {
     close,
+    isOpenFor(card: HTMLElement) {
+      return source !== undefined && card.contains(source);
+    },
     reconcile(inbox: HTMLElement) {
       if (source && !inbox.contains(source)) close(false);
     },

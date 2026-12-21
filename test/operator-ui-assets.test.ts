@@ -55,23 +55,16 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(html, /id="notification-settings"[^>]*hidden/);
   assert.match(html, /id="concierge-lifecycle-notice"[^>]*hidden/);
   assert.doesNotMatch(html, /<style\b|\s(?:style|on[a-z]+)\s*=/i);
-  assert.match(html, /id="host-tabs" role="tablist"/);
-  assert.deepEqual(
-    [
-      ...html.matchAll(
-        /<button[^>]*id="tab-([^"]+)"[^>]*role="tab"[^>]*aria-controls="([^"]+)"/g,
-      ),
-    ].map(([, tab, panel]) => [tab, panel]),
-    [
-      ["now", "now"],
-      ["decisions", "decisions"],
-      ["goals", "goals"],
-      ["improvements", "improvements"],
-    ],
+  assert.doesNotMatch(html, /id="host-tabs"|role="tab(?:list|panel)?"/);
+  assert.match(html, /id="home"[^>]*aria-label="ホーム"[^>]*>/);
+  assert.match(
+    html,
+    /id="screen-navigation" hidden>\s*<button[^>]*id="screen-back"[^>]*>← 戻る/,
   );
-  assert.match(html, /id="tab-now"[^>]*aria-selected="true"/);
-  assert.match(html, /id="decisions"[^>]*hidden/);
-  assert.doesNotMatch(html, /id="now"[^>]*hidden/);
+  assert.match(
+    html,
+    /id="decision-queue"[\s\S]*id="home-goals-heading"[\s\S]*id="home-problems"/,
+  );
   assert.ok(html.indexOf('id="host"') < html.indexOf('id="conversation"'));
   assert.doesNotMatch(html, /id="drawer-(?:backdrop|resizer|toggle)"/);
   assert.match(
@@ -99,7 +92,7 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   ])
     assert.match(html, new RegExp(`id="${id}" role="status"`));
   const header = html.match(
-    /class="workplace-header">([\s\S]*?)<div class="tabbar">/,
+    /class="workplace-header">([\s\S]*?)<div class="screen-navigation"/,
   )?.[1];
   assert.ok(header);
   assert.match(
@@ -125,7 +118,13 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
       menu.matchAll(/role="menuitem"[^>]*>\s*([^<]+?)\s*</g),
       ([, label]) => label,
     ),
-    ["すべての Goal", "改善と修理の記録", "設定", "Workplace を全停止…"],
+    [
+      "すべての Goal",
+      "改善と修理の記録",
+      "最近の動き",
+      "設定",
+      "Workplace を全停止…",
+    ],
   );
   assert.match(
     menu,
@@ -198,12 +197,15 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     css,
     /\.workplace-row\s*\{[^}]*grid-template-columns:\s*16px\s+minmax\(0,\s*10ch\)\s*var\(--workplace-ref-width\)\s*minmax\(0,\s*1fr\)/,
   );
-  const selectedTab = css.match(
-    /\.tab\[aria-selected=["']?true["']?\]\s*\{([^}]*)\}/,
-  )?.[1];
-  assert.ok(selectedTab);
-  assert.match(selectedTab, /border-bottom-color:\s*var\(--action\)/);
-  assert.doesNotMatch(selectedTab, /(?:font(?:-weight)?|padding[\w-]*):/);
+  assert.match(
+    css,
+    /@media\s*\((?:min-width:\s*840\.001px|width\s*>\s*840px)\)\s*\{[^{}]*#home-layout[^{}]*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*minmax\(0,\s*1fr\)/,
+  );
+  assert.match(css, /#host\s*>\s*\.content,\s*#home\s*\{[^}]*grid-row:\s*4/);
+  assert.match(
+    css,
+    /\.home-problem-band\s*\{[^}]*background:\s*var\(--danger-soft\);[^}]*color:\s*var\(--danger\)/,
+  );
   assert.doesNotMatch(css, /@import\b/i);
   const terminal = css.match(/#terminal\s*\{([^}]*)\}/)?.[1];
   assert.ok(terminal);
@@ -261,15 +263,8 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     css,
     /(?:^|[{}])\.goal-detail\s*\{[^}]*[;\s]padding:\s*var\(--space-card\)\s*var\(--space-card\)\s*var\(--space-fab-clearance\)(?:;|})/,
   );
-  for (const selector of [/\.tabbar/, /#conversation\s*>\s*header/])
-    assert.match(
-      css,
-      new RegExp(`${selector.source}\\s*\\{[^}]*min-height:\\s*45px`),
-    );
-  const settingsBack = css.match(/#settings-back\s*\{([^}]*)\}/)?.[1];
-  assert.ok(settingsBack);
-  assert.match(settingsBack, /\bheight:\s*44px\b/);
-  assert.match(settingsBack, /\bpadding:\s*0 var\(--space-group\)(?:;|$)/);
+  assert.match(css, /#conversation\s*>\s*header\s*\{[^}]*min-height:\s*45px/);
+  assert.match(css, /#screen-back\s*\{[^}]*min-height:\s*44px/);
 });
 
 test("decision evidence shifts into a bottom sheet at the Workplace width", async () => {
@@ -403,7 +398,7 @@ test("Workplace CSS uses the design tokens and their documented exceptions", asy
   assert.deepEqual([...exceptions], [], "documented exceptions still in use");
 });
 
-test("Concierge uses readable terminal colors from both Workplace themes", async () => {
+test("the home and Concierge use readable colors in both Workplace themes", async () => {
   const css = await readFile(
     new URL("../src/operator-ui/web/app.css", import.meta.url),
     "utf8",
@@ -447,6 +442,17 @@ test("Concierge uses readable terminal colors from both Workplace themes", async
         ([, token, hex]) => [token!, luminance(hex!)],
       ),
     );
+    for (const [foreground, background, minimum] of [
+      ["--danger", "--danger-soft", 4.5],
+      ["--done", "--neutral-soft", 3],
+    ] as const) {
+      const light = Math.max(colors[foreground]!, colors[background]!);
+      const dark = Math.min(colors[foreground]!, colors[background]!);
+      assert.ok(
+        (light + 0.05) / (dark + 0.05) >= minimum,
+        `${scheme} ${foreground} on ${background}`,
+      );
+    }
     const background = colors[palette.background]!;
     for (const [name, token] of Object.entries(palette)) {
       if (name === "background" || name === "cursorAccent") continue;

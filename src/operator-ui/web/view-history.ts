@@ -1,11 +1,11 @@
 // Browser history entries for the host panel's screens. Entries carry only
-// the screen (tab and record ids), never the connection token, and a restored
+// the screen and record ids, never the connection token, and a restored
 // entry is validated before the panel uses it.
 
 import type { WorkplacePath } from "./view-path.ts";
 
-export const tabs = ["now", "decisions", "goals", "improvements"] as const;
-export type Tab = (typeof tabs)[number];
+export const screens = ["home", "goals", "improvements", "activity"] as const;
+export type Screen = (typeof screens)[number];
 
 export const settingsSectionNames = [
   "delegation",
@@ -22,7 +22,7 @@ function isSettingsSection(value: unknown): value is SettingsSection {
 }
 
 export type BaseView = {
-  tab: Tab;
+  tab: Screen;
   goalId?: string;
   taskId?: string;
   history?: true;
@@ -71,8 +71,12 @@ function baseView(value: unknown): BaseView | undefined {
   const entry = record(value);
   if (!entry) return;
   const legacyProblems = entry.tab === "problems";
-  const tab = legacyProblems ? "improvements" : (entry.tab as Tab);
-  if (!tabs.includes(tab)) return;
+  const tab = legacyProblems
+    ? "improvements"
+    : entry.tab === "now" || entry.tab === "decisions"
+      ? "home"
+      : (entry.tab as Screen);
+  if (!screens.includes(tab)) return;
   const goalId = optionalId(entry, "goalId");
   const taskId = optionalId(entry, "taskId");
   if (!goalId.ok || !taskId.ok) return;
@@ -81,7 +85,7 @@ function baseView(value: unknown): BaseView | undefined {
   const settings = entry.settings;
   if (settings !== undefined && !isSettingsSection(settings)) return;
   if (tab !== "goals" && (goalId.value || taskId.value)) return;
-  if (tab !== "decisions" && entry.history) return;
+  if (tab !== "home" && entry.history) return;
   if (tab !== "improvements" && entry.problems) return;
   return normalize({
     tab,
@@ -151,8 +155,7 @@ export function viewFromState(state: unknown): View | undefined {
   const base = baseView({ ...value, hostCheck: undefined });
   if (!base) return;
   if (value.hostCheck === undefined) return base;
-  if (base.tab !== "decisions" || base.goalId || base.taskId || base.history)
-    return;
+  if (base.tab !== "home" || base.goalId || base.taskId || base.history) return;
   const hostCheck = hostCheckView(value.hostCheck);
   return hostCheck && { ...base, hostCheck };
 }

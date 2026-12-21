@@ -346,17 +346,13 @@ state and paths, and clears it when the host rejects it. Screens have URL
 paths such as `/goals/G20` and `/tasks/G20-2`. Opening one starts at that
 screen after connecting.
 
-Open **いま** to see running work, queued work, and items that need your
-attention. Each card opens the relevant Task, Goal, decision, or problem.
-**Goal** groups work by whose turn it is. **あなたの番** lists
-decisions and Goals that need your help, including
-failed Tasks, closed PRs, publication failures, and Goals that need a plan.
-**止まっている** lists Goals waiting for an outside change, such as a GitHub
-check. Both groups show **次にやること** and the actions currently available.
+The home screen shows **あなたの判断**, **動いている Goal**, and **問題**.
+Open **最近の動き** from **⋯** to see individual Task stages and changes
+since your last visit. **すべての Goal** shows each Goal's status and
+progress, with search and **実行中**, **待ち**, and **完了** filters.
 Publishing again, retrying a Task, completing a merged Goal, and cancelling
 a closed-PR Goal use the same confirmations as elsewhere in Workplace.
-Cancelled Goals are folded under **終わった** with the last Task outcome,
-when available. In Goal detail, use **← Goal 一覧** to go back or the **Goal**
+In Goal detail, use **← Goal 一覧** to go back or the **Goal**
 selector to switch directly to another Goal. **いま注意が必要なこと** shows
 current failures and decisions with their available actions. **Task の流れ**
 shows the Tasks in order. Select a row to open Task detail. The tabs below
@@ -399,7 +395,8 @@ choose **Task 分割を再試行** (retry Task decomposition). For an interrupte
 run, reconcile the previous launcher first. Retry starts a new execution
 and is available while the Goal is active and has neither registered Tasks
 nor a successful decomposition.
-The **問題** tab offers **やり直す** when a failed Task can be retried.
+Open the home screen's **問題** strip to find **やり直す** when a failed
+Task can be retried.
 Confirming resets the Task's budget window and queues the same work.
 **Goal を取り消す** requires a separate confirmation bound to the branch
 head. If the Goal changes, review the updated Goal before confirming again.
@@ -414,7 +411,7 @@ menus, confirmations and decision evidence handle `Esc` when applicable.
 An open Workplace shutdown confirmation handles `Esc` before the
 Concierge window header does.
 Open **Settings > Workplace** for environment status, including the key, lock
-and size. The **いま** pill's label includes **環境を準備中** during a build.
+and size. The **環境** section displays **環境を準備中** during a build.
 For a missing or stale environment, **環境を作る** previews the network
 destinations and builds in the background after confirmation.
 
@@ -431,7 +428,9 @@ when its parent command exits and closes the lifeline.
 
 ### Workplace の版を入れ替える
 
-「いま」に Workplace の更新が出る。稼働時のコミットと手元の `main` を比較する。
+ホームの「あなたの判断」に「Workplace の更新」のカードが出る。幅が 840px 以下で
+カードが見当たらないときは「残り N 件を見る」を開く。更新の有無は稼働時のコミットと
+手元の `main` を比較して調べる。
 候補パスは自動で埋めない。開発用の worktree を検索せず、通知には `CHECKOUT` を表示する。
 端末で確認した候補の合格状況は、コミット・設定・起動条件を結び付けた非公開の確認記録と、
 手元の `secrets test` の合格記録から表示する。手元の `origin/main` に候補コミットが含まれると
@@ -479,7 +478,8 @@ when its parent command exits and closes the lifeline.
    切り替える。更新を実行した端末が新しいランチャーを保持し、端末を閉じると
    通常の起動と同じ終了処理を始める。
 
-受付停止の期限は 30 分。「いま」と更新を実行した端末に、期限、待っている仕事、取り消し方が出る。
+受付停止の期限は 30 分。ホームの「あなたの判断」にある「Workplace の更新」のカードと、
+更新を実行した端末に、期限、待っている仕事、取り消し方が出る。
 更新を実行した端末で Ctrl+C を押すか、別の Operator の端末から取り消せる。
 
 ```sh

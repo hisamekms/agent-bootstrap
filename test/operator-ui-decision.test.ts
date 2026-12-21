@@ -359,7 +359,7 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
       "answer-batch",
       "answer-results",
       "empty-inbox",
-      "tab-decisions",
+      "home-decisions-heading",
       ...ids,
     ].map((id) => [id, new TestElement()]),
   );
@@ -408,7 +408,7 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
     assert.ok(node && !node.disabled, key);
     node.dispatchEvent(new Event("click"));
   }
-  scope.append(inbox, batch, elements.get("tab-decisions")!);
+  scope.append(inbox, batch, elements.get("home-decisions-heading")!);
   return { inbox, batch, findAction, click, elements, storage };
 }
 
@@ -436,6 +436,7 @@ test("Goal operation menus reveal controls and explain unavailable actions", asy
     },
   } as unknown as WorkplaceChannel);
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   async function view(ref: string) {
@@ -1041,7 +1042,7 @@ test("a v2 Task history link opens the Task and shows its approval carry", async
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click("goal-G25", goals);
@@ -2077,22 +2078,21 @@ function hostDocument(t: TestContext) {
     "inbox-notice",
     "memory-handoff-notice",
     "concierge-lifecycle-notice",
-    "tab-now",
-    "now",
-    "now-content",
-    "workplace-more",
-    "workplace-menu",
+    "workplace-menu-activity",
+    "screen-back",
     "workplace-menu-goals",
     "workplace-menu-improvements",
+    "activity",
+    "activity-content",
+    "workplace-more",
+    "workplace-menu",
     "workplace-menu-settings",
     "workplace-stop-open",
     "workplace-stop-description",
     "conversation",
     "terminal",
     "settings",
-    "host-tabs",
     "connection",
-    "settings-back",
     "settings-delegation",
     "settings-memory",
     "memory-settings",
@@ -2109,7 +2109,6 @@ function hostDocument(t: TestContext) {
     "workplace-stop",
     "workplace-settings-stop",
     "publish-settings",
-    "tab-improvements",
     "improvements",
     "improvement-overview",
     "review-corrections",
@@ -2123,20 +2122,26 @@ function hostDocument(t: TestContext) {
     "empty-improvements",
     "problem-list-open",
     "repair-records",
-    "problem-list-back",
-    "tab-goals",
-    "badge-decisions",
+    "home-decisions-heading",
     "connection-update",
-    "decisions",
+    "home",
     "problem-list",
     "problem-content",
     "goals",
     "goal-content",
     "decision-queue",
+    "home-decisions-truncated",
+    "home-layout",
+    "home-overview",
+    "home-goal-rows",
+    "home-goals-heading",
+    "home-all-goals",
+    "home-problems",
+    "screen-navigation",
+    "improvement-pace",
     "host-check-detail",
     "decision-history-view",
     "decision-history-open",
-    "decision-history-back",
     "decision-history",
     "decision-history-search",
     "history-search-open",
@@ -2152,6 +2157,7 @@ function hostDocument(t: TestContext) {
   menu.append(
     elements.get("workplace-menu-goals")!,
     elements.get("workplace-menu-improvements")!,
+    elements.get("workplace-menu-activity")!,
     elements.get("workplace-menu-settings")!,
     elements.get("workplace-stop-open")!,
   );
@@ -2187,7 +2193,7 @@ test("an open Workplace updates an auth renewal card after expiry edits and midn
     authNotices: watchAuthRenewalNotices("fixture", directory, env),
   };
   let now = new Date(2026, 11, 15, 12).getTime();
-  const { elements, inbox } = hostDocument(t);
+  const { inbox } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -2203,7 +2209,6 @@ test("an open Workplace updates an auth renewal card after expiry edits and midn
     },
   } as unknown as WorkplaceChannel);
   panel.connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   assert.match(inbox.visibleText, /2026-12-20（あと 5 日）/);
 
@@ -2279,6 +2284,7 @@ test("Goal list groups failed Goals and Goals with operator actions", async (t) 
     },
   } as unknown as WorkplaceChannel);
 
+  host.show("goals");
   host.connect();
   await settle();
   const content = elements.get("goal-content")!;
@@ -2332,7 +2338,7 @@ function fixtureNow(
   };
 }
 
-test("Now sorts all human waits and compact decisions keep full Task refs", async (t) => {
+test("Home sorts human decisions and compact decisions keep full Task refs", async (t) => {
   const { elements, findAction, click, inbox } = hostDocument(t);
   const rows = Array.from({ length: 6 }, (_, index): PanelInboxItem => {
     const item = row(first, `item-${index}`);
@@ -2358,30 +2364,36 @@ test("Now sorts all human waits and compact decisions keep full Task refs", asyn
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-now")!.click();
   await settle();
   const refs = (root: TestElement) =>
     root.querySelectorAll(".ref").map(({ textContent }) => textContent);
-  const now = elements.get("now-content")!;
-  assert.deepEqual(refs(now), [
-    "G25-12",
-    "G25-13",
-    "G25-14",
-    "G25-15",
-    "G25-16",
-    "G25-17",
-  ]);
-  assert.match(now.visibleText, /あなたの番 6/);
-  assert.doesNotMatch(now.visibleText, /動いている|前回から|ペース/);
-  elements.get("tab-decisions")!.click();
+  const heading = elements.get("home-decisions-heading")!;
+  assert.deepEqual(
+    inbox
+      .querySelectorAll("[data-decision-id]")
+      .map(({ dataset }) => dataset.decisionId),
+    [
+      rows[0]!.id,
+      rows[1]!.id,
+      rows[2]!.id,
+      rows[3]!.id,
+      rows[4]!.id,
+      rows[5]!.id,
+    ],
+  );
+  assert.equal(heading.visibleText, "あなたの判断（6 件）");
+  host.show("home");
   const toggle = elements.get("decision-compact-toggle")!;
   const list = elements.get("decision-compact")!;
   toggle.click();
-  assert.equal(inbox.hidden, true);
+  assert.equal(inbox.querySelector(".home-human-cards")!.hidden, true);
   assert.equal(list.hidden, false);
-  assert.deepEqual(refs(list), refs(now));
+  assert.deepEqual(
+    refs(list),
+    rows.map(({ subject }) => subject.taskRef),
+  );
   click(`compact-decision:${rows[0]!.id}`, list);
-  assert.equal(inbox.hidden, false);
+  assert.equal(inbox.querySelector(".home-human-cards")!.hidden, false);
   assert.equal(list.hidden, true);
   assert.equal(
     document.activeElement,
@@ -2389,7 +2401,395 @@ test("Now sorts all human waits and compact decisions keep full Task refs", asyn
   );
 });
 
-test("human decisions use the same short headings and kinds on all three surfaces", async (t) => {
+test("home limits narrow decisions and keeps shortcuts on visible cards", async (t) => {
+  const { elements, inbox, findAction } = hostDocument(t);
+  const media = Object.assign(new EventTarget(), { matches: true });
+  Object.assign(window, {
+    matchMedia(query: string) {
+      assert.equal(query, "(max-width: 840px)");
+      return media;
+    },
+  });
+  const entries = [
+    row(first, "first"),
+    row(first, "second"),
+    row(first, "third"),
+  ];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "workplace.now")
+      return fixtureNow(entries.length) as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const cards = inbox.querySelectorAll("[data-decision-id]");
+  const more = findAction("show-more-decisions", inbox)!;
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（3 件）",
+  );
+  assert.deepEqual(
+    cards.map(({ hidden }) => hidden),
+    [false, true, true],
+  );
+  assert.equal(more.visibleText, "残り 2 件を見る");
+  assert.equal(more.getAttribute("aria-expanded"), "false");
+  function next() {
+    const event = Object.assign(new Event("keydown", { cancelable: true }), {
+      key: "j",
+    });
+    Object.defineProperty(event, "target", { value: document.activeElement });
+    elements.get("home")!.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+  }
+  cards[0]!.focus();
+  next();
+  assert.equal(document.activeElement, cards[0]);
+  more.click();
+  assert.equal(more.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(
+    cards.map(({ hidden }) => hidden),
+    [false, false, false],
+  );
+  next();
+  assert.equal(document.activeElement, cards[1]);
+  more.click();
+  assert.equal(document.activeElement, more);
+  assert.deepEqual(
+    cards.map(({ hidden }) => hidden),
+    [false, true, true],
+  );
+  media.matches = false;
+  media.dispatchEvent(new Event("change"));
+  assert.equal(more.hidden, true);
+  assert.deepEqual(
+    cards.map(({ hidden }) => hidden),
+    [false, false, false],
+  );
+});
+
+test("a narrow home keeps an unfinished answer visible when decisions are reordered", async (t) => {
+  const { elements, inbox, findAction, click } = hostDocument(t);
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const editingGoal = fixtureGoal("editing", "G1");
+  editingGoal.progress.total = 2;
+  const priorityGoal = fixtureGoal("priority", "G2");
+  priorityGoal.progress.total = 5;
+  const entry = (goal: GoalDetail) => {
+    const item = row(first, goal.id);
+    return {
+      ...item,
+      subject: { ...item.subject, goalId: goal.id, goalRef: goal.ref },
+    };
+  };
+  const editing = entry(editingGoal);
+  const priority = entry(priorityGoal);
+  let entries = [editing];
+  const channel = goalChannel([editingGoal, priorityGoal]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.get")
+      return details(first) as Methods[M]["result"];
+    if (method === "workplace.now")
+      return fixtureNow(entries.length) as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+
+  click(`reject:${editing.id}`, inbox);
+  const route = `destination:${editing.id}`;
+  findAction(`${route}:option:3`, inbox)!.dispatchEvent(new Event("change"));
+  const field = findAction(`${route}:other`, inbox)!;
+  field.value = "入力の前提を調べる";
+  field.dispatchEvent(new Event("input"));
+  assert.equal(document.activeElement, field);
+
+  const replace = inbox.replaceChildren.bind(inbox);
+  inbox.replaceChildren = (...nodes) => {
+    replace(...nodes);
+    Object.assign(document, { activeElement: null });
+  };
+  editingGoal.progress.total = 1;
+  entries = [editing, priority];
+  await host.refresh();
+  const [firstCard, editingCard] = inbox.querySelectorAll("[data-decision-id]");
+  assert.equal(firstCard?.dataset.decisionId, priority.id);
+  assert.equal(firstCard?.hidden, true);
+  assert.equal(editingCard?.dataset.decisionId, editing.id);
+  assert.equal(editingCard?.hidden, false);
+  assert.match(editingCard!.visibleText, /待ち 1 件/);
+  assert.equal(findAction(`${route}:other`, inbox), field);
+  assert.equal(field.value, "入力の前提を調べる");
+  assert.equal(document.activeElement, field);
+  assert.equal(
+    findAction("show-more-decisions", inbox)?.visibleText,
+    "残り 1 件を見る",
+  );
+
+  elements.get("home-decisions-heading")!.focus();
+  priorityGoal.progress.total++;
+  await host.refresh();
+  assert.equal(editingCard?.hidden, false);
+  assert.equal(field.value, "入力の前提を調べる");
+
+  field.value = "";
+  field.dispatchEvent(new Event("input"));
+  priorityGoal.progress.total++;
+  await host.refresh();
+  assert.equal(editingCard?.hidden, false);
+  assert.equal(
+    findAction(`reject:${editing.id}`, inbox)?.getAttribute("aria-expanded"),
+    "true",
+  );
+
+  entries = [priority];
+  await host.refresh();
+  assert.equal(findAction(`card:${priority.id}`, inbox)?.hidden, false);
+  assert.equal(findAction(`card:${editing.id}`, inbox), undefined);
+});
+
+test("a narrow home keeps a selected Planner answer visible after focus leaves the card", async (t) => {
+  const { elements, inbox, findAction } = hostDocument(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+    true,
+  );
+  const examples = methods["inbox.list"]({});
+  const planner = examples.find(
+    (item) =>
+      "askBack" in item &&
+      item.askBack.actor === "Planner" &&
+      item.askBack.state === "idle",
+  )!;
+  const priority = examples.find(
+    (item) => "askBack" in item && item.askBack.actor === "Executor",
+  )!;
+  let entries = [planner];
+  methods["inbox.list"] = () => entries;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  await settle();
+
+  const card = findAction(`card:${planner.id}`, inbox)!;
+  const key = `answer:${planner.id}:option:0`;
+  const option = findAction(key, card)!;
+  const change = new Event("change", { bubbles: true });
+  option.focus();
+  option.dispatchEvent(change);
+  // The DOM fixture uses EventTarget without bubbling to ancestors.
+  Object.defineProperty(change, "target", { value: option });
+  inbox.dispatchEvent(change);
+  assert.equal(option.checked, true);
+  const heading = elements.get("home-decisions-heading")!;
+  heading.focus();
+
+  entries = [planner, priority];
+  await host.refresh();
+  const [firstCard, secondCard] = inbox.querySelectorAll("[data-decision-id]");
+  assert.equal(firstCard?.dataset.decisionId, priority.id);
+  assert.equal(firstCard?.hidden, true);
+  assert.equal(secondCard, card);
+  assert.equal(card.hidden, false);
+  assert.equal(findAction(key, card), option);
+  assert.equal(option.checked, true);
+  assert.equal(findAction(`answer:${planner.id}:send`, card)?.disabled, false);
+  assert.equal(document.activeElement, heading);
+
+  findAction(`answer:${planner.id}:send`, card)!.click();
+  assert.equal(findAction(`card:${planner.id}`, inbox), undefined);
+  assert.equal(firstCard?.hidden, false);
+  findAction(`undo-answer:${planner.id}`, inbox)!.click();
+  assert.equal(card.hidden, false);
+  assert.equal(document.activeElement, card);
+
+  const more = findAction("show-more-decisions", inbox)!;
+  more.click();
+  assert.equal(firstCard?.hidden, false);
+  assert.equal(card.hidden, false);
+  more.click();
+  assert.equal(firstCard?.hidden, false);
+  assert.equal(card.hidden, true);
+});
+
+test("a narrow home keeps the card whose evidence is open when a higher priority decision arrives", async (t) => {
+  const { elements, inbox, findAction, click } = hostDocument(t);
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const reading = row(first, "reading");
+  reading.at = "2026-11-26T10:00:00Z";
+  const priority = row(first, "priority");
+  priority.at = "2026-11-26T09:00:00Z";
+  let entries = [reading];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    if (method === "proposal.get")
+      return details(first) as Methods[M]["result"];
+    if (method === "workplace.now")
+      return fixtureNow(entries.length) as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+
+  const readingCard = findAction(`card:${reading.id}`, inbox)!;
+  const trigger = findAction(`detail:${reading.id}`, readingCard)!;
+  trigger.click();
+  const evidence = elements.get("home")!.querySelector(".decision-evidence")!;
+  const close = findAction("close-decision-evidence", evidence)!;
+  assert.equal(evidence.hidden, false);
+  assert.equal(document.activeElement, close);
+
+  entries = [reading, priority];
+  await host.refresh();
+  const [firstCard, secondCard] = inbox.querySelectorAll("[data-decision-id]");
+  assert.equal(firstCard?.dataset.decisionId, priority.id);
+  assert.equal(firstCard?.hidden, true);
+  assert.equal(secondCard, readingCard);
+  assert.equal(readingCard.hidden, false);
+  assert.equal(evidence.hidden, false);
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, close);
+  click("close-decision-evidence", evidence);
+  assert.equal(evidence.hidden, true);
+  assert.equal(trigger.closest("[hidden]"), undefined);
+  assert.equal(document.activeElement, trigger);
+
+  const focus = new Event("focusin", { bubbles: true });
+  Object.defineProperty(focus, "target", { value: trigger });
+  inbox.dispatchEvent(focus);
+  elements.get("home-decisions-heading")!.focus();
+  entries = [priority, reading];
+  await host.refresh();
+  assert.equal(firstCard?.hidden, true);
+  assert.equal(readingCard.hidden, false);
+  host.show("goals");
+  await settle();
+  host.show("home");
+  await settle();
+  assert.equal(firstCard?.hidden, false);
+  assert.equal(readingCard.hidden, true);
+});
+
+test("home shows Goal progress and the latest unresolved problem", async (t) => {
+  const { elements, findAction } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.progress = { ...goal.progress, done: 1, total: 2 };
+  const now = fixtureNow(0, [goal]);
+  const current = {
+    id: "task-2",
+    ref: "G1-2",
+    state: "running" as const,
+    stage: "check",
+    stageElapsedMs: 1000,
+  };
+  now.goals.entries[0] = {
+    id: goal.id,
+    ref: goal.ref,
+    title: goal.title,
+    state: "active",
+    tasks: [
+      { id: "task-1", ref: "G1-1", state: "done", note: "マージ" },
+      current,
+    ],
+    runningTasks: [current],
+  };
+  let problems = [
+    {
+      ...failure,
+      taskId: "old",
+      taskRef: "G4-1",
+      title: "前の失敗",
+      at: "2026-12-20T12:00:00Z",
+    },
+    {
+      ...failure,
+      taskId: "new",
+      taskRef: "G3-1",
+      title: "新しい失敗",
+      at: "2026-12-21T09:00:00Z",
+    },
+  ];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "problem.list") return problems as Methods[M]["result"];
+    if (method === "workplace.now") return now as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const rows = elements.get("home-goal-rows")!;
+  const band = elements.get("home-problems")!;
+  const goalRow = findAction("home-goal:goal-1", rows)!;
+  assert.match(goalRow.visibleText, /G1.*実行中.*1 \/ 2.*検査中/);
+  assert.equal(
+    goalRow.querySelector(".home-goal-fill")?.style.inlineSize,
+    "50%",
+  );
+  assert.match(band.visibleText, /問題（2 件）G3-1.*新しい失敗/);
+  assert.doesNotMatch(band.visibleText, /前の失敗/);
+  goalRow.click();
+  await settle();
+  assert.equal(elements.get("goals")!.hidden, false);
+  assert.equal(
+    elements.get("goal-content")!.querySelector("h1")?.visibleText,
+    goal.title,
+  );
+  elements.get("screen-back")!.click();
+  await settle();
+  findAction("home-problem-list", band)!.click();
+  await settle();
+  assert.match(
+    elements.get("problem-content")!.visibleText,
+    /前の失敗.*新しい失敗/,
+  );
+  elements.get("screen-back")!.click();
+  await settle();
+  problems = [];
+  await host.refresh();
+  assert.equal(band.hidden, true);
+});
+
+test("human decisions use the same short headings and kinds in cards and compact rows", async (t) => {
   const { elements, findAction, inbox } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -2428,31 +2828,22 @@ test("human decisions use the same short headings and kinds on all three surface
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-now")!.click();
-  await settle();
-  const now = elements.get("now-content")!;
-  elements.get("tab-decisions")!.click();
   await settle();
   elements.get("decision-compact-toggle")!.click();
   const compact = elements.get("decision-compact")!;
 
   for (const [id, kind, title] of expected) {
-    for (const [prefix, root] of [
-      ["now-decision", now],
-      ["compact-decision", compact],
-    ] as const) {
-      const row = findAction(`${prefix}:${id}`, root);
-      assert.equal(
-        row?.querySelector(".workplace-row-title")?.textContent,
-        title,
-        id,
-      );
-      assert.equal(
-        row?.querySelector(".workplace-row-kind")?.textContent,
-        kind,
-        id,
-      );
-    }
+    const compactRow = findAction(`compact-decision:${id}`, compact);
+    assert.equal(
+      compactRow?.querySelector(".workplace-row-title")?.textContent,
+      title,
+      id,
+    );
+    assert.equal(
+      compactRow?.querySelector(".workplace-row-kind")?.textContent,
+      kind,
+      id,
+    );
     const card = inbox.find(({ dataset }) => dataset.decisionId === id);
     assert.equal(
       card?.querySelector(".decision-question")?.visibleText,
@@ -2470,7 +2861,7 @@ test("human decisions use the same short headings and kinds on all three surface
   }
 });
 
-test("Now remembers a visit after ten visible seconds and keeps its history cutoff during polling", async (t) => {
+test("Recent activity remembers a visit after ten visible seconds and keeps its history cutoff during polling", async (t) => {
   const { elements, storage } = hostDocument(t);
   const begin = Date.parse("2026-12-12T01:00:00Z");
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: begin });
@@ -2489,7 +2880,7 @@ test("Now remembers a visit after ten visible seconds and keeps its history cuto
   };
   const host = createHostPanel(channel);
   host.connect();
-  host.show("now");
+  host.show("activity");
   await settle();
   assert.deepEqual(requests.at(-1), {});
   t.mock.timers.tick(9_999);
@@ -2508,20 +2899,62 @@ test("Now remembers a visit after ten visible seconds and keeps its history cuto
   await host.refresh();
   assert.deepEqual(requests.at(-1), {});
   t.mock.timers.tick(1_000);
-  elements.get("tab-decisions")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
-  host.show("now");
+  host.show("activity");
   await settle();
   assert.deepEqual(requests.at(-1), { since: "2026-12-12T01:00:31.000Z" });
-  const now = elements.get("now-content")!;
-  assert.match(now.visibleText, /いまは動きがありません/);
+  const now = elements.get("activity-content")!;
+  assert.match(now.visibleText, /最近の動き/);
   assert.equal(now.querySelector(".now-chips, section"), undefined);
 });
 
-test("Now opens a decision and the inbox tracks approved Goal planning", async (t) => {
+test("time on the home and a Goal detail does not advance the recent activity cutoff", async (t) => {
+  const { elements, findAction, storage } = hostDocument(t);
+  const begin = Date.parse("2026-12-12T01:00:00Z");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: begin });
+  const goal = fixtureGoal("goal-1", "G1");
+  const requests: Methods["workplace.now"]["params"][] = [];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "workplace.now") {
+      requests.push(params as Methods["workplace.now"]["params"]);
+      return fixtureNow(0, [goal]) as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("workplace-menu-activity")!.click();
+  await settle();
+  t.mock.timers.tick(11_000);
+  elements.get("screen-back")!.click();
+  await settle();
+  const lastVisit = "2026-12-12T01:00:11.000Z";
+  assert.deepEqual([...storage.values()], [lastVisit]);
+
+  t.mock.timers.tick(15_000);
+  findAction("home-goal:goal-1", elements.get("home-goal-rows"))!.click();
+  await settle();
+  assert.equal(
+    elements.get("goal-content")!.querySelector("h1")?.visibleText,
+    goal.title,
+  );
+  t.mock.timers.tick(12_000);
+  elements.get("workplace-menu-activity")!.click();
+  await settle();
+  assert.deepEqual(requests.at(-1), { since: lastVisit });
+  assert.deepEqual([...storage.values()], [lastVisit]);
+});
+
+test("Home tracks approved Goal planning in the decision queue", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { inbox, click, elements, findAction } = hostDocument(t);
-  const now = elements.get("now-content")!;
+  const goals = elements.get("home-goal-rows")!;
   let rows = [row(first)];
   let approved = false;
   let focuses = 0;
@@ -2627,18 +3060,12 @@ test("Now opens a decision and the inbox tracks approved Goal planning", async (
 
   host.connect();
   await settle();
-  elements.get("tab-now")!.click();
-  await settle();
-  assert.equal(elements.get("badge-decisions")!.textContent, "1");
-  assert.match(now.visibleText, /あなたの番 1/);
-  assert.equal(now.querySelectorAll(".workplace-row").length, 1);
-  assert.doesNotMatch(now.visibleText, /予算超過|G2-1/);
-  click("now-decision:goal-registration:proposal", now);
   assert.equal(
-    elements.get("tab-decisions")!.getAttribute("aria-selected"),
-    "true",
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（1 件）",
   );
-  await settle();
+  assert.equal(inbox.querySelectorAll("[data-decision-id]").length, 1);
+  assert.match(elements.get("home-problems")!.textContent, /問題（1 件）/);
 
   const reject = "reject:goal-registration:proposal";
   click(reject, inbox);
@@ -2684,12 +3111,8 @@ test("Now opens a decision and the inbox tracks approved Goal planning", async (
   ];
   activity.yourTurn = 2;
   await host.refresh();
-  elements.get("tab-now")!.click();
-  await settle();
-  assert.doesNotMatch(now.textContent, /受け付けました/);
-  assert.ok(findAction("now-decision:goal-registration:next", now));
-  assert.ok(findAction("now-goal:goal-id", now));
-  assert.doesNotMatch(inbox.textContent, /受け付けました/);
+  assert.ok(findAction("card:goal-registration:next", inbox));
+  assert.ok(findAction("home-goal:goal-id", goals));
   const kind = byName(inbox, "承認 · 新しい Goal")!;
   assert.equal(kind.title, "承認 · 新しい Goal");
   assert.match(inbox.visibleText, /回答済み/);
@@ -2996,7 +3419,7 @@ test("exhausted AI integration approvals show the human's turn and a takeover bu
   );
 });
 
-test("decision counts agree across the tab, pill, popover, and Goal list", async (t) => {
+test("home counts human and AI decisions separately and keeps access to Goal details", async (t) => {
   const { inbox, elements, click, findAction } = hostDocument(t);
   const goal = fixtureGoal("goal-1", "G1");
   const waiting = (key: string) => {
@@ -3043,19 +3466,12 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
       return (result[method] ?? []) as Methods[M]["result"];
     },
   } as unknown as WorkplaceChannel);
-  const now = elements.get("now-content")!;
+  const goalRows = elements.get("home-goal-rows")!;
+  const title = elements.get("home-decisions-heading")!;
   host.connect();
   await settle();
-  assert.equal(elements.get("badge-decisions")!.textContent, "1");
-  assert.match(
-    elements.get("tab-decisions")!.attributes.get("aria-label")!,
-    /あなたが答える 1 件、AI が答える予定 2 件/,
-  );
-  assert.match(
-    inbox.visibleText,
-    /あなたが答える（1 件）.*AI が答える予定（2 件）/,
-  );
-  assert.equal(inbox.visibleText.match(/あなたが答える/g)?.length, 1);
+  assert.equal(title.textContent, "あなたの判断（1 件）");
+  assert.match(inbox.visibleText, /AI が答える予定（2 件）/);
   assert.doesNotMatch(inbox.visibleText, /AI 例/);
   const ai = inbox.querySelector("details.fold")!;
   assert.equal(ai.open, false);
@@ -3073,13 +3489,8 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
     false,
   );
 
-  elements.get("tab-now")!.click();
-  await settle();
-  assert.match(now.visibleText, /あなたの番 1/);
-  assert.equal(now.querySelectorAll(".workplace-row").length, 1);
-  assert.equal(now.querySelectorAll(".now-goal").length, 1);
-  assert.doesNotMatch(now.visibleText, /AI が答える予定|AI 例/);
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  assert.equal(goalRows.querySelectorAll(".home-goal").length, 1);
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   assert.match(goals.visibleText, /待ち 1/);
@@ -3093,7 +3504,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
     goals.querySelector(".work-header-main")!.visibleText,
     /AI 例/,
   );
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  host.show("home");
   await settle();
 
   ai.open = true;
@@ -3102,15 +3513,15 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   goal.turn = { owner: "ai", reason: { kind: "queued" } };
   await host.refresh();
   assert.equal(inbox.querySelector("details.fold")!.open, true);
-  assert.equal(elements.get("badge-decisions")!.textContent, "");
-  elements.get("tab-now")!.click();
-  await settle();
-  assert.doesNotMatch(now.visibleText, /あなたの番 0|AI 例/);
-  assert.match(now.visibleText, /動いている 1/);
+  assert.equal(title.textContent, "あなたの判断（0 件）");
+  assert.match(
+    elements.get("home-goals-heading")!.textContent,
+    /動いている Goal（1 件）/,
+  );
 });
 
 test("a displayed Goal registration card refreshes when its dependency is cancelled", async (t) => {
-  const { inbox, findAction, elements } = hostDocument(t);
+  const { inbox, findAction } = hostDocument(t);
   const dependency = fixtureGoal("goal-16", "G16");
   const channel = goalChannel([dependency]);
   const request = channel.request.bind(channel);
@@ -3137,7 +3548,6 @@ test("a displayed Goal registration card refreshes when its dependency is cancel
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
   await settle();
   const button = "approve:goal-registration:proposal";
   assert.equal(findAction(button)?.disabled, false);
@@ -3148,7 +3558,7 @@ test("a displayed Goal registration card refreshes when its dependency is cancel
   assert.equal(findAction(button)?.disabled, true);
 });
 
-test("AI decision history opens in the decision tab and back restores the link", async (t) => {
+test("AI decision history opens from the home and returns to the decisions", async (t) => {
   const { elements } = hostDocument(t);
   const history: AgentDecision = {
     id: "history-entry",
@@ -3183,19 +3593,18 @@ test("AI decision history opens in the decision tab and back restores the link",
     },
   } as unknown as WorkplaceChannel);
   const open = elements.get("decision-history-open")!;
-  const back = elements.get("decision-history-back")!;
+  const back = elements.get("screen-back")!;
   const queue = elements.get("decision-queue")!;
   const view = elements.get("decision-history-view")!;
   view.hidden = true;
   host.connect();
   await settle();
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
   await settle();
   assert.equal(open.textContent, "AI が判断したもの（1 件）›");
   assert.equal(queue.hidden, false);
   assert.ok(view.hidden);
   open.dispatchEvent(new Event("click"));
-  assert.equal(elements.get("decisions")!.hidden, false);
+  assert.equal(elements.get("home")!.hidden, false);
   assert.ok(queue.hidden);
   assert.equal(view.hidden, false);
   assert.equal(document.activeElement, back);
@@ -3203,9 +3612,9 @@ test("AI decision history opens in the decision tab and back restores the link",
   back.dispatchEvent(new Event("click"));
   assert.equal(queue.hidden, false);
   assert.ok(view.hidden);
-  assert.equal(document.activeElement, open);
+  assert.equal(document.activeElement, elements.get("home-decisions-heading"));
 
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   elements.get("history-search-open")!.click();
   await settle();
   const search = elements.get("decision-history-search")!;
@@ -3258,6 +3667,7 @@ test("slow runs surface on the next poll without changing the Goal group", async
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel);
+  host.show("goals");
   host.connect();
   await settle();
   const goalRow = () => findAction("goal-G1", content)!;
@@ -3312,6 +3722,7 @@ test("a near-timeout caution keeps a running Goal in the AI group", async (t) =>
   goal.slowCount = 1;
   const host = createHostPanel(goalChannel([goal]));
   const content = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   const row = findAction(goal.id, content)!;
@@ -3365,7 +3776,7 @@ test("Goal list filters completed Goals and keeps answers in detail", async (t) 
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   assert.equal(findAction("goal-filter:all", goals)?.textContent, "全部 4");
@@ -3444,6 +3855,7 @@ test("completed Goals stay in the completed filter after replacing a Task", asyn
     };
   });
   const host = createHostPanel(goalChannel(completed));
+  host.show("goals");
   host.connect();
   await settle();
 
@@ -3502,6 +3914,7 @@ test("Goal list preserves server order and shows all dependency refs", async (t)
       waiting,
     ]),
   );
+  host.show("goals");
   host.connect();
   await settle();
   const content = elements.get("goal-content")!;
@@ -3565,7 +3978,7 @@ test("exported Goals without a PR offer discard in Goal detail", async (t) => {
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const root = elements.get("goal-content")!;
   const detailAction = `discard-nopr:${goal.id}`;
@@ -3643,6 +4056,7 @@ test("Goal status prioritizes human decisions and stops over repairs on other Ta
   channel.request = async (method, params) =>
     method === "workplace.now" ? (now as never) : request(method, params);
   const host = createHostPanel(channel);
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -3727,6 +4141,7 @@ test("Goal list refresh keeps an active Japanese search input mounted", async (t
     return request(method, params);
   };
   const host = createHostPanel(channel);
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -3764,6 +4179,7 @@ test("Goal list searches by ID, title and PR and exposes only detail navigation"
     socket: { readyState: 1 },
     request: async (method, params) => methods[method](params),
   } as WorkplaceChannel);
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -3874,7 +4290,7 @@ test("Goal detail actions reuse the existing confirmation payloads and navigatio
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   const calls = (method: string) =>
@@ -4035,7 +4451,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel);
-  const now = elements.get("now-content")!;
+  const now = elements.get("activity-content")!;
   host.connect();
   await settle();
   const taskCardRefs = (root: TestElement) => {
@@ -4052,33 +4468,35 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   assert.match(inbox.visibleText, /Planner に聞き返しています（質問中）/);
   assert.match(inbox.visibleText, /✦ Planner の答え.*今のテンプレート/);
   assert.match(inbox.visibleText, /金額が空欄の行の扱い.*行を読み飛ばす/);
-  elements.get("tab-now")!.click();
-  await settle();
-  assert.match(now.visibleText, /あなたの番 \d+.*動いている \d+/);
-  assert.ok(now.querySelector(".work-state.ai"));
-  assert.ok(
-    now
-      .querySelectorAll(".workplace-row")
-      .every((row) =>
-        /^(?:G\d+(?:-\d+)?|＋ Goal|ab)$/.test(
-          row.querySelector(".ref")?.textContent ?? "",
-        ),
-      ),
+  const goalRows = elements.get("home-goal-rows")!;
+  const homeProblem = elements.get("home-problems")!;
+  assert.match(
+    elements.get("home-decisions-heading")!.visibleText,
+    /あなたの判断（\d+ 件）/,
   );
+  assert.match(
+    elements.get("home-goals-heading")!.visibleText,
+    /動いている Goal（\d+ 件）/,
+  );
+  assert.match(goalRows.visibleText, /G95.*修理中/);
+  assert.ok(goalRows.querySelector(".home-goal-bar"));
+  assert.equal(homeProblem.hidden, false);
+  assert.match(homeProblem.visibleText, /問題（\d+ 件）/);
+  click("home-problem-list", homeProblem);
+  await settle();
+  assert.equal(elements.get("problem-list")!.hidden, false);
+  elements.get("screen-back")!.click();
+  await settle();
   const humanOnly = "preview-human-only";
-  for (const [id, target] of [
-    ["preview-technical-limit", "G25-1"],
-    ["preview-limit-approval", "G25"],
-    [humanOnly, "ab"],
-    ["inbox-proposal-filter-goal", "＋ Goal"],
-  ]) {
-    const row = findAction(`now-decision:${id}`, now);
-    assert.equal(row?.querySelector(".ref")?.textContent, target);
-    assert.doesNotMatch(
-      row!.visibleText,
-      /preview-technical-limit|preview-limit-approval|preview-human-only|proposal-filter-goal/,
-    );
-  }
+  assert.doesNotMatch(inbox.visibleText, /preview-human-only/);
+  click(`detail:${humanOnly}`, inbox);
+  assert.match(
+    elements.get("home")!.querySelector(".decision-evidence-body")!.visibleText,
+    /内部 IDpreview-human-only/,
+  );
+  elements.get("workplace-menu-activity")!.click();
+  await settle();
+  assert.ok(now.querySelector(".work-state.ai"));
   assert.match(now.visibleText, /前回から 48h.*ab の修理 1.*AI/);
   const past = () => now.querySelector(".now-history")!;
   assert.equal(past().open, false);
@@ -4121,28 +4539,21 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
     "実行中",
   );
   assert.doesNotMatch(now.visibleText, /止まり/);
-  assert.match(now.visibleText, /素通り率 83%.*前週 65%/);
+  elements.get("workplace-menu-improvements")!.click();
+  await settle();
+  const pace = elements.get("improvement-pace")!;
+  assert.match(pace.visibleText, /素通り率 83%.*前週 65%/);
   assert.equal(
-    now
+    pace
       .find((node) => node.getAttribute("class") === "now-sparkline")
       ?.querySelector("path")
       ?.getAttribute("d")
       ?.match(/M/g)?.length,
     2,
   );
-  assert.equal(now.querySelector(".now-human-wait")?.style.inlineSize, "25%");
-  assert.match(now.visibleText, /所要の中央値 24 分.*人待ち 6 分/);
-  assert.match(now.visibleText, /改善 2/);
-  click(`now-decision:${humanOnly}`, now);
-  await settle();
-  assert.doesNotMatch(inbox.visibleText, /preview-human-only/);
-  click(`detail:${humanOnly}`, inbox);
-  assert.match(
-    elements.get("decisions")!.querySelector(".decision-evidence-body")!
-      .visibleText,
-    /内部 IDpreview-human-only/,
-  );
-  elements.get("tab-now")!.click();
+  assert.equal(pace.querySelector(".now-human-wait")?.style.inlineSize, "25%");
+  assert.match(pace.visibleText, /所要の中央値 24 分.*人待ち 6 分/);
+  elements.get("workplace-menu-activity")!.click();
   await settle();
   if (!past().open) click("now-last-visit", now);
   const recovery = past()
@@ -4152,20 +4563,17 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
     )!;
   recovery.click();
   await settle();
-  assert.equal(
-    elements.get("tab-goals")!.getAttribute("aria-selected"),
-    "true",
-  );
+  assert.equal(elements.get("goals")!.hidden, false);
   assert.match(
     elements.get("goal-content")!.visibleText,
     new RegExp(recovery.querySelector(".ref")!.textContent),
   );
-  elements.get("tab-now")!.click();
+  elements.get("workplace-menu-activity")!.click();
   await settle();
   click("now-goal:goal-G1", now);
   await settle();
   assert.equal(elements.get("goals")!.hidden, false);
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   assert.equal(
@@ -4425,14 +4833,14 @@ test("the Workplace menu leaves focus with the new target on focusout, outside c
   goals.click();
   assert.equal(elements.get("goals")!.hidden, false);
   assert.equal(menu.hidden, true);
-  assert.equal(document.activeElement, elements.get("tab-goals"));
+  assert.equal(document.activeElement, elements.get("screen-back"));
   more.click();
   improvements.click();
   assert.equal(elements.get("improvements")!.hidden, false);
   more.click();
-  host.show("now");
+  host.show("activity");
   assert.equal(menu.hidden, true);
-  assert.equal(document.activeElement, elements.get("tab-now"));
+  assert.equal(document.activeElement, elements.get("screen-back"));
   await settle();
 });
 
@@ -4598,6 +5006,7 @@ test("the Workplace menu closes its own preview and stays closed while a stop is
       return methods[method](params);
     },
   } as WorkplaceChannel);
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -4712,7 +5121,8 @@ test("changing screens discards stop and build previews", async (t) => {
     [
       stop,
       "workplace:stop",
-      () => elements.get("tab-goals")!.dispatchEvent(new Event("click")),
+      () =>
+        elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click")),
     ],
   ] as const) {
     click(action, root);
@@ -4800,7 +5210,7 @@ test("confirmed stop and build failures remain visible across navigation", async
   await settle();
 
   await submit("workplace:stop");
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
   pending!.reject(new Error("write-failed"));
   await settle();
@@ -4818,7 +5228,7 @@ test("confirmed stop and build failures remain visible across navigation", async
   await settle();
   await settle();
   assert.match(notice.textContent, buildFailure);
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   assert.match(notice.textContent, buildFailure);
   await openWorkplace();
@@ -4922,7 +5332,7 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click(task.goalId, goals);
@@ -5006,7 +5416,7 @@ test("Task detail and Problems show a collapsed text-only actor failure", async 
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click(task.goalId, goals);
@@ -5055,7 +5465,7 @@ test("Task detail renders the Executor reason and a collapsed text-only report",
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click(task.goalId, goals);
@@ -5128,7 +5538,7 @@ for (const status of ["tampered", "interrupted", "host-fault"] as const)
     } as unknown as WorkplaceChannel);
     const goals = elements.get("goal-content")!;
     host.connect();
-    elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+    elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
     await settle();
     click(goal.id, goals);
     await settle();
@@ -5210,9 +5620,7 @@ test("host-check decisions require a single-item read and both acknowledgements"
   assert.ok(findAction(`reject:${card}`, inbox));
   click(`detail:${card}`, inbox);
   await settle();
-  const detail = elements
-    .get("decisions")!
-    .querySelector(".decision-evidence")!;
+  const detail = elements.get("home")!.querySelector(".decision-evidence")!;
   assert.equal(detail.hidden, false);
   assert.match(detail.visibleText, /この承認だけが歯止めです/);
   assert.match(
@@ -5336,7 +5744,6 @@ test("decision card examples use the common fields and expose human-only instruc
     return request(method, params);
   };
   createHostPanel(channel).connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   for (const { id } of rows) {
     const card = findAction(`card:${id}`, inbox)!;
@@ -5365,15 +5772,13 @@ test("decision card examples use the common fields and expose human-only instruc
     /あなたにしかできない.*何を.*モデルのログインを更新する.*済んだ.*手順を開く/,
   );
   click("instructions:preview-human-only", inbox);
-  const details = elements
-    .get("decisions")!
-    .querySelector(".decision-evidence")!;
+  const details = elements.get("home")!.querySelector(".decision-evidence")!;
   assert.match(details.visibleText, /モデル提供元のログイン画面を開き/);
 });
 
 test("host-check history only counts accepted approvals of the same check definition", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { elements, inbox, click, findAction } = hostDocument(t);
+  const { inbox, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -5418,7 +5823,6 @@ test("host-check history only counts accepted approvals of the same check defini
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel).connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   const card = (id: string) => findAction(`card:inbox-${id}`, inbox)!;
   assert.match(
@@ -5473,7 +5877,6 @@ test("host-check cards scope focus keys to each proposal", async (t) => {
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-decisions")!.click();
   await settle();
 
   const cards = inbox.querySelectorAll(".decision-card");
@@ -5483,9 +5886,7 @@ test("host-check cards scope focus keys to each proposal", async (t) => {
     for (const key of ["exposure", "paths", "approve", "integrate"])
       assert.ok(findAction(`host-check:${key}:${id}`, card), key);
     click(`detail:${rows[index]!.id}`, card);
-    const detail = elements
-      .get("decisions")!
-      .querySelector(".decision-evidence")!;
+    const detail = elements.get("home")!.querySelector(".decision-evidence")!;
     assert.ok(findAction(`host-check:copy:${id}`, detail));
     click("close-decision-evidence", detail);
   }
@@ -5536,7 +5937,7 @@ test("Goal detail opens its host-check proposal and explains when approval is di
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   const action = `next-host-check:${goal.id}`;
@@ -5661,7 +6062,7 @@ test("Task detail opens the host-check decision and sends protected paths for co
   } as unknown as WorkplaceChannel);
   const goals = elements.get("goal-content")!;
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   click("goal-G25", goals);
   await settle();
@@ -5768,9 +6169,7 @@ test("an open host-check detail disables answers when a revision replaces the pr
   await settle();
   click(`detail:inbox-${id}`, inbox);
   await settle();
-  const detail = elements
-    .get("decisions")!
-    .querySelector(".decision-evidence")!;
+  const detail = elements.get("home")!.querySelector(".decision-evidence")!;
   assert.match(detail.visibleText, /\+ 12 件/);
   assert.match(detail.visibleText, /承認は表示されていない変更にも及びます/);
   assert.match(
@@ -5813,7 +6212,7 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   async function openTask(number: number) {
@@ -6282,10 +6681,10 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   const pending = "goal-G16";
   const conflict = "goal-G17";
   const armed = "goal-G18";
-  const badge = elements.get("badge-decisions")!;
+  const badge = elements.get("home-decisions-heading")!;
   host.connect();
   await settle();
-  assert.equal(badge.textContent, "18");
+  assert.equal(badge.textContent, "あなたの判断（18 件）");
   assert.ok(byName(inbox, "レビュー"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
@@ -6315,8 +6714,11 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   assert.ok(!sent.includes("goal.merge"));
   assert.equal(mergeCard.closest(".answered"), undefined);
   assert.match(mergeCard.visibleText, /分ける.*下書き.*引き続き判断待ち/);
-  assert.match(inbox.visibleText, /あなたが答える（18 件）/);
-  assert.equal(badge.textContent, "18");
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（18 件）",
+  );
+  assert.equal(badge.textContent, "あなたの判断（18 件）");
   click(`pr-method:${ready}`, inbox);
   const menu = byName(inbox, "マージの方式")!;
   assert.equal(menu.attributes.get("role"), "menu");
@@ -6372,16 +6774,16 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-auto:${pending}:confirm`, inbox);
   t.mock.timers.tick(10_000);
   await settle();
-  assert.equal(badge.textContent, "17");
+  assert.equal(badge.textContent, "あなたの判断（17 件）");
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
   assert.match(inbox.visibleText, /PR #19 の自動マージを解除します。/);
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
-  assert.equal(badge.textContent, "18");
+  assert.equal(badge.textContent, "あなたの判断（18 件）");
 
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   assert.equal(findAction(`inline:${pending}`, goals), undefined);
@@ -6657,7 +7059,7 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
   const host = createHostPanel(channel);
   const goals = elements.get("goal-content")!;
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   assert.match(goals.visibleText, /← G17/);
   assert.match(goals.visibleText, /待ち 1/);
@@ -6753,7 +7155,7 @@ test("Goal detail confirms release of an active dependency and rechecks its stat
   const goals = elements.get("goal-content")!;
   const action = "release-dependency:goal-18:goal-17";
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   click(goal.id, goals);
   await settle();
@@ -6816,7 +7218,7 @@ test("an empty legacy decomposition omits the Concierge planning action", async 
   const host = createHostPanel(channel, () => focuses++);
   const goals = elements.get("goal-content")!;
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   assert.equal(findAction("plan:G1", goals), undefined);
   click("goal-1", goals);
@@ -6865,13 +7267,11 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   secondGoal.turn = { owner: "ai", reason: { kind: "queued" } };
   const host = createHostPanel(goalChannel([firstGoal, secondGoal]));
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
-  assert.equal(
-    elements.get("tab-goals")!.getAttribute("aria-selected"),
-    "true",
-  );
-  assert.ok(elements.get("decisions")!.hidden);
+  assert.equal(elements.get("goals")!.hidden, false);
+  assert.ok(elements.get("home")!.hidden);
   click("goal-1", goals);
   await settle();
   const detail = goals.querySelector(".goal-detail")!;
@@ -7036,7 +7436,9 @@ for (const [outcome, notice] of [
       return request(method, params);
     };
 
-    createHostPanel(channel).connect();
+    const host = createHostPanel(channel);
+    host.show("goals");
+    host.connect();
     const goals = elements.get("goal-content")!;
     await settle();
     click(goal.id, goals);
@@ -7152,6 +7554,7 @@ test("a stale answer reopens its compact decision and closes the other row", asy
     },
   } as unknown as WorkplaceChannel);
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   click("goal-G1", goals);
@@ -7210,6 +7613,7 @@ test("a stale prefetch does not close the decision the operator has open", async
     },
   } as unknown as WorkplaceChannel);
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   click("goal-G1", goals);
@@ -7241,6 +7645,7 @@ test("Workplace shows why the Goal base cannot be updated", async (t) => {
   goal.baseUpdateBlocked = { reason: "task-succeeded" };
   const host = createHostPanel(goalChannel([goal]));
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   click(goal.id, goals);
@@ -7273,6 +7678,7 @@ test("closing Goal settings cancels confirmations and permits a refresh", async 
   };
   const host = createHostPanel(channel);
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   click(goal.id, goals);
@@ -8295,7 +8701,7 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click(task.goalId, goals);
@@ -8420,6 +8826,7 @@ async function mountReviewFailure(
     },
   } as unknown as WorkplaceChannel);
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   click(goal.id, goals);
@@ -9282,7 +9689,7 @@ function sessionHistory() {
   };
 }
 
-test("browser back and forward move between Goal list, Goal, Task, and tabs", async (t) => {
+test("browser back and forward move between Goal list, Goal, Task, and home screens", async (t) => {
   const { click, elements } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -9304,6 +9711,8 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
     undefined,
     undefined,
     session.history,
+    undefined,
+    { tab: "goals" },
   );
   const goals = elements.get("goal-content")!;
   host.connect();
@@ -9344,10 +9753,10 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
   assert.equal(session.index, 1);
 
   // A new screen after going back replaces the forward entries.
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  host.show("home");
   await settle();
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
-  host.show("decisions");
+  host.show("home");
+  host.show("home");
   elements.get("decision-history-open")!.dispatchEvent(new Event("click"));
   await settle();
   elements.get("problem-list-open")!.click();
@@ -9355,21 +9764,18 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
   assert.deepEqual(session.screens(), [
     { tab: "goals" },
     { tab: "goals", goalId: "goal-G1" },
-    { tab: "decisions" },
-    { tab: "decisions", history: true },
+    { tab: "home" },
+    { tab: "home", history: true },
     { tab: "improvements", problems: true },
   ]);
   session.back(host);
-  assert.equal(elements.get("decisions")!.hidden, false);
+  assert.equal(elements.get("home")!.hidden, false);
   assert.equal(elements.get("decision-history-view")!.hidden, false);
   assert.equal(elements.get("decision-queue")!.hidden, true);
   session.back(host);
   assert.equal(elements.get("decision-history-view")!.hidden, true);
   assert.equal(elements.get("decision-queue")!.hidden, false);
-  assert.equal(
-    elements.get("tab-decisions")!.attributes.get("aria-selected"),
-    "true",
-  );
+  assert.equal(elements.get("screen-navigation")!.hidden, true);
   session.forward(host);
   session.forward(host);
   assert.equal(elements.get("problem-list")!.hidden, false);
@@ -9383,8 +9789,8 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
   assert.deepEqual(session.paths, [
     "/goals",
     "/goals/G1",
-    "/decisions",
-    "/decisions/history",
+    "/",
+    "/history",
     "/problems",
     "/settings/delegation",
     "/settings/display",
@@ -9402,7 +9808,7 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
   assert.ok(!requests.includes("goal.discard"));
 });
 
-test("the four Workplace tabs follow the same order with the keyboard and browser history", (t) => {
+test("the home opens secondary screens that browser history can restore", (t) => {
   const { elements } = hostDocument(t);
   const session = sessionHistory();
   const host = createHostPanel(
@@ -9410,43 +9816,29 @@ test("the four Workplace tabs follow the same order with the keyboard and browse
     undefined,
     undefined,
     session.history,
-    undefined,
-    viewFromPath("/"),
   );
-  const order = ["now", "decisions", "goals", "improvements"];
-  function check(selected: string) {
-    for (const tab of order) {
-      const button = elements.get(`tab-${tab}`)!;
-      assert.equal(
-        button.getAttribute("aria-selected"),
-        String(tab === selected),
-      );
-      assert.equal(button.tabIndex, tab === selected ? 0 : -1);
-      assert.equal(elements.get(tab)!.hidden, tab !== selected);
-    }
-  }
-  check("now");
-  for (const [index, tab] of order.slice(0, -1).entries()) {
-    const right = Object.assign(new Event("keydown", { cancelable: true }), {
-      key: "ArrowRight",
-    });
-    elements.get(`tab-${tab}`)!.dispatchEvent(right);
-    assert.ok(right.defaultPrevented);
-    check(order[index + 1]!);
-  }
-  assert.deepEqual(session.paths, [
-    "/now",
-    "/decisions",
-    "/goals",
-    "/improvements",
-  ]);
-  for (const tab of order.slice(0, -1).reverse()) {
+  const home = elements.get("home")!;
+  const back = elements.get("screen-navigation")!;
+  assert.equal(home.hidden, false);
+  assert.equal(back.hidden, true);
+  for (const [button, path, screen] of [
+    ["home-all-goals", "/goals", "goals"],
+    ["workplace-menu-improvements", "/improvements", "improvements"],
+    ["workplace-menu-activity", "/activity", "activity"],
+    ["workplace-menu-settings", "/settings/delegation", "settings"],
+    ["history-search-open", "/history", "decision-history-view"],
+  ] as const) {
+    elements.get(button)!.click();
+    assert.equal(session.paths[session.index], path);
+    assert.equal(elements.get(screen)!.hidden, false);
+    assert.equal(back.hidden, false);
     session.back(host);
-    check(tab);
-  }
-  for (const tab of order.slice(1)) {
+    assert.equal(home.hidden, false);
+    assert.equal(back.hidden, true);
+    assert.equal(elements.get(screen)!.hidden, true);
     session.forward(host);
-    check(tab);
+    assert.equal(elements.get(screen)!.hidden, false);
+    session.back(host);
   }
 });
 
@@ -9508,8 +9900,8 @@ test("a host-check deep link keeps its path while deferring the proposal read", 
   const id = "proposal-host-check-1";
   const { digest } = methods["proposal.get"]({ id });
   const initial = {
-    tab: "decisions",
-    hostCheck: { id, digest, back: { tab: "decisions" } },
+    tab: "home",
+    hostCheck: { id, digest, back: { tab: "home" } },
   } as const;
   const session = sessionHistory();
   const requests: (keyof Methods)[] = [];
@@ -9532,7 +9924,7 @@ test("a host-check deep link keeps its path while deferring the proposal read", 
     initial,
   );
   const detail = elements.get("host-check-detail")!;
-  const path = `/decisions/host-checks/${id}/${digest}`;
+  const path = `/host-checks/${id}/${digest}`;
   assert.deepEqual(session.paths, [path]);
   assert.ok(detail.hidden);
   assert.equal(requests.length, 0);
@@ -9543,10 +9935,10 @@ test("a host-check deep link keeps its path while deferring the proposal read", 
   assert.ok(requests.includes("proposal.get"));
   assert.deepEqual(session.paths, [path]);
   click("host-check:back", detail);
-  assert.deepEqual(session.paths, [path, "/decisions"]);
+  assert.deepEqual(session.paths, [path, "/"]);
 });
 
-test("browser history falls back to the Goal list for unknown screens", async (t) => {
+test("browser history falls back to home for unknown screens and Goal list for missing records", async (t) => {
   const { elements } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -9581,8 +9973,8 @@ test("browser history falls back to the Goal list for unknown screens", async (t
     host.restore(state);
     await settle();
     await settle();
-    assert.equal(elements.get("goals")!.hidden, false, JSON.stringify(state));
-    assert.deepEqual(session.screens().at(session.index), { tab: "goals" });
+    assert.equal(elements.get("home")!.hidden, false, JSON.stringify(state));
+    assert.deepEqual(session.screens().at(session.index), { tab: "home" });
   }
   for (const workplaceView of [
     { tab: "goals", goalId: "goal-missing" },
@@ -9642,6 +10034,7 @@ test("browser back cancels a pending confirmation without answering it", async (
     session.history,
   );
   const goals = elements.get("goal-content")!;
+  host.show("goals");
   host.connect();
   await settle();
   click("goal-G3", goals);
@@ -9657,8 +10050,8 @@ test("browser back cancels a pending confirmation without answering it", async (
   assert.equal(findAction("discard-nopr:goal-G3:confirm", goals), undefined);
   assert.equal(goals.querySelector("[data-operator-confirming]"), undefined);
 
-  elements.get("decisions")!.append(inbox);
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  elements.get("home")!.append(inbox);
+  host.show("home");
   await settle();
   const card = methods["inbox.list"]({}).find(
     (item) => "answer" in item && item.answer.kind !== "host-check",
@@ -9680,11 +10073,11 @@ test("browser back cancels a pending confirmation without answering it", async (
   )!;
   assert.ok("answer" in check);
   const entry = {
-    tab: "decisions" as const,
+    tab: "home" as const,
     hostCheck: {
       id: check.answer.id,
       digest: check.answer.digest,
-      back: { tab: "decisions" as const },
+      back: { tab: "home" as const },
     },
   };
   const detail = elements.get("host-check-detail")!;
@@ -9717,7 +10110,7 @@ test("browser back cancels a pending confirmation without answering it", async (
   await settle();
   assert.ok(requests.includes("proposal.answer"));
   assert.equal(session.screens().length, before);
-  assert.deepEqual(session.screens().at(session.index), { tab: "decisions" });
+  assert.deepEqual(session.screens().at(session.index), { tab: "home" });
 });
 
 test("failed Goal rows have status only and detail keeps the failure actions", async (t) => {
@@ -9736,6 +10129,7 @@ test("failed Goal rows have status only and detail keeps the failure actions", a
     },
   } as unknown as WorkplaceChannel);
   t.after(() => host.disconnect());
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -9786,7 +10180,7 @@ test("Task detail shows the record by attempt with text-only Concierge reasons a
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click(task.goalId, goals);
@@ -9847,7 +10241,7 @@ test("a single-attempt Task record lists its events without attempt groups", asy
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
   click(task.goalId, goals);
@@ -9868,6 +10262,7 @@ test("Goal detail shows when the record could not be read", async (t) => {
   const goal = fixtureGoal("goal-1", "G1");
   goal.record = { entries: [], unavailable: true };
   const host = createHostPanel(goalChannel([goal]));
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -9930,6 +10325,7 @@ test("Goal detail renders record events, screened reasons, and a Task link", asy
     undefined,
     session.history,
   );
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -10014,6 +10410,7 @@ test("Goal list refreshes row timestamps from recent events", async (t) => {
     undefined,
     session.history,
   );
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -10184,6 +10581,7 @@ test("Problems shows legacy records on a v2 Goal without actions or failure indi
     return request(method, params);
   };
   const host = createHostPanel(channel);
+  host.show("goals");
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -10380,18 +10778,20 @@ test("a held Goal shows the Planner question and opens the decision editor", asy
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
   await settle();
   assert.doesNotMatch(inbox.visibleText, /Planner からの質問/);
 
   problems = [{ ...problem, holdInboxId: item.id }];
   await host.refresh();
   assert.match(inbox.visibleText, /質問 · Goal（Planner）.*仕様の選択/);
-  assert.equal(elements.get("badge-decisions")!.textContent, "1");
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（1 件）",
+  );
   assert.equal(elements.get("repair-records")!.hidden, true);
   assert.ok(!inbox.visibleText.includes(text));
   click(`detail:${item.id}`, inbox);
-  const full = elements.get("decisions")!.querySelector(".decision-evidence")!;
+  const full = elements.get("home")!.querySelector(".decision-evidence")!;
   assert.equal(full.querySelector(".planner-ask-text")?.textContent, text);
   assert.ok(full.visibleText.includes(text));
 
@@ -10495,7 +10895,7 @@ test("a structured Planner ask fills decision drafts without submitting and pres
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const detail = elements.get("goal-content")!;
   click(goal.id, detail);
@@ -10736,7 +11136,7 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const root = elements.get("goal-content")!;
   click(goal.id, root);
@@ -10771,9 +11171,8 @@ test("v2 Goal discard requires the typed ref and shows pending withdrawal", asyn
 });
 
 test("an empty decision queue omits keyboard help", async (t) => {
-  const { elements, inbox } = hostDocument(t);
+  const { inbox } = hostDocument(t);
   createHostPanel(goalChannel([])).connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   assert.equal(inbox.querySelector(".decision-key-help"), undefined);
 });
@@ -10819,10 +11218,10 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   };
   const host = createHostPanel(channel);
   host.connect();
-  const tab = elements.get("tab-decisions")!;
-  const root = elements.get("decisions")!;
-  const badge = elements.get("badge-decisions")!;
-  tab.click();
+  const tab = elements.get("home-decisions-heading")!;
+  const root = elements.get("home")!;
+  const badge = elements.get("home-decisions-heading")!;
+  host.show("home");
   await settle();
 
   const [few, recent, old] = entries.map(({ id }) => id);
@@ -10837,7 +11236,9 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
       ...modifiers,
     });
     Object.defineProperty(event, "target", { value: document.activeElement });
-    return surface.dispatchEvent(event);
+    return (
+      surface === elements.get("home-decisions-heading") ? root : surface
+    ).dispatchEvent(event);
   }
 
   assert.match(inbox.visibleText, /待っている作業が多い順.*j \/ k.*Enter.*Esc/);
@@ -10850,7 +11251,7 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
     assert.equal(label.textContent, focusLabel);
     assert.equal(label.getAttribute("aria-hidden"), "true");
   }
-  assert.equal(badge.textContent, "3");
+  assert.equal(badge.textContent, "あなたの判断（3 件）");
   for (const [surface, shortcut] of [
     [tab, "y"],
     [root, "n"],
@@ -10897,7 +11298,7 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   assert.match(inbox.visibleText, /受け付けました.*取り消す/);
   assert.deepEqual(order(), [recent, few]);
   assert.equal(document.activeElement, card(recent));
-  assert.equal(badge.textContent, "2");
+  assert.equal(badge.textContent, "あなたの判断（2 件）");
   t.mock.timers.tick(9_999);
   await settle();
   assert.deepEqual(calls, []);
@@ -10908,7 +11309,7 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   assert.deepEqual(order(), [old, recent, few]);
   assert.equal(document.activeElement, card(old));
   assert.equal(card(old).querySelectorAll(".decision-focus-label").length, 1);
-  assert.equal(badge.textContent, "3");
+  assert.equal(badge.textContent, "あなたの判断（3 件）");
 
   assert.equal(key("n"), false);
   const decline = findAction(`reject:${old}`, inbox)!;
@@ -10931,7 +11332,7 @@ test("decision queue sorts cards, handles shortcuts, and undoes an unsent answer
   t.mock.timers.tick(1);
   await settle();
   assert.deepEqual(calls, [{ id: "old", digest: first, decision: "reject" }]);
-  assert.equal(badge.textContent, "2");
+  assert.equal(badge.textContent, "あなたの判断（2 件）");
   assert.deepEqual(order(), [recent, few]);
   const answered = inbox.lastElementChild!;
   assert.equal(answered.tag, "details");
@@ -10991,11 +11392,10 @@ test("an AI takeover keeps focus on its answer and unload warns through serializ
     replaceChildren(...children);
   };
   createHostPanel(channel).connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   const fold = openWorkFold(inbox, "ai-decisions:decisions");
   fold.dispatchEvent(new Event("toggle"));
-  const root = elements.get("decisions")!;
+  const root = elements.get("home")!;
   const warns = () => {
     const event = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(event);
@@ -11063,7 +11463,7 @@ test("an AI takeover keeps focus on its answer and unload warns through serializ
 
 test("batch undo cancels the timers and lets an undone row be answered again", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"] });
-  const { elements, inbox, batch, click, findAction } = hostDocument(t);
+  const { inbox, batch, click, findAction } = hostDocument(t);
   const firstRow = row(first, "keep-first");
   const cancelledRow = row(first, "undo");
   const lastRow = row(first, "keep-last");
@@ -11107,7 +11507,6 @@ test("batch undo cancels the timers and lets an undone row be answered again", a
     return request(method, params);
   };
   createHostPanel(channel).connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   for (const { id } of entries) {
     const choice = findAction(`choose:${id}`, inbox)!;
@@ -11222,8 +11621,6 @@ test("single button approvals stay in place through undo, failure, and refresh",
   };
   const host = createHostPanel(channel);
   host.connect();
-  const tab = elements.get("tab-decisions")!;
-  tab.click();
   await settle();
   const card = (item: PanelInboxItem) => findAction(`card:${item.id}`, inbox)!;
   const approve = (item: PanelInboxItem) => click(`approve:${item.id}`, inbox);
@@ -11303,8 +11700,8 @@ test("single button approvals stay in place through undo, failure, and refresh",
   assert.equal(updatedHistory.open, true);
   assert.match(updatedHistory.visibleText, /回答済み（2 件）/);
   assert.match(updatedHistory.visibleText, /次の Goal.*G9.*Title/);
-  elements.get("tab-goals")!.click();
-  tab.click();
+  elements.get("workplace-menu-goals")!.click();
+  host.show("home");
   await settle();
   assert.equal(inbox.querySelectorAll(".decision-answer-row").length, 0);
   assert.match(inbox.visibleText, /回答済み（2 件）/);
@@ -11354,8 +11751,7 @@ test("decision queue answers scope cards and opens only one evidence panel", asy
   };
   const host = createHostPanel(channel);
   host.connect();
-  const root = elements.get("decisions")!;
-  elements.get("tab-decisions")!.click();
+  const root = elements.get("home")!;
   await settle();
   const firstId = entries[0]!.id;
   const secondId = entries[1]!.id;
@@ -11614,7 +12010,6 @@ test("decision queue asks each author for an explanation and submits the human c
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   assert.match(
     inbox.visibleText,
@@ -11624,7 +12019,10 @@ test("decision queue asks each author for an explanation and submits the human c
     inbox.visibleText,
     /質問 · Task（Executor）.*CSV の列順の確認の進め方.*先に確認する/,
   );
-  assert.equal(elements.get("badge-decisions")!.textContent, "2");
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（2 件）",
+  );
   assert.equal(elements.get("repair-records")!.hidden, true);
   const question = inbox.find(
     (node) => node.tag === "h3" && node.visibleText.startsWith("CSV の列順"),
@@ -11664,14 +12062,12 @@ test("decision queue asks each author for an explanation and submits the human c
   for (const control of ["\u202e", "\u2066"])
     assert.ok(!inbox.textContent.includes(control));
   assert.doesNotMatch(inbox.visibleText, /以前の確認では/);
-  const evidence = elements
-    .get("decisions")!
-    .querySelector(".decision-evidence")!;
+  const evidence = elements.get("home")!.querySelector(".decision-evidence")!;
   click(`detail:${plannerId}`, inbox);
   assert.match(evidence.visibleText, /互換性を維持できます/);
   click(`detail:${executorId}`, inbox);
   assert.match(
-    elements.get("decisions")!.querySelector(".decision-evidence")!.visibleText,
+    elements.get("home")!.querySelector(".decision-evidence")!.visibleText,
     /以前の確認では差がありました/,
   );
 
@@ -11976,7 +12372,6 @@ for (const actor of ["Planner", "Executor"] as const) {
     };
     const host = createHostPanel(channel);
     host.connect();
-    elements.get("tab-decisions")!.click();
     await settle();
     assert.equal(
       inbox.querySelector(".decision-question")?.visibleText,
@@ -12011,9 +12406,7 @@ for (const actor of ["Planner", "Executor"] as const) {
     );
     assert.doesNotMatch(inbox.visibleText, /人の確認/);
     click(`detail:${id}`, inbox);
-    const evidence = elements
-      .get("decisions")!
-      .querySelector(".decision-evidence")!;
+    const evidence = elements.get("home")!.querySelector(".decision-evidence")!;
     assert.match(evidence.visibleText, /\.claude\/settings\.json人の確認/);
     click("close-decision-evidence", evidence);
 
@@ -12168,7 +12561,7 @@ test("the improvements screen lets the operator adopt or reject durable rule can
     return request(method, params);
   };
   createHostPanel(channel).connect();
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
   const panel = elements.get("decision-candidates")!;
   assert.match(
@@ -12251,7 +12644,7 @@ test("Improvements shows truncated review correction lists and acknowledges thro
     return request(method, params);
   };
   createHostPanel(channel).connect();
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
   assert.equal(elements.get("review-corrections")!.hidden, false);
   assert.match(
@@ -12276,7 +12669,7 @@ test("Improvements shows truncated review correction lists and acknowledges thro
   link.click();
   await settle();
   assert.deepEqual(opened, ["G1-2"]);
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
   const confirm = elements.get("review-corrections-seen")!;
   const error = elements.get("review-corrections-error")!;
@@ -12319,7 +12712,7 @@ test("Improvements shows truncated review correction lists and acknowledges thro
   assert.equal(elements.get("review-corrections")!.hidden, true);
   assert.equal(tasks.children.length, 0);
   assert.equal(elements.get("empty-improvements")!.hidden, false);
-  assert.equal(document.activeElement, elements.get("tab-improvements"));
+  assert.equal(document.activeElement, elements.get("screen-back"));
 });
 
 test("Workplace reviews auto-merge samples only in Improvements", async (t) => {
@@ -12348,11 +12741,10 @@ test("Workplace reviews auto-merge samples only in Improvements", async (t) => {
     },
   } as unknown as WorkplaceChannel);
   host.connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   assert.doesNotMatch(inbox.visibleText, /抜き取り/);
 
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
   const panel = elements.get("review-samples")!;
   const okay = `sample-ok:${sample.id}`;
@@ -12408,7 +12800,7 @@ test("returning a sample opens its PR and records the decision", async (t) => {
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel).connect();
-  elements.get("tab-improvements")!.click();
+  elements.get("workplace-menu-improvements")!.click();
   await settle();
   const panel = elements.get("review-samples")!;
   const key = `sample-return:${sample.id}`;
@@ -12487,13 +12879,10 @@ test("decision queue merges a Task with the current revision and review digest",
   };
   const host = createHostPanel(channel);
   host.connect();
-  elements.get("tab-decisions")!.click();
   await settle();
   assert.match(inbox.visibleText, /レビュー.*docs\/decision\.md.*AGENTS\.md/);
   click(`detail:${item.id}`, inbox);
-  const detail = elements
-    .get("decisions")!
-    .querySelector(".decision-evidence")!;
+  const detail = elements.get("home")!.querySelector(".decision-evidence")!;
   assert.match(detail.visibleText, /CI.*レビュー.*マージ待ち/);
   assert.match(detail.visibleText, /PR #17/);
   const card = findAction(`card:${item.id}`, inbox)!;
@@ -12526,8 +12915,14 @@ test("decision queue merges a Task with the current revision and review digest",
   assert.deepEqual(unexpected, []);
   assert.match(inbox.visibleText, /止めておく.*引き続き判断待ち/);
   assert.doesNotMatch(inbox.visibleText, /回答済み/);
-  assert.match(inbox.visibleText, /あなたが答える（1 件）/);
-  assert.equal(elements.get("badge-decisions")!.textContent, "1");
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（1 件）",
+  );
+  assert.equal(
+    elements.get("home-decisions-heading")!.textContent,
+    "あなたの判断（1 件）",
+  );
   click(`approve:${item.id}`, inbox);
   t.mock.timers.tick(10_000);
   await settle();

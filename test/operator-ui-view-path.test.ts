@@ -15,24 +15,23 @@ import {
 test("Workplace screen paths round-trip", () => {
   const digest = "a".repeat(64);
   for (const [path, view] of [
-    ["/now", { tab: "now" }],
+    ["/activity", { tab: "activity" }],
     ["/goals", { tab: "goals" }],
     ["/goals/goal%3F", { tab: "goals", goalId: "goal?" }],
     ["/tasks/task%23", { tab: "goals", taskId: "task#" }],
-    ["/decisions", { tab: "decisions" }],
-    ["/decisions/history", { tab: "decisions", history: true }],
+    ["/history", { tab: "home", history: true }],
     [
-      `/decisions/host-checks/proposal%3A1/${digest}`,
+      `/host-checks/proposal%3A1/${digest}`,
       {
-        tab: "decisions",
-        hostCheck: { id: "proposal:1", digest, back: { tab: "decisions" } },
+        tab: "home",
+        hostCheck: { id: "proposal:1", digest, back: { tab: "home" } },
       },
     ],
     ["/improvements", { tab: "improvements" }],
     ["/problems", { tab: "improvements", problems: true }],
     ...settingsSectionNames.map(
       (settings) =>
-        [`/settings/${settings}`, { tab: "goals", settings }] as const,
+        [`/settings/${settings}`, { tab: "home", settings }] as const,
     ),
   ] satisfies (readonly [string, View])[]) {
     assert.equal(viewPath(view), path);
@@ -41,9 +40,10 @@ test("Workplace screen paths round-trip", () => {
     assert.deepEqual(viewFromPath(`${path}/`), view);
     assert.ok(isWorkplaceAppPath(`${path}/`), path);
   }
-  assert.deepEqual(viewFromPath("/"), { tab: "now" });
+  assert.deepEqual(viewFromPath("/"), { tab: "home" });
+  assert.equal(viewPath({ tab: "home" }), "/");
   assert.deepEqual(viewFromPath("/tasks/G20-2", "?view=decisions"), {
-    tab: "decisions",
+    tab: "home",
   });
   assert.deepEqual(viewFromPath("/tasks/G20-2", "?view=invalid"), {
     tab: "goals",
@@ -121,14 +121,14 @@ test("history restoration prefers valid state and otherwise reads the path", () 
   assert.deepEqual(restoreView(null, path), task);
   assert.deepEqual(restoreView({ workplaceView: { tab: "bad" } }, path), task);
   assert.deepEqual(restoreView({ workplaceView: { tab: "decisions" } }, path), {
-    tab: "decisions",
+    tab: "home",
   });
   assert.equal(restoreView(null, "/unrecognized"), undefined);
 });
 
 test("notifications open the same destinations as their saved URLs", () => {
   for (const [notification, path] of [
-    ["decisions", "/decisions"],
+    ["decisions", "/"],
     ["goals", "/goals"],
     ["problems", "/problems"],
   ]) {
@@ -137,4 +137,21 @@ test("notifications open the same destinations as their saved URLs", () => {
     assert.deepEqual(viewFromPath("/", `?view=${notification}`), expected);
   }
   assert.equal(viewFromNotification("improvements"), undefined);
+});
+
+test("saved URLs from the four tabs open their corresponding screens", () => {
+  for (const [oldPath, path] of [
+    ["/now", "/"],
+    ["/decisions", "/"],
+    ["/decisions/history", "/history"],
+    ["/decisions/host-checks/proposal/digest", "/host-checks/proposal/digest"],
+    ["/goals", "/goals"],
+    ["/improvements", "/improvements"],
+    ["/problems", "/problems"],
+  ] as const) {
+    const view = viewFromPath(oldPath);
+    assert.ok(view, oldPath);
+    assert.deepEqual(view, viewFromPath(path));
+    assert.equal(viewPath(view), path);
+  }
 });

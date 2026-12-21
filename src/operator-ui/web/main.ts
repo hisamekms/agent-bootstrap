@@ -27,7 +27,7 @@ import { viewFromNotification, viewFromPath, viewPath } from "./view-path.ts";
 const token = readSessionToken(location.hash);
 const url = new URL(location.href);
 const initialView: View = viewFromNotification(url.searchParams.get("view")) ??
-  viewFromPath(url.pathname) ?? { tab: "now" };
+  viewFromPath(url.pathname) ?? { tab: "home" };
 let pendingView: View | undefined = initialView.hostCheck
   ? initialView
   : undefined;
