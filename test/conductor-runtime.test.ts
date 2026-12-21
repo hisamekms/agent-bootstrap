@@ -27,6 +27,7 @@ import {
   v2CheckFeedback,
   v2RecoverySnapshot,
   v2TaskPullRequestCheck,
+  transitionV2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
 import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import { MAX_TASK_REPAIRS } from "../src/local-orchestrator/repair-store.ts";
@@ -3791,7 +3792,7 @@ function checkRepository(
     git("commit", "-qm", "fixture");
     return git("rev-parse", "HEAD");
   };
-  git("init", "--quiet", "--template=");
+  git("init", "--quiet", "--template=", "--initial-branch=main");
   const declaration = (definition: object) =>
     write(
       ".agent-bootstrap/project.json",
@@ -3804,6 +3805,7 @@ function checkRepository(
     declaration(change === "invalid-base" ? { ...vmGate, inputs: [] } : vmGate);
   write("grading/launch.sh", "echo enabled");
   const base = commit();
+  git("switch", "--quiet", "-c", "candidate");
   if (change === "definition")
     declaration({ ...vmGate, argv: ["changed-check"] });
   if (change === "remove-gate") declaration({ ...vmGate, mode: "advisory" });
@@ -3817,6 +3819,23 @@ function checkRepository(
     base,
     candidatePin: { base, candidate, digest },
     gitDir: join(root, ".git"),
+    main: () => git("rev-parse", "main"),
+    readAt: (commit: string, path: string) => git("show", `${commit}:${path}`),
+    advanceMain(path: string, content: string) {
+      git("switch", "--quiet", "main");
+      write(path, content);
+      const head = commit();
+      git("switch", "--quiet", "candidate");
+      return head;
+    },
+    rebaseCandidate() {
+      git("rebase", "--quiet", "main");
+      return {
+        base: git("rev-parse", "main"),
+        candidate: git("rev-parse", "HEAD"),
+        digest,
+      };
+    },
     commitHead() {
       write("docs/example.md", "New candidate");
       return commit();
@@ -9369,6 +9388,7 @@ function hostGateFixture(
   repo: ReturnType<typeof checkRepository>,
   options: {
     triggers?: string[];
+    inputs?: string[];
     run?: (name: string) => HostCheckOutcome;
     advisory?: boolean;
     carryOver?: boolean;
@@ -9403,7 +9423,11 @@ function hostGateFixture(
       ...(options.profile && { profile: options.profile }),
       definitions: [
         ...(options.vmDefinitions ?? [vmGate]),
-        { ...nativeGate, ...(options.advisory && { mode: "advisory" }) },
+        {
+          ...nativeGate,
+          ...(options.advisory && { mode: "advisory" }),
+          ...(options.inputs && { inputs: options.inputs }),
+        },
         ...(options.second
           ? [
               {
@@ -9423,6 +9447,7 @@ function hostGateFixture(
   };
   const configFile = join(repo.gitDir, "fixture-local.json");
   writeFileSync(configFile, "{}");
+  let activeStore: OrchestratorStore;
   const execution: V2HostCheckExecution = {
     configFiles: [configFile],
     readDeclarations: () => declarations,
@@ -9462,7 +9487,7 @@ function hostGateFixture(
     runner: {
       async run({ check }) {
         assert.equal(f.slotHeld(), true);
-        assert.equal(f.store.hostCheckJob()?.status, "running");
+        assert.equal(activeStore.hostCheckJob()?.status, "running");
         assert.deepEqual(check.env, { FIXTURE_VAR: "fixture-value" });
         order.push(check.name);
         return options.run?.(check.name) ?? hostOutcome(0);
@@ -9472,6 +9497,7 @@ function hostGateFixture(
   const f = fixture({
     checkConfiguration: config,
     candidatePin: repo.candidatePin,
+    currentMain: repo.main,
     ...(options.canStartWork && { canStartWork: options.canStartWork }),
     ...(options.revisionPin && { revisionPin: options.revisionPin }),
     v2HostChecks: execution,
@@ -9486,6 +9512,7 @@ function hostGateFixture(
       };
     },
   });
+  activeStore = f.store;
   return {
     ...f,
     order,
@@ -9495,11 +9522,13 @@ function hostGateFixture(
     async answer(
       decision: "approve" | "reject" = "approve",
       inputs: V2HostCheckInputs = execution,
+      store = f.store,
     ) {
-      const request = f.store.v2HostCheckRequest(f.taskId)!;
+      activeStore = store;
+      const request = store.v2HostCheckRequest(f.taskId)!;
       assert.ok(request);
       const reply = await taskHostCheckAction(
-        f.store,
+        store,
         {
           taskId: f.taskId,
           revision: request.revision,
@@ -9509,13 +9538,283 @@ function hostGateFixture(
         },
         {
           refreshV2HostCheckRequest: (id) =>
-            refreshV2HostCheckRequest(f.store, id, config, inputs),
+            refreshV2HostCheckRequest(store, id, config, inputs),
         },
       );
       assert.ok("result" in reply, JSON.stringify(reply));
       return request;
     },
   };
+}
+
+function pausedPublisher(store: OrchestratorStore, directory: string) {
+  return new TaskPublisher({
+    store,
+    directory,
+    config: { enabled: false },
+    git: taskPublishGit(directory, directory),
+    provider: githubGh(directory, {}, async () =>
+      assert.fail("remote command"),
+    ),
+  });
+}
+
+function assertPendingTask(store: OrchestratorStore, taskId: string) {
+  const source = { store, target: "test" };
+  assert.partialDeepStrictEqual(
+    projectOperatorInbox(source).find(
+      ({ subject }) => subject.taskId === taskId,
+    ),
+    { weight: "action", state: "open" },
+  );
+  assert.equal(operatorNow(source).yourTurn.count, 1);
+}
+
+function recordCleanFixtureRebase(
+  store: OrchestratorStore,
+  f: ReturnType<typeof fixture>,
+  repo: ReturnType<typeof checkRepository>,
+) {
+  const task = store.v2Task(f.taskId)!;
+  const next = repo.rebaseCandidate();
+  f.changePin(next);
+  // Supply the Publisher's persisted handoff to isolate the Check rerun.
+  store.workflowWrite((db, audit) => {
+    audit.append("task.base-updated", "task", f.taskId, {
+      stage: "human-review",
+      previousBase: task.baseMainCommit,
+      base: next.base,
+      head: next.candidate,
+    });
+    return transitionV2Task(db, audit, f.taskId, task.revision, {
+      stage: "check",
+      reason: "clean-rebase",
+      holdReason: null,
+      baseMainCommit: next.base,
+      candidateCommit: next.candidate,
+      candidateDigest: next.digest,
+      journalAttempt: task.journalAttempt + 1,
+    });
+  });
+}
+
+for (const related of [false, true]) {
+  const movement = related ? "related" : "unrelated";
+  test(`host Check request survives Workplace restart and ${movement} main movement`, async () => {
+    using repo = checkRepository();
+    using f = hostGateFixture(repo, {
+      vmDefinitions: [],
+      inputs: ["grading/launch.sh"],
+      triggers: ["docs/", "grading/launch.sh"],
+      carryOver: true,
+    });
+    f.execution.archiveDigest = async (commit) =>
+      contentDigest(repo.readAt(commit, "grading/launch.sh"));
+    const conductor = await implement(f);
+    const publisher = pausedPublisher(f.store, f.root);
+    await conductor.tick();
+    await publisher.tick();
+    const before = f.stage();
+    const request = f.store.v2HostCheckRequest(f.taskId);
+    assert.ok(request);
+    assertPendingTask(f.store, f.taskId);
+    repo.advanceMain(related ? "grading/launch.sh" : "README.md", "Moved main");
+    await conductor.stop();
+    f.store.close();
+
+    using reopened = openTestStore(f.filename);
+    const { store } = reopened;
+    const restarted = f.conductor(store);
+    await restarted.tick();
+    await pausedPublisher(store, f.root).tick();
+    assert.deepEqual(store.v2Task(f.taskId), before);
+    assert.deepEqual(store.v2HostCheckRequest(f.taskId), request);
+    assertPendingTask(store, f.taskId);
+
+    await f.answer("approve", f.execution, store);
+    await restarted.tick();
+    assert.partialDeepStrictEqual(store.v2Task(f.taskId), {
+      stage: "ai-review",
+      holdReason: null,
+      baseMainCommit: repo.base,
+    });
+    assert.deepEqual(f.order, ["native"]);
+    assert.equal(
+      store
+        .listEvents({ subjectId: f.taskId, limit: 50 })
+        .filter(({ kind }) => kind === "host-check.v2-requested").length,
+      1,
+    );
+    recordCleanFixtureRebase(store, f, repo);
+    await restarted.tick();
+    // The current carry-over rule also requires the original base and attempt.
+    assert.equal(store.v2Task(f.taskId)?.holdReason, "host-check-required");
+    const renewed = store.v2HostCheckRequest(f.taskId);
+    assert.ok(renewed);
+    assert.notEqual(renewed.pin.digest, request.pin.digest);
+    const previousInputs = request.pin.checks[0]?.carryOver;
+    const renewedInputs = renewed.pin.checks[0]?.carryOver;
+    assert.ok(previousInputs && renewedInputs);
+    assert.equal(
+      renewedInputs.environmentArchiveDigest !==
+        previousInputs.environmentArchiveDigest,
+      related,
+    );
+    assertPendingTask(store, f.taskId);
+    await f.answer("approve", f.execution, store);
+    await restarted.tick();
+    assert.partialDeepStrictEqual(store.v2Task(f.taskId), {
+      stage: "ai-review",
+      holdReason: null,
+      baseMainCommit: repo.main(),
+    });
+    assert.deepEqual(f.order, ["native", "native"]);
+  });
+
+  for (const hold of [
+    "check-approval-required",
+    "executor-question",
+    "needs-scope",
+  ] as const) {
+    test(`${hold} survives Workplace restart and ${movement} main movement`, async () => {
+      using repo = checkRepository(
+        hold === "check-approval-required" ? "input" : "none",
+      );
+      using f = fixture({
+        candidatePin: repo.candidatePin,
+        currentMain: repo.main,
+        ...(hold === "executor-question" && {
+          questions: [{ ...routineQuestion, kind: "specification" }],
+        }),
+        ...(hold === "check-approval-required" && {
+          checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+          runCheck: async () => checkExit(),
+        }),
+      });
+      const conductor = f.conductor();
+      const publisher = pausedPublisher(f.store, f.root);
+      await conductor.tick();
+      if (hold === "needs-scope") {
+        // Reopen a saved needs-scope hold from before v2 normalized it to no-changes.
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "implement",
+          reason: hold,
+          holdReason: hold,
+        });
+      } else {
+        await conductor.tick();
+        await conductor.tick();
+      }
+      await publisher.tick();
+      const before = f.stage();
+      const view = f.store.v2TaskOperatorView(f.taskId)!;
+      assert.equal(before.holdReason, hold);
+      assertPendingTask(f.store, f.taskId);
+      if (related && hold === "check-approval-required") {
+        repo.advanceMain(
+          ".agent-bootstrap/project.json",
+          JSON.stringify({
+            version: 1,
+            checks: { definitions: [{ ...vmGate, argv: ["changed-on-main"] }] },
+          }),
+        );
+      } else {
+        const path =
+          hold === "executor-question"
+            ? "docs/example.md"
+            : "docs/outside-scope.md";
+        repo.advanceMain(related ? path : "README.md", "Moved main");
+      }
+      await conductor.stop();
+      f.store.close();
+
+      using reopened = openTestStore(f.filename);
+      const { store } = reopened;
+      const restarted = f.conductor(store);
+      await restarted.tick();
+      await pausedPublisher(store, f.root).tick();
+      assert.deepEqual(store.v2Task(f.taskId), before);
+      assertPendingTask(store, f.taskId);
+      if (hold === "check-approval-required") {
+        assert.ok(view.checkApproval);
+        assert.deepEqual(
+          store.v2TaskOperatorView(f.taskId)?.checkApproval,
+          view.checkApproval,
+        );
+        const result = await taskReviewAction(
+          store,
+          {
+            id: f.taskId,
+            revision: before.revision,
+            action: "approve-checks",
+          },
+          "operator-ui",
+        );
+        assert.ok("result" in result, JSON.stringify(result));
+      } else if (hold === "executor-question") {
+        assert.ok(view.question);
+        assert.deepEqual(
+          store.v2TaskOperatorView(f.taskId)?.question,
+          view.question,
+        );
+        const result = await taskQuestionAction(
+          store,
+          {
+            id: f.taskId,
+            revision: before.revision,
+            questionId: view.question.id,
+            text: "Use the documented order.",
+          },
+          "operator-ui",
+        );
+        assert.ok("result" in result, JSON.stringify(result));
+      } else {
+        store.resumeV2Task(f.taskId, before.revision, "operator-ui");
+      }
+      await restarted.tick();
+      assert.partialDeepStrictEqual(store.v2Task(f.taskId), {
+        stage: hold === "check-approval-required" ? "ai-review" : "check",
+        holdReason: null,
+        baseMainCommit: repo.base,
+      });
+      if (hold === "check-approval-required") {
+        recordCleanFixtureRebase(store, f, repo);
+        await restarted.tick();
+        // Record the new request even when only the base and head changed.
+        const renewed = store.v2TaskOperatorView(f.taskId)?.checkApproval;
+        assert.ok(renewed);
+        assert.ok(view.checkApproval);
+        assert.equal(
+          renewed.checkDefinitionVersion !==
+            view.checkApproval.checkDefinitionVersion,
+          related,
+        );
+        assert.deepEqual(renewed.inputsChanged, ["grading/launch.sh"]);
+        assert.equal(
+          renewed.configVersion !== view.checkApproval.configVersion,
+          related,
+        );
+        assert.equal(renewed.base, repo.main());
+        assertPendingTask(store, f.taskId);
+        const response = await taskReviewAction(
+          store,
+          {
+            id: f.taskId,
+            revision: renewed.revision,
+            action: "approve-checks",
+          },
+          "operator-ui",
+        );
+        assert.ok("result" in response, JSON.stringify(response));
+        await restarted.tick();
+        assert.partialDeepStrictEqual(store.v2Task(f.taskId), {
+          stage: "ai-review",
+          holdReason: null,
+          baseMainCommit: repo.main(),
+        });
+      }
+    });
+  }
 }
 
 test("v2 Check definition approval gates environment preparation", async () => {
