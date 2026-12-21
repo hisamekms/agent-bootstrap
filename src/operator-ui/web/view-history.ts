@@ -38,10 +38,15 @@ export type HostCheckView = {
 };
 export type View = BaseView & { hostCheck?: HostCheckView };
 
-export type ViewHistoryState = { workplaceView: View };
+type ParentScreen = Extract<Screen, "home" | "goals" | "improvements">;
+export type ViewHistoryState = {
+  workplaceView: View;
+  workplaceParent?: ParentScreen;
+};
 export type ViewHistory = {
   push(state: ViewHistoryState, path: WorkplacePath): void;
   replace(state: ViewHistoryState, path: WorkplacePath): void;
+  back?(): void;
 };
 
 const maxId = 256;
@@ -143,8 +148,37 @@ export function viewKey(view: View) {
   return JSON.stringify(normalize(view));
 }
 
-export function viewState(view: View): ViewHistoryState {
-  return { workplaceView: normalize(view) };
+function acceptsParent(view: View, parent: ParentScreen) {
+  if (view.settings || view.hostCheck || view.taskId) return false;
+  if (parent === "goals") return view.tab === "goals" && Boolean(view.goalId);
+  if (parent === "improvements") return Boolean(view.problems);
+  return view.tab !== "home" || Boolean(view.history);
+}
+
+export function parentScreen(from: View, to: View): ParentScreen | undefined {
+  // A parent must be the preceding history entry so Back can traverse to it.
+  if (from.settings || from.hostCheck || from.goalId || from.taskId) return;
+  if (from.history || from.problems || from.tab === "activity") return;
+  if (acceptsParent(to, from.tab)) return from.tab;
+}
+
+export function parentFromState(
+  state: unknown,
+  view: View,
+): ParentScreen | undefined {
+  const parent = record(state)?.workplaceParent;
+  if (
+    (parent === "home" || parent === "goals" || parent === "improvements") &&
+    acceptsParent(view, parent)
+  )
+    return parent;
+}
+
+export function viewState(view: View, parent?: ParentScreen): ViewHistoryState {
+  return {
+    workplaceView: normalize(view),
+    ...(parent && acceptsParent(view, parent) && { workplaceParent: parent }),
+  };
 }
 
 /** Reads a history entry's screen; anything unexpected yields undefined. */
@@ -168,6 +202,9 @@ export function browserViewHistory(history: History): ViewHistory {
     },
     replace(state, path) {
       history.replaceState(state, "", path);
+    },
+    back() {
+      history.back();
     },
   };
 }

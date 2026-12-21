@@ -2126,11 +2126,13 @@ function hostDocument(t: TestContext) {
     "connection-update",
     "home",
     "problem-list",
+    "problem-list-heading",
     "problem-content",
     "goals",
     "goal-content",
     "decision-queue",
     "home-decisions-truncated",
+    "home-decision-change",
     "home-layout",
     "home-overview",
     "home-goal-rows",
@@ -2475,6 +2477,66 @@ test("home limits narrow decisions and keeps shortcuts on visible cards", async 
   );
 });
 
+test("a narrow home keeps an untouched card until it disappears", async (t) => {
+  const { elements, inbox, findAction } = hostDocument(t);
+  Object.assign(window, {
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+  });
+  const reading = row(first, "reading");
+  reading.at = "2026-11-26T10:00:00Z";
+  const priority = row(first, "priority");
+  priority.at = "2026-11-26T09:00:00Z";
+  let entries = [reading];
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return entries as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+
+  const card = findAction(`card:${reading.id}`, inbox)!;
+  assert.equal(card.hidden, false);
+  entries = [reading, priority];
+  await host.refresh();
+  const [firstCard, secondCard] = inbox.querySelectorAll("[data-decision-id]");
+  assert.equal(firstCard?.dataset.decisionId, priority.id);
+  assert.equal(firstCard?.hidden, true);
+  assert.equal(secondCard, card);
+  assert.equal(card.hidden, false);
+  assert.equal(elements.get("home-decision-change")!.textContent, "");
+
+  entries = [priority];
+  await host.refresh();
+  assert.equal(findAction(`card:${reading.id}`, inbox), undefined);
+  assert.equal(firstCard?.hidden, false);
+  assert.equal(
+    elements.get("home-decision-change")!.textContent,
+    "次の判断を表示しました。",
+  );
+
+  entries = [reading];
+  await host.refresh();
+  entries = [reading, priority];
+  await host.refresh();
+  elements.get("decision-compact-toggle")!.click();
+  findAction(
+    `compact-decision:${priority.id}`,
+    elements.get("decision-compact"),
+  )!.click();
+  assert.equal(findAction(`card:${reading.id}`, inbox)!.hidden, false);
+  assert.equal(findAction(`card:${priority.id}`, inbox)!.hidden, false);
+  host.show("goals");
+  host.show("home");
+  await settle();
+  assert.equal(findAction(`card:${reading.id}`, inbox)!.hidden, true);
+});
+
 test("a narrow home keeps an unfinished answer visible when decisions are reordered", async (t) => {
   const { elements, inbox, findAction, click } = hostDocument(t);
   Object.assign(window, {
@@ -2744,6 +2806,7 @@ test("home shows Goal progress and the latest unresolved problem", async (t) => 
       at: "2026-12-21T09:00:00Z",
     },
   ];
+  let corrections = 0;
   const channel = goalChannel([goal]);
   const request = channel.request.bind(channel);
   channel.request = async <M extends keyof Methods>(
@@ -2752,6 +2815,12 @@ test("home shows Goal progress and the latest unresolved problem", async (t) => 
   ) => {
     if (method === "problem.list") return problems as Methods[M]["result"];
     if (method === "workplace.now") return now as Methods[M]["result"];
+    if (method === "decision.humanHistory")
+      return {
+        previous: [],
+        candidates: [],
+        acceptedUnknownVerdictCount: corrections,
+      } as Methods[M]["result"];
     return request(method, params);
   };
   const host = createHostPanel(channel);
@@ -2767,6 +2836,10 @@ test("home shows Goal progress and the latest unresolved problem", async (t) => 
   );
   assert.match(band.visibleText, /問題（2 件）G3-1.*新しい失敗/);
   assert.doesNotMatch(band.visibleText, /前の失敗/);
+  now.outage = { cause: "host-network", since: "2026-12-19T00:00:00Z" };
+  await host.refresh();
+  assert.match(band.visibleText, /問題（3 件）ホストの通信障害/);
+  delete now.outage;
   goalRow.click();
   await settle();
   assert.equal(elements.get("goals")!.hidden, false);
@@ -2774,7 +2847,7 @@ test("home shows Goal progress and the latest unresolved problem", async (t) => 
     elements.get("goal-content")!.querySelector("h1")?.visibleText,
     goal.title,
   );
-  elements.get("screen-back")!.click();
+  findAction("back-list", elements.get("goal-content"))!.click();
   await settle();
   findAction("home-problem-list", band)!.click();
   await settle();
@@ -2785,7 +2858,31 @@ test("home shows Goal progress and the latest unresolved problem", async (t) => 
   elements.get("screen-back")!.click();
   await settle();
   problems = [];
+  corrections = 5;
   await host.refresh();
+  assert.match(
+    band.visibleText,
+    /問題（1 件）.*レビューの答え直し.*未確認 5 件/,
+  );
+  elements.get("workplace-menu-improvements")!.click();
+  await settle();
+  assert.equal(
+    elements.get("problem-list-open")!.textContent,
+    "記録を見る（1 件）›",
+  );
+  elements.get("problem-list-open")!.click();
+  await settle();
+  assert.equal(
+    elements.get("problem-list-heading")!.textContent,
+    "問題（1 件）",
+  );
+  assert.equal(
+    elements.get("problem-content")!.querySelectorAll("article").length,
+    1,
+  );
+  corrections = 0;
+  host.show("home");
+  await settle();
   assert.equal(band.hidden, true);
 });
 
@@ -3612,7 +3709,7 @@ test("AI decision history opens from the home and returns to the decisions", asy
   back.dispatchEvent(new Event("click"));
   assert.equal(queue.hidden, false);
   assert.ok(view.hidden);
-  assert.equal(document.activeElement, elements.get("home-decisions-heading"));
+  assert.equal(document.activeElement, open);
 
   elements.get("workplace-menu-improvements")!.click();
   elements.get("history-search-open")!.click();
@@ -9649,11 +9746,12 @@ test("memory panel protects drafts, isolates text, and supports recovery actions
   }
 });
 
-function sessionHistory() {
+function sessionHistory(onBack?: () => void) {
   const entries: unknown[] = [];
   const paths: string[] = [];
   let index = -1;
   const history: ViewHistory = {
+    ...(onBack && { back: onBack }),
     push(state, path) {
       entries.splice(index + 1);
       paths.splice(index + 1);
@@ -9688,6 +9786,103 @@ function sessionHistory() {
     },
   };
 }
+
+test("Goal and problem screens return to their parent without adding history entries", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const session = sessionHistory(() => session.back(host));
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
+  const screenBack = elements.get("screen-back")!;
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  const homeGoal = elements.get("home-goal-rows")!.querySelector(".home-goal")!;
+  homeGoal.click();
+  await settle();
+  assert.equal(elements.get("screen-navigation")!.hidden, true);
+  assert.equal(findAction("back-list", goals)?.textContent, "← ホーム");
+  click("back-list", goals);
+  assert.equal(session.index, 0);
+  assert.equal(session.paths.length, 2);
+
+  elements.get("home-all-goals")!.click();
+  await settle();
+  click("goal-G1", goals);
+  await settle();
+  session.back(host);
+  await settle();
+  session.forward(host);
+  await settle();
+  assert.equal(findAction("back-list", goals)?.textContent, "← すべての Goal");
+  click("back-list", goals);
+  await settle();
+  assert.equal(goals.querySelector("h2")?.textContent, "すべての Goal");
+  assert.equal(session.paths.length, 3);
+  assert.equal(session.index, 1);
+  screenBack.click();
+  await settle();
+  assert.equal(session.index, 0);
+
+  elements.get("workplace-menu-improvements")!.click();
+  await settle();
+  elements.get("problem-list-open")!.click();
+  await settle();
+  assert.equal(screenBack.textContent, "← 改善と修理の記録");
+  screenBack.click();
+  await settle();
+  assert.equal(elements.get("improvement-overview")!.hidden, false);
+  assert.equal(session.index, 1);
+  assert.equal(session.paths.length, 3);
+  session.forward(host);
+  await settle();
+  assert.equal(screenBack.textContent, "← 改善と修理の記録");
+  session.back(host);
+  session.back(host);
+  await settle();
+  click("home-problem-list", elements.get("home-problems")!);
+  await settle();
+  assert.equal(screenBack.textContent, "← ホーム");
+  screenBack.click();
+  assert.equal(elements.get("home")!.hidden, false);
+  assert.deepEqual(session.paths, ["/", "/problems"]);
+  assert.equal(session.index, 0);
+});
+
+test("direct links to problems and Goal details return to home in place", async (t) => {
+  const { click, elements } = hostDocument(t);
+  const session = sessionHistory();
+  const host = createHostPanel(
+    undefined,
+    undefined,
+    undefined,
+    session.history,
+    undefined,
+    { tab: "goals", goalId: "direct" },
+  );
+  click("back-list", elements.get("goal-content")!);
+  assert.equal(elements.get("home")!.hidden, false);
+  assert.deepEqual(session.paths, ["/"]);
+  host.restore(null, "/problems");
+  elements.get("screen-back")!.click();
+  assert.equal(elements.get("home")!.hidden, false);
+  assert.deepEqual(session.paths, ["/"]);
+});
 
 test("browser back and forward move between Goal list, Goal, Task, and home screens", async (t) => {
   const { click, elements } = hostDocument(t);
@@ -12564,6 +12759,11 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   elements.get("workplace-menu-improvements")!.click();
   await settle();
   const panel = elements.get("decision-candidates")!;
+  const more = elements.get("workplace-more")!;
+  const menuItem = elements.get("workplace-menu-improvements")!;
+  assert.equal(menuItem.textContent, "改善と修理の記録（2 件）");
+  assert.equal(more.getAttribute("data-pending-improvements"), "");
+  assert.equal(more.getAttribute("aria-label"), "その他、未処理の改善 2 件");
   assert.match(
     panel.visibleText,
     /ルールの候補.*範囲の追加 → N · 分ける ×3.*仕様の選択 → A ×3/,
@@ -12575,6 +12775,9 @@ test("the improvements screen lets the operator adopt or reject durable rule can
   click(`candidate-reject:${choiceId}`, panel);
   await settle();
   assert.equal(panel.hidden, true);
+  assert.equal(menuItem.textContent, "改善と修理の記録");
+  assert.equal(more.getAttribute("data-pending-improvements"), null);
+  assert.equal(more.getAttribute("aria-label"), "その他");
   const rules = elements.get("adopted-rules")!;
   assert.match(rules.visibleText, /採ったルール.*N · 分ける.*ルールにした/);
   click(`rule-remove:${scopeId}`, rules);

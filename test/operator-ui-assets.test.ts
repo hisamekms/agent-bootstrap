@@ -204,6 +204,14 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(css, /#host\s*>\s*\.content,\s*#home\s*\{[^}]*grid-row:\s*4/);
   assert.match(
     css,
+    /#home-goal-rows\s*\{[^}]*container:\s*home-goals\s*\/\s*inline-size/,
+  );
+  assert.match(
+    css,
+    /@container home-goals[^{]*\{(?:[^{}]|\{[^}]*\})*?\.home-goal-name\s*\{[^}]*grid-area:\s*2\s*\/\s*1\s*\/\s*3\s*\/\s*-1/,
+  );
+  assert.match(
+    css,
     /\.home-problem-band\s*\{[^}]*background:\s*var\(--danger-soft\);[^}]*color:\s*var\(--danger\)/,
   );
   assert.doesNotMatch(css, /@import\b/i);

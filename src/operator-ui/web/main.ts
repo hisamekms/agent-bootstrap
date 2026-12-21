@@ -460,6 +460,7 @@ const panel = createHostPanel(
   browserViewHistory(history),
   takeConciergeInput,
   initialView,
+  history.state,
 );
 // Entries hold only the screen; the token stays out of the URL and the state.
 // Each screen sets its own scroll position.

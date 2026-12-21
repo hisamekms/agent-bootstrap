@@ -169,9 +169,10 @@
                   class="title home-heading"
                   tabindex="-1"
                 >
-                  あなたの判断（0 件）
+                  あなたの判断
                 </h2>
                 <div id="answer-results" role="status"></div>
+                <p id="home-decision-change" class="meta" role="status"></p>
                 <p id="empty-inbox" class="card empty" hidden>
                   判断待ちはありません。
                 </p>
@@ -197,7 +198,7 @@
               <div id="home-overview" class="stack">
                 <section class="stack" aria-labelledby="home-goals-heading">
                   <h2 id="home-goals-heading" class="title home-heading">
-                    動いている Goal（0 件）
+                    動いている Goal
                   </h2>
                   <div id="home-goal-rows"></div>
                   <button
@@ -208,7 +209,12 @@
                     すべての Goal ›
                   </button>
                 </section>
-                <section id="home-problems" class="stack" hidden></section>
+                <section
+                  id="home-problems"
+                  class="stack"
+                  aria-label="問題"
+                  hidden
+                ></section>
               </div>
               <section id="host-check-detail" class="stack" hidden></section>
               <section id="decision-history-view" class="stack" hidden>
@@ -226,7 +232,7 @@
           </div>
           <div id="answer-batch" class="batchbar" hidden></div>
         </section>
-        <div
+        <section
           id="improvements"
           class="content"
           aria-label="改善と修理の記録"
@@ -291,14 +297,14 @@
               </section>
             </section>
             <section id="problem-list" class="stack" hidden>
-              <h2 class="title large">問題</h2>
+              <h2 id="problem-list-heading" class="title large">問題</h2>
               <div id="problem-content" class="stack"></div>
             </section>
           </div>
-        </div>
-        <div id="goals" class="content" aria-label="すべての Goal" hidden>
+        </section>
+        <section id="goals" class="content" aria-label="Goal" hidden>
           <div class="col" id="goal-content"></div>
-        </div>
+        </section>
         <section id="settings" class="content" aria-label="設定" hidden>
           <div class="col settings">
             <nav class="setnav" aria-label="設定の項目">
