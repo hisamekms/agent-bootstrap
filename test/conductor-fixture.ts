@@ -37,9 +37,12 @@ export type Options = {
   maxRetries?: number;
   questions?: CapturedQuestion[];
   askDecisionAuthor?: RunDecisionAskBack;
-  plannerQuestion?: NonNullable<
-    ConstructorParameters<typeof Conductor>[0]["askPlanner"]
-  >;
+  plannerQuestion?: (
+    input: Parameters<
+      NonNullable<ConstructorParameters<typeof Conductor>[0]["askPlanner"]>
+    >[0],
+  ) => Promise<unknown>;
+  plannerRepositoryCitations?: readonly string[];
   paths?: string[];
   profile?: "bun";
   changes?: ScopeChange[];
@@ -211,7 +214,12 @@ export function fixture(options: Options = {}) {
         async askPlanner(input) {
           assert.equal(slotHeld(input.taskId), true);
           calls.push("ask-planner");
-          return options.plannerQuestion!(input);
+          return {
+            answer: await options.plannerQuestion!(input),
+            repositoryCitations: options.plannerRepositoryCitations ?? [
+              "README.md",
+            ],
+          };
         },
       }),
       ...(options.askDecisionAuthor && {

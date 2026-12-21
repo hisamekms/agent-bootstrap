@@ -43,6 +43,7 @@ import {
   plannerStructuredAskSchema,
 } from "../../local-orchestrator/planner-answer.ts";
 import { matchesAnswer } from "../../local-orchestrator/policy-answer-schema.ts";
+import { plannerQuestionGroundingFields } from "../../local-orchestrator/question-schema.ts";
 import { legacyRecordsOnV2Message } from "../../local-orchestrator/operator-attention.ts";
 export {
   aiPending,
@@ -1551,6 +1552,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         keys(value, [
           "previous",
           "candidates",
+          "plannerQuestionCandidates",
           "acceptedUnknownVerdictCount",
           "acceptedUnknownVerdictTaskCount",
           "acceptedUnknownVerdictUnlinkedEventCount",
@@ -1582,7 +1584,26 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         Array.isArray(value.previous) &&
         value.previous.every((entry) => validDecisionStreak(entry, false)) &&
         Array.isArray(value.candidates) &&
-        value.candidates.every((entry) => validDecisionStreak(entry, true))
+        value.candidates.every((entry) => validDecisionStreak(entry, true)) &&
+        (value.plannerQuestionCandidates === undefined ||
+          (Array.isArray(value.plannerQuestionCandidates) &&
+            value.plannerQuestionCandidates.length <= 50 &&
+            value.plannerQuestionCandidates.every(
+              (entry) =>
+                record(entry) &&
+                keys(entry, ["id", "taskId", "taskRef", "basis", "digest"]) &&
+                token(
+                  entry.id,
+                  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+                ) &&
+                taskId(entry.taskId) &&
+                taskRef(entry.taskRef) &&
+                matchesAnswer(
+                  plannerQuestionGroundingFields.basis,
+                  entry.basis,
+                ) &&
+                token(entry.digest, /^[0-9a-f]{64}$/),
+            )))
       );
     }
     case "decision.adoptedRules":
@@ -1680,6 +1701,32 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         (!record(value.workflow) ||
           ((value.workflow.merge === undefined ||
             validTaskMerge(value.workflow.merge)) &&
+            (value.workflow.plannerAnswers === undefined ||
+              (Array.isArray(value.workflow.plannerAnswers) &&
+                value.workflow.plannerAnswers.every(
+                  (answer) =>
+                    record(answer) &&
+                    keys(answer, [
+                      "id",
+                      "questionText",
+                      "text",
+                      "basis",
+                      "citations",
+                    ]) &&
+                    taskId(answer.id) &&
+                    typeof answer.questionText === "string" &&
+                    count(answer.questionText.length, 1, 2048) &&
+                    typeof answer.text === "string" &&
+                    count(answer.text.length, 1, 2048) &&
+                    matchesAnswer(
+                      plannerQuestionGroundingFields.basis,
+                      answer.basis,
+                    ) &&
+                    matchesAnswer(
+                      plannerQuestionGroundingFields.citations,
+                      answer.citations,
+                    ),
+                ))) &&
             (value.workflow.reviewTier === undefined ||
               validReviewTier(value.workflow.reviewTier)) &&
             (value.workflow.canRevise === undefined ||

@@ -105,6 +105,25 @@ test("Workplace validates adopted rules and improvement write receipts", () => {
   }
 });
 
+test("Workplace accepts a Planner question as a recorded rule candidate", () => {
+  const candidate = {
+    id: "b3dd9d88-cbae-489f-8d6e-0869c7fbf078",
+    taskId: "fixture-task",
+    taskRef: "G1-2",
+    basis: "existing-behavior",
+    digest: "a".repeat(64),
+  };
+  const valid = (entry: unknown) =>
+    validTaskChanges("decision.humanHistory", {
+      previous: [],
+      candidates: [],
+      plannerQuestionCandidates: [entry],
+    });
+  assert.equal(valid(candidate), true);
+  assert.equal(valid({ ...candidate, basis: "unknown" }), false);
+  assert.equal(valid({ ...candidate, digest: "broken" }), false);
+});
+
 test("Workplace validates Goal records and their Task links", () => {
   const milestone = {
     at: "2026-12-01T08:00:00.000Z",

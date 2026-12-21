@@ -297,7 +297,12 @@ export interface CodexRoleTask {
   readonly role: "Planner" | "Worker" | "Reviewer";
   readonly mode?: "approval";
   readonly answer?:
-    "goals" | "tasks" | "goal-turn" | "executor-question" | "investigator";
+    | "goals"
+    | "tasks"
+    | "goal-turn"
+    | "executor-question"
+    | "decision-clarification"
+    | "investigator";
   /** Untrusted task text, passed as `$1` and never interpolated. */
   readonly prompt: string;
   readonly timeoutMs: number;
@@ -406,13 +411,15 @@ export function codexRoleCommand(
     task.role === "Reviewer" &&
     task.mode !== "approval" &&
     task.workSession?.workSessionId.startsWith("reviewer-");
+  const plannerStructured =
+    task.role === "Planner" &&
+    (task.answer === "goal-turn" ||
+      task.answer === "executor-question" ||
+      task.answer === "decision-clarification");
   const requestedSession =
     task.workSession &&
     options.workSessionEnabled === true &&
-    (reviewSession ||
-      task.role === "Worker" ||
-      (task.role === "Planner" &&
-        (task.answer === "goal-turn" || task.answer === "executor-question")))
+    (reviewSession || task.role === "Worker" || plannerStructured)
       ? guestWorkSession("codex", task.workSession, codexSessionRoot)
       : undefined;
   const session =
@@ -430,10 +437,9 @@ export function codexRoleCommand(
         report,
       )
     : `${exec} --dangerously-bypass-approvals-and-sandbox -C /workspace ${report}"$prompt"`;
-  const goalTurn = task.role === "Planner" && task.answer === "goal-turn";
   const plannerSchema = investigator
     ? "investigator-answer-schema.json"
-    : goalTurn || task.answer === "executor-question"
+    : plannerStructured
       ? "planner-answer-schema.json"
       : undefined;
   const plannerExec =

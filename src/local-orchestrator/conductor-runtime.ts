@@ -46,6 +46,7 @@ import {
   escalateQuestion,
   executorQuestion,
   executorQuestionRejection,
+  validPlannerQuestionCitations,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
@@ -315,7 +316,7 @@ interface ConductorOptions extends InvestigatorOptions {
     main: string;
     note: GoalNote;
     question: ExecutorQuestion;
-  }) => Promise<unknown>;
+  }) => Promise<{ answer: unknown; repositoryCitations?: readonly string[] }>;
   askDecisionAuthor?: RunDecisionAskBack;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
@@ -5036,6 +5037,7 @@ export class Conductor {
       if (!authorized) return;
       const startedAt = this.#durationNow();
       let raw: unknown;
+      let repositoryCitations: readonly string[] = [];
       let reason:
         | "scan-incomplete"
         | "credential-leak"
@@ -5044,13 +5046,15 @@ export class Conductor {
         | undefined;
       try {
         store.authorizeConductorEffect(true, turn.execution);
-        raw = await askPlanner({
+        const result = await askPlanner({
           taskId,
           executionId,
           main: baseMainCommit,
           note,
           question,
         });
+        raw = result.answer;
+        repositoryCitations = result.repositoryCitations ?? [];
       } catch (error) {
         if (
           error instanceof StaleConductorExecution ||
@@ -5110,7 +5114,16 @@ export class Conductor {
           v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
         if (snapshot.elapsedMs >= this.#recoveryBudget.maxElapsedMs)
           return hold(db, audit, "task-budget");
-        if (reason || !parsed)
+        if (
+          reason ||
+          !parsed ||
+          (parsed.kind === "answer" &&
+            !validPlannerQuestionCitations(
+              note,
+              parsed.citations,
+              repositoryCitations,
+            ))
+        )
           return escalateQuestion(
             db,
             audit,
@@ -5136,6 +5149,7 @@ export class Conductor {
           {
             writer: "planner",
             executionId,
+            grounding: { basis: parsed.basis, citations: parsed.citations },
           },
         );
         if (!result.ok) {

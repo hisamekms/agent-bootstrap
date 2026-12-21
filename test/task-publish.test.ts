@@ -16,7 +16,11 @@ import {
   type TaskRecoveryBudget,
 } from "../src/local-orchestrator/stop-reasons.ts";
 import { stages } from "../src/local-orchestrator/conductor.ts";
-import { saveExecutorQuestion } from "../src/local-orchestrator/executor-question.ts";
+import {
+  answerExecutorQuestion,
+  executorQuestion,
+  saveExecutorQuestion,
+} from "../src/local-orchestrator/executor-question.ts";
 import type { V2TaskWaitKind } from "../src/local-orchestrator/v2-task-operator-view.ts";
 import { WaitingConductor as Conductor } from "./local-orchestrator-fixture.ts";
 import {
@@ -4995,6 +4999,51 @@ test("the PR description strips trailers with hidden default-ignorable character
     commitMessage: `${subject}\n\nKeep this.\n\u034FAgent-Bootstrap-Worker-Run: forged\nCo-\u115Fauthored-by: forged\n\u3164\u2800Signed-off-by: forged`,
   });
   assert.equal(description, "Keep this.");
+});
+
+test("the publisher includes the provisional Planner answer and its basis in the PR body", async () => {
+  using f = fixture();
+  const state = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: main,
+    reason: "fixture",
+  })!;
+  f.store.workflowWrite((db, audit) => {
+    saveExecutorQuestion(
+      db,
+      audit,
+      state,
+      {
+        kind: "specification",
+        text: "Which default should the guide document?",
+        evidence: "The existing guide defines the order.",
+        target: "docs/guide.md",
+      },
+      randomUUID(),
+    );
+    const pending = executorQuestion(db, state)!;
+    assert.equal(pending.reason, null);
+    const result = answerExecutorQuestion(
+      db,
+      audit,
+      state,
+      pending,
+      "Use the existing default.",
+      {
+        writer: "planner",
+        executionId: randomUUID(),
+        grounding: { basis: "repo-doc", citations: ["docs/guide.md:4"] },
+      },
+    );
+    assert.equal(result.ok, true);
+  });
+  f.ready();
+  await f.publisher().tick();
+  assert.ok(f.pr());
+  assert.match(
+    f.body(),
+    /## Planner が答えた質問\n\n```text\n質問\nWhich default should the guide document\?\n\n回答（暫定）\nUse the existing default\.\n\n根拠（repo-doc）\ndocs\/guide\.md:4/,
+  );
 });
 
 test("an unreviewed PR description returns to AI review with a fresh attempt", async () => {

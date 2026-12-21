@@ -8453,6 +8453,45 @@ for (const stage of [
   });
 }
 
+test("Workplace shows a provisional Planner answer in Task details without an answer action", (t) => {
+  const { findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const controls = checkApprovalControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "implement",
+        holdReason: null,
+        plannerAnswers: [
+          {
+            id: "fixture-question",
+            questionText: "どちらの順序を使いますか？",
+            text: "既存の例と同じ順序を使います。",
+            basis: "repo-doc",
+            citations: ["docs/examples.md:3"],
+          },
+        ],
+      },
+    },
+    {
+      async request() {
+        return assert.fail("unexpected request");
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(
+    controls.visibleText,
+    /Planner が答えた質問.*どちらの順序を使いますか？.*回答（暫定）.*既存の例と同じ順序を使います。.*repo-doc.*docs\/examples\.md:3/,
+  );
+  assert.equal(findAction(`answer-question:${task.id}`, controls), undefined);
+});
+
 test("Workplace explains a host Check archive mismatch and offers resume", (t) => {
   const { findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { readGoalNote, writeGoalNote } from "./goal-planning-store.ts";
-import type { GoalNoteProvenance } from "./goal-note.ts";
+import {
+  sliceForActor,
+  type GoalNote,
+  type GoalNoteProvenance,
+} from "./goal-note.ts";
 import { contentDigest } from "./model.ts";
 import type {
   ExecutorQuestion,
   ExecutorQuestionRejection,
+  PlannerQuestionGrounding,
 } from "./question-schema.ts";
 import type { RecoveryCause } from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
@@ -27,6 +32,7 @@ type QuestionReason =
   | "planner-context-changed"
   | "planner-interrupted"
   | "planner-task-budget"
+  | "planner-specification-limit"
   | Exclude<ExecutorQuestion["kind"], "routine">;
 
 type QuestionRecord = {
@@ -48,6 +54,71 @@ type QuestionEvent = {
   at: string;
   data: string;
 };
+
+export const plannerQuestionCandidateCategory = "planner-answered-question";
+
+export type RecordedPlannerQuestionAnswer = PlannerQuestionGrounding & {
+  id: string;
+  questionText: string;
+  text: string;
+};
+
+export function plannerQuestionAnswers(db: Connection, taskId: string) {
+  return db
+    .query<{ id: string; text: string; evidence: string }>(
+      `SELECT json_extract(a.data, '$.id') AS id,
+              json_extract(a.data, '$.text') AS text, g.data AS evidence
+       FROM events a JOIN events g ON g.id = json_extract(a.data, '$.grayId')
+       WHERE a.subject_kind = 'task' AND a.subject_id = ?
+         AND a.kind = 'task.question-answered' AND g.kind = 'policy.gray-allowed'
+       ORDER BY a.rowid`,
+    )
+    .all(taskId)
+    .map(({ id, text, evidence }): RecordedPlannerQuestionAnswer => {
+      const { questionText, basis, citations } = JSON.parse(evidence) as Omit<
+        RecordedPlannerQuestionAnswer,
+        "id" | "text"
+      >;
+      return { id, text, questionText, basis, citations };
+    });
+}
+
+export function validPlannerQuestionCitations(
+  note: GoalNote,
+  citations: readonly string[],
+  repositoryCitations: readonly string[],
+) {
+  const noteRecords = new Set(
+    sliceForActor(note, "planner").records.map(
+      ({ entry }) => entry.provenance.sourceRecordId,
+    ),
+  );
+  return citations.every(
+    (citation) =>
+      noteRecords.has(citation) || repositoryCitations.includes(citation),
+  );
+}
+
+function questionReason(
+  db: Connection,
+  taskId: string,
+  question: ExecutorQuestion,
+  repeated: boolean,
+): QuestionReason | null {
+  const { kind } = question;
+  if (kind === "approval" || kind === "host-check" || kind === "secrets")
+    return kind;
+  if (repeated) return "repeated-question";
+  if (kind === "routine") return null;
+  const third = db
+    .query(
+      `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+     AND kind = 'task.question-answered' AND json_extract(data, '$.writer') = 'planner'
+     AND json_extract(data, '$.questionKind') IN ('specification', 'scope') LIMIT 1 OFFSET 2`,
+    )
+    .get(taskId);
+  return third ? "planner-specification-limit" : null;
+}
 
 export function saveExecutorQuestion(
   db: Connection,
@@ -77,11 +148,12 @@ export function saveExecutorQuestion(
     ? "invalid-question"
     : typeof captured === "string"
       ? captured
-      : captured.kind !== "routine"
-        ? captured.kind
-        : related && related.some((row) => row.evidence === cause?.evidence)
-          ? "repeated-question"
-          : null;
+      : questionReason(
+          db,
+          state.taskId,
+          captured,
+          related?.some((row) => row.evidence === cause?.evidence) ?? false,
+        );
   const record: QuestionRecord = {
     id: randomUUID(),
     attempt: state.journalAttempt,
@@ -199,7 +271,11 @@ export function answerExecutorQuestion(
   text: string,
   author:
     | { writer: "human"; origin: "cli" | "operator-ui" }
-    | { writer: "planner"; executionId: string },
+    | {
+        writer: "planner";
+        executionId: string;
+        grounding: PlannerQuestionGrounding;
+      },
 ) {
   const note = readGoalNote(db, state.goalId);
   if (!note) throw new Error("missing-goal-note");
@@ -219,6 +295,10 @@ export function answerExecutorQuestion(
     executionId: question.executionId,
     timestampMs: Date.parse(question.askedAt),
   };
+  const questionKind = question.question?.kind;
+  const questionText =
+    question.question?.text ?? "Question content unavailable.";
+  const grounding = author.writer === "planner" ? author.grounding : undefined;
   const result = writeGoalNote(
     db,
     audit,
@@ -230,34 +310,50 @@ export function answerExecutorQuestion(
         {
           question: {
             provenance: questionProvenance,
-            text: question.question?.text ?? "Question content unavailable.",
+            text: questionText,
           },
           response: { kind: "answer", provenance, text },
           relevantTaskIds: [state.taskId],
         },
       ],
-      decisions:
-        author.writer === "human"
-          ? [
-              ...note.sections.decisions,
-              {
-                provenance,
-                change:
-                  question.reason === "specification" ||
-                  question.reason === "scope"
-                    ? question.reason
-                    : "implementation",
-                text,
-                sources: [],
-              },
-            ]
-          : note.sections.decisions,
+      decisions: [
+        ...note.sections.decisions,
+        {
+          provenance,
+          change:
+            author.writer === "human" &&
+            (questionKind === "specification" || questionKind === "scope")
+              ? questionKind
+              : "implementation",
+          text,
+          sources: [],
+          ...(grounding && { provisional: grounding }),
+        },
+      ],
     },
     provenance,
   );
   if (!result.ok) return result;
+  const grayId =
+    grounding &&
+    audit.append("policy.gray-allowed", "task", state.taskId, {
+      category: plannerQuestionCandidateCategory,
+      reason: "Planner answered using verified citations.",
+      questionId: question.id,
+      questionKind,
+      questionText,
+      ...grounding,
+      digest: contentDigest(grounding.citations),
+    });
   audit.append("task.question-answered", "task", state.taskId, {
-    ...author,
+    writer: author.writer,
+    ...(author.writer === "human"
+      ? { origin: author.origin }
+      : {
+          executionId: author.executionId,
+          questionKind,
+          grayId,
+        }),
     id: question.id,
     sourceRecordId: provenance.sourceRecordId,
     text,

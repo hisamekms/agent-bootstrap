@@ -5645,6 +5645,13 @@ const routineQuestion = {
   text: "Which order should the example use?",
 } as const;
 
+function plannerAnswer(
+  text = "Use the base order.",
+  citations: readonly string[] = ["README.md"],
+) {
+  return { kind: "answer", text, basis: "repo-doc", citations };
+}
+
 test("D20 a one-slot wait remembers VM probes for questions and diagnosis", async () => {
   using f = fixture({
     registerInitialTask: true,
@@ -5716,13 +5723,20 @@ test("D20 a one-slot wait remembers VM probes for questions and diagnosis", asyn
 });
 
 test("Executor releases the only slot, then resumes its WorkSession after a Planner answer", async () => {
+  const question = { ...routineQuestion, kind: "specification" } as const;
   using f = fixture({
-    questions: [routineQuestion],
+    questions: [question],
     async plannerQuestion(input) {
-      assert.deepEqual(input.question, routineQuestion);
+      assert.deepEqual(input.question, question);
       assert.equal(input.main, base);
       assert.equal(input.note.goalId, f.goalId);
-      return { kind: "answer", text: "Use ascending order." };
+      return {
+        ...plannerAnswer("Use ascending order.", [
+          input.note.sections["purpose-acceptance"][0]!.provenance
+            .sourceRecordId,
+        ]),
+        basis: "acceptance-criteria",
+      };
     },
   });
   const conductor = f.conductor();
@@ -5748,6 +5762,43 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
   assert.equal(qa?.response?.provenance.writer, "planner");
   assert.equal(qa?.question.provenance.taskId, f.taskId);
   assert.ok(qa?.question.provenance.executionId);
+  const citation = f.store.getGoalNote(f.goalId)!.sections[
+    "purpose-acceptance"
+  ][0]!.provenance.sourceRecordId;
+  assert.partialDeepStrictEqual(
+    f.store.getGoalNote(f.goalId)?.sections.decisions.at(-1),
+    {
+      provenance: { writer: "planner", trust: "ai-judgment" },
+      provisional: { basis: "acceptance-criteria", citations: [citation] },
+    },
+  );
+  const digest = contentDigest([citation]);
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 100 })
+      .find(({ kind }) => kind === "policy.gray-allowed")?.data,
+    { basis: "acceptance-criteria", digest, questionKind: "specification" },
+  );
+  assert.partialDeepStrictEqual(
+    f.store.humanDecisionSnapshot().plannerQuestionCandidates?.[0],
+    {
+      taskId: f.taskId,
+      basis: "acceptance-criteria",
+      digest,
+    },
+  );
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    holdReason: null,
+    question: { pending: false, canAnswer: false },
+    plannerAnswers: [
+      {
+        questionText: question.text,
+        text: "Use ascending order.",
+        basis: "acceptance-criteria",
+        citations: [citation],
+      },
+    ],
+  });
   await conductor.tick();
   assert.equal(f.stage().stage, "check");
   assert.equal(f.stage().workSessionId, session);
@@ -5786,8 +5837,6 @@ test("an invalid VM budget holds a pending Executor question before Planner laun
 });
 
 for (const [question, reason] of [
-  [{ ...routineQuestion, kind: "specification" }, "specification"],
-  [{ ...routineQuestion, kind: "scope" }, "scope"],
   [{ ...routineQuestion, kind: "approval" }, "approval"],
   [{ ...routineQuestion, kind: "host-check" }, "host-check"],
   [{ ...routineQuestion, kind: "secrets" }, "secrets"],
@@ -5820,14 +5869,20 @@ for (const [outcome, reason] of [
   [new Error("unavailable"), "planner-failed"],
   [new GoalPlannerFailure("scan-incomplete"), "scan-incomplete"],
   [{ kind: "answer", text: " ", approval: true }, "invalid-answer"],
+  [{ kind: "answer", text: "Follow the first example." }, "invalid-answer"],
+  [plannerAnswer("Follow the first example.", []), "invalid-answer"],
+  [
+    plannerAnswer("Follow the first example.", ["does-not-exist.md"]),
+    "invalid-answer",
+  ],
   [
     { kind: "escalate", text: "This needs a spec decision." },
     "planner-escalated",
   ],
 ] as const) {
-  test(`Planner question hands off to the Operator for ${reason}`, async () => {
+  test(`Planner question hands off to the Operator for ${reason} (${JSON.stringify(outcome)})`, async () => {
     using f = fixture({
-      questions: [routineQuestion],
+      questions: [{ ...routineQuestion, kind: "specification" }],
       plannerQuestion: async () => {
         if (outcome instanceof Error) throw outcome;
         return outcome;
@@ -5921,14 +5976,15 @@ test("a changed evidence record spends another attempt, but repeating the same r
   };
   using f = fixture({
     questions: [
-      routineQuestion,
-      changed,
-      { ...changed, text: "Please confirm the order again." },
+      { ...routineQuestion, kind: "specification" },
+      { ...changed, kind: "scope" },
+      {
+        ...changed,
+        kind: "specification",
+        text: "Please confirm the order again.",
+      },
     ],
-    plannerQuestion: async () => ({
-      kind: "answer",
-      text: "Follow the test fixture.",
-    }),
+    plannerQuestion: async () => plannerAnswer("Follow the test fixture."),
   });
   const conductor = f.conductor();
   for (let index = 0; index < 7; index++) await conductor.tick();
@@ -5939,6 +5995,64 @@ test("a changed evidence record spends another attempt, but repeating the same r
   assert.equal(f.calls.filter((call) => call === "ask-planner").length, 2);
 });
 
+test("the fourth specification or scope question goes to the Operator after three Planner answers", async () => {
+  using f = fixture({
+    questions: (
+      ["specification", "scope", "specification", "scope"] as const
+    ).map((kind, index) => ({
+      ...routineQuestion,
+      kind,
+      target: `example ${index}`,
+    })),
+    plannerQuestion: async () => plannerAnswer(),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 9; index++) await conductor.tick();
+  assert.equal(f.calls.filter((call) => call === "ask-planner").length, 3);
+  const view = f.store.v2TaskOperatorView(f.taskId)!;
+  assert.equal(view.plannerAnswers?.length, 3);
+  assert.equal(view.recoveryUsage?.attempts, 3);
+  assert.equal(view.holdReason, "executor-question");
+  assert.equal(view.question?.reason, "planner-specification-limit");
+  assert.equal(view.question?.canAnswer, true);
+});
+
+test("a failed gray-zone audit rolls back the answer and prevents Executor resumption", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, kind: "specification" }],
+    plannerQuestion: async () => plannerAnswer(),
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const note = f.store.getGoalNote(f.goalId)!;
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_question_audit BEFORE INSERT ON events
+    WHEN NEW.kind = 'policy.gray-allowed'
+    BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+  assert.equal(f.slotHeld(), false);
+  assert.deepEqual(f.store.getGoalNote(f.goalId), note);
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers, undefined);
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 100 })
+      .some(({ kind }) => kind === "task.question-answered"),
+  );
+  using reopened = openTestStore(f.filename);
+  await reopened.store.recoverConductorExecutions(async () => true);
+  await f.conductor(reopened.store).tick();
+  assert.equal(
+    reopened.store.v2TaskOperatorView(f.taskId)?.question?.reason,
+    "planner-interrupted",
+  );
+  assert.equal(f.calls.filter((call) => call === "ask-planner").length, 1);
+});
+
 test("PR 6 Task budget stops a new-evidence re-ask before Planner launch", async () => {
   using f = fixture({
     questions: [
@@ -5946,10 +6060,7 @@ test("PR 6 Task budget stops a new-evidence re-ask before Planner launch", async
       { ...routineQuestion, evidence: "New evidence in fixture." },
     ],
     recovery: { recoveryBudget: { maxAttempts: 1, maxElapsedMs: 60_000 } },
-    plannerQuestion: async () => ({
-      kind: "answer",
-      text: "Use the base order.",
-    }),
+    plannerQuestion: async () => plannerAnswer("Use the base order."),
   });
   const conductor = f.conductor();
   for (let index = 0; index < 5; index++) await conductor.tick();
@@ -5962,7 +6073,7 @@ test("credential hit in a Planner answer holds the Task without recording the an
   const marker = "fixture blocked credential";
   using f = fixture({
     questions: [routineQuestion],
-    plannerQuestion: async () => ({ kind: "answer", text: marker }),
+    plannerQuestion: async () => plannerAnswer(marker),
     scan: async (...sources) => {
       if (sources.includes(marker)) throw new ClaudeRunError("credential-leak");
     },
@@ -6005,7 +6116,7 @@ test("D20 serializes simultaneous sibling questions before spending Planner atte
     async plannerQuestion({ note }) {
       notes.push(note.sections.qa.length);
       if (notes.length === 1) await firstAnswer.promise;
-      return { kind: "answer", text: "Use the document's order." };
+      return plannerAnswer("Use the document's order.");
     },
   });
   const second = registerFixtureTask(
@@ -6082,7 +6193,7 @@ test("D20 defers a merged Task handoff while the Goal's Planner answers a questi
     plannerQuestion: async () => {
       entered.resolve();
       await release.promise;
-      return { kind: "answer", text: "Use the base order." };
+      return plannerAnswer("Use the base order.");
     },
   });
   const conductor = f.conductor(undefined, undefined, true);
@@ -6570,7 +6681,7 @@ for (const edit of [
       plannerQuestion: async () => {
         entered.resolve();
         await release.promise;
-        return { kind: "answer", text: "Use the original order." };
+        return plannerAnswer("Use the original order.");
       },
     });
     const conductor = f.conductor(undefined, undefined, true);
@@ -6743,7 +6854,7 @@ test("D20 finishes a valid question answer with Workplace admission closed", asy
     async plannerQuestion() {
       entered.resolve();
       await resume.promise;
-      return { kind: "answer", text: "Use the base order." };
+      return plannerAnswer("Use the base order.");
     },
   });
   const conductor = f.conductor(undefined, undefined, true);
@@ -6837,7 +6948,7 @@ test("a screened Planner answer is recorded while the Conductor drains", async (
     },
     plannerQuestion: async () => {
       f.stopScheduling();
-      return { kind: "answer", text };
+      return plannerAnswer(text);
     },
   });
   const conductor = f.conductor();
@@ -6868,7 +6979,7 @@ test("Planner elapsed time counts against the Task recovery budget", async () =>
     clock: () => time,
     plannerQuestion: async () => {
       time += turnDurationMs;
-      return { kind: "answer", text: "Use the base order." };
+      return plannerAnswer("Use the base order.");
     },
   });
   const conductor = f.conductor();
@@ -6891,7 +7002,7 @@ for (const action of ["resume", "answer"] as const) {
       clock: () => time,
       plannerQuestion: async () => {
         time += 1100;
-        return { kind: "answer", text: "Use the base order." };
+        return plannerAnswer("Use the base order.");
       },
     });
     const conductor = f.conductor();
