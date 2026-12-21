@@ -204,8 +204,8 @@ export function buildV2TaskOperatorView<Hold extends string>({
     const automaticHold =
       holdReason === "withdraw-pending"
         ? "withdraw-task-pr"
-        : holdReason === "investigator-replan"
-          ? "investigator-replan"
+        : holdReason === "investigator-replan" || holdReason === "scope-replan"
+          ? holdReason
           : stage === "plan" && holdReason === "base-unavailable"
             ? "base-retry"
             : repairInProgress

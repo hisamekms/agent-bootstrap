@@ -369,6 +369,8 @@ type WorkflowEvent =
   | "project.stall-outage-cleared"
   | "task.investigator-started"
   | "task.investigator-finished"
+  | "task.scope-routed"
+  | "task.scope-replan-finished"
   | "task.repair-state"
   | "task.repair-action-authorized"
   | "task.repair-action-started"
@@ -1350,7 +1352,7 @@ export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
     WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
       AND json_extract(data, '$.to') = 'implement'
       AND (json_extract(data, '$.from') IS NOT 'implement'
-        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild'))
+        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild', 'scope-requested'))
     ORDER BY rowid DESC LIMIT 1
   `,
       )

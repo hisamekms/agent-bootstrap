@@ -92,6 +92,7 @@ const expectedTransitions: Partial<
     "checkpoint-saved": { stage: "implement" },
     "candidate-pinned": { stage: "check" },
     "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
+    "scope-requested": { stage: "implement", roundTripDelta: 1 },
   },
   check: {
     "planner-overturned": { stage: "implement", roundTripDelta: 1 },
@@ -129,6 +130,13 @@ const ordinaryEvents: ConductorEvent[] = [
   { type: "checkpoint-saved" },
   { type: "candidate-pinned" },
   { type: "candidate-rejected" },
+  {
+    type: "scope-requested",
+    requestedBefore: false,
+    excluded: false,
+    hasJournalRoom: true,
+    replanLimitReached: false,
+  },
   { type: "check-approved" },
   { type: "check-retry" },
   { type: "check-passed" },

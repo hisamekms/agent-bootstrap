@@ -45,7 +45,19 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
-import { v2PriorReviewConcern } from "./investigator-store.ts";
+import { DIAGNOSIS_REPLAN_LIMIT } from "./investigator.ts";
+import {
+  consecutiveDiagnosisReplans,
+  scopeRequestForExecution,
+  v2PriorReviewConcern,
+} from "./investigator-store.ts";
+import {
+  canRecoverScopeExecution,
+  requestsExcludedScope,
+  scopeReply,
+  screenedScopeRequest,
+  type ScopeRequestEvidence,
+} from "./scope-request.ts";
 import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
 import { ExecutorVmStartCancelled, type VmJobSnapshot } from "./vm-job.ts";
@@ -61,7 +73,7 @@ import {
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
-import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
+import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { GoalPlannerFailure } from "./goal-planning.ts";
 import {
   parsePlannerQuestionAnswer,
@@ -218,6 +230,7 @@ type StageFailure = {
   id: string;
   code: string;
   stoppedByConductor?: true;
+  scopeRequest?: ScopeRequestEvidence;
   usageLimited?: boolean;
   evidence?: Pick<
     NonNullable<ActorResult["networkTransient"]>["evidence"],
@@ -270,6 +283,7 @@ type ConductorTasks = Pick<
   | "readV2VerificationDigest"
   | "readV2RecoverySettings"
   | "readV2Journal"
+  | "readV2Note"
 > & {
   openV2(...args: Parameters<V2TaskExecutor["openV2"]>): Promise<Attempt>;
 };
@@ -1129,6 +1143,9 @@ export class Conductor {
           hasHostOutage: () =>
             Boolean(this.#options.observeHostRecovery?.().outage),
           readInvestigatorJournal: this.#options.tasks.readV2Journal?.bind(
+            this.#options.tasks,
+          ),
+          readScopeNote: this.#options.tasks.readV2Note?.bind(
             this.#options.tasks,
           ),
           canResumeRepairAttempt: async (state) => {
@@ -2213,7 +2230,7 @@ export class Conductor {
       )
         throw error;
       if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else this.#advance(task, state, actorFailed(error.code));
       return;
     }
@@ -2324,7 +2341,7 @@ export class Conductor {
           "environment-resolve-config-changed",
         );
       else if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
@@ -2445,7 +2462,7 @@ export class Conductor {
       ))
         throw error;
       if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(
           task,
@@ -2460,7 +2477,7 @@ export class Conductor {
       attempt.verificationDigest !== verificationDigest
     ) {
       if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
@@ -2473,7 +2490,7 @@ export class Conductor {
       !this.#retryableStagePause(priorFailure.code) &&
       !this.#hasStageResult(state, tail, priorFailure)
     ) {
-      this.#recordActorFailure(task, state, priorFailure);
+      await this.#recordActorFailure(task, state, priorFailure);
       return;
     }
     if (priorFailure?.code === "workplace-drain-active") {
@@ -2539,6 +2556,7 @@ export class Conductor {
         tail,
         events,
         resumingPinnedStage,
+        priorFailure,
       ))
     )
       return;
@@ -3260,9 +3278,16 @@ export class Conductor {
           ))
       )
         return null;
-      const code =
+      const scopeRequest =
         mode === "task" &&
-        (row.code === "needs-scope" || row.code === "scope-request-unrecorded")
+        (row.code === "needs-scope" || row.code === "interrupted")
+          ? scopeRequestForExecution(db, state.taskId, row.id)
+          : undefined;
+      const code = scopeRequest
+        ? "needs-scope"
+        : mode === "task" &&
+            (row.code === "needs-scope" ||
+              row.code === "scope-request-unrecorded")
           ? "no-changes"
           : row.code;
       const paths = row.paths
@@ -3287,6 +3312,7 @@ export class Conductor {
           : undefined;
       return {
         id: row.id,
+        ...(scopeRequest && { scopeRequest }),
         ...(row.stoppedByConductor === 1 && { stoppedByConductor: true }),
         code: paths
           ? rejectedCode(paths)
@@ -3310,8 +3336,14 @@ export class Conductor {
   #hasStageResult(
     state: V2Task,
     tail: IntegrationEvent | undefined,
-    failure: { id: string; code: string },
+    failure: StageFailure,
   ) {
+    if (state.stage === "implement" && tail?.kind === "scope.requested")
+      return (
+        tail.status === "valid" &&
+        !failure.scopeRequest &&
+        canRecoverScopeExecution(failure.code)
+      );
     if (state.stage === "ai-review" && tail?.kind === "review.submitted")
       return tail.run === failure.id;
     return (
@@ -3326,7 +3358,7 @@ export class Conductor {
     );
   }
 
-  #recordActorFailure(task: Task, state: V2Task, failure: StageFailure) {
+  async #recordActorFailure(task: Task, state: V2Task, failure: StageFailure) {
     recordConductorBoundary(this.#options.store, failure.code);
     if (failure.code === "interrupted" && !this.#canContinue()) return;
     if (
@@ -3343,6 +3375,15 @@ export class Conductor {
     }
     if (failure.code === "stale-task-stage")
       throw new OrchestratorStoreError("stale-task-stage");
+    if (failure.code === "needs-scope" && failure.scopeRequest) {
+      await this.#routeScopeRequest(
+        task,
+        state,
+        failure.id,
+        failure.scopeRequest,
+      );
+      return;
+    }
     const run = state.stage === "check" ? this.#runningCheck(task.id) : null;
     if (this.#recoverActorFailure(state, failure, run)) return;
     this.#finishCheck(
@@ -3354,6 +3395,101 @@ export class Conductor {
       { code: failure.code },
       failure.id,
     );
+  }
+
+  async #routeScopeRequest(
+    task: Task,
+    state: V2Task,
+    executionId: string,
+    evidence: ScopeRequestEvidence,
+    recovered?: true,
+  ) {
+    const { store, tasks, scan } = this.#options;
+    let request: Awaited<ReturnType<typeof screenedScopeRequest>>;
+    try {
+      const read = tasks.readV2Note?.bind(tasks);
+      if (!read) throw new Error("scope-note-unavailable");
+      request = await screenedScopeRequest(
+        evidence,
+        (digest, limit) => read(task.id, state.journalAttempt, digest, limit),
+        scan,
+      );
+    } catch (error) {
+      this.#advance(task, state, actorFailed(credentialHoldReason(error)));
+      return;
+    }
+    this.#finishActiveRecovery(task.id);
+    store.conductorWrite((db, audit) => {
+      if (
+        v2Task(db, task.id)?.revision !== state.revision ||
+        store.v2GoalDiscardRequested(state.goalId) ||
+        !this.#canContinue()
+      )
+        return;
+      if (recovered && !scopeRequestForExecution(db, task.id, executionId)) {
+        store.recordTaskScopeRequest(
+          task.id,
+          {
+            attempt: task.retries,
+            executionId,
+            paths: evidence.paths,
+            reasonDigest: evidence.reasonDigest,
+            reasonBytes: evidence.reasonBytes,
+          },
+          { v2: true, recovered: true },
+        );
+      }
+      const note = readGoalNote(db, task.goalId);
+      const excluded = requestsExcludedScope(note, request);
+      const requestedBefore = !!db
+        .query(
+          `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+          AND kind = 'task.scope-routed' LIMIT 1`,
+        )
+        .get(task.id);
+      const result = decide(
+        state,
+        {
+          type: "scope-requested",
+          requestedBefore,
+          excluded,
+          hasJournalRoom: state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
+          replanLimitReached:
+            consecutiveDiagnosisReplans(db, task.goalId) >=
+            DIAGNOSIS_REPLAN_LIMIT,
+        },
+        task.content.budgets,
+      );
+      const action =
+        result.hold === "replan-limit"
+          ? "human"
+          : result.hold
+            ? "replan"
+            : "reply";
+      audit.append("task.scope-routed", "task", task.id, {
+        action,
+        excluded,
+        executionId,
+        revision: state.revision + 1,
+        goalNoteVersion: note?.version ?? null,
+        stop: { kind: "scope-recovery", code: "needs-scope" },
+      });
+      if (action === "reply") {
+        // Use the same unpinned feedback delivery as an Investigator revision.
+        saveV2CheckEvidence(db, task.id, state.revision + 1, "feedback", {
+          notes: scopeReply,
+          diagnosis: true,
+        });
+      }
+      return transitionV2Task(db, audit, task.id, state.revision, {
+        ...(action === "reply" && this.#freshAttempt(state)),
+        stage: result.stage,
+        reason: result.hold ?? result.reason,
+        holdReason: result.hold ?? null,
+        roundTrips: state.roundTrips + result.roundTripDelta,
+        ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),
+      });
+    });
   }
 
   #holdExpiredRecovery(state: V2Task) {
@@ -3867,7 +4003,7 @@ export class Conductor {
         );
         return;
       }
-      this.#recordActorFailure(
+      await this.#recordActorFailure(
         task,
         state,
         this.#stageFailure(state) ?? {
@@ -4186,7 +4322,7 @@ export class Conductor {
         return;
       }
       if (!checked.failure) throw new Error("missing-v2-verification-evidence");
-      this.#recordActorFailure(
+      await this.#recordActorFailure(
         task,
         state,
         this.#stageFailure(state) ?? {
@@ -5311,7 +5447,7 @@ export class Conductor {
       return;
     }
     if (!reviewed.failure) throw new Error("missing-v2-review-evidence");
-    this.#recordActorFailure(
+    await this.#recordActorFailure(
       task,
       state,
       this.#stageFailure(state) ?? {
@@ -5732,6 +5868,7 @@ export class Conductor {
     tail: IntegrationEvent,
     events: readonly IntegrationEvent[],
     resumingPinnedStage: boolean,
+    priorFailure: StageFailure | null,
   ) {
     if (
       state.stage === "implement" &&
@@ -5841,8 +5978,17 @@ export class Conductor {
       return true;
     }
     if (tail.kind === "scope.requested") {
-      // Older attempts may have journaled a request after collecting no changes.
-      this.#advance(task, state, actorFailed("no-changes"));
+      if (tail.status === "invalid") {
+        this.#advance(task, state, actorFailed("no-changes"));
+      } else {
+        if (
+          state.stage !== "implement" ||
+          !priorFailure ||
+          !canRecoverScopeExecution(priorFailure.code)
+        )
+          throw new Error("invalid-v2-journal-stage");
+        await this.#routeScopeRequest(task, state, priorFailure.id, tail, true);
+      }
       return true;
     }
     if (

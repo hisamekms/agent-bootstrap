@@ -78,13 +78,15 @@ function currentTask(
     return {
       ...running(),
       note:
-        repair === "repairing" || hold === "investigator-replan"
-          ? "修理中"
-          : repair === "investigating"
-            ? "調査中"
-            : hold === "transient-stage-retry"
-              ? "再試行を待機中"
-              : "自動回復中",
+        hold === "scope-replan"
+          ? "計画し直し中"
+          : repair === "repairing" || hold === "investigator-replan"
+            ? "修理中"
+            : repair === "investigating"
+              ? "調査中"
+              : hold === "transient-stage-retry"
+                ? "再試行を待機中"
+                : "自動回復中",
     };
   if (
     !waiting &&

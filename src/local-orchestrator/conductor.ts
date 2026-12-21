@@ -56,6 +56,13 @@ export type ConductorEvent =
     }
   | { type: "actor-failed"; code: string }
   | {
+      type: "scope-requested";
+      requestedBefore: boolean;
+      excluded: boolean;
+      hasJournalRoom: boolean;
+      replanLimitReached: boolean;
+    }
+  | {
       type: "interrupted";
       restartImplementation?: boolean;
       limitReached?: boolean;
@@ -116,7 +123,10 @@ const eventCommands = {
   "pr-merged": commands.prMerged,
   "pr-closed": commands.prClosed,
 } satisfies Record<
-  Exclude<ConductorEvent["type"], "actor-failed" | "interrupted">,
+  Exclude<
+    ConductorEvent["type"],
+    "actor-failed" | "interrupted" | "scope-requested"
+  >,
   (flow: Workflow.TaskFlow, limits: { maxRetries: number }) => unknown
 >;
 
@@ -133,6 +143,8 @@ function decideEvent(
   switch (event.type) {
     case "actor-failed":
       return commands.actorFailed(flow, event);
+    case "scope-requested":
+      return commands.scopeRequested(flow, { ...event, ...limits });
     case "interrupted":
       return commands.interrupted(flow, {
         restartImplementation: event.restartImplementation ?? false,

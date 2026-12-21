@@ -25,6 +25,7 @@ const interruptionHold = (
 ) => setHold(Workflow.taskInterruptionHold(flow.hold, params.limitReached));
 
 const interruptionChoice = Workflow.checkInterruptedTaskFlowChoice({});
+const scopeRequestChoice = Workflow.checkScopeRequestedTaskFlowChoice({});
 
 export const taskFlowCommands = {
   started: Workflow.decideStartedTaskFlow({
@@ -41,6 +42,18 @@ export const taskFlowCommands = {
   }),
   candidateRejected: Workflow.decideCandidateRejectedTaskFlow({
     Implement: retry,
+  }),
+  scopeRequested: Workflow.decideScopeRequestedTaskFlow((flow, params) => {
+    const choice = scopeRequestChoice(flow, params);
+    if (choice.reply)
+      return ok({
+        reply: {
+          set: { roundTrips: Workflow.nextTaskRoundTrip(flow.roundTrips) },
+          events: {},
+        },
+      });
+    if (choice.replan) return ok({ replan: setHold("scope-replan") });
+    return ok({ exhausted: setHold("replan-limit") });
   }),
   checkApproved: Workflow.decideCheckApprovedTaskFlow({
     Check: () => ok({ Check: unchanged }),

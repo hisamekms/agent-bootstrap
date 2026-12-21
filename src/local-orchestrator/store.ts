@@ -70,6 +70,7 @@ import {
   plannerQuestionAnswers,
   plannerAnswerHistory,
   plannerQuestionHumanBases,
+  readPlannerOverturn,
   replacePlannerAnswer,
 } from "./executor-question.ts";
 import {
@@ -290,6 +291,7 @@ import {
 } from "../instruction-layers.ts";
 import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
 import {
+  canRecoverScopeExecution,
   validScopeRequestPaths,
   type ScopeRequestEvidence,
 } from "./scope-request.ts";
@@ -1553,7 +1555,7 @@ const eventColumns =
 // A v2 hold the host or the Investigator is still working on.
 const v2AutomaticHold = (
   s: string,
-) => `(${s}.hold_reason = 'investigator-replan'
+) => `(${s}.hold_reason IN ('investigator-replan', 'scope-replan')
   OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern')
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
@@ -4031,7 +4033,11 @@ export class OrchestratorStore {
 
   plannerAnswerHistory(before?: number) {
     return this.workflowRead((db) =>
-      db.transaction(() => plannerAnswerHistory(db, before)).deferred(),
+      db
+        .transaction(() =>
+          plannerAnswerHistory(db, this.#hostCheckJob(), before),
+        )
+        .deferred(),
     );
   }
 
@@ -4059,46 +4065,44 @@ export class OrchestratorStore {
     if (builtInCredentialMatch(text) || containsCredentialToken(text))
       return { ok: false as const, error: "credential-leak" as const };
     return this.workflowWrite((db, audit) => {
-      this.#assertNoRunningV2HostCheck();
       const taskId = this.#taskId(identifier(taskKey));
-      const state = v2Task(db, taskId);
-      const goal = state && this.#goal(state.goalId);
-      if (
-        !state ||
-        !goal ||
-        this.#hostCheckJob() ||
-        (goal.status !== "active" && goal.status !== "done")
-      )
-        throw new OrchestratorStoreError("invalid-transition");
-      this.#assertGoalNotDiscarding(goal.id);
+      const current = v2Task(db, taskId);
+      const goalStatus = current
+        ? this.#goal(current.goalId)?.status
+        : undefined;
+      const id = identifier(answerEventId);
+      const availability = readPlannerOverturn(
+        db,
+        current,
+        goalStatus,
+        this.#hostCheckJob(),
+        id,
+      );
+      if (!availability.ok)
+        throw new OrchestratorStoreError(availability.error);
+      const { state, answer } = availability;
       const merged = state.stage === "done";
-      if (
-        !merged &&
-        (goal.status !== "active" ||
-          state.stage === "withdrawn" ||
-          state.stage === "plan" ||
-          state.holdReason ||
-          state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT)
-      )
-        throw new OrchestratorStoreError("invalid-transition");
-      if (!merged && v2UnresolvedMergeIntents(db, taskId).length)
-        throw new OrchestratorStoreError("merge-in-flight");
       const correction = replacePlannerAnswer(
         db,
         audit,
         state,
-        identifier(answerEventId),
+        id,
+        answer,
         text,
       );
-      if (!correction) throw new OrchestratorStoreError("invalid-transition");
       if (!correction.ok) return correction;
       if (merged) {
-        if (goal.status === "done") {
-          audit.append("goal.planner-correction-reopened", "goal", goal.id, {
-            correctionId: correction.correctionId,
-          });
+        if (goalStatus === "done") {
+          audit.append(
+            "goal.planner-correction-reopened",
+            "goal",
+            state.goalId,
+            {
+              correctionId: correction.correctionId,
+            },
+          );
           db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(
-            goal.id,
+            state.goalId,
           );
         }
         return { ok: true as const, delivery: "planning" as const };
@@ -5776,7 +5780,10 @@ ${text}`,
         });
         transitionV2Task(db, audit, old.taskId, old.revision, {
           stage: "withdrawn",
-          reason: "diagnosis-replan",
+          reason:
+            old.holdReason === "scope-replan"
+              ? "scope-replan"
+              : "diagnosis-replan",
           holdReason: null,
         });
         this.#run(
@@ -9251,17 +9258,26 @@ ${text}`,
       reasonBytes,
       humanReviewPaths,
     }: TaskScopeRequest,
+    options?: { v2: true; recovered?: true },
   ): boolean {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const execution = required(this.#execution(identifier(executionId)));
+      const eligible = options?.recovered
+        ? execution.status === "failed" &&
+          execution.startedAt !== null &&
+          execution.requestedByJson === '{"kind":"host"}' &&
+          canRecoverScopeExecution(
+            execution.resultJson && JSON.parse(execution.resultJson)?.code,
+          )
+        : execution.status === "running";
       if (
-        !this.#taskImplementing(task) ||
+        !this.#taskImplementing(task, options) ||
         task.retries !== attempt ||
         execution.taskId !== task.id ||
         execution.actor !== "Executor" ||
         execution.mode !== "task" ||
-        execution.status !== "running"
+        !eligible
       )
         throw new OrchestratorStoreError("invalid-transition");
       if (
@@ -9290,6 +9306,7 @@ ${text}`,
                 paths,
                 reasonDigest,
                 reasonBytes,
+                ...(options?.recovered && { recovered: true }),
                 ...(humanReviewPaths !== undefined && { humanReviewPaths }),
               },
               { executionId },
@@ -9297,9 +9314,9 @@ ${text}`,
           })
           .deferred();
         return true;
-      } catch {
-        // A rejected evidence write rolls back independently. The caller
-        // can still record the failure as no-changes.
+      } catch (error) {
+        if (options?.v2) throw error;
+        // v1 can still record the failure as no-changes.
         return false;
       }
     });

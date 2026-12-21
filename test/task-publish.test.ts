@@ -968,6 +968,11 @@ const recoverableHoldCodes = {
 
 test("Inbox follows all classified holds, legacy aliases and unknown codes", async () => {
   using f = fixture();
+  const automatic = new Map([
+    ["investigator-replan", "investigator-replan"],
+    ["scope-replan", "scope-replan"],
+    ["withdraw-pending", "withdraw-task-pr"],
+  ]);
   // The journal stores free-form reasons from actors and older releases.
   // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
   for (const holdReason of [
@@ -985,8 +990,8 @@ test("Inbox follows all classified holds, legacy aliases and unknown codes", asy
     const { wait } = f.store.v2TaskOperatorView(f.taskId)!;
     assert.ok(wait, holdReason);
     assert.equal(
-      wait.nextAutomatic === null,
-      holdReason !== "investigator-replan" && holdReason !== "withdraw-pending",
+      wait.nextAutomatic,
+      automatic.get(holdReason) ?? null,
       holdReason,
     );
     await assertTaskInbox(f, wait);

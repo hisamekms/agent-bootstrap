@@ -10,8 +10,12 @@ import {
   planGoal,
   type GoalPlanner,
 } from "../src/local-orchestrator/goal-planning.ts";
+import { writeGoalNote } from "../src/local-orchestrator/goal-planning-store.ts";
 import { dispatchPolicy } from "../src/local-orchestrator/operator-api.ts";
-import { transitionV2Task } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  MAX_V2_JOURNAL_ATTEMPT,
+  transitionV2Task,
+} from "../src/local-orchestrator/workflow-store.ts";
 import { validTaskChanges } from "../src/operator-ui/web/protocol.ts";
 import {
   openTestStore,
@@ -202,6 +206,68 @@ test("operator Planner correction replaces the canonical record, counts one revi
     { ...routing, total: 1, overturned: 1 },
   );
 });
+
+test("Planner history disables correction at the journal attempt limit", async () => {
+  using fixture = orchestratorFixture("planner-answer-attempt-limit-");
+  const { store } = fixture;
+  const { taskId, taskRef, goalId } = setup(store);
+  const [entry] = (await history(store)).entries;
+  assert.equal(entry?.canOverturn, true);
+  store.workflowWrite((db, audit) => {
+    const state = store.v2Task(taskId)!;
+    const exhausted = transitionV2Task(db, audit, taskId, state.revision, {
+      stage: state.stage,
+      reason: "fixture-attempt-limit",
+      journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+    });
+    assert.equal(exhausted?.holdReason, null);
+  });
+  const [limited] = (await history(store)).entries;
+  assert.equal(limited?.canOverturn, false);
+  const note = store.getGoalNote(goalId);
+  assert.deepEqual(
+    await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
+      taskRef,
+      answerEventId: entry!.answerEventId,
+      text: "Use descending order.",
+    }),
+    { error: { code: "invalid-transition" } },
+  );
+  assert.deepEqual(store.getGoalNote(goalId), note);
+});
+
+for (const section of ["qa", "decisions"] as const) {
+  test(`Planner history disables correction when the original ${section} entry is missing`, async () => {
+    using fixture = orchestratorFixture("planner-answer-missing-record-");
+    const { store } = fixture;
+    const { goalId, taskRef } = setup(store);
+    const note = store.getGoalNote(goalId)!;
+    store.workflowWrite((db, audit) => {
+      const result = writeGoalNote(
+        db,
+        audit,
+        goalId,
+        { ...note.sections, [section]: [] },
+        note.sections["purpose-acceptance"][0]!.provenance,
+      );
+      assert.ok(result.ok, JSON.stringify(result));
+    });
+    const [entry] = (await history(store)).entries;
+    assert.partialDeepStrictEqual(entry, {
+      taskRef,
+      overturned: false,
+      canOverturn: false,
+    });
+    assert.deepEqual(
+      await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
+        taskRef,
+        answerEventId: entry!.answerEventId,
+        text: "Use descending order.",
+      }),
+      { error: { code: "invalid-transition" } },
+    );
+  });
+}
 
 test("a merged Planner correction reopens planning for a repair Task", async () => {
   using fixture = orchestratorFixture("planner-answer-replan-");

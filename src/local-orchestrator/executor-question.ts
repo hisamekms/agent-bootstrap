@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { v2GoalDiscardOrigin } from "./goal-discard-store.ts";
 import { readGoalNote, writeGoalNote } from "./goal-planning-store.ts";
 import {
   sliceForActor,
@@ -16,7 +17,13 @@ import {
 import type { RecoveryCause } from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
 import {
+  plannerOverturnError,
+  type TaskActionHostCheck,
+} from "./v2-task-action-rules.ts";
+import {
+  MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
+  v2UnresolvedMergeIntents,
   type V2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
@@ -163,27 +170,59 @@ export function plannerQuestionAsksHuman(
   return basis !== undefined && plannerQuestionHumanBases(db).has(basis);
 }
 
+type PlannerOverturnState = Pick<
+  V2Task,
+  "taskId" | "goalId" | "stage" | "holdReason" | "journalAttempt"
+>;
+type PlannerOverturnGoalStatus = Parameters<
+  typeof plannerOverturnError
+>[0]["goalStatus"];
+
+export function readPlannerOverturn<State extends PlannerOverturnState>(
+  db: Connection,
+  state: State | null,
+  goalStatus: PlannerOverturnGoalStatus,
+  hostCheck: TaskActionHostCheck,
+  answerEventId: string,
+) {
+  const answer = state && plannerAnswerInGoalNote(db, state, answerEventId);
+  const error = plannerOverturnError({
+    state,
+    goalStatus,
+    hostCheck,
+    goalDiscarding: !!state && Boolean(v2GoalDiscardOrigin(db, state.goalId)),
+    hasJournalRoom: !!state && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
+    unresolvedMerge:
+      !!state && v2UnresolvedMergeIntents(db, state.taskId).length > 0,
+    hasAnswer: Boolean(answer),
+  });
+  if (error || !state || !answer)
+    return { ok: false, error: error ?? "invalid-transition" } as const;
+  return { ok: true, state, answer } as const;
+}
+
 export function plannerAnswerHistory(
   db: Connection,
+  hostCheck: TaskActionHostCheck,
   before?: number,
 ): PlannerAnswerHistory {
   const rows = db
     .query<
-      AnswerRow & {
-        position: number;
-        answerEventId: string;
-        taskRef: string;
-        at: string;
-        overturned: number;
-        canOverturn: number;
-      }
+      AnswerRow &
+        PlannerOverturnState & {
+          position: number;
+          answerEventId: string;
+          taskRef: string;
+          at: string;
+          overturned: number;
+          goalStatus: PlannerOverturnGoalStatus;
+        }
     >(
       `SELECT a.rowid AS position, a.id AS answerEventId, a.at,
        json_extract(a.data, '$.id') AS id, json_extract(a.data, '$.text') AS text,
        g.data AS evidence, o.id IS NOT NULL AS overturned,
-       o.id IS NULL AND (s.stage = 'done' OR (s.stage NOT IN ('plan', 'withdrawn')
-         AND s.hold_reason IS NULL)) AND goal.status IN ('active', 'done') AS canOverturn,
-       t.ref AS taskRef
+       t.ref AS taskRef, t.id AS taskId, t.goal_id AS goalId, goal.status AS goalStatus,
+       s.stage, s.hold_reason AS holdReason, s.journal_attempt AS journalAttempt
      ${plannerAnswerRows}
        JOIN tasks t ON t.id = a.subject_id
        JOIN task_stages s ON s.task_id = t.id
@@ -204,13 +243,15 @@ export function plannerAnswerHistory(
   const askHuman = plannerQuestionHumanBases(db);
   return {
     entries: page.map(
-      ({ answerEventId, taskRef, at, overturned, canOverturn, ...row }) => ({
+      ({ answerEventId, taskRef, at, overturned, goalStatus, ...row }) => ({
         ...recordedAnswer(row),
         answerEventId,
         taskRef,
         at,
         overturned: Boolean(overturned),
-        canOverturn: Boolean(canOverturn),
+        canOverturn:
+          !overturned &&
+          readPlannerOverturn(db, row, goalStatus, hostCheck, answerEventId).ok,
       }),
     ),
     ...(rows.length > page.length && { nextBefore: page.at(-1)!.position }),
@@ -226,17 +267,15 @@ export function plannerAnswerHistory(
   };
 }
 
-export function replacePlannerAnswer(
+function plannerAnswerInGoalNote(
   db: Connection,
-  audit: WorkflowAudit,
-  state: V2Task,
+  state: PlannerOverturnState,
   answerEventId: string,
-  text: string,
 ) {
   const answer = overturnablePlannerAnswer(db, state.taskId, answerEventId);
   const note = readGoalNote(db, state.goalId);
   if (!answer || !note) return null;
-  const { sourceRecordId, questionId, basis, questionKind } = answer;
+  const { sourceRecordId, questionId } = answer;
   const qa = note.sections.qa.find(
     ({ question, response }) =>
       question.provenance.sourceRecordId === questionId &&
@@ -245,7 +284,26 @@ export function replacePlannerAnswer(
   const original = note.sections.decisions.find(
     ({ provenance }) => provenance.sourceRecordId === sourceRecordId,
   );
-  if (!qa || !original?.provisional) return null;
+  return qa && original?.provisional ? { ...answer, note, qa, original } : null;
+}
+
+export function replacePlannerAnswer(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  answerEventId: string,
+  answer: NonNullable<ReturnType<typeof plannerAnswerInGoalNote>>,
+  text: string,
+) {
+  const {
+    note,
+    qa,
+    original,
+    sourceRecordId,
+    questionId,
+    basis,
+    questionKind,
+  } = answer;
   const provenance: GoalNoteProvenance = {
     writer: "human",
     trust: "canonical",

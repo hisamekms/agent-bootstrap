@@ -102,6 +102,9 @@ export type Options = {
   branchCollision?: boolean;
   branchError?: Error;
   workerError?: Error;
+  readV2Note?: NonNullable<
+    ConstructorParameters<typeof Conductor>[0]["tasks"]["readV2Note"]
+  >;
   allowConcurrentSlots?: boolean;
   goalConcurrency?: number;
   vmSlots?: number;
@@ -296,6 +299,7 @@ export function fixture(options: Options = {}) {
         cancelExecutorVmWait: vmJobs.cancelExecutorWait,
       }),
       tasks: {
+        ...(options.readV2Note && { readV2Note: options.readV2Note }),
         ...(options.importV2Base && { importV2Base: options.importV2Base }),
         async readV2Journal(id, attempt) {
           if (options.onReadV2Journal) await options.onReadV2Journal();

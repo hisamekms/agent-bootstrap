@@ -328,7 +328,7 @@ export interface InvalidTaskTransition {
 /**
  * Fields shared by every state of Task の段階遷移 (TaskFlow).
  * @invariant integer.roundTrips: roundTrips contains only integers
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export interface TaskFlowCommon {
     /** Task ID */
@@ -337,62 +337,62 @@ export interface TaskFlowCommon {
     readonly hold: string;
 }
 
-/** @see model/workflow/task-flow.dt:24 */
+/** @see model/workflow/task-flow.dt:28 */
 export interface PlanTaskFlow extends TaskFlowCommon {
     readonly state: 'Plan';
 }
 
-/** @see model/workflow/task-flow.dt:25 */
+/** @see model/workflow/task-flow.dt:29 */
 export interface ImplementTaskFlow extends TaskFlowCommon {
     readonly state: 'Implement';
 }
 
-/** @see model/workflow/task-flow.dt:26 */
+/** @see model/workflow/task-flow.dt:30 */
 export interface CheckTaskFlow extends TaskFlowCommon {
     readonly state: 'Check';
 }
 
-/** @see model/workflow/task-flow.dt:27 */
+/** @see model/workflow/task-flow.dt:31 */
 export interface AiReviewTaskFlow extends TaskFlowCommon {
     readonly state: 'AiReview';
 }
 
-/** @see model/workflow/task-flow.dt:28 */
+/** @see model/workflow/task-flow.dt:32 */
 export interface HumanReviewTaskFlow extends TaskFlowCommon {
     readonly state: 'HumanReview';
 }
 
-/** @see model/workflow/task-flow.dt:29 */
+/** @see model/workflow/task-flow.dt:33 */
 export interface MergeQueueTaskFlow extends TaskFlowCommon {
     readonly state: 'MergeQueue';
 }
 
-/** @see model/workflow/task-flow.dt:30 */
+/** @see model/workflow/task-flow.dt:34 */
 export interface DoneTaskFlow extends TaskFlowCommon {
     readonly state: 'Done';
 }
 
-/** @see model/workflow/task-flow.dt:31 */
+/** @see model/workflow/task-flow.dt:35 */
 export interface WithdrawnTaskFlow extends TaskFlowCommon {
     readonly state: 'Withdrawn';
 }
 
 /**
  * Task の段階遷移
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export type TaskFlow = PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow | DoneTaskFlow | WithdrawnTaskFlow;
 
 /**
  * Restores a trusted TaskFlow value after caller-side decoding, validation and migration.
  * This function does not validate persisted data, invariants or kind–state pairs.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export const restoreTaskFlow = (trusted: TaskFlow): TaskFlow => trusted;
 
 /**
  * The fields of TaskFlow as data for `decide`: the common fields, and the fields of each state on top of them.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export const TaskFlowShape: Shape = {
     fields: ['id', 'roundTrips', 'hold'],
@@ -401,7 +401,7 @@ export const TaskFlowShape: Shape = {
 
 /**
  * The invariants of TaskFlow (those of every state) that an aggregate violates, in declaration order; empty when it holds them all.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export function checkTaskFlowCommon(taskFlow: TaskFlowCommon): readonly 'integer.roundTrips'[] {
     const violated: 'integer.roundTrips'[] = [];
@@ -411,7 +411,7 @@ export function checkTaskFlowCommon(taskFlow: TaskFlowCommon): readonly 'integer
 
 /**
  * The invariants of TaskFlow in state Plan (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:24
+ * @see model/workflow/task-flow.dt:28
  */
 export function checkPlanTaskFlow(taskFlow: PlanTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -419,7 +419,7 @@ export function checkPlanTaskFlow(taskFlow: PlanTaskFlow): readonly 'integer.rou
 
 /**
  * The invariants of TaskFlow in state Implement (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:25
+ * @see model/workflow/task-flow.dt:29
  */
 export function checkImplementTaskFlow(taskFlow: ImplementTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -427,7 +427,7 @@ export function checkImplementTaskFlow(taskFlow: ImplementTaskFlow): readonly 'i
 
 /**
  * The invariants of TaskFlow in state Check (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:26
+ * @see model/workflow/task-flow.dt:30
  */
 export function checkCheckTaskFlow(taskFlow: CheckTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -435,7 +435,7 @@ export function checkCheckTaskFlow(taskFlow: CheckTaskFlow): readonly 'integer.r
 
 /**
  * The invariants of TaskFlow in state AiReview (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:27
+ * @see model/workflow/task-flow.dt:31
  */
 export function checkAiReviewTaskFlow(taskFlow: AiReviewTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -443,7 +443,7 @@ export function checkAiReviewTaskFlow(taskFlow: AiReviewTaskFlow): readonly 'int
 
 /**
  * The invariants of TaskFlow in state HumanReview (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:28
+ * @see model/workflow/task-flow.dt:32
  */
 export function checkHumanReviewTaskFlow(taskFlow: HumanReviewTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -451,7 +451,7 @@ export function checkHumanReviewTaskFlow(taskFlow: HumanReviewTaskFlow): readonl
 
 /**
  * The invariants of TaskFlow in state MergeQueue (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:29
+ * @see model/workflow/task-flow.dt:33
  */
 export function checkMergeQueueTaskFlow(taskFlow: MergeQueueTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -459,7 +459,7 @@ export function checkMergeQueueTaskFlow(taskFlow: MergeQueueTaskFlow): readonly 
 
 /**
  * The invariants of TaskFlow in state Done (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:30
+ * @see model/workflow/task-flow.dt:34
  */
 export function checkDoneTaskFlow(taskFlow: DoneTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -467,7 +467,7 @@ export function checkDoneTaskFlow(taskFlow: DoneTaskFlow): readonly 'integer.rou
 
 /**
  * The invariants of TaskFlow in state Withdrawn (the aggregate's, by `checkTaskFlowCommon`, and the state's) that an aggregate violates, in declaration order.
- * @see model/workflow/task-flow.dt:31
+ * @see model/workflow/task-flow.dt:35
  */
 export function checkWithdrawnTaskFlow(taskFlow: WithdrawnTaskFlow): readonly 'integer.roundTrips'[] {
     return checkTaskFlowCommon(taskFlow);
@@ -475,7 +475,7 @@ export function checkWithdrawnTaskFlow(taskFlow: WithdrawnTaskFlow): readonly 'i
 
 /**
  * The invariants of TaskFlow in the state it is in that an aggregate violates (see the check of each state).
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export function checkTaskFlow(taskFlow: TaskFlow): readonly 'integer.roundTrips'[] {
     switch (taskFlow.state) {
@@ -495,7 +495,7 @@ export function checkTaskFlow(taskFlow: TaskFlow): readonly 'integer.roundTrips'
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export type StartedTaskFlowCommand = (
     taskFlow: PlanTaskFlow,
@@ -512,7 +512,7 @@ export type StartedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * Plan -> Implement — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export type StartedTaskFlowDecision = {
     /** @emits nothing */
@@ -526,7 +526,7 @@ export type StartedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.started that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export function checkStartedTaskFlowRequires(taskFlow: PlanTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -536,7 +536,7 @@ export function checkStartedTaskFlowRequires(taskFlow: PlanTaskFlow): 'unheld' |
 /**
  * The first postcondition of TaskFlow.started that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export function checkStartedTaskFlowEnsures(taskFlow: PlanTaskFlow, value: SuccessOf<StartedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:started->Implement.unchanged.id' | 'Workflow.TaskFlow:started->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:started->Implement.unchanged.hold'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Plan') {
@@ -549,7 +549,7 @@ export function checkStartedTaskFlowEnsures(taskFlow: PlanTaskFlow, value: Succe
 /**
  * Build the TaskFlow.started command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export function decideStartedTaskFlow(decision: StartedTaskFlowDecision): StartedTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -579,7 +579,7 @@ export function decideStartedTaskFlow(decision: StartedTaskFlowDecision): Starte
  * @requires baseUnavailable else InvalidTaskTransition: hold == "base-unavailable"
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export type BaseRetryTaskFlowCommand = (
     taskFlow: PlanTaskFlow,
@@ -596,7 +596,7 @@ export type BaseRetryTaskFlowCommand = (
  * @requires baseUnavailable else InvalidTaskTransition: hold == "base-unavailable"
  * @changes hold
  * Plan -> Plan — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export type BaseRetryTaskFlowDecision = {
     /** @emits nothing */
@@ -610,7 +610,7 @@ export type BaseRetryTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.baseRetry that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export function checkBaseRetryTaskFlowRequires(taskFlow: PlanTaskFlow): 'baseUnavailable' | undefined {
     if (!(taskFlow.hold === 'base-unavailable')) return 'baseUnavailable';
@@ -620,7 +620,7 @@ export function checkBaseRetryTaskFlowRequires(taskFlow: PlanTaskFlow): 'baseUna
 /**
  * The first postcondition of TaskFlow.baseRetry that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export function checkBaseRetryTaskFlowEnsures(taskFlow: PlanTaskFlow, value: SuccessOf<BaseRetryTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:baseRetry.changes.hold' | 'Workflow.TaskFlow:baseRetry->Plan.unchanged.id' | 'Workflow.TaskFlow:baseRetry->Plan.unchanged.roundTrips'> | undefined {
     if ('Plan' in value && value.Plan !== undefined && taskFlow.state === 'Plan') {
@@ -633,7 +633,7 @@ export function checkBaseRetryTaskFlowEnsures(taskFlow: PlanTaskFlow, value: Suc
 /**
  * Build the TaskFlow.baseRetry command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export function decideBaseRetryTaskFlow(decision: BaseRetryTaskFlowDecision): BaseRetryTaskFlowCommand {
     const targets = { 'Plan': 'Plan' } as const;
@@ -663,7 +663,7 @@ export function decideBaseRetryTaskFlow(decision: BaseRetryTaskFlowDecision): Ba
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export type CheckpointSavedTaskFlowCommand = (
     taskFlow: ImplementTaskFlow,
@@ -680,7 +680,7 @@ export type CheckpointSavedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * Implement -> Implement — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export type CheckpointSavedTaskFlowDecision = {
     /** @emits nothing */
@@ -694,7 +694,7 @@ export type CheckpointSavedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.checkpointSaved that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export function checkCheckpointSavedTaskFlowRequires(taskFlow: ImplementTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -704,7 +704,7 @@ export function checkCheckpointSavedTaskFlowRequires(taskFlow: ImplementTaskFlow
 /**
  * The first postcondition of TaskFlow.checkpointSaved that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export function checkCheckpointSavedTaskFlowEnsures(taskFlow: ImplementTaskFlow, value: SuccessOf<CheckpointSavedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:checkpointSaved->Implement.unchanged.id' | 'Workflow.TaskFlow:checkpointSaved->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:checkpointSaved->Implement.unchanged.hold'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
@@ -717,7 +717,7 @@ export function checkCheckpointSavedTaskFlowEnsures(taskFlow: ImplementTaskFlow,
 /**
  * Build the TaskFlow.checkpointSaved command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export function decideCheckpointSavedTaskFlow(decision: CheckpointSavedTaskFlowDecision): CheckpointSavedTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -747,7 +747,7 @@ export function decideCheckpointSavedTaskFlow(decision: CheckpointSavedTaskFlowD
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export type CandidatePinnedTaskFlowCommand = (
     taskFlow: ImplementTaskFlow,
@@ -764,7 +764,7 @@ export type CandidatePinnedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * Implement -> Check — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export type CandidatePinnedTaskFlowDecision = {
     /** @emits nothing */
@@ -778,7 +778,7 @@ export type CandidatePinnedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.candidatePinned that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export function checkCandidatePinnedTaskFlowRequires(taskFlow: ImplementTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -788,7 +788,7 @@ export function checkCandidatePinnedTaskFlowRequires(taskFlow: ImplementTaskFlow
 /**
  * The first postcondition of TaskFlow.candidatePinned that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export function checkCandidatePinnedTaskFlowEnsures(taskFlow: ImplementTaskFlow, value: SuccessOf<CandidatePinnedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:candidatePinned->Check.unchanged.id' | 'Workflow.TaskFlow:candidatePinned->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:candidatePinned->Check.unchanged.hold'> | undefined {
     if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Implement') {
@@ -801,7 +801,7 @@ export function checkCandidatePinnedTaskFlowEnsures(taskFlow: ImplementTaskFlow,
 /**
  * Build the TaskFlow.candidatePinned command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export function decideCandidatePinnedTaskFlow(decision: CandidatePinnedTaskFlowDecision): CandidatePinnedTaskFlowCommand {
     const targets = { 'Check': 'Check' } as const;
@@ -828,7 +828,7 @@ export function decideCandidatePinnedTaskFlow(decision: CandidatePinnedTaskFlowD
 
 /**
  * The parameters of TaskFlow.candidateRejected, by name.
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export interface CandidateRejectedTaskFlowParams {
     readonly maxRetries: number;
@@ -839,7 +839,7 @@ export interface CandidateRejectedTaskFlowParams {
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export type CandidateRejectedTaskFlowCommand = (
     taskFlow: ImplementTaskFlow,
@@ -857,7 +857,7 @@ export type CandidateRejectedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * Implement -> Implement — set: roundTrips, hold; carried over: id
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export type CandidateRejectedTaskFlowDecision = {
     /** @emits nothing */
@@ -871,7 +871,7 @@ export type CandidateRejectedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.candidateRejected that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export function checkCandidateRejectedTaskFlowRequires(taskFlow: ImplementTaskFlow, _params: CandidateRejectedTaskFlowParams): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -881,7 +881,7 @@ export function checkCandidateRejectedTaskFlowRequires(taskFlow: ImplementTaskFl
 /**
  * The first postcondition of TaskFlow.candidateRejected that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export function checkCandidateRejectedTaskFlowEnsures(taskFlow: ImplementTaskFlow, params: CandidateRejectedTaskFlowParams, value: SuccessOf<CandidateRejectedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:candidateRejected.changes.roundTrips' | 'Workflow.TaskFlow:candidateRejected.changes.hold' | 'Workflow.TaskFlow:candidateRejected->Implement.unchanged.id'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
@@ -894,7 +894,7 @@ export function checkCandidateRejectedTaskFlowEnsures(taskFlow: ImplementTaskFlo
 /**
  * Build the TaskFlow.candidateRejected command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export function decideCandidateRejectedTaskFlow(decision: CandidateRejectedTaskFlowDecision): CandidateRejectedTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -920,11 +920,163 @@ export function decideCandidateRejectedTaskFlow(decision: CandidateRejectedTaskF
 
 
 /**
+ * The parameters of TaskFlow.scopeRequested, by name.
+ * @see model/workflow/task-flow.dt:59
+ */
+export interface ScopeRequestedTaskFlowParams {
+    readonly requestedBefore: boolean;
+    readonly excluded: boolean;
+    readonly hasJournalRoom: boolean;
+    readonly replanLimitReached: boolean;
+    readonly maxRetries: number;
+}
+
+/**
+ * TaskFlow.scopeRequested
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @outcome reply: Implement -> Implement; select expression
+ * @outcome replan: Implement -> Implement; select expression
+ * @outcome exhausted: Implement -> Implement; select expression
+ * @see model/workflow/task-flow.dt:59
+ */
+export type ScopeRequestedTaskFlowCommand = (
+    taskFlow: ImplementTaskFlow,
+    params: ScopeRequestedTaskFlowParams,
+) => Result<
+    | {
+          readonly reply: {
+              readonly aggregate: ImplementTaskFlow;
+              readonly events: NoEvents;
+          };
+          readonly replan?: never;
+          readonly exhausted?: never;
+      }
+    | {
+          readonly replan: {
+              readonly aggregate: ImplementTaskFlow;
+              readonly events: NoEvents;
+          };
+          readonly reply?: never;
+          readonly exhausted?: never;
+      }
+    | {
+          readonly exhausted: {
+              readonly aggregate: ImplementTaskFlow;
+              readonly events: NoEvents;
+          };
+          readonly reply?: never;
+          readonly replan?: never;
+      },
+    InvalidTaskTransition
+>;
+
+/**
+ * Decision of TaskFlow.scopeRequested; each named outcome gives only its set fields and events.
+ * Use the generated decideScopeRequestedTaskFlow constructor to supply targets, availability, and generated contract checks.
+ * @see model/workflow/task-flow.dt:59
+ */
+export type ScopeRequestedTaskFlowDecision = (
+    taskFlow: ImplementTaskFlow,
+    params: ScopeRequestedTaskFlowParams,
+) => Result<
+    | {
+          readonly reply: {
+              readonly set: { readonly roundTrips: number };
+              readonly events: NoEvents;
+          };
+          readonly replan?: never;
+          readonly exhausted?: never;
+      }
+    | {
+          readonly replan: {
+              readonly set: { readonly hold: string };
+              readonly events: NoEvents;
+          };
+          readonly reply?: never;
+          readonly exhausted?: never;
+      }
+    | {
+          readonly exhausted: {
+              readonly set: { readonly hold: string };
+              readonly events: NoEvents;
+          };
+          readonly reply?: never;
+          readonly replan?: never;
+      },
+    InvalidTaskTransition
+>;
+
+export function checkScopeRequestedTaskFlowRequires(taskFlow: ImplementTaskFlow, _params: ScopeRequestedTaskFlowParams): 'unheld' | undefined {
+    if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
+    return undefined;
+}
+
+export type ScopeRequestedTaskFlowChoiceChecks = {  };
+
+export function checkScopeRequestedTaskFlowChoice(_checks: ScopeRequestedTaskFlowChoiceChecks): (taskFlow: ImplementTaskFlow, params: ScopeRequestedTaskFlowParams) => { readonly reply: boolean; readonly replan: boolean; readonly exhausted: boolean } {
+    return (taskFlow: ImplementTaskFlow, params: ScopeRequestedTaskFlowParams) => { return { reply: ((taskFlow.state === 'Implement')) && (scopeRequestCanReply(params.requestedBefore, params.excluded, params.hasJournalRoom, taskFlow.roundTrips, params.maxRetries)), replan: ((taskFlow.state === 'Implement')) && ((!(scopeRequestCanReply(params.requestedBefore, params.excluded, params.hasJournalRoom, taskFlow.roundTrips, params.maxRetries)) && !(params.replanLimitReached))), exhausted: ((taskFlow.state === 'Implement')) && ((!(scopeRequestCanReply(params.requestedBefore, params.excluded, params.hasJournalRoom, taskFlow.roundTrips, params.maxRetries)) && params.replanLimitReached)) }; };
+}
+
+/**
+ * The first postcondition of TaskFlow.scopeRequested that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:59
+ */
+export function checkScopeRequestedTaskFlowEnsures(taskFlow: ImplementTaskFlow, _params: ScopeRequestedTaskFlowParams, value: SuccessOf<ScopeRequestedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:scopeRequested->reply.changes.roundTrips' | 'Workflow.TaskFlow:scopeRequested->reply.unchanged.id' | 'Workflow.TaskFlow:scopeRequested->reply.unchanged.hold' | 'Workflow.TaskFlow:scopeRequested->replan.changes.hold' | 'Workflow.TaskFlow:scopeRequested->replan.unchanged.id' | 'Workflow.TaskFlow:scopeRequested->replan.unchanged.roundTrips' | 'Workflow.TaskFlow:scopeRequested->exhausted.changes.hold' | 'Workflow.TaskFlow:scopeRequested->exhausted.unchanged.id' | 'Workflow.TaskFlow:scopeRequested->exhausted.unchanged.roundTrips'> | undefined {
+    if ('reply' in value && value.reply !== undefined && taskFlow.state === 'Implement') {
+        if (value.reply.aggregate.roundTrips !== nextTaskRoundTrip(taskFlow.roundTrips)) return { id: 'Workflow.TaskFlow:scopeRequested->reply.changes.roundTrips', outcome: 'reply', kind: 'changes', field: 'roundTrips', source: 'roundTrips = nextTaskRoundTrip(before.roundTrips)' };
+        if (value.reply.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:scopeRequested->reply.unchanged.id', outcome: 'reply', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.reply.aggregate.hold !== taskFlow.hold) return { id: 'Workflow.TaskFlow:scopeRequested->reply.unchanged.hold', outcome: 'reply', kind: 'unchanged', field: 'hold', source: 'after.hold == before.hold' };
+    }
+    if ('replan' in value && value.replan !== undefined && taskFlow.state === 'Implement') {
+        if (value.replan.aggregate.hold !== 'scope-replan') return { id: 'Workflow.TaskFlow:scopeRequested->replan.changes.hold', outcome: 'replan', kind: 'changes', field: 'hold', source: 'hold = "scope-replan"' };
+        if (value.replan.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:scopeRequested->replan.unchanged.id', outcome: 'replan', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.replan.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:scopeRequested->replan.unchanged.roundTrips', outcome: 'replan', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('exhausted' in value && value.exhausted !== undefined && taskFlow.state === 'Implement') {
+        if (value.exhausted.aggregate.hold !== 'replan-limit') return { id: 'Workflow.TaskFlow:scopeRequested->exhausted.changes.hold', outcome: 'exhausted', kind: 'changes', field: 'hold', source: 'hold = "replan-limit"' };
+        if (value.exhausted.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:scopeRequested->exhausted.unchanged.id', outcome: 'exhausted', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.exhausted.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:scopeRequested->exhausted.unchanged.roundTrips', outcome: 'exhausted', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.scopeRequested command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:59
+ */
+export function decideScopeRequestedTaskFlow(decision: ScopeRequestedTaskFlowDecision): ScopeRequestedTaskFlowCommand {
+    const targets = { 'reply': 'Implement', 'replan': 'Implement', 'exhausted': 'Implement' } as const;
+    const requirements = bindDecision<ScopeRequestedTaskFlowCommand, NonNullable<ReturnType<typeof checkScopeRequestedTaskFlowRequires>>>(checkScopeRequestedTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'unheld':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decideNamed<ScopeRequestedTaskFlowDecision, ScopeRequestedTaskFlowCommand>()(
+        TaskFlowShape,
+        targets,
+        decision,
+        { availability: TaskFlowAvailability, command: 'scopeRequested' },
+        {
+            applicable: (taskFlow: TaskFlow, params: ScopeRequestedTaskFlowParams) => [...((['Implement'].includes(taskFlow.state)) ? ['reply'] : []), ...((['Implement'].includes(taskFlow.state)) ? ['replan'] : []), ...((['Implement'].includes(taskFlow.state)) ? ['exhausted'] : [])],
+            choices: checkScopeRequestedTaskFlowChoice({}),
+            ensures: checkScopeRequestedTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
  * TaskFlow.checkApproved (Check -> Check)
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export type CheckApprovedTaskFlowCommand = (
     taskFlow: CheckTaskFlow,
@@ -941,7 +1093,7 @@ export type CheckApprovedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * Check -> Check — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export type CheckApprovedTaskFlowDecision = {
     /** @emits nothing */
@@ -955,7 +1107,7 @@ export type CheckApprovedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.checkApproved that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export function checkCheckApprovedTaskFlowRequires(taskFlow: CheckTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -965,7 +1117,7 @@ export function checkCheckApprovedTaskFlowRequires(taskFlow: CheckTaskFlow): 'un
 /**
  * The first postcondition of TaskFlow.checkApproved that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export function checkCheckApprovedTaskFlowEnsures(taskFlow: CheckTaskFlow, value: SuccessOf<CheckApprovedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:checkApproved->Check.unchanged.id' | 'Workflow.TaskFlow:checkApproved->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:checkApproved->Check.unchanged.hold'> | undefined {
     if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
@@ -978,7 +1130,7 @@ export function checkCheckApprovedTaskFlowEnsures(taskFlow: CheckTaskFlow, value
 /**
  * Build the TaskFlow.checkApproved command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export function decideCheckApprovedTaskFlow(decision: CheckApprovedTaskFlowDecision): CheckApprovedTaskFlowCommand {
     const targets = { 'Check': 'Check' } as const;
@@ -1008,7 +1160,7 @@ export function decideCheckApprovedTaskFlow(decision: CheckApprovedTaskFlowDecis
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export type CheckRetryTaskFlowCommand = (
     taskFlow: CheckTaskFlow,
@@ -1025,7 +1177,7 @@ export type CheckRetryTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * Check -> Check — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export type CheckRetryTaskFlowDecision = {
     /** @emits nothing */
@@ -1039,7 +1191,7 @@ export type CheckRetryTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.checkRetry that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export function checkCheckRetryTaskFlowRequires(taskFlow: CheckTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1049,7 +1201,7 @@ export function checkCheckRetryTaskFlowRequires(taskFlow: CheckTaskFlow): 'unhel
 /**
  * The first postcondition of TaskFlow.checkRetry that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export function checkCheckRetryTaskFlowEnsures(taskFlow: CheckTaskFlow, value: SuccessOf<CheckRetryTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:checkRetry->Check.unchanged.id' | 'Workflow.TaskFlow:checkRetry->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:checkRetry->Check.unchanged.hold'> | undefined {
     if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
@@ -1062,7 +1214,7 @@ export function checkCheckRetryTaskFlowEnsures(taskFlow: CheckTaskFlow, value: S
 /**
  * Build the TaskFlow.checkRetry command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export function decideCheckRetryTaskFlow(decision: CheckRetryTaskFlowDecision): CheckRetryTaskFlowCommand {
     const targets = { 'Check': 'Check' } as const;
@@ -1092,7 +1244,7 @@ export function decideCheckRetryTaskFlow(decision: CheckRetryTaskFlowDecision): 
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export type CheckPassedTaskFlowCommand = (
     taskFlow: CheckTaskFlow,
@@ -1109,7 +1261,7 @@ export type CheckPassedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * Check -> AiReview — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export type CheckPassedTaskFlowDecision = {
     /** @emits nothing */
@@ -1123,7 +1275,7 @@ export type CheckPassedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.checkPassed that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export function checkCheckPassedTaskFlowRequires(taskFlow: CheckTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1133,7 +1285,7 @@ export function checkCheckPassedTaskFlowRequires(taskFlow: CheckTaskFlow): 'unhe
 /**
  * The first postcondition of TaskFlow.checkPassed that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export function checkCheckPassedTaskFlowEnsures(taskFlow: CheckTaskFlow, value: SuccessOf<CheckPassedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:checkPassed->AiReview.unchanged.id' | 'Workflow.TaskFlow:checkPassed->AiReview.unchanged.roundTrips' | 'Workflow.TaskFlow:checkPassed->AiReview.unchanged.hold'> | undefined {
     if ('AiReview' in value && value.AiReview !== undefined && taskFlow.state === 'Check') {
@@ -1146,7 +1298,7 @@ export function checkCheckPassedTaskFlowEnsures(taskFlow: CheckTaskFlow, value: 
 /**
  * Build the TaskFlow.checkPassed command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export function decideCheckPassedTaskFlow(decision: CheckPassedTaskFlowDecision): CheckPassedTaskFlowCommand {
     const targets = { 'AiReview': 'AiReview' } as const;
@@ -1173,7 +1325,7 @@ export function decideCheckPassedTaskFlow(decision: CheckPassedTaskFlowDecision)
 
 /**
  * The parameters of TaskFlow.checkFailed, by name.
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export interface CheckFailedTaskFlowParams {
     readonly maxRetries: number;
@@ -1184,7 +1336,7 @@ export interface CheckFailedTaskFlowParams {
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export type CheckFailedTaskFlowCommand = (
     taskFlow: CheckTaskFlow,
@@ -1202,7 +1354,7 @@ export type CheckFailedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * Check -> Implement — set: roundTrips, hold; carried over: id
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export type CheckFailedTaskFlowDecision = {
     /** @emits nothing */
@@ -1216,7 +1368,7 @@ export type CheckFailedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.checkFailed that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export function checkCheckFailedTaskFlowRequires(taskFlow: CheckTaskFlow, _params: CheckFailedTaskFlowParams): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1226,7 +1378,7 @@ export function checkCheckFailedTaskFlowRequires(taskFlow: CheckTaskFlow, _param
 /**
  * The first postcondition of TaskFlow.checkFailed that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export function checkCheckFailedTaskFlowEnsures(taskFlow: CheckTaskFlow, params: CheckFailedTaskFlowParams, value: SuccessOf<CheckFailedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:checkFailed.changes.roundTrips' | 'Workflow.TaskFlow:checkFailed.changes.hold' | 'Workflow.TaskFlow:checkFailed->Implement.unchanged.id'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Check') {
@@ -1239,7 +1391,7 @@ export function checkCheckFailedTaskFlowEnsures(taskFlow: CheckTaskFlow, params:
 /**
  * Build the TaskFlow.checkFailed command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export function decideCheckFailedTaskFlow(decision: CheckFailedTaskFlowDecision): CheckFailedTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -1269,7 +1421,7 @@ export function decideCheckFailedTaskFlow(decision: CheckFailedTaskFlowDecision)
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export type CheckInfraTaskFlowCommand = (
     taskFlow: CheckTaskFlow,
@@ -1286,7 +1438,7 @@ export type CheckInfraTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * Check -> Check — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export type CheckInfraTaskFlowDecision = {
     /** @emits nothing */
@@ -1300,7 +1452,7 @@ export type CheckInfraTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.checkInfra that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export function checkCheckInfraTaskFlowRequires(taskFlow: CheckTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1310,7 +1462,7 @@ export function checkCheckInfraTaskFlowRequires(taskFlow: CheckTaskFlow): 'unhel
 /**
  * The first postcondition of TaskFlow.checkInfra that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export function checkCheckInfraTaskFlowEnsures(taskFlow: CheckTaskFlow, value: SuccessOf<CheckInfraTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:checkInfra.changes.hold' | 'Workflow.TaskFlow:checkInfra->Check.unchanged.id' | 'Workflow.TaskFlow:checkInfra->Check.unchanged.roundTrips'> | undefined {
     if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
@@ -1323,7 +1475,7 @@ export function checkCheckInfraTaskFlowEnsures(taskFlow: CheckTaskFlow, value: S
 /**
  * Build the TaskFlow.checkInfra command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export function decideCheckInfraTaskFlow(decision: CheckInfraTaskFlowDecision): CheckInfraTaskFlowCommand {
     const targets = { 'Check': 'Check' } as const;
@@ -1353,7 +1505,7 @@ export function decideCheckInfraTaskFlow(decision: CheckInfraTaskFlowDecision): 
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export type ReviewPassTaskFlowCommand = (
     taskFlow: AiReviewTaskFlow,
@@ -1370,7 +1522,7 @@ export type ReviewPassTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * AiReview -> HumanReview — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export type ReviewPassTaskFlowDecision = {
     /** @emits nothing */
@@ -1384,7 +1536,7 @@ export type ReviewPassTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.reviewPass that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export function checkReviewPassTaskFlowRequires(taskFlow: AiReviewTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1394,7 +1546,7 @@ export function checkReviewPassTaskFlowRequires(taskFlow: AiReviewTaskFlow): 'un
 /**
  * The first postcondition of TaskFlow.reviewPass that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export function checkReviewPassTaskFlowEnsures(taskFlow: AiReviewTaskFlow, value: SuccessOf<ReviewPassTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:reviewPass->HumanReview.unchanged.id' | 'Workflow.TaskFlow:reviewPass->HumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:reviewPass->HumanReview.unchanged.hold'> | undefined {
     if ('HumanReview' in value && value.HumanReview !== undefined && taskFlow.state === 'AiReview') {
@@ -1407,7 +1559,7 @@ export function checkReviewPassTaskFlowEnsures(taskFlow: AiReviewTaskFlow, value
 /**
  * Build the TaskFlow.reviewPass command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export function decideReviewPassTaskFlow(decision: ReviewPassTaskFlowDecision): ReviewPassTaskFlowCommand {
     const targets = { 'HumanReview': 'HumanReview' } as const;
@@ -1434,7 +1586,7 @@ export function decideReviewPassTaskFlow(decision: ReviewPassTaskFlowDecision): 
 
 /**
  * The parameters of TaskFlow.reviewRevise, by name.
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export interface ReviewReviseTaskFlowParams {
     readonly maxRetries: number;
@@ -1445,7 +1597,7 @@ export interface ReviewReviseTaskFlowParams {
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export type ReviewReviseTaskFlowCommand = (
     taskFlow: AiReviewTaskFlow,
@@ -1463,7 +1615,7 @@ export type ReviewReviseTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * AiReview -> Implement — set: roundTrips, hold; carried over: id
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export type ReviewReviseTaskFlowDecision = {
     /** @emits nothing */
@@ -1477,7 +1629,7 @@ export type ReviewReviseTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.reviewRevise that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export function checkReviewReviseTaskFlowRequires(taskFlow: AiReviewTaskFlow, _params: ReviewReviseTaskFlowParams): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1487,7 +1639,7 @@ export function checkReviewReviseTaskFlowRequires(taskFlow: AiReviewTaskFlow, _p
 /**
  * The first postcondition of TaskFlow.reviewRevise that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export function checkReviewReviseTaskFlowEnsures(taskFlow: AiReviewTaskFlow, params: ReviewReviseTaskFlowParams, value: SuccessOf<ReviewReviseTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:reviewRevise.changes.roundTrips' | 'Workflow.TaskFlow:reviewRevise.changes.hold' | 'Workflow.TaskFlow:reviewRevise->Implement.unchanged.id'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'AiReview') {
@@ -1500,7 +1652,7 @@ export function checkReviewReviseTaskFlowEnsures(taskFlow: AiReviewTaskFlow, par
 /**
  * Build the TaskFlow.reviewRevise command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export function decideReviewReviseTaskFlow(decision: ReviewReviseTaskFlowDecision): ReviewReviseTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -1530,7 +1682,7 @@ export function decideReviewReviseTaskFlow(decision: ReviewReviseTaskFlowDecisio
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export type ReviewConcernTaskFlowCommand = (
     taskFlow: AiReviewTaskFlow,
@@ -1547,7 +1699,7 @@ export type ReviewConcernTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * AiReview -> AiReview — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export type ReviewConcernTaskFlowDecision = {
     /** @emits nothing */
@@ -1561,7 +1713,7 @@ export type ReviewConcernTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.reviewConcern that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export function checkReviewConcernTaskFlowRequires(taskFlow: AiReviewTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1571,7 +1723,7 @@ export function checkReviewConcernTaskFlowRequires(taskFlow: AiReviewTaskFlow): 
 /**
  * The first postcondition of TaskFlow.reviewConcern that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export function checkReviewConcernTaskFlowEnsures(taskFlow: AiReviewTaskFlow, value: SuccessOf<ReviewConcernTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:reviewConcern.changes.hold' | 'Workflow.TaskFlow:reviewConcern->AiReview.unchanged.id' | 'Workflow.TaskFlow:reviewConcern->AiReview.unchanged.roundTrips'> | undefined {
     if ('AiReview' in value && value.AiReview !== undefined && taskFlow.state === 'AiReview') {
@@ -1584,7 +1736,7 @@ export function checkReviewConcernTaskFlowEnsures(taskFlow: AiReviewTaskFlow, va
 /**
  * Build the TaskFlow.reviewConcern command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export function decideReviewConcernTaskFlow(decision: ReviewConcernTaskFlowDecision): ReviewConcernTaskFlowCommand {
     const targets = { 'AiReview': 'AiReview' } as const;
@@ -1614,7 +1766,7 @@ export function decideReviewConcernTaskFlow(decision: ReviewConcernTaskFlowDecis
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export type RuleApproveTaskFlowCommand = (
     taskFlow: AiReviewTaskFlow | HumanReviewTaskFlow,
@@ -1632,7 +1784,7 @@ export type RuleApproveTaskFlowCommand = (
  * @changes none — the command changes no common field
  * AiReview -> MergeQueue — set: nothing; carried over: id, roundTrips, hold
  * HumanReview -> MergeQueue — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export type RuleApproveTaskFlowDecision = {
     /** @emits nothing */
@@ -1653,7 +1805,7 @@ export type RuleApproveTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.ruleApprove that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export function checkRuleApproveTaskFlowRequires(taskFlow: AiReviewTaskFlow | HumanReviewTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1663,7 +1815,7 @@ export function checkRuleApproveTaskFlowRequires(taskFlow: AiReviewTaskFlow | Hu
 /**
  * The first postcondition of TaskFlow.ruleApprove that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export function checkRuleApproveTaskFlowEnsures(taskFlow: AiReviewTaskFlow | HumanReviewTaskFlow, value: SuccessOf<RuleApproveTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:ruleApprove->MergeQueue.unchanged.id' | 'Workflow.TaskFlow:ruleApprove->MergeQueue.unchanged.roundTrips' | 'Workflow.TaskFlow:ruleApprove->MergeQueue.unchanged.hold'> | undefined {
     if ('MergeQueue' in value && value.MergeQueue !== undefined && taskFlow.state === 'AiReview') {
@@ -1681,7 +1833,7 @@ export function checkRuleApproveTaskFlowEnsures(taskFlow: AiReviewTaskFlow | Hum
 /**
  * Build the TaskFlow.ruleApprove command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export function decideRuleApproveTaskFlow(decision: RuleApproveTaskFlowDecision): RuleApproveTaskFlowCommand {
     const targets = { 'MergeQueue': 'MergeQueue' } as const;
@@ -1711,7 +1863,7 @@ export function decideRuleApproveTaskFlow(decision: RuleApproveTaskFlowDecision)
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export type ApprovalVoidTaskFlowCommand = (
     taskFlow: MergeQueueTaskFlow,
@@ -1728,7 +1880,7 @@ export type ApprovalVoidTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * MergeQueue -> HumanReview — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export type ApprovalVoidTaskFlowDecision = {
     /** @emits nothing */
@@ -1742,7 +1894,7 @@ export type ApprovalVoidTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.approvalVoid that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export function checkApprovalVoidTaskFlowRequires(taskFlow: MergeQueueTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1752,7 +1904,7 @@ export function checkApprovalVoidTaskFlowRequires(taskFlow: MergeQueueTaskFlow):
 /**
  * The first postcondition of TaskFlow.approvalVoid that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export function checkApprovalVoidTaskFlowEnsures(taskFlow: MergeQueueTaskFlow, value: SuccessOf<ApprovalVoidTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:approvalVoid->HumanReview.unchanged.id' | 'Workflow.TaskFlow:approvalVoid->HumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:approvalVoid->HumanReview.unchanged.hold'> | undefined {
     if ('HumanReview' in value && value.HumanReview !== undefined && taskFlow.state === 'MergeQueue') {
@@ -1765,7 +1917,7 @@ export function checkApprovalVoidTaskFlowEnsures(taskFlow: MergeQueueTaskFlow, v
 /**
  * Build the TaskFlow.approvalVoid command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export function decideApprovalVoidTaskFlow(decision: ApprovalVoidTaskFlowDecision): ApprovalVoidTaskFlowCommand {
     const targets = { 'HumanReview': 'HumanReview' } as const;
@@ -1795,7 +1947,7 @@ export function decideApprovalVoidTaskFlow(decision: ApprovalVoidTaskFlowDecisio
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export type OperatorApproveTaskFlowCommand = (
     taskFlow: HumanReviewTaskFlow,
@@ -1812,7 +1964,7 @@ export type OperatorApproveTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * HumanReview -> MergeQueue — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export type OperatorApproveTaskFlowDecision = {
     /** @emits nothing */
@@ -1826,7 +1978,7 @@ export type OperatorApproveTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.operatorApprove that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export function checkOperatorApproveTaskFlowRequires(taskFlow: HumanReviewTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1836,7 +1988,7 @@ export function checkOperatorApproveTaskFlowRequires(taskFlow: HumanReviewTaskFl
 /**
  * The first postcondition of TaskFlow.operatorApprove that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export function checkOperatorApproveTaskFlowEnsures(taskFlow: HumanReviewTaskFlow, value: SuccessOf<OperatorApproveTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:operatorApprove->MergeQueue.unchanged.id' | 'Workflow.TaskFlow:operatorApprove->MergeQueue.unchanged.roundTrips' | 'Workflow.TaskFlow:operatorApprove->MergeQueue.unchanged.hold'> | undefined {
     if ('MergeQueue' in value && value.MergeQueue !== undefined && taskFlow.state === 'HumanReview') {
@@ -1849,7 +2001,7 @@ export function checkOperatorApproveTaskFlowEnsures(taskFlow: HumanReviewTaskFlo
 /**
  * Build the TaskFlow.operatorApprove command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export function decideOperatorApproveTaskFlow(decision: OperatorApproveTaskFlowDecision): OperatorApproveTaskFlowCommand {
     const targets = { 'MergeQueue': 'MergeQueue' } as const;
@@ -1876,7 +2028,7 @@ export function decideOperatorApproveTaskFlow(decision: OperatorApproveTaskFlowD
 
 /**
  * The parameters of TaskFlow.operatorRevise, by name.
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export interface OperatorReviseTaskFlowParams {
     readonly maxRetries: number;
@@ -1887,7 +2039,7 @@ export interface OperatorReviseTaskFlowParams {
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export type OperatorReviseTaskFlowCommand = (
     taskFlow: HumanReviewTaskFlow | MergeQueueTaskFlow,
@@ -1906,7 +2058,7 @@ export type OperatorReviseTaskFlowCommand = (
  * @changes roundTrips, hold
  * HumanReview -> Implement — set: roundTrips, hold; carried over: id
  * MergeQueue -> Implement — set: roundTrips, hold; carried over: id
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export type OperatorReviseTaskFlowDecision = {
     /** @emits nothing */
@@ -1927,7 +2079,7 @@ export type OperatorReviseTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.operatorRevise that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export function checkOperatorReviseTaskFlowRequires(taskFlow: HumanReviewTaskFlow | MergeQueueTaskFlow, _params: OperatorReviseTaskFlowParams): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -1937,7 +2089,7 @@ export function checkOperatorReviseTaskFlowRequires(taskFlow: HumanReviewTaskFlo
 /**
  * The first postcondition of TaskFlow.operatorRevise that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export function checkOperatorReviseTaskFlowEnsures(taskFlow: HumanReviewTaskFlow | MergeQueueTaskFlow, params: OperatorReviseTaskFlowParams, value: SuccessOf<OperatorReviseTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:operatorRevise.changes.roundTrips' | 'Workflow.TaskFlow:operatorRevise.changes.hold' | 'Workflow.TaskFlow:operatorRevise->Implement.unchanged.id'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'HumanReview') {
@@ -1955,7 +2107,7 @@ export function checkOperatorReviseTaskFlowEnsures(taskFlow: HumanReviewTaskFlow
 /**
  * Build the TaskFlow.operatorRevise command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export function decideOperatorReviseTaskFlow(decision: OperatorReviseTaskFlowDecision): OperatorReviseTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -1982,7 +2134,7 @@ export function decideOperatorReviseTaskFlow(decision: OperatorReviseTaskFlowDec
 
 /**
  * The parameters of TaskFlow.operatorOverturnPlanner, by name.
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export interface OperatorOverturnPlannerTaskFlowParams {
     readonly maxRetries: number;
@@ -1993,7 +2145,7 @@ export interface OperatorOverturnPlannerTaskFlowParams {
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes roundTrips, hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export type OperatorOverturnPlannerTaskFlowCommand = (
     taskFlow: ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow,
@@ -2015,7 +2167,7 @@ export type OperatorOverturnPlannerTaskFlowCommand = (
  * AiReview -> Implement — set: roundTrips, hold; carried over: id
  * HumanReview -> Implement — set: roundTrips, hold; carried over: id
  * MergeQueue -> Implement — set: roundTrips, hold; carried over: id
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export type OperatorOverturnPlannerTaskFlowDecision = {
     /** @emits nothing */
@@ -2057,7 +2209,7 @@ export type OperatorOverturnPlannerTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.operatorOverturnPlanner that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export function checkOperatorOverturnPlannerTaskFlowRequires(taskFlow: ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, _params: OperatorOverturnPlannerTaskFlowParams): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -2067,7 +2219,7 @@ export function checkOperatorOverturnPlannerTaskFlowRequires(taskFlow: Implement
 /**
  * The first postcondition of TaskFlow.operatorOverturnPlanner that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export function checkOperatorOverturnPlannerTaskFlowEnsures(taskFlow: ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, params: OperatorOverturnPlannerTaskFlowParams, value: SuccessOf<OperatorOverturnPlannerTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:operatorOverturnPlanner.changes.roundTrips' | 'Workflow.TaskFlow:operatorOverturnPlanner.changes.hold' | 'Workflow.TaskFlow:operatorOverturnPlanner->Implement.unchanged.id'> | undefined {
     if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
@@ -2100,7 +2252,7 @@ export function checkOperatorOverturnPlannerTaskFlowEnsures(taskFlow: ImplementT
 /**
  * Build the TaskFlow.operatorOverturnPlanner command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export function decideOperatorOverturnPlannerTaskFlow(decision: OperatorOverturnPlannerTaskFlowDecision): OperatorOverturnPlannerTaskFlowCommand {
     const targets = { 'Implement': 'Implement' } as const;
@@ -2129,7 +2281,7 @@ export function decideOperatorOverturnPlannerTaskFlow(decision: OperatorOverturn
  * TaskFlow.operatorWithdraw (Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Withdrawn)
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export type OperatorWithdrawTaskFlowCommand = (
     taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow,
@@ -2150,7 +2302,7 @@ export type OperatorWithdrawTaskFlowCommand = (
  * AiReview -> Withdrawn — set: hold; carried over: id, roundTrips
  * HumanReview -> Withdrawn — set: hold; carried over: id, roundTrips
  * MergeQueue -> Withdrawn — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export type OperatorWithdrawTaskFlowDecision = {
     /** @emits nothing */
@@ -2200,7 +2352,7 @@ export type OperatorWithdrawTaskFlowDecision = {
 /**
  * The first postcondition of TaskFlow.operatorWithdraw that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export function checkOperatorWithdrawTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, value: SuccessOf<OperatorWithdrawTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:operatorWithdraw.changes.hold' | 'Workflow.TaskFlow:operatorWithdraw->Withdrawn.unchanged.id' | 'Workflow.TaskFlow:operatorWithdraw->Withdrawn.unchanged.roundTrips'> | undefined {
     if ('Withdrawn' in value && value.Withdrawn !== undefined && taskFlow.state === 'Plan') {
@@ -2238,7 +2390,7 @@ export function checkOperatorWithdrawTaskFlowEnsures(taskFlow: PlanTaskFlow | Im
 /**
  * Build the TaskFlow.operatorWithdraw command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export function decideOperatorWithdrawTaskFlow(decision: OperatorWithdrawTaskFlowDecision): OperatorWithdrawTaskFlowCommand {
     const targets = { 'Withdrawn': 'Withdrawn' } as const;
@@ -2258,7 +2410,7 @@ export function decideOperatorWithdrawTaskFlow(decision: OperatorWithdrawTaskFlo
  * @requires held else InvalidTaskTransition: taskIsHeld(hold)
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export type OperatorResumeTaskFlowCommand = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow>(
     taskFlow: S,
@@ -2318,7 +2470,7 @@ export type OperatorResumeTaskFlowCommand = <S extends PlanTaskFlow | ImplementT
  * AiReview -> AiReview — set: hold; carried over: id, roundTrips
  * HumanReview -> HumanReview — set: hold; carried over: id, roundTrips
  * MergeQueue -> MergeQueue — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export type OperatorResumeTaskFlowDecision = {
     /** @emits nothing */
@@ -2367,7 +2519,7 @@ export type OperatorResumeTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.operatorResume that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export function checkOperatorResumeTaskFlowRequires(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow): 'held' | undefined {
     if (!(taskIsHeld(taskFlow.hold))) return 'held';
@@ -2377,7 +2529,7 @@ export function checkOperatorResumeTaskFlowRequires(taskFlow: PlanTaskFlow | Imp
 /**
  * The first postcondition of TaskFlow.operatorResume that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export function checkOperatorResumeTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, value: SuccessOf<OperatorResumeTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:operatorResume.changes.hold' | 'Workflow.TaskFlow:operatorResume->Plan.unchanged.id' | 'Workflow.TaskFlow:operatorResume->Plan.unchanged.roundTrips' | 'Workflow.TaskFlow:operatorResume->Implement.unchanged.id' | 'Workflow.TaskFlow:operatorResume->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:operatorResume->Check.unchanged.id' | 'Workflow.TaskFlow:operatorResume->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:operatorResume->AiReview.unchanged.id' | 'Workflow.TaskFlow:operatorResume->AiReview.unchanged.roundTrips' | 'Workflow.TaskFlow:operatorResume->HumanReview.unchanged.id' | 'Workflow.TaskFlow:operatorResume->HumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:operatorResume->MergeQueue.unchanged.id' | 'Workflow.TaskFlow:operatorResume->MergeQueue.unchanged.roundTrips'> | undefined {
     if ('Plan' in value && value.Plan !== undefined && taskFlow.state === 'Plan') {
@@ -2415,7 +2567,7 @@ export function checkOperatorResumeTaskFlowEnsures(taskFlow: PlanTaskFlow | Impl
 /**
  * Build the TaskFlow.operatorResume command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export function decideOperatorResumeTaskFlow(decision: OperatorResumeTaskFlowDecision): OperatorResumeTaskFlowCommand {
     const targets = { 'Plan': 'Plan', 'Implement': 'Implement', 'Check': 'Check', 'AiReview': 'AiReview', 'HumanReview': 'HumanReview', 'MergeQueue': 'MergeQueue' } as const;
@@ -2445,7 +2597,7 @@ export function decideOperatorResumeTaskFlow(decision: OperatorResumeTaskFlowDec
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export type PrOpenedTaskFlowCommand = (
     taskFlow: HumanReviewTaskFlow,
@@ -2462,7 +2614,7 @@ export type PrOpenedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * HumanReview -> HumanReview — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export type PrOpenedTaskFlowDecision = {
     /** @emits nothing */
@@ -2476,7 +2628,7 @@ export type PrOpenedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.prOpened that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export function checkPrOpenedTaskFlowRequires(taskFlow: HumanReviewTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -2486,7 +2638,7 @@ export function checkPrOpenedTaskFlowRequires(taskFlow: HumanReviewTaskFlow): 'u
 /**
  * The first postcondition of TaskFlow.prOpened that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export function checkPrOpenedTaskFlowEnsures(taskFlow: HumanReviewTaskFlow, value: SuccessOf<PrOpenedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:prOpened->HumanReview.unchanged.id' | 'Workflow.TaskFlow:prOpened->HumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:prOpened->HumanReview.unchanged.hold'> | undefined {
     if ('HumanReview' in value && value.HumanReview !== undefined && taskFlow.state === 'HumanReview') {
@@ -2499,7 +2651,7 @@ export function checkPrOpenedTaskFlowEnsures(taskFlow: HumanReviewTaskFlow, valu
 /**
  * Build the TaskFlow.prOpened command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export function decidePrOpenedTaskFlow(decision: PrOpenedTaskFlowDecision): PrOpenedTaskFlowCommand {
     const targets = { 'HumanReview': 'HumanReview' } as const;
@@ -2529,7 +2681,7 @@ export function decidePrOpenedTaskFlow(decision: PrOpenedTaskFlowDecision): PrOp
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * @emits nothing
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export type PrMergedTaskFlowCommand = (
     taskFlow: MergeQueueTaskFlow,
@@ -2546,7 +2698,7 @@ export type PrMergedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes none — the command changes no common field
  * MergeQueue -> Done — set: nothing; carried over: id, roundTrips, hold
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export type PrMergedTaskFlowDecision = {
     /** @emits nothing */
@@ -2560,7 +2712,7 @@ export type PrMergedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.prMerged that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export function checkPrMergedTaskFlowRequires(taskFlow: MergeQueueTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -2570,7 +2722,7 @@ export function checkPrMergedTaskFlowRequires(taskFlow: MergeQueueTaskFlow): 'un
 /**
  * The first postcondition of TaskFlow.prMerged that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export function checkPrMergedTaskFlowEnsures(taskFlow: MergeQueueTaskFlow, value: SuccessOf<PrMergedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:prMerged->Done.unchanged.id' | 'Workflow.TaskFlow:prMerged->Done.unchanged.roundTrips' | 'Workflow.TaskFlow:prMerged->Done.unchanged.hold'> | undefined {
     if ('Done' in value && value.Done !== undefined && taskFlow.state === 'MergeQueue') {
@@ -2583,7 +2735,7 @@ export function checkPrMergedTaskFlowEnsures(taskFlow: MergeQueueTaskFlow, value
 /**
  * Build the TaskFlow.prMerged command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export function decidePrMergedTaskFlow(decision: PrMergedTaskFlowDecision): PrMergedTaskFlowCommand {
     const targets = { 'Done': 'Done' } as const;
@@ -2613,7 +2765,7 @@ export function decidePrMergedTaskFlow(decision: PrMergedTaskFlowDecision): PrMe
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export type PrClosedTaskFlowCommand = (
     taskFlow: MergeQueueTaskFlow,
@@ -2630,7 +2782,7 @@ export type PrClosedTaskFlowCommand = (
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * MergeQueue -> MergeQueue — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export type PrClosedTaskFlowDecision = {
     /** @emits nothing */
@@ -2644,7 +2796,7 @@ export type PrClosedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.prClosed that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export function checkPrClosedTaskFlowRequires(taskFlow: MergeQueueTaskFlow): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -2654,7 +2806,7 @@ export function checkPrClosedTaskFlowRequires(taskFlow: MergeQueueTaskFlow): 'un
 /**
  * The first postcondition of TaskFlow.prClosed that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export function checkPrClosedTaskFlowEnsures(taskFlow: MergeQueueTaskFlow, value: SuccessOf<PrClosedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:prClosed.changes.hold' | 'Workflow.TaskFlow:prClosed->MergeQueue.unchanged.id' | 'Workflow.TaskFlow:prClosed->MergeQueue.unchanged.roundTrips'> | undefined {
     if ('MergeQueue' in value && value.MergeQueue !== undefined && taskFlow.state === 'MergeQueue') {
@@ -2667,7 +2819,7 @@ export function checkPrClosedTaskFlowEnsures(taskFlow: MergeQueueTaskFlow, value
 /**
  * Build the TaskFlow.prClosed command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export function decidePrClosedTaskFlow(decision: PrClosedTaskFlowDecision): PrClosedTaskFlowCommand {
     const targets = { 'MergeQueue': 'MergeQueue' } as const;
@@ -2694,7 +2846,7 @@ export function decidePrClosedTaskFlow(decision: PrClosedTaskFlowDecision): PrCl
 
 /**
  * The parameters of TaskFlow.actorFailed, by name.
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export interface ActorFailedTaskFlowParams {
     readonly code: string;
@@ -2705,7 +2857,7 @@ export interface ActorFailedTaskFlowParams {
  * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
  * @changes hold
  * @emits nothing
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export type ActorFailedTaskFlowCommand = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow>(
     taskFlow: S,
@@ -2750,7 +2902,7 @@ export type ActorFailedTaskFlowCommand = <S extends PlanTaskFlow | ImplementTask
  * Implement -> Implement — set: hold; carried over: id, roundTrips
  * Check -> Check — set: hold; carried over: id, roundTrips
  * AiReview -> AiReview — set: hold; carried over: id, roundTrips
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export type ActorFailedTaskFlowDecision = {
     /** @emits nothing */
@@ -2785,7 +2937,7 @@ export type ActorFailedTaskFlowDecision = {
 
 /**
  * The first requirement of TaskFlow.actorFailed that does not hold, in declaration order; `undefined` when all hold.
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export function checkActorFailedTaskFlowRequires(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow, _params: ActorFailedTaskFlowParams): 'unheld' | undefined {
     if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
@@ -2795,7 +2947,7 @@ export function checkActorFailedTaskFlowRequires(taskFlow: PlanTaskFlow | Implem
 /**
  * The first postcondition of TaskFlow.actorFailed that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export function checkActorFailedTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow, params: ActorFailedTaskFlowParams, value: SuccessOf<ActorFailedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:actorFailed.changes.hold' | 'Workflow.TaskFlow:actorFailed->Plan.unchanged.id' | 'Workflow.TaskFlow:actorFailed->Plan.unchanged.roundTrips' | 'Workflow.TaskFlow:actorFailed->Implement.unchanged.id' | 'Workflow.TaskFlow:actorFailed->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:actorFailed->Check.unchanged.id' | 'Workflow.TaskFlow:actorFailed->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:actorFailed->AiReview.unchanged.id' | 'Workflow.TaskFlow:actorFailed->AiReview.unchanged.roundTrips'> | undefined {
     if ('Plan' in value && value.Plan !== undefined && taskFlow.state === 'Plan') {
@@ -2823,7 +2975,7 @@ export function checkActorFailedTaskFlowEnsures(taskFlow: PlanTaskFlow | Impleme
 /**
  * Build the TaskFlow.actorFailed command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export function decideActorFailedTaskFlow(decision: ActorFailedTaskFlowDecision): ActorFailedTaskFlowCommand {
     const targets = { 'Plan': 'Plan', 'Implement': 'Implement', 'Check': 'Check', 'AiReview': 'AiReview' } as const;
@@ -2850,7 +3002,7 @@ export function decideActorFailedTaskFlow(decision: ActorFailedTaskFlowDecision)
 
 /**
  * The parameters of TaskFlow.interrupted, by name.
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export interface InterruptedTaskFlowParams {
     readonly restartImplementation: boolean;
@@ -2867,7 +3019,7 @@ export interface InterruptedTaskFlowParams {
  * @outcome restart: Check | AiReview -> Implement; select expression
  * @outcome stayInHumanReview: HumanReview -> HumanReview
  * @outcome stayInMergeQueue: MergeQueue -> MergeQueue
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export type InterruptedTaskFlowCommand = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow>(
     taskFlow: S,
@@ -2941,7 +3093,7 @@ export type InterruptedTaskFlowCommand = <S extends PlanTaskFlow | ImplementTask
 /**
  * Decision of TaskFlow.interrupted; each named outcome gives only its set fields and events.
  * Use the generated decideInterruptedTaskFlow constructor to supply targets, availability, and generated contract checks.
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export type InterruptedTaskFlowDecision = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow>(
     taskFlow: S,
@@ -3026,7 +3178,7 @@ export function checkInterruptedTaskFlowChoice(_checks: InterruptedTaskFlowChoic
 /**
  * The first postcondition of TaskFlow.interrupted that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
  * The generated bound command constructor runs this check automatically after the handler and choice check.
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export function checkInterruptedTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, params: InterruptedTaskFlowParams, value: SuccessOf<InterruptedTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:interrupted->stayInPlan.changes.hold' | 'Workflow.TaskFlow:interrupted->stayInPlan.unchanged.id' | 'Workflow.TaskFlow:interrupted->stayInPlan.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->stayInImplement.changes.hold' | 'Workflow.TaskFlow:interrupted->stayInImplement.unchanged.id' | 'Workflow.TaskFlow:interrupted->stayInImplement.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->stayInCheck.changes.hold' | 'Workflow.TaskFlow:interrupted->stayInCheck.unchanged.id' | 'Workflow.TaskFlow:interrupted->stayInCheck.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->stayInAiReview.changes.hold' | 'Workflow.TaskFlow:interrupted->stayInAiReview.unchanged.id' | 'Workflow.TaskFlow:interrupted->stayInAiReview.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->restart.unchanged.id' | 'Workflow.TaskFlow:interrupted->restart.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->restart.unchanged.hold' | 'Workflow.TaskFlow:interrupted->stayInHumanReview.unchanged.id' | 'Workflow.TaskFlow:interrupted->stayInHumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->stayInHumanReview.unchanged.hold' | 'Workflow.TaskFlow:interrupted->stayInMergeQueue.unchanged.id' | 'Workflow.TaskFlow:interrupted->stayInMergeQueue.unchanged.roundTrips' | 'Workflow.TaskFlow:interrupted->stayInMergeQueue.unchanged.hold'> | undefined {
     if ('stayInPlan' in value && value.stayInPlan !== undefined && taskFlow.state === 'Plan') {
@@ -3074,7 +3226,7 @@ export function checkInterruptedTaskFlowEnsures(taskFlow: PlanTaskFlow | Impleme
 /**
  * Build the TaskFlow.interrupted command with its generated checks bound.
  * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export function decideInterruptedTaskFlow(decision: InterruptedTaskFlowDecision): InterruptedTaskFlowCommand {
     const targets = { 'stayInPlan': 'Plan', 'stayInImplement': 'Implement', 'stayInCheck': 'Check', 'stayInAiReview': 'AiReview', 'restart': 'Implement', 'stayInHumanReview': 'HumanReview', 'stayInMergeQueue': 'MergeQueue' } as const;
@@ -3105,7 +3257,7 @@ export function decideInterruptedTaskFlow(decision: InterruptedTaskFlowDecision)
 /**
  * Command contracts of TaskFlow. Implement this interface by hand.
  * Commands are pure functions of the aggregate and their parameters: no I/O, no clock, no randomness. IDs and times are passed in as parameters.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export interface TaskFlowCommands {
     readonly started: StartedTaskFlowCommand;
@@ -3113,6 +3265,7 @@ export interface TaskFlowCommands {
     readonly checkpointSaved: CheckpointSavedTaskFlowCommand;
     readonly candidatePinned: CandidatePinnedTaskFlowCommand;
     readonly candidateRejected: CandidateRejectedTaskFlowCommand;
+    readonly scopeRequested: ScopeRequestedTaskFlowCommand;
     readonly checkApproved: CheckApprovedTaskFlowCommand;
     readonly checkRetry: CheckRetryTaskFlowCommand;
     readonly checkPassed: CheckPassedTaskFlowCommand;
@@ -3138,7 +3291,7 @@ export interface TaskFlowCommands {
 /**
  * Where the commands of TaskFlow can be called: the source states of each command.
  * Data for `isAvailable`, `availableCommands` and `fromAnyState` of the runtime.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export const TaskFlowAvailability: Availability = {
     aggregate: 'Workflow.TaskFlow',
@@ -3148,6 +3301,7 @@ export const TaskFlowAvailability: Availability = {
         checkpointSaved: { '*': ['Implement'] },
         candidatePinned: { '*': ['Implement'] },
         candidateRejected: { '*': ['Implement'] },
+        scopeRequested: { '*': ['Implement'] },
         checkApproved: { '*': ['Check'] },
         checkRetry: { '*': ['Check'] },
         checkPassed: { '*': ['Check'] },
@@ -3173,19 +3327,19 @@ export const TaskFlowAvailability: Availability = {
 
 /**
  * Whether TaskFlow.started can be called on the taskFlow in its state (Plan).
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export const canStartedTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow => isAvailable(TaskFlowAvailability, 'started', taskFlow);
 
 /**
  * The error of TaskFlow.started called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export type StartedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'started', 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Plan'>;
 
 /**
  * TaskFlow.started for the taskFlow in any state: the command in a source state (Plan), and `StartedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:33
+ * @see model/workflow/task-flow.dt:37
  */
 export type StartedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3193,19 +3347,19 @@ export type StartedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.baseRetry can be called on the taskFlow in its state (Plan).
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export const canBaseRetryTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow => isAvailable(TaskFlowAvailability, 'baseRetry', taskFlow);
 
 /**
  * The error of TaskFlow.baseRetry called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export type BaseRetryTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'baseRetry', 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Plan'>;
 
 /**
  * TaskFlow.baseRetry for the taskFlow in any state: the command in a source state (Plan), and `BaseRetryTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:37
+ * @see model/workflow/task-flow.dt:41
  */
 export type BaseRetryTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3213,19 +3367,19 @@ export type BaseRetryTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.checkpointSaved can be called on the taskFlow in its state (Implement).
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export const canCheckpointSavedTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'checkpointSaved', taskFlow);
 
 /**
  * The error of TaskFlow.checkpointSaved called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export type CheckpointSavedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'checkpointSaved', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
 
 /**
  * TaskFlow.checkpointSaved for the taskFlow in any state: the command in a source state (Implement), and `CheckpointSavedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:42
+ * @see model/workflow/task-flow.dt:46
  */
 export type CheckpointSavedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3233,19 +3387,19 @@ export type CheckpointSavedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.candidatePinned can be called on the taskFlow in its state (Implement).
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export const canCandidatePinnedTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'candidatePinned', taskFlow);
 
 /**
  * The error of TaskFlow.candidatePinned called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export type CandidatePinnedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'candidatePinned', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
 
 /**
  * TaskFlow.candidatePinned for the taskFlow in any state: the command in a source state (Implement), and `CandidatePinnedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:46
+ * @see model/workflow/task-flow.dt:50
  */
 export type CandidatePinnedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3253,19 +3407,19 @@ export type CandidatePinnedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.candidateRejected can be called on the taskFlow in its state (Implement).
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export const canCandidateRejectedTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'candidateRejected', taskFlow);
 
 /**
  * The error of TaskFlow.candidateRejected called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export type CandidateRejectedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'candidateRejected', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
 
 /**
  * TaskFlow.candidateRejected for the taskFlow in any state: the command in a source state (Implement), and `CandidateRejectedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:50
+ * @see model/workflow/task-flow.dt:54
  */
 export type CandidateRejectedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3273,20 +3427,41 @@ export type CandidateRejectedTaskFlowFromAnyState = (
 ) => ReturnType<CandidateRejectedTaskFlowCommand> | Err<CandidateRejectedTaskFlowUnavailable>;
 
 /**
+ * Whether TaskFlow.scopeRequested can be called on the taskFlow in its state (Implement).
+ * @see model/workflow/task-flow.dt:59
+ */
+export const canScopeRequestedTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'scopeRequested', taskFlow);
+
+/**
+ * The error of TaskFlow.scopeRequested called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:59
+ */
+export type ScopeRequestedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'scopeRequested', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
+
+/**
+ * TaskFlow.scopeRequested for the taskFlow in any state: the command in a source state (Implement), and `ScopeRequestedTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:59
+ */
+export type ScopeRequestedTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: ScopeRequestedTaskFlowParams,
+) => ReturnType<ScopeRequestedTaskFlowCommand> | Err<ScopeRequestedTaskFlowUnavailable>;
+
+/**
  * Whether TaskFlow.checkApproved can be called on the taskFlow in its state (Check).
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export const canCheckApprovedTaskFlow = (taskFlow: TaskFlow): taskFlow is CheckTaskFlow => isAvailable(TaskFlowAvailability, 'checkApproved', taskFlow);
 
 /**
  * The error of TaskFlow.checkApproved called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export type CheckApprovedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'checkApproved', 'Plan' | 'Implement' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Check'>;
 
 /**
  * TaskFlow.checkApproved for the taskFlow in any state: the command in a source state (Check), and `CheckApprovedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:55
+ * @see model/workflow/task-flow.dt:72
  */
 export type CheckApprovedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3294,19 +3469,19 @@ export type CheckApprovedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.checkRetry can be called on the taskFlow in its state (Check).
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export const canCheckRetryTaskFlow = (taskFlow: TaskFlow): taskFlow is CheckTaskFlow => isAvailable(TaskFlowAvailability, 'checkRetry', taskFlow);
 
 /**
  * The error of TaskFlow.checkRetry called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export type CheckRetryTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'checkRetry', 'Plan' | 'Implement' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Check'>;
 
 /**
  * TaskFlow.checkRetry for the taskFlow in any state: the command in a source state (Check), and `CheckRetryTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:59
+ * @see model/workflow/task-flow.dt:76
  */
 export type CheckRetryTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3314,19 +3489,19 @@ export type CheckRetryTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.checkPassed can be called on the taskFlow in its state (Check).
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export const canCheckPassedTaskFlow = (taskFlow: TaskFlow): taskFlow is CheckTaskFlow => isAvailable(TaskFlowAvailability, 'checkPassed', taskFlow);
 
 /**
  * The error of TaskFlow.checkPassed called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export type CheckPassedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'checkPassed', 'Plan' | 'Implement' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Check'>;
 
 /**
  * TaskFlow.checkPassed for the taskFlow in any state: the command in a source state (Check), and `CheckPassedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:63
+ * @see model/workflow/task-flow.dt:80
  */
 export type CheckPassedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3334,19 +3509,19 @@ export type CheckPassedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.checkFailed can be called on the taskFlow in its state (Check).
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export const canCheckFailedTaskFlow = (taskFlow: TaskFlow): taskFlow is CheckTaskFlow => isAvailable(TaskFlowAvailability, 'checkFailed', taskFlow);
 
 /**
  * The error of TaskFlow.checkFailed called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export type CheckFailedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'checkFailed', 'Plan' | 'Implement' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Check'>;
 
 /**
  * TaskFlow.checkFailed for the taskFlow in any state: the command in a source state (Check), and `CheckFailedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:67
+ * @see model/workflow/task-flow.dt:84
  */
 export type CheckFailedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3355,19 +3530,19 @@ export type CheckFailedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.checkInfra can be called on the taskFlow in its state (Check).
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export const canCheckInfraTaskFlow = (taskFlow: TaskFlow): taskFlow is CheckTaskFlow => isAvailable(TaskFlowAvailability, 'checkInfra', taskFlow);
 
 /**
  * The error of TaskFlow.checkInfra called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export type CheckInfraTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'checkInfra', 'Plan' | 'Implement' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Check'>;
 
 /**
  * TaskFlow.checkInfra for the taskFlow in any state: the command in a source state (Check), and `CheckInfraTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:72
+ * @see model/workflow/task-flow.dt:89
  */
 export type CheckInfraTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3375,19 +3550,19 @@ export type CheckInfraTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.reviewPass can be called on the taskFlow in its state (AiReview).
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export const canReviewPassTaskFlow = (taskFlow: TaskFlow): taskFlow is AiReviewTaskFlow => isAvailable(TaskFlowAvailability, 'reviewPass', taskFlow);
 
 /**
  * The error of TaskFlow.reviewPass called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export type ReviewPassTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'reviewPass', 'Plan' | 'Implement' | 'Check' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'AiReview'>;
 
 /**
  * TaskFlow.reviewPass for the taskFlow in any state: the command in a source state (AiReview), and `ReviewPassTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:77
+ * @see model/workflow/task-flow.dt:94
  */
 export type ReviewPassTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3395,19 +3570,19 @@ export type ReviewPassTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.reviewRevise can be called on the taskFlow in its state (AiReview).
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export const canReviewReviseTaskFlow = (taskFlow: TaskFlow): taskFlow is AiReviewTaskFlow => isAvailable(TaskFlowAvailability, 'reviewRevise', taskFlow);
 
 /**
  * The error of TaskFlow.reviewRevise called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export type ReviewReviseTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'reviewRevise', 'Plan' | 'Implement' | 'Check' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'AiReview'>;
 
 /**
  * TaskFlow.reviewRevise for the taskFlow in any state: the command in a source state (AiReview), and `ReviewReviseTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:81
+ * @see model/workflow/task-flow.dt:98
  */
 export type ReviewReviseTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3416,19 +3591,19 @@ export type ReviewReviseTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.reviewConcern can be called on the taskFlow in its state (AiReview).
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export const canReviewConcernTaskFlow = (taskFlow: TaskFlow): taskFlow is AiReviewTaskFlow => isAvailable(TaskFlowAvailability, 'reviewConcern', taskFlow);
 
 /**
  * The error of TaskFlow.reviewConcern called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export type ReviewConcernTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'reviewConcern', 'Plan' | 'Implement' | 'Check' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'AiReview'>;
 
 /**
  * TaskFlow.reviewConcern for the taskFlow in any state: the command in a source state (AiReview), and `ReviewConcernTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:86
+ * @see model/workflow/task-flow.dt:103
  */
 export type ReviewConcernTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3436,19 +3611,19 @@ export type ReviewConcernTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.ruleApprove can be called on the taskFlow in its state (AiReview | HumanReview).
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export const canRuleApproveTaskFlow = (taskFlow: TaskFlow): taskFlow is AiReviewTaskFlow | HumanReviewTaskFlow => isAvailable(TaskFlowAvailability, 'ruleApprove', taskFlow);
 
 /**
  * The error of TaskFlow.ruleApprove called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export type RuleApproveTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'ruleApprove', 'Plan' | 'Implement' | 'Check' | 'MergeQueue' | 'Done' | 'Withdrawn', 'AiReview' | 'HumanReview'>;
 
 /**
  * TaskFlow.ruleApprove for the taskFlow in any state: the command in a source state (AiReview | HumanReview), and `RuleApproveTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:91
+ * @see model/workflow/task-flow.dt:108
  */
 export type RuleApproveTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3456,19 +3631,19 @@ export type RuleApproveTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.approvalVoid can be called on the taskFlow in its state (MergeQueue).
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export const canApprovalVoidTaskFlow = (taskFlow: TaskFlow): taskFlow is MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'approvalVoid', taskFlow);
 
 /**
  * The error of TaskFlow.approvalVoid called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export type ApprovalVoidTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'approvalVoid', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'Done' | 'Withdrawn', 'MergeQueue'>;
 
 /**
  * TaskFlow.approvalVoid for the taskFlow in any state: the command in a source state (MergeQueue), and `ApprovalVoidTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:95
+ * @see model/workflow/task-flow.dt:112
  */
 export type ApprovalVoidTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3476,19 +3651,19 @@ export type ApprovalVoidTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.operatorApprove can be called on the taskFlow in its state (HumanReview).
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export const canOperatorApproveTaskFlow = (taskFlow: TaskFlow): taskFlow is HumanReviewTaskFlow => isAvailable(TaskFlowAvailability, 'operatorApprove', taskFlow);
 
 /**
  * The error of TaskFlow.operatorApprove called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export type OperatorApproveTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'operatorApprove', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'HumanReview'>;
 
 /**
  * TaskFlow.operatorApprove for the taskFlow in any state: the command in a source state (HumanReview), and `OperatorApproveTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:99
+ * @see model/workflow/task-flow.dt:116
  */
 export type OperatorApproveTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3496,19 +3671,19 @@ export type OperatorApproveTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.operatorRevise can be called on the taskFlow in its state (HumanReview | MergeQueue).
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export const canOperatorReviseTaskFlow = (taskFlow: TaskFlow): taskFlow is HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'operatorRevise', taskFlow);
 
 /**
  * The error of TaskFlow.operatorRevise called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export type OperatorReviseTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'operatorRevise', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'Done' | 'Withdrawn', 'HumanReview' | 'MergeQueue'>;
 
 /**
  * TaskFlow.operatorRevise for the taskFlow in any state: the command in a source state (HumanReview | MergeQueue), and `OperatorReviseTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:103
+ * @see model/workflow/task-flow.dt:120
  */
 export type OperatorReviseTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3517,19 +3692,19 @@ export type OperatorReviseTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.operatorOverturnPlanner can be called on the taskFlow in its state (Implement | Check | AiReview | HumanReview | MergeQueue).
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export const canOperatorOverturnPlannerTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'operatorOverturnPlanner', taskFlow);
 
 /**
  * The error of TaskFlow.operatorOverturnPlanner called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export type OperatorOverturnPlannerTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'operatorOverturnPlanner', 'Plan' | 'Done' | 'Withdrawn', 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue'>;
 
 /**
  * TaskFlow.operatorOverturnPlanner for the taskFlow in any state: the command in a source state (Implement | Check | AiReview | HumanReview | MergeQueue), and `OperatorOverturnPlannerTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:108
+ * @see model/workflow/task-flow.dt:125
  */
 export type OperatorOverturnPlannerTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3538,19 +3713,19 @@ export type OperatorOverturnPlannerTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.operatorWithdraw can be called on the taskFlow in its state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue).
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export const canOperatorWithdrawTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'operatorWithdraw', taskFlow);
 
 /**
  * The error of TaskFlow.operatorWithdraw called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export type OperatorWithdrawTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'operatorWithdraw', 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue'>;
 
 /**
  * TaskFlow.operatorWithdraw for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue), and `OperatorWithdrawTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:113
+ * @see model/workflow/task-flow.dt:130
  */
 export type OperatorWithdrawTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3558,19 +3733,19 @@ export type OperatorWithdrawTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.operatorResume can be called on the taskFlow in its state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue).
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export const canOperatorResumeTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'operatorResume', taskFlow);
 
 /**
  * The error of TaskFlow.operatorResume called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export type OperatorResumeTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'operatorResume', 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue'>;
 
 /**
  * TaskFlow.operatorResume for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue), and `OperatorResumeTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:117
+ * @see model/workflow/task-flow.dt:134
  */
 export type OperatorResumeTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3578,19 +3753,19 @@ export type OperatorResumeTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.prOpened can be called on the taskFlow in its state (HumanReview).
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export const canPrOpenedTaskFlow = (taskFlow: TaskFlow): taskFlow is HumanReviewTaskFlow => isAvailable(TaskFlowAvailability, 'prOpened', taskFlow);
 
 /**
  * The error of TaskFlow.prOpened called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export type PrOpenedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'prOpened', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'HumanReview'>;
 
 /**
  * TaskFlow.prOpened for the taskFlow in any state: the command in a source state (HumanReview), and `PrOpenedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:127
+ * @see model/workflow/task-flow.dt:144
  */
 export type PrOpenedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3598,19 +3773,19 @@ export type PrOpenedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.prMerged can be called on the taskFlow in its state (MergeQueue).
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export const canPrMergedTaskFlow = (taskFlow: TaskFlow): taskFlow is MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'prMerged', taskFlow);
 
 /**
  * The error of TaskFlow.prMerged called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export type PrMergedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'prMerged', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'Done' | 'Withdrawn', 'MergeQueue'>;
 
 /**
  * TaskFlow.prMerged for the taskFlow in any state: the command in a source state (MergeQueue), and `PrMergedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:131
+ * @see model/workflow/task-flow.dt:148
  */
 export type PrMergedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3618,19 +3793,19 @@ export type PrMergedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.prClosed can be called on the taskFlow in its state (MergeQueue).
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export const canPrClosedTaskFlow = (taskFlow: TaskFlow): taskFlow is MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'prClosed', taskFlow);
 
 /**
  * The error of TaskFlow.prClosed called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export type PrClosedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'prClosed', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'Done' | 'Withdrawn', 'MergeQueue'>;
 
 /**
  * TaskFlow.prClosed for the taskFlow in any state: the command in a source state (MergeQueue), and `PrClosedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:135
+ * @see model/workflow/task-flow.dt:152
  */
 export type PrClosedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3638,19 +3813,19 @@ export type PrClosedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.actorFailed can be called on the taskFlow in its state (Plan | Implement | Check | AiReview).
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export const canActorFailedTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow => isAvailable(TaskFlowAvailability, 'actorFailed', taskFlow);
 
 /**
  * The error of TaskFlow.actorFailed called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export type ActorFailedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'actorFailed', 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview'>;
 
 /**
  * TaskFlow.actorFailed for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview), and `ActorFailedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:140
+ * @see model/workflow/task-flow.dt:157
  */
 export type ActorFailedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3659,19 +3834,19 @@ export type ActorFailedTaskFlowFromAnyState = (
 
 /**
  * Whether TaskFlow.interrupted can be called on the taskFlow in its state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue).
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export const canInterruptedTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'interrupted', taskFlow);
 
 /**
  * The error of TaskFlow.interrupted called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export type InterruptedTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'interrupted', 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue'>;
 
 /**
  * TaskFlow.interrupted for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue), and `InterruptedTaskFlowUnavailable` in another.
- * @see model/workflow/task-flow.dt:148
+ * @see model/workflow/task-flow.dt:165
  */
 export type InterruptedTaskFlowFromAnyState = (
     taskFlow: TaskFlow,
@@ -3680,7 +3855,7 @@ export type InterruptedTaskFlowFromAnyState = (
 
 /**
  * The commands of TaskFlow that take the taskFlow, for the taskFlow in any state: make it with `anyStateTaskFlowCommands`.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export interface TaskFlowCommandsFromAnyState {
     readonly started: StartedTaskFlowFromAnyState;
@@ -3688,6 +3863,7 @@ export interface TaskFlowCommandsFromAnyState {
     readonly checkpointSaved: CheckpointSavedTaskFlowFromAnyState;
     readonly candidatePinned: CandidatePinnedTaskFlowFromAnyState;
     readonly candidateRejected: CandidateRejectedTaskFlowFromAnyState;
+    readonly scopeRequested: ScopeRequestedTaskFlowFromAnyState;
     readonly checkApproved: CheckApprovedTaskFlowFromAnyState;
     readonly checkRetry: CheckRetryTaskFlowFromAnyState;
     readonly checkPassed: CheckPassedTaskFlowFromAnyState;
@@ -3712,29 +3888,29 @@ export interface TaskFlowCommandsFromAnyState {
 
 /**
  * The hand-written commands of TaskFlow for the taskFlow in any state: each returns its `…Unavailable` error, without calling the command, when the taskFlow is not in one of its source states.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export const anyStateTaskFlowCommands = (commands: TaskFlowCommands): TaskFlowCommandsFromAnyState => fromAnyState(TaskFlowAvailability, commands) as TaskFlowCommandsFromAnyState;
 
 /**
  * The commands that can be called on the taskFlow in its state, in declaration order (for example, to offer them in a UI).
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export const availableTaskFlowCommands = (taskFlow: TaskFlow): (keyof TaskFlowCommandsFromAnyState)[] => availableCommands(TaskFlowAvailability, taskFlow) as (keyof TaskFlowCommandsFromAnyState)[];
 
 /**
  * One observed transition of TaskFlow, for validateTaskFlowTransition.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
-export type TaskFlowTransition = { readonly command: 'started'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<StartedTaskFlowFromAnyState> } | { readonly command: 'baseRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<BaseRetryTaskFlowFromAnyState> } | { readonly command: 'checkpointSaved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckpointSavedTaskFlowFromAnyState> } | { readonly command: 'candidatePinned'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CandidatePinnedTaskFlowFromAnyState> } | { readonly command: 'candidateRejected'; readonly before: TaskFlow; readonly params: CandidateRejectedTaskFlowParams; readonly result: ReturnType<CandidateRejectedTaskFlowFromAnyState> } | { readonly command: 'checkApproved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckApprovedTaskFlowFromAnyState> } | { readonly command: 'checkRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckRetryTaskFlowFromAnyState> } | { readonly command: 'checkPassed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckPassedTaskFlowFromAnyState> } | { readonly command: 'checkFailed'; readonly before: TaskFlow; readonly params: CheckFailedTaskFlowParams; readonly result: ReturnType<CheckFailedTaskFlowFromAnyState> } | { readonly command: 'checkInfra'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckInfraTaskFlowFromAnyState> } | { readonly command: 'reviewPass'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewPassTaskFlowFromAnyState> } | { readonly command: 'reviewRevise'; readonly before: TaskFlow; readonly params: ReviewReviseTaskFlowParams; readonly result: ReturnType<ReviewReviseTaskFlowFromAnyState> } | { readonly command: 'reviewConcern'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewConcernTaskFlowFromAnyState> } | { readonly command: 'ruleApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RuleApproveTaskFlowFromAnyState> } | { readonly command: 'approvalVoid'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ApprovalVoidTaskFlowFromAnyState> } | { readonly command: 'operatorApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorApproveTaskFlowFromAnyState> } | { readonly command: 'operatorRevise'; readonly before: TaskFlow; readonly params: OperatorReviseTaskFlowParams; readonly result: ReturnType<OperatorReviseTaskFlowFromAnyState> } | { readonly command: 'operatorOverturnPlanner'; readonly before: TaskFlow; readonly params: OperatorOverturnPlannerTaskFlowParams; readonly result: ReturnType<OperatorOverturnPlannerTaskFlowFromAnyState> } | { readonly command: 'operatorWithdraw'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorWithdrawTaskFlowFromAnyState> } | { readonly command: 'operatorResume'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorResumeTaskFlowFromAnyState> } | { readonly command: 'prOpened'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrOpenedTaskFlowFromAnyState> } | { readonly command: 'prMerged'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrMergedTaskFlowFromAnyState> } | { readonly command: 'prClosed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrClosedTaskFlowFromAnyState> } | { readonly command: 'actorFailed'; readonly before: TaskFlow; readonly params: ActorFailedTaskFlowParams; readonly result: ReturnType<ActorFailedTaskFlowFromAnyState> } | { readonly command: 'interrupted'; readonly before: TaskFlow; readonly params: InterruptedTaskFlowParams; readonly result: ReturnType<InterruptedTaskFlowFromAnyState> };
+export type TaskFlowTransition = { readonly command: 'started'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<StartedTaskFlowFromAnyState> } | { readonly command: 'baseRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<BaseRetryTaskFlowFromAnyState> } | { readonly command: 'checkpointSaved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckpointSavedTaskFlowFromAnyState> } | { readonly command: 'candidatePinned'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CandidatePinnedTaskFlowFromAnyState> } | { readonly command: 'candidateRejected'; readonly before: TaskFlow; readonly params: CandidateRejectedTaskFlowParams; readonly result: ReturnType<CandidateRejectedTaskFlowFromAnyState> } | { readonly command: 'scopeRequested'; readonly before: TaskFlow; readonly params: ScopeRequestedTaskFlowParams; readonly result: ReturnType<ScopeRequestedTaskFlowFromAnyState> } | { readonly command: 'checkApproved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckApprovedTaskFlowFromAnyState> } | { readonly command: 'checkRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckRetryTaskFlowFromAnyState> } | { readonly command: 'checkPassed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckPassedTaskFlowFromAnyState> } | { readonly command: 'checkFailed'; readonly before: TaskFlow; readonly params: CheckFailedTaskFlowParams; readonly result: ReturnType<CheckFailedTaskFlowFromAnyState> } | { readonly command: 'checkInfra'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckInfraTaskFlowFromAnyState> } | { readonly command: 'reviewPass'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewPassTaskFlowFromAnyState> } | { readonly command: 'reviewRevise'; readonly before: TaskFlow; readonly params: ReviewReviseTaskFlowParams; readonly result: ReturnType<ReviewReviseTaskFlowFromAnyState> } | { readonly command: 'reviewConcern'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewConcernTaskFlowFromAnyState> } | { readonly command: 'ruleApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RuleApproveTaskFlowFromAnyState> } | { readonly command: 'approvalVoid'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ApprovalVoidTaskFlowFromAnyState> } | { readonly command: 'operatorApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorApproveTaskFlowFromAnyState> } | { readonly command: 'operatorRevise'; readonly before: TaskFlow; readonly params: OperatorReviseTaskFlowParams; readonly result: ReturnType<OperatorReviseTaskFlowFromAnyState> } | { readonly command: 'operatorOverturnPlanner'; readonly before: TaskFlow; readonly params: OperatorOverturnPlannerTaskFlowParams; readonly result: ReturnType<OperatorOverturnPlannerTaskFlowFromAnyState> } | { readonly command: 'operatorWithdraw'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorWithdrawTaskFlowFromAnyState> } | { readonly command: 'operatorResume'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorResumeTaskFlowFromAnyState> } | { readonly command: 'prOpened'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrOpenedTaskFlowFromAnyState> } | { readonly command: 'prMerged'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrMergedTaskFlowFromAnyState> } | { readonly command: 'prClosed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrClosedTaskFlowFromAnyState> } | { readonly command: 'actorFailed'; readonly before: TaskFlow; readonly params: ActorFailedTaskFlowParams; readonly result: ReturnType<ActorFailedTaskFlowFromAnyState> } | { readonly command: 'interrupted'; readonly before: TaskFlow; readonly params: InterruptedTaskFlowParams; readonly result: ReturnType<InterruptedTaskFlowFromAnyState> };
 
 /**
  * Checks one observed transition of TaskFlow against its generated contracts.
- * @see model/workflow/task-flow.dt:17
+ * @see model/workflow/task-flow.dt:21
  */
 export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Record<string, never>): TransitionValidation {
     const violations: TransitionViolation[] = [];
-    const commandSites = { 'started': { file: 'model/workflow/task-flow.dt', line: 33 }, 'baseRetry': { file: 'model/workflow/task-flow.dt', line: 37 }, 'checkpointSaved': { file: 'model/workflow/task-flow.dt', line: 42 }, 'candidatePinned': { file: 'model/workflow/task-flow.dt', line: 46 }, 'candidateRejected': { file: 'model/workflow/task-flow.dt', line: 50 }, 'checkApproved': { file: 'model/workflow/task-flow.dt', line: 55 }, 'checkRetry': { file: 'model/workflow/task-flow.dt', line: 59 }, 'checkPassed': { file: 'model/workflow/task-flow.dt', line: 63 }, 'checkFailed': { file: 'model/workflow/task-flow.dt', line: 67 }, 'checkInfra': { file: 'model/workflow/task-flow.dt', line: 72 }, 'reviewPass': { file: 'model/workflow/task-flow.dt', line: 77 }, 'reviewRevise': { file: 'model/workflow/task-flow.dt', line: 81 }, 'reviewConcern': { file: 'model/workflow/task-flow.dt', line: 86 }, 'ruleApprove': { file: 'model/workflow/task-flow.dt', line: 91 }, 'approvalVoid': { file: 'model/workflow/task-flow.dt', line: 95 }, 'operatorApprove': { file: 'model/workflow/task-flow.dt', line: 99 }, 'operatorRevise': { file: 'model/workflow/task-flow.dt', line: 103 }, 'operatorOverturnPlanner': { file: 'model/workflow/task-flow.dt', line: 108 }, 'operatorWithdraw': { file: 'model/workflow/task-flow.dt', line: 113 }, 'operatorResume': { file: 'model/workflow/task-flow.dt', line: 117 }, 'prOpened': { file: 'model/workflow/task-flow.dt', line: 127 }, 'prMerged': { file: 'model/workflow/task-flow.dt', line: 131 }, 'prClosed': { file: 'model/workflow/task-flow.dt', line: 135 }, 'actorFailed': { file: 'model/workflow/task-flow.dt', line: 140 }, 'interrupted': { file: 'model/workflow/task-flow.dt', line: 148 } };
+    const commandSites = { 'started': { file: 'model/workflow/task-flow.dt', line: 37 }, 'baseRetry': { file: 'model/workflow/task-flow.dt', line: 41 }, 'checkpointSaved': { file: 'model/workflow/task-flow.dt', line: 46 }, 'candidatePinned': { file: 'model/workflow/task-flow.dt', line: 50 }, 'candidateRejected': { file: 'model/workflow/task-flow.dt', line: 54 }, 'scopeRequested': { file: 'model/workflow/task-flow.dt', line: 59 }, 'checkApproved': { file: 'model/workflow/task-flow.dt', line: 72 }, 'checkRetry': { file: 'model/workflow/task-flow.dt', line: 76 }, 'checkPassed': { file: 'model/workflow/task-flow.dt', line: 80 }, 'checkFailed': { file: 'model/workflow/task-flow.dt', line: 84 }, 'checkInfra': { file: 'model/workflow/task-flow.dt', line: 89 }, 'reviewPass': { file: 'model/workflow/task-flow.dt', line: 94 }, 'reviewRevise': { file: 'model/workflow/task-flow.dt', line: 98 }, 'reviewConcern': { file: 'model/workflow/task-flow.dt', line: 103 }, 'ruleApprove': { file: 'model/workflow/task-flow.dt', line: 108 }, 'approvalVoid': { file: 'model/workflow/task-flow.dt', line: 112 }, 'operatorApprove': { file: 'model/workflow/task-flow.dt', line: 116 }, 'operatorRevise': { file: 'model/workflow/task-flow.dt', line: 120 }, 'operatorOverturnPlanner': { file: 'model/workflow/task-flow.dt', line: 125 }, 'operatorWithdraw': { file: 'model/workflow/task-flow.dt', line: 130 }, 'operatorResume': { file: 'model/workflow/task-flow.dt', line: 134 }, 'prOpened': { file: 'model/workflow/task-flow.dt', line: 144 }, 'prMerged': { file: 'model/workflow/task-flow.dt', line: 148 }, 'prClosed': { file: 'model/workflow/task-flow.dt', line: 152 }, 'actorFailed': { file: 'model/workflow/task-flow.dt', line: 157 }, 'interrupted': { file: 'model/workflow/task-flow.dt', line: 165 } };
     const requirementSources: Record<string, string> = { ...{ 'unheld': '!taskIsHeld(hold)' }, ...{ 'baseUnavailable': 'hold == ' + String.fromCharCode(34) + 'base-unavailable' + String.fromCharCode(34) + '' }, ...{ 'held': 'taskIsHeld(hold)' }, ...{ 'canInterrupt': 'taskIsHeld(hold) || match (this) { Plan => !restartImplementation, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }' } };
     const invariantSources: Record<string, string> = { ...{ 'integer.roundTrips': 'roundTrips contains only integers' } };
     const invalid = (kind: TransitionViolation['kind'], id: string, expected: string, actual: unknown, source = id): void => { violations.push({ kind, id, source, expected, actual, site: commandSites[t.command] }); };
@@ -3759,7 +3935,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 33 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 37 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3782,7 +3958,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 37 });
+            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 41 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3805,7 +3981,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 42 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 46 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3828,7 +4004,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 46 });
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 50 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3854,7 +4030,45 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 50 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 54 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'scopeRequested': {
+                if (!('before' in t)) { invalid('availability', 'scopeRequested', 'before aggregate is present', undefined); return result(); }
+                if (!canScopeRequestedTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'scopeRequested', 'before is a source for TaskFlow.scopeRequested', t.before); }
+                const violationsBeforeParams = violations.length;
+                if (!Number.isInteger(t.params.maxRetries)) invalid('requires', 'Workflow.TaskFlow:scopeRequested:params:integer.maxRetries', 'Int parameter contains only integers', t.params.maxRetries, 'maxRetries contains only integers');
+                if (violations.length > violationsBeforeParams) return result();
+                let failed: string | undefined;
+                if (t.before.state === 'Implement') failed = checkScopeRequestedTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'unheld': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:scopeRequested:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:scopeRequested:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'scopeRequested', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Implement') { const choices = checkScopeRequestedTaskFlowChoice({})(t.before, t.params); if (choices === undefined) { /* external choice check omitted */ } else {
+                const applicable = ['reply', 'replan', 'exhausted'];
+                const selected = ['reply' in t.result.value && t.result.value['reply'] !== undefined ? 'reply' : undefined, 'replan' in t.result.value && t.result.value['replan'] !== undefined ? 'replan' : undefined, 'exhausted' in t.result.value && t.result.value['exhausted'] !== undefined ? 'exhausted' : undefined].find((x) => x !== undefined);
+                const selectedChoices = applicable.filter((n) => Object.entries(choices).some(([key, enabled]) => key === n && enabled));
+                if (selectedChoices.length !== 1 || selected === undefined || selectedChoices[0] !== selected) invalid('choice', 'scopeRequested', 'exactly one applicable choice matching the returned outcome', { applicable, selectedChoices, selected });
+            } }
+            if (t.before.state === 'Implement') { const postcondition = checkScopeRequestedTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('reply' in t.result.value && t.result.value['reply'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['reply'].events, [], t.before.state, 'reply', true, { file: 'model/workflow/task-flow.dt', line: 61 });
+                violations.push(...eventViolations);
+            }
+            if ('replan' in t.result.value && t.result.value['replan'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['replan'].events, [], t.before.state, 'replan', true, { file: 'model/workflow/task-flow.dt', line: 64 });
+                violations.push(...eventViolations);
+            }
+            if ('exhausted' in t.result.value && t.result.value['exhausted'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['exhausted'].events, [], t.before.state, 'exhausted', true, { file: 'model/workflow/task-flow.dt', line: 67 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3877,7 +4091,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 55 });
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 72 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3900,7 +4114,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 59 });
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 76 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3923,7 +4137,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 63 });
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 80 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3949,7 +4163,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 67 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 84 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3972,7 +4186,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 72 });
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 89 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -3995,7 +4209,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 77 });
+            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 94 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4021,7 +4235,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 81 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 98 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4044,7 +4258,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 86 });
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 103 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4071,10 +4285,10 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 91 });
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 108 });
                 violations.push(...eventViolations);
             }
-            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 91 });
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 108 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4097,7 +4311,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 95 });
+            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 112 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4120,7 +4334,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 99 });
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 116 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4150,10 +4364,10 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 103 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 120 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 103 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 120 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4195,19 +4409,19 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 108 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 125 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 108 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 125 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 108 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 125 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 108 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 125 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 108 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 125 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4238,22 +4452,22 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 113 });
+            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 130 });
                 violations.push(...eventViolations);
             }
-            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 113 });
+            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 130 });
                 violations.push(...eventViolations);
             }
-            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 113 });
+            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 130 });
                 violations.push(...eventViolations);
             }
-            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 113 });
+            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 130 });
                 violations.push(...eventViolations);
             }
-            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 113 });
+            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 130 });
                 violations.push(...eventViolations);
             }
-            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 113 });
+            if ('Withdrawn' in t.result.value && t.result.value['Withdrawn'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Withdrawn'].events, [], t.before.state, 'Withdrawn', true, { file: 'model/workflow/task-flow.dt', line: 130 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4296,22 +4510,22 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 117 });
+            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 134 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 117 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 134 });
                 violations.push(...eventViolations);
             }
-            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 117 });
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 134 });
                 violations.push(...eventViolations);
             }
-            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 117 });
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 134 });
                 violations.push(...eventViolations);
             }
-            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 117 });
+            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 134 });
                 violations.push(...eventViolations);
             }
-            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 117 });
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 134 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4334,7 +4548,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 127 });
+            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 144 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4357,7 +4571,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Done' in t.result.value && t.result.value['Done'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Done'].events, [], t.before.state, 'Done', true, { file: 'model/workflow/task-flow.dt', line: 131 });
+            if ('Done' in t.result.value && t.result.value['Done'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Done'].events, [], t.before.state, 'Done', true, { file: 'model/workflow/task-flow.dt', line: 148 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4380,7 +4594,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 135 });
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 152 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4415,16 +4629,16 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 140 });
+            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 157 });
                 violations.push(...eventViolations);
             }
-            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 140 });
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 157 });
                 violations.push(...eventViolations);
             }
-            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 140 });
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 157 });
                 violations.push(...eventViolations);
             }
-            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 140 });
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 157 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4503,25 +4717,25 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
               const invariantFailures = checkTaskFlow(made.aggregate);
               if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
             } }
-            if ('stayInPlan' in t.result.value && t.result.value['stayInPlan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInPlan'].events, [], t.before.state, 'stayInPlan', true, { file: 'model/workflow/task-flow.dt', line: 152 });
+            if ('stayInPlan' in t.result.value && t.result.value['stayInPlan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInPlan'].events, [], t.before.state, 'stayInPlan', true, { file: 'model/workflow/task-flow.dt', line: 169 });
                 violations.push(...eventViolations);
             }
-            if ('stayInImplement' in t.result.value && t.result.value['stayInImplement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInImplement'].events, [], t.before.state, 'stayInImplement', true, { file: 'model/workflow/task-flow.dt', line: 154 });
+            if ('stayInImplement' in t.result.value && t.result.value['stayInImplement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInImplement'].events, [], t.before.state, 'stayInImplement', true, { file: 'model/workflow/task-flow.dt', line: 171 });
                 violations.push(...eventViolations);
             }
-            if ('stayInCheck' in t.result.value && t.result.value['stayInCheck'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInCheck'].events, [], t.before.state, 'stayInCheck', true, { file: 'model/workflow/task-flow.dt', line: 156 });
+            if ('stayInCheck' in t.result.value && t.result.value['stayInCheck'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInCheck'].events, [], t.before.state, 'stayInCheck', true, { file: 'model/workflow/task-flow.dt', line: 173 });
                 violations.push(...eventViolations);
             }
-            if ('stayInAiReview' in t.result.value && t.result.value['stayInAiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInAiReview'].events, [], t.before.state, 'stayInAiReview', true, { file: 'model/workflow/task-flow.dt', line: 161 });
+            if ('stayInAiReview' in t.result.value && t.result.value['stayInAiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInAiReview'].events, [], t.before.state, 'stayInAiReview', true, { file: 'model/workflow/task-flow.dt', line: 178 });
                 violations.push(...eventViolations);
             }
-            if ('restart' in t.result.value && t.result.value['restart'] !== undefined && ['Check', 'AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['restart'].events, [], t.before.state, 'restart', true, { file: 'model/workflow/task-flow.dt', line: 166 });
+            if ('restart' in t.result.value && t.result.value['restart'] !== undefined && ['Check', 'AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['restart'].events, [], t.before.state, 'restart', true, { file: 'model/workflow/task-flow.dt', line: 183 });
                 violations.push(...eventViolations);
             }
-            if ('stayInHumanReview' in t.result.value && t.result.value['stayInHumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInHumanReview'].events, [], t.before.state, 'stayInHumanReview', true, { file: 'model/workflow/task-flow.dt', line: 170 });
+            if ('stayInHumanReview' in t.result.value && t.result.value['stayInHumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInHumanReview'].events, [], t.before.state, 'stayInHumanReview', true, { file: 'model/workflow/task-flow.dt', line: 187 });
                 violations.push(...eventViolations);
             }
-            if ('stayInMergeQueue' in t.result.value && t.result.value['stayInMergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInMergeQueue'].events, [], t.before.state, 'stayInMergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 171 });
+            if ('stayInMergeQueue' in t.result.value && t.result.value['stayInMergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['stayInMergeQueue'].events, [], t.before.state, 'stayInMergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 188 });
                 violations.push(...eventViolations);
             }
             return result();
@@ -4548,8 +4762,16 @@ export function taskRetryHold(roundTrips: number, maxRetries: number): string {
 }
 
 /**
- * @returns hold != ""
+ * @returns !requestedBefore && !excluded && hasJournalRoom && taskRetryHold(roundTrips, maxRetries) == ""
  * @see model/workflow/task-flow.dt:11
+ */
+export function scopeRequestCanReply(requestedBefore: boolean, excluded: boolean, hasJournalRoom: boolean, roundTrips: number, maxRetries: number): boolean {
+    return (((!(requestedBefore) && !(excluded)) && hasJournalRoom) && (taskRetryHold(roundTrips, maxRetries) === ''));
+}
+
+/**
+ * @returns hold != ""
+ * @see model/workflow/task-flow.dt:15
  */
 export function taskIsHeld(hold: string): boolean {
     return !(hold === '');
@@ -4557,7 +4779,7 @@ export function taskIsHeld(hold: string): boolean {
 
 /**
  * @returns taskIsHeld(hold) ? hold : limitReached ? "interrupted-limit" : ""
- * @see model/workflow/task-flow.dt:13
+ * @see model/workflow/task-flow.dt:17
  */
 export function taskInterruptionHold(hold: string, limitReached: boolean): string {
     return (taskIsHeld(hold) ? hold : (limitReached ? 'interrupted-limit' : ''));
@@ -4572,6 +4794,7 @@ export const commandErrors = {
     'TaskFlow.checkpointSaved': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.candidatePinned': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.candidateRejected': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.scopeRequested': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.checkApproved': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.checkRetry': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.checkPassed': ['Workflow.InvalidTaskTransition'],
@@ -4601,6 +4824,7 @@ export const commandRuleRefusals = {
     'TaskFlow.checkpointSaved': [],
     'TaskFlow.candidatePinned': [],
     'TaskFlow.candidateRejected': [],
+    'TaskFlow.scopeRequested': [],
     'TaskFlow.checkApproved': [],
     'TaskFlow.checkRetry': [],
     'TaskFlow.checkPassed': [],

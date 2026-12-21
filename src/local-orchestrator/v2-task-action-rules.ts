@@ -16,9 +16,10 @@ export type V2TaskAction =
   | "approve-checks"
   | "reject-checks";
 
-export function runningV2HostCheckError(
-  job: (Pick<V2HostCheckJob, "status"> & { workflow?: "v2" }) | null,
-) {
+export type TaskActionHostCheck =
+  (Pick<V2HostCheckJob, "status"> & { workflow?: "v2" }) | null;
+
+export function runningV2HostCheckError(job: TaskActionHostCheck) {
   return job?.status === "running" && "workflow" in job
     ? "host-check-blocked"
     : null;
@@ -59,6 +60,39 @@ export function v2TaskActionStateError(
   )
     return "invalid-transition";
   return null;
+}
+
+export function plannerOverturnError(facts: {
+  state: Pick<V2Task, "stage" | "holdReason"> | null;
+  goalStatus: "active" | "done" | "cancelled" | undefined;
+  hostCheck: TaskActionHostCheck;
+  goalDiscarding: boolean;
+  hasJournalRoom: boolean;
+  unresolvedMerge: boolean;
+  hasAnswer: boolean;
+}) {
+  const blocked = runningV2HostCheckError(facts.hostCheck);
+  if (blocked) return blocked;
+  const { state, goalStatus } = facts;
+  if (
+    !state ||
+    facts.hostCheck ||
+    (goalStatus !== "active" && goalStatus !== "done")
+  )
+    return "invalid-transition";
+  if (facts.goalDiscarding) return "goal-discarding";
+  if (state.stage !== "done") {
+    if (
+      goalStatus !== "active" ||
+      state.stage === "plan" ||
+      state.stage === "withdrawn" ||
+      state.holdReason ||
+      !facts.hasJournalRoom
+    )
+      return "invalid-transition";
+    if (facts.unresolvedMerge) return "merge-in-flight";
+  }
+  return facts.hasAnswer ? null : "invalid-transition";
 }
 
 export function v2TaskCheckRequestMatches(

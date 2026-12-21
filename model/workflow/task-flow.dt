@@ -8,6 +8,10 @@ context Workflow {
     nextTaskRoundTrip(roundTrips) >= (maxRetries > 6 ? 6 : maxRetries) ? "round-trip-limit" : ""
   }
 
+  function scopeRequestCanReply(requestedBefore: Bool, excluded: Bool, hasJournalRoom: Bool, roundTrips: Int, maxRetries: Int): Bool {
+    !requestedBefore && !excluded && hasJournalRoom && taskRetryHold(roundTrips, maxRetries) == ""
+  }
+
   function taskIsHeld(hold: String): Bool { hold != "" }
 
   function taskInterruptionHold(hold: String, limitReached: Bool): String {
@@ -51,6 +55,19 @@ context Workflow {
       Implement -> Implement
       requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
       changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
+    command scopeRequested(requestedBefore: Bool, excluded: Bool, hasJournalRoom: Bool, replanLimitReached: Bool, maxRetries: Int) {
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      outcome reply: Implement -> Implement
+        select { scopeRequestCanReply(requestedBefore, excluded, hasJournalRoom, roundTrips, maxRetries) }
+        changes roundTrips = nextTaskRoundTrip(before.roundTrips)
+      outcome replan: Implement -> Implement
+        select { !scopeRequestCanReply(requestedBefore, excluded, hasJournalRoom, roundTrips, maxRetries) && !replanLimitReached }
+        changes hold = "scope-replan"
+      outcome exhausted: Implement -> Implement
+        select { !scopeRequestCanReply(requestedBefore, excluded, hasJournalRoom, roundTrips, maxRetries) && replanLimitReached }
+        changes hold = "replan-limit"
+    }
 
     command checkApproved()
       Check -> Check
