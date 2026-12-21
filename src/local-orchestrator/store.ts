@@ -23,6 +23,7 @@ import {
 } from "./conductor-execution.ts";
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import {
+  humanWaitDigestEvent,
   humanWaitReminderEvent,
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
@@ -3025,18 +3026,53 @@ export class OrchestratorStore {
       try {
         // An answer or another observer may have committed since the inbox read.
         if (this.#dataVersion() !== version) return issued;
-        for (const { wait, waitedMs } of due)
+        for (const { wait, waitedMs, stage } of due)
           issued.add(
             audit.append(humanWaitReminderEvent, wait.subject, wait.subjectId, {
               waitId: wait.key,
               kind: wait.kind,
               since: wait.since,
               waitedMs,
+              stage,
             }),
           );
         return issued;
       } catch {
         // A failed diagnostic append rolls back without quarantining the writer.
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
+  }
+
+  observeHumanWaitDigest(
+    slot: string,
+    observe: (db: Connection) => { count: number; oldestHours: number },
+  ) {
+    const { version, digest } = this.workflowRead((db) => ({
+      version: this.#dataVersion(),
+      digest: db
+        .transaction(() => {
+          const claimed = db
+            .query(
+              `SELECT 1 FROM events WHERE kind = ? AND subject_kind = 'project'
+           AND subject_id = 'project' AND json_extract(data, '$.slot') = ? LIMIT 1`,
+            )
+            .get(humanWaitDigestEvent, slot);
+          return claimed ? undefined : observe(db);
+        })
+        .deferred(),
+    }));
+    if (!digest?.count) return;
+    return this.#workflowWrite((_db, audit) => {
+      if (this.#dataVersion() !== version)
+        throw new OrchestratorStoreError("write-failed");
+      try {
+        audit.append(humanWaitDigestEvent, "project", "project", {
+          slot,
+          ...digest,
+        });
+        return digest;
+      } catch {
         throw new OrchestratorStoreError("write-failed");
       }
     }, true);

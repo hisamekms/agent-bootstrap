@@ -15,10 +15,12 @@ const messages = {
 
 export function notificationFor(payload: unknown) {
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const { v, k, n, t } = payload as Record<string, unknown>;
+    const { v, k, n, t, b, h } = payload as Record<string, unknown>;
     const view = notificationView(t);
     if (
-      Object.keys(payload).length === 4 &&
+      Object.keys(payload).every((key) =>
+        ["v", "k", "n", "t", "b", "h"].includes(key),
+      ) &&
       v === 1 &&
       (k === "decision" ||
         k === "failure" ||
@@ -29,13 +31,37 @@ export function notificationFor(payload: unknown) {
       Number.isInteger(n) &&
       n >= 1 &&
       n <= 999 &&
-      view
-    )
-      return { body: messages[k](n), tag: k, data: { view } };
+      view &&
+      (b === undefined ||
+        (typeof b === "number" && Number.isSafeInteger(b) && b >= 0)) &&
+      (h === undefined ||
+        (k === "decision" &&
+          view === "decisions" &&
+          typeof h === "number" &&
+          Number.isSafeInteger(h) &&
+          h >= 0))
+    ) {
+      return {
+        title:
+          h === undefined
+            ? "Workplace"
+            : `判断待ち ${b ?? n} 件（いちばん古いもの ${h} 時間）`,
+        options: {
+          body: h === undefined ? messages[k](n) : "",
+          tag: h === undefined ? k : "decision-digest",
+          data: { view },
+        },
+        badgeCount: b,
+      };
+    }
   }
   return {
-    body: "Workplace に新しい知らせがあります",
-    tag: "workplace",
-    data: { view: "goals" as const },
+    title: "Workplace",
+    options: {
+      body: "Workplace に新しい知らせがあります",
+      tag: "workplace",
+      data: { view: "goals" as const },
+    },
+    badgeCount: undefined,
   };
 }

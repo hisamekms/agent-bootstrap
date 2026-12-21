@@ -43,7 +43,9 @@ export async function sendPush({
     if (!Object.hasOwn(delivery, payload.k)) return "failed";
     const defaults = delivery[payload.k];
     const body = encryptPushPayload({
-      plaintext: Buffer.from(JSON.stringify(pushPayload(payload.k, payload.n))),
+      plaintext: Buffer.from(
+        JSON.stringify(pushPayload(payload.k, payload.n, payload.b, payload.h)),
+      ),
       uaPublic: decodeBase64Url(subscription.p256dh, 65),
       authSecret: decodeBase64Url(subscription.auth, 16),
     });
@@ -55,7 +57,12 @@ export async function sendPush({
         Urgency: urgency ?? defaults.urgency,
         ...(payload.k === "auth-renewal"
           ? {}
-          : { Topic: pushTopic(payload.k) }),
+          : {
+              Topic:
+                payload.h === undefined
+                  ? pushTopic(payload.k)
+                  : "decision-digest",
+            }),
         "Content-Encoding": "aes128gcm",
         "Content-Type": "application/octet-stream",
       },

@@ -1,3 +1,4 @@
+import { updateAppBadge } from "../src/operator-ui/web/app-badge.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -17,9 +18,9 @@ test("visible notification text is built locally from kind and count", () => {
     ["test", 1, "goals", "通知のテストです"],
   ] as const) {
     assert.deepEqual(notificationFor({ v: 1, k, n, t }), {
-      body,
-      tag: k,
-      data: { view: t },
+      title: "Workplace",
+      options: { body, tag: k, data: { view: t } },
+      badgeCount: undefined,
     });
   }
 });
@@ -38,13 +39,44 @@ test("invalid push payloads still produce a generic visible notification", () =>
     { ...valid, k: "constructor" },
     { ...valid, t: "settings" },
     { ...valid, body: "server-provided text" },
+    { ...valid, b: -1 },
+    { ...valid, h: "server-provided text" },
+    { ...valid, h: 3, k: "failure" },
   ]) {
     assert.deepEqual(notificationFor(input), {
-      body: "Workplace に新しい知らせがあります",
-      tag: "workplace",
-      data: { view: "goals" },
+      title: "Workplace",
+      options: {
+        body: "Workplace に新しい知らせがあります",
+        tag: "workplace",
+        data: { view: "goals" },
+      },
+      badgeCount: undefined,
     });
   }
+});
+
+test("the page updates the application badge and clears it at zero", async () => {
+  const calls: (number | string)[] = [];
+  const browser = {
+    async setAppBadge(count: number) {
+      calls.push(count);
+    },
+    async clearAppBadge() {
+      calls.push("clear");
+    },
+  };
+  await updateAppBadge(browser, 3);
+  await updateAppBadge(browser, 0);
+  await updateAppBadge({}, 2);
+  await updateAppBadge(
+    {
+      async setAppBadge() {
+        throw new Error("permission denied");
+      },
+    },
+    2,
+  );
+  assert.deepEqual(calls, [3, "clear"]);
 });
 
 test("notification navigation accepts only the three panel tabs", () => {
