@@ -534,6 +534,40 @@ test("notifier ignores old items sliding into the window and re-baselines after 
     ]);
     await clock.advance(10);
     assert.deepEqual(topics, ["decision", "completion"]);
+
+    const held = {
+      ...item(
+        "held",
+        "task-v2-held",
+        "seen",
+        new Date(at - 12 * 3_600_000).toISOString(),
+      ),
+      reminder: {
+        id: "receipt",
+        at: new Date(clock.now()).toISOString(),
+        waitedMs: 12 * 3_600_000,
+        text: markers[0]!,
+      },
+    };
+    await clock.advance(120_000);
+    notifier.observe([held], new Set([held.reminder.id]));
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision", "completion", "decision"]);
+
+    await clock.advance(120_000);
+    notifier.observe([held]);
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision", "completion", "decision"]);
+
+    const anotherHold = {
+      ...held,
+      id: "another-hold",
+      reminder: { ...held.reminder, id: "another-receipt" },
+    };
+    notifier.observe([held, anotherHold], new Set([anotherHold.reminder.id]));
+    notifier.observe([held, { ...anotherHold, state: "resolved" }]);
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision", "completion", "decision"]);
   } finally {
     notifier.close();
   }

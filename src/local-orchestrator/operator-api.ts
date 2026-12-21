@@ -63,6 +63,7 @@ import {
   changedInboxIds,
   inboxLimit,
   inboxSnapshot,
+  remindHumanWaits,
   type InboxSource,
 } from "./inbox.ts";
 import {
@@ -143,8 +144,12 @@ interface OperatorApiOptions extends InboxSource {
   scan?: CredentialScanner;
   maxLineBytes?: number;
   pollMs?: number;
-  observeInbox?: (items: ReturnType<typeof operatorInbox>) => void;
+  observeInbox?: (
+    items: ReturnType<typeof operatorInbox>,
+    reminders: ReadonlySet<string>,
+  ) => void;
   observeInboxActive?: () => boolean;
+  humanWaitReminderThreshold?: () => number | undefined;
   terminal?: ConciergeTerminalHub;
   workplaceUpdate?: ReturnType<typeof createWorkplaceUpdateControl>;
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
@@ -2414,6 +2419,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       unlinkSync(path);
   }
   let timer: ReturnType<typeof setInterval> | undefined;
+  let nextReminderPoll = 0;
   let closing: Promise<void> | undefined;
   function close() {
     closing ??= new Promise<void>((resolve, reject) => {
@@ -2470,6 +2476,23 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       } catch {
         observe = undefined;
       }
+      let reminders: ReadonlySet<string> = new Set<string>();
+      if (
+        options.humanWaitReminderThreshold &&
+        !writesStopped &&
+        !options.workplace?.signal.aborted &&
+        performance.now() >= nextReminderPoll
+      ) {
+        nextReminderPoll = performance.now() + 60_000;
+        try {
+          reminders = remindHumanWaits(
+            options,
+            options.humanWaitReminderThreshold(),
+          );
+        } catch {
+          // A failed settings or journal read will be retried on the next poll.
+        }
+      }
       if (!subscribed && !observe) return;
       let items: ReturnType<typeof project>;
       try {
@@ -2478,7 +2501,15 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         return;
       }
       try {
-        observe?.(items);
+        observe?.(
+          reminders.size && items.length === inboxLimit
+            ? projectOperatorInbox(options, {
+                limit: -1,
+                includeResolved: true,
+              })
+            : items,
+          reminders,
+        );
       } catch {
         // The observer must not stop client notifications.
       }

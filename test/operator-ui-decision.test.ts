@@ -916,6 +916,12 @@ test("v2 Task inbox cards link to the Task and any available PR", (t) => {
       title: "Task G1-2 が止まっています（Executor の質問）",
       next: "agent-bootstrap --target project show task",
       workplaceNext: "質問に回答してください（Task 詳細で回答）。",
+      reminder: {
+        id: "reminder",
+        at: "2026-12-06T12:00:00.000Z",
+        waitedMs: 43_200_000,
+        text: "判断待ちの再通知（12 時間経過） Goal G1「計画」 / Task G1-2「実装」 · Executor の質問",
+      },
     },
   ] satisfies PanelInboxItem[];
   for (const item of items) {
@@ -938,6 +944,15 @@ test("v2 Task inbox cards link to the Task and any available PR", (t) => {
   assert.deepEqual(
     opened,
     items.map(() => ["goal", "task"]),
+  );
+  panel.render(
+    items.filter(({ weight }) => weight === "action"),
+    () => [],
+    () => undefined,
+  );
+  assert.match(
+    inbox.visibleText,
+    /判断待ちの再通知（12 時間経過）.*Task G1-2「実装」.*Executor の質問/,
   );
 
   const goal = {

@@ -18,7 +18,7 @@ const testInterval = 30_000;
 type OperatorInboxItem = ReturnType<typeof operatorInbox>[number];
 type Subscription = ReturnType<DeviceRegistry["subscriptions"]>[number];
 type Delivery = {
-  pending: Map<string, { count: number; due: number }>;
+  pending: Map<string, { count: number; due: number; reminders: Set<string> }>;
   lastSend: Map<string, number>;
   wake?: { at: number; cancel(): void };
 };
@@ -85,10 +85,12 @@ export function createPushNotifier({
   let subscriptionCheck: { active: boolean; until: number } | undefined;
   let closed = false;
   let decisions = 0;
+  const openReminders = new Set<string>();
 
   function resetBaseline() {
     baselineAt = undefined;
     seen.clear();
+    openReminders.clear();
     for (const { state } of deliveries) {
       state.wake?.cancel();
       delete state.wake;
@@ -149,6 +151,13 @@ export function createPushNotifier({
               }
               if (pending.due > at) continue;
               state.pending.delete(id);
+              if (
+                !pending.count &&
+                ![...pending.reminders].some((reminder) =>
+                  openReminders.has(reminder),
+                )
+              )
+                continue;
               const count = kind === "decision" ? decisions : pending.count;
               if (count > 0) {
                 state.lastSend.set(id, at);
@@ -181,7 +190,10 @@ export function createPushNotifier({
       }
       return subscriptionCheck.active;
     },
-    observe(items: readonly OperatorInboxItem[]) {
+    observe(
+      items: readonly OperatorInboxItem[],
+      reminders?: ReadonlySet<string>,
+    ) {
       if (closed || stopping()) return;
       try {
         const subscriptions = registry.subscriptions();
@@ -195,11 +207,18 @@ export function createPushNotifier({
           baselineAt === undefined ? undefined : baselineAt - baselineTolerance;
         baselineAt ??= at;
         const counts = { decision: 0, failure: 0, completion: 0 };
+        const newReminders: string[] = [];
         decisions = 0;
+        openReminders.clear();
         for (const item of items) {
           const kind = classify(item);
           if (!kind) continue;
           if (kind === "decision") decisions++;
+          if (kind === "decision" && item.reminder) {
+            openReminders.add(item.reminder.id);
+            if (reminders?.has(item.reminder.id))
+              newReminders.push(item.reminder.id);
+          }
           if (
             cutoff !== undefined &&
             !seen.has(item.id) &&
@@ -222,13 +241,17 @@ export function createPushNotifier({
           for (const id of state.pending.keys())
             if (!enabled.has(id)) state.pending.delete(id);
           const count = counts[kind];
-          if (count) {
+          const fresh = kind === "decision" ? newReminders : [];
+          if (count || fresh.length) {
             for (const id of enabled) {
               const pending = state.pending.get(id);
-              if (pending) pending.count = Math.min(999, pending.count + count);
-              else
+              if (pending) {
+                pending.count = Math.min(999, pending.count + count);
+                for (const reminder of fresh) pending.reminders.add(reminder);
+              } else
                 state.pending.set(id, {
                   count: Math.min(999, count),
+                  reminders: new Set(fresh),
                   due: Math.max(
                     at + debounceMs,
                     (state.lastSend.get(id) ?? -Infinity) + minIntervalMs,

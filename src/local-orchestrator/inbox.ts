@@ -2,6 +2,14 @@ import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
+  defaultHumanWaitReminderMs,
+  humanWait,
+  humanWaitReceipt,
+  humanWaitReminderEvent,
+  humanWaitText,
+  type HumanWaitReminder,
+} from "./human-wait-reminder.ts";
+import {
   builtInCredentialScanner,
   credentialHoldReason,
   type CredentialScanner,
@@ -14,7 +22,7 @@ import {
   shellWord,
 } from "./secret-test-record.ts";
 import { holdReason, researcherUnavailable } from "./operator-attention.ts";
-import type { OrchestratorStore } from "./store.ts";
+import type { Connection, OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
 const week = 7 * 24 * 60 * 60 * 1000;
@@ -112,6 +120,7 @@ export interface InboxItem {
   prUrl?: string;
   at: string | null;
   state: "open" | "seen" | "resolved";
+  reminder?: HumanWaitReminder;
 }
 
 export interface InboxSource {
@@ -328,7 +337,80 @@ export async function conciergeInbox(
   });
 }
 
-export function projectInbox(
+type InboxOptions = {
+  includeResolved?: boolean;
+  now?: number;
+  limit?: number;
+  taskMerges?: Map<string, InboxTaskMerge | null>;
+};
+
+export function projectInbox(source: InboxSource, options: InboxOptions = {}) {
+  return source.store.workflowRead((db) =>
+    db
+      .transaction(() => {
+        const { items, rows } = readInbox(source, options);
+        return items.map((item) => {
+          const wait = humanWait(db, source.store, item, rows.get(item.id));
+          const receipt = wait && humanWaitReceipt(db, wait);
+          if (!wait || !receipt) return item;
+          return {
+            ...item,
+            reminder: {
+              ...receipt,
+              text: humanWaitText(db, item, wait.kind, receipt.waitedMs),
+            },
+          };
+        });
+      })
+      .deferred(),
+  );
+}
+
+export function remindHumanWaits(
+  source: InboxSource,
+  afterMs?: number,
+  clock = Date.now,
+) {
+  const threshold = afterMs || defaultHumanWaitReminderMs;
+  const now = clock();
+  const { store } = source;
+  const due = (db: Connection) => {
+    const { items, rows } = readInbox(source, { now, limit: -1 });
+    return items.flatMap((item) => {
+      const wait = humanWait(db, store, item, rows.get(item.id));
+      if (!wait) return [];
+      const waitedMs = now - Date.parse(wait.since);
+      return waitedMs >= threshold && !humanWaitReceipt(db, wait)
+        ? [{ wait, waitedMs }]
+        : [];
+    });
+  };
+  if (
+    !store.workflowRead((db) => db.transaction(() => due(db)).deferred()).length
+  )
+    return new Set<string>();
+  // Recheck under the writer lock so an answer or another poll can win first.
+  return store.workflowWrite((db, audit) => {
+    const issued = new Set<string>();
+    for (const { wait, waitedMs } of due(db)) {
+      const id = audit.append(
+        humanWaitReminderEvent,
+        wait.subject,
+        wait.subjectId,
+        {
+          waitId: wait.key,
+          kind: wait.kind,
+          since: wait.since,
+          waitedMs,
+        },
+      );
+      issued.add(id);
+    }
+    return issued;
+  });
+}
+
+function readInbox(
   {
     store,
     target,
@@ -342,13 +424,8 @@ export function projectInbox(
     now = Date.now(),
     limit = inboxLimit,
     taskMerges,
-  }: {
-    includeResolved?: boolean;
-    now?: number;
-    limit?: number;
-    taskMerges?: Map<string, InboxTaskMerge | null>;
-  } = {},
-): InboxItem[] {
+  }: InboxOptions = {},
+) {
   const command = `agent-bootstrap --target ${shellWord(target)}`;
   const workplace = `agent-bootstrap workplace --target ${shellWord(target)}`;
   const rows = store.inboxRows(
@@ -633,11 +710,14 @@ export function projectInbox(
   ];
   const bounded = limit < 0 ? combined : combined.slice(0, limit);
   const seen = store.inboxSeen(bounded.map(({ id }) => id));
-  return bounded.map((item) =>
-    item.state === "open" && seen.has(item.id)
-      ? { ...item, state: "seen" }
-      : item,
-  );
+  return {
+    rows: new Map(rows.map((row) => [row.id, row])),
+    items: bounded.map((item): InboxItem =>
+      item.state === "open" && seen.has(item.id)
+        ? { ...item, state: "seen" }
+        : item,
+    ),
+  };
 }
 
 export function changedInboxIds(
@@ -673,5 +753,6 @@ export function formatInboxItem(item: InboxItem): string {
     : "";
   const workplace = item.workplace ? `  ${item.workplace}\n` : "";
   const link = item.prUrl ? ` | ${item.prUrl}` : "";
-  return `[${item.weight}] ${item.kind} ${item.state}${ids ? ` ${ids}` : ""} | ${item.title}${link} | ${item.next}${model}\n${workplace}`;
+  const reminder = item.reminder ? `  ${item.reminder.text}\n` : "";
+  return `[${item.weight}] ${item.kind} ${item.state}${ids ? ` ${ids}` : ""} | ${item.title}${link} | ${item.next}${model}\n${workplace}${reminder}`;
 }
