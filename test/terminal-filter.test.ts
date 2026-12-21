@@ -232,3 +232,22 @@ test("filter output never contains a string sequence for any input", () => {
     }
   }
 });
+
+test("the terminal filter reports OSC titles and numeric progress without replaying them", () => {
+  const titles: string[] = [];
+  const progress: number[] = [];
+  const filter = createTerminalFilter({
+    onTitle: (title) => titles.push(title),
+    onProgress: (state) => progress.push(state),
+  });
+  const input = Buffer.from(
+    "before\x1b]0;✳ Claude Code\x07\x1b]9;4;1;45\x1b\\\x1b]9;4;0;\x07" +
+      "\u009d0;⠋ Claude Code\u009c\x1b]9;4;3\x07\x1b]9;4;x\x07after",
+  );
+  const output = Buffer.concat(
+    Array.from(input, (byte) => filter.push(Buffer.of(byte))),
+  );
+  assert.equal(output.toString(), "beforeafter");
+  assert.deepEqual(titles, ["✳ Claude Code", "⠋ Claude Code"]);
+  assert.deepEqual(progress, [1, 0, 3]);
+});
