@@ -504,6 +504,16 @@ test("Workplace validates review findings on each detail surface", () => {
   const task = (reviewFindings: unknown, code = "review-concern") => ({
     failure: { code, reviewFindings },
   });
+  const heldTask = (
+    reviewFindings: unknown,
+    holdReason = "investigator-human",
+  ) => ({
+    workflow: {
+      holdReason,
+      originalHoldReason: "review-concern",
+      reviewFindings,
+    },
+  });
   const problems = (reviewFindings: unknown, code = "review-concern") => [
     { kind: "task-failed", code, reviewFindings },
   ];
@@ -515,6 +525,17 @@ test("Workplace validates review findings on each detail surface", () => {
   ]) {
     assert.equal(validReviewFindings("goal.get", goal(reviewFindings)), true);
     assert.equal(validReviewFindings("task.get", task(reviewFindings)), true);
+    assert.equal(
+      validReviewFindings("task.get", heldTask(reviewFindings)),
+      true,
+    );
+    assert.equal(
+      validReviewFindings(
+        "task.get",
+        heldTask(reviewFindings, "credential-leak"),
+      ),
+      false,
+    );
     assert.equal(
       validReviewFindings("problem.list", problems(reviewFindings)),
       true,
@@ -563,6 +584,7 @@ test("Workplace validates review findings on each detail surface", () => {
   ]) {
     assert.equal(validReviewFindings("goal.get", goal(malformed)), false);
     assert.equal(validReviewFindings("task.get", task(malformed)), false);
+    assert.equal(validReviewFindings("task.get", heldTask(malformed)), false);
     assert.equal(
       validReviewFindings("problem.list", problems(malformed)),
       false,

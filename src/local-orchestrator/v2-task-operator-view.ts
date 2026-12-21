@@ -179,6 +179,13 @@ export function buildV2TaskOperatorView<Hold extends string>({
         waitingFor: "investigator",
         nextAutomatic: "investigator-result",
       } as const;
+    if (stage === "ai-review" && holdReason === "review-concern")
+      return {
+        since: updatedAt,
+        lastProgressAt: updatedAt,
+        waitingFor: "review-concern",
+        nextAutomatic: "review-concern-recovery",
+      } as const;
     const planner = question && question.pending && !holdReason;
     const operator = holdReason === "executor-question";
     const publish =

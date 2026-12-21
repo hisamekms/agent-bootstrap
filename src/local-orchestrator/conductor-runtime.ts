@@ -45,6 +45,7 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
+import { v2PriorReviewConcern } from "./investigator-store.ts";
 import { readStalls, taskStageStalled } from "./stall-detection.ts";
 import { randomUUID } from "node:crypto";
 import { ExecutorVmStartCancelled, type VmJobSnapshot } from "./vm-job.ts";
@@ -65,6 +66,8 @@ import {
   type ExecutorQuestion,
 } from "./question-schema.ts";
 import { strictSources } from "./proposal-screening.ts";
+import { reviewConcernSources } from "./reviewer-answer.ts";
+import { ClaudeRunError } from "./claude-errors.ts";
 import { planGoal } from "./goal-planning.ts";
 import { nextRetry } from "../transient-failure.ts";
 import {
@@ -2559,6 +2562,7 @@ export class Conductor {
     }
     if (
       state.stage === "ai-review" &&
+      !store.workflowRead((db) => v2PriorReviewConcern(db, state)) &&
       (await store.prepareV2CarriedReview(state, turn.execution))
     )
       return;
@@ -5267,6 +5271,14 @@ export class Conductor {
       async (id, observed) => {
         const value = await flow.review(id, observed);
         const { base, candidate, digest, review } = value;
+        if (review === "concern") {
+          const sources = reviewConcernSources(value.notes, value.rawAnswer);
+          try {
+            if (sources.length) await this.#screenFeedback(...sources);
+          } catch (error) {
+            throw new ClaudeRunError(credentialHoldReason(error));
+          }
+        }
         return {
           value,
           result: {

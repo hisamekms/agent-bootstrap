@@ -66,6 +66,8 @@ export type Options = {
   changes?: ScopeChange[];
   check?: "pass" | "revise" | "infra";
   review?: "pass" | "revise" | "concern";
+  reviewNotes?: string;
+  rawReviewAnswer?: string;
   verification?: boolean;
   verificationFingerprint?: string;
   onCurrentCandidate?: () => void;
@@ -504,7 +506,16 @@ export function fixture(options: Options = {}) {
                   review,
                   at,
                 });
-                return { ...pin, review };
+                return {
+                  ...pin,
+                  review,
+                  ...(options.reviewNotes !== undefined && {
+                    notes: options.reviewNotes,
+                  }),
+                  ...(options.rawReviewAnswer !== undefined && {
+                    rawAnswer: options.rawReviewAnswer,
+                  }),
+                };
               },
               async reject() {
                 calls.push("reject");

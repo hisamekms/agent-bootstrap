@@ -246,6 +246,7 @@ import {
   rawReviewerAnswer,
   rejectedTaskReviewerOutput,
   taskReviewerOutput,
+  v2ReviewerResponseSources,
 } from "./reviewer-answer.ts";
 import {
   OrchestratorStoreError,
@@ -857,6 +858,8 @@ export function createTaskExecutor(
       throw new TaskStageStopped();
     };
     let reviewerResponse: Uint8Array | undefined;
+    let originalReviewerResponse: Uint8Array | undefined;
+    let rejectedCorrection = false;
     let firstReviewerMetrics: ReturnType<typeof actorRunMetrics> | undefined;
     let verificationResult: ActorResult = {};
     const scanCandidate = scan ?? (v2 ? builtInCredentialScanner : undefined);
@@ -1435,10 +1438,20 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
           });
           if (run.response) {
             try {
-              await scanCandidate?.(
-                run.response,
-                parseClaudeCodeResult(run.response)?.text ?? "",
-              );
+              if (v2) {
+                const sources = v2ReviewerResponseSources(
+                  reviewer,
+                  run.response,
+                );
+                await builtInCredentialScanner(run.response, ...sources);
+                if (scan && scan !== builtInCredentialScanner)
+                  await scan(run.response, ...sources);
+              } else {
+                await scanCandidate?.(
+                  run.response,
+                  parseClaudeCodeResult(run.response)?.text ?? "",
+                );
+              }
             } catch (error) {
               if (
                 !v2 ||
@@ -1460,6 +1473,8 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               !cliResult?.isError)
           )
             reviewerResponse = cliResult?.isError ? undefined : run.response;
+          if (v2 && !context?.retryOfExecutionId)
+            originalReviewerResponse = reviewerResponse;
           // The retry has a separate host invocation, but the Task's
           // review execution is still linked to the original journal run.
           if (context?.retryOfExecutionId) {
@@ -1764,6 +1779,8 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               ...evidence,
             }),
           );
+          if (v2 && evidence.attempt === 2 && evidence.result === "rejected")
+            rejectedCorrection = true;
         },
         ...(!Object.values(options.reviewerMounts ?? {}).some(({ actors }) =>
           actors.includes("Reviewer"),
@@ -2068,11 +2085,19 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       async review(id, observed) {
         reviewerResult = observed;
         reviewerResponse = undefined;
+        originalReviewerResponse = undefined;
+        rejectedCorrection = false;
         const result = await integration.reviewCandidate(id);
         const note = (await journal.read()).at(-2);
         const rawAnswer =
           result.review === "concern"
-            ? rawReviewerAnswer(reviewer, reviewerResponse, v2)
+            ? rawReviewerAnswer(
+                reviewer,
+                rejectedCorrection
+                  ? originalReviewerResponse
+                  : reviewerResponse,
+                v2,
+              )
             : undefined;
         return {
           ...result,
