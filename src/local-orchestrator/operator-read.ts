@@ -71,15 +71,14 @@ import type { EffectivePolicy, RuleGate } from "./delegation.ts";
 import { allowsPath, GATES, goalBranch, type Policy } from "./model.ts";
 import type { VerificationStepResult } from "./verification-steps.ts";
 import {
-  aiPending,
   countYourTurn,
+  isHumanDecision,
   environmentMissingReason,
   environmentUpdateDisabledReason,
   environmentUpdateOutOfScopeNext,
   failureGuide,
   failureLabel,
   failureReason,
-  isPendingDecision,
   legacyRecordsOnV2Message,
   researcherUnavailable,
   verificationInfrastructureReason,
@@ -123,7 +122,6 @@ import { slowExecution, type SlowExecution } from "./slow-execution.ts";
 import {
   OrchestratorStoreError,
   goalTasksComplete,
-  permitsPanelAnswer,
   type GoalDiscardBinding,
   type GoalTimelineEvent,
   type OrchestratorStore,
@@ -614,13 +612,8 @@ export function operatorInbox(
       return item;
     const proposal = store.getProposalDetails(id);
     if (proposal?.status !== "pending") return item;
-    const approve =
-      proposal.kind !== "host-check" &&
-      permitsPanelAnswer(proposal.origin, proposal, "approve");
-    const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
-    const takeover = proposal.policy === "agent" && (!approve || !reject);
-    if (!approve && !reject && !takeover) return item;
-    const agentFailed = takeover ? store.exhaustedAgentApproval(id) : null;
+    const answer = store.proposalPanelAnswer(proposal);
+    if (!answer.approve && !answer.reject && !answer.takeover) return item;
     const title =
       proposal.kind === "integration" || proposal.kind === "host-check"
         ? store.getTask(proposal.content.taskId)?.content.title
@@ -640,13 +633,10 @@ export function operatorInbox(
           humanReviewRequired: true as const,
         }),
         agentGates: GATES.filter((gate) => policies?.[gate] === "agent"),
-        approve,
+        ...answer,
         ...(proposal.kind === "host-check" && {
           approveReason: "host-check-detail-required" as const,
         }),
-        reject,
-        ...(takeover && { takeover: true as const }),
-        ...(agentFailed && { agentFailed }),
       },
     };
   });
@@ -1287,7 +1277,7 @@ export function operatorNow(
 ) {
   const inbox = projectOperatorInbox(source, { now, limit: inboxLimit + 1 });
   const items = inbox.slice(0, inboxLimit).filter((item) => {
-    if (!isPendingDecision(item) || aiPending(item)) return false;
+    if (!isHumanDecision(item)) return false;
     if (item.kind !== "task-v2-held" || !item.subject.taskId) return true;
     const { taskId } = item.subject;
     return (

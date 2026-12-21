@@ -49,6 +49,7 @@ export {
   countYourTurn,
   goalListGroup,
   groupProblems,
+  isHumanDecision,
   pendingDecisions,
 } from "../../local-orchestrator/operator-attention.ts";
 import type {
@@ -602,6 +603,7 @@ export interface Methods extends GoalPublishMethods {
       | { action: "approve"; merge: "squash" | "merge"; reviewDigest: string }
       | {
           action:
+            | "rebuild"
             | "withdraw"
             | "resume"
             | "accept-merged"
@@ -2249,6 +2251,8 @@ function validTaskHostCheckRequest(value: unknown) {
       (record(value.carryOverDiff) &&
         keys(value.carryOverDiff, ["changedPaths", "truncated"]) &&
         validCarryOverPaths(value.carryOverDiff))) &&
+    (!Object.hasOwn(value, "rebaseComparison") ||
+      validCheckApprovalComparison(value.rebaseComparison)) &&
     Array.isArray(value.checks) &&
     value.checks.every(
       (check: unknown) =>
@@ -2258,6 +2262,28 @@ function validTaskHostCheckRequest(value: unknown) {
             keys(check.carryOver, ["since"]) &&
             validHostCheckCarryOverSince(check.carryOver.since))),
     )
+  );
+}
+
+function validCheckApprovalComparison(value: unknown) {
+  return (
+    record(value) &&
+    taskId(value.approvalId) &&
+    token(value.previousHead, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) &&
+    (value.previousDigest === null ||
+      token(value.previousDigest, digestPattern)) &&
+    (value.currentDigest === null ||
+      token(value.currentDigest, digestPattern)) &&
+    choice(value.reason, [
+      "approval-subject-changed",
+      "approval-subject-unavailable",
+      "approval-already-lapsed",
+      "approval-carry-over-disabled",
+    ]) &&
+    Array.isArray(value.changedPaths) &&
+    value.changedPaths.every((path: unknown) => typeof path === "string") &&
+    (value.patch === null || typeof value.patch === "string") &&
+    typeof value.omitted === "boolean"
   );
 }
 

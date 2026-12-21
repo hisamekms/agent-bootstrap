@@ -25,6 +25,7 @@ import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import {
   humanWaitDigestEvent,
   humanWaitReminderEvent,
+  humanWaitDeliveryEvent,
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
 import {
@@ -130,7 +131,7 @@ import {
   type CheckConfiguration,
 } from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
-import { decide } from "./conductor.ts";
+import { decide, type ConductorDecision } from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
@@ -162,6 +163,7 @@ import {
   transitionV2Task,
   v2Task,
   v2ChecksCurrent,
+  v2CollisionRebuildPending,
   v2CheckGateEvidence,
   v2CheckApprovalRequest,
   type V2Task,
@@ -3035,14 +3037,14 @@ export class OrchestratorStore {
       try {
         // An answer or another observer may have committed since the inbox read.
         if (this.#dataVersion() !== version) return issued;
-        for (const { wait, waitedMs, stage } of due)
+        for (const { wait, waitedMs, thresholdMs } of due)
           issued.add(
             audit.append(humanWaitReminderEvent, wait.subject, wait.subjectId, {
               waitId: wait.key,
               kind: wait.kind,
               since: wait.since,
               waitedMs,
-              stage,
+              thresholdMs,
             }),
           );
         return issued;
@@ -3053,9 +3055,25 @@ export class OrchestratorStore {
     }, true);
   }
 
+  recordHumanWaitDelivery(ids: readonly string[]) {
+    this.#workflowWrite((db, audit) => {
+      try {
+        const delivered = db.query(
+          "SELECT 1 FROM events WHERE subject_id = ? AND kind = ?",
+        );
+        for (const id of ids) {
+          if (!delivered.get(id, humanWaitDeliveryEvent))
+            audit.append(humanWaitDeliveryEvent, "project", id, {});
+        }
+      } catch {
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
+  }
+
   observeHumanWaitDigest(
     slot: string,
-    observe: (db: Connection) => { count: number; oldestHours: number },
+    observe: (db: Connection) => { count: number; oldestHours?: number },
   ) {
     const { version, digest } = this.workflowRead((db) => ({
       version: this.#dataVersion(),
@@ -3472,21 +3490,35 @@ export class OrchestratorStore {
     const { approvedCheck, voided, predicted, checksCurrent } =
       this.workflowRead((db) => ({
         checksCurrent: v2ChecksCurrent(db, state, versions),
+        // Approval evidence pinned to the candidate survives same-candidate retries.
         approvedCheck: !!db
           .query(
             `SELECT 1 FROM events e WHERE e.subject_id = ?1
-        AND e.kind = 'task.operator-action' AND json_extract(e.data, '$.action') = 'approve-checks'
+        AND e.subject_kind = 'task'
         AND (
-          json_extract(e.data, '$.journalAttempt') = ?2 OR
-          (json_extract(e.data, '$.journalAttempt') IS NULL AND EXISTS (
-            SELECT 1 FROM events stage WHERE stage.subject_id = e.subject_id
-              AND stage.kind = 'task.stage-changed'
-              AND json_extract(stage.data, '$.revision') = json_extract(e.data, '$.revision')
-              AND json_extract(stage.data, '$.attempt') = ?2
-          ))
+          (e.kind = 'task.operator-action' AND json_extract(e.data, '$.action') = 'approve-checks'
+            AND (
+              json_extract(e.data, '$.journalAttempt') = ?2 OR
+              (json_extract(e.data, '$.checkApproval.base') = ?3
+                AND json_extract(e.data, '$.checkApproval.head') = ?4) OR
+              (json_extract(e.data, '$.journalAttempt') IS NULL AND EXISTS (
+                SELECT 1 FROM events stage WHERE stage.subject_id = e.subject_id
+                  AND stage.kind = 'task.stage-changed'
+                  AND json_extract(stage.data, '$.revision') = json_extract(e.data, '$.revision')
+                  AND json_extract(stage.data, '$.attempt') = ?2
+              ))
+            ))
+          OR (e.kind = 'task.check-approval-carried'
+            AND json_extract(e.data, '$.base') = ?3
+            AND json_extract(e.data, '$.head') = ?4)
         ) LIMIT 1`,
           )
-          .get(state.taskId, state.journalAttempt),
+          .get(
+            state.taskId,
+            state.journalAttempt,
+            state.baseMainCommit,
+            state.candidateCommit,
+          ),
         voided: this.#v2ApprovalVoided(db, state),
         predicted: db
           .query<{ paths: string }>(
@@ -4132,6 +4164,7 @@ export class OrchestratorStore {
     oneOf(action, [
       "approve",
       "revise",
+      "rebuild",
       "withdraw",
       "resume",
       "accept-merged",
@@ -4223,6 +4256,8 @@ export class OrchestratorStore {
         heldMergeObserved: Boolean(observed),
       });
       if (decisionError) throw new OrchestratorStoreError(decisionError);
+      if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
+        throw new OrchestratorStoreError("merge-in-flight");
       const approvalVersions =
         action === "approve" ? this.v2MergeVersions(state) : undefined;
       const approvalTier = approvalVersions
@@ -4244,6 +4279,9 @@ export class OrchestratorStore {
           head: state.candidateCommit,
           base: state.baseMainCommit,
           prNumber: state.prNumber,
+          ...(action === "rebuild" && {
+            journalAttempt: state.journalAttempt + 1,
+          }),
           ...(approvalVersions && {
             journalAttempt: state.journalAttempt,
             checkVersion: state.checkDigest,
@@ -4309,22 +4347,39 @@ export class OrchestratorStore {
       }
       if (action === "withdraw")
         return requestV2TaskWithdrawal(db, audit, state, "operator-withdraw");
-      const result = decide(
-        state,
-        { type: action === "approve" ? "operator-approve" : "operator-revise" },
-        task.content.budgets,
-      );
+      if (action === "rebuild" && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
+        audit.append("task.work-session-reset-requested", "task", task.id, {
+          revision: revision + 1,
+          reason: "collision-limit",
+          decision: "operator-rebuild",
+        });
+      const result: ConductorDecision =
+        action === "rebuild"
+          ? {
+              stage: "implement",
+              reason: "operator-rebuild",
+              roundTripDelta: 0,
+            }
+          : decide(
+              state,
+              {
+                type:
+                  action === "approve" ? "operator-approve" : "operator-revise",
+              },
+              task.content.budgets,
+            );
       const changed = transitionV2Task(db, audit, task.id, revision, {
         stage: result.stage,
         reason: result.reason,
         holdReason: result.hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
-        ...(action === "revise" && {
+        ...((action === "revise" || action === "rebuild") && {
           journalAttempt: state.journalAttempt + 1,
           candidateCommit: null,
           candidateDigest: null,
           patchId: null,
         }),
+        ...(action === "rebuild" && { checkDigest: null }),
       });
       if (merge !== undefined) {
         if (
@@ -4489,6 +4544,12 @@ export class OrchestratorStore {
         this.v2MergeVersions(current),
         "operator-resume",
       );
+    if (v2CollisionRebuildPending(db, current))
+      return transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "operator-resume",
+        holdReason: null,
+      });
     if (
       stage === "implement" &&
       (current.holdReason === "environment-resolve-interrupted" ||
@@ -4516,6 +4577,7 @@ export class OrchestratorStore {
       );
       if (approval?.ready)
         audit.append("task.merge-ready", "task", taskId, {
+          awaitingHuman: true,
           approvalId: approval.id,
           number: resumed.prNumber,
           head: resumed.candidateCommit,
@@ -10174,7 +10236,9 @@ export class OrchestratorStore {
         !matchesCheckApprovalBinding(request.binding, input.binding) ||
         this.#v2ReviewRulesVersion() !== request.binding.reviewRuleVersion ||
         input.digest !== request.pin.digest ||
-        input.pin.digest !== request.pin.digest
+        input.pin.digest !== request.pin.digest ||
+        (request.pin.subjectDigest !== undefined &&
+          request.pin.subjectDigest !== input.pin.subjectDigest)
       )
         throw new OrchestratorStoreError("stale-digest");
       const { revision: _revision, ...evidence } = request;
@@ -14587,6 +14651,25 @@ ${result.tail}`,
       }
       return results;
     });
+  }
+
+  proposalPanelAnswer(
+    proposal: NonNullable<ReturnType<OrchestratorStore["getProposalDetails"]>>,
+  ) {
+    const approve =
+      proposal.kind !== "host-check" &&
+      permitsPanelAnswer(proposal.origin, proposal, "approve");
+    const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
+    const takeover = proposal.policy === "agent" && (!approve || !reject);
+    const agentFailed = takeover
+      ? this.exhaustedAgentApproval(proposal.id)
+      : null;
+    return {
+      approve,
+      reject,
+      ...(takeover && { takeover: true as const }),
+      ...(agentFailed && { agentFailed }),
+    };
   }
 
   getProposalDetails(

@@ -150,7 +150,7 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   status
   inbox [--all] [--json]
   watch
-  task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks>
+  task-review <taskId> <approve|rebuild|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks>
   task-review <taskId> approve --merge <squash|merge>
   task-merge <taskId> <squash|merge>
   task-review <taskId> revise --note-file <path>
@@ -190,6 +190,7 @@ type Command =
       action:
         | "approve"
         | "revise"
+        | "rebuild"
         | "withdraw"
         | "accept-merged"
         | "close-as-withdrawn"
@@ -335,6 +336,7 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
       const action = oneOf(args[1], [
         "approve",
         "revise",
+        "rebuild",
         "withdraw",
         "accept-merged",
         "close-as-withdrawn",

@@ -53,6 +53,7 @@ import {
 import {
   conciergeInbox,
   projectInbox,
+  remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
 import {
   aiPending,
@@ -106,8 +107,11 @@ import {
   type TaskPublishGit,
 } from "../src/publish/tasks.ts";
 import {
+  appendLegacyFixtureEvent,
   orchestratorFixture,
   openTestStore,
+  reopenAfterSchedulerStop,
+  startTestScheduler,
 } from "./local-orchestrator-fixture.ts";
 
 const { spyOn } = createRequire(import.meta.url)("bun:test") as {
@@ -216,7 +220,9 @@ function fixture(sibling?: {
   let remoteMain = main;
   let remoteHead: string | null = null;
   let pull: PublishPullRequest | null = null;
-  let crash: string | undefined;
+  let crash:
+    | { step: string; timing: "before" | "after"; interrupt: () => void }
+    | undefined;
   const mutations: string[] = [];
   const branchDeletes: Array<{ branch: string; head: string }> = [];
   const closeComments: string[] = [];
@@ -237,14 +243,16 @@ function fixture(sibling?: {
         base: "main",
       },
     });
+    crashAt(step, "before");
     mutations.push(step);
   };
-  const after = (step: string) => {
-    if (crash === step) {
-      crash = undefined;
-      throw new Error("simulated crash after remote success");
-    }
+  const crashAt = (step: string, timing: "before" | "after") => {
+    if (crash?.step !== step || crash.timing !== timing) return;
+    const { interrupt } = crash;
+    crash = undefined;
+    interrupt();
   };
+  const after = (step: string) => crashAt(step, "after");
   let text = { title: "", body: "" };
   const provider: PublishProvider = {
     async repository() {
@@ -332,7 +340,7 @@ function fixture(sibling?: {
       assert.ok(pull);
       assert.equal(pull.number, number);
       assert.partialDeepStrictEqual(
-        events()[0]?.data,
+        events(auditStore)[0]?.data,
         options?.onlyIfPresent
           ? { reason: "withdrawal-cancelled" }
           : { kind: "withdrawal" },
@@ -457,7 +465,16 @@ function fixture(sibling?: {
     ready,
     checkPassed,
     crashAfter: (step: string) => {
-      crash = step;
+      crash = {
+        step,
+        timing: "after",
+        interrupt: () => {
+          throw new Error("simulated crash after remote success");
+        },
+      };
+    },
+    crashBefore: (step: string, interrupt: () => never) => {
+      crash = { step, timing: "before", interrupt };
     },
     main: (head: string) => {
       remoteMain = head;
@@ -550,6 +567,8 @@ type Wait = NonNullable<
   NonNullable<ReturnType<InboxFixture["store"]["v2TaskOperatorView"]>>["wait"]
 >;
 
+class CrashSweepInterrupted extends Error {}
+
 function traceEventInserts(
   store: InboxFixture["store"],
   failAt = Number.POSITIVE_INFINITY,
@@ -597,60 +616,62 @@ async function driveCrashSweep(
   remote.checkVersion(conductorCheckVersion);
   remote.verificationVersion(conductorCheckVersion);
   const publisher = remote.publisher(store);
-  for (let turn = 0; turn < 20; turn++) {
-    const state = store.v2Task(taskId)!;
-    if (state.stage === "done") break;
-    if (trace) trace.phase = state.stage;
-    const view = store.v2TaskOperatorView(taskId)!;
-    const wait = view.wait?.waitingFor;
-    try {
-      if (wait === "human-review") {
-        store.operatorV2TaskAction(
-          taskId,
-          state.revision,
-          "approve",
-          "operator-ui",
-        );
-      } else if (wait === "human-merge") {
-        store.operatorV2TaskMerge(
-          taskId,
-          state.revision,
-          "squash",
-          "operator-ui",
-          view.merge?.reviewDigest,
-        );
-      } else if (view.wait?.nextAutomatic === null) {
-        break;
-      } else if (
-        state.stage === "human-review" ||
-        state.stage === "merge-queue"
-      ) {
-        await publisher.tick();
-      } else {
-        await conductor.tick();
+  try {
+    for (let turn = 0; turn < 20; turn++) {
+      const state = store.v2Task(taskId)!;
+      if (state.stage === "done") break;
+      if (trace) trace.phase = state.stage;
+      const view = store.v2TaskOperatorView(taskId)!;
+      const wait = view.wait?.waitingFor;
+      try {
+        if (wait === "human-review") {
+          store.operatorV2TaskAction(
+            taskId,
+            state.revision,
+            "approve",
+            "operator-ui",
+          );
+        } else if (wait === "human-merge") {
+          store.operatorV2TaskMerge(
+            taskId,
+            state.revision,
+            "squash",
+            "operator-ui",
+            view.merge?.reviewDigest,
+          );
+        } else if (view.wait?.nextAutomatic === null) {
+          break;
+        } else if (
+          state.stage === "human-review" ||
+          state.stage === "merge-queue"
+        ) {
+          await publisher.tick();
+        } else {
+          await conductor.tick();
+        }
+      } catch (error) {
+        // The PR transaction appends audit rows inside a workflowRead callback.
+        const blockedWrite =
+          error instanceof OrchestratorStoreError &&
+          ["write-failed", "read-failed"].includes(error.code);
+        if (
+          !trace?.interrupted ||
+          (!blockedWrite && !(error instanceof CrashSweepInterrupted))
+        )
+          throw error;
       }
-    } catch (error) {
-      // The PR transaction appends audit rows inside a workflowRead callback.
-      if (
-        !trace?.interrupted ||
-        !(error instanceof OrchestratorStoreError) ||
-        !["write-failed", "read-failed"].includes(error.code)
-      )
-        throw error;
+      if (trace?.interrupted) return;
     }
-    if (trace?.interrupted) return;
+    return store.v2Task(taskId)!;
+  } finally {
+    await conductor.stop();
   }
-  const state = store.v2Task(taskId)!;
-  const inbox = projectOperatorInbox({ store, target: "crash-sweep" }).filter(
-    ({ subject, weight, state }) =>
-      subject.taskId === taskId && weight === "action" && state === "open",
-  );
-  return { state, inbox };
 }
 
 function assertCrashSweepAudit(
   remote: InboxFixture,
   store: InboxFixture["store"],
+  interruptedStep?: string,
 ) {
   const events = remote.events(store).map(({ kind, data }) => ({
     kind,
@@ -666,6 +687,16 @@ function assertCrashSweepAudit(
   assert.equal(Number(remote.branchHead() !== null), remoteCalls("push"));
   assert.equal(Number(pr !== null), remoteCalls("create-pr"));
   assert.equal(merged, remoteCalls("merge"));
+  if (interruptedStep === "export") {
+    assert.equal(remoteCalls("export"), 1);
+    assert.equal(
+      events.filter(
+        ({ kind, data }) =>
+          kind === "task.publish-authorized" && data.step === "export",
+      ).length,
+      2,
+    );
+  }
   const outcomes = [
     {
       step: "push",
@@ -706,7 +737,7 @@ function assertCrashSweepAudit(
     );
     assert.equal(
       authorizations.length,
-      count,
+      count + Number(step === interruptedStep),
       `${step}: unexpected authorization count`,
     );
     assert.ok(
@@ -726,15 +757,35 @@ function assertCrashSweepAudit(
         ? results.filter(({ data }) => data.state === "accepted")
         : [];
     assert.ok(acknowledgements.length <= remoteCalls("merge"));
+    const unsentMerge = results.filter(
+      ({ data }) => step === "merge" && data.state === "open",
+    );
+    assert.equal(
+      unsentMerge.length,
+      Number(step === "merge" && interruptedStep === step),
+    );
+    for (const result of unsentMerge) {
+      assert.partialDeepStrictEqual(result.data, {
+        operationId: authorizations.at(-1)?.data.operationId,
+        accepted: false,
+        reason: "not-merged",
+        remoteHead: pr?.head,
+      });
+      assert.ok(
+        events.indexOf(result) < events.indexOf(authorizations.at(-1)!),
+      );
+      assert.ok(events.indexOf(result) > events.indexOf(authorizations[0]!));
+    }
     const settlements = results.filter(
-      (result) => !acknowledgements.includes(result),
+      (result) =>
+        !acknowledgements.includes(result) && !unsentMerge.includes(result),
     );
     assert.equal(
       settlements.length,
       count,
       `${step}: remote operation and audit disagree`,
     );
-    for (const result of results) {
+    for (const result of [...acknowledgements, ...settlements]) {
       assert.ok(result.data.operationId);
       assert.equal(
         result.data.operationId,
@@ -752,12 +803,31 @@ function assertCrashSweepAudit(
   }
 }
 
+async function assertCrashSweepRecovery(
+  local: ReturnType<typeof conductorFixture>,
+  remote: InboxFixture,
+  interruptedStep?: string,
+) {
+  using reopened = await reopenAfterSchedulerStop(local);
+  const { store } = reopened;
+  const state = await driveCrashSweep(local, remote, store);
+  assert.equal(
+    state?.stage,
+    "done",
+    `Task stalled at ${state?.stage} (hold: ${state?.holdReason})`,
+  );
+  assert.equal(store.getTask(local.taskId)?.status, "succeeded");
+  assert.equal(remote.pr()?.state, "merged");
+  assertCrashSweepAudit(remote, store, interruptedStep);
+}
+
 test(
   "Task crash sweep from plan through merge",
   { timeout: 60_000 },
   async (t) => {
     using baseline = conductorFixture();
     const original = fixture({ db: baseline, goalId: baseline.goalId });
+    startTestScheduler(baseline.store);
     const trace = traceEventInserts(baseline.store);
     const run = await driveCrashSweep(
       baseline,
@@ -765,54 +835,81 @@ test(
       baseline.store,
       trace,
     );
-    assert.equal(run?.state.stage, "done");
+    assert.equal(run?.stage, "done");
     assert.deepEqual(
       original.mutations.filter((step) => step !== "export"),
       ["push", "create-pr", "merge"],
     );
     assertCrashSweepAudit(original, baseline.store);
 
+    assert.equal(trace.inserts.length, 69);
     for (const [index, event] of trace.inserts.entries()) {
       const ordinal = index + 1;
-      await t.test(`INSERT #${ordinal} ${event}`, async () => {
+      try {
         using local = conductorFixture();
         const remote = fixture({ db: local, goalId: local.goalId });
+        startTestScheduler(local.store);
         const fault = traceEventInserts(local.store, ordinal);
         await driveCrashSweep(local, remote, local.store, fault);
         assert.ok(fault.interrupted, "the target INSERT was not reached");
         assert.deepEqual(fault.inserts, trace.inserts.slice(0, ordinal));
-        local.store.close();
-
-        using reopened = openTestStore(local.filename);
-        const { store } = reopened;
-        store.configureWorkflow("v2");
-        store.configureNextTaskSource({ next: goalAcceptanceTask });
-        await store.recoverConductorExecutions(async () => true);
-        store.recoverInterruptedV2Executions();
-        const result = await driveCrashSweep(local, remote, store);
-        assert.ok(result);
-        const { state, inbox } = result;
-        assert.ok(
-          state.stage === "done" || inbox.length,
-          `Task stalled at ${state.stage} (hold: ${state.holdReason})`,
-        );
-        if (state.stage === "done") {
-          assert.equal(store.getTask(local.taskId)?.status, "succeeded");
-          assert.equal(remote.pr()?.state, "merged");
-        } else {
-          assert.equal(
-            store.v2TaskOperatorView(local.taskId)?.wait?.nextAutomatic,
-            null,
-          );
-        }
-        assertCrashSweepAudit(remote, store);
-      });
+        await assertCrashSweepRecovery(local, remote);
+      } catch (cause) {
+        throw new Error(`INSERT #${ordinal} ${event}`, { cause });
+      }
     }
     t.diagnostic(
       `Replayed ${trace.inserts.length} event INSERT failure points`,
     );
   },
 );
+
+for (const step of ["export", "push", "create-pr", "merge"]) {
+  test(`Task crash sweep: authorized ${step}, before the effect`, async () => {
+    using local = conductorFixture();
+    const remote = fixture({ db: local, goalId: local.goalId });
+    startTestScheduler(local.store);
+    const fault = traceEventInserts(local.store);
+    remote.crashBefore(step, () => {
+      fault.interrupted = true;
+      throw new CrashSweepInterrupted();
+    });
+    await driveCrashSweep(local, remote, local.store, fault);
+    assert.ok(fault.interrupted, "the target operation was not reached");
+    assert.ok(!remote.mutations.includes(step));
+    assert.partialDeepStrictEqual(remote.events()[0], {
+      kind: "task.publish-authorized",
+      data: { step },
+    });
+    await assertCrashSweepRecovery(local, remote, step);
+  });
+}
+
+for (const [actor, observation] of [
+  ["Executor", "workerObservation"],
+  ["Check", "verifyObservation"],
+  ["Reviewer", "reviewerObservation"],
+] as const) {
+  test(`Task crash sweep: while ${actor} is running`, async () => {
+    let interruptedRun: string | undefined;
+    using local = conductorFixture({
+      [observation](run: string) {
+        if (interruptedRun) return;
+        assert.equal(local.store.getExecution(run)?.status, "running");
+        interruptedRun = run;
+        fault.interrupted = true;
+        throw new CrashSweepInterrupted();
+      },
+    });
+    const remote = fixture({ db: local, goalId: local.goalId });
+    startTestScheduler(local.store);
+    const fault = traceEventInserts(local.store);
+    await driveCrashSweep(local, remote, local.store, fault);
+    assert.ok(interruptedRun, "the target actor was not reached");
+    assert.equal(local.store.getExecution(interruptedRun)?.status, "running");
+    await assertCrashSweepRecovery(local, remote);
+  });
+}
 
 async function assertTaskInbox(
   f: InboxFixture,
@@ -5057,7 +5154,7 @@ for (const sampled of [false, true]) {
 for (const method of ["off", "merge", "squash"] as const) {
   test(`switching a rule-approved Goal to ${method} voids the approval and opens human review`, async () => {
     using f = fixture();
-    await prepareAiTier(f);
+    const { repo, base, head, configuration } = await prepareAiTier(f);
     goalSwitch(f, "squash");
     const publisher = f.publisher();
     await publisher.tick();
@@ -5082,6 +5179,57 @@ for (const method of ["off", "merge", "squash"] as const) {
       f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier,
       "human",
     );
+    if (method !== "off") return;
+
+    const source = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const waiting = f.stage();
+    assert.equal(waiting.baseMainCommit, base);
+    assert.equal(waiting.candidateCommit, head);
+    assert.equal(
+      f.events().filter(({ kind }) => kind === "task.publish-ready").length,
+      1,
+    );
+    const start = Date.parse(waiting.updatedAt);
+    const remind = (elapsed: number) =>
+      remindHumanWaits(source, undefined, () => start + elapsed);
+    assert.equal(remind(hour - 1).size, 0);
+    const issued = remind(hour);
+    assert.equal(issued.size, 1);
+
+    repo.git("switch", "--quiet", "-c", "unrelated-main", base);
+    repo.write("unrelated", "upstream\n");
+    const onto = repo.commit("docs: advance main");
+    await importGoalBase(repo.checkout, configuration.gitDir, onto);
+    const local = localGit(f.root, taskBranch(f.taskId));
+    await local.initializePrivateBranch(base, f.taskId);
+    await local.pinTaskCandidate(f.taskId, base, head);
+    f.git.rebase = taskPublishGit(f.root, repo.checkout).rebase;
+    const conductor = reviewConductor(f, [], base, head, configuration.gitDir);
+    f.main(onto);
+    await publisher.tick();
+    assert.equal(f.stage().stage, "check");
+    await conductor.tick();
+    await conductor.tick();
+    await publisher.tick();
+
+    assert.equal(f.stage().baseMainCommit, onto);
+    assert.notEqual(f.stage().candidateCommit, head);
+    const item = projectInbox(source).find(
+      ({ kind }) => kind === "task-v2-review",
+    );
+    assert.ok(item?.reminder && issued.has(item.reminder.id));
+    for (const threshold of [4 * hour, 12 * hour]) {
+      assert.equal(remind(threshold - 1).size, 0);
+      assert.equal(remind(threshold).size, 1);
+      assert.equal(remind(threshold).size, 0);
+    }
+    const receipts = f
+      .events()
+      .filter(({ kind }) => kind === "inbox.human-wait-reminded");
+    assert.equal(receipts.length, 3);
+    for (const receipt of receipts)
+      assert.partialDeepStrictEqual(receipt.data, { since: waiting.updatedAt });
   });
 }
 
@@ -5586,6 +5734,257 @@ test("a v2 Goal switch uses the operator's revision-bound confirmation and ignor
   assert.equal(operatorGoal(f.store, f.goalId)?.publish.autoMerge, "squash");
 });
 
+test("a resumed review wait keeps its deadline across a clean rebase", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const conductor = reviewConductor(f, []);
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "foreign-head",
+    holdReason: "foreign-head",
+  });
+  assert.equal(f.stage().holdReason, "foreign-head");
+  f.action("resume");
+  const resumedAt = f.stage().updatedAt;
+  const start = Date.parse(resumedAt);
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  const remind = (elapsed: number) =>
+    remindHumanWaits(source, undefined, () => start + elapsed);
+  assert.equal(remind(hour - 1).size, 0);
+  const first = remind(hour);
+  assert.equal(first.size, 1);
+
+  f.main(newMain);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "check");
+  await conductor.tick();
+  await conductor.tick();
+  await publisher.tick();
+  assert.equal(f.stage().baseMainCommit, newMain);
+  const review = projectInbox(source).find(
+    ({ kind }) => kind === "task-v2-review",
+  );
+  assert.ok(review?.reminder && first.has(review.reminder.id));
+  assert.equal(remind(4 * hour - 1).size, 0);
+  assert.equal(remind(4 * hour).size, 1);
+  assert.equal(remind(12 * hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: resumedAt,
+    thresholdMs: 12 * hour,
+  });
+});
+
+test("an already published review can become human after resuming a hold", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  assert.partialDeepStrictEqual(ready.data, { awaitingHuman: false });
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "foreign-head",
+    holdReason: "foreign-head",
+  });
+  f.action("resume");
+  goalSwitch(f, "off");
+  await publisher.tick();
+
+  const source = { store: f.store, target: f.root };
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  assert.equal(
+    f.events().find(({ kind }) => kind === "task.publish-ready")?.id,
+    ready.id,
+  );
+  const tier = f.events().find(({ kind }) => kind === "task.review-tier")!;
+  assert.partialDeepStrictEqual(tier.data, { tier: "human" });
+  const hour = 3_600_000;
+  const start = Date.parse(tier.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  const receipt = f
+    .events()
+    .find(({ kind }) => kind === "inbox.human-wait-reminded");
+  assert.partialDeepStrictEqual(receipt?.data, {
+    waitId: `task-human-wait:${tier.id}`,
+    since: tier.at,
+    thresholdMs: hour,
+  });
+});
+
+test("a review wait excludes the Investigator's Workplace restart repair", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const repairingAt = new Date(Date.now() - 5 * hour).toISOString();
+  f.store.workflowWrite((db) => {
+    const revision = f.stage().revision;
+    for (const [index, reason] of [
+      "host-error",
+      "investigator-workplace-restart",
+      "repair-action-fixed",
+    ].entries()) {
+      appendLegacyFixtureEvent(
+        db,
+        repairingAt,
+        "task.stage-changed",
+        "task",
+        f.taskId,
+        {
+          to: "implement",
+          hold: "host-error",
+          revision: revision + index,
+          reason,
+        },
+      );
+    }
+  });
+  f.ready();
+  await f.publisher().tick();
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  const start = Date.parse(ready.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: ready.at,
+    thresholdMs: hour,
+  });
+});
+
+test("a review wait starts after the Investigator solves an earlier hold", async () => {
+  using f = fixture();
+  const source = { store: f.store, target: f.root };
+  const hour = 3_600_000;
+  const old = new Date(Date.now() - 5 * hour).toISOString();
+  f.store.workflowWrite((db) => {
+    // Older histories can record the Investigator's transition without a start.
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", f.taskId, {
+      to: "implement",
+      hold: "actor-failed",
+      revision: f.stage().revision,
+      stop: { kind: "human-only", diagnosable: true },
+    });
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", f.taskId, {
+      to: "implement",
+      reason: "investigator-stage-retry",
+      revision: f.stage().revision + 1,
+    });
+  });
+  f.ready();
+  await f.publisher().tick();
+  assert.ok(projectInbox(source).some(({ kind }) => kind === "task-v2-review"));
+  const ready = f.events().find(({ kind }) => kind === "task.publish-ready")!;
+  const start = Date.parse(ready.at);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(f.events()[0]?.data, {
+    since: ready.at,
+    thresholdMs: hour,
+  });
+});
+
+for (const reason of [
+  "remote-checks-failed",
+  "remote-enforcement-unverified",
+] as const) {
+  test(`a Goal auto-merge starts a human wait at ${reason}`, async () => {
+    using f = fixture();
+    const source = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const publisher = f.publisher(undefined, undefined, true, 6 * hour);
+    f.provider.baseEnforcement = async () => "unknown";
+    goalSwitch(f, "squash");
+    f.ready();
+    await publisher.tick();
+    f.action("approve");
+    if (reason === "remote-checks-failed") {
+      const approval = f
+        .events()
+        .find(({ kind }) => kind === "task.operator-action")!;
+      // Before awaitingHuman was recorded, the Goal setting identified automatic merges.
+      f.store.workflowWrite((db) =>
+        appendLegacyFixtureEvent(
+          db,
+          new Date(Date.now() - 5 * hour).toISOString(),
+          "task.merge-ready",
+          "task",
+          f.taskId,
+          {
+            approvalId: approval.id,
+            number: f.pr()!.number,
+            head: f.pr()!.head,
+            base: f.pr()!.baseHead,
+          },
+        ),
+      );
+    }
+    f.prState({ mergeable: "blocked", checks: "pending" });
+    await publisher.tick();
+    const ready = f.events().find(({ kind }) => kind === "task.merge-ready")!;
+    if (reason === "remote-enforcement-unverified")
+      assert.partialDeepStrictEqual(ready.data, { awaitingHuman: false });
+    assert.ok(
+      !projectInbox(source).some(
+        ({ kind }) => kind === "task-v2-merge" || kind === "task-v2-held",
+      ),
+    );
+    f.advanceClock(4 * hour);
+    f.prState(
+      reason === "remote-checks-failed"
+        ? { mergeable: "blocked", checks: "failed" }
+        : { mergeable: "clean", checks: "passed" },
+    );
+    await publisher.tick();
+    const wait = f
+      .events()
+      .find(
+        ({ kind, data }) =>
+          kind ===
+            (reason === "remote-checks-failed"
+              ? "task.stage-changed"
+              : "task.merge-precheck") &&
+          (data as { reason?: string }).reason === reason,
+      )!;
+    assert.ok(
+      projectInbox(source).some(
+        ({ kind }) =>
+          kind ===
+          (reason === "remote-checks-failed"
+            ? "task-v2-held"
+            : "task-v2-merge"),
+      ),
+    );
+    const start = Date.parse(wait.at);
+    assert.ok(start > Date.parse(ready.at));
+    assert.equal(
+      remindHumanWaits(source, undefined, () => start + hour - 1).size,
+      0,
+    );
+    assert.equal(
+      remindHumanWaits(source, undefined, () => start + hour).size,
+      1,
+    );
+    assert.partialDeepStrictEqual(f.events()[0]?.data, {
+      since: wait.at,
+      thresholdMs: hour,
+    });
+  });
+}
+
 for (const trigger of ["rule", "goal-auto-merge"] as const) {
   test(`unverified base protection waits for explicit authorization of a ${trigger} merge`, async () => {
     using f = fixture();
@@ -5915,7 +6314,35 @@ for (const outcome of [
       await conductor.tick();
       assert.equal(f.stage().stage, stage);
     }
+    const reminderSource = { store: f.store, target: f.root };
+    const hour = 3_600_000;
+    const reminderThresholds = () =>
+      f
+        .events()
+        .filter(({ kind }) => kind === "inbox.human-wait-reminded")
+        .map(({ data }) => (data as { thresholdMs: number }).thresholdMs);
     await publisher.tick();
+    if (outcome === "human-approve-only") {
+      assert.ok(
+        projectInbox(reminderSource).some(
+          ({ kind, subject }) =>
+            kind === "task-v2-review" && subject.taskId === f.taskId,
+        ),
+      );
+      const reviewAt = Date.parse(
+        f.events().find(({ kind }) => kind === "task.publish-ready")!.at,
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => reviewAt + hour - 1)
+          .size,
+        0,
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => reviewAt + hour).size,
+        1,
+      );
+      assert.deepEqual(reminderThresholds(), [hour]);
+    }
     sibling.action("approve", undefined, "squash");
     sibling.prState({ mergeable: "blocked" });
     if (humanApproval)
@@ -5929,6 +6356,34 @@ for (const outcome of [
     if (humanApproval) f.prState({ mergeable: "blocked" });
     await publisher.tick();
     assert.equal(f.stage().stage, "merge-queue");
+    let mergeWaitAt = 0;
+    if (outcome === "human-approve-only") {
+      const ready = f.events().find(({ kind }) => kind === "task.merge-ready")!;
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "merge-queue",
+        reason: "foreign-head",
+        holdReason: "foreign-head",
+      });
+      f.action("resume");
+      const resumedAt = f.stage().updatedAt;
+      mergeWaitAt = Date.parse(resumedAt);
+      assert.equal(
+        f.events().find(({ kind }) => kind === "task.merge-ready")?.id,
+        ready.id,
+      );
+      assert.ok(
+        projectInbox(reminderSource).some(
+          ({ kind, subject }) =>
+            kind === "task-v2-merge" && subject.taskId === f.taskId,
+        ),
+      );
+      assert.equal(
+        remindHumanWaits(reminderSource, undefined, () => mergeWaitAt + hour)
+          .size,
+        1,
+      );
+      assert.deepEqual(reminderThresholds(), [hour, hour]);
+    }
     sibling.prState({ mergeable: "clean" });
     f.advanceClock(61_000);
     await publisher.tick();
@@ -6240,6 +6695,50 @@ for (const outcome of [
         assert.ok(
           !f.events().some(({ kind }) => kind === "task.merge-authorized"),
         );
+        if (outcome === "human-approve-only") {
+          await publisher.tick();
+          assert.equal(
+            f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+            "human-merge",
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 4 * hour - 1,
+            ).size,
+            0,
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 4 * hour,
+            ).size,
+            1,
+          );
+          assert.equal(
+            remindHumanWaits(
+              reminderSource,
+              undefined,
+              () => mergeWaitAt + 12 * hour,
+            ).size,
+            1,
+          );
+          const receipts = f
+            .events()
+            .filter(({ kind }) => kind === "inbox.human-wait-reminded");
+          for (const receipt of receipts.slice(0, 3))
+            assert.partialDeepStrictEqual(receipt.data, {
+              since: new Date(mergeWaitAt).toISOString(),
+            });
+          assert.deepEqual(reminderThresholds(), [
+            12 * hour,
+            4 * hour,
+            hour,
+            hour,
+          ]);
+        }
         if (!switchOffAfterApproval) goalSwitch(f, "squash");
         if (outcome !== "human-approve-only-strict") {
           await publisher.tick();
@@ -6577,6 +7076,165 @@ test("three stale-base collisions hold the Task before the Executor can run agai
   assert.deepEqual(runs, []);
   assert.deepEqual(f.mergeCalls, []);
   assert.deepEqual(f.stage(), held);
+});
+
+for (const stage of ["human-review", "merge-queue"] as const) {
+  test(`a ${stage} rebase counts toward the Task limit and another collision after resume holds it again`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    if (stage === "merge-queue") f.action("approve");
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      reason: "test-prior-collisions",
+      collisions: 2,
+    });
+    f.main(newMain);
+    injectRebaseCollision(f);
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage,
+      holdReason: "collision-limit",
+      collisions: 3,
+      candidateCommit: candidate,
+    });
+    f.action("resume");
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage,
+      holdReason: null,
+      collisions: 3,
+      candidateCommit: candidate,
+    });
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage,
+      holdReason: "collision-limit",
+      collisions: 4,
+      candidateCommit: candidate,
+    });
+    assert.equal(
+      f.events().filter(({ kind }) => kind === "collision.recorded").length,
+      2,
+    );
+  });
+}
+
+test(
+  "an Operator rebuilds a held Task on the latest main and gets fresh human review",
+  { timeout: 15_000 },
+  async () => {
+    using f = fixture();
+    const { repo, base, configuration } = await prepareAiTier(f);
+    goalSwitch(f, "squash");
+    const publisher = f.publisher();
+    await publisher.tick();
+    await publisher.tick();
+    assert.equal(f.stage().stage, "merge-queue");
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "merge-queue",
+      reason: "test-prior-collisions",
+      collisions: 2,
+    });
+    repo.git("switch", "--quiet", "-c", "advanced", base);
+    repo.write("guide", "main update\n");
+    f.main(repo.commit("docs: update main"));
+    injectRebaseCollision(f);
+    await publisher.tick();
+    const held = f.stage();
+    assert.equal(held.holdReason, "collision-limit");
+    const params = { id: f.taskId, revision: held.revision, action: "rebuild" };
+    assert.deepEqual(await taskReviewAction(f.store, params, "concierge"), {
+      error: { code: "approval-forbidden" },
+    });
+    assert.deepEqual(
+      await taskReviewAction(
+        f.store,
+        { ...params, revision: held.revision - 1 },
+        "operator-ui",
+      ),
+      { error: { code: "invalid-transition" } },
+    );
+    assert.ok(
+      "result" in (await taskReviewAction(f.store, params, "operator-ui")),
+    );
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      collisions: 3,
+      roundTrips: held.roundTrips,
+      candidateCommit: null,
+      journalAttempt: held.journalAttempt + 1,
+    });
+
+    repo.write("guide", "latest main update\n");
+    const latest = repo.commit("docs: update main again");
+    repo.write("guide", "rebuilt Task\n");
+    const head = repo.commit(subject);
+    await importGoalBase(repo.checkout, configuration.gitDir, head);
+    f.main(latest);
+    const runs: string[] = [];
+    const conductor = reviewConductor(
+      f,
+      runs,
+      latest,
+      head,
+      configuration.gitDir,
+    );
+    await conductor.tick();
+    assert.deepEqual(runs, []);
+    assert.equal(f.stage().baseMainCommit, latest);
+    for (const stage of ["check", "ai-review", "human-review"]) {
+      await conductor.tick();
+      assert.equal(f.stage().stage, stage);
+    }
+    await publisher.tick();
+    await publisher.tick();
+    assert.deepEqual(runs, ["Executor", "check", "review"]);
+    assert.equal(f.pr()?.head, head);
+    assert.equal(f.stage().collisions, 3);
+    assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+      reviewTier: { tier: "human", reasons: ["rebase-collision"] },
+      wait: { waitingFor: "human-review" },
+    });
+    assert.deepEqual(f.mergeCalls, []);
+    f.action("approve", undefined, "squash");
+    await publisher.tick();
+    assert.deepEqual(f.mergeCalls, [
+      { number: prIdentity.number, method: "squash", head },
+    ]);
+  },
+);
+
+test("a reopened database sends a queued rule approval with collision history to human review", async () => {
+  using f = fixture();
+  const { base, head, configuration } = await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "merge-queue");
+  // A running installation may already have recorded this approval.
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "merge-queue",
+    reason: "test-legacy-collision-count",
+    collisions: 1,
+  });
+  using reopened = openTestStore(f.filename);
+  reopened.store.configureV2Checks(configuration);
+  f.observeAuditFrom(reopened.store);
+  const restarted = f.publisher(reopened.store);
+  await restarted.tick();
+  assert.notEqual(f.stage().stage, "merge-queue");
+  assert.deepEqual(f.mergeCalls, []);
+  const runs: string[] = [];
+  const conductor = reviewConductor(f, runs, base, head, configuration.gitDir);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "human-review");
+  await restarted.tick();
+  assert.partialDeepStrictEqual(reopened.store.v2TaskOperatorView(f.taskId), {
+    reviewTier: { tier: "human", reasons: ["rebase-collision"] },
+  });
+  assert.deepEqual(f.mergeCalls, []);
 });
 
 test("an ai-tier replacement after a stale-base collision waits for human review", async () => {
@@ -8476,6 +9134,7 @@ for (const related of [false, true]) {
       f.git.rebase = adapter.rebase;
       f.main(base);
       const runs: string[] = [];
+      startTestScheduler(f.store);
       const conductor = reviewConductor(f, runs, base, head, repository);
       const publisher = f.publisher();
       for (const stage of ["implement", "check", "ai-review", "human-review"]) {
@@ -8508,8 +9167,7 @@ for (const related of [false, true]) {
       f.main(onto);
 
       await conductor.stop();
-      f.store.close();
-      using reopened = openTestStore(f.filename);
+      using reopened = await reopenAfterSchedulerStop(f);
       const { store } = reopened;
       const stage = () => store.v2Task(f.taskId)!;
       f.observeAuditFrom(store);
@@ -8543,10 +9201,13 @@ for (const related of [false, true]) {
       assert.equal(item.kind, related ? "task-v2-review" : "task-v2-merge");
       if (related) {
         assert.equal(view.wait?.waitingFor, "human-review");
-        // The existing human tier keeps its policy reasons after rebase.
         assert.partialDeepStrictEqual(view.reviewTier, {
           tier: "human",
-          reasons: ["project-human-only", "goal-auto-merge-off"],
+          reasons: [
+            "project-human-only",
+            "goal-auto-merge-off",
+            "human-approval-not-carried",
+          ],
         });
         assert.ok(
           !f.events(store).some(({ kind }) => kind === "task.approval-carried"),

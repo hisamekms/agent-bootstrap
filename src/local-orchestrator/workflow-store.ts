@@ -23,6 +23,7 @@ import type {
   CheckApprovalBinding,
   pinnedCheckConfiguration,
 } from "./check-approval.ts";
+import type { CheckApprovalComparison } from "./check-approval-comparison.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { classifyConductorHold, stages, type Stage } from "./conductor.ts";
 import { settleRepairOnTransition } from "./repair-store.ts";
@@ -305,11 +306,14 @@ type WorkflowEvent =
   | "host-check.v2-requested"
   | "host-check.v2-decided"
   | "host-check.v2-carried-over"
+  | "host-check.v2-approval-lapsed"
   | "host-check.v2-started"
   | "host-check.v2-finished"
   | "host-check.v2-settled"
   | "host-check.v2-cleared"
   | "task.check-approval-required"
+  | "task.check-approval-carried"
+  | "task.check-approval-lapsed"
   | "task.check-config-invalid"
   | "task.check-feedback"
   | "task.feedback-authorized"
@@ -351,6 +355,7 @@ type WorkflowEvent =
   | "task.stall-detected"
   | "task.stall-cleared"
   | "inbox.human-wait-reminded"
+  | "inbox.human-wait-delivered"
   | "inbox.human-wait-digest"
   | "project.stall-outage-detected"
   | "project.stall-outage-cleared"
@@ -1248,6 +1253,7 @@ export type V2CheckApprovalRequest = CheckApprovalBinding & {
   inputsChangedDigest?: string;
   inputPatch: string | null;
   inputPatchOmitted: boolean;
+  rebaseComparison?: CheckApprovalComparison;
   revision: number;
 };
 
@@ -1264,6 +1270,15 @@ export function boundV2CheckApprovalRequest(
     ...request,
     inputPatch: null,
     inputPatchOmitted: request.inputPatchOmitted || request.inputPatch !== null,
+    ...(request.rebaseComparison && {
+      rebaseComparison: {
+        ...request.rebaseComparison,
+        patch: null,
+        omitted:
+          request.rebaseComparison.omitted ||
+          request.rebaseComparison.patch !== null,
+      },
+    }),
   };
   if (fits(withoutPatch)) return withoutPatch;
   const withoutPaths = {
@@ -1329,7 +1344,7 @@ export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
     WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
       AND json_extract(data, '$.to') = 'implement'
       AND (json_extract(data, '$.from') IS NOT 'implement'
-        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix'))
+        OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild'))
     ORDER BY rowid DESC LIMIT 1
   `,
       )
@@ -1542,25 +1557,82 @@ export function v2CheckApprovalRequest(db: Connection, state: V2Task) {
     : request;
 }
 
-export function v2ApprovedChecks(db: Connection, taskId: string) {
-  const row = db
+// Retries can advance the journal attempt while keeping the pinned candidate.
+// A new base or head must come from a clean rebase to keep this lineage.
+export function v2CheckApprovalLineage(
+  db: Connection,
+  state: V2Task,
+  approvalId: string,
+  source: Pick<CheckApprovalBinding, "base" | "head">,
+  sourceAttempt: number,
+) {
+  const transitions = db
     .query<{ data: string }>(
-      `SELECT a.data FROM events a WHERE a.subject_id = ? AND a.kind = 'task.operator-action'
+      `SELECT next.data FROM events approval JOIN events next
+       ON next.subject_kind = 'task' AND next.subject_id = approval.subject_id
+       AND next.rowid > approval.rowid AND next.kind = 'task.stage-changed'
+     WHERE approval.id = ? AND approval.subject_id = ?
+     ORDER BY next.rowid`,
+    )
+    .all(approvalId, state.taskId);
+  let { base, head } = source;
+  let attempt = sourceAttempt;
+  let rebased = false;
+  for (const { data } of transitions) {
+    const next = JSON.parse(data);
+    if (next.base === base && next.candidate === head) {
+      if (!Number.isSafeInteger(next.attempt) || next.attempt < attempt) return;
+      attempt = next.attempt;
+      continue;
+    }
+    if (
+      next.reason !== "clean-rebase" ||
+      next.to !== "check" ||
+      next.base === base ||
+      typeof next.base !== "string" ||
+      typeof next.candidate !== "string" ||
+      next.attempt !== attempt + 1
+    )
+      return;
+    base = next.base;
+    head = next.candidate;
+    attempt = next.attempt;
+    rebased = true;
+  }
+  if (
+    base === state.baseMainCommit &&
+    head === state.candidateCommit &&
+    attempt === state.journalAttempt
+  )
+    return rebased ? "rebase" : "same";
+}
+
+export function v2ApprovedChecks(db: Connection, state: V2Task) {
+  const row = db
+    .query<{ id: string; data: string }>(
+      `SELECT a.id, a.data FROM events a WHERE a.subject_kind = 'task'
+      AND a.subject_id = ? AND a.kind = 'task.operator-action'
       AND json_extract(a.data, '$.action') IN ('approve-checks', 'reject-checks')
       AND NOT EXISTS (
-        SELECT 1 FROM events later WHERE later.subject_id = a.subject_id AND later.rowid > a.rowid
-        AND (later.kind = 'task.check-approval-required' OR
-          (later.kind = 'task.stage-changed' AND
-            (json_extract(later.data, '$.base') IS NOT json_extract(a.data, '$.checkApproval.base') OR
-             json_extract(later.data, '$.candidate') IS NOT json_extract(a.data, '$.checkApproval.head'))))
+        SELECT 1 FROM events later WHERE later.subject_kind = 'task'
+        AND later.subject_id = a.subject_id AND later.rowid > a.rowid
+        AND later.kind = 'task.check-approval-required'
       )
       ORDER BY a.rowid DESC LIMIT 1`,
     )
-    .get(taskId);
-  const action = row && JSON.parse(row.data);
-  return action?.action === "approve-checks"
-    ? (action.checkApproval as CheckApprovalBinding)
-    : null;
+    .get(state.taskId);
+  if (!row) return;
+  const action = JSON.parse(row.data);
+  if (action.action !== "approve-checks" || !action.checkApproval) return;
+  const binding: CheckApprovalBinding = action.checkApproval;
+  const lineage = v2CheckApprovalLineage(
+    db,
+    state,
+    row.id,
+    binding,
+    action.journalAttempt,
+  );
+  if (lineage) return { approvalId: row.id, binding, lineage };
 }
 
 export function v2CheckGateEvidence(db: Connection, state: V2Task) {
@@ -1680,7 +1752,7 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
      ) AS ready FROM events a
      WHERE a.subject_id = ? AND (
        a.kind = 'task.rule-approval' OR a.kind = 'task.approval-invalidated' OR
-       (a.kind = 'task.operator-action' AND json_extract(a.data, '$.action') IN ('approve', 'revise', 'withdraw'))
+       (a.kind = 'task.operator-action' AND json_extract(a.data, '$.action') IN ('approve', 'revise', 'rebuild', 'withdraw'))
      ) ORDER BY a.rowid DESC LIMIT 1`,
     )
     .get(taskId);
@@ -2027,6 +2099,23 @@ export function v2BaseFenced(
 }
 
 export const cleanRebasePriorityThreshold = 3;
+
+// Bind the request to its new attempt until the Conductor pins a fresh base.
+export function v2CollisionRebuildPending(db: Connection, state: V2Task) {
+  return (
+    state.stage === "implement" &&
+    db
+      .query<{ kind: string }>(
+        `SELECT kind FROM events WHERE subject_id = ?1
+          AND json_extract(data, '$.journalAttempt') = ?2 AND (
+            (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
+            (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
+          )
+          ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(state.taskId, state.journalAttempt)?.kind === "task.operator-action"
+  );
+}
 
 // Before base-updated included the source stage, the next stage transition
 // (written in the same transaction) recorded it in "from".

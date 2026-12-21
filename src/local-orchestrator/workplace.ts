@@ -19,7 +19,11 @@ import {
   type ConciergeTerminalHub,
 } from "./concierge-terminal.ts";
 import { parseAllowedOrigin, startDevBridge } from "./dev-bridge.ts";
-import { countHumanWaits, createHumanWaitDigestPoll } from "./inbox.ts";
+import {
+  countHumanWaits,
+  createHumanWaitDigestPoll,
+  readHumanWaitSummary,
+} from "./inbox.ts";
 import { listenOperatorApi } from "./operator-api.ts";
 import type { InvestigatorOptions } from "./investigator-runtime.ts";
 
@@ -97,6 +101,7 @@ export async function runWorkplace<T>(
             fetch: dev.pushFetch ?? globalThis.fetch,
             stopping,
             readBadgeCount: () => countHumanWaits(options),
+            readDigestSummary: (now) => readHumanWaitSummary(options, now),
           });
           return {
             registry,

@@ -14,6 +14,15 @@
   `bun lint` (Oxlint and Stylelint), `bun typecheck`, `bun run build`,
   and `bun test`. `bun verify` runs acceptance checks without rewriting
   source. Tests use local fixtures and require no provider credentials.
+- Change domain models in `model/workflow/*.dt`, run `bun run generate`, and
+  include the output under `src/generated/domain/` and
+  `test/generated/domain/` in the same commit. Edit generated files only by
+  regenerating them. Changes to `model/**` or `domaintrail.jsonc` require
+  human review when developing agent-bootstrap.
+- Before keeping domain knowledge outside the domain layer for performance,
+  ask a human with the measured cost. Mark each approved exception with
+  `// DOMAIN-OUTSIDE(perf): <規則> — <決定の参照>` and list it in
+  `docs/domain-layer-exceptions.md`.
 - Use `agent-bootstrap sandbox shell --json` to plan a VM experiment and
   `agent-bootstrap sandbox shell --run` from a TTY to start it. Use
   `--allow <host:port>` for explicitly authorized destinations. Do not run

@@ -1777,14 +1777,12 @@ export class TaskPublisher {
       humanRebase,
       run,
       repository,
-      tier,
       previous,
     } = evaluation;
+    const tier = humanRebase
+      ? this.#rebaseReviewTier(evaluation.tier)
+      : evaluation.tier;
     if (tier === previous) return;
-    if (humanRebase && tier.tier === "ai") {
-      tier.tier = "human";
-      tier.reasons.push("human-approval-not-carried");
-    }
     // Merge-queue identity includes whitespace, raw paths, and modes.
     const patchId =
       tier.tier === "ai" && repository
@@ -1828,7 +1826,7 @@ export class TaskPublisher {
           reason: "carry-review-unavailable",
         });
       const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-      const evidence = this.#tierEvidence(db, state, evaluation);
+      const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
       if (tier.tier === "ai" && (!run || !v2ChecksCurrent(db, state, current)))
         return null;
       if (!previous || contentDigest(tier) !== contentDigest(previous))
@@ -1869,6 +1867,18 @@ export class TaskPublisher {
 
   #published(state: Candidate) {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
+  }
+
+  #rebaseReviewTier<T extends { tier: "ai" | "human"; reasons: string[] }>(
+    tier: T,
+  ) {
+    return tier.reasons.includes("human-approval-not-carried")
+      ? tier
+      : {
+          ...tier,
+          tier: "human" as const,
+          reasons: [...tier.reasons, "human-approval-not-carried"],
+        };
   }
 
   #carryHumanApproval(
@@ -1991,19 +2001,19 @@ export class TaskPublisher {
               patchId,
             );
           }
-          if (
-            !carried &&
-            evaluation.humanRebase &&
-            evaluation.tier.tier === "ai"
-          ) {
-            evaluation.tier.tier = "human";
-            evaluation.tier.reasons.push("human-approval-not-carried");
-          }
+          if (!carried && evaluation.humanRebase)
+            evaluation.tier = this.#rebaseReviewTier(evaluation.tier);
           if (
             evaluation.tier.tier !== "ai" ||
             v2ChecksCurrent(db, candidate, current)
           ) {
-            if (!v2ReviewTierEvidence(db, candidate, current))
+            const previous = v2ReviewTierEvidence(db, candidate, current);
+            if (
+              !previous ||
+              (!carried &&
+                evaluation.humanRebase &&
+                !previous.reasons.includes("human-approval-not-carried"))
+            )
               audit.append(
                 "task.review-tier",
                 "task",
@@ -2015,6 +2025,10 @@ export class TaskPublisher {
         record?.(audit);
         if (ready)
           audit.append("task.publish-ready", "task", state.taskId, {
+            awaitingHuman:
+              state.stage === "human-review" &&
+              !carried &&
+              evaluation?.tier.tier !== "ai",
             number: pr.number,
             head: pr.head,
             base: state.baseMainCommit,
@@ -2388,8 +2402,16 @@ export class TaskPublisher {
       return;
     }
     if (!approval.ready) {
-      this.#write(state, (audit) => {
+      this.#write(state, (audit, db) => {
+        const current = v2MergeAuthorization(
+          db,
+          state,
+          { ...versions, goalAutoMerge: store.goalAutoMerge(state.goalId) },
+          approval,
+        );
         audit.append("task.merge-ready", "task", state.taskId, {
+          awaitingHuman:
+            !current || v2RejectedMergeMethod(db, state.taskId, current.id),
           approvalId: approval.id,
           number: pr.number,
           head: pr.head,

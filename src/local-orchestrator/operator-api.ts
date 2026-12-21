@@ -59,12 +59,14 @@ import {
   checkWorkplaceText,
   type CredentialScanner,
 } from "./credential-scan.ts";
+import { humanWaitSchedule } from "./human-wait-reminder.ts";
 import {
   changedInboxIds,
   countHumanWaits,
   inboxLimit,
   inboxSnapshot,
   remindHumanWaits,
+  pendingHumanWaitReminders,
   type InboxSource,
 } from "./inbox.ts";
 import {
@@ -134,6 +136,7 @@ import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
 export interface InboxReminderObservation {
   ids: ReadonlySet<string>;
   readCurrentInbox: () => ReturnType<typeof operatorInbox>;
+  markDelivered?: (ids: readonly string[]) => void;
 }
 
 interface OperatorApiOptions extends InboxSource {
@@ -894,6 +897,7 @@ export async function hostCheckRequestDisplay(
     exposure,
     carryOverNotice,
     previousPinUnavailable,
+    rebaseComparison,
   } = request;
   const display = {
     revision,
@@ -947,6 +951,7 @@ export async function hostCheckRequestDisplay(
     exposure,
     ...(carryOverNotice && { carryOverNotice }),
     ...(previousPinUnavailable && { previousPinUnavailable }),
+    ...(rebaseComparison && { rebaseComparison }),
     ...(pin.carryOverDiff && {
       carryOverDiff: previewHostCheckCarryOverDiff(pin.carryOverDiff),
     }),
@@ -1017,6 +1022,7 @@ export async function taskReviewAction(
     const choice = oneOf(action, [
       "approve",
       "revise",
+      "rebuild",
       "withdraw",
       "resume",
       "accept-merged",
@@ -1833,7 +1839,7 @@ export function observeOperatorInbox(
   source: InboxSource,
   observe: NonNullable<OperatorApiOptions["observeInbox"]>,
   items: ReturnType<typeof operatorInbox>,
-  reminders: ReadonlySet<string>,
+  reminders: Set<string>,
 ) {
   const readCurrentInbox = () => projectOperatorInbox(source, { limit: -1 });
   if (reminders.size && items.length === inboxLimit) {
@@ -1846,7 +1852,16 @@ export function observeOperatorInbox(
   }
   observe(
     items,
-    reminders.size ? { ids: reminders, readCurrentInbox } : undefined,
+    reminders.size
+      ? {
+          ids: reminders,
+          readCurrentInbox,
+          markDelivered(ids) {
+            source.store.recordHumanWaitDelivery(ids);
+            for (const id of ids) reminders.delete(id);
+          },
+        }
+      : undefined,
   );
 }
 
@@ -2450,6 +2465,12 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   }
   let timer: ReturnType<typeof setInterval> | undefined;
   let nextReminderPoll = 0;
+  let nextDeliveryPoll = 0;
+  const reminders = new Set<string>();
+  const readReminderStages = humanWaitSchedule(
+    options.humanWaitReminderStages,
+    "local.json の判断待ち再通知設定を読み取れないため、既定の間隔を使います。",
+  );
   let closing: Promise<void> | undefined;
   function close() {
     closing ??= new Promise<void>((resolve, reject) => {
@@ -2506,21 +2527,31 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       } catch {
         observe = undefined;
       }
-      let reminders: ReadonlySet<string> = new Set<string>();
+      const at = performance.now();
       if (
         options.humanWaitReminderStages &&
         !writesStopped &&
         !options.workplace?.signal.aborted &&
-        performance.now() >= nextReminderPoll
+        at >= nextReminderPoll
       ) {
-        nextReminderPoll = performance.now() + 60_000;
+        nextReminderPoll = at + 60_000;
         try {
-          reminders = remindHumanWaits(
-            options,
-            options.humanWaitReminderStages(),
-          );
+          for (const id of remindHumanWaits(options, readReminderStages()))
+            reminders.add(id);
         } catch {
-          // A failed settings or journal read will be retried on the next poll.
+          // Retry a failed journal read or write on the next poll.
+        }
+      }
+      if (!observe) {
+        nextDeliveryPoll = 0;
+      } else if (options.humanWaitReminderStages && at >= nextDeliveryPoll) {
+        try {
+          const pending = pendingHumanWaitReminders(options);
+          reminders.clear();
+          for (const id of pending) reminders.add(id);
+          nextDeliveryPoll = at + 60_000;
+        } catch {
+          // Keep the previous observation and retry reading pending receipts.
         }
       }
       if (!subscribed && !observe) return;

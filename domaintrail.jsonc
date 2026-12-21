@@ -1,0 +1,14 @@
+{
+  "language": 1,
+  "sources": ["model/workflow/*.dt"],
+  "lintHint": false,
+  "generate": {
+    "ts": {
+      "out": "src/generated/domain",
+      "tests": {
+        "out": "test/generated/domain",
+        "runner": "node",
+      },
+    },
+  },
+}

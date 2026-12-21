@@ -38,10 +38,11 @@ test("invalid push payloads still produce a generic visible notification", () =>
     { ...valid, n: "1" },
     { ...valid, k: "constructor" },
     { ...valid, t: "settings" },
-    { ...valid, body: "server-provided text" },
     { ...valid, b: -1 },
     { ...valid, h: "server-provided text" },
     { ...valid, h: 3, k: "failure" },
+    { ...valid, d: "server-provided text" },
+    { ...valid, d: true, k: "failure" },
   ]) {
     assert.deepEqual(notificationFor(input), {
       title: "Workplace",
@@ -53,6 +54,27 @@ test("invalid push payloads still produce a generic visible notification", () =>
       badgeCount: undefined,
     });
   }
+});
+
+test("additional payload keys cannot change the locally generated text", () => {
+  const payload = { v: 1, k: "decision", n: 1, t: "decisions", b: 2 };
+  assert.deepEqual(
+    notificationFor({ ...payload, body: "server-provided text", future: {} }),
+    notificationFor(payload),
+  );
+  for (const [fields, title] of [
+    [{ d: true }, "判断待ち 2 件"],
+    [{ h: 0 }, "判断待ち 2 件（いちばん古いもの 0 時間）"],
+  ] as const)
+    assert.deepEqual(notificationFor({ ...payload, ...fields, future: 1 }), {
+      title,
+      options: {
+        body: "",
+        tag: "decision-digest",
+        data: { view: "decisions" },
+      },
+      badgeCount: 2,
+    });
 });
 
 test("the page updates the application badge and clears it at zero", async () => {

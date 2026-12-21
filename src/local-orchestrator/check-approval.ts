@@ -19,6 +19,18 @@ function declaredInputs(definitions: readonly CheckDefinition[]) {
   return definitions.flatMap(({ inputs }) => inputs ?? []);
 }
 
+export function checkApprovalInputPatterns({
+  baseChecks,
+  candidateChecks,
+}: ReturnType<typeof pinnedCheckConfiguration>) {
+  return [
+    ...new Set([
+      ...declaredInputs(baseChecks?.definitions ?? []),
+      ...declaredInputs(candidateChecks?.definitions ?? []),
+    ]),
+  ];
+}
+
 export interface CheckConfiguration {
   gitDir: string;
   readLocal(): {
@@ -119,18 +131,14 @@ export async function detectCheckApproval(
     candidate,
   ),
 ) {
-  const { baseChecks, candidateChecks, definitionChanged, configVersion } =
-    config;
-  const baseInputs = declaredInputs(baseChecks?.definitions ?? []);
-  const candidateInputs = declaredInputs(candidateChecks?.definitions ?? []);
+  const { candidateChecks, definitionChanged, configVersion } = config;
+  const inputs = checkApprovalInputPatterns(config);
   const [inputsChanged, inputDigest] = await Promise.all([
-    gradingInputChanges(gitDir, base, candidate, [
-      ...new Set([...baseInputs, ...candidateInputs]),
-    ]),
+    gradingInputChanges(gitDir, base, candidate, inputs),
     gradingInputDigest(
       gitDir,
       candidate,
-      candidateInputs,
+      inputs,
       candidateChecks?.digest ?? contentDigest(null),
     ),
   ]);

@@ -653,30 +653,38 @@ your answer (**判断待ち**), Task failures (**Task の失敗**), and Goal
 completions (**Goal の完了**). Workplace groups new items and decision
 reminders for 10 seconds and sends at most one of these notifications per
 device and kind every two minutes. New-item notifications cover events
-observed while Workplace is running. Scheduled decision digests follow
-their own schedule and are exempt from the two-minute limit.
+observed while Workplace is running. The two-minute limit also applies
+between a decision digest and other decision notifications.
 
 The Mac sends an encrypted payload to the push service in the subscription
 (Apple's `web.push.apple.com` on iOS). The payload includes the notification
 kind, count, view, and schema version. It also includes the total number of
 pending human decisions for the app badge (`b`) when the count is available.
-Scheduled digests include the age of the oldest wait in whole hours (`h`).
+Scheduled digests include the age of the oldest dated wait in whole hours
+(`h`), or a digest marker (`d`) when no item has a timestamp.
 The request also includes the VAPID public key and the allowed origin as
 the VAPID `sub` claim. The VAPID keys are stored in `operator/push/vapid.json`
 in the project state directory with mode `0600`.
 
+Workplace の更新のあとは、Service Worker を更新するため、各端末で一度アプリを開いてください。
+
 ### 判断待ちの再通知・バッジ・まとめ
 
 Workplace は、受付箱に出た人の判断待ちが 1 時間、4 時間、12 時間続いた時点で
-再通知します。Executor の質問、ホスト検査や CheckApproval、範囲の確認、
-Goal の保留などが対象です。受付箱のカードに Goal や Task の参照と題名、保留の
-種類、最後に再通知した時点の待ち時間を表示します。
+再通知します。Executor の質問、ホスト検査や CheckApproval、レビューやマージの
+承認、範囲の確認、Goal の保留などが対象です。受付箱のカードに Goal や Task の
+参照と題名、保留の種類、最後に再通知した時点の待ち時間を表示します。
 
-Workplace は約 1 分ごとに確認し、再通知の段階を `inbox.human-wait-reminded`
-として送信前に監査へ記録します。回答すると残りの再通知は止まります。
-同じ Task が新たに保留に入れば、その時刻から数え直します。
-Workplace の停止中に複数の段階を過ぎた場合は、再起動後に到達済みの最新の段階だけを
-確認します。旧版で記録した再通知も、当時の経過時間までの段階に反映します。
+Task は最後の人の操作のあと、最初に人の判断待ちに入った時刻から数えます。
+rebase と検査・AI レビューを経て承認待ちに戻っても、その起点を引き継ぎます。
+利用上限の回復待ちや AI が引き取っている判断は対象外です。AI の承認が失敗して
+判断が人に戻ると、その時刻から数えます。
+
+Workplace は約 1 分ごとに確認し、期限に達した段階を `thresholdMs` とともに
+`inbox.human-wait-reminded` として記録します。停止中に複数の段階を過ぎた場合は、
+到達済みの最新の段階だけを記録します。段階情報のない旧版の領収は最終段階として扱います。
+Push サービスが受理したら `inbox.human-wait-delivered` を記録します。
+判断が残っている間は、購読の復帰や再起動後にも未配送の最新段階を送信します。
 
 対応する端末では、Workplace のアプリアイコンに判断待ちの件数を表示します。
 プッシュの受信時と Workplace の画面更新時に件数を合わせ、0 件で消えます。
@@ -684,14 +692,17 @@ Workplace の停止中に複数の段階を過ぎた場合は、再起動後に�
 
 ホストの現地時刻で毎日 09:00 と 21:00 に、判断待ちがあれば
 「判断待ち N 件（いちばん古いもの X 時間）」を端末ごとに 1 通送ります。
-時間は切り捨てて表示し、通知を押すとホームの判断待ちを開きます。
-まとめは `inbox.human-wait-digest` を送信前に記録します。Workplace がその時刻に
-停止していた場合は、次回の予定時刻に送ります。
+時間は切り捨てて表示します。日時のない項目だけの場合は、括弧内の待ち時間を省きます。
+通知を押すとホームの判断待ちを開きます。
+スリープからの復帰や再起動後も、最新の予定時刻から 3 時間以内で未送信なら送ります。
+まとめは予定枠ごとに `inbox.human-wait-digest` を送信前に記録し、再起動後の二重送信を防ぎます。
+プッシュサービスでのまとめの保管期限は次の予定時刻までです（既定の送信間隔は 12 時間）。
 再通知とまとめは、登録済み端末の **判断待ち** の設定に従い、夜間も送信します。
 
 設定を変えるには、対象プロジェクトの非公開の `local.json` に次の項目を指定します。
 再通知の段階はミリ秒で、値の小さい順に 3 つ指定します。まとめの時刻は
-24 時間表記で指定し、`[]` で停止できます。
+24 時間表記で最大 8 件指定し、`[]` で停止できます。稼働中に設定の読み取りに失敗すると、警告を出して
+既定の間隔と時刻で続けます。
 
 ```json
 {
@@ -1298,9 +1309,19 @@ in one feedback bundle. AI review waits for the gates to pass. When the
 AI Reviewer requests changes, the bundle combines their findings and
 advisory Check results for the reviewed candidate. A Task holds for the
 operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Rebase
-collisions use a separate counter per Task. The first two return the Task to
-implementation. On the third collision, Workplace shows a `collision-limit`
-hold in the inbox and the Executor stays idle for that Task.
+collisions accumulate on the same Task, including during human review.
+The first two return the Task to implementation. At three cumulative
+collisions on the same Task, Workplace shows a `collision-limit` hold in
+the inbox and the Executor stays idle. In the Task details,
+**main に合わせて作り直す** (`task-review <task> rebuild`) starts a fresh
+Executor session from the latest main, keeps the collision count, and
+sends the new candidate through Check, AI review, and human review.
+For a hold during human review or in the merge queue, **再開**
+(`task-resume <task>`) tries rebase once with the current candidate.
+If it collides again, the Task returns to the same hold. If Investigator
+applies the hold to a failure during implementation, Check, or AI review,
+**再開** retries the stage that stopped. When the rebuild is waiting to pin
+its base, **再開** first retries obtaining the latest main.
 
 v2 では、Task の受け入れ条件に `criterion-2: …` のように書かれた ID を、
 AI レビューに渡した Goal ノートの条件 ID と照合して、その Task の担当条件を決めます。
@@ -3132,7 +3153,10 @@ delegation changes, Goal auto-merge, approval and answer actions, and
 project instruction updates.
 Eligible checks that opt into `approvalCarryOver` can reuse a direct human
 approval on a revised candidate in the same Task attempt and on the same
-base. A host gate outside the triggers is skipped with `no-trigger`.
+base. In v2 the host can also carry it across a clean rebase when the
+approved inputs still match. When a rebase changes the approved inputs,
+Workplace shows the reason, the changed input paths and the diff from the
+approved candidate. A host gate outside the triggers is skipped with `no-trigger`.
 In both v1 and v2 configurations, host advisory Checks are skipped with
 `host-check-advisory` and host Check definitions reject `flaky: "retry-once"`.
 

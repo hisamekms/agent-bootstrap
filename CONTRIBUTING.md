@@ -45,6 +45,21 @@ feat(coordinator): モデルの提案をルーターに渡すアダプターを�
 - 実機スモークはローカルの VM が必要なので必須にしない。アダプターや実行環境を
   変えたときに実行し、結果を [docs/milestones.md](docs/milestones.md) に記録する。
 
+## ドメインモデルを変えるとき
+
+- `model/workflow/*.dt` を編集し、`bun run generate` を実行する。
+  `src/generated/domain/` と `test/generated/domain/` の生成差分を同じ
+  コミットに含める。生成物は手で編集しない。
+- `model/**` と `domaintrail.jsonc` を変更する PR は人のレビューを受ける。
+  agent-bootstrap 自身を開発対象として登録するときは、その対象の
+  非公開 `local.json` の `review.humanPaths` にこの2項目を追加する。
+  設定方法は [運用手順](docs/local-orchestrator/running.md#require-human-review-for-sensitive-paths)
+  を参照する。
+- 性能上の理由でドメイン知識をドメイン層の外に残す場合は、測定した費用を
+  添えて人に判断を求める。承認された箇所には
+  `// DOMAIN-OUTSIDE(perf): <規則> — <決定の参照>` を付け、
+  [例外一覧](docs/domain-layer-exceptions.md) に記録する。
+
 ## UI を変えるとき
 
 Workplace の画面（`src/operator-ui/web/`）を変える PR は、

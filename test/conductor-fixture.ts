@@ -53,6 +53,9 @@ export type Options = {
   resolvedChecksDigest?: string;
   noSlot?: boolean;
   currentMain?: () => string;
+  importV2Base?: NonNullable<
+    ConstructorParameters<typeof Conductor>[0]["tasks"]["importV2Base"]
+  >;
   onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
   canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
@@ -273,6 +276,7 @@ export function fixture(options: Options = {}) {
         cancelExecutorVmWait: vmJobs.cancelExecutorWait,
       }),
       tasks: {
+        ...(options.importV2Base && { importV2Base: options.importV2Base }),
         async readV2Journal(id, attempt) {
           if (options.onReadV2Journal) await options.onReadV2Journal();
           return [...(journals.get(journalKey(store, id, attempt)) ?? [])];
