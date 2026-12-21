@@ -116,23 +116,20 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     /id="workplace-more"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="workplace-menu"/,
   );
   const menu = header.match(
-    /id="workplace-menu"[^>]*role="menu"[^>]*tabindex="-1"[^>]*hidden\s*>([\s\S]*?)id="workplace-stop"/,
+    /id="workplace-menu"[^>]*role="menu"[^>]*hidden\s*>([\s\S]*?)<\/div>\s*<div id="workplace-stop"/,
   )?.[1];
   assert.ok(menu);
+  assert.doesNotMatch(header, /id="workplace-menu"[^>]*tabindex=/);
   assert.deepEqual(
     Array.from(
-      menu.matchAll(/role="menuitem"[^>]*>\s*([^<]+?)\s*<\/button>/g),
+      menu.matchAll(/role="menuitem"[^>]*>\s*([^<]+?)\s*</g),
       ([, label]) => label,
     ),
     ["すべての Goal", "改善と修理の記録", "設定", "Workplace を全停止…"],
   );
   assert.match(
     menu,
-    /role="separator"[\s\S]*?id="workplace-stop-open"[^>]*aria-describedby="workplace-stop-description"/,
-  );
-  assert.match(
-    menu,
-    /id="workplace-stop-description"\s*>\s*実行中の Task と Concierge を停止します。/,
+    /<hr\s*\/?>\s*<button[^>]*id="workplace-stop-open"[^>]*aria-describedby="workplace-stop-description"[^>]*aria-disabled="true"[^>]*>\s*Workplace を全停止…\s*<span id="workplace-stop-description"\s*>\s*ホストに接続されていません。\s*<\/span\s*>\s*<\/button>/,
   );
   assert.ok(!html.includes('id="fullscreen"'));
   const connection = html.match(/<span\b[^>]*id="connection"[^>]*>/)?.[0];

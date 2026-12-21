@@ -86,7 +86,6 @@
             id="workplace-menu"
             role="menu"
             aria-labelledby="workplace-more"
-            tabindex="-1"
             hidden
           >
             <button
@@ -116,23 +115,22 @@
             >
               設定
             </button>
-            <hr role="separator" />
-            <div id="workplace-menu-stop" role="none">
-              <button
-                type="button"
-                id="workplace-stop-open"
-                class="link"
-                role="menuitem"
-                tabindex="-1"
-                aria-describedby="workplace-stop-description"
-                disabled
-              >
-                Workplace を全停止…
-              </button>
+            <hr />
+            <button
+              type="button"
+              id="workplace-stop-open"
+              class="link"
+              role="menuitem"
+              tabindex="-1"
+              aria-label="Workplace を全停止…"
+              aria-describedby="workplace-stop-description"
+              aria-disabled="true"
+            >
+              Workplace を全停止…
               <span id="workplace-stop-description"
-                >実行中の Task と Concierge を停止します。</span
+                >ホストに接続されていません。</span
               >
-            </div>
+            </button>
           </div>
           <div id="workplace-stop" class="workplace-stop"></div>
         </div>

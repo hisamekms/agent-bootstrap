@@ -1613,9 +1613,11 @@ pre,
 #workplace-menu #workplace-stop-open {
   color: var(--danger);
 }
+#workplace-menu #workplace-stop-open[aria-disabled="true"] {
+  color: var(--text-2);
+}
 #workplace-stop-description {
   display: block;
-  padding: 0 var(--space-inline) var(--space-group);
   color: var(--text-2);
   font: var(--type-meta);
 }
