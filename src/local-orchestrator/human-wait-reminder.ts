@@ -15,6 +15,8 @@ type Wait = {
   subjectId: string;
 };
 
+export type HumanWaitReminderObservation = { wait: Wait; waitedMs: number };
+
 export type HumanWaitReminder = {
   id: string;
   at: string;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 import { parseConfig } from "../src/config/layers.ts";
 import { humanWaitReminderEvent } from "../src/local-orchestrator/human-wait-reminder.ts";
@@ -14,6 +15,12 @@ import {
 } from "./local-orchestrator-fixture.ts";
 
 const hour = 60 * 60_000;
+const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+  Database: new (filename: string) => {
+    exec(sql: string): void;
+    close(): void;
+  };
+};
 const operator = { kind: "operator" } as const;
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
 const goalContent = {
@@ -206,5 +213,114 @@ test("skips answered proposals and released holds even after their deadlines", (
       () => Date.parse(held.updatedAt) + 13 * hour,
     ).size,
     0,
+  );
+});
+
+test("a busy reminder write leaves the store usable and is retried once", () => {
+  using fixture = orchestratorFixture("human-wait-busy-");
+  const { store } = fixture;
+  const goalId = registerGoal(store);
+  const { taskId } = registerTask(store, goalId, "Task");
+  const held = holdTask(store, taskId, "needs-scope");
+  const source = { store, target: fixture.root };
+  const remind = () =>
+    remindHumanWaits(
+      source,
+      undefined,
+      () => Date.parse(held.updatedAt) + 12 * hour,
+    );
+
+  const concurrent = new Database(fixture.filename);
+  try {
+    concurrent.exec("BEGIN IMMEDIATE");
+    try {
+      assert.throws(remind, { code: "write-failed" });
+    } finally {
+      concurrent.exec("ROLLBACK");
+    }
+  } finally {
+    concurrent.close();
+  }
+  assert.equal(
+    projectInbox(source).some(({ reminder }) => reminder),
+    false,
+  );
+  assert.ok(
+    approve(
+      store,
+      store.proposeGoal({ ...goalContent, title: "次の Goal" }, operator),
+    ).goalId,
+  );
+  const issued = remind();
+  assert.equal(issued.size, 1);
+  const item = projectInbox(source).find(
+    ({ subject }) => subject.taskId === taskId,
+  );
+  assert.ok(item?.reminder && issued.has(item.reminder.id));
+  assert.equal(remind().size, 0);
+});
+
+test("a rejected reminder audit rolls back without disabling ordinary writes", () => {
+  using fixture = orchestratorFixture("human-wait-audit-");
+  const { store } = fixture;
+  const goalId = registerGoal(store);
+  const { taskId } = registerTask(store, goalId, "Task");
+  const held = holdTask(store, taskId, "needs-scope");
+  const source = { store, target: fixture.root };
+  const remind = () =>
+    remindHumanWaits(
+      source,
+      undefined,
+      () => Date.parse(held.updatedAt) + 12 * hour,
+    );
+  const concurrent = new Database(fixture.filename);
+  try {
+    concurrent.exec(`CREATE TRIGGER reject_reminder BEFORE INSERT ON events
+      WHEN NEW.kind = '${humanWaitReminderEvent}'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+    assert.throws(remind, { code: "write-failed" });
+    assert.equal(
+      projectInbox(source).some(({ reminder }) => reminder),
+      false,
+    );
+    assert.ok(
+      approve(
+        store,
+        store.proposeGoal({ ...goalContent, title: "次の Goal" }, operator),
+      ).goalId,
+    );
+    concurrent.exec("DROP TRIGGER reject_reminder");
+    assert.equal(remind().size, 1);
+    assert.equal(remind().size, 0);
+  } finally {
+    concurrent.close();
+  }
+});
+
+test("a human answer committed while reading the inbox invalidates the reminder observation", () => {
+  using fixture = orchestratorFixture("human-wait-stale-");
+  using concurrent = openTestStore(fixture.filename);
+  const { store } = fixture;
+  const proposal = store.proposeGoal(goalContent, operator);
+  const at = Date.parse(projectInbox({ store, target: fixture.root })[0]!.at!);
+  let admissions = 0;
+  const source = {
+    store,
+    target: fixture.root,
+    workplaceAdmission: () => {
+      if (++admissions === 1) approve(concurrent.store, proposal);
+      return [];
+    },
+  };
+  assert.equal(
+    remindHumanWaits(source, undefined, () => at + 12 * hour).size,
+    0,
+  );
+  assert.equal(admissions, 1);
+  assert.equal(
+    store
+      .listEvents({ limit: 20 })
+      .some(({ kind }) => kind === humanWaitReminderEvent),
+    false,
   );
 });

@@ -22,6 +22,10 @@ import {
   validateConductorMsbHomeDigest,
 } from "./conductor-execution.ts";
 import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
+import {
+  humanWaitReminderEvent,
+  type HumanWaitReminderObservation,
+} from "./human-wait-reminder.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
 import {
@@ -3002,12 +3006,45 @@ export class OrchestratorStore {
     return result;
   }
 
+  #dataVersion() {
+    return this.#db
+      .query<{ data_version: number }>("PRAGMA data_version")
+      .get()!.data_version;
+  }
+
+  observeHumanWaitReminders(
+    observe: (db: Connection) => readonly HumanWaitReminderObservation[],
+  ): Set<string> {
+    const { version, due } = this.workflowRead((db) => ({
+      version: this.#dataVersion(),
+      due: db.transaction(() => observe(db)).deferred(),
+    }));
+    if (!due.length) return new Set();
+    return this.#workflowWrite((_db, audit) => {
+      const issued = new Set<string>();
+      try {
+        // An answer or another observer may have committed since the inbox read.
+        if (this.#dataVersion() !== version) return issued;
+        for (const { wait, waitedMs } of due)
+          issued.add(
+            audit.append(humanWaitReminderEvent, wait.subject, wait.subjectId, {
+              waitId: wait.key,
+              kind: wait.kind,
+              since: wait.since,
+              waitedMs,
+            }),
+          );
+        return issued;
+      } catch {
+        // A failed diagnostic append rolls back without quarantining the writer.
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
+  }
+
   observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
-    const dataVersion = () =>
-      this.#db.query<{ data_version: number }>("PRAGMA data_version").get()!
-        .data_version;
     const { version, events } = this.workflowRead((db) => {
-      const version = dataVersion();
+      const version = this.#dataVersion();
       const events = db
         .transaction(() => {
           const waitingGoals = new Map<string, boolean>();
@@ -3038,7 +3075,7 @@ export class OrchestratorStore {
     this.#workflowWrite((_db, audit) => {
       try {
         // Discard stale observations if another connection committed meanwhile.
-        if (dataVersion() !== version) return;
+        if (this.#dataVersion() !== version) return;
         for (const event of events) audit.append(...event);
       } catch {
         // A failed diagnostic append rolls back without quarantining the writer.

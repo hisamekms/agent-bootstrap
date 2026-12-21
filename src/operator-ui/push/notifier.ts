@@ -1,3 +1,4 @@
+import type { InboxReminderObservation } from "../../local-orchestrator/operator-api.ts";
 import {
   aiPending,
   isPendingDecision,
@@ -85,12 +86,13 @@ export function createPushNotifier({
   let subscriptionCheck: { active: boolean; until: number } | undefined;
   let closed = false;
   let decisions = 0;
-  const openReminders = new Set<string>();
+  let readReminderInbox:
+    InboxReminderObservation["readCurrentInbox"] | undefined;
 
   function resetBaseline() {
     baselineAt = undefined;
     seen.clear();
-    openReminders.clear();
+    readReminderInbox = undefined;
     for (const { state } of deliveries) {
       state.wake?.cancel();
       delete state.wake;
@@ -121,6 +123,17 @@ export function createPushNotifier({
     }
   }
 
+  function currentDecisions() {
+    const ids = new Set<string>();
+    let count = 0;
+    for (const item of readReminderInbox?.() ?? []) {
+      if (classify(item) !== "decision") continue;
+      count++;
+      if (item.reminder) ids.add(item.reminder.id);
+    }
+    return { count, ids };
+  }
+
   function schedule(kind: NotificationKind, state: Delivery) {
     let due = Infinity;
     for (const pending of state.pending.values())
@@ -143,6 +156,7 @@ export function createPushNotifier({
                 .filter(({ settings }) => settings[kind])
                 .map((subscription) => [subscription.id, subscription]),
             );
+            let live: ReturnType<typeof currentDecisions> | undefined;
             for (const [id, pending] of state.pending) {
               const subscription = enabled.get(id);
               if (!subscription) {
@@ -150,15 +164,21 @@ export function createPushNotifier({
                 continue;
               }
               if (pending.due > at) continue;
+              let count = kind === "decision" ? decisions : pending.count;
+              if (pending.reminders.size) {
+                try {
+                  // The last poll may have omitted a still-open wait beyond the inbox limit.
+                  const { count: liveCount, ids } = (live ??=
+                    currentDecisions());
+                  if ([...pending.reminders].some((id) => ids.has(id)))
+                    count = liveCount;
+                  else if (!pending.count) count = 0;
+                } catch {
+                  pending.due = at + Math.max(1, debounceMs);
+                  continue;
+                }
+              }
               state.pending.delete(id);
-              if (
-                !pending.count &&
-                ![...pending.reminders].some((reminder) =>
-                  openReminders.has(reminder),
-                )
-              )
-                continue;
-              const count = kind === "decision" ? decisions : pending.count;
               if (count > 0) {
                 state.lastSend.set(id, at);
                 void send(subscription, kind, count)
@@ -192,7 +212,7 @@ export function createPushNotifier({
     },
     observe(
       items: readonly OperatorInboxItem[],
-      reminders?: ReadonlySet<string>,
+      reminders?: InboxReminderObservation,
     ) {
       if (closed || stopping()) return;
       try {
@@ -209,16 +229,16 @@ export function createPushNotifier({
         const counts = { decision: 0, failure: 0, completion: 0 };
         const newReminders: string[] = [];
         decisions = 0;
-        openReminders.clear();
         for (const item of items) {
           const kind = classify(item);
           if (!kind) continue;
           if (kind === "decision") decisions++;
-          if (kind === "decision" && item.reminder) {
-            openReminders.add(item.reminder.id);
-            if (reminders?.has(item.reminder.id))
-              newReminders.push(item.reminder.id);
-          }
+          if (
+            kind === "decision" &&
+            item.reminder &&
+            reminders?.ids.has(item.reminder.id)
+          )
+            newReminders.push(item.reminder.id);
           if (
             cutoff !== undefined &&
             !seen.has(item.id) &&
@@ -230,6 +250,8 @@ export function createPushNotifier({
             counts[kind]++;
           seen.add(item.id);
         }
+        if (newReminders.length)
+          readReminderInbox = reminders?.readCurrentInbox;
         for (const { kind, state } of deliveries) {
           for (const [id, sentAt] of state.lastSend)
             if (at - sentAt >= minIntervalMs) state.lastSend.delete(id);

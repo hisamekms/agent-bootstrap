@@ -5,7 +5,6 @@ import {
   defaultHumanWaitReminderMs,
   humanWait,
   humanWaitReceipt,
-  humanWaitReminderEvent,
   humanWaitText,
   type HumanWaitReminder,
 } from "./human-wait-reminder.ts";
@@ -22,7 +21,7 @@ import {
   shellWord,
 } from "./secret-test-record.ts";
 import { holdReason, researcherUnavailable } from "./operator-attention.ts";
-import type { Connection, OrchestratorStore } from "./store.ts";
+import type { OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
 const week = 7 * 24 * 60 * 60 * 1000;
@@ -374,7 +373,7 @@ export function remindHumanWaits(
   const threshold = afterMs || defaultHumanWaitReminderMs;
   const now = clock();
   const { store } = source;
-  const due = (db: Connection) => {
+  return store.observeHumanWaitReminders((db) => {
     const { items, rows } = readInbox(source, { now, limit: -1 });
     return items.flatMap((item) => {
       const wait = humanWait(db, store, item, rows.get(item.id));
@@ -384,29 +383,6 @@ export function remindHumanWaits(
         ? [{ wait, waitedMs }]
         : [];
     });
-  };
-  if (
-    !store.workflowRead((db) => db.transaction(() => due(db)).deferred()).length
-  )
-    return new Set<string>();
-  // Recheck under the writer lock so an answer or another poll can win first.
-  return store.workflowWrite((db, audit) => {
-    const issued = new Set<string>();
-    for (const { wait, waitedMs } of due(db)) {
-      const id = audit.append(
-        humanWaitReminderEvent,
-        wait.subject,
-        wait.subjectId,
-        {
-          waitId: wait.key,
-          kind: wait.kind,
-          since: wait.since,
-          waitedMs,
-        },
-      );
-      issued.add(id);
-    }
-    return issued;
   });
 }
 

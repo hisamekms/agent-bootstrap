@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { createECDH } from "node:crypto";
 import { test } from "node:test";
-import type { InboxItem } from "../src/local-orchestrator/inbox.ts";
+import {
+  inboxLimit,
+  remindHumanWaits,
+  type InboxItem,
+} from "../src/local-orchestrator/inbox.ts";
+import { observeOperatorInbox } from "../src/local-orchestrator/operator-api.ts";
+import { projectOperatorInbox } from "../src/local-orchestrator/operator-read.ts";
 import { authRenewalNotices } from "../src/local-orchestrator/auth-notices.ts";
 import { createDeviceRegistry } from "../src/operator-ui/push/devices.ts";
 import { decryptPushPayload } from "../src/operator-ui/push/encrypt.ts";
@@ -550,7 +556,10 @@ test("notifier ignores old items sliding into the window and re-baselines after 
       },
     };
     await clock.advance(120_000);
-    notifier.observe([held], new Set([held.reminder.id]));
+    notifier.observe([held], {
+      ids: new Set([held.reminder.id]),
+      readCurrentInbox: () => [held],
+    });
     await clock.advance(10);
     assert.deepEqual(topics, ["decision", "completion", "decision"]);
 
@@ -564,10 +573,109 @@ test("notifier ignores old items sliding into the window and re-baselines after 
       id: "another-hold",
       reminder: { ...held.reminder, id: "another-receipt" },
     };
-    notifier.observe([held, anotherHold], new Set([anotherHold.reminder.id]));
-    notifier.observe([held, { ...anotherHold, state: "resolved" }]);
+    let current: InboxItem[] = [held, anotherHold];
+    notifier.observe(current, {
+      ids: new Set([anotherHold.reminder.id]),
+      readCurrentInbox: () => current,
+    });
+    current = [held, { ...anotherHold, state: "resolved" }];
+    notifier.observe(current);
     await clock.advance(10);
     assert.deepEqual(topics, ["decision", "completion", "decision"]);
+  } finally {
+    notifier.close();
+  }
+});
+
+test("the Operator API observer delivers off-page reminders once and skips answered waits", async () => {
+  using fixture = orchestratorFixture("push-off-page-reminder-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const clock = fakeClock();
+  const hour = 3_600_000;
+  const registry = createDeviceRegistry({ store, now: clock.now });
+  const device = registry.redeem(registry.issuePairingCode().code);
+  assert.ok(device.ok);
+  assert.ok(
+    registry.setSubscription(device.id, {
+      endpoint: "https://web.push.apple.com/test",
+      p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+      auth: Buffer.alloc(16, 2).toString("base64url"),
+    }),
+  );
+  const content = {
+    title: "Goal",
+    description: "",
+    acceptance: ["Pass"],
+    scope: {
+      paths: ["src/"],
+      profiles: ["base"],
+      actors: ["Executor"],
+      maxTasks: 4,
+      budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
+    },
+  };
+  const propose = () => store.proposeGoal(content, { kind: "operator" });
+  const old = propose();
+  const later = propose();
+  store.workflowWrite((db) => {
+    const backdate = db.query(
+      "UPDATE proposals SET created_at = ? WHERE id = ?",
+    );
+    backdate.run(new Date(clock.now() - 13 * hour).toISOString(), old.id);
+    backdate.run(new Date(clock.now() - 11 * hour).toISOString(), later.id);
+  });
+  for (let i = 0; i < inboxLimit; i++) propose();
+
+  const topics: string[] = [];
+  const notifier = createPushNotifier({
+    registry,
+    keys: loadOrCreateVapidKeys(fixture.root),
+    subject: "https://workplace.example.ts.net",
+    fetch: async (_endpoint, init) => {
+      topics.push(new Headers(init.headers).get("Topic")!);
+      return new Response(null, { status: 201 });
+    },
+    ...clock,
+  });
+  function poll(reminders = new Set<string>()) {
+    const items = projectOperatorInbox(source, {
+      includeResolved: true,
+      now: clock.now(),
+    });
+    assert.equal(items.length, inboxLimit);
+    assert.ok(
+      items.every(
+        ({ subject }) =>
+          subject.proposalId !== old.id && subject.proposalId !== later.id,
+      ),
+    );
+    observeOperatorInbox(source, notifier.observe, items, reminders);
+  }
+  try {
+    poll();
+    const first = remindHumanWaits(source, undefined, clock.now);
+    assert.equal(first.size, 1);
+    poll(first);
+    await clock.advance(1_000);
+    poll();
+    await clock.advance(9_000);
+    assert.deepEqual(topics, ["decision"]);
+
+    await clock.advance(hour);
+    const second = remindHumanWaits(source, undefined, clock.now);
+    assert.equal(second.size, 1);
+    poll(second);
+    await clock.advance(1_000);
+    poll();
+    store.decide(later.id, {
+      digest: later.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    await clock.advance(9_000);
+    assert.deepEqual(topics, ["decision"]);
+    assert.equal(remindHumanWaits(source, undefined, clock.now).size, 0);
   } finally {
     notifier.close();
   }
