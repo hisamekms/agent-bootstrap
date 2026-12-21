@@ -175,7 +175,7 @@ Investigator はすでに修理の下書きを作る。`src/local-orchestrator/i
 | `repair-action-limit`          | 受けない   | 修理操作固有の回数に達した。実行側で `repair-failed` に出た場合も上限を優先する。      |
 | `hard-stop`                    | 受けない   | 境界の停止を優先する。秘密の検出や検査の失敗は固有の保留に移る場合もある。             |
 | `human-only-stop`              | 受けない   | 元の停止は診断の対象外として人に残されている。                                         |
-| `collision-limit`              | 受けない   | 衝突を繰り返す上限に達した。保留に出るコードによらず上限を優先する。                   |
+| `collision-limit`              | 受けない   | 同じ Task で衝突が通算 3 回に達した。保留に出るコードによらず上限を優先する。          |
 
 `tickInvestigator` は `task-budget`、`stage-retry-limit`、`round-trip-limit`、`replan-limit`、
 `journal-attempt-limit` を通常の振り分けで固有の保留コードにする。その他の `budget-exhausted`

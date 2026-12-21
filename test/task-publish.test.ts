@@ -7078,6 +7078,165 @@ test("three stale-base collisions hold the Task before the Executor can run agai
   assert.deepEqual(f.stage(), held);
 });
 
+for (const stage of ["human-review", "merge-queue"] as const) {
+  test(`a ${stage} rebase counts toward the Task limit and another collision after resume holds it again`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    if (stage === "merge-queue") f.action("approve");
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      reason: "test-prior-collisions",
+      collisions: 2,
+    });
+    f.main(newMain);
+    injectRebaseCollision(f);
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage,
+      holdReason: "collision-limit",
+      collisions: 3,
+      candidateCommit: candidate,
+    });
+    f.action("resume");
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage,
+      holdReason: null,
+      collisions: 3,
+      candidateCommit: candidate,
+    });
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage,
+      holdReason: "collision-limit",
+      collisions: 4,
+      candidateCommit: candidate,
+    });
+    assert.equal(
+      f.events().filter(({ kind }) => kind === "collision.recorded").length,
+      2,
+    );
+  });
+}
+
+test(
+  "an Operator rebuilds a held Task on the latest main and gets fresh human review",
+  { timeout: 15_000 },
+  async () => {
+    using f = fixture();
+    const { repo, base, configuration } = await prepareAiTier(f);
+    goalSwitch(f, "squash");
+    const publisher = f.publisher();
+    await publisher.tick();
+    await publisher.tick();
+    assert.equal(f.stage().stage, "merge-queue");
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "merge-queue",
+      reason: "test-prior-collisions",
+      collisions: 2,
+    });
+    repo.git("switch", "--quiet", "-c", "advanced", base);
+    repo.write("guide", "main update\n");
+    f.main(repo.commit("docs: update main"));
+    injectRebaseCollision(f);
+    await publisher.tick();
+    const held = f.stage();
+    assert.equal(held.holdReason, "collision-limit");
+    const params = { id: f.taskId, revision: held.revision, action: "rebuild" };
+    assert.deepEqual(await taskReviewAction(f.store, params, "concierge"), {
+      error: { code: "approval-forbidden" },
+    });
+    assert.deepEqual(
+      await taskReviewAction(
+        f.store,
+        { ...params, revision: held.revision - 1 },
+        "operator-ui",
+      ),
+      { error: { code: "invalid-transition" } },
+    );
+    assert.ok(
+      "result" in (await taskReviewAction(f.store, params, "operator-ui")),
+    );
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      collisions: 3,
+      roundTrips: held.roundTrips,
+      candidateCommit: null,
+      journalAttempt: held.journalAttempt + 1,
+    });
+
+    repo.write("guide", "latest main update\n");
+    const latest = repo.commit("docs: update main again");
+    repo.write("guide", "rebuilt Task\n");
+    const head = repo.commit(subject);
+    await importGoalBase(repo.checkout, configuration.gitDir, head);
+    f.main(latest);
+    const runs: string[] = [];
+    const conductor = reviewConductor(
+      f,
+      runs,
+      latest,
+      head,
+      configuration.gitDir,
+    );
+    await conductor.tick();
+    assert.deepEqual(runs, []);
+    assert.equal(f.stage().baseMainCommit, latest);
+    for (const stage of ["check", "ai-review", "human-review"]) {
+      await conductor.tick();
+      assert.equal(f.stage().stage, stage);
+    }
+    await publisher.tick();
+    await publisher.tick();
+    assert.deepEqual(runs, ["Executor", "check", "review"]);
+    assert.equal(f.pr()?.head, head);
+    assert.equal(f.stage().collisions, 3);
+    assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+      reviewTier: { tier: "human", reasons: ["rebase-collision"] },
+      wait: { waitingFor: "human-review" },
+    });
+    assert.deepEqual(f.mergeCalls, []);
+    f.action("approve", undefined, "squash");
+    await publisher.tick();
+    assert.deepEqual(f.mergeCalls, [
+      { number: prIdentity.number, method: "squash", head },
+    ]);
+  },
+);
+
+test("a reopened database sends a queued rule approval with collision history to human review", async () => {
+  using f = fixture();
+  const { base, head, configuration } = await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "merge-queue");
+  // A running installation may already have recorded this approval.
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "merge-queue",
+    reason: "test-legacy-collision-count",
+    collisions: 1,
+  });
+  using reopened = openTestStore(f.filename);
+  reopened.store.configureV2Checks(configuration);
+  f.observeAuditFrom(reopened.store);
+  const restarted = f.publisher(reopened.store);
+  await restarted.tick();
+  assert.notEqual(f.stage().stage, "merge-queue");
+  assert.deepEqual(f.mergeCalls, []);
+  const runs: string[] = [];
+  const conductor = reviewConductor(f, runs, base, head, configuration.gitDir);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "human-review");
+  await restarted.tick();
+  assert.partialDeepStrictEqual(reopened.store.v2TaskOperatorView(f.taskId), {
+    reviewTier: { tier: "human", reasons: ["rebase-collision"] },
+  });
+  assert.deepEqual(f.mergeCalls, []);
+});
+
 test("an ai-tier replacement after a stale-base collision waits for human review", async () => {
   using f = fixture();
   const { repo, base, configuration } = await prepareAiTier(f);
