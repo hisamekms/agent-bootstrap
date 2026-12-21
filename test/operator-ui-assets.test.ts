@@ -59,6 +59,10 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(html, /id="home"[^>]*aria-label="ホーム"[^>]*>/);
   assert.match(
     html,
+    /<p id="home-decision-change" class="meta" role="status"><\/p>/,
+  );
+  assert.match(
+    html,
     /id="screen-navigation" hidden>\s*<button[^>]*id="screen-back"[^>]*>← 戻る/,
   );
   assert.match(
@@ -307,6 +311,18 @@ test("decision evidence shifts into a bottom sheet at the Workplace width", asyn
     css,
     /@container workplace \(width <= 700px\)\s*\{[^]*?\.decision-evidence\s*\{[^}]*grid-area: 3 \/ 1/,
   );
+});
+
+test("the home decision change status reserves one line with or without text", async () => {
+  const css = await readFile(
+    new URL("../src/operator-ui/web/app.css", import.meta.url),
+    "utf8",
+  );
+  const rule = css.match(/#home-decision-change\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(rule, /min-height:\s*1lh/);
+  assert.match(rule, /white-space:\s*nowrap/);
+  assert.match(rule, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(css, /#home-decision-change:empty/);
 });
 
 test("Workplace CSS uses the design tokens and their documented exceptions", async () => {
