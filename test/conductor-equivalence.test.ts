@@ -9,7 +9,7 @@ import {
   type Stage,
 } from "../src/local-orchestrator/conductor.ts";
 
-// 移行前の decide と遷移表。生成モデルへの置き換え前後を比較するための写し。
+// モデルの正しさを押さえる恒久の基準。仕様を変えるときは、この写しと期待表を同じ PR で意図して直す。
 type Rule = Pick<ConductorDecision, "stage"> &
   Partial<Pick<ConductorDecision, "hold" | "roundTripDelta">>;
 

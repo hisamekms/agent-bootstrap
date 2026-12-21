@@ -136,8 +136,11 @@ function decideEvent(
         restartImplementation: event.restartImplementation ?? false,
         limitReached: event.limitReached ?? false,
       });
-    default:
-      return eventCommands[event.type](flow, limits);
+    default: {
+      const command = eventCommands[event.type];
+      if (!command) throw new Error("invalid-transition");
+      return command(flow, limits);
+    }
   }
 }
 
