@@ -106,6 +106,8 @@ export async function runWorkplace<T>(
   try {
     api = await listenOperatorApi({
       ...options,
+      humanWaitReminderThreshold:
+        options.humanWaitReminderThreshold ?? (() => undefined),
       ...(workplace && {
         workplace: {
           ...workplace,
@@ -131,8 +133,8 @@ export async function runWorkplace<T>(
       },
       ...(devices
         ? {
-            observeInbox(items) {
-              devices.notifier.observe(items);
+            observeInbox(items, reminders) {
+              devices.notifier.observe(items, reminders);
               devices.notifier.observeAuthNotices(
                 options.authNotices?.(Date.now()) ?? [],
               );
