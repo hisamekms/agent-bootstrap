@@ -120,6 +120,7 @@ import {
   type ActorResult,
 } from "../src/local-orchestrator/tasks.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
 import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
@@ -209,6 +210,7 @@ type Options = {
     ConstructorParameters<typeof Conductor>[0],
     "recoveryBudget" | "recoveryDeadlineMs" | "observeHostRecovery"
   >;
+  observedRecovery?: true;
   mainUnavailable?: boolean;
   resolve?: boolean;
   stopAfterResolve?: boolean;
@@ -663,6 +665,9 @@ function fixture(options: Options = {}) {
         new (detached ? Conductor : WaitingConductor)({
           ...optionsForRuntime,
           store: activeStore,
+          ...(options.observedRecovery && {
+            observeHostRecovery: () => observeHostRecovery(activeStore),
+          }),
           ...(options.canStartWork && { canStartWork: options.canStartWork }),
           ...investigator,
         }),
@@ -5616,38 +5621,66 @@ test("stored idle-only evidence cannot schedule a transient retry", async () => 
   assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
 });
 
-for (const expires of [false, true]) {
-  test(`host outage waits across a store restart and ${expires ? "expires to human" : "resumes"}`, async () => {
+for (const result of ["resumes", "expires to human", "fails closed"] as const) {
+  test(`host outage waits across a store restart and ${result}`, async () => {
+    const expires = result === "expires to human";
     let now = Date.parse(at);
-    const outage = { id: "host-event-1", observedAtMs: now };
-    let recovered = false;
     using f = fixture({
       clock: () => now,
+      observedRecovery: true,
       investigator: {
         async investigate() {
           return assert.fail("a host recovery wait must not be diagnosed");
         },
       },
-      recovery: {
-        recoveryDeadlineMs: 60_000,
-        observeHostRecovery: () =>
-          recovered ? { recoveredOutageEventIds: [outage.id] } : { outage },
-      },
+      recovery: { recoveryDeadlineMs: 60_000 },
     });
+    const outageId = f.store.workflowWrite((_db, audit) =>
+      audit.append("project.stall-outage-detected", "project", "project", {
+        cause: "host-network",
+        observedAt: at,
+      }),
+    );
     await f.conductor().tick();
     assert.equal(f.stage().holdReason, "host-network-outage");
     assert.deepEqual(f.calls, []);
     const waiting = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait;
     assert.deepEqual(waiting?.stop.condition, {
       kind: "condition",
-      outageEventId: outage.id,
+      outageEventId: outageId,
     });
     using reopened = openTestStore(f.filename);
     reopened.store.configureWorkflow("v2");
     const conductor = f.conductor(reopened.store);
     assert.equal(await conductor.tick(), false);
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("project.stall-outage-cleared", "project", "project", {
+        cause: "model-overloaded",
+      }),
+    );
+    assert.equal(await conductor.tick(), false);
     now += expires ? 60_000 : 15_000;
-    recovered = true;
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("project.stall-outage-cleared", "project", "project", {
+        cause: "host-network",
+        observedAt: new Date(now).toISOString(),
+      }),
+    );
+    if (result === "fails closed") {
+      reopened.store.workflowRead((db) =>
+        db.exec(`
+          CREATE TEMP TRIGGER reject_outage_resume BEFORE INSERT ON events
+          WHEN NEW.kind = 'task.recovery-wait-finished'
+          BEGIN SELECT RAISE(ABORT, 'injected recovery audit failure'); END
+        `),
+      );
+      await assert.rejects(conductor.tick(), { code: "write-failed" });
+      assert.equal(f.stage().holdReason, "host-network-outage");
+      assert.equal(recoveryEvents(f, "task.recovery-wait-finished").length, 0);
+      assert.equal(f.slotRequests(), 0);
+      assert.deepEqual(f.calls, []);
+      return;
+    }
     await conductor.tick();
     assert.equal(
       reopened.store.v2Task(f.taskId)?.holdReason,
@@ -5667,31 +5700,38 @@ for (const expires of [false, true]) {
       "host-network-outage",
     );
     assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
-    if (!expires) await conductor.tick();
+    using restarted = openTestStore(f.filename);
+    restarted.store.configureWorkflow("v2");
+    await f.conductor(restarted.store).tick();
     assert.deepEqual(f.calls, expires ? [] : ["current-main", "initialize"]);
+    assert.equal(recoveryEvents(f, "task.recovery-wait-finished").length, 1);
   });
 }
 
-for (const reset of ["verified", "unknown", "too-late", "expired"] as const) {
-  test(`usage limit with a ${reset} reset time`, async () => {
+for (const reset of [
+  "verified",
+  "unknown",
+  "invalid",
+  "too-late",
+  "expired",
+] as const) {
+  test(`usage limit reset evidence: ${reset}`, async () => {
     let now = Date.parse(at);
+    let failedExecutionId: string | undefined;
+    const resetAtMs = now + (reset === "too-late" ? 2 * 3_600_000 : 1_000);
     const options: Options = {
       clock: () => now,
-      recovery: {
-        observeHostRecovery: () => ({
-          usageLimit: () =>
-            reset === "unknown"
-              ? undefined
-              : {
-                  id: "host-response-1",
-                  retryAtMs:
-                    now + (reset === "too-late" ? 2 * 3_600_000 : 1_000),
-                },
-        }),
-      },
-      workerObservation(_, observed) {
+      observedRecovery: true,
+      workerObservation(id, observed) {
+        failedExecutionId = id;
         observed.outcome = "failed";
-        observed.failure = { class: "usage-limit", tail: "Reset in 1 second" };
+        observed.failure = {
+          class: "usage-limit",
+          tail: "Reset in 1 second",
+          ...(reset !== "unknown" && {
+            resetAtMs: reset === "invalid" ? resetAtMs + 0.5 : resetAtMs,
+          }),
+        };
       },
     };
     using f = fixture(options);
@@ -5703,6 +5743,16 @@ for (const reset of ["verified", "unknown", "too-late", "expired"] as const) {
     assert.equal(
       f.stageEvents().at(-1).stop.kind,
       waits ? "recoverable" : "human-only",
+    );
+    assert.deepEqual(
+      f.store.v2TaskOperatorView(f.taskId)?.recoveryWait?.stop.condition,
+      waits
+        ? {
+            kind: "time",
+            hostResponseId: failedExecutionId,
+            retryAtMs: resetAtMs,
+          }
+        : undefined,
     );
     using reopened = openTestStore(f.filename);
     reopened.store.configureWorkflow("v2");
@@ -5723,8 +5773,11 @@ for (const reset of ["verified", "unknown", "too-late", "expired"] as const) {
           : "rate-limited",
     );
     if (reset === "verified") {
-      await resumed.tick();
+      using restarted = openTestStore(f.filename);
+      restarted.store.configureWorkflow("v2");
+      await f.conductor(restarted.store).tick();
       assert.equal(f.stage().stage, "check");
+      assert.equal(f.calls.filter((call) => call === "worker").length, 2);
     } else if (reset === "expired") {
       assert.equal(
         recoveryEvents(f, "task.recovery-wait-finished")[0].originalCode,
@@ -5733,6 +5786,10 @@ for (const reset of ["verified", "unknown", "too-late", "expired"] as const) {
       assert.equal(await resumed.tick(), false);
       assert.equal(f.slotRequests(), slotRequests);
     }
+    assert.equal(
+      recoveryEvents(f, "task.recovery-wait-finished").length,
+      Number(waits),
+    );
     assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
   });
 }

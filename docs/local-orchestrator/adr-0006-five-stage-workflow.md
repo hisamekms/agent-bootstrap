@@ -1,8 +1,8 @@
 # ADR 0006: 作業を 5 つの段階で進め、1 Task を 1 PR にする
 
 - Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 5c の Investigator・診断による回復、PR 5d の Pacing・Goal 内の並行 Task、PR 6 の段階再試行・総予算、PR 7a の人が承認した host マージ、PR 7b のレビュー階層と Goal 自動マージ、PR 7c の適用済み候補の取り下げと再実行の予算・優先度は実装済み。
-  host 全体の障害と利用上限の時刻を受け取る `observeHostRecovery` は、本番では未接続。
-  本番の接続は `feat/vm-hook-split` の後に `concierge.ts` の担当で行う。
+  Workplace は `observeHostRecovery` に host 全体のネットワーク断と解除の監査、
+  利用上限で失敗した実行に記録されたリセット時刻を渡す。
 - Date: 2026-12-06
 - 追記: 2026-12-06（D14〜D16、PR 4.5。担い手、知識の範囲、うまく行かない時の対応は
   [v2 の担い手、知識の範囲、うまく行かない時の対応](v2-actors-and-recovery.md)にまとめる）
@@ -1145,9 +1145,9 @@ v2 で流す。それができるように、後の PR が入るまでは既存�
   人が答える場合は Workplace または TTY の `task-answer` を使う。v2 の Workplace は
   Concierge への最初の入力まで Concierge VM を起動しない。
 - PR 6 で v2 の停止分類、Check と段階の再試行、Task の総予算、再起動できる待機を接続した。
-  D16 の待機は Conductor が VM 枠を取る前に判定する。現行の透過 TLS ゲートウェイは
-  個別の通信の証拠を記録する。host 全体の断と利用上限の時刻を受け取る接続口
-  `observeHostRecovery` は、本番では未接続である。
+  D16 の待機は Conductor が VM 枠を取る前に判定する。Workplace は既存の停止検知が記録する
+  `host-network` の発生と解除を使う。利用上限は、失敗した実行に記録されたリセット時刻が
+  期限内なら待つ。再開の監査と保留解除は同じトランザクションで記録する。
 
 PR 1〜8 と PR 4.5 はどれも（分けた 2a、2b、5a〜5d を含む）、マージの前に独立した
 セキュリティレビューを受ける

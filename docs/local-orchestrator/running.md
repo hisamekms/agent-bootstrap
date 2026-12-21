@@ -1749,10 +1749,10 @@ and restart Workplace.
 ```
 
 Workplace shows when a wait started, what will resume it, and its deadline.
-Waiting releases the VM slot. The current gateway records individual
-network failures. The Conductor exposes `observeHostRecovery` for verified
-outage, recovery, and reset-time signals. Production wiring is pending in
-`concierge.ts` after `feat/vm-hook-split`.
+Waiting releases the VM slot. Workplace uses the stall monitor's audited
+`host-network` detection and clearance events for host outages. For usage
+limits it uses the reset time recorded on the failed execution. The
+Conductor records the resumption and clears the hold in one transaction.
 
 `recovery.deadlineMs` applies to waits for host outages, provider usage
 resets, and transient stage retries. The default is 30 minutes and the

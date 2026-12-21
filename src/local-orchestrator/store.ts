@@ -3002,7 +3002,8 @@ export class OrchestratorStore {
     return result;
   }
 
-  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
+  /** Returns whether an outage observation was committed. */
+  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): boolean {
     const dataVersion = () =>
       this.#db.query<{ data_version: number }>("PRAGMA data_version").get()!
         .data_version;
@@ -3034,12 +3035,13 @@ export class OrchestratorStore {
         .deferred();
       return { version, events };
     });
-    if (!events.length) return;
-    this.#workflowWrite((_db, audit) => {
+    if (!events.length) return false;
+    return this.#workflowWrite((_db, audit) => {
       try {
         // Discard stale observations if another connection committed meanwhile.
-        if (dataVersion() !== version) return;
+        if (dataVersion() !== version) return false;
         for (const event of events) audit.append(...event);
+        return events.some(([kind]) => kind.startsWith("project."));
       } catch {
         // A failed diagnostic append rolls back without quarantining the writer.
         throw new OrchestratorStoreError("write-failed");
