@@ -2,7 +2,7 @@ const sequenceLimit = 4 * 1024;
 const escape = 0x1b;
 const bell = 0x07;
 const stringTerminator = 0x9c;
-const titleDecoder = new TextDecoder();
+const oscDecoder = new TextDecoder();
 
 type State =
   | "text"
@@ -17,17 +17,19 @@ function neededControl(byte: number): boolean {
   return byte === 0x08 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
 }
 
-export function createTerminalFilter(
-  onWaitingTitle?: (waiting: boolean) => void,
-  onProgressCleared?: () => void,
-) {
+export function createTerminalFilter({
+  onTitle,
+  onProgress,
+}: {
+  onTitle?: (title: string) => void;
+  onProgress?: (state: number) => void;
+} = {}) {
   let state: State = "text";
   const sequence = new Uint8Array(sequenceLimit);
   let length = 0;
   let intermediate = false;
   let osc = false;
-  let oscPrefix: string | undefined;
-  let waitingTitle: boolean | undefined;
+  let oscPayload: string | undefined;
   const utf8 = new Uint8Array(4);
   let utf8Length = 0;
   let remaining = 0;
@@ -37,32 +39,30 @@ export function createTerminalFilter(
   function beginString(isOsc: boolean) {
     state = "string";
     osc = isOsc;
-    oscPrefix = osc && (onWaitingTitle || onProgressCleared) ? "" : undefined;
-    waitingTitle = undefined;
+    oscPayload = osc && (onTitle || onProgress) ? "" : undefined;
   }
 
   function observeOscCharacter(character: string) {
-    if (oscPrefix === undefined) return;
-    // OSC 0 only needs the first title character. OSC 9;4;0 optionally
-    // includes a percentage. Keep a bounded prefix and discard every OSC.
-    if (oscPrefix === "0;") {
-      waitingTitle = character === "✳";
-      oscPrefix = undefined;
-      return;
-    }
-    const prefix = oscPrefix + character;
-    oscPrefix =
-      "0;".startsWith(prefix) ||
-      "9;4;0".startsWith(prefix) ||
-      /^9;4;0;[0-9]{0,3}$/u.test(prefix)
-        ? prefix
-        : undefined;
+    // Keep only a bounded title or progress payload while discarding the OSC.
+    if (oscPayload === undefined || oscPayload.length >= sequenceLimit) return;
+    const payload = oscPayload + character;
+    if (
+      (onTitle && ("0;".startsWith(payload) || payload.startsWith("0;"))) ||
+      (onProgress && ("9;4;".startsWith(payload) || payload.startsWith("9;4;")))
+    )
+      oscPayload = payload;
+    else oscPayload = undefined;
   }
 
   function finishString() {
     state = "text";
-    if (waitingTitle !== undefined) onWaitingTitle?.(waitingTitle);
-    else if (oscPrefix?.startsWith("9;4;0")) onProgressCleared?.();
+    const payload = oscPayload;
+    oscPayload = undefined;
+    if (payload?.startsWith("0;")) onTitle?.(payload.slice(2));
+    else if (payload !== undefined) {
+      const progress = /^9;4;([0-9]{1,3})(?:;[0-9]{0,3})?$/u.exec(payload);
+      if (progress) onProgress?.(Number(progress[1]));
+    }
   }
 
   return {
@@ -87,12 +87,12 @@ export function createTerminalFilter(
                 output.set(utf8.subarray(0, size), written);
                 written += size;
               } else if (state === "string-escape") {
-                oscPrefix = waitingTitle = undefined;
+                oscPayload = undefined;
                 state = "string";
               } else if (state === "string") {
-                if (oscPrefix !== undefined)
+                if (oscPayload !== undefined)
                   observeOscCharacter(
-                    titleDecoder.decode(utf8.subarray(0, size)),
+                    oscDecoder.decode(utf8.subarray(0, size)),
                   );
               } else {
                 state = "text";
@@ -104,7 +104,7 @@ export function createTerminalFilter(
           } else {
             // Reprocess the byte that interrupted the UTF-8 sequence.
             remaining = utf8Length = 0;
-            oscPrefix = waitingTitle = undefined;
+            oscPayload = undefined;
           }
         }
         // Uint8Array writes to xterm.js are UTF-8 decoded before parsing.
@@ -122,7 +122,7 @@ export function createTerminalFilter(
           continue;
         }
         if (state === "string-escape") {
-          oscPrefix = waitingTitle = undefined;
+          oscPayload = undefined;
           state = "string";
         }
         if (state === "string") {
@@ -134,7 +134,7 @@ export function createTerminalFilter(
             finishString();
           else if (byte === escape) state = "string-escape";
           else if (
-            oscPrefix !== undefined &&
+            oscPayload !== undefined &&
             !encodedC1 &&
             byte >= 0x20 &&
             byte <= 0x7e

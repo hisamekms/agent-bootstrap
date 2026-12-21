@@ -23,7 +23,13 @@ export function createConciergeWindow(
   }
 
   function fitViewport() {
-    if (!narrow.matches || conversation.hidden || viewport?.scale !== 1) return;
+    if (
+      !narrow.matches ||
+      conversation.hidden ||
+      !viewport ||
+      Math.abs(viewport.scale - 1) >= 0.01
+    )
+      return;
     const { offsetLeft, offsetTop, width, height } = viewport;
     conversation.style.setProperty("--concierge-left", `${offsetLeft}px`);
     conversation.style.setProperty("--concierge-top", `${offsetTop}px`);
