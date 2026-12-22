@@ -74,8 +74,22 @@ function generate(project: string, temp: string): number {
   );
   if (!workflow) throw new Error("Expected the Workflow context");
   const elements = workflow.elements.map(({ element }) => element);
+  const stopKinds = enumNames(elements, "StopKind");
+  const expectedEnums = new Set(stopKinds.map((kind) => `${kind}StopCode`));
+  const actualEnums = new Set(
+    elements
+      .filter(({ kind, name }) => kind === "enum" && name.endsWith("StopCode"))
+      .map(({ name }) => name),
+  );
+  const missing = [...expectedEnums].filter((name) => !actualEnums.has(name));
+  const extra = [...actualEnums].filter((name) => !expectedEnums.has(name));
+  if (missing.length || extra.length)
+    throw new Error(
+      `Workflow stop code enums do not match StopKind (missing: ${missing.join(", ") || "none"}; extra: ${extra.join(", ") || "none"})`,
+    );
+
   const registered = new Set<string>();
-  const groups = enumNames(elements, "StopKind").map((kind) => {
+  const groups = stopKinds.map((kind) => {
     const names = enumNames(elements, `${kind}StopCode`);
     for (const name of names) {
       if (registered.has(name))

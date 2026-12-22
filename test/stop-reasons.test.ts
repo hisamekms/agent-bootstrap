@@ -186,6 +186,7 @@ const expectedStops = {
     "interrupted-limit",
     "journal-attempt-limit",
     "replan-limit",
+    "repeated-scope-request",
     "replan-retry-limit",
     "revision-limit",
     "round-trip-limit",
@@ -207,14 +208,14 @@ const expectedCounts = {
   Diagnosable: 54,
   ScopeRecovery: 1,
   BoundaryViolation: 22,
-  BudgetExhausted: 12,
+  BudgetExhausted: 13,
 } as const satisfies Record<StopKind, number>;
 
 test("D19 fixes the full stop vocabulary and all five classifications", () => {
   const kinds = Object.keys(expectedStops) as StopKind[];
   const codes = Object.values(stopCodesByKind).flat();
-  assert.equal(codes.length, 162);
-  assert.equal(new Set(codes).size, 162);
+  assert.equal(codes.length, 163);
+  assert.equal(new Set(codes).size, 163);
   for (const kind of kinds) {
     const names = stopCodesByKind[kind];
     assert.equal(names.length, expectedCounts[kind], kind);
@@ -237,6 +238,24 @@ test("D19 fixes the full stop vocabulary and all five classifications", () => {
       assert.equal(stopCodeToWire(name), code);
       assert.equal(stopKindOfCode(name), kind, code);
     }
+  }
+});
+
+test("isBoundaryStop rejects nonstring inputs without coercion", () => {
+  for (const code of [
+    undefined,
+    null,
+    0,
+    false,
+    Symbol("credential-leak"),
+    ["credential-leak"],
+    {
+      [Symbol.toPrimitive]() {
+        throw new Error("a nonstring code must not be coerced");
+      },
+    },
+  ]) {
+    assert.equal(Reflect.apply(isBoundaryStop, undefined, [code]), false);
   }
 });
 

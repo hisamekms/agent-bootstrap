@@ -168,6 +168,7 @@ export const stopCodesByKind = {
     "InterruptedLimit",
     "JournalAttemptLimit",
     "ReplanLimit",
+    "RepeatedScopeRequest",
     "ReplanRetryLimit",
     "RevisionLimit",
     "RoundTripLimit",

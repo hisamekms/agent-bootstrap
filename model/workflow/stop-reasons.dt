@@ -170,6 +170,7 @@ context Workflow {
     InterruptedLimit
     JournalAttemptLimit
     ReplanLimit
+    RepeatedScopeRequest
     ReplanRetryLimit
     RevisionLimit
     RoundTripLimit

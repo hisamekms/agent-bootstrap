@@ -6,7 +6,7 @@ import {
   isBoundaryStop,
 } from "../src/local-orchestrator/stop-reasons.ts";
 
-// D19 before the DomainTrail migration. Keep this oracle independent.
+// D19 before the DomainTrail migration, including #402. Keep this oracle independent.
 // A diagnosable hold has no verified resume condition. The Investigator
 // may propose a recovery, subject to the same host checks and budgets.
 const fixedStops = {
@@ -170,6 +170,7 @@ const fixedStops = {
   "interrupted-limit": "budget-exhausted",
   "journal-attempt-limit": "budget-exhausted",
   "replan-limit": "budget-exhausted",
+  "repeated-scope-request": "budget-exhausted",
   "replan-retry-limit": "budget-exhausted",
   "revision-limit": "budget-exhausted",
   "round-trip-limit": "budget-exhausted",
@@ -385,7 +386,7 @@ function assertSameCode(code: string) {
 }
 
 test("the DomainTrail stop classifier agrees with the legacy string vocabulary", () => {
-  assert.equal(fixedCodes.length, 162);
+  assert.equal(fixedCodes.length, 163);
   for (const code of stringInputs) assertSameCode(code);
 });
 

@@ -333,9 +333,9 @@ export type ScopeRecoveryStopCode = 'ScopeReplan';
 export type BoundaryViolationStopCode = 'AuditWriteFailed' | 'AuthorityEscalation' | 'CandidateMismatch' | 'CheckApprovalRequired' | 'ConfigTampered' | 'HostCheckTampered' | 'CredentialLeak' | 'EnvLockMismatch' | 'HostAuditUnavailable' | 'IntegrationEvidence' | 'IntegrationUncertain' | 'PathViolation' | 'PublishAuditFailed' | 'PublishDestinationChanged' | 'PublishScreenBlocked' | 'PublishStaleHead' | 'ScanIncomplete' | 'UnauthorizedExternalEffect' | 'UnauthorizedNetwork' | 'UnsafeInputSymlink' | 'VmBoundary' | 'VolumeQuarantined';
 
 /** @see model/workflow/stop-reasons.dt:165 */
-export type BudgetExhaustedStopCode = 'BudgetExceeded' | 'CheckpointLimit' | 'CleanRebaseLimit' | 'CollisionLimit' | 'InterruptedLimit' | 'JournalAttemptLimit' | 'ReplanLimit' | 'ReplanRetryLimit' | 'RevisionLimit' | 'RoundTripLimit' | 'StageRetryLimit' | 'TaskBudget';
+export type BudgetExhaustedStopCode = 'BudgetExceeded' | 'CheckpointLimit' | 'CleanRebaseLimit' | 'CollisionLimit' | 'InterruptedLimit' | 'JournalAttemptLimit' | 'ReplanLimit' | 'RepeatedScopeRequest' | 'ReplanRetryLimit' | 'RevisionLimit' | 'RoundTripLimit' | 'StageRetryLimit' | 'TaskBudget';
 
-/** @see model/workflow/stop-reasons.dt:180 */
+/** @see model/workflow/stop-reasons.dt:181 */
 export type StopKind = 'HumanOnly' | 'Diagnosable' | 'ScopeRecovery' | 'BoundaryViolation' | 'BudgetExhausted';
 
 /** @see model/workflow/task-flow.dt:2 */
@@ -4542,7 +4542,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
 
 /**
  * @returns StopKind.BoundaryViolation
- * @see model/workflow/stop-reasons.dt:183
+ * @see model/workflow/stop-reasons.dt:184
  */
 export function defaultStopKind(): StopKind {
     return 'BoundaryViolation';
