@@ -2066,6 +2066,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               )
                 throw new VerificationCheckError("env-unavailable", {
                   environmentFailure: code,
+                  networkTransient: error.networkTransient,
                 });
               return {
                 status: "exited",
@@ -3184,7 +3185,14 @@ export async function runTaskActor<T>(
         );
       if (!recorded) failure = "no-changes";
     } catch (error) {
-      if (ctx.v2) throw error;
+      if (
+        ctx.v2 &&
+        (error instanceof HostAuditError ||
+          (error instanceof OrchestratorStoreError &&
+            (error.code === "write-failed" ||
+              error.code === "audit-unavailable")))
+      )
+        throw error;
       failure = "no-changes";
     }
   }

@@ -48,6 +48,8 @@ import {
 import { DIAGNOSIS_REPLAN_LIMIT } from "./investigator.ts";
 import {
   consecutiveDiagnosisReplans,
+  plannerCreatedTask,
+  repeatsReplacedScopeRequest,
   scopeRequestForExecution,
   v2PriorReviewConcern,
 } from "./investigator-store.ts";
@@ -3455,12 +3457,20 @@ export class Conductor {
           hasJournalRoom: state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
           replanLimitReached:
             consecutiveDiagnosisReplans(db, task.goalId) >=
-            DIAGNOSIS_REPLAN_LIMIT,
+              DIAGNOSIS_REPLAN_LIMIT ||
+            repeatsReplacedScopeRequest(db, task.id, request.paths),
         },
         task.content.budgets,
       );
+      // A Planner turn cannot recover a Task that it has no authority to replace.
+      const cannotReplace =
+        result.hold === "scope-replan" &&
+        (state.prNumber !== null ||
+          !this.#options.goalPlanner ||
+          !plannerCreatedTask(db, task.id));
+      const hold = cannotReplace ? "investigator-human" : result.hold;
       const action =
-        result.hold === "replan-limit"
+        cannotReplace || hold === "replan-limit"
           ? "human"
           : result.hold
             ? "replan"
@@ -3483,8 +3493,10 @@ export class Conductor {
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...(action === "reply" && this.#freshAttempt(state)),
         stage: result.stage,
-        reason: result.hold ?? result.reason,
-        holdReason: result.hold ?? null,
+        reason: cannotReplace
+          ? "replacement-requires-human"
+          : (hold ?? result.reason),
+        holdReason: hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
         ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),
       });
@@ -3629,6 +3641,25 @@ export class Conductor {
       reason: hold,
       holdReason: hold,
     });
+  }
+
+  #recoverCheckEnvironmentFailure(
+    state: V2Task,
+    code: string,
+    networkTransient: EnvironmentError["networkTransient"],
+    executionId: string,
+  ) {
+    if (code !== "env-fetch-failed" || !networkTransient) return false;
+    const { servfail, connectFailed, idleTimeouts } = networkTransient.evidence;
+    return this.#recoverActorFailure(
+      state,
+      {
+        id: executionId,
+        code,
+        evidence: { servfail, connectFailed, idleTimeouts },
+      },
+      null,
+    );
   }
 
   #recoverActorFailure(
@@ -4560,7 +4591,14 @@ export class Conductor {
                     : environmentOutputCollisionNote,
               },
             ]);
-          } else {
+          } else if (
+            !this.#recoverCheckEnvironmentFailure(
+              state,
+              error.code,
+              error.networkTransient,
+              conductorExecution.id,
+            )
+          ) {
             this.#advance(task, state, actorFailed(error.code));
           }
           return;
@@ -4866,7 +4904,15 @@ export class Conductor {
                 environmentFailure
             ? environmentFailure
             : "env-missing";
-      this.#advance(task, state, actorFailed(reason));
+      if (
+        !this.#recoverCheckEnvironmentFailure(
+          state,
+          reason,
+          deterministic.networkTransient,
+          conductorExecution.id,
+        )
+      )
+        this.#advance(task, state, actorFailed(reason));
       return;
     }
     if (infrastructure.length) {

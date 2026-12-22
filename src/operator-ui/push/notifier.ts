@@ -135,6 +135,7 @@ export function createPushNotifier({
           badgeCount,
           digest?.oldestHours,
           digest && digest.oldestHours === undefined ? true : undefined,
+          digest?.plannerAnswers,
         ),
         keys,
         subject,
@@ -229,9 +230,15 @@ export function createPushNotifier({
                 if (digestSummary === undefined)
                   digestSummary = currentDigestSummary(at);
                 const current = digestSummary
-                  ? { ...digestSummary, expiresAt: digest.expiresAt }
+                  ? {
+                      ...digestSummary,
+                      expiresAt: digest.expiresAt,
+                      ...(digest.plannerAnswers && {
+                        plannerAnswers: digest.plannerAnswers,
+                      }),
+                    }
                   : digest;
-                if (current.count)
+                if (current.count || current.plannerAnswers?.length)
                   deliverDigest(state, subscription, current, at);
                 else state.pending.delete(id);
                 continue;
@@ -380,7 +387,12 @@ export function createPushNotifier({
     },
     sendDigest(digest: HumanWaitDigest) {
       const at = now();
-      if (!digest.count || at >= digest.expiresAt || closed || stopping())
+      if (
+        (!digest.count && !digest.plannerAnswers?.length) ||
+        at >= digest.expiresAt ||
+        closed ||
+        stopping()
+      )
         return;
       const { state } = deliveries[0]!;
       for (const subscription of registry.subscriptions()) {

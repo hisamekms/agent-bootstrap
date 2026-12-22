@@ -1,8 +1,51 @@
-export type NotificationView = "goals" | "decisions" | "problems";
+import type { PlannerAnswerDigestRow } from "../../local-orchestrator/planner-answer-digest.ts";
+
+export type NotificationView =
+  "goals" | "decisions" | "problems" | "delegation";
 
 export function notificationView(value: unknown): NotificationView | undefined {
-  if (value === "goals" || value === "decisions" || value === "problems")
+  if (
+    value === "goals" ||
+    value === "decisions" ||
+    value === "problems" ||
+    value === "delegation"
+  )
     return value;
+}
+
+const basisLabels = {
+  "repo-doc": "リポジトリの文書",
+  "existing-behavior": "既存の振る舞い",
+  "acceptance-criteria": "受け入れ条件",
+  "implementation-means": "実装手段",
+  "goal-note": "Goal note",
+} satisfies Record<PlannerAnswerDigestRow["basis"], string>;
+
+function plannerAnswerLines(value: unknown) {
+  if (!Array.isArray(value) || value.length > Object.keys(basisLabels).length)
+    return [];
+  return Object.entries(basisLabels).flatMap(([basis, label]) => {
+    const row = value.find((entry) => entry?.basis === basis);
+    if (!row) return [];
+    const { answered, overturned, askHuman } = row as Record<string, unknown>;
+    if (
+      typeof answered !== "number" ||
+      !Number.isSafeInteger(answered) ||
+      answered < 0 ||
+      typeof overturned !== "number" ||
+      !Number.isSafeInteger(overturned) ||
+      overturned < 0 ||
+      typeof askHuman !== "boolean" ||
+      (!answered && !overturned)
+    )
+      return [];
+    return [
+      {
+        text: `${label}の回答 ${answered} 件、覆された ${overturned} 件（${askHuman ? "人に聞く" : "任せる"}）`,
+        overturned,
+      },
+    ];
+  });
 }
 
 const messages = {
@@ -15,7 +58,7 @@ const messages = {
 
 export function notificationFor(payload: unknown) {
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const { v, k, n, t, b, h, d } = payload as Record<string, unknown>;
+    const { v, k, n, t, b, h, d, p } = payload as Record<string, unknown>;
     const view = notificationView(t);
     if (
       v === 1 &&
@@ -29,6 +72,7 @@ export function notificationFor(payload: unknown) {
       n >= 1 &&
       n <= 999 &&
       view &&
+      view !== "delegation" &&
       (b === undefined ||
         (typeof b === "number" && Number.isSafeInteger(b) && b >= 0)) &&
       (d === undefined ||
@@ -41,14 +85,23 @@ export function notificationFor(payload: unknown) {
           h >= 0))
     ) {
       const digest = d === true || h !== undefined;
+      const lines = digest ? plannerAnswerLines(p) : [];
+      const openDelegation = lines.some(({ overturned }) => overturned > 0);
       return {
         title: digest
-          ? `判断待ち ${b ?? n} 件${h === undefined ? "" : `（いちばん古いもの ${h} 時間）`}`
+          ? b === 0 && lines.length
+            ? "Planner の回答まとめ"
+            : `判断待ち ${b ?? n} 件${h === undefined ? "" : `（いちばん古いもの ${h} 時間）`}`
           : "Workplace",
         options: {
-          body: digest ? "" : messages[k](n),
+          body: digest
+            ? lines.map(({ text }) => text).join("\n")
+            : messages[k](n),
           tag: digest ? "decision-digest" : k,
-          data: { view },
+          data: { view: openDelegation ? ("delegation" as const) : view },
+          ...(openDelegation && {
+            actions: [{ action: "delegation", title: "任せ方を開く" }],
+          }),
         },
         badgeCount: b,
       };
