@@ -4754,6 +4754,7 @@ test("an Executor hold set during needs-scope closes the execution", async () =>
 
 test("a replacement requesting the same path stops even after a sibling resets the Goal replan count", async () => {
   let calls = 0;
+  let investigations = 0;
   const planner = replacementPlanner();
   using f = fixture({
     goalConcurrency: 2,
@@ -4761,6 +4762,7 @@ test("a replacement requesting the same path stops even after a sibling resets t
     readV2Note: async () => Buffer.from(scopeReason),
     investigator: {
       async investigate() {
+        investigations++;
         return diagnose("human");
       },
       goalPlanner: {
@@ -4801,9 +4803,37 @@ test("a replacement requesting the same path stops even after a sibling resets t
     roundTrips: 1,
   });
   await restarted.tick();
-  assert.equal(f.store.v2Task(replacement)?.holdReason, "replan-limit");
+  const replyRoute = f.store
+    .listEvents({ subjectId: replacement, limit: 30 })
+    .find(
+      ({ kind, data }) =>
+        kind === "task.scope-routed" &&
+        (data as { action?: string }).action === "reply",
+    );
+  assert.ok(replyRoute);
+  assert.equal(
+    Object.hasOwn(replyRoute.data as Record<string, unknown>, "repeated"),
+    false,
+  );
+  assert.equal(
+    f.store.v2Task(replacement)?.holdReason,
+    "repeated-scope-request",
+  );
+  const repeatedRoute = f.store
+    .listEvents({ subjectId: replacement, limit: 30 })
+    .find(({ kind }) => kind === "task.scope-routed");
+  assert.equal(
+    (repeatedRoute?.data as { repeated?: boolean } | undefined)?.repeated,
+    true,
+  );
+  assert.equal(
+    (repeatedRoute?.data as { action?: string } | undefined)?.action,
+    "human",
+  );
+  await restarted.tick();
   await restarted.tick();
   assert.equal(calls, 1);
+  assert.equal(investigations, 0);
 });
 
 test("scope request at the journal attempt limit cannot reply", async () => {
@@ -4872,6 +4902,73 @@ test("recovered scope evidence requires an eligible Executor failure", async () 
   );
   assert.ok(
     !f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.scope-requested"),
+  );
+});
+
+for (const ineligible of ["not-failed", "not-started", "non-host"] as const) {
+  test(`recovered scope evidence rejects ${ineligible} execution`, async () => {
+    using f = fixture();
+    await f.conductor().tick();
+    const { id } = f.store.createExecution({
+      actor: "Executor",
+      mode: "task",
+      taskId: f.taskId,
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(id);
+    f.store.finishExecution(
+      id,
+      ineligible === "not-failed" ? "succeeded" : "failed",
+      { code: "no-changes" },
+    );
+    if (ineligible === "not-started") {
+      f.store.workflowWrite((db) =>
+        db
+          .query("UPDATE executions SET started_at = NULL WHERE id = ?")
+          .run(id),
+      );
+    }
+    if (ineligible === "non-host") {
+      f.store.workflowWrite((db) =>
+        db
+          .query("UPDATE executions SET requested_by_json = ? WHERE id = ?")
+          .run(JSON.stringify({ kind: "operator" }), id),
+      );
+    }
+    assert.throws(
+      () =>
+        f.store.recordTaskScopeRequest(
+          f.taskId,
+          { ...scopeEvidence, attempt: 0, executionId: id },
+          { v2: true, recovered: true },
+        ),
+      { code: "invalid-transition" },
+    );
+    assert.ok(
+      !f.store
+        .listEvents({ subjectId: f.taskId, limit: 20 })
+        .some(({ kind }) => kind === "task.scope-requested"),
+    );
+  });
+}
+
+test("recovered scope evidence records an eligible no-changes Executor failure", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const executionId = interruptedActor(f, "task");
+  f.store.finishExecution(executionId, "failed", { code: "no-changes" });
+  assert.equal(
+    f.store.recordTaskScopeRequest(
+      f.taskId,
+      { ...scopeEvidence, attempt: 0, executionId },
+      { v2: true, recovered: true },
+    ),
+    true,
+  );
+  assert.ok(
+    f.store
       .listEvents({ subjectId: f.taskId, limit: 20 })
       .some(({ kind }) => kind === "task.scope-requested"),
   );
@@ -5093,6 +5190,7 @@ for (const when of [
   test(`scope replan stops at the Goal limit ${when}`, async () => {
     let armed = false;
     let calls = 0;
+    let investigatorCalls = 0;
     const planner = replacementPlanner();
     const reachLimit = () =>
       f.store.workflowWrite((_db, audit) => {
@@ -5116,6 +5214,10 @@ for (const when of [
           reachLimit();
       },
       investigator: {
+        async investigate(input) {
+          if (input.taskId === f.taskId) investigatorCalls++;
+          return diagnose("human");
+        },
         goalPlanner: {
           ...planner,
           async run(input) {
@@ -5138,6 +5240,16 @@ for (const when of [
     await conductor.tick();
     assert.equal(f.stage().holdReason, "replan-limit");
     assert.equal(calls, when.startsWith("while") ? 0 : 1);
+    const routed = f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .find(({ kind }) => kind === "task.scope-routed");
+    assert.equal(
+      (routed?.data as { repeated?: boolean } | undefined)?.repeated,
+      undefined,
+    );
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(investigatorCalls, 0);
     if (when === "while queued") assert.equal(f.slotRequests(), slots);
     assert.ok(!f.store.taskRetirement(f.taskId));
     assert.ok(

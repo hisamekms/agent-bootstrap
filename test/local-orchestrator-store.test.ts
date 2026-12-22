@@ -4058,6 +4058,13 @@ test("decide refuses a Concierge delegate on a pending proposal", () => {
   assert.ok(approve(proposal).goalId);
 });
 
+test("workflow ContractError is mapped to invalid-params", () => {
+  store.configureWorkflow("v2");
+  assert.throws(() => store.recordGoalWorkflow("not-an-id\u0000"), {
+    code: "invalid-params",
+  });
+});
+
 test("Monitor audits validate details and require an active Concierge session", () => {
   const { id: sessionId } = store.startSession("Concierge", "runtime-1");
   const { id: plannerId } = store.startSession("Planner", "runtime-2");
