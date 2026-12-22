@@ -13510,6 +13510,7 @@ test("Planner workspace imports the pinned main tree before any Task and cleans 
 for (const scenario of [
   "resume",
   "needs-scope",
+  "needs-scope-audit-fault",
   "collision-rebuild",
   "missing",
   "too-large",
@@ -14134,9 +14135,9 @@ for (const scenario of [
                   "docs/a.md": `Working text ${workers.length}\n`,
                 } as Record<string, string>;
                 const requestScope =
-                  scenario === "needs-scope" && workers.length === 1;
+                  scenario.startsWith("needs-scope") && workers.length === 1;
                 if (requestScope) workspace["docs/a.md"] = "Base text\n";
-                if (scenario === "needs-scope" && !requestScope)
+                if (scenario.startsWith("needs-scope") && !requestScope)
                   workspace["extra.md"] = "Required example\n";
                 if (environment) {
                   assert.deepEqual(
@@ -14405,6 +14406,21 @@ for (const scenario of [
         ).read();
       const conductor = makeConductor(store);
       await conductor.tick();
+      if (scenario === "needs-scope-audit-fault") {
+        store.recordTaskScopeRequest = () => {
+          throw new OrchestratorStoreError("write-failed");
+        };
+        await assert.rejects(conductor.tick(), { code: "write-failed" });
+        assert.equal(workers.length, 1);
+        assert.notEqual(
+          (
+            store.recentTaskExecutions(taskId)[0]?.result as
+              { code?: string } | undefined
+          )?.code,
+          "no-changes",
+        );
+        return;
+      }
       if (scenario === "needs-scope") {
         const session = stage().workSessionId;
         await conductor.tick();
