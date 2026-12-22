@@ -20,6 +20,8 @@ const classes = [
 
 export interface ActorFailure {
   readonly class: (typeof classes)[number];
+  /** Epoch milliseconds from a provider's structured usage-limit response. */
+  readonly resetAtMs?: number;
   readonly subtype?: string;
   readonly exitCode?: number;
   readonly tail?: string;

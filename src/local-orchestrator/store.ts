@@ -29,7 +29,11 @@ import {
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
 import { readPlannerAnswerDigest } from "./planner-answer-digest.ts";
-import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
+import {
+  planStallEvents,
+  readHostNetworkRecovery,
+  stallAuditIndex,
+} from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
 import {
   deferredV2GoalWithdrawals,
@@ -934,6 +938,11 @@ const refsMigration = `
     .join("")}
 `;
 const inboxSeenSchema = "CREATE TABLE inbox_seen (id TEXT PRIMARY KEY) STRICT;";
+const advisoryNoticeAcknowledgedSql = `EXISTS (
+  SELECT 1 FROM events ack WHERE ack.subject_id = e.subject_id
+    AND ack.subject_kind = 'task' AND ack.kind = 'check.advisory-notice-acknowledged'
+    AND json_extract(ack.data, '$.noticeEventId') = e.id
+)`;
 export const MAX_TASK_RETRIES = 6;
 
 // Shared by the inbox and the Planner ask lookup. An uncleared boundary hold wins.
@@ -1810,6 +1819,7 @@ const taskTimelineTaskKinds = [
   "task.review-feedback",
   "check.run-finished",
   "check.advisory-notice",
+  "check.advisory-notice-acknowledged",
   "host-check.started",
   "host-check.finished",
   "host-check.passed",
@@ -3152,7 +3162,8 @@ export class OrchestratorStore {
     }, true);
   }
 
-  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
+  /** Returns whether an outage observation was committed. */
+  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): boolean {
     const { version, events } = this.workflowRead((db) => {
       const version = this.#dataVersion();
       const events = db
@@ -3181,12 +3192,13 @@ export class OrchestratorStore {
         .deferred();
       return { version, events };
     });
-    if (!events.length) return;
-    this.#workflowWrite((_db, audit) => {
+    if (!events.length) return false;
+    return this.#workflowWrite((_db, audit) => {
       try {
         // Discard stale observations if another connection committed meanwhile.
-        if (this.#dataVersion() !== version) return;
+        if (this.#dataVersion() !== version) return false;
         for (const event of events) audit.append(...event);
+        return events.some(([kind]) => kind.startsWith("project."));
       } catch {
         // A failed diagnostic append rolls back without quarantining the writer.
         throw new OrchestratorStoreError("write-failed");
@@ -4803,6 +4815,19 @@ ${text}`,
     const wait = v2RecoveryWait(db, current);
     if (wait) {
       const now = Date.parse(audit.at);
+      if (
+        current.holdReason === "transient-stage-retry" &&
+        wait.stop.code === "transient-stage-retry" &&
+        now < wait.stop.deadlineMs &&
+        readHostNetworkRecovery(db).outage
+      ) {
+        // Keep the scheduled retry eligible for the outage probe.
+        return transitionV2Task(db, audit, taskId, revision, {
+          stage,
+          reason: "operator-resume",
+          recoveryWait: wait,
+        });
+      }
       finishV2RecoveryWait(
         db,
         audit,
@@ -13086,12 +13111,19 @@ ${result.tail}`,
         approvalProposalId,
         id,
       );
+    const probe = this.currentConductorExecution?.hostOutageProbe;
     this.#event(
       at,
       "execution.queued",
       "execution",
       id,
-      { actor, goalId, taskId },
+      {
+        actor,
+        goalId,
+        taskId,
+        ...(probe &&
+          taskId === probe.taskId && { hostOutageProbeId: probe.executionId }),
+      },
       { ...origin, executionId: id },
     );
     return freeze({ id, status: "queued" as const });
@@ -16688,9 +16720,8 @@ ${result.tail}`,
             ) AS noticeRank
             FROM (
               SELECT e.*, e.rowid AS position,
-                (json_extract(e.data, '$.requiresAcknowledgement') IS NOT 1 OR seen.id IS NOT NULL) AS info
+                (json_extract(e.data, '$.requiresAcknowledgement') IS NOT 1 OR ${advisoryNoticeAcknowledgedSql}) AS info
               FROM events e
-              LEFT JOIN inbox_seen seen ON seen.id = 'task-v2-advisory-notice:' || e.id
               WHERE e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
                 AND json_extract(e.data, '$.retry') IS NOT 1
             ) e
@@ -16836,7 +16867,15 @@ ${result.tail}`,
         new Set(
           this.#db
             .query<{ id: string }>(
-              "SELECT id FROM inbox_seen WHERE id IN (SELECT value FROM json_each(?))",
+              `SELECT requested.value AS id FROM json_each(?) requested
+              LEFT JOIN inbox_seen seen ON seen.id = requested.value
+              LEFT JOIN events e
+                ON e.id = substr(requested.value, length('task-v2-advisory-notice:') + 1)
+                AND requested.value = 'task-v2-advisory-notice:' || e.id
+                AND e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
+                AND json_extract(e.data, '$.requiresAcknowledgement') IS 1
+              WHERE CASE WHEN e.id IS NULL THEN seen.id IS NOT NULL
+                ELSE ${advisoryNoticeAcknowledgedSql} END`,
             )
             .all(JSON.stringify(ids))
             .map(({ id }) => id),
@@ -16849,9 +16888,43 @@ ${result.tail}`,
     this.#write(() => {
       this.#db
         .query(
-          "INSERT OR IGNORE INTO inbox_seen SELECT value FROM json_each(?)",
+          `INSERT OR IGNORE INTO inbox_seen
+          SELECT requested.value FROM json_each(?) requested
+          WHERE NOT EXISTS (
+            SELECT 1 FROM events e
+            WHERE e.id = substr(requested.value, length('task-v2-advisory-notice:') + 1)
+              AND requested.value = 'task-v2-advisory-notice:' || e.id
+              AND e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
+              AND json_extract(e.data, '$.requiresAcknowledgement') IS 1
+          )`,
         )
         .run(JSON.stringify(ids));
+    });
+  }
+
+  acknowledgeAdvisoryNotice(noticeEventId: string) {
+    return this.workflowWrite((db, audit) => {
+      const notice = db
+        .query<{ taskId: string; acknowledged: number }>(
+          `SELECT e.subject_id AS taskId, ${advisoryNoticeAcknowledgedSql} AS acknowledged
+          FROM events e WHERE e.id = ? AND e.kind = 'check.advisory-notice'
+            AND e.subject_kind = 'task'
+            AND json_extract(e.data, '$.requiresAcknowledgement') IS 1
+            AND json_extract(e.data, '$.retry') IS NOT 1`,
+        )
+        .get(noticeEventId);
+      if (!notice) return false;
+      if (!notice.acknowledged)
+        audit.append(
+          "check.advisory-notice-acknowledged",
+          "task",
+          notice.taskId,
+          {
+            noticeEventId,
+            origin: "operator-ui",
+          },
+        );
+      return true;
     });
   }
 

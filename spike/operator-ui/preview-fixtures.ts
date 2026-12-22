@@ -3191,7 +3191,10 @@ export function createPreviewMethods(
       for (const row of pullRequestRows())
         if (ids.includes(row.id)) seenPullRequests.add(row.id);
       const seen = rows.filter(
-        ({ id, state }) => state === "open" && ids.includes(id),
+        ({ id, state, kind, weight }) =>
+          state === "open" &&
+          ids.includes(id) &&
+          !(kind === "task-v2-advisory-notice" && weight === "action"),
       );
       for (const row of seen) row.state = "seen";
       if (seen.length)
@@ -3200,6 +3203,18 @@ export function createPreviewMethods(
           params: { ids: seen.map(({ id }) => id) },
         });
       return { marked: seen.length };
+    },
+    "inbox.acknowledgeAdvisoryNotice": ({ id }) => {
+      const row = rows.find(
+        (row) => row.id === id && row.kind === "task-v2-advisory-notice",
+      );
+      if (!row) throw new PreviewError("invalid-transition");
+      if (row.weight === "action") {
+        row.weight = "info";
+        row.state = "seen";
+        changed([id]);
+      }
+      return {};
     },
     "inbox.returnSample": ({ id }) => {
       const row = rows.find(

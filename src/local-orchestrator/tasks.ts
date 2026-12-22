@@ -5,6 +5,7 @@ import {
   StaleConductorExecution,
   type ConductorExecution,
 } from "./conductor-execution.ts";
+import { v2AttemptJournalName } from "./host-outage-probe.ts";
 import { renderTaskPullRequest } from "../publish/pr-content.ts";
 import { assignedReviewCriteria } from "./review-criteria.ts";
 import { PublishError } from "../publish/port.ts";
@@ -765,6 +766,24 @@ export function createTaskExecutor(
 ): TaskExecutor &
   V2TaskExecutor & { explainExecutorDecision: RunDecisionAskBack } {
   const { directory, repoRoot, store, host, scan, commits } = options;
+  const attemptJournalRoot = (taskId: string, attempt: number) => {
+    const probe = store.currentConductorExecution?.hostOutageProbe;
+    return join(
+      directory,
+      "integrations",
+      taskId,
+      store.workflowRead((db) =>
+        v2AttemptJournalName(
+          db,
+          taskId,
+          attempt,
+          probe?.taskId === taskId && probe.journalAttempt === attempt
+            ? probe.executionId
+            : undefined,
+        ),
+      ),
+    );
+  };
   if (options.protectedPaths)
     store.configureIntegrationProtectedPaths(options.protectedPaths);
   const readVerification =
@@ -2347,16 +2366,20 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
     readV2RecoverySettings: () => readProjectRecoverySettings(directory),
     readV2Journal(taskId, attempt) {
       return new IntegrationJournal(
-        join(directory, "integrations", taskId, `v2-${attempt}`),
+        attemptJournalRoot(taskId, attempt),
         taskId,
-        { requireAudit: true },
+        {
+          requireAudit: true,
+        },
       ).read();
     },
     readV2Note(taskId, attempt, digest, limit) {
       return new IntegrationJournal(
-        join(directory, "integrations", taskId, `v2-${attempt}`),
+        attemptJournalRoot(taskId, attempt),
         taskId,
-        { requireAudit: true },
+        {
+          requireAudit: true,
+        },
       ).readNote(digest, limit);
     },
     async initializeV2(task, { branch, base }) {
@@ -2411,7 +2434,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       await git.assertTaskBranchBase(task.id, base);
       const root = join(directory, "integrations");
       const taskRoot = join(root, task.id);
-      const attemptRoot = join(taskRoot, `v2-${attempt}`);
+      const attemptRoot = attemptJournalRoot(task.id, attempt);
       await privateDirectory(root);
       await privateDirectory(taskRoot);
       await privateDirectory(attemptRoot);
@@ -2423,7 +2446,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       // Find the latest recorded Executor environment for this pinned base.
       let continuationEnvironment;
       for (let prior = attempt - 1; prior >= 0; prior--) {
-        const priorRoot = join(taskRoot, `v2-${prior}`);
+        const priorRoot = attemptJournalRoot(task.id, prior);
         try {
           await lstat(priorRoot);
         } catch (error) {

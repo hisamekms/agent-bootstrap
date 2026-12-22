@@ -1576,6 +1576,41 @@ async function operatorClient(path: string, prefix = "concierge.") {
   };
 }
 
+test("operator advisory acknowledgement validates the notice and audits the operator", async () => {
+  using fixture = orchestratorFixture("lo-advisory-ack-");
+  const { store } = fixture;
+  const noticeId = store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-notice", "task", "task-fixture", {
+      code: "credential-leak",
+      requiresAcknowledgement: true,
+    }),
+  );
+  const method = "inbox.acknowledgeAdvisoryNotice";
+  const id = `task-v2-advisory-notice:${noticeId}`;
+  assert.deepEqual(await dispatchPolicy(store, method, { id: noticeId }), {
+    error: { code: "invalid-params" },
+  });
+  assert.deepEqual(
+    await dispatchPolicy(store, method, { id, origin: "host" }),
+    {
+      error: { code: "invalid-params" },
+    },
+  );
+  assert.deepEqual(
+    await dispatchPolicy(store, method, {
+      id: "task-v2-advisory-notice:missing",
+    }),
+    { error: { code: "invalid-transition" } },
+  );
+  assert.deepEqual(await dispatchPolicy(store, method, { id }), { result: {} });
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: "task-fixture", limit: 10 })
+      .find(({ kind }) => kind === "check.advisory-notice-acknowledged"),
+    { data: { noticeEventId: noticeId, origin: "operator-ui" } },
+  );
+});
+
 test("review correction acknowledgements preserve later events at the same timestamp", async () => {
   using state = orchestratorFixture("lo-correction-seen-");
   const { store } = state;

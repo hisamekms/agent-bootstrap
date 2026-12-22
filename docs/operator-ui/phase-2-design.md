@@ -153,7 +153,8 @@ second layer.
 - The panel marks items seen with `inbox.markSeen` when they are shown.
   Advisory Check credential notices that require operator confirmation stay
   unread until the operator selects 「確認済みにする」, which calls
-  `inbox.markSeen`.
+  `inbox.acknowledgeAdvisoryNotice` and records the operator action in the
+  Task audit.
 
 ### P7. Dependencies
 

@@ -549,6 +549,10 @@ export interface Methods extends GoalPublishMethods {
     result: { subscribed: true };
   };
   "inbox.markSeen": { params: { ids: string[] }; result: { marked: number } };
+  "inbox.acknowledgeAdvisoryNotice": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
   "inbox.returnSample": {
     params: { id: string };
     result: Record<string, never>;
@@ -1716,6 +1720,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
       );
     case "decision.markReviewCorrectionsSeen":
     case "decision.removeRule":
+    case "inbox.acknowledgeAdvisoryNotice":
     case "inbox.returnSample":
       return record(value) && keys(value, []);
     case "decision.askBack":

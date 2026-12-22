@@ -81,6 +81,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "inbox.list",
   "inbox.humanWaitCount",
   "inbox.markSeen",
+  "inbox.acknowledgeAdvisoryNotice",
   "inbox.returnSample",
   "inbox.subscribe",
   "activity.get",

@@ -420,7 +420,9 @@ export function validPlannerQuestionCitations(
         const { writer, trust } = entry.provenance;
         return (
           (writer === "human" && trust === "canonical") ||
-          (writer === "conductor" && trust === "host-record")
+          (section === "host-records" &&
+            writer === "conductor" &&
+            trust === "host-record")
         );
       })
     );
