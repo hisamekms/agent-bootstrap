@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  resumableV2Hold,
   runningV2HostCheckError,
   v2TaskActionDecision,
   v2TaskActionStateError,
   v2TaskCheckRequestMatches,
   type V2TaskAction,
 } from "../src/local-orchestrator/v2-task-action-rules.ts";
+
+test("the UI does not offer Resume while a Planner correction waits for execution", () => {
+  assert.equal(
+    resumableV2Hold({
+      stage: "ai-review",
+      holdReason: "planner-overturn-pending",
+    }),
+    false,
+  );
+});
 
 for (const [name, job, expected] of [
   ["no job", null, null],

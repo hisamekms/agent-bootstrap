@@ -7543,6 +7543,90 @@ for (const stage of ["implement", "check", "ai-review"] as const) {
   });
 }
 
+test("a non-stale preparation error cannot replace a pending Planner correction", async () => {
+  const opening = Promise.withResolvers<void>();
+  const finishOpen = Promise.withResolvers<void>();
+  const options: Options = {
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+  };
+  using f = fixture(options);
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    for (let i = 0; i < 3; i++) await conductor.tickAndWait();
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    options.onOpen = async () => {
+      opening.resolve();
+      await finishOpen.promise;
+      throw new Error("fixture-open-failed");
+    };
+    assert.equal(await conductor.tick(), true);
+    await opening.promise;
+    const [running] = conductor.executions;
+    assert.ok(running);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+    finishOpen.resolve();
+    await conductor.waitForCompletion(running.executionId);
+    assert.deepEqual(f.errors, []);
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      roundTrips: 1,
+    });
+  } finally {
+    finishOpen.resolve();
+    await conductor.stop();
+  }
+});
+
+test("a Planner correction during Implement creates a new recovery stage run", async () => {
+  const options: Options = {
+    clock: () => Date.parse(at),
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  const [answer] = f.store.plannerAnswerHistory().entries;
+  assert.ok(answer?.canOverturn);
+  assert.deepEqual(
+    await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+      taskRef: answer.taskRef,
+      answerEventId: answer.answerEventId,
+      expectedRevision: answer.revision,
+      text: "Use descending order.",
+    }),
+    { result: { delivery: "revision" } },
+  );
+  const revised = f.stage();
+  assert.equal(revised.stage, "implement");
+  options.workerObservation = transientWorker(options.clock!);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "transient-stage-retry");
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.recovery-attempt").at(-1),
+    {
+      kind: "transient-stage-retry",
+      stageRun: contentDigest([
+        revised.stage,
+        revised.roundTrips,
+        revised.candidateCommit,
+        revised.revision,
+      ]),
+    },
+  );
+});
+
 test("questions in a human-routed Planner basis go straight to the operator", async () => {
   using f = fixture({
     questions: [{ ...routineQuestion, basis: "repo-doc" }],
@@ -13236,6 +13320,66 @@ function advisoryNotices(f: ReturnType<typeof fixture>) {
     ({ kind }) => kind === "task-v2-advisory-notice",
   );
 }
+
+test("a Planner correction fences a running advisory Check and prevents admission", async () => {
+  using repo = checkRepository();
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+    async runCheck() {
+      return checkExit();
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    for (let i = 0; i < 6; i++) await conductor.tickAndWait();
+    assert.equal(f.stage().stage, "human-review");
+    assert.equal(conductor.hasPendingAdvisoryChecks, true);
+    // Keep a direct handle to the same advisory binding so the execution
+    // fence is checked independently of the pending-job query.
+    const advisory = f.store.reserveConductorExecution(randomUUID(), {
+      work: "advisory-check",
+      task: f.stage(),
+    });
+    assert.ok(advisory);
+    try {
+      assert.equal(
+        f.store.workflowRead((db) => advisory.mismatch(db)),
+        undefined,
+      );
+      const [answer] = f.store.plannerAnswerHistory().entries;
+      assert.ok(answer?.canOverturn);
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+          taskRef: answer.taskRef,
+          answerEventId: answer.answerEventId,
+          expectedRevision: answer.revision,
+          text: "Use descending order.",
+        }),
+        { result: { delivery: "pending" } },
+      );
+      assert.equal(
+        f.store.workflowRead((db) => advisory.mismatch(db)),
+        "task-version-changed",
+      );
+      assert.equal(conductor.hasPendingAdvisoryChecks, false);
+    } finally {
+      f.store.settleConductorExecution(advisory, {
+        executionId: advisory.id,
+        outcome: "succeeded",
+      });
+    }
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      roundTrips: 1,
+    });
+  } finally {
+    await conductor.stop();
+  }
+});
 
 for (const retryExit of [0, 1] as const) {
   const status = retryExit === 0 ? "passed" : "failed";

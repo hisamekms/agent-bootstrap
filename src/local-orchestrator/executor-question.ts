@@ -67,6 +67,18 @@ type QuestionEvent = {
 
 export const plannerQuestionCandidateCategory = "planner-answered-question";
 
+export const plannerQuestionEventIndexes = `
+  CREATE INDEX IF NOT EXISTS events_planner_question_answers
+    ON events(kind, subject_id)
+    WHERE subject_kind = 'task' AND kind = 'task.question-answered';
+  CREATE INDEX IF NOT EXISTS events_planner_question_overturns
+    ON events(subject_id, json_extract(data, '$.answerEventId'))
+    WHERE subject_kind = 'task' AND kind = 'decision.planner-overturned';
+  CREATE INDEX IF NOT EXISTS events_planner_question_routing
+    ON events(kind, json_extract(data, '$.basis'))
+    WHERE subject_kind = 'project' AND kind = 'project.planner-question-routing-set';
+`;
+
 export type RecordedPlannerQuestionAnswer = PlannerQuestionGrounding & {
   id: string;
   questionText: string;
@@ -169,6 +181,29 @@ export function plannerQuestionAsksHuman(
   basis?: PlannerQuestionBasis,
 ) {
   return basis !== undefined && plannerQuestionHumanBases(db).has(basis);
+}
+
+// A terminal PR can still describe the candidate from before the correction.
+export function plannerOverturnsSincePublish(
+  db: Connection,
+  taskId: string,
+  number: number,
+  head: string,
+) {
+  return db
+    .query<{ id: string }>(
+      `SELECT id FROM events
+     WHERE subject_kind = 'task' AND kind = 'decision.planner-overturned'
+       AND subject_id = ?1 AND json_extract(data, '$.afterMerge') = 0
+       AND rowid > coalesce((
+         SELECT max(rowid) FROM events
+         WHERE subject_kind = 'task' AND kind = 'task.publish-ready'
+           AND subject_id = ?1 AND json_extract(data, '$.number') = ?2
+           AND json_extract(data, '$.head') = ?3
+       ), 0)
+     ORDER BY rowid`,
+    )
+    .all(taskId, number, head);
 }
 
 type PlannerOverturnState = Pick<

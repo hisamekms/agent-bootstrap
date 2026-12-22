@@ -69,6 +69,8 @@ import {
   executorQuestion,
   plannerQuestionAnswers,
   plannerAnswerHistory,
+  plannerOverturnsSincePublish,
+  plannerQuestionEventIndexes,
   plannerQuestionHumanBases,
   readPlannerOverturn,
   replacePlannerAnswer,
@@ -2445,6 +2447,7 @@ export class OrchestratorStore {
           connection.exec(checkEvidenceSchema);
           connection.exec(goalPlannerAskSchema);
           connection.exec(decisionHistoryIndex);
+          connection.exec(plannerQuestionEventIndexes);
           connection.exec(
             "CREATE INDEX IF NOT EXISTS check_runs_host ON check_runs(location) WHERE location = 'host' AND status <> 'skipped'",
           );
@@ -4497,7 +4500,17 @@ ${text}`,
         db.query(
           "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
         ).run(task.id, state.journalAttempt + 1, note);
-      if (observed)
+      if (observed) {
+        for (const { id } of plannerOverturnsSincePublish(
+          db,
+          task.id,
+          observed.number,
+          observed.head,
+        ))
+          audit.append("task.planner-correction-after-merge", "task", task.id, {
+            correctionId: id,
+            number: observed.number,
+          });
         return transitionV2Task(db, audit, task.id, revision, {
           stage: action === "accept-merged" ? "done" : "withdrawn",
           reason: action,
@@ -4511,6 +4524,7 @@ ${text}`,
             }),
           }),
         });
+      }
       if (action === "resume") return this.#resumeV2Task(db, audit, state);
       if (decidingChecks) {
         const result = decide(

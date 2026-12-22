@@ -434,7 +434,11 @@ export function pendingPlannerAnswerCorrections(
             json_extract(o.data, '$.sourceRecordId') AS sourceRecordId
        FROM events o JOIN tasks t ON t.id = o.subject_id
        WHERE t.goal_id = ?1 AND o.subject_kind = 'task' AND o.kind = 'decision.planner-overturned'
-         AND json_extract(o.data, '$.afterMerge') = 1
+         AND (json_extract(o.data, '$.afterMerge') = 1 OR EXISTS (
+           SELECT 1 FROM events m WHERE m.subject_kind = 'task' AND m.subject_id = o.subject_id
+             AND m.kind = 'task.planner-correction-after-merge'
+             AND json_extract(m.data, '$.correctionId') = o.id
+         ))
          AND NOT EXISTS (
            SELECT 1 FROM events p, json_each(p.data, '$.correctionIds') c
            JOIN tasks fix ON fix.proposal_id IN (SELECT value FROM json_each(p.data, '$.proposalIds'))
