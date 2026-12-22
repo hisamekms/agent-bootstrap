@@ -6958,6 +6958,63 @@ test("the stall monitor reevaluates an outage when the only retry is awaiting a 
   assert.ok(f.calls.includes("ask-planner"));
 });
 
+for (const questionCount of [1, 2]) {
+  test(`the stall monitor clears an outage after a failed probe with pending questions (${questionCount} Tasks)`, async () => {
+    let now = Date.now();
+    using f = fixture({
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      workerObservation: transientWorker(() => now),
+    });
+    const conductor = f.conductor();
+    const sibling = await detectOutage(f, conductor, () => now);
+    const outageId = observeHostRecovery(f.store).outage!.id;
+
+    now += 30_000;
+    assert.equal(await conductor.tick(), true);
+    const failed = f.store.workflowRead(latestHostOutageProbe);
+    assert.ok(failed && failed.retryAtMs !== null);
+    assert.partialDeepStrictEqual(failed, { finished: 1, result: "failed" });
+    assert.equal(failed.probe.ordinal, 1);
+    assert.ok(now < failed.retryAtMs && now < failed.probe.deadlineMs);
+    assert.equal(observeHostRecovery(f.store).outage?.id, outageId);
+
+    for (const taskId of [f.taskId, sibling]) {
+      const state = f.store.v2Task(taskId)!;
+      assert.equal(state.holdReason, "transient-stage-retry");
+      if (questionCount === 1 && taskId !== failed.probe.taskId) {
+        assert.equal(
+          f.store.operatorV2TaskAction(
+            taskId,
+            state.revision,
+            "withdraw",
+            "operator-ui",
+          )?.holdReason,
+          "withdraw-pending",
+        );
+        continue;
+      }
+      f.store.workflowWrite((db, audit) =>
+        saveExecutorQuestion(
+          db,
+          audit,
+          { ...state, journalAttempt: state.journalAttempt + 1 },
+          routineQuestion,
+        ),
+      );
+    }
+
+    assert.equal(
+      f.store.observeTaskStalls({}, () => now),
+      true,
+    );
+    const recovery = observeHostRecovery(f.store);
+    assert.equal(recovery.outage, undefined);
+    assert.ok(recovery.recoveredOutageEventIds?.includes(outageId));
+  });
+}
+
 for (const failedProbe of [false, true]) {
   test(`Operator resumes preserve host outage probes ${failedProbe ? "during backoff" : "before the first probe"}`, async () => {
     let now = Date.now();
@@ -7550,6 +7607,40 @@ for (const [check, name] of [
     for (const id of peers) assert.equal(f.store.v2Task(id)?.holdReason, null);
   });
 }
+
+test("a boundary exception during a host outage probe audits the end of its wait", async () => {
+  let now = Date.now();
+  let probing = false;
+  using f = fixture({
+    clock: () => now,
+    observedRecovery: true,
+    goalConcurrency: 3,
+    workerObservation: transientWorker(() => now),
+    async onOpen() {
+      if (probing) throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const conductor = f.conductor();
+  await detectOutage(f, conductor, () => now);
+  now += 30_000;
+  probing = true;
+  assert.equal(await conductor.tick(), true);
+  const { probe, finished, result } = f.store.workflowRead(
+    latestHostOutageProbe,
+  )!;
+  assert.equal(finished, 1);
+  assert.equal(result, "failed");
+  assert.equal(f.store.v2Task(probe.taskId)?.holdReason, "conductor-error");
+  const waits = f.store
+    .listEvents({ subjectId: probe.taskId, limit: 30 })
+    .filter(({ kind }) => kind === "task.recovery-wait-finished");
+  assert.equal(waits.length, 1);
+  assert.partialDeepStrictEqual(waits[0]?.data, {
+    result: "human",
+    originalCode: "transient-stage-retry",
+  });
+  assert.ok(observeHostRecovery(f.store).outage);
+});
 
 test("a non-boundary probe exception records its reason and ends the outage", async () => {
   let now = Date.now();
