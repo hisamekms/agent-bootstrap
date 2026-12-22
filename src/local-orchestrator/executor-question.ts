@@ -183,8 +183,8 @@ export function plannerQuestionAsksHuman(
   return basis !== undefined && plannerQuestionHumanBases(db).has(basis);
 }
 
-// Only a recorded publication of this PR and head establishes the window
-// in which a correction can still be missing from the terminal PR.
+// Use the publication of the merged head when known. For an unrecorded
+// head, corrections after the last publication of this PR may be missing.
 export function plannerOverturnsSincePublish(
   db: Connection,
   taskId: string,
@@ -197,10 +197,10 @@ export function plannerOverturnsSincePublish(
      WHERE subject_kind = 'task' AND kind = 'decision.planner-overturned'
        AND subject_id = ?1 AND json_extract(data, '$.afterMerge') = 0
        AND rowid > coalesce((
-         SELECT max(rowid) FROM events
+         SELECT coalesce(max(CASE WHEN json_extract(data, '$.head') = ?3 THEN rowid END), max(rowid))
+         FROM events
          WHERE subject_kind = 'task' AND kind = 'task.publish-ready'
            AND subject_id = ?1 AND json_extract(data, '$.number') = ?2
-           AND json_extract(data, '$.head') = ?3
        ), events.rowid)
      ORDER BY rowid`,
     )

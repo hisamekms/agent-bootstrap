@@ -2624,6 +2624,19 @@ export function requestV2TaskWithdrawal(
   });
 }
 
+export function v2PlannerOverturnBoundaryHeld(db: Connection, state: V2Task) {
+  return (
+    state.holdReason !== null &&
+    db
+      .query(
+        `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+         AND kind = 'task.stage-changed' AND json_extract(data, '$.revision') = ?
+         AND json_extract(data, '$.reason') = 'planner-overturn-boundary'`,
+      )
+      .get(state.taskId, state.revision) !== null
+  );
+}
+
 export function transitionV2Task(
   db: Connection,
   audit: WorkflowAudit,

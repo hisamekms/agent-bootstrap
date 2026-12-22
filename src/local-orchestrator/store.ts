@@ -160,6 +160,7 @@ import {
   recordV2RecoveryDuration,
   resetV2RecoveryBudget,
   v2RecoveryWait,
+  v2PlannerOverturnBoundaryHeld,
   v2RecordedRecoveryUsage,
   waitingV2TaskIds,
   goalWorkflow,
@@ -206,6 +207,10 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
 import { REVIEW_CONCERN_RECOVERY_MS } from "./stop-reasons.ts";
+import {
+  finishHostOutageProbe,
+  latestHostOutageProbe,
+} from "./host-outage-probe.ts";
 import { buildV2TaskOperatorView } from "./v2-task-operator-view.ts";
 import { workflowV1Removed } from "./workflow-runtime.ts";
 import { projectWorkflowV1 } from "./workflow-v1-diagnosis.ts";
@@ -2843,6 +2848,7 @@ export class OrchestratorStore {
     execution: ConductorExecution,
     completion: ConductorCompletion,
     endedVmWait?: ConductorVmWaitEnd,
+    finishedAtMs?: number,
   ) {
     if (execution.id !== completion.executionId) return false;
     try {
@@ -2897,8 +2903,8 @@ export class OrchestratorStore {
             ...settled,
             work: execution.target.work,
             version: execution.expected,
-            ...(execution.boundaryReason && {
-              boundaryReason: execution.boundaryReason,
+            ...(execution.boundaryStop && {
+              boundaryReason: execution.boundaryStop.code,
             }),
             ...(execution.questionDurationMs && {
               questionDurationMs: execution.questionDurationMs,
@@ -2906,7 +2912,13 @@ export class OrchestratorStore {
           },
         );
         if (execution.subject === "task")
-          this.#finishPendingPlannerOverturn(db, audit, execution.subjectId);
+          this.#finishPendingPlannerOverturn(
+            db,
+            audit,
+            execution.subjectId,
+            execution,
+            finishedAtMs,
+          );
         const goalId = execution.target.goalId;
         if (goalId) this.#prepareGoalHandoffs(db, audit, goalId, execution.id);
         return settled;
@@ -4187,20 +4199,62 @@ ${text}`,
     db: Connection,
     audit: WorkflowAudit,
     taskId: string,
+    execution?: ConductorExecution,
+    finishedAtMs = Date.parse(audit.at),
   ) {
     const state = v2Task(db, taskId);
-    if (
-      state?.holdReason !== "planner-overturn-pending" ||
-      conductorReserved(db, { taskId, includeAdvisory: true })
-    )
-      return;
+    if (state?.holdReason !== "planner-overturn-pending") return;
+    const stop = execution?.boundaryStop;
+    // Check approval applies to the old candidate, which the correction
+    // discards before the next Check can run.
+    const boundary =
+      execution?.target.work !== "advisory-check" &&
+      stop?.code !== "check-approval-required" &&
+      stop;
+    const reserved = conductorReserved(db, { taskId, includeAdvisory: true });
+    if (reserved && !boundary) return;
     // A recovered execution may have stopped before settling its Check run.
     for (const { id: runId } of db
       .query<{ id: string }>(
-        "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running' AND location = 'verification-vm'",
+        `SELECT id FROM check_runs WHERE task_id = ? AND status = 'running'
+         AND location = 'verification-vm' AND (NOT ? OR mode <> 'advisory')`,
       )
-      .all(taskId))
+      .all(taskId, Number(reserved)))
       finishCheckRun(db, audit, { runId, status: "interrupted" });
+    if (boundary) {
+      const probe = execution?.hostOutageProbe;
+      const latest = probe && latestHostOutageProbe(db);
+      if (
+        probe &&
+        latest?.probe.executionId === probe.executionId &&
+        !latest.finished
+      ) {
+        finishHostOutageProbe(
+          db,
+          audit,
+          probe,
+          finishedAtMs,
+          "failed",
+          undefined,
+          true,
+        );
+        finishV2RecoveryWait(
+          db,
+          audit,
+          taskId,
+          probe.wait,
+          finishedAtMs,
+          "human",
+        );
+      }
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: state.stage,
+        reason: "planner-overturn-boundary",
+        holdReason: boundary.code,
+        stop: boundary,
+      });
+      return;
+    }
     this.#applyPlannerOverturn(db, audit, state);
   }
 
@@ -4860,18 +4914,23 @@ ${text}`,
         });
       }
     }
+    const pendingCorrection = v2PlannerOverturnBoundaryHeld(db, current);
     const resetSession =
-      stage === "implement" &&
+      (stage === "implement" || pendingCorrection) &&
       (current.holdReason === "credential-leak" ||
         current.holdReason === "scan-incomplete");
-    const feedback =
-      stage === "implement" ? v2CheckFeedback(db, current) : undefined;
     if (resetSession && current.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
       audit.append("task.work-session-reset-requested", "task", taskId, {
         revision: revision + 1,
         reason: current.holdReason,
         decision: "operator-resume",
       });
+    if (pendingCorrection) {
+      this.#applyPlannerOverturn(db, audit, current);
+      return v2Task(db, taskId);
+    }
+    const feedback =
+      stage === "implement" ? v2CheckFeedback(db, current) : undefined;
     const rerun =
       stage === "implement" || stage === "check" || stage === "ai-review";
     return transitionV2Task(db, audit, taskId, revision, {

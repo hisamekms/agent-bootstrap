@@ -98,6 +98,7 @@ import {
   recordV2FailedMergePrecheck,
   v2RejectedMergeMethod,
   v2PublishReady,
+  v2PlannerOverturnBoundaryHeld,
   type V2Task,
   type V2AlreadyApplied,
   type V2TaskChange,
@@ -1431,10 +1432,13 @@ export class TaskPublisher {
     cycle: MergeCycle,
   ) {
     const { provider, store } = this.#o;
-    // Keep the old execution fenced until the Conductor applies the correction.
+    // Keep the old execution fenced while the correction is pending, and
+    // preserve a boundary hold until the operator acts.
     if (
       current.holdReason === "merged-unbound" ||
-      current.holdReason === "planner-overturn-pending"
+      current.holdReason === "planner-overturn-pending" ||
+      (current.holdReason &&
+        store.workflowRead((db) => v2PlannerOverturnBoundaryHeld(db, current)))
     )
       return;
     let state = current;
