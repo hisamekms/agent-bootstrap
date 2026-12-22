@@ -29,6 +29,7 @@ import {
 } from "../src/operator-ui/web/delegation-panel.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
 import { createConciergeWindow } from "../src/operator-ui/web/concierge-window.ts";
+import { decisionPresentation } from "../src/operator-ui/web/decision-card.ts";
 import {
   checkApprovalControls,
   createHostPanel,
@@ -979,6 +980,53 @@ test("v2 Task inbox cards link to the Task and any available PR", (t) => {
     /Goal G1 が止まっています.*Goal 詳細で理由を確認してください。.*Goal G1/s,
   );
   assert.doesNotMatch(inbox.visibleText, /agent-bootstrap.*show goal/);
+});
+
+test("Workplace keeps an advisory credential notice unread until the operator acknowledges it", async (t) => {
+  const { inbox, click } = decisionDocument(t);
+  const id = "task-v2-advisory-notice:credential-notice";
+  const watched: string[] = [];
+  const requests: unknown[] = [];
+  let refreshes = 0;
+  const panel = createInboxPanel(
+    {
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        assert.equal(method, "inbox.markSeen");
+        requests.push(params);
+        return { marked: 1 } as Methods[M]["result"];
+      },
+    },
+    () => refreshes++,
+    (_node, ids) => watched.push(...ids),
+    () => {},
+  );
+  const item = {
+    id,
+    kind: "task-v2-advisory-notice",
+    state: "open",
+    weight: "action",
+    title:
+      "Task G1-2 (PR #17) の助言検査「advice」で認証情報を検出しました (credential-leak)",
+    subject: { taskId: "task", taskRef: "G1-2" },
+    at: "2026-12-06T00:00:00.000Z",
+    next: "agent-bootstrap show task",
+    workplaceNext: "Task の記録で助言検査の結果を確認できます。",
+  } satisfies PanelInboxItem;
+  inbox.replaceChildren(panel.card(item, () => []) as unknown as TestElement);
+  assert.deepEqual(decisionPresentation(item), {
+    kind: "機密",
+    question: item.title,
+  });
+  assert.ok(inbox.visibleText.includes(item.title));
+  assert.deepEqual(watched, []);
+  assert.deepEqual(requests, []);
+  click(`advisory-seen:${id}`);
+  await settle();
+  assert.deepEqual(requests, [{ ids: [id] }]);
+  assert.equal(refreshes, 1);
 });
 
 test("Workplace accepts an observed GitHub merge at the displayed Task revision", async (t) => {

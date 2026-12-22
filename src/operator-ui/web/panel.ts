@@ -3776,7 +3776,11 @@ export function createInboxPanel(
       refresh,
       options.surface ?? "standalone",
     );
-    if (modern && (hostCheck || !answer || item.decisionCard)) {
+    if (
+      modern &&
+      item.kind !== "task-v2-advisory-notice" &&
+      (hostCheck || !answer || item.decisionCard)
+    ) {
       const row = workflowDecision(item, goalLink, ask, askBack);
       const surfaces = cards.get(item.id) ?? new Map();
       surfaces.set("decisions", {
@@ -3819,6 +3823,10 @@ export function createInboxPanel(
         openTask && goalId && taskId
           ? inboxTaskLink(item, () => openTask(goalId, taskId))
           : null;
+      const acknowledge =
+        item.kind === "task-v2-advisory-notice" &&
+        item.weight === "action" &&
+        item.state === "open";
       const row = group(
         options.batch ? "li" : "article",
         "card stack",
@@ -3848,6 +3856,28 @@ export function createInboxPanel(
           "rowline",
           ...(pr ? [pr] : []),
           ...(taskLink ? [taskLink] : goalLink(goalId, goalRef)),
+          ...(acknowledge
+            ? [
+                action(
+                  "確認済みにする",
+                  `advisory-seen:${item.id}`,
+                  async () => {
+                    try {
+                      const result = await channel.request("inbox.markSeen", {
+                        ids: [item.id],
+                      });
+                      if (result.marked) {
+                        refresh();
+                        return;
+                      }
+                    } catch {
+                      // Leave the card open so the operator can retry.
+                    }
+                    refresh("助言検査の通知を確認済みにできませんでした。");
+                  },
+                ),
+              ]
+            : []),
           ...(ask && planner && goalId
             ? [
                 action(
@@ -3866,7 +3896,7 @@ export function createInboxPanel(
             ]
           : []),
       );
-      watch(row, item.state === "open" ? [item.id] : []);
+      watch(row, item.state === "open" && !acknowledge ? [item.id] : []);
       if ((ask || askBack) && options.surface) {
         const surfaces = cards.get(item.id) ?? new Map();
         surfaces.set(options.surface, {
