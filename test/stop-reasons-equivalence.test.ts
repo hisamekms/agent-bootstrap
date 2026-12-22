@@ -2,8 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as fc from "fast-check";
 import {
+  accountRecoveryAttempt,
+  assessRecoveryBudget,
   classifyStop,
+  evaluateResume,
   isBoundaryStop,
+  type RecoveryAttempt,
+  type TaskRecoveryBudget,
+  type TaskRecoverySnapshot,
 } from "../src/local-orchestrator/stop-reasons.ts";
 
 // D19 before the DomainTrail migration, including #402. Keep this oracle independent.
@@ -335,6 +341,63 @@ function legacyClassifyStop(
   return { kind: "human-only", code, reason: "unverified-resume" };
 }
 
+function legacyEvaluateResume(
+  stop: Extract<StopReason, { kind: "recoverable" }>,
+  nowMs: number,
+  recoveredOutageEventIds: readonly string[] = [],
+): "wait" | "resume" | "human" {
+  if (!Number.isSafeInteger(nowMs) || nowMs >= stop.deadlineMs) return "human";
+  const { condition } = stop;
+  const ready =
+    condition.kind === "time"
+      ? nowMs >= condition.retryAtMs
+      : recoveredOutageEventIds.includes(condition.outageEventId);
+  return ready ? "resume" : "wait";
+}
+
+function legacyAssessRecoveryBudget(
+  budget: TaskRecoveryBudget,
+  snapshot: TaskRecoverySnapshot,
+) {
+  const attempts = snapshot.attempts.length;
+  const { elapsedMs } = snapshot;
+  if (
+    !Number.isSafeInteger(elapsedMs) ||
+    elapsedMs < 0 ||
+    !Number.isSafeInteger(budget.maxAttempts) ||
+    budget.maxAttempts < 0 ||
+    !Number.isSafeInteger(budget.maxElapsedMs) ||
+    budget.maxElapsedMs < 0
+  ) {
+    throw new RangeError("Invalid Task recovery budget or elapsed time");
+  }
+  return {
+    attempts,
+    elapsedMs,
+    exhaustion:
+      attempts >= budget.maxAttempts
+        ? "attempts"
+        : elapsedMs >= budget.maxElapsedMs
+          ? "elapsed-time"
+          : null,
+  } as const;
+}
+
+function legacyAccountRecoveryAttempt(
+  budget: TaskRecoveryBudget,
+  snapshot: TaskRecoverySnapshot,
+  attempt: RecoveryAttempt,
+) {
+  const usage = legacyAssessRecoveryBudget(budget, snapshot);
+  if (usage.exhaustion !== null) return { ok: false, usage } as const;
+  const next = { ...snapshot, attempts: [...snapshot.attempts, attempt] };
+  return {
+    ok: true,
+    snapshot: next,
+    usage: legacyAssessRecoveryBudget(budget, next),
+  } as const;
+}
+
 const fixedCodes = Object.keys(fixedStops);
 const stringInputs = [
   ...fixedCodes,
@@ -424,4 +487,512 @@ test("the DomainTrail stop classifier agrees for arbitrary strings", () => {
     numRuns: 10_000,
     seed: 20261222,
   });
+});
+
+function outcome<T>(run: () => T) {
+  try {
+    return { value: run() };
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return { error: error.constructor, message: error.message };
+  }
+}
+
+const dayMs = 86_400_000;
+const sixHoursMs = 21_600_000;
+const maxSafe = Number.MAX_SAFE_INTEGER;
+const invalidNumbers = [-1, 1.5, NaN, maxSafe + 1];
+const recoveryCodes = [
+  "rate-limited",
+  "rate-limit",
+  "transient-stage-retry",
+  "host-network-outage",
+] as const;
+const caps = [
+  undefined,
+  0,
+  1,
+  dayMs - 1,
+  dayMs,
+  dayMs + 1,
+  maxSafe,
+  -1,
+  1.5,
+  NaN,
+];
+
+const unverifiedRateLimit = {
+  kind: "human-only",
+  code: "rate-limited",
+  reason: "unverified-resume",
+} as const;
+
+function assertSameRecoveryStop(input: unknown, nowMs: number, cap?: number) {
+  const before = outcome(() => legacyClassifyStop(input, nowMs, cap));
+  const after = outcome(() => classifyStop(input, nowMs, cap));
+  const stop = before.value;
+  // This PR adds the verified reset window rule that was absent from main.
+  if (
+    stop?.kind === "recoverable" &&
+    stop.code === "rate-limited" &&
+    stop.condition.kind === "time" &&
+    stop.condition.retryAtMs <= nowMs
+  ) {
+    assert.deepStrictEqual(after, { value: unverifiedRateLimit });
+    return;
+  }
+  assert.deepStrictEqual(after, before);
+}
+
+for (const [label, retryAtMs] of [
+  ["before now", 99],
+  ["at now", 100],
+] as const) {
+  test(`intentional difference: a rate-limit reset ${label} is unverified`, () => {
+    const hostResponseId = "host-1";
+    const input = {
+      code: "rate-limited",
+      deadlineMs: 300,
+      hostResponse: { id: hostResponseId, retryAtMs },
+    };
+    assert.deepStrictEqual(legacyClassifyStop(input, 100), {
+      kind: "recoverable",
+      code: "rate-limited",
+      deadlineMs: 300,
+      condition: { kind: "time", hostResponseId, retryAtMs },
+    });
+    assert.deepStrictEqual(classifyStop(input, 100), unverifiedRateLimit);
+  });
+}
+
+test("recoverable stop classification matches main and the reset window rule across deadline and evidence boundaries", () => {
+  for (const code of recoveryCodes) {
+    for (const nowMs of [0, 1000, maxSafe - 1, NaN, 1.5]) {
+      const deadlines = [
+        undefined,
+        "1",
+        NaN,
+        1.5,
+        Infinity,
+        nowMs - 1,
+        nowMs,
+        nowMs + 1,
+        nowMs + dayMs - 1,
+        nowMs + dayMs,
+        nowMs + dayMs + 1,
+        maxSafe,
+      ];
+      for (const deadlineMs of deadlines) {
+        const deadline = Number(deadlineMs);
+        const hostResponses = [
+          undefined,
+          ...["", "  ", 1, "execution-1"].flatMap((id) =>
+            ["1", 1.5, deadline - 1, deadline, deadline + 1, nowMs - 1].map(
+              (retryAtMs) => ({ id, retryAtMs }),
+            ),
+          ),
+        ];
+        for (const cap of caps) {
+          for (const hostResponse of hostResponses) {
+            for (const networkEvent of [
+              undefined,
+              { id: "" },
+              { id: "  " },
+              { id: "outage-1" },
+            ]) {
+              assertSameRecoveryStop(
+                { code, deadlineMs, hostResponse, networkEvent },
+                nowMs,
+                cap,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("fixed codes take precedence over an invalid maximum deadline", () => {
+  for (const code of [
+    "credential-leak",
+    "authentication-failed",
+    "task-budget",
+  ]) {
+    for (const cap of invalidNumbers) {
+      assert.deepStrictEqual(
+        classifyStop({ code }, 100, cap),
+        legacyClassifyStop({ code }, 100, cap),
+      );
+    }
+  }
+});
+
+const boundaryTime = fc.oneof(
+  fc.constantFrom(
+    -maxSafe,
+    -maxSafe + 1,
+    -1,
+    -0,
+    0,
+    1,
+    dayMs - 1,
+    dayMs,
+    dayMs + 1,
+    maxSafe - 1,
+    maxSafe,
+  ),
+  fc.integer({ min: -10, max: 10 }),
+  fc.integer({ min: -maxSafe, max: maxSafe }),
+);
+const malformedTime = fc.constantFrom(
+  undefined,
+  "1",
+  NaN,
+  1.5,
+  Infinity,
+  maxSafe + 1,
+);
+const possiblyInvalidNow = fc.oneof(
+  boundaryTime,
+  fc.constantFrom(NaN, 1.5, Infinity, maxSafe + 1),
+);
+const offset = fc.constantFrom(-1, 0, 1, dayMs - 1, dayMs, dayMs + 1);
+const observedId = fc.constantFrom("", "  ", 1, "host-1", " host-1 ");
+
+test("recoverable stop classification matches main and the reset window rule for generated inputs", () => {
+  const observation = possiblyInvalidNow.chain((nowMs) =>
+    fc
+      .oneof(
+        boundaryTime,
+        malformedTime,
+        offset.map((delta) => nowMs + delta),
+      )
+      .chain((deadlineMs) =>
+        fc.record({
+          code: fc.constantFrom(...recoveryCodes),
+          cap: fc.oneof(fc.constantFrom(...caps), boundaryTime),
+          nowMs: fc.constant(nowMs),
+          deadlineMs: fc.constant(deadlineMs),
+          hostResponse: fc.option(
+            fc.record({
+              id: observedId,
+              retryAtMs: fc.oneof(
+                boundaryTime,
+                malformedTime,
+                offset.map((delta) => nowMs + delta),
+                offset.map((delta) => Number(deadlineMs) + delta),
+              ),
+            }),
+            { nil: undefined },
+          ),
+          networkEvent: fc.option(fc.record({ id: observedId }), {
+            nil: undefined,
+          }),
+        }),
+      ),
+  );
+  fc.assert(
+    fc.property(observation, ({ nowMs, cap, ...input }) => {
+      assertSameRecoveryStop(input, nowMs, cap);
+    }),
+    { numRuns: 10_000, seed: 20261223 },
+  );
+});
+
+function assertSameResume(
+  deadlineMs: number,
+  condition: ResumeCondition,
+  nowMs: number,
+  recovered?: readonly string[],
+) {
+  const stop = {
+    kind: "recoverable",
+    code: condition.kind === "time" ? "rate-limited" : "host-network-outage",
+    deadlineMs,
+    condition,
+  } as const;
+  assert.deepStrictEqual(
+    evaluateResume(stop, nowMs, recovered),
+    legacyEvaluateResume(stop, nowMs, recovered),
+  );
+}
+
+const outageId = "outage-1";
+const outageLists = [undefined, [], [outageId], ["other"], ["other", outageId]];
+
+test("resume decisions agree at the deadline, retry time and recovered outage boundaries", () => {
+  const deadlineMs = 1000;
+  for (const nowMs of [
+    deadlineMs - 1,
+    deadlineMs,
+    deadlineMs + 1,
+    NaN,
+    1.5,
+    Infinity,
+    maxSafe + 1,
+  ]) {
+    for (const recovered of outageLists) {
+      for (const retryAtMs of [nowMs - 1, nowMs, nowMs + 1]) {
+        assertSameResume(
+          deadlineMs,
+          { kind: "time", retryAtMs, hostResponseId: "host-1" },
+          nowMs,
+          recovered,
+        );
+      }
+      assertSameResume(
+        deadlineMs,
+        { kind: "condition", outageEventId: outageId },
+        nowMs,
+        recovered,
+      );
+    }
+  }
+});
+
+test("resume decisions agree for generated times and outage lists", () => {
+  const near = (time: number) =>
+    fc.constantFrom(time - 1, time, time + 1).filter(Number.isSafeInteger);
+  const times = boundaryTime.chain((deadlineMs) =>
+    fc
+      .oneof(possiblyInvalidNow, near(deadlineMs))
+      .chain((nowMs) =>
+        fc.tuple(
+          fc.constant(deadlineMs),
+          fc.constant(nowMs),
+          fc.oneof(
+            boundaryTime,
+            near(Number.isSafeInteger(nowMs) ? nowMs : deadlineMs),
+          ),
+        ),
+      ),
+  );
+  fc.assert(
+    fc.property(
+      times,
+      fc.constantFrom(...outageLists),
+      ([deadlineMs, nowMs, retryAtMs], recovered) => {
+        assertSameResume(
+          deadlineMs,
+          { kind: "time", retryAtMs, hostResponseId: "host-1" },
+          nowMs,
+          recovered,
+        );
+        assertSameResume(
+          deadlineMs,
+          { kind: "condition", outageEventId: outageId },
+          nowMs,
+          recovered,
+        );
+      },
+    ),
+    { numRuns: 10_000, seed: 20261224 },
+  );
+});
+
+// The 2026-12-22 decision changes how corrupt persisted waits are handled.
+// Compare both implementations here, including cases where they still agree.
+for (const [label, deadline, retry, nowMs, before, after] of [
+  [
+    "fractional deadline",
+    { deadlineMs: 1.5 },
+    { retryAtMs: 0 },
+    1,
+    "resume",
+    "human",
+  ],
+  ["NaN deadline", { deadlineMs: NaN }, { retryAtMs: 0 }, 1, "resume", "human"],
+  ["missing deadline", {}, { retryAtMs: 0 }, 1, "resume", "human"],
+  [
+    "null deadline",
+    { deadlineMs: null },
+    { retryAtMs: -2 },
+    -1,
+    "resume",
+    "human",
+  ],
+  [
+    "fractional retry",
+    { deadlineMs: 100 },
+    { retryAtMs: 1.5 },
+    2,
+    "resume",
+    "wait",
+  ],
+  ["null retry", { deadlineMs: 100 }, { retryAtMs: null }, 2, "resume", "wait"],
+  ["missing retry", { deadlineMs: 100 }, {}, 2, "wait", "wait"],
+  [
+    "invalid retry at deadline",
+    { deadlineMs: 100 },
+    { retryAtMs: null },
+    100,
+    "human",
+    "human",
+  ],
+] as const) {
+  test(`stored wait compatibility records the result for ${label}`, () => {
+    const stop = {
+      kind: "recoverable",
+      code: "rate-limited",
+      ...deadline,
+      condition: { kind: "time", hostResponseId: "host-1", ...retry },
+    } as unknown as Extract<StopReason, { kind: "recoverable" }>;
+    assert.deepStrictEqual(
+      [legacyEvaluateResume(stop, nowMs), evaluateResume(stop, nowMs)],
+      [before, after],
+    );
+  });
+}
+
+for (const [label, fields, beforeDeadline] of [
+  ["missing", {}, TypeError],
+  ["null", { condition: null }, TypeError],
+  ["numeric", { condition: 1 }, "wait"],
+] as const) {
+  test(`intentional difference: a stored wait with a ${label} condition goes to a human`, () => {
+    const stop = {
+      kind: "recoverable",
+      code: "rate-limited",
+      deadlineMs: 300,
+      ...fields,
+    } as unknown as Extract<StopReason, { kind: "recoverable" }>;
+    for (const [nowMs, expected] of [
+      [299, beforeDeadline],
+      [300, "human"],
+      [301, "human"],
+    ] as const) {
+      const before = outcome(() => legacyEvaluateResume(stop, nowMs));
+      assert.equal(before.error ?? before.value, expected);
+      assert.equal(evaluateResume(stop, nowMs), "human");
+    }
+  });
+}
+
+const attempt: RecoveryAttempt = {
+  kind: "investigator-call",
+  cause: { stage: "check", target: "test", evidence: "fixture" },
+};
+
+for (const [label, attempts, expected] of [
+  [
+    "object",
+    {},
+    { value: { attempts: undefined, elapsedMs: 0, exhaustion: null } },
+  ],
+  [
+    "array-like object",
+    { length: 1 },
+    { value: { attempts: 1, elapsedMs: 0, exhaustion: "attempts" } },
+  ],
+  ["null", null, { error: TypeError }],
+] as const) {
+  test(`intentional difference: recovery budget assessment rejects ${label} attempts`, () => {
+    const budget = { maxAttempts: 1, maxElapsedMs: 100 };
+    const snapshot = {
+      attempts,
+      elapsedMs: 0,
+    } as unknown as TaskRecoverySnapshot;
+    const { error, value } = outcome(() =>
+      legacyAssessRecoveryBudget(budget, snapshot),
+    );
+    assert.deepStrictEqual(error ? { error } : { value }, expected);
+    assert.throws(() => assessRecoveryBudget(budget, snapshot), {
+      name: "RangeError",
+      message: "Invalid Task recovery budget or elapsed time",
+    });
+  });
+}
+
+function assertSameBudget(
+  maxAttempts: number,
+  count: number,
+  maxElapsedMs: number,
+  elapsedMs: number,
+  invalid = false,
+) {
+  const budget = { maxAttempts, maxElapsedMs };
+  const snapshot = {
+    elapsedMs,
+    attempts: Array<RecoveryAttempt>(count).fill(attempt),
+  };
+  for (const [current, legacy] of [
+    [assessRecoveryBudget, legacyAssessRecoveryBudget],
+    [accountRecoveryAttempt, legacyAccountRecoveryAttempt],
+  ] as const) {
+    const expected = outcome(() => legacy(budget, snapshot, attempt));
+    assert.deepStrictEqual(
+      outcome(() => current(budget, snapshot, attempt)),
+      expected,
+    );
+    if (invalid) assert.equal(expected.error, RangeError);
+  }
+}
+
+test("budget assessment and attempt accounting agree at every limit and for invalid inputs", () => {
+  for (const maxAttempts of [0, 1, 24]) {
+    for (let count = 0; count <= maxAttempts + 1; count++) {
+      for (const maxElapsedMs of [0, 1, sixHoursMs]) {
+        for (const elapsedMs of [
+          0,
+          maxElapsedMs - 1,
+          maxElapsedMs,
+          maxElapsedMs + 1,
+        ]) {
+          assertSameBudget(
+            maxAttempts,
+            count,
+            maxElapsedMs,
+            elapsedMs,
+            elapsedMs < 0,
+          );
+        }
+      }
+    }
+  }
+  for (const invalid of invalidNumbers) {
+    assertSameBudget(invalid, 0, sixHoursMs, 0, true);
+    assertSameBudget(24, 0, invalid, 0, true);
+    assertSameBudget(24, 0, sixHoursMs, invalid, true);
+  }
+});
+
+test("budget assessment and attempt accounting agree for generated usage", () => {
+  const attempts = fc
+    .oneof(
+      fc.constantFrom(...invalidNumbers, 0, 1, 24, maxSafe),
+      fc.integer({ max: 30, min: 0 }),
+    )
+    .chain((limit) =>
+      fc.tuple(
+        fc.constant(limit),
+        fc.oneof(
+          fc.integer({ min: 0, max: 30 }),
+          fc.constantFrom(
+            0,
+            ...[limit - 1, limit, limit + 1].filter(
+              (count) =>
+                Number.isSafeInteger(count) && count >= 0 && count <= 31,
+            ),
+          ),
+        ),
+      ),
+    );
+  const elapsed = fc
+    .oneof(boundaryTime, fc.constantFrom(...invalidNumbers, sixHoursMs))
+    .chain((limit) =>
+      fc.tuple(
+        fc.constant(limit),
+        fc.oneof(
+          boundaryTime,
+          fc.constantFrom(...invalidNumbers, limit - 1, limit, limit + 1),
+        ),
+      ),
+    );
+  fc.assert(
+    fc.property(attempts, elapsed, ([limit, count], [maxMs, ms]) => {
+      assertSameBudget(limit, count, maxMs, ms);
+    }),
+    { numRuns: 10_000, seed: 20261225 },
+  );
 });

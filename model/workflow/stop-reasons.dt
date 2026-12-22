@@ -183,4 +183,55 @@ context Workflow {
 
   // 分類関数の型を外れた入力に対する既定値。ホストは別途、登録を確認する。
   function defaultStopKind(): StopKind { StopKind.BoundaryViolation }
+
+  enum RecoveryCodeFamily { Timed Outage Other }
+  enum RecoveryDeadlineStatus { Missing Expired Open }
+  enum RecoverableStopDecision { Recoverable DeadlineExpired UnverifiedResume }
+  enum ResumeDecision { Wait Resume Human }
+  enum RecoveryExhaustion { None Attempts ElapsedTime }
+
+  function normalizeStopCode(code: String): String {
+    code == "rate-limit" ? "rate-limited" : code
+  }
+
+  function recoveryCodeFamily(code: String): RecoveryCodeFamily {
+    code == "rate-limited" || code == "transient-stage-retry" ? RecoveryCodeFamily.Timed :
+    code == "host-network-outage" ? RecoveryCodeFamily.Outage : RecoveryCodeFamily.Other
+  }
+
+  function maxStopDeadlineMs(maxDeadlineMs: Int): Int {
+    maxDeadlineMs <= 86400000 ? maxDeadlineMs : 86400000
+  }
+
+  function capStopDeadline(requestedMs: Int, nowMs: Int, maxDeadlineMs: Int): Int {
+    requestedMs <= nowMs + maxStopDeadlineMs(maxDeadlineMs) ? requestedMs : nowMs + maxStopDeadlineMs(maxDeadlineMs)
+  }
+
+  function recoveryDeadlineStatus(hasDeadline: Bool, validTimes: Bool, nowMs: Int, deadlineMs: Int): RecoveryDeadlineStatus {
+    !hasDeadline ? RecoveryDeadlineStatus.Missing :
+    !validTimes || nowMs >= deadlineMs ? RecoveryDeadlineStatus.Expired : RecoveryDeadlineStatus.Open
+  }
+
+  function recoverableStopDecision(code: String, family: RecoveryCodeFamily, deadline: RecoveryDeadlineStatus, nowMs: Int, deadlineMs: Int, hasHostResponse: Bool, validRetryTime: Bool, retryAtMs: Int, hasOutageEvent: Bool): RecoverableStopDecision {
+    deadline == RecoveryDeadlineStatus.Missing ? RecoverableStopDecision.UnverifiedResume :
+    deadline == RecoveryDeadlineStatus.Expired ? RecoverableStopDecision.DeadlineExpired :
+    family == RecoveryCodeFamily.Timed && hasHostResponse && validRetryTime &&
+      (code == "transient-stage-retry" || (nowMs < retryAtMs && retryAtMs < deadlineMs)) ? RecoverableStopDecision.Recoverable :
+    family == RecoveryCodeFamily.Outage && hasOutageEvent ? RecoverableStopDecision.Recoverable :
+    RecoverableStopDecision.UnverifiedResume
+  }
+
+  function evaluateStopResume(nowMs: Int, deadlineMs: Int, validDeadline: Bool, timed: Bool, retryAtMs: Int, validRetryTime: Bool, outageRecovered: Bool): ResumeDecision {
+    !validDeadline || nowMs >= deadlineMs ? ResumeDecision.Human :
+    (timed ? validRetryTime && nowMs >= retryAtMs : outageRecovered) ? ResumeDecision.Resume : ResumeDecision.Wait
+  }
+
+  function recoveryExhaustion(attempts: Int, maxAttempts: Int, elapsedMs: Int, maxElapsedMs: Int): RecoveryExhaustion {
+    attempts >= maxAttempts ? RecoveryExhaustion.Attempts :
+    elapsedMs >= maxElapsedMs ? RecoveryExhaustion.ElapsedTime : RecoveryExhaustion.None
+  }
+
+  function recoveryAttemptAllowed(exhausted: Bool): Bool {
+    !exhausted
+  }
 }

@@ -1,5 +1,6 @@
 import type { CheckRun } from "./check-runner.ts";
 
+import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
 import { decisionAskBackProgress } from "./decision-ask-back.ts";
 import {
@@ -50,7 +51,6 @@ import {
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
   EXECUTOR_REPORT_LIMIT_BYTES,
-  MAX_REVISIONS,
   VERIFICATION_NOTE_LIMIT_BYTES,
   isExecutorFailureReason,
   type ExecutorFailure,
@@ -2024,9 +2024,7 @@ function taskSummary(
     ...(waitingToStart && waitingForGoals.length > 0 && { waitingForGoals }),
     attempt: {
       current: attempts,
-      max:
-        (retries + 1) *
-        (Math.min(content.budgets.maxRetries, MAX_REVISIONS) + 1),
+      max: (retries + 1) * (taskRoundLimit(content.budgets.maxRetries) + 1),
     },
     elapsedMs:
       started === undefined

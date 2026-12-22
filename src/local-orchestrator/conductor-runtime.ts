@@ -151,9 +151,9 @@ import { escapeTerminalControls } from "./display-text.ts";
 import { VerificationConfigError } from "./verification.ts";
 import { GitIntegrationError, runLocalGit } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
+import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
-  MAX_REVISIONS,
   VERIFICATION_NOTE_LIMIT_BYTES,
   IntegrationJournalWriteError,
   matchesAuthorizedPrDigests,
@@ -5705,7 +5705,7 @@ export class Conductor {
     beforeHold?: (db: Connection, audit: WorkflowAudit) => void,
   ) {
     const round = state.roundTrips + 1;
-    const roundLimit = Math.min(task.content.budgets.maxRetries, MAX_REVISIONS);
+    const roundLimit = taskRoundLimit(task.content.budgets.maxRetries);
     const bundle =
       round <= roundLimit
         ? buildFeedbackBundle({ ...feedback, round, roundLimit })

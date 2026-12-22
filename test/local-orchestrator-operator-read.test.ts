@@ -141,6 +141,7 @@ function setup(
     title: string,
     paths = ["src/a.ts"],
     dependsOn: string[] = [],
+    maxRetries = goal.scope.budgets.maxRetries,
   ) => {
     const receipt = store.proposeTask(
       {
@@ -151,7 +152,7 @@ function setup(
         actor: "Executor",
         profile: "base",
         paths,
-        budgets: goal.scope.budgets,
+        budgets: { ...goal.scope.budgets, maxRetries },
         dependsOn,
       },
       host,
@@ -1592,6 +1593,35 @@ test("Goal Task flow reads waiting prerequisites by Task ID and proposal ID", ()
       [second, [prerequisite.ref]],
       [third, [prerequisite.ref]],
     ],
+  );
+});
+
+test("Goal Task flow counts the first attempt and caps revision attempts", () => {
+  using state = orchestratorFixture("lo-read-");
+  const { store } = state;
+  const { goalId, task } = setup(store, undefined, {
+    ...goal,
+    scope: {
+      ...goal.scope,
+      maxTasks: 6,
+      budgets: { ...goal.scope.budgets, maxRetries: 10 },
+    },
+  });
+  const expected = [
+    [0, 1],
+    [1, 2],
+    [5, 6],
+    [6, 7],
+    [7, 7],
+    [10, 7],
+  ].map(([maxRetries, max]) => [
+    task(`Task with ${maxRetries} retries`, undefined, [], maxRetries),
+    max,
+  ]);
+  const tasks = operatorTaskList(store, goalId)!;
+  assert.deepEqual(
+    tasks.map(({ id, attempt }) => [id, attempt.max]),
+    expected,
   );
 });
 

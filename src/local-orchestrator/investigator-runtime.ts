@@ -10,10 +10,8 @@ import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
 import { randomUUID } from "node:crypto";
 import { HostAuditError } from "../trusted-host.ts";
-import {
-  MAX_REVISIONS,
-  type IntegrationEvent,
-} from "../integration-journal.ts";
+import { taskRoundLimit } from "../generated/domain/Workflow.ts";
+import type { IntegrationEvent } from "../integration-journal.ts";
 import {
   builtInCredentialMatch,
   builtInCredentialScanner,
@@ -506,7 +504,7 @@ export async function tickInvestigator(
     if (prior[0]?.revision === state.revision) return [];
     const task = store.getTask(state.taskId);
     if (!task) return [];
-    const roundLimit = Math.min(task.content.budgets.maxRetries, MAX_REVISIONS);
+    const roundLimit = taskRoundLimit(task.content.budgets.maxRetries);
     const limit =
       stop.kind === "budget-exhausted"
         ? stop.code

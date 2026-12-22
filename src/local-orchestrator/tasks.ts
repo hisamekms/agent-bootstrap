@@ -1,4 +1,5 @@
 import { latestObservedPrText } from "../publish/observed-pr.ts";
+import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import { isBoundaryStop } from "./stop-reasons.ts";
 import {
   recordConductorBoundary,
@@ -181,7 +182,6 @@ import {
 import {
   IntegrationJournal,
   IntegrationJournalWriteError,
-  MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
   type IntegrationEvent,
 } from "../integration-journal.ts";
@@ -3413,7 +3413,7 @@ export async function runTask(
   const task = store.claimTask(id);
   if (!task) return;
   const { budgets } = task.content;
-  const maxRetries = Math.min(budgets.maxRetries, MAX_REVISIONS);
+  const maxRetries = taskRoundLimit(budgets.maxRetries);
   let code = "host-error";
   let rejectedPaths: PathViolation[] | undefined;
   let missingEnvironmentRole: "Executor" | "Verification" = "Executor";
