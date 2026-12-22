@@ -83,12 +83,15 @@ const rotatingSections = [
   "plan-rationale",
   "findings-handoff",
   "settled-review-findings",
+  "host-records",
 ] as const;
 
 function rotateGoalNote(sections: GoalNoteSections) {
   const live = { ...sections };
   const archived = rotatingSections.flatMap((section) => {
-    const entries = [...sections[section]];
+    const existing = sections[section];
+    if (!existing) return [];
+    const entries = [...existing];
     const limits = GOAL_NOTE_LIMITS[section];
     const removed = [];
     while (
@@ -727,6 +730,24 @@ export function appendTerminalTaskNotes(
     note.sections["settled-review-findings"].some(
       ({ provenance }) => provenance.taskId === taskId,
     );
+  const hasHostRecord =
+    archived.has("host-records") ||
+    note.sections["host-records"]?.some(
+      ({ provenance }) => provenance.taskId === taskId,
+    );
+  const terminal = hasHostRecord
+    ? null
+    : db
+        .query<{ id: string; at: string; stage: "done" | "withdrawn" }>(
+          `SELECT e.id, e.at, s.stage FROM events e JOIN task_stages s
+             ON s.task_id = e.subject_id
+           WHERE s.task_id = ? AND s.goal_id = ? AND s.stage IN ('done', 'withdrawn')
+             AND e.subject_kind = 'task' AND e.kind = 'task.stage-changed'
+             AND json_extract(e.data, '$.to') = s.stage
+             AND json_extract(e.data, '$.from') IS NOT s.stage
+           ORDER BY e.rowid DESC LIMIT 1`,
+        )
+        .get(taskId, goalId);
   const progress = hasHandoff
     ? null
     : db
@@ -806,7 +827,17 @@ export function appendTerminalTaskNotes(
           timestampMs: Date.parse(audit.at),
         }
       : undefined;
-  const author = conductor ?? executor;
+  const host: GoalNoteProvenance | undefined = terminal
+    ? {
+        writer: "conductor",
+        trust: "host-record",
+        sourceRecordId: terminal.id,
+        taskId,
+        executionId: null,
+        timestampMs: Date.parse(terminal.at),
+      }
+    : undefined;
+  const author = host ?? conductor ?? executor;
   if (!author) return true;
   const result = writeGoalNote(
     db,
@@ -814,6 +845,13 @@ export function appendTerminalTaskNotes(
     goalId,
     {
       ...note.sections,
+      ...(host &&
+        terminal && {
+          "host-records": [
+            ...(note.sections["host-records"] ?? []),
+            { provenance: host, stage: terminal.stage },
+          ],
+        }),
       "findings-handoff": executor
         ? [
             ...note.sections["findings-handoff"],

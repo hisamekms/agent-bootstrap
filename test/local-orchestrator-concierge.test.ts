@@ -5101,6 +5101,143 @@ for (const mode of [
   });
 }
 
+test("the Workplace scheduler resumes a Task after the stall monitor clears a host outage", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    store.configureWorkflow("v2");
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
+    const proposal = store.proposeGoal(
+      {
+        title: "Wait for the host network",
+        description: "",
+        acceptance: ["Complete the fixture"],
+        scope: {
+          paths: ["README.md"],
+          profiles: ["base"],
+          actors: ["Executor"],
+          maxTasks: 3,
+          budgets: { maxExecutionMs: 1_000, maxRetries: 0, maxTokens: 500 },
+        },
+      },
+      { kind: "operator" },
+    );
+    const { goalId } = await store.decideAsync(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    const pending = store.nextStartableV2Task()!;
+    const faults: string[] = [];
+    for (const title of ["First network failure", "Second network failure"]) {
+      const receipt = store.proposeTask(
+        { ...goalAcceptanceTask(store.getGoal(goalId!)!), title },
+        { kind: "host" },
+      );
+      assert.equal(receipt.status, "registered");
+      const task = store.v2Task(receipt.taskId)!;
+      store.transitionV2Task(task.taskId, task.revision, {
+        stage: task.stage,
+        reason: "actor-failed",
+        holdReason: "actor-failed",
+      });
+      const id = randomUUID();
+      store.workflowWrite((db, audit) =>
+        db
+          .query(
+            `INSERT INTO executions
+            (id, actor, mode, requested_by_json, goal_id, task_id, status, result_json, finished_at)
+            VALUES (?, 'Executor', 'task', '{"kind":"host"}', ?, ?, 'failed', ?, ?)`,
+          )
+          .run(
+            id,
+            goalId!,
+            task.taskId,
+            JSON.stringify({ networkTransient: { evidence: { servfail: 1 } } }),
+            audit.at,
+          ),
+      );
+      faults.push(id);
+    }
+
+    const stop = new AbortController();
+    const waiting = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    let wake: (() => void) | undefined;
+    const unavailable = async () => assert.fail("unexpected sandbox operation");
+    const running = startFixtureConcierge(
+      {
+        store,
+        config: { version: 1, workflow: "v2" },
+        baseImage: ALPINE_3_23.reference,
+        auth,
+        install,
+        snapshot: snapshotConciergeRepo,
+        listen: unavailable,
+        host: {
+          prepareConciergeVolume: unavailable,
+          runConcierge: unavailable,
+          runPlanner: unavailable,
+          runReviewer: unavailable,
+        },
+      },
+      {
+        repoRoot,
+        target,
+        model,
+        schedulerOnly: true,
+        workplaceSignal: stop.signal,
+        signal: stop.signal,
+        registerConductorWake: (callback) => {
+          wake = callback;
+        },
+        wakeTaskPublisher() {
+          const task = store.v2Task(pending.taskId);
+          if (task?.holdReason === "host-network-outage") waiting.resolve();
+          if (task?.holdReason === null && task.revision > pending.revision) {
+            resumed.resolve();
+            stop.abort();
+          }
+        },
+      },
+    );
+    const exited = running.then(() => assert.fail("scheduler exited early"));
+    try {
+      await Promise.race([waiting.promise, exited]);
+      const detection = store
+        .listEvents({ subjectId: "project", limit: 20 })
+        .find(({ kind }) => kind === "project.stall-outage-detected");
+      assert.ok(detection);
+      assert.deepEqual(
+        store.v2TaskOperatorView(pending.taskId)?.recoveryWait?.stop.condition,
+        { kind: "condition", outageEventId: detection.id },
+      );
+      assert.equal(store.observeTaskStalls(), false);
+
+      store.workflowWrite((db, audit) =>
+        db
+          .query(
+            `INSERT INTO executions
+          (id, actor, mode, requested_by_json, goal_id, task_id, status, result_json, finished_at)
+          SELECT ?, actor, mode, requested_by_json, goal_id, task_id, 'succeeded', '{}', ?
+          FROM executions WHERE id = ?`,
+          )
+          .run(randomUUID(), audit.at, faults[0]!),
+      );
+      assert.equal(store.getExecution(faults[0]!)?.status, "failed");
+      assert.equal(store.observeTaskStalls(), true);
+      wake?.();
+      await Promise.race([resumed.promise, exited]);
+      const finishes = store
+        .listEvents({ subjectId: pending.taskId, limit: 20 })
+        .filter(({ kind }) => kind === "task.recovery-wait-finished");
+      assert.equal(finishes.length, 1);
+      assert.partialDeepStrictEqual(finishes[0]?.data, { result: "resume" });
+    } finally {
+      stop.abort();
+      assert.equal((await running).outcome, "ok");
+    }
+  });
+});
+
 test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge", async () => {
   await fixture(async (repoRoot, store, target) => {
     const noHostCall = async () => assert.fail("unexpected host operation");

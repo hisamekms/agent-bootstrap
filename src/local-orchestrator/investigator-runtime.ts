@@ -491,6 +491,7 @@ export async function tickInvestigator(
     if (replanHold(state.holdReason))
       return [{ state, context, roundLimit: 0, attachment: false }];
     if (state.holdReason === "replan-retry-limit") return [];
+    if (state.holdReason === "repeated-scope-request") return [];
     if (
       state.holdReason === "replan-limit" &&
       store.workflowRead(

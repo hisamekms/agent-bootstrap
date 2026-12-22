@@ -13,12 +13,23 @@ import type { CheckConfiguration } from "../src/local-orchestrator/check-approva
 import { type VerificationCheckRunner } from "../src/local-orchestrator/check-runner.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { claudeRoleHarness } from "../src/actors.ts";
 import type { ProfileName } from "../src/sandbox-profiles.ts";
-import { type IntegrationEvent } from "../src/integration-journal.ts";
+import {
+  IntegrationJournal,
+  type IntegrationEvent,
+} from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { type CredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { type ActorResult } from "../src/local-orchestrator/tasks.ts";
+import {
+  createTaskExecutor,
+  type ActorResult,
+} from "../src/local-orchestrator/tasks.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
+import { v2AttemptJournalName } from "../src/local-orchestrator/host-outage-probe.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -132,6 +143,7 @@ export type Options = {
     ConstructorParameters<typeof Conductor>[0],
     "recoveryBudget" | "recoveryDeadlineMs" | "observeHostRecovery"
   >;
+  observedRecovery?: true;
   mainUnavailable?: boolean;
   resolve?: boolean;
   stopAfterResolve?: boolean;
@@ -200,6 +212,16 @@ export function fixture(options: Options = {}) {
     const taskId = state()!.taskId;
     const stage = () => store.v2Task(taskId)!;
     const journals = new Map<string, IntegrationEvent[]>();
+    const journalKey = (
+      activeStore: typeof store,
+      id: string,
+      attempt: number,
+      probeId?: string,
+    ) =>
+      activeStore.workflowRead(
+        (db) =>
+          `${id}:${v2AttemptJournalName(db, id, attempt, probeId).slice(3)}`,
+      );
     const calls: string[] = [];
     const errors: { taskId: string; code: string }[] = [];
     const heldSlots = new Set<string>();
@@ -208,6 +230,11 @@ export function fixture(options: Options = {}) {
     let canContinue = true;
     const questionTurns = options.questions?.slice() ?? [];
     const { vmJobs } = options;
+    const harness = claudeRoleHarness({
+      auth: { mode: "external" },
+      model: "fixture",
+      tools: [],
+    });
     const holdSlot = (
       activeStore: typeof store,
       release: (() => void) | undefined,
@@ -227,6 +254,9 @@ export function fixture(options: Options = {}) {
     ): ConstructorParameters<typeof Conductor>[0] => ({
       store,
       ...options.recovery,
+      ...(options.observedRecovery && {
+        observeHostRecovery: () => observeHostRecovery(store),
+      }),
       ...options.investigator,
       splitExecutorVmJobs: () => options.splitExecutorVmJobs === true,
       vmSlots: () => options.vmSlots ?? 1,
@@ -302,11 +332,29 @@ export function fixture(options: Options = {}) {
         cancelExecutorVmWait: vmJobs.cancelExecutorWait,
       }),
       tasks: {
+        readV2Note: createTaskExecutor({
+          store,
+          directory: database.root,
+          repoRoot: database.root,
+          worker: () => harness,
+          reviewer: harness,
+          host: {
+            async runWorker() {
+              assert.fail("Unexpected host Worker");
+            },
+            async runReviewer() {
+              assert.fail("Unexpected host Reviewer");
+            },
+            async runVerification() {
+              assert.fail("Unexpected host Verification");
+            },
+          },
+        }).readV2Note!,
         ...(options.readV2Note && { readV2Note: options.readV2Note }),
         ...(options.importV2Base && { importV2Base: options.importV2Base }),
         async readV2Journal(id, attempt) {
           if (options.onReadV2Journal) await options.onReadV2Journal();
-          return [...(journals.get(`${id}:${attempt}`) ?? [])];
+          return [...(journals.get(journalKey(store, id, attempt)) ?? [])];
         },
         readV2RecoverySettings: () => options.readRecoverySettings?.(),
         readV2VerificationDigest: () =>
@@ -324,7 +372,12 @@ export function fixture(options: Options = {}) {
           if (options.onOpen) await options.onOpen();
           const { base, candidate, digest } = currentPin;
           const pin = { base, candidate, digest };
-          const key = `${task.id}:${target.attempt}`;
+          const key = journalKey(
+            store,
+            task.id,
+            target.attempt,
+            target.conductorExecution?.hostOutageProbe?.executionId,
+          );
           const events = journals.get(key) ?? [];
           journals.set(key, events);
           if (target.resumePin && !events.length) {
@@ -583,7 +636,7 @@ export function fixture(options: Options = {}) {
           .map(({ data }) => JSON.parse(data)),
       );
     const journal = (attempt = 0) => {
-      const key = `${taskId}:${attempt}`;
+      const key = journalKey(store, taskId, attempt);
       if (!journals.has(key)) journals.set(key, []);
       return journals.get(key)!;
     };
@@ -602,6 +655,16 @@ export function fixture(options: Options = {}) {
         currentPin = next;
       },
       journal,
+      async saveV2Note(taskId: string, attempt: number, note: string) {
+        const probeId =
+          store.currentConductorExecution?.hostOutageProbe?.executionId;
+        const name = store.workflowRead((db) =>
+          v2AttemptJournalName(db, taskId, attempt, probeId),
+        );
+        const root = join(database.root, "integrations", taskId, name);
+        mkdirSync(root, { recursive: true, mode: 0o700 });
+        return new IntegrationJournal(root, taskId).saveNote(note);
+      },
       stopScheduling: () => {
         canContinue = false;
       },

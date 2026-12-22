@@ -826,6 +826,28 @@ async function assertCrashSweepRecovery(
   assert.equal(store.getTask(local.taskId)?.status, "succeeded");
   assert.equal(remote.pr()?.state, "merged");
   assertCrashSweepAudit(remote, store, interruptedStep);
+
+  const terminal = store
+    .listEvents({ subjectId: local.taskId, limit: 40 })
+    .find(
+      ({ kind, data }) =>
+        kind === "task.stage-changed" &&
+        (data as { to?: string }).to === "done",
+    );
+  assert.ok(terminal);
+  assert.deepEqual(store.getGoalNote(local.goalId)?.sections["host-records"], [
+    {
+      provenance: {
+        writer: "conductor",
+        trust: "host-record",
+        sourceRecordId: terminal.id,
+        taskId: local.taskId,
+        executionId: null,
+        timestampMs: Date.parse(terminal.at),
+      },
+      stage: "done",
+    },
+  ]);
 }
 
 test(
@@ -849,7 +871,12 @@ test(
     );
     assertCrashSweepAudit(original, baseline.store);
 
-    assert.equal(trace.inserts.length, 69);
+    assert.equal(trace.inserts.length, 70);
+    assert.equal(
+      trace.inserts.filter((event) => event.endsWith(": goal.note-written"))
+        .length,
+      1,
+    );
     for (const [index, event] of trace.inserts.entries()) {
       const ordinal = index + 1;
       try {

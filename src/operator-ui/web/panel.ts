@@ -3869,13 +3869,11 @@ export function createInboxPanel(
                   `advisory-seen:${item.id}`,
                   async () => {
                     try {
-                      const result = await channel.request("inbox.markSeen", {
-                        ids: [item.id],
+                      await channel.request("inbox.acknowledgeAdvisoryNotice", {
+                        id: item.id,
                       });
-                      if (result.marked) {
-                        refresh();
-                        return;
-                      }
+                      refresh();
+                      return;
                     } catch {
                       // Leave the card open so the operator can retry.
                     }
@@ -8382,6 +8380,7 @@ const investigatorOperatorHolds = new Set([
   "revision-limit",
   "collision-limit",
   "replan-limit",
+  "repeated-scope-request",
   "replan-retry-limit",
   "task-budget",
   "stage-retry-limit",
@@ -8419,6 +8418,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "interrupted-limit": "中断からの再試行上限に到達",
     "journal-attempt-limit": "実行の試行上限に到達",
     "replan-limit": "計画の見直し上限に到達",
+    "repeated-scope-request": "同じ範囲の依頼が続いたので止めました",
     "revision-limit": "修正回数の上限に到達",
     "round-trip-limit": "差し戻し回数の上限に到達",
     "task-budget": "Task の回復予算を使い切った",
@@ -14210,6 +14210,17 @@ export function createHostPanel(
       stopped: stoppedTasks.size > 0 || unobservedFailures,
       running,
     });
+    if (
+      (status.label === "停止中" || status.label === "あなたの番") &&
+      goalProblems.some(
+        (problem) =>
+          problem.kind === "task-v2-held" &&
+          problem.code === "repeated-scope-request" &&
+          problem.taskRef &&
+          !terminal.has(problem.taskRef),
+      )
+    )
+      return { ...status, note: "同じ範囲の依頼が続いたので止めました" };
     if (status.label === "実行中") {
       const repair = [...repairing.values()].includes("修理中")
         ? "修理中"
