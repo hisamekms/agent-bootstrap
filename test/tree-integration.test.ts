@@ -26,7 +26,10 @@ import {
 } from "../src/commit-convention.ts";
 import type { EgressPolicy } from "../src/egress-policy.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
-import { IntegrationJournal } from "../src/integration-journal.ts";
+import {
+  IntegrationJournal,
+  IntegrationJournalWriteError,
+} from "../src/integration-journal.ts";
 import {
   ReviewedIntegration,
   type TreePlan,
@@ -999,6 +1002,32 @@ test("a configured Worker with no changes is denied before its missing message i
   const events = await f.journal.read();
   assert.equal(events.at(-1)?.kind, "denied");
   assert.ok(!events.some(({ kind }) => kind === "candidate.message-rejected"));
+});
+
+test("v2 wraps scope note write failure as a journal write error", async (t) => {
+  const f = await fixture(t, { scope: ["src/"], advisoryTaskPaths: ["src/"] });
+  f.edits.push(async () => {});
+  f.signal(
+    Buffer.from(
+      JSON.stringify({
+        outcome: "needs-scope",
+        paths: ["README.md"],
+        reason: "Update the docs",
+      }),
+    ),
+  );
+  const cause = new Error("fixture scope note write failed");
+  f.journal.saveNote = async () => {
+    throw cause;
+  };
+  await assert.rejects(f.flow.prepareCandidate(), (error: unknown) => {
+    assert.ok(error instanceof IntegrationJournalWriteError);
+    assert.equal(error.cause, cause);
+    return true;
+  });
+  const events = await f.journal.read();
+  assert.equal(events.at(-1)?.kind, "denied");
+  assert.ok(!events.some(({ kind }) => kind === "scope.requested"));
 });
 
 test(

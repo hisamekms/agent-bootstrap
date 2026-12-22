@@ -9170,7 +9170,7 @@ export class OrchestratorStore {
           (humanReviewPaths.length > paths.length ||
             !humanReviewPaths.every((path) => paths.includes(path))))
       )
-        throw new ContractError();
+        throw new OrchestratorStoreError("invalid-params");
       try {
         this.#db
           .transaction(() => {

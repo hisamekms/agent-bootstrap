@@ -44,6 +44,33 @@ export function scopeRoute(db: Connection, state: V2Task) {
     : undefined;
 }
 
+export function repeatsReplacedScopeRequest(
+  db: Connection,
+  taskId: string,
+  paths: readonly string[],
+) {
+  // Bind the request to the exact Planner turn that superseded the Task.
+  return !!db
+    .query(
+      `SELECT 1 FROM task_supersessions s
+       JOIN events w ON w.subject_id = s.task_id AND w.subject_kind = 'task'
+         AND w.kind = 'task.diagnosis-withdraw-authorized'
+         AND json_extract(w.data, '$.replacementTaskId') = s.replacement_task_id
+       JOIN events a ON a.subject_id = s.task_id AND a.subject_kind = 'task'
+         AND a.kind = 'task.diagnosis-replan-authorized'
+         AND json_extract(a.data, '$.executionId') = json_extract(w.data, '$.executionId')
+       JOIN events r ON r.subject_id = s.task_id AND r.subject_kind = 'task' AND r.kind = 'task.scope-routed'
+         AND json_extract(r.data, '$.action') = 'replan'
+         AND json_extract(r.data, '$.revision') = json_extract(a.data, '$.revision')
+       JOIN events e ON e.subject_id = s.task_id AND e.subject_kind = 'task' AND e.kind = 'task.scope-requested'
+         AND e.execution_id = json_extract(r.data, '$.executionId')
+       JOIN json_each(e.data, '$.paths') AS previous
+       JOIN json_each(?2) AS requested ON requested.value = previous.value
+       WHERE s.replacement_task_id = ?1 LIMIT 1`,
+    )
+    .get(taskId, JSON.stringify(paths));
+}
+
 export function replanHold(code: string | null) {
   return code === "investigator-replan" || code === "scope-replan";
 }

@@ -114,7 +114,10 @@ import {
   type ActorResult,
 } from "../src/local-orchestrator/tasks.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
-import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  MAX_V2_JOURNAL_ATTEMPT,
+  restartV2CheckChange,
+} from "../src/local-orchestrator/workflow-store.ts";
 import {
   goalAcceptanceTask,
   RELEASABLE_MAIN,
@@ -4073,18 +4076,25 @@ function journalScopeRequest(f: InvestigatorFixture) {
 
 test("v2 routes repeated needs-scope directly to Planner and applies the consecutive Goal limit", async () => {
   let replans = 0;
+  let diagnoses = 0;
+  let evidence = scopeEvidence;
   const planner = replacementPlanner();
   using f = fixture({
-    workerError: new WorkerNeedsScopeError(scopeEvidence),
+    async runWorker() {
+      throw new WorkerNeedsScopeError(evidence);
+    },
     readV2Note: async () => Buffer.from(scopeReason),
     investigator: {
-      investigate: async () => assert.fail("unexpected Investigator call"),
+      async investigate() {
+        diagnoses++;
+        return diagnose("human");
+      },
       goalPlanner: {
         ...planner,
         async run(input) {
           replans++;
           assert.deepEqual(input.replan?.scopeRequest, {
-            paths: scopeEvidence.paths,
+            paths: evidence.paths,
             reason: scopeReason,
           });
           return planner.run(input);
@@ -4095,6 +4105,7 @@ test("v2 routes repeated needs-scope directly to Planner and applies the consecu
   markPlannerTask(f);
   let taskId = f.taskId;
   for (let priorReplans = 0; priorReplans <= 2; priorReplans++) {
+    evidence = { ...scopeEvidence, paths: [`src/audit-${priorReplans}.ts`] };
     const conductor = f.conductor();
     await conductor.tick(); // Initialize.
     const session = f.store.v2Task(taskId)?.workSessionId;
@@ -4137,6 +4148,7 @@ test("v2 routes repeated needs-scope directly to Planner and applies the consecu
     }
   }
   assert.equal(replans, 2);
+  assert.equal(diagnoses, 0);
   assert.equal(
     f.store.workflowRead((db) => consecutiveDiagnosisReplans(db, f.goalId)),
     2,
@@ -4174,6 +4186,192 @@ test("a canonical Goal exclusion sends the first needs-scope directly to Planner
   await conductor.tick();
   assert.equal(f.stage().stage, "withdrawn");
   assert.deepEqual(f.feedback, []);
+});
+
+for (const hasPr of [false, true]) {
+  test(`scope replan hands off a ${hasPr ? "Planner Task with a PR" : "human-registered Task"} before launching Planner`, async () => {
+    let calls = 0;
+    using f = fixture({
+      registerInitialTask: hasPr ? true : "operator",
+      workerError: new WorkerNeedsScopeError(scopeEvidence),
+      readV2Note: async () => Buffer.from(scopeReason),
+      investigator: {
+        goalPlanner: {
+          ...replacementPlanner(),
+          async run(input) {
+            calls++;
+            return replacementPlanner().run(input);
+          },
+        },
+      },
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    if (hasPr) {
+      markPlannerTask(f);
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "implement",
+        reason: "fixture-pr",
+        prNumber: 42,
+      });
+    }
+    await conductor.tick();
+    assert.equal(f.stage().roundTrips, 1);
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "investigator-human");
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: f.taskId, limit: 20 })
+        .find(({ kind }) => kind === "task.scope-routed")?.data,
+      { action: "human" },
+    );
+    await conductor.tick();
+    assert.equal(calls, 0);
+  });
+}
+
+test("an Executor hold set during needs-scope closes the execution", async () => {
+  using f = fixture({
+    async runWorker() {
+      holdForDiagnosis(f, "auth-failed");
+      journalScopeRequest(f);
+      throw new WorkerNeedsScopeError(scopeEvidence);
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "auth-failed");
+  assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
+    status: "failed",
+    result: { code: "no-changes" },
+  });
+  assert.ok(f.store.recentTaskExecutions(f.taskId)[0]?.finishedAt);
+});
+
+test("a replacement requesting the same path stops even after a sibling resets the Goal replan count", async () => {
+  let calls = 0;
+  const planner = replacementPlanner();
+  using f = fixture({
+    goalConcurrency: 2,
+    workerError: new WorkerNeedsScopeError(scopeEvidence),
+    readV2Note: async () => Buffer.from(scopeReason),
+    investigator: {
+      async investigate() {
+        return diagnose("human");
+      },
+      goalPlanner: {
+        ...planner,
+        async run(input) {
+          calls++;
+          return planner.run(input);
+        },
+      },
+    },
+  });
+  const conductor = await enterScopeReplan(f);
+  await conductor.tick();
+  const retirement = f.store.taskRetirement(f.taskId);
+  assert.equal(retirement?.kind, "superseded");
+  const replacement = retirement!.replacement.id;
+  const count = () =>
+    f.store.workflowRead((db) => consecutiveDiagnosisReplans(db, f.goalId));
+  assert.equal(count(), 1);
+  const sibling = secondInvestigatorTask(f);
+  const ready = f.store.v2Task(sibling)!;
+  assert.equal(
+    f.store.transitionV2Task(sibling, ready.revision, {
+      stage: "done",
+      reason: "fixture-sibling-merged",
+      baseMainCommit: base,
+      candidateCommit: candidate,
+      candidateDigest: digest,
+    })?.stage,
+    "done",
+  );
+  assert.equal(count(), 0);
+  const restarted = f.conductor();
+  await restarted.tick();
+  await restarted.tick();
+  assert.partialDeepStrictEqual(f.store.v2Task(replacement), {
+    holdReason: null,
+    roundTrips: 1,
+  });
+  await restarted.tick();
+  assert.equal(f.store.v2Task(replacement)?.holdReason, "replan-limit");
+  await restarted.tick();
+  assert.equal(calls, 1);
+});
+
+test("scope request at the journal attempt limit cannot reply", async () => {
+  using f = fixture({
+    workerError: new WorkerNeedsScopeError(scopeEvidence),
+    readV2Note: async () => Buffer.from(scopeReason),
+    investigator: { goalPlanner: replacementPlanner() },
+  });
+  markPlannerTask(f);
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    reason: "fixture-journal-limit",
+    journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+  });
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    holdReason: "scope-replan",
+    journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+    roundTrips: 0,
+  });
+});
+
+test("scope routing leaves the Task unchanged when Goal discard starts during the note read", async () => {
+  using f = fixture({
+    workerError: new WorkerNeedsScopeError(scopeEvidence),
+    async readV2Note() {
+      // The discard origin can exist before a deferred Task withdrawal.
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("goal.discard-authorized", "goal", f.goalId, {
+          workflow: "v2",
+          origin: { kind: "operator", channel: "operator-ui" },
+          deferred: [f.taskId],
+        }),
+      );
+      return Buffer.from(scopeReason);
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const before = f.stage();
+  await conductor.tick();
+  assert.ok(f.store.v2GoalDiscardRequested(f.goalId));
+  assert.deepEqual(f.stage(), before);
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.scope-routed"),
+  );
+});
+
+test("recovered scope evidence requires an eligible Executor failure", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const executionId = interruptedActor(f, "task");
+  f.store.finishExecution(executionId, "failed", { code: "credential-leak" });
+  assert.throws(
+    () =>
+      f.store.recordTaskScopeRequest(
+        f.taskId,
+        { ...scopeEvidence, attempt: 0, executionId },
+        { v2: true, recovered: true },
+      ),
+    { code: "invalid-transition" },
+  );
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.scope-requested"),
+  );
 });
 
 async function enterScopeReplan(f: InvestigatorFixture) {
@@ -4286,12 +4484,16 @@ for (const [failure, reason] of [
 test("scope-replan hands off only after both transient Planner attempts fail", async () => {
   let now = Date.parse(at);
   let calls = 0;
+  let diagnoses = 0;
   using f = fixture({
     clock: () => now,
     workerError: new WorkerNeedsScopeError(scopeEvidence),
     readV2Note: async () => Buffer.from(scopeReason),
     investigator: {
-      investigate: async () => assert.fail("unexpected Investigator call"),
+      async investigate() {
+        diagnoses++;
+        return diagnose("human");
+      },
       goalPlanner: {
         ...replacementPlanner(),
         async run() {
@@ -4318,7 +4520,130 @@ test("scope-replan hands off only after both transient Planner attempts fail", a
   );
   await conductor.tick();
   assert.equal(calls, 2);
+  assert.equal(diagnoses, 0);
 });
+
+test("scope replan rechecks the saved reason before Planner runs", async () => {
+  let rejectReason = false;
+  let plannerCalls = 0;
+  const planner = replacementPlanner();
+  using f = fixture({
+    workerError: new WorkerNeedsScopeError(scopeEvidence),
+    readV2Note: async () => Buffer.from(scopeReason),
+    scan: async (...sources) => {
+      if (rejectReason && sources.includes(scopeReason))
+        throw new CredentialScanIncomplete();
+    },
+    investigator: {
+      goalPlanner: {
+        ...planner,
+        async run(input) {
+          plannerCalls++;
+          return planner.run(input);
+        },
+      },
+    },
+  });
+  const conductor = await enterScopeReplan(f);
+  rejectReason = true;
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "scan-incomplete");
+  assert.equal(plannerCalls, 0);
+});
+
+test("scope replan stops when the Planner answer contains a credential", async () => {
+  using f = fixture({
+    workerError: new WorkerNeedsScopeError(scopeEvidence),
+    readV2Note: async () => Buffer.from(scopeReason),
+    investigator: {
+      goalPlanner: {
+        ...replacementPlanner(),
+        async run(input) {
+          const result = await replacementPlanner().run(input);
+          return {
+            ...result,
+            answer: result.answer.replace(
+              "The Planner chose a different file",
+              "Bearer " + "a".repeat(32),
+            ),
+          };
+        },
+      },
+    },
+  });
+  const conductor = await enterScopeReplan(f);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "credential-leak");
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.diagnosis-replan-retry-scheduled"),
+  );
+});
+
+for (const when of [
+  "while queued",
+  "while reading main",
+  "before retrying a failed answer",
+  "before recording a replacement",
+] as const) {
+  test(`scope replan stops at the Goal limit ${when}`, async () => {
+    let armed = false;
+    let calls = 0;
+    const planner = replacementPlanner();
+    const reachLimit = () =>
+      f.store.workflowWrite((_db, audit) => {
+        for (let i = 0; i < 2; i++)
+          audit.append(
+            "task.diagnosis-withdraw-authorized",
+            "task",
+            sibling,
+            {},
+          );
+      });
+    using f = fixture({
+      goalConcurrency: 2,
+      workerError: new WorkerNeedsScopeError(scopeEvidence),
+      readV2Note: async () => Buffer.from(scopeReason),
+      onCurrentMain(options) {
+        if (!armed || !options?.fresh) return;
+        if (when === "while reading main" && !options.finishingWork)
+          reachLimit();
+        if (when === "before recording a replacement" && options.finishingWork)
+          reachLimit();
+      },
+      investigator: {
+        goalPlanner: {
+          ...planner,
+          async run(input) {
+            calls++;
+            if (when === "before retrying a failed answer") {
+              reachLimit();
+              throw new GoalPlannerFailure("planner-actor-failed");
+            }
+            return planner.run(input);
+          },
+        },
+      },
+    });
+    const conductor = await enterScopeReplan(f);
+    const sibling = secondInvestigatorTask(f);
+    holdForDiagnosis(f, "auth-failed", sibling);
+    const slots = f.slotRequests();
+    if (when === "while queued") reachLimit();
+    armed = true;
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "replan-limit");
+    assert.equal(calls, when.startsWith("while") ? 0 : 1);
+    if (when === "while queued") assert.equal(f.slotRequests(), slots);
+    assert.ok(!f.store.taskRetirement(f.taskId));
+    assert.ok(
+      !f.store
+        .listEvents({ subjectId: f.taskId, limit: 30 })
+        .some(({ kind }) => kind === "task.diagnosis-replan-retry-scheduled"),
+    );
+  });
+}
 
 for (const failure of ["credential-leak", "retry-audit"] as const) {
   test(`scope-replan stops on ${failure} before a Planner retry`, async () => {
