@@ -2334,6 +2334,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         );
       return failure(
         method === "inbox.markSeen" ||
+          method === "inbox.acknowledgeAdvisoryNotice" ||
           method === "decision.markReviewCorrectionsSeen" ||
           method === "proposal.answerMany"
           ? "write-failed"
