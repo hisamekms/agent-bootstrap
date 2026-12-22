@@ -1823,19 +1823,42 @@ and restart Workplace.
 ```
 
 Workplace shows when a wait started, what will resume it, and its deadline.
-Waiting releases the VM slot. The current gateway records individual
-network failures. The Conductor exposes `observeHostRecovery` for verified
-outage, recovery, and reset-time signals. Production wiring is pending in
-`concierge.ts` after `feat/vm-hook-split`.
+Waiting releases the VM slot. Workplace uses the stall monitor's audited
+`host-network` detection and clearance events for host outages. During an
+outage, the Conductor runs one scheduled transient stage retry at a time
+to check recovery. After the two regular retry opportunities, it waits
+1 minute, then 2, then 4, doubling up to 10 minutes between runs. The
+Conductor audits each start and result. Network failures leave the retry
+pending. Boundary failures retain their existing stops. Both use no round
+trips. A failed Check or a Reviewer revision request counts as a normal
+round trip and holds the Task at `round-trip-limit` when it reaches the limit.
+A Reviewer concern holds the Task for the ordinary review recovery flow
+without using a round trip.
+
+A completed Executor or Reviewer call can confirm connectivity, including a
+Reviewer concern with a completed provider response. Offline Verification
+can advance the Task while the outage remains active. A non-network failure
+with no evidence of renewed connectivity ends the outage wait early and
+records `probe-stage-failed` with the underlying reason. The Conductor
+then handles the stage failure under the ordinary rules. It records
+unexpected exceptions with their reason codes and fences discarded attempts
+before reusing a journal. The probe result, outage decision, and resulting
+Task transition share a transaction. Executors waiting for a VM release
+their reservations during the outage. If the retry candidates are withdrawn,
+the stall monitor reevaluates the available Task evidence.
 
 `recovery.deadlineMs` applies to waits for host outages, provider usage
 resets, and transient stage retries. The default is 30 minutes and the
 maximum is 24 hours. A usage limit that resets in hours goes to the
 Operator unless the configured deadline allows enough time for the reset.
 A usage limit without a verified reset time also goes to the Operator.
+Current CLI adapters do not record a reset time. Production usage-limit
+failures go to the Operator until `usage-limit-reset-capture` is implemented.
 An expired wait becomes a `recovery-deadline-passed` hold. The Operator
-can also resume before the deadline to cancel the wait. The wait and budget
-holds have a resume action in Workplace. Review `task.recovery-attempt`,
+can use the resume action in Workplace to cancel a wait before its
+deadline. During a host network outage, that action preserves a scheduled
+transient stage retry and its deadline so it can still run as a probe.
+Budget holds also have a resume action. Review `task.recovery-attempt`,
 `task.recovery-duration`, and `task.recovery-exhausted` for measured usage.
 Invalid private recovery settings pause the Conductor and report a
 configuration error. Correct the settings and restart Workplace to resume.
