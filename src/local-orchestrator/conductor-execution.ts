@@ -407,6 +407,6 @@ export function recordConductorBoundary(
   expected?: ConductorExecution,
 ) {
   const execution = expected ?? store.currentConductorExecution;
-  if (execution && isBoundaryStop(reason))
+  if (execution && !execution.boundaryStop && isBoundaryStop(reason))
     execution.boundaryStop = { kind: "boundary-violation", code: reason };
 }

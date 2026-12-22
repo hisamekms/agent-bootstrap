@@ -73,6 +73,7 @@ import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-pa
 import {
   recordGoalWorkflow,
   saveExecutorCheckpoint,
+  v2CollisionRebuildPending,
 } from "../src/local-orchestrator/workflow-store.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
 import { execFileSync } from "node:child_process";
@@ -9440,7 +9441,10 @@ for (const [code, holdReason, priorBoundary] of [
       options.onOpen = async () => {
         opening.resolve();
         await finishOpen.promise;
-        if (priorBoundary) recordConductorBoundary(f.store, priorBoundary);
+        if (priorBoundary) {
+          recordConductorBoundary(f.store, priorBoundary);
+          recordConductorBoundary(f.store, "scan-incomplete");
+        }
         throw new Error(code);
       };
       assert.equal(await conductor.tick(), true);
@@ -9578,6 +9582,9 @@ for (const [failure, overlappingAdvisory] of [
         plannerOverturnBoundaryHeld: true,
         wait: { nextAutomatic: null },
       });
+      assert.partialDeepStrictEqual(f.store.workplaceUpdateResumable(), [
+        { ref: answer.taskRef, holdCode: held.holdReason },
+      ]);
       assert.equal(await conductor.tick(), false);
       assert.equal(f.store.v2OperatorNote(f.taskId), undefined);
       f.store.resumeV2Task(f.taskId, held.revision, "operator-ui");
@@ -9602,6 +9609,29 @@ for (const [failure, overlappingAdvisory] of [
           decision: "operator-resume",
         },
       );
+      if (failure === "credential-leak") {
+        const nextPin = { ...repo.candidatePin, candidate: repo.commitHead() };
+        f.changePin(nextPin);
+        await conductor.tickAndWait();
+        assert.partialDeepStrictEqual(f.stage(), {
+          stage: "check",
+          holdReason: null,
+          candidateCommit: nextPin.candidate,
+        });
+        await conductor.tickAndWait();
+        const laterHold = f.stage();
+        assert.partialDeepStrictEqual(laterHold, {
+          stage: "check",
+          holdReason: "credential-leak",
+        });
+        assert.throws(
+          () =>
+            f.store.resumeV2Task(f.taskId, laterHold.revision, "operator-ui"),
+          { code: "invalid-transition" },
+        );
+        assert.deepEqual(f.store.workplaceUpdateResumable(), []);
+        assert.deepEqual(f.stage(), laterHold);
+      }
     } finally {
       gateVerdict.resolve(checkExit());
       advisoryVerdict.resolve(checkExit());
@@ -9652,13 +9682,155 @@ test("restart holds a pending Planner correction when the old execution never se
   });
   assert.equal(store.nextStartableV2Task(), null);
   assert.equal(store.v2OperatorNote(f.taskId), undefined);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .find(({ kind }) => kind === "task.stage-changed")?.data,
+    {
+      reason: "planner-overturn-boundary",
+      stop: {
+        kind: "boundary-violation",
+        code: "unknown-stop",
+        originalCode: "runtime-restarted",
+      },
+    },
+  );
   store.resumeV2Task(f.taskId, held.revision, "operator-ui");
   assert.partialDeepStrictEqual(store.v2Task(f.taskId), {
     stage: "implement",
     holdReason: null,
     journalAttempt: before.journalAttempt + 1,
   });
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .find(({ kind }) => kind === "task.work-session-reset-requested")?.data,
+    {
+      revision: store.v2Task(f.taskId)!.revision,
+      reason: "unknown-stop",
+      decision: "operator-resume",
+    },
+  );
   assert.match(store.v2OperatorNote(f.taskId)!, /Use descending order/);
+});
+
+test("resuming a credential-leak hold during collision rebuild delivers the Planner correction to the Executor", async () => {
+  const importing = Promise.withResolvers<void>();
+  const finishImport = Promise.withResolvers<void>();
+  const instructions: (string | undefined)[] = [];
+  const imports: string[] = [];
+  let main = base;
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+    currentMain: () => main,
+    async importV2Base(commit) {
+      imports.push(commit);
+      if (imports.length === 1) {
+        importing.resolve();
+        await finishImport.promise;
+        recordConductorBoundary(f.store, "credential-leak");
+      }
+    },
+    async runWorker(taskId) {
+      instructions.push(f.store.v2OperatorNote(taskId));
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    for (let i = 0; i < 4; i++) await conductor.tickAndWait();
+    assert.equal(f.stage().stage, "check");
+    const collision = holdForDiagnosis(f, "collision-limit", f.taskId, {
+      collisions: 3,
+    });
+    const rebuilding = f.store.operatorV2TaskAction(
+      f.taskId,
+      collision.revision,
+      "rebuild",
+      "operator-ui",
+    )!;
+    assert.equal(rebuilding.stage, "implement");
+    assert.equal(await conductor.tick(), true);
+    const [running] = conductor.executions;
+    assert.ok(running);
+    await Promise.race([
+      importing.promise,
+      conductor.waitForCompletion(running.executionId).then(() => {
+        assert.fail("Implement settled before base import");
+      }),
+    ]);
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+    finishImport.resolve();
+    await conductor.waitForCompletion(running.executionId);
+    const held = f.stage();
+    assert.partialDeepStrictEqual(held, {
+      stage: "implement",
+      holdReason: "credential-leak",
+      journalAttempt: rebuilding.journalAttempt,
+    });
+    assert.equal(
+      f.store.workflowRead((db) => v2CollisionRebuildPending(db, held)),
+      true,
+    );
+    assert.equal(f.store.v2OperatorNote(f.taskId), undefined);
+    using faulted = openTestStore(f.filename);
+    faulted.store.workflowRead((db) =>
+      db.exec(`
+        CREATE TEMP TRIGGER reject_rebuild_carry BEFORE INSERT ON events
+        WHEN NEW.kind = 'task.collision-rebuild-carried'
+        BEGIN SELECT RAISE(ABORT, 'fixture fault'); END;
+      `),
+    );
+    assert.throws(
+      () => faulted.store.resumeV2Task(f.taskId, held.revision, "operator-ui"),
+      { code: "write-failed" },
+    );
+    assert.deepEqual(f.stage(), held);
+    assert.equal(f.store.v2OperatorNote(f.taskId), undefined);
+    assert.equal(await conductor.tick(), false);
+    f.store.resumeV2Task(f.taskId, held.revision, "operator-ui");
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      journalAttempt: held.journalAttempt + 1,
+      roundTrips: held.roundTrips + 1,
+    });
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: f.taskId, limit: 30 })
+        .find(({ kind }) => kind === "task.work-session-reset-requested")?.data,
+      {
+        revision: f.stage().revision,
+        reason: "credential-leak",
+        decision: "operator-resume",
+      },
+    );
+    const previousWorkers = instructions.length;
+    main = "f".repeat(40);
+    f.changePin({ ...pin, base: main });
+    await conductor.tickAndWait();
+    assert.deepEqual(imports, [base, main]);
+    assert.equal(f.stage().baseMainCommit, main);
+    assert.equal(instructions.length, previousWorkers);
+    await conductor.tickAndWait();
+    assert.equal(f.stage().stage, "check");
+    assert.equal(instructions.length, previousWorkers + 1);
+    assert.match(instructions.at(-1)!, /Use descending order/);
+    assert.deepEqual(f.errors, []);
+  } finally {
+    finishImport.resolve();
+    await conductor.stop();
+  }
 });
 
 test("a Planner correction during Implement creates a new recovery stage run", async () => {
@@ -16450,6 +16622,7 @@ for (const [name, change] of [
   ["Check digest", { checkDigest }],
   ["credential-leak hold", { holdReason: "credential-leak" }],
   ["scan-incomplete hold", { holdReason: "scan-incomplete" }],
+  ["unknown-stop hold", { holdReason: "unknown-stop" }],
   ["stage", { stage: "check" }],
   ["Goal discard", null],
 ] as const) {

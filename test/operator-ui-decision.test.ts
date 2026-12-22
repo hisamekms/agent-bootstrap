@@ -8739,6 +8739,12 @@ test("Workplace shows a pending Planner correction on a boundary hold and lets t
         revision,
         holdReason: "unknown-stop",
         plannerOverturnBoundaryHeld: true,
+        wait: {
+          waitingFor: "unknown-stop",
+          nextAutomatic: null,
+          since: "2026-12-06T00:00:00.000Z",
+          lastProgressAt: "2026-12-06T00:00:00.000Z",
+        },
       },
     },
     {
@@ -8751,6 +8757,10 @@ test("Workplace shows a pending Planner correction on a boundary hold and lets t
   ) as unknown as TestElement;
   assert.match(controls.visibleText, /停止理由を確認できないため保留/);
   assert.match(controls.visibleText, /回答の見直しは反映待ちです/);
+  assert.match(
+    controls.visibleText,
+    /待機対象\s*停止理由を確認できないため保留/,
+  );
   assert.deepEqual(requests, []);
   click(`recovery-resume:${task.id}`, controls);
   await settle();

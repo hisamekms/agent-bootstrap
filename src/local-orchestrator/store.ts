@@ -4285,7 +4285,8 @@ ${text}`,
       { type: "planner-overturned" },
       budgets,
     );
-    transitionV2Task(db, audit, taskId, state.revision, {
+    const rebuildPending = v2CollisionRebuildPending(db, state);
+    const changed = transitionV2Task(db, audit, taskId, state.revision, {
       stage: revised.stage,
       reason: revised.reason,
       holdReason: revised.hold ?? null,
@@ -4296,6 +4297,15 @@ ${text}`,
       patchId: null,
       checkDigest: null,
     });
+    if (
+      rebuildPending &&
+      changed?.stage === "implement" &&
+      changed.journalAttempt > state.journalAttempt
+    )
+      audit.append("task.collision-rebuild-carried", "task", taskId, {
+        previousAttempt: state.journalAttempt,
+        journalAttempt: changed.journalAttempt,
+      });
     return revised;
   }
 
@@ -4837,6 +4847,7 @@ ${text}`,
             ? null
             : "withdraw-pending",
       });
+    const pendingCorrection = v2PlannerOverturnBoundaryHeld(db, current);
     if (stage === "merge-queue" && current.holdReason === "approval-stale")
       return this.#restartV2MergeReview(
         db,
@@ -4845,7 +4856,7 @@ ${text}`,
         this.v2MergeVersions(current),
         "operator-resume",
       );
-    if (v2CollisionRebuildPending(db, current))
+    if (!pendingCorrection && v2CollisionRebuildPending(db, current))
       return transitionV2Task(db, audit, taskId, revision, {
         stage,
         reason: "operator-resume",
@@ -4934,11 +4945,12 @@ ${text}`,
         });
       }
     }
-    const pendingCorrection = v2PlannerOverturnBoundaryHeld(db, current);
     const resetSession =
-      (stage === "implement" || pendingCorrection) &&
-      (current.holdReason === "credential-leak" ||
-        current.holdReason === "scan-incomplete");
+      ((stage === "implement" || pendingCorrection) &&
+        (current.holdReason === "credential-leak" ||
+          current.holdReason === "scan-incomplete")) ||
+      // An unknown boundary may have interrupted transcript screening.
+      (pendingCorrection && current.holdReason === "unknown-stop");
     if (resetSession && current.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
       audit.append("task.work-session-reset-requested", "task", taskId, {
         revision: revision + 1,

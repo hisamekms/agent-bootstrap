@@ -695,12 +695,20 @@ test("a pending Planner correction survives Conductor restart and waits for the 
         stage: "implement",
         holdReason: null,
         candidateCommit: null,
-        workSessionId: before.workSessionId,
+        revision: held.revision + 1,
         journalAttempt: before.journalAttempt + 1,
         roundTrips: before.roundTrips + 1,
       },
     },
   );
+  const reset = reopened.store
+    .listEvents({ subjectId: taskId, limit: 50 })
+    .find(({ kind }) => kind === "task.work-session-reset-requested");
+  assert.partialDeepStrictEqual(reset?.data, {
+    reason: "unknown-stop",
+    decision: "operator-resume",
+    revision: reopened.store.v2Task(taskId)!.revision,
+  });
   assert.match(reopened.store.v2OperatorNote(taskId)!, /Use descending order/);
   await reopened.store.recoverConductorExecutions(async () => true);
   assert.equal(
