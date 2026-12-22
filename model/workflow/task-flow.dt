@@ -266,6 +266,28 @@ context Workflow {
       HumanReview -> HumanReview
       MergeQueue -> MergeQueue
       changes hold = withdrawalPendingHold()
+
+    command holdForWorkflowSuspension(reason: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires suspensionReason { reason == "publish-disabled" || reason == "verification-unconfigured" || reason == "workflow-v1-configured" } else InvalidTaskTransition
+      requires replaceableHold {
+        !taskIsHeld(hold) || (reason == "workflow-v1-configured" && (hold == "publish-disabled" || hold == "verification-unconfigured"))
+      } else InvalidTaskTransition
+      changes hold = reason
+
+    command holdJournalAttemptLimit()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      changes hold = journalAttemptLimitHold()
   }
 
   // 6 は統合ジャーナルの MAX_REVISIONS。

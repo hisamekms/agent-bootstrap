@@ -8,6 +8,7 @@ const withdrawalPending = setHold(Workflow.withdrawalPendingHold());
 const approvalInputsUnavailable = setHold(
   Workflow.approvalInputsUnavailableHold(),
 );
+const journalAttemptLimit = setHold(Workflow.journalAttemptLimitHold());
 const acceptMerge = () => ok<{ Done: typeof clearHold }>({ Done: clearHold });
 const withdraw = () =>
   ok<{ Withdrawn: typeof clearHold }>({ Withdrawn: clearHold });
@@ -216,6 +217,22 @@ export const taskFlowCommands = {
     AiReview: () => ok({ AiReview: withdrawalPending }),
     HumanReview: () => ok({ HumanReview: withdrawalPending }),
     MergeQueue: () => ok({ MergeQueue: withdrawalPending }),
+  }),
+  holdForWorkflowSuspension: Workflow.decideHoldForWorkflowSuspensionTaskFlow({
+    Plan: (_, { reason }) => ok({ Plan: setHold(reason) }),
+    Implement: (_, { reason }) => ok({ Implement: setHold(reason) }),
+    Check: (_, { reason }) => ok({ Check: setHold(reason) }),
+    AiReview: (_, { reason }) => ok({ AiReview: setHold(reason) }),
+    HumanReview: (_, { reason }) => ok({ HumanReview: setHold(reason) }),
+    MergeQueue: (_, { reason }) => ok({ MergeQueue: setHold(reason) }),
+  }),
+  holdJournalAttemptLimit: Workflow.decideHoldJournalAttemptLimitTaskFlow({
+    Plan: () => ok({ Plan: journalAttemptLimit }),
+    Implement: () => ok({ Implement: journalAttemptLimit }),
+    Check: () => ok({ Check: journalAttemptLimit }),
+    AiReview: () => ok({ AiReview: journalAttemptLimit }),
+    HumanReview: () => ok({ HumanReview: journalAttemptLimit }),
+    MergeQueue: () => ok({ MergeQueue: journalAttemptLimit }),
   }),
   interrupted: Workflow.decideInterruptedTaskFlow(
     // TypeScript does not narrow the generated conditional return type by state.

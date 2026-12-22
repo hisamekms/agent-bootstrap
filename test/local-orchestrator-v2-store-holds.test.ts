@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { Workflow } from "../src/generated/domain/index.ts";
 import { pinnedCheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
 import { taskFlowFromAnyState } from "../src/local-orchestrator/conductor.ts";
+import { reservedConductorExecutions } from "../src/local-orchestrator/conductor-execution.ts";
 import {
   answerExecutorQuestion,
   executorQuestion,
@@ -18,8 +19,10 @@ import {
 import type { StopReason } from "../src/local-orchestrator/stop-reasons.ts";
 import { fixtureGit } from "./config-fixture.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { snapshotPrefix } from "./v2-store-hold-process.ts";
 
-const legacy = process.env.AB_STORE_HOLDS_REFERENCE === "1";
+const legacy = process.env.AB_STORE_HOLDS_PRELOAD === "reference";
+const unavailableWhileHeld = "unavailable approval inputs on a held task";
 const compareJournal = process.env.AB_STORE_HOLDS_COMPARE === "1";
 const base = "a".repeat(40);
 const candidate = "b".repeat(40);
@@ -129,7 +132,8 @@ function written(
     revision: before.revision + 1,
     updatedAt: event.at,
   };
-  assert.deepEqual(store.v2Task(before.taskId), row);
+  const saved = store.v2Task(before.taskId);
+  assert.deepEqual(saved, row);
   assert.deepEqual(event.data, {
     from: before.stage,
     to: row.stage,
@@ -147,13 +151,32 @@ function written(
     ...(row.checkDigest && { checkDigest: row.checkDigest }),
     ...(row.prNumber && { prNumber: row.prNumber }),
   });
-  if (
-    compareJournal &&
-    !(reason === "approval-inputs-unavailable" && before.holdReason !== null)
-  ) {
-    // 比較時は fixture ごとに変わる ID・時刻・Git の fixture コミットだけをそろえる。
-    const ids = new Map<string, string>();
-    const snapshot = JSON.stringify(events, (_key, value: unknown) => {
+  snapshot(
+    store,
+    before,
+    events,
+    reason === "approval-inputs-unavailable" && before.holdReason !== null
+      ? unavailableWhileHeld
+      : reason,
+    reason === "approve-checks" || reason === "reject-checks"
+      ? before.baseMainCommit
+      : null,
+  );
+}
+
+function snapshot(
+  store: Store,
+  before: V2Task,
+  events: ReturnType<typeof since>,
+  label: string,
+  fixtureCommit: string | null = null,
+) {
+  if (!compareJournal) return;
+  // fixture ごとに変わる ID・時刻・Git コミットをそろえる。
+  const ids = new Map<string, string>();
+  const normalized = JSON.stringify(
+    { label, before, task: store.v2Task(before.taskId), events },
+    (_key, value: unknown) => {
       if (typeof value !== "string") return value;
       if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value))
         return "<timestamp>";
@@ -165,219 +188,305 @@ function written(
         if (!ids.has(value)) ids.set(value, "uuid-" + ids.size);
         return ids.get(value);
       }
-      if (
-        (reason === "approve-checks" || reason === "reject-checks") &&
-        value === before.baseMainCommit
-      )
-        return "<fixture-commit>";
-      return value;
-    });
-    console.log("STORE_HOLD_JOURNAL " + snapshot);
-  }
+      return value === fixtureCommit ? "<fixture-commit>" : value;
+    },
+  );
+  console.log(snapshotPrefix + normalized);
 }
 
-function unchanged(store: Store, state: V2Task, after: string) {
+function unchanged(
+  store: Store,
+  state: V2Task,
+  after: string,
+  label = "unchanged",
+  fixtureCommit: string | null = null,
+) {
+  const events = since(store, state, after);
   assert.deepEqual(store.v2Task(state.taskId), state);
-  assert.deepEqual(since(store, state, after), []);
+  assert.deepEqual(events, []);
+  snapshot(store, state, events, label, fixtureCommit);
 }
 
-for (const [attempt, discarded] of [
+function rejectStageAudit(store: Store) {
+  store.workflowWrite((db) =>
+    db.exec(`CREATE TRIGGER reject_stage_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'task.stage-changed'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+  );
+}
+
+function auditFailure(
+  store: Store,
+  state: V2Task,
+  after: string,
+  apply: () => unknown,
+  fixtureCommit: string | null = null,
+) {
+  rejectStageAudit(store);
+  const events = store.listEvents({ limit: 100 });
+  assert.throws(apply, { code: "write-failed" });
+  assert.deepEqual(store.listEvents({ limit: 100 }), events);
+  unchanged(store, state, after, "audit-failed", fixtureCommit);
+}
+
+for (const [attempt, discarded, auditFails = false] of [
   [4, false],
   [4, true],
   [MAX_V2_JOURNAL_ATTEMPT, true],
+  [4, true, true],
 ] as const) {
-  test(["discarded Conductor attempt", attempt, discarded].join(" "), () => {
-    using f = orchestratorFixture("store-hold-fence-");
-    const { store } = f;
-    const state = seed(store, "implement", null, { journalAttempt: attempt });
-    if (discarded)
-      store.workflowWrite((_, audit) => {
-        audit.append("conductor.effect-authorized", "task", state.taskId, {
-          executionId: "discarded",
-          running: true,
+  test(
+    [
+      "discarded Conductor attempt",
+      attempt,
+      discarded,
+      "audit fails",
+      auditFails,
+    ].join(" "),
+    () => {
+      using f = orchestratorFixture("store-hold-fence-");
+      const { store } = f;
+      const state = seed(store, "implement", null, { journalAttempt: attempt });
+      if (discarded)
+        store.workflowWrite((_, audit) => {
+          audit.append("conductor.effect-authorized", "task", state.taskId, {
+            executionId: "discarded",
+            running: true,
+          });
+          audit.append("conductor.execution-finished", "task", state.taskId, {
+            executionId: "discarded",
+            outcome: "discarded",
+            work: "stage",
+            version: { task: { stage: state.stage, attempt } },
+          });
         });
-        audit.append("conductor.execution-finished", "task", state.taskId, {
-          executionId: "discarded",
-          outcome: "discarded",
-          work: "stage",
-          version: { task: { stage: state.stage, attempt } },
-        });
+      const execution = store.reserveConductorExecution("next", {
+        work: "stage",
+        task: state,
       });
-    const execution = store.reserveConductorExecution("next", {
+      assert.ok(execution);
+      try {
+        const after = journal(store, state)[0]!.id;
+        const fence = () =>
+          store.runConductorExecution(execution, () =>
+            store.fenceDiscardedConductorAttempt(state),
+          );
+        if (auditFails) {
+          auditFailure(store, state, after, fence);
+          return;
+        }
+        assert.equal(fence(), discarded);
+        if (!discarded) {
+          unchanged(store, state, after);
+          return;
+        }
+        const exhausted = attempt === MAX_V2_JOURNAL_ATTEMPT;
+        written(
+          store,
+          state,
+          after,
+          exhausted ? "journal-attempt-limit" : "conductor-stale-result",
+          exhausted
+            ? { holdReason: "journal-attempt-limit" }
+            : { journalAttempt: attempt + 1 },
+          ["task.stage-changed", "conductor.result-applied"],
+          exhausted
+            ? { kind: "budget-exhausted", code: "journal-attempt-limit" }
+            : undefined,
+        );
+      } finally {
+        if (auditFails) reservedConductorExecutions.delete(execution.id);
+        else
+          store.settleConductorExecution(execution, {
+            executionId: execution.id,
+            outcome: "interrupted",
+          });
+      }
+    },
+  );
+}
+
+for (const [hold, auditFails = false] of [
+  ["executor-question"],
+  ["task-budget"],
+  ["credential-leak"],
+  ["executor-question", true],
+] as const) {
+  test(
+    "screened human answer while held for " +
+      hold +
+      ", audit fails " +
+      auditFails,
+    () => {
+      using f = orchestratorFixture("store-hold-question-");
+      const { store } = f;
+      const state = seed(store, "implement", hold);
+      const id = store.workflowWrite((db, audit) => {
+        saveExecutorQuestion(db, audit, state, question);
+        return executorQuestion(db, state)!.id;
+      });
+      const after = journal(store, state)[0]!.id;
+      const answer = () =>
+        store.operatorAnswerExecutorQuestion(
+          state.taskId,
+          state.revision,
+          id,
+          "Fixture answer.",
+          "cli",
+          true,
+        );
+      if (auditFails) {
+        auditFailure(store, state, after, answer);
+        assert.equal(
+          store.workflowRead((db) => executorQuestion(db, state)?.answered),
+          false,
+        );
+      } else if (hold === "credential-leak") {
+        assert.throws(answer, invalid);
+        unchanged(store, state, after);
+      } else {
+        assert.equal(answer(), null);
+        written(
+          store,
+          state,
+          after,
+          "credential-leak",
+          { holdReason: "credential-leak" },
+          ["task.stage-changed"],
+          { kind: "boundary-violation", code: "credential-leak" },
+        );
+        assert.equal(
+          store.workflowRead((db) => executorQuestion(db, state)?.answered),
+          false,
+        );
+      }
+    },
+  );
+}
+
+for (const mode of ["valid", "queue-audit-fails", "boundary-audit-fails"]) {
+  test("Planner correction waits for a reserved execution: " + mode, () => {
+    using f = orchestratorFixture("store-hold-overturn-");
+    const { store } = f;
+    const starting = seed(store, "implement");
+    const before = store.workflowWrite((db, audit) => {
+      saveExecutorQuestion(db, audit, starting, question, "executor-fixture");
+      const result = answerExecutorQuestion(
+        db,
+        audit,
+        starting,
+        executorQuestion(db, starting)!,
+        "Use ascending order.",
+        {
+          writer: "planner",
+          executionId: "planner-fixture",
+          grounding: { basis: "repo-doc", citations: ["docs/example.md:1"] },
+        },
+      );
+      assert.ok(result.ok && result.next);
+      return result.next;
+    });
+    const answerId = journal(store, before).find(
+      ({ kind }) => kind === "task.question-answered",
+    )!.id;
+    const execution = store.reserveConductorExecution("active", {
       work: "stage",
-      task: state,
+      task: before,
     });
     assert.ok(execution);
     try {
-      const after = journal(store, state)[0]!.id;
-      assert.equal(
-        store.runConductorExecution(execution, () =>
-          store.fenceDiscardedConductorAttempt(state),
-        ),
-        discarded,
+      const after = journal(store, before)[0]!.id;
+      assert.throws(
+        () =>
+          store.overturnPlannerAnswer(
+            before.taskId,
+            answerId,
+            "Use descending order.",
+            before.revision - 1,
+          ),
+        invalid,
       );
-      if (!discarded) {
-        unchanged(store, state, after);
-        return;
-      }
-      const exhausted = attempt === MAX_V2_JOURNAL_ATTEMPT;
-      written(
-        store,
-        state,
-        after,
-        exhausted ? "journal-attempt-limit" : "conductor-stale-result",
-        exhausted
-          ? { holdReason: "journal-attempt-limit" }
-          : { journalAttempt: attempt + 1 },
-        ["task.stage-changed", "conductor.result-applied"],
-        exhausted
-          ? { kind: "budget-exhausted", code: "journal-attempt-limit" }
-          : undefined,
-      );
-    } finally {
-      store.settleConductorExecution(execution, {
-        executionId: execution.id,
-        outcome: "interrupted",
-      });
-    }
-  });
-}
-
-for (const hold of ["executor-question", "task-budget", "credential-leak"]) {
-  test("screened human answer while held for " + hold, () => {
-    using f = orchestratorFixture("store-hold-question-");
-    const { store } = f;
-    const state = seed(store, "implement", hold);
-    const id = store.workflowWrite((db, audit) => {
-      saveExecutorQuestion(db, audit, state, question);
-      return executorQuestion(db, state)!.id;
-    });
-    const after = journal(store, state)[0]!.id;
-    const answer = () =>
-      store.operatorAnswerExecutorQuestion(
-        state.taskId,
-        state.revision,
-        id,
-        "Fixture answer.",
-        "cli",
-        true,
-      );
-    if (hold === "credential-leak") {
-      assert.throws(answer, invalid);
-      unchanged(store, state, after);
-    } else {
-      assert.equal(answer(), null);
-      written(
-        store,
-        state,
-        after,
-        "credential-leak",
-        { holdReason: "credential-leak" },
-        ["task.stage-changed"],
-        { kind: "boundary-violation", code: "credential-leak" },
-      );
-      assert.equal(
-        store.workflowRead((db) => executorQuestion(db, state)?.answered),
-        false,
-      );
-    }
-  });
-}
-
-test("Planner correction waits for a reserved execution and preserves its boundary stop", () => {
-  using f = orchestratorFixture("store-hold-overturn-");
-  const { store } = f;
-  const starting = seed(store, "implement");
-  const before = store.workflowWrite((db, audit) => {
-    saveExecutorQuestion(db, audit, starting, question, "executor-fixture");
-    const result = answerExecutorQuestion(
-      db,
-      audit,
-      starting,
-      executorQuestion(db, starting)!,
-      "Use ascending order.",
-      {
-        writer: "planner",
-        executionId: "planner-fixture",
-        grounding: { basis: "repo-doc", citations: ["docs/example.md:1"] },
-      },
-    );
-    assert.ok(result.ok && result.next);
-    return result.next;
-  });
-  const answerId = journal(store, before).find(
-    ({ kind }) => kind === "task.question-answered",
-  )!.id;
-  const execution = store.reserveConductorExecution("active", {
-    work: "stage",
-    task: before,
-  });
-  assert.ok(execution);
-  try {
-    const after = journal(store, before)[0]!.id;
-    assert.throws(
-      () =>
+      unchanged(store, before, after);
+      const overturn = () =>
         store.overturnPlannerAnswer(
           before.taskId,
           answerId,
           "Use descending order.",
-          before.revision - 1,
-        ),
-      invalid,
-    );
-    unchanged(store, before, after);
-    assert.deepEqual(
-      store.overturnPlannerAnswer(
-        before.taskId,
-        answerId,
-        "Use descending order.",
-        before.revision,
-      ),
-      { ok: true, delivery: "pending" },
-    );
-    written(
-      store,
-      before,
-      after,
-      "planner-overturn-pending",
-      { holdReason: "planner-overturn-pending" },
-      ["decision.planner-overturned", "task.stage-changed"],
-      { kind: "human-only", code: "planner-overturn-pending" },
-    );
-    const pending = store.v2Task(before.taskId)!;
-    const next = journal(store, pending)[0]!.id;
-    execution.boundaryStop = {
-      kind: "boundary-violation",
-      code: "credential-leak",
-    };
-    store.settleConductorExecution(execution, {
-      executionId: execution.id,
-      outcome: "failed",
-    });
-    written(
-      store,
-      pending,
-      next,
-      "planner-overturn-boundary",
-      { holdReason: "credential-leak" },
-      ["conductor.execution-finished", "task.stage-changed"],
-      execution.boundaryStop,
-    );
-  } finally {
-    store.settleConductorExecution(execution, {
-      executionId: execution.id,
-      outcome: "interrupted",
-    });
-  }
-});
+          before.revision,
+        );
+      if (mode === "queue-audit-fails") {
+        const note = store.getGoalNote(before.goalId);
+        auditFailure(store, before, after, overturn);
+        assert.deepEqual(store.getGoalNote(before.goalId), note);
+        assert.equal(
+          store.workflowRead((db) =>
+            db
+              .query("SELECT 1 FROM task_retry_notes WHERE task_id = ?")
+              .get(before.taskId),
+          ),
+          null,
+        );
+        return;
+      }
+      assert.deepEqual(overturn(), { ok: true, delivery: "pending" });
+      written(
+        store,
+        before,
+        after,
+        "planner-overturn-pending",
+        { holdReason: "planner-overturn-pending" },
+        ["decision.planner-overturned", "task.stage-changed"],
+        { kind: "human-only", code: "planner-overturn-pending" },
+      );
+      const pending = store.v2Task(before.taskId)!;
+      const next = journal(store, pending)[0]!.id;
+      execution.boundaryStop = {
+        kind: "boundary-violation",
+        code: "credential-leak",
+      };
+      const settle = () =>
+        store.settleConductorExecution(execution, {
+          executionId: execution.id,
+          outcome: "failed",
+        });
+      if (mode === "boundary-audit-fails") {
+        auditFailure(store, pending, next, settle);
+        return;
+      }
+      settle();
+      written(
+        store,
+        pending,
+        next,
+        "planner-overturn-boundary",
+        { holdReason: "credential-leak" },
+        ["conductor.execution-finished", "task.stage-changed"],
+        execution.boundaryStop,
+      );
+    } finally {
+      if (mode !== "valid") reservedConductorExecutions.delete(execution.id);
+      else
+        store.settleConductorExecution(execution, {
+          executionId: execution.id,
+          outcome: "interrupted",
+        });
+    }
+  });
+}
 
 for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
-  for (const observed of [false, true]) {
-    test([action, "with matching observation", observed].join(" "), () => {
+  for (const [stage, mode] of [
+    ["implement", "stale"],
+    ["implement", "valid"],
+    ["plan", "stale"],
+    ["plan", "valid"],
+    ["plan", "audit-fails"],
+  ] as const) {
+    test([action, "from", stage, mode].join(" "), () => {
       using f = orchestratorFixture("store-hold-observed-");
       const { store } = f;
       // 修正中に旧 PR のマージが観測された場合。
-      const state = seed(store, "implement", "merged-unbound", {
+      const state = seed(store, stage, "merged-unbound", {
         prNumber: 7,
         candidateDigest: "candidate",
         patchId: "patch",
@@ -388,7 +497,7 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
         audit.append("task.publish-result", "task", state.taskId, {
           step: "observe-merge",
           state: "merged",
-          heldRevision: observed ? state.revision : state.revision - 1,
+          heldRevision: mode === "stale" ? state.revision - 1 : state.revision,
           number: 7,
           head,
         }),
@@ -396,9 +505,13 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
       const after = journal(store, state)[0]!.id;
       const apply = () =>
         store.operatorV2TaskAction(state.taskId, state.revision, action, "cli");
-      if (!observed) {
+      if (mode === "stale") {
         assert.throws(apply, invalid);
         unchanged(store, state, after);
+        return;
+      }
+      if (mode === "audit-fails") {
+        auditFailure(store, state, after, apply);
         return;
       }
       assert.ok(apply());
@@ -425,15 +538,25 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
   }
 }
 
-for (const [action, hold, roundTrips] of [
+for (const [action, hold, roundTrips, auditFails = false] of [
   ["approve-checks", "check-approval-required", 0],
   ["reject-checks", "check-approval-required", 0],
   ["reject-checks", "check-approval-required", 1],
   ["approve-checks", "credential-leak", 0],
   ["reject-checks", "credential-leak", 0],
+  ["approve-checks", "check-approval-required", 0, true],
+  ["reject-checks", "check-approval-required", 0, true],
 ] as const) {
   test(
-    [action, "from", hold, "after", roundTrips, "round trips"].join(" "),
+    [
+      action,
+      "from",
+      hold,
+      "after",
+      roundTrips,
+      "round trips, audit fails",
+      auditFails,
+    ].join(" "),
     () => {
       using f = orchestratorFixture("store-hold-checks-");
       const { store, root } = f;
@@ -471,7 +594,11 @@ for (const [action, hold, roundTrips] of [
         store.operatorV2TaskAction(state.taskId, state.revision, action, "cli");
       if (hold !== "check-approval-required") {
         assert.throws(apply, invalid);
-        unchanged(store, state, after);
+        unchanged(store, state, after, "invalid Check decision", commit);
+        return;
+      }
+      if (auditFails) {
+        auditFailure(store, state, after, apply, commit);
         return;
       }
       assert.ok(apply());
@@ -525,18 +652,12 @@ for (const mode of [
         "rebuild",
         "cli",
       );
-    if (mode === "audit-fails")
-      store.workflowWrite((db) =>
-        db.exec(
-          "CREATE TRIGGER reject_stage_audit BEFORE INSERT ON events WHEN NEW.kind = 'task.stage-changed' " +
-            "BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END",
-        ),
-      );
-    if (mode === "wrong-hold" || mode === "audit-fails") {
-      assert.throws(
-        apply,
-        mode === "wrong-hold" ? invalid : { code: "write-failed" },
-      );
+    if (mode === "audit-fails") {
+      auditFailure(store, state, after, apply);
+      return;
+    }
+    if (mode === "wrong-hold") {
+      assert.throws(apply, invalid);
       unchanged(store, state, after);
       return;
     }
@@ -576,15 +697,21 @@ for (const mode of [
   });
 }
 
-for (const [stage, hold] of [
+for (const [stage, hold, auditFails = false] of [
   ["merge-queue", null],
   ["merge-queue", "credential-leak"],
   ["check", null],
+  ["merge-queue", null, true],
 ] as const) {
   test(
-    ["unavailable merge approval inputs at", stage, "with hold", hold].join(
-      " ",
-    ),
+    [
+      "unavailable merge approval inputs at",
+      stage,
+      "with hold",
+      hold,
+      "audit fails",
+      auditFails,
+    ].join(" "),
     () => {
       using f = orchestratorFixture("store-hold-approval-inputs-");
       const { store } = f;
@@ -599,12 +726,17 @@ for (const [stage, hold] of [
       // 2026-12-22 の決定。通常の呼び出し元は保留のない MergeQueue のみ。
       // 旧 DB / 呼び出しの不整合     | 旧                          | 新
       // MergeQueue + credential-leak | approval-inputs-unavailable | credential-leak
-      if (!legacy && hold) {
-        assert.equal(store.restartV2MergeApproval(state), null);
-        unchanged(store, state, after);
+      const restart = () => store.restartV2MergeApproval(state);
+      if (auditFails) {
+        auditFailure(store, state, after, restart);
         return;
       }
-      assert.ok(store.restartV2MergeApproval(state));
+      if (!legacy && hold) {
+        assert.equal(restart(), null);
+        unchanged(store, state, after, unavailableWhileHeld);
+        return;
+      }
+      assert.ok(restart());
       written(
         store,
         state,
@@ -619,40 +751,239 @@ for (const [stage, hold] of [
 }
 
 for (const reason of ["operator-withdraw", "goal-discard"] as const) {
+  for (const auditFails of [false, true]) {
+    test(
+      "withdrawal request from " + reason + ", audit fails " + auditFails,
+      () => {
+        using f = orchestratorFixture("store-hold-withdraw-");
+        const { store } = f;
+        const active = reason === "operator-withdraw";
+        const state = seed(store, active ? "implement" : "plan", "no-changes", {
+          roundTrips: 1,
+        });
+        const after = journal(store, state)[0]!.id;
+        const withdraw = () =>
+          active
+            ? store.operatorV2TaskAction(
+                state.taskId,
+                state.revision,
+                "withdraw",
+                "cli",
+              )
+            : store.discardV2Goal(
+                state.goalId,
+                store.getGoal(state.goalId)!.ref,
+                "cli",
+              );
+        if (auditFails) {
+          auditFailure(store, state, after, withdraw);
+          return;
+        }
+        assert.ok(withdraw());
+        written(
+          store,
+          state,
+          after,
+          reason,
+          { holdReason: "withdraw-pending" },
+          active
+            ? ["task.operator-action", "task.stage-changed"]
+            : ["task.stage-changed"],
+          { kind: "human-only", code: "withdraw-pending" },
+        );
+      },
+    );
+  }
+}
+
+for (const action of ["approve", "revise"] as const) {
+  for (const auditFails of [false, true]) {
+    test(
+      "operator " + action + " from HumanReview, audit fails " + auditFails,
+      () => {
+        using f = orchestratorFixture("store-hold-review-");
+        const { store } = f;
+        const state = seed(store, "human-review", null, {
+          prNumber: 7,
+          roundTrips: 1,
+          candidateDigest: "candidate",
+          patchId: "patch",
+        });
+        store.workflowWrite((_, audit) =>
+          audit.append("task.publish-ready", "task", state.taskId, {
+            number: state.prNumber,
+            head: state.candidateCommit,
+            base: state.baseMainCommit,
+            journalAttempt: state.journalAttempt,
+          }),
+        );
+        const after = journal(store, state)[0]!.id;
+        const revise = action === "revise";
+        const apply = () =>
+          store.operatorV2TaskAction(
+            state.taskId,
+            state.revision,
+            action,
+            "cli",
+            ...(revise ? ["Revise the example."] : []),
+          );
+        if (auditFails) {
+          auditFailure(store, state, after, apply);
+          assert.equal(
+            store.workflowRead((db) =>
+              db
+                .query("SELECT 1 FROM task_retry_notes WHERE task_id = ?")
+                .get(state.taskId),
+            ),
+            null,
+          );
+          return;
+        }
+        assert.ok(apply());
+        written(
+          store,
+          state,
+          after,
+          revise ? "operator-revise" : "operator-approve",
+          revise
+            ? {
+                stage: "implement",
+                roundTrips: 2,
+                holdReason: "round-trip-limit",
+                journalAttempt: state.journalAttempt + 1,
+                candidateCommit: null,
+                candidateDigest: null,
+                patchId: null,
+              }
+            : { stage: "merge-queue" },
+          ["task.operator-action", "task.stage-changed"],
+          revise
+            ? { kind: "budget-exhausted", code: "round-trip-limit" }
+            : undefined,
+        );
+      },
+    );
+  }
+}
+
+for (const [reason, auditFails = false] of [
+  ["publish-disabled"],
+  ["verification-unconfigured"],
+  ["workflow-v1-configured"],
+  ["workflow-v1-configured", true],
+] as const) {
+  test("workflow suspension: " + reason + ", audit fails " + auditFails, () => {
+    using f = orchestratorFixture("store-hold-suspension-");
+    const { store } = f;
+    const states = [
+      seed(store, "plan"),
+      seed(store, "implement", "publish-disabled", { roundTrips: 1 }),
+      seed(store, "check", "verification-unconfigured"),
+      seed(store, "merge-queue", "credential-leak"),
+      seed(store, "human-review", "merged-unbound"),
+      seed(store, "done"),
+    ];
+    const malformed = seed(store, "plan");
+    store.workflowWrite((db) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query(
+          "UPDATE task_stages SET hold_reason = '', revision = revision + 1 WHERE task_id = ?",
+        ).run(malformed.taskId);
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
+    states.push(store.v2Task(malformed.taskId)!);
+    const inactive = seed(store, "plan");
+    store.workflowWrite((db) =>
+      db
+        .query("UPDATE goals SET status = 'cancelled' WHERE id = ?")
+        .run(inactive.goalId),
+    );
+    states.push(inactive);
+    const rows = states.map((state) => ({
+      state,
+      after: journal(store, state)[0]!.id,
+    }));
+    const apply = () => store.holdSuspendedV2Tasks(reason);
+    if (auditFails) {
+      // 一括更新の途中の監査を落とし、先に更新した行も巻き戻ることを検査する。
+      store.workflowWrite((db) =>
+        db.exec(`CREATE TRIGGER reject_suspension_audit BEFORE INSERT ON events
+          WHEN NEW.kind = 'task.stage-changed' AND EXISTS (
+            SELECT 1 FROM events WHERE kind = 'task.stage-changed'
+              AND json_extract(data, '$.reason') = 'workflow-v1-configured'
+          )
+          BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+      );
+      assert.throws(apply, { code: "write-failed" });
+    } else apply();
+    for (const { state, after } of rows) {
+      const replace =
+        reason === "workflow-v1-configured" &&
+        (state.holdReason === "publish-disabled" ||
+          state.holdReason === "verification-unconfigured");
+      if (
+        auditFails ||
+        state === inactive ||
+        state.stage === "done" ||
+        (state.holdReason !== null && !replace)
+      ) {
+        unchanged(store, state, after);
+      } else {
+        written(
+          store,
+          state,
+          after,
+          reason,
+          { holdReason: reason },
+          ["task.stage-changed"],
+          { kind: "human-only", code: reason },
+        );
+      }
+    }
+  });
+}
+
+for (const auditFails of [false, true]) {
   test(
-    "withdrawal request from " + reason + " keeps its stage and round trips",
+    "journal attempt cap replaces the requested change, audit fails " +
+      auditFails,
     () => {
-      using f = orchestratorFixture("store-hold-withdraw-");
+      using f = orchestratorFixture("store-hold-journal-limit-");
       const { store } = f;
-      const active = reason === "operator-withdraw";
-      const state = seed(store, active ? "implement" : "plan", "no-changes", {
+      const state = seed(store, "check", "collision-limit", {
+        journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
         roundTrips: 1,
+        candidateDigest: "candidate",
+        patchId: "patch",
       });
       const after = journal(store, state)[0]!.id;
-      assert.ok(
-        active
-          ? store.operatorV2TaskAction(
-              state.taskId,
-              state.revision,
-              "withdraw",
-              "cli",
-            )
-          : store.discardV2Goal(
-              state.goalId,
-              store.getGoal(state.goalId)!.ref,
-              "cli",
-            ),
-      );
+      const apply = () =>
+        store.transitionV2Task(state.taskId, state.revision, {
+          stage: "implement",
+          reason: "fixture retry",
+          holdReason: null,
+          journalAttempt: state.journalAttempt + 1,
+          roundTrips: 2,
+          candidateCommit: null,
+          candidateDigest: null,
+          patchId: null,
+        });
+      if (auditFails) {
+        auditFailure(store, state, after, apply);
+        return;
+      }
+      assert.ok(apply());
       written(
         store,
         state,
         after,
-        reason,
-        { holdReason: "withdraw-pending" },
-        active
-          ? ["task.operator-action", "task.stage-changed"]
-          : ["task.stage-changed"],
-        { kind: "human-only", code: "withdraw-pending" },
+        "journal-attempt-limit",
+        { holdReason: "journal-attempt-limit" },
+        ["task.stage-changed"],
+        { kind: "budget-exhausted", code: "journal-attempt-limit" },
       );
     },
   );
@@ -669,6 +1000,29 @@ test("withdrawal request rejects a terminal task without a journal entry", () =>
         requestV2TaskWithdrawal(db, audit, state, "goal-discard"),
       ),
     { code: "invalid-params" },
+  );
+  unchanged(store, state, after);
+});
+
+test("operator withdrawal and Goal discard preserve an unbound observed merge", () => {
+  using f = orchestratorFixture("store-hold-unbound-withdrawal-");
+  const { store } = f;
+  const state = seed(store, "merge-queue", "merged-unbound", { prNumber: 7 });
+  const after = journal(store, state)[0]!.id;
+  assert.throws(
+    () =>
+      store.operatorV2TaskAction(
+        state.taskId,
+        state.revision,
+        "withdraw",
+        "cli",
+      ),
+    invalid,
+  );
+  assert.equal(
+    store.discardV2Goal(state.goalId, store.getGoal(state.goalId)!.ref, "cli")
+      .status,
+    "discarding",
   );
   unchanged(store, state, after);
 });
@@ -719,6 +1073,30 @@ test(
         ...check,
         state: "MergeQueue",
       }),
+      taskFlowFromAnyState.holdForWorkflowSuspension(implement, {
+        reason: "credential-leak",
+      }),
+      taskFlowFromAnyState.holdForWorkflowSuspension(check, {
+        reason: "workflow-v1-configured",
+      }),
+      taskFlowFromAnyState.holdForWorkflowSuspension(
+        { ...implement, hold: "verification-unconfigured" },
+        {
+          reason: "publish-disabled",
+        },
+      ),
+      taskFlowFromAnyState.holdForWorkflowSuspension(
+        { ...implement, hold: "credential-leak" },
+        {
+          reason: "verification-unconfigured",
+        },
+      ),
+      taskFlowFromAnyState.holdForWorkflowSuspension(
+        { ...implement, hold: "publish-disabled" },
+        {
+          reason: "verification-unconfigured",
+        },
+      ),
     ])
       assert.deepEqual(result, rejected);
   },

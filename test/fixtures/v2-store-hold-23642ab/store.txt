@@ -1,0 +1,605 @@
+// origin/main 23642ab7bc40d59f8c65c4f92d8b5d70f5f407ff の写し。
+// 保留コマンドの比較で差し替える関数のみを固定する。
+class OrchestratorStore {
+
+
+  fenceDiscardedConductorAttempt(state: V2Task) {
+    if (!state.baseMainCommit || state.stage === "plan") return false;
+    return this.conductorWrite((db, audit) => {
+      const result = db
+        .query(
+          `SELECT 1 FROM events f WHERE f.subject_kind = 'task' AND f.subject_id = ?
+          AND f.kind = 'conductor.execution-finished'
+          AND json_extract(f.data, '$.outcome') = 'discarded'
+          AND json_extract(f.data, '$.work') = 'stage'
+          AND json_extract(f.data, '$.version.task.stage') = ?
+          AND json_extract(f.data, '$.version.task.attempt') = ?
+          AND EXISTS (
+            SELECT 1 FROM events a WHERE a.subject_kind = f.subject_kind
+              AND a.subject_id = f.subject_id AND a.kind = 'conductor.effect-authorized'
+              AND json_extract(a.data, '$.executionId') = json_extract(f.data, '$.executionId')
+              AND json_extract(a.data, '$.running') = 1
+          ) LIMIT 1`,
+        )
+        .get(state.taskId, state.stage, state.journalAttempt);
+      if (!result) return false;
+      const exhausted = state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT;
+      return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+        stage: state.stage,
+        reason: exhausted ? "journal-attempt-limit" : "conductor-stale-result",
+        ...(exhausted
+          ? { holdReason: "journal-attempt-limit" }
+          : { journalAttempt: state.journalAttempt + 1 }),
+      });
+    });
+  }
+
+
+  holdSuspendedV2Tasks(
+    reason:
+      | "publish-disabled"
+      | "verification-unconfigured"
+      | "workflow-v1-configured",
+  ) {
+    if (!this.hasV2Work()) return;
+    this.workflowWrite((db, audit) => {
+      for (const state of db
+        .query<{
+          taskId: string;
+          stage: V2TaskChange["stage"];
+          revision: number;
+        }>(
+          `SELECT s.task_id AS taskId, s.stage, s.revision FROM task_stages s
+         JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
+          AND s.stage NOT IN ('done', 'withdrawn')
+          AND (s.hold_reason IS NULL OR (? = 'workflow-v1-configured'
+            AND s.hold_reason IN ('publish-disabled', 'verification-unconfigured')))`,
+        )
+        .all(reason)) {
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason,
+          holdReason: reason,
+        });
+      }
+    });
+  }
+
+
+  operatorAnswerExecutorQuestion(
+    taskId: string,
+    revision: number,
+    questionId: string,
+    text: string,
+    origin: "cli" | "operator-ui",
+    credentialHit = false,
+    selectedLabel?: string | null,
+  ) {
+    oneOf(origin, ["cli", "operator-ui"]);
+    if (!credentialHit && !validQuestionAnswerText(text))
+      throw new ContractError();
+    return this.workflowWrite((db, audit) => {
+      this.#assertNoRunningV2HostCheck();
+      const state = v2Task(db, this.#taskId(identifier(taskId)));
+      const question = state && executorQuestion(db, state);
+      if (
+        !state ||
+        state.revision !== revision ||
+        this.#hostCheckJob() ||
+        !question?.pending ||
+        question.id !== questionId ||
+        (state.holdReason !== "executor-question" &&
+          state.holdReason !== "task-budget")
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (
+        credentialHit ||
+        builtInCredentialMatch(text) ||
+        containsCredentialToken(text)
+      ) {
+        transitionV2Task(db, audit, state.taskId, revision, {
+          stage: state.stage,
+          holdReason: "credential-leak",
+          reason: "credential-leak",
+        });
+        return null;
+      }
+      const result = answerExecutorQuestion(db, audit, state, question, text, {
+        writer: "human",
+        origin,
+      });
+      if (!result.ok) throw new OrchestratorStoreError("invalid-transition");
+      const card = question.question?.card;
+      if (card)
+        recordHumanDecision(
+          db,
+          audit,
+          { kind: "task", id: state.taskId, questionId, origin },
+          card.type,
+          classifyDecision(card, text, undefined, selectedLabel),
+        );
+      return result.next;
+    });
+  }
+
+
+  overturnPlannerAnswer(
+    taskKey: string,
+    answerEventId: string,
+    text: string,
+    expectedRevision?: number,
+  ) {
+    if (!validQuestionAnswerText(text)) throw new ContractError();
+    validateRetryNote(text);
+    if (builtInCredentialMatch(text) || containsCredentialToken(text))
+      return { ok: false as const, error: "credential-leak" as const };
+    return this.workflowWrite((db, audit) => {
+      const taskId = this.#taskId(identifier(taskKey));
+      const current = v2Task(db, taskId);
+      if (
+        expectedRevision !== undefined &&
+        current?.revision !== expectedRevision
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const goalStatus = current
+        ? this.#goal(current.goalId)?.status
+        : undefined;
+      const id = identifier(answerEventId);
+      const availability = readPlannerOverturn(
+        db,
+        current,
+        goalStatus,
+        this.#hostCheckJob(),
+        id,
+      );
+      if (!availability.ok)
+        throw new OrchestratorStoreError(availability.error);
+      const { state, answer } = availability;
+      const merged = state.stage === "done";
+      const correction = replacePlannerAnswer(
+        db,
+        audit,
+        state,
+        id,
+        answer,
+        text,
+      );
+      if (!correction.ok) return correction;
+      if (merged) {
+        if (goalStatus === "done") {
+          audit.append(
+            "goal.planner-correction-reopened",
+            "goal",
+            state.goalId,
+            {
+              correctionId: correction.correctionId,
+            },
+          );
+          db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(
+            state.goalId,
+          );
+        }
+        return { ok: true as const, delivery: "planning" as const };
+      }
+      db.query(
+        "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
+      ).run(
+        taskId,
+        state.journalAttempt + 1,
+        `Apply the operator's corrected answer in the current Goal note (question record ${correction.questionId}).
+
+${text}`,
+      );
+      if (conductorReserved(db, { taskId, includeAdvisory: true })) {
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: state.stage,
+          reason: "planner-overturn-pending",
+          holdReason: "planner-overturn-pending",
+        });
+        return { ok: true as const, delivery: "pending" as const };
+      }
+      const revised = this.#applyPlannerOverturn(db, audit, state);
+      return {
+        ok: true as const,
+        delivery: revised.hold ? ("held" as const) : ("revision" as const),
+      };
+    });
+  }
+
+
+  #finishPendingPlannerOverturn(
+    db: Connection,
+    audit: WorkflowAudit,
+    taskId: string,
+    {
+      execution,
+      finishedAtMs = Date.parse(audit.at),
+      recovered = false,
+    }: {
+      execution?: ConductorExecution;
+      finishedAtMs?: number | undefined;
+      recovered?: boolean;
+    },
+  ) {
+    const state = v2Task(db, taskId);
+    if (state?.holdReason !== "planner-overturn-pending") return;
+    // An interrupted execution may have detected a boundary before recording
+    // its result. Leave the correction for the operator in that case.
+    const stop = recovered
+      ? ({
+          kind: "boundary-violation",
+          code: "unknown-stop",
+          originalCode: "runtime-restarted",
+        } as const)
+      : execution?.boundaryStop;
+    // Check approval applies to the old candidate, which the correction
+    // discards before the next Check can run.
+    const boundary =
+      execution?.target.work !== "advisory-check" &&
+      stop?.code !== "check-approval-required" &&
+      stop;
+    const reserved = conductorReserved(db, { taskId, includeAdvisory: true });
+    if (reserved && !boundary) return;
+    // A recovered execution may have stopped before settling its Check run.
+    for (const { id: runId } of db
+      .query<{ id: string }>(
+        `SELECT id FROM check_runs WHERE task_id = ? AND status = 'running'
+         AND location = 'verification-vm' AND (NOT ? OR mode <> 'advisory')`,
+      )
+      .all(taskId, Number(reserved)))
+      finishCheckRun(db, audit, { runId, status: "interrupted" });
+    if (boundary) {
+      const probe = execution?.hostOutageProbe;
+      const latest = probe && latestHostOutageProbe(db);
+      if (
+        probe &&
+        latest?.probe.executionId === probe.executionId &&
+        !latest.finished
+      ) {
+        finishHostOutageProbe(
+          db,
+          audit,
+          probe,
+          finishedAtMs,
+          "failed",
+          undefined,
+          true,
+        );
+        finishV2RecoveryWait(
+          db,
+          audit,
+          taskId,
+          probe.wait,
+          finishedAtMs,
+          "human",
+        );
+      }
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: state.stage,
+        reason: "planner-overturn-boundary",
+        holdReason: boundary.code,
+        stop: boundary,
+      });
+      return;
+    }
+    this.#applyPlannerOverturn(db, audit, state);
+  }
+
+
+  operatorV2TaskAction(
+    taskId: string,
+    revision: number,
+    action: V2TaskAction,
+    channel: unknown,
+    note?: string,
+    merge?: TaskMergeMethod,
+    reviewDigest?: string,
+  ) {
+    if (channel !== "cli" && channel !== "operator-ui")
+      throw new OrchestratorStoreError("approval-forbidden");
+    if (merge !== undefined && !isTaskMergeMethod(merge))
+      throw new OrchestratorStoreError("merge-method-unsupported");
+    if (merge !== undefined && action !== "approve") throw new ContractError();
+    oneOf(action, [
+      "approve",
+      "revise",
+      "rebuild",
+      "withdraw",
+      "resume",
+      "accept-merged",
+      "close-as-withdrawn",
+      "approve-checks",
+      "reject-checks",
+    ] as const);
+    if (action === "revise") {
+      const instruction = validateRetryNote(note);
+      if (!instruction) throw new OrchestratorStoreError("retry-note-invalid");
+      if (
+        builtInCredentialMatch(instruction) ||
+        containsCredentialToken(instruction)
+      )
+        throw new OrchestratorStoreError("retry-note-credential");
+    } else if (note !== undefined) throw new ContractError();
+    return this.workflowWrite((db, audit) => {
+      // A running v2 host Check takes precedence over Task lookup errors.
+      const hostCheck = this.#hostCheckJob();
+      const hostCheckError = runningV2HostCheckError(hostCheck);
+      if (hostCheckError) throw new OrchestratorStoreError(hostCheckError);
+      const task = taskRecord(required(this.#task(identifier(taskId))));
+      const state = v2Task(db, task.id);
+      const stateError = v2TaskActionStateError(action, {
+        state,
+        revision,
+        goalDiscarding:
+          v2TaskActionBlockedByGoalDiscard(action) &&
+          Boolean(v2GoalDiscardOrigin(db, task.goalId)),
+        hostCheckPresent: hostCheck !== null,
+      });
+      if (stateError || !state)
+        throw new OrchestratorStoreError(stateError ?? "invalid-transition");
+      const reviewable =
+        (action === "approve" || action === "revise") &&
+        !state.holdReason &&
+        !!state.prNumber;
+      const publishReady =
+        reviewable &&
+        state.stage === "human-review" &&
+        v2PublishReady(db, state);
+      const latestReviewKind =
+        reviewable && action === "revise" && state.stage === "merge-queue"
+          ? v2LatestReviewDecision(db, state.taskId)?.kind
+          : undefined;
+      const unresolvedMerge =
+        latestReviewKind === "rule" &&
+        v2UnresolvedMergeIntents(db, state.taskId).length > 0;
+      const decidingChecks =
+        action === "approve-checks" || action === "reject-checks";
+      const checkApproval = decidingChecks
+        ? v2CheckApprovalRequest(db, state)
+        : null;
+      const checkConfiguration = this.#v2CheckConfiguration;
+      const checkRequestMatches = v2TaskCheckRequestMatches(
+        state,
+        checkApproval,
+        Boolean(checkConfiguration),
+      );
+      let checkConfigurationCurrent = false;
+      if (
+        action === "approve-checks" &&
+        checkRequestMatches &&
+        checkApproval &&
+        checkConfiguration
+      ) {
+        try {
+          checkConfigurationCurrent =
+            checkApproval.reviewRuleVersion === this.#v2ReviewRulesVersion() &&
+            pinnedCheckConfiguration(
+              checkConfiguration,
+              checkApproval.base,
+              checkApproval.head,
+            ).configVersion === checkApproval.configVersion;
+        } catch {
+          // A changed or unreadable configuration makes the displayed request stale.
+        }
+      }
+      const resolvingMerge =
+        action === "accept-merged" || action === "close-as-withdrawn";
+      const observed = resolvingMerge ? v2HeldMerge(db, state) : null;
+      const decisionError = v2TaskActionDecision(action, {
+        state,
+        publishReady,
+        latestReviewKind,
+        unresolvedMerge,
+        checkRequestMatches,
+        checkConfigurationCurrent,
+        heldMergeObserved: Boolean(observed),
+        plannerOverturnBoundaryHeld:
+          action === "resume" && v2PlannerOverturnBoundaryHeld(db, state),
+      });
+      if (decisionError) throw new OrchestratorStoreError(decisionError);
+      if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
+        throw new OrchestratorStoreError("merge-in-flight");
+      const approvalVersions =
+        action === "approve" ? this.v2MergeVersions(state) : undefined;
+      const approvalTier = approvalVersions
+        ? v2ReviewTierEvidence(db, state, approvalVersions)
+        : null;
+      const approvalPatchId = approvalVersions
+        ? v2PublishEvidence(db, state)?.patchId
+        : undefined;
+      const approvalId = this.#event(
+        audit.at,
+        "task.operator-action",
+        "task",
+        task.id,
+        {
+          action,
+          answerer: { kind: "human" },
+          origin: channel,
+          revision,
+          head: state.candidateCommit,
+          base: state.baseMainCommit,
+          prNumber: state.prNumber,
+          ...(action === "rebuild" && {
+            journalAttempt: state.journalAttempt + 1,
+          }),
+          ...(approvalVersions && {
+            journalAttempt: state.journalAttempt,
+            checkVersion: state.checkDigest,
+            reviewRulesVersion: approvalVersions.reviewRulesVersion,
+            ...(approvalPatchId && { patchId: approvalPatchId }),
+            ...(approvalTier && { humanReasons: approvalTier.reasons }),
+          }),
+          ...(checkApproval && {
+            journalAttempt: state.journalAttempt,
+            checkApproval: {
+              base: checkApproval.base,
+              head: checkApproval.head,
+              checkDefinitionVersion: checkApproval.checkDefinitionVersion,
+              reviewRuleVersion: checkApproval.reviewRuleVersion,
+            },
+            ...(action === "approve-checks" &&
+              checkApproval.inputPatchOmitted && {
+                inputPatchDisplayed: false,
+              }),
+            ...(action === "approve-checks" &&
+              checkApproval.definitionDiffOmitted && {
+                definitionDiffDisplayed: false,
+              }),
+          }),
+          ...observed,
+          ...(note !== undefined && { instructionDigest: contentDigest(note) }),
+        },
+      );
+      if (note !== undefined && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
+        db.query(
+          "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
+        ).run(task.id, state.journalAttempt + 1, note);
+      if (observed) {
+        for (const { id } of plannerOverturnsSincePublish(
+          db,
+          task.id,
+          observed.number,
+          observed.head,
+        ))
+          audit.append("task.planner-correction-after-merge", "task", task.id, {
+            correctionId: id,
+            number: observed.number,
+          });
+        return transitionV2Task(db, audit, task.id, revision, {
+          stage: action === "accept-merged" ? "done" : "withdrawn",
+          reason: action,
+          holdReason: null,
+          ...(action === "accept-merged" && {
+            candidateCommit: observed.head,
+            ...(state.candidateCommit !== observed.head && {
+              candidateDigest: null,
+              patchId: null,
+              checkDigest: null,
+            }),
+          }),
+        });
+      }
+      if (action === "resume") return this.#resumeV2Task(db, audit, state);
+      if (decidingChecks) {
+        const result = decide(
+          { ...state, holdReason: null },
+          {
+            type:
+              action === "reject-checks" ? "check-failed" : "check-approved",
+          },
+          task.content.budgets,
+        );
+        return transitionV2Task(db, audit, task.id, revision, {
+          stage: result.stage,
+          reason: action,
+          holdReason: result.hold ?? null,
+          roundTrips: state.roundTrips + result.roundTripDelta,
+        });
+      }
+      if (action === "withdraw")
+        return requestV2TaskWithdrawal(db, audit, state, "operator-withdraw");
+      if (action === "rebuild" && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
+        audit.append("task.work-session-reset-requested", "task", task.id, {
+          revision: revision + 1,
+          reason: "collision-limit",
+          decision: "operator-rebuild",
+        });
+      const result: ConductorDecision =
+        action === "rebuild"
+          ? {
+              stage: "implement",
+              reason: "operator-rebuild",
+              roundTripDelta: 0,
+            }
+          : decide(
+              state,
+              {
+                type:
+                  action === "approve" ? "operator-approve" : "operator-revise",
+              },
+              task.content.budgets,
+            );
+      const changed = transitionV2Task(db, audit, task.id, revision, {
+        stage: result.stage,
+        reason: result.reason,
+        holdReason: result.hold ?? null,
+        roundTrips: state.roundTrips + result.roundTripDelta,
+        ...((action === "revise" || action === "rebuild") && {
+          journalAttempt: state.journalAttempt + 1,
+          candidateCommit: null,
+          candidateDigest: null,
+          patchId: null,
+        }),
+        ...(action === "rebuild" && { checkDigest: null }),
+      });
+      if (merge !== undefined) {
+        if (
+          !changed ||
+          changed.holdReason ||
+          this.#goal(state.goalId)?.status !== "active"
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        const versions = this.v2MergeVersions(changed);
+        if (v2MergeApproval(db, changed, versions)?.id !== approvalId)
+          throw new OrchestratorStoreError("invalid-transition");
+        this.#recordV2MergeAuthorization(
+          audit,
+          changed,
+          channel,
+          merge,
+          approvalId,
+          versions.reviewRulesVersion,
+          reviewDigest,
+        );
+      }
+      return changed;
+    });
+  }
+
+
+  restartV2MergeApproval(state: V2Task) {
+    return this.workflowWrite((db, audit) => {
+      if (
+        v2Task(db, state.taskId)?.revision !== state.revision ||
+        this.#hostCheckJob() ||
+        goalNoteBoundaryHold(db, state.goalId)
+      )
+        return null;
+      const versions = this.v2MergeVersions(state);
+      if (
+        this.v2RuleRevisionChanged(db, state, versions.goalAutoMerge.revision)
+      ) {
+        const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+        audit.append("task.approval-invalidated", "task", state.taskId, {
+          changed: ["goalAutoMergeRevision"],
+          tuple,
+        });
+        const decision = decide(
+          state,
+          { type: "approval-void" },
+          { maxRetries: 0 },
+        );
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: decision.stage,
+          reason: decision.reason,
+        });
+      }
+      if (versions.inputsUnavailable) {
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason: "approval-inputs-unavailable",
+          holdReason: "approval-inputs-unavailable",
+        });
+      }
+      if (v2MergeApproval(db, state, versions)) return null;
+      return this.#restartV2MergeReview(
+        db,
+        audit,
+        state,
+        versions,
+        "approval-invalidated",
+      );
+    });
+  }
+}

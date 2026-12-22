@@ -1,21 +1,12 @@
 // リポジトリのルートで bun test/v2-store-hold-mutations.ts を実行する。
-// 旧 store と変異したモデルは Bun の preload で読み込み、作業ツリーを書き換えない。
+// 変異は Bun の preload で読み込み、作業ツリーを書き換えない。
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
-
-declare const Bun: {
-  plugin(options: {
-    name: string;
-    setup(build: {
-      onLoad(
-        options: { filter: RegExp },
-        load: (args: { path: string }) => { contents: string; loader: "ts" },
-      ): void;
-    }): void;
-  }): void;
-};
+import {
+  preloadStoreHoldSource,
+  runStoreHoldTests,
+} from "./v2-store-hold-process.ts";
 
 const workflowPath = "src/generated/domain/Workflow.ts";
 const source = readFileSync(workflowPath, "utf8");
@@ -37,6 +28,8 @@ const commands = [
   "RebuildAfterCollision",
   "HoldUnavailableApprovalInputs",
   "RequestWithdrawal",
+  "HoldForWorkflowSuspension",
+  "HoldJournalAttemptLimit",
 ];
 
 type Mutation = { label: string; node: ts.Node; replacement: string };
@@ -84,11 +77,12 @@ const requirementMutations = commands.flatMap((command) => {
   return guards.flatMap(({ expression, thenStatement }) => {
     // 生成された if (!(条件)) return 'requires 名' の条件を一つずつ外す。
     const negated = withoutParens(expression);
-    assert.ok(
-      ts.isPrefixUnaryExpression(negated) &&
-        negated.operator === ts.SyntaxKind.ExclamationToken,
-    );
     const label = command + " " + thenStatement.getText(tree);
+    if (
+      !ts.isPrefixUnaryExpression(negated) ||
+      negated.operator !== ts.SyntaxKind.ExclamationToken
+    )
+      return [{ label, node: expression, replacement: "false" }];
     const node = withoutParens(negated.operand);
     if (
       ts.isBinaryExpression(node) &&
@@ -101,56 +95,99 @@ const requirementMutations = commands.flatMap((command) => {
     return Array.from(removeConditions(label, node));
   });
 });
-const mutations = [...commandMutations, ...requirementMutations];
-const mode = "AB_STORE_HOLDS_PRELOAD";
-const reference = "AB_STORE_HOLDS_REFERENCE";
+const storePath = "src/local-orchestrator/store.ts";
+const workflowStorePath = "src/local-orchestrator/workflow-store.ts";
+const storeMutations = [
+  {
+    path: storePath,
+    label: "store: persist the pre-command Planner hold",
+    before: `...change,
+          reason: plannerOverturnPendingHold(),`,
+    after: `stage: state.stage,
+          holdReason: state.holdReason,
+          roundTrips: state.roundTrips,
+          reason: plannerOverturnPendingHold(),`,
+  },
+  {
+    path: storePath,
+    label: "store: swap accept and close commands",
+    before: `? taskFlowFromAnyState.acceptObservedMerge
+            : taskFlowFromAnyState.closeObservedMergeAsWithdrawn`,
+    after: `? taskFlowFromAnyState.closeObservedMergeAsWithdrawn
+            : taskFlowFromAnyState.acceptObservedMerge`,
+  },
+  {
+    path: storePath,
+    label: "store: write an approval-inputs hold even when requires rejects it",
+    before: `if (!change) return null;
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          ...change,
+          reason: approvalInputsUnavailableHold(),`,
+    after: `return transitionV2Task(db, audit, state.taskId, state.revision, {
+          ...(change ?? { stage: state.stage, holdReason: approvalInputsUnavailableHold() }),
+          reason: approvalInputsUnavailableHold(),`,
+  },
+  {
+    path: storePath,
+    label: "store: persist the pre-command suspension hold",
+    before: `...change,
+          reason,
+        });
+      }
+    });
+  }
 
-function runTests(selection?: string, compare = false) {
-  const result = spawnSync(
-    process.execPath,
-    [
-      "test",
-      ...(selection === undefined ? [] : ["--preload", import.meta.filename]),
-      "test/local-orchestrator-v2-store-holds.test.ts",
-    ],
-    {
-      env: {
-        ...process.env,
-        [mode]: selection,
-        [reference]: selection === "reference" ? "1" : undefined,
-        AB_STORE_HOLDS_COMPARE: compare ? "1" : undefined,
-      },
-      encoding: "utf8",
-      timeout: 30_000,
-    },
-  );
-  if (result.error) throw result.error;
-  return { status: result.status, output: result.stdout + result.stderr };
-}
+  hasV2Workflow`,
+    after: `stage: state.stage,
+          holdReason: state.holdReason,
+          reason,
+        });
+      }
+    });
+  }
+
+  hasV2Workflow`,
+  },
+  {
+    path: workflowStorePath,
+    label: "workflow-store: persist the pre-command hold at the journal limit",
+    before: "...limit,",
+    after: "stage: current.stage, holdReason: current.holdReason,",
+  },
+];
+const modelMutations = [...commandMutations, ...requirementMutations].map(
+  ({ label, node, replacement }) => ({
+    path: workflowPath,
+    label,
+    before: node.getText(tree),
+    after: replacement,
+    start: node.getStart(tree),
+  }),
+);
+const mutations: {
+  path: string;
+  label: string;
+  before: string;
+  after: string;
+  start?: number;
+}[] = [...modelMutations, ...storeMutations];
 
 if (import.meta.main) {
-  const [currentJournal, legacyJournal] = [undefined, "reference"].map(
-    (selection) => {
-      const { status, output } = runTests(selection, true);
-      assert.equal(status, 0, output);
-      console.log(
-        selection === "reference" ? "REFERENCE PASSES" : "BASELINE PASSES",
-      );
-      return output
-        .split("\n")
-        .filter((line) => line.startsWith("STORE_HOLD_JOURNAL "));
-    },
-  );
-  assert.ok(currentJournal?.length);
-  assert.deepEqual(currentJournal, legacyJournal);
-  console.log("Identical changed Task journals: " + currentJournal.length);
+  const baseline = runStoreHoldTests();
+  assert.equal(baseline.status, 0, baseline.output);
+  console.log("BASELINE PASSES");
 
   let detected = 0;
   for (const [index, { label }] of mutations.entries()) {
-    const { status, output } = runTests(String(index));
-    if (status === 1 && /^\(fail\) (?!<unknown>)/m.test(output)) {
+    const { status, output } = runStoreHoldTests(String(index));
+    const failure = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(output);
+    if (
+      status === 1 &&
+      failure &&
+      !output.includes("Unhandled error between tests")
+    ) {
       detected++;
-      console.log("FAILS AS EXPECTED " + label);
+      console.log("FAILS AS EXPECTED " + label + " — " + failure[1]);
     } else {
       console.error("NOT DETECTED " + label + "\n" + output);
     }
@@ -164,48 +201,30 @@ if (import.meta.main) {
       commandMutations.length +
       " commands, " +
       requirementMutations.length +
-      " requirements and clauses)",
+      " requirements and clauses, " +
+      storeMutations.length +
+      " store wiring)",
   );
   assert.equal(detected, mutations.length);
-} else if (process.env[mode] === "reference") {
-  // 作業開始時の origin/main。旧コードは比較の実行時だけ読む。
-  const commit = "23642ab7bc40d59f8c65c4f92d8b5d70f5f407ff";
-  Bun.plugin({
-    name: "store-hold-reference",
-    setup(build) {
-      build.onLoad(
-        { filter: /\/src\/local-orchestrator\/(?:workflow-)?store\.ts$/ },
-        ({ path }) => ({
-          contents: execFileSync(
-            "git",
-            [
-              "show",
-              commit + ":src/local-orchestrator/" + path.split("/").at(-1),
-            ],
-            { encoding: "utf8" },
-          ),
-          loader: "ts",
-        }),
-      );
-    },
-  });
 } else {
-  const mutation = mutations[Number(process.env[mode])];
+  const mutation = mutations[Number(process.env.AB_STORE_HOLDS_PRELOAD)];
   assert.ok(mutation);
-  const { node, replacement } = mutation;
-  Bun.plugin({
-    name: "store-hold-mutation",
-    setup(build) {
-      build.onLoad(
-        { filter: /\/src\/generated\/domain\/Workflow\.ts$/ },
-        () => ({
-          contents:
-            source.slice(0, node.getStart(tree)) +
-            replacement +
-            source.slice(node.getEnd()),
-          loader: "ts",
-        }),
-      );
-    },
-  });
+  const { path, before, after, start: offset } = mutation;
+  const original = readFileSync(path, "utf8");
+  const start = offset ?? original.indexOf(before);
+  assert.ok(start >= 0 && original.startsWith(before, start), mutation.label);
+  if (offset === undefined) {
+    assert.equal(
+      original.indexOf(before, start + before.length),
+      -1,
+      mutation.label,
+    );
+  }
+  const suffix = new RegExp("/" + path.replace(".", "\\.") + "$");
+  preloadStoreHoldSource(
+    "store-hold-mutation",
+    suffix,
+    () =>
+      original.slice(0, start) + after + original.slice(start + before.length),
+  );
 }

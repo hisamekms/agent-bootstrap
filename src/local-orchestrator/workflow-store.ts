@@ -25,6 +25,7 @@ import type {
 } from "./check-approval.ts";
 import type { CheckApprovalComparison } from "./check-approval-comparison.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { journalAttemptLimitHold } from "../generated/domain/Workflow.ts";
 import {
   classifyConductorHold,
   decideTaskFlowChange,
@@ -2661,12 +2662,17 @@ export function transitionV2Task(
     change.journalAttempt !== undefined &&
     change.journalAttempt > current.journalAttempt &&
     change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
-  )
+  ) {
+    const limit = decideTaskFlowChange(
+      current,
+      taskFlowFromAnyState.holdJournalAttemptLimit,
+    );
+    if (!limit) throw new ContractError();
     change = {
-      stage: current.stage,
-      reason: "journal-attempt-limit",
-      holdReason: "journal-attempt-limit",
+      ...limit,
+      reason: journalAttemptLimitHold(),
     };
+  }
   const {
     reason,
     stage,

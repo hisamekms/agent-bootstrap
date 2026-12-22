@@ -3794,22 +3794,27 @@ export class OrchestratorStore {
     if (!this.hasV2Work()) return;
     this.workflowWrite((db, audit) => {
       for (const state of db
-        .query<{
-          taskId: string;
-          stage: V2TaskChange["stage"];
-          revision: number;
-        }>(
-          `SELECT s.task_id AS taskId, s.stage, s.revision FROM task_stages s
+        .query<
+          Pick<
+            V2Task,
+            "taskId" | "stage" | "revision" | "holdReason" | "roundTrips"
+          >
+        >(
+          `SELECT s.task_id AS taskId, s.stage, s.revision,
+                  s.hold_reason AS holdReason, s.round_trips AS roundTrips FROM task_stages s
          JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
-          AND s.stage NOT IN ('done', 'withdrawn')
-          AND (s.hold_reason IS NULL OR (? = 'workflow-v1-configured'
-            AND s.hold_reason IN ('publish-disabled', 'verification-unconfigured')))`,
+          AND s.stage NOT IN ('done', 'withdrawn')`,
         )
-        .all(reason)) {
+        .all()) {
+        // An empty saved hold is malformed. Only SQL NULL means no hold.
+        if (state.holdReason === "") continue;
+        const change = decideTaskFlowChange(state, (flow) =>
+          taskFlowFromAnyState.holdForWorkflowSuspension(flow, { reason }),
+        );
+        if (!change) continue;
         transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
+          ...change,
           reason,
-          holdReason: reason,
         });
       }
     });
