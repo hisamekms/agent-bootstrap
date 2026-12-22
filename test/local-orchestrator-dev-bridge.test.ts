@@ -434,6 +434,7 @@ test("the bridge lists current methods and excludes retired mutations", () => {
     "decision.adoptedRules",
     "decision.removeRule",
     "inbox.returnSample",
+    "inbox.acknowledgeAdvisoryNotice",
     "decision.declineScope",
     "environment.status",
     "environment.buildPreview",

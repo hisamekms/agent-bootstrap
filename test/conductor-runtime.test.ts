@@ -15194,6 +15194,31 @@ function advisoryNotices(f: ReturnType<typeof fixture>, now = Date.now()) {
   );
 }
 
+test("acknowledging one advisory notice leaves another notice actionable", () => {
+  using f = fixture();
+  const [first, second] = f.store.workflowWrite((_db, audit) => [
+    audit.append("check.advisory-notice", "task", f.taskId, {
+      head: candidate,
+      name: "advice-one",
+      code: "credential-leak",
+      requiresAcknowledgement: true,
+    }),
+    audit.append("check.advisory-notice", "task", f.taskId, {
+      head: candidate,
+      name: "advice-two",
+      code: "credential-leak",
+      requiresAcknowledgement: true,
+    }),
+  ]);
+
+  assert.equal(f.store.acknowledgeAdvisoryNotice(first), true);
+  const actionable = advisoryNotices(f).filter(
+    ({ weight, state }) => weight === "action" && state === "open",
+  );
+  assert.equal(actionable.length, 1);
+  assert.equal(actionable[0]?.id, `task-v2-advisory-notice:${second}`);
+});
+
 test("an unacknowledged advisory notice wins deduplication over an older info notice", () => {
   using f = fixture();
   const sticky = f.store.workflowWrite((_db, audit) => {
@@ -15975,6 +16000,79 @@ test("an advisory environment requires a running attempt in its own reservation"
   assert.equal(await conductor.tick(), true);
   assert.equal(rejected, true);
   assert.equal(recordedChecks(f).at(-1)?.status, "passed");
+});
+
+test("advisory execution creation checks its v2 Task and active reservation guards", async () => {
+  using repo = checkRepository();
+  let guardChecks = false;
+  let guardChecksReached = false;
+  let guardError: unknown;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async runCheck({ command }) {
+      if (command.argv[0] !== "advice" || !guardChecks) return checkExit();
+      guardChecksReached = true;
+      try {
+        const execution = f.store.currentConductorExecution;
+        assert.ok(execution);
+        const request = {
+          actor: "Reviewer",
+          mode: "advisory-check",
+          requestedBy: { kind: "host" },
+          taskId: f.taskId,
+        } as const;
+
+        // A valid request proves the reservation has its live advisory-attempt row.
+        const id = startAdvisoryEnvironment(f.store, f.taskId);
+        f.store.finishExecution(id, "succeeded", {});
+
+        assert.throws(
+          () =>
+            f.store.createExecution({
+              ...request,
+              requestedBy: { kind: "operator" },
+            }),
+          { code: "invalid-transition" },
+        );
+        const target = execution.target;
+        (target as { work: string }).work = "stage";
+        assert.throws(() => f.store.createExecution(request), {
+          code: "invalid-transition",
+        });
+        (target as { work: string }).work = "advisory-check";
+
+        (execution as { subjectId: string }).subjectId = "another-task";
+        assert.throws(() => f.store.createExecution(request), {
+          code: "invalid-transition",
+        });
+
+        f.store.configureWorkflow("v1");
+        const legacyGoal = registerFixtureGoal(f, "Legacy advisory guard");
+        const legacyTask = registerFixtureTask(f, legacyGoal, "Legacy Task");
+        // A v1 Task cannot own an advisory reservation. Even if this guard is
+        // removed, the later running-attempt query rejects its missing attempt.
+        (execution as { subjectId: string }).subjectId = legacyTask;
+        assert.equal(f.store.v2Task(legacyTask), null);
+        assert.throws(
+          () => f.store.createExecution({ ...request, taskId: legacyTask }),
+          { code: "invalid-transition" },
+        );
+        (execution as { subjectId: string }).subjectId = f.taskId;
+        f.store.configureWorkflow("v2");
+      } catch (error) {
+        guardError = error;
+      }
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  guardChecks = true;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(guardChecksReached, true);
+  assert.equal(guardError, undefined);
 });
 
 test("an advisory Check waits while a foreground turn is parked without a VM lease", async () => {
