@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
 import { v2Task, type V2Task, type WorkflowAudit } from "./workflow-store.ts";
-import { isBoundaryStop, type BoundaryStop } from "./stop-reasons.ts";
+import { isBoundaryStop, type StopReason } from "./stop-reasons.ts";
 import { ContractError } from "./model.ts";
 import type { HostOutageProbe } from "./host-outage-probe.ts";
 import type {
@@ -288,7 +288,7 @@ export class ConductorExecution {
   applyingResult = false;
   outcome?: ConductorOutcome;
   discardReason?: string;
-  boundaryReason?: BoundaryStop;
+  boundaryStop?: Extract<StopReason, { kind: "boundary-violation" }>;
   hostOutageProbe?: HostOutageProbe;
   questionDurationMs?: number;
   admissionClosed = false;
@@ -407,5 +407,6 @@ export function recordConductorBoundary(
   expected?: ConductorExecution,
 ) {
   const execution = expected ?? store.currentConductorExecution;
-  if (execution && isBoundaryStop(reason)) execution.boundaryReason = reason;
+  if (execution && isBoundaryStop(reason))
+    execution.boundaryStop = { kind: "boundary-violation", code: reason };
 }

@@ -891,6 +891,7 @@ export class Conductor {
                     : "interrupted")),
           },
           endedVmWait,
+          this.#now(),
         );
       } catch (error) {
         // The first write failure can quarantine the store before settlement.
@@ -2326,6 +2327,15 @@ export class Conductor {
     }
     if (fatal) throw error;
     const stop = classifyStop({ code }, this.#now());
+
+    if (pending && stop.kind === "boundary-violation") {
+      // Settle the boundary hold and any probe wait together, after the
+      // fenced execution has finished.
+      const owner = execution ?? store.currentConductorExecution;
+      if (!owner) throw error;
+      owner.boundaryStop = stop;
+      return true;
+    }
 
     const probe = execution?.hostOutageProbe;
     if (

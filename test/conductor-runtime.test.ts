@@ -5901,6 +5901,78 @@ for (const scenario of [
   });
 }
 
+test("a pending Planner correction discards an obsolete Check approval request", async () => {
+  using repo = checkRepository("definition");
+  const screening = Promise.withResolvers<void>();
+  const finishScreening = Promise.withResolvers<void>();
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+    async scan(source) {
+      if (
+        typeof source !== "string" ||
+        !source.startsWith('{"definitionDiff":')
+      )
+        return;
+      screening.resolve();
+      await finishScreening.promise;
+    },
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    for (let i = 0; i < 4; i++) await conductor.tickAndWait();
+    const before = f.stage();
+    assert.equal(before.stage, "check");
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    assert.equal(await conductor.tick(), true);
+    const [running] = conductor.executions;
+    assert.ok(running);
+    const completed = conductor.waitForCompletion(running.executionId);
+    await Promise.race([
+      screening.promise,
+      completed.then(() =>
+        assert.fail("Check approval screening never started"),
+      ),
+    ]);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+    finishScreening.resolve();
+    await completed;
+
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      journalAttempt: before.journalAttempt + 1,
+      roundTrips: before.roundTrips + 1,
+      candidateCommit: null,
+    });
+    assert.match(f.store.v2OperatorNote(f.taskId)!, /Use descending order/);
+    const approvalRequests = () =>
+      f.store
+        .listEvents({ subjectId: f.taskId, limit: 100 })
+        .filter(({ kind }) => kind === "task.check-approval-required");
+    assert.deepEqual(approvalRequests(), []);
+    await conductor.tickAndWait();
+    await conductor.tickAndWait();
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    assert.equal(approvalRequests().length, 1);
+    assert.ok(f.store.v2TaskOperatorView(f.taskId)?.checkApproval);
+  } finally {
+    finishScreening.resolve();
+    await conductor.stop();
+  }
+});
+
 for (const [code, holdReason] of [
   ["command-not-found", "check-command-not-found"],
   ["env-unavailable", "env-fetch-failed"],
@@ -7796,8 +7868,14 @@ test("a non-boundary probe exception records its reason and ends the outage", as
   assert.equal(observeHostRecovery(f.store).outage, undefined);
 });
 
-for (const boundary of [false, true]) {
-  test(`an outage probe ${boundary ? "boundary" : "stage"} failure closes its wait during a pending Planner correction`, async () => {
+for (const [failure, superseded] of [
+  ["boundary", false],
+  ["stage", false],
+  ["boundary", true],
+  ["stage", true],
+] as const) {
+  test(`an outage probe ${failure} failure during a pending Planner correction${superseded ? " with a newer probe" : ""}`, async () => {
+    const boundary = failure === "boundary";
     let now = Date.now();
     let offline = false;
     let probing = false;
@@ -7863,15 +7941,50 @@ for (const boundary of [false, true]) {
         "planner-overturn-pending",
       );
 
+      const newerExecutionId = superseded ? randomUUID() : undefined;
+      if (newerExecutionId)
+        f.store.workflowWrite((_db, audit) =>
+          audit.append(
+            "project.stall-outage-probe-started",
+            "project",
+            "project",
+            {
+              ...probe,
+              executionId: newerExecutionId,
+              taskId: sibling,
+              ordinal: probe.ordinal + 1,
+            },
+          ),
+        );
+
       finishOpen.resolve();
       await conductor.waitForCompletion(execution.id);
       assert.partialDeepStrictEqual(f.store.v2Task(probe.taskId), {
         stage: "implement",
-        holdReason: null,
-        roundTrips: before.roundTrips + 1,
-        journalAttempt: before.journalAttempt + 1,
+        holdReason: boundary ? "credential-leak" : null,
+        roundTrips: before.roundTrips + (boundary ? 0 : 1),
+        journalAttempt: before.journalAttempt + (boundary ? 0 : 1),
       });
       assert.deepEqual(f.errors, []);
+      const waits = f.store
+        .listEvents({ subjectId: probe.taskId, limit: 30 })
+        .filter(({ kind }) => kind === "task.recovery-wait-finished");
+      if (newerExecutionId) {
+        assert.deepEqual(waits, []);
+        assert.ok(observeHostRecovery(f.store).outage);
+        assert.partialDeepStrictEqual(
+          f.store.workflowRead(latestHostOutageProbe),
+          {
+            probe: { executionId: newerExecutionId },
+            finished: 0,
+          },
+        );
+        const finishes = f.store
+          .listEvents({ subjectId: "project", limit: 30 })
+          .filter(({ kind }) => kind === "project.stall-outage-probe-finished");
+        assert.deepEqual(finishes, []);
+        return;
+      }
       assert.partialDeepStrictEqual(
         f.store.workflowRead(latestHostOutageProbe),
         {
@@ -7880,15 +7993,34 @@ for (const boundary of [false, true]) {
           result: boundary ? "failed" : "stage-failed",
         },
       );
-      const waits = f.store
-        .listEvents({ subjectId: probe.taskId, limit: 30 })
-        .filter(({ kind }) => kind === "task.recovery-wait-finished");
       assert.equal(waits.length, 1);
       assert.partialDeepStrictEqual(waits[0]?.data, {
         result: boundary ? "human" : "resume",
         originalCode: "transient-stage-retry",
+        pausedMs: now - probe.wait.startedAtMs,
       });
       assert.equal(Boolean(observeHostRecovery(f.store).outage), boundary);
+      if (boundary) {
+        const held = f.store.v2Task(probe.taskId)!;
+        assert.partialDeepStrictEqual(
+          f.store
+            .listEvents({ subjectId: probe.taskId, limit: 30 })
+            .find(({ kind }) => kind === "task.stage-changed")?.data,
+          { stop: { kind: "boundary-violation", code: "credential-leak" } },
+        );
+        assert.equal(f.store.nextStartableV2Task(), null);
+        assert.equal(f.store.v2OperatorNote(probe.taskId), undefined);
+        f.store.resumeV2Task(probe.taskId, held.revision, "operator-ui");
+        assert.partialDeepStrictEqual(f.store.v2Task(probe.taskId), {
+          holdReason: null,
+          roundTrips: before.roundTrips + 1,
+          journalAttempt: before.journalAttempt + 1,
+        });
+        assert.match(
+          f.store.v2OperatorNote(probe.taskId)!,
+          /Use descending order/,
+        );
+      }
     } finally {
       finishOpen.resolve();
       await conductor.stop();
@@ -9286,50 +9418,68 @@ for (const stage of ["implement", "check", "ai-review"] as const) {
   });
 }
 
-test("a non-stale preparation error cannot replace a pending Planner correction", async () => {
-  const opening = Promise.withResolvers<void>();
-  const finishOpen = Promise.withResolvers<void>();
-  const options: Options = {
-    questions: [routineQuestion],
-    plannerQuestion: async () => plannerAnswer(),
-  };
-  using f = fixture(options);
-  const conductor = f.conductor(undefined, undefined, true);
-  try {
-    for (let i = 0; i < 3; i++) await conductor.tickAndWait();
-    const [answer] = f.store.plannerAnswerHistory().entries;
-    assert.ok(answer?.canOverturn);
-    options.onOpen = async () => {
-      opening.resolve();
-      await finishOpen.promise;
-      throw new Error("fixture-open-failed");
+for (const [code, holdReason] of [
+  ["verification-config-changed", null],
+  ["fixture-open-failed", "unknown-stop"],
+] as const) {
+  test(`a pending Planner correction handles a preparation error classified as ${holdReason ?? "non-boundary"}`, async () => {
+    const opening = Promise.withResolvers<void>();
+    const finishOpen = Promise.withResolvers<void>();
+    const options: Options = {
+      questions: [routineQuestion],
+      plannerQuestion: async () => plannerAnswer(),
     };
-    assert.equal(await conductor.tick(), true);
-    await opening.promise;
-    const [running] = conductor.executions;
-    assert.ok(running);
-    assert.deepEqual(
-      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
-        taskRef: answer.taskRef,
-        answerEventId: answer.answerEventId,
-        expectedRevision: answer.revision,
-        text: "Use descending order.",
-      }),
-      { result: { delivery: "pending" } },
-    );
-    finishOpen.resolve();
-    await conductor.waitForCompletion(running.executionId);
-    assert.deepEqual(f.errors, []);
-    assert.partialDeepStrictEqual(f.stage(), {
-      stage: "implement",
-      holdReason: null,
-      roundTrips: 1,
-    });
-  } finally {
-    finishOpen.resolve();
-    await conductor.stop();
-  }
-});
+    using f = fixture(options);
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      for (let i = 0; i < 3; i++) await conductor.tickAndWait();
+      const [answer] = f.store.plannerAnswerHistory().entries;
+      assert.ok(answer?.canOverturn);
+      options.onOpen = async () => {
+        opening.resolve();
+        await finishOpen.promise;
+        throw new Error(code);
+      };
+      assert.equal(await conductor.tick(), true);
+      await opening.promise;
+      const [running] = conductor.executions;
+      assert.ok(running);
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+          taskRef: answer.taskRef,
+          answerEventId: answer.answerEventId,
+          expectedRevision: answer.revision,
+          text: "Use descending order.",
+        }),
+        { result: { delivery: "pending" } },
+      );
+      finishOpen.resolve();
+      await conductor.waitForCompletion(running.executionId);
+      assert.deepEqual(f.errors, []);
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "implement",
+        holdReason,
+        roundTrips: holdReason ? 0 : 1,
+      });
+      if (holdReason)
+        assert.partialDeepStrictEqual(
+          f.store
+            .listEvents({ subjectId: f.taskId, limit: 30 })
+            .find(({ kind }) => kind === "task.stage-changed")?.data,
+          {
+            stop: {
+              kind: "boundary-violation",
+              code: holdReason,
+              originalCode: code,
+            },
+          },
+        );
+    } finally {
+      finishOpen.resolve();
+      await conductor.stop();
+    }
+  });
+}
 
 test("a Planner correction during Implement creates a new recovery stage run", async () => {
   const options: Options = {
