@@ -91,6 +91,8 @@ import {
   BASE_RETRY_MS,
   EMPTY_RECOVERY_SNAPSHOT,
   sameRecoveryCause,
+  reviewConcernRecoveryPending,
+  type RecoveryCause,
   type TaskRecoveryBudget,
 } from "./stop-reasons.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
@@ -109,6 +111,7 @@ import {
   v2Task,
   v2SlotReleased,
   type V2Task,
+  type WorkflowAudit,
 } from "./workflow-store.ts";
 
 export interface InvestigatorOptions {
@@ -160,6 +163,38 @@ function hasLiveWork(db: Connection, taskId: string) {
         AND mode <> 'advisory')`,
     )
     .get(taskId);
+}
+
+function finishUnstartedReviewConcern(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  cause: RecoveryCause,
+  hold: string | null,
+  reason: string,
+  failure?: string,
+) {
+  audit.append("task.investigator-finished", "task", state.taskId, {
+    revision: state.revision,
+    executionId: null,
+    cause,
+    decision: hold
+      ? { action: "human", reason }
+      : {
+          action: "retry-stage",
+          reason: "unknown-review-concern",
+          stageRetries: 1,
+        },
+    ...(failure && { failure }),
+  });
+  return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+    stage: state.stage,
+    reason,
+    holdReason: hold,
+    ...(hold
+      ? { investigatorOriginalHold: state.holdReason! }
+      : { journalAttempt: state.journalAttempt + 1 }),
+  });
 }
 
 const workplaceAction = "restart-workplace-component";
@@ -382,9 +417,14 @@ export async function tickInvestigator(
                 repeated: v2PriorReviewConcern(db, state),
               }
             : undefined;
+        const reviewConcernExpired =
+          reviewConcern &&
+          !run &&
+          !reviewConcernRecoveryPending(state.updatedAt, now());
         const hostCause = hostRepairCause(state.holdReason);
         if (
           !run &&
+          !reviewConcernExpired &&
           ((!investigate && !replanHold(state.holdReason) && !reviewConcern) ||
             goalNoteBoundaryHold(db, state.goalId) ||
             goalWaiting(store, state.goalId) ||
@@ -423,6 +463,7 @@ export async function tickInvestigator(
               ...held,
               run,
               reviewConcern,
+              reviewConcernExpired,
               repair,
               replacedTaskDiagnosis: diagnosisOrigin(db, state),
               mayReplaceTask:
@@ -477,6 +518,27 @@ export async function tickInvestigator(
     let attachment =
       stop.kind === "budget-exhausted" && stop.code !== "task-budget";
     if (!run) {
+      if (context.reviewConcernExpired) {
+        const changed = store.workflowWrite((db, audit) => {
+          if (
+            v2Task(db, state.taskId)?.revision !== state.revision ||
+            store.v2GoalDiscardRequested(state.goalId) ||
+            v2InvestigatorRun(db, state) ||
+            hasLiveWork(db, state.taskId)
+          )
+            return false;
+          return finishUnstartedReviewConcern(
+            db,
+            audit,
+            state,
+            cause,
+            "investigator-human",
+            "review-concern-recovery-timeout",
+          );
+        });
+        if (changed) handedOff = true;
+        return [];
+      }
       if (reviewConcern?.repeated)
         return [{ state, context, roundLimit, attachment }];
       if (!eligible && !attachment) return [];
@@ -581,8 +643,7 @@ export async function tickInvestigator(
           return false;
         let hold: string | null = boundary ?? null;
         if (!hold) {
-          if (reviewConcern.repeated || reviewConcern.findings)
-            hold = "investigator-human";
+          if (reviewConcern.repeated) hold = "investigator-human";
           else if (state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT)
             hold = "journal-attempt-limit";
           else if (
@@ -593,19 +654,19 @@ export async function tickInvestigator(
           )
             hold = "task-budget";
         }
-        return !!transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          reason:
-            hold === "investigator-human"
-              ? reviewConcern.repeated
-                ? "repeat-hold"
-                : "investigator-unavailable"
-              : (hold ?? "investigator-stage-retry"),
-          holdReason: hold,
-          ...(hold
-            ? { investigatorOriginalHold: state.holdReason! }
-            : { journalAttempt: state.journalAttempt + 1 }),
-        });
+        return finishUnstartedReviewConcern(
+          db,
+          audit,
+          state,
+          cause,
+          hold,
+          hold === "investigator-human"
+            ? "repeat-hold"
+            : (hold ?? "investigator-stage-retry"),
+          !reviewConcern.repeated && reviewConcern.findings && !investigate
+            ? "investigator-unavailable"
+            : undefined,
+        );
       }, execution);
     }
     let workplaceRestart:
@@ -663,16 +724,35 @@ export async function tickInvestigator(
           diagnosis?.class === "ab-code"
             ? "ab-code"
             : repairClass(diagnosis?.class ?? null);
+        let decision = routeDiagnosis(result, routing);
+        const firstReviewConcern = reviewConcern && !reviewConcern.repeated;
+        // Raw Reviewer output is evidence for diagnosis. A fresh Reviewer
+        // must produce actionable findings before a return to the Executor.
+        const rawOnlyExecutorFix =
+          decision.action === "executor-fix" &&
+          firstReviewConcern &&
+          reviewConcern.findings &&
+          !reviewConcern.reviewNotes;
+        const retryReviewFailure =
+          firstReviewConcern &&
+          (!failure || failure === "investigator-interrupted") &&
+          [
+            "unknown-class",
+            "invalid-diagnosis",
+            "investigator-failed",
+          ].includes(decision.reason)
+            ? decision.reason
+            : undefined;
+        const retryReview = retryReviewFailure || rawOnlyExecutorFix;
         const repair =
           investigate &&
           !attachment &&
           diagnosis?.class !== "task-content" &&
-          !(reviewConcern && diagnosis?.class === "unknown") &&
+          !(reviewConcern && (retryReview || diagnosis?.class === "unknown")) &&
           retryableStages.has(state.stage)
             ? (launch.repair ?? detectedRepair)
             : undefined;
-        let decision = routeDiagnosis(result, routing);
-        if (reviewConcern && decision.reason === "unknown-class")
+        if (retryReview)
           decision = {
             action: "retry-stage",
             reason: "unknown-review-concern",
@@ -809,7 +889,9 @@ export async function tickInvestigator(
             evidenceDigest: contentDigest(diagnosis.evidence),
           }),
           decision,
-          ...(failure && { failure }),
+          ...((failure ?? retryReviewFailure) && {
+            failure: failure ?? retryReviewFailure,
+          }),
         });
         if (diagnosis) {
           const { repairDraft: _draft, ...record } = diagnosis;
@@ -832,7 +914,7 @@ export async function tickInvestigator(
             },
             launch.executionId,
           );
-          return true;
+          if (!reviewConcern) return true;
         }
         if (failure === "credential-leak" || failure === "scan-incomplete")
           return !!change({
@@ -965,9 +1047,15 @@ export async function tickInvestigator(
                     : "",
                 };
               }),
-            ...(diagnosis && { diagnosis }),
-            ...(reviewConcern?.findings && {
-              review: { review: "concern", notes: reviewConcern.findings },
+            // A diagnosis can quote the raw Reviewer diagnostic in its references.
+            ...(diagnosis && {
+              diagnosis:
+                reviewConcern?.findings && !reviewConcern.reviewNotes
+                  ? { ...diagnosis, evidence: [] }
+                  : diagnosis,
+            }),
+            ...(reviewConcern?.reviewNotes && {
+              review: { review: "concern", notes: reviewConcern.reviewNotes },
             }),
           });
           saveV2CheckEvidence(
@@ -1042,8 +1130,30 @@ export async function tickInvestigator(
 
     if (run) return finish(run, "failed", 0, "investigator-interrupted");
     if (!investigate || !canStart()) return false;
-    if (!store.prepareGoalHandoffs(state.goalId, execution)) return false;
-    const note = store.getGoalNote(state.goalId);
+    const handOffReviewConcern = (reason: string) =>
+      !!reviewConcern &&
+      store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          v2InvestigatorRun(db, state) ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          hasLiveWork(db, state.taskId)
+        )
+          return false;
+        return finishUnstartedReviewConcern(
+          db,
+          audit,
+          state,
+          cause,
+          "investigator-human",
+          reason,
+        );
+      }, execution);
+    if (reviewConcern && !store.getGoalNote(state.goalId))
+      return handOffReviewConcern("missing-goal-note");
+    if (!store.prepareGoalHandoffs(state.goalId, execution))
+      return handOffReviewConcern("goal-handoff-unavailable");
+    const preparedNote = store.getGoalNote(state.goalId);
     const exhaustedAction =
       context.repair &&
       store.workflowRead((db) => {
@@ -1065,7 +1175,7 @@ export async function tickInvestigator(
       ? null
       : exhaustedAction && exhaustedAction !== "retry-stage"
         ? "repair-action-limit"
-        : !note
+        : !preparedNote
           ? "missing-goal-note"
           : store.workflowRead((db) => repairAttempts(db, state.taskId)) >=
               MAX_TASK_REPAIRS
@@ -1103,7 +1213,7 @@ export async function tickInvestigator(
         });
       }, execution);
     }
-    if (!note) return false;
+    if (!preparedNote) return handOffReviewConcern("missing-goal-note");
     let release: (() => void) | undefined;
     try {
       release = await acquire();
@@ -1133,7 +1243,7 @@ export async function tickInvestigator(
         attachment,
         ...(context.repair && !attachment && { repair: context.repair }),
       };
-      const recordStart = () =>
+      const recordStart = (boundary?: string) =>
         canStart() &&
         store.workflowWrite((db, audit) => {
           if (
@@ -1158,7 +1268,20 @@ export async function tickInvestigator(
               cause,
             },
           );
-          if (!result.ok) return false;
+          if (!result.ok) {
+            if (reviewConcern)
+              return (
+                finishUnstartedReviewConcern(
+                  db,
+                  audit,
+                  state,
+                  cause,
+                  boundary ?? "task-budget",
+                  boundary ?? "task-budget",
+                ) && "held"
+              );
+            return false;
+          }
           audit.append(
             "task.investigator-started",
             "task",
@@ -1283,7 +1406,7 @@ export async function tickInvestigator(
         const input = {
           executionId,
           taskId: state.taskId,
-          note,
+          note: preparedNote,
           trace,
           checks,
           guestOutput,
@@ -1305,7 +1428,8 @@ export async function tickInvestigator(
         }
         // Evidence preparation can outlast a drain and reopening. Only
         // charge the attempt once this reservation can still launch.
-        if (!recordStart()) return false;
+        const admission = recordStart();
+        if (admission !== true) return admission === "held";
         recorded = true;
         store.authorizeConductorEffect(true, execution);
         const answer = await investigate(input);
@@ -1347,7 +1471,14 @@ export async function tickInvestigator(
         if (failure) recordConductorBoundary(store, failure, execution);
         // A preparation failure still needs a durable outcome while
         // admission is open.
-        if (!recorded && !recordStart()) return false;
+        if (!recorded) {
+          const admission = recordStart(
+            failure === "credential-leak" || failure === "scan-incomplete"
+              ? failure
+              : undefined,
+          );
+          if (admission !== true) return admission === "held";
+        }
       }
       const recommended =
         result !== "failed" && result.ok && result.diagnosis.recommended;
