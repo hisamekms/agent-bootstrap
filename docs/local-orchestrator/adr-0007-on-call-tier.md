@@ -32,7 +32,7 @@ Investigator の診断や Planner の質問処理を通っても、既存の根�
 人の手が必要な保留はすぐ知らせる。当番が受けた保留も Workplace からいつでも見て引き取れる。
 本当に危険な操作を止め、それ以外は許して記録し、判断の余地がある事例はルール候補として残す。
 
-### D1. 固定の `human-only` 73 件の振り分け
+### D1. 固定の `human-only` 74 件の振り分け
 
 `model/workflow/stop-reasons.dt` の `HumanOnlyStopCode` に属するコードを並べる。
 ①は製品・仕様の判断、②は人にしかできない手作業、③は自動の回復経路が尽きたもの、④は
@@ -84,6 +84,7 @@ Investigator の診断や Planner の質問処理を通っても、既存の根�
 | `no-gates`                           | ④    | 合否を決める必須検査がなく、進めると検査を免除しうる。                            |
 | `gates-skipped`                      | ④    | 必須の検査が省略され、候補を通す証拠が欠けている。                                |
 | `planner-input-too-large`            | ③    | 現行の入力組み立てで Planner に渡せる量を超えた。入力を削る判断は別に扱う。       |
+| `planner-overturn-pending`           | ④    | 人が訂正した Planner の回答を反映する前に、実行中の処理の終了と結果を確認する。   |
 | `pr-closed`                          | ④    | 外部で閉じられた PR を開き直すかには、閉じた理由と外部への効果が関わる。          |
 | `publish-close-unconfirmed`          | ④    | 外部の PR を閉じたか未確定で、再送には照合が要る。                                |
 | `publish-comment-unsupported`        | ④    | コメント送信が使えないときに別の公開手段を選ぶ権限がない。                        |

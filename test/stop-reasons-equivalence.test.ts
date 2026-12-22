@@ -52,6 +52,7 @@ const fixedStops = {
   "no-gates": "human-only",
   "gates-skipped": "human-only",
   "planner-input-too-large": "human-only",
+  "planner-overturn-pending": "human-only",
   "pr-closed": "human-only",
   "publish-close-unconfirmed": "human-only",
   "publish-comment-unsupported": "human-only",
@@ -386,7 +387,7 @@ function assertSameCode(code: string) {
 }
 
 test("the DomainTrail stop classifier agrees with the legacy string vocabulary", () => {
-  assert.equal(fixedCodes.length, 163);
+  assert.equal(fixedCodes.length, 164);
   for (const code of stringInputs) assertSameCode(code);
 });
 

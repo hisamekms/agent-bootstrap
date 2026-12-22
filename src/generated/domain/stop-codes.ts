@@ -45,6 +45,7 @@ export const stopCodesByKind = {
     "NoGates",
     "GatesSkipped",
     "PlannerInputTooLarge",
+    "PlannerOverturnPending",
     "PrClosed",
     "PublishCloseUnconfirmed",
     "PublishCommentUnsupported",

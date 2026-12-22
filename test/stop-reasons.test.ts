@@ -65,6 +65,7 @@ const expectedStops = {
     "no-gates",
     "gates-skipped",
     "planner-input-too-large",
+    "planner-overturn-pending",
     "pr-closed",
     "publish-close-unconfirmed",
     "publish-comment-unsupported",
@@ -204,7 +205,7 @@ const expectedKinds = {
 } as const satisfies Record<StopKind, object>;
 
 const expectedCounts = {
-  HumanOnly: 73,
+  HumanOnly: 74,
   Diagnosable: 54,
   ScopeRecovery: 1,
   BoundaryViolation: 22,
@@ -214,8 +215,8 @@ const expectedCounts = {
 test("D19 fixes the full stop vocabulary and all five classifications", () => {
   const kinds = Object.keys(expectedStops) as StopKind[];
   const codes = Object.values(stopCodesByKind).flat();
-  assert.equal(codes.length, 163);
-  assert.equal(new Set(codes).size, 163);
+  assert.equal(codes.length, 164);
+  assert.equal(new Set(codes).size, 164);
   for (const kind of kinds) {
     const names = stopCodesByKind[kind];
     assert.equal(names.length, expectedCounts[kind], kind);

@@ -42,6 +42,7 @@ context Workflow {
     NoGates
     GatesSkipped
     PlannerInputTooLarge
+    PlannerOverturnPending
     PrClosed
     PublishCloseUnconfirmed
     PublishCommentUnsupported

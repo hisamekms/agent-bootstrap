@@ -321,21 +321,21 @@ export const makeJournalAttempt: MakeJournalAttempt = (value) => {
 };
 
 /** @see model/workflow/stop-reasons.dt:2 */
-export type HumanOnlyStopCode = 'ApprovalInputsUnavailable' | 'ApprovalStale' | 'MergeBlocked' | 'MergeUnconfirmed' | 'MergeRejected' | 'MergeMethodNotAllowed' | 'RemoteChecksFailed' | 'RemoteMergeQueue' | 'PrRetargeted' | 'AuthRequired' | 'AuthenticationFailed' | 'AutoMergeEnabled' | 'CheckConfigInvalid' | 'CodexAuth' | 'ConfigInvalid' | 'CredentialsDetached' | 'EnvUnconfigured' | 'EnvUpdateDisabled' | 'EnvironmentResolveConfigChanged' | 'EnvironmentResolveInterrupted' | 'ForeignHead' | 'GoalDependencyInvalid' | 'GoalTextTooLarge' | 'GoalWaiting' | 'HostCheckEnvMissing' | 'HostCheckInputsUnavailable' | 'HostCheckRequired' | 'HostCheckFault' | 'HostCheckInterrupted' | 'ExecutorQuestion' | 'QuestionSessionUnavailable' | 'HumanReview' | 'HumanReviewDiffUnavailable' | 'HumanReviewRequired' | 'InstructionLayerInvalid' | 'InstructionLayerTooLarge' | 'InstructionLayerUnreadable' | 'MergedUnbound' | 'MissingGoalNote' | 'NoGates' | 'GatesSkipped' | 'PlannerInputTooLarge' | 'PrClosed' | 'PublishCloseUnconfirmed' | 'PublishCommentUnsupported' | 'PublishDisabled' | 'PublishFailed' | 'PublishInvalidTitle' | 'PublishNotReady' | 'PublishPollFailed' | 'PublishPrFailed' | 'PublishPushFailed' | 'PublishRemoteHeadChanged' | 'PublishUnavailable' | 'RecoveryDeadlinePassed' | 'RemoteHeadMismatch' | 'ScopeChange' | 'SecretTestRequired' | 'SiwcMissing' | 'SiwcRejected' | 'SiwcUnavailable' | 'Specification' | 'ToolchainProfile' | 'UnexpectedPrState' | 'UsageLimit' | 'VerificationConfigChanged' | 'VerificationUnconfigured' | 'WithdrawPending' | 'WorkerPathRulesTooLarge' | 'WorkflowV1Configured' | 'InvestigatorHuman' | 'InvestigatorReplan' | 'RepairFailed';
+export type HumanOnlyStopCode = 'ApprovalInputsUnavailable' | 'ApprovalStale' | 'MergeBlocked' | 'MergeUnconfirmed' | 'MergeRejected' | 'MergeMethodNotAllowed' | 'RemoteChecksFailed' | 'RemoteMergeQueue' | 'PrRetargeted' | 'AuthRequired' | 'AuthenticationFailed' | 'AutoMergeEnabled' | 'CheckConfigInvalid' | 'CodexAuth' | 'ConfigInvalid' | 'CredentialsDetached' | 'EnvUnconfigured' | 'EnvUpdateDisabled' | 'EnvironmentResolveConfigChanged' | 'EnvironmentResolveInterrupted' | 'ForeignHead' | 'GoalDependencyInvalid' | 'GoalTextTooLarge' | 'GoalWaiting' | 'HostCheckEnvMissing' | 'HostCheckInputsUnavailable' | 'HostCheckRequired' | 'HostCheckFault' | 'HostCheckInterrupted' | 'ExecutorQuestion' | 'QuestionSessionUnavailable' | 'HumanReview' | 'HumanReviewDiffUnavailable' | 'HumanReviewRequired' | 'InstructionLayerInvalid' | 'InstructionLayerTooLarge' | 'InstructionLayerUnreadable' | 'MergedUnbound' | 'MissingGoalNote' | 'NoGates' | 'GatesSkipped' | 'PlannerInputTooLarge' | 'PlannerOverturnPending' | 'PrClosed' | 'PublishCloseUnconfirmed' | 'PublishCommentUnsupported' | 'PublishDisabled' | 'PublishFailed' | 'PublishInvalidTitle' | 'PublishNotReady' | 'PublishPollFailed' | 'PublishPrFailed' | 'PublishPushFailed' | 'PublishRemoteHeadChanged' | 'PublishUnavailable' | 'RecoveryDeadlinePassed' | 'RemoteHeadMismatch' | 'ScopeChange' | 'SecretTestRequired' | 'SiwcMissing' | 'SiwcRejected' | 'SiwcUnavailable' | 'Specification' | 'ToolchainProfile' | 'UnexpectedPrState' | 'UsageLimit' | 'VerificationConfigChanged' | 'VerificationUnconfigured' | 'WithdrawPending' | 'WorkerPathRulesTooLarge' | 'WorkflowV1Configured' | 'InvestigatorHuman' | 'InvestigatorReplan' | 'RepairFailed';
 
-/** @see model/workflow/stop-reasons.dt:79 */
+/** @see model/workflow/stop-reasons.dt:80 */
 export type DiagnosableStopCode = 'ActorFailed' | 'ActorUnavailable' | 'AttemptOpenFailed' | 'BaseImportFailed' | 'BaseUnavailable' | 'BranchCollision' | 'CandidateFailed' | 'CheckCommandNotFound' | 'ConductorError' | 'ContextMismatch' | 'ContractViolation' | 'DirectoryPath' | 'EnvBuildFailed' | 'EnvFetchFailed' | 'EnvMissing' | 'EnvOutputCollision' | 'EnvUpdateOutOfScope' | 'FileLimits' | 'GoalBaseMismatch' | 'HostCheckVerificationRequired' | 'HostError' | 'Stalled' | 'Environment' | 'Infrastructure' | 'Flaky' | 'IntegrationInterrupted' | 'IntegrationRejected' | 'Interrupted' | 'InvalidCommitSubject' | 'InvalidTransition' | 'MountBusy' | 'NeedsScope' | 'NoChanges' | 'PromptTooLarge' | 'QueueFull' | 'ReadFailed' | 'RebaseEmpty' | 'Recycled' | 'ReviewConcern' | 'ScopeRequestUnrecorded' | 'SessionBusy' | 'SessionEnded' | 'SessionStateInvalid' | 'SessionStateTooLarge' | 'ShellDisabled' | 'StaleBase' | 'TaskConstraints' | 'TimedOut' | 'VerificationDiffUnavailable' | 'VerificationFailed' | 'VerificationInfrastructure' | 'VerificationSelectionChanged' | 'VolumeDetached' | 'WriteFailed';
 
-/** @see model/workflow/stop-reasons.dt:136 */
+/** @see model/workflow/stop-reasons.dt:137 */
 export type ScopeRecoveryStopCode = 'ScopeReplan';
 
-/** @see model/workflow/stop-reasons.dt:140 */
+/** @see model/workflow/stop-reasons.dt:141 */
 export type BoundaryViolationStopCode = 'AuditWriteFailed' | 'AuthorityEscalation' | 'CandidateMismatch' | 'CheckApprovalRequired' | 'ConfigTampered' | 'HostCheckTampered' | 'CredentialLeak' | 'EnvLockMismatch' | 'HostAuditUnavailable' | 'IntegrationEvidence' | 'IntegrationUncertain' | 'PathViolation' | 'PublishAuditFailed' | 'PublishDestinationChanged' | 'PublishScreenBlocked' | 'PublishStaleHead' | 'ScanIncomplete' | 'UnauthorizedExternalEffect' | 'UnauthorizedNetwork' | 'UnsafeInputSymlink' | 'VmBoundary' | 'VolumeQuarantined';
 
-/** @see model/workflow/stop-reasons.dt:165 */
+/** @see model/workflow/stop-reasons.dt:166 */
 export type BudgetExhaustedStopCode = 'BudgetExceeded' | 'CheckpointLimit' | 'CleanRebaseLimit' | 'CollisionLimit' | 'InterruptedLimit' | 'JournalAttemptLimit' | 'ReplanLimit' | 'RepeatedScopeRequest' | 'ReplanRetryLimit' | 'RevisionLimit' | 'RoundTripLimit' | 'StageRetryLimit' | 'TaskBudget';
 
-/** @see model/workflow/stop-reasons.dt:181 */
+/** @see model/workflow/stop-reasons.dt:182 */
 export type StopKind = 'HumanOnly' | 'Diagnosable' | 'ScopeRecovery' | 'BoundaryViolation' | 'BudgetExhausted';
 
 /** @see model/workflow/task-flow.dt:2 */
@@ -4542,7 +4542,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
 
 /**
  * @returns StopKind.BoundaryViolation
- * @see model/workflow/stop-reasons.dt:184
+ * @see model/workflow/stop-reasons.dt:185
  */
 export function defaultStopKind(): StopKind {
     return 'BoundaryViolation';
