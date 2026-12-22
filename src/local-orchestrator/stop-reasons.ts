@@ -269,6 +269,7 @@ export const fixedStops = {
   "interrupted-limit": "budget-exhausted",
   "journal-attempt-limit": "budget-exhausted",
   "replan-limit": "budget-exhausted",
+  "repeated-scope-request": "budget-exhausted",
   "replan-retry-limit": "budget-exhausted",
   "revision-limit": "budget-exhausted",
   "round-trip-limit": "budget-exhausted",

@@ -3463,6 +3463,11 @@ export class Conductor {
           AND kind = 'task.scope-routed' LIMIT 1`,
         )
         .get(task.id);
+      const repeatedScopeRequest = repeatsReplacedScopeRequest(
+        db,
+        task.id,
+        request.paths,
+      );
       const result = decide(
         state,
         {
@@ -3472,8 +3477,7 @@ export class Conductor {
           hasJournalRoom: state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
           replanLimitReached:
             consecutiveDiagnosisReplans(db, task.goalId) >=
-              DIAGNOSIS_REPLAN_LIMIT ||
-            repeatsReplacedScopeRequest(db, task.id, request.paths),
+              DIAGNOSIS_REPLAN_LIMIT || repeatedScopeRequest,
         },
         task.content.budgets,
       );
@@ -3483,9 +3487,15 @@ export class Conductor {
         (state.prNumber !== null ||
           !this.#options.goalPlanner ||
           !plannerCreatedTask(db, task.id));
-      const hold = cannotReplace ? "investigator-human" : result.hold;
+      const hold = cannotReplace
+        ? "investigator-human"
+        : repeatedScopeRequest && result.hold === "replan-limit"
+          ? "repeated-scope-request"
+          : result.hold;
       const action =
-        cannotReplace || hold === "replan-limit"
+        cannotReplace ||
+        hold === "replan-limit" ||
+        hold === "repeated-scope-request"
           ? "human"
           : result.hold
             ? "replan"
@@ -3493,6 +3503,9 @@ export class Conductor {
       audit.append("task.scope-routed", "task", task.id, {
         action,
         excluded,
+        ...(hold === "repeated-scope-request" && {
+          repeated: true,
+        }),
         executionId,
         revision: state.revision + 1,
         goalNoteVersion: note?.version ?? null,

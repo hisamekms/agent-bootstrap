@@ -4870,6 +4870,65 @@ test("Goal rows show 計画し直し中 for a scope replan hold", async (t) => {
   );
 });
 
+test("Goal rows show 計画し直し中 from a Task summary without a problem", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G9" });
+  assert.ok(goal.tasks[0]);
+  goal.turn = { owner: "idle", reason: { kind: "not-planned" } };
+  goal.tasks[0] = { ...goal.tasks[0], workflowHoldReason: "scope-replan" };
+  const channel = goalChannel([goal]);
+  const host = createHostPanel(channel);
+  host.show("goals");
+  host.connect();
+  await settle();
+  click(goal.id, elements.get("goal-content")!);
+  await settle();
+  assert.match(
+    elements.get("goal-content")!.querySelector(".goal-heading")!.visibleText,
+    /計画し直し中/,
+  );
+});
+
+test("Goal rows show the repeated scope request stop reason", async (t) => {
+  const { elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.turn = { owner: "idle", reason: { kind: "not-planned" } };
+  const problem = {
+    kind: "task-v2-held",
+    code: "repeated-scope-request",
+    goalId: goal.id,
+    goalRef: goal.ref,
+    taskId: "task-1",
+    taskRef: "G1-1",
+    ref: "G1-1",
+    title: "範囲を再依頼した Task",
+    detail: "ワークフロー v2 の保留 (repeated-scope-request)",
+    at: goal.createdAt,
+  } satisfies Problem;
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "problem.list" ? ([problem] as never) : request(method, params);
+  const host = createHostPanel(channel);
+  host.show("goals");
+  host.connect();
+  await settle();
+  assert.ok(
+    ["停止中", "あなたの番"].includes(
+      elements.get("goal-content")!.querySelector(".goal-list-status")
+        ?.textContent ?? "",
+    ),
+  );
+  assert.equal(
+    elements.get("goal-content")!.querySelector(".goal-list-note")?.textContent,
+    "同じ範囲の依頼が続いたので止めました",
+  );
+});
+
 test("Goal list refresh keeps an active Japanese search input mounted", async (t) => {
   const { findAction, elements } = hostDocument(t);
   const goal = fixtureGoal("goal-1", "G1");
@@ -9268,6 +9327,7 @@ for (const holdReason of [
   "needs-scope",
   "investigator-human",
   "replan-retry-limit",
+  "repeated-scope-request",
 ] as const) {
   test(`Workplace offers resume for the v2 scope hold ${holdReason}`, async (t) => {
     decisionDocument(t);
@@ -9300,8 +9360,16 @@ for (const holdReason of [
       },
       () => {},
     ) as unknown as TestElement;
-    if (holdReason === "replan-retry-limit") {
-      assert.match(panel.visibleText, /計画し直しの再試行上限に達した/);
+    if (
+      holdReason === "replan-retry-limit" ||
+      holdReason === "repeated-scope-request"
+    ) {
+      assert.match(
+        panel.visibleText,
+        holdReason === "replan-retry-limit"
+          ? /計画し直しの再試行上限に達した/
+          : /同じ範囲の依頼が続いたので止めました/,
+      );
       assert.doesNotMatch(
         panel.visibleText,
         /同じ Task で範囲外のファイルも編集できます/,
