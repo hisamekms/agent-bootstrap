@@ -8,6 +8,7 @@ import {
 import { reviewedPrDescription } from "./review-evidence.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
+import { plannerQuestionAnswers } from "../local-orchestrator/executor-question.ts";
 import {
   pullRequestContentDigest,
   renderTaskPullRequest,
@@ -515,6 +516,7 @@ export class TaskPublisher {
           `SELECT s.task_id AS id, (EXISTS (
               SELECT 1 FROM executions e WHERE e.task_id = s.task_id
                 AND e.status IN ('queued','running')
+                AND (e.mode <> 'advisory-check' OR ${v2GoalDiscardAuthorized("g.id")})
             ) OR EXISTS (
               SELECT 1 FROM check_runs c WHERE c.task_id = s.task_id
                 AND c.status = 'running' AND ${v2GoalDiscardAuthorized("g.id")}
@@ -899,6 +901,7 @@ export class TaskPublisher {
            AND NOT EXISTS (
              SELECT 1 FROM executions WHERE task_id = s.task_id
                AND status IN ('queued','running')
+               AND (mode <> 'advisory-check' OR ${v2GoalDiscardAuthorized("s.goal_id")})
            )
            AND (f.rowid IS NULL OR
                 json_extract(f.data, '$.failedAt') + json_extract(f.data, '$.retryDelayMs') <= ?)
@@ -1319,9 +1322,10 @@ export class TaskPublisher {
               db
                 .query(
                   `SELECT 1 FROM executions WHERE task_id = ?
-                AND status IN ('queued','running') LIMIT 1`,
+                AND status IN ('queued','running')
+                AND (mode <> 'advisory-check' OR ${v2GoalDiscardAuthorized("?2")}) LIMIT 1`,
                 )
-                .get(state.taskId)
+                .get(state.taskId, state.goalId)
             )
               throw new ChangedTask();
             store.assertGoalScheduling(state.goalId, "withdraw");
@@ -1777,14 +1781,12 @@ export class TaskPublisher {
       humanRebase,
       run,
       repository,
-      tier,
       previous,
     } = evaluation;
+    const tier = humanRebase
+      ? this.#rebaseReviewTier(evaluation.tier)
+      : evaluation.tier;
     if (tier === previous) return;
-    if (humanRebase && tier.tier === "ai") {
-      tier.tier = "human";
-      tier.reasons.push("human-approval-not-carried");
-    }
     // Merge-queue identity includes whitespace, raw paths, and modes.
     const patchId =
       tier.tier === "ai" && repository
@@ -1828,7 +1830,7 @@ export class TaskPublisher {
           reason: "carry-review-unavailable",
         });
       const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-      const evidence = this.#tierEvidence(db, state, evaluation);
+      const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
       if (tier.tier === "ai" && (!run || !v2ChecksCurrent(db, state, current)))
         return null;
       if (!previous || contentDigest(tier) !== contentDigest(previous))
@@ -1869,6 +1871,18 @@ export class TaskPublisher {
 
   #published(state: Candidate) {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
+  }
+
+  #rebaseReviewTier<T extends { tier: "ai" | "human"; reasons: string[] }>(
+    tier: T,
+  ) {
+    return tier.reasons.includes("human-approval-not-carried")
+      ? tier
+      : {
+          ...tier,
+          tier: "human" as const,
+          reasons: [...tier.reasons, "human-approval-not-carried"],
+        };
   }
 
   #carryHumanApproval(
@@ -1991,19 +2005,19 @@ export class TaskPublisher {
               patchId,
             );
           }
-          if (
-            !carried &&
-            evaluation.humanRebase &&
-            evaluation.tier.tier === "ai"
-          ) {
-            evaluation.tier.tier = "human";
-            evaluation.tier.reasons.push("human-approval-not-carried");
-          }
+          if (!carried && evaluation.humanRebase)
+            evaluation.tier = this.#rebaseReviewTier(evaluation.tier);
           if (
             evaluation.tier.tier !== "ai" ||
             v2ChecksCurrent(db, candidate, current)
           ) {
-            if (!v2ReviewTierEvidence(db, candidate, current))
+            const previous = v2ReviewTierEvidence(db, candidate, current);
+            if (
+              !previous ||
+              (!carried &&
+                evaluation.humanRebase &&
+                !previous.reasons.includes("human-approval-not-carried"))
+            )
               audit.append(
                 "task.review-tier",
                 "task",
@@ -2015,6 +2029,10 @@ export class TaskPublisher {
         record?.(audit);
         if (ready)
           audit.append("task.publish-ready", "task", state.taskId, {
+            awaitingHuman:
+              state.stage === "human-review" &&
+              !carried &&
+              evaluation?.tier.tier !== "ai",
             number: pr.number,
             head: pr.head,
             base: state.baseMainCommit,
@@ -2388,8 +2406,16 @@ export class TaskPublisher {
       return;
     }
     if (!approval.ready) {
-      this.#write(state, (audit) => {
+      this.#write(state, (audit, db) => {
+        const current = v2MergeAuthorization(
+          db,
+          state,
+          { ...versions, goalAutoMerge: store.goalAutoMerge(state.goalId) },
+          approval,
+        );
         audit.append("task.merge-ready", "task", state.taskId, {
+          awaitingHuman:
+            !current || v2RejectedMergeMethod(db, state.taskId, current.id),
           approvalId: approval.id,
           number: pr.number,
           head: pr.head,
@@ -3108,9 +3134,10 @@ export class TaskPublisher {
 
   async #prText(task: Task, state: Candidate) {
     const commitMessage = await this.#o.git.screen(state, this.#scan);
-    const check = this.#o.store.workflowRead((db) =>
-      v2TaskPullRequestCheck(db, state),
-    );
+    const { check, plannerAnswers } = this.#o.store.workflowRead((db) => ({
+      check: v2TaskPullRequestCheck(db, state),
+      plannerAnswers: plannerQuestionAnswers(db, task.id),
+    }));
     if (!check) throw new PublishError("publish-not-ready");
     const {
       title: taskTitle,
@@ -3127,6 +3154,7 @@ export class TaskPublisher {
       checkDigest: state.checkDigest,
       check,
       commitMessage,
+      plannerAnswers,
       commits: this.#o.commits,
     });
     await screen(

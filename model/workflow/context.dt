@@ -1,0 +1,11 @@
+context Workflow "Task と Goal のワークフロー" {
+  id TaskId "Task ID": String { value.length in 1..200 && value.matches("^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$") }
+  id GoalId "Goal ID": String { value.length in 1..200 && value.matches("^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$") }
+  primitive HoldCode "保留理由のコード": String {
+    value.length in 1..64 && value.matches("^[a-z0-9-]+$") && value != "undefined"
+  }
+  primitive BranchName "Task ブランチ名": String { value.matches("^lo/task-[0-9a-f]{8}$") }
+  primitive CommitId "Git コミット ID": String { value.matches("^([0-9a-f]{40}|[0-9a-f]{64})$") }
+  primitive Digest64 "小文字の16進ダイジェスト": String { value.matches("^[0-9a-f]{64}$") }
+  primitive JournalAttempt "ジャーナルの試行番号": Int { value in 0..64 }
+}

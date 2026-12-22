@@ -15,12 +15,9 @@ const messages = {
 
 export function notificationFor(payload: unknown) {
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const { v, k, n, t, b, h } = payload as Record<string, unknown>;
+    const { v, k, n, t, b, h, d } = payload as Record<string, unknown>;
     const view = notificationView(t);
     if (
-      Object.keys(payload).every((key) =>
-        ["v", "k", "n", "t", "b", "h"].includes(key),
-      ) &&
       v === 1 &&
       (k === "decision" ||
         k === "failure" ||
@@ -34,6 +31,8 @@ export function notificationFor(payload: unknown) {
       view &&
       (b === undefined ||
         (typeof b === "number" && Number.isSafeInteger(b) && b >= 0)) &&
+      (d === undefined ||
+        (d === true && k === "decision" && view === "decisions")) &&
       (h === undefined ||
         (k === "decision" &&
           view === "decisions" &&
@@ -41,14 +40,14 @@ export function notificationFor(payload: unknown) {
           Number.isSafeInteger(h) &&
           h >= 0))
     ) {
+      const digest = d === true || h !== undefined;
       return {
-        title:
-          h === undefined
-            ? "Workplace"
-            : `判断待ち ${b ?? n} 件（いちばん古いもの ${h} 時間）`,
+        title: digest
+          ? `判断待ち ${b ?? n} 件${h === undefined ? "" : `（いちばん古いもの ${h} 時間）`}`
+          : "Workplace",
         options: {
-          body: h === undefined ? messages[k](n) : "",
-          tag: h === undefined ? k : "decision-digest",
+          body: digest ? "" : messages[k](n),
+          tag: digest ? "decision-digest" : k,
           data: { view },
         },
         badgeCount: b,

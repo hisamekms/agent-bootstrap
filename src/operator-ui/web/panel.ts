@@ -97,6 +97,7 @@ import {
   type PublishFailure,
 } from "../../publish/port.ts";
 import type { PanelAnswer } from "../../local-orchestrator/proposal-answer.ts";
+import type { CheckApprovalComparison } from "../../local-orchestrator/check-approval-comparison.ts";
 import type { WorkplaceChannel } from "./channel.ts";
 import {
   aiPending,
@@ -107,6 +108,7 @@ import {
   formatTimestamp,
   formatTokens,
   linkedRecordRefIndex,
+  isHumanDecision,
   pendingDecisions,
   groupProblems,
   validScopeRequest,
@@ -3572,6 +3574,13 @@ export function createInboxPanel(
             summary.append(facts([["変更", taskMergeReviewPaths(merge)]]));
         } else if (workflow.checkApproval) {
           const check = workflow.checkApproval;
+          if (check.rebaseComparison)
+            summary.append(
+              textElement(
+                "p",
+                checkApprovalLapseReason(check.rebaseComparison),
+              ),
+            );
           if (check.inputsChanged.length)
             summary.append(
               facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
@@ -3626,7 +3635,14 @@ export function createInboxPanel(
           if (previous.field) previousField.replaceChildren(previous.field);
           summary.append(
             facts([
-              ["理由", "ホストで検査を実行する前に承認が必要です。"],
+              [
+                "理由",
+                task.hostCheckRequest.rebaseComparison
+                  ? checkApprovalLapseReason(
+                      task.hostCheckRequest.rebaseComparison,
+                    )
+                  : "ホストで検査を実行する前に承認が必要です。",
+              ],
               [
                 "何を",
                 task.hostCheckRequest.checks.map(({ name }) => name).join("、"),
@@ -5527,6 +5543,7 @@ function taskFlowNote(
   if (task.status === "succeeded") return task.completionNote ?? "コミットのみ";
   if (task.status === "cancelled") return task.retired ? "取り下げ済み" : "";
   if (workflowHoldReason === "repair-failed") return "修理を諦めた";
+  if (workflowHoldReason === "scope-replan") return "計画し直し中";
   if (workflowHoldReason === "investigator-replan") return "修理中";
   if (
     workflowHoldReason === "transient-stage-retry" &&
@@ -8277,11 +8294,15 @@ function taskWaitFacts(
     "network-recovery": "ネットワークの復旧",
     "base-unavailable": "最新の main の取得",
     "base-retry": "ホストが最新の main の取得を再試行",
+    "collision-limit": "Operator の操作",
     "planner-turn": "Planner を起動",
     "planner-result": "Planner の結果を受け取る",
     investigator: "Investigator の診断",
     "investigator-result": "Investigator の診断結果を受け取る",
+    "review-concern": "レビューの指摘の確認",
+    "review-concern-recovery": "レビューの指摘を自動で処理",
     "investigator-replan": "Investigator の再計画",
+    "scope-replan": "Planner による計画し直し",
     "repair-result": "修理の結果を受け取る",
     "withdraw-task-pr": "Task の PR を閉じる",
     "host-network-check": "ホストが通信の復旧を確認",
@@ -8323,6 +8344,7 @@ const investigatorOperatorHolds = new Set([
   "revision-limit",
   "collision-limit",
   "replan-limit",
+  "replan-retry-limit",
   "task-budget",
   "stage-retry-limit",
 ]);
@@ -8355,7 +8377,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "budget-exceeded": "実行予算を超過",
     "checkpoint-limit": "中間保存の上限に到達",
     "clean-rebase-limit": "rebase の上限に到達",
-    "collision-limit": "競合の上限に到達",
+    "collision-limit": "同じ Task で通算 3 回の衝突に到達",
     "interrupted-limit": "中断からの再試行上限に到達",
     "journal-attempt-limit": "実行の試行上限に到達",
     "replan-limit": "計画の見直し上限に到達",
@@ -8367,6 +8389,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "investigator-failed": "調査を完了できなかった",
     "invalid-diagnosis": "診断の形式が不正",
     "unknown-class": "原因を分類できなかった",
+    "unknown-review-concern": "レビューの指摘を分類できず、再レビューする",
     "repeat-replacement-class": "計画の見直し後に同じ種類の問題が発生",
     "replacement-requires-human": "計画の見直しに人の判断が必要",
     "executor-session-unavailable": "Executor の会話を利用できない",
@@ -8448,7 +8471,31 @@ export function checkApprovalControls(
     taskWorkflowControls(task, channel, refresh),
     investigatorCard(workflow),
   ].filter((node) => node !== undefined);
-  if (!question)
+  const plannerAnswers = workflow.plannerAnswers ?? [];
+  if (plannerAnswers.length)
+    controls.push(
+      group(
+        "section",
+        "card stack",
+        sectionTitle("Planner が答えた質問"),
+        ...plannerAnswers.map(({ questionText, text, basis, citations }) =>
+          group(
+            "div",
+            "stack",
+            textElement("p", "質問", "meta"),
+            textElement("pre", escapeTerminalControls(questionText)),
+            textElement("p", "回答（暫定）", "meta"),
+            textElement("pre", escapeTerminalControls(text)),
+            facts([["根拠", basis]]),
+            textElement(
+              "pre",
+              citations.map(escapeTerminalControls).join("\n"),
+            ),
+          ),
+        ),
+      ),
+    );
+  if (!question || plannerAnswers.some(({ id }) => id === question.id))
     return controls.length > 1
       ? group("div", "stack", ...controls)
       : controls[0];
@@ -8760,6 +8807,7 @@ function taskHostCheckForm(
     carryOverDiff,
     carryOverNotice,
     previousPinUnavailable,
+    rebaseComparison,
     protectedPaths,
   } = request;
   const acknowledge = textElement("input", "", "check");
@@ -8838,6 +8886,9 @@ function taskHostCheckForm(
     "div",
     "stack",
     sectionTitle("ホスト検査の承認"),
+    ...(rebaseComparison
+      ? checkApprovalRebaseEvidence(rebaseComparison, candidate)
+      : []),
     ...checks.map((check) =>
       group(
         "div",
@@ -8877,7 +8928,7 @@ function taskHostCheckForm(
     facts([
       ["基点", textElement("code", base)],
       ["候補", textElement("code", candidate)],
-      ...(carryOverDiff
+      ...(carryOverDiff && !rebaseComparison
         ? [
             [
               "前回の承認からの変更ファイル",
@@ -9004,7 +9055,7 @@ function v2TaskWithdrawalControls(
   return area;
 }
 
-function taskWorkflowControls(
+export function taskWorkflowControls(
   task: TaskDetail,
   channel: OperatorRequest,
   refresh: () => void,
@@ -9015,7 +9066,7 @@ function taskWorkflowControls(
   const { revision } = workflow;
   async function applyReview(
     label: string,
-    action: "resume" | "accept-merged",
+    action: "resume" | "rebuild" | "accept-merged",
   ) {
     const apply = async () => {
       await channel.request("task.review", {
@@ -9063,8 +9114,58 @@ function taskWorkflowControls(
     return [resume, feedback];
   };
   const displayWait = workflow.wait;
+  const originalHold = workflow.originalHoldReason
+    ? textElement(
+        "p",
+        `元の保留理由 · ${holdReason(workflow.originalHoldReason)}`,
+        "meta",
+      )
+    : undefined;
   if (workflow.holdReason === "executor-question" && workflow.question?.pending)
     return displayWait ? taskWaitFacts(displayWait) : undefined;
+  if (workflow.holdReason === "collision-limit") {
+    const publishing =
+      workflow.stage === "human-review" || workflow.stage === "merge-queue";
+    const feedback = textElement("p", "", "meta");
+    feedback.setAttribute("role", "status");
+    const label = "main に合わせて作り直す";
+    const rebuild = action(
+      label,
+      `collision-rebuild:${task.id}`,
+      () => {
+        rebuild.disabled = true;
+        void applyReview(label, "rebuild")
+          .catch((error: unknown) => {
+            feedback.textContent = taskChangeError(error);
+          })
+          .finally(() => {
+            rebuild.disabled = false;
+          });
+      },
+      "btn primary",
+    );
+    return group(
+      "section",
+      "card stack",
+      sectionTitle("同じ Task で通算 3 回の衝突に到達"),
+      ...(originalHold ? [originalHold] : []),
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+      textElement(
+        "p",
+        "作り直すと、Executor は最新の main から実装を始めます。衝突回数は保持され、新しい変更は人のレビューを通ります。",
+      ),
+      rebuild,
+      feedback,
+      textElement(
+        "p",
+        publishing
+          ? "「再開」は今の変更で rebase をもう 1 回だけ試します。再び衝突すると同じ保留に戻ります。"
+          : "「再開」は止まった段階をやり直します。",
+        "meta",
+      ),
+      ...resumeControls("再開"),
+    );
+  }
   if (workflow.holdReason === "merged-unbound") {
     const feedback = textElement("p", "", "meta");
     feedback.setAttribute("role", "status");
@@ -9255,12 +9356,13 @@ function taskWorkflowControls(
               "meta",
             ),
           ];
-    if (workflow.originalHoldReason)
+    if (originalHold) message.push(originalHold);
+    if (workflow.reviewFindings !== undefined)
       message.push(
-        textElement(
-          "p",
-          `元の保留理由 · ${holdReason(workflow.originalHoldReason, "理由を確認できません")}`,
-          "meta",
+        modelNoteBlock(
+          workflow.reviewFindings,
+          `hold:${task.id}:${workflow.revision}`,
+          new Set(),
         ),
       );
     if (scopeHold)
@@ -9276,6 +9378,8 @@ function taskWorkflowControls(
     const canResume =
       scopeHold ||
       investigatorOperatorHolds.has(hold) ||
+      (workflow.stage === "implement" &&
+        (hold === "base-unavailable" || hold === "base-import-failed")) ||
       [
         "approval-stale",
         "rebase-empty",
@@ -9290,6 +9394,7 @@ function taskWorkflowControls(
         "remote-merge-queue",
       ].includes(hold) ||
       hold === "investigator-replan" ||
+      hold === "scope-replan" ||
       hold === "recovery-deadline-passed";
     if (workflow.question?.pending && hold === "credential-leak")
       return group(
@@ -9366,12 +9471,66 @@ function taskWorkflowControls(
   );
 }
 
+function checkApprovalLapseReason(comparison: CheckApprovalComparison) {
+  return {
+    "approval-subject-changed":
+      "rebase で検査定義または入力が変わったため、前回の承認が切れました。",
+    "approval-subject-unavailable":
+      "rebase の前後で検査入力の一致を確認できなかったため、前回の承認が切れました。",
+    "approval-already-lapsed": "前回の承認は、以前の rebase で切れています。",
+    "approval-carry-over-disabled":
+      "ホスト検査の設定で承認の引き継ぎが許可されていません。",
+  }[comparison.reason];
+}
+
+function checkApprovalRebaseEvidence(
+  comparison: CheckApprovalComparison,
+  head: string,
+) {
+  return [
+    textElement("p", checkApprovalLapseReason(comparison)),
+    ...(comparison.changedPaths.length
+      ? [
+          textElement("h4", "前回の承認から変わった検査入力"),
+          proposalList(comparison.changedPaths.map(escapeTerminalControls)),
+        ]
+      : []),
+    ...(comparison.patch !== null
+      ? [
+          textElement(
+            "pre",
+            comparison.patch.split("\n").map(escapeTerminalControls).join("\n"),
+          ),
+        ]
+      : []),
+    ...(comparison.omitted
+      ? [
+          textElement(
+            "p",
+            "前回の承認との差分の一部を表示できません。",
+            "meta",
+          ),
+          ...diffHint(
+            gitDiffCommand(
+              comparison.previousHead,
+              head,
+              comparison.changedPaths,
+            ),
+          ),
+        ]
+      : []),
+  ];
+}
+
 function checkDefinitionEvidence(
   request: NonNullable<NonNullable<TaskDetail["workflow"]>["checkApproval"]>,
 ) {
   const displayDiff = (text: string) =>
     text.split("\n").map(escapeTerminalControls).join("\n");
   return [
+    ...(request.rebaseComparison
+      ? checkApprovalRebaseEvidence(request.rebaseComparison, request.head)
+      : []),
     facts([
       ["基点", request.base],
       ["候補", request.head],
@@ -9457,7 +9616,7 @@ function taskDetail(
   const diagnosing = task.workflow?.investigator?.attachment === false;
   const hold = task.workflow?.holdReason;
   const investigatorHandoff = investigatorOperatorHolds.has(hold ?? "");
-  const replanning = hold === "investigator-replan";
+  const replanning = hold === "investigator-replan" || hold === "scope-replan";
   const current =
     ownBlock ||
     (nowTask?.state === "human" && hold && hold !== "merged-unbound")
@@ -13923,7 +14082,10 @@ export function createHostPanel(
         }
       }
       for (const task of tasks) {
-        if (task.workflowHoldReason === "investigator-replan")
+        if (
+          task.workflowHoldReason === "scope-replan" ||
+          task.workflowHoldReason === "investigator-replan"
+        )
           repairing.set(task.ref, "修理中");
         else if (
           task.workflowHoldReason !== "repair-failed" &&
@@ -13942,7 +14104,10 @@ export function createHostPanel(
         if (!taskRef || terminal.has(taskRef)) continue;
         if (problem.kind === "task-failed") failed.add(taskRef);
         if (problem.kind !== "task-v2-held") continue;
-        if (problem.code === "investigator-replan")
+        if (
+          problem.code === "scope-replan" ||
+          problem.code === "investigator-replan"
+        )
           repairing.set(taskRef, "修理中");
         else if (
           problem.code !== "repair-failed" &&
@@ -15550,10 +15715,10 @@ export function createHostPanel(
   }
 
   function updateDecisionCounts(human: PanelInboxItem[]) {
-    const count = human.length;
+    const count = human.filter(isHumanDecision).length;
     decisionHeading.textContent = `あなたの判断（${count} 件）`;
-    compactToggle.hidden = !count;
-    if (!count && compact) setCompact(false);
+    compactToggle.hidden = !human.length;
+    if (!human.length && compact) setCompact(false);
     restoreFocus(
       compactList,
       () =>
@@ -15801,7 +15966,10 @@ export function createHostPanel(
               pace.hidden = !pace.childElementCount;
             }
           }
-          const candidates = snapshot?.candidates ?? [];
+          const candidates = [
+            ...(snapshot?.candidates ?? []),
+            ...(snapshot?.plannerQuestionCandidates ?? []),
+          ];
           const acceptedUnknownVerdictCount =
             snapshot?.acceptedUnknownVerdictCount ?? 0;
           const through = acceptedUnknownVerdictCount
@@ -15850,13 +16018,30 @@ export function createHostPanel(
             "ルールの候補",
             candidates,
             (candidate) =>
-              decisionCandidateCard(candidate, async (id, decision) => {
-                await channel.request("decision.reviewCandidate", {
-                  id,
-                  decision,
-                });
-                void refresh();
-              }),
+              "taskId" in candidate
+                ? group(
+                    "li",
+                    "card stack rule-candidate",
+                    textElement("p", "Planner が答えた質問"),
+                    group(
+                      "div",
+                      "actions",
+                      recordRefLink(
+                        candidate.taskRef,
+                        { tab: "goals", taskId: candidate.taskRef },
+                        {},
+                        navigate,
+                      ),
+                      textElement("span", candidate.basis, "meta"),
+                    ),
+                  )
+                : decisionCandidateCard(candidate, async (id, decision) => {
+                    await channel.request("decision.reviewCandidate", {
+                      id,
+                      decision,
+                    });
+                    void refresh();
+                  }),
           );
           renderImprovementSection(
             "review-samples",

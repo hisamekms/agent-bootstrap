@@ -107,8 +107,13 @@ provider as well.
 VM, with the host user's access to files, network, and Keychain. An undelegated operator approval pins the candidate and
 check inputs. Private declarations can opt in to carrying that approval over
 within the same Task attempt and base when every required check still has
-matching inputs. The
-operator Unix socket and the dev-bridge count as the operator UI. Any process
+matching inputs. Workflow v2 also checks the trusted stage history for a
+clean rebase and compares the newly computed subject digest with the digest
+bound to the operator's approval. With carry-over enabled, each clean rebase
+can reuse the approval without asking the operator again when the subject
+digest and review-rule version still match. The host records that comparison
+before running with the carried approval. The operator Unix socket and the
+dev-bridge count as the operator UI. Any process
 running as the user can impersonate them, so an agent running on the host
 can submit an approval that looks human. With an allowed remote origin, tailnet
 devices holding the full bridge URL are part of the operator UI, and any

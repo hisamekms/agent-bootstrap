@@ -1,83 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MAX_REVISIONS } from "../src/integration-journal.ts";
 import {
   decide,
   stages,
   type ConductorEvent,
   type Stage,
 } from "../src/local-orchestrator/conductor.ts";
-import { MAX_REVISIONS } from "../src/integration-journal.ts";
 
-type Case = [Stage, ConductorEvent["type"], Stage, (0 | 1)?, string?];
-
-const cases: Case[] = [
-  ["plan", "started", "implement"],
-  ["implement", "candidate-pinned", "check"],
-  ["implement", "candidate-rejected", "implement", 1],
-  ["check", "check-passed", "ai-review"],
-  ["check", "check-failed", "implement", 1],
-  ["check", "check-infra", "check", 0, "verification-infrastructure"],
-  ["ai-review", "review-pass", "human-review"],
-  ["ai-review", "rule-approve", "merge-queue"],
-  ["ai-review", "review-revise", "implement", 1],
-  ["ai-review", "review-concern", "ai-review", 1, "review-concern"],
-  ["human-review", "pr-opened", "human-review"],
-  ["human-review", "operator-approve", "merge-queue"],
-  ["human-review", "rule-approve", "merge-queue"],
-  ["human-review", "operator-revise", "implement", 1],
-  ["merge-queue", "approval-void", "human-review"],
-  ["merge-queue", "operator-revise", "implement", 1],
-  ["merge-queue", "pr-merged", "done"],
-  ["merge-queue", "pr-closed", "merge-queue", 0, "pr-closed"],
-];
-const limits = { maxRetries: 4 };
-
-test("Conductor maps typed events deterministically and refuses every other table pair", () => {
-  for (const stage of stages) {
-    for (const type of new Set(cases.map(([, type]) => type))) {
-      const state = Object.freeze({ stage, roundTrips: 0 });
-      const event = Object.freeze({ type }) as ConductorEvent;
-      const rule = cases.find(
-        ([from, eventType]) => stage === from && type === eventType,
-      );
-      if (!rule) {
-        assert.throws(() => decide(state, event, limits), /invalid-transition/);
-        continue;
-      }
-      const [, , to, roundTripDelta = 0, hold] = rule;
-      const expected = {
-        stage: to,
-        reason: type,
-        roundTripDelta,
-        ...(hold && { hold }),
-      };
-      assert.deepEqual(decide(state, event, limits), expected);
-      assert.deepEqual(decide(state, event, limits), expected);
-    }
-  }
-});
-
-test("Conductor applies hard stops and the smaller of the Task and journal round-trip limits", () => {
-  for (const code of [
-    "path-violation",
-    "credential-leak",
-    "codex-auth",
-    "codex-usage-limit",
-    "no-changes",
-    "needs-scope",
-    "secret-test-required",
-    "instruction-layer-read-failed",
-    "env-missing",
-  ]) {
-    assert.deepEqual(
-      decide(
-        { stage: "implement", roundTrips: 0 },
-        { type: "actor-failed", code },
-        limits,
-      ),
-      { stage: "implement", hold: code, reason: code, roundTripDelta: 0 },
-    );
-  }
+test("Conductor holds at the smaller of the Task and journal round-trip limits", () => {
   for (const budget of [0, 1, 3, MAX_REVISIONS + 1]) {
     const roundTrips = Math.max(0, Math.min(budget, MAX_REVISIONS) - 1);
     assert.deepEqual(
@@ -94,27 +25,11 @@ test("Conductor applies hard stops and the smaller of the Task and journal round
       },
     );
   }
-  assert.equal(
-    decide(
-      { stage: "implement", roundTrips: 4 },
-      { type: "actor-failed", code: "path-violation" },
-      limits,
-    ).hold,
-    "path-violation",
-  );
 });
 
-test("Conductor restarts interrupted work without consuming a trip and only resumes held work", () => {
+test("Conductor refuses to advance held work and only resumes held work", () => {
   const state = { stage: "check", roundTrips: 2 } as const;
-  assert.deepEqual(decide(state, { type: "interrupted" }, limits), {
-    stage: "check",
-    reason: "interrupted",
-    roundTripDelta: 0,
-  });
-  assert.deepEqual(
-    decide(state, { type: "interrupted", restartImplementation: true }, limits),
-    { stage: "implement", reason: "interrupted", roundTripDelta: 0 },
-  );
+  const limits = { maxRetries: 4 };
   assert.throws(
     () => decide(state, { type: "operator-resume" }, limits),
     /invalid-transition/,
@@ -128,8 +43,36 @@ test("Conductor restarts interrupted work without consuming a trip and only resu
     decide(held, { type: "operator-resume" }, limits).stage,
     "check",
   );
+});
+
+const interruptedCheck = { stage: "check", roundTrips: 2 } as const;
+const interruptionLimits = { maxRetries: 4 };
+
+test("Conductor keeps an interrupted check in Check without consuming a round trip", () => {
   assert.deepEqual(
-    decide(held, { type: "interrupted", restartImplementation: true }, limits),
+    decide(interruptedCheck, { type: "interrupted" }, interruptionLimits),
+    { stage: "check", reason: "interrupted", roundTripDelta: 0 },
+  );
+});
+
+test("Conductor returns an interrupted check to Implement when restart is requested", () => {
+  assert.deepEqual(
+    decide(
+      interruptedCheck,
+      { type: "interrupted", restartImplementation: true },
+      interruptionLimits,
+    ),
+    { stage: "implement", reason: "interrupted", roundTripDelta: 0 },
+  );
+});
+
+test("Conductor preserves a held check and its hold when restart is requested", () => {
+  assert.deepEqual(
+    decide(
+      { ...interruptedCheck, holdReason: "verification-infrastructure" },
+      { type: "interrupted", restartImplementation: true },
+      interruptionLimits,
+    ),
     {
       stage: "check",
       hold: "verification-infrastructure",
@@ -137,11 +80,274 @@ test("Conductor restarts interrupted work without consuming a trip and only resu
       roundTripDelta: 0,
     },
   );
+});
+
+type Expected = { stage: Stage; roundTripDelta?: 0 | 1; hold?: string };
+const expectedTransitions: Partial<
+  Record<Stage, Partial<Record<ConductorEvent["type"], Expected>>>
+> = {
+  plan: { started: { stage: "implement" } },
+  implement: {
+    "checkpoint-saved": { stage: "implement" },
+    "candidate-pinned": { stage: "check" },
+    "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
+    "scope-requested": { stage: "implement", roundTripDelta: 1 },
+  },
+  check: {
+    "check-approved": { stage: "check" },
+    "check-retry": { stage: "check" },
+    "check-passed": { stage: "ai-review" },
+    "check-failed": { stage: "implement", roundTripDelta: 1 },
+    "check-infra": { stage: "check", hold: "verification-infrastructure" },
+  },
+  "ai-review": {
+    "rule-approve": { stage: "merge-queue" },
+    "review-pass": { stage: "human-review" },
+    "review-revise": { stage: "implement", roundTripDelta: 1 },
+    "review-concern": { stage: "ai-review", hold: "review-concern" },
+  },
+  "human-review": {
+    "pr-opened": { stage: "human-review" },
+    "operator-approve": { stage: "merge-queue" },
+    "rule-approve": { stage: "merge-queue" },
+    "operator-revise": { stage: "implement", roundTripDelta: 1 },
+  },
+  "merge-queue": {
+    "approval-void": { stage: "human-review" },
+    "operator-revise": { stage: "implement", roundTripDelta: 1 },
+    "pr-merged": { stage: "done" },
+    "pr-closed": { stage: "merge-queue", hold: "pr-closed" },
+  },
+};
+
+const ordinaryEvents: ConductorEvent[] = [
+  { type: "started" },
+  { type: "checkpoint-saved" },
+  { type: "candidate-pinned" },
+  { type: "candidate-rejected" },
+  {
+    type: "scope-requested",
+    requestedBefore: false,
+    excluded: false,
+    hasJournalRoom: true,
+    replanLimitReached: false,
+  },
+  { type: "check-approved" },
+  { type: "check-retry" },
+  { type: "check-passed" },
+  { type: "check-failed" },
+  { type: "check-infra" },
+  { type: "review-pass" },
+  { type: "review-revise" },
+  { type: "review-concern" },
+  { type: "rule-approve" },
+  { type: "approval-void" },
+  { type: "operator-approve" },
+  { type: "operator-revise" },
+  { type: "pr-opened" },
+  { type: "pr-merged" },
+  { type: "pr-closed" },
+];
+
+test("Conductor matches the independent typed event transition table and rejects every other pair", () => {
   for (const stage of stages) {
-    const withdraw = () =>
-      decide({ stage, roundTrips: 0 }, { type: "operator-withdraw" }, limits);
-    if (stage === "done" || stage === "withdrawn")
-      assert.throws(withdraw, /invalid-transition/);
-    else assert.equal(withdraw().stage, "withdrawn");
+    for (const event of ordinaryEvents) {
+      const expected = expectedTransitions[stage]?.[event.type];
+      if (expected) {
+        assert.deepEqual(
+          decide({ stage, roundTrips: 0 }, event, { maxRetries: 4 }),
+          {
+            stage: expected.stage,
+            reason: event.type,
+            roundTripDelta: expected.roundTripDelta ?? 0,
+            ...(expected.hold && { hold: expected.hold }),
+          },
+          `${stage} + ${event.type}`,
+        );
+      } else {
+        assert.throws(
+          () => decide({ stage, roundTrips: 0 }, event, { maxRetries: 4 }),
+          /invalid-transition/,
+          `${stage} + ${event.type}`,
+        );
+      }
+    }
   }
+});
+
+test("Conductor refuses ordinary transitions while any stage is held", () => {
+  for (const stage of stages) {
+    for (const event of [
+      ...ordinaryEvents,
+      { type: "actor-failed", code: "path-violation" },
+      { type: "base-retry" },
+    ] satisfies ConductorEvent[]) {
+      assert.throws(
+        () =>
+          decide(
+            { stage, roundTrips: 0, holdReason: "verification-infrastructure" },
+            event,
+            { maxRetries: 4 },
+          ),
+        /invalid-transition/,
+        `${stage} + ${event.type}`,
+      );
+    }
+  }
+});
+
+test("Conductor does not accept interruptions at human stages", () => {
+  for (const stage of ["human-review", "merge-queue"] as const) {
+    assert.throws(
+      () =>
+        decide(
+          { stage, roundTrips: 0 },
+          { type: "interrupted" },
+          { maxRetries: 4 },
+        ),
+      /invalid-transition/,
+    );
+    assert.deepEqual(
+      decide(
+        { stage, roundTrips: 2, holdReason: "review-concern" },
+        { type: "interrupted" },
+        { maxRetries: 4 },
+      ),
+      {
+        stage,
+        hold: "review-concern",
+        reason: "interrupted",
+        roundTripDelta: 0,
+      },
+    );
+  }
+});
+
+test("base-retry only clears a base-unavailable hold in Plan", () => {
+  assert.deepEqual(
+    decide(
+      { stage: "plan", roundTrips: 0, holdReason: "base-unavailable" },
+      { type: "base-retry" },
+      { maxRetries: 4 },
+    ),
+    { stage: "plan", reason: "base-retry", roundTripDelta: 0 },
+  );
+  assert.throws(
+    () =>
+      decide(
+        { stage: "plan", roundTrips: 0 },
+        { type: "base-retry" },
+        { maxRetries: 4 },
+      ),
+    /invalid-transition/,
+  );
+  for (const stage of stages) {
+    if (stage === "plan") continue;
+    assert.throws(
+      () =>
+        decide(
+          { stage, roundTrips: 0, holdReason: "base-unavailable" },
+          { type: "base-retry" },
+          { maxRetries: 4 },
+        ),
+      /invalid-transition/,
+    );
+  }
+  assert.throws(
+    () =>
+      decide(
+        { stage: "plan", roundTrips: 0, holdReason: "review-concern" },
+        { type: "base-retry" },
+        { maxRetries: 4 },
+      ),
+    /invalid-transition/,
+  );
+});
+
+test("operator-withdraw reaches Withdrawn from every active stage", () => {
+  for (const stage of stages) {
+    if (stage === "done" || stage === "withdrawn") {
+      assert.throws(
+        () =>
+          decide(
+            { stage, roundTrips: 0 },
+            { type: "operator-withdraw" },
+            { maxRetries: 4 },
+          ),
+        /invalid-transition/,
+      );
+    } else {
+      assert.deepEqual(
+        decide(
+          { stage, roundTrips: 0 },
+          { type: "operator-withdraw" },
+          { maxRetries: 4 },
+        ),
+        { stage: "withdrawn", reason: "operator-withdraw", roundTripDelta: 0 },
+      );
+    }
+  }
+});
+
+test("actor-failed holds only the four automated stages", () => {
+  for (const stage of stages) {
+    if (["plan", "implement", "check", "ai-review"].includes(stage)) {
+      assert.deepEqual(
+        decide(
+          { stage, roundTrips: 0 },
+          { type: "actor-failed", code: "path-violation" },
+          { maxRetries: 4 },
+        ),
+        {
+          stage,
+          hold: "path-violation",
+          reason: "path-violation",
+          roundTripDelta: 0,
+        },
+      );
+    } else {
+      assert.throws(
+        () =>
+          decide(
+            { stage, roundTrips: 0 },
+            { type: "actor-failed", code: "path-violation" },
+            { maxRetries: 4 },
+          ),
+        /invalid-transition/,
+      );
+    }
+  }
+});
+
+test("operator approval is unavailable in AiReview and Done persists as done", () => {
+  assert.throws(
+    () =>
+      decide(
+        { stage: "ai-review", roundTrips: 0 },
+        { type: "operator-approve" },
+        { maxRetries: 4 },
+      ),
+    /invalid-transition/,
+  );
+  assert.equal(
+    decide(
+      { stage: "merge-queue", roundTrips: 0 },
+      { type: "pr-merged" },
+      { maxRetries: 4 },
+    ).stage,
+    "done",
+  );
+});
+
+test("unknown event types fail with invalid-transition", () => {
+  assert.throws(
+    () =>
+      decide(
+        { stage: "plan", roundTrips: 0 },
+        { type: "unknown" } as unknown as ConductorEvent,
+        { maxRetries: 4 },
+      ),
+    (error: unknown) =>
+      error instanceof Error && error.message === "invalid-transition",
+  );
 });

@@ -37,6 +37,7 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
 type VmJobOptions = {
   readonly weight?: ProfileResources;
   readonly exclusive?: boolean;
+  readonly advisoryToken?: string;
 };
 
 type VmJobWait = { reason: string; clear: boolean };
@@ -329,7 +330,7 @@ function reserveVmJob(
   turn?: ExclusiveTurn,
 ): VmJobAdmission {
   validateWeight(config, options);
-  const { weight, exclusive } = options;
+  const { weight, exclusive, advisoryToken } = options;
   let snapshot = vmJobSnapshot(config, options);
   const waiting = (
     waitReason: VmJobWaitReason,
@@ -358,6 +359,24 @@ function reserveVmJob(
   let failed = false;
   let slotZeroOwner: Connection | undefined;
   try {
+    const advisoryTable = admission
+      .query("SELECT 1 FROM sqlite_schema WHERE name = 'advisory_vm_job'")
+      .get();
+    if (advisoryTable && !advisoryToken && !recovery)
+      admission
+        .query("UPDATE advisory_vm_job SET demand_at = ?")
+        .run(Date.now());
+    if (
+      advisoryTable &&
+      advisoryToken &&
+      admission
+        .query("SELECT 1 FROM advisory_vm_job WHERE demand_at > ?")
+        .get(Date.now() - advisoryQuietMs)
+    )
+      return waiting(
+        "exclusive-queue",
+        "Foreground work recently requested a VM slot.",
+      );
     const hostCheck = !recovery && blockingHostCheckTarget(env);
     if (hostCheck)
       return {
@@ -467,6 +486,17 @@ function reserveVmJob(
     admission
       .query("INSERT OR REPLACE INTO weights VALUES (?, ?, ?)")
       .run(slot, weight?.memoryMiB ?? null, weight?.cpus ?? null);
+    if (advisoryTable && !advisoryToken)
+      admission.exec("DELETE FROM advisory_vm_job");
+    if (advisoryToken) {
+      admission.exec(`CREATE TABLE IF NOT EXISTS advisory_vm_job (
+        token TEXT NOT NULL, demand_at INTEGER
+      );
+      DELETE FROM advisory_vm_job;`);
+      admission
+        .query("INSERT INTO advisory_vm_job VALUES (?, NULL)")
+        .run(advisoryToken);
+    }
     admission.exec("COMMIT");
     admitted = true;
     // The leases are bun:sqlite connections, and bun:sqlite closes a
@@ -825,6 +855,46 @@ export function tryStartVmJob(
   options: VmJobOptions = { exclusive: true },
 ): (() => void) | undefined {
   return reserveVmJob(env, vmJobs(env), options).release;
+}
+
+const advisoryPollMs = 250;
+// Give a shared requester time to poll again after the advisory job releases.
+const advisoryQuietMs = 2_000;
+
+/** Background work never queues and yields to requests from other launchers. */
+export function tryStartAdvisoryVmJob(
+  env: NodeJS.ProcessEnv,
+  onDemand: () => void,
+): (() => void) | undefined {
+  const token = randomUUID();
+  const { release } = reserveVmJob(env, vmJobs(env), {
+    exclusive: true,
+    advisoryToken: token,
+  });
+  if (!release) return;
+  const timer = setInterval(() => {
+    const db = lockedDatabase(admissionPath(userStateDirectory(env)), false);
+    if (!db) return;
+    let contended: boolean;
+    try {
+      contended = !!db
+        .query(
+          "SELECT 1 FROM advisory_vm_job WHERE token = ? AND demand_at IS NOT NULL",
+        )
+        .get(token);
+    } finally {
+      db.close();
+    }
+    if (contended) {
+      clearInterval(timer);
+      onDemand();
+    }
+  }, advisoryPollMs);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+    release();
+  };
 }
 
 export class VmJobBusyError extends Error {

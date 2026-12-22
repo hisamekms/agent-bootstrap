@@ -3,6 +3,7 @@ import { isBunProfile, type BunProfileName } from "../sandbox-profiles.ts";
 import type { QuarantineReason } from "../egress-gateway.ts";
 import type { HostPort } from "../egress-policy.ts";
 import type { GuestOutputRecord } from "../guest-output-record.ts";
+import type { TransientFailure } from "../transient-failure.ts";
 
 export type EnvironmentOperation = "build" | "resolve" | "update" | "outdated";
 export type EnvironmentFailure =
@@ -31,6 +32,7 @@ void _sameStops;
 export class EnvironmentError extends Error {
   readonly code: EnvironmentFailure;
   readonly gatewayStopped?: GatewayStop;
+  networkTransient?: Extract<TransientFailure, { kind: "network-transient" }>;
   /** The screened guest command log the Provisioner stored for this run. */
   guestOutput?: GuestOutputRecord;
 

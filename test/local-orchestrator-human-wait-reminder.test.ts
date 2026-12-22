@@ -4,17 +4,28 @@ import { test } from "node:test";
 import { parseConfig } from "../src/config/layers.ts";
 import {
   humanWaitReminderEvent,
+  humanWaitSchedule,
   legacyHumanWaitReminderStages,
 } from "../src/local-orchestrator/human-wait-reminder.ts";
 import {
   collectHumanWaitDigest,
   countHumanWaits,
+  createHumanWaitDigestPoll,
   formatInboxItem,
   projectInbox,
   remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
+import { goalBranch } from "../src/local-orchestrator/model.ts";
+import { aiPending } from "../src/local-orchestrator/operator-attention.ts";
+import {
+  operatorNow,
+  projectOperatorInbox,
+} from "../src/local-orchestrator/operator-read.ts";
+import { classify } from "../src/operator-ui/push/notifier.ts";
+import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import {
+  appendLegacyFixtureEvent,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -198,7 +209,60 @@ test("a Task whose automatic repair failed counts as a human wait", () => {
   }
 });
 
-test("an old audit receipt counts for the stages elapsed at the time", () => {
+test("a failed Investigator repair starts the human wait at handoff", () => {
+  using fixture = orchestratorFixture("human-wait-investigator-failed-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const { taskId } = registerTask(store, registerGoal(store), "Repair");
+  const previous = store.v2Task(taskId)!.revision;
+  const old = new Date(Date.now() - 5 * hour).toISOString();
+  store.workflowWrite((db) => {
+    appendLegacyFixtureEvent(db, old, "task.stage-changed", "task", taskId, {
+      to: "implement",
+      hold: "env-missing",
+      revision: previous,
+      stop: { kind: "human-only", diagnosable: true },
+    });
+    appendLegacyFixtureEvent(
+      db,
+      old,
+      "task.investigator-started",
+      "task",
+      taskId,
+      {
+        revision: previous,
+        attachment: false,
+      },
+    );
+  });
+  holdTask(store, taskId, "env-missing", "investigator-workplace-restart");
+  const handedBack = holdTask(
+    store,
+    taskId,
+    "repair-failed",
+    "repair-action-failed",
+  );
+  const start = Date.parse(handedBack.updatedAt);
+  assert.equal(
+    projectInbox(source).find(({ kind }) => kind === "task-v2-held")?.subject
+      .taskId,
+    taskId,
+  );
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data,
+    {
+      since: handedBack.updatedAt,
+      thresholdMs: hour,
+    },
+  );
+});
+
+test("an old audit receipt counts as the final stage", () => {
   using fixture = orchestratorFixture("human-wait-legacy-");
   const { store } = fixture;
   const source = { store, target: fixture.root };
@@ -217,7 +281,7 @@ test("an old audit receipt counts for the stages elapsed at the time", () => {
   );
   assert.equal(
     remindHumanWaits(source, undefined, () => start + 12 * hour).size,
-    1,
+    0,
   );
 });
 
@@ -266,6 +330,7 @@ test("uses the configured threshold and starts over only for a new wait", () => 
     { humanWaitReminderStagesMs: [hour, hour, 3 * hour] },
     { humanWaitDigestTimes: ["24:00"] },
     { humanWaitDigestTimes: ["08:15", "08:15"] },
+    { humanWaitDigestTimes: Array.from({ length: 9 }, (_, i) => `0${i}:00`) },
   ])
     assert.throws(() => parseConfig({ version: 1, ...invalid }, "local"));
   assert.throws(() =>
@@ -290,7 +355,7 @@ test("uses the configured threshold and starts over only for a new wait", () => 
   holdTask(store, taskId, "needs-scope", "hold-metadata-updated");
   assert.equal(remind().size, 0);
 
-  holdTask(store, taskId, null);
+  store.resumeV2Task(taskId, store.v2Task(taskId)!.revision, "operator-ui");
   assert.equal(
     projectInbox(source).some(({ reminder }) => reminder),
     false,
@@ -440,5 +505,270 @@ test("a human answer committed while reading the inbox invalidates the reminder 
       .listEvents({ limit: 20 })
       .some(({ kind }) => kind === humanWaitReminderEvent),
     false,
+  );
+});
+
+test("a recovery hold is excluded and downtime produces only the highest stage", () => {
+  using fixture = orchestratorFixture("human-wait-downtime-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const goalId = registerGoal(store);
+  const recovery = registerTask(store, goalId, "Recovery");
+  holdTask(store, recovery.taskId, "usage-limit");
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.v2-held", "goal", goalId, { reason: "usage-limit" }),
+  );
+
+  const task = registerTask(store, goalId, "Human decision");
+  const held = holdTask(store, task.taskId, "needs-scope");
+  const clock = () => Date.parse(held.updatedAt) + 20 * hour;
+  assert.equal(countHumanWaits(source), 1);
+  assert.equal(
+    projectOperatorInbox(source).filter((item) => classify(item) === "decision")
+      .length,
+    1,
+  );
+  assert.equal(operatorNow(source).yourTurn.count, 1);
+  assert.equal(remindHumanWaits(source, undefined, clock).size, 1);
+  assert.equal(remindHumanWaits(source, undefined, clock).size, 0);
+  const [receipt] = store
+    .listEvents({ limit: 20 })
+    .filter(({ kind }) => kind === humanWaitReminderEvent);
+  assert.equal(receipt?.subjectId, task.taskId);
+  assert.partialDeepStrictEqual(receipt?.data, { thresholdMs: 12 * hour });
+  assert.ok(
+    !projectInbox(source).find(
+      ({ subject }) => subject.taskId === recovery.taskId,
+    )?.reminder,
+  );
+});
+
+for (const legacyAfterHandoff of [false, true]) {
+  test(`a delegated integration uses the human handoff and ignores earlier receipts (${legacyAfterHandoff ? "with" : "without"} a legacy receipt after handoff)`, () => {
+    using fixture = orchestratorFixture("human-wait-agent-");
+    const { store } = fixture;
+    const source = { store, target: fixture.root };
+    const host = { kind: "host" } as const;
+    store.configureWorkflow("v1");
+    const { goalId } = approve(store, store.proposeGoal(goalContent, operator));
+    assert.ok(goalId);
+    const pin = {
+      base: "a".repeat(40),
+      candidate: "b".repeat(40),
+      digest: "c".repeat(64),
+    };
+    store.recordGoalCommit(goalId, pin.base, "base");
+    store.setProjectDefaults({ integration: "agent" }, operator);
+    const { taskId } = registerTask(store, goalId, "Delegated integration");
+    assert.ok(store.claimTask(taskId));
+    const verification = store.createExecution({
+      actor: "Reviewer",
+      mode: "verification",
+      requestedBy: host,
+      taskId,
+    });
+    store.startExecution(verification.id);
+    store.finishExecution(verification.id, "succeeded", { pin });
+    const review = store.createExecution({
+      actor: "Reviewer",
+      mode: "review",
+      requestedBy: host,
+      taskId,
+    });
+    store.startExecution(review.id);
+    store.finishExecution(review.id, "succeeded", { review: "pass", pin });
+    const proposal = store.proposeIntegration(
+      {
+        ...pin,
+        taskId,
+        goalId,
+        branch: goalBranch(goalId),
+        changedPaths: ["src/a.ts"],
+        review: { result: "pass" },
+        verified: true,
+        symlinks: [],
+      },
+      review.id,
+    );
+    const legacyWaitId = projectInbox(source).find(
+      ({ subject }) => subject.proposalId === proposal.id,
+    )!.id;
+    const legacyReceipt = () =>
+      store.workflowWrite((_db, audit) =>
+        audit.append(humanWaitReminderEvent, "task", taskId, {
+          waitId: legacyWaitId,
+          waitedMs: 12 * hour,
+        }),
+      );
+    let finishedAt = 0;
+    for (const attempt of [1, 2]) {
+      const execution = store.createExecution({
+        actor: "Reviewer",
+        mode: "approval",
+        requestedBy: host,
+        goalId,
+        taskId,
+        approvalProposalId: proposal.id,
+      });
+      store.startExecution(execution.id);
+      const item = projectOperatorInbox(source).find(
+        ({ subject }) => subject.proposalId === proposal.id,
+      );
+      assert.ok(item && aiPending(item));
+      assert.equal(countHumanWaits(source), 0, `attempt ${attempt}`);
+      assert.equal(
+        remindHumanWaits(source, undefined, () => Date.now() + 12 * hour).size,
+        0,
+      );
+      if (attempt === 2) legacyReceipt();
+      store.finishExecution(execution.id, "failed", {
+        code: "contract-violation",
+      });
+      finishedAt = Date.parse(store.getExecution(execution.id)!.finishedAt!);
+    }
+    if (legacyAfterHandoff) legacyReceipt();
+    assert.equal(countHumanWaits(source), 1);
+    assert.equal(
+      remindHumanWaits(source, undefined, () => finishedAt + hour - 1).size,
+      0,
+    );
+    assert.equal(
+      remindHumanWaits(source, undefined, () => finishedAt + hour).size,
+      legacyAfterHandoff ? 0 : 1,
+    );
+  });
+}
+
+test("invalid local reminder settings warn and fall back to the default schedule", (t) => {
+  using fixture = orchestratorFixture("human-wait-config-fallback-");
+  const source = { store: fixture.store, target: fixture.root };
+  fixture.store.proposeGoal(goalContent, operator);
+  const start = Date.parse(projectInbox(source)[0]!.at!);
+  let config = '{"version":1,';
+  const warning = t.mock.method(console, "warn", () => {});
+  const readStages = humanWaitSchedule(
+    () => parseConfig(JSON.parse(config), "local").humanWaitReminderStagesMs,
+    "local.json read failed",
+  );
+  assert.equal(
+    remindHumanWaits(source, readStages(), () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(
+    remindHumanWaits(source, readStages(), () => start + hour).size,
+    1,
+  );
+  assert.equal(warning.mock.callCount(), 1);
+  config = JSON.stringify({
+    version: 1,
+    humanWaitReminderStagesMs: [hour, 2 * hour, 3 * hour],
+  });
+  assert.equal(
+    remindHumanWaits(source, readStages(), () => start + 2 * hour).size,
+    1,
+  );
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test("preview badge, home, push classification and digest use the same decision count", () => {
+  using fixture = orchestratorFixture("human-wait-preview-");
+  const preview = createPreviewMethods(
+    () => {},
+    () => {},
+    true,
+  );
+  const previewRows = preview["inbox.list"]({});
+  const sample = {
+    ...previewRows[0]!,
+    subject: {},
+    state: "open",
+    weight: "action",
+    at: null,
+  } as const;
+  const rows: typeof previewRows = [
+    ...previewRows,
+    { ...sample, id: "workplace-update:unknown", kind: "workplace-update" },
+    { ...sample, id: "usage-limit", kind: "task-v2-held", recoveryWait: true },
+    { ...sample, id: "auth-renewal", kind: "auth-renewal" },
+  ];
+  preview["inbox.list"] = () => [...rows];
+  const source = {
+    store: fixture.store,
+    target: fixture.root,
+    // Carry over each preview answer without looking it up in the empty test store.
+    workplaceUpdates: () =>
+      rows.map(
+        ({ subject: { proposalId: _proposalId, ...subject }, ...item }) => ({
+          ...item,
+          subject,
+        }),
+      ),
+  };
+  const count = preview["inbox.humanWaitCount"]({}).count;
+  assert.ok(count > 0 && count < rows.length);
+  assert.equal(preview["workplace.now"]({}).yourTurn.count, count);
+  assert.equal(
+    rows.filter((item) => classify(item) === "decision").length,
+    count,
+  );
+  assert.equal(countHumanWaits(source), count);
+  assert.equal(
+    collectHumanWaitDigest(source, "2026-12-21T09:00", Date.now())?.count,
+    count,
+  );
+});
+
+test("invalid digest settings warn and fall back to the default slots", (t) => {
+  using fixture = orchestratorFixture("human-wait-digest-config-");
+  const source = {
+    store: fixture.store,
+    target: fixture.root,
+    secretTests: () => [
+      { variable: "FIXTURE_KEY", version: "1", passed: false },
+    ],
+  };
+  const warning = t.mock.method(console, "warn", () => {});
+  let config = '{"version":1,';
+  let at = new Date(2026, 11, 21, 9).getTime();
+  const poll = createHumanWaitDigestPoll(
+    source,
+    () => parseConfig(JSON.parse(config), "local").humanWaitDigestTimes,
+    () => at,
+  );
+  assert.deepEqual(poll(), { count: 1, expiresAt: at + 12 * hour });
+  at += 60_000;
+  assert.equal(poll(), undefined);
+  assert.equal(warning.mock.callCount(), 1);
+  config = JSON.stringify({ version: 1, humanWaitDigestTimes: ["10:30"] });
+  at = new Date(2026, 11, 21, 10, 30).getTime();
+  assert.deepEqual(poll(), { count: 1, expiresAt: at + 24 * hour });
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test("a digest can catch up across midnight through three hours after its slot", () => {
+  using fixture = orchestratorFixture("human-wait-digest-midnight-");
+  const source = {
+    store: fixture.store,
+    target: fixture.root,
+    secretTests: () => [
+      { variable: "FIXTURE_KEY", version: "1", passed: false },
+    ],
+  };
+  let at = new Date(2026, 11, 22, 2, 30, 0, 1).getTime();
+  const times = () => ["23:30", "12:00"];
+  assert.equal(createHumanWaitDigestPoll(source, times, () => at)(), undefined);
+  at -= 1;
+  assert.deepEqual(createHumanWaitDigestPoll(source, times, () => at)(), {
+    count: 1,
+    expiresAt: new Date(2026, 11, 22, 12).getTime(),
+  });
+  using reopened = openTestStore(fixture.filename);
+  assert.equal(
+    createHumanWaitDigestPoll(
+      { ...source, store: reopened.store },
+      times,
+      () => at,
+    )(),
+    undefined,
   );
 });

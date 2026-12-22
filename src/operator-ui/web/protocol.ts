@@ -43,12 +43,14 @@ import {
   plannerStructuredAskSchema,
 } from "../../local-orchestrator/planner-answer.ts";
 import { matchesAnswer } from "../../local-orchestrator/policy-answer-schema.ts";
+import { plannerQuestionGroundingFields } from "../../local-orchestrator/question-schema.ts";
 import { legacyRecordsOnV2Message } from "../../local-orchestrator/operator-attention.ts";
 export {
   aiPending,
   countYourTurn,
   goalListGroup,
   groupProblems,
+  isHumanDecision,
   pendingDecisions,
 } from "../../local-orchestrator/operator-attention.ts";
 import type {
@@ -602,6 +604,7 @@ export interface Methods extends GoalPublishMethods {
       | { action: "approve"; merge: "squash" | "merge"; reviewDigest: string }
       | {
           action:
+            | "rebuild"
             | "withdraw"
             | "resume"
             | "accept-merged"
@@ -1549,6 +1552,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         keys(value, [
           "previous",
           "candidates",
+          "plannerQuestionCandidates",
           "acceptedUnknownVerdictCount",
           "acceptedUnknownVerdictTaskCount",
           "acceptedUnknownVerdictUnlinkedEventCount",
@@ -1580,7 +1584,26 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         Array.isArray(value.previous) &&
         value.previous.every((entry) => validDecisionStreak(entry, false)) &&
         Array.isArray(value.candidates) &&
-        value.candidates.every((entry) => validDecisionStreak(entry, true))
+        value.candidates.every((entry) => validDecisionStreak(entry, true)) &&
+        (value.plannerQuestionCandidates === undefined ||
+          (Array.isArray(value.plannerQuestionCandidates) &&
+            value.plannerQuestionCandidates.length <= 50 &&
+            value.plannerQuestionCandidates.every(
+              (entry) =>
+                record(entry) &&
+                keys(entry, ["id", "taskId", "taskRef", "basis", "digest"]) &&
+                token(
+                  entry.id,
+                  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+                ) &&
+                taskId(entry.taskId) &&
+                taskRef(entry.taskRef) &&
+                matchesAnswer(
+                  plannerQuestionGroundingFields.basis,
+                  entry.basis,
+                ) &&
+                token(entry.digest, /^[0-9a-f]{64}$/),
+            )))
       );
     }
     case "decision.adoptedRules":
@@ -1678,6 +1701,32 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         (!record(value.workflow) ||
           ((value.workflow.merge === undefined ||
             validTaskMerge(value.workflow.merge)) &&
+            (value.workflow.plannerAnswers === undefined ||
+              (Array.isArray(value.workflow.plannerAnswers) &&
+                value.workflow.plannerAnswers.every(
+                  (answer) =>
+                    record(answer) &&
+                    keys(answer, [
+                      "id",
+                      "questionText",
+                      "text",
+                      "basis",
+                      "citations",
+                    ]) &&
+                    taskId(answer.id) &&
+                    typeof answer.questionText === "string" &&
+                    count(answer.questionText.length, 1, 2048) &&
+                    typeof answer.text === "string" &&
+                    count(answer.text.length, 1, 2048) &&
+                    matchesAnswer(
+                      plannerQuestionGroundingFields.basis,
+                      answer.basis,
+                    ) &&
+                    matchesAnswer(
+                      plannerQuestionGroundingFields.citations,
+                      answer.citations,
+                    ),
+                ))) &&
             (value.workflow.reviewTier === undefined ||
               validReviewTier(value.workflow.reviewTier)) &&
             (value.workflow.canRevise === undefined ||
@@ -2031,6 +2080,13 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
       return (
         record(value) &&
         validTaskDecisionCard(value.workflow) &&
+        validModelNoteField(
+          value.workflow,
+          "reviewFindings",
+          record(value.workflow) &&
+            value.workflow.holdReason === "investigator-human" &&
+            value.workflow.originalHoldReason === "review-concern",
+        ) &&
         validFields(value) &&
         validFields(
           value.failure,
@@ -2249,6 +2305,8 @@ function validTaskHostCheckRequest(value: unknown) {
       (record(value.carryOverDiff) &&
         keys(value.carryOverDiff, ["changedPaths", "truncated"]) &&
         validCarryOverPaths(value.carryOverDiff))) &&
+    (!Object.hasOwn(value, "rebaseComparison") ||
+      validCheckApprovalComparison(value.rebaseComparison)) &&
     Array.isArray(value.checks) &&
     value.checks.every(
       (check: unknown) =>
@@ -2258,6 +2316,28 @@ function validTaskHostCheckRequest(value: unknown) {
             keys(check.carryOver, ["since"]) &&
             validHostCheckCarryOverSince(check.carryOver.since))),
     )
+  );
+}
+
+function validCheckApprovalComparison(value: unknown) {
+  return (
+    record(value) &&
+    taskId(value.approvalId) &&
+    token(value.previousHead, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) &&
+    (value.previousDigest === null ||
+      token(value.previousDigest, digestPattern)) &&
+    (value.currentDigest === null ||
+      token(value.currentDigest, digestPattern)) &&
+    choice(value.reason, [
+      "approval-subject-changed",
+      "approval-subject-unavailable",
+      "approval-already-lapsed",
+      "approval-carry-over-disabled",
+    ]) &&
+    Array.isArray(value.changedPaths) &&
+    value.changedPaths.every((path: unknown) => typeof path === "string") &&
+    (value.patch === null || typeof value.patch === "string") &&
+    typeof value.omitted === "boolean"
   );
 }
 

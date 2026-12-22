@@ -1,4 +1,13 @@
 import {
+  advisoryRetryEvidence,
+  runningAdvisoryAttempts,
+  nextAdvisoryCheck,
+  previousAdvisoryResult,
+  pendingAdvisoryCheckNames,
+  settleAdvisoryCheck,
+  type AdvisoryCheck,
+} from "./v2-advisory-checks.ts";
+import {
   compareConductorReady,
   conductorResult,
   recordConductorBoundary,
@@ -36,6 +45,19 @@ import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
+import { DIAGNOSIS_REPLAN_LIMIT } from "./investigator.ts";
+import {
+  consecutiveDiagnosisReplans,
+  scopeRequestForExecution,
+  v2PriorReviewConcern,
+} from "./investigator-store.ts";
+import {
+  canRecoverScopeExecution,
+  requestsExcludedScope,
+  scopeReply,
+  screenedScopeRequest,
+  type ScopeRequestEvidence,
+} from "./scope-request.ts";
 import {
   readHostNetworkRecovery,
   readStalls,
@@ -59,16 +81,19 @@ import {
   escalateQuestion,
   executorQuestion,
   executorQuestionRejection,
+  validPlannerQuestionCitations,
 } from "./executor-question.ts";
 import type { GoalNote } from "./goal-note.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
-import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
+import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { GoalPlannerFailure } from "./goal-planning.ts";
 import {
   parsePlannerQuestionAnswer,
   type ExecutorQuestion,
 } from "./question-schema.ts";
 import { strictSources } from "./proposal-screening.ts";
+import { reviewConcernSources } from "./reviewer-answer.ts";
+import { ClaudeRunError } from "./claude-errors.ts";
 import { planGoal } from "./goal-planning.ts";
 import { nextRetry } from "../transient-failure.ts";
 import {
@@ -86,16 +111,23 @@ import {
   type TaskRecoveryBudget,
 } from "./stop-reasons.ts";
 import { executorWorkSessionId } from "../work-session.ts";
-import { gradingInputPatch } from "./check-inputs.ts";
+import { gradingInputChanges, gradingInputPatch } from "./check-inputs.ts";
+import {
+  checkApprovalComparison,
+  checkApprovalComparisonAudit,
+  type CheckApprovalComparison,
+} from "./check-approval-comparison.ts";
 import {
   BaseCheckConfigurationError,
   CandidateCheckDeclarationError,
+  checkApprovalInputPatterns,
   detectCheckApproval,
   matchesCheckApprovalBinding,
   pinnedCheckConfiguration,
   type CheckApprovalBinding,
   type CheckConfiguration,
 } from "./check-approval.ts";
+import { CHECK_DEFINITION_FILE } from "./checks.ts";
 import {
   CheckRunner,
   CheckSkipEvidenceError,
@@ -113,7 +145,7 @@ import type { ChangedPath } from "./host-checks.ts";
 import { ConfigError } from "../config/messages.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import { VerificationConfigError } from "./verification.ts";
-import { GitIntegrationError } from "../git-integration.ts";
+import { GitIntegrationError, runLocalGit } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
@@ -158,6 +190,7 @@ import {
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
   v2RecoverySnapshot,
+  v2CollisionRebuildPending,
   v2RebaseSourceStage,
   type RecoveryWait,
   boundV2CheckApprovalRequest,
@@ -209,6 +242,7 @@ type StageFailure = {
   id: string;
   code: string;
   stoppedByConductor?: true;
+  scopeRequest?: ScopeRequestEvidence;
   usageLimited?: boolean;
   evidence?: Pick<
     NonNullable<ActorResult["networkTransient"]>["evidence"],
@@ -257,9 +291,11 @@ type Attempt = Pick<OpenedAttempt, "flow" | "patchId"> & {
 type ConductorTasks = Pick<
   V2TaskExecutor,
   | "initializeV2"
+  | "importV2Base"
   | "readV2VerificationDigest"
   | "readV2RecoverySettings"
   | "readV2Journal"
+  | "readV2Note"
 > & {
   openV2(...args: Parameters<V2TaskExecutor["openV2"]>): Promise<Attempt>;
 };
@@ -296,6 +332,8 @@ interface ConductorOptions extends InvestigatorOptions {
     profile?: ProfileName,
     failOnConfigError?: true,
   ) => (() => void) | undefined;
+  /** Probe the idle pool without placing an exclusive request in its queue. */
+  tryAdvisoryVmSlot?: () => (() => void) | undefined;
   /** Poll scheduled VM jobs separately from resuming a parked Executor. */
   pollVmJobs?: (run: () => Promise<boolean>) => Promise<boolean>;
   splitExecutorVmJobs?: () => boolean;
@@ -319,7 +357,7 @@ interface ConductorOptions extends InvestigatorOptions {
     main: string;
     note: GoalNote;
     question: ExecutorQuestion;
-  }) => Promise<unknown>;
+  }) => Promise<{ answer: unknown; repositoryCitations?: readonly string[] }>;
   askDecisionAuthor?: RunDecisionAskBack;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
@@ -626,6 +664,19 @@ export class Conductor {
     return this.#turns.get(executionId)?.completion ?? Promise.resolve(false);
   }
 
+  get hasPendingAdvisoryChecks() {
+    return (
+      !!this.#options.checkConfiguration &&
+      this.#options.store.workflowRead((db) => !!nextAdvisoryCheck(db))
+    );
+  }
+
+  #activeAdvisoryCheck() {
+    return [...this.#turns.values()].find(
+      ({ execution }) => execution.target.work === "advisory-check",
+    );
+  }
+
   get hasWaitingVm() {
     return Array.from(this.#turns.values()).some((turn) => turn.waiting);
   }
@@ -644,7 +695,9 @@ export class Conductor {
 
   #taskBusy(taskId: string) {
     return Array.from(this.#turns.values()).some(
-      ({ execution }) => execution.target.task?.taskId === taskId,
+      ({ execution }) =>
+        execution.target.work !== "advisory-check" &&
+        execution.target.task?.taskId === taskId,
     );
   }
 
@@ -658,7 +711,10 @@ export class Conductor {
       this.#options.projectConcurrency?.() ?? slots,
     );
     return (
-      [...this.#turns.values()].filter((turn) => !turn.waiting).length < limit
+      [...this.#turns.values()].filter(
+        (turn) =>
+          !turn.waiting && turn.execution.target.work !== "advisory-check",
+      ).length < limit
     );
   }
 
@@ -788,7 +844,9 @@ export class Conductor {
       let failure: { error: unknown } | undefined;
       try {
         changed = await store.runConductorExecution(execution, () =>
-          this.#canStart() ? run(turn) : false,
+          this.#canStart() || target.work === "advisory-check"
+            ? run(turn)
+            : false,
         );
       } catch (error) {
         if (error instanceof StaleConductorExecution) {
@@ -884,6 +942,7 @@ export class Conductor {
   }
 
   #markDraining() {
+    this.yieldAdvisorySlot();
     for (const { execution } of this.#turns.values()) {
       if (execution.status !== "running") execution.admissionClosed = true;
     }
@@ -955,6 +1014,15 @@ export class Conductor {
     if (this.hasWaitingVm)
       await this.#cancelWaitingTurns("workplace-drain-active");
     if (!this.#canStart()) return false;
+    const advisory = this.#activeAdvisoryCheck();
+    if (
+      advisory &&
+      (this.#options.store.hostCheckJob() ||
+        this.#options.store.workflowRead((db) =>
+          advisory.execution.mismatch(db),
+        ))
+    )
+      this.yieldAdvisorySlot();
     const slots = this.#vmSlots();
     if (slots > 1) {
       for (const turn of this.#turns.values()) {
@@ -1129,6 +1197,9 @@ export class Conductor {
           readInvestigatorJournal: this.#options.tasks.readV2Journal?.bind(
             this.#options.tasks,
           ),
+          readScopeNote: this.#options.tasks.readV2Note?.bind(
+            this.#options.tasks,
+          ),
           canResumeRepairAttempt: async (state) => {
             if (state.stage === "plan") return true;
             const events = await this.#options.tasks.readV2Journal?.(
@@ -1154,7 +1225,9 @@ export class Conductor {
     let transitioned = false;
     let usedVmSlot = false;
     const skipped = new Set(
-      this.executions.flatMap(({ taskId }) => (taskId ? [taskId] : [])),
+      this.executions.flatMap(({ taskId, work }) =>
+        taskId && work !== "advisory-check" ? [taskId] : [],
+      ),
     );
     const retryBefore = new Date(clock() - BASE_RETRY_MS).toISOString();
     const nextPlan = () =>
@@ -1358,7 +1431,369 @@ export class Conductor {
       if (candidate)
         return this.#launchGoal(candidate, goalPlanner, waitForWork);
     }
+    if (
+      !transitioned &&
+      !usedVmSlot &&
+      !observation?.outage &&
+      !this.#turns.size
+    )
+      return this.#tickAdvisoryCheck(waitForWork);
     return transitioned;
+  }
+
+  async #tickAdvisoryCheck(wait: boolean) {
+    const { store, checkConfiguration, tryAdvisoryVmSlot, tryVmJobSlot } =
+      this.#options;
+    if (!checkConfiguration || !this.#canStart()) return false;
+    const job = store.workflowRead((db) => nextAdvisoryCheck(db));
+    if (!job) return false;
+    const state = store.v2Task(job.taskId);
+    const task = store.getTask(job.taskId);
+    if (!state?.branch || !task || store.v2GoalDiscardRequested(state.goalId))
+      return false;
+
+    let release = (tryAdvisoryVmSlot ?? tryVmJobSlot)();
+    if (!release) return false;
+    const releaseSlot = () => {
+      release?.();
+      release = undefined;
+    };
+    try {
+      const launched = await this.#launch(
+        { work: "advisory-check", task: state },
+        wait,
+        async ({ execution }) => {
+          try {
+            return await this.#runAdvisoryCheck(
+              job,
+              task,
+              state,
+              execution,
+              checkConfiguration,
+            );
+          } catch (error) {
+            const failure = conductorErrorCode(error);
+            if (
+              error instanceof HostAuditError ||
+              error instanceof IntegrationJournalWriteError ||
+              failure === "write-failed" ||
+              failure === "closed"
+            )
+              throw error;
+            if (error instanceof CheckSkipEvidenceError) {
+              return this.#recordAdvisoryBoundary(
+                job,
+                execution,
+                error.code,
+                (_db, audit) => {
+                  settleAdvisoryCheck(audit, job, { status: "cancelled" });
+                  return true;
+                },
+              );
+            }
+            if (execution.abort.signal.aborted || !this.#canStart())
+              return false;
+            return store.conductorWrite((db, audit) => {
+              if (!nextAdvisoryCheck(db, job.id)) return false;
+              settleAdvisoryCheck(audit, job, { status: "cancelled" });
+              audit.append("check.advisory-notice", "task", task.id, {
+                head: job.binding.head,
+                name: job.name,
+                code: "advisory-preparation-failed",
+              });
+              return true;
+            }, execution);
+          } finally {
+            releaseSlot();
+          }
+        },
+      );
+      if (!launched) releaseSlot();
+      return launched;
+    } catch (error) {
+      releaseSlot();
+      throw error;
+    }
+  }
+
+  #recordAdvisoryBoundary(
+    job: AdvisoryCheck,
+    execution: ConductorExecution,
+    code: "credential-leak" | "scan-incomplete",
+    record: (db: Connection, audit: WorkflowAudit) => boolean,
+    runId?: string,
+  ) {
+    const { store } = this.#options;
+    recordConductorBoundary(store, code, execution);
+    // A foreground stage can change while verification is shutting down.
+    // Record the boundary even if the execution can no longer apply results.
+    return store.withoutConductorExecution(() =>
+      store.workflowWrite((db, audit) => {
+        if (!record(db, audit)) return false;
+        audit.append("check.advisory-notice", "task", job.taskId, {
+          name: job.name,
+          head: job.binding.head,
+          code,
+          ...(runId && { runId }),
+        });
+        const current = v2Task(db, job.taskId);
+        if (
+          current &&
+          current.stage !== "done" &&
+          current.stage !== "withdrawn" &&
+          current.baseMainCommit === job.binding.base &&
+          current.candidateCommit === job.binding.head &&
+          current.candidateDigest === job.candidateDigest &&
+          current.holdReason !== "withdraw-pending" &&
+          current.holdReason !== "merged-unbound" &&
+          !store.v2GoalDiscardRequested(current.goalId)
+        ) {
+          const reason =
+            current.holdReason === "credential-leak"
+              ? current.holdReason
+              : code;
+          if (current.stage !== "check" || current.holdReason !== reason)
+            transitionV2Task(db, audit, current.taskId, current.revision, {
+              stage: "check",
+              reason,
+              holdReason: reason,
+            });
+        }
+        return true;
+      }),
+    );
+  }
+
+  async #runAdvisoryCheck(
+    job: AdvisoryCheck,
+    task: Task,
+    state: V2Task,
+    execution: ConductorExecution,
+    configuration: CheckConfiguration,
+  ) {
+    const { store, tasks, scan = builtInCredentialScanner } = this.#options;
+    const { base, head, checkDefinitionVersion } = job.binding;
+    const { gitDir } = configuration;
+    const { signal } = execution.abort;
+    const current = () =>
+      !signal.aborted &&
+      this.#canStart() &&
+      !store.v2GoalDiscardRequested(state.goalId) &&
+      store.workflowRead((db) => !!nextAdvisoryCheck(db, job.id));
+    const configCurrent = () => {
+      try {
+        return (
+          pinnedCheckConfiguration(configuration, base, head).configVersion ===
+          job.configVersion
+        );
+      } catch (error) {
+        if (
+          error instanceof ConfigError ||
+          error instanceof CandidateCheckDeclarationError ||
+          error instanceof BaseCheckConfigurationError
+        )
+          return false;
+        throw error;
+      }
+    };
+    const cancel = () =>
+      store.conductorWrite((db, audit) => {
+        if (!nextAdvisoryCheck(db, job.id)) return false;
+        settleAdvisoryCheck(audit, job, { status: "cancelled" });
+        return true;
+      });
+    if (!current()) return false;
+    store.conductorWrite((db, audit) => {
+      for (const run of runningAdvisoryAttempts(db, job))
+        finishCheckRun(db, audit, { runId: run.id, status: "interrupted" });
+    });
+    if (!configCurrent()) return cancel();
+
+    const config = pinnedCheckConfiguration(configuration, base, head);
+    const approval = await detectCheckApproval(gitDir, base, head, config);
+    const checks = approval.required
+      ? config.candidateChecks
+      : config.baseChecks;
+    const check = checks?.definitions.find(
+      (definition) =>
+        contentDigest([checks.profile ?? "base", definition]) ===
+        job.definition,
+    );
+    if (!current()) return false;
+    if (
+      !checks ||
+      !check ||
+      check.mode !== "advisory" ||
+      check.where !== "verification-vm" ||
+      approval.approvalDigest !== checkDefinitionVersion
+    )
+      return cancel();
+
+    const tree = (
+      await runLocalGit("/usr/bin/git", ["rev-parse", `${head}^{tree}`], {
+        cwd: gitDir,
+        gitDir,
+        maxBuffer: 1024,
+      })
+    ).stdout
+      .toString()
+      .trim();
+    if (!current()) return false;
+    const previous = store.workflowRead((db) =>
+      previousAdvisoryResult(db, job, tree),
+    );
+    if (previous) {
+      const reuse = (_db: Connection, audit: WorkflowAudit) => {
+        settleAdvisoryCheck(audit, job, {
+          status: "reused",
+          tree,
+          runId: previous.runId,
+        });
+        return true;
+      };
+      return previous.boundary
+        ? this.#recordAdvisoryBoundary(
+            job,
+            execution,
+            previous.boundary,
+            reuse,
+            previous.runId,
+          )
+        : store.conductorWrite(reuse, execution);
+    }
+
+    const priorResult =
+      check.flaky === "retry-once"
+        ? store.workflowRead((db) => advisoryRetryEvidence(db, job, tree))
+        : undefined;
+    const resumeRetry = priorResult
+      ? (JSON.parse(priorResult) as NonNullable<CheckRunStart["retryOf"]>)
+      : undefined;
+    store.authorizeConductorEffect(false, execution);
+    let activeRunId: string | undefined;
+    let rerun = false;
+    try {
+      const attempt = await tasks.openV2(task, {
+        branch: state.branch!,
+        base,
+        attempt: state.journalAttempt,
+        conductorExecution: execution,
+        checkProtectedPaths: checks.protectedPaths,
+      });
+      const runner = attempt.flow.verificationCheckRunner;
+      if (!runner) throw new Error("missing-v2-check-runner");
+      const changes =
+        check.triggers === undefined
+          ? undefined
+          : await attempt.flow.v2HostChecks?.git
+              .candidateChanges(base, head)
+              .catch(() => undefined);
+      await new CheckRunner(runner, this.#checkSlots).run({
+        taskId: task.id,
+        gitDir,
+        checks: { ...checks, definitions: [check] },
+        commit: head,
+        point: "before-ai-review",
+        changes,
+        bindingDigest: contentDigest(job.binding),
+        scan,
+        signal,
+        ...(resumeRetry && { resumeRetry }),
+        recorder: {
+          start: (run) => {
+            if (!current() || !configCurrent()) throw new CheckStartCancelled();
+            const id = store.conductorWrite((db, audit) => {
+              const runId = beginCheckRun(db, audit, {
+                ...run,
+                taskId: task.id,
+              });
+              audit.append("check.advisory-attempt", "task", task.id, {
+                runId,
+                jobId: job.id,
+                conductorExecutionId: execution.id,
+                tree,
+                definition: job.definition,
+              });
+              if (!run.skipped)
+                audit.append("check.vm-authorized", "task", task.id, {
+                  runId,
+                  ...job.binding,
+                });
+              return runId;
+            });
+            activeRunId = id;
+            rerun = run.rerun;
+            return id;
+          },
+          finish: (runId, status, result) => {
+            const { code, classification } = result as {
+              code: string;
+              classification?: string;
+            };
+            const boundary = classification === "boundary-violation";
+            if (
+              boundary &&
+              (code === "credential-leak" || code === "scan-incomplete")
+            ) {
+              const finished = this.#recordAdvisoryBoundary(
+                job,
+                execution,
+                code,
+                (db, audit) => {
+                  if (!finishCheckRun(db, audit, { runId, status, result }))
+                    return false;
+                  settleAdvisoryCheck(audit, job, {
+                    status: "completed",
+                    tree,
+                    runId,
+                  });
+                  return true;
+                },
+                runId,
+              );
+              activeRunId = undefined;
+              return finished;
+            }
+            if (!current()) throw new CheckStartCancelled();
+            const retry =
+              check.flaky === "retry-once" &&
+              (status === "failed" || status === "timed-out") &&
+              classification === "check" &&
+              !rerun;
+            const finished = store.conductorWrite((db, audit) => {
+              if (!finishCheckRun(db, audit, { runId, status, result }))
+                return false;
+              if (retry) return true;
+              settleAdvisoryCheck(audit, job, {
+                status: "completed",
+                tree,
+                runId,
+              });
+              if (status !== "passed" && status !== "skipped")
+                audit.append("check.advisory-notice", "task", task.id, {
+                  head,
+                  runId,
+                  name: job.name,
+                  code,
+                });
+              return true;
+            });
+            activeRunId = undefined;
+            return finished;
+          },
+        },
+      });
+      return true;
+    } catch (error) {
+      if (activeRunId)
+        store.interruptStaleConductorCheck(state, activeRunId, true);
+      if (
+        error instanceof CheckStartCancelled ||
+        error instanceof StaleConductorExecution
+      )
+        return false;
+      throw error;
+    }
   }
 
   async #probeHostOutage(
@@ -1637,6 +2072,13 @@ export class Conductor {
     );
   }
 
+  yieldAdvisorySlot() {
+    const turn = this.#activeAdvisoryCheck();
+    if (!turn) return;
+    turn.interrupted = true;
+    turn.execution.abort.abort();
+  }
+
   #vmSnapshot(profile: ProfileName | undefined): VmJobSnapshot {
     const slotLimit = this.#vmSlots();
     return {
@@ -1752,6 +2194,7 @@ export class Conductor {
       !queuedExclusive &&
       turns.some(
         (other) =>
+          other.execution.target.work !== "advisory-check" &&
           other.execution.status === "preparing" &&
           !other.requestedVm &&
           compareConductorReady(other.order, turn.order) < 0,
@@ -1794,11 +2237,13 @@ export class Conductor {
     const release = poll();
     const observed = turn.execution.takeVmJobObservation();
     turn.vmBlocked = release === undefined;
-    if (release === undefined)
+    if (release === undefined) {
+      this.yieldAdvisorySlot();
       return block(
         observed?.waitReason ?? "pool-unavailable",
         observed?.snapshot,
       );
+    }
     if (release === null) return null;
     // The lease is still host-local. Commit the allocation and its overtakes
     // together before handing the lease to work that can start a VM.
@@ -1916,6 +2361,52 @@ export class Conductor {
       return;
     }
     if (store.fenceDiscardedConductorAttempt(state)) return;
+    if (store.workflowRead((db) => v2CollisionRebuildPending(db, state))) {
+      let base: string;
+      try {
+        base = await this.#options.currentMain({
+          fresh: true,
+          finishingWork: true,
+        });
+      } catch {
+        if (this.#canStart())
+          this.#advance(task, state, actorFailed("base-unavailable"));
+        return;
+      }
+      if (!this.#canStart()) return;
+      if (tasks.importV2Base) {
+        store.authorizeConductorEffect(false, turn.execution);
+        try {
+          await tasks.importV2Base(base);
+        } catch (error) {
+          if (this.#canStart())
+            this.#advance(
+              task,
+              state,
+              actorFailed(taskHostFailure(error, "base-import-failed")),
+            );
+          return;
+        }
+      }
+      if (!this.#canStart()) return;
+      store.conductorWrite((db, audit) => {
+        if (v2Task(db, task.id)?.revision !== state.revision) return null;
+        audit.append("task.base-updated", "task", task.id, {
+          stage: state.stage,
+          previousBase: state.baseMainCommit,
+          base,
+          head: null,
+          rebuild: true,
+          journalAttempt: state.journalAttempt,
+        });
+        return transitionV2Task(db, audit, task.id, state.revision, {
+          stage: "implement",
+          reason: "rebuild-base-pinned",
+          baseMainCommit: base,
+        });
+      }, turn.execution);
+      return;
+    }
     if (store.workflowRead((db) => store.v2CarriedReviewPending(db, state)))
       return;
     const lastStageReason = this.#lastStageReason(task.id);
@@ -1948,11 +2439,14 @@ export class Conductor {
         db
           .query<{ reason: string }>(
             `
-          SELECT CASE WHEN json_extract(data, '$.detail') = 'scanner-error'
+          SELECT CASE WHEN kind = 'task.work-session-restore-failed'
+             THEN json_extract(data, '$.reason')
+             WHEN json_extract(data, '$.detail') = 'scanner-error'
              OR json_extract(data, '$.reason') = 'scan-incomplete'
              THEN 'scan-incomplete' ELSE 'credential-leak' END AS reason FROM events
           WHERE subject_kind = 'task' AND subject_id = ?
-            AND kind IN ('task.work-session-withheld', 'task.progress-withheld')
+            AND kind IN ('task.work-session-withheld', 'task.progress-withheld',
+              'task.work-session-restore-failed')
             AND json_extract(data, '$.revision') = ? ORDER BY rowid DESC LIMIT 1
         `,
           )
@@ -1974,7 +2468,7 @@ export class Conductor {
       )
         throw error;
       if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else this.#advance(task, state, actorFailed(error.code));
       return;
     }
@@ -2085,7 +2579,7 @@ export class Conductor {
           "environment-resolve-config-changed",
         );
       else if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
@@ -2208,7 +2702,7 @@ export class Conductor {
       ))
         throw error;
       if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(
           task,
@@ -2223,7 +2717,7 @@ export class Conductor {
       attempt.verificationDigest !== verificationDigest
     ) {
       if (priorFailure && !this.#retryableStagePause(priorFailure.code))
-        this.#recordActorFailure(task, state, priorFailure);
+        await this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
@@ -2236,7 +2730,7 @@ export class Conductor {
       !this.#retryableStagePause(priorFailure.code) &&
       !this.#hasStageResult(state, tail, priorFailure)
     ) {
-      this.#recordActorFailure(task, state, priorFailure);
+      await this.#recordActorFailure(task, state, priorFailure);
       return;
     }
     if (priorFailure?.code === "workplace-drain-active") {
@@ -2302,6 +2796,7 @@ export class Conductor {
         tail,
         events,
         resumingPinnedStage,
+        priorFailure,
       ))
     )
       return;
@@ -2327,6 +2822,7 @@ export class Conductor {
     }
     if (
       state.stage === "ai-review" &&
+      !store.workflowRead((db) => v2PriorReviewConcern(db, state)) &&
       (await store.prepareV2CarriedReview(state, turn.execution))
     )
       return;
@@ -2737,6 +3233,7 @@ export class Conductor {
           this.#finishProbeStage(db, audit, probe, { executionId: recovered });
         } else if (
           result.roundTripDelta ||
+          event.type === "review-concern" ||
           (event.type === "actor-failed" &&
             !this.#retryableStagePause(event.code))
         ) {
@@ -3107,9 +3604,16 @@ export class Conductor {
           ))
       )
         return null;
-      const code =
+      const scopeRequest =
         mode === "task" &&
-        (row.code === "needs-scope" || row.code === "scope-request-unrecorded")
+        (row.code === "needs-scope" || row.code === "interrupted")
+          ? scopeRequestForExecution(db, state.taskId, row.id)
+          : undefined;
+      const code = scopeRequest
+        ? "needs-scope"
+        : mode === "task" &&
+            (row.code === "needs-scope" ||
+              row.code === "scope-request-unrecorded")
           ? "no-changes"
           : row.code;
       const paths = row.paths
@@ -3134,6 +3638,7 @@ export class Conductor {
           : undefined;
       return {
         id: row.id,
+        ...(scopeRequest && { scopeRequest }),
         ...(row.stoppedByConductor === 1 && { stoppedByConductor: true }),
         code: paths
           ? rejectedCode(paths)
@@ -3157,8 +3662,14 @@ export class Conductor {
   #hasStageResult(
     state: V2Task,
     tail: IntegrationEvent | undefined,
-    failure: { id: string; code: string },
+    failure: StageFailure,
   ) {
+    if (state.stage === "implement" && tail?.kind === "scope.requested")
+      return (
+        tail.status === "valid" &&
+        !failure.scopeRequest &&
+        canRecoverScopeExecution(failure.code)
+      );
     if (state.stage === "ai-review" && tail?.kind === "review.submitted")
       return tail.run === failure.id;
     return (
@@ -3173,7 +3684,7 @@ export class Conductor {
     );
   }
 
-  #recordActorFailure(task: Task, state: V2Task, failure: StageFailure) {
+  async #recordActorFailure(task: Task, state: V2Task, failure: StageFailure) {
     recordConductorBoundary(this.#options.store, failure.code);
     if (failure.code === "interrupted" && !this.#canContinue()) return;
     if (
@@ -3190,6 +3701,15 @@ export class Conductor {
     }
     if (failure.code === "stale-task-stage")
       throw new OrchestratorStoreError("stale-task-stage");
+    if (failure.code === "needs-scope" && failure.scopeRequest) {
+      await this.#routeScopeRequest(
+        task,
+        state,
+        failure.id,
+        failure.scopeRequest,
+      );
+      return;
+    }
     const run = state.stage === "check" ? this.#runningCheck(task.id) : null;
     if (this.#recoverActorFailure(state, failure, run)) return;
     this.#finishCheck(
@@ -3201,6 +3721,101 @@ export class Conductor {
       { code: failure.code },
       failure.id,
     );
+  }
+
+  async #routeScopeRequest(
+    task: Task,
+    state: V2Task,
+    executionId: string,
+    evidence: ScopeRequestEvidence,
+    recovered?: true,
+  ) {
+    const { store, tasks, scan } = this.#options;
+    let request: Awaited<ReturnType<typeof screenedScopeRequest>>;
+    try {
+      const read = tasks.readV2Note?.bind(tasks);
+      if (!read) throw new Error("scope-note-unavailable");
+      request = await screenedScopeRequest(
+        evidence,
+        (digest, limit) => read(task.id, state.journalAttempt, digest, limit),
+        scan,
+      );
+    } catch (error) {
+      this.#advance(task, state, actorFailed(credentialHoldReason(error)));
+      return;
+    }
+    this.#finishActiveRecovery(task.id);
+    store.conductorWrite((db, audit) => {
+      if (
+        v2Task(db, task.id)?.revision !== state.revision ||
+        store.v2GoalDiscardRequested(state.goalId) ||
+        !this.#canContinue()
+      )
+        return;
+      if (recovered && !scopeRequestForExecution(db, task.id, executionId)) {
+        store.recordTaskScopeRequest(
+          task.id,
+          {
+            attempt: task.retries,
+            executionId,
+            paths: evidence.paths,
+            reasonDigest: evidence.reasonDigest,
+            reasonBytes: evidence.reasonBytes,
+          },
+          { v2: true, recovered: true },
+        );
+      }
+      const note = readGoalNote(db, task.goalId);
+      const excluded = requestsExcludedScope(note, request);
+      const requestedBefore = !!db
+        .query(
+          `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+          AND kind = 'task.scope-routed' LIMIT 1`,
+        )
+        .get(task.id);
+      const result = decide(
+        state,
+        {
+          type: "scope-requested",
+          requestedBefore,
+          excluded,
+          hasJournalRoom: state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
+          replanLimitReached:
+            consecutiveDiagnosisReplans(db, task.goalId) >=
+            DIAGNOSIS_REPLAN_LIMIT,
+        },
+        task.content.budgets,
+      );
+      const action =
+        result.hold === "replan-limit"
+          ? "human"
+          : result.hold
+            ? "replan"
+            : "reply";
+      audit.append("task.scope-routed", "task", task.id, {
+        action,
+        excluded,
+        executionId,
+        revision: state.revision + 1,
+        goalNoteVersion: note?.version ?? null,
+        stop: { kind: "scope-recovery", code: "needs-scope" },
+      });
+      if (action === "reply") {
+        // Use the same unpinned feedback delivery as an Investigator revision.
+        saveV2CheckEvidence(db, task.id, state.revision + 1, "feedback", {
+          notes: scopeReply,
+          diagnosis: true,
+        });
+      }
+      return transitionV2Task(db, audit, task.id, state.revision, {
+        ...(action === "reply" && this.#freshAttempt(state)),
+        stage: result.stage,
+        reason: result.hold ?? result.reason,
+        holdReason: result.hold ?? null,
+        roundTrips: state.roundTrips + result.roundTripDelta,
+        ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),
+      });
+    });
   }
 
   #holdExpiredRecovery(state: V2Task) {
@@ -3361,6 +3976,7 @@ export class Conductor {
       classifyStop({ code: failure.code }, 0).kind !== "boundary-violation";
     if (
       !probeNetworkFailure &&
+      !(failure.code === "env-fetch-failed" && failure.evidence) &&
       ![
         "actor-failed",
         "host-error",
@@ -3746,7 +4362,7 @@ export class Conductor {
         );
         return;
       }
-      this.#recordActorFailure(
+      await this.#recordActorFailure(
         task,
         state,
         this.#stageFailure(state) ?? {
@@ -3790,6 +4406,7 @@ export class Conductor {
         .query<{ id: string; commit: string; digest: string | null }>(
           `SELECT id, commit_oid AS "commit", check_digest AS digest FROM check_runs
          WHERE task_id = ? AND status = 'running' AND check_name = 'verification'
+           AND mode = 'gate'
          ORDER BY rowid DESC LIMIT 1`,
         )
         .get(taskId),
@@ -4064,7 +4681,7 @@ export class Conductor {
         return;
       }
       if (!checked.failure) throw new Error("missing-v2-verification-evidence");
-      this.#recordActorFailure(
+      await this.#recordActorFailure(
         task,
         state,
         this.#stageFailure(state) ?? {
@@ -4131,13 +4748,98 @@ export class Conductor {
       checkDefinitionVersion: approval.approvalDigest,
       reviewRuleVersion,
     };
-    const approved = store.workflowRead((db) => v2ApprovedChecks(db, task.id));
+    const approved = approval.required
+      ? store.workflowRead((db) => v2ApprovedChecks(db, state))
+      : undefined;
+    const rebased = approved?.lineage === "rebase" ? approved : undefined;
+    let rebaseComparison: CheckApprovalComparison | undefined;
+    if (
+      rebased &&
+      rebased.binding.checkDefinitionVersion !== binding.checkDefinitionVersion
+    ) {
+      const previous = rebased.binding;
+      const paths = await (async () => {
+        const previousConfig = pinnedCheckConfiguration(
+          checkConfiguration!,
+          previous.base,
+          previous.head,
+        );
+        return gradingInputChanges(gitDir, previous.head, head, [
+          ...checkApprovalInputPatterns(previousConfig),
+          ...checkApprovalInputPatterns(config),
+          ...(previousConfig.configVersion !== config.configVersion
+            ? [CHECK_DEFINITION_FILE]
+            : []),
+        ]);
+      })().catch(() => undefined);
+      rebaseComparison = await checkApprovalComparison(
+        gitDir,
+        head,
+        {
+          approvalId: rebased.approvalId,
+          previousHead: previous.head,
+          previousDigest: previous.checkDefinitionVersion,
+          currentDigest: binding.checkDefinitionVersion,
+          reason: "approval-subject-changed",
+        },
+        paths ?? [],
+        paths === undefined,
+      );
+    }
     if (
       approval.required &&
-      (!approved || !matchesCheckApprovalBinding(approved, binding))
+      (rebaseComparison ||
+        (rebased && rebased.binding.reviewRuleVersion !== reviewRuleVersion) ||
+        (!rebased &&
+          (!approved ||
+            !matchesCheckApprovalBinding(approved.binding, binding))))
     ) {
-      await this.#requestCheckApproval(task, state, config, approval, binding);
+      await this.#requestCheckApproval(
+        task,
+        state,
+        config,
+        approval,
+        binding,
+        rebaseComparison,
+      );
       return;
+    }
+    if (rebased) {
+      if (!this.#canContinue()) return;
+      const authorized = store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, task.id)?.revision !== state.revision ||
+          v2ApprovedChecks(db, state)?.approvalId !== rebased.approvalId ||
+          store.v2ReviewRulesVersion(state.goalId) !== reviewRuleVersion
+        )
+          return false;
+        const evidence = {
+          ...binding,
+          approvalId: rebased.approvalId,
+          previousBase: rebased.binding.base,
+          previousHead: rebased.binding.head,
+          previousDigest: rebased.binding.checkDefinitionVersion,
+          currentDigest: binding.checkDefinitionVersion,
+        };
+        if (
+          !db
+            .query(
+              `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+           AND kind = 'task.check-approval-carried'
+           AND json_extract(data, '$.approvalId') = ?
+           AND json_extract(data, '$.head') = ?`,
+            )
+            .get(task.id, rebased.approvalId, head)
+        )
+          audit.append(
+            "task.check-approval-carried",
+            "task",
+            task.id,
+            evidence,
+          );
+        return true;
+      }, conductorExecution);
+      if (!authorized) return;
     }
     const checks = approval.required
       ? config.candidateChecks
@@ -4161,6 +4863,7 @@ export class Conductor {
       binding,
       checks,
       execution,
+      gitDir,
     );
     const bindingCurrent = () => {
       if (!current()) return false;
@@ -4276,7 +4979,9 @@ export class Conductor {
         return false;
       for (const { id } of db
         .query<{ id: string }>(
-          "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running' AND location <> 'host'",
+          `SELECT id FROM check_runs WHERE task_id = ? AND status = 'running' AND location <> 'host'
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'check.advisory-attempt'
+             AND e.subject_id = check_runs.task_id AND json_extract(e.data, '$.runId') = check_runs.id)`,
         )
         .all(task.id)) {
         finishCheckRun(db, audit, { runId: id, status: "interrupted" });
@@ -4286,7 +4991,6 @@ export class Conductor {
     if (!recover) return;
     let configAtStart = config;
     let rulesAtStart = reviewRuleVersion;
-    const advisoryRunIds = new Map<string, string>();
     let flakyRecovery: { id: string; startedAt: number } | undefined;
     let activeRunId: string | undefined;
     let result;
@@ -4294,7 +4998,8 @@ export class Conductor {
       let changes: readonly ChangedPath[] | undefined;
       if (
         checks.definitions.some(
-          ({ where, triggers }) => where !== "host" && triggers !== undefined,
+          ({ where, mode, triggers }) =>
+            where !== "host" && mode === "gate" && triggers !== undefined,
         )
       ) {
         try {
@@ -4309,7 +5014,7 @@ export class Conductor {
         checks: {
           ...checks,
           definitions: checks.definitions.filter(
-            ({ where }) => where !== "host",
+            ({ where, mode }) => where !== "host" && mode === "gate",
           ),
         },
         commit: head,
@@ -4396,8 +5101,6 @@ export class Conductor {
             }
             if (chargeRetry && !this.#activeRecovery.has(task.id))
               flakyRecovery = { id: runId, startedAt: this.#durationNow() };
-            if (run.mode === "advisory" && !run.skipped)
-              advisoryRunIds.set(run.name, runId);
             activeRunId = runId;
             return runId;
           },
@@ -4493,7 +5196,7 @@ export class Conductor {
       return;
     }
     if (!this.#canContinue()) return;
-    const boundary = [...result.gateRuns, ...result.advisoryRuns].find(
+    const boundary = result.gateRuns.find(
       (run) => run.classification === "boundary-violation",
     );
     if (boundary) {
@@ -4605,6 +5308,7 @@ export class Conductor {
           binding,
           checks,
           execution,
+          gitDir,
         ).catch(() => undefined);
         if (latest && !latest.required.length) {
           this.#advance(task, state, { type: "check-approved" });
@@ -4656,11 +5360,25 @@ export class Conductor {
       { checkDigest: approval.approvalDigest },
       (db, audit) => {
         saveV2CheckEvidence(db, task.id, state.revision + 1, "feedback", {
-          advisoryCheckRunIds: [...advisoryRunIds.values()],
           hostCheckRunIds: hostGates.map(({ runId }) => runId),
           candidate: head,
           digest: pin.digest,
         });
+        for (const check of checks.definitions) {
+          if (
+            check.mode !== "advisory" ||
+            check.where !== "verification-vm" ||
+            !check.when.includes("before-ai-review")
+          )
+            continue;
+          audit.append("check.advisory-queued", "task", task.id, {
+            name: check.name,
+            definition: contentDigest([checks.profile ?? "base", check]),
+            configVersion: config.configVersion,
+            binding,
+            candidateDigest: pin.digest,
+          });
+        }
         audit.append("task.checks-passed", "task", task.id, {
           ...binding,
           configVersion: config.configVersion,
@@ -4692,6 +5410,11 @@ export class Conductor {
         this.#options.scan ?? builtInCredentialScanner,
         evidence,
       );
+      if (request.rebaseComparison?.patch)
+        await screenHostCheckEvidence(
+          this.#options.scan ?? builtInCredentialScanner,
+          request.rebaseComparison.patch,
+        );
     } catch (error) {
       if (current())
         this.#advance(task, state, actorFailed(credentialHoldReason(error)));
@@ -4713,6 +5436,7 @@ export class Conductor {
     config: ReturnType<typeof pinnedCheckConfiguration>,
     approval: Awaited<ReturnType<typeof detectCheckApproval>>,
     binding: CheckApprovalBinding,
+    rebaseComparison?: CheckApprovalComparison,
   ) {
     const { checkConfiguration, scan = builtInCredentialScanner } =
       this.#options;
@@ -4740,14 +5464,17 @@ export class Conductor {
       inputsOmitted: approval.inputsChanged.length - inputsChanged.length,
       inputPatch: patchFits ? inputPatch : null,
       inputPatchOmitted: approval.inputsChanged.length > 0 && !patchFits,
+      ...(rebaseComparison && { rebaseComparison }),
     };
     try {
       const json = JSON.stringify({
         ...diff,
         inputsChanged: approval.inputsChanged,
       });
-      await builtInCredentialScanner(json, patch ?? "");
-      if (scan !== builtInCredentialScanner) await scan(json, patch ?? "");
+      const previousPatch = rebaseComparison?.patch ?? "";
+      await builtInCredentialScanner(json, patch ?? "", previousPatch);
+      if (scan !== builtInCredentialScanner)
+        await scan(json, patch ?? "", previousPatch);
     } catch (error) {
       this.#advance(task, state, actorFailed(credentialHoldReason(error)));
       return;
@@ -4769,6 +5496,11 @@ export class Conductor {
           { ...request, ...diff },
           approval.inputsChanged,
         );
+        if (rebaseComparison)
+          audit.append("task.check-approval-lapsed", "task", task.id, {
+            ...binding,
+            ...checkApprovalComparisonAudit(rebaseComparison),
+          });
         audit.append("task.check-approval-required", "task", task.id, {
           ...request,
           diffDigest: contentDigest({
@@ -4842,6 +5574,7 @@ export class Conductor {
       await this.#screenFeedback(
         bundle,
         feedback.review?.notes ?? "",
+        ...(feedback.pendingAdvisoryChecks ?? []),
         ...[
           ...feedback.failedChecks,
           ...(feedback.advisoryChecks ?? []),
@@ -4997,9 +5730,10 @@ export class Conductor {
             "utf8",
           )
         : undefined;
-    const advisoryChecks = this.#options.store.workflowRead((db) =>
-      v2AdvisoryChecks(db, state),
-    );
+    const advisory = this.#options.store.workflowRead((db) => ({
+      advisoryChecks: v2AdvisoryChecks(db, state),
+      pendingAdvisoryChecks: pendingAdvisoryCheckNames(db, task.id),
+    }));
     const bundle = await this.#revisionBundle(task, state, {
       failedChecks: [],
       review: {
@@ -5009,7 +5743,7 @@ export class Conductor {
           criterionOverride: true,
         }),
       },
-      advisoryChecks,
+      ...advisory,
     });
     if (bundle === undefined || !this.#canContinue()) return;
     const criterionId = result.unmetCriterionIds?.[0];
@@ -5047,6 +5781,14 @@ export class Conductor {
       async (id, observed) => {
         const value = await flow.review(id, observed);
         const { base, candidate, digest, review } = value;
+        if (review === "concern") {
+          const sources = reviewConcernSources(value.notes, value.rawAnswer);
+          try {
+            if (sources.length) await this.#screenFeedback(...sources);
+          } catch (error) {
+            throw new ClaudeRunError(credentialHoldReason(error));
+          }
+        }
         return {
           value,
           result: {
@@ -5077,7 +5819,7 @@ export class Conductor {
       return;
     }
     if (!reviewed.failure) throw new Error("missing-v2-review-evidence");
-    this.#recordActorFailure(
+    await this.#recordActorFailure(
       task,
       state,
       this.#stageFailure(state) ?? {
@@ -5253,6 +5995,7 @@ export class Conductor {
       if (!authorized) return;
       const startedAt = this.#durationNow();
       let raw: unknown;
+      let repositoryCitations: readonly string[] = [];
       let reason:
         | "scan-incomplete"
         | "credential-leak"
@@ -5261,13 +6004,15 @@ export class Conductor {
         | undefined;
       try {
         store.authorizeConductorEffect(true, turn.execution);
-        raw = await askPlanner({
+        const result = await askPlanner({
           taskId,
           executionId,
           main: baseMainCommit,
           note,
           question,
         });
+        raw = result.answer;
+        repositoryCitations = result.repositoryCitations ?? [];
       } catch (error) {
         if (
           error instanceof StaleConductorExecution ||
@@ -5327,7 +6072,16 @@ export class Conductor {
           v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
         if (snapshot.elapsedMs >= this.#recoveryBudget.maxElapsedMs)
           return hold(db, audit, "task-budget");
-        if (reason || !parsed)
+        if (
+          reason ||
+          !parsed ||
+          (parsed.kind === "answer" &&
+            !validPlannerQuestionCitations(
+              note,
+              parsed.citations,
+              repositoryCitations,
+            ))
+        )
           return escalateQuestion(
             db,
             audit,
@@ -5353,6 +6107,7 @@ export class Conductor {
           {
             writer: "planner",
             executionId,
+            grounding: { basis: parsed.basis, citations: parsed.citations },
           },
         );
         if (!result.ok) {
@@ -5464,6 +6219,7 @@ export class Conductor {
     tail: IntegrationEvent,
     events: readonly IntegrationEvent[],
     resumingPinnedStage: boolean,
+    priorFailure: StageFailure | null,
   ) {
     if (
       state.stage === "implement" &&
@@ -5573,8 +6329,17 @@ export class Conductor {
       return true;
     }
     if (tail.kind === "scope.requested") {
-      // Older attempts may have journaled a request after collecting no changes.
-      this.#advance(task, state, actorFailed("no-changes"));
+      if (tail.status === "invalid") {
+        this.#advance(task, state, actorFailed("no-changes"));
+      } else {
+        if (
+          state.stage !== "implement" ||
+          !priorFailure ||
+          !canRecoverScopeExecution(priorFailure.code)
+        )
+          throw new Error("invalid-v2-journal-stage");
+        await this.#routeScopeRequest(task, state, priorFailure.id, tail, true);
+      }
       return true;
     }
     if (

@@ -10,6 +10,7 @@ import {
 import {
   failureGuide,
   failureGuides,
+  holdReason,
 } from "../src/local-orchestrator/operator-attention.ts";
 import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
 
@@ -118,6 +119,8 @@ test("every known Task failure has a guide", () => {
     "actor-failed",
     "host-error",
     "session-ended",
+    "session-state-invalid",
+    "session-state-too-large",
     "interrupted",
     "verification-infrastructure",
     "candidate-mismatch",
@@ -158,4 +161,16 @@ test("failure guides provide actionable Workplace labels and instructions", () =
 test("unknown failures direct the operator to Task details", () => {
   assert.equal(failureGuide("unknown-fixture-code").fix, "investigate");
   assert.equal(failureGuide("env-update-out-of-scope").fix, "change-task");
+});
+
+test("Executor session failures use their guides for the hold label", () => {
+  for (const [code, cause] of [
+    ["session-state-invalid", /無効/],
+    ["session-state-too-large", /サイズの上限/],
+  ] as const) {
+    const guide = failureGuide(code);
+    assert.equal(guide.fix, "investigate");
+    assert.match(guide.why, cause);
+    assert.equal(holdReason(code, "理由不明"), guide.summary);
+  }
 });

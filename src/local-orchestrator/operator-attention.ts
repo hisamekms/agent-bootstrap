@@ -36,6 +36,16 @@ export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
   return items.filter(isPendingDecision);
 }
 
+export function isHumanDecision(item: DecisionItem) {
+  return (
+    isPendingDecision(item) &&
+    !aiPending(item) &&
+    !item.recoveryWait &&
+    item.kind !== "auth-renewal" &&
+    !(item.kind === "workplace-update" && item.id.endsWith(":unknown"))
+  );
+}
+
 export function taskStopHold(code: string) {
   return ![
     "merged-unbound",
@@ -958,13 +968,18 @@ for (const [code, label, why] of [
   ],
   [
     "collision-limit",
-    "変更の衝突の上限に達した",
-    "変更の衝突から自動で回復できる回数の上限に達しました。Task の実行の記録を確認してください。",
+    "同じ Task で通算 3 回の衝突に到達",
+    "同じ Task で rebase の衝突が通算 3 回に達しました。Task の実行の記録を確認してください。",
   ],
   [
     "replan-limit",
     "計画し直しの上限に達した",
     "この Goal で続けて計画し直せる回数の上限に達しました。Task の実行の記録を確認してください。",
+  ],
+  [
+    "replan-retry-limit",
+    "計画し直しの再試行上限に達した",
+    "Planner による計画し直しの試行上限に達しました。Task の実行の記録を確認してください。",
   ],
   [
     "investigator-human",
@@ -975,6 +990,11 @@ for (const [code, label, why] of [
     "investigator-replan",
     "Planner による計画し直しを待っている",
     "Conductor は診断をもとに Planner に次の Task の計画を依頼します。",
+  ],
+  [
+    "scope-replan",
+    "Planner による計画し直しを待っている",
+    "Conductor は範囲の依頼をもとに Planner に次の Task の計画を依頼します。",
   ],
   [
     "checkpoint-limit",
@@ -1022,6 +1042,16 @@ for (const [code, label, why] of [
     "質問への答えのあと、保存した Executor の会話を再開できませんでした。実行の記録を確認してから Task を再開してください。",
   ],
   [
+    "session-state-invalid",
+    "保存した Executor の会話を読み込めない",
+    "保存した会話の状態が無効だったため保留しました。実行の記録を確認してから Task を再開してください。",
+  ],
+  [
+    "session-state-too-large",
+    "保存した Executor の会話が大きすぎる",
+    "保存した会話の状態がサイズの上限を超えたため保留しました。実行の記録を確認してから Task を再開してください。",
+  ],
+  [
     "transient-stage-retry",
     "段階の再試行を待っている",
     "ホストが通信障害を確認しました。待機中は VM の枠を返しています。",
@@ -1066,6 +1096,7 @@ const holdLabels: ReadonlyMap<string, string> = new Map([
   ["needs-human", "人の判断待ち"],
   ["executor-question", "Executor の質問"],
   ["repair-failed", "修理を諦めた"],
+  ["base-import-failed", "最新の main を取り込めない"],
   ["question-session-unavailable", "Executor の会話を再開できない"],
   ["merged-unbound", "ホストの承認に結びついていないマージ"],
   ["merge-method-not-allowed", "マージ方式が許可されていない"],

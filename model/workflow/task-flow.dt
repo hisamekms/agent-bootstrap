@@ -1,0 +1,186 @@
+context Workflow {
+  error InvalidTaskTransition
+
+  function nextTaskRoundTrip(roundTrips: Int): Int { roundTrips + 1 }
+
+  // 6 は統合ジャーナルの MAX_REVISIONS。
+  function taskRetryHold(roundTrips: Int, maxRetries: Int): String {
+    nextTaskRoundTrip(roundTrips) >= (maxRetries > 6 ? 6 : maxRetries) ? "round-trip-limit" : ""
+  }
+
+  function scopeRequestCanReply(requestedBefore: Bool, excluded: Bool, hasJournalRoom: Bool, roundTrips: Int, maxRetries: Int): Bool {
+    !requestedBefore && !excluded && hasJournalRoom && taskRetryHold(roundTrips, maxRetries) == ""
+  }
+
+  function taskIsHeld(hold: String): Bool { hold != "" }
+
+  function taskInterruptionHold(hold: String, limitReached: Bool): String {
+    taskIsHeld(hold) ? hold : limitReached ? "interrupted-limit" : ""
+  }
+
+  aggregate TaskFlow "Task の段階遷移" {
+    id: TaskId
+    roundTrips: Int
+    // 空文字は保留なし。失敗コードの文字列はそのまま受け取る。
+    hold: String
+
+    initial Plan
+    state Plan
+    state Implement
+    state Check
+    state AiReview
+    state HumanReview
+    state MergeQueue
+    state Done
+    state Withdrawn
+
+    command started()
+      Plan -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command baseRetry()
+      Plan -> Plan
+      requires baseUnavailable { hold == "base-unavailable" } else InvalidTaskTransition
+      changes hold = ""
+
+    command checkpointSaved()
+      Implement -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command candidatePinned()
+      Implement -> Check
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command candidateRejected(maxRetries: Int)
+      Implement -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
+    command scopeRequested(requestedBefore: Bool, excluded: Bool, hasJournalRoom: Bool, replanLimitReached: Bool, maxRetries: Int) {
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      outcome reply: Implement -> Implement
+        select { scopeRequestCanReply(requestedBefore, excluded, hasJournalRoom, roundTrips, maxRetries) }
+        changes roundTrips = nextTaskRoundTrip(before.roundTrips)
+      outcome replan: Implement -> Implement
+        select { !scopeRequestCanReply(requestedBefore, excluded, hasJournalRoom, roundTrips, maxRetries) && !replanLimitReached }
+        changes hold = "scope-replan"
+      outcome exhausted: Implement -> Implement
+        select { !scopeRequestCanReply(requestedBefore, excluded, hasJournalRoom, roundTrips, maxRetries) && replanLimitReached }
+        changes hold = "replan-limit"
+    }
+
+    command checkApproved()
+      Check -> Check
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command checkRetry()
+      Check -> Check
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command checkPassed()
+      Check -> AiReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command checkFailed(maxRetries: Int)
+      Check -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
+    command checkInfra()
+      Check -> Check
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = "verification-infrastructure"
+
+    command reviewPass()
+      AiReview -> HumanReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command reviewRevise(maxRetries: Int)
+      AiReview -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
+    command reviewConcern()
+      AiReview -> AiReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = "review-concern"
+
+    command ruleApprove()
+      AiReview | HumanReview -> MergeQueue
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command approvalVoid()
+      MergeQueue -> HumanReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command operatorApprove()
+      HumanReview -> MergeQueue
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command operatorRevise(maxRetries: Int)
+      HumanReview | MergeQueue -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
+    command operatorWithdraw()
+      Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Withdrawn
+      changes hold = ""
+
+    command operatorResume()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires held { taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = ""
+
+    command prOpened()
+      HumanReview -> HumanReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command prMerged()
+      MergeQueue -> Done
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+
+    command prClosed()
+      MergeQueue -> MergeQueue
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = "pr-closed"
+
+    command actorFailed(code: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = code
+
+    command interrupted(restartImplementation: Bool, limitReached: Bool) {
+      requires canInterrupt {
+        taskIsHeld(hold) || match (this) { Plan => !restartImplementation, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }
+      } else InvalidTaskTransition
+      outcome stayInPlan: Plan -> Plan
+        changes hold = taskInterruptionHold(before.hold, limitReached)
+      outcome stayInImplement: Implement -> Implement
+        changes hold = taskInterruptionHold(before.hold, limitReached)
+      outcome stayInCheck: Check -> Check
+        select {
+          taskIsHeld(hold) || limitReached || !restartImplementation
+        }
+        changes hold = taskInterruptionHold(before.hold, limitReached)
+      outcome stayInAiReview: AiReview -> AiReview
+        select {
+          taskIsHeld(hold) || limitReached || !restartImplementation
+        }
+        changes hold = taskInterruptionHold(before.hold, limitReached)
+      outcome restart: Check | AiReview -> Implement
+        select {
+          !taskIsHeld(hold) && !limitReached && restartImplementation
+        }
+      outcome stayInHumanReview: HumanReview -> HumanReview
+      outcome stayInMergeQueue: MergeQueue -> MergeQueue
+    }
+  }
+}

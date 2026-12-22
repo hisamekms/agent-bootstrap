@@ -1,3 +1,4 @@
+import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { type RunDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
 import { type ConductorCompletion } from "../src/local-orchestrator/conductor-execution.ts";
 import { WaitingConductor } from "./local-orchestrator-fixture.ts";
@@ -31,6 +32,26 @@ export const checkDigest = "d".repeat(64);
 export const patchId = "e".repeat(40);
 export const at = "2026-12-06T00:00:00.000Z";
 export const pin = { base, candidate, digest };
+export function startAdvisoryEnvironment(
+  store: OrchestratorStore,
+  taskId: string,
+) {
+  const { id } = store.createExecution({
+    actor: "Reviewer",
+    mode: "advisory-check",
+    requestedBy: { kind: "host" },
+    taskId,
+  });
+  store.startExecution(id);
+  store.recordTaskEnvironment(id, {
+    kind: "environment.started",
+    invocationId: randomUUID(),
+    key: checkDigest,
+    cacheHit: true,
+  });
+  return id;
+}
+
 export type Options = {
   investigator?: Pick<
     ConstructorParameters<typeof Conductor>[0],
@@ -39,20 +60,28 @@ export type Options = {
   maxRetries?: number;
   questions?: CapturedQuestion[];
   askDecisionAuthor?: RunDecisionAskBack;
-  plannerQuestion?: NonNullable<
-    ConstructorParameters<typeof Conductor>[0]["askPlanner"]
-  >;
+  plannerQuestion?: (
+    input: Parameters<
+      NonNullable<ConstructorParameters<typeof Conductor>[0]["askPlanner"]>
+    >[0],
+  ) => Promise<unknown>;
+  plannerRepositoryCitations?: readonly string[];
   paths?: string[];
   profile?: "bun";
   changes?: ScopeChange[];
   check?: "pass" | "revise" | "infra";
   review?: "pass" | "revise" | "concern";
+  reviewNotes?: string;
+  rawReviewAnswer?: string;
   verification?: boolean;
   verificationFingerprint?: string;
   onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
   currentMain?: () => string;
+  importV2Base?: NonNullable<
+    ConstructorParameters<typeof Conductor>[0]["tasks"]["importV2Base"]
+  >;
   onCurrentMain?: (options?: { fresh?: boolean; finishingWork?: true }) => void;
   canStartWork?: () => boolean;
   onSlotRequest?: (profile?: ProfileName, failOnConfigError?: true) => void;
@@ -75,6 +104,9 @@ export type Options = {
   branchCollision?: boolean;
   branchError?: Error;
   workerError?: Error;
+  readV2Note?: NonNullable<
+    ConstructorParameters<typeof Conductor>[0]["tasks"]["readV2Note"]
+  >;
   allowConcurrentSlots?: boolean;
   goalConcurrency?: number;
   vmSlots?: number;
@@ -111,6 +143,7 @@ export type Options = {
   checkConfiguration?: CheckConfiguration;
   candidatePin?: typeof pin;
   runCheck?: VerificationCheckRunner["run"];
+  allowAdvisorySlot?: () => boolean;
   v2HostChecks?: V2HostCheckExecution;
   scan?: CredentialScanner;
 };
@@ -224,7 +257,12 @@ export function fixture(options: Options = {}) {
         async askPlanner(input) {
           assert.equal(slotHeld(input.taskId), true);
           calls.push("ask-planner");
-          return options.plannerQuestion!(input);
+          return {
+            answer: await options.plannerQuestion!(input),
+            repositoryCitations: options.plannerRepositoryCitations ?? [
+              "README.md",
+            ],
+          };
         },
       }),
       ...(options.askDecisionAuthor && {
@@ -260,6 +298,10 @@ export function fixture(options: Options = {}) {
           if (value === "elsewhere/credential-marker")
             throw new ClaudeRunError("credential-leak");
         }),
+      tryAdvisoryVmSlot() {
+        if (options.allowAdvisorySlot?.() === false || heldSlots.size) return;
+        return holdSlot(store, vmJobs ? vmJobs.conductor() : () => {});
+      },
       tryVmJobSlot(profile, failOnConfigError) {
         slotRequests++;
         options.onSlotRequest?.(profile, failOnConfigError);
@@ -273,6 +315,8 @@ export function fixture(options: Options = {}) {
         cancelExecutorVmWait: vmJobs.cancelExecutorWait,
       }),
       tasks: {
+        ...(options.readV2Note && { readV2Note: options.readV2Note }),
+        ...(options.importV2Base && { importV2Base: options.importV2Base }),
         async readV2Journal(id, attempt) {
           if (options.onReadV2Journal) await options.onReadV2Journal();
           return [...(journals.get(journalKey(store, id, attempt)) ?? [])];
@@ -495,7 +539,16 @@ export function fixture(options: Options = {}) {
                   review,
                   at,
                 });
-                return { ...pin, review };
+                return {
+                  ...pin,
+                  review,
+                  ...(options.reviewNotes !== undefined && {
+                    notes: options.reviewNotes,
+                  }),
+                  ...(options.rawReviewAnswer !== undefined && {
+                    rawAnswer: options.rawReviewAnswer,
+                  }),
+                };
               },
               async reject() {
                 calls.push("reject");

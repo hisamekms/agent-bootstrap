@@ -1,5 +1,6 @@
-import { MAX_REVISIONS } from "../integration-journal.ts";
+import { outcome, Workflow } from "../generated/domain/index.ts";
 import { classifyStop } from "./stop-reasons.ts";
+import { taskFlowCommands } from "./task-flow.ts";
 
 export const stages = [
   "plan",
@@ -54,6 +55,13 @@ export type ConductorEvent =
     }
   | { type: "actor-failed"; code: string }
   | {
+      type: "scope-requested";
+      requestedBefore: boolean;
+      excluded: boolean;
+      hasJournalRoom: boolean;
+      replanLimitReached: boolean;
+    }
+  | {
       type: "interrupted";
       restartImplementation?: boolean;
       limitReached?: boolean;
@@ -66,108 +74,108 @@ export interface ConductorDecision {
   roundTripDelta: 0 | 1;
 }
 
-type Rule = Pick<ConductorDecision, "stage"> &
-  Partial<Pick<ConductorDecision, "hold" | "roundTripDelta">>;
+const toModelStage = {
+  plan: "Plan",
+  implement: "Implement",
+  check: "Check",
+  "ai-review": "AiReview",
+  "human-review": "HumanReview",
+  "merge-queue": "MergeQueue",
+  done: "Done",
+  withdrawn: "Withdrawn",
+} as const satisfies Record<Stage, Workflow.TaskFlow["state"]>;
 
-const rules: Partial<
-  Record<Stage, Partial<Record<ConductorEvent["type"], Rule>>>
-> = {
-  plan: { started: { stage: "implement" } },
-  implement: {
-    "checkpoint-saved": { stage: "implement" },
-    "candidate-pinned": { stage: "check" },
-    "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
-  },
-  check: {
-    "check-approved": { stage: "check" },
-    "check-retry": { stage: "check" },
-    "check-passed": { stage: "ai-review" },
-    "check-failed": { stage: "implement", roundTripDelta: 1 },
-    "check-infra": { stage: "check", hold: "verification-infrastructure" },
-  },
-  "ai-review": {
-    "rule-approve": { stage: "merge-queue" },
-    "review-pass": { stage: "human-review" },
-    "review-revise": { stage: "implement", roundTripDelta: 1 },
-    "review-concern": {
-      stage: "ai-review",
-      hold: "review-concern",
-      roundTripDelta: 1,
-    },
-  },
-  "human-review": {
-    "pr-opened": { stage: "human-review" },
-    "operator-approve": { stage: "merge-queue" },
-    "rule-approve": { stage: "merge-queue" },
-    "operator-revise": { stage: "implement", roundTripDelta: 1 },
-  },
-  "merge-queue": {
-    "approval-void": { stage: "human-review" },
-    "operator-revise": { stage: "implement", roundTripDelta: 1 },
-    "pr-merged": { stage: "done" },
-    "pr-closed": { stage: "merge-queue", hold: "pr-closed" },
-  },
-};
+const fromModelStage = {
+  Plan: "plan",
+  Implement: "implement",
+  Check: "check",
+  AiReview: "ai-review",
+  HumanReview: "human-review",
+  MergeQueue: "merge-queue",
+  Done: "done",
+  Withdrawn: "withdrawn",
+} as const satisfies Record<Workflow.TaskFlow["state"], Stage>;
+
+const commands = Workflow.anyStateTaskFlowCommands(taskFlowCommands);
+const eventCommands = {
+  started: commands.started,
+  "base-retry": commands.baseRetry,
+  "checkpoint-saved": commands.checkpointSaved,
+  "candidate-pinned": commands.candidatePinned,
+  "candidate-rejected": commands.candidateRejected,
+  "check-approved": commands.checkApproved,
+  "check-retry": commands.checkRetry,
+  "check-passed": commands.checkPassed,
+  "check-failed": commands.checkFailed,
+  "check-infra": commands.checkInfra,
+  "review-pass": commands.reviewPass,
+  "review-revise": commands.reviewRevise,
+  "review-concern": commands.reviewConcern,
+  "rule-approve": commands.ruleApprove,
+  "approval-void": commands.approvalVoid,
+  "operator-approve": commands.operatorApprove,
+  "operator-revise": commands.operatorRevise,
+  "operator-withdraw": commands.operatorWithdraw,
+  "operator-resume": commands.operatorResume,
+  "pr-opened": commands.prOpened,
+  "pr-merged": commands.prMerged,
+  "pr-closed": commands.prClosed,
+} satisfies Record<
+  Exclude<
+    ConductorEvent["type"],
+    "actor-failed" | "interrupted" | "scope-requested"
+  >,
+  (flow: Workflow.TaskFlow, limits: { maxRetries: number }) => unknown
+>;
+
+// decide() receives a snapshot without the Task ID. No transition reads the ID.
+const id = Workflow.makeTaskId("conductor");
+if (!id.ok) throw new Error("invalid-conductor-id");
+const decisionId = id.value;
+
+function decideEvent(
+  flow: Workflow.TaskFlow,
+  event: ConductorEvent,
+  limits: { maxRetries: number },
+) {
+  switch (event.type) {
+    case "actor-failed":
+      return commands.actorFailed(flow, event);
+    case "scope-requested":
+      return commands.scopeRequested(flow, { ...event, ...limits });
+    case "interrupted":
+      return commands.interrupted(flow, {
+        restartImplementation: event.restartImplementation ?? false,
+        limitReached: event.limitReached ?? false,
+      });
+    default: {
+      const command = eventCommands[event.type];
+      if (!command) throw new Error("invalid-transition");
+      return command(flow, limits);
+    }
+  }
+}
 
 export function decide(
   state: { stage: Stage; roundTrips: number; holdReason?: string | null },
   event: ConductorEvent,
   limits: { maxRetries: number },
 ): ConductorDecision {
-  const { stage, roundTrips, holdReason } = state;
-  const { type } = event;
-  const invalid = () => new Error("invalid-transition");
-  if (stage === "done" || stage === "withdrawn") throw invalid();
-  if (type === "operator-withdraw")
-    return { stage: "withdrawn", reason: type, roundTripDelta: 0 };
-  if (type === "operator-resume") {
-    if (!holdReason) throw invalid();
-    return { stage, reason: type, roundTripDelta: 0 };
-  }
-  if (type === "base-retry") {
-    if (stage !== "plan" || holdReason !== "base-unavailable") throw invalid();
-    return { stage, reason: type, roundTripDelta: 0 };
-  }
-  if (type === "interrupted") {
-    if (holdReason)
-      return { stage, hold: holdReason, reason: type, roundTripDelta: 0 };
-    if (stage === "human-review" || stage === "merge-queue") throw invalid();
-    if (event.restartImplementation && stage === "plan") throw invalid();
-    if (event.limitReached)
-      return {
-        stage,
-        hold: "interrupted-limit",
-        reason: type,
-        roundTripDelta: 0,
-      };
-    return {
-      stage: event.restartImplementation ? "implement" : stage,
-      reason: type,
-      roundTripDelta: 0,
-    };
-  }
-  if (holdReason) throw invalid();
-  const limit = Math.min(limits.maxRetries, MAX_REVISIONS);
-  if (type === "actor-failed") {
-    if (stage === "human-review" || stage === "merge-queue") throw invalid();
-    return {
-      stage,
-      hold: event.code,
-      reason: event.code,
-      roundTripDelta: 0,
-    };
-  }
-  const rule = rules[stage]?.[type];
-  if (!rule) throw invalid();
-  const roundTripDelta = rule.roundTripDelta ?? 0;
-  const hold =
-    roundTripDelta && roundTrips + roundTripDelta >= limit
-      ? "round-trip-limit"
-      : rule.hold;
+  const flow = Workflow.restoreTaskFlow({
+    id: decisionId,
+    state: toModelStage[state.stage],
+    roundTrips: state.roundTrips,
+    hold: state.holdReason ?? "",
+  });
+  const result = decideEvent(flow, event, limits);
+  if (!result.ok) throw new Error("invalid-transition");
+  const { aggregate } = outcome(result.value);
   return {
-    stage: rule.stage,
-    reason: type,
-    ...(hold && { hold }),
-    roundTripDelta,
+    stage: fromModelStage[aggregate.state],
+    reason: event.type === "actor-failed" ? event.code : event.type,
+    ...(aggregate.hold || event.type === "actor-failed"
+      ? { hold: aggregate.hold }
+      : {}),
+    roundTripDelta: aggregate.roundTrips === flow.roundTrips ? 0 : 1,
   };
 }

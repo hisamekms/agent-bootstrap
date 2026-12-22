@@ -179,6 +179,13 @@ export function buildV2TaskOperatorView<Hold extends string>({
         waitingFor: "investigator",
         nextAutomatic: "investigator-result",
       } as const;
+    if (stage === "ai-review" && holdReason === "review-concern")
+      return {
+        since: updatedAt,
+        lastProgressAt: updatedAt,
+        waitingFor: "review-concern",
+        nextAutomatic: "review-concern-recovery",
+      } as const;
     const planner = question && question.pending && !holdReason;
     const operator = holdReason === "executor-question";
     const publish =
@@ -197,8 +204,8 @@ export function buildV2TaskOperatorView<Hold extends string>({
     const automaticHold =
       holdReason === "withdraw-pending"
         ? "withdraw-task-pr"
-        : holdReason === "investigator-replan"
-          ? "investigator-replan"
+        : holdReason === "investigator-replan" || holdReason === "scope-replan"
+          ? holdReason
           : stage === "plan" && holdReason === "base-unavailable"
             ? "base-retry"
             : repairInProgress

@@ -105,6 +105,25 @@ test("Workplace validates adopted rules and improvement write receipts", () => {
   }
 });
 
+test("Workplace accepts a Planner question as a recorded rule candidate", () => {
+  const candidate = {
+    id: "b3dd9d88-cbae-489f-8d6e-0869c7fbf078",
+    taskId: "fixture-task",
+    taskRef: "G1-2",
+    basis: "existing-behavior",
+    digest: "a".repeat(64),
+  };
+  const valid = (entry: unknown) =>
+    validTaskChanges("decision.humanHistory", {
+      previous: [],
+      candidates: [],
+      plannerQuestionCandidates: [entry],
+    });
+  assert.equal(valid(candidate), true);
+  assert.equal(valid({ ...candidate, basis: "unknown" }), false);
+  assert.equal(valid({ ...candidate, digest: "broken" }), false);
+});
+
 test("Workplace validates Goal records and their Task links", () => {
   const milestone = {
     at: "2026-12-01T08:00:00.000Z",
@@ -504,6 +523,16 @@ test("Workplace validates review findings on each detail surface", () => {
   const task = (reviewFindings: unknown, code = "review-concern") => ({
     failure: { code, reviewFindings },
   });
+  const heldTask = (
+    reviewFindings: unknown,
+    holdReason = "investigator-human",
+  ) => ({
+    workflow: {
+      holdReason,
+      originalHoldReason: "review-concern",
+      reviewFindings,
+    },
+  });
   const problems = (reviewFindings: unknown, code = "review-concern") => [
     { kind: "task-failed", code, reviewFindings },
   ];
@@ -515,6 +544,17 @@ test("Workplace validates review findings on each detail surface", () => {
   ]) {
     assert.equal(validReviewFindings("goal.get", goal(reviewFindings)), true);
     assert.equal(validReviewFindings("task.get", task(reviewFindings)), true);
+    assert.equal(
+      validReviewFindings("task.get", heldTask(reviewFindings)),
+      true,
+    );
+    assert.equal(
+      validReviewFindings(
+        "task.get",
+        heldTask(reviewFindings, "credential-leak"),
+      ),
+      false,
+    );
     assert.equal(
       validReviewFindings("problem.list", problems(reviewFindings)),
       true,
@@ -563,6 +603,7 @@ test("Workplace validates review findings on each detail surface", () => {
   ]) {
     assert.equal(validReviewFindings("goal.get", goal(malformed)), false);
     assert.equal(validReviewFindings("task.get", task(malformed)), false);
+    assert.equal(validReviewFindings("task.get", heldTask(malformed)), false);
     assert.equal(
       validReviewFindings("problem.list", problems(malformed)),
       false,

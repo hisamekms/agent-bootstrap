@@ -50,6 +50,7 @@ export function classifyTransientFailure(
   failure: StageFailure,
   audit: NetworkAuditEvidence | undefined,
   endedAtMs: number,
+  channel: "provider-egress" | "egress" = "provider-egress",
 ): TransientFailure {
   if (
     failure.outcome !== "failed" ||
@@ -110,8 +111,7 @@ export function classifyTransientFailure(
     const decision = decisions.get(flowKey(event));
     if (!decision || decision.sequence >= event.sequence)
       return { kind: "not-transient", reason: "audit-unreadable" };
-    if (decision.decision !== "allow" || decision.channel !== "provider-egress")
-      continue;
+    if (decision.decision !== "allow" || decision.channel !== channel) continue;
     if (event.endReason === "idle-timeout") idleTimeouts++;
     else if (event.result === "connect-failed" || event.result === "timeout")
       connectFailed++;

@@ -16,7 +16,11 @@ import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
 import type { DecisionAskCard } from "./decision-ask-card.ts";
-import { reviewerCaptureLimit } from "./reviewer-answer.ts";
+import {
+  reviewConcernSources,
+  reviewerCaptureLimit,
+} from "./reviewer-answer.ts";
+import { v2ReviewConcernEvidence } from "./investigator-store.ts";
 import { hostCheckExposure } from "./host-checks.ts";
 import {
   publishFailure,
@@ -71,15 +75,14 @@ import type { EffectivePolicy, RuleGate } from "./delegation.ts";
 import { allowsPath, GATES, goalBranch, type Policy } from "./model.ts";
 import type { VerificationStepResult } from "./verification-steps.ts";
 import {
-  aiPending,
   countYourTurn,
+  isHumanDecision,
   environmentMissingReason,
   environmentUpdateDisabledReason,
   environmentUpdateOutOfScopeNext,
   failureGuide,
   failureLabel,
   failureReason,
-  isPendingDecision,
   legacyRecordsOnV2Message,
   researcherUnavailable,
   verificationInfrastructureReason,
@@ -123,7 +126,6 @@ import { slowExecution, type SlowExecution } from "./slow-execution.ts";
 import {
   OrchestratorStoreError,
   goalTasksComplete,
-  permitsPanelAnswer,
   type GoalDiscardBinding,
   type GoalTimelineEvent,
   type OrchestratorStore,
@@ -614,13 +616,8 @@ export function operatorInbox(
       return item;
     const proposal = store.getProposalDetails(id);
     if (proposal?.status !== "pending") return item;
-    const approve =
-      proposal.kind !== "host-check" &&
-      permitsPanelAnswer(proposal.origin, proposal, "approve");
-    const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
-    const takeover = proposal.policy === "agent" && (!approve || !reject);
-    if (!approve && !reject && !takeover) return item;
-    const agentFailed = takeover ? store.exhaustedAgentApproval(id) : null;
+    const answer = store.proposalPanelAnswer(proposal);
+    if (!answer.approve && !answer.reject && !answer.takeover) return item;
     const title =
       proposal.kind === "integration" || proposal.kind === "host-check"
         ? store.getTask(proposal.content.taskId)?.content.title
@@ -640,13 +637,10 @@ export function operatorInbox(
           humanReviewRequired: true as const,
         }),
         agentGates: GATES.filter((gate) => policies?.[gate] === "agent"),
-        approve,
+        ...answer,
         ...(proposal.kind === "host-check" && {
           approveReason: "host-check-detail-required" as const,
         }),
-        reject,
-        ...(takeover && { takeover: true as const }),
-        ...(agentFailed && { agentFailed }),
       },
     };
   });
@@ -1287,7 +1281,7 @@ export function operatorNow(
 ) {
   const inbox = projectOperatorInbox(source, { now, limit: inboxLimit + 1 });
   const items = inbox.slice(0, inboxLimit).filter((item) => {
-    if (!isPendingDecision(item) || aiPending(item)) return false;
+    if (!isHumanDecision(item)) return false;
     if (item.kind !== "task-v2-held" || !item.subject.taskId) return true;
     const { taskId } = item.subject;
     return (
@@ -2673,7 +2667,9 @@ function actorFailureDisplay(
 ): ActorFailureDisplay | undefined {
   if (!failure || !execution) return;
   const role =
-    execution.mode === "verification" ? "Verification" : execution.actor;
+    execution.mode === "verification" || execution.mode === "advisory-check"
+      ? "Verification"
+      : execution.actor;
   return {
     ...failure,
     label: `${role} の実行に失敗（${actorFailureLabels[failure.class]}）`,
@@ -2769,10 +2765,35 @@ export async function readOperatorTask(
     task.workflow?.stage ?? null,
     scan,
   );
-  const { failure, ...detail } = task;
-  const question = detail.workflow?.question;
+  const { failure, workflow, ...detail } = task;
+  let heldReviewFindings: ReviewFindings | undefined;
+  if (
+    workflow?.holdReason === "investigator-human" &&
+    workflow.originalHoldReason === "review-concern"
+  ) {
+    const state = store.v2Task(task.id);
+    if (state?.revision === workflow.revision) {
+      const { notes, rawAnswer, findings } = store.workflowRead((db) =>
+        v2ReviewConcernEvidence(db, state),
+      );
+      if (findings) {
+        heldReviewFindings = withheldField;
+        try {
+          const text = escapeMultilineText(normalizeModelNote(findings));
+          const sources = [...reviewConcernSources(notes, rawAnswer), text];
+          await builtInCredentialScanner(...sources);
+          if (scan && scan !== builtInCredentialScanner) await scan(...sources);
+          if (Buffer.byteLength(text) <= 16 * 1024)
+            heldReviewFindings = { text, masked: false };
+        } catch {
+          // Keep the decision card available when its evidence cannot be shown.
+        }
+      }
+    }
+  }
+  const question = workflow?.question;
   const questionReviewPaths = scopeAskHumanReviewPaths(store, question?.card);
-  const tier = detail.workflow?.reviewTier;
+  const tier = workflow?.reviewTier;
   if (tier) {
     try {
       await checkWorkplaceText(scan, ...tier.paths);
@@ -2781,8 +2802,8 @@ export async function readOperatorTask(
       tier.paths = [];
     }
   }
-  const merge = detail.workflow?.merge;
-  if (merge && detail.workflow) {
+  const merge = workflow?.merge;
+  if (merge) {
     const { humanReviewPaths, protectedPaths, reviewDigest, ...summary } =
       merge;
     try {
@@ -2790,7 +2811,7 @@ export async function readOperatorTask(
         scan,
         ...strictSources({ humanReviewPaths, protectedPaths }),
       );
-      detail.workflow.merge = {
+      workflow.merge = {
         ...summary,
         ...(reviewDigest && { reviewDigest }),
         ...(humanReviewPaths && {
@@ -2801,15 +2822,12 @@ export async function readOperatorTask(
         }),
       };
     } catch {
-      detail.workflow.merge = summary;
+      workflow.merge = summary;
     }
   }
-  if (detail.workflow?.diagnosis) {
-    const diagnosis = await screenTaskDiagnosis(
-      detail.workflow.diagnosis,
-      scan,
-    );
-    if (diagnosis) detail.workflow.diagnosis = diagnosis;
+  if (workflow?.diagnosis) {
+    const diagnosis = await screenTaskDiagnosis(workflow.diagnosis, scan);
+    if (diagnosis) workflow.diagnosis = diagnosis;
   }
   const failureExecution = failure
     ? taskActorFailureExecution(
@@ -2904,8 +2922,7 @@ export async function readOperatorTask(
           ? null
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
-  const { baseMainCommit, candidateCommit, candidateDigest } =
-    detail.workflow ?? {};
+  const { baseMainCommit, candidateCommit, candidateDigest } = workflow ?? {};
   const rawGrants =
     detail.workflowVersion === "v2"
       ? baseMainCommit && candidateCommit && candidateDigest
@@ -2936,7 +2953,7 @@ export async function readOperatorTask(
     }
   }
   const outsideTask =
-    detail.workflow &&
+    workflow &&
     hostCheckPathPreview(
       rawGrants
         .map(({ path }) => path)
@@ -2973,14 +2990,18 @@ export async function readOperatorTask(
   });
   return {
     ...detail,
-    ...(detail.workflow &&
-      question &&
-      questionReviewPaths && {
-        workflow: {
-          ...detail.workflow,
-          question: { ...question, humanReviewPaths: questionReviewPaths },
-        },
-      }),
+    ...(workflow && {
+      workflow: {
+        ...workflow,
+        ...(question &&
+          questionReviewPaths && {
+            question: { ...question, humanReviewPaths: questionReviewPaths },
+          }),
+        ...(heldReviewFindings !== undefined && {
+          reviewFindings: heldReviewFindings,
+        }),
+      },
+    }),
     ...(heldCheckRun && { heldCheckRun }),
     retryHistory,
     timeline,
@@ -4102,6 +4123,30 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
         });
         break;
       }
+      case "check.run-finished": {
+        if (data.mode !== "advisory" || data.location !== "verification-vm")
+          break;
+        const status =
+          data.status === "passed"
+            ? "を通った"
+            : data.status === "skipped"
+              ? "を省いた"
+              : data.status === "interrupted"
+                ? "を中断した"
+                : "で問題が見つかった";
+        add(at, {
+          tone: data.status === "passed" ? "success" : "neutral",
+          text: `助言検査「${timelineText(data.name, 80)}」${status}`,
+        });
+        break;
+      }
+      case "check.advisory-notice":
+        if (data.runId === undefined)
+          add(at, {
+            tone: "neutral",
+            text: `助言検査「${timelineText(data.name, 80)}」の準備に失敗した`,
+          });
+        break;
       case "host-check.started":
         add(at, {
           tone: "neutral",

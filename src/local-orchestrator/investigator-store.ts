@@ -9,6 +9,44 @@ import type { Diagnosis, DiagnosisDecision } from "./investigator.ts";
 import type { RepairCause } from "./repair-store.ts";
 import type { Connection } from "./store.ts";
 import type { V2Task } from "./workflow-store.ts";
+import { isReviewerDiagnosticNote } from "../reviewed-integration.ts";
+import { reviewConcernText } from "./reviewer-answer.ts";
+import type { ScopeRequestEvidence } from "./scope-request.ts";
+
+export function scopeRequestForExecution(
+  db: Connection,
+  taskId: string,
+  executionId: string,
+) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
+      AND kind = 'task.scope-requested' AND execution_id = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId, executionId);
+  return row ? (JSON.parse(row.data) as ScopeRequestEvidence) : undefined;
+}
+
+export function scopeRoute(db: Connection, state: V2Task) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
+      AND kind = 'task.scope-routed' AND json_extract(data, '$.revision') = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId, state.revision);
+  return row
+    ? (JSON.parse(row.data) as {
+        executionId: string;
+        action: "reply" | "replan" | "human";
+      })
+    : undefined;
+}
+
+export function replanHold(code: string | null) {
+  return code === "investigator-replan" || code === "scope-replan";
+}
 
 export type InvestigatorRun = {
   at: string;
@@ -198,6 +236,55 @@ export function investigatorOriginalHoldDetails(
   }
 }
 
+export function v2ReviewConcernEvidence(db: Connection, state: V2Task) {
+  const row = db
+    .query<{ notes: string | null; rawAnswer: string | null }>(
+      `SELECT json_extract(result_json, '$.notes') AS notes,
+            json_extract(result_json, '$.rawAnswer') AS rawAnswer
+     FROM (SELECT result_json FROM executions WHERE task_id = ?1
+           AND actor = 'Reviewer' AND mode = 'review' ORDER BY rowid DESC LIMIT 1)
+     WHERE json_extract(result_json, '$.code') = 'review-concern'
+       AND json_extract(result_json, '$.pin.base') = ?2
+       AND json_extract(result_json, '$.pin.candidate') = ?3
+       AND json_extract(result_json, '$.pin.digest') = ?4`,
+    )
+    .get(
+      state.taskId,
+      state.baseMainCommit,
+      state.candidateCommit,
+      state.candidateDigest,
+    );
+  const notes = typeof row?.notes === "string" ? row.notes : undefined;
+  const rawAnswer =
+    typeof row?.rawAnswer === "string" ? row.rawAnswer : undefined;
+  const findings =
+    notes?.trim() && !isReviewerDiagnosticNote(notes)
+      ? notes
+      : rawAnswer && reviewConcernText(rawAnswer);
+  return { notes, rawAnswer, findings: findings || undefined };
+}
+
+export function v2PriorReviewConcern(db: Connection, state: V2Task) {
+  // Reviewer attempts have separate journals. Other stage transitions can
+  // advance the revision while preserving the same review result.
+  return !!db
+    .query(
+      `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+       AND kind = 'task.stage-changed' AND json_extract(data, '$.hold') = 'review-concern'
+       AND json_extract(data, '$.attempt') < ?2
+       AND json_extract(data, '$.base') = ?3
+       AND json_extract(data, '$.candidate') = ?4
+       AND json_extract(data, '$.candidateDigest') = ?5 LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.journalAttempt,
+      state.baseMainCommit,
+      state.candidateCommit,
+      state.candidateDigest,
+    );
+}
+
 export function heldDiagnosisContext(
   db: Connection,
   state: V2Task,
@@ -293,7 +380,8 @@ export function replanAuthorized(
     .query(
       `SELECT 1 FROM task_stages s JOIN events e ON e.subject_id = s.task_id
       JOIN tasks t ON t.id = s.task_id JOIN goals g ON g.id = s.goal_id
-      WHERE t.status = 'registered' AND g.status = 'active' AND s.task_id = ? AND s.revision = ? AND s.hold_reason = 'investigator-replan'
+      WHERE t.status = 'registered' AND g.status = 'active' AND s.task_id = ? AND s.revision = ?
+        AND s.hold_reason IN ('investigator-replan', 'scope-replan')
         AND e.kind = 'task.diagnosis-replan-authorized' AND e.subject_kind = 'task'
         AND json_extract(e.data, '$.revision') = s.revision
         AND json_extract(e.data, '$.executionId') = ?

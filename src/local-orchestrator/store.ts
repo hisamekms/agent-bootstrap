@@ -25,6 +25,7 @@ import type { DecisionAskBackTarget } from "./decision-ask-back.ts";
 import {
   humanWaitDigestEvent,
   humanWaitReminderEvent,
+  humanWaitDeliveryEvent,
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
 import {
@@ -70,6 +71,7 @@ import {
   answerExecutorQuestion,
   escalateQuestion,
   executorQuestion,
+  plannerQuestionAnswers,
 } from "./executor-question.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
 import {
@@ -130,7 +132,7 @@ import {
   type CheckConfiguration,
 } from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
-import { decide } from "./conductor.ts";
+import { decide, type ConductorDecision } from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
@@ -162,6 +164,7 @@ import {
   transitionV2Task,
   v2Task,
   v2ChecksCurrent,
+  v2CollisionRebuildPending,
   v2CheckGateEvidence,
   v2CheckApprovalRequest,
   type V2Task,
@@ -282,6 +285,7 @@ import {
 } from "../instruction-layers.ts";
 import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
 import {
+  canRecoverScopeExecution,
   validScopeRequestPaths,
   type ScopeRequestEvidence,
 } from "./scope-request.ts";
@@ -1545,7 +1549,8 @@ const eventColumns =
 // A v2 hold the host or the Investigator is still working on.
 const v2AutomaticHold = (
   s: string,
-) => `(${s}.hold_reason = 'investigator-replan'
+) => `(${s}.hold_reason IN ('investigator-replan', 'scope-replan')
+  OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern')
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
   OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
@@ -1792,6 +1797,8 @@ const taskTimelineTaskKinds = [
   "task.budget-exceeded",
   "task.scope-requested",
   "task.review-feedback",
+  "check.run-finished",
+  "check.advisory-notice",
   "host-check.started",
   "host-check.finished",
   "host-check.passed",
@@ -2684,6 +2691,17 @@ export class OrchestratorStore {
           outcome: "interrupted",
           reason: "runtime-restarted",
         });
+        if (work === "advisory-check")
+          for (const { id: runId } of db
+            .query<{ id: string }>(
+              `SELECT r.id FROM events e JOIN check_runs r
+                 ON r.id = json_extract(e.data, '$.runId')
+               WHERE e.subject_id = ? AND e.kind = 'check.advisory-attempt'
+                 AND json_extract(e.data, '$.conductorExecutionId') = ?
+                 AND r.status = 'running'`,
+            )
+            .all(id, executionId))
+            finishCheckRun(db, audit, { runId, status: "interrupted" });
         if (reservedGoalId) releasedGoals.add(reservedGoalId);
         if (work !== "decision-ask-back" || !version.trigger) continue;
         const pending = db
@@ -3030,14 +3048,14 @@ export class OrchestratorStore {
       try {
         // An answer or another observer may have committed since the inbox read.
         if (this.#dataVersion() !== version) return issued;
-        for (const { wait, waitedMs, stage } of due)
+        for (const { wait, waitedMs, thresholdMs } of due)
           issued.add(
             audit.append(humanWaitReminderEvent, wait.subject, wait.subjectId, {
               waitId: wait.key,
               kind: wait.kind,
               since: wait.since,
               waitedMs,
-              stage,
+              thresholdMs,
             }),
           );
         return issued;
@@ -3048,9 +3066,25 @@ export class OrchestratorStore {
     }, true);
   }
 
+  recordHumanWaitDelivery(ids: readonly string[]) {
+    this.#workflowWrite((db, audit) => {
+      try {
+        const delivered = db.query(
+          "SELECT 1 FROM events WHERE subject_id = ? AND kind = ?",
+        );
+        for (const id of ids) {
+          if (!delivered.get(id, humanWaitDeliveryEvent))
+            audit.append(humanWaitDeliveryEvent, "project", id, {});
+        }
+      } catch {
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
+  }
+
   observeHumanWaitDigest(
     slot: string,
-    observe: (db: Connection) => { count: number; oldestHours: number },
+    observe: (db: Connection) => { count: number; oldestHours?: number },
   ) {
     const { version, digest } = this.workflowRead((db) => ({
       version: this.#dataVersion(),
@@ -3467,21 +3501,35 @@ export class OrchestratorStore {
     const { approvedCheck, voided, predicted, checksCurrent } =
       this.workflowRead((db) => ({
         checksCurrent: v2ChecksCurrent(db, state, versions),
+        // Approval evidence pinned to the candidate survives same-candidate retries.
         approvedCheck: !!db
           .query(
             `SELECT 1 FROM events e WHERE e.subject_id = ?1
-        AND e.kind = 'task.operator-action' AND json_extract(e.data, '$.action') = 'approve-checks'
+        AND e.subject_kind = 'task'
         AND (
-          json_extract(e.data, '$.journalAttempt') = ?2 OR
-          (json_extract(e.data, '$.journalAttempt') IS NULL AND EXISTS (
-            SELECT 1 FROM events stage WHERE stage.subject_id = e.subject_id
-              AND stage.kind = 'task.stage-changed'
-              AND json_extract(stage.data, '$.revision') = json_extract(e.data, '$.revision')
-              AND json_extract(stage.data, '$.attempt') = ?2
-          ))
+          (e.kind = 'task.operator-action' AND json_extract(e.data, '$.action') = 'approve-checks'
+            AND (
+              json_extract(e.data, '$.journalAttempt') = ?2 OR
+              (json_extract(e.data, '$.checkApproval.base') = ?3
+                AND json_extract(e.data, '$.checkApproval.head') = ?4) OR
+              (json_extract(e.data, '$.journalAttempt') IS NULL AND EXISTS (
+                SELECT 1 FROM events stage WHERE stage.subject_id = e.subject_id
+                  AND stage.kind = 'task.stage-changed'
+                  AND json_extract(stage.data, '$.revision') = json_extract(e.data, '$.revision')
+                  AND json_extract(stage.data, '$.attempt') = ?2
+              ))
+            ))
+          OR (e.kind = 'task.check-approval-carried'
+            AND json_extract(e.data, '$.base') = ?3
+            AND json_extract(e.data, '$.head') = ?4)
         ) LIMIT 1`,
           )
-          .get(state.taskId, state.journalAttempt),
+          .get(
+            state.taskId,
+            state.journalAttempt,
+            state.baseMainCommit,
+            state.candidateCommit,
+          ),
         voided: this.#v2ApprovalVoided(db, state),
         predicted: db
           .query<{ paths: string }>(
@@ -3837,8 +3885,12 @@ export class OrchestratorStore {
         pullRequestUrl,
         lastStageProgressAt,
       });
+      const plannerAnswers = inbox
+        ? []
+        : plannerQuestionAnswers(db, state.taskId);
       return {
         ...view,
+        ...(plannerAnswers.length > 0 && { plannerAnswers }),
         ...(merge && {
           merge: {
             ...merge,
@@ -4127,6 +4179,7 @@ export class OrchestratorStore {
     oneOf(action, [
       "approve",
       "revise",
+      "rebuild",
       "withdraw",
       "resume",
       "accept-merged",
@@ -4218,6 +4271,8 @@ export class OrchestratorStore {
         heldMergeObserved: Boolean(observed),
       });
       if (decisionError) throw new OrchestratorStoreError(decisionError);
+      if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
+        throw new OrchestratorStoreError("merge-in-flight");
       const approvalVersions =
         action === "approve" ? this.v2MergeVersions(state) : undefined;
       const approvalTier = approvalVersions
@@ -4239,6 +4294,9 @@ export class OrchestratorStore {
           head: state.candidateCommit,
           base: state.baseMainCommit,
           prNumber: state.prNumber,
+          ...(action === "rebuild" && {
+            journalAttempt: state.journalAttempt + 1,
+          }),
           ...(approvalVersions && {
             journalAttempt: state.journalAttempt,
             checkVersion: state.checkDigest,
@@ -4304,22 +4362,39 @@ export class OrchestratorStore {
       }
       if (action === "withdraw")
         return requestV2TaskWithdrawal(db, audit, state, "operator-withdraw");
-      const result = decide(
-        state,
-        { type: action === "approve" ? "operator-approve" : "operator-revise" },
-        task.content.budgets,
-      );
+      if (action === "rebuild" && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
+        audit.append("task.work-session-reset-requested", "task", task.id, {
+          revision: revision + 1,
+          reason: "collision-limit",
+          decision: "operator-rebuild",
+        });
+      const result: ConductorDecision =
+        action === "rebuild"
+          ? {
+              stage: "implement",
+              reason: "operator-rebuild",
+              roundTripDelta: 0,
+            }
+          : decide(
+              state,
+              {
+                type:
+                  action === "approve" ? "operator-approve" : "operator-revise",
+              },
+              task.content.budgets,
+            );
       const changed = transitionV2Task(db, audit, task.id, revision, {
         stage: result.stage,
         reason: result.reason,
         holdReason: result.hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
-        ...(action === "revise" && {
+        ...((action === "revise" || action === "rebuild") && {
           journalAttempt: state.journalAttempt + 1,
           candidateCommit: null,
           candidateDigest: null,
           patchId: null,
         }),
+        ...(action === "rebuild" && { checkDigest: null }),
       });
       if (merge !== undefined) {
         if (
@@ -4484,6 +4559,12 @@ export class OrchestratorStore {
         this.v2MergeVersions(current),
         "operator-resume",
       );
+    if (v2CollisionRebuildPending(db, current))
+      return transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "operator-resume",
+        holdReason: null,
+      });
     if (
       stage === "implement" &&
       (current.holdReason === "environment-resolve-interrupted" ||
@@ -4511,6 +4592,7 @@ export class OrchestratorStore {
       );
       if (approval?.ready)
         audit.append("task.merge-ready", "task", taskId, {
+          awaitingHuman: true,
           approvalId: approval.id,
           number: resumed.prNumber,
           head: resumed.candidateCommit,
@@ -5602,7 +5684,10 @@ export class OrchestratorStore {
         });
         transitionV2Task(db, audit, old.taskId, old.revision, {
           stage: "withdrawn",
-          reason: "diagnosis-replan",
+          reason:
+            old.holdReason === "scope-replan"
+              ? "scope-replan"
+              : "diagnosis-replan",
           holdReason: null,
         });
         this.#run(
@@ -8606,6 +8691,7 @@ export class OrchestratorStore {
         this.#isResearcherExecution(callerExecutionId) ||
         callerActor === "Researcher" ||
         caller?.mode === "verification" ||
+        caller?.mode === "advisory-check" ||
         (!caller &&
           (callerActor !== "Concierge" ||
             request.goalId !== undefined ||
@@ -9070,17 +9156,26 @@ export class OrchestratorStore {
       reasonBytes,
       humanReviewPaths,
     }: TaskScopeRequest,
+    options?: { v2: true; recovered?: true },
   ): boolean {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const execution = required(this.#execution(identifier(executionId)));
+      const eligible = options?.recovered
+        ? execution.status === "failed" &&
+          execution.startedAt !== null &&
+          execution.requestedByJson === '{"kind":"host"}' &&
+          canRecoverScopeExecution(
+            execution.resultJson && JSON.parse(execution.resultJson)?.code,
+          )
+        : execution.status === "running";
       if (
-        !this.#taskImplementing(task) ||
+        !this.#taskImplementing(task, options) ||
         task.retries !== attempt ||
         execution.taskId !== task.id ||
         execution.actor !== "Executor" ||
         execution.mode !== "task" ||
-        execution.status !== "running"
+        !eligible
       )
         throw new OrchestratorStoreError("invalid-transition");
       if (
@@ -9109,6 +9204,7 @@ export class OrchestratorStore {
                 paths,
                 reasonDigest,
                 reasonBytes,
+                ...(options?.recovered && { recovered: true }),
                 ...(humanReviewPaths !== undefined && { humanReviewPaths }),
               },
               { executionId },
@@ -9116,9 +9212,9 @@ export class OrchestratorStore {
           })
           .deferred();
         return true;
-      } catch {
-        // A rejected evidence write rolls back independently. The caller
-        // can still record the failure as no-changes.
+      } catch (error) {
+        if (options?.v2) throw error;
+        // v1 can still record the failure as no-changes.
         return false;
       }
     });
@@ -10169,7 +10265,9 @@ export class OrchestratorStore {
         !matchesCheckApprovalBinding(request.binding, input.binding) ||
         this.#v2ReviewRulesVersion() !== request.binding.reviewRuleVersion ||
         input.digest !== request.pin.digest ||
-        input.pin.digest !== request.pin.digest
+        input.pin.digest !== request.pin.digest ||
+        (request.pin.subjectDigest !== undefined &&
+          request.pin.subjectDigest !== input.pin.subjectDigest)
       )
         throw new OrchestratorStoreError("stale-digest");
       const { revision: _revision, ...evidence } = request;
@@ -12684,7 +12782,30 @@ ${result.tail}`,
           throw new OrchestratorStoreError("invalid-transition");
       }
       const v2 = task && goalWorkflow(this.#db, task.goalId) === "v2";
-      if (v2) {
+      if (mode === "advisory-check") {
+        const execution = this.requireConductorExecution();
+        if (
+          !v2 ||
+          actor !== "Reviewer" ||
+          origin.kind !== "host" ||
+          execution.target.work !== "advisory-check" ||
+          execution.subjectId !== taskId
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        execution.assertCurrent(this.#db);
+        if (
+          !this.#db
+            .query(
+              `SELECT 1 FROM events e JOIN check_runs r
+             ON r.id = json_extract(e.data, '$.runId')
+           WHERE e.subject_id = ? AND e.kind = 'check.advisory-attempt'
+             AND json_extract(e.data, '$.conductorExecutionId') = ?
+             AND r.status = 'running'`,
+            )
+            .get(taskId, execution.id)
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+      } else if (v2) {
         const stage =
           actor === "Executor" && mode === "task"
             ? "implement"
@@ -13059,6 +13180,7 @@ ${result.tail}`,
         row.actor === "Concierge" ||
         row.actor === "Researcher" ||
         row.mode === "verification" ||
+        row.mode === "advisory-check" ||
         !validInstructionLayersRecord(
           instructionLayers,
           row.actor === "Executor" ? "Worker" : row.actor,
@@ -14584,6 +14706,25 @@ ${result.tail}`,
     });
   }
 
+  proposalPanelAnswer(
+    proposal: NonNullable<ReturnType<OrchestratorStore["getProposalDetails"]>>,
+  ) {
+    const approve =
+      proposal.kind !== "host-check" &&
+      permitsPanelAnswer(proposal.origin, proposal, "approve");
+    const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
+    const takeover = proposal.policy === "agent" && (!approve || !reject);
+    const agentFailed = takeover
+      ? this.exhaustedAgentApproval(proposal.id)
+      : null;
+    return {
+      approve,
+      reject,
+      ...(takeover && { takeover: true as const }),
+      ...(agentFailed && { agentFailed }),
+    };
+  }
+
   getProposalDetails(
     proposalId: string,
     {
@@ -15237,7 +15378,9 @@ ${result.tail}`,
       if (
         row.status !== "running" ||
         !row.taskId ||
-        (row.mode !== "task" && row.mode !== "verification") ||
+        (row.mode !== "task" &&
+          row.mode !== "verification" &&
+          row.mode !== "advisory-check") ||
         (detail.key === undefined
           ? detail.cacheHit ||
             (event.kind === "environment.finished" && !event.failure)
@@ -15372,7 +15515,10 @@ ${result.tail}`,
       const own = this.#db
         .query<Row>(
           `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
-           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})`,
+           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})
+             AND (e.kind <> 'check.run-finished' OR (
+               json_extract(e.data, '$.mode') = 'advisory' AND json_extract(e.data, '$.location') = 'verification-vm'
+             ))`,
         )
         .all(id);
       const runs = this.#db
@@ -16342,6 +16488,19 @@ ${result.tail}`,
           FROM events e JOIN tasks t ON t.id = e.subject_id
           WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
           UNION ALL
+          SELECT 'task-v2-advisory-notice', e.id, e.at, t.goal_id, t.id,
+                 NULL, NULL, NULL, 0, json_extract(e.data, '$.code'), NULL, 1, e.position, NULL
+          FROM (
+            SELECT e.*, e.rowid AS position, row_number() OVER (
+              PARTITION BY subject_id, json_extract(data, '$.head'), json_extract(data, '$.name')
+              ORDER BY CASE json_extract(data, '$.code')
+                WHEN 'credential-leak' THEN 0 WHEN 'scan-incomplete' THEN 1 ELSE 2 END, e.rowid
+            ) AS noticeRank
+            FROM events e WHERE kind = 'check.advisory-notice' AND subject_kind = 'task' AND at >= ?2
+              AND json_extract(data, '$.retry') IS NOT 1
+          ) e JOIN tasks t ON t.id = e.subject_id
+          WHERE e.noticeRank = 1
+          UNION ALL
           SELECT 'task-v2-auto-merge-sample', e.id, e.at, t.goal_id, t.id,
                  NULL, NULL, NULL, EXISTS (
                    SELECT 1 FROM events r WHERE r.subject_id = t.id
@@ -16387,7 +16546,7 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice') THEN 0
+          SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice', 'task-v2-advisory-notice') THEN 0
             WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN (history.goalId IS NOT NULL AND g.status IS NOT 'active')
@@ -16416,7 +16575,9 @@ ${result.tail}`,
           } AS rank
           FROM items WHERE (?1 OR NOT resolved)
             AND (resolved OR kind <> 'integration' OR workflow IS NOT 'v2')
-            AND (resolved OR kind = 'task-v2-held' OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
+            AND (resolved OR kind = 'task-v2-held'
+              OR (kind = 'task-v2-advisory-notice' AND code IN ('credential-leak', 'scan-incomplete'))
+              OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
         SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running',

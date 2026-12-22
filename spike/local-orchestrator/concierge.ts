@@ -20,6 +20,7 @@ import {
   createExclusiveVmJobWaiter,
   tryLockVmJob,
   tryStartVmJob,
+  tryStartAdvisoryVmJob,
   withVmJob,
 } from "../../src/local-orchestrator/vm-job.ts";
 import { requireWorkflowV2 } from "../../src/local-orchestrator/workflow-runtime.ts";
@@ -1102,6 +1103,10 @@ async function launchConcierge(
             tryJobSlot: () =>
               canStartWork()
                 ? tryStartVmJob(target.env, { exclusive: true })
+                : undefined,
+            tryAdvisoryJobSlot: (onDemand) =>
+              canStartWork()
+                ? tryStartAdvisoryVmJob(target.env, onDemand)
                 : undefined,
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },

@@ -368,6 +368,8 @@ export class CheckRunner {
     recorder,
     scan = builtInCredentialScanner,
     serial = false,
+    signal,
+    resumeRetry,
   }: {
     taskId: string;
     gitDir: string;
@@ -379,6 +381,8 @@ export class CheckRunner {
     recorder?: CheckRunRecorder;
     scan?: CredentialScanner;
     serial?: boolean;
+    signal?: AbortSignal;
+    resumeRetry?: NonNullable<CheckRunStart["retryOf"]>;
   }): Promise<CheckBatchResult> {
     const { verification, hostRequests } = planChecks(checks, point, commit);
     verification.sort(
@@ -475,7 +479,7 @@ export class CheckRunner {
         if (code !== "hard-stop") skippedRuns.push({ name, mode, code });
         return;
       }
-      const run = (retryOf?: CheckRun) =>
+      const run = (retryOf?: CheckRunStart["retryOf"]) =>
         this.#slots.run(check.slots, async () => {
           const pin = {
             ...check.pin,
@@ -484,8 +488,8 @@ export class CheckRunner {
             rerun: retryOf !== undefined,
             ...(retryOf && {
               retryOf: {
-                code: retryOf.result.code,
-                exitCode: retryOf.result.exitCode,
+                code: retryOf.code,
+                exitCode: retryOf.exitCode,
               },
             }),
           };
@@ -503,6 +507,7 @@ export class CheckRunner {
             inputDigest,
             pin.rerun,
             scan,
+            signal,
           );
           if (id)
             recorder!.finish(
@@ -517,13 +522,17 @@ export class CheckRunner {
           hardStop ||= attempt.classification === "boundary-violation";
           return attempt;
         });
+      if (resumeRetry) {
+        const retried = await run(resumeRetry);
+        return retried && [retried];
+      }
       const first = await run();
       if (!first) return;
       const retry =
         check.flaky === "retry-once" &&
         first.classification === "check" &&
         first.status !== "passed";
-      const second = retry ? await run(first) : undefined;
+      const second = retry ? await run(first.result) : undefined;
       if (mode === "gate" && (second ?? first).status !== "passed")
         failedGate = true;
       return second ? [first, second] : [first];
@@ -579,6 +588,7 @@ export class CheckRunner {
     inputDigest: string,
     rerun: boolean,
     scan: CredentialScanner,
+    cancellation?: AbortSignal,
   ): Promise<CheckRun> {
     const startedAt = new Date().toISOString();
     const { pin } = check;
@@ -586,7 +596,9 @@ export class CheckRunner {
     const timeoutMs = check.timeoutMs ?? MODEL_COMMAND_TIMEOUT_MS;
     const maxLifetimeMs = timeoutMs + VERIFICATION_LIFETIME_GRACE_MS;
     const deadline = new AbortController();
-    const { signal } = deadline;
+    const signal = cancellation
+      ? AbortSignal.any([cancellation, deadline.signal])
+      : deadline.signal;
     let paused = false;
     let clock: AbortSignal | undefined;
     const startClock = () => {
