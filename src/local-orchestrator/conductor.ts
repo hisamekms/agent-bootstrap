@@ -1,4 +1,4 @@
-import { outcome, Workflow } from "../generated/domain/index.ts";
+import { outcome, Workflow, type Result } from "../generated/domain/index.ts";
 import { classifyStop } from "./stop-reasons.ts";
 import { taskFlowCommands } from "./task-flow.ts";
 
@@ -98,6 +98,7 @@ const fromModelStage = {
 } as const satisfies Record<Workflow.TaskFlow["state"], Stage>;
 
 const commands = Workflow.anyStateTaskFlowCommands(taskFlowCommands);
+export { commands as taskFlowFromAnyState };
 const eventCommands = {
   started: commands.started,
   "base-retry": commands.baseRetry,
@@ -158,17 +159,46 @@ function decideEvent(
   }
 }
 
-export function decide(
-  state: { stage: Stage; roundTrips: number; holdReason?: string | null },
-  event: ConductorEvent,
-  limits: { maxRetries: number },
-): ConductorDecision {
-  const flow = Workflow.restoreTaskFlow({
+type TaskFlowSnapshot = {
+  stage: Stage;
+  roundTrips: number;
+  holdReason?: string | null;
+};
+
+function restoreTaskDecisionFlow(state: TaskFlowSnapshot) {
+  return Workflow.restoreTaskFlow({
     id: decisionId,
     state: toModelStage[state.stage],
     roundTrips: state.roundTrips,
     hold: state.holdReason ?? "",
   });
+}
+
+export function decideTaskFlowChange(
+  state: TaskFlowSnapshot,
+  run: (
+    flow: Workflow.TaskFlow,
+  ) => Result<
+    Record<string, { aggregate: Workflow.TaskFlow; events: object }>,
+    unknown
+  >,
+) {
+  const result = run(restoreTaskDecisionFlow(state));
+  if (!result.ok) return null;
+  const { aggregate } = outcome(result.value);
+  return {
+    stage: fromModelStage[aggregate.state],
+    holdReason: aggregate.hold || null,
+    roundTrips: aggregate.roundTrips,
+  };
+}
+
+export function decide(
+  state: TaskFlowSnapshot,
+  event: ConductorEvent,
+  limits: { maxRetries: number },
+): ConductorDecision {
+  const flow = restoreTaskDecisionFlow(state);
   const result = decideEvent(flow, event, limits);
   if (!result.ok) throw new Error("invalid-transition");
   const { aggregate } = outcome(result.value);

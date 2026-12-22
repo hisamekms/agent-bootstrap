@@ -3,6 +3,18 @@ import { ok, Workflow } from "../generated/domain/index.ts";
 const unchanged = { set: {}, events: {} };
 const setHold = (hold: string) => ({ set: { hold }, events: {} });
 const clearHold = setHold("");
+const plannerOverturnPending = setHold(Workflow.plannerOverturnPendingHold());
+const withdrawalPending = setHold(Workflow.withdrawalPendingHold());
+const approvalInputsUnavailable = setHold(
+  Workflow.approvalInputsUnavailableHold(),
+);
+const acceptMerge = () => ok<{ Done: typeof clearHold }>({ Done: clearHold });
+const withdraw = () =>
+  ok<{ Withdrawn: typeof clearHold }>({ Withdrawn: clearHold });
+const rebuild = () =>
+  ok<{ Implement: typeof clearHold }>({ Implement: clearHold });
+const discardedHold = (flow: Workflow.TaskFlow, exhausted: boolean) =>
+  setHold(Workflow.discardedConductorAttemptHold(flow.hold, exhausted));
 
 function retry(
   { roundTrips }: Workflow.TaskFlow,
@@ -97,12 +109,12 @@ export const taskFlowCommands = {
     MergeQueue: retry,
   }),
   operatorWithdraw: Workflow.decideOperatorWithdrawTaskFlow({
-    Plan: () => ok({ Withdrawn: clearHold }),
-    Implement: () => ok({ Withdrawn: clearHold }),
-    Check: () => ok({ Withdrawn: clearHold }),
-    AiReview: () => ok({ Withdrawn: clearHold }),
-    HumanReview: () => ok({ Withdrawn: clearHold }),
-    MergeQueue: () => ok({ Withdrawn: clearHold }),
+    Plan: withdraw,
+    Implement: withdraw,
+    Check: withdraw,
+    AiReview: withdraw,
+    HumanReview: withdraw,
+    MergeQueue: withdraw,
   }),
   operatorResume: Workflow.decideOperatorResumeTaskFlow({
     Plan: () => ok({ Plan: clearHold }),
@@ -126,6 +138,84 @@ export const taskFlowCommands = {
     Implement: (_, { code }) => ok({ Implement: setHold(code) }),
     Check: (_, { code }) => ok({ Check: setHold(code) }),
     AiReview: (_, { code }) => ok({ AiReview: setHold(code) }),
+  }),
+  discardedConductorAttempt: Workflow.decideDiscardedConductorAttemptTaskFlow({
+    Implement: (flow, { exhausted }) =>
+      ok({ Implement: discardedHold(flow, exhausted) }),
+    Check: (flow, { exhausted }) =>
+      ok({ Check: discardedHold(flow, exhausted) }),
+    AiReview: (flow, { exhausted }) =>
+      ok({ AiReview: discardedHold(flow, exhausted) }),
+    HumanReview: (flow, { exhausted }) =>
+      ok({ HumanReview: discardedHold(flow, exhausted) }),
+    MergeQueue: (flow, { exhausted }) =>
+      ok({ MergeQueue: discardedHold(flow, exhausted) }),
+  }),
+  rejectCredentialQuestionAnswer:
+    Workflow.decideRejectCredentialQuestionAnswerTaskFlow({
+      Implement: () =>
+        ok({ Implement: setHold(Workflow.questionAnswerCredentialHold()) }),
+    }),
+  queuePlannerOverturn: Workflow.decideQueuePlannerOverturnTaskFlow({
+    Implement: () => ok({ Implement: plannerOverturnPending }),
+    Check: () => ok({ Check: plannerOverturnPending }),
+    AiReview: () => ok({ AiReview: plannerOverturnPending }),
+    HumanReview: () => ok({ HumanReview: plannerOverturnPending }),
+    MergeQueue: () => ok({ MergeQueue: plannerOverturnPending }),
+  }),
+  holdPlannerOverturnBoundary:
+    Workflow.decideHoldPlannerOverturnBoundaryTaskFlow({
+      Plan: (_, { code }) => ok({ Plan: setHold(code) }),
+      Implement: (_, { code }) => ok({ Implement: setHold(code) }),
+      Check: (_, { code }) => ok({ Check: setHold(code) }),
+      AiReview: (_, { code }) => ok({ AiReview: setHold(code) }),
+      HumanReview: (_, { code }) => ok({ HumanReview: setHold(code) }),
+      MergeQueue: (_, { code }) => ok({ MergeQueue: setHold(code) }),
+    }),
+  acceptObservedMerge: Workflow.decideAcceptObservedMergeTaskFlow({
+    Plan: acceptMerge,
+    Implement: acceptMerge,
+    Check: acceptMerge,
+    AiReview: acceptMerge,
+    HumanReview: acceptMerge,
+    MergeQueue: acceptMerge,
+  }),
+  closeObservedMergeAsWithdrawn:
+    Workflow.decideCloseObservedMergeAsWithdrawnTaskFlow({
+      Plan: withdraw,
+      Implement: withdraw,
+      Check: withdraw,
+      AiReview: withdraw,
+      HumanReview: withdraw,
+      MergeQueue: withdraw,
+    }),
+  approveHeldChecks: Workflow.decideApproveHeldChecksTaskFlow({
+    Check: () => ok({ Check: clearHold }),
+  }),
+  rejectHeldChecks: Workflow.decideRejectHeldChecksTaskFlow({ Check: retry }),
+  rebuildAfterCollision: Workflow.decideRebuildAfterCollisionTaskFlow({
+    Implement: rebuild,
+    Check: rebuild,
+    AiReview: rebuild,
+    HumanReview: rebuild,
+    MergeQueue: rebuild,
+  }),
+  holdUnavailableApprovalInputs:
+    Workflow.decideHoldUnavailableApprovalInputsTaskFlow({
+      Plan: () => ok({ Plan: approvalInputsUnavailable }),
+      Implement: () => ok({ Implement: approvalInputsUnavailable }),
+      Check: () => ok({ Check: approvalInputsUnavailable }),
+      AiReview: () => ok({ AiReview: approvalInputsUnavailable }),
+      HumanReview: () => ok({ HumanReview: approvalInputsUnavailable }),
+      MergeQueue: () => ok({ MergeQueue: approvalInputsUnavailable }),
+    }),
+  requestWithdrawal: Workflow.decideRequestWithdrawalTaskFlow({
+    Plan: () => ok({ Plan: withdrawalPending }),
+    Implement: () => ok({ Implement: withdrawalPending }),
+    Check: () => ok({ Check: withdrawalPending }),
+    AiReview: () => ok({ AiReview: withdrawalPending }),
+    HumanReview: () => ok({ HumanReview: withdrawalPending }),
+    MergeQueue: () => ok({ MergeQueue: withdrawalPending }),
   }),
   interrupted: Workflow.decideInterruptedTaskFlow(
     // TypeScript does not narrow the generated conditional return type by state.
