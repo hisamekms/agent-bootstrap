@@ -2,6 +2,7 @@ import { WorkplaceAdmissionClosed } from "./workplace-update-control.ts";
 import { requireWorkflowV2 } from "./workflow-runtime.ts";
 import type { CheckConfiguration } from "./check-approval.ts";
 import { stallPollMs } from "./stall-detection.ts";
+import { observeHostRecovery } from "./host-recovery.ts";
 import type { InvestigatorInput } from "./investigator.ts";
 import type { InvestigatorOptions } from "./investigator-runtime.ts";
 import { readGuestOutputTail } from "../guest-output.ts";
@@ -1752,6 +1753,7 @@ export async function startConcierge(
             store,
             tasks,
             currentMain,
+            observeHostRecovery: () => observeHostRecovery(store),
             askPlanner: (input) => runner.answerExecutorQuestion(input),
             askDecisionAuthor: (input) =>
               input.kind === "goal"
@@ -1993,7 +1995,7 @@ export async function startConcierge(
       const observe = () => {
         if (isStopping() || (!canStartWork() && !drain)) return;
         try {
-          store.observeTaskStalls(config.stall);
+          if (store.observeTaskStalls(config.stall)) wake();
         } catch {
           console.error("task-stall-observation-failed");
         }

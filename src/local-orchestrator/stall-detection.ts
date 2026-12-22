@@ -1,11 +1,22 @@
 import type { Connection } from "./store.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
+import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
 import {
   stallThresholdsMs,
   type StallSettings,
   type StallStage,
 } from "./stall-settings.ts";
-import type { WorkflowAudit } from "./workflow-store.ts";
+import {
+  MAX_V2_JOURNAL_ATTEMPT,
+  v2RecoveryWait,
+  v2Task,
+  waitingV2TaskIds,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
+import {
+  latestHostOutageProbe,
+  outageProbeQuestionPending,
+} from "./host-outage-probe.ts";
 
 export const stallPollMs = 15_000;
 const faultWindowMs = 30 * 60_000;
@@ -39,8 +50,9 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
       `
     WITH work AS MATERIALIZED (
       SELECT t.id AS taskId, t.status, s.stage, s.hold_reason AS hold,
-        CASE WHEN s.hold_reason = 'host-network-outage'
+        CASE WHEN s.hold_reason = 'host-network-outage' AND detected.id IS NULL
           THEN json_extract(change.data, '$.recoveryWait.stop.condition.outageEventId') END AS outageId,
+        detected.id IS NOT NULL AS waitingForDetectedOutage,
         (SELECT e.at FROM events e
           WHERE e.subject_id = t.id AND e.subject_kind = 'task' AND e.kind = 'task.stage-started'
             AND (json_extract(e.data, '$.revision') = s.revision OR (
@@ -95,6 +107,11 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
       LEFT JOIN events change ON change.rowid = (
         SELECT rowid FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
           AND e.kind = 'task.stage-changed' ORDER BY rowid DESC LIMIT 1)
+      LEFT JOIN events detected ON s.hold_reason = 'host-network-outage'
+        AND detected.id = json_extract(change.data, '$.recoveryWait.stop.condition.outageEventId')
+        AND detected.subject_kind = 'project' AND detected.subject_id = 'project'
+        AND detected.kind = 'project.stall-outage-detected'
+        AND json_extract(detected.data, '$.cause') = 'host-network'
       LEFT JOIN events legacy ON s.task_id IS NULL AND legacy.rowid = (
         SELECT rowid FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
           AND e.kind = 'task.status' AND json_extract(e.data, '$.status') = t.status
@@ -132,7 +149,14 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
             AND e.kind = 'host-check.started' AND json_extract(e.data, '$.proposalId') = r.proposal_id
           ORDER BY e.rowid DESC LIMIT 1)
       END AS admittedAt, CASE WHEN faultAt BETWEEN ?1 AND ?2 AND faultAt >= coalesce(progressAt, '')
-        AND (hold IS NULL OR hold IN ('transient-stage-retry', 'host-error', 'actor-failed', 'conductor-error'))
+        AND (fault IS NOT 'host-network' OR faultAt > coalesce((
+          SELECT at FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
+            AND kind = 'project.stall-outage-cleared'
+            AND json_extract(data, '$.reason') IN ('probe-succeeded', 'probe-stage-failed')
+          ORDER BY rowid DESC LIMIT 1
+        ), ''))
+        AND (waitingForDetectedOutage OR hold IS NULL OR
+          hold IN ('transient-stage-retry', 'host-error', 'actor-failed', 'conductor-error'))
         THEN fault END AS currentFault
       FROM work
     )
@@ -156,6 +180,60 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
 }
 
 type StallEvent = { id: string; kind: string; at: string; data: string };
+
+export function readHostNetworkRecovery(db: Connection) {
+  const events = db
+    .query<{
+      id: string;
+      kind: string;
+      observedAt: string;
+      reason: string | null;
+    }>(
+      `SELECT id, kind, coalesce(json_extract(data, '$.observedAt'), at) AS observedAt,
+        json_extract(data, '$.reason') AS reason
+      FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
+        AND kind IN ('project.stall-outage-detected', 'project.stall-outage-cleared')
+        AND json_extract(data, '$.cause') = 'host-network'
+      ORDER BY rowid`,
+    )
+    .all();
+  let outage: { id: string; observedAtMs: number } | undefined;
+  const recoveredOutageEventIds: string[] = [];
+  for (const { id, kind, observedAt, reason } of events) {
+    if (kind === "project.stall-outage-detected") {
+      const observedAtMs = Date.parse(observedAt);
+      outage = Number.isSafeInteger(observedAtMs)
+        ? { id, observedAtMs }
+        : undefined;
+    } else if (outage) {
+      if (reason !== "probe-deadline-passed")
+        recoveredOutageEventIds.push(outage.id);
+      outage = undefined;
+    }
+  }
+  return { ...(outage && { outage }), recoveredOutageEventIds };
+}
+
+export type HostNetworkProbeEvidence =
+  { executionId: string } | { stageFailure: string };
+
+export function endHostNetworkOutageFromProbe(
+  db: Connection,
+  audit: WorkflowAudit,
+  outageEventId: string,
+  evidence: HostNetworkProbeEvidence,
+  now: number,
+) {
+  if (readHostNetworkRecovery(db).outage?.id !== outageEventId) return;
+  audit.append("project.stall-outage-cleared", "project", "project", {
+    cause: "host-network",
+    outageEventId,
+    reason:
+      "executionId" in evidence ? "probe-succeeded" : "probe-stage-failed",
+    ...evidence,
+    observedAt: new Date(now).toISOString(),
+  });
+}
 
 export function readStalls(db: Connection, currentOnly = false) {
   const events = db
@@ -214,8 +292,8 @@ export function taskStageStalled(
 }
 
 function sharedOutage(rows: readonly Observation[]): OutageCause | null {
-  // The host's recorded outage already states its scope. Local evidence
-  // must agree across independent Tasks to establish a shared cause.
+  // An independent host outage record already states its scope. A wait
+  // created from our own detection only contributes its underlying fault.
   if (rows.some(({ outageId }) => outageId !== null)) return "host-network";
   const first = rows[0];
   if (!first?.fault || !first.faultSource || rows.length < 2) return null;
@@ -225,6 +303,29 @@ function sharedOutage(rows: readonly Observation[]): OutageCause | null {
   )
     ? first.fault
     : null;
+}
+
+function hasOutageProbeCandidate(
+  db: Connection,
+  now: number,
+  isWaitingForDependency: (taskId: string) => boolean,
+) {
+  return waitingV2TaskIds(db).some(({ taskId }) => {
+    const state = v2Task(db, taskId);
+    if (state?.holdReason !== "transient-stage-retry") return false;
+    const wait = v2RecoveryWait(db, state);
+    return (
+      wait?.stop.code === "transient-stage-retry" &&
+      wait.stop.condition.kind === "time" &&
+      Math.max(now, wait.startedAtMs, wait.stop.condition.retryAtMs) <
+        wait.stop.deadlineMs &&
+      (wait.retryFields?.journalAttempt ?? state.journalAttempt + 1) <=
+        MAX_V2_JOURNAL_ATTEMPT &&
+      !goalNoteBoundaryHold(db, state.goalId) &&
+      !outageProbeQuestionPending(db, state, wait) &&
+      !isWaitingForDependency(taskId)
+    );
+  });
 }
 
 export function planStallEvents(
@@ -237,9 +338,34 @@ export function planStallEvents(
   const events: Parameters<WorkflowAudit["append"]>[] = [];
   const current = readStalls(db, currentOnly);
   const rows = observations(db, now, currentOnly).filter(
-    ({ taskId }) => !isWaitingForDependency(taskId),
+    ({ taskId, fault }) => {
+      if (isWaitingForDependency(taskId)) return false;
+      if (fault !== "host-network") return true;
+      const state = v2Task(db, taskId);
+      if (state?.holdReason !== "transient-stage-retry") return true;
+      const wait = v2RecoveryWait(db, state);
+      // A retry that would only wait for an answer cannot test connectivity.
+      return !wait || !outageProbeQuestionPending(db, state, wait);
+    },
   );
-  const cause = sharedOutage(rows);
+  const outage =
+    current.outage?.cause === "host-network"
+      ? readHostNetworkRecovery(db).outage
+      : undefined;
+  const latest = outage && latestHostOutageProbe(db);
+  // While the probe cycle is live, lack of a recent fault is not evidence
+  // of recovery. Once no retry can probe, use the ordinary stall evidence.
+  const probeDeadlineMs =
+    latest &&
+    latest.probe.outageEventId === outage?.id &&
+    (!latest.finished ||
+      hasOutageProbeCandidate(db, now, isWaitingForDependency))
+      ? latest.probe.outageDeadlineMs
+      : undefined;
+  const cause =
+    probeDeadlineMs !== undefined && now < probeDeadlineMs
+      ? "host-network"
+      : sharedOutage(rows);
   const observedAt = new Date(now).toISOString();
   if (current.outage && current.outage.cause !== cause)
     events.push([
@@ -249,6 +375,9 @@ export function planStallEvents(
       {
         cause: current.outage.cause,
         observedAt,
+        ...(probeDeadlineMs !== undefined && {
+          reason: "probe-deadline-passed",
+        }),
       },
     ]);
   if (cause && current.outage?.cause !== cause)

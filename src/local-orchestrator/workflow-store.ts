@@ -364,6 +364,8 @@ type WorkflowEvent =
   | "inbox.human-wait-digest"
   | "project.stall-outage-detected"
   | "project.stall-outage-cleared"
+  | "project.stall-outage-probe-started"
+  | "project.stall-outage-probe-finished"
   | "task.investigator-started"
   | "task.investigator-finished"
   | "task.scope-routed"

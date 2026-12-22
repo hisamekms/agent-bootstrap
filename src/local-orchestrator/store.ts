@@ -29,7 +29,11 @@ import {
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
 import { readPlannerAnswerDigest } from "./planner-answer-digest.ts";
-import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
+import {
+  planStallEvents,
+  readHostNetworkRecovery,
+  stallAuditIndex,
+} from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
 import {
   deferredV2GoalWithdrawals,
@@ -3132,7 +3136,8 @@ export class OrchestratorStore {
     }, true);
   }
 
-  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): void {
+  /** Returns whether an outage observation was committed. */
+  observeTaskStalls(settings: StallSettings = {}, clock = Date.now): boolean {
     const { version, events } = this.workflowRead((db) => {
       const version = this.#dataVersion();
       const events = db
@@ -3161,12 +3166,13 @@ export class OrchestratorStore {
         .deferred();
       return { version, events };
     });
-    if (!events.length) return;
-    this.#workflowWrite((_db, audit) => {
+    if (!events.length) return false;
+    return this.#workflowWrite((_db, audit) => {
       try {
         // Discard stale observations if another connection committed meanwhile.
-        if (this.#dataVersion() !== version) return;
+        if (this.#dataVersion() !== version) return false;
         for (const event of events) audit.append(...event);
+        return events.some(([kind]) => kind.startsWith("project."));
       } catch {
         // A failed diagnostic append rolls back without quarantining the writer.
         throw new OrchestratorStoreError("write-failed");
@@ -4617,6 +4623,19 @@ export class OrchestratorStore {
     const wait = v2RecoveryWait(db, current);
     if (wait) {
       const now = Date.parse(audit.at);
+      if (
+        current.holdReason === "transient-stage-retry" &&
+        wait.stop.code === "transient-stage-retry" &&
+        now < wait.stop.deadlineMs &&
+        readHostNetworkRecovery(db).outage
+      ) {
+        // Keep the scheduled retry eligible for the outage probe.
+        return transitionV2Task(db, audit, taskId, revision, {
+          stage,
+          reason: "operator-resume",
+          recoveryWait: wait,
+        });
+      }
       finishV2RecoveryWait(
         db,
         audit,
@@ -12892,12 +12911,19 @@ ${result.tail}`,
         approvalProposalId,
         id,
       );
+    const probe = this.currentConductorExecution?.hostOutageProbe;
     this.#event(
       at,
       "execution.queued",
       "execution",
       id,
-      { actor, goalId, taskId },
+      {
+        actor,
+        goalId,
+        taskId,
+        ...(probe &&
+          taskId === probe.taskId && { hostOutageProbeId: probe.executionId }),
+      },
       { ...origin, executionId: id },
     );
     return freeze({ id, status: "queued" as const });
