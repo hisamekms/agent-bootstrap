@@ -3,9 +3,9 @@ context Workflow {
 
   function nextTaskRoundTrip(roundTrips: Int): Int { roundTrips + 1 }
 
-  // 6 は統合ジャーナルの MAX_REVISIONS。
+  // 往復の上限に達したら保留する。
   function taskRetryHold(roundTrips: Int, maxRetries: Int): String {
-    nextTaskRoundTrip(roundTrips) >= (maxRetries > 6 ? 6 : maxRetries) ? "round-trip-limit" : ""
+    nextTaskRoundTrip(roundTrips) >= taskRoundLimit(maxRetries) ? "round-trip-limit" : ""
   }
 
   function scopeRequestCanReply(requestedBefore: Bool, excluded: Bool, hasJournalRoom: Bool, roundTrips: Int, maxRetries: Int): Bool {
@@ -188,4 +188,7 @@ context Workflow {
       outcome stayInMergeQueue: MergeQueue -> MergeQueue
     }
   }
+
+  // 6 は統合ジャーナルの MAX_REVISIONS。
+  function taskRoundLimit(maxRetries: Int): Int { maxRetries > 6 ? 6 : maxRetries }
 }

@@ -1849,11 +1849,13 @@ the stall monitor reevaluates the available Task evidence.
 
 `recovery.deadlineMs` applies to waits for host outages, provider usage
 resets, and transient stage retries. The default is 30 minutes and the
-maximum is 24 hours. A usage limit that resets in hours goes to the
-Operator unless the configured deadline allows enough time for the reset.
-A usage limit without a verified reset time also goes to the Operator.
-Current CLI adapters do not record a reset time. Production usage-limit
-failures go to the Operator until `usage-limit-reset-capture` is implemented.
+maximum is 24 hours. A Task resumes automatically after a usage-limit
+failure only when the failed execution records a verified reset time after
+the start of the wait and before its deadline. The Codex evidence in this
+repository identifies the usage-limit category and provides no reset-time
+format. The Claude Code fixture says `resets at 7pm` without a date or time
+zone. Both CLI adapters leave the reset time unrecorded and these failures
+go to the Operator.
 An expired wait becomes a `recovery-deadline-passed` hold. The Operator
 can use the resume action in Workplace to cancel a wait before its
 deadline. During a host network outage, that action preserves a scheduled

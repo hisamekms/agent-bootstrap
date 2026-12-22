@@ -5,8 +5,14 @@ import {
   stopKindOfCode,
   type StopCode,
 } from "../src/generated/domain/stop-codes.ts";
-import type { StopKind } from "../src/generated/domain/Workflow.ts";
 import {
+  recoverableStopDecision,
+  taskRoundLimit,
+  type StopKind,
+} from "../src/generated/domain/Workflow.ts";
+import { MAX_REVISIONS } from "../src/integration-journal.ts";
+import {
+  DEFAULT_MAX_STOP_DEADLINE_MS,
   accountRecoveryAttempt,
   assessRecoveryBudget,
   classifyStop,
@@ -18,6 +24,7 @@ import {
 import type {
   RecoveryAttemptKind,
   StopInput,
+  StopReason,
 } from "../src/local-orchestrator/stop-reasons.ts";
 
 // The expected D19 assignments are recorded independently of the domain model.
@@ -584,3 +591,316 @@ for (const maxDeadlineMs of [-1, 0.5, Infinity]) {
     assert.throws(() => classifyStop(outage, 100, maxDeadlineMs), RangeError);
   });
 }
+
+test("the modeled 24-hour deadline cap matches the host constant", () => {
+  assert.equal(DEFAULT_MAX_STOP_DEADLINE_MS, 86_400_000);
+  assert.deepStrictEqual(classifyStop(outage, 100, 90_000_000), {
+    kind: "recoverable",
+    code: "host-network-outage",
+    deadlineMs: 100 + DEFAULT_MAX_STOP_DEADLINE_MS,
+    condition: { kind: "condition", outageEventId: "outage-1" },
+  });
+});
+
+for (const [label, input, expected] of [
+  [
+    "accepts the old spelling with a verified reset",
+    {
+      ...rateLimit,
+      code: "rate-limit",
+    },
+    {
+      kind: "recoverable",
+      code: "rate-limited",
+      deadlineMs: 300,
+      condition: { kind: "time", retryAtMs: 150, hostResponseId: "response-1" },
+    },
+  ],
+  [
+    "keeps the transient retry exception at the wait start",
+    {
+      ...rateLimit,
+      code: "transient-stage-retry",
+      hostResponse: { id: "execution-1", retryAtMs: 100 },
+    },
+    {
+      kind: "recoverable",
+      code: "transient-stage-retry",
+      deadlineMs: 300,
+      condition: {
+        kind: "time",
+        retryAtMs: 100,
+        hostResponseId: "execution-1",
+      },
+    },
+  ],
+  [
+    "rejects a past reset",
+    {
+      ...rateLimit,
+      hostResponse: { id: "response-1", retryAtMs: 99 },
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "rejects a reset at the wait start",
+    {
+      ...rateLimit,
+      hostResponse: { id: "response-1", retryAtMs: 100 },
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "rejects a reset at the deadline",
+    {
+      ...rateLimit,
+      hostResponse: { id: "response-1", retryAtMs: 300 },
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "expires a wait at its deadline",
+    {
+      ...rateLimit,
+      deadlineMs: 100,
+    },
+    { kind: "human-only", code: "rate-limited", reason: "deadline-expired" },
+  ],
+  [
+    "requires a deadline",
+    {
+      ...rateLimit,
+      deadlineMs: undefined,
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "expires a fractional deadline",
+    {
+      ...rateLimit,
+      deadlineMs: 150.5,
+    },
+    { kind: "human-only", code: "rate-limited", reason: "deadline-expired" },
+  ],
+  [
+    "requires a host response for a timed stop",
+    {
+      ...rateLimit,
+      hostResponse: undefined,
+      networkEvent: { id: "outage-1" },
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "requires a nonblank host response ID",
+    {
+      ...rateLimit,
+      hostResponse: { id: " \t", retryAtMs: 150 },
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "requires a safe integer retry time",
+    {
+      ...rateLimit,
+      hostResponse: { id: "response-1", retryAtMs: 150.5 },
+    },
+    { kind: "human-only", code: "rate-limited", reason: "unverified-resume" },
+  ],
+  [
+    "requires an outage event for an outage",
+    {
+      ...outage,
+      networkEvent: undefined,
+      hostResponse: { id: "response-1", retryAtMs: 150 },
+    },
+    {
+      kind: "human-only",
+      code: "host-network-outage",
+      reason: "unverified-resume",
+    },
+  ],
+  [
+    "requires a nonblank outage event ID",
+    {
+      ...outage,
+      networkEvent: { id: " \t" },
+    },
+    {
+      kind: "human-only",
+      code: "host-network-outage",
+      reason: "unverified-resume",
+    },
+  ],
+] as const) {
+  test(`recovery classification ${label}`, () => {
+    assert.deepStrictEqual(classifyStop(input, 100), expected);
+  });
+}
+
+test("the recovery decision requires evidence from the corresponding family", () => {
+  assert.equal(
+    recoverableStopDecision(
+      "rate-limited",
+      "Timed",
+      "Open",
+      100,
+      300,
+      false,
+      true,
+      150,
+      true,
+    ),
+    "UnverifiedResume",
+  );
+  assert.equal(
+    recoverableStopDecision(
+      "host-network-outage",
+      "Outage",
+      "Open",
+      100,
+      300,
+      true,
+      true,
+      150,
+      false,
+    ),
+    "UnverifiedResume",
+  );
+});
+
+const timedWait = {
+  kind: "recoverable",
+  code: "rate-limited",
+  deadlineMs: 300,
+  condition: { kind: "time", retryAtMs: 150, hostResponseId: "response-1" },
+} as const satisfies StopReason;
+const outageWait = {
+  kind: "recoverable",
+  code: "host-network-outage",
+  deadlineMs: 300,
+  condition: { kind: "condition", outageEventId: "outage-1" },
+} as const satisfies StopReason;
+for (const [label, stop, nowMs, recovered, expected] of [
+  ["waits before the retry time", timedWait, 149, undefined, "wait"],
+  ["resumes at the retry time", timedWait, 150, undefined, "resume"],
+  [
+    "expires at the deadline even if the time condition has been met",
+    timedWait,
+    300,
+    undefined,
+    "human",
+  ],
+  ["waits without the recovered outage ID", outageWait, 150, ["other"], "wait"],
+  [
+    "resumes with the recovered outage ID",
+    outageWait,
+    150,
+    ["other", "outage-1"],
+    "resume",
+  ],
+  [
+    "expires at the deadline even if the outage has recovered",
+    outageWait,
+    300,
+    ["outage-1"],
+    "human",
+  ],
+  [
+    "requires a safe integer current time",
+    outageWait,
+    NaN,
+    ["outage-1"],
+    "human",
+  ],
+] as const) {
+  test(`resume decision ${label}`, () => {
+    assert.equal(evaluateResume(stop, nowMs, recovered), expected);
+  });
+}
+
+type RecoverableStop = Extract<StopReason, { kind: "recoverable" }>;
+
+for (const [label, deadline] of [
+  ["fractional", { deadlineMs: 1.5 }],
+  ["NaN", { deadlineMs: NaN }],
+  ["missing", {}],
+  ["null", { deadlineMs: null }],
+] as const) {
+  test(`resume sends a stored wait with a ${label} deadline to a human`, () => {
+    // The persisted value can violate the shape promised by the type.
+    const stop = {
+      kind: "recoverable",
+      code: "rate-limited",
+      condition: { kind: "time", retryAtMs: -2, hostResponseId: "response-1" },
+      ...deadline,
+    } as unknown as RecoverableStop;
+    assert.equal(evaluateResume(stop, -1), "human");
+  });
+}
+
+for (const [label, retry] of [
+  ["fractional", { retryAtMs: 1.5 }],
+  ["null", { retryAtMs: null }],
+  ["missing", {}],
+] as const) {
+  test(`a stored wait with a ${label} retry time waits until the deadline`, () => {
+    const stop = {
+      ...timedWait,
+      condition: { kind: "time", hostResponseId: "response-1", ...retry },
+    } as unknown as RecoverableStop;
+    assert.equal(evaluateResume(stop, 2), "wait");
+    assert.equal(evaluateResume(stop, 300), "human");
+  });
+}
+
+for (const [label, maxAttempts, count, maxElapsedMs, elapsedMs, exhaustion] of [
+  ["protects a zero attempt budget", 0, 0, 100, 0, "attempts"],
+  ["exhausts the attempt budget at its limit", 1, 1, 100, 0, "attempts"],
+  ["exhausts the elapsed budget at its limit", 1, 0, 100, 100, "elapsed-time"],
+  ["reports attempts when both limits are reached", 1, 1, 100, 100, "attempts"],
+] as const) {
+  test(`recovery budget ${label}`, () => {
+    const attempt = { kind: "investigator-call", cause } as const;
+    const budget = { maxAttempts, maxElapsedMs };
+    const snapshot = {
+      elapsedMs,
+      attempts: Array<typeof attempt>(count).fill(attempt),
+    };
+    const usage = { attempts: count, elapsedMs, exhaustion };
+    assert.deepStrictEqual(assessRecoveryBudget(budget, snapshot), usage);
+    assert.deepStrictEqual(accountRecoveryAttempt(budget, snapshot, attempt), {
+      ok: false,
+      usage,
+    });
+    assert.equal(snapshot.attempts.length, count);
+  });
+}
+
+test("recording the last allowed recovery attempt preserves the prior snapshot", () => {
+  const budget = { maxAttempts: 2, maxElapsedMs: 100 };
+  const first = { kind: "flaky-check-retry", cause } as const;
+  const last = { kind: "investigator-call", cause } as const;
+  const snapshot = { elapsedMs: 20, attempts: [first] as const };
+  const result = accountRecoveryAttempt(budget, snapshot, last);
+  assert.deepStrictEqual(result, {
+    ok: true,
+    snapshot: { elapsedMs: 20, attempts: [first, last] },
+    usage: { attempts: 2, elapsedMs: 20, exhaustion: "attempts" },
+  });
+  assert.deepStrictEqual(snapshot.attempts, [first]);
+});
+
+test("the modeled round limit follows the task budget and MAX_REVISIONS", () => {
+  assert.equal(MAX_REVISIONS, 6);
+  for (const [maxRetries, expected] of [
+    [0, 0],
+    [1, 1],
+    [5, 5],
+    [6, MAX_REVISIONS],
+    [7, MAX_REVISIONS],
+    [Number.MAX_SAFE_INTEGER, MAX_REVISIONS],
+  ] as const) {
+    assert.equal(taskRoundLimit(maxRetries), expected);
+  }
+});

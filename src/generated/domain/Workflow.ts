@@ -338,6 +338,21 @@ export type BudgetExhaustedStopCode = 'BudgetExceeded' | 'CheckpointLimit' | 'Cl
 /** @see model/workflow/stop-reasons.dt:182 */
 export type StopKind = 'HumanOnly' | 'Diagnosable' | 'ScopeRecovery' | 'BoundaryViolation' | 'BudgetExhausted';
 
+/** @see model/workflow/stop-reasons.dt:187 */
+export type RecoveryCodeFamily = 'Timed' | 'Outage' | 'Other';
+
+/** @see model/workflow/stop-reasons.dt:188 */
+export type RecoveryDeadlineStatus = 'Missing' | 'Expired' | 'Open';
+
+/** @see model/workflow/stop-reasons.dt:189 */
+export type RecoverableStopDecision = 'Recoverable' | 'DeadlineExpired' | 'UnverifiedResume';
+
+/** @see model/workflow/stop-reasons.dt:190 */
+export type ResumeDecision = 'Wait' | 'Resume' | 'Human';
+
+/** @see model/workflow/stop-reasons.dt:191 */
+export type RecoveryExhaustion = 'None' | 'Attempts' | 'ElapsedTime';
+
 /** @see model/workflow/task-flow.dt:2 */
 export interface InvalidTaskTransition {
     readonly type: 'Workflow.InvalidTaskTransition';
@@ -4772,6 +4787,78 @@ export function defaultStopKind(): StopKind {
 }
 
 /**
+ * @returns code == "rate-limit" ? "rate-limited" : code
+ * @see model/workflow/stop-reasons.dt:193
+ */
+export function normalizeStopCode(code: string): string {
+    return ((code === 'rate-limit') ? 'rate-limited' : code);
+}
+
+/**
+ * @returns code == "rate-limited" || code == "transient-stage-retry" ? RecoveryCodeFamily.Timed : code == "host-network-outage" ? RecoveryCodeFamily.Outage : RecoveryCodeFamily.Other
+ * @see model/workflow/stop-reasons.dt:197
+ */
+export function recoveryCodeFamily(code: string): RecoveryCodeFamily {
+    return (((code === 'rate-limited') || (code === 'transient-stage-retry')) ? 'Timed' : ((code === 'host-network-outage') ? 'Outage' : 'Other'));
+}
+
+/**
+ * @returns maxDeadlineMs <= 86400000 ? maxDeadlineMs : 86400000
+ * @see model/workflow/stop-reasons.dt:202
+ */
+export function maxStopDeadlineMs(maxDeadlineMs: number): number {
+    return ((maxDeadlineMs <= 86400000) ? maxDeadlineMs : 86400000);
+}
+
+/**
+ * @returns requestedMs <= nowMs + maxStopDeadlineMs(maxDeadlineMs) ? requestedMs : nowMs + maxStopDeadlineMs(maxDeadlineMs)
+ * @see model/workflow/stop-reasons.dt:206
+ */
+export function capStopDeadline(requestedMs: number, nowMs: number, maxDeadlineMs: number): number {
+    return ((requestedMs <= (nowMs + maxStopDeadlineMs(maxDeadlineMs))) ? requestedMs : (nowMs + maxStopDeadlineMs(maxDeadlineMs)));
+}
+
+/**
+ * @returns !hasDeadline ? RecoveryDeadlineStatus.Missing : !validTimes || nowMs >= deadlineMs ? RecoveryDeadlineStatus.Expired : RecoveryDeadlineStatus.Open
+ * @see model/workflow/stop-reasons.dt:210
+ */
+export function recoveryDeadlineStatus(hasDeadline: boolean, validTimes: boolean, nowMs: number, deadlineMs: number): RecoveryDeadlineStatus {
+    return (!(hasDeadline) ? 'Missing' : ((!(validTimes) || (nowMs >= deadlineMs)) ? 'Expired' : 'Open'));
+}
+
+/**
+ * @returns deadline == RecoveryDeadlineStatus.Missing ? RecoverableStopDecision.UnverifiedResume : deadline == RecoveryDeadlineStatus.Expired ? RecoverableStopDecision.DeadlineExpired : family == RecoveryCodeFamily.Timed && hasHostResponse && validRetryTime && (code == "transient-stage-retry" || (nowMs < retryAtMs && retryAtMs < deadlineMs)) ? RecoverableStopDecision.Recoverable : family == RecoveryCodeFamily.Outage && hasOutageEvent ? RecoverableStopDecision.Recoverable : RecoverableStopDecision.UnverifiedResume
+ * @see model/workflow/stop-reasons.dt:215
+ */
+export function recoverableStopDecision(code: string, family: RecoveryCodeFamily, deadline: RecoveryDeadlineStatus, nowMs: number, deadlineMs: number, hasHostResponse: boolean, validRetryTime: boolean, retryAtMs: number, hasOutageEvent: boolean): RecoverableStopDecision {
+    return ((deadline === 'Missing') ? 'UnverifiedResume' : ((deadline === 'Expired') ? 'DeadlineExpired' : (((((family === 'Timed') && hasHostResponse) && validRetryTime) && ((code === 'transient-stage-retry') || ((nowMs < retryAtMs) && (retryAtMs < deadlineMs)))) ? 'Recoverable' : (((family === 'Outage') && hasOutageEvent) ? 'Recoverable' : 'UnverifiedResume'))));
+}
+
+/**
+ * @returns !validDeadline || nowMs >= deadlineMs ? ResumeDecision.Human : (timed ? validRetryTime && nowMs >= retryAtMs : outageRecovered) ? ResumeDecision.Resume : ResumeDecision.Wait
+ * @see model/workflow/stop-reasons.dt:224
+ */
+export function evaluateStopResume(nowMs: number, deadlineMs: number, validDeadline: boolean, timed: boolean, retryAtMs: number, validRetryTime: boolean, outageRecovered: boolean): ResumeDecision {
+    return ((!(validDeadline) || (nowMs >= deadlineMs)) ? 'Human' : ((timed ? (validRetryTime && (nowMs >= retryAtMs)) : outageRecovered) ? 'Resume' : 'Wait'));
+}
+
+/**
+ * @returns attempts >= maxAttempts ? RecoveryExhaustion.Attempts : elapsedMs >= maxElapsedMs ? RecoveryExhaustion.ElapsedTime : RecoveryExhaustion.None
+ * @see model/workflow/stop-reasons.dt:229
+ */
+export function recoveryExhaustion(attempts: number, maxAttempts: number, elapsedMs: number, maxElapsedMs: number): RecoveryExhaustion {
+    return ((attempts >= maxAttempts) ? 'Attempts' : ((elapsedMs >= maxElapsedMs) ? 'ElapsedTime' : 'None'));
+}
+
+/**
+ * @returns !exhausted
+ * @see model/workflow/stop-reasons.dt:234
+ */
+export function recoveryAttemptAllowed(exhausted: boolean): boolean {
+    return !(exhausted);
+}
+
+/**
  * @returns roundTrips + 1
  * @see model/workflow/task-flow.dt:4
  */
@@ -4780,11 +4867,11 @@ export function nextTaskRoundTrip(roundTrips: number): number {
 }
 
 /**
- * @returns nextTaskRoundTrip(roundTrips) >= (maxRetries > 6 ? 6 : maxRetries) ? "round-trip-limit" : ""
+ * @returns nextTaskRoundTrip(roundTrips) >= taskRoundLimit(maxRetries) ? "round-trip-limit" : ""
  * @see model/workflow/task-flow.dt:7
  */
 export function taskRetryHold(roundTrips: number, maxRetries: number): string {
-    return ((nextTaskRoundTrip(roundTrips) >= ((maxRetries > 6) ? 6 : maxRetries)) ? 'round-trip-limit' : '');
+    return ((nextTaskRoundTrip(roundTrips) >= taskRoundLimit(maxRetries)) ? 'round-trip-limit' : '');
 }
 
 /**
@@ -4809,6 +4896,14 @@ export function taskIsHeld(hold: string): boolean {
  */
 export function taskInterruptionHold(hold: string, limitReached: boolean): string {
     return (taskIsHeld(hold) ? hold : (limitReached ? 'interrupted-limit' : ''));
+}
+
+/**
+ * @returns maxRetries > 6 ? 6 : maxRetries
+ * @see model/workflow/task-flow.dt:193
+ */
+export function taskRoundLimit(maxRetries: number): number {
+    return ((maxRetries > 6) ? 6 : maxRetries);
 }
 /** Aggregates of Workflow. */
 export type Aggregate = TaskFlow;
