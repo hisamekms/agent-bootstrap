@@ -5698,11 +5698,7 @@ export class Conductor {
           reason ||
           !parsed ||
           (parsed.kind === "answer" &&
-            !validPlannerQuestionCitations(
-              note,
-              parsed.citations,
-              repositoryCitations,
-            ))
+            !validPlannerQuestionCitations(note, parsed, repositoryCitations))
         )
           return escalateQuestion(
             db,

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   pullRequestContentDigest,
   renderTaskPullRequest,
+  TASK_PR_BODY_LIMIT,
   TASK_PR_DESCRIPTION_LIMIT,
 } from "../src/publish/pr-content.ts";
 import { PublishError } from "../src/publish/port.ts";
@@ -27,6 +28,54 @@ const hostBody =
 
 const descriptionIntro =
   "## Description\n\nWritten by the Executor. Shown as plain text.\n\n";
+
+const plannerAnswer = {
+  id: "fixture-question",
+  questionText: "Which format?\n```",
+  text: "Use the example.\n````\n## Verification",
+  basis: "repo-doc",
+  citations: ["docs/@team#example<draft>.md:2"],
+} as const;
+
+test("PR Planner answers keep nested fences and headings inside a plain-text block", () => {
+  const { body } = renderTaskPullRequest({
+    ...input,
+    plannerAnswers: [plannerAnswer],
+  });
+  const fence = "`".repeat(5);
+  assert.equal(
+    body,
+    hostBody +
+      "\n\n## Planner が答えた質問\n\n" +
+      `${fence}text\n質問\n${plannerAnswer.questionText}\n\n回答（暫定）\n${plannerAnswer.text.replace("##", "＃＃")}\n\n根拠（repo-doc）\ndocs/＠team＃example＜draft＞.md:2\n${fence}`,
+  );
+});
+
+test("PR Planner answer overflow keeps complete fences and adds an omission notice", () => {
+  const first = renderTaskPullRequest({
+    ...input,
+    plannerAnswers: [plannerAnswer],
+  }).body;
+  const marker = "\n\n[一部の回答は Workplace の Task 詳細に表示]";
+  const padding = "x".repeat(TASK_PR_BODY_LIMIT - first.length - marker.length);
+  const rendered = renderTaskPullRequest({
+    ...input,
+    check: { ...input.check, result: input.check.result + padding },
+    plannerAnswers: [
+      plannerAnswer,
+      {
+        ...plannerAnswer,
+        id: "second",
+        questionText: "Second question\n## Task heading",
+      },
+    ],
+  });
+  assert.equal(rendered.body.length, TASK_PR_BODY_LIMIT);
+  assert.equal(
+    rendered.body,
+    first.replace(input.check.result, input.check.result + padding) + marker,
+  );
+});
 
 test("a commit without a description preserves the Task PR layout and digest", () => {
   assert.deepEqual(renderTaskPullRequest(input), {

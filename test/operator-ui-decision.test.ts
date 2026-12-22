@@ -7868,6 +7868,47 @@ test("an empty legacy decomposition omits the Concierge planning action", async 
 test("Goal details show Task progress, decisions, and collapsible information", async (t) => {
   const { click, findAction, elements } = hostDocument(t);
   const firstGoal = fixtureGoal("goal-1", "G1");
+  firstGoal.goalNote = {
+    goalId: firstGoal.id,
+    version: 2,
+    digest: "d".repeat(64),
+    sections: {
+      "purpose-acceptance": [
+        {
+          provenance: {
+            writer: "human",
+            trust: "canonical",
+            taskId: null,
+            executionId: null,
+            sourceRecordId: "fixture-approval",
+            timestampMs: 0,
+          },
+          purpose: "案内を整える",
+          acceptance: [{ id: "criterion-1", text: "例を追加する" }],
+        },
+      ],
+      decisions: [
+        {
+          provenance: {
+            writer: "planner",
+            trust: "ai-judgment",
+            taskId: "failed-task",
+            executionId: "planner-run",
+            sourceRecordId: "fixture-answer",
+            timestampMs: 1,
+          },
+          change: "implementation",
+          text: "暫定の回答",
+          sources: [],
+          provisional: { basis: "repo-doc", citations: ["README.md"] },
+        },
+      ],
+      qa: [],
+      "plan-rationale": [],
+      "findings-handoff": [],
+      "settled-review-findings": [],
+    },
+  };
   firstGoal.tasks.push({
     id: "failed-task",
     ref: "G1-1",
@@ -7927,6 +7968,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.match(header.visibleText, /自動マージなし/);
   assert.match(header.visibleText, /Task0\/1 完了 · 実行中 0/);
   assert.match(header.visibleText, /決定1 件.*承認/);
+  assert.doesNotMatch(header.visibleText, /暫定の回答/);
   const main = detail.querySelector(".goal-main")!;
   const side = detail.querySelector(".goal-side")!;
   assert.equal(side.closest("details")!.open, false);
@@ -9323,6 +9365,18 @@ for (const state of [
       "Operator の回答待ち",
       "The choice changes the specification.",
       "planner-escalated",
+    ],
+    answerable: true,
+  },
+  {
+    name: "the Planner answer limit is reached",
+    holdReason: "executor-question",
+    waitingFor: "operator-answer",
+    nextAutomatic: null,
+    question: { canAnswer: true, reason: "planner-specification-limit" },
+    summary: [
+      "Operator の回答待ち",
+      "Planner の回答が Task あたりの上限（3 件）に達しました",
     ],
     answerable: true,
   },
@@ -13555,6 +13609,43 @@ for (const actor of ["Planner", "Executor"] as const) {
     ]);
   });
 }
+
+test("Improvements shows question and answer excerpts for a Planner rule candidate", async (t) => {
+  const { elements } = hostDocument(t);
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "decision.humanHistory")
+      return {
+        previous: [],
+        candidates: [],
+        plannerQuestionCandidates: [
+          {
+            id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            taskId: "task-G1-4",
+            taskRef: "G1-4",
+            basis: "repo-doc",
+            digest: "b".repeat(64),
+            questionText: "例の順序は？",
+            text: "昇順にします。".padEnd(160, "例") + "続き",
+          },
+        ],
+      } satisfies Methods["decision.humanHistory"]["result"] as Methods[M]["result"];
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  elements.get("workplace-menu-improvements")!.click();
+  await settle();
+  const panel = elements.get("decision-candidates")!;
+  assert.match(
+    panel.visibleText,
+    /Planner が答えた質問.*質問 · 例の順序は？.*回答（暫定） · 昇順にします。例+….*G1-4.*repo-doc/,
+  );
+  assert.doesNotMatch(panel.visibleText, /続き/);
+});
 
 test("the improvements screen lets the operator adopt or reject durable rule candidates", async (t) => {
   const { elements, click } = hostDocument(t);

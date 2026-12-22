@@ -9,7 +9,9 @@ import { WaitingConductor } from "./local-orchestrator-fixture.ts";
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
 import {
+  dispatchPolicy,
   hostCheckRequestDisplay,
+  screenOperatorReadReply,
   taskHostCheckAction,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
@@ -6598,6 +6600,8 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
       taskId: f.taskId,
       basis: "acceptance-criteria",
       digest,
+      questionText: question.text,
+      text: "Use ascending order.",
     },
   );
   assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
@@ -6647,6 +6651,34 @@ test("an invalid VM budget holds a pending Executor question before Planner laun
       .listEvents({ subjectId: f.taskId, limit: 30 })
       .some(({ kind }) => kind === "task.question-planner-started"),
   );
+});
+
+test("a mixed-trust citation list sends a follow-up question to the Operator", async () => {
+  using f = fixture({
+    questions: [
+      routineQuestion,
+      { ...routineQuestion, target: "a different example" },
+    ],
+    async plannerQuestion({ note }) {
+      const prior = note.sections.decisions.find((entry) => entry.provisional);
+      if (!prior) return plannerAnswer();
+      return {
+        ...plannerAnswer("Use the same order again.", [
+          note.sections["purpose-acceptance"][0]!.provenance.sourceRecordId,
+          prior.provenance.sourceRecordId,
+        ]),
+        basis: "goal-note",
+      };
+    },
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 5; index++) await conductor.tick();
+  const view = f.store.v2TaskOperatorView(f.taskId);
+  assert.partialDeepStrictEqual(view, {
+    holdReason: "executor-question",
+    question: { reason: "invalid-answer", canAnswer: true },
+  });
+  assert.equal(view?.plannerAnswers?.length, 1);
 });
 
 for (const [question, reason] of [
@@ -6808,15 +6840,15 @@ test("a changed evidence record spends another attempt, but repeating the same r
   assert.equal(f.calls.filter((call) => call === "ask-planner").length, 2);
 });
 
-test("the fourth specification or scope question goes to the Operator after three Planner answers", async () => {
+test("routine answers count toward the three-answer limit and the fourth routine question goes to the Operator", async () => {
   using f = fixture({
-    questions: (
-      ["specification", "scope", "specification", "scope"] as const
-    ).map((kind, index) => ({
-      ...routineQuestion,
-      kind,
-      target: `example ${index}`,
-    })),
+    questions: (["routine", "scope", "specification", "routine"] as const).map(
+      (kind, index) => ({
+        ...routineQuestion,
+        kind,
+        target: `example ${index}`,
+      }),
+    ),
     plannerQuestion: async () => plannerAnswer(),
   });
   const conductor = f.conductor();
@@ -6828,6 +6860,83 @@ test("the fourth specification or scope question goes to the Operator after thre
   assert.equal(view.holdReason, "executor-question");
   assert.equal(view.question?.reason, "planner-specification-limit");
   assert.equal(view.question?.canAnswer, true);
+});
+
+test("Planner rule candidates expose only screened text and leave the list after a merge or withdrawal", async () => {
+  for (const finish of ["merged", "withdrawn"] as const) {
+    using f = fixture({
+      questions: [routineQuestion],
+      plannerQuestion: async () => plannerAnswer("Use the fixture order."),
+    });
+    const conductor = f.conductor();
+    for (let index = 0; index < 3; index++) await conductor.tick();
+    const snapshot = (scan?: Parameters<typeof dispatchPolicy>[3]) =>
+      dispatchPolicy(f.store, "decision.humanHistory", {}, scan);
+    assert.partialDeepStrictEqual(await snapshot(), {
+      result: {
+        plannerQuestionCandidates: [
+          {
+            questionText: routineQuestion.text,
+            text: "Use the fixture order.",
+          },
+        ],
+      },
+    });
+    for (const withheld of [routineQuestion.text, "Use the fixture order."]) {
+      assert.deepEqual(
+        await snapshot(async (...sources) => {
+          if (sources.some((source) => String(source).includes(withheld)))
+            throw new ClaudeRunError("credential-leak");
+        }),
+        {
+          result: {
+            previous: [],
+            candidates: [],
+            plannerQuestionCandidates: [],
+          },
+        },
+      );
+    }
+    if (finish === "withdrawn") {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "withdrawn",
+        reason: "fixture-withdrawal",
+      });
+    } else {
+      f.store.workflowWrite((_db, audit) => {
+        audit.append("task.publish-result", "task", f.taskId, {
+          step: "observe-merge",
+          state: "merged",
+        });
+      });
+      assert.equal(f.stage().stage, "implement");
+    }
+    assert.deepEqual(await snapshot(), {
+      result: { previous: [], candidates: [] },
+    });
+  }
+});
+
+test("Task reply withholds Planner answers rejected by the complete response scan", async () => {
+  const marker = "Fixture answer rejected only in the complete reply.";
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(marker),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  const reply = await readOperatorTask(f.store, f.root, f.taskId);
+  assert.equal(reply?.workflow?.plannerAnswers?.[0]?.text, marker);
+  await screenOperatorReadReply(
+    "task.get",
+    reply,
+    JSON.stringify(reply),
+    async (source) => {
+      if (String(source).includes('"plannerAnswers":'))
+        throw new ClaudeRunError("credential-leak");
+    },
+  );
+  assert.equal(reply?.workflow?.plannerAnswers, undefined);
 });
 
 test("a failed gray-zone audit rolls back the answer and prevents Executor resumption", async () => {
