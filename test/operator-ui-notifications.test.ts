@@ -101,8 +101,50 @@ test("the page updates the application badge and clears it at zero", async () =>
   assert.deepEqual(calls, [3, "clear"]);
 });
 
-test("notification navigation accepts only the three panel tabs", () => {
-  for (const view of ["goals", "decisions", "problems"])
+test("Planner digest rows use fixed labels and open delegation when a row has an overturn", () => {
+  const payload = { v: 1, k: "decision", n: 1, t: "decisions", b: 0, d: true };
+  const criteria = {
+    basis: "acceptance-criteria",
+    answered: 2,
+    overturned: 1,
+    askHuman: true,
+    text: "Private fixture answer",
+  };
+  const behavior = {
+    basis: "existing-behavior",
+    answered: 1,
+    overturned: 0,
+    askHuman: false,
+  };
+  const zero = {
+    basis: "goal-note",
+    answered: 0,
+    overturned: 0,
+    askHuman: true,
+  };
+  assert.deepEqual(
+    notificationFor({ ...payload, p: [criteria, behavior, zero] }),
+    {
+      title: "Planner の回答まとめ",
+      options: {
+        body: "既存の振る舞いの回答 1 件、覆された 0 件（任せる）\n受け入れ条件の回答 2 件、覆された 1 件（人に聞く）",
+        tag: "decision-digest",
+        data: { view: "delegation" },
+        actions: [{ action: "delegation", title: "任せ方を開く" }],
+      },
+      badgeCount: 0,
+    },
+  );
+  assert.deepEqual(notificationFor({ ...payload, p: [behavior] }).options, {
+    body: "既存の振る舞いの回答 1 件、覆された 0 件（任せる）",
+    tag: "decision-digest",
+    data: { view: "decisions" },
+  });
+  assert.equal(notificationFor({ ...payload, p: [zero] }).options.body, "");
+});
+
+test("notification navigation accepts only known destinations", () => {
+  for (const view of ["goals", "decisions", "problems", "delegation"])
     assert.equal(notificationView(view), view);
   for (const view of ["/goals", "settings", "Goals", "", 1, undefined])
     assert.equal(notificationView(view), undefined);

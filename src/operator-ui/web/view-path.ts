@@ -104,6 +104,8 @@ export function viewFromPath(
 
 export function viewFromNotification(value: unknown): View | undefined {
   switch (notificationView(value)) {
+    case "delegation":
+      return { tab: "home", settings: "delegation" };
     case "decisions":
       return { tab: "home" };
     case "goals":

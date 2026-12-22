@@ -131,6 +131,7 @@ test("notifications open the same destinations as their saved URLs", () => {
     ["decisions", "/"],
     ["goals", "/goals"],
     ["problems", "/problems"],
+    ["delegation", "/settings/delegation"],
   ]) {
     const expected = viewFromPath(path!);
     assert.deepEqual(viewFromNotification(notification), expected);

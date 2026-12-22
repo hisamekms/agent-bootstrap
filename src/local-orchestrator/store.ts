@@ -28,6 +28,7 @@ import {
   humanWaitDeliveryEvent,
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
+import { readPlannerAnswerDigest } from "./planner-answer-digest.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
 import {
@@ -3083,6 +3084,7 @@ export class OrchestratorStore {
   observeHumanWaitDigest(
     slot: string,
     observe: (db: Connection) => { count: number; oldestHours?: number },
+    firstSince: string,
   ) {
     const { version, digest } = this.workflowRead((db) => ({
       version: this.#dataVersion(),
@@ -3094,11 +3096,27 @@ export class OrchestratorStore {
            AND subject_id = 'project' AND json_extract(data, '$.slot') = ? LIMIT 1`,
             )
             .get(humanWaitDigestEvent, slot);
-          return claimed ? undefined : observe(db);
+          if (claimed) return;
+          const previous = db
+            .query<{ position: number }>(
+              `SELECT rowid AS position FROM events WHERE kind = ?
+                 AND subject_kind = 'project' AND subject_id = 'project'
+               ORDER BY rowid DESC LIMIT 1`,
+            )
+            .get(humanWaitDigestEvent);
+          const plannerAnswers = readPlannerAnswerDigest(
+            db,
+            previous?.position ?? null,
+            firstSince,
+          );
+          return {
+            ...observe(db),
+            ...(plannerAnswers.length > 0 && { plannerAnswers }),
+          };
         })
         .deferred(),
     }));
-    if (!digest?.count) return;
+    if (!digest || (!digest.count && !digest.plannerAnswers?.length)) return;
     return this.#workflowWrite((_db, audit) => {
       if (this.#dataVersion() !== version)
         throw new OrchestratorStoreError("write-failed");
