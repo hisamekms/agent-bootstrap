@@ -982,8 +982,11 @@ test("v2 Task inbox cards link to the Task and any available PR", (t) => {
   assert.doesNotMatch(inbox.visibleText, /agent-bootstrap.*show goal/);
 });
 
-test("Workplace keeps an advisory credential notice unread until the operator acknowledges it", async (t) => {
-  const { inbox, click } = decisionDocument(t);
+test("the home decision queue keeps an advisory credential notice unread until explicit acknowledgement", async (t) => {
+  const { inbox, click, findAction } = decisionDocument(t, [
+    "home-decision-change",
+    "decision-compact",
+  ]);
   const id = "task-v2-advisory-notice:credential-notice";
   const watched: string[] = [];
   const requests: unknown[] = [];
@@ -1002,6 +1005,19 @@ test("Workplace keeps an advisory credential notice unread until the operator ac
     () => refreshes++,
     (_node, ids) => watched.push(...ids),
     () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      root: document.createElement("section"),
+      focusConcierge() {},
+      allowHostChecks: () => false,
+      waitingTasks: () => undefined,
+      presentation: decisionPresentation,
+      taskFor: async () => assert.fail("Unexpected Task read"),
+      updateCounts() {},
+    },
   );
   const item = {
     id,
@@ -1015,14 +1031,26 @@ test("Workplace keeps an advisory credential notice unread until the operator ac
     next: "agent-bootstrap show task",
     workplaceNext: "Task の記録で助言検査の結果を確認できます。",
   } satisfies PanelInboxItem;
-  inbox.replaceChildren(panel.card(item, () => []) as unknown as TestElement);
+  panel.render(
+    [item],
+    () => [],
+    () => undefined,
+  );
+  assert.equal(
+    inbox.querySelector("[data-decision-id]")?.dataset.decisionId,
+    id,
+  );
+  assert.deepEqual(watched, []);
+  assert.deepEqual(requests, []);
   assert.deepEqual(decisionPresentation(item), {
     kind: "機密",
     question: item.title,
   });
   assert.ok(inbox.visibleText.includes(item.title));
-  assert.deepEqual(watched, []);
-  assert.deepEqual(requests, []);
+  assert.equal(
+    findAction(`advisory-seen:${id}`)?.textContent,
+    "確認済みにする",
+  );
   click(`advisory-seen:${id}`);
   await settle();
   assert.deepEqual(requests, [{ ids: [id] }]);
