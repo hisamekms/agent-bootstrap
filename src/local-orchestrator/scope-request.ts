@@ -162,7 +162,7 @@ export function requestsExcludedScope(
           .trim()
           .replace(/\s*の\s*(?:変更|修正|編集)$/u, "")
           .toLowerCase();
-        if (!area) return false;
+        if (!area || area === "なし" || area === "-") return false;
         const prefix = area.replace(/\*\*$/u, "").replace(/\/$/u, "");
         return (
           request.paths.some((path) => {

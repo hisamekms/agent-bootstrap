@@ -48,6 +48,8 @@ import {
 import { DIAGNOSIS_REPLAN_LIMIT } from "./investigator.ts";
 import {
   consecutiveDiagnosisReplans,
+  plannerCreatedTask,
+  repeatsReplacedScopeRequest,
   scopeRequestForExecution,
   v2PriorReviewConcern,
 } from "./investigator-store.ts";
@@ -3455,12 +3457,20 @@ export class Conductor {
           hasJournalRoom: state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
           replanLimitReached:
             consecutiveDiagnosisReplans(db, task.goalId) >=
-            DIAGNOSIS_REPLAN_LIMIT,
+              DIAGNOSIS_REPLAN_LIMIT ||
+            repeatsReplacedScopeRequest(db, task.id, request.paths),
         },
         task.content.budgets,
       );
+      // A Planner turn cannot recover a Task that it has no authority to replace.
+      const cannotReplace =
+        result.hold === "scope-replan" &&
+        (state.prNumber !== null ||
+          !this.#options.goalPlanner ||
+          !plannerCreatedTask(db, task.id));
+      const hold = cannotReplace ? "investigator-human" : result.hold;
       const action =
-        result.hold === "replan-limit"
+        cannotReplace || hold === "replan-limit"
           ? "human"
           : result.hold
             ? "replan"
@@ -3483,8 +3493,10 @@ export class Conductor {
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...(action === "reply" && this.#freshAttempt(state)),
         stage: result.stage,
-        reason: result.hold ?? result.reason,
-        holdReason: result.hold ?? null,
+        reason: cannotReplace
+          ? "replacement-requires-human"
+          : (hold ?? result.reason),
+        holdReason: hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
         ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),
       });
