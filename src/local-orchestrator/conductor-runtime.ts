@@ -3472,9 +3472,15 @@ export class Conductor {
         (state.prNumber !== null ||
           !this.#options.goalPlanner ||
           !plannerCreatedTask(db, task.id));
-      const hold = cannotReplace ? "investigator-human" : result.hold;
+      const hold = cannotReplace
+        ? "investigator-human"
+        : repeatedScopeRequest && result.hold === "replan-limit"
+          ? "repeated-scope-request"
+          : result.hold;
       const action =
-        cannotReplace || hold === "replan-limit"
+        cannotReplace ||
+        hold === "replan-limit" ||
+        hold === "repeated-scope-request"
           ? "human"
           : result.hold
             ? "replan"
@@ -3502,9 +3508,7 @@ export class Conductor {
         stage: result.stage,
         reason: cannotReplace
           ? "replacement-requires-human"
-          : repeatedScopeRequest && hold === "replan-limit"
-            ? "repeated-scope-request"
-            : (hold ?? result.reason),
+          : (hold ?? result.reason),
         holdReason: hold ?? null,
         roundTrips: state.roundTrips + result.roundTripDelta,
         ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),

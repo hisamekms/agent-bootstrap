@@ -146,6 +146,10 @@ test("every known Task failure has a guide", () => {
 });
 
 test("failure guides provide actionable Workplace labels and instructions", () => {
+  assert.equal(
+    failureGuide("repeated-scope-request").summary,
+    "同じ範囲の依頼が続いたので止めました",
+  );
   for (const [code, guide] of failureGuides) {
     for (const field of ["label", "summary", "why", "outcome"] as const)
       assert.ok(guide[field].trim(), `${code}: ${field}`);

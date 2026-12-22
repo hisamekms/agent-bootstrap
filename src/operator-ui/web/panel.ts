@@ -8381,6 +8381,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "interrupted-limit": "中断からの再試行上限に到達",
     "journal-attempt-limit": "実行の試行上限に到達",
     "replan-limit": "計画の見直し上限に到達",
+    "repeated-scope-request": "同じ範囲の依頼が続いたので止めました",
     "revision-limit": "修正回数の上限に到達",
     "round-trip-limit": "差し戻し回数の上限に到達",
     "task-budget": "Task の回復予算を使い切った",
@@ -14111,6 +14112,8 @@ export function createHostPanel(
         if (problem.kind !== "task-v2-held") continue;
         if (problem.code === "scope-replan")
           repairing.set(taskRef, "計画し直し中");
+        else if (problem.code === "repeated-scope-request")
+          repairing.set(taskRef, "同じ範囲の依頼が続いたので止めました");
         else if (problem.code === "investigator-replan")
           repairing.set(taskRef, "修理中");
         else if (

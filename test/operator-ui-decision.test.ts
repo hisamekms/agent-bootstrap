@@ -4684,6 +4684,36 @@ test("Goal rows show 計画し直し中 for a scope replan hold", async (t) => {
   );
 });
 
+test("Goal rows show the repeated scope request stop reason", async (t) => {
+  const { elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.turn = { owner: "idle", reason: { kind: "not-planned" } };
+  const problem = {
+    kind: "task-v2-held",
+    code: "repeated-scope-request",
+    goalId: goal.id,
+    goalRef: goal.ref,
+    taskId: "task-1",
+    taskRef: "G1-1",
+    ref: "G1-1",
+    title: "範囲を再依頼した Task",
+    detail: "ワークフロー v2 の保留 (repeated-scope-request)",
+    at: goal.createdAt,
+  } satisfies Problem;
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "problem.list" ? ([problem] as never) : request(method, params);
+  const host = createHostPanel(channel);
+  host.show("goals");
+  host.connect();
+  await settle();
+  assert.equal(
+    elements.get("goal-content")!.querySelector(".goal-list-note")?.textContent,
+    "同じ範囲の依頼が続いたので止めました",
+  );
+});
+
 test("Goal list refresh keeps an active Japanese search input mounted", async (t) => {
   const { findAction, elements } = hostDocument(t);
   const goal = fixtureGoal("goal-1", "G1");
