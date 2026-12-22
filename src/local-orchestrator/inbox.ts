@@ -87,7 +87,9 @@ export interface InboxRow {
   executionId: string | null;
   modelText: string | null;
   resolved: 0 | 1;
+  info: 0 | 1;
   code: string | null;
+  checkName: string | null;
   rejectedCount: number | null;
   rejectedPathsJson: string | null;
   missingEnvironmentRole: "Executor" | "Verification" | null;
@@ -696,17 +698,27 @@ function readInbox(
         title = `Task ${task} はマージキューからの連続 3 回の clean rebase により、次にマージキューへ入ったときに優先されます`;
         next = "ホストが新しい先頭で検査を通し直します。";
         break;
-      case "task-v2-advisory-notice":
-        weight = "info";
-        title =
+      case "task-v2-advisory-notice": {
+        weight = row.info ? "info" : "action";
+        const result =
           row.code === "credential-leak"
-            ? `Task ${task} の助言検査で認証情報を検出しました`
+            ? "認証情報を検出しました"
             : row.code === "scan-incomplete"
-              ? `Task ${task} の助言検査で認証情報の検査を完了できませんでした`
-              : `Task ${task} の助言検査で問題が見つかりました`;
+              ? "認証情報の検査を完了できませんでした"
+              : row.code === "advisory-preparation-failed"
+                ? "準備に失敗しました"
+                : "問題が見つかりました";
+        const pr = row.prNumber ? ` (PR #${row.prNumber})` : "";
+        const check = row.checkName ? `「${row.checkName}」` : "";
+        const code =
+          row.code === "credential-leak" || row.code === "scan-incomplete"
+            ? ` (${row.code})`
+            : "";
+        title = `Task ${task}${pr} の助言検査${check}で${result}${code}`;
         next = `show ${taskId}`;
         workplaceNext = "Task の記録で助言検査の結果を確認できます。";
         break;
+      }
       case "task-v2-auto-merge-sample":
         weight = "info";
         title = row.resolved
