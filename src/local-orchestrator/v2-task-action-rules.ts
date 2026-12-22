@@ -1,3 +1,17 @@
+import {
+  checkHoldCode,
+  plannerOverturnDecision,
+  resumableTaskActionHold,
+  runningTaskActionHostCheck,
+  taskActionAllowed,
+  taskActionBlockedByGoalDiscard,
+  taskActionStateDecision,
+  taskCheckRequestMatches,
+  type PlannerOverturnResult,
+  type TaskAction,
+  type TaskActionStage,
+  type TaskActionState,
+} from "../generated/domain/Workflow.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
 import type {
   V2CheckApprovalRequest,
@@ -5,35 +19,82 @@ import type {
   v2LatestReviewDecision,
 } from "./workflow-store.ts";
 
-export type V2TaskAction =
-  | "approve"
-  | "revise"
-  | "rebuild"
-  | "withdraw"
-  | "resume"
-  | "accept-merged"
-  | "close-as-withdrawn"
-  | "approve-checks"
-  | "reject-checks";
+const modelActions = {
+  approve: "Approve",
+  revise: "Revise",
+  rebuild: "Rebuild",
+  withdraw: "Withdraw",
+  resume: "Resume",
+  "accept-merged": "AcceptMerged",
+  "close-as-withdrawn": "CloseAsWithdrawn",
+  "approve-checks": "ApproveChecks",
+  "reject-checks": "RejectChecks",
+} as const satisfies Record<string, TaskAction>;
+
+export type V2TaskAction = keyof typeof modelActions;
+
+const modelStages = {
+  plan: "Plan",
+  implement: "Implement",
+  check: "Check",
+  "ai-review": "AiReview",
+  "human-review": "HumanReview",
+  "merge-queue": "MergeQueue",
+  done: "Done",
+  withdrawn: "Withdrawn",
+} as const satisfies Record<V2Task["stage"], TaskActionStage>;
+
+function modelTaskStage(stage: V2Task["stage"] | undefined): TaskActionStage {
+  return typeof stage === "string" && Object.hasOwn(modelStages, stage)
+    ? modelStages[stage]
+    : "Unknown";
+}
+
+type StageAndHold = Pick<V2Task, "stage" | "holdReason">;
+
+function modelTaskState(state: StageAndHold | null): TaskActionState {
+  const hold = state?.holdReason;
+  return {
+    stage: modelTaskStage(state?.stage),
+    hold: typeof hold === "string" ? hold : "",
+    // SQL の NULL は保留なし。欠損値や不正なコードとは区別する。
+    holdValid:
+      hold === null ||
+      (typeof hold === "string" && checkHoldCode(hold).length === 0),
+  };
+}
+
+const actionErrors = {
+  Allowed: null,
+  InvalidTransition: "invalid-transition",
+  GoalDiscarding: "goal-discarding",
+  HostCheckBlocked: "host-check-blocked",
+  MergeInFlight: "merge-in-flight",
+} as const satisfies Record<PlannerOverturnResult, string | null>;
 
 export type TaskActionHostCheck =
   (Pick<V2HostCheckJob, "status"> & { workflow?: "v2" }) | null;
 
+function hostCheckFacts(job: TaskActionHostCheck) {
+  return {
+    present: Boolean(job),
+    running: job?.status === "running",
+    workflowPresent:
+      typeof job === "object" && job !== null && "workflow" in job,
+  };
+}
+
 export function runningV2HostCheckError(job: TaskActionHostCheck) {
-  return job?.status === "running" && "workflow" in job
-    ? "host-check-blocked"
-    : null;
+  const { running, workflowPresent } = hostCheckFacts(job);
+  return runningTaskActionHostCheck(running, workflowPresent)
+    ? actionErrors.HostCheckBlocked
+    : actionErrors.Allowed;
 }
 
 type ActionState = Pick<V2Task, "stage" | "holdReason" | "revision">;
 
 export function v2TaskActionBlockedByGoalDiscard(action: V2TaskAction) {
-  return (
-    action !== "withdraw" &&
-    action !== "resume" &&
-    action !== "accept-merged" &&
-    action !== "close-as-withdrawn"
-  );
+  return taskActionBlockedByGoalDiscard(modelActions[action]);
 }
 
 export function v2TaskActionStateError(
@@ -45,27 +106,25 @@ export function v2TaskActionStateError(
     hostCheckPresent: boolean;
   },
 ) {
-  if (facts.goalDiscarding && v2TaskActionBlockedByGoalDiscard(action))
-    return "goal-discarding";
-  const { state } = facts;
-  if (
-    !state ||
-    state.revision !== facts.revision ||
-    state.stage === "done" ||
-    state.stage === "withdrawn" ||
-    (action === "rebuild" &&
-      (state.holdReason !== "collision-limit" || state.stage === "plan")) ||
-    state.holdReason === "withdraw-pending" ||
-    (state.holdReason === "planner-overturn-pending" &&
-      action !== "withdraw") ||
-    facts.hostCheckPresent
-  )
-    return "invalid-transition";
-  return null;
+  const { state, revision, goalDiscarding, hostCheckPresent } = facts;
+  const revisionMatches =
+    state != null &&
+    Number.isSafeInteger(state.revision) &&
+    state.revision >= 0 &&
+    state.revision === revision;
+  return actionErrors[
+    taskActionStateDecision(
+      modelActions[action],
+      modelTaskState(state),
+      revisionMatches,
+      goalDiscarding,
+      hostCheckPresent,
+    )
+  ];
 }
 
 export function plannerOverturnError(facts: {
-  state: Pick<V2Task, "stage" | "holdReason"> | null;
+  state: StageAndHold | null;
   goalStatus: "active" | "done" | "cancelled" | undefined;
   hostCheck: TaskActionHostCheck;
   goalDiscarding: boolean;
@@ -73,28 +132,31 @@ export function plannerOverturnError(facts: {
   unresolvedMerge: boolean;
   hasAnswer: boolean;
 }) {
-  const blocked = runningV2HostCheckError(facts.hostCheck);
-  if (blocked) return blocked;
-  const { state, goalStatus } = facts;
-  if (
-    !state ||
-    facts.hostCheck ||
-    (goalStatus !== "active" && goalStatus !== "done")
-  )
-    return "invalid-transition";
-  if (facts.goalDiscarding) return "goal-discarding";
-  if (state.stage !== "done") {
-    if (
-      goalStatus !== "active" ||
-      state.stage === "plan" ||
-      state.stage === "withdrawn" ||
-      state.holdReason ||
-      !facts.hasJournalRoom
+  const hostCheck = hostCheckFacts(facts.hostCheck);
+  return actionErrors[
+    plannerOverturnDecision(
+      modelTaskState(facts.state),
+      facts.goalStatus ?? "",
+      hostCheck.present,
+      hostCheck.running,
+      hostCheck.workflowPresent,
+      facts.goalDiscarding,
+      facts.hasJournalRoom,
+      facts.unresolvedMerge,
+      facts.hasAnswer,
     )
-      return "invalid-transition";
-    if (facts.unresolvedMerge) return "merge-in-flight";
-  }
-  return facts.hasAnswer ? null : "invalid-transition";
+  ];
+}
+
+function pinnedCommitMatches(
+  requested: string | undefined,
+  pinned: string | null,
+) {
+  return (
+    typeof requested === "string" &&
+    requested.length > 0 &&
+    requested === pinned
+  );
 }
 
 export function v2TaskCheckRequestMatches(
@@ -102,12 +164,11 @@ export function v2TaskCheckRequestMatches(
   request: Pick<V2CheckApprovalRequest, "head" | "base"> | null,
   configured: boolean,
 ) {
-  return (
-    request !== null &&
-    state.stage === "check" &&
-    configured &&
-    request.head === state.candidateCommit &&
-    request.base === state.baseMainCommit
+  return taskCheckRequestMatches(
+    modelTaskStage(state.stage),
+    configured,
+    pinnedCommitMatches(request?.head, state.candidateCommit),
+    pinnedCommitMatches(request?.base, state.baseMainCommit),
   );
 }
 
@@ -124,54 +185,31 @@ type ActionFacts = {
 };
 
 export function resumableV2Hold(
-  { stage, holdReason }: Pick<V2Task, "stage" | "holdReason">,
+  state: StageAndHold,
   plannerOverturnBoundaryHeld = false,
 ) {
-  return (
-    !!holdReason &&
-    holdReason !== "executor-question" &&
-    holdReason !== "planner-overturn-pending" &&
-    holdReason !== "merged-unbound" &&
-    !(
-      stage === "check" &&
-      !plannerOverturnBoundaryHeld &&
-      (holdReason === "credential-leak" || holdReason === "scan-incomplete")
-    )
+  return resumableTaskActionHold(
+    modelTaskState(state),
+    plannerOverturnBoundaryHeld,
   );
 }
 
 export function v2TaskActionDecision(action: V2TaskAction, facts: ActionFacts) {
-  const { stage, holdReason, prNumber } = facts.state;
-  if (
-    (action === "approve" || action === "revise") &&
-    (holdReason ||
-      !prNumber ||
-      !(
-        (stage === "human-review" && facts.publishReady) ||
-        (action === "revise" &&
-          stage === "merge-queue" &&
-          facts.latestReviewKind === "rule" &&
-          !facts.unresolvedMerge)
-      ))
+  const { prNumber } = facts.state;
+  const hasPr =
+    prNumber !== null && Number.isSafeInteger(prNumber) && prNumber > 0;
+  return taskActionAllowed(
+    modelActions[action],
+    modelTaskState(facts.state),
+    hasPr,
+    facts.publishReady,
+    facts.latestReviewKind ?? "",
+    facts.unresolvedMerge,
+    facts.checkRequestMatches,
+    facts.checkConfigurationCurrent,
+    facts.heldMergeObserved,
+    facts.plannerOverturnBoundaryHeld,
   )
-    return "invalid-transition";
-  if (
-    (action === "approve-checks" || action === "reject-checks") &&
-    (!facts.checkRequestMatches ||
-      (action === "approve-checks" && !facts.checkConfigurationCurrent))
-  )
-    return "invalid-transition";
-  if (
-    action === "resume" &&
-    !resumableV2Hold(facts.state, facts.plannerOverturnBoundaryHeld)
-  )
-    return "invalid-transition";
-  const resolvingMerge =
-    action === "accept-merged" || action === "close-as-withdrawn";
-  if (
-    resolvingMerge !== (holdReason === "merged-unbound") ||
-    (resolvingMerge && !facts.heldMergeObserved)
-  )
-    return "invalid-transition";
-  return null;
+    ? actionErrors.Allowed
+    : actionErrors.InvalidTransition;
 }

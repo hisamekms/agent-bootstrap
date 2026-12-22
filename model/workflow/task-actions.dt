@@ -1,0 +1,90 @@
+context Workflow {
+  enum TaskAction {
+    Approve
+    Revise
+    Rebuild
+    Withdraw
+    Resume
+    AcceptMerged
+    CloseAsWithdrawn
+    ApproveChecks
+    RejectChecks
+  }
+
+  enum TaskActionStage { Plan Implement Check AiReview HumanReview MergeQueue Done Withdrawn Unknown }
+  enum TaskActionResult { Allowed InvalidTransition GoalDiscarding }
+  enum PlannerOverturnResult { Allowed InvalidTransition GoalDiscarding HostCheckBlocked MergeInFlight }
+
+  value TaskActionState {
+    stage: TaskActionStage
+    // 空文字は保留なし。保留理由のコードは追加できる。
+    hold: String
+    holdValid: Bool
+  }
+
+  function validTaskActionState(state: TaskActionState): Bool {
+    state.stage != TaskActionStage.Unknown && state.holdValid
+  }
+
+  function runningTaskActionHostCheck(running: Bool, workflowPresent: Bool): Bool {
+    running && workflowPresent
+  }
+
+  function taskActionBlockedByGoalDiscard(action: TaskAction): Bool {
+    action != TaskAction.Withdraw && action != TaskAction.Resume &&
+      action != TaskAction.AcceptMerged && action != TaskAction.CloseAsWithdrawn
+  }
+
+  function taskActionStateDecision(action: TaskAction, state: TaskActionState, revisionMatches: Bool, goalDiscarding: Bool, hostCheckPresent: Bool): TaskActionResult {
+    goalDiscarding && taskActionBlockedByGoalDiscard(action) ? TaskActionResult.GoalDiscarding :
+    !validTaskActionState(state) || !revisionMatches ||
+      state.stage == TaskActionStage.Done || state.stage == TaskActionStage.Withdrawn ||
+      (action == TaskAction.Rebuild && (state.hold != "collision-limit" || state.stage == TaskActionStage.Plan)) ||
+      state.hold == "withdraw-pending" ||
+      (state.hold == "planner-overturn-pending" && action != TaskAction.Withdraw) ||
+      hostCheckPresent ? TaskActionResult.InvalidTransition : TaskActionResult.Allowed
+  }
+
+  function plannerOverturnDecision(state: TaskActionState, goalStatus: String, hostCheckPresent: Bool, hostCheckRunning: Bool, hostCheckWorkflowPresent: Bool, goalDiscarding: Bool, hasJournalRoom: Bool, unresolvedMerge: Bool, hasAnswer: Bool): PlannerOverturnResult {
+    runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? PlannerOverturnResult.HostCheckBlocked :
+    !validTaskActionState(state) || hostCheckPresent || (goalStatus != "active" && goalStatus != "done") ? PlannerOverturnResult.InvalidTransition :
+    goalDiscarding ? PlannerOverturnResult.GoalDiscarding :
+    state.stage != TaskActionStage.Done &&
+      (goalStatus != "active" || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn ||
+        taskIsHeld(state.hold) || !hasJournalRoom) ? PlannerOverturnResult.InvalidTransition :
+    state.stage != TaskActionStage.Done && unresolvedMerge ? PlannerOverturnResult.MergeInFlight :
+    hasAnswer ? PlannerOverturnResult.Allowed : PlannerOverturnResult.InvalidTransition
+  }
+
+  function taskCheckRequestMatches(stage: TaskActionStage, configured: Bool, headMatches: Bool, baseMatches: Bool): Bool {
+    stage == TaskActionStage.Check && configured && headMatches && baseMatches
+  }
+
+  function resumableTaskActionHold(state: TaskActionState, plannerOverturnBoundaryHeld: Bool): Bool {
+    validTaskActionState(state) && taskIsHeld(state.hold) &&
+      state.hold != "executor-question" && state.hold != "planner-overturn-pending" && state.hold != "merged-unbound" &&
+      !(state.stage == TaskActionStage.Check && !plannerOverturnBoundaryHeld &&
+        (state.hold == "credential-leak" || state.hold == "scan-incomplete"))
+  }
+
+  function taskActionReviewReady(action: TaskAction, state: TaskActionState, hasPr: Bool, publishReady: Bool, latestReviewKind: String, unresolvedMerge: Bool): Bool {
+    !taskIsHeld(state.hold) && hasPr &&
+      ((state.stage == TaskActionStage.HumanReview && publishReady) ||
+        (action == TaskAction.Revise && state.stage == TaskActionStage.MergeQueue && latestReviewKind == "rule" && !unresolvedMerge))
+  }
+
+  function taskActionResolvesMerge(action: TaskAction): Bool {
+    action == TaskAction.AcceptMerged || action == TaskAction.CloseAsWithdrawn
+  }
+
+  function taskActionAllowed(action: TaskAction, state: TaskActionState, hasPr: Bool, publishReady: Bool, latestReviewKind: String, unresolvedMerge: Bool, checkRequestMatches: Bool, checkConfigurationCurrent: Bool, heldMergeObserved: Bool, plannerOverturnBoundaryHeld: Bool): Bool {
+    validTaskActionState(state) &&
+      (!(action == TaskAction.Approve || action == TaskAction.Revise) ||
+        taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge)) &&
+      (!(action == TaskAction.ApproveChecks || action == TaskAction.RejectChecks) ||
+        (checkRequestMatches && (action != TaskAction.ApproveChecks || checkConfigurationCurrent))) &&
+      (action != TaskAction.Resume || resumableTaskActionHold(state, plannerOverturnBoundaryHeld)) &&
+      taskActionResolvesMerge(action) == (state.hold == "merged-unbound") &&
+      (!taskActionResolvesMerge(action) || heldMergeObserved)
+  }
+}
