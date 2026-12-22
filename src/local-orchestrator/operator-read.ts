@@ -2773,13 +2773,13 @@ export async function readOperatorTask(
   ) {
     const state = store.v2Task(task.id);
     if (state?.revision === workflow.revision) {
-      const { notes, rawAnswer, findings } = store.workflowRead((db) =>
+      const { notes, rawAnswer, reviewNotes } = store.workflowRead((db) =>
         v2ReviewConcernEvidence(db, state),
       );
-      if (findings) {
+      if (reviewNotes) {
         heldReviewFindings = withheldField;
         try {
-          const text = escapeMultilineText(normalizeModelNote(findings));
+          const text = escapeMultilineText(normalizeModelNote(reviewNotes));
           const sources = [...reviewConcernSources(notes, rawAnswer), text];
           await builtInCredentialScanner(...sources);
           if (scan && scan !== builtInCredentialScanner) await scan(...sources);
