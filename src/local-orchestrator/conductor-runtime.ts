@@ -1538,6 +1538,7 @@ export class Conductor {
         const requiresAcknowledgement =
           current &&
           (current.stage === "done" ||
+            current.stage === "withdrawn" ||
             current.holdReason === "withdraw-pending" ||
             current.holdReason === "merged-unbound" ||
             store.v2GoalDiscardRequested(current.goalId));
@@ -1554,7 +1555,6 @@ export class Conductor {
         if (
           current &&
           !requiresAcknowledgement &&
-          current.stage !== "withdrawn" &&
           current.baseMainCommit === job.binding.base &&
           current.candidateCommit === job.binding.head &&
           current.candidateDigest === job.candidateDigest

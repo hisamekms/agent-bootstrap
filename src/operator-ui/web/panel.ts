@@ -3869,13 +3869,11 @@ export function createInboxPanel(
                   `advisory-seen:${item.id}`,
                   async () => {
                     try {
-                      const result = await channel.request("inbox.markSeen", {
-                        ids: [item.id],
+                      await channel.request("inbox.acknowledgeAdvisoryNotice", {
+                        id: item.id,
                       });
-                      if (result.marked) {
-                        refresh();
-                        return;
-                      }
+                      refresh();
+                      return;
                     } catch {
                       // Leave the card open so the operator can retry.
                     }

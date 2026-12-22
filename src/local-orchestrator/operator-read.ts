@@ -4147,6 +4147,9 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
             text: `助言検査「${timelineText(data.name, 80)}」の準備に失敗した`,
           });
         break;
+      case "check.advisory-notice-acknowledged":
+        add(at, { tone: "neutral", text: "助言検査の通知を確認済みにした" });
+        break;
       case "host-check.started":
         add(at, {
           tone: "neutral",

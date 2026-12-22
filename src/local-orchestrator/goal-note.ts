@@ -18,6 +18,7 @@ export const GOAL_NOTE_LIMITS = {
   "plan-rationale": { entries: 32, bytes: 64 * 1024 },
   "findings-handoff": { entries: 64, bytes: 96 * 1024 },
   "settled-review-findings": { entries: 32, bytes: 64 * 1024 },
+  "host-records": { entries: 32, bytes: 64 * 1024 },
 } as const;
 
 const id = stringField(256);
@@ -99,27 +100,39 @@ const review = objectField({
   sources: arrayField(source, 32, 1),
 });
 
-const sections = objectField({
-  "purpose-acceptance": arrayField(
-    purposeAcceptance,
-    GOAL_NOTE_LIMITS["purpose-acceptance"].entries,
-    1,
-  ),
-  decisions: arrayField(decision, GOAL_NOTE_LIMITS.decisions.entries),
-  qa: arrayField(qa, GOAL_NOTE_LIMITS.qa.entries),
-  "plan-rationale": arrayField(
-    rationale,
-    GOAL_NOTE_LIMITS["plan-rationale"].entries,
-  ),
-  "findings-handoff": arrayField(
-    handoff,
-    GOAL_NOTE_LIMITS["findings-handoff"].entries,
-  ),
-  "settled-review-findings": arrayField(
-    review,
-    GOAL_NOTE_LIMITS["settled-review-findings"].entries,
-  ),
+const hostRecord = objectField({
+  provenance,
+  stage: enumField("done", "withdrawn"),
 });
+
+const sections = objectField(
+  {
+    "purpose-acceptance": arrayField(
+      purposeAcceptance,
+      GOAL_NOTE_LIMITS["purpose-acceptance"].entries,
+      1,
+    ),
+    decisions: arrayField(decision, GOAL_NOTE_LIMITS.decisions.entries),
+    qa: arrayField(qa, GOAL_NOTE_LIMITS.qa.entries),
+    "plan-rationale": arrayField(
+      rationale,
+      GOAL_NOTE_LIMITS["plan-rationale"].entries,
+    ),
+    "findings-handoff": arrayField(
+      handoff,
+      GOAL_NOTE_LIMITS["findings-handoff"].entries,
+    ),
+    "settled-review-findings": arrayField(
+      review,
+      GOAL_NOTE_LIMITS["settled-review-findings"].entries,
+    ),
+    "host-records": arrayField(
+      hostRecord,
+      GOAL_NOTE_LIMITS["host-records"].entries,
+    ),
+  },
+  "host-records",
+);
 
 export type GoalNoteSections = AnswerValue<typeof sections>;
 export type GoalNoteProvenance = AnswerValue<typeof provenance>;
@@ -168,6 +181,15 @@ function isAuthor(
       writer !== "investigator" &&
       writer !== "reviewer") ||
       value.taskId !== null)
+  );
+}
+
+function isTerminalTaskRecord(provenance: GoalNoteProvenance): boolean {
+  return (
+    provenance.writer === "conductor" &&
+    provenance.trust === "host-record" &&
+    provenance.taskId !== null &&
+    provenance.executionId === null
   );
 }
 
@@ -240,6 +262,9 @@ function validAuthors(value: GoalNoteSections): boolean {
         (entry.adoption !== null
           ? hasValidAdoption(entry)
           : entry.provenance.writer === "executor"),
+    ) &&
+    (value["host-records"] ?? []).every(({ provenance }) =>
+      isTerminalTaskRecord(provenance),
     ) &&
     value["settled-review-findings"].every(
       (entry) =>
@@ -439,16 +464,17 @@ export function createGoalNote(
   }
   if (!matchesAnswer(id, goalId) || (previous && previous.goalId !== goalId))
     return { ok: false, error: "invalid-note" };
-  if (
-    !matchesAnswer(provenance, author) ||
-    !(
-      humanOrPlanner(author) ||
-      agentData(author) ||
-      isAuthor(author, "reviewer", "ai-judgment") ||
-      isAuthor(author, "conductor", "ai-judgment") ||
-      isAuthor(author, "conductor", "host-record")
-    )
-  )
+  if (!matchesAnswer(provenance, author))
+    return { ok: false, error: "invalid-provenance" };
+  const hostAuthor = isTerminalTaskRecord(author);
+  if (!(
+    humanOrPlanner(author) ||
+    agentData(author) ||
+    isAuthor(author, "reviewer", "ai-judgment") ||
+    isAuthor(author, "conductor", "ai-judgment") ||
+    isAuthor(author, "conductor", "host-record") ||
+    hostAuthor
+  ))
     return { ok: false, error: "invalid-provenance" };
   const preserveHuman = !isAuthor(author, "human", "canonical");
   // The first version carries the human-approved purpose, so only a human creates it.
@@ -483,6 +509,9 @@ export function createGoalNote(
   if (
     !validAuthors(input) ||
     !keepsSourceIdentity(input, previous) ||
+    (!hostAuthor &&
+      canonicalJson(input["host-records"] ?? []) !==
+        canonicalJson(previous?.sections["host-records"] ?? [])) ||
     (previous &&
       preserveHuman &&
       !preservesHumanEntries(previous.sections, input))
@@ -490,7 +519,7 @@ export function createGoalNote(
     return { ok: false, error: "invalid-provenance" };
   for (const name of names) {
     if (
-      Buffer.byteLength(canonicalJson(input[name])) >
+      Buffer.byteLength(canonicalJson(input[name] ?? [])) >
       GOAL_NOTE_LIMITS[name].bytes
     ) {
       return { ok: false, error: "section-limit", section: name };
@@ -527,7 +556,7 @@ type GoalNoteRecord =
   | {
       [K in OtherSection]: {
         readonly section: K;
-        readonly entry: GoalNoteSections[K][number];
+        readonly entry: NonNullable<GoalNoteSections[K]>[number];
         readonly treatment: "context" | "data";
       };
     }[OtherSection]
@@ -639,6 +668,9 @@ export function sliceForActor(
     }
   }
   if (full) {
+    for (const entry of content["host-records"] ?? []) {
+      records.push({ section: "host-records", treatment: "data", entry });
+    }
     for (const entry of content["settled-review-findings"]) {
       records.push({
         section: "settled-review-findings",

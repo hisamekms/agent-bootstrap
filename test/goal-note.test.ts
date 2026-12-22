@@ -205,8 +205,60 @@ test("Planner grounding checks every citation against its basis and provenance",
     "question-1",
     "memo-1",
     "diagnosis",
+    "summary",
+    "review-1",
   ])
     assert.equal(valid("goal-note", id), false, id);
+});
+
+test("a Planner or Reviewer cannot add or relabel a host record", () => {
+  const previous = create();
+  const host = {
+    ...provenance("conductor", "terminal-event"),
+    trust: "host-record",
+    executionId: null,
+  } as const;
+  const input = {
+    ...notes,
+    "host-records": [{ provenance: host, stage: "done" }],
+  };
+  assert.deepEqual(createGoalNote("goal-1", input, planner, noHit, previous), {
+    ok: false,
+    error: "invalid-provenance",
+  });
+  assert.deepEqual(
+    createGoalNote(
+      "goal-1",
+      {
+        ...input,
+        "host-records": [
+          { provenance: provenance("reviewer", "review-1"), stage: "done" },
+        ],
+      },
+      host,
+      noHit,
+      previous,
+    ),
+    { ok: false, error: "invalid-provenance" },
+  );
+  assert.deepEqual(
+    createGoalNote(
+      "goal-1",
+      {
+        ...notes,
+        "settled-review-findings": [
+          {
+            ...notes["settled-review-findings"][0],
+            provenance: host,
+          },
+        ],
+      },
+      host,
+      noHit,
+      previous,
+    ),
+    { ok: false, error: "invalid-provenance" },
+  );
 });
 
 test("rendered Reviewer decisions identify human and AI authority", () => {

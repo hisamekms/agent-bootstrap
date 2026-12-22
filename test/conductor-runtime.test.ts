@@ -9044,6 +9044,46 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
   assert.deepEqual(f.calls.slice(-3), ["worker", "ask-planner", "worker"]);
 });
 
+test("a Planner answer can cite the audited terminal stage of a sibling Task", async () => {
+  let terminalEventId: string;
+  using f = fixture({
+    questions: [routineQuestion],
+    async plannerQuestion({ note }) {
+      assert.partialDeepStrictEqual(note.sections["host-records"], [
+        {
+          stage: "withdrawn",
+          provenance: {
+            writer: "conductor",
+            trust: "host-record",
+            sourceRecordId: terminalEventId,
+            executionId: null,
+          },
+        },
+      ]);
+      return {
+        ...plannerAnswer("Use the remaining Task.", [terminalEventId]),
+        basis: "goal-note",
+      };
+    },
+  });
+  const sibling = registerFixtureTask(f, f.goalId, "Superseded Task");
+  f.store.transitionV2Task(sibling, f.store.v2Task(sibling)!.revision, {
+    stage: "withdrawn",
+    reason: "fixture-withdrawn",
+  });
+  terminalEventId = f.store
+    .listEvents({ subjectId: sibling, limit: 20 })
+    .find(({ kind }) => kind === "task.stage-changed")!.id;
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.partialDeepStrictEqual(
+    f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers,
+    [{ basis: "goal-note", citations: [terminalEventId] }],
+  );
+});
+
 test("an invalid VM budget holds a pending Executor question before Planner launch", async () => {
   let invalidBudget = false;
   using f = fixture({
@@ -14808,6 +14848,61 @@ function advisoryNotices(f: ReturnType<typeof fixture>, now = Date.now()) {
   );
 }
 
+test("an unacknowledged advisory notice wins deduplication over an older info notice", () => {
+  using f = fixture();
+  const sticky = f.store.workflowWrite((_db, audit) => {
+    const data = { head: candidate, name: "advice", code: "credential-leak" };
+    audit.append("check.advisory-notice", "task", f.taskId, data);
+    return audit.append("check.advisory-notice", "task", f.taskId, {
+      ...data,
+      requiresAcknowledgement: true,
+    });
+  });
+  assert.partialDeepStrictEqual(advisoryNotices(f), [
+    {
+      id: `task-v2-advisory-notice:${sticky}`,
+      weight: "action",
+      state: "open",
+    },
+  ]);
+});
+
+test("legacy seen rows and failed audit writes cannot acknowledge advisory notices", () => {
+  using f = fixture();
+  const eventId = f.store.workflowWrite((db, audit) => {
+    const id = audit.append("check.advisory-notice", "task", f.taskId, {
+      head: candidate,
+      name: "advice",
+      code: "credential-leak",
+      requiresAcknowledgement: true,
+    });
+    db.query("INSERT INTO inbox_seen VALUES (?)").run(
+      `task-v2-advisory-notice:${id}`,
+    );
+    db.exec(`CREATE TEMP TRIGGER reject_advisory_acknowledgement BEFORE INSERT ON events
+      WHEN NEW.kind = 'check.advisory-notice-acknowledged'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`);
+    return id;
+  });
+  assert.partialDeepStrictEqual(advisoryNotices(f), [
+    {
+      id: `task-v2-advisory-notice:${eventId}`,
+      weight: "action",
+      state: "open",
+    },
+  ]);
+  assert.throws(() => f.store.acknowledgeAdvisoryNotice(eventId), {
+    code: "write-failed",
+  });
+  assert.partialDeepStrictEqual(advisoryNotices(f), [
+    {
+      id: `task-v2-advisory-notice:${eventId}`,
+      weight: "action",
+      state: "open",
+    },
+  ]);
+});
+
 for (const retryExit of [0, 1] as const) {
   const status = retryExit === 0 ? "passed" : "failed";
   test(`a flaky advisory Check reports its final result when the retry ${status === "passed" ? "passes" : "fails"}`, async () => {
@@ -14924,6 +15019,7 @@ for (const scenario of [
   "different-digest",
   "done",
   "withdraw-pending",
+  "withdrawn",
   "goal-discard",
   "goal-discard-with-merge-intent",
   "merged-unbound",
@@ -14931,13 +15027,17 @@ for (const scenario of [
   test(`advisory credential boundary respects the current Task state in ${scenario}`, async () => {
     using repo = checkRepository();
     const verdict = Promise.withResolvers<ExecResult>();
-    const started = Promise.withResolvers<void>();
+    const started =
+      Promise.withResolvers<
+        NonNullable<typeof f.store.currentConductorExecution>
+      >();
     using f = fixture({
       candidatePin: repo.candidatePin,
       checkConfiguration: advisoryChecksConfig(repo.gitDir),
       async runCheck({ command }) {
         if (command.argv[0] !== "advice") return checkExit();
-        started.resolve();
+        assert.ok(f.store.currentConductorExecution);
+        started.resolve(f.store.currentConductorExecution);
         return verdict.promise;
       },
     });
@@ -14951,7 +15051,7 @@ for (const scenario of [
     });
     const background = f.conductor(f.store, undefined, true);
     assert.equal(await background.tick(), true);
-    await started.promise;
+    const execution = await started.promise;
     const active = background.executions[0]!;
     try {
       if (
@@ -14989,6 +15089,11 @@ for (const scenario of [
           "withdraw",
           "operator-ui",
         );
+      if (scenario === "withdrawn")
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "withdrawn",
+          reason: "fixture-withdrawn",
+        });
       if (scenario === "goal-discard-with-merge-intent")
         f.store.workflowWrite((_db, audit) =>
           audit.append("task.publish-authorized", "task", f.taskId, {
@@ -15022,6 +15127,15 @@ for (const scenario of [
         background.yieldAdvisorySlot();
       }
 
+      if (scenario === "different-head") {
+        assert.throws(
+          () =>
+            f.store.runConductorExecution(execution, () =>
+              startAdvisoryEnvironment(f.store, f.taskId),
+            ),
+          StaleConductorExecution,
+        );
+      }
       const before = f.stage();
       const code =
         scenario === "merge-queue" || scenario === "done"
@@ -15052,6 +15166,7 @@ for (const scenario of [
       const sticky = [
         "done",
         "withdraw-pending",
+        "withdrawn",
         "goal-discard",
         "goal-discard-with-merge-intent",
         "merged-unbound",
@@ -15071,7 +15186,27 @@ for (const scenario of [
         assert.match(notice.title, /PR #1/);
         assert.deepEqual(advisoryNotices(f, expired), [notice]);
         f.store.markInboxSeen([notice.id]);
-        assert.equal(advisoryNotices(f)[0]?.state, "seen");
+        assert.deepEqual(advisoryNotices(f, expired), [notice]);
+        const noticeEventId = notice.id.slice(
+          "task-v2-advisory-notice:".length,
+        );
+        assert.equal(f.store.acknowledgeAdvisoryNotice(noticeEventId), true);
+        assert.equal(f.store.acknowledgeAdvisoryNotice(noticeEventId), true);
+        assert.partialDeepStrictEqual(advisoryNotices(f)[0], {
+          state: "seen",
+          weight: "info",
+        });
+        const acknowledgements = f.store
+          .listEvents({ subjectId: f.taskId, limit: 40 })
+          .filter(({ kind }) => kind === "check.advisory-notice-acknowledged");
+        assert.equal(acknowledgements.length, 1);
+        assert.ok(
+          Date.parse(acknowledgements[0]!.at) >= Date.parse(notice.at!),
+        );
+        assert.partialDeepStrictEqual(acknowledgements[0], {
+          subjectId: f.taskId,
+          data: { noticeEventId, origin: "operator-ui" },
+        });
       }
       assert.deepEqual(advisoryNotices(f, expired), []);
       assert.equal(recordedChecks(f).at(-1)?.code, code);
@@ -15354,6 +15489,15 @@ test("an advisory environment requires a running attempt in its own reservation"
     },
     async runCheck({ command }) {
       if (command.argv[0] === "advice") {
+        const input = {
+          actor: "Executor",
+          mode: "advisory-check",
+          requestedBy: { kind: "host" },
+          taskId: f.taskId,
+        } as const;
+        assert.throws(() => f.store.createExecution(input), {
+          code: "invalid-transition",
+        });
         const id = startAdvisoryEnvironment(f.store, f.taskId);
         f.store.finishExecution(id, "succeeded", {});
       }

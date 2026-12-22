@@ -510,8 +510,10 @@ Task が終わってから、その時点の main を基に次の計画を作る
    `implementation-means`、`goal-note` のいずれか）と `citations` を付ける。
    引用は重複なしで 1〜8 件とする。host はすべての引用について、提供資料での存在と
    次の表との対応を確かめる。Goal ノートでは人が書いた正本（`canonical`）と
-   host の記録（`host-record`）だけを根拠にできる。暫定回答と、Executor・Investigator
-   の記録を含む `untrusted-data` は、根拠を探す手掛かりに限る。
+   host の記録だけを根拠にできる。`host-records` に載せるのは、Task が `done` または
+   `withdrawn` に入ったことを示す監査イベントから取り出した Task ID・段階・時刻で、
+   `sourceRecordId` はそのイベントの ID とする。`settled-review-findings`、暫定回答、
+   Executor・Investigator の記録は、根拠を探す手掛かりに限る。
 
    | `basis`                | 受け付ける引用                                                                      |
    | ---------------------- | ----------------------------------------------------------------------------------- |
@@ -519,7 +521,7 @@ Task が終わってから、その時点の main を基に次の計画を作る
    | `existing-behavior`    | 同じファイルのパス                                                                  |
    | `acceptance-criteria`  | 提供した Goal ノートの目的と受け入れ条件（`purpose-acceptance`）の `sourceRecordId` |
    | `implementation-means` | 固定した main から検査を通して渡したファイルのパス                                  |
-   | `goal-note`            | 提供した Goal ノートの人の正本または host の記録の `sourceRecordId`                 |
+   | `goal-note`            | 提供した Goal ノートの人の正本または `host-records` の `sourceRecordId`             |
 
    ファイルのパスには `:行番号` を付けられる。host が生成する目次とファイル一覧は
    引用の対象外とする。host の照合は、引用の内容が質問に関係するかまでは判定しない。
@@ -633,7 +635,9 @@ Task が終わってから、その時点の main を基に次の計画を作る
 - **Goal ノートが正本である。** Conductor が host の store に持つ。節は、目的・受け入れ条件
   （人）、決めたこと（人、回す条件に当たらないものは Planner）、質問と回答（Planner か人）、
   計画と理由（Planner）、分かったこと・残した課題（Executor の引き継ぎメモ）、
-  決着したレビュー指摘（Conductor が要約を記録）である。
+  決着したレビュー指摘（Conductor が要約を記録）、host の記録（`host-records`、Conductor が
+  Task の `done`・`withdrawn` への遷移イベントの ID・段階・時刻を記録）である。
+  Planner は host の記録を D11 の回答で引用できる。
 - **節ごとに由来を持つ。** 書いた者、信頼の水準、版を記録する。大きさに上限を置き、
   記録の前に認証情報の検査を通す。
 - **Executor の文は信頼しないデータである。** Planner が採用したときだけ、次の Task や

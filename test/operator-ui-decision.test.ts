@@ -997,9 +997,9 @@ test("the home decision queue keeps an advisory credential notice unread until e
         method: M,
         params: Methods[M]["params"],
       ) {
-        assert.equal(method, "inbox.markSeen");
+        assert.equal(method, "inbox.acknowledgeAdvisoryNotice");
         requests.push(params);
-        return { marked: 1 } as Methods[M]["result"];
+        return {} as Methods[M]["result"];
       },
     },
     () => refreshes++,
@@ -1053,7 +1053,7 @@ test("the home decision queue keeps an advisory credential notice unread until e
   );
   click(`advisory-seen:${id}`);
   await settle();
-  assert.deepEqual(requests, [{ ids: [id] }]);
+  assert.deepEqual(requests, [{ id }]);
   assert.equal(refreshes, 1);
 });
 

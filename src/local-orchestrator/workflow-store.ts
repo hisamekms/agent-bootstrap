@@ -307,6 +307,7 @@ type WorkflowEvent =
   | "check.advisory-attempt"
   | "check.advisory-settled"
   | "check.advisory-notice"
+  | "check.advisory-notice-acknowledged"
   | "host-check.v2-requested"
   | "host-check.v2-decided"
   | "host-check.v2-carried-over"

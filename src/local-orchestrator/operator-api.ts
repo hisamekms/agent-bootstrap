@@ -494,6 +494,7 @@ const shutdownBlockedMethods = new Set([
   "concierge.restart",
   "concierge.newSession",
   "inbox.markSeen",
+  "inbox.acknowledgeAdvisoryNotice",
   "inbox.returnSample",
   "goal.setPolicy",
   "goal.editNote",
@@ -1566,6 +1567,17 @@ export async function dispatchPolicy(
           ? { result: {} }
           : failure("invalid-transition");
       }
+      case "inbox.acknowledgeAdvisoryNotice": {
+        const { id } = fields(params, ["id"]);
+        const itemId = identifier(id);
+        const prefix = "task-v2-advisory-notice:";
+        if (!itemId.startsWith(prefix)) throw new ContractError();
+        return store.acknowledgeAdvisoryNotice(
+          identifier(itemId.slice(prefix.length)),
+        )
+          ? { result: {} }
+          : failure("invalid-transition");
+      }
       case "inbox.returnSample": {
         const { id } = fields(params, ["id"]);
         const itemId = identifier(id);
@@ -2164,7 +2176,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             throw new ContractError();
           const requested = new Set(ids.map(identifier));
           const known = project()
-            .filter(({ id }) => requested.has(id))
+            .filter(
+              ({ id, kind, weight }) =>
+                requested.has(id) &&
+                !(kind === "task-v2-advisory-notice" && weight === "action"),
+            )
             .map(({ id }) => id);
           store.markInboxSeen(known);
           return { result: { marked: known.length } };
@@ -2390,6 +2406,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                 // receipts contain host-generated metadata or already-screened paths.
                 else if (
                   message.method !== "inbox.markSeen" &&
+                  message.method !== "inbox.acknowledgeAdvisoryNotice" &&
                   message.method !== "decision.markReviewCorrectionsSeen" &&
                   message.method !== "proposal.answer" &&
                   message.method !== "proposal.answerMany" &&
