@@ -16515,6 +16515,7 @@ ${result.tail}`,
                   if (
                     !holdReason ||
                     holdReason === "withdraw-pending" ||
+                    holdReason === "planner-overturn-pending" ||
                     this.#db
                       .query(
                         `SELECT 1 FROM task_stages s
