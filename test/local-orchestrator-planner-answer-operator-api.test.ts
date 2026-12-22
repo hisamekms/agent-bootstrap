@@ -22,6 +22,7 @@ import {
 import {
   dispatchPolicy,
   isShutdownBlockedMethod,
+  taskReviewAction,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
   beginCheckRun,
@@ -613,7 +614,7 @@ for (const section of ["qa", "decisions"] as const) {
   });
 }
 
-test("a pending Planner correction survives Conductor restart", async () => {
+test("a pending Planner correction survives Conductor restart and waits for the operator", async () => {
   using fixture = orchestratorFixture("planner-answer-restart-");
   const { store } = fixture;
   const { taskId, taskRef } = setup(store);
@@ -665,20 +666,42 @@ test("a pending Planner correction survives Conductor restart", async () => {
 
   using reopened = openTestStore(fixture.filename);
   await reopened.store.recoverConductorExecutions(async () => true);
-  assert.partialDeepStrictEqual(reopened.store.v2Task(taskId), {
-    stage: "implement",
-    holdReason: null,
+  const held = reopened.store.v2TaskOperatorView(taskId)!;
+  assert.partialDeepStrictEqual(held, {
+    stage: "check",
+    holdReason: "unknown-stop",
+    plannerOverturnBoundaryHeld: true,
+    candidateCommit: before.candidateCommit,
     workSessionId: before.workSessionId,
-    journalAttempt: before.journalAttempt + 1,
-    roundTrips: before.roundTrips + 1,
+    journalAttempt: before.journalAttempt,
+    roundTrips: before.roundTrips,
   });
-  assert.match(reopened.store.v2OperatorNote(taskId)!, /Use descending order/);
+  assert.equal(reopened.store.v2OperatorNote(taskId), undefined);
+  assert.equal(reopened.store.nextStartableV2Task(), null);
   assert.deepEqual(
     reopened.store.workflowRead((db) =>
       db.query("SELECT status FROM check_runs WHERE id = ?").get(runId),
     ),
     { status: "interrupted" },
   );
+  assert.partialDeepStrictEqual(
+    await taskReviewAction(
+      reopened.store,
+      { id: taskId, revision: held.revision, action: "resume" },
+      "operator-ui",
+    ),
+    {
+      result: {
+        stage: "implement",
+        holdReason: null,
+        candidateCommit: null,
+        workSessionId: before.workSessionId,
+        journalAttempt: before.journalAttempt + 1,
+        roundTrips: before.roundTrips + 1,
+      },
+    },
+  );
+  assert.match(reopened.store.v2OperatorNote(taskId)!, /Use descending order/);
   await reopened.store.recoverConductorExecutions(async () => true);
   assert.equal(
     reopened.store.v2Task(taskId)?.roundTrips,

@@ -120,12 +120,13 @@ type ActionFacts = {
   checkRequestMatches: boolean;
   checkConfigurationCurrent: boolean;
   heldMergeObserved: boolean;
+  plannerOverturnBoundaryHeld: boolean;
 };
 
-export function resumableV2Hold({
-  stage,
-  holdReason,
-}: Pick<V2Task, "stage" | "holdReason">) {
+export function resumableV2Hold(
+  { stage, holdReason }: Pick<V2Task, "stage" | "holdReason">,
+  plannerOverturnBoundaryHeld = false,
+) {
   return (
     !!holdReason &&
     holdReason !== "executor-question" &&
@@ -133,6 +134,7 @@ export function resumableV2Hold({
     holdReason !== "merged-unbound" &&
     !(
       stage === "check" &&
+      !plannerOverturnBoundaryHeld &&
       (holdReason === "credential-leak" || holdReason === "scan-incomplete")
     )
   );
@@ -159,7 +161,10 @@ export function v2TaskActionDecision(action: V2TaskAction, facts: ActionFacts) {
       (action === "approve-checks" && !facts.checkConfigurationCurrent))
   )
     return "invalid-transition";
-  if (action === "resume" && !resumableV2Hold(facts.state))
+  if (
+    action === "resume" &&
+    !resumableV2Hold(facts.state, facts.plannerOverturnBoundaryHeld)
+  )
     return "invalid-transition";
   const resolvingMerge =
     action === "accept-merged" || action === "close-as-withdrawn";

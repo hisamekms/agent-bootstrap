@@ -7821,6 +7821,40 @@ test("a correction made after merge is not a pre-merge correction missing from t
   );
 });
 
+test("a closed PR with a foreign head holds before implementing the Planner correction", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const { number, head } = f.pr()!;
+  assert.notEqual(head, newMain);
+  f.action("revise", "Add an example.");
+  recordPlannerAnswer(f);
+  const [answer] = f.store.plannerAnswerHistory().entries;
+  assert.ok(answer?.canOverturn);
+  assert.deepEqual(
+    await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+      taskRef: answer.taskRef,
+      answerEventId: answer.answerEventId,
+      expectedRevision: answer.revision,
+      text: "Use descending order.",
+    }),
+    { result: { delivery: "revision" } },
+  );
+  const revised = f.stage();
+  f.remote(newMain);
+  f.prState({ head: newMain, state: "closed" });
+  await publisher.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: "pr-closed",
+    prNumber: number,
+    journalAttempt: revised.journalAttempt,
+  });
+  assert.equal(f.store.nextStartableV2Task(), null);
+  assert.equal(f.mutations.filter((step) => step === "create-pr").length, 1);
+});
+
 for (const remoteState of ["closed", "merged"] as const) {
   test(`a PR going ${remoteState} during AiReview preserves the Planner correction`, async () => {
     using f = fixture();

@@ -141,6 +141,7 @@ const actionFacts: ActionFacts = {
   checkRequestMatches: false,
   checkConfigurationCurrent: false,
   heldMergeObserved: false,
+  plannerOverturnBoundaryHeld: false,
 };
 const queued = { ...reviewState, stage: "merge-queue" } as const;
 const heldForMerge = { ...queued, holdReason: "merged-unbound" } as const;

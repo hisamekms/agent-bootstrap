@@ -1538,6 +1538,7 @@ export class TaskPublisher {
             state.taskId,
             observed.number,
             observed.head,
+            { requireMatchingHead: true },
           ).length > 0,
       )
     ) {

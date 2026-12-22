@@ -8346,6 +8346,7 @@ function taskWaitFacts(
     "repair-result": "修理の結果を受け取る",
     "withdraw-task-pr": "Task の PR を閉じる",
     "planner-overturn-pending": "実行の終了",
+    "unknown-stop": holdReason("unknown-stop"),
     "apply-planner-overturn": "回答の見直しを反映",
     "host-network-check": "ホストが通信の復旧を確認",
     "merge-queue-check": "マージ待ちを確認",
@@ -9178,6 +9179,18 @@ export function taskWorkflowControls(
     return [resume, feedback];
   };
   const displayWait = workflow.wait;
+  if (workflow.plannerOverturnBoundaryHeld && workflow.holdReason)
+    return group(
+      "section",
+      "card stack",
+      sectionTitle(holdReason(workflow.holdReason)),
+      textElement(
+        "p",
+        "回答の見直しは反映待ちです。再開すると見直しを反映し、実装に戻ります。",
+      ),
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+      ...resumeControls("再開"),
+    );
   const originalHold = workflow.originalHoldReason
     ? textElement(
         "p",

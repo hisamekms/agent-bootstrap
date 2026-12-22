@@ -8722,6 +8722,46 @@ test("Workplace shows screened review findings in the held Task controls", (t) =
   );
 });
 
+test("Workplace shows a pending Planner correction on a boundary hold and lets the operator resume", async (t) => {
+  const { click } = decisionDocument(t);
+  const task = createPreviewMethods(
+    () => {},
+    () => {},
+  )["task.get"]({ id: "task-G1-4" });
+  const revision = 42;
+  const requests: unknown[] = [];
+  const controls = taskWorkflowControls(
+    {
+      ...task,
+      workflow: {
+        ...task.workflow!,
+        stage: "check",
+        revision,
+        holdReason: "unknown-stop",
+        plannerOverturnBoundaryHeld: true,
+      },
+    },
+    {
+      async request(method, params) {
+        requests.push({ method, params });
+        return {} as never;
+      },
+    },
+    () => {},
+  ) as unknown as TestElement;
+  assert.match(controls.visibleText, /停止理由を確認できないため保留/);
+  assert.match(controls.visibleText, /回答の見直しは反映待ちです/);
+  assert.deepEqual(requests, []);
+  click(`recovery-resume:${task.id}`, controls);
+  await settle();
+  assert.deepEqual(requests, [
+    {
+      method: "task.review",
+      params: { id: task.id, revision, action: "resume" },
+    },
+  ]);
+});
+
 for (const stage of [
   "implement",
   "check",

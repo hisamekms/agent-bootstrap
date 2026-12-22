@@ -1099,6 +1099,7 @@ export function failureReason(code: string | null) {
 
 const holdLabels: ReadonlyMap<string, string> = new Map([
   ["needs-human", "人の判断待ち"],
+  ["unknown-stop", "停止理由を確認できないため保留"],
   ["executor-question", "Executor の質問"],
   ["repair-failed", "修理を諦めた"],
   ["base-import-failed", "最新の main を取り込めない"],

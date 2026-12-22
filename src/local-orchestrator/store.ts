@@ -2754,7 +2754,9 @@ export class OrchestratorStore {
           );
       }
       for (const taskId of releasedTasks)
-        this.#finishPendingPlannerOverturn(db, audit, taskId);
+        this.#finishPendingPlannerOverturn(db, audit, taskId, {
+          recovered: true,
+        });
       for (const goalId of releasedGoals)
         this.#prepareGoalHandoffs(db, audit, goalId);
     });
@@ -2912,13 +2914,10 @@ export class OrchestratorStore {
           },
         );
         if (execution.subject === "task")
-          this.#finishPendingPlannerOverturn(
-            db,
-            audit,
-            execution.subjectId,
+          this.#finishPendingPlannerOverturn(db, audit, execution.subjectId, {
             execution,
             finishedAtMs,
-          );
+          });
         const goalId = execution.target.goalId;
         if (goalId) this.#prepareGoalHandoffs(db, audit, goalId, execution.id);
         return settled;
@@ -3948,6 +3947,10 @@ export class OrchestratorStore {
         : plannerQuestionAnswers(db, state.taskId);
       return {
         ...view,
+        ...(state.holdReason &&
+          v2PlannerOverturnBoundaryHeld(db, state) && {
+            plannerOverturnBoundaryHeld: true as const,
+          }),
         ...(plannerAnswers.length > 0 && { plannerAnswers }),
         ...(merge && {
           merge: {
@@ -4199,12 +4202,27 @@ ${text}`,
     db: Connection,
     audit: WorkflowAudit,
     taskId: string,
-    execution?: ConductorExecution,
-    finishedAtMs = Date.parse(audit.at),
+    {
+      execution,
+      finishedAtMs = Date.parse(audit.at),
+      recovered = false,
+    }: {
+      execution?: ConductorExecution;
+      finishedAtMs?: number | undefined;
+      recovered?: boolean;
+    },
   ) {
     const state = v2Task(db, taskId);
     if (state?.holdReason !== "planner-overturn-pending") return;
-    const stop = execution?.boundaryStop;
+    // An interrupted execution may have detected a boundary before recording
+    // its result. Leave the correction for the operator in that case.
+    const stop = recovered
+      ? ({
+          kind: "boundary-violation",
+          code: "unknown-stop",
+          originalCode: "runtime-restarted",
+        } as const)
+      : execution?.boundaryStop;
     // Check approval applies to the old candidate, which the correction
     // discards before the next Check can run.
     const boundary =
@@ -4524,6 +4542,8 @@ ${text}`,
         checkRequestMatches,
         checkConfigurationCurrent,
         heldMergeObserved: Boolean(observed),
+        plannerOverturnBoundaryHeld:
+          action === "resume" && v2PlannerOverturnBoundaryHeld(db, state),
       });
       if (decisionError) throw new OrchestratorStoreError(decisionError);
       if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
@@ -14468,7 +14488,10 @@ ${result.tail}`,
             !task ||
             this.goalWorkflow(task.goalId) !== "v2" ||
             !state.holdReason ||
-            !resumableV2Hold(state)
+            !resumableV2Hold(
+              state,
+              v2PlannerOverturnBoundaryHeld(this.#db, state),
+            )
           )
             return [];
           if (
