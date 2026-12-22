@@ -1,4 +1,7 @@
-import type { EnvironmentFailure } from "../environments/adapter.ts";
+import type {
+  EnvironmentError,
+  EnvironmentFailure,
+} from "../environments/adapter.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import {
   MODEL_COMMAND_TIMEOUT_MS,
@@ -147,12 +150,14 @@ export class VerificationCheckError extends Error {
     | "runner-timeout"
     | "env-unavailable";
   readonly environmentFailure?: EnvironmentFailure;
+  readonly networkTransient?: EnvironmentError["networkTransient"];
   readonly output?: CheckOutput;
 
   constructor(
     code: VerificationCheckError["code"],
     details: {
       environmentFailure?: EnvironmentFailure;
+      networkTransient?: EnvironmentError["networkTransient"];
       output?: CheckOutput | undefined;
     } = {},
   ) {
@@ -160,6 +165,8 @@ export class VerificationCheckError extends Error {
     this.code = code;
     if (details.environmentFailure !== undefined)
       this.environmentFailure = details.environmentFailure;
+    if (details.networkTransient !== undefined)
+      this.networkTransient = details.networkTransient;
     if (details.output !== undefined) this.output = details.output;
   }
 }
@@ -218,6 +225,7 @@ type CheckResultSummary = {
   lastLines: string[];
   environmentArchiveDigest?: string | null;
   environmentFailure?: EnvironmentFailure;
+  networkTransient?: EnvironmentError["networkTransient"];
   gradingInputDigest: string;
 };
 
@@ -625,6 +633,7 @@ export class CheckRunner {
     let output: CheckOutput | undefined;
     let environmentArchiveDigest: string | null | undefined;
     let environmentFailure: EnvironmentFailure | undefined;
+    let networkTransient: EnvironmentError["networkTransient"];
     let exitCode: number | null = null;
     let lastLines: string[] = [];
     try {
@@ -644,7 +653,7 @@ export class CheckRunner {
       const code =
         error instanceof VerificationCheckError ? error.code : "runner-error";
       if (error instanceof VerificationCheckError) {
-        ({ output, environmentFailure } = error);
+        ({ output, environmentFailure, networkTransient } = error);
       }
       outcome =
         error instanceof ClaudeRunError && error.code === "credential-leak"
@@ -703,6 +712,9 @@ export class CheckRunner {
           environmentArchiveDigest,
         }),
         ...(environmentFailure && { environmentFailure }),
+        ...(outcome.code === "env-unavailable" &&
+          environmentFailure === "env-fetch-failed" &&
+          networkTransient && { networkTransient }),
         gradingInputDigest: inputDigest,
       }),
     };
