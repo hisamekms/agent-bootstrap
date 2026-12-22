@@ -981,6 +981,38 @@ test("the local-time digest sends one decision push per opted-in device and slot
     assert.deepEqual(deliveries.slice(4), [
       ["/phone", "test", "3600", { v: 1, k: "test", n: 1, t: "goals", b: 0 }],
     ]);
+    const plannerAnswers = [
+      { basis: "repo-doc", answered: 0, overturned: 1, askHuman: true },
+    ] as const;
+    notifier.sendDigest({ count: 1, expiresAt: now() + 3_600_000 });
+    notifier.sendDigest({
+      count: 0,
+      plannerAnswers,
+      expiresAt: now() + 3_600_000,
+    });
+    await clock.advance(120_000);
+    assert.deepEqual(deliveries.slice(5), [
+      [
+        "/phone",
+        "decision-digest",
+        "3600",
+        { v: 1, k: "decision", n: 1, t: "decisions", b: 1, d: true },
+      ],
+      [
+        "/phone",
+        "decision-digest",
+        "3480",
+        {
+          v: 1,
+          k: "decision",
+          n: 1,
+          t: "decisions",
+          b: 0,
+          d: true,
+          p: plannerAnswers,
+        },
+      ],
+    ]);
   } finally {
     notifier.close();
   }

@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { parseConfig } from "../src/config/layers.ts";
 import {
+  answerExecutorQuestion,
+  executorQuestion,
+  saveExecutorQuestion,
+} from "../src/local-orchestrator/executor-question.ts";
+import {
   humanWaitReminderEvent,
+  humanWaitDigestEvent,
   humanWaitSchedule,
   legacyHumanWaitReminderStages,
 } from "../src/local-orchestrator/human-wait-reminder.ts";
@@ -15,15 +22,17 @@ import {
   projectInbox,
   remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
-import { goalBranch } from "../src/local-orchestrator/model.ts";
+import { contentDigest, goalBranch } from "../src/local-orchestrator/model.ts";
 import { aiPending } from "../src/local-orchestrator/operator-attention.ts";
 import {
   operatorNow,
   projectOperatorInbox,
 } from "../src/local-orchestrator/operator-read.ts";
+import type { PlannerQuestionGrounding } from "../src/local-orchestrator/question-schema.ts";
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
+import type { WorkflowAudit } from "../src/local-orchestrator/workflow-store.ts";
 import {
   appendLegacyFixtureEvent,
   openTestStore,
@@ -743,6 +752,197 @@ test("invalid digest settings warn and fall back to the default slots", (t) => {
   at = new Date(2026, 11, 21, 10, 30).getTime();
   assert.deepEqual(poll(), { count: 1, expiresAt: at + 24 * hour });
   assert.equal(warning.mock.callCount(), 1);
+});
+
+test("the digest counts Planner answers and later human overturns by audit window", () => {
+  using fixture = orchestratorFixture("planner-answer-digest-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const goalId = registerGoal(store);
+  const at = (hours: number) => new Date(2026, 11, 21, hours);
+  const answer = (
+    time: Date,
+    basis: PlannerQuestionGrounding["basis"],
+    writer = "planner",
+  ) => {
+    const { taskId } = registerTask(store, goalId, `Question about ${basis}`);
+    const state = holdTask(store, taskId, null, "started");
+    store.workflowWrite((db) => {
+      const audit: WorkflowAudit = {
+        at: time.toISOString(),
+        append(kind, subjectKind, subjectId, data) {
+          appendLegacyFixtureEvent(
+            db,
+            audit.at,
+            kind,
+            subjectKind,
+            subjectId,
+            data,
+          );
+          return db
+            .query<{ id: string }>(
+              "SELECT id FROM events WHERE rowid = last_insert_rowid()",
+            )
+            .get()!.id;
+        },
+      };
+      saveExecutorQuestion(
+        db,
+        audit,
+        state,
+        {
+          kind: "specification",
+          target: basis,
+          evidence: "The fixture describes this behavior.",
+          text: "Which behavior is specified?",
+        },
+        "executor-fixture",
+      );
+      const question = executorQuestion(db, state);
+      assert.ok(question);
+      const result = answerExecutorQuestion(
+        db,
+        audit,
+        state,
+        question,
+        "Follow the existing fixture.",
+        writer === "human"
+          ? { writer, origin: "operator-ui" }
+          : {
+              writer: "planner",
+              executionId: "planner-fixture",
+              grounding: { basis, citations: ["src/a.ts:1"] },
+            },
+      );
+      assert.ok(result.ok, JSON.stringify(result));
+    });
+    const event = store
+      .listEvents({ subjectId: taskId, limit: 10 })
+      .find(({ kind }) => kind === "task.question-answered");
+    assert.ok(event);
+    assert.ok(event.data && typeof event.data === "object");
+    const { id: questionId, sourceRecordId } = event.data as Record<
+      string,
+      unknown
+    >;
+    assert.equal(typeof questionId, "string");
+    assert.equal(typeof sourceRecordId, "string");
+    return {
+      taskId,
+      basis,
+      answerEventId: event.id,
+      questionId,
+      sourceRecordId,
+    };
+  };
+  // Write the operator audit payloads from PR #395, pinned at 0c1f41a8.
+  const overturn = ({
+    taskId,
+    answerEventId,
+    questionId,
+    basis,
+    sourceRecordId,
+  }: ReturnType<typeof answer>) =>
+    store.workflowWrite((db) =>
+      appendLegacyFixtureEvent(
+        db,
+        at(17).toISOString(),
+        "decision.planner-overturned",
+        "task",
+        taskId,
+        {
+          answerEventId,
+          questionId,
+          basis,
+          answerer: { kind: "human" },
+          textDigest: contentDigest("Use the corrected specification."),
+          priorSourceRecordId: sourceRecordId,
+          sourceRecordId: randomUUID(),
+          noteVersion: store.getGoalNote(goalId)!.version + 1,
+          origin: "operator-ui",
+          afterMerge: false,
+        },
+      ),
+    );
+  const route = (basis: PlannerQuestionGrounding["basis"], askHuman: boolean) =>
+    store.workflowWrite((db) =>
+      appendLegacyFixtureEvent(
+        db,
+        at(18).toISOString(),
+        "project.planner-question-routing-set",
+        "project",
+        "project",
+        { basis, askHuman, origin: "operator-ui" },
+      ),
+    );
+
+  answer(at(-4), "repo-doc");
+  const earlier = answer(at(8), "existing-behavior");
+  let now = at(9).getTime();
+  const poll = createHumanWaitDigestPoll(source, undefined, () => now);
+  assert.deepEqual(poll(), {
+    count: 0,
+    expiresAt: at(21).getTime(),
+    plannerAnswers: [
+      {
+        basis: "existing-behavior",
+        answered: 1,
+        overturned: 0,
+        askHuman: false,
+      },
+    ],
+  });
+  const revised = answer(at(10), "acceptance-criteria");
+  answer(at(11), "acceptance-criteria");
+  answer(at(12), "implementation-means");
+  answer(at(13), "goal-note", "human");
+  overturn(revised);
+  overturn(earlier);
+  route("repo-doc", true);
+  route("acceptance-criteria", true);
+  route("existing-behavior", true);
+  route("existing-behavior", false);
+  now = at(21).getTime();
+  const expected = [
+    { basis: "existing-behavior", answered: 0, overturned: 1, askHuman: false },
+    {
+      basis: "acceptance-criteria",
+      answered: 2,
+      overturned: 1,
+      askHuman: true,
+    },
+    {
+      basis: "implementation-means",
+      answered: 1,
+      overturned: 0,
+      askHuman: false,
+    },
+  ];
+  using reopened = openTestStore(fixture.filename);
+  const restored = { ...source, store: reopened.store };
+  const afterRestart = createHumanWaitDigestPoll(
+    restored,
+    undefined,
+    () => now,
+  );
+  assert.deepEqual(afterRestart(), {
+    count: 0,
+    expiresAt: at(33).getTime(),
+    plannerAnswers: expected,
+  });
+  const receipt = store.listEvents({ subjectId: "project", limit: 1 })[0];
+  assert.equal(receipt?.kind, humanWaitDigestEvent);
+  assert.deepEqual(receipt?.data, {
+    slot: "2026-12-21T21:00",
+    count: 0,
+    plannerAnswers: expected,
+  });
+  assert.equal(
+    collectHumanWaitDigest(source, "2026-12-21T21:00", now),
+    undefined,
+  );
+  now = at(33).getTime();
+  assert.equal(afterRestart(), undefined);
 });
 
 test("a digest can catch up across midnight through three hours after its slot", () => {

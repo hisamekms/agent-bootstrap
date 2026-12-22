@@ -641,7 +641,9 @@ test("the worker shows malformed pushes and routes notification clicks", async (
       notification: { data: { view }, close: () => calls.push("close") },
     });
   await click("decisions");
+  await click("delegation");
   windows = [windows[0]!];
+  await click("delegation");
   await click("//other.example");
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     {
@@ -685,6 +687,11 @@ test("the worker shows malformed pushes and routes notification clicks", async (
     "close",
     "focus",
     { type: "workplace-open", view: "decisions" },
+    "close",
+    "focus",
+    { type: "workplace-open", view: "delegation" },
+    "close",
+    "/?view=delegation",
     "close",
     "/?view=goals",
   ]);
