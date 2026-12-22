@@ -1479,23 +1479,30 @@ export class Conductor {
     return store.withoutConductorExecution(() =>
       store.workflowWrite((db, audit) => {
         if (!record(db, audit)) return false;
+        const current = v2Task(db, job.taskId);
+        const requiresAcknowledgement =
+          current &&
+          (current.stage === "done" ||
+            current.holdReason === "withdraw-pending" ||
+            current.holdReason === "merged-unbound" ||
+            store.v2GoalDiscardRequested(current.goalId));
         audit.append("check.advisory-notice", "task", job.taskId, {
           name: job.name,
           head: job.binding.head,
           code,
           ...(runId && { runId }),
+          ...(requiresAcknowledgement && {
+            requiresAcknowledgement: true,
+            prNumber: current.prNumber,
+          }),
         });
-        const current = v2Task(db, job.taskId);
         if (
           current &&
-          current.stage !== "done" &&
+          !requiresAcknowledgement &&
           current.stage !== "withdrawn" &&
           current.baseMainCommit === job.binding.base &&
           current.candidateCommit === job.binding.head &&
-          current.candidateDigest === job.candidateDigest &&
-          current.holdReason !== "withdraw-pending" &&
-          current.holdReason !== "merged-unbound" &&
-          !store.v2GoalDiscardRequested(current.goalId)
+          current.candidateDigest === job.candidateDigest
         ) {
           const reason =
             current.holdReason === "credential-leak"
@@ -5757,11 +5764,7 @@ export class Conductor {
           reason ||
           !parsed ||
           (parsed.kind === "answer" &&
-            !validPlannerQuestionCitations(
-              note,
-              parsed.citations,
-              repositoryCitations,
-            ))
+            !validPlannerQuestionCitations(note, parsed, repositoryCitations))
         )
           return escalateQuestion(
             db,

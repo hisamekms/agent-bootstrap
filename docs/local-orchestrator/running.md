@@ -3075,9 +3075,12 @@ Advisory failures appear in the Workplace inbox and Task timeline, with the
 result stored in the CheckRun. Ordinary failures leave the Task stage and
 retry budget alone. A credential match or incomplete credential scan sends
 the current candidate back to Check on a hard stop. The existing Check
-hold prevents resuming that candidate. Workplace still shows the boundary
-notice for a finished Task, during withdrawal or Goal discard, or while
-the Task is held at `merged-unbound`.
+hold prevents resuming that candidate. If an advisory Check reports
+`credential-leak` or `scan-incomplete` when the Task is `done`, held at
+`withdraw-pending` or `merged-unbound`, or its Goal is being discarded,
+the notice stays in the Workplace inbox as an `action` even after the
+seven-day display window. Select 「確認済みにする」 to return the notice to
+`info`, where notices older than seven days drop out of the inbox.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show

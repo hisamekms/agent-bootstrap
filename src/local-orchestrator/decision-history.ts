@@ -29,6 +29,8 @@ type PlannerQuestionCandidate = {
   taskRef: string;
   basis: PlannerQuestionGrounding["basis"];
   digest: string;
+  questionText: string;
+  text: string;
 };
 export type DecisionSnapshot = {
   previous: DecisionStreak[];
@@ -269,9 +271,22 @@ export function decisionSnapshot(db: Connection): DecisionSnapshot {
         .query<PlannerQuestionCandidate>(
           `SELECT c.id, t.id AS taskId, t.ref AS taskRef,
                 json_extract(c.data, '$.basis') AS basis,
-                json_extract(c.data, '$.digest') AS digest
+                json_extract(c.data, '$.digest') AS digest,
+                json_extract(c.data, '$.questionText') AS questionText,
+                json_extract(a.data, '$.text') AS text
          FROM events c JOIN tasks t ON c.subject_kind = 'task' AND t.id = c.subject_id
+         JOIN task_stages s ON s.task_id = t.id
+         JOIN events a ON a.subject_kind = 'task' AND a.subject_id = t.id
+           AND a.kind = 'task.question-answered' AND json_extract(a.data, '$.writer') = 'planner'
+           AND json_extract(a.data, '$.grayId') = c.id
          WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
+           AND s.stage NOT IN ('done', 'withdrawn')
+           AND NOT EXISTS (
+             SELECT 1 FROM events m WHERE m.subject_kind = 'task' AND m.subject_id = t.id
+               AND m.kind = 'task.publish-result'
+               AND json_extract(m.data, '$.step') = 'observe-merge'
+               AND json_extract(m.data, '$.state') = 'merged'
+           )
          ORDER BY c.rowid DESC LIMIT 50`,
         )
         .all(plannerQuestionCandidateCategory);
