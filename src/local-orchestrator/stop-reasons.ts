@@ -1,3 +1,10 @@
+import {
+  stopCodesByKind,
+  stopKindOfCode,
+  type StopCode,
+} from "../generated/domain/stop-codes.ts";
+import type { StopKind } from "../generated/domain/Workflow.ts";
+
 export interface RecoveryCause {
   readonly stage: string;
   readonly target: string;
@@ -105,188 +112,46 @@ export function accountRecoveryAttempt(
   } as const;
 }
 
-// A diagnosable hold has no verified resume condition. The Investigator
-// may propose a recovery, subject to the same host checks and budgets.
-export const fixedStops = {
-  "approval-inputs-unavailable": "human-only",
-  "approval-stale": "human-only",
-  "merge-blocked": "human-only",
-  "merge-unconfirmed": "human-only",
-  "merge-rejected": "human-only",
-  "merge-method-not-allowed": "human-only",
-  "remote-checks-failed": "human-only",
-  "remote-merge-queue": "human-only",
-  "pr-retargeted": "human-only",
-  "auth-required": "human-only",
-  "authentication-failed": "human-only",
-  "auto-merge-enabled": "human-only",
-  "check-config-invalid": "human-only",
-  "codex-auth": "human-only",
-  "config-invalid": "human-only",
-  "credentials-detached": "human-only",
-  "env-unconfigured": "human-only",
-  "env-update-disabled": "human-only",
-  "environment-resolve-config-changed": "human-only",
-  "environment-resolve-interrupted": "human-only",
-  "foreign-head": "human-only",
-  "goal-dependency-invalid": "human-only",
-  "goal-text-too-large": "human-only",
-  "goal-waiting": "human-only",
-  "host-check-env-missing": "human-only",
-  "host-check-inputs-unavailable": "human-only",
-  "host-check-required": "human-only",
-  "host-check-fault": "human-only",
-  "host-check-interrupted": "human-only",
-  "executor-question": "human-only",
-  "question-session-unavailable": "human-only",
-  "human-review": "human-only",
-  "human-review-diff-unavailable": "human-only",
-  "human-review-required": "human-only",
-  "instruction-layer-invalid": "human-only",
-  "instruction-layer-too-large": "human-only",
-  "instruction-layer-unreadable": "human-only",
-  "merged-unbound": "human-only",
-  "missing-goal-note": "human-only",
-  "no-gates": "human-only",
-  "gates-skipped": "human-only",
-  "planner-input-too-large": "human-only",
-  "pr-closed": "human-only",
-  "publish-close-unconfirmed": "human-only",
-  "publish-comment-unsupported": "human-only",
-  "publish-disabled": "human-only",
-  "publish-failed": "human-only",
-  "publish-invalid-title": "human-only",
-  "publish-not-ready": "human-only",
-  "publish-poll-failed": "human-only",
-  "publish-pr-failed": "human-only",
-  "publish-push-failed": "human-only",
-  "publish-remote-head-changed": "human-only",
-  "publish-unavailable": "human-only",
-  "recovery-deadline-passed": "human-only",
-  "remote-head-mismatch": "human-only",
-  "scope-change": "human-only",
-  "secret-test-required": "human-only",
-  "siwc-missing": "human-only",
-  "siwc-rejected": "human-only",
-  "siwc-unavailable": "human-only",
-  specification: "human-only",
-  "toolchain-profile": "human-only",
-  "unexpected-pr-state": "human-only",
-  "usage-limit": "human-only",
-  "verification-config-changed": "human-only",
-  "verification-unconfigured": "human-only",
-  "withdraw-pending": "human-only",
-  "worker-path-rules-too-large": "human-only",
-  "workflow-v1-configured": "human-only",
+const stopKindNames = {
+  HumanOnly: "human-only",
+  Diagnosable: "diagnosable",
+  ScopeRecovery: "scope-recovery",
+  BoundaryViolation: "boundary-violation",
+  BudgetExhausted: "budget-exhausted",
+} as const satisfies Record<StopKind, string>;
 
-  "actor-failed": "diagnosable",
-  "actor-unavailable": "diagnosable",
-  "attempt-open-failed": "diagnosable",
-  "base-import-failed": "diagnosable",
-  "base-unavailable": "diagnosable",
-  "branch-collision": "diagnosable",
-  "candidate-failed": "diagnosable",
-  "check-command-not-found": "diagnosable",
-  "conductor-error": "diagnosable",
-  "context-mismatch": "diagnosable",
-  "contract-violation": "diagnosable",
-  "directory-path": "diagnosable",
-  "env-build-failed": "diagnosable",
-  "env-fetch-failed": "diagnosable",
-  "env-missing": "diagnosable",
-  "env-output-collision": "diagnosable",
-  "env-update-out-of-scope": "diagnosable",
-  "file-limits": "diagnosable",
-  "goal-base-mismatch": "diagnosable",
-  "host-check-verification-required": "diagnosable",
-  "host-error": "diagnosable",
-  "investigator-human": "human-only",
-  "investigator-replan": "human-only",
-  "scope-replan": "scope-recovery",
-  "repair-failed": "human-only",
-  stalled: "diagnosable",
-  environment: "diagnosable",
-  infrastructure: "diagnosable",
-  flaky: "diagnosable",
-  "integration-interrupted": "diagnosable",
-  "integration-rejected": "diagnosable",
-  interrupted: "diagnosable",
-  "invalid-commit-subject": "diagnosable",
-  "invalid-transition": "diagnosable",
-  "mount-busy": "diagnosable",
-  "needs-scope": "diagnosable",
-  "no-changes": "diagnosable",
-  "prompt-too-large": "diagnosable",
-  "queue-full": "diagnosable",
-  "read-failed": "diagnosable",
-  "rebase-empty": "diagnosable",
-  recycled: "diagnosable",
-  "review-concern": "diagnosable",
-  "scope-request-unrecorded": "diagnosable",
-  "session-busy": "diagnosable",
-  "session-ended": "diagnosable",
-  "session-state-invalid": "diagnosable",
-  "session-state-too-large": "diagnosable",
-  "shell-disabled": "diagnosable",
-  "stale-base": "diagnosable",
-  "task-constraints": "diagnosable",
-  "timed-out": "diagnosable",
-  "verification-diff-unavailable": "diagnosable",
-  "verification-failed": "diagnosable",
-  "verification-infrastructure": "diagnosable",
-  "verification-selection-changed": "diagnosable",
-  "volume-detached": "diagnosable",
-  "write-failed": "diagnosable",
+type StopCodeWire<
+  Name extends string,
+  Separator extends string = "",
+> = Name extends `${infer First}${infer Rest}`
+  ? First extends Lowercase<First>
+    ? `${First}${StopCodeWire<Rest, "-">}`
+    : `${Separator}${Lowercase<First>}${StopCodeWire<Rest, "-">}`
+  : Name;
 
-  "audit-write-failed": "boundary-violation",
-  "authority-escalation": "boundary-violation",
-  "candidate-mismatch": "boundary-violation",
-  "check-approval-required": "boundary-violation",
-  "config-tampered": "boundary-violation",
-  "host-check-tampered": "boundary-violation",
-  "credential-leak": "boundary-violation",
-  "env-lock-mismatch": "boundary-violation",
-  "host-audit-unavailable": "boundary-violation",
-  "integration-evidence": "boundary-violation",
-  "integration-uncertain": "boundary-violation",
-  "path-violation": "boundary-violation",
-  "publish-audit-failed": "boundary-violation",
-  "publish-destination-changed": "boundary-violation",
-  "publish-screen-blocked": "boundary-violation",
-  "publish-stale-head": "boundary-violation",
-  "scan-incomplete": "boundary-violation",
-  "unauthorized-external-effect": "boundary-violation",
-  "unauthorized-network": "boundary-violation",
-  "unsafe-input-symlink": "boundary-violation",
-  "vm-boundary": "boundary-violation",
-  "volume-quarantined": "boundary-violation",
+export function stopCodeToWire<Code extends StopCode>(
+  code: Code,
+): StopCodeWire<Code> {
+  return code.replace(/(?!^)[A-Z]/g, "-$&").toLowerCase() as StopCodeWire<Code>;
+}
 
-  "budget-exceeded": "budget-exhausted",
-  "checkpoint-limit": "budget-exhausted",
-  "clean-rebase-limit": "budget-exhausted",
-  "collision-limit": "budget-exhausted",
-  "interrupted-limit": "budget-exhausted",
-  "journal-attempt-limit": "budget-exhausted",
-  "replan-limit": "budget-exhausted",
-  "replan-retry-limit": "budget-exhausted",
-  "revision-limit": "budget-exhausted",
-  "round-trip-limit": "budget-exhausted",
-  "stage-retry-limit": "budget-exhausted",
-  "task-budget": "budget-exhausted",
-} as const;
+type FixedStop = StopCodeWire<StopCode>;
+type FixedStopOf<Kind extends StopKind> = StopCodeWire<
+  (typeof stopCodesByKind)[Kind][number]
+>;
 
-type FixedStop = keyof typeof fixedStops;
-type FixedStopOf<Kind extends (typeof fixedStops)[FixedStop]> = {
-  [Code in FixedStop]: (typeof fixedStops)[Code] extends Kind ? Code : never;
-}[FixedStop];
+// Exact lookup against the canonical wire spelling enforces the round trip.
+const stopCodeByWire = new Map<string, StopCode>(
+  Object.values(stopCodesByKind)
+    .flat()
+    .map((code) => [stopCodeToWire(code), code] as const),
+);
 
-export type BoundaryStop = FixedStopOf<"boundary-violation">;
+export type BoundaryStop = FixedStopOf<"BoundaryViolation">;
 
 export function isBoundaryStop(code: string): code is BoundaryStop {
-  return (
-    Object.hasOwn(fixedStops, code) &&
-    fixedStops[code as FixedStop] === "boundary-violation"
-  );
+  const name = stopCodeByWire.get(code);
+  return name !== undefined && stopKindOfCode(name) === "BoundaryViolation";
 }
 
 type TimedRecoveryCode =
@@ -328,21 +193,21 @@ export type StopReason =
     }
   | {
       readonly kind: "human-only";
-      readonly code: FixedStopOf<"human-only">;
+      readonly code: FixedStopOf<"HumanOnly">;
       readonly diagnosable?: never;
     }
   | {
       readonly kind: "human-only";
-      readonly code: FixedStopOf<"diagnosable">;
+      readonly code: FixedStopOf<"Diagnosable">;
       readonly diagnosable: true;
     }
   | {
       readonly kind: "scope-recovery";
-      readonly code: "needs-scope" | FixedStopOf<"scope-recovery">;
+      readonly code: "needs-scope" | FixedStopOf<"ScopeRecovery">;
     }
   | {
       readonly kind: "budget-exhausted";
-      readonly code: FixedStopOf<"budget-exhausted">;
+      readonly code: FixedStopOf<"BudgetExhausted">;
     }
   | {
       readonly kind: "human-only";
@@ -376,9 +241,11 @@ export function classifyStop(
     code !== "transient-stage-retry" &&
     code !== "host-network-outage"
   ) {
-    if (typeof code === "string" && Object.hasOwn(fixedStops, code)) {
+    const name =
+      typeof code === "string" ? stopCodeByWire.get(code) : undefined;
+    if (name !== undefined) {
       const knownCode = code as FixedStop;
-      const kind = fixedStops[knownCode];
+      const kind = stopKindNames[stopKindOfCode(name)];
       return (
         kind === "diagnosable"
           ? { kind: "human-only", code: knownCode, diagnosable: true }

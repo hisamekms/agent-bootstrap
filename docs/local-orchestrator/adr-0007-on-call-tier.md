@@ -22,8 +22,8 @@ accept-merged 1 回だった。
 
 以上はタスクに添付された集計と事例である。個別の記録はこの ADR の作成時に再集計していない。
 現在のコードでは `src/local-orchestrator/investigator-runtime.ts` の `tickInvestigator` が診断の
-振り分けと再保留を扱う。`src/local-orchestrator/stop-reasons.ts` の `fixedStops` には、仕様の判断、
-人の手作業、自動の回復経路が尽きた状態が同じ `human-only` として混在する。
+振り分けと再保留を扱う。止まり方の分類の正は `model/workflow/stop-reasons.dt` である。
+仕様の判断、人の手作業、自動の回復経路が尽きた状態が同じ `human-only` として混在する。
 
 ## 決定の案
 
@@ -34,13 +34,13 @@ Investigator の診断や Planner の質問処理を通っても、既存の根�
 
 ### D1. 固定の `human-only` 70 件の振り分け
 
-`src/local-orchestrator/stop-reasons.ts` の `fixedStops` で値が `human-only` のキーをコード順に並べる。
+`model/workflow/stop-reasons.dt` の `HumanOnlyStopCode` に属するコードを並べる。
 ①は製品・仕様の判断、②は人にしかできない手作業、③は自動の回復経路が尽きたもの、④は
 境界に関わるか区別に迷うため人に残すもの。番号はこの提案での仕分けであり、D19 の停止種別は
 引き続き優先する。③のうち当番に渡す操作は D2 の条件で絞る。④の `executor-question` の
 うち D2 の条件を満たす照会だけは、人への振り分けを変える案とする。
 
-| `fixedStops` のキー             | 分類 | 根拠                                                                              |
+| 保留理由のコード                | 分類 | 根拠                                                                              |
 | ------------------------------- | ---- | --------------------------------------------------------------------------------- |
 | `approval-inputs-unavailable`   | ④    | 承認と候補を照合する入力が欠け、同じ承認を使えるか確かめられない。                |
 | `approval-stale`                | ④    | 既存の承認と現在の候補や検査の組が一致するかが問題になる。                        |
@@ -113,18 +113,18 @@ Investigator の診断や Planner の質問処理を通っても、既存の根�
 | `investigator-replan`           | ④    | 計画し直しには Task の置き換えや取り下げが続きうる。詳細は D15 の経路に任せる。   |
 | `repair-failed`                 | ③    | 既存の修理経路が止まった。診断の理由と下書きの有無を D2 で照合する。              |
 
-行の根拠には、`fixedStops` の定義に加え、`src/local-orchestrator/operator-attention.ts` の
+行の根拠には、分類モデルの定義に加え、`src/local-orchestrator/operator-attention.ts` の
 `failureGuides`、`src/local-orchestrator/repair-store.ts` の `humanRepairPrerequisite`、
 `src/local-orchestrator/v2-task-action-rules.ts` の `v2TaskActionDecision`、
 `src/local-orchestrator/v2-host-check-store.ts` の `v2HostCheckAuthorization` を参照した。
 表は理由コードの意味に基づく設計上の分類である。全コードが現在の v2 で発生するかは未確認で、
 コードから個別の前提が分からない行は④に寄せた。
 
-`classifyStop` は、`fixedStops` の `diagnosable` を `human-only` かつ `diagnosable: true` として
+`classifyStop` は、`DiagnosableStopCode` に属するコードを `human-only` かつ `diagnosable: true` として
 返す。これは Investigator の入口であり、上の固定値の件数には入らない。`rate-limited`（旧
 `rate-limit`）、`transient-stage-retry`、`host-network-outage` は同関数の条件付きの分岐で、期限切れや
 再開条件が未確認のとき `human-only` になる。これらは D19 の待機・期限・人への引き継ぎに従う。
-未知のコードは `unknown-stop` として閉じる。固定表の新しい項目も、当番の許可対象に自動では入れない。
+未知のコードは `unknown-stop` として閉じる。モデルの新しい項目も、当番の許可対象に自動では入れない。
 
 ### D2. 当番が受ける保留
 

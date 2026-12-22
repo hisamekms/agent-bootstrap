@@ -49,6 +49,8 @@ feat(coordinator): モデルの提案をルーターに渡すアダプターを�
 
 - Conductor の仕様を変えるときは `test/conductor-equivalence.test.ts` の旧決定写しと
   `test/conductor.test.ts` の独立した期待表を同じ PR で意図して更新する。
+- 止まり方の分類を変えるときは `model/workflow/stop-reasons.dt` と
+  `test/stop-reasons.test.ts` の独立した期待表を同じ PR で意図して更新する。
 
 - `model/workflow/*.dt` を編集し、`bun run generate` を実行する。
   `src/generated/domain/` と `test/generated/domain/` の生成差分を同じ
