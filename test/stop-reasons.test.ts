@@ -1,16 +1,271 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  stopCodesByKind,
+  stopKindOfCode,
+  type StopCode,
+} from "../src/generated/domain/stop-codes.ts";
+import type { StopKind } from "../src/generated/domain/Workflow.ts";
+import {
   accountRecoveryAttempt,
   assessRecoveryBudget,
   classifyStop,
   evaluateResume,
+  isBoundaryStop,
   sameRecoveryCause,
+  stopCodeToWire,
 } from "../src/local-orchestrator/stop-reasons.ts";
 import type {
   RecoveryAttemptKind,
   StopInput,
 } from "../src/local-orchestrator/stop-reasons.ts";
+
+// The expected D19 assignments are recorded independently of the domain model.
+const expectedStops = {
+  HumanOnly: [
+    "approval-inputs-unavailable",
+    "approval-stale",
+    "merge-blocked",
+    "merge-unconfirmed",
+    "merge-rejected",
+    "merge-method-not-allowed",
+    "remote-checks-failed",
+    "remote-merge-queue",
+    "pr-retargeted",
+    "auth-required",
+    "authentication-failed",
+    "auto-merge-enabled",
+    "check-config-invalid",
+    "codex-auth",
+    "config-invalid",
+    "credentials-detached",
+    "env-unconfigured",
+    "env-update-disabled",
+    "environment-resolve-config-changed",
+    "environment-resolve-interrupted",
+    "foreign-head",
+    "goal-dependency-invalid",
+    "goal-text-too-large",
+    "goal-waiting",
+    "host-check-env-missing",
+    "host-check-inputs-unavailable",
+    "host-check-required",
+    "host-check-fault",
+    "host-check-interrupted",
+    "executor-question",
+    "question-session-unavailable",
+    "human-review",
+    "human-review-diff-unavailable",
+    "human-review-required",
+    "instruction-layer-invalid",
+    "instruction-layer-too-large",
+    "instruction-layer-unreadable",
+    "merged-unbound",
+    "missing-goal-note",
+    "no-gates",
+    "gates-skipped",
+    "planner-input-too-large",
+    "planner-overturn-pending",
+    "pr-closed",
+    "publish-close-unconfirmed",
+    "publish-comment-unsupported",
+    "publish-disabled",
+    "publish-failed",
+    "publish-invalid-title",
+    "publish-not-ready",
+    "publish-poll-failed",
+    "publish-pr-failed",
+    "publish-push-failed",
+    "publish-remote-head-changed",
+    "publish-unavailable",
+    "recovery-deadline-passed",
+    "remote-head-mismatch",
+    "scope-change",
+    "secret-test-required",
+    "siwc-missing",
+    "siwc-rejected",
+    "siwc-unavailable",
+    "specification",
+    "toolchain-profile",
+    "unexpected-pr-state",
+    "usage-limit",
+    "verification-config-changed",
+    "verification-unconfigured",
+    "withdraw-pending",
+    "worker-path-rules-too-large",
+    "workflow-v1-configured",
+    "investigator-human",
+    "investigator-replan",
+    "repair-failed",
+  ],
+  Diagnosable: [
+    "actor-failed",
+    "actor-unavailable",
+    "attempt-open-failed",
+    "base-import-failed",
+    "base-unavailable",
+    "branch-collision",
+    "candidate-failed",
+    "check-command-not-found",
+    "conductor-error",
+    "context-mismatch",
+    "contract-violation",
+    "directory-path",
+    "env-build-failed",
+    "env-fetch-failed",
+    "env-missing",
+    "env-output-collision",
+    "env-update-out-of-scope",
+    "file-limits",
+    "goal-base-mismatch",
+    "host-check-verification-required",
+    "host-error",
+    "stalled",
+    "environment",
+    "infrastructure",
+    "flaky",
+    "integration-interrupted",
+    "integration-rejected",
+    "interrupted",
+    "invalid-commit-subject",
+    "invalid-transition",
+    "mount-busy",
+    "needs-scope",
+    "no-changes",
+    "prompt-too-large",
+    "queue-full",
+    "read-failed",
+    "rebase-empty",
+    "recycled",
+    "review-concern",
+    "scope-request-unrecorded",
+    "session-busy",
+    "session-ended",
+    "session-state-invalid",
+    "session-state-too-large",
+    "shell-disabled",
+    "stale-base",
+    "task-constraints",
+    "timed-out",
+    "verification-diff-unavailable",
+    "verification-failed",
+    "verification-infrastructure",
+    "verification-selection-changed",
+    "volume-detached",
+    "write-failed",
+  ],
+  ScopeRecovery: ["scope-replan"],
+  BoundaryViolation: [
+    "audit-write-failed",
+    "authority-escalation",
+    "candidate-mismatch",
+    "check-approval-required",
+    "config-tampered",
+    "host-check-tampered",
+    "credential-leak",
+    "env-lock-mismatch",
+    "host-audit-unavailable",
+    "integration-evidence",
+    "integration-uncertain",
+    "path-violation",
+    "publish-audit-failed",
+    "publish-destination-changed",
+    "publish-screen-blocked",
+    "publish-stale-head",
+    "scan-incomplete",
+    "unauthorized-external-effect",
+    "unauthorized-network",
+    "unsafe-input-symlink",
+    "vm-boundary",
+    "volume-quarantined",
+  ],
+  BudgetExhausted: [
+    "budget-exceeded",
+    "checkpoint-limit",
+    "clean-rebase-limit",
+    "collision-limit",
+    "interrupted-limit",
+    "journal-attempt-limit",
+    "replan-limit",
+    "repeated-scope-request",
+    "replan-retry-limit",
+    "revision-limit",
+    "round-trip-limit",
+    "stage-retry-limit",
+    "task-budget",
+  ],
+} as const satisfies Record<StopKind, readonly string[]>;
+
+const expectedKinds = {
+  HumanOnly: { kind: "human-only" },
+  Diagnosable: { kind: "human-only", diagnosable: true },
+  ScopeRecovery: { kind: "scope-recovery" },
+  BoundaryViolation: { kind: "boundary-violation" },
+  BudgetExhausted: { kind: "budget-exhausted" },
+} as const satisfies Record<StopKind, object>;
+
+const expectedCounts = {
+  HumanOnly: 74,
+  Diagnosable: 54,
+  ScopeRecovery: 1,
+  BoundaryViolation: 22,
+  BudgetExhausted: 13,
+} as const satisfies Record<StopKind, number>;
+
+test("D19 fixes the full stop vocabulary and all five classifications", () => {
+  const kinds = Object.keys(expectedStops) as StopKind[];
+  const codes = Object.values(stopCodesByKind).flat();
+  assert.equal(codes.length, 164);
+  assert.equal(new Set(codes).size, 164);
+  for (const kind of kinds) {
+    const names = stopCodesByKind[kind];
+    assert.equal(names.length, expectedCounts[kind], kind);
+    assert.deepStrictEqual(
+      names.map(stopCodeToWire).sort(),
+      [...expectedStops[kind]].sort(),
+      kind,
+    );
+    for (const code of expectedStops[kind]) {
+      assert.deepStrictEqual(
+        classifyStop({ code }, 100),
+        { ...expectedKinds[kind], code },
+        code,
+      );
+      assert.equal(isBoundaryStop(code), kind === "BoundaryViolation", code);
+      const name = code.replace(
+        /(^|-)([a-z])/g,
+        (_, _separator, first: string) => first.toUpperCase(),
+      ) as StopCode;
+      assert.equal(stopCodeToWire(name), code);
+      assert.equal(stopKindOfCode(name), kind, code);
+    }
+  }
+});
+
+test("isBoundaryStop rejects nonstring inputs without coercion", () => {
+  for (const code of [
+    undefined,
+    null,
+    0,
+    false,
+    Symbol("credential-leak"),
+    ["credential-leak"],
+    {
+      [Symbol.toPrimitive]() {
+        throw new Error("a nonstring code must not be coerced");
+      },
+    },
+  ]) {
+    assert.equal(Reflect.apply(isBoundaryStop, undefined, [code]), false);
+  }
+});
+
+test("the generated classifier defaults to a boundary violation", () => {
+  assert.equal(
+    stopKindOfCode("UnregisteredStop" as StopCode),
+    "BoundaryViolation",
+  );
+});
 
 const cases: readonly [StopInput, string][] = [
   [{ code: "credential-leak" }, "boundary-violation"],

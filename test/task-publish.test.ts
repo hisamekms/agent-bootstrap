@@ -12,10 +12,11 @@ import {
   pullRequestContentDigest,
 } from "../src/publish/pr-content.ts";
 import {
-  fixedStops,
+  stopCodeToWire,
   type StopInput,
   type TaskRecoveryBudget,
 } from "../src/local-orchestrator/stop-reasons.ts";
+import { stopCodesByKind } from "../src/generated/domain/stop-codes.ts";
 import { stages } from "../src/local-orchestrator/conductor.ts";
 import {
   answerExecutorQuestion,
@@ -997,12 +998,19 @@ test("Inbox follows the wait for every Conductor stage", async () => {
   }
 });
 
+const fixedHoldCodes = Object.values(stopCodesByKind)
+  .flat()
+  .map(stopCodeToWire);
+
 const recoverableHoldCodes = {
   "rate-limited": true,
   "rate-limit": true,
   "transient-stage-retry": true,
   "host-network-outage": true,
-} satisfies Record<Exclude<StopInput["code"], keyof typeof fixedStops>, true>;
+} satisfies Record<
+  Exclude<StopInput["code"], (typeof fixedHoldCodes)[number]>,
+  true
+>;
 
 test("Inbox follows all classified holds, legacy aliases and unknown codes", async () => {
   using f = fixture();
@@ -1015,7 +1023,7 @@ test("Inbox follows all classified holds, legacy aliases and unknown codes", asy
   // The journal stores free-form reasons from actors and older releases.
   // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
   for (const holdReason of [
-    ...Object.keys(fixedStops),
+    ...fixedHoldCodes,
     ...Object.keys(recoverableHoldCodes),
     "future-actor-error",
   ]) {

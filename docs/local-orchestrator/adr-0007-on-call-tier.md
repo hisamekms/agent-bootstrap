@@ -22,8 +22,8 @@ accept-merged 1 回だった。
 
 以上はタスクに添付された集計と事例である。個別の記録はこの ADR の作成時に再集計していない。
 現在のコードでは `src/local-orchestrator/investigator-runtime.ts` の `tickInvestigator` が診断の
-振り分けと再保留を扱う。`src/local-orchestrator/stop-reasons.ts` の `fixedStops` には、仕様の判断、
-人の手作業、自動の回復経路が尽きた状態が同じ `human-only` として混在する。
+振り分けと再保留を扱う。止まり方の分類の正は `model/workflow/stop-reasons.dt` である。
+仕様の判断、人の手作業、自動の回復経路が尽きた状態が同じ `human-only` として混在する。
 
 ## 決定の案
 
@@ -32,99 +32,103 @@ Investigator の診断や Planner の質問処理を通っても、既存の根�
 人の手が必要な保留はすぐ知らせる。当番が受けた保留も Workplace からいつでも見て引き取れる。
 本当に危険な操作を止め、それ以外は許して記録し、判断の余地がある事例はルール候補として残す。
 
-### D1. 固定の `human-only` 70 件の振り分け
+### D1. 固定の `human-only` 74 件の振り分け
 
-`src/local-orchestrator/stop-reasons.ts` の `fixedStops` で値が `human-only` のキーをコード順に並べる。
+`model/workflow/stop-reasons.dt` の `HumanOnlyStopCode` に属するコードを並べる。
 ①は製品・仕様の判断、②は人にしかできない手作業、③は自動の回復経路が尽きたもの、④は
 境界に関わるか区別に迷うため人に残すもの。番号はこの提案での仕分けであり、D19 の停止種別は
 引き続き優先する。③のうち当番に渡す操作は D2 の条件で絞る。④の `executor-question` の
 うち D2 の条件を満たす照会だけは、人への振り分けを変える案とする。
 
-| `fixedStops` のキー             | 分類 | 根拠                                                                              |
-| ------------------------------- | ---- | --------------------------------------------------------------------------------- |
-| `approval-inputs-unavailable`   | ④    | 承認と候補を照合する入力が欠け、同じ承認を使えるか確かめられない。                |
-| `approval-stale`                | ④    | 既存の承認と現在の候補や検査の組が一致するかが問題になる。                        |
-| `merge-blocked`                 | ④    | マージを阻むリモート条件の解消には保護や承認が関わりうる。                        |
-| `merge-unconfirmed`             | ④    | マージがすでに起きた可能性があり、再送にはリモートとの照合が必要。                |
-| `merge-rejected`                | ④    | リモートが拒否したマージの再送や条件の変更には外部への効果がある。                |
-| `merge-method-not-allowed`      | ④    | 別のマージ方法を選ぶと、承認された操作と意味が変わりうる。                        |
-| `remote-checks-failed`          | ④    | リモートの検査に落ちた候補を通すと、基点の保護を迂回しうる。                      |
-| `remote-merge-queue`            | ④    | 外部のマージキューに入った PR の状態と操作の帰属を照合する必要がある。            |
-| `pr-retargeted`                 | ④    | PR の送り先が変わり、承認を結び付けた基点の前提が崩れる。                         |
-| `auth-required`                 | ②    | 認証の用意は Operator がホストで行う。                                            |
-| `authentication-failed`         | ②    | 失効などを調べて認証を戻すにはホストでの手作業が要る。                            |
-| `auto-merge-enabled`            | ④    | PR 側の自動マージがすでに外部で効きうる。                                         |
-| `check-config-invalid`          | ④    | 採点方法の読み替えや修正が検査を弱めうる。                                        |
-| `codex-auth`                    | ②    | Codex のホスト認証を整えるのは Operator の作業。                                  |
-| `config-invalid`                | ④    | コードだけでは効かなくなった設定を特定できず、方針や権限が関わりうる。            |
-| `credentials-detached`          | ②    | 外れた資格情報と実行環境の接続は人が確認する。                                    |
-| `env-unconfigured`              | ②    | 対象で使う実行環境をホスト側で構成する必要がある。                                |
-| `env-update-disabled`           | ④    | 環境更新の許可を変えると Task の実効権限が広がりうる。                            |
-| `foreign-head`                  | ④    | 先頭が Task の候補と結び付かず、第三者の差分を取り込むおそれがある。              |
-| `goal-dependency-invalid`       | ①    | 正しい依存先と Goal の進め方を決める必要がある。                                  |
-| `goal-text-too-large`           | ①    | 収まるように分けるには、保持する目的と受け入れ条件の判断が要る。                  |
-| `goal-waiting`                  | ④    | 依存待ちや Goal の保留の前提があり、コードだけでは何を解除できるか判別できない。  |
-| `host-check-required`           | ④    | VM の外で行う検査には人の承認とホストの証拠が要る。                               |
-| `host-check-inputs-unavailable` | ④    | ホスト検査を候補と照合する入力が欠けている。                                      |
-| `host-check-fault`              | ④    | ホスト検査中の障害であり、検査結果やホスト状態を人が確かめる。                    |
-| `host-check-interrupted`        | ④    | ホスト検査が中断し、どこまで作用したかコードだけでは分からない。                  |
-| `executor-question`             | ④    | 仕様・範囲・境界の質問と共通のコード。D2 の照会に限り、人に回す経路から分ける案。 |
-| `question-session-unavailable`  | ③    | 質問後に保存済みの会話を再開する経路が使えない。                                  |
-| `human-review`                  | ④    | 変更候補を受け入れる人のレビューが残っている。                                    |
-| `human-review-diff-unavailable` | ④    | 人のレビューに必要な差分がなく、候補との結び付きを確かめられない。                |
-| `human-review-required`         | ④    | 人のレビューが必要な変更をエージェントが承認するとゲートを越える。                |
-| `instruction-layer-invalid`     | ④    | どの指示を有効にするかが決まらず、権限に関わる指示を落としうる。                  |
-| `instruction-layer-too-large`   | ④    | 指示を切り詰めると効くべき制約が失われうる。                                      |
-| `instruction-layer-unreadable`  | ④    | 読めない指示に必要な制約が含まれるか確かめられない。                              |
-| `merged-unbound`                | ④    | 観測したマージを承認に結び付けられず、受理・取り下げには人の判断が要る。          |
-| `missing-goal-note`             | ④    | 正本がなく、人の決定と AI の推測を照合できない。                                  |
-| `no-gates`                      | ④    | 合否を決める必須検査がなく、進めると検査を免除しうる。                            |
-| `gates-skipped`                 | ④    | 必須の検査が省略され、候補を通す証拠が欠けている。                                |
-| `planner-input-too-large`       | ③    | 現行の入力組み立てで Planner に渡せる量を超えた。入力を削る判断は別に扱う。       |
-| `pr-closed`                     | ④    | 外部で閉じられた PR を開き直すかには、閉じた理由と外部への効果が関わる。          |
-| `publish-close-unconfirmed`     | ④    | 外部の PR を閉じたか未確定で、再送には照合が要る。                                |
-| `publish-comment-unsupported`   | ④    | コメント送信が使えないときに別の公開手段を選ぶ権限がない。                        |
-| `publish-disabled`              | ④    | 公開への人の opt-in がなく、設定の代行は権限拡大になる。                          |
-| `publish-failed`                | ④    | 一般的な公開失敗で外部への効果がどこまで起きたか分からない。                      |
-| `publish-invalid-title`         | ④    | タイトルの検証エラーでも、修正の採用と外部への公開は別の判断になる。              |
-| `publish-not-ready`             | ④    | 公開を許す証拠や候補の前提のどれが不足したかコードだけでは分からない。            |
-| `publish-poll-failed`           | ④    | リモートの観測に失敗し、すでに公開されたか確かめられない。                        |
-| `publish-pr-failed`             | ④    | PR の作成や更新の再送には、先にリモートとの照合が要る。                           |
-| `publish-push-failed`           | ④    | push の失敗後は送信済みか未確定で、再送も外部への書き込みになる。                 |
-| `publish-remote-head-changed`   | ④    | 公開先の先頭が変わり、上書きや承認の流用が起きうる。                              |
-| `publish-unavailable`           | ④    | 公開経路が使えず、別の宛先や資格情報への切り替えには人の権限が要る。              |
-| `recovery-deadline-passed`      | ③    | host が根拠を持って待てる期限を過ぎた。期限の延長は別の判断になる。               |
-| `remote-head-mismatch`          | ④    | リモートの先頭と承認対象が一致するか確かめられない。                              |
-| `scope-change`                  | ①    | 許可する作業範囲を広げるかは人が決める。                                          |
-| `secret-test-required`          | ②    | 秘密を使う実機の確認を人が行い、ホストに結果を持たせる。                          |
-| `siwc-missing`                  | ②    | Codex の認可を人がホストで用意する。                                              |
-| `siwc-rejected`                 | ②    | 拒否された Codex の認可を人がホストで取り直す。                                   |
-| `siwc-unavailable`              | ②    | Keychain と接続を人がホストで確認する。                                           |
-| `specification`                 | ①    | 望む振る舞いを新しく決める必要がある。                                            |
-| `toolchain-profile`             | ④    | 環境の不足と実行プロファイルの権限不足をコードだけでは切り分けられない。          |
-| `unexpected-pr-state`           | ④    | 想定外の外部状態で、公開やマージの結果を誤認しうる。                              |
-| `usage-limit`                   | ②    | 確認できる自動再開条件がない場合は、人が利用枠の状態を扱う。                      |
-| `verification-config-changed`   | ④    | 候補の採点を決める実効入力が変わり、以前の結果を流用できない。                    |
-| `verification-unconfigured`     | ④    | 何を合格とするかの設定がなく、当番が補うと受け入れ条件を変えうる。                |
-| `withdraw-pending`              | ④    | 取り下げと PR のクローズが決着しておらず、外部状態との照合が要る。                |
-| `worker-path-rules-too-large`   | ④    | パスの制約を切り詰めると禁止された編集を許しうる。                                |
-| `workflow-v1-configured`        | ②    | v2 を使うには人が対象の private 設定を整える必要がある。                          |
-| `investigator-human`            | ③    | 診断や計画し直しからの引き継ぎ。診断不能以外も含むため D2 の理由で絞る。          |
-| `investigator-replan`           | ④    | 計画し直しには Task の置き換えや取り下げが続きうる。詳細は D15 の経路に任せる。   |
-| `repair-failed`                 | ③    | 既存の修理経路が止まった。診断の理由と下書きの有無を D2 で照合する。              |
+| 保留理由のコード                     | 分類 | 根拠                                                                              |
+| ------------------------------------ | ---- | --------------------------------------------------------------------------------- |
+| `approval-inputs-unavailable`        | ④    | 承認と候補を照合する入力が欠け、同じ承認を使えるか確かめられない。                |
+| `approval-stale`                     | ④    | 既存の承認と現在の候補や検査の組が一致するかが問題になる。                        |
+| `merge-blocked`                      | ④    | マージを阻むリモート条件の解消には保護や承認が関わりうる。                        |
+| `merge-unconfirmed`                  | ④    | マージがすでに起きた可能性があり、再送にはリモートとの照合が必要。                |
+| `merge-rejected`                     | ④    | リモートが拒否したマージの再送や条件の変更には外部への効果がある。                |
+| `merge-method-not-allowed`           | ④    | 別のマージ方法を選ぶと、承認された操作と意味が変わりうる。                        |
+| `remote-checks-failed`               | ④    | リモートの検査に落ちた候補を通すと、基点の保護を迂回しうる。                      |
+| `remote-merge-queue`                 | ④    | 外部のマージキューに入った PR の状態と操作の帰属を照合する必要がある。            |
+| `pr-retargeted`                      | ④    | PR の送り先が変わり、承認を結び付けた基点の前提が崩れる。                         |
+| `auth-required`                      | ②    | 認証の用意は Operator がホストで行う。                                            |
+| `authentication-failed`              | ②    | 失効などを調べて認証を戻すにはホストでの手作業が要る。                            |
+| `auto-merge-enabled`                 | ④    | PR 側の自動マージがすでに外部で効きうる。                                         |
+| `check-config-invalid`               | ④    | 採点方法の読み替えや修正が検査を弱めうる。                                        |
+| `codex-auth`                         | ②    | Codex のホスト認証を整えるのは Operator の作業。                                  |
+| `config-invalid`                     | ④    | コードだけでは効かなくなった設定を特定できず、方針や権限が関わりうる。            |
+| `credentials-detached`               | ②    | 外れた資格情報と実行環境の接続は人が確認する。                                    |
+| `env-unconfigured`                   | ②    | 対象で使う実行環境をホスト側で構成する必要がある。                                |
+| `env-update-disabled`                | ④    | 環境更新の許可を変えると Task の実効権限が広がりうる。                            |
+| `environment-resolve-config-changed` | ④    | 候補の依存関係を解決する前に、変わったプロジェクトと Goal の設定を確認する。      |
+| `environment-resolve-interrupted`    | ④    | 依存関係の解決が中断し、起動が許可されていた場合は VM が残っていないか確かめる。  |
+| `foreign-head`                       | ④    | 先頭が Task の候補と結び付かず、第三者の差分を取り込むおそれがある。              |
+| `goal-dependency-invalid`            | ①    | 正しい依存先と Goal の進め方を決める必要がある。                                  |
+| `goal-text-too-large`                | ①    | 収まるように分けるには、保持する目的と受け入れ条件の判断が要る。                  |
+| `goal-waiting`                       | ④    | 依存待ちや Goal の保留の前提があり、コードだけでは何を解除できるか判別できない。  |
+| `host-check-env-missing`             | ②    | ホスト検査の承認依頼を作るために、候補が使う依存環境をホスト側で用意する。        |
+| `host-check-required`                | ④    | VM の外で行う検査には人の承認とホストの証拠が要る。                               |
+| `host-check-inputs-unavailable`      | ④    | ホスト検査を候補と照合する入力が欠けている。                                      |
+| `host-check-fault`                   | ④    | ホスト検査中の障害であり、検査結果やホスト状態を人が確かめる。                    |
+| `host-check-interrupted`             | ④    | ホスト検査が中断し、どこまで作用したかコードだけでは分からない。                  |
+| `executor-question`                  | ④    | 仕様・範囲・境界の質問と共通のコード。D2 の照会に限り、人に回す経路から分ける案。 |
+| `question-session-unavailable`       | ③    | 質問後に保存済みの会話を再開する経路が使えない。                                  |
+| `human-review`                       | ④    | 変更候補を受け入れる人のレビューが残っている。                                    |
+| `human-review-diff-unavailable`      | ④    | 人のレビューに必要な差分がなく、候補との結び付きを確かめられない。                |
+| `human-review-required`              | ④    | 人のレビューが必要な変更をエージェントが承認するとゲートを越える。                |
+| `instruction-layer-invalid`          | ④    | どの指示を有効にするかが決まらず、権限に関わる指示を落としうる。                  |
+| `instruction-layer-too-large`        | ④    | 指示を切り詰めると効くべき制約が失われうる。                                      |
+| `instruction-layer-unreadable`       | ④    | 読めない指示に必要な制約が含まれるか確かめられない。                              |
+| `merged-unbound`                     | ④    | 観測したマージを承認に結び付けられず、受理・取り下げには人の判断が要る。          |
+| `missing-goal-note`                  | ④    | 正本がなく、人の決定と AI の推測を照合できない。                                  |
+| `no-gates`                           | ④    | 合否を決める必須検査がなく、進めると検査を免除しうる。                            |
+| `gates-skipped`                      | ④    | 必須の検査が省略され、候補を通す証拠が欠けている。                                |
+| `planner-input-too-large`            | ③    | 現行の入力組み立てで Planner に渡せる量を超えた。入力を削る判断は別に扱う。       |
+| `planner-overturn-pending`           | ④    | 人が訂正した Planner の回答を反映する前に、実行中の処理の終了と結果を確認する。   |
+| `pr-closed`                          | ④    | 外部で閉じられた PR を開き直すかには、閉じた理由と外部への効果が関わる。          |
+| `publish-close-unconfirmed`          | ④    | 外部の PR を閉じたか未確定で、再送には照合が要る。                                |
+| `publish-comment-unsupported`        | ④    | コメント送信が使えないときに別の公開手段を選ぶ権限がない。                        |
+| `publish-disabled`                   | ④    | 公開への人の opt-in がなく、設定の代行は権限拡大になる。                          |
+| `publish-failed`                     | ④    | 一般的な公開失敗で外部への効果がどこまで起きたか分からない。                      |
+| `publish-invalid-title`              | ④    | タイトルの検証エラーでも、修正の採用と外部への公開は別の判断になる。              |
+| `publish-not-ready`                  | ④    | 公開を許す証拠や候補の前提のどれが不足したかコードだけでは分からない。            |
+| `publish-poll-failed`                | ④    | リモートの観測に失敗し、すでに公開されたか確かめられない。                        |
+| `publish-pr-failed`                  | ④    | PR の作成や更新の再送には、先にリモートとの照合が要る。                           |
+| `publish-push-failed`                | ④    | push の失敗後は送信済みか未確定で、再送も外部への書き込みになる。                 |
+| `publish-remote-head-changed`        | ④    | 公開先の先頭が変わり、上書きや承認の流用が起きうる。                              |
+| `publish-unavailable`                | ④    | 公開経路が使えず、別の宛先や資格情報への切り替えには人の権限が要る。              |
+| `recovery-deadline-passed`           | ③    | host が根拠を持って待てる期限を過ぎた。期限の延長は別の判断になる。               |
+| `remote-head-mismatch`               | ④    | リモートの先頭と承認対象が一致するか確かめられない。                              |
+| `scope-change`                       | ①    | 許可する作業範囲を広げるかは人が決める。                                          |
+| `secret-test-required`               | ②    | 秘密を使う実機の確認を人が行い、ホストに結果を持たせる。                          |
+| `siwc-missing`                       | ②    | Codex の認可を人がホストで用意する。                                              |
+| `siwc-rejected`                      | ②    | 拒否された Codex の認可を人がホストで取り直す。                                   |
+| `siwc-unavailable`                   | ②    | Keychain と接続を人がホストで確認する。                                           |
+| `specification`                      | ①    | 望む振る舞いを新しく決める必要がある。                                            |
+| `toolchain-profile`                  | ④    | 環境の不足と実行プロファイルの権限不足をコードだけでは切り分けられない。          |
+| `unexpected-pr-state`                | ④    | 想定外の外部状態で、公開やマージの結果を誤認しうる。                              |
+| `usage-limit`                        | ②    | 確認できる自動再開条件がない場合は、人が利用枠の状態を扱う。                      |
+| `verification-config-changed`        | ④    | 候補の採点を決める実効入力が変わり、以前の結果を流用できない。                    |
+| `verification-unconfigured`          | ④    | 何を合格とするかの設定がなく、当番が補うと受け入れ条件を変えうる。                |
+| `withdraw-pending`                   | ④    | 取り下げと PR のクローズが決着しておらず、外部状態との照合が要る。                |
+| `worker-path-rules-too-large`        | ④    | パスの制約を切り詰めると禁止された編集を許しうる。                                |
+| `workflow-v1-configured`             | ②    | v2 を使うには人が対象の private 設定を整える必要がある。                          |
+| `investigator-human`                 | ③    | 診断や計画し直しからの引き継ぎ。診断不能以外も含むため D2 の理由で絞る。          |
+| `investigator-replan`                | ④    | 計画し直しには Task の置き換えや取り下げが続きうる。詳細は D15 の経路に任せる。   |
+| `repair-failed`                      | ③    | 既存の修理経路が止まった。診断の理由と下書きの有無を D2 で照合する。              |
 
-行の根拠には、`fixedStops` の定義に加え、`src/local-orchestrator/operator-attention.ts` の
+行の根拠には、分類モデルの定義に加え、`src/local-orchestrator/operator-attention.ts` の
 `failureGuides`、`src/local-orchestrator/repair-store.ts` の `humanRepairPrerequisite`、
 `src/local-orchestrator/v2-task-action-rules.ts` の `v2TaskActionDecision`、
 `src/local-orchestrator/v2-host-check-store.ts` の `v2HostCheckAuthorization` を参照した。
 表は理由コードの意味に基づく設計上の分類である。全コードが現在の v2 で発生するかは未確認で、
 コードから個別の前提が分からない行は④に寄せた。
 
-`classifyStop` は、`fixedStops` の `diagnosable` を `human-only` かつ `diagnosable: true` として
+`classifyStop` は、`DiagnosableStopCode` に属するコードを `human-only` かつ `diagnosable: true` として
 返す。これは Investigator の入口であり、上の固定値の件数には入らない。`rate-limited`（旧
 `rate-limit`）、`transient-stage-retry`、`host-network-outage` は同関数の条件付きの分岐で、期限切れや
 再開条件が未確認のとき `human-only` になる。これらは D19 の待機・期限・人への引き継ぎに従う。
-未知のコードは `unknown-stop` として閉じる。固定表の新しい項目も、当番の許可対象に自動では入れない。
+未知のコードは `unknown-stop` として閉じる。モデルの新しい項目も、当番の許可対象に自動では入れない。
 
 ### D2. 当番が受ける保留
 

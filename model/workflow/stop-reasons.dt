@@ -1,0 +1,186 @@
+context Workflow {
+  enum HumanOnlyStopCode {
+    ApprovalInputsUnavailable
+    ApprovalStale
+    MergeBlocked
+    MergeUnconfirmed
+    MergeRejected
+    MergeMethodNotAllowed
+    RemoteChecksFailed
+    RemoteMergeQueue
+    PrRetargeted
+    AuthRequired
+    AuthenticationFailed
+    AutoMergeEnabled
+    CheckConfigInvalid
+    CodexAuth
+    ConfigInvalid
+    CredentialsDetached
+    EnvUnconfigured
+    EnvUpdateDisabled
+    EnvironmentResolveConfigChanged
+    EnvironmentResolveInterrupted
+    ForeignHead
+    GoalDependencyInvalid
+    GoalTextTooLarge
+    GoalWaiting
+    HostCheckEnvMissing
+    HostCheckInputsUnavailable
+    HostCheckRequired
+    HostCheckFault
+    HostCheckInterrupted
+    ExecutorQuestion
+    QuestionSessionUnavailable
+    HumanReview
+    HumanReviewDiffUnavailable
+    HumanReviewRequired
+    InstructionLayerInvalid
+    InstructionLayerTooLarge
+    InstructionLayerUnreadable
+    MergedUnbound
+    MissingGoalNote
+    NoGates
+    GatesSkipped
+    PlannerInputTooLarge
+    PlannerOverturnPending
+    PrClosed
+    PublishCloseUnconfirmed
+    PublishCommentUnsupported
+    PublishDisabled
+    PublishFailed
+    PublishInvalidTitle
+    PublishNotReady
+    PublishPollFailed
+    PublishPrFailed
+    PublishPushFailed
+    PublishRemoteHeadChanged
+    PublishUnavailable
+    RecoveryDeadlinePassed
+    RemoteHeadMismatch
+    ScopeChange
+    SecretTestRequired
+    SiwcMissing
+    SiwcRejected
+    SiwcUnavailable
+    Specification
+    ToolchainProfile
+    UnexpectedPrState
+    UsageLimit
+    VerificationConfigChanged
+    VerificationUnconfigured
+    WithdrawPending
+    WorkerPathRulesTooLarge
+    WorkflowV1Configured
+    InvestigatorHuman
+    InvestigatorReplan
+    RepairFailed
+  }
+
+  // 再開条件は確認できていない。Investigator はホストの検査と予算の範囲で回復を提案できる。
+  enum DiagnosableStopCode {
+    ActorFailed
+    ActorUnavailable
+    AttemptOpenFailed
+    BaseImportFailed
+    BaseUnavailable
+    BranchCollision
+    CandidateFailed
+    CheckCommandNotFound
+    ConductorError
+    ContextMismatch
+    ContractViolation
+    DirectoryPath
+    EnvBuildFailed
+    EnvFetchFailed
+    EnvMissing
+    EnvOutputCollision
+    EnvUpdateOutOfScope
+    FileLimits
+    GoalBaseMismatch
+    HostCheckVerificationRequired
+    HostError
+    Stalled
+    Environment
+    Infrastructure
+    Flaky
+    IntegrationInterrupted
+    IntegrationRejected
+    Interrupted
+    InvalidCommitSubject
+    InvalidTransition
+    MountBusy
+    NeedsScope
+    NoChanges
+    PromptTooLarge
+    QueueFull
+    ReadFailed
+    RebaseEmpty
+    Recycled
+    ReviewConcern
+    ScopeRequestUnrecorded
+    SessionBusy
+    SessionEnded
+    SessionStateInvalid
+    SessionStateTooLarge
+    ShellDisabled
+    StaleBase
+    TaskConstraints
+    TimedOut
+    VerificationDiffUnavailable
+    VerificationFailed
+    VerificationInfrastructure
+    VerificationSelectionChanged
+    VolumeDetached
+    WriteFailed
+  }
+
+  enum ScopeRecoveryStopCode {
+    ScopeReplan
+  }
+
+  enum BoundaryViolationStopCode {
+    AuditWriteFailed
+    AuthorityEscalation
+    CandidateMismatch
+    CheckApprovalRequired
+    ConfigTampered
+    HostCheckTampered
+    CredentialLeak
+    EnvLockMismatch
+    HostAuditUnavailable
+    IntegrationEvidence
+    IntegrationUncertain
+    PathViolation
+    PublishAuditFailed
+    PublishDestinationChanged
+    PublishScreenBlocked
+    PublishStaleHead
+    ScanIncomplete
+    UnauthorizedExternalEffect
+    UnauthorizedNetwork
+    UnsafeInputSymlink
+    VmBoundary
+    VolumeQuarantined
+  }
+
+  enum BudgetExhaustedStopCode {
+    BudgetExceeded
+    CheckpointLimit
+    CleanRebaseLimit
+    CollisionLimit
+    InterruptedLimit
+    JournalAttemptLimit
+    ReplanLimit
+    RepeatedScopeRequest
+    ReplanRetryLimit
+    RevisionLimit
+    RoundTripLimit
+    StageRetryLimit
+    TaskBudget
+  }
+
+  enum StopKind { HumanOnly Diagnosable ScopeRecovery BoundaryViolation BudgetExhausted }
+
+  // 分類関数の型を外れた入力に対する既定値。ホストは別途、登録を確認する。
+  function defaultStopKind(): StopKind { StopKind.BoundaryViolation }
+}
