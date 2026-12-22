@@ -183,7 +183,8 @@ export function plannerQuestionAsksHuman(
   return basis !== undefined && plannerQuestionHumanBases(db).has(basis);
 }
 
-// A terminal PR can still describe the candidate from before the correction.
+// Only a recorded publication of this PR and head establishes the window
+// in which a correction can still be missing from the terminal PR.
 export function plannerOverturnsSincePublish(
   db: Connection,
   taskId: string,
@@ -200,7 +201,7 @@ export function plannerOverturnsSincePublish(
          WHERE subject_kind = 'task' AND kind = 'task.publish-ready'
            AND subject_id = ?1 AND json_extract(data, '$.number') = ?2
            AND json_extract(data, '$.head') = ?3
-       ), 0)
+       ), events.rowid)
      ORDER BY rowid`,
     )
     .all(taskId, number, head);

@@ -13571,10 +13571,21 @@ function advisoryNotices(f: ReturnType<typeof fixture>, now = Date.now()) {
 }
 
 test("a Planner correction fences the advisory Check and keeps its credential notice until acknowledged", async () => {
+  await checkPlannerOverturnAdvisoryNotice(false);
+});
+
+test("an overlapping Reviewer settles before the advisory Check records a Planner correction's credential notice", async () => {
+  await checkPlannerOverturnAdvisoryNotice(true);
+});
+
+async function checkPlannerOverturnAdvisoryNotice(overlap: boolean) {
   using repo = checkRepository();
   const started = Promise.withResolvers<ConductorExecution>();
   const verdict = Promise.withResolvers<ExecResult>();
-  using f = fixture({
+  const reviewStarted = Promise.withResolvers<void>();
+  const reviewFinished = Promise.withResolvers<void>();
+  const options: Options = {
+    allowConcurrentSlots: overlap,
     candidatePin: repo.candidatePin,
     checkConfiguration: advisoryChecksConfig(repo.gitDir),
     questions: [routineQuestion],
@@ -13584,8 +13595,10 @@ test("a Planner correction fences the advisory Check and keeps its credential no
       started.resolve(f.store.requireConductorExecution());
       return verdict.promise;
     },
-  });
+  };
+  using f = fixture(options);
   const conductor = f.conductor(undefined, undefined, true);
+  const foreground = f.conductor(undefined, undefined, true);
   try {
     for (let i = 0; i < 6; i++) await conductor.tickAndWait();
     assert.equal(f.stage().stage, "human-review");
@@ -13601,6 +13614,27 @@ test("a Planner correction fences the advisory Check and keeps its credential no
       f.store.workflowRead((db) => advisory.mismatch(db)),
       undefined,
     );
+    let reviewer: string | undefined;
+    if (overlap) {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "ai-review",
+        reason: "fixture-rerun-review",
+        journalAttempt: f.stage().journalAttempt + 1,
+      });
+      options.runReview = async () => {
+        reviewStarted.resolve();
+        await reviewFinished.promise;
+      };
+      assert.equal(await foreground.tick(), true);
+      reviewer = foreground.executions[0]?.executionId;
+      assert.ok(reviewer);
+      await Promise.race([
+        reviewStarted.promise,
+        foreground.waitForCompletion(reviewer).then(() => {
+          assert.fail("Reviewer settled before the fixture ran");
+        }),
+      ]);
+    }
     const [answer] = f.store.plannerAnswerHistory().entries;
     assert.ok(answer?.canOverturn);
     assert.deepEqual(
@@ -13618,6 +13652,10 @@ test("a Planner correction fences the advisory Check and keeps its credential no
       "task-version-changed",
     );
     assert.equal(conductor.hasPendingAdvisoryChecks, false);
+    if (reviewer) {
+      reviewFinished.resolve();
+      await foreground.waitForCompletion(reviewer);
+    }
     verdict.resolve(checkExit(0, `Bearer ${"x".repeat(24)}`));
     await conductor.waitForCompletion(advisory.id);
     assert.partialDeepStrictEqual(f.stage(), {
@@ -13643,10 +13681,11 @@ test("a Planner correction fences the advisory Check and keeps its credential no
     assert.equal(advisoryNotices(f)[0]?.state, "seen");
     assert.deepEqual(advisoryNotices(f, expired), []);
   } finally {
+    reviewFinished.resolve();
     verdict.resolve(checkExit());
-    await conductor.stop();
+    await Promise.all([conductor.stop(), foreground.stop()]);
   }
-});
+}
 
 for (const retryExit of [0, 1] as const) {
   const status = retryExit === 0 ? "passed" : "failed";

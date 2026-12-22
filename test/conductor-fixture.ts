@@ -205,6 +205,9 @@ export function fixture(options: Options = {}) {
     const calls: string[] = [];
     const errors: { taskId: string; code: string }[] = [];
     const heldSlots = new Set<string>();
+    const advisorySlotOwner = options.allowConcurrentSlots
+      ? "advisory"
+      : taskId;
     const slotHeld = (owner = taskId) => heldSlots.has(owner);
     let slotRequests = 0;
     let canContinue = true;
@@ -213,9 +216,9 @@ export function fixture(options: Options = {}) {
     const holdSlot = (
       activeStore: typeof store,
       release: (() => void) | undefined,
+      owner = activeStore.currentConductorExecution?.subjectId ?? taskId,
     ) => {
       if (!release) return;
-      const owner = activeStore.currentConductorExecution?.subjectId ?? taskId;
       assert.equal(heldSlots.has(owner), false);
       if (!options.allowConcurrentSlots) assert.equal(heldSlots.size, 0);
       heldSlots.add(owner);
@@ -289,7 +292,11 @@ export function fixture(options: Options = {}) {
         }),
       tryAdvisoryVmSlot() {
         if (options.allowAdvisorySlot?.() === false || heldSlots.size) return;
-        return holdSlot(store, vmJobs ? vmJobs.conductor() : () => {});
+        return holdSlot(
+          store,
+          vmJobs ? vmJobs.conductor() : () => {},
+          advisorySlotOwner,
+        );
       },
       tryVmJobSlot(profile, failOnConfigError) {
         slotRequests++;
@@ -356,7 +363,12 @@ export function fixture(options: Options = {}) {
               ...(options.runCheck && {
                 verificationCheckRunner: {
                   async run(request) {
-                    assert.equal(slotHeld(task.id), true);
+                    const slotOwner =
+                      store.currentConductorExecution?.target.work ===
+                      "advisory-check"
+                        ? advisorySlotOwner
+                        : task.id;
+                    assert.equal(slotHeld(slotOwner), true);
                     assert.equal(request.commit, pin.candidate);
                     assert.equal(request.sandbox.verification, true);
                     assert.ok(
