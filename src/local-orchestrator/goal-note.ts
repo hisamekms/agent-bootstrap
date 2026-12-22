@@ -9,6 +9,7 @@ import {
   stringField,
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
+import { plannerQuestionGroundingFields } from "./question-schema.ts";
 
 export const GOAL_NOTE_LIMITS = {
   "purpose-acceptance": { entries: 1, bytes: 6 * GOAL_TEXT_MAX_BYTES + 8192 },
@@ -57,13 +58,17 @@ const purposeAcceptance = objectField({
     1,
   ),
 });
-const decision = objectField({
-  provenance,
-  /** Classified by the trusted host or a human. AI output never supplies this field. */
-  change: enumField("implementation", "specification", "scope"),
-  text: prose,
-  sources: arrayField(source, 32),
-});
+const decision = objectField(
+  {
+    provenance,
+    /** Classified by the trusted host or a human. AI output never supplies this field. */
+    change: enumField("implementation", "specification", "scope"),
+    text: prose,
+    sources: arrayField(source, 32),
+    provisional: objectField(plannerQuestionGroundingFields),
+  },
+  "provisional",
+);
 const qa = objectField({
   question: objectField({ provenance, text: prose }),
   response: {
@@ -214,6 +219,9 @@ function validAuthors(value: GoalNoteSections): boolean {
         humanOrPlanner(entry.provenance) &&
         (classifyDecisionChange(entry.change) === "allowed" ||
           entry.provenance.writer === "human") &&
+        (!entry.provisional ||
+          (entry.provenance.writer === "planner" &&
+            entry.provenance.taskId !== null)) &&
         adoptedAgentSources(entry.sources),
     ) &&
     value.qa.every(
@@ -578,9 +586,10 @@ export function sliceForActor(
   for (const entry of content.decisions) {
     records.push({
       section: "decisions",
-      treatment: humanAnswerIds.has(entry.provenance.sourceRecordId)
-        ? "data"
-        : "context",
+      treatment:
+        entry.provisional || humanAnswerIds.has(entry.provenance.sourceRecordId)
+          ? "data"
+          : "context",
       authority: isAuthor(entry.provenance, "human", "canonical")
         ? "human"
         : "ai",

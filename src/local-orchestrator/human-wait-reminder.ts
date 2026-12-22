@@ -238,6 +238,7 @@ function taskWaitStart(db: Connection, taskId: string) {
             SELECT value FROM json_each(?2)
             UNION ALL SELECT 'withdraw-pending'
             UNION ALL SELECT 'investigator-replan'
+            UNION ALL SELECT 'scope-replan'
           )
           AND json_extract(e.data, '$.stop.kind') IS NOT 'recoverable'
           AND json_extract(e.data, '$.recoveryWait') IS NULL

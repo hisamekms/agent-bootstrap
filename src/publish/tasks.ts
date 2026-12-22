@@ -8,6 +8,7 @@ import {
 import { reviewedPrDescription } from "./review-evidence.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
+import { plannerQuestionAnswers } from "../local-orchestrator/executor-question.ts";
 import {
   pullRequestContentDigest,
   renderTaskPullRequest,
@@ -3133,9 +3134,10 @@ export class TaskPublisher {
 
   async #prText(task: Task, state: Candidate) {
     const commitMessage = await this.#o.git.screen(state, this.#scan);
-    const check = this.#o.store.workflowRead((db) =>
-      v2TaskPullRequestCheck(db, state),
-    );
+    const { check, plannerAnswers } = this.#o.store.workflowRead((db) => ({
+      check: v2TaskPullRequestCheck(db, state),
+      plannerAnswers: plannerQuestionAnswers(db, task.id),
+    }));
     if (!check) throw new PublishError("publish-not-ready");
     const {
       title: taskTitle,
@@ -3152,6 +3154,7 @@ export class TaskPublisher {
       checkDigest: state.checkDigest,
       check,
       commitMessage,
+      plannerAnswers,
       commits: this.#o.commits,
     });
     await screen(

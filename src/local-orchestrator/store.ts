@@ -67,6 +67,7 @@ import {
   answerExecutorQuestion,
   escalateQuestion,
   executorQuestion,
+  plannerQuestionAnswers,
 } from "./executor-question.ts";
 import { validQuestionAnswerText } from "./question-schema.ts";
 import {
@@ -281,6 +282,7 @@ import {
 } from "../instruction-layers.ts";
 import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
 import {
+  canRecoverScopeExecution,
   validScopeRequestPaths,
   type ScopeRequestEvidence,
 } from "./scope-request.ts";
@@ -1544,7 +1546,7 @@ const eventColumns =
 // A v2 hold the host or the Investigator is still working on.
 const v2AutomaticHold = (
   s: string,
-) => `(${s}.hold_reason = 'investigator-replan'
+) => `(${s}.hold_reason IN ('investigator-replan', 'scope-replan')
   OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern'
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
@@ -3879,8 +3881,12 @@ export class OrchestratorStore {
         pullRequestUrl,
         lastStageProgressAt,
       });
+      const plannerAnswers = inbox
+        ? []
+        : plannerQuestionAnswers(db, state.taskId);
       return {
         ...view,
+        ...(plannerAnswers.length > 0 && { plannerAnswers }),
         ...(merge && {
           merge: {
             ...merge,
@@ -5661,7 +5667,10 @@ export class OrchestratorStore {
         });
         transitionV2Task(db, audit, old.taskId, old.revision, {
           stage: "withdrawn",
-          reason: "diagnosis-replan",
+          reason:
+            old.holdReason === "scope-replan"
+              ? "scope-replan"
+              : "diagnosis-replan",
           holdReason: null,
         });
         this.#run(
@@ -9130,17 +9139,26 @@ export class OrchestratorStore {
       reasonBytes,
       humanReviewPaths,
     }: TaskScopeRequest,
+    options?: { v2: true; recovered?: true },
   ): boolean {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const execution = required(this.#execution(identifier(executionId)));
+      const eligible = options?.recovered
+        ? execution.status === "failed" &&
+          execution.startedAt !== null &&
+          execution.requestedByJson === '{"kind":"host"}' &&
+          canRecoverScopeExecution(
+            execution.resultJson && JSON.parse(execution.resultJson)?.code,
+          )
+        : execution.status === "running";
       if (
-        !this.#taskImplementing(task) ||
+        !this.#taskImplementing(task, options) ||
         task.retries !== attempt ||
         execution.taskId !== task.id ||
         execution.actor !== "Executor" ||
         execution.mode !== "task" ||
-        execution.status !== "running"
+        !eligible
       )
         throw new OrchestratorStoreError("invalid-transition");
       if (
@@ -9169,6 +9187,7 @@ export class OrchestratorStore {
                 paths,
                 reasonDigest,
                 reasonBytes,
+                ...(options?.recovered && { recovered: true }),
                 ...(humanReviewPaths !== undefined && { humanReviewPaths }),
               },
               { executionId },
@@ -9176,9 +9195,9 @@ export class OrchestratorStore {
           })
           .deferred();
         return true;
-      } catch {
-        // A rejected evidence write rolls back independently. The caller
-        // can still record the failure as no-changes.
+      } catch (error) {
+        if (options?.v2) throw error;
+        // v1 can still record the failure as no-changes.
         return false;
       }
     });

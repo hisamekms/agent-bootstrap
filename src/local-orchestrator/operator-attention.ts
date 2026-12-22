@@ -977,6 +977,11 @@ for (const [code, label, why] of [
     "この Goal で続けて計画し直せる回数の上限に達しました。Task の実行の記録を確認してください。",
   ],
   [
+    "replan-retry-limit",
+    "計画し直しの再試行上限に達した",
+    "Planner による計画し直しの試行上限に達しました。Task の実行の記録を確認してください。",
+  ],
+  [
     "investigator-human",
     "Operator の確認が必要",
     "Task の実行の記録を確認し、原因を解消してから次の対応を決めてください。",
@@ -985,6 +990,11 @@ for (const [code, label, why] of [
     "investigator-replan",
     "Planner による計画し直しを待っている",
     "Conductor は診断をもとに Planner に次の Task の計画を依頼します。",
+  ],
+  [
+    "scope-replan",
+    "Planner による計画し直しを待っている",
+    "Conductor は範囲の依頼をもとに Planner に次の Task の計画を依頼します。",
   ],
   [
     "checkpoint-limit",

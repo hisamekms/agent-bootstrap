@@ -5,6 +5,7 @@ import {
   type CommitConvention,
 } from "../commit-convention.ts";
 import { PublishError } from "./port.ts";
+import type { RecordedPlannerQuestionAnswer } from "../local-orchestrator/executor-question.ts";
 
 export function pullRequestContentDigest(title: string, body: string) {
   return createHash("sha256")
@@ -52,12 +53,16 @@ function cap(text: string, limit: number, marker: string) {
     : text.slice(0, limit - marker.length).toWellFormed() + marker;
 }
 
-function fencedDescription(text: string) {
+function fencedText(text: string) {
   let fenceLength = 3;
   for (const run of text.matchAll(/`+/g))
     fenceLength = Math.max(fenceLength, run[0].length + 1);
   const fence = "`".repeat(fenceLength);
-  return `${DESCRIPTION_INTRO}${fence}text\n${text}\n${fence}\n\n`;
+  return `${fence}text\n${text}\n${fence}`;
+}
+
+function fencedDescription(text: string) {
+  return `${DESCRIPTION_INTRO}${fencedText(text)}\n\n`;
 }
 
 function fitDescription(text: string, available: number) {
@@ -90,6 +95,31 @@ function fitDescription(text: string, available: number) {
   return { description, section };
 }
 
+function fitPlannerAnswers(
+  answers: readonly RecordedPlannerQuestionAnswer[],
+  available: number,
+) {
+  if (answers.length === 0) return "";
+  const heading = "\n\n## Planner が答えた質問";
+  const entries = answers.map(
+    ({ questionText, text, basis, citations }) =>
+      "\n\n" +
+      fencedText(
+        `質問\n${display(questionText)}\n\n回答（暫定）\n${display(text)}\n\n根拠（${basis}）\n${citations.join("\n")}`,
+      ),
+  );
+  const full = heading + entries.join("");
+  if (full.length <= available) return full;
+  const omitted = "\n\n[一部の回答は Workplace の Task 詳細に表示]";
+  if (heading.length + omitted.length > available) return "";
+  let section = heading;
+  for (const entry of entries) {
+    if (section.length + entry.length + omitted.length > available) break;
+    section += entry;
+  }
+  return section + omitted;
+}
+
 export function renderTaskPullRequest({
   taskRef,
   taskTitle,
@@ -100,6 +130,7 @@ export function renderTaskPullRequest({
   check,
   commitMessage,
   commits,
+  plannerAnswers = [],
 }: {
   taskRef: string;
   taskTitle: string;
@@ -110,6 +141,7 @@ export function renderTaskPullRequest({
   check: TaskPullRequestCheck;
   commitMessage: string;
   commits?: CommitConvention | undefined;
+  plannerAnswers?: readonly RecordedPlannerQuestionAnswer[];
 }) {
   const [subject = "", ...messageBody] = commitMessage.split("\n");
   let title = display(subject);
@@ -124,11 +156,14 @@ export function renderTaskPullRequest({
       .join("\n")
       .trim(),
   );
-  const hostSections = [
+  const taskSections = [
     `## Task ${taskRef}\n\n${display(taskTitle)}\n\n${display(taskDescription)}`,
     `## Acceptance criteria\n\n${acceptance.map((line) => `- ${display(line)}`).join("\n")}`,
     `## Verification\n\n${check.status} at \`${candidateCommit}\`${checkDigest ? `\n\nCheck version: \`${checkDigest}\`` : ""}\n\n${display(check.result ?? "")}`,
   ].join("\n\n");
+  const hostSections =
+    taskSections +
+    fitPlannerAnswers(plannerAnswers, TASK_PR_BODY_LIMIT - taskSections.length);
   const { description, section } = fitDescription(
     descriptionText,
     TASK_PR_BODY_LIMIT - hostSections.length,
