@@ -105,7 +105,7 @@ function fitPlannerAnswers(
     ({ questionText, text, basis, citations }) =>
       "\n\n" +
       fencedText(
-        `質問\n${display(questionText)}\n\n回答（暫定）\n${display(text)}\n\n根拠（${basis}）\n${citations.join("\n")}`,
+        `質問\n${display(questionText)}\n\n回答（暫定）\n${display(text)}\n\n根拠（${basis}）\n${citations.map(display).join("\n")}`,
       ),
   );
   const full = heading + entries.join("");

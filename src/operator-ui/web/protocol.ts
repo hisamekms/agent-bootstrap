@@ -1591,7 +1591,15 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
             value.plannerQuestionCandidates.every(
               (entry) =>
                 record(entry) &&
-                keys(entry, ["id", "taskId", "taskRef", "basis", "digest"]) &&
+                keys(entry, [
+                  "id",
+                  "taskId",
+                  "taskRef",
+                  "basis",
+                  "digest",
+                  "questionText",
+                  "text",
+                ]) &&
                 token(
                   entry.id,
                   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
@@ -1602,7 +1610,11 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
                   plannerQuestionGroundingFields.basis,
                   entry.basis,
                 ) &&
-                token(entry.digest, /^[0-9a-f]{64}$/),
+                token(entry.digest, /^[0-9a-f]{64}$/) &&
+                typeof entry.questionText === "string" &&
+                count(entry.questionText.length, 1, 2048) &&
+                typeof entry.text === "string" &&
+                count(entry.text.length, 1, 2048),
             )))
       );
     }

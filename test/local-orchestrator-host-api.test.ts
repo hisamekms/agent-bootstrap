@@ -1068,6 +1068,33 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
   };
   assert.deepEqual(await read(), { stage: "plan", holdReason: null });
   assert.deepEqual(await inbox(), []);
+  const plannerText = "Use the existing fixture order.";
+  store.workflowWrite((_db, audit) => {
+    const questionId = randomUUID();
+    const grayId = audit.append("policy.gray-allowed", "task", taskId, {
+      category: "planner-answered-question",
+      questionId,
+      questionText: "Which order should I use?",
+      basis: "repo-doc",
+      citations: ["README.md"],
+    });
+    audit.append("task.question-answered", "task", taskId, {
+      id: questionId,
+      writer: "planner",
+      grayId,
+      text: plannerText,
+    });
+  });
+  assert.equal(
+    store.v2TaskOperatorView(taskId)?.plannerAnswers?.[0]?.text,
+    plannerText,
+  );
+  const { isError, data } = await client.call("get_goal", { id: goalId });
+  assert.equal(isError, false);
+  assert.doesNotMatch(
+    JSON.stringify(data),
+    /plannerAnswers|Use the existing fixture order/,
+  );
   store.workflowWrite((db, audit) =>
     transitionV2Task(db, audit, taskId, 1, {
       stage: "plan",
