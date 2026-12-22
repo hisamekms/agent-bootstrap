@@ -1135,22 +1135,30 @@ test("Provisioner classifies Bun download errors as fetch failures without a gat
   }
 });
 
-test("Provisioner reports transient evidence from an audited registry connection failure", async (t) => {
+async function checkConnectionFailure(
+  t: TestContext,
+  aborted: boolean,
+  lockMismatch: boolean,
+  code: EnvironmentError["code"],
+) {
   const { env, store } = await fixture(t);
+  const controller = new AbortController();
   await assert.rejects(
     provisionEnvironment(input, {
       env,
       store,
+      signal: controller.signal,
       msbHome: env.XDG_STATE_HOME,
       async run(args) {
         if (args[0] === "list") return { code: 0, stdout: "[]" };
+        const installing =
+          args[0] === "exec" &&
+          args.join(" ").includes("--network-concurrency");
+        if (installing && aborted) controller.abort();
         return {
-          code:
-            args[0] === "exec" &&
-            args.join(" ").includes("--network-concurrency")
-              ? 1
-              : 0,
+          code: installing ? 1 : 0,
           stdout: "",
+          ...(installing && lockMismatch && { stderr: "frozen lockfile" }),
         };
       },
       async openGateway({ policy, executionId, audit, sandboxLabel }) {
@@ -1190,15 +1198,42 @@ test("Provisioner reports transient evidence from an audited registry connection
     }),
     (error) => {
       assert.ok(error instanceof EnvironmentError);
-      assert.equal(error.code, "env-fetch-failed");
-      assert.partialDeepStrictEqual(error.networkTransient, {
-        kind: "network-transient",
-        evidence: { connectFailed: 1 },
-      });
+      assert.equal(error.code, code);
+      if (aborted || lockMismatch)
+        assert.equal(error.networkTransient, undefined);
+      else
+        assert.partialDeepStrictEqual(error.networkTransient, {
+          kind: "network-transient",
+          evidence: { connectFailed: 1 },
+        });
       return true;
     },
   );
-});
+}
+
+for (const [name, aborted, lockMismatch, code] of [
+  [
+    "reports transient evidence from an audited registry connection failure",
+    false,
+    false,
+    "env-fetch-failed",
+  ],
+  [
+    "omits transient evidence when a registry connection failure is followed by cancellation",
+    true,
+    false,
+    "env-fetch-failed",
+  ],
+  [
+    "preserves a lock mismatch despite an audited registry connection failure",
+    false,
+    true,
+    "env-lock-mismatch",
+  ],
+] as const) {
+  test(`Provisioner ${name}`, (t) =>
+    checkConnectionFailure(t, aborted, lockMismatch, code));
+}
 
 test("environment enabled is a private boolean and local settings override the user", () => {
   const value = (enabled: unknown) => ({

@@ -96,6 +96,21 @@ test("rebuild is available from a collision-limit hold", () => {
   );
 });
 
+for (const [name, state] of [
+  ["a review-concern hold", { ...currentState, holdReason: "review-concern" }],
+  [
+    "a collision-limit hold in Plan",
+    { ...currentState, stage: "plan", holdReason: "collision-limit" },
+  ],
+] as const) {
+  test(`rebuild rejects ${name}`, () => {
+    assert.equal(
+      v2TaskActionStateError("rebuild", { ...stateFacts, state }),
+      invalid,
+    );
+  });
+}
+
 type ActionFacts = Parameters<typeof v2TaskActionDecision>[1];
 const reviewState = {
   stage: "human-review",

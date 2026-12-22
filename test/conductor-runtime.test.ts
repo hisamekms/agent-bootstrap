@@ -9086,6 +9086,31 @@ test("Investigator only attaches a diagnosis to a collision-limit hold", async (
   assert.deepEqual(env.feedback, []);
 });
 
+test("collision rebuild cannot import a base when effect authorization cannot be recorded", async () => {
+  const imports: string[] = [];
+  using env = fixture({
+    async importV2Base(base) {
+      imports.push(base);
+    },
+  });
+  const conductor = await implement(env);
+  const held = holdForDiagnosis(env, "collision-limit", env.taskId, {
+    collisions: 3,
+  });
+  env.store.operatorV2TaskAction(env.taskId, held.revision, "rebuild", "cli");
+  const before = env.stage();
+  env.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER reject_rebuild_effect BEFORE INSERT ON events
+    WHEN NEW.kind = 'conductor.effect-authorized'
+    BEGIN SELECT RAISE(ABORT, 'fixture fault'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.deepEqual(imports, []);
+  assert.deepEqual(env.stage(), before);
+});
+
 test("collision rebuild resumes base preparation and retries a later Check without rebuilding again", async () => {
   const latest = "f".repeat(40);
   let mainUnavailable = false;
