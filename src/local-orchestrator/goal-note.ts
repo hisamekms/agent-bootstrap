@@ -472,7 +472,6 @@ export function createGoalNote(
     agentData(author) ||
     isAuthor(author, "reviewer", "ai-judgment") ||
     isAuthor(author, "conductor", "ai-judgment") ||
-    isAuthor(author, "conductor", "host-record") ||
     hostAuthor
   ))
     return { ok: false, error: "invalid-provenance" };

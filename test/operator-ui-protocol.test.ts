@@ -99,6 +99,7 @@ test("Workplace validates adopted rules and improvement write receipts", () => {
     "decision.markReviewCorrectionsSeen",
     "decision.removeRule",
     "inbox.returnSample",
+    "inbox.acknowledgeAdvisoryNotice",
   ] as const) {
     assert.equal(validTaskChanges(method, {}), true);
     assert.equal(validTaskChanges(method, { detail: "unexpected" }), false);

@@ -1,12 +1,29 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  resumableV2Hold,
   runningV2HostCheckError,
   v2TaskActionDecision,
   v2TaskActionStateError,
   v2TaskCheckRequestMatches,
   type V2TaskAction,
 } from "../src/local-orchestrator/v2-task-action-rules.ts";
+
+test("the UI does not offer Resume while a Planner correction waits for execution", () => {
+  assert.equal(
+    resumableV2Hold({
+      stage: "ai-review",
+      holdReason: "planner-overturn-pending",
+    }),
+    false,
+  );
+});
+
+test("a Check credential-leak hold is resumable only with a pending Planner correction", () => {
+  const hold = { stage: "check", holdReason: "credential-leak" } as const;
+  assert.equal(resumableV2Hold(hold, true), true);
+  assert.equal(resumableV2Hold(hold, false), false);
+});
 
 for (const [name, job, expected] of [
   ["no job", null, null],
@@ -68,6 +85,11 @@ for (const action of Object.keys(actions) as V2TaskAction[]) {
       { state: { ...currentState, holdReason: "withdraw-pending" } },
       invalid,
     ],
+    [
+      "Planner correction pending",
+      { state: { ...currentState, holdReason: "planner-overturn-pending" } },
+      action === "withdraw" ? null : invalid,
+    ],
     ["host Check job exists", { hostCheckPresent: true }, invalid],
     ["Goal discarding", { goalDiscarding: true }, discardError],
     [
@@ -125,6 +147,7 @@ const actionFacts: ActionFacts = {
   checkRequestMatches: false,
   checkConfigurationCurrent: false,
   heldMergeObserved: false,
+  plannerOverturnBoundaryHeld: false,
 };
 const queued = { ...reviewState, stage: "merge-queue" } as const;
 const heldForMerge = { ...queued, holdReason: "merged-unbound" } as const;

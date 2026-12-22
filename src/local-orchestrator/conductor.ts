@@ -47,6 +47,7 @@ export type ConductorEvent =
         | "approval-void"
         | "operator-approve"
         | "operator-revise"
+        | "planner-overturned"
         | "operator-withdraw"
         | "operator-resume"
         | "pr-opened"
@@ -115,6 +116,7 @@ const eventCommands = {
   "approval-void": commands.approvalVoid,
   "operator-approve": commands.operatorApprove,
   "operator-revise": commands.operatorRevise,
+  "planner-overturned": commands.operatorOverturnPlanner,
   "operator-withdraw": commands.operatorWithdraw,
   "operator-resume": commands.operatorResume,
   "pr-opened": commands.prOpened,

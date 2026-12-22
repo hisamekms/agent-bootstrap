@@ -3,6 +3,7 @@ import { parseConfig } from "../src/config/layers.ts";
 import { mergeQueuePatchId } from "../src/local-orchestrator/merge-queue.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
+import { pendingPlannerAnswerCorrections } from "../src/local-orchestrator/goal-planning-store.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { planGoal } from "../src/local-orchestrator/goal-planning.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
@@ -20,6 +21,7 @@ import { stages } from "../src/local-orchestrator/conductor.ts";
 import {
   answerExecutorQuestion,
   executorQuestion,
+  plannerOverturnsSincePublish,
   saveExecutorQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
 import type { V2TaskWaitKind } from "../src/local-orchestrator/v2-task-operator-view.ts";
@@ -227,6 +229,7 @@ function fixture(sibling?: {
   let remoteMain = main;
   let remoteHead: string | null = null;
   let pull: PublishPullRequest | null = null;
+  const replacedPulls = new Map<number, PublishPullRequest>();
   let crash:
     | { step: string; timing: "before" | "after"; interrupt: () => void }
     | undefined;
@@ -299,17 +302,24 @@ function fixture(sibling?: {
       return pull?.state === "open" ? pull : null;
     },
     async readPullRequest(_, number) {
-      assert.ok(pull);
-      assert.equal(number, pull.number);
-      return { ...pull };
+      const current =
+        pull?.number === number ? pull : replacedPulls.get(number);
+      assert.ok(current);
+      return { ...current };
     },
     async openPullRequest(_, title, body) {
       expectedStep("create-pr");
       assert.ok(remoteHead);
-      assert.equal(pull, null);
+      if (pull) {
+        assert.equal(pull.state, "closed");
+        replacedPulls.set(pull.number, pull);
+      }
       text = { title, body };
+      const number = pull ? pull.number + 1 : identity.number;
       pull = {
         ...identity,
+        number,
+        url: `https://github.com/example/docs/pull/${number}`,
         state: "open",
         head: remoteHead,
         baseHead: remoteMain,
@@ -1008,6 +1018,7 @@ test("Inbox follows all classified holds, legacy aliases and unknown codes", asy
     ["investigator-replan", "investigator-replan"],
     ["scope-replan", "scope-replan"],
     ["withdraw-pending", "withdraw-task-pr"],
+    ["planner-overturn-pending", "apply-planner-overturn"],
   ]);
   // The journal stores free-form reasons from actors and older releases.
   // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
@@ -7593,6 +7604,379 @@ test("an old PR merged during check after a clean rebase is held as merged-unbou
   await publisher.tick();
   assert.equal(f.stage().holdReason, "merged-unbound");
 });
+
+function recordPlannerAnswer(f: ReturnType<typeof fixture>) {
+  f.store.workflowWrite((db, audit) => {
+    const task = f.stage();
+    saveExecutorQuestion(
+      db,
+      audit,
+      task,
+      {
+        kind: "routine",
+        target: "ordering",
+        evidence: "The guide uses ascending order.",
+        text: "Which order should the example use?",
+      },
+      "executor",
+    );
+    assert.ok(
+      answerExecutorQuestion(
+        db,
+        audit,
+        task,
+        executorQuestion(db, task)!,
+        "Use ascending order.",
+        {
+          writer: "planner",
+          executionId: "planner",
+          grounding: { basis: "repo-doc", citations: ["docs/guide.md:1"] },
+        },
+      ).ok,
+    );
+  });
+}
+
+for (const terminal of [
+  "closed",
+  "merged",
+  "merged-without-publication",
+] as const) {
+  test(`a corrected Task republished to the same PR has no pending correction when it is ${terminal}`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    const originalPr = f.pr()!;
+    f.action("revise", "Add an example.");
+    recordPlannerAnswer(f);
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "revision" } },
+    );
+    assert.equal(f.stage().stage, "implement");
+
+    f.ready(main, newMain);
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.pr(), {
+      number: originalPr.number,
+      head: newMain,
+    });
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.publish-ready")?.data,
+      { number: originalPr.number, head: newMain },
+    );
+    const mutations = [...f.mutations];
+    if (terminal === "closed") {
+      f.prState({ state: "closed" });
+      await publisher.tick();
+      assert.partialDeepStrictEqual(f.stage(), {
+        holdReason: "pr-closed",
+        prNumber: originalPr.number,
+      });
+    } else {
+      f.merge(
+        terminal === "merged-without-publication" ? { head: mergedHead } : {},
+      );
+      await publisher.tick();
+      assert.equal(f.stage().holdReason, "merged-unbound");
+      f.action("accept-merged");
+      assert.equal(f.stage().stage, "done");
+      assert.deepEqual(
+        f.store.workflowRead((db) =>
+          pendingPlannerAnswerCorrections(db, f.goalId),
+        ),
+        [],
+      );
+    }
+    assert.deepEqual(f.mutations, mutations);
+  });
+}
+
+test("accepting an unpublished merged head sends the pending correction to the Planner", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const { number, head } = f.pr()!;
+  assert.equal(head, candidate);
+  f.action("revise", "Add an example.");
+  recordPlannerAnswer(f);
+  const [answer] = f.store.plannerAnswerHistory().entries;
+  assert.ok(answer?.canOverturn);
+  assert.deepEqual(
+    await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+      taskRef: answer.taskRef,
+      answerEventId: answer.answerEventId,
+      expectedRevision: answer.revision,
+      text: "Use descending order.",
+    }),
+    { result: { delivery: "revision" } },
+  );
+  const correctionId = f
+    .events()
+    .find(({ kind }) => kind === "decision.planner-overturned")!.id;
+
+  f.remote(newMain);
+  f.merge({ head: newMain });
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+  f.action("accept-merged");
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "done",
+    candidateCommit: newMain,
+  });
+  assert.deepEqual(
+    f
+      .events()
+      .find(({ kind }) => kind === "task.planner-correction-after-merge")?.data,
+    { correctionId, number },
+  );
+  const corrections = f.store.workflowRead((db) =>
+    pendingPlannerAnswerCorrections(db, f.goalId),
+  );
+  assert.deepEqual(
+    corrections.map(({ id }) => id),
+    [correctionId],
+  );
+  assert.equal(f.store.nextGoalPlanningTurn()?.goal.id, f.goalId);
+});
+
+test("publisher polling preserves a pending correction's boundary hold", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("revise", "Add an example.");
+  recordPlannerAnswer(f);
+  const run = f.store.reserveConductorExecution(randomUUID(), {
+    work: "stage",
+    task: f.stage(),
+  });
+  assert.ok(run);
+  try {
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+  } finally {
+    run.boundaryStop = { kind: "boundary-violation", code: "credential-leak" };
+    f.store.settleConductorExecution(run, {
+      executionId: run.id,
+      outcome: "failed",
+    });
+  }
+
+  const held = f.stage();
+  assert.equal(held.holdReason, "credential-leak");
+  f.merge();
+  await publisher.tick();
+  assert.deepEqual(f.stage(), held);
+  f.action("resume");
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+});
+
+test("a correction made after merge is not a pre-merge correction missing from the PR", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("revise", "Add an example.");
+  recordPlannerAnswer(f);
+  f.ready(main, newMain);
+  await publisher.tick();
+  const { number, head } = f.pr()!;
+  f.merge();
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+  f.action("accept-merged");
+  const [answer] = f.store.plannerAnswerHistory().entries;
+  assert.ok(answer?.canOverturn);
+  assert.deepEqual(
+    await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+      taskRef: answer.taskRef,
+      answerEventId: answer.answerEventId,
+      expectedRevision: answer.revision,
+      text: "Use descending order.",
+    }),
+    { result: { delivery: "planning" } },
+  );
+  assert.equal(
+    f.store.workflowRead((db) => pendingPlannerAnswerCorrections(db, f.goalId))
+      .length,
+    1,
+  );
+  assert.deepEqual(
+    f.store.workflowRead((db) =>
+      plannerOverturnsSincePublish(db, f.taskId, number, head),
+    ),
+    [],
+  );
+});
+
+test("a closed PR with a foreign head holds before implementing the Planner correction", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const { number, head } = f.pr()!;
+  assert.notEqual(head, newMain);
+  f.action("revise", "Add an example.");
+  recordPlannerAnswer(f);
+  const [answer] = f.store.plannerAnswerHistory().entries;
+  assert.ok(answer?.canOverturn);
+  assert.deepEqual(
+    await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+      taskRef: answer.taskRef,
+      answerEventId: answer.answerEventId,
+      expectedRevision: answer.revision,
+      text: "Use descending order.",
+    }),
+    { result: { delivery: "revision" } },
+  );
+  const revised = f.stage();
+  f.remote(newMain);
+  f.prState({ head: newMain, state: "closed" });
+  await publisher.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: "pr-closed",
+    prNumber: number,
+    journalAttempt: revised.journalAttempt,
+  });
+  assert.equal(f.store.nextStartableV2Task(), null);
+  assert.equal(f.mutations.filter((step) => step === "create-pr").length, 1);
+});
+
+for (const remoteState of ["closed", "merged"] as const) {
+  test(`a PR going ${remoteState} during AiReview preserves the Planner correction`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    const originalPr = f.pr()!.number;
+    f.action("revise", "Add an example.");
+    recordPlannerAnswer(f);
+    const reviewing = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "ai-review",
+      reason: "check-passed",
+      candidateCommit: newMain,
+      candidateDigest: digest,
+    })!;
+    const run = f.store.reserveConductorExecution(randomUUID(), {
+      work: "stage",
+      task: reviewing,
+    });
+    assert.ok(run);
+    try {
+      const [answer] = f.store.plannerAnswerHistory().entries;
+      assert.ok(answer?.canOverturn);
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+          taskRef: answer.taskRef,
+          answerEventId: answer.answerEventId,
+          expectedRevision: answer.revision,
+          text: "Use descending order.",
+        }),
+        { result: { delivery: "pending" } },
+      );
+      if (remoteState === "merged") f.merge();
+      else f.prState({ state: "closed" });
+      const pending = f.stage();
+      await publisher.tick();
+      assert.equal(pending.holdReason, "planner-overturn-pending");
+      assert.deepEqual(f.stage(), pending);
+    } finally {
+      f.store.settleConductorExecution(run, {
+        executionId: run.id,
+        outcome: "succeeded",
+      });
+    }
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      prNumber: originalPr,
+      journalAttempt: reviewing.journalAttempt + 1,
+      roundTrips: reviewing.roundTrips + 1,
+    });
+    await publisher.tick();
+    assert.match(f.store.v2OperatorNote(f.taskId)!, /Use descending order/);
+    if (remoteState === "closed") {
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "implement",
+        holdReason: null,
+      });
+      f.ready(main, newMain);
+      f.crashAfter("create-pr");
+      await assert.rejects(publisher.tick(), /simulated crash/);
+      assert.equal(f.stage().prNumber, originalPr);
+      await f.publisher().tick();
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "human-review",
+        holdReason: null,
+        prNumber: originalPr + 1,
+      });
+      assert.equal(
+        f.mutations.filter((step) => step === "create-pr").length,
+        2,
+      );
+    } else {
+      const held = f.stage();
+      assert.equal(held.holdReason, "merged-unbound");
+      f.store.workflowWrite((db) =>
+        db.exec(`
+        CREATE TRIGGER reject_planner_correction_handoff BEFORE INSERT ON events
+        WHEN NEW.kind = 'task.planner-correction-after-merge'
+        BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;
+      `),
+      );
+      assert.throws(() => f.action("accept-merged"), { code: "write-failed" });
+      using reopened = openTestStore(f.filename);
+      const { store } = reopened;
+      assert.deepEqual(store.v2Task(f.taskId), held);
+      assert.deepEqual(
+        store.workflowRead((db) =>
+          pendingPlannerAnswerCorrections(db, f.goalId),
+        ),
+        [],
+      );
+      store.workflowWrite((db) =>
+        db.exec("DROP TRIGGER reject_planner_correction_handoff"),
+      );
+      store.operatorV2TaskAction(
+        f.taskId,
+        held.revision,
+        "accept-merged",
+        "operator-ui",
+      );
+      assert.equal(store.v2Task(f.taskId)?.stage, "done");
+      const [correction] = store.workflowRead((db) =>
+        pendingPlannerAnswerCorrections(db, f.goalId),
+      );
+      assert.equal(
+        correction?.id,
+        f.events().find(({ kind }) => kind === "decision.planner-overturned")
+          ?.id,
+      );
+      assert.equal(store.nextGoalPlanningTurn()?.goal.id, f.goalId);
+    }
+  });
+}
 
 for (const reason of [
   "foreign-head",

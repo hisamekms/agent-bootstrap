@@ -1,3 +1,7 @@
+import type {
+  PlannerAnswerHistory,
+  PlannerAnswerHistoryEntry,
+} from "../../local-orchestrator/executor-question.ts";
 import { updateAppBadge } from "./app-badge.ts";
 import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
@@ -8341,6 +8345,9 @@ function taskWaitFacts(
     "scope-replan": "Planner による計画し直し",
     "repair-result": "修理の結果を受け取る",
     "withdraw-task-pr": "Task の PR を閉じる",
+    "planner-overturn-pending": "実行の終了",
+    "unknown-stop": holdReason("unknown-stop"),
+    "apply-planner-overturn": "回答の見直しを反映",
     "host-network-check": "ホストが通信の復旧を確認",
     "merge-queue-check": "マージ待ちを確認",
     publisher: "Task の PR を公開",
@@ -8421,6 +8428,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "repeated-scope-request": "同じ範囲の依頼が続いたので止めました",
     "revision-limit": "修正回数の上限に到達",
     "round-trip-limit": "差し戻し回数の上限に到達",
+    "planner-overturn-pending": "回答の見直しを反映するため実行終了待ち",
     "task-budget": "Task の回復予算を使い切った",
     "stage-retry-limit": "段階の再試行上限に到達",
     "repeat-hold": "同じ理由で再度保留",
@@ -8581,7 +8589,9 @@ export function checkApprovalControls(
               "理由",
               question.reason === "planner-specification-limit"
                 ? "Planner の回答が Task あたりの上限（3 件）に達しました"
-                : question.reason,
+                : question.reason === "planner-basis-ask-human"
+                  ? "プロジェクトの設定で、この根拠の質問は人に聞きます。"
+                  : question.reason,
             ],
           ]),
         ]
@@ -9169,6 +9179,18 @@ export function taskWorkflowControls(
     return [resume, feedback];
   };
   const displayWait = workflow.wait;
+  if (workflow.plannerOverturnBoundaryHeld && workflow.holdReason)
+    return group(
+      "section",
+      "card stack",
+      sectionTitle(holdReason(workflow.holdReason)),
+      textElement(
+        "p",
+        "回答の見直しは反映待ちです。再開すると見直しを反映し、実装に戻ります。",
+      ),
+      ...(displayWait ? [taskWaitFacts(displayWait)] : []),
+      ...resumeControls("再開"),
+    );
   const originalHold = workflow.originalHoldReason
     ? textElement(
         "p",
@@ -13659,6 +13681,9 @@ export function createHostPanel(
   const outputLanguage = channel && outputLanguageSetting(channel);
   const workflowActivity =
     channel && workflowActivityPanel(channel, formatTimestamp);
+  const plannerRouting = group("section", "stack");
+  const plannerAnswerNotice = textElement("p", "", "meta");
+  plannerAnswerNotice.setAttribute("role", "status");
   let previousWorkplace = "";
   let previousHistory = "";
   const improvementSignatures = new Map<string, string>();
@@ -14905,6 +14930,7 @@ export function createHostPanel(
     );
     element("host-check-detail").hidden = !view.hostCheck;
     element("decision-history-view").hidden = !view.history;
+    if (!view.history) editingPlannerAnswer = false;
     element("screen-navigation").hidden =
       overview ||
       (!settings && Boolean(view.hostCheck || (view.goalId && !view.taskId)));
@@ -14953,6 +14979,7 @@ export function createHostPanel(
     if (section === "delegation" && !delegationSettings.isConnected)
       element("delegation").replaceChildren(
         delegationSettings,
+        plannerRouting,
         ...(projectInstructions ? [projectInstructions.element] : []),
         ...(outputLanguage ? [outputLanguage.element] : []),
         ...(workflowActivity ? [workflowActivity.element] : []),
@@ -15670,6 +15697,276 @@ export function createHostPanel(
     );
   }
 
+  let plannerAnswers: PlannerAnswerHistory | undefined;
+  let plannerAnswerBefore: number | undefined;
+  let editingPlannerAnswer = false;
+  const basisLabels = {
+    "repo-doc": "リポジトリの文書",
+    "existing-behavior": "既存の振る舞い",
+    "acceptance-criteria": "受け入れ条件",
+    "implementation-means": "実装手段",
+    "goal-note": "Goal note",
+  } as const;
+  function plannerAnswerCard(entry: PlannerAnswerHistoryEntry) {
+    const {
+      questionText,
+      text,
+      basis,
+      citations,
+      taskRef,
+      answerEventId,
+      revision,
+    } = entry;
+    const card = group(
+      "article",
+      "card stack",
+      group(
+        "div",
+        "actions",
+        recordRefLink(taskRef, { tab: "goals", taskId: taskRef }, {}, navigate),
+        time(entry.at),
+      ),
+      facts([
+        ["質問", escapeTerminalControls(questionText)],
+        ["Planner の回答", escapeTerminalControls(text)],
+        [
+          "根拠",
+          group(
+            "div",
+            "stack",
+            textElement("span", basisLabels[basis]),
+            ...citations.map((citation) =>
+              textElement("code", escapeTerminalControls(citation)),
+            ),
+          ),
+        ],
+      ]),
+    );
+    if (entry.overturned)
+      card.append(textElement("p", "人が回答を修正済み", "meta"));
+    if (!entry.canOverturn) return card;
+
+    const input = document.createElement("textarea");
+    input.rows = 4;
+    input.required = true;
+    input.maxLength = 2000;
+    const status = textElement("p", "", "meta");
+    status.setAttribute("role", "status");
+    const form = group(
+      "form",
+      "retry-note",
+      group("label", "stack", document.createTextNode("あなたの答え"), input),
+    );
+    form.hidden = true;
+    const open = action(
+      "見直す",
+      `planner-answer:${answerEventId}`,
+      () => {
+        editingPlannerAnswer = true;
+        form.hidden = false;
+        open.hidden = true;
+        input.focus();
+      },
+      "btn secondary",
+    );
+    const save = textElement("button", "回答を保存", "btn primary");
+    save.type = "submit";
+    const cancel = action(
+      "キャンセル",
+      `cancel:${answerEventId}`,
+      () => {
+        form.hidden = true;
+        open.hidden = false;
+        open.focus();
+        editingPlannerAnswer = false;
+        renderPlannerAnswers();
+      },
+      "link",
+    );
+    form.append(group("div", "actions", save, cancel), status);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const answer = input.value.trim();
+      if (
+        !answer ||
+        Array.from(answer).length > 2000 ||
+        new TextEncoder().encode(answer).byteLength > 2048
+      ) {
+        status.textContent =
+          "回答を 2000 文字、2048 バイト以内で入力してください。";
+        return;
+      }
+      if (!channel || save.disabled) return;
+      save.disabled = true;
+      cancel.disabled = true;
+      try {
+        const { delivery } = await channel.request(
+          "decision.overturnPlannerAnswer",
+          {
+            taskRef,
+            answerEventId,
+            text: answer,
+            expectedRevision: revision,
+          },
+        );
+        plannerAnswerNotice.textContent = {
+          revision: "回答を保存し、Task を差し戻しました。",
+          planning: "回答を保存しました。次の計画に渡します。",
+          pending: "回答を保存しました。実行終了後に見直しを反映します。",
+          held: "回答を保存しました。差し戻し回数の上限に達したため Task は保留中です。",
+        }[delivery];
+        editingPlannerAnswer = false;
+        form.hidden = true;
+        open.hidden = true;
+        await refresh();
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        status.textContent =
+          code === "merge-in-flight"
+            ? "マージの処理中です。結果が記録されてからもう一度保存してください。"
+            : code === "invalid-transition"
+              ? "Task の状態か回答が変わりました。履歴で確認してください。"
+              : "回答を保存できませんでした。";
+      } finally {
+        save.disabled = false;
+        cancel.disabled = false;
+      }
+    });
+    card.append(open, form);
+    return card;
+  }
+
+  function renderPlannerAnswers() {
+    if (editingPlannerAnswer) return;
+    const panel = element("planner-answer-history");
+    const query = historySearch.value.trim().toLowerCase();
+    const rows = plannerAnswers?.entries.filter(
+      ({ taskRef, at, basis, questionText, text, citations }) =>
+        !query ||
+        [
+          taskRef,
+          at,
+          basis,
+          basisLabels[basis],
+          questionText,
+          text,
+          ...citations,
+        ].some((value) => value.toLowerCase().includes(query)),
+    );
+    const signature = JSON.stringify([
+      plannerAnswerBefore,
+      plannerAnswers?.nextBefore,
+      rows,
+      query,
+    ]);
+    if (signature === panel.dataset.snapshot) return;
+    panel.dataset.snapshot = signature;
+    panel.hidden =
+      !plannerAnswers ||
+      (!plannerAnswerBefore &&
+        !plannerAnswers.nextBefore &&
+        !plannerAnswers.entries.length);
+    if (panel.hidden) return;
+    panel.replaceChildren(
+      sectionTitle("Planner が答えた質問"),
+      plannerAnswerNotice,
+      ...((rows?.length ?? 0) > 0
+        ? rows!.map(plannerAnswerCard)
+        : [empty("一致する回答はありません。")]),
+      group(
+        "div",
+        "actions",
+        ...(plannerAnswerBefore
+          ? [
+              action(
+                "最新の回答",
+                "planner-answers-latest",
+                () => {
+                  plannerAnswerBefore = undefined;
+                  void refresh();
+                },
+                "link",
+              ),
+            ]
+          : []),
+        ...(plannerAnswers?.nextBefore
+          ? [
+              action(
+                "以前の回答",
+                "planner-answers-older",
+                () => {
+                  plannerAnswerBefore = plannerAnswers?.nextBefore;
+                  void refresh();
+                },
+                "link",
+              ),
+            ]
+          : []),
+        action(
+          "根拠別の割合と設定",
+          "planner-answer-settings",
+          () => openSettings("delegation"),
+          "link",
+        ),
+      ),
+    );
+  }
+
+  function renderPlannerRouting() {
+    const stats = plannerAnswers?.stats;
+    const signature = JSON.stringify(stats ?? null);
+    if (signature === plannerRouting.dataset.snapshot) return;
+    plannerRouting.dataset.snapshot = signature;
+    plannerRouting.replaceChildren(
+      sectionTitle("Planner の質問回答"),
+      ...(stats
+        ? stats.map(({ basis, overturned, total, askHuman }) => {
+            const ratio = total
+              ? `（${Math.round((100 * overturned) / total)}%）`
+              : "";
+            const status = textElement("span", "", "meta");
+            status.setAttribute("role", "status");
+            const toggle = action(
+              askHuman ? "Planner に任せる" : "人に聞く",
+              `planner-routing:${basis}`,
+              async () => {
+                if (!channel || toggle.disabled) return;
+                toggle.disabled = true;
+                try {
+                  await channel.request("settings.setPlannerQuestionRouting", {
+                    basis,
+                    askHuman: !askHuman,
+                  });
+                  await refresh();
+                } catch {
+                  status.textContent = "設定を保存できませんでした。";
+                } finally {
+                  toggle.disabled = false;
+                }
+              },
+              "btn secondary",
+            );
+            toggle.setAttribute(
+              "aria-label",
+              `${basisLabels[basis]} · ${toggle.textContent}`,
+            );
+            return group(
+              "div",
+              "card stack",
+              textElement("p", basisLabels[basis], "title"),
+              textElement(
+                "p",
+                `見直し ${overturned} / ${total} 件${ratio} · ${askHuman ? "人に聞く" : "Planner に任せる"}`,
+                "meta",
+              ),
+              group("div", "actions", toggle, status),
+            );
+          })
+        : [empty("Planner の質問回答の設定を取得できませんでした。")]),
+    );
+  }
+
+  historySearch.addEventListener("input", renderPlannerAnswers);
   element("decision-history-open").addEventListener("click", () =>
     navigate({ tab: "home", history: true }),
   );
@@ -15871,6 +16168,7 @@ export function createHostPanel(
           policy,
           projectInstructionsResult,
           history,
+          plannerAnswerResult,
           activityResult,
           environmentResult,
           projectStatus,
@@ -15910,6 +16208,14 @@ export function createHostPanel(
             ? channel.request("settings.getProjectInstructions", {})
             : undefined,
           decisionTab ? channel.request("decision.history", {}) : undefined,
+          section === "delegation" || (!section && current.history)
+            ? channel.request(
+                "decision.plannerAnswers",
+                !section && plannerAnswerBefore
+                  ? { before: plannerAnswerBefore }
+                  : {},
+              )
+            : undefined,
           channel.request("activity.get", {}),
           channel.request("environment.status", {}),
           section === "connection" ? channel.request("status", {}) : undefined,
@@ -16250,6 +16556,7 @@ export function createHostPanel(
           policy,
           projectInstructionsResult,
           history,
+          plannerAnswerResult,
           humanHistory,
           adoptedRules,
           activityResult,
@@ -16264,6 +16571,15 @@ export function createHostPanel(
             "ja-JP",
           );
         if (current !== view || section !== settings) continue;
+        if (section === "delegation" || (!section && current.history)) {
+          plannerAnswers =
+            plannerAnswerResult.status === "fulfilled" &&
+            plannerAnswerResult.value?.stats
+              ? plannerAnswerResult.value
+              : undefined;
+          if (section === "delegation") renderPlannerRouting();
+          else renderPlannerAnswers();
+        }
         // Once a restored screen has loaded, it behaves like any other.
         if (
           current === restoredView &&

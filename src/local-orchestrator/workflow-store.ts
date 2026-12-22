@@ -272,6 +272,10 @@ export const workflowSchema = `
 type WorkflowEvent =
   | "decision.human-answered"
   | "decision.review-corrections-seen"
+  | "decision.planner-overturned"
+  | "task.planner-correction-after-merge"
+  | "project.planner-question-routing-set"
+  | "goal.planner-correction-reopened"
   | "decision.candidate-reviewed"
   | "decision.candidate-removed"
   | "policy.gray-allowed"
@@ -411,6 +415,7 @@ type WorkflowEvent =
   | "conductor.effect-authorized"
   | "conductor.result-applied"
   | "conductor.execution-finished"
+  | "task.collision-rebuild-carried"
   | "task.base-updated";
 
 export interface WorkflowAudit {
@@ -2123,21 +2128,21 @@ export function v2BaseFenced(
 
 export const cleanRebasePriorityThreshold = 3;
 
-// Bind the request to its new attempt until the Conductor pins a fresh base.
+// Bind the request to its current attempt until the Conductor pins a fresh base.
 export function v2CollisionRebuildPending(db: Connection, state: V2Task) {
-  return (
-    state.stage === "implement" &&
-    db
-      .query<{ kind: string }>(
-        `SELECT kind FROM events WHERE subject_id = ?1
-          AND json_extract(data, '$.journalAttempt') = ?2 AND (
-            (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
-            (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
-          )
-          ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(state.taskId, state.journalAttempt)?.kind === "task.operator-action"
-  );
+  if (state.stage !== "implement") return false;
+  const event = db
+    .query<{ kind: string }>(
+      `SELECT kind FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+        AND json_extract(data, '$.journalAttempt') = ?2 AND (
+          (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
+          kind = 'task.collision-rebuild-carried' OR
+          (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
+        )
+        ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId, state.journalAttempt);
+  return event !== null && event.kind !== "task.base-updated";
 }
 
 // Before base-updated included the source stage, the next stage transition
@@ -2618,6 +2623,19 @@ export function requestV2TaskWithdrawal(
     reason,
     holdReason: "withdraw-pending",
   });
+}
+
+export function v2PlannerOverturnBoundaryHeld(db: Connection, state: V2Task) {
+  return (
+    state.holdReason !== null &&
+    db
+      .query(
+        `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+         AND kind = 'task.stage-changed' AND json_extract(data, '$.revision') = ?
+         AND json_extract(data, '$.reason') = 'planner-overturn-boundary'`,
+      )
+      .get(state.taskId, state.revision) !== null
+  );
 }
 
 export function transitionV2Task(

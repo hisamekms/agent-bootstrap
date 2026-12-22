@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
 import { v2Task, type V2Task, type WorkflowAudit } from "./workflow-store.ts";
-import { isBoundaryStop, type BoundaryStop } from "./stop-reasons.ts";
+import { isBoundaryStop, type StopReason } from "./stop-reasons.ts";
 import { ContractError } from "./model.ts";
 import type { HostOutageProbe } from "./host-outage-probe.ts";
 import type {
@@ -176,7 +176,12 @@ export function conductorReserved(
   {
     taskId,
     goalId,
-  }: { taskId?: string | undefined; goalId?: string | undefined },
+    includeAdvisory = false,
+  }: {
+    taskId?: string | undefined;
+    goalId?: string | undefined;
+    includeAdvisory?: boolean;
+  },
   except?: string,
 ) {
   if (!taskId && !goalId) return false;
@@ -187,7 +192,7 @@ export function conductorReserved(
           SELECT subject_kind, subject_id, json_extract(data, '$.executionId') AS reservation
           FROM events WHERE kind = 'conductor.execution-started'
             AND subject_kind = 'task' AND subject_id = ?1
-            AND json_extract(data, '$.work') IS NOT 'advisory-check'
+            AND (?4 OR json_extract(data, '$.work') IS NOT 'advisory-check')
           UNION ALL
           SELECT subject_kind, subject_id, json_extract(data, '$.executionId') AS reservation
           FROM events WHERE kind = 'conductor.execution-started'
@@ -198,7 +203,12 @@ export function conductorReserved(
             AND json_extract(f.data, '$.executionId') = s.reservation
         ) LIMIT 1`,
       )
-      .get(taskId ?? null, goalId ?? null, except ?? null) !== null
+      .get(
+        taskId ?? null,
+        goalId ?? null,
+        except ?? null,
+        Number(includeAdvisory),
+      ) !== null
   );
 }
 
@@ -278,7 +288,7 @@ export class ConductorExecution {
   applyingResult = false;
   outcome?: ConductorOutcome;
   discardReason?: string;
-  boundaryReason?: BoundaryStop;
+  boundaryStop?: Extract<StopReason, { kind: "boundary-violation" }>;
   hostOutageProbe?: HostOutageProbe;
   questionDurationMs?: number;
   admissionClosed = false;
@@ -326,6 +336,8 @@ export class ConductorExecution {
           ) ||
           current.task.base !== this.expected.task?.base ||
           current.task.head !== this.expected.task?.head ||
+          v2Task(db, this.target.task!.taskId)?.holdReason ===
+            "planner-overturn-pending" ||
           !!db
             .query(`SELECT 1 WHERE ${v2GoalDiscardAuthorized("?")}`)
             .get(this.target.task!.goalId)
@@ -395,5 +407,6 @@ export function recordConductorBoundary(
   expected?: ConductorExecution,
 ) {
   const execution = expected ?? store.currentConductorExecution;
-  if (execution && isBoundaryStop(reason)) execution.boundaryReason = reason;
+  if (execution && !execution.boundaryStop && isBoundaryStop(reason))
+    execution.boundaryStop = { kind: "boundary-violation", code: reason };
 }

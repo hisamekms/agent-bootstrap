@@ -1576,6 +1576,76 @@ async function operatorClient(path: string, prefix = "concierge.") {
   };
 }
 
+test("socket advisory acknowledgement reports audit failures and markSeen ignores notices", async () => {
+  const { state, options, path } = socketFixture();
+  using fixture = state;
+  const { store } = fixture;
+  store.enableV2Runtime();
+  const goalProposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(goalProposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: goalProposal.digest,
+  });
+  assert.ok(goalId);
+  const task = store.proposeTask(goalAcceptanceTask(store.getGoal(goalId)!), {
+    kind: "host",
+  });
+  assert.equal(task.status, "registered");
+  const id = store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-notice", "task", task.taskId, {
+      code: "credential-leak",
+      requiresAcknowledgement: true,
+    }),
+  );
+  const infoId = store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-notice", "task", task.taskId, {
+      code: "check-failed",
+      requiresAcknowledgement: false,
+      name: "informational",
+    }),
+  );
+  const api = await listenOperatorApi(options);
+  try {
+    const client = await operatorClient(path, "");
+    const notice = `task-v2-advisory-notice:${id}`;
+    assert.ok(
+      (await client.request("inbox.list")).result.some(
+        (item: { id: string; weight: string; state: string }) =>
+          item.id === notice &&
+          item.weight === "action" &&
+          item.state === "open",
+      ),
+    );
+    assert.deepEqual(
+      (await client.request("inbox.markSeen", { ids: [notice] })).result,
+      { marked: 0 },
+    );
+    assert.deepEqual(
+      (
+        await client.request("inbox.markSeen", {
+          ids: [`task-v2-advisory-notice:${infoId}`],
+        })
+      ).result,
+      { marked: 1 },
+    );
+    store.workflowRead((db) =>
+      db.exec(`CREATE TEMP TRIGGER reject_advisory_ack BEFORE INSERT ON events
+        WHEN NEW.kind = 'check.advisory-notice-acknowledged'
+        BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+    );
+    assert.deepEqual(
+      (await client.request("inbox.acknowledgeAdvisoryNotice", { id: notice }))
+        .error,
+      { code: "write-failed" },
+    );
+    client.socket.destroy();
+    client.reader.close();
+  } finally {
+    await api.close();
+  }
+});
+
 test("operator advisory acknowledgement validates the notice and audits the operator", async () => {
   using fixture = orchestratorFixture("lo-advisory-ack-");
   const { store } = fixture;
@@ -1603,6 +1673,18 @@ test("operator advisory acknowledgement validates the notice and audits the oper
     { error: { code: "invalid-transition" } },
   );
   assert.deepEqual(await dispatchPolicy(store, method, { id }), { result: {} });
+  const noAcknowledgement = store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-notice", "task", "task-fixture", {
+      code: "check-failed",
+      requiresAcknowledgement: false,
+    }),
+  );
+  assert.deepEqual(
+    await dispatchPolicy(store, method, {
+      id: `task-v2-advisory-notice:${noAcknowledgement}`,
+    }),
+    { error: { code: "invalid-transition" } },
+  );
   assert.partialDeepStrictEqual(
     store
       .listEvents({ subjectId: "task-fixture", limit: 10 })

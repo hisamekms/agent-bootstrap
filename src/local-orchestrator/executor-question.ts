@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { v2GoalDiscardOrigin } from "./goal-discard-store.ts";
 import { readGoalNote, writeGoalNote } from "./goal-planning-store.ts";
 import {
   sliceForActor,
@@ -6,15 +7,23 @@ import {
   type GoalNoteProvenance,
 } from "./goal-note.ts";
 import { contentDigest } from "./model.ts";
-import type {
-  ExecutorQuestion,
-  ExecutorQuestionRejection,
-  PlannerQuestionGrounding,
+import {
+  plannerQuestionBases,
+  type ExecutorQuestion,
+  type ExecutorQuestionRejection,
+  type PlannerQuestionBasis,
+  type PlannerQuestionGrounding,
 } from "./question-schema.ts";
 import type { RecoveryCause } from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
 import {
+  plannerOverturnError,
+  type TaskActionHostCheck,
+} from "./v2-task-action-rules.ts";
+import {
+  MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
+  v2UnresolvedMergeIntents,
   type V2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
@@ -27,6 +36,7 @@ type QuestionReason =
   | "invalid-question"
   | "repeated-question"
   | "planner-failed"
+  | "planner-basis-ask-human"
   | "invalid-answer"
   | "planner-escalated"
   | "planner-context-changed"
@@ -57,30 +67,340 @@ type QuestionEvent = {
 
 export const plannerQuestionCandidateCategory = "planner-answered-question";
 
+export const plannerQuestionEventIndexes = `
+  CREATE INDEX IF NOT EXISTS events_planner_question_answers
+    ON events(kind, subject_id)
+    WHERE subject_kind = 'task' AND kind = 'task.question-answered';
+  CREATE INDEX IF NOT EXISTS events_planner_question_overturns
+    ON events(subject_id, json_extract(data, '$.answerEventId'))
+    WHERE subject_kind = 'task' AND kind = 'decision.planner-overturned';
+  CREATE INDEX IF NOT EXISTS events_planner_question_routing
+    ON events(kind, json_extract(data, '$.basis'))
+    WHERE subject_kind = 'project' AND kind = 'project.planner-question-routing-set';
+`;
+
 export type RecordedPlannerQuestionAnswer = PlannerQuestionGrounding & {
   id: string;
   questionText: string;
   text: string;
 };
 
+const plannerAnswerRows = `
+  FROM events a JOIN events g ON g.id = json_extract(a.data, '$.grayId')
+  LEFT JOIN events o ON o.subject_kind = 'task' AND o.subject_id = a.subject_id
+    AND o.kind = 'decision.planner-overturned'
+    AND json_extract(o.data, '$.answerEventId') = a.id
+`;
+const plannerAnswerFilter = `WHERE a.subject_kind = 'task'
+  AND a.kind = 'task.question-answered' AND g.kind = 'policy.gray-allowed'`;
+
+type AnswerRow = { id: string; text: string; evidence: string };
+
+function recordedAnswer({
+  id,
+  text,
+  evidence,
+}: AnswerRow): RecordedPlannerQuestionAnswer {
+  const { questionText, basis, citations } = JSON.parse(
+    evidence,
+  ) as PlannerQuestionGrounding & { questionText: string };
+  return { id, text, questionText, basis, citations };
+}
+
 export function plannerQuestionAnswers(db: Connection, taskId: string) {
   return db
-    .query<{ id: string; text: string; evidence: string }>(
+    .query<AnswerRow>(
       `SELECT json_extract(a.data, '$.id') AS id,
               json_extract(a.data, '$.text') AS text, g.data AS evidence
-       FROM events a JOIN events g ON g.id = json_extract(a.data, '$.grayId')
-       WHERE a.subject_kind = 'task' AND a.subject_id = ?
-         AND a.kind = 'task.question-answered' AND g.kind = 'policy.gray-allowed'
+       ${plannerAnswerRows} ${plannerAnswerFilter} AND a.subject_id = ? AND o.id IS NULL
        ORDER BY a.rowid`,
     )
     .all(taskId)
-    .map(({ id, text, evidence }): RecordedPlannerQuestionAnswer => {
-      const { questionText, basis, citations } = JSON.parse(evidence) as Omit<
-        RecordedPlannerQuestionAnswer,
-        "id" | "text"
-      >;
-      return { id, text, questionText, basis, citations };
-    });
+    .map(recordedAnswer);
+}
+
+function overturnablePlannerAnswer(
+  db: Connection,
+  taskId: string,
+  answerEventId: string,
+) {
+  return db
+    .query<{
+      questionId: string;
+      sourceRecordId: string;
+      basis: PlannerQuestionBasis;
+      questionKind: ExecutorQuestion["kind"];
+    }>(
+      `SELECT json_extract(a.data, '$.id') AS questionId,
+            json_extract(a.data, '$.sourceRecordId') AS sourceRecordId,
+            json_extract(g.data, '$.basis') AS basis,
+            json_extract(a.data, '$.questionKind') AS questionKind
+     ${plannerAnswerRows} ${plannerAnswerFilter} AND a.subject_id = ? AND a.id = ? AND o.id IS NULL`,
+    )
+    .get(taskId, answerEventId);
+}
+
+const plannerAnswerHistoryPageSize = 20;
+
+export type PlannerAnswerHistoryEntry = RecordedPlannerQuestionAnswer & {
+  answerEventId: string;
+  taskRef: string;
+  revision: number;
+  at: string;
+  overturned: boolean;
+  canOverturn: boolean;
+};
+
+export type PlannerAnswerHistory = {
+  entries: PlannerAnswerHistoryEntry[];
+  nextBefore?: number;
+  stats: {
+    basis: PlannerQuestionBasis;
+    total: number;
+    overturned: number;
+    askHuman: boolean;
+  }[];
+};
+
+export function plannerQuestionHumanBases(db: Connection) {
+  const settings = db
+    .query<{ basis: PlannerQuestionBasis }>(
+      `SELECT json_extract(data, '$.basis') AS basis
+     FROM events WHERE rowid IN (
+       SELECT max(rowid) FROM events
+       WHERE subject_kind = 'project' AND kind = 'project.planner-question-routing-set'
+       GROUP BY json_extract(data, '$.basis')
+     ) AND json_extract(data, '$.askHuman') = 1`,
+    )
+    .all();
+  return new Set(settings.map(({ basis }) => basis));
+}
+
+export function plannerQuestionAsksHuman(
+  db: Connection,
+  basis?: PlannerQuestionBasis,
+) {
+  return basis !== undefined && plannerQuestionHumanBases(db).has(basis);
+}
+
+// Use the publication of the merged head when known. For an unrecorded
+// head, corrections after the last publication of this PR may be missing.
+export function plannerOverturnsSincePublish(
+  db: Connection,
+  taskId: string,
+  number: number,
+  head: string,
+  { requireMatchingHead = false } = {},
+) {
+  return db
+    .query<{ id: string }>(
+      `SELECT id FROM events
+     WHERE subject_kind = 'task' AND kind = 'decision.planner-overturned'
+       AND subject_id = ?1 AND json_extract(data, '$.afterMerge') = 0
+       AND rowid > coalesce((
+         SELECT coalesce(
+           max(CASE WHEN json_extract(data, '$.head') = ?3 THEN rowid END),
+           max(CASE WHEN NOT ?4 THEN rowid END)
+         )
+         FROM events
+         WHERE subject_kind = 'task' AND kind = 'task.publish-ready'
+           AND subject_id = ?1 AND json_extract(data, '$.number') = ?2
+       ), events.rowid)
+     ORDER BY rowid`,
+    )
+    .all(taskId, number, head, Number(requireMatchingHead));
+}
+
+type PlannerOverturnState = Pick<
+  V2Task,
+  "taskId" | "goalId" | "stage" | "holdReason" | "journalAttempt"
+>;
+type PlannerOverturnGoalStatus = Parameters<
+  typeof plannerOverturnError
+>[0]["goalStatus"];
+
+export function readPlannerOverturn<State extends PlannerOverturnState>(
+  db: Connection,
+  state: State | null,
+  goalStatus: PlannerOverturnGoalStatus,
+  hostCheck: TaskActionHostCheck,
+  answerEventId: string,
+) {
+  const answer = state && plannerAnswerInGoalNote(db, state, answerEventId);
+  const error = plannerOverturnError({
+    state,
+    goalStatus,
+    hostCheck,
+    goalDiscarding: !!state && Boolean(v2GoalDiscardOrigin(db, state.goalId)),
+    hasJournalRoom: !!state && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
+    unresolvedMerge:
+      !!state && v2UnresolvedMergeIntents(db, state.taskId).length > 0,
+    hasAnswer: Boolean(answer),
+  });
+  if (error || !state || !answer)
+    return { ok: false, error: error ?? "invalid-transition" } as const;
+  return { ok: true, state, answer } as const;
+}
+
+export function plannerAnswerHistory(
+  db: Connection,
+  hostCheck: TaskActionHostCheck,
+  before?: number,
+): PlannerAnswerHistory {
+  const rows = db
+    .query<
+      AnswerRow &
+        PlannerOverturnState & {
+          position: number;
+          answerEventId: string;
+          taskRef: string;
+          revision: number;
+          at: string;
+          overturned: number;
+          goalStatus: PlannerOverturnGoalStatus;
+        }
+    >(
+      `SELECT a.rowid AS position, a.id AS answerEventId, a.at,
+       json_extract(a.data, '$.id') AS id, json_extract(a.data, '$.text') AS text,
+       g.data AS evidence, o.id IS NOT NULL AS overturned,
+       t.ref AS taskRef, t.id AS taskId, t.goal_id AS goalId, goal.status AS goalStatus,
+       s.revision, s.stage, s.hold_reason AS holdReason, s.journal_attempt AS journalAttempt
+     ${plannerAnswerRows}
+       JOIN tasks t ON t.id = a.subject_id
+       JOIN task_stages s ON s.task_id = t.id
+       JOIN goals goal ON goal.id = t.goal_id
+       ${plannerAnswerFilter}
+       AND (?1 IS NULL OR a.rowid < ?1)
+     ORDER BY a.rowid DESC LIMIT ?2`,
+    )
+    .all(before ?? null, plannerAnswerHistoryPageSize + 1);
+  const page = rows.slice(0, plannerAnswerHistoryPageSize);
+  const totals = db
+    .query<{ basis: PlannerQuestionBasis; total: number; overturned: number }>(
+      `SELECT json_extract(g.data, '$.basis') AS basis,
+       count(*) AS total, count(o.id) AS overturned
+     ${plannerAnswerRows} ${plannerAnswerFilter} GROUP BY basis`,
+    )
+    .all();
+  const askHuman = plannerQuestionHumanBases(db);
+  return {
+    entries: page.map(
+      ({ answerEventId, taskRef, at, overturned, goalStatus, ...row }) => ({
+        ...recordedAnswer(row),
+        answerEventId,
+        taskRef,
+        revision: row.revision,
+        at,
+        overturned: Boolean(overturned),
+        canOverturn:
+          !overturned &&
+          readPlannerOverturn(db, row, goalStatus, hostCheck, answerEventId).ok,
+      }),
+    ),
+    ...(rows.length > page.length && { nextBefore: page.at(-1)!.position }),
+    stats: plannerQuestionBases.map((basis) => {
+      const total = totals.find((row) => row.basis === basis);
+      return {
+        basis,
+        total: total?.total ?? 0,
+        overturned: total?.overturned ?? 0,
+        askHuman: askHuman.has(basis),
+      };
+    }),
+  };
+}
+
+function plannerAnswerInGoalNote(
+  db: Connection,
+  state: PlannerOverturnState,
+  answerEventId: string,
+) {
+  const answer = overturnablePlannerAnswer(db, state.taskId, answerEventId);
+  const note = readGoalNote(db, state.goalId);
+  if (!answer || !note) return null;
+  const { sourceRecordId, questionId } = answer;
+  const qa = note.sections.qa.find(
+    ({ question, response }) =>
+      question.provenance.sourceRecordId === questionId &&
+      response?.provenance.sourceRecordId === sourceRecordId,
+  );
+  const original = note.sections.decisions.find(
+    ({ provenance }) => provenance.sourceRecordId === sourceRecordId,
+  );
+  return qa && original?.provisional ? { ...answer, note, qa, original } : null;
+}
+
+export function replacePlannerAnswer(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  answerEventId: string,
+  answer: NonNullable<ReturnType<typeof plannerAnswerInGoalNote>>,
+  text: string,
+) {
+  const {
+    note,
+    qa,
+    original,
+    sourceRecordId,
+    questionId,
+    basis,
+    questionKind,
+  } = answer;
+  const provenance: GoalNoteProvenance = {
+    writer: "human",
+    trust: "canonical",
+    sourceRecordId: randomUUID(),
+    taskId: state.taskId,
+    executionId: null,
+    timestampMs: Date.parse(audit.at),
+  };
+  const result = writeGoalNote(
+    db,
+    audit,
+    state.goalId,
+    {
+      ...note.sections,
+      qa: note.sections.qa.map((entry) =>
+        entry === qa
+          ? { ...qa, response: { kind: "answer", provenance, text } }
+          : entry,
+      ),
+      decisions: note.sections.decisions.map((entry) =>
+        entry === original
+          ? {
+              provenance,
+              text,
+              sources: [],
+              change:
+                questionKind === "scope" || questionKind === "specification"
+                  ? questionKind
+                  : "implementation",
+            }
+          : entry,
+      ),
+    },
+    provenance,
+  );
+  if (!result.ok) return result;
+  const correctionId = audit.append(
+    "decision.planner-overturned",
+    "task",
+    state.taskId,
+    {
+      answerEventId,
+      questionId,
+      basis,
+      answerer: { kind: "human" },
+      textDigest: contentDigest(text),
+      priorSourceRecordId: sourceRecordId,
+      sourceRecordId: provenance.sourceRecordId,
+      noteVersion: result.note.version,
+      origin: "operator-ui",
+      afterMerge: state.stage === "done",
+    },
+  );
+  return { ok: true as const, correctionId, questionId };
 }
 
 export function validPlannerQuestionCitations(
@@ -123,6 +443,8 @@ function questionReason(
   if (kind === "approval" || kind === "host-check" || kind === "secrets")
     return kind;
   if (repeated) return "repeated-question";
+  if (plannerQuestionAsksHuman(db, question.basis))
+    return "planner-basis-ask-human";
   const third = db
     .query(
       `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
@@ -219,6 +541,19 @@ export function executorQuestion(db: Connection, state: V2Task) {
     )
     .all(state.taskId, record.id);
   const [event] = events;
+  const correction =
+    event?.kind === "task.question-answered" &&
+    db
+      .query<{ at: string }>(
+        `SELECT at FROM events WHERE subject_kind = 'task' AND subject_id = ?
+       AND kind = 'decision.planner-overturned' AND json_extract(data, '$.questionId') = ?`,
+      )
+      .get(state.taskId, record.id);
+  const canonical =
+    correction &&
+    readGoalNote(db, state.goalId)?.sections.qa.find(
+      ({ question }) => question.provenance.sourceRecordId === record.id,
+    )?.response;
   const escalation = events.find(
     ({ kind }) => kind === "task.question-escalated",
   );
@@ -240,15 +575,18 @@ export function executorQuestion(db: Connection, state: V2Task) {
     ...record,
     eventId: asked.eventId,
     askedAt: asked.at,
-    lastProgressAt: event?.at ?? asked.at,
+    lastProgressAt: (correction && correction.at) || event?.at || asked.at,
     reason: escalated?.reason ?? status?.reason ?? record.reason,
     escalation: escalated?.text ?? null,
     started: event?.kind === "task.question-planner-started",
     plannerExecutionId: status?.executionId,
     answered: event?.kind === "task.question-answered",
-    response:
-      event?.kind === "task.question-answered" ? (status?.text ?? null) : null,
-    writer: status?.writer ?? null,
+    response: canonical
+      ? canonical.text
+      : event?.kind === "task.question-answered"
+        ? (status?.text ?? null)
+        : null,
+    writer: canonical ? ("human" as const) : (status?.writer ?? null),
     pending:
       state.stage === "implement" &&
       record.attempt === state.journalAttempt &&
