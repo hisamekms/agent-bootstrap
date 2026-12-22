@@ -314,9 +314,7 @@ function legacyClassifyStop(
       hostResponseId.trim() &&
       typeof retryAtMs === "number" &&
       Number.isSafeInteger(retryAtMs) &&
-      // Include the verified reset window from #381 before moving the rule.
-      (code === "transient-stage-retry" ||
-        (nowMs < retryAtMs && retryAtMs < deadlineMs))
+      (code === "transient-stage-retry" || retryAtMs < deadlineMs)
     ) {
       return {
         kind: "recoverable",
@@ -491,7 +489,7 @@ test("the DomainTrail stop classifier agrees for arbitrary strings", () => {
   });
 });
 
-function outcome(run: () => unknown) {
+function outcome<T>(run: () => T) {
   try {
     return { value: run() };
   } catch (error) {
@@ -523,14 +521,51 @@ const caps = [
   NaN,
 ];
 
+const unverifiedRateLimit = {
+  kind: "human-only",
+  code: "rate-limited",
+  reason: "unverified-resume",
+} as const;
+
 function assertSameRecoveryStop(input: unknown, nowMs: number, cap?: number) {
-  assert.deepStrictEqual(
-    outcome(() => classifyStop(input, nowMs, cap)),
-    outcome(() => legacyClassifyStop(input, nowMs, cap)),
-  );
+  const before = outcome(() => legacyClassifyStop(input, nowMs, cap));
+  const after = outcome(() => classifyStop(input, nowMs, cap));
+  const stop = before.value;
+  // This PR adds the verified reset window rule that was absent from main.
+  if (
+    stop?.kind === "recoverable" &&
+    stop.code === "rate-limited" &&
+    stop.condition.kind === "time" &&
+    stop.condition.retryAtMs <= nowMs
+  ) {
+    assert.deepStrictEqual(after, { value: unverifiedRateLimit });
+    return;
+  }
+  assert.deepStrictEqual(after, before);
 }
 
-test("recoverable stop classification agrees across deadline and evidence boundaries", () => {
+for (const [label, retryAtMs] of [
+  ["before now", 99],
+  ["at now", 100],
+] as const) {
+  test(`intentional difference: a rate-limit reset ${label} is unverified`, () => {
+    const hostResponseId = "host-1";
+    const input = {
+      code: "rate-limited",
+      deadlineMs: 300,
+      hostResponse: { id: hostResponseId, retryAtMs },
+    };
+    assert.deepStrictEqual(legacyClassifyStop(input, 100), {
+      kind: "recoverable",
+      code: "rate-limited",
+      deadlineMs: 300,
+      condition: { kind: "time", hostResponseId, retryAtMs },
+    });
+    assert.deepStrictEqual(classifyStop(input, 100), unverifiedRateLimit);
+  });
+}
+
+test("recoverable stop classification matches main and the reset window rule across deadline and evidence boundaries", () => {
   for (const code of recoveryCodes) {
     for (const nowMs of [0, 1000, maxSafe - 1, NaN, 1.5]) {
       const deadlines = [
@@ -625,7 +660,7 @@ const possiblyInvalidNow = fc.oneof(
 const offset = fc.constantFrom(-1, 0, 1, dayMs - 1, dayMs, dayMs + 1);
 const observedId = fc.constantFrom("", "  ", 1, "host-1", " host-1 ");
 
-test("recoverable stop classification agrees for generated deadline and evidence inputs", () => {
+test("recoverable stop classification matches main and the reset window rule for generated inputs", () => {
   const observation = possiblyInvalidNow.chain((nowMs) =>
     fc
       .oneof(
@@ -810,10 +845,64 @@ for (const [label, deadline, retry, nowMs, before, after] of [
   });
 }
 
+for (const [label, fields, beforeDeadline] of [
+  ["missing", {}, TypeError],
+  ["null", { condition: null }, TypeError],
+  ["numeric", { condition: 1 }, "wait"],
+] as const) {
+  test(`intentional difference: a stored wait with a ${label} condition goes to a human`, () => {
+    const stop = {
+      kind: "recoverable",
+      code: "rate-limited",
+      deadlineMs: 300,
+      ...fields,
+    } as unknown as Extract<StopReason, { kind: "recoverable" }>;
+    for (const [nowMs, expected] of [
+      [299, beforeDeadline],
+      [300, "human"],
+      [301, "human"],
+    ] as const) {
+      const before = outcome(() => legacyEvaluateResume(stop, nowMs));
+      assert.equal(before.error ?? before.value, expected);
+      assert.equal(evaluateResume(stop, nowMs), "human");
+    }
+  });
+}
+
 const attempt: RecoveryAttempt = {
   kind: "investigator-call",
   cause: { stage: "check", target: "test", evidence: "fixture" },
 };
+
+for (const [label, attempts, expected] of [
+  [
+    "object",
+    {},
+    { value: { attempts: undefined, elapsedMs: 0, exhaustion: null } },
+  ],
+  [
+    "array-like object",
+    { length: 1 },
+    { value: { attempts: 1, elapsedMs: 0, exhaustion: "attempts" } },
+  ],
+  ["null", null, { error: TypeError }],
+] as const) {
+  test(`intentional difference: recovery budget assessment rejects ${label} attempts`, () => {
+    const budget = { maxAttempts: 1, maxElapsedMs: 100 };
+    const snapshot = {
+      attempts,
+      elapsedMs: 0,
+    } as unknown as TaskRecoverySnapshot;
+    const { error, value } = outcome(() =>
+      legacyAssessRecoveryBudget(budget, snapshot),
+    );
+    assert.deepStrictEqual(error ? { error } : { value }, expected);
+    assert.throws(() => assessRecoveryBudget(budget, snapshot), {
+      name: "RangeError",
+      message: "Invalid Task recovery budget or elapsed time",
+    });
+  });
+}
 
 function assertSameBudget(
   maxAttempts: number,

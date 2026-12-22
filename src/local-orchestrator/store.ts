@@ -309,7 +309,7 @@ import {
   type ScopeRequestEvidence,
 } from "./scope-request.ts";
 import { localGoalChangedPaths } from "../git-integration.ts";
-import { MAX_REVISIONS } from "../integration-journal.ts";
+import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import { strictSources } from "./proposal-screening.ts";
 
 import type { CheckRunStart } from "./check-runner.ts";
@@ -11418,7 +11418,7 @@ ${text}`,
           if (task?.status !== "awaiting-host-check") return;
           if (
             this.#taskWorkerAttempts(task.id) <=
-            Math.min(MAX_REVISIONS, taskRecord(task).content.budgets.maxRetries)
+            taskRoundLimit(taskRecord(task).content.budgets.maxRetries)
           )
             this.#setTaskStatus(
               task.id,

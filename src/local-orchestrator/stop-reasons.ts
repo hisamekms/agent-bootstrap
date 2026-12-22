@@ -91,26 +91,26 @@ export function assessRecoveryBudget(
   budget: TaskRecoveryBudget,
   snapshot: TaskRecoverySnapshot,
 ) {
-  const attempts = snapshot.attempts.length;
-  const { elapsedMs } = snapshot;
+  const { attempts, elapsedMs } = snapshot;
   if (
+    !Array.isArray(attempts) ||
     !Number.isSafeInteger(elapsedMs) ||
     elapsedMs < 0 ||
     !Number.isSafeInteger(budget.maxAttempts) ||
     budget.maxAttempts < 0 ||
     !Number.isSafeInteger(budget.maxElapsedMs) ||
-    budget.maxElapsedMs < 0 ||
-    !Number.isSafeInteger(attempts)
+    budget.maxElapsedMs < 0
   ) {
     throw new RangeError("Invalid Task recovery budget or elapsed time");
   }
+  const attemptCount = attempts.length;
   return {
-    attempts,
+    attempts: attemptCount,
     elapsedMs,
     exhaustion:
       exhaustionNames[
         recoveryExhaustion(
-          attempts,
+          attemptCount,
           budget.maxAttempts,
           elapsedMs,
           budget.maxElapsedMs,
@@ -374,6 +374,7 @@ export function evaluateResume(
   if (!Number.isSafeInteger(nowMs)) return "human";
   const deadlineMs = safeTime(stop.deadlineMs);
   const { condition } = stop;
+  if (condition === null || typeof condition !== "object") return "human";
   const retryAtMs =
     condition.kind === "time" ? safeTime(condition.retryAtMs) : undefined;
   return resumeDecisionNames[
