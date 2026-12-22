@@ -13,7 +13,10 @@ import {
   waitingV2TaskIds,
   type WorkflowAudit,
 } from "./workflow-store.ts";
-import { latestHostOutageProbe } from "./host-outage-probe.ts";
+import {
+  latestHostOutageProbe,
+  outageProbeQuestionPending,
+} from "./host-outage-probe.ts";
 
 export const stallPollMs = 15_000;
 const faultWindowMs = 30 * 60_000;
@@ -319,6 +322,7 @@ function hasOutageProbeCandidate(
       (wait.retryFields?.journalAttempt ?? state.journalAttempt + 1) <=
         MAX_V2_JOURNAL_ATTEMPT &&
       !goalNoteBoundaryHold(db, state.goalId) &&
+      !outageProbeQuestionPending(db, state, wait) &&
       !isWaitingForDependency(taskId)
     );
   });
@@ -334,7 +338,15 @@ export function planStallEvents(
   const events: Parameters<WorkflowAudit["append"]>[] = [];
   const current = readStalls(db, currentOnly);
   const rows = observations(db, now, currentOnly).filter(
-    ({ taskId }) => !isWaitingForDependency(taskId),
+    ({ taskId, fault }) => {
+      if (isWaitingForDependency(taskId)) return false;
+      if (fault !== "host-network") return true;
+      const state = v2Task(db, taskId);
+      if (state?.holdReason !== "transient-stage-retry") return true;
+      const wait = v2RecoveryWait(db, state);
+      // A retry that would only wait for an answer cannot test connectivity.
+      return !wait || !outageProbeQuestionPending(db, state, wait);
+    },
   );
   const outage =
     current.outage?.cause === "host-network"
@@ -342,13 +354,11 @@ export function planStallEvents(
       : undefined;
   const latest = outage && latestHostOutageProbe(db);
   // While the probe cycle is live, lack of a recent fault is not evidence
-  // of recovery. An offline success can leave the outage active even
-  // when there is no remaining retry candidate.
+  // of recovery. Once no retry can probe, use the ordinary stall evidence.
   const probeDeadlineMs =
     latest &&
     latest.probe.outageEventId === outage?.id &&
     (!latest.finished ||
-      latest.result === "offline-check-passed" ||
       hasOutageProbeCandidate(db, now, isWaitingForDependency))
       ? latest.probe.outageDeadlineMs
       : undefined;

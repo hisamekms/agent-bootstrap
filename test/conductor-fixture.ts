@@ -13,11 +13,20 @@ import type { CheckConfiguration } from "../src/local-orchestrator/check-approva
 import { type VerificationCheckRunner } from "../src/local-orchestrator/check-runner.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { claudeRoleHarness } from "../src/actors.ts";
 import type { ProfileName } from "../src/sandbox-profiles.ts";
-import { type IntegrationEvent } from "../src/integration-journal.ts";
+import {
+  IntegrationJournal,
+  type IntegrationEvent,
+} from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { type CredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { type ActorResult } from "../src/local-orchestrator/tasks.ts";
+import {
+  createTaskExecutor,
+  type ActorResult,
+} from "../src/local-orchestrator/tasks.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
 import { v2AttemptJournalName } from "../src/local-orchestrator/host-outage-probe.ts";
@@ -218,6 +227,11 @@ export function fixture(options: Options = {}) {
     let canContinue = true;
     const questionTurns = options.questions?.slice() ?? [];
     const { vmJobs } = options;
+    const harness = claudeRoleHarness({
+      auth: { mode: "external" },
+      model: "fixture",
+      tools: [],
+    });
     const holdSlot = (
       activeStore: typeof store,
       release: (() => void) | undefined,
@@ -315,6 +329,24 @@ export function fixture(options: Options = {}) {
         cancelExecutorVmWait: vmJobs.cancelExecutorWait,
       }),
       tasks: {
+        readV2Note: createTaskExecutor({
+          store,
+          directory: database.root,
+          repoRoot: database.root,
+          worker: () => harness,
+          reviewer: harness,
+          host: {
+            async runWorker() {
+              assert.fail("Unexpected host Worker");
+            },
+            async runReviewer() {
+              assert.fail("Unexpected host Reviewer");
+            },
+            async runVerification() {
+              assert.fail("Unexpected host Verification");
+            },
+          },
+        }).readV2Note!,
         ...(options.readV2Note && { readV2Note: options.readV2Note }),
         ...(options.importV2Base && { importV2Base: options.importV2Base }),
         async readV2Journal(id, attempt) {
@@ -620,6 +652,16 @@ export function fixture(options: Options = {}) {
         currentPin = next;
       },
       journal,
+      async saveV2Note(taskId: string, attempt: number, note: string) {
+        const probeId =
+          store.currentConductorExecution?.hostOutageProbe?.executionId;
+        const name = store.workflowRead((db) =>
+          v2AttemptJournalName(db, taskId, attempt, probeId),
+        );
+        const root = join(database.root, "integrations", taskId, name);
+        mkdirSync(root, { recursive: true, mode: 0o700 });
+        return new IntegrationJournal(root, taskId).saveNote(note);
+      },
       stopScheduling: () => {
         canContinue = false;
       },

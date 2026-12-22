@@ -1,9 +1,11 @@
 import type { Connection } from "./store.ts";
+import { executorQuestion } from "./executor-question.ts";
 import {
   finishV2RecoveryWait,
   transitionV2Task,
   v2Task,
   type RecoveryWait,
+  type V2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
@@ -19,6 +21,21 @@ export type HostOutageProbe = {
   deadlineMs: number;
   ordinal: number;
 };
+
+export function outageProbeQuestionPending(
+  db: Connection,
+  state: V2Task,
+  wait: RecoveryWait,
+) {
+  return (
+    state.stage === "implement" &&
+    executorQuestion(db, {
+      ...state,
+      journalAttempt:
+        wait.retryFields?.journalAttempt ?? state.journalAttempt + 1,
+    })?.pending === true
+  );
+}
 
 export function latestHostOutageProbe(db: Connection) {
   const row = db
