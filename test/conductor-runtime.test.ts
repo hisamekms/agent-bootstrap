@@ -5088,6 +5088,7 @@ for (const when of [
   test(`scope replan stops at the Goal limit ${when}`, async () => {
     let armed = false;
     let calls = 0;
+    let investigatorCalls = 0;
     const planner = replacementPlanner();
     const reachLimit = () =>
       f.store.workflowWrite((_db, audit) => {
@@ -5111,6 +5112,10 @@ for (const when of [
           reachLimit();
       },
       investigator: {
+        async investigate() {
+          investigatorCalls++;
+          return diagnose("human");
+        },
         goalPlanner: {
           ...planner,
           async run(input) {
@@ -5133,6 +5138,9 @@ for (const when of [
     await conductor.tick();
     assert.equal(f.stage().holdReason, "replan-limit");
     assert.equal(calls, when.startsWith("while") ? 0 : 1);
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(investigatorCalls, 0);
     if (when === "while queued") assert.equal(f.slotRequests(), slots);
     assert.ok(!f.store.taskRetirement(f.taskId));
     assert.ok(
