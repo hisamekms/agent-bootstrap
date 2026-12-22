@@ -1364,15 +1364,13 @@ async function checkProjectInstructionFit(
   return readable;
 }
 
-async function screenDecisionRows<T extends DecisionStreak>(
+async function screenDecisionRows<T>(
   rows: T[],
+  sources: (row: T) => string[],
   scan?: CredentialScanner,
 ) {
   try {
-    await checkWorkplaceText(
-      scan,
-      ...rows.flatMap(({ answer }) => strictSources(answer)),
-    );
+    await checkWorkplaceText(scan, ...rows.flatMap(sources));
     return rows;
   } catch (error) {
     if (credentialHoldReason(error) !== "credential-leak") throw error;
@@ -1380,7 +1378,7 @@ async function screenDecisionRows<T extends DecisionStreak>(
   const visible: T[] = [];
   for (const row of rows) {
     try {
-      await checkWorkplaceText(scan, ...strictSources(row.answer));
+      await checkWorkplaceText(scan, ...sources(row));
       visible.push(row);
     } catch (error) {
       if (credentialHoldReason(error) !== "credential-leak") throw error;
@@ -1512,15 +1510,26 @@ export async function dispatchPolicy(
           acceptedUnknownVerdictTaskRefs,
           acceptedUnknownVerdictThrough,
         } = store.humanDecisionSnapshot();
-        const [visiblePrevious, visibleCandidates] = await Promise.all([
-          screenDecisionRows(previous, scan),
-          screenDecisionRows(candidates, scan),
-        ]);
+        const decisionSources = ({ answer }: DecisionStreak) =>
+          strictSources(answer);
+        const [visiblePrevious, visibleCandidates, visiblePlannerQuestions] =
+          await Promise.all([
+            screenDecisionRows(previous, decisionSources, scan),
+            screenDecisionRows(candidates, decisionSources, scan),
+            plannerQuestionCandidates &&
+              screenDecisionRows(
+                plannerQuestionCandidates,
+                strictSources,
+                scan,
+              ),
+          ]);
         return {
           result: {
             previous: visiblePrevious,
             candidates: visibleCandidates,
-            ...(plannerQuestionCandidates && { plannerQuestionCandidates }),
+            ...(visiblePlannerQuestions && {
+              plannerQuestionCandidates: visiblePlannerQuestions,
+            }),
             ...(acceptedUnknownVerdictCount !== undefined && {
               acceptedUnknownVerdictCount,
               acceptedUnknownVerdictTaskCount,
@@ -1545,7 +1554,11 @@ export async function dispatchPolicy(
       case "decision.adoptedRules":
         fields(params, []);
         return {
-          result: await screenDecisionRows(store.adoptedDecisionRules(), scan),
+          result: await screenDecisionRows(
+            store.adoptedDecisionRules(),
+            ({ answer }) => strictSources(answer),
+            scan,
+          ),
         };
       case "decision.removeRule": {
         const { id } = fields(params, ["id"]);

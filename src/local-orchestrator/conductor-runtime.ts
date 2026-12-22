@@ -3650,6 +3650,25 @@ export class Conductor {
     });
   }
 
+  #recoverCheckEnvironmentFailure(
+    state: V2Task,
+    code: string,
+    networkTransient: EnvironmentError["networkTransient"],
+    executionId: string,
+  ) {
+    if (code !== "env-fetch-failed" || !networkTransient) return false;
+    const { servfail, connectFailed, idleTimeouts } = networkTransient.evidence;
+    return this.#recoverActorFailure(
+      state,
+      {
+        id: executionId,
+        code,
+        evidence: { servfail, connectFailed, idleTimeouts },
+      },
+      null,
+    );
+  }
+
   #recoverActorFailure(
     state: V2Task,
     failure: StageFailure,
@@ -4579,7 +4598,14 @@ export class Conductor {
                     : environmentOutputCollisionNote,
               },
             ]);
-          } else {
+          } else if (
+            !this.#recoverCheckEnvironmentFailure(
+              state,
+              error.code,
+              error.networkTransient,
+              conductorExecution.id,
+            )
+          ) {
             this.#advance(task, state, actorFailed(error.code));
           }
           return;
@@ -4885,7 +4911,15 @@ export class Conductor {
                 environmentFailure
             ? environmentFailure
             : "env-missing";
-      this.#advance(task, state, actorFailed(reason));
+      if (
+        !this.#recoverCheckEnvironmentFailure(
+          state,
+          reason,
+          deterministic.networkTransient,
+          conductorExecution.id,
+        )
+      )
+        this.#advance(task, state, actorFailed(reason));
       return;
     }
     if (infrastructure.length) {
@@ -5717,11 +5751,7 @@ export class Conductor {
           reason ||
           !parsed ||
           (parsed.kind === "answer" &&
-            !validPlannerQuestionCitations(
-              note,
-              parsed.citations,
-              repositoryCitations,
-            ))
+            !validPlannerQuestionCitations(note, parsed, repositoryCitations))
         )
           return escalateQuestion(
             db,

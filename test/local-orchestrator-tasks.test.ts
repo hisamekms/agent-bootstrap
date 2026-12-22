@@ -5011,10 +5011,11 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
   };
 }
 
-test(
-  "v2 builds the combined manifest environment before requesting host approval after a clean rebase",
-  gitTestOptions,
-  async () => {
+function v2CheckEnvironmentCase(
+  check: "host Check" | "configured Check",
+  failure: "env-build-failed" | "env-fetch-failed" | null,
+) {
+  return async () => {
     using fixture = orchestratorFixture("host-check-rebase-environment-");
     const { root, store } = fixture;
     const repoRoot = join(root, "checkout");
@@ -5094,13 +5095,17 @@ test(
                 argv: ["fixture-check"],
                 inputs: ["grading.sh"],
               },
-              {
-                name: "host",
-                where: "host",
-                mode: "gate",
-                when: ["before-ai-review"],
-                hostCheck: "native",
-              },
+              ...(check === "host Check"
+                ? [
+                    {
+                      name: "host",
+                      where: "host",
+                      mode: "gate",
+                      when: ["before-ai-review"],
+                      hostCheck: "native",
+                    },
+                  ]
+                : []),
             ],
           },
           "local",
@@ -5117,7 +5122,11 @@ test(
     const cache = new EnvironmentStore("abc123def456", env);
     let slot = false;
     const runs: string[] = [];
-    const environment = {
+    let now = Date.now();
+    let diagnoses = 0;
+    const environment: NonNullable<
+      Parameters<typeof createTaskExecutor>[0]["environment"]
+    > = {
       autoBuild: true,
       profile: {
         image: `localhost/agent-bootstrap/bun@sha256:${profileDigest}`,
@@ -5139,18 +5148,53 @@ test(
           if (args[0] === "exec" && args.at(-1)?.includes("'install'")) {
             assert.equal(store.v2HostCheckRequest(taskId), null);
             runs.push("build");
+            if (failure && runs.filter((run) => run === "build").length === 1)
+              return {
+                code: 1,
+                stdout: "",
+                stderr: "fixture install failure",
+              };
           }
           if (args[0] === "copy") writeFileSync(args[2]!, archive);
           return { code: 0, stdout: "" };
         },
-        async openGateway() {
+        async openGateway({ audit, executionId, sandboxLabel, policy }) {
           return {
             socksPort: 19100,
             dnsPort: 19153,
             username: "fake",
             password: "fixture",
             quarantined: false,
-            async close() {},
+            async close() {
+              if (
+                failure !== "env-fetch-failed" ||
+                runs.filter((run) => run === "build").length !== 1
+              )
+                return;
+              const identity = {
+                invocationId: executionId,
+                sandboxId: sandboxLabel,
+                connectionId: randomUUID(),
+              };
+              audit.appendNetwork({
+                ...identity,
+                destinationIp: "203.0.113.1",
+                destinationPort: 443,
+                channel: "egress",
+                hostname: "registry.npmjs.org",
+                decision: "allow",
+                policyId: policy.policyId,
+                reasonCode: "allowlisted-host",
+              });
+              audit.appendNetworkFinished({
+                ...identity,
+                result: "connect-failed",
+                endReason: "error",
+                durationMs: 1,
+                bytesSent: 0,
+                bytesReceived: 0,
+              });
+            },
           };
         },
       },
@@ -5217,6 +5261,17 @@ test(
       store,
       tasks: executor,
       checkConfiguration: config,
+      clock: () => now,
+      async investigate(input) {
+        diagnoses++;
+        assert.equal(failure, "env-build-failed");
+        assert.match(JSON.stringify(input.trace), /env-build-failed/);
+        return {
+          class: "environment",
+          recommended: "human",
+          evidence: [{ kind: "trace", ref: "Environment build failed" }],
+        };
+      },
       currentMain: async () => main,
       tryVmJobSlot() {
         assert.equal(slot, false);
@@ -5236,6 +5291,49 @@ test(
         original.candidateCommit &&
         original.candidateDigest,
     );
+    if (failure) {
+      await conductor.tick();
+      assert.deepEqual(runs, ["worker", "build"]);
+      assert.equal(slot, false);
+      assert.equal(store.v2HostCheckRequest(taskId), null);
+      assert.equal(diagnoses, 0);
+      assert.partialDeepStrictEqual(stage(), {
+        stage: "check",
+        holdReason:
+          failure === "env-fetch-failed" ? "transient-stage-retry" : failure,
+        roundTrips: 0,
+        journalAttempt: original.journalAttempt,
+      });
+      if (failure === "env-build-failed") {
+        await conductor.tick();
+        assert.equal(diagnoses, 1);
+        assert.deepEqual(runs, ["worker", "build"]);
+        assert.partialDeepStrictEqual(stage(), {
+          stage: "check",
+          holdReason: "repair-failed",
+          roundTrips: 0,
+          journalAttempt: original.journalAttempt,
+        });
+      } else {
+        now += 30_000;
+        await conductor.tick();
+        await conductor.tick();
+        assert.equal(diagnoses, 0);
+        assert.deepEqual(
+          runs,
+          check === "host Check"
+            ? ["worker", "build", "build"]
+            : ["worker", "build", "build", "vm"],
+        );
+        assert.partialDeepStrictEqual(stage(), {
+          stage: check === "host Check" ? "check" : "ai-review",
+          holdReason: check === "host Check" ? "host-check-required" : null,
+          roundTrips: 0,
+          journalAttempt: original.journalAttempt + 1,
+        });
+      }
+      return;
+    }
     const taskGit = localGit(directory, original.branch);
     const keyFor = async (commit: string) =>
       (
@@ -5344,8 +5442,24 @@ test(
     await conductor.tick();
     assert.deepEqual(runs, ["worker", "build", "vm", "host"]);
     assert.equal(stage().stage, "ai-review", JSON.stringify(stage()));
-  },
-);
+  };
+}
+
+for (const [check, failure] of [
+  ["host Check", null],
+  ["host Check", "env-fetch-failed"],
+  ["host Check", "env-build-failed"],
+  ["configured Check", "env-fetch-failed"],
+  ["configured Check", "env-build-failed"],
+] as const) {
+  test(
+    failure
+      ? `v2 ${check} handles ${failure} during environment preparation`
+      : "v2 builds the combined manifest environment before requesting host approval after a clean rebase",
+    gitTestOptions,
+    v2CheckEnvironmentCase(check, failure),
+  );
+}
 
 for (const configured of [false, true]) {
   test(
@@ -13425,6 +13539,9 @@ for (const scenario of [
   "question-card-exhausted",
   "question-checkout-fallback",
   "question-unverified-citation",
+  "question-withheld-citation",
+  "question-aborted-checkout-citation",
+  "question-index-citation",
   "question-run-failure",
   "question-credential",
   "question-scan-incomplete",
@@ -13653,7 +13770,16 @@ for (const scenario of [
       const errors: string[] = [];
       let slotHeld = false;
       let plannerCalls = 0;
-      const questionFallback = scenario === "question-checkout-fallback";
+      const questionFallback =
+        scenario === "question-checkout-fallback" ||
+        scenario === "question-aborted-checkout-citation" ||
+        scenario === "question-index-citation";
+      const invalidCitation = {
+        "question-unverified-citation": "docs/a.md:2",
+        "question-withheld-citation": "docs/private.md:1",
+        "question-aborted-checkout-citation": "docs/a.md:1",
+        "question-index-citation": "files.txt:1",
+      } as Readonly<Partial<Record<typeof scenario, string>>>;
       const questionRepository = {
         gitDir: "/fixture/git",
         tree: "/fixture/tree.tar",
@@ -13693,13 +13819,18 @@ for (const scenario of [
                 store: database,
                 model,
                 harness: role,
+                async scan(...sources) {
+                  if (
+                    scenario === "question-withheld-citation" &&
+                    sources.includes("repo/docs/private.md")
+                  )
+                    throw new ClaudeRunError("credential-leak");
+                },
                 tasks: {
                   open: async () => assert.fail("unexpected Task"),
                   diff: async () => assert.fail("unexpected diff"),
                   async preparePlannerWorkspace(commit, include) {
                     assert.equal(commit, base);
-                    if (questionFallback)
-                      throw new GitIntegrationError("unsupported-entry");
                     assert.equal(
                       await include(
                         "docs/a.md",
@@ -13707,6 +13838,16 @@ for (const scenario of [
                       ),
                       true,
                     );
+                    if (questionFallback)
+                      throw new GitIntegrationError("unsupported-entry");
+                    if (scenario === "question-withheld-citation")
+                      assert.equal(
+                        await include(
+                          "docs/private.md",
+                          Buffer.from("Withheld fixture text."),
+                        ),
+                        false,
+                      );
                     return {
                       repository: questionRepository,
                       treeDigest: checkoutAudit.treeDigest,
@@ -13801,11 +13942,8 @@ for (const scenario of [
                         text: "Write the first example.",
                         basis: "repo-doc",
                         citations: [
-                          questionFallback
-                            ? "README.md:1"
-                            : scenario === "question-unverified-citation"
-                              ? "docs/a.md:2"
-                              : "docs/a.md:1",
+                          invalidCitation[scenario] ??
+                            (questionFallback ? "README.md:1" : "docs/a.md:1"),
                         ],
                       };
                   return {
@@ -14298,13 +14436,14 @@ for (const scenario of [
         return;
       }
       if (repeatedSessionFailure) {
-        const corruptSnapshot = () =>
+        const corruptSnapshot = () => {
           writeFileSync(
             snapshotPath(),
             repeatedSessionFailure === "session-state-too-large"
               ? Buffer.alloc(WORK_SESSION_MAX_BYTES + 1024)
               : "broken snapshot",
           );
+        };
         await conductor.tick();
         assert.equal(workers.length, 1);
         corruptSnapshot();
@@ -14329,6 +14468,7 @@ for (const scenario of [
             audit("task.work-session-capture")?.data,
             { reason: "session-state-missing" },
           );
+          corruptSnapshot();
           await conductor.tick();
           assert.equal(workers.length, 3);
           assert.equal(workers[2]?.restored, false);
@@ -14383,6 +14523,7 @@ for (const scenario of [
           roundTrips,
         });
         assert.equal(workers.length, 2);
+        if (scenario === "repeat-invalid") corruptSnapshot();
         await resumed.tick();
         assert.equal(workers.length, 3);
         assert.equal(workers[2]?.restored, false);
@@ -14458,7 +14599,7 @@ for (const scenario of [
         }
         assert.equal(plannerCalls, 1);
         assert.equal(plannerCheckoutCleaned, !questionFallback);
-        if (scenario === "question-unverified-citation") {
+        if (invalidCitation[scenario]) {
           assert.equal(
             store.v2TaskOperatorView(taskId)?.question?.reason,
             "invalid-answer",

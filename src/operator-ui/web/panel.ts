@@ -810,6 +810,12 @@ function delegationExplanation(gates: readonly (keyof typeof gateLabels)[]) {
   return `提案では、この先の判断を AI に任せるよう求めています（${gates.map((gate) => gateLabels[gate]).join("、")}）。実際の判断者はホストが適用する設定で決まります。`;
 }
 
+function plannerQuestionExcerpt(text: string) {
+  const points = Array.from(text);
+  const excerpt = escapeTerminalControls(points.slice(0, 160).join(""));
+  return points.length > 160 ? `${excerpt}…` : excerpt;
+}
+
 function warningSummary(label: string, explanation: string, key: string) {
   const warning = group(
     "span",
@@ -6192,7 +6198,9 @@ function goalProgressHeader(
   nextGoals: GoalSummary[],
   open: (view: View) => void,
 ) {
-  const decisions = goal.goalNote?.sections.decisions;
+  const decisions = goal.goalNote?.sections.decisions.filter(
+    (entry) => !entry.provisional,
+  );
   const latest = decisions?.reduce<(typeof decisions)[number] | undefined>(
     (last, entry) =>
       !last || entry.provenance.timestampMs >= last.provenance.timestampMs
@@ -8566,7 +8574,18 @@ export function checkApprovalControls(
           textElement("pre", escapeTerminalControls(question.escalation)),
         ]
       : []),
-    ...(question.reason ? [facts([["理由", question.reason]])] : []),
+    ...(question.reason
+      ? [
+          facts([
+            [
+              "理由",
+              question.reason === "planner-specification-limit"
+                ? "Planner の回答が Task あたりの上限（3 件）に達しました"
+                : question.reason,
+            ],
+          ]),
+        ]
+      : []),
     ...(question.response !== null
       ? [
           textElement(
@@ -16057,6 +16076,14 @@ export function createHostPanel(
                     "li",
                     "card stack rule-candidate",
                     textElement("p", "Planner が答えた質問"),
+                    textElement(
+                      "p",
+                      `質問 · ${plannerQuestionExcerpt(candidate.questionText)}`,
+                    ),
+                    textElement(
+                      "p",
+                      `回答（暫定） · ${plannerQuestionExcerpt(candidate.text)}`,
+                    ),
                     group(
                       "div",
                       "actions",

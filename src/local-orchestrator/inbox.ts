@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
+import type { PlannerAnswerDigestRow } from "./planner-answer-digest.ts";
 import {
   defaultHumanWaitReminderStagesMs,
   defaultHumanWaitDigestTimes,
@@ -459,15 +460,19 @@ export function collectHumanWaitDigest(
   source: InboxSource,
   slot: string,
   now: number,
+  firstSince = now - 12 * hourMs,
 ) {
-  return source.store.observeHumanWaitDigest(slot, (db) =>
-    summarizeHumanWaits(source, db, now),
+  return source.store.observeHumanWaitDigest(
+    slot,
+    (db) => summarizeHumanWaits(source, db, now),
+    new Date(firstSince).toISOString(),
   );
 }
 
 export type HumanWaitSummary = ReturnType<typeof summarizeHumanWaits>;
 export type HumanWaitDigest = HumanWaitSummary & {
   expiresAt: number;
+  plannerAnswers?: readonly PlannerAnswerDigestRow[];
 };
 
 export function createHumanWaitDigestPoll(
@@ -517,7 +522,12 @@ export function createHumanWaitDigestPoll(
       next &&
       current.slot !== sentSlot &&
       now - current.at <= 3 * hourMs
-        ? collectHumanWaitDigest(source, current.slot, now)
+        ? collectHumanWaitDigest(
+            source,
+            current.slot,
+            now,
+            slots[latest - 1]?.at,
+          )
         : undefined;
     checkedMinute = minute;
     if (digest && current && next) {
