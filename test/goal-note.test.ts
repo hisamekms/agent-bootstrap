@@ -16,6 +16,7 @@ import type {
   GoalNoteProvenance,
   GoalNoteSections,
 } from "../src/local-orchestrator/goal-note.ts";
+import { validPlannerQuestionCitations } from "../src/local-orchestrator/executor-question.ts";
 
 function provenance(
   writer: GoalNoteProvenance["writer"],
@@ -128,6 +129,85 @@ function create(input: unknown = notes) {
   if (!result.ok) throw new Error(result.error);
   return result.note;
 }
+
+const provisional = {
+  provenance: provenance("planner", "provisional-answer"),
+  change: "implementation",
+  text: "Use the first example.",
+  sources: [],
+  provisional: { basis: "repo-doc", citations: ["README.md"] },
+} satisfies GoalNoteSections["decisions"][number];
+
+test("a provisional Planner decision is delivered as Goal note data", () => {
+  const note = create({
+    ...notes,
+    decisions: [...notes.decisions, provisional],
+  });
+  for (const actor of ["planner", "executor"] as const)
+    assert.equal(
+      sliceForActor(note, actor).records.find(
+        ({ entry }) => entry.provenance.sourceRecordId === "provisional-answer",
+      )?.treatment,
+      "data",
+    );
+});
+
+test("Goal note validation reserves provisional decisions for a Planner with a Task", () => {
+  for (const author of [human, provenance("planner", "unbound", null)]) {
+    assert.deepEqual(
+      createGoalNote(
+        "goal-1",
+        { ...notes, decisions: [{ ...provisional, provenance: author }] },
+        human,
+        noHit,
+      ),
+      { ok: false, error: "invalid-provenance" },
+    );
+  }
+});
+
+test("Planner grounding checks every citation against its basis and provenance", () => {
+  const note = create({
+    ...notes,
+    decisions: [...notes.decisions, provisional],
+  });
+  const valid = (
+    basis:
+      | typeof provisional.provisional.basis
+      | "goal-note"
+      | "acceptance-criteria"
+      | "existing-behavior"
+      | "implementation-means",
+    ...citations: string[]
+  ) =>
+    validPlannerQuestionCitations(note, { basis, citations }, ["README.md:1"]);
+  assert.equal(valid("goal-note", "human-decision", "human-purpose"), true);
+  assert.equal(valid("acceptance-criteria", "human-purpose"), true);
+  assert.equal(
+    valid("acceptance-criteria", "human-purpose", "human-decision"),
+    false,
+  );
+  assert.equal(valid("acceptance-criteria", "README.md:1"), false);
+  assert.equal(valid("goal-note", "README.md:1"), false);
+  for (const basis of [
+    "repo-doc",
+    "existing-behavior",
+    "implementation-means",
+  ] as const) {
+    assert.equal(valid(basis, "README.md:1"), true);
+    assert.equal(valid(basis, "human-purpose"), false);
+    assert.equal(valid(basis, "README.md:1", "missing.md"), false);
+  }
+  for (const id of [
+    "provisional-answer",
+    "planner-decision",
+    "answer-1",
+    "question-1",
+    "memo-1",
+    "diagnosis",
+  ])
+    assert.equal(valid("goal-note", id), false, id);
+});
 
 test("rendered Reviewer decisions identify human and AI authority", () => {
   const rendered = renderGoalNote(sliceForActor(create(), "reviewer"));

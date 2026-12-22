@@ -112,6 +112,8 @@ test("Workplace accepts a Planner question as a recorded rule candidate", () => 
     taskRef: "G1-2",
     basis: "existing-behavior",
     digest: "a".repeat(64),
+    questionText: "Which order should I use?",
+    text: "Use the current order.",
   };
   const valid = (entry: unknown) =>
     validTaskChanges("decision.humanHistory", {
@@ -122,6 +124,8 @@ test("Workplace accepts a Planner question as a recorded rule candidate", () => 
   assert.equal(valid(candidate), true);
   assert.equal(valid({ ...candidate, basis: "unknown" }), false);
   assert.equal(valid({ ...candidate, digest: "broken" }), false);
+  assert.equal(valid({ ...candidate, questionText: undefined }), false);
+  assert.equal(valid({ ...candidate, text: "x".repeat(2049) }), false);
 });
 
 test("Workplace validates Goal records and their Task links", () => {

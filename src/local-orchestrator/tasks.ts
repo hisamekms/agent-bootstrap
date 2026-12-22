@@ -2085,6 +2085,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
               )
                 throw new VerificationCheckError("env-unavailable", {
                   environmentFailure: code,
+                  networkTransient: error.networkTransient,
                 });
               return {
                 status: "exited",
