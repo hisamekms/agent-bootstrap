@@ -19,6 +19,7 @@ const pending = `
     AND NOT ${v2GoalDiscardAuthorized("s.goal_id")}
     AND s.hold_reason IS NOT 'planner-overturn-pending'
     AND s.hold_reason IS NOT 'credential-leak' AND s.hold_reason IS NOT 'scan-incomplete'
+    AND s.hold_reason IS NOT 'unknown-stop'
     AND s.stage IN ('ai-review', 'human-review', 'merge-queue', 'done')
     AND s.base_main_commit = json_extract(q.data, '$.binding.base')
     AND s.candidate_commit = json_extract(q.data, '$.binding.head')

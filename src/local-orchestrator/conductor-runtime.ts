@@ -217,6 +217,7 @@ import {
   MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
   MAX_V2_JOURNAL_ATTEMPT,
   v2LegacyVerificationReviewRules,
+  v2PlannerOverturnBoundaryHeld,
   v2Task,
   v2SlotReleased,
   v2GoalSlotReadyEvent,
@@ -1569,7 +1570,9 @@ export class Conductor {
           if (current.stage !== "check" || current.holdReason !== reason)
             transitionV2Task(db, audit, current.taskId, current.revision, {
               stage: "check",
-              reason,
+              reason: v2PlannerOverturnBoundaryHeld(db, current)
+                ? "planner-overturn-boundary"
+                : reason,
               holdReason: reason,
             });
         }
@@ -2333,7 +2336,7 @@ export class Conductor {
       // fenced execution has finished.
       const owner = execution ?? store.currentConductorExecution;
       if (!owner) throw error;
-      owner.boundaryStop = stop;
+      owner.boundaryStop ??= stop;
       return true;
     }
 
@@ -5237,7 +5240,8 @@ export class Conductor {
               result &&
               typeof result === "object" &&
               "code" in result &&
-              result.code === "credential-leak"
+              (result.code === "credential-leak" ||
+                result.code === "scan-incomplete")
             )
               recordConductorBoundary(store, result.code);
             conductorResult(store);
