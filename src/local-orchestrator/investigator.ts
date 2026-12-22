@@ -138,6 +138,11 @@ export type DiagnosisDecision =
         | Extract<StopReason, { kind: "budget-exhausted" }>["code"]
         | "repeat-hold"
         | "investigator-failed"
+        | "review-concern-recovery-timeout"
+        | "missing-goal-note"
+        | "goal-handoff-unavailable"
+        | "credential-leak"
+        | "scan-incomplete"
         | "invalid-diagnosis"
         | "unknown-class"
         | "repeat-replacement-class"

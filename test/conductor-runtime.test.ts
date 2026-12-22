@@ -24,10 +24,13 @@ import {
 } from "../src/local-orchestrator/v2-host-checks.ts";
 import {
   consecutiveDiagnosisReplans,
+  heldDiagnosisContext,
   v2Diagnosis,
 } from "../src/local-orchestrator/investigator-store.ts";
 import {
+  MAX_V2_JOURNAL_ATTEMPT,
   recordTaskPacingProposal,
+  recordV2RecoveryAttempt,
   v2CheckFeedback,
   v2RecoverySnapshot,
   v2TaskPullRequestCheck,
@@ -46,7 +49,10 @@ import { githubGh } from "../src/publish/github-gh.ts";
 import { TaskPublisher, taskPublishGit } from "../src/publish/tasks.ts";
 import { HostAuditError } from "../src/trusted-host.ts";
 import { EnvironmentError } from "../src/environments/adapter.ts";
-import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
+import {
+  classifyStop,
+  REVIEW_CONCERN_RECOVERY_MS,
+} from "../src/local-orchestrator/stop-reasons.ts";
 import { failureGuide } from "../src/local-orchestrator/operator-attention.ts";
 import { taskQuestionAction } from "../src/local-orchestrator/operator-api.ts";
 import {
@@ -560,6 +566,496 @@ for (const findings of [
   });
 }
 
+for (const failure of [
+  "investigator-failed",
+  "invalid-diagnosis",
+  "investigator-interrupted",
+  "investigator-unavailable",
+] as const) {
+  test(`a first review concern retries after ${failure}`, async () => {
+    let calls = 0;
+    using f = fixture({
+      review: "concern",
+      reviewNotes: "The fallback may drop the first record.",
+      ...(failure !== "investigator-unavailable" && {
+        investigator: {
+          async investigate() {
+            calls++;
+            if (failure === "investigator-failed")
+              throw new Error("fixture failure");
+            return { class: "invalid" };
+          },
+        },
+      }),
+    });
+    const conductor = f.conductor();
+    for (let i = 0; i < 4; i++) await conductor.tick();
+    const held = f.stage();
+    assert.equal(held.holdReason, "review-concern");
+    if (failure === "investigator-interrupted")
+      f.store.workflowWrite((db, audit) => {
+        const { cause } = heldDiagnosisContext(db, held, Date.now());
+        recordV2RecoveryAttempt(
+          db,
+          audit,
+          f.taskId,
+          {
+            maxAttempts: 24,
+            maxElapsedMs: 60_000,
+          },
+          { kind: "investigator-call", cause },
+        );
+        audit.append("task.investigator-started", "task", f.taskId, {
+          executionId: randomUUID(),
+          revision: held.revision,
+          cause,
+          attachment: false,
+        });
+      });
+
+    await f.conductor().tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "ai-review",
+      holdReason: null,
+      journalAttempt: held.journalAttempt + 1,
+      roundTrips: 0,
+      candidateCommit: held.candidateCommit,
+    });
+    assert.deepEqual(routing(f), {
+      action: "retry-stage",
+      reason: "unknown-review-concern",
+      stageRetries: 1,
+    });
+    assert.equal(
+      recoveryEvents(f, "task.investigator-finished").at(-1)?.failure,
+      failure,
+    );
+    assert.deepEqual(
+      recoveryEvents(f, "task.recovery-attempt").map(({ kind }) => kind),
+      failure === "investigator-unavailable"
+        ? ["investigator-stage-retry"]
+        : ["investigator-call", "investigator-stage-retry"],
+    );
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "review-concern");
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "investigator-human");
+    assert.deepEqual(routing(f), { action: "human", reason: "repeat-hold" });
+    assert.equal(
+      calls,
+      failure === "investigator-failed" || failure === "invalid-diagnosis"
+        ? 1
+        : 0,
+    );
+  });
+}
+
+test("a new candidate after executor-fix gets its own first review concern", async () => {
+  let diagnoses = 0;
+  using f = fixture({
+    review: "concern",
+    reviewNotes: "The fallback drops the first record.",
+    investigator: {
+      async investigate() {
+        return ++diagnoses === 1
+          ? diagnose("executor-fix")
+          : diagnose("retry-stage");
+      },
+    },
+  });
+  const conductor = f.conductor();
+  for (let i = 0; i < 5; i++) await conductor.tick();
+  assert.equal(f.stage().stage, "implement");
+  // Keep the digest and base to exercise the candidate comparison and the
+  // generic repeat guard, which uses the same cause for these two concerns.
+  const next = { ...pin, candidate: "1".repeat(40) };
+  f.changePin(next);
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    candidateCommit: next.candidate,
+    holdReason: "review-concern",
+  });
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    holdReason: null,
+    journalAttempt: 2,
+    roundTrips: 1,
+  });
+  assert.equal(diagnoses, 2);
+});
+
+for (const [changed, fields] of [
+  ["base", { baseMainCommit: "1".repeat(40) }],
+  ["digest", { candidateDigest: "2".repeat(64) }],
+  ["neither", {}],
+] as const) {
+  test(`a review concern compares the entire pin when ${changed} changed`, async () => {
+    using f = fixture({ review: "concern" });
+    const conductor = f.conductor();
+    for (let i = 0; i < 3; i++) await conductor.tick();
+    holdForDiagnosis(f, "review-concern", f.taskId, { candidateDigest: null });
+    await conductor.tick();
+    assert.equal(f.stage().journalAttempt, 1);
+    holdForDiagnosis(f, "review-concern", f.taskId, fields);
+    await conductor.tick();
+    if (changed === "neither") {
+      assert.equal(f.stage().holdReason, "investigator-human");
+      assert.deepEqual(routing(f), { action: "human", reason: "repeat-hold" });
+      assert.equal(f.stage().journalAttempt, 1);
+    } else {
+      assert.equal(f.stage().holdReason, null);
+      assert.equal(f.stage().journalAttempt, 2);
+    }
+  });
+}
+
+test("a first review concern can retry after a different AI review failure already retried", async () => {
+  using f = fixture({
+    review: "concern",
+    reviewNotes: "The first check of empty input was inconclusive.",
+    investigator: {
+      async investigate() {
+        return diagnose("retry-stage");
+      },
+    },
+  });
+  const conductor = f.conductor();
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  f.store.workflowWrite((db, audit) =>
+    recordV2RecoveryAttempt(
+      db,
+      audit,
+      f.taskId,
+      {
+        maxAttempts: 24,
+        maxElapsedMs: 60_000,
+      },
+      {
+        kind: "investigator-stage-retry",
+        cause: { stage: "ai-review", target: "actor-failed", evidence: digest },
+      },
+    ),
+  );
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, null);
+  assert.equal(f.stage().journalAttempt, 1);
+  assert.equal(routing(f)?.reason, "recommended-retry-stage");
+});
+
+test("a different AI review failure can retry after a review concern already retried", async () => {
+  const options: Options = {
+    review: "concern",
+    investigator: {
+      async investigate() {
+        return diagnose("retry-stage");
+      },
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  assert.equal(f.stage().holdReason, "review-concern");
+  await conductor.tick();
+  assert.equal(f.stage().journalAttempt, 1);
+
+  options.reviewerObservation = (_, observed) => {
+    observed.outcome = "failed";
+  };
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "actor-failed");
+  await conductor.tick();
+  assert.deepEqual(routing(f), {
+    action: "retry-stage",
+    reason: "recommended-retry-stage",
+    stageRetries: 1,
+  });
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "ai-review",
+    holdReason: null,
+    journalAttempt: 2,
+    roundTrips: 0,
+    candidateCommit: candidate,
+  });
+  delete options.reviewerObservation;
+  options.review = "pass";
+  await conductor.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.calls.filter((call) => call === "review").length, 3);
+});
+
+for (const rawAnswer of [
+  "Unstructured reviewer output identifies a potentially dropped record.",
+  JSON.stringify({
+    notes: "The rejected JSON answer mentions a dropped record.",
+  }),
+]) {
+  test(`a review concern with ${rawAnswer.startsWith("{") ? "decoded JSON" : "non-JSON"} raw evidence retries review instead of returning to Executor`, async () => {
+    const evidence = rawAnswer.startsWith("{")
+      ? (JSON.parse(rawAnswer).notes as string)
+      : rawAnswer;
+    let calls = 0;
+    using f = fixture({
+      review: "concern",
+      reviewNotes: "Reviewer answer was not valid review JSON.",
+      rawReviewAnswer: rawAnswer,
+      investigator: {
+        async investigate(input) {
+          calls++;
+          assert.equal(input.reviewFindings, evidence);
+          return {
+            ...diagnose("executor-fix"),
+            evidence: [{ kind: "trace", ref: evidence }],
+          };
+        },
+      },
+    });
+    const conductor = f.conductor();
+    for (let i = 0; i < 4; i++) await conductor.tick();
+    const held = f.stage();
+    assert.equal(held.holdReason, "review-concern");
+    await conductor.tick();
+    assert.deepEqual(routing(f), {
+      action: "retry-stage",
+      reason: "unknown-review-concern",
+      stageRetries: 1,
+    });
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "ai-review",
+      holdReason: null,
+      journalAttempt: held.journalAttempt + 1,
+      roundTrips: held.roundTrips,
+      baseMainCommit: held.baseMainCommit,
+      candidateCommit: held.candidateCommit,
+      candidateDigest: held.candidateDigest,
+    });
+    assert.deepEqual(
+      recoveryEvents(f, "task.recovery-attempt").map(({ kind }) => kind),
+      ["investigator-call", "investigator-stage-retry"],
+    );
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "review-concern");
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "investigator-human");
+    assert.deepEqual(routing(f), { action: "human", reason: "repeat-hold" });
+    assert.equal(f.stage().journalAttempt, held.journalAttempt + 1);
+    assert.equal(calls, 1);
+    assert.deepEqual(f.feedback, []);
+    assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+    assert.equal(f.calls.filter((call) => call === "review").length, 2);
+  });
+}
+
+test("the decision card withholds raw review diagnostics", async () => {
+  using f = fixture({
+    review: "concern",
+    reviewNotes: "Reviewer answer was not valid review JSON.",
+    rawReviewAnswer: "An invalid Reviewer response in prose.",
+  });
+  const conductor = f.conductor();
+  for (let i = 0; i < 7; i++) await conductor.tick();
+  assert.equal(f.stage().holdReason, "investigator-human");
+  const task = await readOperatorTask(f.store, f.root, f.taskId);
+  assert.equal(task?.workflow?.originalHoldReason, "review-concern");
+  assert.equal(task?.workflow?.reviewFindings, undefined);
+});
+
+for (const hasInvestigator of [true, false]) {
+  test(`a legacy unscreened review finding stops ${hasInvestigator ? "Investigator launch" : "shortcut re-review"}`, async () => {
+    const finding = "fixture legacy confidential review finding";
+    using f = fixture({
+      review: "concern",
+      reviewNotes: "Reviewer answer was not valid review JSON.",
+      scan: async (...sources) => {
+        if (sources.includes(finding))
+          throw hasInvestigator
+            ? new CredentialScanIncomplete()
+            : new ClaudeRunError("credential-leak");
+      },
+      ...(hasInvestigator && {
+        investigator: {
+          async investigate() {
+            assert.fail("the legacy finding must be screened before launch");
+          },
+        },
+      }),
+    });
+    const conductor = f.conductor();
+    for (let i = 0; i < 4; i++) await conductor.tick();
+    const held = f.stage();
+    const execution = f.store
+      .recentTaskExecutions(f.taskId)
+      .find(({ mode }) => mode === "review")!;
+    f.store.workflowRead((db) =>
+      db
+        .query(
+          `UPDATE executions SET result_json = json_set(result_json, '$.rawAnswer', ?)
+        WHERE id = ?`,
+        )
+        .run(
+          String.raw`{"notes":"fixture legacy \u0063onfidential review finding"}`,
+          execution.id,
+        ),
+    );
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      holdReason: hasInvestigator ? "scan-incomplete" : "credential-leak",
+      journalAttempt: held.journalAttempt,
+    });
+    assert.equal(f.calls.filter((call) => call === "review").length, 1);
+    assert.ok(
+      !recoveryEvents(f, "task.recovery-attempt").some(
+        ({ kind }) => kind === "investigator-stage-retry",
+      ),
+    );
+  });
+}
+
+test("the review concern shortcut observes the journal-attempt limit before charging", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  holdForDiagnosis(f, "review-concern", f.taskId, {
+    journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+  });
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "journal-attempt-limit");
+  assert.equal(f.stage().journalAttempt, MAX_V2_JOURNAL_ATTEMPT);
+  assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
+  assert.deepEqual(routing(f), {
+    action: "human",
+    reason: "journal-attempt-limit",
+  });
+});
+
+for (const hasInvestigator of [false, true]) {
+  test(`the review concern ${hasInvestigator ? "Investigator admission" : "shortcut"} rechecks the Task budget after screening`, async () => {
+    const recoveryBudget = { maxAttempts: 1, maxElapsedMs: 60_000 };
+    let spendBudget = false;
+    let diagnoses = 0;
+    using f = fixture({
+      review: "concern",
+      reviewNotes: "A finding requiring screening.",
+      recovery: { recoveryBudget },
+      ...(hasInvestigator && {
+        investigator: {
+          async investigate() {
+            diagnoses++;
+            return diagnose("retry-stage");
+          },
+        },
+      }),
+      async scan() {
+        if (!spendBudget) return;
+        spendBudget = false;
+        f.store.workflowWrite((db, audit) =>
+          recordV2RecoveryAttempt(db, audit, f.taskId, recoveryBudget, {
+            kind: "investigator-call",
+            cause: heldDiagnosisContext(db, f.stage(), Date.now()).cause,
+          }),
+        );
+      },
+    });
+    const conductor = f.conductor();
+    for (let i = 0; i < 4; i++) await conductor.tick();
+    assert.equal(f.stage().holdReason, "review-concern");
+    assert.equal(f.store.v2HoldOwnedByAi(f.taskId), true);
+    spendBudget = true;
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      holdReason: "task-budget",
+      journalAttempt: 0,
+    });
+    assert.deepEqual(routing(f), { action: "human", reason: "task-budget" });
+    assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+    assert.equal(diagnoses, 0);
+    assert.deepEqual(recoveryEvents(f, "task.investigator-started"), []);
+    assert.equal(
+      recoveryEvents(f, "task.recovery-exhausted").at(-1)?.kind,
+      hasInvestigator ? "investigator-call" : "investigator-stage-retry",
+    );
+  });
+}
+
+for (const reason of [
+  "missing-goal-note",
+  "goal-handoff-unavailable",
+] as const) {
+  test(`a review concern reaches the Operator immediately on ${reason}`, async () => {
+    using f = fixture({
+      review: "concern",
+      reviewNotes: "A finding to diagnose.",
+      investigator: {
+        async investigate() {
+          assert.fail("preparation was blocked");
+        },
+      },
+    });
+    const conductor = f.conductor();
+    for (let i = 0; i < 4; i++) await conductor.tick();
+    if (reason === "missing-goal-note") f.store.getGoalNote = () => null;
+    else f.store.prepareGoalHandoffs = () => false;
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "investigator-human");
+    assert.deepEqual(routing(f), { action: "human", reason });
+    assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+  });
+}
+
+test("an unstarted review concern returns to the inbox after its recovery deadline", async () => {
+  let open = true;
+  let blockPreparation = false;
+  using f = fixture({
+    review: "concern",
+    reviewNotes: "A finding to diagnose.",
+    canStartWork: () => open,
+    async onReadV2Journal() {
+      if (blockPreparation) open = false;
+    },
+    investigator: {
+      async investigate() {
+        assert.fail("the Investigator was never admitted");
+      },
+    },
+  });
+  const conductor = f.conductor();
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  const inInbox = () =>
+    projectOperatorInbox({ store: f.store, target: "fixture" }).some(
+      ({ kind, subject, weight }) =>
+        kind === "task-v2-held" &&
+        subject.taskId === f.taskId &&
+        weight === "action",
+    );
+  blockPreparation = true;
+  await conductor.tick();
+  assert.equal(open, false);
+  assert.equal(f.stage().holdReason, "review-concern");
+  assert.ok(!inInbox());
+  assert.deepEqual(recoveryEvents(f, "task.investigator-started"), []);
+
+  f.store.workflowRead((db) =>
+    db
+      .query(
+        "UPDATE task_stages SET updated_at = ?, revision = revision + 1 WHERE task_id = ?",
+      )
+      .run(
+        new Date(Date.now() - REVIEW_CONCERN_RECOVERY_MS - 1000).toISOString(),
+        f.taskId,
+      ),
+  );
+  assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.wait?.nextAutomatic, null);
+  assert.ok(inInbox());
+  open = true;
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "investigator-human");
+  assert.deepEqual(routing(f), {
+    action: "human",
+    reason: "review-concern-recovery-timeout",
+  });
+  assert.ok(inInbox());
+});
+
 test("a diagnosed review concern sends the screened findings back to the same WorkSession", async () => {
   const reviewNotes =
     "The fallback drops the first record when input is empty.";
@@ -806,7 +1302,12 @@ test("a concern diagnosis can spend the last Task budget attempt before automati
   assert.equal(f.calls.filter((call) => call === "review").length, 1);
 });
 
-for (const operation of ["retry", "fix", "handoff"] as const) {
+for (const operation of [
+  "retry",
+  "fix",
+  "handoff",
+  "handoff outcome",
+] as const) {
   test(`a review concern ${operation} requires a durable audit`, async () => {
     const options: Options = {
       review: "concern",
@@ -821,14 +1322,14 @@ for (const operation of ["retry", "fix", "handoff"] as const) {
     };
     using f = fixture(options);
     const conductor = f.conductor();
-    for (let i = 0; i < (operation === "handoff" ? 6 : 4); i++)
-      await conductor.tick();
+    const repeated = operation.startsWith("handoff");
+    for (let i = 0; i < (repeated ? 6 : 4); i++) await conductor.tick();
     const before = f.stage();
     const attempts = recoveryEvents(f, "task.recovery-attempt").length;
     f.store.workflowRead((db) =>
       db.exec(`
       CREATE TEMP TRIGGER reject_review_recovery BEFORE INSERT ON events
-      WHEN NEW.kind = '${operation === "retry" ? "task.recovery-attempt" : "task.stage-changed"}'
+      WHEN NEW.kind = '${operation === "retry" ? "task.recovery-attempt" : operation === "handoff outcome" ? "task.investigator-finished" : "task.stage-changed"}'
       BEGIN SELECT RAISE(ABORT, 'injected review recovery audit failure'); END;
     `),
     );
@@ -841,7 +1342,7 @@ for (const operation of ["retry", "fix", "handoff"] as const) {
     );
     assert.equal(
       f.calls.filter((call) => call === "review").length,
-      operation === "handoff" ? 2 : 1,
+      repeated ? 2 : 1,
     );
     assert.deepEqual(f.feedback, []);
   });
