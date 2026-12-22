@@ -261,6 +261,29 @@ test("a Planner or Reviewer cannot add or relabel a host record", () => {
   );
 });
 
+test("terminal Task records require a conductor host record without an execution", () => {
+  const previous = create();
+  const host = {
+    ...provenance("conductor", "terminal-event"),
+    trust: "host-record",
+    executionId: null,
+  } as const;
+  const input = {
+    ...notes,
+    "host-records": [{ provenance: host, stage: "done" }],
+  };
+  assert.equal(createGoalNote("goal-1", input, host, noHit, previous).ok, true);
+  for (const invalid of [
+    { ...host, taskId: null },
+    { ...host, executionId: "execution-1" },
+  ]) {
+    assert.deepEqual(
+      createGoalNote("goal-1", input, invalid, noHit, previous),
+      { ok: false, error: "invalid-provenance" },
+    );
+  }
+});
+
 test("rendered Reviewer decisions identify human and AI authority", () => {
   const rendered = renderGoalNote(sliceForActor(create(), "reviewer"));
   const decisions = rendered
