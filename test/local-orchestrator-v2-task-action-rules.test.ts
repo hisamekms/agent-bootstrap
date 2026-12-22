@@ -68,6 +68,11 @@ for (const action of Object.keys(actions) as V2TaskAction[]) {
       { state: { ...currentState, holdReason: "withdraw-pending" } },
       invalid,
     ],
+    [
+      "Planner correction pending",
+      { state: { ...currentState, holdReason: "planner-overturn-pending" } },
+      action === "withdraw" ? null : invalid,
+    ],
     ["host Check job exists", { hostCheckPresent: true }, invalid],
     ["Goal discarding", { goalDiscarding: true }, discardError],
     [

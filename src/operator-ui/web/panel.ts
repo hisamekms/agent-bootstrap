@@ -8309,6 +8309,8 @@ function taskWaitFacts(
     "scope-replan": "Planner による計画し直し",
     "repair-result": "修理の結果を受け取る",
     "withdraw-task-pr": "Task の PR を閉じる",
+    "planner-overturn-pending": "実行の終了",
+    "apply-planner-overturn": "回答の見直しを反映",
     "host-network-check": "ホストが通信の復旧を確認",
     "merge-queue-check": "マージ待ちを確認",
     publisher: "Task の PR を公開",
@@ -8387,6 +8389,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "replan-limit": "計画の見直し上限に到達",
     "revision-limit": "修正回数の上限に到達",
     "round-trip-limit": "差し戻し回数の上限に到達",
+    "planner-overturn-pending": "回答の見直しを反映するため実行終了待ち",
     "task-budget": "Task の回復予算を使い切った",
     "stage-retry-limit": "段階の再試行上限に到達",
     "repeat-hold": "同じ理由で再度保留",
@@ -15637,8 +15640,15 @@ export function createHostPanel(
     "goal-note": "Goal note",
   } as const;
   function plannerAnswerCard(entry: PlannerAnswerHistoryEntry) {
-    const { questionText, text, basis, citations, taskRef, answerEventId } =
-      entry;
+    const {
+      questionText,
+      text,
+      basis,
+      citations,
+      taskRef,
+      answerEventId,
+      revision,
+    } = entry;
     const card = group(
       "article",
       "card stack",
@@ -15649,15 +15659,17 @@ export function createHostPanel(
         time(entry.at),
       ),
       facts([
-        ["質問", questionText],
-        ["Planner の回答", text],
+        ["質問", escapeTerminalControls(questionText)],
+        ["Planner の回答", escapeTerminalControls(text)],
         [
           "根拠",
           group(
             "div",
             "stack",
             textElement("span", basisLabels[basis]),
-            ...citations.map((citation) => textElement("code", citation)),
+            ...citations.map((citation) =>
+              textElement("code", escapeTerminalControls(citation)),
+            ),
           ),
         ],
       ]),
@@ -15726,12 +15738,15 @@ export function createHostPanel(
             taskRef,
             answerEventId,
             text: answer,
+            expectedRevision: revision,
           },
         );
-        plannerAnswerNotice.textContent =
-          delivery === "revision"
-            ? "回答を保存し、Task を差し戻しました。"
-            : "回答を保存しました。次の計画に渡します。";
+        plannerAnswerNotice.textContent = {
+          revision: "回答を保存し、Task を差し戻しました。",
+          planning: "回答を保存しました。次の計画に渡します。",
+          pending: "回答を保存しました。実行終了後に見直しを反映します。",
+          held: "回答を保存しました。差し戻し回数の上限に達したため Task は保留中です。",
+        }[delivery];
         editingPlannerAnswer = false;
         form.hidden = true;
         open.hidden = true;
@@ -15780,7 +15795,9 @@ export function createHostPanel(
     panel.dataset.snapshot = signature;
     panel.hidden =
       !plannerAnswers ||
-      (!plannerAnswerBefore && !plannerAnswers.entries.length);
+      (!plannerAnswerBefore &&
+        !plannerAnswers.nextBefore &&
+        !plannerAnswers.entries.length);
     if (panel.hidden) return;
     panel.replaceChildren(
       sectionTitle("Planner が答えた質問"),

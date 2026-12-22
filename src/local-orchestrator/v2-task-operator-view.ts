@@ -202,15 +202,18 @@ export function buildV2TaskOperatorView<Hold extends string>({
       return null;
     const recovery = recoveryWait?.stop.condition;
     const automaticHold =
-      holdReason === "withdraw-pending"
-        ? "withdraw-task-pr"
-        : holdReason === "investigator-replan" || holdReason === "scope-replan"
-          ? holdReason
-          : stage === "plan" && holdReason === "base-unavailable"
-            ? "base-retry"
-            : repairInProgress
-              ? "repair-result"
-              : null;
+      holdReason === "planner-overturn-pending"
+        ? "apply-planner-overturn"
+        : holdReason === "withdraw-pending"
+          ? "withdraw-task-pr"
+          : holdReason === "investigator-replan" ||
+              holdReason === "scope-replan"
+            ? holdReason
+            : stage === "plan" && holdReason === "base-unavailable"
+              ? "base-retry"
+              : repairInProgress
+                ? "repair-result"
+                : null;
     return {
       since: operator
         ? (question?.lastProgressAt ?? updatedAt)

@@ -491,8 +491,13 @@ export interface Methods extends GoalPublishMethods {
     result: PlannerAnswerHistory;
   };
   "decision.overturnPlannerAnswer": {
-    params: { taskRef: string; answerEventId: string; text: string };
-    result: { delivery: "revision" | "planning" };
+    params: {
+      taskRef: string;
+      answerEventId: string;
+      text: string;
+      expectedRevision?: number;
+    };
+    result: { delivery: "revision" | "planning" | "pending" | "held" };
   };
   "settings.setPlannerQuestionRouting": {
     params: { basis: PlannerQuestionBasis; askHuman: boolean };
@@ -1571,6 +1576,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
               "answerEventId",
               "id",
               "taskRef",
+              "revision",
               "at",
               "questionText",
               "text",
@@ -1582,6 +1588,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
             taskId(entry.answerEventId) &&
             taskId(entry.id) &&
             taskRef(entry.taskRef) &&
+            count(entry.revision) &&
             timelineTime(entry.at) &&
             typeof entry.questionText === "string" &&
             count(entry.questionText.length, 1, 2048) &&
@@ -1613,7 +1620,10 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
       return (
         record(value) &&
         keys(value, ["delivery"]) &&
-        (value.delivery === "revision" || value.delivery === "planning")
+        (value.delivery === "revision" ||
+          value.delivery === "planning" ||
+          value.delivery === "pending" ||
+          value.delivery === "held")
       );
     case "decision.humanHistory": {
       if (!record(value)) return false;

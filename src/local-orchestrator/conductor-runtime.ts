@@ -1493,6 +1493,7 @@ export class Conductor {
           current.candidateCommit === job.binding.head &&
           current.candidateDigest === job.candidateDigest &&
           current.holdReason !== "withdraw-pending" &&
+          current.holdReason !== "planner-overturn-pending" &&
           current.holdReason !== "merged-unbound" &&
           !store.v2GoalDiscardRequested(current.goalId)
         ) {
@@ -2059,20 +2060,26 @@ export class Conductor {
     execution?: ConductorExecution,
   ) {
     const { onTaskError, store } = this.#options;
-    conductorResult(store, "failed");
     const code =
       error instanceof ConfigError
         ? "config-invalid"
         : conductorErrorCode(error);
-    recordConductorBoundary(store, code, execution);
-    store.withoutConductorExecution(() => onTaskError?.(taskId, code));
-    if (
+    const fatal =
       code === "write-failed" ||
       code === "closed" ||
       error instanceof HostAuditError ||
-      error instanceof IntegrationJournalWriteError
-    )
-      throw error;
+      error instanceof IntegrationJournalWriteError;
+    if (
+      !fatal &&
+      store.v2Task(taskId)?.holdReason === "planner-overturn-pending"
+    ) {
+      recordConductorBoundary(store, code, execution);
+      return true;
+    }
+    conductorResult(store, "failed");
+    recordConductorBoundary(store, code, execution);
+    store.withoutConductorExecution(() => onTaskError?.(taskId, code));
+    if (fatal) throw error;
     const current = store.v2Task(taskId);
     if (current?.holdReason === "host-check-interrupted") return true;
     if (

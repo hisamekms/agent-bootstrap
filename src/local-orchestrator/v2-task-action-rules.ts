@@ -56,6 +56,8 @@ export function v2TaskActionStateError(
     (action === "rebuild" &&
       (state.holdReason !== "collision-limit" || state.stage === "plan")) ||
     state.holdReason === "withdraw-pending" ||
+    (state.holdReason === "planner-overturn-pending" &&
+      action !== "withdraw") ||
     facts.hostCheckPresent
   )
     return "invalid-transition";
@@ -127,6 +129,7 @@ export function resumableV2Hold({
   return (
     !!holdReason &&
     holdReason !== "executor-question" &&
+    holdReason !== "planner-overturn-pending" &&
     holdReason !== "merged-unbound" &&
     !(
       stage === "check" &&

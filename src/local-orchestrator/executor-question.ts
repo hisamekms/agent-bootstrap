@@ -133,6 +133,7 @@ const plannerAnswerHistoryPageSize = 20;
 export type PlannerAnswerHistoryEntry = RecordedPlannerQuestionAnswer & {
   answerEventId: string;
   taskRef: string;
+  revision: number;
   at: string;
   overturned: boolean;
   canOverturn: boolean;
@@ -213,6 +214,7 @@ export function plannerAnswerHistory(
           position: number;
           answerEventId: string;
           taskRef: string;
+          revision: number;
           at: string;
           overturned: number;
           goalStatus: PlannerOverturnGoalStatus;
@@ -222,7 +224,7 @@ export function plannerAnswerHistory(
        json_extract(a.data, '$.id') AS id, json_extract(a.data, '$.text') AS text,
        g.data AS evidence, o.id IS NOT NULL AS overturned,
        t.ref AS taskRef, t.id AS taskId, t.goal_id AS goalId, goal.status AS goalStatus,
-       s.stage, s.hold_reason AS holdReason, s.journal_attempt AS journalAttempt
+       s.revision, s.stage, s.hold_reason AS holdReason, s.journal_attempt AS journalAttempt
      ${plannerAnswerRows}
        JOIN tasks t ON t.id = a.subject_id
        JOIN task_stages s ON s.task_id = t.id
@@ -247,6 +249,7 @@ export function plannerAnswerHistory(
         ...recordedAnswer(row),
         answerEventId,
         taskRef,
+        revision: row.revision,
         at,
         overturned: Boolean(overturned),
         canOverturn:
@@ -348,6 +351,8 @@ export function replacePlannerAnswer(
       answerEventId,
       questionId,
       basis,
+      answerer: { kind: "human" },
+      textDigest: contentDigest(text),
       priorSourceRecordId: sourceRecordId,
       sourceRecordId: provenance.sourceRecordId,
       noteVersion: result.note.version,

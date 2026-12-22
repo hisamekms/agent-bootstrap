@@ -110,6 +110,8 @@ export type Options = {
   vmSlots?: number;
   projectConcurrency?: number;
   runWorker?: (taskId: string) => Promise<void>;
+  runVerify?: () => Promise<void>;
+  runReview?: () => Promise<void>;
   onCompletion?: (completion: ConductorCompletion) => void;
   onExecutionError?: (error: unknown) => void;
   onTaskError?: (taskId: string, code: string) => void;
@@ -426,6 +428,7 @@ export function fixture(options: Options = {}) {
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("verify");
                 events.push({ kind: "verification.authorized", ...pin, at });
+                if (options.runVerify) await options.runVerify();
                 options.verifyObservation?.(run, observed);
                 if (observed.outcome === "failed") {
                   observed.code = "verification-infrastructure";
@@ -466,6 +469,7 @@ export function fixture(options: Options = {}) {
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("review");
                 events.push({ kind: "review.authorized", ...pin, at });
+                if (options.runReview) await options.runReview();
                 options.reviewerObservation?.(run, observed);
                 if (observed.outcome === "failed")
                   throw new Error("fixture reviewer failure");

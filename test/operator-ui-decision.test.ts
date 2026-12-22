@@ -4171,9 +4171,10 @@ test("Planner history lets an operator revise an answer and route its basis to h
           taskRef,
           answerEventId,
           text: "降順にします。",
+          expectedRevision: 12,
         });
         overturned = true;
-        return { delivery: "revision" };
+        return { delivery: "held" };
       }
       if (method === "settings.setPlannerQuestionRouting") {
         assert.deepEqual(params, { basis: "repo-doc", askHuman: true });
@@ -4187,13 +4188,14 @@ test("Planner history lets an operator revise an answer and route its basis to h
               id: "12822200-0000-4000-8000-000000000002",
               answerEventId,
               taskRef,
+              revision: 12,
               overturned,
               canOverturn: !overturned,
               at: "2026-12-21T00:00:00.000Z",
-              questionText: "どの順序ですか？",
-              text: "昇順にします。",
+              questionText: "どの順序\u202eですか？",
+              text: "昇順\u202eにします。",
               basis: "repo-doc",
-              citations: ["docs/example.md:3"],
+              citations: ["docs/ex\u202eample.md:3"],
             },
           ],
           stats: plannerQuestionBases.map((basis) => ({
@@ -4220,8 +4222,9 @@ test("Planner history lets an operator revise an answer and route its basis to h
   await settle();
   assert.match(
     answers.visibleText,
-    /Planner が答えた質問.*G3-1.*どの順序ですか？.*昇順にします。.*リポジトリの文書.*docs\/example\.md:3/,
+    /Planner が答えた質問.*G3-1.*どの順序\\u202eですか？.*昇順\\u202eにします。.*リポジトリの文書.*docs\/ex\\u202eample\.md:3/,
   );
+  assert.doesNotMatch(answers.visibleText, /\u202e/u);
   answers
     .find((node) => node.tag === "button" && node.textContent === "見直す")!
     .click();
@@ -4235,7 +4238,7 @@ test("Planner history lets an operator revise an answer and route its basis to h
   assert.ok(overturned);
   assert.match(
     answers.visibleText,
-    /Task を差し戻しました。.*人が回答を修正済み/,
+    /差し戻し回数の上限に達したため Task は保留中です。.*人が回答を修正済み/,
   );
   assert.ok(
     !answers.find(

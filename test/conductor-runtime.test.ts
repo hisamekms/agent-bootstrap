@@ -9,6 +9,7 @@ import { WaitingConductor } from "./local-orchestrator-fixture.ts";
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
 import {
+  dispatchPolicy,
   hostCheckRequestDisplay,
   taskHostCheckAction,
 } from "../src/local-orchestrator/operator-api.ts";
@@ -51,6 +52,7 @@ import { failureGuide } from "../src/local-orchestrator/operator-attention.ts";
 import { taskQuestionAction } from "../src/local-orchestrator/operator-api.ts";
 import {
   saveExecutorQuestion,
+  type PlannerAnswerHistory,
   type CapturedQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
 import {
@@ -6617,6 +6619,106 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
   assert.equal(f.stage().workSessionId, session);
   assert.deepEqual(f.calls.slice(-3), ["worker", "ask-planner", "worker"]);
 });
+
+for (const stage of ["implement", "check", "ai-review"] as const) {
+  test(`Planner overturn defers while ${stage} runs and resumes the same WorkSession`, async () => {
+    const started = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const pause = async () => {
+      started.resolve();
+      await finished.promise;
+    };
+    let executions = 0;
+    using f = fixture({
+      questions: [routineQuestion],
+      plannerQuestion: async () => plannerAnswer(),
+      async runWorker() {
+        if (++executions === 2 && stage === "implement") await pause();
+      },
+      ...(stage === "check" && { runVerify: pause }),
+      ...(stage === "ai-review" && { runReview: pause }),
+    });
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      await conductor.tickAndWait(); // pin base
+      await conductor.tickAndWait(); // first Executor asks a question
+      await conductor.tickAndWait(); // Planner answers
+      for (let i = 0; i < 2 && f.stage().stage !== stage; i++)
+        await conductor.tickAndWait();
+      const before = f.stage();
+      assert.equal(before.stage, stage);
+      const history = await dispatchPolicy(
+        f.store,
+        "decision.plannerAnswers",
+        {},
+      );
+      assert.ok(history && "result" in history);
+      const [entry] = (history.result as PlannerAnswerHistory).entries;
+      assert.ok(entry?.canOverturn);
+      assert.equal(await conductor.tick(), true);
+      await started.promise;
+      const [running] = conductor.executions;
+      assert.ok(running);
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+          taskRef: entry.taskRef,
+          answerEventId: entry.answerEventId,
+          expectedRevision: entry.revision,
+          text: "Use descending order.",
+        }),
+        { result: { delivery: "pending" } },
+      );
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage,
+        holdReason: "planner-overturn-pending",
+        journalAttempt: before.journalAttempt,
+        roundTrips: before.roundTrips,
+        workSessionId: before.workSessionId,
+        candidateCommit: before.candidateCommit,
+      });
+      assert.partialDeepStrictEqual(
+        f.store.v2TaskOperatorView(f.taskId)?.wait,
+        {
+          waitingFor: "planner-overturn-pending",
+          nextAutomatic: "apply-planner-overturn",
+        },
+      );
+      assert.equal(await conductor.tick(), false);
+      finished.resolve();
+      await conductor.waitForCompletion(running.executionId);
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "implement",
+        holdReason: null,
+        journalAttempt: before.journalAttempt + 1,
+        roundTrips: before.roundTrips + 1,
+        workSessionId: before.workSessionId,
+        candidateCommit: null,
+      });
+      assert.match(f.store.v2OperatorNote(f.taskId)!, /Use descending order/);
+      const taskEvents = f.store.listEvents({
+        subjectId: f.taskId,
+        limit: 100,
+      });
+      assert.partialDeepStrictEqual(
+        taskEvents.find(({ kind }) => kind === "conductor.execution-finished")
+          ?.data,
+        { executionId: running.executionId, outcome: "discarded" },
+      );
+      const previousExecutions = executions;
+      await conductor.tickAndWait();
+      assert.equal(executions, previousExecutions + 1);
+      assert.equal(f.stage().stage, "check");
+      assert.equal(f.stage().workSessionId, before.workSessionId);
+      assert.ok(
+        f.stageEvents().every(({ hold }) => hold !== "conductor-error"),
+      );
+      assert.deepEqual(f.errors, []);
+    } finally {
+      finished.resolve();
+      await conductor.stop();
+    }
+  });
+}
 
 test("questions in a human-routed Planner basis go straight to the operator", async () => {
   using f = fixture({

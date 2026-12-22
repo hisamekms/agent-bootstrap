@@ -520,6 +520,10 @@ const shutdownBlockedMethods = new Set([
   "concierge.resize",
 ]);
 
+export function isShutdownBlockedMethod(method: string) {
+  return shutdownBlockedMethods.has(method);
+}
+
 export function draftToConcierge(
   store: OrchestratorStore,
   terminal: ConciergeTerminalHub | undefined,
@@ -1369,15 +1373,17 @@ async function checkProjectInstructionFit(
   return readable;
 }
 
-async function screenDecisionRows<T extends DecisionStreak>(
+function decisionAnswerSources({ answer }: DecisionStreak) {
+  return strictSources(answer);
+}
+
+async function screenDecisionRows<T>(
   rows: T[],
+  sources: (row: T) => string[],
   scan?: CredentialScanner,
 ) {
   try {
-    await checkWorkplaceText(
-      scan,
-      ...rows.flatMap(({ answer }) => strictSources(answer)),
-    );
+    await checkWorkplaceText(scan, ...rows.flatMap(sources));
     return rows;
   } catch (error) {
     if (credentialHoldReason(error) !== "credential-leak") throw error;
@@ -1385,7 +1391,7 @@ async function screenDecisionRows<T extends DecisionStreak>(
   const visible: T[] = [];
   for (const row of rows) {
     try {
-      await checkWorkplaceText(scan, ...strictSources(row.answer));
+      await checkWorkplaceText(scan, ...sources(row));
       visible.push(row);
     } catch (error) {
       if (credentialHoldReason(error) !== "credential-leak") throw error;
@@ -1512,8 +1518,12 @@ export async function dispatchPolicy(
             ? undefined
             : integer(before, 1, Number.MAX_SAFE_INTEGER),
         );
-        await checkWorkplaceText(scan, ...page.entries.flatMap(strictSources));
-        return { result: page };
+        const entries = await screenDecisionRows(
+          page.entries,
+          strictSources,
+          scan,
+        );
+        return { result: { ...page, entries } };
       }
       case "settings.setPlannerQuestionRouting": {
         const { basis, askHuman } = fields(params, ["basis", "askHuman"]);
@@ -1525,11 +1535,10 @@ export async function dispatchPolicy(
         break;
       }
       case "decision.overturnPlannerAnswer": {
-        const { taskRef, answerEventId, text } = fields(params, [
-          "taskRef",
-          "answerEventId",
-          "text",
-        ]);
+        const { taskRef, answerEventId, text, expectedRevision } = fields(
+          params,
+          ["taskRef", "answerEventId", "text", "expectedRevision"],
+        );
         const task = identifier(taskRef);
         const answer = identifier(answerEventId);
         if (!validQuestionAnswerText(text)) throw new ContractError();
@@ -1538,7 +1547,11 @@ export async function dispatchPolicy(
         } catch (error) {
           return failure(credentialHoldReason(error));
         }
-        const saved = store.overturnPlannerAnswer(task, answer, text);
+        const revision =
+          expectedRevision === undefined
+            ? undefined
+            : integer(expectedRevision, 0, Number.MAX_SAFE_INTEGER);
+        const saved = store.overturnPlannerAnswer(task, answer, text, revision);
         return saved.ok
           ? { result: { delivery: saved.delivery } }
           : failure(
@@ -1558,8 +1571,8 @@ export async function dispatchPolicy(
           acceptedUnknownVerdictThrough,
         } = store.humanDecisionSnapshot();
         const [visiblePrevious, visibleCandidates] = await Promise.all([
-          screenDecisionRows(previous, scan),
-          screenDecisionRows(candidates, scan),
+          screenDecisionRows(previous, decisionAnswerSources, scan),
+          screenDecisionRows(candidates, decisionAnswerSources, scan),
         ]);
         return {
           result: {
@@ -1590,7 +1603,11 @@ export async function dispatchPolicy(
       case "decision.adoptedRules":
         fields(params, []);
         return {
-          result: await screenDecisionRows(store.adoptedDecisionRules(), scan),
+          result: await screenDecisionRows(
+            store.adoptedDecisionRules(),
+            decisionAnswerSources,
+            scan,
+          ),
         };
       case "decision.removeRule": {
         const { id } = fields(params, ["id"]);
@@ -2367,7 +2384,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   let writesStopped = false;
   const pendingWrites = new Set<Promise<Reply>>();
   function dispatchRequest(method: string, params: unknown) {
-    if (!shutdownBlockedMethods.has(method)) return dispatch(method, params);
+    if (!isShutdownBlockedMethod(method)) return dispatch(method, params);
     const result = dispatch(method, params).finally(() =>
       pendingWrites.delete(result),
     );
@@ -2410,7 +2427,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             throw new ContractError();
           const terminalReply =
             (writesStopped || options.workplace?.signal.aborted) &&
-            shutdownBlockedMethods.has(message.method)
+            isShutdownBlockedMethod(message.method)
               ? failure("workplace-stopping")
               : terminalRequest(message.method, message.params, client);
           if (terminalReply) {

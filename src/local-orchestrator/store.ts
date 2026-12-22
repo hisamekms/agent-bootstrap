@@ -2677,6 +2677,7 @@ export class OrchestratorStore {
       // A competing launcher may have started while ownership was checked.
       if (schedulerActive(db)) return;
       const releasedGoals = new Set<string>();
+      const releasedTasks = new Set<string>();
       for (const {
         subject,
         id,
@@ -2709,6 +2710,7 @@ export class OrchestratorStore {
             )
             .all(id, executionId))
             finishCheckRun(db, audit, { runId, status: "interrupted" });
+        if (subject === "task") releasedTasks.add(id);
         if (reservedGoalId) releasedGoals.add(reservedGoalId);
         if (work !== "decision-ask-back" || !version.trigger) continue;
         const pending = db
@@ -2730,6 +2732,8 @@ export class OrchestratorStore {
             },
           );
       }
+      for (const taskId of releasedTasks)
+        this.#finishPendingPlannerOverturn(db, audit, taskId);
       for (const goalId of releasedGoals)
         this.#prepareGoalHandoffs(db, audit, goalId);
     });
@@ -2885,6 +2889,8 @@ export class OrchestratorStore {
             }),
           },
         );
+        if (execution.subject === "task")
+          this.#finishPendingPlannerOverturn(db, audit, execution.subjectId);
         const goalId = execution.target.goalId;
         if (goalId) this.#prepareGoalHandoffs(db, audit, goalId, execution.id);
         return settled;
@@ -4059,7 +4065,12 @@ export class OrchestratorStore {
     });
   }
 
-  overturnPlannerAnswer(taskKey: string, answerEventId: string, text: string) {
+  overturnPlannerAnswer(
+    taskKey: string,
+    answerEventId: string,
+    text: string,
+    expectedRevision?: number,
+  ) {
     if (!validQuestionAnswerText(text)) throw new ContractError();
     validateRetryNote(text);
     if (builtInCredentialMatch(text) || containsCredentialToken(text))
@@ -4067,6 +4078,11 @@ export class OrchestratorStore {
     return this.workflowWrite((db, audit) => {
       const taskId = this.#taskId(identifier(taskKey));
       const current = v2Task(db, taskId);
+      if (
+        expectedRevision !== undefined &&
+        current?.revision !== expectedRevision
+      )
+        throw new OrchestratorStoreError("invalid-transition");
       const goalStatus = current
         ? this.#goal(current.goalId)?.status
         : undefined;
@@ -4107,8 +4123,6 @@ export class OrchestratorStore {
         }
         return { ok: true as const, delivery: "planning" as const };
       }
-      const budgets = taskRecord(required(this.#task(taskId))).content.budgets;
-      const revised = decide(state, { type: "planner-overturned" }, budgets);
       db.query(
         "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
       ).run(
@@ -4118,19 +4132,64 @@ export class OrchestratorStore {
 
 ${text}`,
       );
-      transitionV2Task(db, audit, taskId, state.revision, {
-        stage: revised.stage,
-        reason: revised.reason,
-        holdReason: revised.hold ?? null,
-        roundTrips: state.roundTrips + revised.roundTripDelta,
-        journalAttempt: state.journalAttempt + 1,
-        candidateCommit: null,
-        candidateDigest: null,
-        patchId: null,
-        checkDigest: null,
-      });
-      return { ok: true as const, delivery: "revision" as const };
+      if (conductorReserved(db, { taskId, includeAdvisory: true })) {
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: state.stage,
+          reason: "planner-overturn-pending",
+          holdReason: "planner-overturn-pending",
+        });
+        return { ok: true as const, delivery: "pending" as const };
+      }
+      const revised = this.#applyPlannerOverturn(db, audit, state);
+      return {
+        ok: true as const,
+        delivery: revised.hold ? ("held" as const) : ("revision" as const),
+      };
     });
+  }
+
+  #finishPendingPlannerOverturn(
+    db: Connection,
+    audit: WorkflowAudit,
+    taskId: string,
+  ) {
+    const state = v2Task(db, taskId);
+    if (
+      state?.holdReason !== "planner-overturn-pending" ||
+      conductorReserved(db, { taskId, includeAdvisory: true })
+    )
+      return;
+    // A recovered execution may have stopped before settling its Check run.
+    for (const { id: runId } of db
+      .query<{ id: string }>(
+        "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running' AND location = 'verification-vm'",
+      )
+      .all(taskId))
+      finishCheckRun(db, audit, { runId, status: "interrupted" });
+    this.#applyPlannerOverturn(db, audit, state);
+  }
+
+  #applyPlannerOverturn(db: Connection, audit: WorkflowAudit, state: V2Task) {
+    const { taskId } = state;
+    const budgets = taskRecord(required(this.#task(taskId))).content.budgets;
+    // The pending hold fences the old execution after the operator action was authorized.
+    const revised = decide(
+      { ...state, holdReason: null },
+      { type: "planner-overturned" },
+      budgets,
+    );
+    transitionV2Task(db, audit, taskId, state.revision, {
+      stage: revised.stage,
+      reason: revised.reason,
+      holdReason: revised.hold ?? null,
+      roundTrips: state.roundTrips + revised.roundTripDelta,
+      journalAttempt: state.journalAttempt + 1,
+      candidateCommit: null,
+      candidateDigest: null,
+      patchId: null,
+      checkDigest: null,
+    });
+    return revised;
   }
 
   #v2MergeReview(state: V2Task, display = false) {

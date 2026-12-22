@@ -17,6 +17,7 @@ const pending = `
   FROM task_stages s CROSS JOIN events q INDEXED BY events_subject ON q.subject_id = s.task_id
   WHERE q.kind = 'check.advisory-queued' AND q.subject_kind = 'task'
     AND NOT ${v2GoalDiscardAuthorized("s.goal_id")}
+    AND s.hold_reason IS NOT 'planner-overturn-pending'
     AND s.hold_reason IS NOT 'credential-leak' AND s.hold_reason IS NOT 'scan-incomplete'
     AND s.stage IN ('ai-review', 'human-review', 'merge-queue', 'done')
     AND s.base_main_commit = json_extract(q.data, '$.binding.base')
