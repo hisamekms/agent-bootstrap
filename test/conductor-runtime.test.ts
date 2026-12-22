@@ -120,10 +120,7 @@ import {
   type ActorResult,
 } from "../src/local-orchestrator/tasks.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
-import {
-  MAX_V2_JOURNAL_ATTEMPT,
-  restartV2CheckChange,
-} from "../src/local-orchestrator/workflow-store.ts";
+import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
   goalAcceptanceTask,
   RELEASABLE_MAIN,
