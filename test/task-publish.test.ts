@@ -972,6 +972,7 @@ test("Inbox follows all classified holds, legacy aliases and unknown codes", asy
     ["investigator-replan", "investigator-replan"],
     ["scope-replan", "scope-replan"],
     ["withdraw-pending", "withdraw-task-pr"],
+    ["planner-overturn-pending", "apply-planner-overturn"],
   ]);
   // The journal stores free-form reasons from actors and older releases.
   // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
