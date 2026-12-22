@@ -4752,6 +4752,7 @@ test("an Executor hold set during needs-scope closes the execution", async () =>
 
 test("a replacement requesting the same path stops even after a sibling resets the Goal replan count", async () => {
   let calls = 0;
+  let investigations = 0;
   const planner = replacementPlanner();
   using f = fixture({
     goalConcurrency: 2,
@@ -4759,6 +4760,7 @@ test("a replacement requesting the same path stops even after a sibling resets t
     readV2Note: async () => Buffer.from(scopeReason),
     investigator: {
       async investigate() {
+        investigations++;
         return diagnose("human");
       },
       goalPlanner: {
@@ -4799,6 +4801,18 @@ test("a replacement requesting the same path stops even after a sibling resets t
     roundTrips: 1,
   });
   await restarted.tick();
+  const replyRoute = f.store
+    .listEvents({ subjectId: replacement, limit: 30 })
+    .find(
+      ({ kind, data }) =>
+        kind === "task.scope-routed" &&
+        (data as { action?: string }).action === "reply",
+    );
+  assert.ok(replyRoute);
+  assert.equal(
+    Object.hasOwn(replyRoute.data as Record<string, unknown>, "repeated"),
+    false,
+  );
   assert.equal(
     f.store.v2Task(replacement)?.holdReason,
     "repeated-scope-request",
@@ -4815,7 +4829,9 @@ test("a replacement requesting the same path stops even after a sibling resets t
     "human",
   );
   await restarted.tick();
+  await restarted.tick();
   assert.equal(calls, 1);
+  assert.equal(investigations, 0);
 });
 
 test("scope request at the journal attempt limit cannot reply", async () => {

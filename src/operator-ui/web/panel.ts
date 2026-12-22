@@ -8382,6 +8382,7 @@ const investigatorOperatorHolds = new Set([
   "revision-limit",
   "collision-limit",
   "replan-limit",
+  "repeated-scope-request",
   "replan-retry-limit",
   "task-budget",
   "stage-retry-limit",
@@ -14161,8 +14162,6 @@ export function createHostPanel(
         if (problem.kind !== "task-v2-held") continue;
         if (problem.code === "scope-replan")
           repairing.set(taskRef, "計画し直し中");
-        else if (problem.code === "repeated-scope-request")
-          repairing.set(taskRef, "同じ範囲の依頼が続いたので止めました");
         else if (problem.code === "investigator-replan")
           repairing.set(taskRef, "修理中");
         else if (
@@ -14213,6 +14212,17 @@ export function createHostPanel(
       stopped: stoppedTasks.size > 0 || unobservedFailures,
       running,
     });
+    if (
+      (status.label === "停止中" || status.label === "あなたの番") &&
+      goalProblems.some(
+        (problem) =>
+          problem.kind === "task-v2-held" &&
+          problem.code === "repeated-scope-request" &&
+          problem.taskRef &&
+          !terminal.has(problem.taskRef),
+      )
+    )
+      return { ...status, note: "同じ範囲の依頼が続いたので止めました" };
     if (status.label === "実行中") {
       const repair = [...repairing.values()].includes("修理中")
         ? "修理中"

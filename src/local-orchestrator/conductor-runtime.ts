@@ -3495,7 +3495,7 @@ export class Conductor {
       audit.append("task.scope-routed", "task", task.id, {
         action,
         excluded,
-        ...(repeatedScopeRequest && {
+        ...(hold === "repeated-scope-request" && {
           repeated: true,
         }),
         executionId,

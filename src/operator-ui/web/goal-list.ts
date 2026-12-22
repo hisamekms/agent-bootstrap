@@ -9,8 +9,7 @@ export const goalFilters = {
 
 export type GoalFilter = keyof typeof goalFilters;
 export type GoalNow = Methods["workplace.now"]["result"];
-export type GoalRepair =
-  "修理中" | "調査中" | "計画し直し中" | "同じ範囲の依頼が続いたので止めました";
+export type GoalRepair = "修理中" | "調査中" | "計画し直し中";
 export type GoalListStatus = {
   label: "あなたの番" | "実行中" | "順番待ち" | "停止中" | "完了" | "取り消し";
   mark: "yours" | "ai" | "waiting" | "failed" | "done" | "cancelled";
