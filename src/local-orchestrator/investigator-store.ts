@@ -44,6 +44,33 @@ export function scopeRoute(db: Connection, state: V2Task) {
     : undefined;
 }
 
+export function repeatsReplacedScopeRequest(
+  db: Connection,
+  taskId: string,
+  paths: readonly string[],
+) {
+  // Bind the request to the exact Planner turn that superseded the Task.
+  return !!db
+    .query(
+      `SELECT 1 FROM task_supersessions s
+       JOIN events w ON w.subject_id = s.task_id AND w.subject_kind = 'task'
+         AND w.kind = 'task.diagnosis-withdraw-authorized'
+         AND json_extract(w.data, '$.replacementTaskId') = s.replacement_task_id
+       JOIN events a ON a.subject_id = s.task_id AND a.subject_kind = 'task'
+         AND a.kind = 'task.diagnosis-replan-authorized'
+         AND json_extract(a.data, '$.executionId') = json_extract(w.data, '$.executionId')
+       JOIN events r ON r.subject_id = s.task_id AND r.subject_kind = 'task' AND r.kind = 'task.scope-routed'
+         AND json_extract(r.data, '$.action') = 'replan'
+         AND json_extract(r.data, '$.revision') = json_extract(a.data, '$.revision')
+       JOIN events e ON e.subject_id = s.task_id AND e.subject_kind = 'task' AND e.kind = 'task.scope-requested'
+         AND e.execution_id = json_extract(r.data, '$.executionId')
+       JOIN json_each(e.data, '$.paths') AS previous
+       JOIN json_each(?2) AS requested ON requested.value = previous.value
+       WHERE s.replacement_task_id = ?1 LIMIT 1`,
+    )
+    .get(taskId, JSON.stringify(paths));
+}
+
 export function replanHold(code: string | null) {
   return code === "investigator-replan" || code === "scope-replan";
 }
@@ -246,7 +273,7 @@ export function v2ReviewConcernEvidence(db: Connection, state: V2Task) {
      WHERE json_extract(result_json, '$.code') = 'review-concern'
        AND json_extract(result_json, '$.pin.base') = ?2
        AND json_extract(result_json, '$.pin.candidate') = ?3
-       AND json_extract(result_json, '$.pin.digest') = ?4`,
+       AND json_extract(result_json, '$.pin.digest') IS ?4`,
     )
     .get(
       state.taskId,
@@ -257,11 +284,10 @@ export function v2ReviewConcernEvidence(db: Connection, state: V2Task) {
   const notes = typeof row?.notes === "string" ? row.notes : undefined;
   const rawAnswer =
     typeof row?.rawAnswer === "string" ? row.rawAnswer : undefined;
-  const findings =
-    notes?.trim() && !isReviewerDiagnosticNote(notes)
-      ? notes
-      : rawAnswer && reviewConcernText(rawAnswer);
-  return { notes, rawAnswer, findings: findings || undefined };
+  const reviewNotes =
+    notes?.trim() && !isReviewerDiagnosticNote(notes) ? notes : undefined;
+  const findings = reviewNotes ?? (rawAnswer && reviewConcernText(rawAnswer));
+  return { notes, rawAnswer, findings: findings || undefined, reviewNotes };
 }
 
 export function v2PriorReviewConcern(db: Connection, state: V2Task) {
@@ -274,7 +300,7 @@ export function v2PriorReviewConcern(db: Connection, state: V2Task) {
        AND json_extract(data, '$.attempt') < ?2
        AND json_extract(data, '$.base') = ?3
        AND json_extract(data, '$.candidate') = ?4
-       AND json_extract(data, '$.candidateDigest') = ?5 LIMIT 1`,
+       AND json_extract(data, '$.candidateDigest') IS ?5 LIMIT 1`,
     )
     .get(
       state.taskId,

@@ -2410,92 +2410,133 @@ test("A Claude Planner answer that omits the recommendation stores it as null", 
   assert.deepEqual(plannerAsk.structured, { ...ask, recommended: null });
 });
 
-test("A diagnosis replan delivers the Goal note without a Planner session audit", async () => {
-  using f = fixture();
-  const goalId = register(f.store);
-  const taskId = addTask(f.store, goalId);
-  const state = f.store.v2Task(taskId)!;
-  const held = f.store.transitionV2Task(taskId, state.revision, {
-    stage: state.stage,
-    reason: "recommended-replan",
-    holdReason: "investigator-replan",
-  })!;
-  const executionId = randomUUID();
-  const staleExecutionId = randomUUID();
-  f.store.workflowWrite((_db, audit) => {
-    for (const id of [staleExecutionId, executionId])
-      audit.append("task.diagnosis-replan-authorized", "task", taskId, {
-        revision: held.revision,
-        executionId: id,
-      });
-  });
-  const note = f.store.getGoalNote(goalId)!;
-  const actor = runner(f.store, async (plan, id) => {
-    assert.equal(plan.command.workSession, undefined);
-    const prompt = plan.command.argv.find((arg) =>
-      arg.includes("If the data supports replanning"),
-    );
-    assert.ok(prompt);
-    assert.match(
-      prompt,
-      /The id of merged-pr evidence is a host record ID\. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>\./,
-    );
-    assert.match(
-      prompt,
-      /Cite a human-decision evidence ID only for a criterion listed in its criterionIds\./,
-    );
-    assert.ok(
-      plan.sandbox.readOnlyFiles?.some(
-        ({ path }) => path === "task-diagnosis.json",
-      ),
-    );
-    return {
-      id,
-      outcome: "ok",
-      response: Buffer.from(claudeResult({ result: "{}" })),
+for (const mode of ["diagnosis", "scope", "scope scan"] as const) {
+  const name = {
+    diagnosis:
+      "A diagnosis replan delivers the Goal note without a Planner session audit",
+    scope: "Planner receives scopeRequest in task-diagnosis.json",
+    "scope scan": "Planner screens decoded scopeRequest fields before launch",
+  }[mode];
+  test(name, async () => {
+    using f = fixture();
+    const goalId = register(f.store);
+    const taskId = addTask(f.store, goalId);
+    const state = f.store.v2Task(taskId)!;
+    const held = f.store.transitionV2Task(taskId, state.revision, {
+      stage: state.stage,
+      reason: "recommended-replan",
+      holdReason: "investigator-replan",
+    })!;
+    const executionId = randomUUID();
+    const staleExecutionId = randomUUID();
+    f.store.workflowWrite((_db, audit) => {
+      for (const id of [staleExecutionId, executionId])
+        audit.append("task.diagnosis-replan-authorized", "task", taskId, {
+          revision: held.revision,
+          executionId: id,
+        });
+    });
+    const note = f.store.getGoalNote(goalId)!;
+    const scopeRequest = {
+      paths: ["src/audit.ts"],
+      reason: "Check the audit update.",
     };
-  });
-  const input: GoalPlannerInput = {
-    goalId,
-    executionId,
-    main,
-    note,
-    replan: {
-      taskId,
-      revision: held.revision,
-      diagnosis: {
-        class: "task-content",
-        evidence: [{ kind: "trace", ref: "fixture evidence" }],
-        recommended: "replan",
+    let launches = 0;
+    const actor = runner(
+      f.store,
+      async (plan, id) => {
+        launches++;
+        assert.equal(plan.command.workSession, undefined);
+        const prompt = plan.command.argv.find((arg) =>
+          arg.includes(
+            mode === "diagnosis"
+              ? "If the data supports replanning"
+              : "requires a replan after a scope request",
+          ),
+        );
+        assert.ok(prompt);
+        assert.match(
+          prompt,
+          /The id of merged-pr evidence is a host record ID\. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>\./,
+        );
+        assert.match(
+          prompt,
+          /Cite a human-decision evidence ID only for a criterion listed in its criterionIds\./,
+        );
+        const diagnosis = plan.sandbox.readOnlyFiles?.find(
+          ({ path }) => path === "task-diagnosis.json",
+        );
+        assert.ok(diagnosis);
+        if (mode === "scope")
+          assert.deepEqual(
+            JSON.parse(Buffer.from(diagnosis.bytes).toString()).scopeRequest,
+            scopeRequest,
+          );
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(claudeResult({ result: "{}" })),
+        };
       },
-    },
-    request: {
-      readNoteVersion: note.version,
-      triggerEventId: executionId,
+      async (...sources) => {
+        if (mode === "scope scan" && sources.includes(scopeRequest.reason))
+          throw new CredentialScanIncomplete();
+      },
+    );
+    const input: GoalPlannerInput = {
+      goalId,
+      executionId,
       main,
-      goalScope: f.store.getGoal(goalId)!.content.scope,
-      goalConcurrency: 1,
-      activeTasks: [],
-      activeTasksTruncated: false,
-      tasks: [],
-      evidence: [],
-    },
-  };
-  await assert.rejects(
-    actor.runGoalPlanner(
-      { ...input, executionId: staleExecutionId },
-      f.root,
-      () => true,
-    ),
-    { code: "stale-planner-answer" },
-  );
-  await actor.runGoalPlanner(input, f.root, () => true);
-  const kinds = f.store
-    .listEvents({ subjectId: goalId, limit: 30 })
-    .map(({ kind }) => kind);
-  assert.ok(kinds.includes("goal.note-delivered"));
-  assert.ok(!kinds.includes("goal.planner-session"));
-});
+      note,
+      replan: {
+        taskId,
+        revision: held.revision,
+        ...(mode !== "diagnosis" && { scopeRequest }),
+        diagnosis: {
+          class: "task-content",
+          evidence: [{ kind: "trace", ref: "fixture evidence" }],
+          recommended: "replan",
+        },
+      },
+      request: {
+        readNoteVersion: note.version,
+        triggerEventId: executionId,
+        main,
+        goalScope: f.store.getGoal(goalId)!.content.scope,
+        goalConcurrency: 1,
+        activeTasks: [],
+        activeTasksTruncated: false,
+        tasks: [],
+        evidence: [],
+      },
+    };
+    if (mode === "scope scan") {
+      await assert.rejects(
+        actor.runGoalPlanner(input, f.root, () => true),
+        {
+          code: "scan-incomplete",
+        },
+      );
+      assert.equal(launches, 0);
+      return;
+    }
+    await assert.rejects(
+      actor.runGoalPlanner(
+        { ...input, executionId: staleExecutionId },
+        f.root,
+        () => true,
+      ),
+      { code: "stale-planner-answer" },
+    );
+    await actor.runGoalPlanner(input, f.root, () => true);
+    assert.equal(launches, 1);
+    const kinds = f.store
+      .listEvents({ subjectId: goalId, limit: 30 })
+      .map(({ kind }) => kind);
+    assert.ok(kinds.includes("goal.note-delivered"));
+    assert.ok(!kinds.includes("goal.planner-session"));
+  });
+}
 
 const session = "b912f718-c524-49ba-ae8d-647901e2a0d3";
 const frame = (text = "prior Planner turn") =>

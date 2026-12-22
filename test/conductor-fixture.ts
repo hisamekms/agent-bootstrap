@@ -99,7 +99,7 @@ export type Options = {
   pacingMaxWaitMs?: number;
   splitExecutorVmJobs?: true;
   deferExecutorVmForExclusiveTurn?: () => boolean;
-  registerInitialTask?: true;
+  registerInitialTask?: true | "operator";
   vmJobs?: {
     poll: NonNullable<ConstructorParameters<typeof Conductor>[0]["pollVmJobs"]>;
     conductor: (profile?: ProfileName) => (() => void) | undefined;
@@ -201,7 +201,10 @@ export function fixture(options: Options = {}) {
     if (options.registerInitialTask) {
       const task = store.proposeTask(
         goalAcceptanceTask(store.getGoal(goalId!)!),
-        { kind: "host" },
+        {
+          kind:
+            options.registerInitialTask === "operator" ? "operator" : "host",
+        },
       );
       assert.equal(task.status, "registered");
     }
