@@ -13539,6 +13539,9 @@ for (const scenario of [
   "question-card-exhausted",
   "question-checkout-fallback",
   "question-unverified-citation",
+  "question-withheld-citation",
+  "question-aborted-checkout-citation",
+  "question-index-citation",
   "question-run-failure",
   "question-credential",
   "question-scan-incomplete",
@@ -13767,7 +13770,16 @@ for (const scenario of [
       const errors: string[] = [];
       let slotHeld = false;
       let plannerCalls = 0;
-      const questionFallback = scenario === "question-checkout-fallback";
+      const questionFallback =
+        scenario === "question-checkout-fallback" ||
+        scenario === "question-aborted-checkout-citation" ||
+        scenario === "question-index-citation";
+      const invalidCitation = {
+        "question-unverified-citation": "docs/a.md:2",
+        "question-withheld-citation": "docs/private.md:1",
+        "question-aborted-checkout-citation": "docs/a.md:1",
+        "question-index-citation": "files.txt:1",
+      } as Readonly<Partial<Record<typeof scenario, string>>>;
       const questionRepository = {
         gitDir: "/fixture/git",
         tree: "/fixture/tree.tar",
@@ -13807,13 +13819,18 @@ for (const scenario of [
                 store: database,
                 model,
                 harness: role,
+                async scan(...sources) {
+                  if (
+                    scenario === "question-withheld-citation" &&
+                    sources.includes("repo/docs/private.md")
+                  )
+                    throw new ClaudeRunError("credential-leak");
+                },
                 tasks: {
                   open: async () => assert.fail("unexpected Task"),
                   diff: async () => assert.fail("unexpected diff"),
                   async preparePlannerWorkspace(commit, include) {
                     assert.equal(commit, base);
-                    if (questionFallback)
-                      throw new GitIntegrationError("unsupported-entry");
                     assert.equal(
                       await include(
                         "docs/a.md",
@@ -13821,6 +13838,16 @@ for (const scenario of [
                       ),
                       true,
                     );
+                    if (questionFallback)
+                      throw new GitIntegrationError("unsupported-entry");
+                    if (scenario === "question-withheld-citation")
+                      assert.equal(
+                        await include(
+                          "docs/private.md",
+                          Buffer.from("Withheld fixture text."),
+                        ),
+                        false,
+                      );
                     return {
                       repository: questionRepository,
                       treeDigest: checkoutAudit.treeDigest,
@@ -13915,11 +13942,8 @@ for (const scenario of [
                         text: "Write the first example.",
                         basis: "repo-doc",
                         citations: [
-                          questionFallback
-                            ? "README.md:1"
-                            : scenario === "question-unverified-citation"
-                              ? "docs/a.md:2"
-                              : "docs/a.md:1",
+                          invalidCitation[scenario] ??
+                            (questionFallback ? "README.md:1" : "docs/a.md:1"),
                         ],
                       };
                   return {
@@ -14575,7 +14599,7 @@ for (const scenario of [
         }
         assert.equal(plannerCalls, 1);
         assert.equal(plannerCheckoutCleaned, !questionFallback);
-        if (scenario === "question-unverified-citation") {
+        if (invalidCitation[scenario]) {
           assert.equal(
             store.v2TaskOperatorView(taskId)?.question?.reason,
             "invalid-answer",

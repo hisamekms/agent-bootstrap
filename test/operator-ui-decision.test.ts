@@ -29,6 +29,7 @@ import {
 } from "../src/operator-ui/web/delegation-panel.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
 import { createConciergeWindow } from "../src/operator-ui/web/concierge-window.ts";
+import { decisionPresentation } from "../src/operator-ui/web/decision-card.ts";
 import {
   checkApprovalControls,
   createHostPanel,
@@ -979,6 +980,81 @@ test("v2 Task inbox cards link to the Task and any available PR", (t) => {
     /Goal G1 が止まっています.*Goal 詳細で理由を確認してください。.*Goal G1/s,
   );
   assert.doesNotMatch(inbox.visibleText, /agent-bootstrap.*show goal/);
+});
+
+test("the home decision queue keeps an advisory credential notice unread until explicit acknowledgement", async (t) => {
+  const { inbox, click, findAction } = decisionDocument(t, [
+    "home-decision-change",
+    "decision-compact",
+  ]);
+  const id = "task-v2-advisory-notice:credential-notice";
+  const watched: string[] = [];
+  const requests: unknown[] = [];
+  let refreshes = 0;
+  const panel = createInboxPanel(
+    {
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        assert.equal(method, "inbox.markSeen");
+        requests.push(params);
+        return { marked: 1 } as Methods[M]["result"];
+      },
+    },
+    () => refreshes++,
+    (_node, ids) => watched.push(...ids),
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      root: document.createElement("section"),
+      focusConcierge() {},
+      allowHostChecks: () => false,
+      waitingTasks: () => undefined,
+      presentation: decisionPresentation,
+      taskFor: async () => assert.fail("Unexpected Task read"),
+      updateCounts() {},
+    },
+  );
+  const item = {
+    id,
+    kind: "task-v2-advisory-notice",
+    state: "open",
+    weight: "action",
+    title:
+      "Task G1-2 (PR #17) の助言検査「advice」で認証情報を検出しました (credential-leak)",
+    subject: { taskId: "task", taskRef: "G1-2" },
+    at: "2026-12-06T00:00:00.000Z",
+    next: "agent-bootstrap show task",
+    workplaceNext: "Task の記録で助言検査の結果を確認できます。",
+  } satisfies PanelInboxItem;
+  panel.render(
+    [item],
+    () => [],
+    () => undefined,
+  );
+  assert.equal(
+    inbox.querySelector("[data-decision-id]")?.dataset.decisionId,
+    id,
+  );
+  assert.deepEqual(watched, []);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(decisionPresentation(item), {
+    kind: "機密",
+    question: item.title,
+  });
+  assert.ok(inbox.visibleText.includes(item.title));
+  assert.equal(
+    findAction(`advisory-seen:${id}`)?.textContent,
+    "確認済みにする",
+  );
+  click(`advisory-seen:${id}`);
+  await settle();
+  assert.deepEqual(requests, [{ ids: [id] }]);
+  assert.equal(refreshes, 1);
 });
 
 test("Workplace accepts an observed GitHub merge at the displayed Task revision", async (t) => {
@@ -7900,6 +7976,47 @@ test("an empty legacy decomposition omits the Concierge planning action", async 
 test("Goal details show Task progress, decisions, and collapsible information", async (t) => {
   const { click, findAction, elements } = hostDocument(t);
   const firstGoal = fixtureGoal("goal-1", "G1");
+  firstGoal.goalNote = {
+    goalId: firstGoal.id,
+    version: 2,
+    digest: "d".repeat(64),
+    sections: {
+      "purpose-acceptance": [
+        {
+          provenance: {
+            writer: "human",
+            trust: "canonical",
+            taskId: null,
+            executionId: null,
+            sourceRecordId: "fixture-approval",
+            timestampMs: 0,
+          },
+          purpose: "案内を整える",
+          acceptance: [{ id: "criterion-1", text: "例を追加する" }],
+        },
+      ],
+      decisions: [
+        {
+          provenance: {
+            writer: "planner",
+            trust: "ai-judgment",
+            taskId: "failed-task",
+            executionId: "planner-run",
+            sourceRecordId: "fixture-answer",
+            timestampMs: 1,
+          },
+          change: "implementation",
+          text: "暫定の回答",
+          sources: [],
+          provisional: { basis: "repo-doc", citations: ["README.md"] },
+        },
+      ],
+      qa: [],
+      "plan-rationale": [],
+      "findings-handoff": [],
+      "settled-review-findings": [],
+    },
+  };
   firstGoal.tasks.push({
     id: "failed-task",
     ref: "G1-1",
@@ -7959,6 +8076,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.match(header.visibleText, /自動マージなし/);
   assert.match(header.visibleText, /Task0\/1 完了 · 実行中 0/);
   assert.match(header.visibleText, /決定1 件.*承認/);
+  assert.doesNotMatch(header.visibleText, /暫定の回答/);
   const main = detail.querySelector(".goal-main")!;
   const side = detail.querySelector(".goal-side")!;
   assert.equal(side.closest("details")!.open, false);
@@ -9355,6 +9473,18 @@ for (const state of [
       "Operator の回答待ち",
       "The choice changes the specification.",
       "planner-escalated",
+    ],
+    answerable: true,
+  },
+  {
+    name: "the Planner answer limit is reached",
+    holdReason: "executor-question",
+    waitingFor: "operator-answer",
+    nextAutomatic: null,
+    question: { canAnswer: true, reason: "planner-specification-limit" },
+    summary: [
+      "Operator の回答待ち",
+      "Planner の回答が Task あたりの上限（3 件）に達しました",
     ],
     answerable: true,
   },
@@ -13587,6 +13717,43 @@ for (const actor of ["Planner", "Executor"] as const) {
     ]);
   });
 }
+
+test("Improvements shows question and answer excerpts for a Planner rule candidate", async (t) => {
+  const { elements } = hostDocument(t);
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "decision.humanHistory")
+      return {
+        previous: [],
+        candidates: [],
+        plannerQuestionCandidates: [
+          {
+            id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            taskId: "task-G1-4",
+            taskRef: "G1-4",
+            basis: "repo-doc",
+            digest: "b".repeat(64),
+            questionText: "例の順序は？",
+            text: "昇順にします。".padEnd(160, "例") + "続き",
+          },
+        ],
+      } satisfies Methods["decision.humanHistory"]["result"] as Methods[M]["result"];
+    return request(method, params);
+  };
+  createHostPanel(channel).connect();
+  elements.get("workplace-menu-improvements")!.click();
+  await settle();
+  const panel = elements.get("decision-candidates")!;
+  assert.match(
+    panel.visibleText,
+    /Planner が答えた質問.*質問 · 例の順序は？.*回答（暫定） · 昇順にします。例+….*G1-4.*repo-doc/,
+  );
+  assert.doesNotMatch(panel.visibleText, /続き/);
+});
 
 test("the improvements screen lets the operator adopt or reject durable rule candidates", async (t) => {
   const { elements, click } = hostDocument(t);
