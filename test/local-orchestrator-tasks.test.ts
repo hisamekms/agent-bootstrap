@@ -13538,6 +13538,8 @@ for (const scenario of [
   "question-answer",
   "question-card-repaired",
   "question-card-exhausted",
+  "question-overturn",
+  "question-overturn-inflight",
   "question-checkout-fallback",
   "question-unverified-citation",
   "question-withheld-citation",
@@ -13697,6 +13699,7 @@ for (const scenario of [
             : undefined;
       let diagnoses = 0;
       const asksQuestion = scenario.startsWith("question-");
+      const overturnInFlight = scenario === "question-overturn-inflight";
       const repairsQuestion =
         scenario === "question-card-repaired" ||
         scenario === "question-card-exhausted";
@@ -14078,7 +14081,22 @@ for (const scenario of [
                     /Working text 1/,
                   );
                 }
-                if (asksQuestion && !repairsQuestion && workers.length) {
+                if (
+                  (scenario === "question-overturn" || overturnInFlight) &&
+                  workers.length === 2
+                ) {
+                  assert.ok(plan.command.workSession?.restore);
+                  assert.match(
+                    file("goal-note.txt")?.toString() ?? "",
+                    /"text":"Write the second example."/,
+                  );
+                  assert.match(
+                    Buffer.from(
+                      file("operator-instruction.txt") ?? [],
+                    ).toString(),
+                    /Write the second example\./,
+                  );
+                } else if (asksQuestion && !repairsQuestion && workers.length) {
                   assert.equal(slotHeld, true);
                   assert.equal(plannerCalls, 1);
                   assert.match(
@@ -14212,6 +14230,27 @@ for (const scenario of [
                           ? credential
                           : "Which example should I write?",
                     },
+                  });
+                }
+                if (overturnInFlight && workers.length === 2) {
+                  const before = stage();
+                  const [answer] = store.plannerAnswerHistory().entries;
+                  assert.ok(answer?.canOverturn);
+                  assert.deepEqual(
+                    await store.withoutConductorExecution(() =>
+                      dispatchPolicy(store, "decision.overturnPlannerAnswer", {
+                        taskRef: answer.taskRef,
+                        answerEventId: answer.answerEventId,
+                        expectedRevision: answer.revision,
+                        text: "Write the second example.",
+                      }),
+                    ),
+                    { result: { delivery: "pending" } },
+                  );
+                  assert.partialDeepStrictEqual(stage(), {
+                    stage: "implement",
+                    journalAttempt: before.journalAttempt,
+                    holdReason: "planner-overturn-pending",
                   });
                 }
                 if (scenario === "stale-task-stage")
@@ -14634,6 +14673,20 @@ for (const scenario of [
           return;
         }
         await resumed.tick();
+        if (overturnInFlight) {
+          assert.equal(workers.length, 2);
+          assert.partialDeepStrictEqual(stage(), {
+            stage: "implement",
+            holdReason: null,
+            roundTrips: 1,
+          });
+          await resumed.tick();
+          assert.equal(workers.length, 3, stage().holdReason ?? undefined);
+          assert.equal(workers[2]?.restored, true);
+          assert.equal(workers[2]?.sessionId, workers[0]?.sessionId);
+          assert.equal(stage().stage, "check");
+          return;
+        }
         assert.equal(workers.length, 2);
         assert.equal(workers[1]?.restored, true);
         assert.equal(workers[1]?.sessionId, workers[0]?.sessionId);
@@ -14648,6 +14701,28 @@ for (const scenario of [
           ),
           /agent-bootstrap-progress/,
         );
+        if (scenario === "question-overturn") {
+          const [entry] = reopened.store.plannerAnswerHistory().entries;
+          assert.ok(entry);
+          const before = stage();
+          assert.deepEqual(
+            await dispatchPolicy(
+              reopened.store,
+              "decision.overturnPlannerAnswer",
+              {
+                taskRef: entry.taskRef,
+                answerEventId: entry.answerEventId,
+                text: "Write the second example.",
+              },
+            ),
+            { result: { delivery: "revision" } },
+          );
+          await resumed.tick();
+          assert.equal(workers.length, 3, stage().holdReason ?? undefined);
+          assert.equal(workers[2]?.sessionId, workers[0]?.sessionId);
+          assert.equal(stage().stage, "check");
+          assert.equal(stage().roundTrips, before.roundTrips + 1);
+        }
         return;
       }
       if (noteScanActor) {

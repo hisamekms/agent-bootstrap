@@ -272,6 +272,10 @@ export const workflowSchema = `
 type WorkflowEvent =
   | "decision.human-answered"
   | "decision.review-corrections-seen"
+  | "decision.planner-overturned"
+  | "task.planner-correction-after-merge"
+  | "project.planner-question-routing-set"
+  | "goal.planner-correction-reopened"
   | "decision.candidate-reviewed"
   | "decision.candidate-removed"
   | "policy.gray-allowed"

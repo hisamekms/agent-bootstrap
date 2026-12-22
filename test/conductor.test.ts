@@ -88,6 +88,7 @@ const expectedTransitions: Partial<
 > = {
   plan: { started: { stage: "implement" }, interrupted: { stage: "plan" } },
   implement: {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "checkpoint-saved": { stage: "implement" },
     "candidate-pinned": { stage: "check" },
     "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
@@ -95,6 +96,7 @@ const expectedTransitions: Partial<
     interrupted: { stage: "implement" },
   },
   check: {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "check-approved": { stage: "check" },
     "check-retry": { stage: "check" },
     "check-passed": { stage: "ai-review" },
@@ -103,6 +105,7 @@ const expectedTransitions: Partial<
     interrupted: { stage: "check" },
   },
   "ai-review": {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "rule-approve": { stage: "merge-queue" },
     "review-pass": { stage: "human-review" },
     "review-revise": { stage: "implement", roundTripDelta: 1 },
@@ -110,12 +113,14 @@ const expectedTransitions: Partial<
     interrupted: { stage: "ai-review" },
   },
   "human-review": {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "pr-opened": { stage: "human-review" },
     "operator-approve": { stage: "merge-queue" },
     "rule-approve": { stage: "merge-queue" },
     "operator-revise": { stage: "implement", roundTripDelta: 1 },
   },
   "merge-queue": {
+    "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "approval-void": { stage: "human-review" },
     "operator-revise": { stage: "implement", roundTripDelta: 1 },
     "pr-merged": { stage: "done" },
@@ -149,6 +154,7 @@ const ordinaryEvents: ConductorEvent[] = [
   { type: "approval-void" },
   { type: "operator-approve" },
   { type: "operator-revise" },
+  { type: "planner-overturned" },
   { type: "pr-opened" },
   { type: "pr-merged" },
   { type: "pr-closed" },

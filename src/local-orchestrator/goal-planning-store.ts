@@ -55,6 +55,17 @@ export const goalPlanningSchema = `
   ${immutableRows("goal_completion_evidence", "goal_id = NEW.goal_id")}
 `;
 
+export const goalCompletionHistorySchema = `
+  CREATE TABLE IF NOT EXISTS goal_completion_history (
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    note_version INTEGER NOT NULL,
+    evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json) AND
+      length(CAST(evidence_json AS BLOB)) <= 1048576),
+    PRIMARY KEY (goal_id, note_version)
+  ) STRICT;
+  ${immutableRows("goal_completion_history", "goal_id = NEW.goal_id AND note_version = NEW.note_version")}
+`;
+
 export const goalNoteArchiveSchema = `
   CREATE TABLE IF NOT EXISTS goal_note_archives (
     goal_id TEXT NOT NULL,
@@ -355,10 +366,13 @@ export function readCompletionEvidence(
 ): GoalCompletionEvidence | null {
   const row = db
     .query<{ evidence: string }>(
-      "SELECT evidence_json AS evidence FROM goal_completion_evidence WHERE goal_id = ?",
+      `SELECT coalesce(
+        (SELECT evidence_json FROM goal_completion_history WHERE goal_id = ?1 ORDER BY note_version DESC LIMIT 1),
+        (SELECT evidence_json FROM goal_completion_evidence WHERE goal_id = ?1)
+      ) AS evidence WHERE (SELECT status FROM goals WHERE id = ?1) = 'done'`,
     )
     .get(goalId);
-  return row && JSON.parse(row.evidence);
+  return row?.evidence ? JSON.parse(row.evidence) : null;
 }
 
 const idleGoal = `
@@ -407,6 +421,38 @@ export function idlePlanningGoals(db: Connection) {
     .all();
 }
 
+export function pendingPlannerAnswerCorrections(
+  db: Connection,
+  goalId: string,
+) {
+  return db
+    .query<{
+      id: string;
+      taskId: string;
+      questionId: string;
+      sourceRecordId: string;
+    }>(
+      `SELECT o.id, o.subject_id AS taskId,
+            json_extract(o.data, '$.questionId') AS questionId,
+            json_extract(o.data, '$.sourceRecordId') AS sourceRecordId
+       FROM events o JOIN tasks t ON t.id = o.subject_id
+       WHERE t.goal_id = ?1 AND o.subject_kind = 'task' AND o.kind = 'decision.planner-overturned'
+         AND (json_extract(o.data, '$.afterMerge') = 1 OR EXISTS (
+           SELECT 1 FROM events m WHERE m.subject_kind = 'task' AND m.subject_id = o.subject_id
+             AND m.kind = 'task.planner-correction-after-merge'
+             AND json_extract(m.data, '$.correctionId') = o.id
+         ))
+         AND NOT EXISTS (
+           SELECT 1 FROM events p, json_each(p.data, '$.correctionIds') c
+           JOIN tasks fix ON fix.proposal_id IN (SELECT value FROM json_each(p.data, '$.proposalIds'))
+           WHERE p.subject_kind = 'goal' AND p.subject_id = ?1 AND p.kind = 'goal.planner-settled'
+             AND c.value = o.id AND fix.status <> 'cancelled'
+         )
+       ORDER BY o.rowid`,
+    )
+    .all(goalId);
+}
+
 export function planningTrigger(db: Connection, goalId: string) {
   return db
     .query<{ id: string }>(
@@ -414,9 +460,10 @@ export function planningTrigger(db: Connection, goalId: string) {
     SELECT e.id FROM events e JOIN goals g ON g.id = ?1
     WHERE ${idleGoal} AND (
       (e.subject_kind = 'goal' AND e.subject_id = g.id AND e.kind IN ('goal.registered', 'goal.note-human-edited', 'goal.boundary-hold-cleared'))
-      OR (e.subject_kind = 'task' AND e.kind = 'task.stage-changed'
+      OR (e.subject_kind = 'task'
         AND e.subject_id IN (SELECT id FROM tasks WHERE goal_id = g.id)
-        AND json_extract(e.data, '$.to') IN ('done', 'withdrawn'))
+        AND ((e.kind = 'task.stage-changed' AND json_extract(e.data, '$.to') IN ('done', 'withdrawn'))
+          OR (e.kind = 'decision.planner-overturned' AND json_extract(e.data, '$.afterMerge') = 1)))
       OR (e.subject_kind = 'proposal' AND e.kind = 'proposal.decided'
         AND e.subject_id IN (SELECT id FROM proposals WHERE kind = 'task'
           AND json_extract(content_json, '$.goalId') = g.id))

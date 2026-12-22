@@ -9,7 +9,10 @@ import {
   queueDecisionAskBack,
 } from "./decision-ask-back.ts";
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
-import { validQuestionAnswerText } from "./question-schema.ts";
+import {
+  plannerQuestionBases,
+  validQuestionAnswerText,
+} from "./question-schema.ts";
 import {
   validDecisionDestination,
   type DecisionStreak,
@@ -478,6 +481,8 @@ const shutdownBlockedMethods = new Set([
   "task.review",
   "task.merge",
   "task.answerQuestion",
+  "decision.overturnPlannerAnswer",
+  "settings.setPlannerQuestionRouting",
   "decision.askBack",
   "task.answerHostCheck",
   "hostCheck.clearInterrupted",
@@ -515,6 +520,10 @@ const shutdownBlockedMethods = new Set([
   "concierge.input",
   "concierge.resize",
 ]);
+
+export function isShutdownBlockedMethod(method: string) {
+  return shutdownBlockedMethods.has(method);
+}
 
 export function draftToConcierge(
   store: OrchestratorStore,
@@ -1365,6 +1374,10 @@ async function checkProjectInstructionFit(
   return readable;
 }
 
+function decisionAnswerSources({ answer }: DecisionStreak) {
+  return strictSources(answer);
+}
+
 async function screenDecisionRows<T>(
   rows: T[],
   sources: (row: T) => string[],
@@ -1499,6 +1512,53 @@ export async function dispatchPolicy(
         );
         return { result: history };
       }
+      case "decision.plannerAnswers": {
+        const { before } = fields(params, ["before"]);
+        const page = store.plannerAnswerHistory(
+          before === undefined
+            ? undefined
+            : integer(before, 1, Number.MAX_SAFE_INTEGER),
+        );
+        const entries = await screenDecisionRows(
+          page.entries,
+          strictSources,
+          scan,
+        );
+        return { result: { ...page, entries } };
+      }
+      case "settings.setPlannerQuestionRouting": {
+        const { basis, askHuman } = fields(params, ["basis", "askHuman"]);
+        if (typeof askHuman !== "boolean") throw new ContractError();
+        store.setPlannerQuestionRouting(
+          oneOf(basis, plannerQuestionBases),
+          askHuman,
+        );
+        break;
+      }
+      case "decision.overturnPlannerAnswer": {
+        const { taskRef, answerEventId, text, expectedRevision } = fields(
+          params,
+          ["taskRef", "answerEventId", "text", "expectedRevision"],
+        );
+        const task = identifier(taskRef);
+        const answer = identifier(answerEventId);
+        if (!validQuestionAnswerText(text)) throw new ContractError();
+        try {
+          await checkWorkplaceText(scan, text);
+        } catch (error) {
+          return failure(credentialHoldReason(error));
+        }
+        const revision =
+          expectedRevision === undefined
+            ? undefined
+            : integer(expectedRevision, 0, Number.MAX_SAFE_INTEGER);
+        const saved = store.overturnPlannerAnswer(task, answer, text, revision);
+        return saved.ok
+          ? { result: { delivery: saved.delivery } }
+          : failure(
+              saved.error === "credential-leak" ? saved.error : "write-failed",
+            );
+      }
       case "decision.humanHistory": {
         fields(params, []);
         const {
@@ -1511,12 +1571,10 @@ export async function dispatchPolicy(
           acceptedUnknownVerdictTaskRefs,
           acceptedUnknownVerdictThrough,
         } = store.humanDecisionSnapshot();
-        const decisionSources = ({ answer }: DecisionStreak) =>
-          strictSources(answer);
         const [visiblePrevious, visibleCandidates, visiblePlannerQuestions] =
           await Promise.all([
-            screenDecisionRows(previous, decisionSources, scan),
-            screenDecisionRows(candidates, decisionSources, scan),
+            screenDecisionRows(previous, decisionAnswerSources, scan),
+            screenDecisionRows(candidates, decisionAnswerSources, scan),
             plannerQuestionCandidates &&
               screenDecisionRows(
                 plannerQuestionCandidates,
@@ -1557,7 +1615,7 @@ export async function dispatchPolicy(
         return {
           result: await screenDecisionRows(
             store.adoptedDecisionRules(),
-            ({ answer }) => strictSources(answer),
+            decisionAnswerSources,
             scan,
           ),
         };
@@ -1817,6 +1875,7 @@ export async function dispatchPolicy(
       method === "policy.get" ||
         method === "decision.history" ||
         method === "decision.humanHistory" ||
+        method === "decision.plannerAnswers" ||
         method === "decision.adoptedRules" ||
         method === "activity.workflow" ||
         method === "settings.getProjectInstructions" ||
@@ -2059,6 +2118,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "goal.releaseDependency":
         case "goal.discard":
           return operatorAction(store, method, params, options.taskPublisher);
+        case "decision.overturnPlannerAnswer": {
+          const reply = (await dispatchPolicy(store, method, params, scan))!;
+          if ("result" in reply) options.taskPublisher?.wake();
+          return reply;
+        }
         case "task.answerQuestion":
           return taskQuestionAction(store, params, "operator-ui", scan);
         case "decision.askBack": {
@@ -2346,7 +2410,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   let writesStopped = false;
   const pendingWrites = new Set<Promise<Reply>>();
   function dispatchRequest(method: string, params: unknown) {
-    if (!shutdownBlockedMethods.has(method)) return dispatch(method, params);
+    if (!isShutdownBlockedMethod(method)) return dispatch(method, params);
     const result = dispatch(method, params).finally(() =>
       pendingWrites.delete(result),
     );
@@ -2389,7 +2453,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             throw new ContractError();
           const terminalReply =
             (writesStopped || options.workplace?.signal.aborted) &&
-            shutdownBlockedMethods.has(message.method)
+            isShutdownBlockedMethod(message.method)
               ? failure("workplace-stopping")
               : terminalRequest(message.method, message.params, client);
           if (terminalReply) {

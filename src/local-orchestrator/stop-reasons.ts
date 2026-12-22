@@ -150,6 +150,7 @@ export const fixedStops = {
   "no-gates": "human-only",
   "gates-skipped": "human-only",
   "planner-input-too-large": "human-only",
+  "planner-overturn-pending": "human-only",
   "pr-closed": "human-only",
   "publish-close-unconfirmed": "human-only",
   "publish-comment-unsupported": "human-only",

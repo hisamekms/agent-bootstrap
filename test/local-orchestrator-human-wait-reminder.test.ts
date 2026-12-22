@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { parseConfig } from "../src/config/layers.ts";
@@ -22,8 +21,9 @@ import {
   projectInbox,
   remindHumanWaits,
 } from "../src/local-orchestrator/inbox.ts";
-import { contentDigest, goalBranch } from "../src/local-orchestrator/model.ts";
+import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { aiPending } from "../src/local-orchestrator/operator-attention.ts";
+import { dispatchPolicy } from "../src/local-orchestrator/operator-api.ts";
 import {
   operatorNow,
   projectOperatorInbox,
@@ -32,7 +32,10 @@ import type { PlannerQuestionGrounding } from "../src/local-orchestrator/questio
 import { classify } from "../src/operator-ui/push/notifier.ts";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
-import type { WorkflowAudit } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  transitionV2Task,
+  type WorkflowAudit,
+} from "../src/local-orchestrator/workflow-store.ts";
 import {
   appendLegacyFixtureEvent,
   openTestStore,
@@ -72,14 +75,25 @@ function approve(
   });
 }
 
-function registerGoal(store: OrchestratorStore) {
+function registerGoal(store: OrchestratorStore, goalBudgets = budgets) {
   store.configureWorkflow("v2");
-  const { goalId } = approve(store, store.proposeGoal(goalContent, operator));
+  const { goalId } = approve(
+    store,
+    store.proposeGoal(
+      { ...goalContent, scope: { ...goalContent.scope, budgets: goalBudgets } },
+      operator,
+    ),
+  );
   assert.ok(goalId);
   return goalId;
 }
 
-function registerTask(store: OrchestratorStore, goalId: string, title: string) {
+function registerTask(
+  store: OrchestratorStore,
+  goalId: string,
+  title: string,
+  taskBudgets = budgets,
+) {
   const task = store.proposeTask(
     {
       goalId,
@@ -89,7 +103,7 @@ function registerTask(store: OrchestratorStore, goalId: string, title: string) {
       actor: "Executor",
       profile: "base",
       paths: ["src/a.ts"],
-      budgets,
+      budgets: taskBudgets,
       dependsOn: [],
     },
     { kind: "host" },
@@ -216,6 +230,157 @@ test("a Task whose automatic repair failed counts as a human wait", () => {
     assert.equal(item?.subject.taskId, taskId);
     assert.ok(item.reminder && issued.has(item.reminder.id));
   }
+});
+
+test("a Planner overturn pending hold does not start the next human wait", () => {
+  using fixture = orchestratorFixture("human-wait-planner-overturn-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const { taskId } = registerTask(store, registerGoal(store), "Task");
+  const running = holdTask(store, taskId, null, "started");
+  const pendingAt = new Date(Date.parse(running.updatedAt) - 2 * hour);
+  store.workflowWrite((db) => {
+    appendLegacyFixtureEvent(
+      db,
+      pendingAt.toISOString(),
+      "task.stage-changed",
+      "task",
+      taskId,
+      {
+        to: "implement",
+        hold: "planner-overturn-pending",
+        reason: "planner-overturn-pending",
+        revision: running.revision,
+        stop: { kind: "human-only", code: "planner-overturn-pending" },
+      },
+    );
+  });
+  holdTask(store, taskId, null, "planner-overturned");
+  const held = holdTask(store, taskId, "authentication-failed");
+  const entry = store
+    .listEvents({ subjectId: taskId, limit: 10 })
+    .find(({ kind }) => kind === "task.stage-changed");
+  assert.ok(entry);
+  assert.partialDeepStrictEqual(entry.data, { revision: held.revision });
+  const start = Date.parse(held.updatedAt);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => start + hour - 1).size,
+    0,
+  );
+  assert.equal(remindHumanWaits(source, undefined, () => start + hour).size, 1);
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data,
+    {
+      since: held.updatedAt,
+      waitId: `task-human-wait:${entry.id}`,
+      thresholdMs: hour,
+    },
+  );
+});
+
+test("a Planner overturn starts a new reminder window when review is ready again", () => {
+  using fixture = orchestratorFixture("human-wait-planner-overturn-review-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const { taskId } = registerTask(store, registerGoal(store), "Task");
+  const base = "a".repeat(40);
+
+  function publishReview(head: string, at?: string) {
+    store.workflowWrite((db, audit) => {
+      const state = store.v2Task(taskId)!;
+      const review = transitionV2Task(db, audit, taskId, state.revision, {
+        stage: "human-review",
+        reason: "review-pass",
+        baseMainCommit: base,
+        candidateCommit: head,
+        prNumber: 1,
+      })!;
+      appendLegacyFixtureEvent(
+        db,
+        at ?? audit.at,
+        "task.publish-ready",
+        "task",
+        taskId,
+        {
+          awaitingHuman: true,
+          base,
+          head,
+          number: review.prNumber,
+          journalAttempt: review.journalAttempt,
+          checkVersion: review.checkDigest,
+        },
+      );
+    });
+    const published = store
+      .listEvents({ subjectId: taskId, limit: 10 })
+      .find(({ kind }) => kind === "task.publish-ready");
+    assert.ok(published);
+    assert.ok(
+      projectInbox(source).some(
+        ({ kind, subject }) =>
+          kind === "task-v2-review" && subject.taskId === taskId,
+      ),
+    );
+    return published;
+  }
+
+  const first = publishReview(
+    "b".repeat(40),
+    new Date(Date.now() - 2 * hour).toISOString(),
+  );
+  const remind = (at: number) => remindHumanWaits(source, [hour], () => at);
+  assert.equal(remind(Date.parse(first.at) + hour).size, 1);
+  store.workflowWrite((db, audit) => {
+    const state = store.v2Task(taskId)!;
+    audit.append("decision.planner-overturned", "task", taskId, {
+      answerer: { kind: "human" },
+    });
+    transitionV2Task(db, audit, taskId, state.revision, {
+      stage: "implement",
+      reason: "planner-overturned",
+      candidateCommit: null,
+      journalAttempt: state.journalAttempt + 1,
+    });
+  });
+  assert.ok(
+    !projectInbox(source).some(({ kind }) => kind === "task-v2-review"),
+  );
+
+  const second = publishReview("c".repeat(40));
+  const start = Date.parse(second.at);
+  assert.equal(remind(start + hour - 1).size, 0);
+  assert.equal(remind(start + hour).size, 1);
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data,
+    {
+      since: second.at,
+      waitId: `task-human-wait:${second.id}`,
+      thresholdMs: hour,
+    },
+  );
+});
+
+test("the inbox excludes a pending Planner overturn when wait details fail", (t) => {
+  using fixture = orchestratorFixture("human-wait-planner-overturn-fallback-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const goalId = registerGoal(store);
+  const pending = registerTask(store, goalId, "Planner correction");
+  holdTask(store, pending.taskId, "planner-overturn-pending");
+  const held = registerTask(store, goalId, "Human wait");
+  holdTask(store, held.taskId, "authentication-failed");
+  const warning = t.mock.method(console, "warn", () => {});
+  t.mock.method(store, "v2CarriedReviewPending", () => {
+    throw new Error("fixture wait details unavailable");
+  });
+
+  assert.deepEqual(
+    projectInbox(source)
+      .filter(({ kind }) => kind === "task-v2-held")
+      .map(({ subject }) => subject.taskId),
+    [held.taskId],
+  );
+  assert.equal(warning.mock.callCount(), 2);
 });
 
 test("a failed Investigator repair starts the human wait at handoff", () => {
@@ -754,18 +919,24 @@ test("invalid digest settings warn and fall back to the default slots", (t) => {
   assert.equal(warning.mock.callCount(), 1);
 });
 
-test("the digest counts Planner answers and later human overturns by audit window", () => {
+test("the digest counts Planner answers and later human overturns by audit window", async () => {
   using fixture = orchestratorFixture("planner-answer-digest-");
   const { store } = fixture;
   const source = { store, target: fixture.root };
-  const goalId = registerGoal(store);
+  const correctionBudgets = { ...budgets, maxRetries: 2 };
+  const goalId = registerGoal(store, correctionBudgets);
   const at = (hours: number) => new Date(2026, 11, 21, hours);
   const answer = (
     time: Date,
     basis: PlannerQuestionGrounding["basis"],
     writer = "planner",
   ) => {
-    const { taskId } = registerTask(store, goalId, `Question about ${basis}`);
+    const { taskId } = registerTask(
+      store,
+      goalId,
+      `Question about ${basis}`,
+      correctionBudgets,
+    );
     const state = holdTask(store, taskId, null, "started");
     store.workflowWrite((db) => {
       const audit: WorkflowAudit = {
@@ -820,60 +991,30 @@ test("the digest counts Planner answers and later human overturns by audit windo
       .listEvents({ subjectId: taskId, limit: 10 })
       .find(({ kind }) => kind === "task.question-answered");
     assert.ok(event);
-    assert.ok(event.data && typeof event.data === "object");
-    const { id: questionId, sourceRecordId } = event.data as Record<
-      string,
-      unknown
-    >;
-    assert.equal(typeof questionId, "string");
-    assert.equal(typeof sourceRecordId, "string");
     return {
-      taskId,
-      basis,
+      taskRef: store.getTask(taskId)!.ref,
       answerEventId: event.id,
-      questionId,
-      sourceRecordId,
+      expectedRevision: store.v2Task(taskId)!.revision,
     };
   };
-  // Write the operator audit payloads from PR #395, pinned at 0c1f41a8.
-  const overturn = ({
-    taskId,
-    answerEventId,
-    questionId,
-    basis,
-    sourceRecordId,
-  }: ReturnType<typeof answer>) =>
-    store.workflowWrite((db) =>
-      appendLegacyFixtureEvent(
-        db,
-        at(17).toISOString(),
-        "decision.planner-overturned",
-        "task",
-        taskId,
-        {
-          answerEventId,
-          questionId,
-          basis,
-          answerer: { kind: "human" },
-          textDigest: contentDigest("Use the corrected specification."),
-          priorSourceRecordId: sourceRecordId,
-          sourceRecordId: randomUUID(),
-          noteVersion: store.getGoalNote(goalId)!.version + 1,
-          origin: "operator-ui",
-          afterMerge: false,
-        },
-      ),
+  const overturn = async (entry: ReturnType<typeof answer>) =>
+    assert.deepEqual(
+      await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
+        ...entry,
+        text: "Use the corrected specification.",
+      }),
+      { result: { delivery: "revision" } },
     );
-  const route = (basis: PlannerQuestionGrounding["basis"], askHuman: boolean) =>
-    store.workflowWrite((db) =>
-      appendLegacyFixtureEvent(
-        db,
-        at(18).toISOString(),
-        "project.planner-question-routing-set",
-        "project",
-        "project",
-        { basis, askHuman, origin: "operator-ui" },
-      ),
+  const route = async (
+    basis: PlannerQuestionGrounding["basis"],
+    askHuman: boolean,
+  ) =>
+    assert.deepEqual(
+      await dispatchPolicy(store, "settings.setPlannerQuestionRouting", {
+        basis,
+        askHuman,
+      }),
+      { result: { ok: true } },
     );
 
   answer(at(-4), "repo-doc");
@@ -896,12 +1037,12 @@ test("the digest counts Planner answers and later human overturns by audit windo
   answer(at(11), "acceptance-criteria");
   answer(at(12), "implementation-means");
   answer(at(13), "goal-note", "human");
-  overturn(revised);
-  overturn(earlier);
-  route("repo-doc", true);
-  route("acceptance-criteria", true);
-  route("existing-behavior", true);
-  route("existing-behavior", false);
+  await overturn(revised);
+  await overturn(earlier);
+  await route("repo-doc", true);
+  await route("acceptance-criteria", true);
+  await route("existing-behavior", true);
+  await route("existing-behavior", false);
   now = at(21).getTime();
   const expected = [
     { basis: "existing-behavior", answered: 0, overturned: 1, askHuman: false },

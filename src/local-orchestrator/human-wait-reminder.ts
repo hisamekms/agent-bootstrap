@@ -102,6 +102,7 @@ function taskWaitStart(db: Connection, taskId: string) {
           OR (kind = 'task.operator-action' AND json_extract(data, '$.carriedFrom') IS NULL
             AND json_extract(data, '$.answerer.carried') IS NOT 1)
           OR (kind = 'task.question-answered' AND json_extract(data, '$.writer') = 'human')
+          OR kind = 'decision.planner-overturned'
           OR (kind = 'task.merge-authorized'
             AND coalesce(json_extract(data, '$.trigger'), json_extract(data, '$.answerer.kind')) = 'human'
             AND json_extract(data, '$.carriedFrom') IS NULL)
@@ -237,6 +238,7 @@ function taskWaitStart(db: Connection, taskId: string) {
           AND json_extract(e.data, '$.hold') NOT IN (
             SELECT value FROM json_each(?2)
             UNION ALL SELECT 'withdraw-pending'
+            UNION ALL SELECT 'planner-overturn-pending'
             UNION ALL SELECT 'investigator-replan'
             UNION ALL SELECT 'scope-replan'
           )

@@ -81,6 +81,7 @@ import { EnvironmentError } from "../environments/adapter.ts";
 import type { ExecutorVmAdmission } from "./task-environment.ts";
 import {
   answerExecutorQuestion,
+  plannerQuestionAsksHuman,
   escalateQuestion,
   executorQuestion,
   executorQuestionRejection,
@@ -1540,6 +1541,7 @@ export class Conductor {
           (current.stage === "done" ||
             current.stage === "withdrawn" ||
             current.holdReason === "withdraw-pending" ||
+            current.holdReason === "planner-overturn-pending" ||
             current.holdReason === "merged-unbound" ||
             store.v2GoalDiscardRequested(current.goalId));
         audit.append("check.advisory-notice", "task", job.taskId, {
@@ -2306,53 +2308,70 @@ export class Conductor {
     execution?: ConductorExecution,
   ) {
     const { onTaskError, store } = this.#options;
-    conductorResult(store, "failed");
     const code =
       error instanceof ConfigError
         ? "config-invalid"
         : conductorErrorCode(error);
-    recordConductorBoundary(store, code, execution);
-    store.withoutConductorExecution(() => onTaskError?.(taskId, code));
-    if (
+    const fatal =
       code === "write-failed" ||
       code === "closed" ||
       error instanceof HostAuditError ||
-      error instanceof IntegrationJournalWriteError
-    )
-      throw error;
+      error instanceof IntegrationJournalWriteError;
+    const current = fatal ? null : store.v2Task(taskId);
+    const pending = current?.holdReason === "planner-overturn-pending";
+    recordConductorBoundary(store, code, execution);
+    if (!pending) {
+      conductorResult(store, "failed");
+      store.withoutConductorExecution(() => onTaskError?.(taskId, code));
+    }
+    if (fatal) throw error;
     const stop = classifyStop({ code }, this.#now());
-    const current = store.v2Task(taskId);
-    if (current?.holdReason === "host-check-interrupted") return true;
+
+    const probe = execution?.hostOutageProbe;
     if (
+      (pending && !probe) ||
+      current?.holdReason === "host-check-interrupted" ||
       current?.stage === "done" ||
       current?.stage === "withdrawn" ||
       current?.holdReason === "withdraw-pending" ||
       (current && store.v2GoalDiscardRequested(current.goalId))
     )
       return true;
-    if (
-      !current ||
-      !store.workflowWrite((db, audit) => {
-        if (v2Task(db, taskId)?.revision !== current.revision) return null;
-        const probe = execution?.hostOutageProbe;
-        if (probe && !latestHostOutageProbe(db)?.finished) {
-          if (stop.kind === "boundary-violation")
-            this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
-          else this.#finishProbeStage(db, audit, probe, { stageFailure: code });
-        }
-        return transitionV2Task(db, audit, taskId, current.revision, {
-          stage: current.stage,
-          reason: code,
-          holdReason:
-            slotConfigError && slotConfigError === error
-              ? "config-invalid"
-              : "conductor-error",
-          stop,
-        });
-      }, execution)
-    )
+    if (!current) throw error;
+
+    const write = () =>
+      store.workflowWrite(
+        (db, audit) => {
+          if (v2Task(db, taskId)?.revision !== current.revision) return null;
+          const latest = probe && latestHostOutageProbe(db);
+          if (
+            probe &&
+            latest?.probe.executionId === probe.executionId &&
+            !latest.finished
+          ) {
+            if (stop.kind === "boundary-violation")
+              this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
+            else
+              this.#finishProbeStage(db, audit, probe, { stageFailure: code });
+          }
+          if (pending) return current;
+          return transitionV2Task(db, audit, taskId, current.revision, {
+            stage: current.stage,
+            reason: code,
+            holdReason:
+              slotConfigError && slotConfigError === error
+                ? "config-invalid"
+                : "conductor-error",
+            stop,
+          });
+        },
+        pending ? undefined : execution,
+      );
+    // The correction invalidates the execution's Task version. The host can
+    // still close its own probe while leaving the pending Task revision intact.
+    if (!(pending ? store.withoutConductorExecution(write) : write()))
       throw error;
-    return false;
+    return pending;
   }
 
   async #tickTask(
@@ -3925,7 +3944,7 @@ export class Conductor {
          WHERE subject_kind = 'task' AND subject_id = ?
            AND kind = 'task.stage-changed'
            AND (json_extract(data, '$.from') IS NOT json_extract(data, '$.to')
-             OR json_extract(data, '$.reason') = 'check-binding-changed')
+             OR json_extract(data, '$.reason') IN ('check-binding-changed', 'planner-overturned'))
          ORDER BY rowid DESC LIMIT 1`,
       )
       .get(state.taskId);
@@ -6019,6 +6038,14 @@ export class Conductor {
       escalate(pending.reason ?? "planner-interrupted");
       return;
     }
+    if (
+      store.workflowRead((db) =>
+        plannerQuestionAsksHuman(db, pending.question?.basis),
+      )
+    ) {
+      escalate("planner-basis-ask-human");
+      return;
+    }
     if (!store.prepareGoalHandoffs(state.goalId, turn.execution)) return;
     const note = store.getGoalNote(state.goalId);
     const { question, cause } = pending;
@@ -6079,6 +6106,16 @@ export class Conductor {
           current.started
         )
           return false;
+        if (plannerQuestionAsksHuman(db, question.basis)) {
+          escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-basis-ask-human",
+          );
+          return false;
+        }
         const budget = recordV2RecoveryAttempt(
           db,
           audit,
@@ -6200,6 +6237,14 @@ export class Conductor {
             pending.id,
             "planner-escalated",
             parsed.text,
+          );
+        if (plannerQuestionAsksHuman(db, parsed.basis))
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-basis-ask-human",
           );
         const result = answerExecutorQuestion(
           db,

@@ -14,6 +14,7 @@ import {
 import {
   goalEvidenceCandidates,
   plannerGoalTasks,
+  pendingPlannerAnswerCorrections,
   holdForIncompletePlannerScan,
   latestPlannerInvocation,
   plannerScanFailures,
@@ -55,6 +56,9 @@ export type GoalPlannerInput = {
     tasks: ReturnType<typeof plannerGoalTasks>;
     evidence: ReturnType<typeof goalEvidenceCandidates>;
     previousFailure?: string;
+    plannerAnswerCorrections?: ReturnType<
+      typeof pendingPlannerAnswerCorrections
+    >;
   };
 };
 
@@ -174,6 +178,9 @@ export async function planGoal(
     goalEvidenceCandidates(db, note),
   );
   const tasks = store.workflowRead((db) => plannerGoalTasks(db, goal.id));
+  const corrections = store.workflowRead((db) =>
+    pendingPlannerAnswerCorrections(db, goal.id),
+  );
   const handoffs = note.sections["findings-handoff"];
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   const fail = (reason: string, mismatch?: RejectionDetails) =>
@@ -196,6 +203,9 @@ export async function planGoal(
         goalConcurrency,
         ...store.workflowRead((db) => plannerActiveTasks(db, goal.id)),
         tasks,
+        ...(corrections.length > 0 && {
+          plannerAnswerCorrections: corrections,
+        }),
         evidence: candidates.slice(0, 512),
         ...(turn.attempts > 0 && {
           previousFailure: turn.reason ?? "planner-interrupted",
@@ -250,6 +260,7 @@ export async function planGoal(
     return fail("stale-planner-answer");
 
   if (answer.kind === "complete") {
+    if (corrections.length > 0) return fail("planner-correction-needs-task");
     if (
       !(await verifyGoalCompletion(answer, candidates, main, planner.contains))
     )

@@ -4,6 +4,7 @@ import {
   reservedConductorExecutions,
   StaleConductorExecution,
   type ConductorCompletion,
+  type ConductorExecution,
 } from "../src/local-orchestrator/conductor-execution.ts";
 import { WaitingConductor } from "./local-orchestrator-fixture.ts";
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
@@ -33,6 +34,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
   recordTaskPacingProposal,
   recordV2RecoveryAttempt,
+  restartV2CheckChange,
   v2CheckFeedback,
   v2RecoverySnapshot,
   v2TaskPullRequestCheck,
@@ -59,6 +61,7 @@ import { failureGuide } from "../src/local-orchestrator/operator-attention.ts";
 import { taskQuestionAction } from "../src/local-orchestrator/operator-api.ts";
 import {
   saveExecutorQuestion,
+  type PlannerAnswerHistory,
   type CapturedQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
 import {
@@ -125,7 +128,6 @@ import {
 import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
 import { latestHostOutageProbe } from "../src/local-orchestrator/host-outage-probe.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
-import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import {
   goalAcceptanceTask,
   RELEASABLE_MAIN,
@@ -7794,6 +7796,106 @@ test("a non-boundary probe exception records its reason and ends the outage", as
   assert.equal(observeHostRecovery(f.store).outage, undefined);
 });
 
+for (const boundary of [false, true]) {
+  test(`an outage probe ${boundary ? "boundary" : "stage"} failure closes its wait during a pending Planner correction`, async () => {
+    let now = Date.now();
+    let offline = false;
+    let probing = false;
+    const failWorker = transientWorker(() => now);
+    const opened = Promise.withResolvers<ConductorExecution>();
+    const finishOpen = Promise.withResolvers<void>();
+    using f = fixture({
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      questions: [routineQuestion],
+      plannerQuestion: async () => plannerAnswer(),
+      workerObservation(id, observed) {
+        if (offline) failWorker(id, observed);
+      },
+      async onOpen() {
+        if (!probing) return;
+        opened.resolve(f.store.requireConductorExecution());
+        await finishOpen.promise;
+        throw boundary
+          ? new ClaudeRunError("credential-leak")
+          : new Error("verification-config-changed");
+      },
+    });
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      for (let turn = 0; turn < 3; turn++) await conductor.tickAndWait();
+      assert.equal(f.store.plannerAnswerHistory().entries.length, 1);
+      offline = true;
+      await conductor.tickAndWait();
+      now += 1_000;
+      const sibling = addOutageTask(f, "Second network failure");
+      await conductor.tickAndWait();
+      await conductor.tickAndWait();
+      for (const id of [f.taskId, sibling])
+        assert.equal(f.store.v2Task(id)?.holdReason, "transient-stage-retry");
+      assert.equal(
+        f.store.observeTaskStalls({}, () => now),
+        true,
+      );
+      assert.ok(observeHostRecovery(f.store).outage);
+      now += 30_000;
+      probing = true;
+      assert.equal(await conductor.tick(), true);
+      const execution = await opened.promise;
+      const probe = execution.hostOutageProbe;
+      assert.ok(probe);
+      assert.equal(probe.taskId, f.taskId);
+      const before = f.store.v2Task(probe.taskId)!;
+      const [answer] = f.store.plannerAnswerHistory().entries;
+      assert.ok(answer?.canOverturn);
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+          taskRef: answer.taskRef,
+          answerEventId: answer.answerEventId,
+          expectedRevision: answer.revision,
+          text: "Use descending order.",
+        }),
+        { result: { delivery: "pending" } },
+      );
+      assert.equal(
+        f.store.v2Task(probe.taskId)?.holdReason,
+        "planner-overturn-pending",
+      );
+
+      finishOpen.resolve();
+      await conductor.waitForCompletion(execution.id);
+      assert.partialDeepStrictEqual(f.store.v2Task(probe.taskId), {
+        stage: "implement",
+        holdReason: null,
+        roundTrips: before.roundTrips + 1,
+        journalAttempt: before.journalAttempt + 1,
+      });
+      assert.deepEqual(f.errors, []);
+      assert.partialDeepStrictEqual(
+        f.store.workflowRead(latestHostOutageProbe),
+        {
+          probe: { executionId: execution.id },
+          finished: 1,
+          result: boundary ? "failed" : "stage-failed",
+        },
+      );
+      const waits = f.store
+        .listEvents({ subjectId: probe.taskId, limit: 30 })
+        .filter(({ kind }) => kind === "task.recovery-wait-finished");
+      assert.equal(waits.length, 1);
+      assert.partialDeepStrictEqual(waits[0]?.data, {
+        result: boundary ? "human" : "resume",
+        originalCode: "transient-stage-retry",
+      });
+      assert.equal(Boolean(observeHostRecovery(f.store).outage), boundary);
+    } finally {
+      finishOpen.resolve();
+      await conductor.stop();
+    }
+  });
+}
+
 test("a discarded outage probe fences the journal attempt before another Worker runs", async () => {
   let now = Date.now();
   let probing = false;
@@ -9082,6 +9184,250 @@ test("a Planner answer can cite the audited terminal stage of a sibling Task", a
     f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers,
     [{ basis: "goal-note", citations: [terminalEventId] }],
   );
+});
+
+for (const stage of ["implement", "check", "ai-review"] as const) {
+  test(`Planner overturn defers while ${stage} runs and resumes the same WorkSession`, async () => {
+    const started = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const pause = async () => {
+      started.resolve();
+      await finished.promise;
+    };
+    let executions = 0;
+    using f = fixture({
+      questions: [routineQuestion],
+      plannerQuestion: async () => plannerAnswer(),
+      async runWorker() {
+        if (++executions === 2 && stage === "implement") await pause();
+      },
+      ...(stage === "check" && { runVerify: pause }),
+      ...(stage === "ai-review" && { runReview: pause }),
+    });
+    const conductor = f.conductor(undefined, undefined, true);
+    try {
+      await conductor.tickAndWait(); // pin base
+      await conductor.tickAndWait(); // first Executor asks a question
+      await conductor.tickAndWait(); // Planner answers
+      for (let i = 0; i < 2 && f.stage().stage !== stage; i++)
+        await conductor.tickAndWait();
+      const before = f.stage();
+      assert.equal(before.stage, stage);
+      const history = await dispatchPolicy(
+        f.store,
+        "decision.plannerAnswers",
+        {},
+      );
+      assert.ok(history && "result" in history);
+      const [entry] = (history.result as PlannerAnswerHistory).entries;
+      assert.ok(entry?.canOverturn);
+      assert.equal(await conductor.tick(), true);
+      await started.promise;
+      const [running] = conductor.executions;
+      assert.ok(running);
+      assert.deepEqual(
+        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+          taskRef: entry.taskRef,
+          answerEventId: entry.answerEventId,
+          expectedRevision: entry.revision,
+          text: "Use descending order.",
+        }),
+        { result: { delivery: "pending" } },
+      );
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage,
+        holdReason: "planner-overturn-pending",
+        journalAttempt: before.journalAttempt,
+        roundTrips: before.roundTrips,
+        workSessionId: before.workSessionId,
+        candidateCommit: before.candidateCommit,
+      });
+      assert.partialDeepStrictEqual(
+        f.store.v2TaskOperatorView(f.taskId)?.wait,
+        {
+          waitingFor: "planner-overturn-pending",
+          nextAutomatic: "apply-planner-overturn",
+        },
+      );
+      assert.equal(await conductor.tick(), false);
+      finished.resolve();
+      await conductor.waitForCompletion(running.executionId);
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: "implement",
+        holdReason: null,
+        journalAttempt: before.journalAttempt + 1,
+        roundTrips: before.roundTrips + 1,
+        workSessionId: before.workSessionId,
+        candidateCommit: null,
+      });
+      assert.match(f.store.v2OperatorNote(f.taskId)!, /Use descending order/);
+      const taskEvents = f.store.listEvents({
+        subjectId: f.taskId,
+        limit: 100,
+      });
+      assert.partialDeepStrictEqual(
+        taskEvents.find(({ kind }) => kind === "conductor.execution-finished")
+          ?.data,
+        { executionId: running.executionId, outcome: "discarded" },
+      );
+      const previousExecutions = executions;
+      await conductor.tickAndWait();
+      assert.equal(executions, previousExecutions + 1);
+      assert.equal(f.stage().stage, "check");
+      assert.equal(f.stage().workSessionId, before.workSessionId);
+      assert.ok(
+        f.stageEvents().every(({ hold }) => hold !== "conductor-error"),
+      );
+      assert.deepEqual(f.errors, []);
+    } finally {
+      finished.resolve();
+      await conductor.stop();
+    }
+  });
+}
+
+test("a non-stale preparation error cannot replace a pending Planner correction", async () => {
+  const opening = Promise.withResolvers<void>();
+  const finishOpen = Promise.withResolvers<void>();
+  const options: Options = {
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+  };
+  using f = fixture(options);
+  const conductor = f.conductor(undefined, undefined, true);
+  try {
+    for (let i = 0; i < 3; i++) await conductor.tickAndWait();
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    options.onOpen = async () => {
+      opening.resolve();
+      await finishOpen.promise;
+      throw new Error("fixture-open-failed");
+    };
+    assert.equal(await conductor.tick(), true);
+    await opening.promise;
+    const [running] = conductor.executions;
+    assert.ok(running);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+    finishOpen.resolve();
+    await conductor.waitForCompletion(running.executionId);
+    assert.deepEqual(f.errors, []);
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      roundTrips: 1,
+    });
+  } finally {
+    finishOpen.resolve();
+    await conductor.stop();
+  }
+});
+
+test("a Planner correction during Implement creates a new recovery stage run", async () => {
+  const options: Options = {
+    clock: () => Date.parse(at),
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  const [answer] = f.store.plannerAnswerHistory().entries;
+  assert.ok(answer?.canOverturn);
+  assert.deepEqual(
+    await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+      taskRef: answer.taskRef,
+      answerEventId: answer.answerEventId,
+      expectedRevision: answer.revision,
+      text: "Use descending order.",
+    }),
+    { result: { delivery: "revision" } },
+  );
+  const revised = f.stage();
+  assert.equal(revised.stage, "implement");
+  options.workerObservation = transientWorker(options.clock!);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "transient-stage-retry");
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.recovery-attempt").at(-1),
+    {
+      kind: "transient-stage-retry",
+      stageRun: contentDigest([
+        revised.stage,
+        revised.roundTrips,
+        revised.candidateCommit,
+        revised.revision,
+      ]),
+    },
+  );
+});
+
+test("questions in a human-routed Planner basis go straight to the operator", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, basis: "repo-doc" }],
+    plannerQuestion: async () => assert.fail("Planner must not be called"),
+  });
+  f.store.setPlannerQuestionRouting("repo-doc", true);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    holdReason: "executor-question",
+    question: { canAnswer: true, reason: "planner-basis-ask-human" },
+  });
+  assert.ok(
+    !f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .some(({ kind }) => kind === "task.question-planner-started"),
+  );
+});
+
+for (const question of [
+  routineQuestion,
+  { ...routineQuestion, basis: "repo-doc" },
+] as const) {
+  test(`a question with ${"basis" in question ? "a different" : "no suggested"} basis stays delegated when another basis is human-routed`, async () => {
+    using f = fixture({
+      questions: [question],
+      plannerQuestion: async () => plannerAnswer(),
+    });
+    f.store.setPlannerQuestionRouting("goal-note", true);
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(
+      f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers?.length,
+      1,
+    );
+  });
+}
+
+test("a Planner answer is escalated if its confirmed basis is human-routed", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, basis: "existing-behavior" }],
+    plannerQuestion: async () => plannerAnswer(),
+  });
+  f.store.setPlannerQuestionRouting("repo-doc", true);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  await conductor.tick();
+  assert.ok(f.calls.includes("ask-planner"));
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    holdReason: "executor-question",
+    question: { canAnswer: true, reason: "planner-basis-ask-human" },
+  });
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.plannerAnswers, undefined);
 });
 
 test("an invalid VM budget holds a pending Executor question before Planner launch", async () => {
@@ -14927,6 +15273,124 @@ test("legacy seen rows and failed audit writes cannot acknowledge advisory notic
     },
   ]);
 });
+
+test("a Planner correction fences the advisory Check and keeps its credential notice until acknowledged", async () => {
+  await checkPlannerOverturnAdvisoryNotice(false);
+});
+
+test("an overlapping Reviewer settles before the advisory Check records a Planner correction's credential notice", async () => {
+  await checkPlannerOverturnAdvisoryNotice(true);
+});
+
+async function checkPlannerOverturnAdvisoryNotice(overlap: boolean) {
+  using repo = checkRepository();
+  const started = Promise.withResolvers<ConductorExecution>();
+  const verdict = Promise.withResolvers<ExecResult>();
+  const reviewStarted = Promise.withResolvers<void>();
+  const reviewFinished = Promise.withResolvers<void>();
+  const options: Options = {
+    allowConcurrentSlots: overlap,
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(),
+    async runCheck({ command }) {
+      if (command.argv[0] !== "advice") return checkExit();
+      started.resolve(f.store.requireConductorExecution());
+      return verdict.promise;
+    },
+  };
+  using f = fixture(options);
+  const conductor = f.conductor(undefined, undefined, true);
+  const foreground = f.conductor(undefined, undefined, true);
+  try {
+    for (let i = 0; i < 6; i++) await conductor.tickAndWait();
+    assert.equal(f.stage().stage, "human-review");
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "human-review",
+      reason: "fixture-pr",
+      prNumber: 1,
+    });
+    assert.equal(conductor.hasPendingAdvisoryChecks, true);
+    assert.equal(await conductor.tick(), true);
+    const advisory = await started.promise;
+    assert.equal(
+      f.store.workflowRead((db) => advisory.mismatch(db)),
+      undefined,
+    );
+    let reviewer: string | undefined;
+    if (overlap) {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "ai-review",
+        reason: "fixture-rerun-review",
+        journalAttempt: f.stage().journalAttempt + 1,
+      });
+      options.runReview = async () => {
+        reviewStarted.resolve();
+        await reviewFinished.promise;
+      };
+      assert.equal(await foreground.tick(), true);
+      reviewer = foreground.executions[0]?.executionId;
+      assert.ok(reviewer);
+      await Promise.race([
+        reviewStarted.promise,
+        foreground.waitForCompletion(reviewer).then(() => {
+          assert.fail("Reviewer settled before the fixture ran");
+        }),
+      ]);
+    }
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+    assert.equal(f.stage().holdReason, "planner-overturn-pending");
+    assert.equal(
+      f.store.workflowRead((db) => advisory.mismatch(db)),
+      "task-version-changed",
+    );
+    assert.equal(conductor.hasPendingAdvisoryChecks, false);
+    if (reviewer) {
+      reviewFinished.resolve();
+      await foreground.waitForCompletion(reviewer);
+    }
+    verdict.resolve(checkExit(0, `Bearer ${"x".repeat(24)}`));
+    await conductor.waitForCompletion(advisory.id);
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      roundTrips: 1,
+    });
+    const audit = f.store
+      .listEvents({ subjectId: f.taskId, limit: 40 })
+      .find(({ kind }) => kind === "check.advisory-notice");
+    assert.partialDeepStrictEqual(audit?.data, {
+      code: "credential-leak",
+      head: repo.candidatePin.candidate,
+      prNumber: 1,
+      requiresAcknowledgement: true,
+    });
+    const [notice] = advisoryNotices(f);
+    assert.ok(notice);
+    assert.partialDeepStrictEqual(notice, { prNumber: 1, weight: "action" });
+    const expired = Date.parse(notice.at!) + 8 * 24 * 60 * 60 * 1000;
+    assert.deepEqual(advisoryNotices(f, expired), [notice]);
+    const noticeEventId = notice.id.slice("task-v2-advisory-notice:".length);
+    assert.equal(f.store.acknowledgeAdvisoryNotice(noticeEventId), true);
+    assert.equal(advisoryNotices(f)[0]?.state, "seen");
+    assert.deepEqual(advisoryNotices(f, expired), []);
+  } finally {
+    reviewFinished.resolve();
+    verdict.resolve(checkExit());
+    await Promise.all([conductor.stop(), foreground.stop()]);
+  }
+}
 
 for (const retryExit of [0, 1] as const) {
   const status = retryExit === 0 ? "passed" : "failed";

@@ -8,7 +8,10 @@ import {
 import { reviewedPrDescription } from "./review-evidence.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
-import { plannerQuestionAnswers } from "../local-orchestrator/executor-question.ts";
+import {
+  plannerOverturnsSincePublish,
+  plannerQuestionAnswers,
+} from "../local-orchestrator/executor-question.ts";
 import {
   pullRequestContentDigest,
   renderTaskPullRequest,
@@ -1422,13 +1425,19 @@ export class TaskPublisher {
   }
 
   async #process(
-    state: V2Task,
+    current: V2Task,
     busy: boolean,
     repeatedMismatch: boolean,
     cycle: MergeCycle,
   ) {
     const { provider, store } = this.#o;
-    if (state.holdReason === "merged-unbound") return;
+    // Keep the old execution fenced until the Conductor applies the correction.
+    if (
+      current.holdReason === "merged-unbound" ||
+      current.holdReason === "planner-overturn-pending"
+    )
+      return;
+    let state = current;
     const task = store.getTask(state.taskId)!;
     const discarding = store.v2GoalDiscardRequested(state.goalId);
     const settlingMerge = discarding && this.#mergeIntents(state).length > 0;
@@ -1510,9 +1519,46 @@ export class TaskPublisher {
             0,
             taskLookup,
           ));
-    const pr = found
+    let pr = found
       ? await provider.readPullRequest(destination, found.number, detailOptions)
       : null;
+    const observed = pr;
+    if (
+      observed?.state === "closed" &&
+      observed.number === state.prNumber &&
+      !discarding &&
+      store.workflowRead(
+        (db) =>
+          plannerOverturnsSincePublish(
+            db,
+            state.taskId,
+            observed.number,
+            observed.head,
+          ).length > 0,
+      )
+    ) {
+      if (!canAct) return;
+      // Keep polling the old PR until the replacement is bound. A crash after
+      // opening the replacement is reconciled as a create on the next cycle.
+      state = { ...state, prNumber: null };
+      const replacement = await provider.findPullRequest(
+        destination,
+        state.candidateCommit ?? undefined,
+        0,
+        taskLookup,
+      );
+      pr = replacement
+        ? await provider.readPullRequest(
+            destination,
+            replacement.number,
+            detailOptions,
+          )
+        : null;
+      if (pr?.number === observed.number) {
+        if (pr.state === "closed") pr = null;
+        else state = current;
+      }
+    }
     if (pr && pr.state !== "open") {
       await this.#observeTerminal(task, state, destination, pr);
       return;

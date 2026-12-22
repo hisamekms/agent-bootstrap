@@ -1057,6 +1057,13 @@ ol {
     justify-content: start;
   }
 }
+#planner-answer-history dd {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#planner-answer-history textarea {
+  inline-size: 100%;
+}
 #decision-history-open {
   justify-self: start;
 }

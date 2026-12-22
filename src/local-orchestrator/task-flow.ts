@@ -89,6 +89,13 @@ export const taskFlowCommands = {
     HumanReview: retry,
     MergeQueue: retry,
   }),
+  operatorOverturnPlanner: Workflow.decideOperatorOverturnPlannerTaskFlow({
+    Implement: retry,
+    Check: retry,
+    AiReview: retry,
+    HumanReview: retry,
+    MergeQueue: retry,
+  }),
   operatorWithdraw: Workflow.decideOperatorWithdrawTaskFlow({
     Plan: () => ok({ Withdrawn: clearHold }),
     Implement: () => ok({ Withdrawn: clearHold }),

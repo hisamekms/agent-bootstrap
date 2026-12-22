@@ -2482,6 +2482,8 @@ test("host-check migration preserves legacy evidence and constrains the new appr
         'events_task_publish_close_results_v1', 'events_task_publish_branch_outcomes_v1',
         'events_human_decision_candidate', 'events_human_decision_type',
         'events_review_answer_result', 'events_stall_state_v1',
+        'events_planner_question_answers', 'events_planner_question_overturns',
+        'events_planner_question_routing',
         'events_conductor_finished_v1', 'events_conductor_goal_started_v1',
         'events_conductor_task_started_v1')
     ORDER BY name`;
@@ -2657,6 +2659,8 @@ test("host-check migration preserves legacy evidence and constrains the new appr
         .query(
           `SELECT name FROM sqlite_schema WHERE type = 'index'
            AND name IN ('events_review_answer_result', 'events_stall_state_v1',
+             'events_planner_question_answers', 'events_planner_question_overturns',
+             'events_planner_question_routing',
              'events_conductor_finished_v1', 'events_conductor_goal_started_v1',
              'events_conductor_task_started_v1')
            ORDER BY name`,
@@ -2666,6 +2670,9 @@ test("host-check migration preserves legacy evidence and constrains the new appr
         { name: "events_conductor_finished_v1" },
         { name: "events_conductor_goal_started_v1" },
         { name: "events_conductor_task_started_v1" },
+        { name: "events_planner_question_answers" },
+        { name: "events_planner_question_overturns" },
+        { name: "events_planner_question_routing" },
         { name: "events_review_answer_result" },
         { name: "events_stall_state_v1" },
       ],

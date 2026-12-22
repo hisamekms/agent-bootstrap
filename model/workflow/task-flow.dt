@@ -122,6 +122,11 @@ context Workflow {
       requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
       changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
 
+    command operatorOverturnPlanner(maxRetries: Int)
+      Implement | Check | AiReview | HumanReview | MergeQueue -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
     command operatorWithdraw()
       Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Withdrawn
       changes hold = ""

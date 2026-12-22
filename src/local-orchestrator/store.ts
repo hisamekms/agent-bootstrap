@@ -73,8 +73,18 @@ import {
   escalateQuestion,
   executorQuestion,
   plannerQuestionAnswers,
+  plannerAnswerHistory,
+  plannerOverturnsSincePublish,
+  plannerQuestionEventIndexes,
+  plannerQuestionHumanBases,
+  readPlannerOverturn,
+  replacePlannerAnswer,
 } from "./executor-question.ts";
-import { validQuestionAnswerText } from "./question-schema.ts";
+import {
+  plannerQuestionBases,
+  validQuestionAnswerText,
+  type PlannerQuestionBasis,
+} from "./question-schema.ts";
 import {
   adoptedDecisionRules,
   classifyDecision,
@@ -97,6 +107,8 @@ import {
   goalNoteBoundaryHold,
   goalBoundaryHoldRecord,
   goalPlanningSchema,
+  goalCompletionHistorySchema,
+  pendingPlannerAnswerCorrections,
   goalNoteArchiveSchema,
   GOAL_NOTE_SCAN_LIMIT,
   holdForIncompletePlannerScan,
@@ -2408,6 +2420,7 @@ export class OrchestratorStore {
           if (version < 26) connection.exec(workflowSchema);
           if (version < 27) connection.exec(goalPlanningSchema);
           connection.exec(goalNoteArchiveSchema);
+          connection.exec(goalCompletionHistorySchema);
           if (version < 27) {
             const at = new Date().toISOString();
             const audit: WorkflowAudit = {
@@ -2445,6 +2458,7 @@ export class OrchestratorStore {
           connection.exec(checkEvidenceSchema);
           connection.exec(goalPlannerAskSchema);
           connection.exec(decisionHistoryIndex);
+          connection.exec(plannerQuestionEventIndexes);
           connection.exec(
             "CREATE INDEX IF NOT EXISTS check_runs_host ON check_runs(location) WHERE location = 'host' AND status <> 'skipped'",
           );
@@ -2679,6 +2693,7 @@ export class OrchestratorStore {
       // A competing launcher may have started while ownership was checked.
       if (schedulerActive(db)) return;
       const releasedGoals = new Set<string>();
+      const releasedTasks = new Set<string>();
       for (const {
         subject,
         id,
@@ -2711,6 +2726,7 @@ export class OrchestratorStore {
             )
             .all(id, executionId))
             finishCheckRun(db, audit, { runId, status: "interrupted" });
+        if (subject === "task") releasedTasks.add(id);
         if (reservedGoalId) releasedGoals.add(reservedGoalId);
         if (work !== "decision-ask-back" || !version.trigger) continue;
         const pending = db
@@ -2732,6 +2748,8 @@ export class OrchestratorStore {
             },
           );
       }
+      for (const taskId of releasedTasks)
+        this.#finishPendingPlannerOverturn(db, audit, taskId);
       for (const goalId of releasedGoals)
         this.#prepareGoalHandoffs(db, audit, goalId);
     });
@@ -2887,6 +2905,8 @@ export class OrchestratorStore {
             }),
           },
         );
+        if (execution.subject === "task")
+          this.#finishPendingPlannerOverturn(db, audit, execution.subjectId);
         const goalId = execution.target.goalId;
         if (goalId) this.#prepareGoalHandoffs(db, audit, goalId, execution.id);
         return settled;
@@ -4052,6 +4072,161 @@ export class OrchestratorStore {
     });
   }
 
+  plannerAnswerHistory(before?: number) {
+    return this.workflowRead((db) =>
+      db
+        .transaction(() =>
+          plannerAnswerHistory(db, this.#hostCheckJob(), before),
+        )
+        .deferred(),
+    );
+  }
+
+  setPlannerQuestionRouting(basis: PlannerQuestionBasis, askHuman: boolean) {
+    oneOf(basis, plannerQuestionBases);
+    if (typeof askHuman !== "boolean") throw new ContractError();
+    return this.workflowWrite((db, audit) => {
+      if (plannerQuestionHumanBases(db).has(basis) !== askHuman)
+        audit.append(
+          "project.planner-question-routing-set",
+          "project",
+          "project",
+          {
+            basis,
+            askHuman,
+            origin: "operator-ui",
+          },
+        );
+    });
+  }
+
+  overturnPlannerAnswer(
+    taskKey: string,
+    answerEventId: string,
+    text: string,
+    expectedRevision?: number,
+  ) {
+    if (!validQuestionAnswerText(text)) throw new ContractError();
+    validateRetryNote(text);
+    if (builtInCredentialMatch(text) || containsCredentialToken(text))
+      return { ok: false as const, error: "credential-leak" as const };
+    return this.workflowWrite((db, audit) => {
+      const taskId = this.#taskId(identifier(taskKey));
+      const current = v2Task(db, taskId);
+      if (
+        expectedRevision !== undefined &&
+        current?.revision !== expectedRevision
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const goalStatus = current
+        ? this.#goal(current.goalId)?.status
+        : undefined;
+      const id = identifier(answerEventId);
+      const availability = readPlannerOverturn(
+        db,
+        current,
+        goalStatus,
+        this.#hostCheckJob(),
+        id,
+      );
+      if (!availability.ok)
+        throw new OrchestratorStoreError(availability.error);
+      const { state, answer } = availability;
+      const merged = state.stage === "done";
+      const correction = replacePlannerAnswer(
+        db,
+        audit,
+        state,
+        id,
+        answer,
+        text,
+      );
+      if (!correction.ok) return correction;
+      if (merged) {
+        if (goalStatus === "done") {
+          audit.append(
+            "goal.planner-correction-reopened",
+            "goal",
+            state.goalId,
+            {
+              correctionId: correction.correctionId,
+            },
+          );
+          db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(
+            state.goalId,
+          );
+        }
+        return { ok: true as const, delivery: "planning" as const };
+      }
+      db.query(
+        "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
+      ).run(
+        taskId,
+        state.journalAttempt + 1,
+        `Apply the operator's corrected answer in the current Goal note (question record ${correction.questionId}).
+
+${text}`,
+      );
+      if (conductorReserved(db, { taskId, includeAdvisory: true })) {
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: state.stage,
+          reason: "planner-overturn-pending",
+          holdReason: "planner-overturn-pending",
+        });
+        return { ok: true as const, delivery: "pending" as const };
+      }
+      const revised = this.#applyPlannerOverturn(db, audit, state);
+      return {
+        ok: true as const,
+        delivery: revised.hold ? ("held" as const) : ("revision" as const),
+      };
+    });
+  }
+
+  #finishPendingPlannerOverturn(
+    db: Connection,
+    audit: WorkflowAudit,
+    taskId: string,
+  ) {
+    const state = v2Task(db, taskId);
+    if (
+      state?.holdReason !== "planner-overturn-pending" ||
+      conductorReserved(db, { taskId, includeAdvisory: true })
+    )
+      return;
+    // A recovered execution may have stopped before settling its Check run.
+    for (const { id: runId } of db
+      .query<{ id: string }>(
+        "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running' AND location = 'verification-vm'",
+      )
+      .all(taskId))
+      finishCheckRun(db, audit, { runId, status: "interrupted" });
+    this.#applyPlannerOverturn(db, audit, state);
+  }
+
+  #applyPlannerOverturn(db: Connection, audit: WorkflowAudit, state: V2Task) {
+    const { taskId } = state;
+    const budgets = taskRecord(required(this.#task(taskId))).content.budgets;
+    // The pending hold fences the old execution after the operator action was authorized.
+    const revised = decide(
+      { ...state, holdReason: null },
+      { type: "planner-overturned" },
+      budgets,
+    );
+    transitionV2Task(db, audit, taskId, state.revision, {
+      stage: revised.stage,
+      reason: revised.reason,
+      holdReason: revised.hold ?? null,
+      roundTrips: state.roundTrips + revised.roundTripDelta,
+      journalAttempt: state.journalAttempt + 1,
+      candidateCommit: null,
+      candidateDigest: null,
+      patchId: null,
+      checkDigest: null,
+    });
+    return revised;
+  }
+
   #v2MergeReview(state: V2Task, display = false) {
     const { candidateCommit: head, baseMainCommit: base } = state;
     try {
@@ -4355,7 +4530,17 @@ export class OrchestratorStore {
         db.query(
           "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
         ).run(task.id, state.journalAttempt + 1, note);
-      if (observed)
+      if (observed) {
+        for (const { id } of plannerOverturnsSincePublish(
+          db,
+          task.id,
+          observed.number,
+          observed.head,
+        ))
+          audit.append("task.planner-correction-after-merge", "task", task.id, {
+            correctionId: id,
+            number: observed.number,
+          });
         return transitionV2Task(db, audit, task.id, revision, {
           stage: action === "accept-merged" ? "done" : "withdrawn",
           reason: action,
@@ -4369,6 +4554,7 @@ export class OrchestratorStore {
             }),
           }),
         });
+      }
       if (action === "resume") return this.#resumeV2Task(db, audit, state);
       if (decidingChecks) {
         const result = decide(
@@ -5452,7 +5638,8 @@ export class OrchestratorStore {
         readGoalNote(db, goalId)?.version !== evidence.noteVersion ||
         this.#goalWaiting(goalId) ||
         this.#hostCheckJob() ||
-        goalNoteBoundaryHold(db, goalId)
+        goalNoteBoundaryHold(db, goalId) ||
+        pendingPlannerAnswerCorrections(db, goalId).length > 0
       )
         return false;
       const { evidence: refs, ...metadata } = evidence;
@@ -5461,8 +5648,9 @@ export class OrchestratorStore {
         criteria: refs.length,
         evidenceDigest: contentDigest(refs),
       });
-      db.query("INSERT INTO goal_completion_evidence VALUES (?, ?)").run(
+      db.query("INSERT INTO goal_completion_history VALUES (?, ?, ?)").run(
         goalId,
+        evidence.noteVersion,
         JSON.stringify(evidence),
       );
       db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
@@ -5750,14 +5938,20 @@ export class OrchestratorStore {
             predictedOverlaps++;
         }
       }
+      const corrections = replacement
+        ? []
+        : pendingPlannerAnswerCorrections(db, goalId);
       const pending = receipts.filter(({ status }) => status === "pending");
       audit.append("goal.planner-settled", "goal", goalId, {
         triggerEventId: answer.triggerEventId,
         executionId,
         invocationId,
         proposalId: receipt.id,
-        ...(receipts.length > 1 && {
+        ...((receipts.length > 1 || corrections.length > 0) && {
           proposalIds: receipts.map(({ id }) => id),
+        }),
+        ...(corrections.length > 0 && {
+          correctionIds: corrections.map(({ id }) => id),
         }),
         ...(receipts.filter(({ status }) => status === "registered").length >
           1 && {
@@ -16040,7 +16234,8 @@ ${result.tail}`,
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
-          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen')
+          'decision.candidate-reviewed', 'decision.candidate-removed', 'decision.review-corrections-seen',
+          'decision.planner-overturned', 'project.planner-question-routing-set')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
           OR (subject_kind = 'task'
             AND kind IN ('task.stage-changed', 'task.publish-ready', 'task.merge-ready')
@@ -16384,6 +16579,7 @@ ${result.tail}`,
                   if (
                     !holdReason ||
                     holdReason === "withdraw-pending" ||
+                    holdReason === "planner-overturn-pending" ||
                     this.#db
                       .query(
                         `SELECT 1 FROM task_stages s
