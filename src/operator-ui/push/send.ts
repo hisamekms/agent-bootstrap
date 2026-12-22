@@ -45,7 +45,14 @@ export async function sendPush({
     const body = encryptPushPayload({
       plaintext: Buffer.from(
         JSON.stringify(
-          pushPayload(payload.k, payload.n, payload.b, payload.h, payload.d),
+          pushPayload(
+            payload.k,
+            payload.n,
+            payload.b,
+            payload.h,
+            payload.d,
+            payload.p,
+          ),
         ),
       ),
       uaPublic: decodeBase64Url(subscription.p256dh, 65),
