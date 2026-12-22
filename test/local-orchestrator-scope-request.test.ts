@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import type {
   GoalNote,
   GoalNoteProvenance,
 } from "../src/local-orchestrator/goal-note.ts";
 import {
   requestsExcludedScope,
+  screenedScopeRequest,
   validateScopeRequest,
 } from "../src/local-orchestrator/scope-request.ts";
 
@@ -153,6 +155,18 @@ test("matches coordinated areas, phrases in reasons, and camel-case paths", () =
   }
 });
 
+test("empty scope exclusion markers do not match the request reason", () => {
+  for (const marker of ["なし", "-"]) {
+    assert.equal(
+      requestsExcludedScope(noteWithDecision(`範囲外: ${marker}`), {
+        paths: ["src/audit.ts"],
+        reason: "変更なし - 依頼先の確認が必要です。",
+      }),
+      false,
+    );
+  }
+});
+
 const outcome = "needs-scope";
 const token = "sk-ant-" + "a".repeat(40);
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -162,6 +176,32 @@ const check = (paths: unknown, reason = "Need this file", extra = {}) =>
     ["src/"],
     ["directory/file.ts"],
   );
+
+for (const kind of [
+  "built-in credential",
+  "additional credential",
+  "wrong byte count",
+] as const) {
+  test(`screened scope reason rejects ${kind}`, async () => {
+    const reason = kind === "built-in credential" ? token : "Fixture reason";
+    const bytes = Buffer.from(reason);
+    const evidence = {
+      paths: ["docs/next.md"],
+      reasonDigest: "a".repeat(64),
+      reasonBytes: bytes.byteLength + Number(kind === "wrong byte count"),
+    };
+    const scan = async (...sources: (string | Uint8Array)[]) => {
+      if (kind === "additional credential" && sources.includes(reason))
+        throw new ClaudeRunError("credential-leak");
+    };
+    await assert.rejects(
+      screenedScopeRequest(evidence, async () => bytes, scan),
+      kind === "wrong byte count"
+        ? { message: "scope-note-size" }
+        : { code: "credential-leak" },
+    );
+  });
+}
 
 test("accepts one to eight exact files, dropping entries already in scope", async () => {
   assert.deepEqual(await check(["outside.ts", "src/in.ts"]), {
