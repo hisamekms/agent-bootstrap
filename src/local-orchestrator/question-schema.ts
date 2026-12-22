@@ -4,6 +4,7 @@ import {
   type DecisionAskCard,
 } from "./decision-ask-card.ts";
 import {
+  arrayField,
   enumField,
   explainMismatch,
   matchesAnswer,
@@ -42,18 +43,54 @@ const storedExecutorQuestionSchema = {
   maxJsonBytes: QUESTION_MAX_BYTES,
 };
 
-const plannerQuestionSchema = objectField({
-  kind: enumField("answer", "escalate"),
+const plannerClarificationSchema = objectField({
+  kind: enumField("answer"),
   text: stringField(QUESTION_ANSWER_MAX_BYTES),
 });
+export const plannerClarificationTransportSchema = toTransportSchema(
+  plannerClarificationSchema,
+);
+
+export const plannerQuestionGroundingFields = {
+  basis: enumField(
+    "repo-doc",
+    "existing-behavior",
+    "acceptance-criteria",
+    "implementation-means",
+    "goal-note",
+  ),
+  citations: arrayField(stringField(512), 8, 1),
+} as const;
+const plannerGroundingSchema = objectField(plannerQuestionGroundingFields);
+export type PlannerQuestionGrounding = AnswerValue<
+  typeof plannerGroundingSchema
+>;
+
+const nullable = { type: "null" } as const;
+const plannerQuestionSchema = objectField(
+  {
+    kind: enumField("answer", "escalate"),
+    text: stringField(QUESTION_ANSWER_MAX_BYTES),
+    basis: { anyOf: [plannerQuestionGroundingFields.basis, nullable] },
+    citations: { anyOf: [plannerQuestionGroundingFields.citations, nullable] },
+  },
+  "basis",
+  "citations",
+);
 export const plannerQuestionTransportSchema = toTransportSchema(
   plannerQuestionSchema,
+);
+export const plannerQuestionStrictTransportSchema = toTransportSchema(
+  plannerQuestionSchema,
+  "null",
 );
 
 export type ExecutorQuestion = AnswerValue<
   typeof storedExecutorQuestionSchema
 >["question"];
-export type PlannerQuestionAnswer = AnswerValue<typeof plannerQuestionSchema>;
+type PlannerQuestionAnswer =
+  | ({ kind: "answer"; text: string } & PlannerQuestionGrounding)
+  | { kind: "escalate"; text: string };
 
 const executorCardType = {
   routine: "executor-pick",
@@ -120,10 +157,37 @@ function withoutCard<T extends object>(question: T) {
   return legacy;
 }
 
-export function parsePlannerQuestionAnswer(value: unknown) {
-  return matchesAnswer(plannerQuestionSchema, value) &&
+export function parsePlannerQuestionAnswer(
+  value: unknown,
+): PlannerQuestionAnswer | undefined {
+  if (
+    !matchesAnswer(plannerQuestionSchema, value) ||
+    !validQuestionAnswerText(value.text)
+  )
+    return;
+  const { kind, text, basis, citations } = value;
+  // Preserve room for the host's metadata in the 4 KiB question event.
+  if (Buffer.byteLength(JSON.stringify(text)) > 3072) return;
+  if (kind === "escalate")
+    return basis == null && citations == null ? { kind, text } : undefined;
+  if (
+    !basis ||
+    !citations ||
+    citations.some(
+      (citation) =>
+        citation !== citation.trim() ||
+        Buffer.byteLength(citation) > 512 ||
+        /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(citation),
+    )
+  )
+    return;
+  return { kind, text, basis, citations };
+}
+
+export function parsePlannerClarification(value: unknown) {
+  return matchesAnswer(plannerClarificationSchema, value) &&
     validQuestionAnswerText(value.text)
-    ? value
+    ? value.text
     : undefined;
 }
 

@@ -1,5 +1,7 @@
 import { acceptedUnknownVerdictRefLimit } from "./review-criteria.ts";
 import { contentDigest } from "./model.ts";
+import { plannerQuestionCandidateCategory } from "./executor-question.ts";
+import type { PlannerQuestionGrounding } from "./question-schema.ts";
 import type { Connection, PlannerAskReference } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
 import {
@@ -21,9 +23,17 @@ export type DecisionStreak = {
 };
 export type DecisionCandidate = DecisionStreak & { id: string };
 export type AdoptedDecisionRule = DecisionCandidate & { adoptedAt: string };
+type PlannerQuestionCandidate = {
+  id: string;
+  taskId: string;
+  taskRef: string;
+  basis: PlannerQuestionGrounding["basis"];
+  digest: string;
+};
 export type DecisionSnapshot = {
   previous: DecisionStreak[];
   candidates: DecisionCandidate[];
+  plannerQuestionCandidates?: PlannerQuestionCandidate[];
   acceptedUnknownVerdictCount?: number;
   acceptedUnknownVerdictTaskCount?: number;
   acceptedUnknownVerdictUnlinkedEventCount?: number;
@@ -254,27 +264,42 @@ function unseenReviewCorrections(db: Connection) {
 
 export function decisionSnapshot(db: Connection): DecisionSnapshot {
   return db
-    .transaction(() => ({
-      ...unseenReviewCorrections(db),
-      previous: decisionTypes.flatMap((type) => {
-        const row = latestDecision(db, type);
-        return row ? [{ type, answer: row.answer, count: row.count }] : [];
-      }),
-      candidates: db
-        .query<{ id: string; data: string }>(
-          `SELECT c.subject_id AS id, c.data FROM events c
+    .transaction(() => {
+      const plannerQuestionCandidates = db
+        .query<PlannerQuestionCandidate>(
+          `SELECT c.id, t.id AS taskId, t.ref AS taskRef,
+                json_extract(c.data, '$.basis') AS basis,
+                json_extract(c.data, '$.digest') AS digest
+         FROM events c JOIN tasks t ON c.subject_kind = 'task' AND t.id = c.subject_id
+         WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
+         ORDER BY c.rowid DESC LIMIT 50`,
+        )
+        .all(plannerQuestionCandidateCategory);
+      return {
+        ...(plannerQuestionCandidates.length > 0 && {
+          plannerQuestionCandidates,
+        }),
+        ...unseenReviewCorrections(db),
+        previous: decisionTypes.flatMap((type) => {
+          const row = latestDecision(db, type);
+          return row ? [{ type, answer: row.answer, count: row.count }] : [];
+        }),
+        candidates: db
+          .query<{ id: string; data: string }>(
+            `SELECT c.subject_id AS id, c.data FROM events c
          WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
          AND NOT EXISTS (
            SELECT 1 FROM events r WHERE r.subject_id = c.subject_id
              AND r.kind = 'decision.candidate-reviewed'
          ) ORDER BY c.rowid LIMIT 50`,
-        )
-        .all(candidateCategory)
-        .map(({ id, data }) => {
-          const { type, answer, count } = JSON.parse(data) as DecisionStreak;
-          return { id, type, answer, count };
-        }),
-    }))
+          )
+          .all(candidateCategory)
+          .map(({ id, data }) => {
+            const { type, answer, count } = JSON.parse(data) as DecisionStreak;
+            return { id, type, answer, count };
+          }),
+      };
+    })
     .deferred();
 }
 

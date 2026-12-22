@@ -347,6 +347,10 @@ function withholdReplyModelNotes(method: string, result: unknown) {
         delete task.workflow.diagnosis.diagnosis;
         changed = true;
       }
+      if (task.workflow?.plannerAnswers) {
+        delete task.workflow.plannerAnswers;
+        changed = true;
+      }
       if (task.failure?.guestOutput && "tail" in task.failure.guestOutput) {
         const { tail: _tail, ...output } = task.failure.guestOutput;
         task.failure.guestOutput = { ...output, withheld: true };
@@ -1501,6 +1505,7 @@ export async function dispatchPolicy(
         const {
           previous,
           candidates,
+          plannerQuestionCandidates,
           acceptedUnknownVerdictCount,
           acceptedUnknownVerdictTaskCount,
           acceptedUnknownVerdictUnlinkedEventCount,
@@ -1515,6 +1520,7 @@ export async function dispatchPolicy(
           result: {
             previous: visiblePrevious,
             candidates: visibleCandidates,
+            ...(plannerQuestionCandidates && { plannerQuestionCandidates }),
             ...(acceptedUnknownVerdictCount !== undefined && {
               acceptedUnknownVerdictCount,
               acceptedUnknownVerdictTaskCount,

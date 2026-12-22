@@ -8471,7 +8471,31 @@ export function checkApprovalControls(
     taskWorkflowControls(task, channel, refresh),
     investigatorCard(workflow),
   ].filter((node) => node !== undefined);
-  if (!question)
+  const plannerAnswers = workflow.plannerAnswers ?? [];
+  if (plannerAnswers.length)
+    controls.push(
+      group(
+        "section",
+        "card stack",
+        sectionTitle("Planner が答えた質問"),
+        ...plannerAnswers.map(({ questionText, text, basis, citations }) =>
+          group(
+            "div",
+            "stack",
+            textElement("p", "質問", "meta"),
+            textElement("pre", escapeTerminalControls(questionText)),
+            textElement("p", "回答（暫定）", "meta"),
+            textElement("pre", escapeTerminalControls(text)),
+            facts([["根拠", basis]]),
+            textElement(
+              "pre",
+              citations.map(escapeTerminalControls).join("\n"),
+            ),
+          ),
+        ),
+      ),
+    );
+  if (!question || plannerAnswers.some(({ id }) => id === question.id))
     return controls.length > 1
       ? group("div", "stack", ...controls)
       : controls[0];
@@ -15942,7 +15966,10 @@ export function createHostPanel(
               pace.hidden = !pace.childElementCount;
             }
           }
-          const candidates = snapshot?.candidates ?? [];
+          const candidates = [
+            ...(snapshot?.candidates ?? []),
+            ...(snapshot?.plannerQuestionCandidates ?? []),
+          ];
           const acceptedUnknownVerdictCount =
             snapshot?.acceptedUnknownVerdictCount ?? 0;
           const through = acceptedUnknownVerdictCount
@@ -15991,13 +16018,30 @@ export function createHostPanel(
             "ルールの候補",
             candidates,
             (candidate) =>
-              decisionCandidateCard(candidate, async (id, decision) => {
-                await channel.request("decision.reviewCandidate", {
-                  id,
-                  decision,
-                });
-                void refresh();
-              }),
+              "taskId" in candidate
+                ? group(
+                    "li",
+                    "card stack rule-candidate",
+                    textElement("p", "Planner が答えた質問"),
+                    group(
+                      "div",
+                      "actions",
+                      recordRefLink(
+                        candidate.taskRef,
+                        { tab: "goals", taskId: candidate.taskRef },
+                        {},
+                        navigate,
+                      ),
+                      textElement("span", candidate.basis, "meta"),
+                    ),
+                  )
+                : decisionCandidateCard(candidate, async (id, decision) => {
+                    await channel.request("decision.reviewCandidate", {
+                      id,
+                      decision,
+                    });
+                    void refresh();
+                  }),
           );
           renderImprovementSection(
             "review-samples",
