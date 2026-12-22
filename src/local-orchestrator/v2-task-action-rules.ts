@@ -108,7 +108,7 @@ export function v2TaskActionStateError(
 ) {
   const { state, revision, goalDiscarding, hostCheckPresent } = facts;
   const revisionMatches =
-    state !== null &&
+    state != null &&
     Number.isSafeInteger(state.revision) &&
     state.revision >= 0 &&
     state.revision === revision;

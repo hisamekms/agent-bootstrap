@@ -32,21 +32,23 @@ const stages = [
   "done",
   "withdrawn",
 ] as const satisfies readonly Stage[];
-const holds = [
+const registeredHolds = Object.values(stopCodesByKind).flatMap((codes) =>
+  codes.map((code) =>
+    code.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase(),
+  ),
+);
+const namedHolds = [
   null,
-  "collision-limit",
-  "withdraw-pending",
-  "planner-overturn-pending",
-  "executor-question",
-  "merged-unbound",
-  "credential-leak",
-  "scan-incomplete",
-  "check-approval-required",
-  "review-concern",
-  "future-hold",
-] as const;
+  ...new Set([
+    ...registeredHolds,
+    "rate-limit",
+    "rate-limited",
+    "transient-stage-retry",
+    "host-network-outage",
+  ]),
+];
 const reviewKinds = [undefined, "human", "rule"] as const;
-const goalStatuses = [undefined, "active", "done", "cancelled"] as const;
+const goalStatuses = [null, undefined, "active", "done", "cancelled"] as const;
 const bools = [false, true] as const;
 
 function booleanRows<Key extends string>(keys: readonly Key[]) {
@@ -86,7 +88,10 @@ for (const status of [
   "interrupted",
   "host-fault",
 ] as const)
-  hostChecks.push({ status }, { status, workflow: "v2" });
+  hostChecks.push({ status }, { status, workflow: "v2" }, {
+    status,
+    workflow: undefined,
+  } as unknown as legacy.TaskActionHostCheck);
 
 function compareState(action: Action, facts: StateFacts) {
   const before = legacy.v2TaskActionStateError(action, facts);
@@ -111,9 +116,10 @@ test("all actions and state guard facts agree with 3b68414", () => {
     );
     for (const { revisionMatches, ...facts } of stateRows) {
       const revision = revisionMatches ? 4 : 3;
-      compareState(action, { ...facts, revision, state: null });
+      for (const state of [null, undefined])
+        compareState(action, { ...facts, revision, state } as StateFacts);
       for (const stage of stages)
-        for (const holdReason of holds)
+        for (const holdReason of namedHolds)
           compareState(action, {
             ...facts,
             revision,
@@ -123,10 +129,10 @@ test("all actions and state guard facts agree with 3b68414", () => {
   }
 });
 
-test("all actions, stages, hold classes and decision facts agree with 3b68414", () => {
+test("all actions, stages, named holds and decision facts agree with 3b68414", () => {
   for (const action of actions)
     for (const stage of stages)
-      for (const holdReason of holds)
+      for (const holdReason of namedHolds)
         for (const latestReviewKind of reviewKinds)
           for (const { hasPr, ...facts } of decisionRows)
             compareDecision(action, {
@@ -140,7 +146,7 @@ test("host Check and Planner overturn precedence agree with 3b68414", () => {
   const states = [
     null,
     ...stages.flatMap((stage) =>
-      holds.map((holdReason) => ({ stage, holdReason })),
+      namedHolds.map((holdReason) => ({ stage, holdReason })),
     ),
   ];
   for (const hostCheck of hostChecks) {
@@ -151,7 +157,12 @@ test("host Check and Planner overturn precedence agree with 3b68414", () => {
     for (const goalStatus of goalStatuses)
       for (const state of states)
         for (const row of plannerRows) {
-          const facts = { ...row, state, hostCheck, goalStatus };
+          const facts = {
+            ...row,
+            state,
+            hostCheck,
+            goalStatus,
+          } as PlannerFacts;
           const before = legacy.plannerOverturnError(facts);
           const after = current.plannerOverturnError(facts);
           if (after !== before)
@@ -188,33 +199,23 @@ test("Check request binding agrees with 3b68414 for every fact", () => {
     }
 });
 
-const registeredHolds = Object.values(stopCodesByKind).flatMap((codes) =>
-  codes.map((code) =>
-    code.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase(),
-  ),
-);
-const namedHolds = [
-  ...new Set([
-    ...holds,
-    ...registeredHolds,
-    "rate-limit",
-    "rate-limited",
-    "transient-stage-retry",
-    "host-network-outage",
-  ]),
-];
-
 test("resume agrees with 3b68414 for every stage and known hold code", () => {
   for (const stage of stages)
-    for (const holdReason of namedHolds)
+    for (const holdReason of [...namedHolds, "future-hold"]) {
+      const state = { stage, holdReason };
+      assert.equal(
+        current.resumableV2Hold(state),
+        legacy.resumableV2Hold(state),
+        JSON.stringify(state),
+      );
       for (const boundaryHeld of bools) {
-        const state = { stage, holdReason };
         assert.equal(
           current.resumableV2Hold(state, boundaryHeld),
           legacy.resumableV2Hold(state, boundaryHeld),
           JSON.stringify({ state, boundaryHeld }),
         );
       }
+    }
 });
 
 const openHold = fc
@@ -227,7 +228,10 @@ test("10,000 generated action inputs agree with 3b68414", () => {
       fc.constantFrom(...actions),
       fc.record({
         stage: fc.constantFrom(...stages),
-        holdReason: fc.oneof(fc.constantFrom(...namedHolds), openHold),
+        holdReason: fc.oneof(
+          fc.constantFrom(...namedHolds, "future-hold"),
+          openHold,
+        ),
       }),
       fc.constantFrom(...reviewKinds),
       fc.constantFrom(...decisionRows),
@@ -292,6 +296,16 @@ const plannerFacts: PlannerFacts = {
   hasAnswer: true,
 };
 
+test("Resume decisions agree with 3b68414 when the Planner boundary flag is omitted", () => {
+  const { plannerOverturnBoundaryHeld: _, ...facts } = decisionFacts;
+  for (const holdReason of namedHolds) {
+    compareDecision("resume", {
+      ...facts,
+      state: { stage: "check", holdReason, prNumber: null },
+    } as ActionFacts);
+  }
+});
+
 function assertTransitionPair(
   before: unknown,
   after: unknown,
@@ -300,7 +314,7 @@ function assertTransitionPair(
   assert.deepEqual([before, after], [expectedBefore, invalid]);
 }
 
-// 2026-12-22 の人の決定。保存された不正な事実から操作を許可しない。
+// 意図した差。2026-12-22 の人の決定に従い、保存された不正な事実から操作を許可しない。
 for (const [label, fields, resumeBefore, approveBefore, plannerBefore] of [
   [
     "unknown stage",
@@ -367,6 +381,34 @@ for (const [label, fields, resumeBefore, approveBefore, plannerBefore] of [
   });
 }
 
+for (const [label, state, overrides, expectedBefore] of [
+  [
+    "missing hold during Goal discard",
+    { stage: "plan", holdReason: undefined },
+    { goalDiscarding: true },
+    "goal-discarding",
+  ],
+  [
+    "unknown stage during merge",
+    { stage: "future-stage", holdReason: null },
+    { unresolvedMerge: true },
+    "merge-in-flight",
+  ],
+] as const) {
+  test(`stored Planner overturn precedence / ${label}`, () => {
+    const facts = {
+      ...plannerFacts,
+      ...overrides,
+      state: state as unknown as PlannerFacts["state"],
+    };
+    assertTransitionPair(
+      legacy.plannerOverturnError(facts),
+      current.plannerOverturnError(facts),
+      expectedBefore,
+    );
+  });
+}
+
 for (const [label, revision] of [
   ["negative", -1],
   ["fractional", 1.5],
@@ -402,38 +444,46 @@ for (const prNumber of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1"]) {
 }
 
 type CheckState = Parameters<typeof legacy.v2TaskCheckRequestMatches>[0];
-type CheckRequest = NonNullable<
-  Parameters<typeof legacy.v2TaskCheckRequestMatches>[1]
->;
-for (const [label, oid] of [
-  ["missing", undefined],
-  ["null", null],
-  ["empty", ""],
-  ["non-string", 4],
+type CheckRequest = Parameters<typeof legacy.v2TaskCheckRequestMatches>[1];
+
+const checkPins = { head: "head", base: "base" };
+for (const [label, pins, storedRequest, expectedBefore] of [
+  ["missing request", checkPins, undefined, TypeError],
+  ...(
+    [
+      ["missing", undefined],
+      ["null", null],
+      ["empty", ""],
+      ["non-string", 4],
+    ] as const
+  ).flatMap(([label, oid]) =>
+    (["head", "base"] as const).map((field) => {
+      const pins = { ...checkPins, [field]: oid };
+      return [`${label} ${field}`, pins, pins, true] as const;
+    }),
+  ),
 ] as const) {
-  for (const field of ["head", "base"] as const) {
-    test(`stored Check binding compatibility / ${label} ${field}`, () => {
-      const request = { head: "head", base: "base", [field]: oid };
-      const state = {
-        stage: "check",
-        candidateCommit: request.head,
-        baseMainCommit: request.base,
-      } as CheckState;
-      assert.deepEqual(
-        [
-          legacy.v2TaskCheckRequestMatches(
-            state,
-            request as CheckRequest,
-            true,
-          ),
-          current.v2TaskCheckRequestMatches(
-            state,
-            request as CheckRequest,
-            true,
-          ),
-        ],
-        [true, false],
+  test(`stored Check binding compatibility / ${label}`, () => {
+    const state = {
+      stage: "check",
+      candidateCommit: pins.head,
+      baseMainCommit: pins.base,
+    } as CheckState;
+    const request = storedRequest as unknown as CheckRequest;
+    if (expectedBefore === TypeError) {
+      assert.throws(
+        () => legacy.v2TaskCheckRequestMatches(state, request, true),
+        TypeError,
       );
-    });
-  }
+    } else {
+      assert.equal(
+        legacy.v2TaskCheckRequestMatches(state, request, true),
+        expectedBefore,
+      );
+    }
+    assert.equal(
+      current.v2TaskCheckRequestMatches(state, request, true),
+      false,
+    );
+  });
 }
