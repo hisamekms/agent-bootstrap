@@ -373,3 +373,94 @@ for (const action of ["approve-checks", "reject-checks"] as const) {
     });
   }
 }
+
+// 各列は入口の結果。Goal 破棄中も、許可された操作は個別の証拠を照合する。
+const pendingAndDiscard = {
+  approve: [invalid, invalid, discarding],
+  revise: [invalid, invalid, discarding],
+  rebuild: [invalid, invalid, discarding],
+  withdraw: [null, invalid, null],
+  resume: [invalid, invalid, null],
+  "accept-merged": [invalid, invalid, null],
+  "close-as-withdrawn": [invalid, invalid, null],
+  "approve-checks": [invalid, invalid, discarding],
+  "reject-checks": [invalid, invalid, discarding],
+} as const satisfies Record<
+  V2TaskAction,
+  readonly [typeof invalid | null, typeof invalid, typeof discarding | null]
+>;
+
+test("pending holds and Goal discard have distinct Task action allowlists", () => {
+  for (const action of Object.keys(pendingAndDiscard) as V2TaskAction[]) {
+    assert.deepEqual(
+      [
+        v2TaskActionStateError(action, {
+          ...stateFacts,
+          state: { ...currentState, holdReason: "planner-overturn-pending" },
+        }),
+        v2TaskActionStateError(action, {
+          ...stateFacts,
+          state: { ...currentState, holdReason: "withdraw-pending" },
+        }),
+        v2TaskActionStateError(action, { ...stateFacts, goalDiscarding: true }),
+      ],
+      pendingAndDiscard[action],
+      action,
+    );
+  }
+});
+
+test("a collision-limit hold permits Rebuild only past Plan and before terminal stages", () => {
+  for (const [stage, expected] of [
+    ["plan", invalid],
+    ["implement", null],
+    ["check", null],
+    ["ai-review", null],
+    ["human-review", null],
+    ["merge-queue", null],
+    ["done", invalid],
+    ["withdrawn", invalid],
+  ] as const) {
+    assert.deepEqual(
+      [
+        v2TaskActionStateError("rebuild", {
+          ...stateFacts,
+          state: { ...currentState, stage, holdReason: "collision-limit" },
+        }),
+        v2TaskActionStateError("rebuild", {
+          ...stateFacts,
+          state: { ...currentState, stage, holdReason: null },
+        }),
+      ],
+      [expected, invalid],
+      stage,
+    );
+  }
+});
+
+for (const [holdReason, withoutBoundary, withBoundary] of [
+  ["credential-leak", invalid, null],
+  ["scan-incomplete", invalid, null],
+  ["executor-question", invalid, invalid],
+  ["merged-unbound", invalid, invalid],
+  ["planner-overturn-pending", invalid, invalid],
+  ["stage-retry-limit", null, null],
+] as const) {
+  test(`Check Resume boundary hold / ${holdReason}`, () => {
+    const state = { ...heldForCheck, holdReason };
+    assert.deepEqual(
+      [false, true].map((plannerOverturnBoundaryHeld) =>
+        v2TaskActionDecision("resume", {
+          ...actionFacts,
+          state,
+          plannerOverturnBoundaryHeld,
+        }),
+      ),
+      [withoutBoundary, withBoundary],
+    );
+    assert.deepEqual(
+      [resumableV2Hold(state), resumableV2Hold(state, true)],
+      [withoutBoundary === null, withBoundary === null],
+    );
+  });
+}
