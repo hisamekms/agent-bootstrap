@@ -19,6 +19,12 @@ test("the UI does not offer Resume while a Planner correction waits for executio
   );
 });
 
+test("a Check credential-leak hold is resumable only with a pending Planner correction", () => {
+  const hold = { stage: "check", holdReason: "credential-leak" } as const;
+  assert.equal(resumableV2Hold(hold, true), true);
+  assert.equal(resumableV2Hold(hold, false), false);
+});
+
 for (const [name, job, expected] of [
   ["no job", null, null],
   ["running legacy job", { status: "running" }, null],
