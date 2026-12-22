@@ -400,18 +400,30 @@ export function replacePlannerAnswer(
 
 export function validPlannerQuestionCitations(
   note: GoalNote,
-  citations: readonly string[],
+  { basis, citations }: PlannerQuestionGrounding,
   repositoryCitations: readonly string[],
 ) {
-  const noteRecords = new Set(
-    sliceForActor(note, "planner").records.map(
-      ({ entry }) => entry.provenance.sourceRecordId,
-    ),
-  );
-  return citations.every(
-    (citation) =>
-      noteRecords.has(citation) || repositoryCitations.includes(citation),
-  );
+  const records = sliceForActor(note, "planner").records;
+  return citations.every((citation) => {
+    const matching = records.filter(
+      ({ entry }) => entry.provenance.sourceRecordId === citation,
+    );
+    if (basis !== "acceptance-criteria" && basis !== "goal-note")
+      return matching.length === 0 && repositoryCitations.includes(citation);
+    return (
+      matching.length > 0 &&
+      matching.every(({ section, entry }) => {
+        if (basis === "acceptance-criteria" && section !== "purpose-acceptance")
+          return false;
+        if ("provisional" in entry && entry.provisional) return false;
+        const { writer, trust } = entry.provenance;
+        return (
+          (writer === "human" && trust === "canonical") ||
+          (writer === "conductor" && trust === "host-record")
+        );
+      })
+    );
+  });
 }
 
 function questionReason(
@@ -426,12 +438,11 @@ function questionReason(
   if (repeated) return "repeated-question";
   if (plannerQuestionAsksHuman(db, question.basis))
     return "planner-basis-ask-human";
-  if (kind === "routine") return null;
   const third = db
     .query(
       `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
      AND kind = 'task.question-answered' AND json_extract(data, '$.writer') = 'planner'
-     AND json_extract(data, '$.questionKind') IN ('specification', 'scope') LIMIT 1 OFFSET 2`,
+     LIMIT 1 OFFSET 2`,
     )
     .get(taskId);
   return third ? "planner-specification-limit" : null;

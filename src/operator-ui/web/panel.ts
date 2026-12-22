@@ -814,6 +814,12 @@ function delegationExplanation(gates: readonly (keyof typeof gateLabels)[]) {
   return `提案では、この先の判断を AI に任せるよう求めています（${gates.map((gate) => gateLabels[gate]).join("、")}）。実際の判断者はホストが適用する設定で決まります。`;
 }
 
+function plannerQuestionExcerpt(text: string) {
+  const points = Array.from(text);
+  const excerpt = escapeTerminalControls(points.slice(0, 160).join(""));
+  return points.length > 160 ? `${excerpt}…` : excerpt;
+}
+
 function warningSummary(label: string, explanation: string, key: string) {
   const warning = group(
     "span",
@@ -3780,7 +3786,11 @@ export function createInboxPanel(
       refresh,
       options.surface ?? "standalone",
     );
-    if (modern && (hostCheck || !answer || item.decisionCard)) {
+    if (
+      modern &&
+      item.kind !== "task-v2-advisory-notice" &&
+      (hostCheck || !answer || item.decisionCard)
+    ) {
       const row = workflowDecision(item, goalLink, ask, askBack);
       const surfaces = cards.get(item.id) ?? new Map();
       surfaces.set("decisions", {
@@ -3823,6 +3833,10 @@ export function createInboxPanel(
         openTask && goalId && taskId
           ? inboxTaskLink(item, () => openTask(goalId, taskId))
           : null;
+      const acknowledge =
+        item.kind === "task-v2-advisory-notice" &&
+        item.weight === "action" &&
+        item.state === "open";
       const row = group(
         options.batch ? "li" : "article",
         "card stack",
@@ -3852,6 +3866,28 @@ export function createInboxPanel(
           "rowline",
           ...(pr ? [pr] : []),
           ...(taskLink ? [taskLink] : goalLink(goalId, goalRef)),
+          ...(acknowledge
+            ? [
+                action(
+                  "確認済みにする",
+                  `advisory-seen:${item.id}`,
+                  async () => {
+                    try {
+                      const result = await channel.request("inbox.markSeen", {
+                        ids: [item.id],
+                      });
+                      if (result.marked) {
+                        refresh();
+                        return;
+                      }
+                    } catch {
+                      // Leave the card open so the operator can retry.
+                    }
+                    refresh("助言検査の通知を確認済みにできませんでした。");
+                  },
+                ),
+              ]
+            : []),
           ...(ask && planner && goalId
             ? [
                 action(
@@ -3870,7 +3906,7 @@ export function createInboxPanel(
             ]
           : []),
       );
-      watch(row, item.state === "open" ? [item.id] : []);
+      watch(row, item.state === "open" && !acknowledge ? [item.id] : []);
       if ((ask || askBack) && options.surface) {
         const surfaces = cards.get(item.id) ?? new Map();
         surfaces.set(options.surface, {
@@ -6166,7 +6202,9 @@ function goalProgressHeader(
   nextGoals: GoalSummary[],
   open: (view: View) => void,
 ) {
-  const decisions = goal.goalNote?.sections.decisions;
+  const decisions = goal.goalNote?.sections.decisions.filter(
+    (entry) => !entry.provisional,
+  );
   const latest = decisions?.reduce<(typeof decisions)[number] | undefined>(
     (last, entry) =>
       !last || entry.provenance.timestampMs >= last.provenance.timestampMs
@@ -8548,9 +8586,11 @@ export function checkApprovalControls(
           facts([
             [
               "理由",
-              question.reason === "planner-basis-ask-human"
-                ? "プロジェクトの設定で、この根拠の質問は人に聞きます。"
-                : question.reason,
+              question.reason === "planner-specification-limit"
+                ? "Planner の回答が Task あたりの上限（3 件）に達しました"
+                : question.reason === "planner-basis-ask-human"
+                  ? "プロジェクトの設定で、この根拠の質問は人に聞きます。"
+                  : question.reason,
             ],
           ]),
         ]
@@ -16329,6 +16369,14 @@ export function createHostPanel(
                     "li",
                     "card stack rule-candidate",
                     textElement("p", "Planner が答えた質問"),
+                    textElement(
+                      "p",
+                      `質問 · ${plannerQuestionExcerpt(candidate.questionText)}`,
+                    ),
+                    textElement(
+                      "p",
+                      `回答（暫定） · ${plannerQuestionExcerpt(candidate.text)}`,
+                    ),
                     group(
                       "div",
                       "actions",

@@ -498,19 +498,34 @@ Task が終わってから、その時点の main を基に次の計画を作る
    渡す。承認、host チェック、機密情報は Operator に直行する。
 2. `answer` には `basis`（`repo-doc`、`existing-behavior`、`acceptance-criteria`、
    `implementation-means`、`goal-note` のいずれか）と `citations` を付ける。
-   引用は 1 件以上とし、固定した main の提供資料のパス（必要なら `:行番号`）か、
-   渡した Goal ノートの `sourceRecordId` を使う。host が引用の存在を照合する。
+   引用は重複なしで 1〜8 件とする。host はすべての引用について、提供資料での存在と
+   次の表との対応を確かめる。Goal ノートでは人が書いた正本（`canonical`）と
+   host の記録（`host-record`）だけを根拠にできる。暫定回答と、Executor・Investigator
+   の記録を含む `untrusted-data` は、根拠を探す手掛かりに限る。
+
+   | `basis`                | 受け付ける引用                                                                      |
+   | ---------------------- | ----------------------------------------------------------------------------------- |
+   | `repo-doc`             | 固定した main から検査を通して渡したファイルのパス                                  |
+   | `existing-behavior`    | 同じファイルのパス                                                                  |
+   | `acceptance-criteria`  | 提供した Goal ノートの目的と受け入れ条件（`purpose-acceptance`）の `sourceRecordId` |
+   | `implementation-means` | 固定した main から検査を通して渡したファイルのパス                                  |
+   | `goal-note`            | 提供した Goal ノートの人の正本または host の記録の `sourceRecordId`                 |
+
+   ファイルのパスには `:行番号` を付けられる。host が生成する目次とファイル一覧は
+   引用の対象外とする。host の照合は、引用の内容が質問に関係するかまでは判定しない。
+
 3. 受け入れ条件を変えるか例外を設ける、正本が食い違う、根拠を引用できない、
    観察できる振る舞いや公開の契約を新しく決める、Executor の案にない方針を選ぶ、
    判断に迷う場合は `escalate` で理由を返す。
 4. 同じ段階・対象・証拠での 2 回目の質問、Planner の失敗や無効な回答は Operator に
-   回す。Task 内で仕様・範囲への回答が合計 3 件に達した後の仕様・範囲の質問も回す。
+   回す。Task 内の Planner の回答は質問の種類を問わず数え、合計 3 件に達した後の質問も回す。
    新しい証拠を添えた質問は別の質問とする。Planner に渡した質問と聞き直しは Task の総予算に数える（D19）。
    待つのはその Task だけとする。
 5. Planner の回答を Goal ノートの質問と回答、および暫定の決定（`planner`、
    `ai-judgment`）に記録する。同じトランザクションで `policy.gray-allowed` に
    根拠の分類と引用のダイジェストを残す。監査に失敗した回答は Executor に渡さない。
-   PR 本文と Workplace の Task 詳細に質問、回答、根拠を表示し、監査をルール候補に載せる。
+   PR 本文と Workplace の Task 詳細に質問、回答、根拠を表示する。マージ前の進行中の
+   Task について、機密検査を通した質問と回答の要約をルール候補に載せる。
    Workplace の「AI が判断したもの」から Operator が回答を見直すと、最新の Goal ノートの
    QA と決定を人の正本に置き換え、`decision.planner-overturned` に元の回答と新しい正本を結ぶ参照を残す。
    2026-12-22 の人の決定により、保留のない Task はマージ前のどの実行段階からでも

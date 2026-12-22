@@ -96,6 +96,7 @@ import {
   saveV2CheckEvidence,
   v2BaseFenced,
   v2CleanRebaseReruns,
+  v2LatestReviewDecision,
   v2RecordedRecoveryUsage,
   v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -7296,6 +7297,12 @@ test(
     assert.ok(
       "result" in (await taskReviewAction(f.store, params, "operator-ui")),
     );
+    assert.equal(
+      f.store.workflowRead(
+        (db) => v2LatestReviewDecision(db, f.taskId)?.data.action,
+      ),
+      "rebuild",
+    );
     assert.partialDeepStrictEqual(f.stage(), {
       stage: "implement",
       collisions: 3,
@@ -8429,6 +8436,26 @@ for (const kind of [
     assert.deepEqual(mergeAudit(f.events(), "task.publish-authorized"), []);
   });
 }
+
+test("rebuild leaves a collision-held Task untouched while a merge intent is unresolved", async () => {
+  using f = unknownOutcomeFixture();
+  await crashWithForeignIntent(f);
+  const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "merge-queue",
+    reason: "collision-limit",
+    holdReason: "collision-limit",
+    collisions: 3,
+  });
+  assert.ok(held);
+  const events = f.events();
+  assert.throws(
+    () =>
+      f.store.operatorV2TaskAction(f.taskId, held.revision, "rebuild", "cli"),
+    { code: "merge-in-flight" },
+  );
+  assert.deepEqual(f.stage(), held);
+  assert.deepEqual(f.events(), events);
+});
 
 for (const crashedAfterEffect of [true, false]) {
   test(`restart reconciles a merge intent with a ${crashedAfterEffect ? "merged" : "still-open"} PR`, async () => {

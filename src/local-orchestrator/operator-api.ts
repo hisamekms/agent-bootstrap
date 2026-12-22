@@ -1570,15 +1570,24 @@ export async function dispatchPolicy(
           acceptedUnknownVerdictTaskRefs,
           acceptedUnknownVerdictThrough,
         } = store.humanDecisionSnapshot();
-        const [visiblePrevious, visibleCandidates] = await Promise.all([
-          screenDecisionRows(previous, decisionAnswerSources, scan),
-          screenDecisionRows(candidates, decisionAnswerSources, scan),
-        ]);
+        const [visiblePrevious, visibleCandidates, visiblePlannerQuestions] =
+          await Promise.all([
+            screenDecisionRows(previous, decisionAnswerSources, scan),
+            screenDecisionRows(candidates, decisionAnswerSources, scan),
+            plannerQuestionCandidates &&
+              screenDecisionRows(
+                plannerQuestionCandidates,
+                strictSources,
+                scan,
+              ),
+          ]);
         return {
           result: {
             previous: visiblePrevious,
             candidates: visibleCandidates,
-            ...(plannerQuestionCandidates && { plannerQuestionCandidates }),
+            ...(visiblePlannerQuestions && {
+              plannerQuestionCandidates: visiblePlannerQuestions,
+            }),
             ...(acceptedUnknownVerdictCount !== undefined && {
               acceptedUnknownVerdictCount,
               acceptedUnknownVerdictTaskCount,

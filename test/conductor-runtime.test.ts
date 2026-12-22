@@ -4,6 +4,7 @@ import {
   reservedConductorExecutions,
   StaleConductorExecution,
   type ConductorCompletion,
+  type ConductorExecution,
 } from "../src/local-orchestrator/conductor-execution.ts";
 import { WaitingConductor } from "./local-orchestrator-fixture.ts";
 import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
@@ -11,6 +12,7 @@ import { contentDigest } from "../src/local-orchestrator/model.ts";
 import {
   dispatchPolicy,
   hostCheckRequestDisplay,
+  screenOperatorReadReply,
   taskHostCheckAction,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
@@ -113,6 +115,7 @@ import { InstructionLayerError } from "../src/instruction-layers.ts";
 import { IntegrationJournalWriteError } from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { CredentialScanIncomplete } from "../src/local-orchestrator/credential-scan.ts";
+import { pendingAdvisoryCheckNames } from "../src/local-orchestrator/v2-advisory-checks.ts";
 import { classifyTransientFailure } from "../src/transient-failure.ts";
 import {
   createV2HostCheckInputs,
@@ -5492,7 +5495,9 @@ const checkExit = (exitCode = 0, stdout = ""): ExecResult => ({
   stderr: new Uint8Array(),
 });
 
-function recordedChecks(f: ReturnType<typeof fixture>) {
+function recordedChecks(
+  f: Pick<ReturnType<typeof fixture>, "store" | "taskId">,
+) {
   return f.store.workflowRead((db) =>
     db
       .query<{
@@ -7423,6 +7428,8 @@ test("Executor releases the only slot, then resumes its WorkSession after a Plan
       taskId: f.taskId,
       basis: "acceptance-criteria",
       digest,
+      questionText: question.text,
+      text: "Use ascending order.",
     },
   );
   assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
@@ -7718,6 +7725,34 @@ test("an invalid VM budget holds a pending Executor question before Planner laun
   );
 });
 
+test("a mixed-trust citation list sends a follow-up question to the Operator", async () => {
+  using f = fixture({
+    questions: [
+      routineQuestion,
+      { ...routineQuestion, target: "a different example" },
+    ],
+    async plannerQuestion({ note }) {
+      const prior = note.sections.decisions.find((entry) => entry.provisional);
+      if (!prior) return plannerAnswer();
+      return {
+        ...plannerAnswer("Use the same order again.", [
+          note.sections["purpose-acceptance"][0]!.provenance.sourceRecordId,
+          prior.provenance.sourceRecordId,
+        ]),
+        basis: "goal-note",
+      };
+    },
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 5; index++) await conductor.tick();
+  const view = f.store.v2TaskOperatorView(f.taskId);
+  assert.partialDeepStrictEqual(view, {
+    holdReason: "executor-question",
+    question: { reason: "invalid-answer", canAnswer: true },
+  });
+  assert.equal(view?.plannerAnswers?.length, 1);
+});
+
 for (const [question, reason] of [
   [{ ...routineQuestion, kind: "approval" }, "approval"],
   [{ ...routineQuestion, kind: "host-check" }, "host-check"],
@@ -7877,15 +7912,15 @@ test("a changed evidence record spends another attempt, but repeating the same r
   assert.equal(f.calls.filter((call) => call === "ask-planner").length, 2);
 });
 
-test("the fourth specification or scope question goes to the Operator after three Planner answers", async () => {
+test("routine answers count toward the three-answer limit and the fourth routine question goes to the Operator", async () => {
   using f = fixture({
-    questions: (
-      ["specification", "scope", "specification", "scope"] as const
-    ).map((kind, index) => ({
-      ...routineQuestion,
-      kind,
-      target: `example ${index}`,
-    })),
+    questions: (["routine", "scope", "specification", "routine"] as const).map(
+      (kind, index) => ({
+        ...routineQuestion,
+        kind,
+        target: `example ${index}`,
+      }),
+    ),
     plannerQuestion: async () => plannerAnswer(),
   });
   const conductor = f.conductor();
@@ -7897,6 +7932,83 @@ test("the fourth specification or scope question goes to the Operator after thre
   assert.equal(view.holdReason, "executor-question");
   assert.equal(view.question?.reason, "planner-specification-limit");
   assert.equal(view.question?.canAnswer, true);
+});
+
+test("Planner rule candidates expose only screened text and leave the list after a merge or withdrawal", async () => {
+  for (const finish of ["merged", "withdrawn"] as const) {
+    using f = fixture({
+      questions: [routineQuestion],
+      plannerQuestion: async () => plannerAnswer("Use the fixture order."),
+    });
+    const conductor = f.conductor();
+    for (let index = 0; index < 3; index++) await conductor.tick();
+    const snapshot = (scan?: Parameters<typeof dispatchPolicy>[3]) =>
+      dispatchPolicy(f.store, "decision.humanHistory", {}, scan);
+    assert.partialDeepStrictEqual(await snapshot(), {
+      result: {
+        plannerQuestionCandidates: [
+          {
+            questionText: routineQuestion.text,
+            text: "Use the fixture order.",
+          },
+        ],
+      },
+    });
+    for (const withheld of [routineQuestion.text, "Use the fixture order."]) {
+      assert.deepEqual(
+        await snapshot(async (...sources) => {
+          if (sources.some((source) => String(source).includes(withheld)))
+            throw new ClaudeRunError("credential-leak");
+        }),
+        {
+          result: {
+            previous: [],
+            candidates: [],
+            plannerQuestionCandidates: [],
+          },
+        },
+      );
+    }
+    if (finish === "withdrawn") {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "withdrawn",
+        reason: "fixture-withdrawal",
+      });
+    } else {
+      f.store.workflowWrite((_db, audit) => {
+        audit.append("task.publish-result", "task", f.taskId, {
+          step: "observe-merge",
+          state: "merged",
+        });
+      });
+      assert.equal(f.stage().stage, "implement");
+    }
+    assert.deepEqual(await snapshot(), {
+      result: { previous: [], candidates: [] },
+    });
+  }
+});
+
+test("Task reply withholds Planner answers rejected by the complete response scan", async () => {
+  const marker = "Fixture answer rejected only in the complete reply.";
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => plannerAnswer(marker),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  const reply = await readOperatorTask(f.store, f.root, f.taskId);
+  assert.equal(reply?.workflow?.plannerAnswers?.[0]?.text, marker);
+  await screenOperatorReadReply(
+    "task.get",
+    reply,
+    JSON.stringify(reply),
+    async (source) => {
+      if (String(source).includes('"plannerAnswers":'))
+        throw new ClaudeRunError("credential-leak");
+    },
+  );
+  assert.equal(reply?.workflow?.plannerAnswers, undefined);
 });
 
 test("a failed gray-zone audit rolls back the answer and prevents Executor resumption", async () => {
@@ -9330,6 +9442,31 @@ test("Investigator only attaches a diagnosis to a collision-limit hold", async (
   );
   assert.equal(await conductor.tick(), false);
   assert.deepEqual(env.feedback, []);
+});
+
+test("collision rebuild cannot import a base when effect authorization cannot be recorded", async () => {
+  const imports: string[] = [];
+  using env = fixture({
+    async importV2Base(base) {
+      imports.push(base);
+    },
+  });
+  const conductor = await implement(env);
+  const held = holdForDiagnosis(env, "collision-limit", env.taskId, {
+    collisions: 3,
+  });
+  env.store.operatorV2TaskAction(env.taskId, held.revision, "rebuild", "cli");
+  const before = env.stage();
+  env.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER reject_rebuild_effect BEFORE INSERT ON events
+    WHEN NEW.kind = 'conductor.effect-authorized'
+    BEGIN SELECT RAISE(ABORT, 'fixture fault'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.deepEqual(imports, []);
+  assert.deepEqual(env.stage(), before);
 });
 
 test("collision rebuild resumes base preparation and retries a later Check without rebuilding again", async () => {
@@ -13315,68 +13452,86 @@ function advisoryChecksConfig(gitDir: string, flaky?: "retry-once") {
   };
 }
 
-function advisoryNotices(f: ReturnType<typeof fixture>) {
-  return projectInbox({ store: f.store, target: "test" }).filter(
+function advisoryNotices(f: ReturnType<typeof fixture>, now = Date.now()) {
+  return projectInbox({ store: f.store, target: "test" }, { now }).filter(
     ({ kind }) => kind === "task-v2-advisory-notice",
   );
 }
 
-test("a Planner correction fences a running advisory Check and prevents admission", async () => {
+test("a Planner correction fences the advisory Check and keeps its credential notice until acknowledged", async () => {
   using repo = checkRepository();
+  const started = Promise.withResolvers<ConductorExecution>();
+  const verdict = Promise.withResolvers<ExecResult>();
   using f = fixture({
     candidatePin: repo.candidatePin,
     checkConfiguration: advisoryChecksConfig(repo.gitDir),
     questions: [routineQuestion],
     plannerQuestion: async () => plannerAnswer(),
-    async runCheck() {
-      return checkExit();
+    async runCheck({ command }) {
+      if (command.argv[0] !== "advice") return checkExit();
+      started.resolve(f.store.requireConductorExecution());
+      return verdict.promise;
     },
   });
   const conductor = f.conductor(undefined, undefined, true);
   try {
     for (let i = 0; i < 6; i++) await conductor.tickAndWait();
     assert.equal(f.stage().stage, "human-review");
-    assert.equal(conductor.hasPendingAdvisoryChecks, true);
-    // Keep a direct handle to the same advisory binding so the execution
-    // fence is checked independently of the pending-job query.
-    const advisory = f.store.reserveConductorExecution(randomUUID(), {
-      work: "advisory-check",
-      task: f.stage(),
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "human-review",
+      reason: "fixture-pr",
+      prNumber: 1,
     });
-    assert.ok(advisory);
-    try {
-      assert.equal(
-        f.store.workflowRead((db) => advisory.mismatch(db)),
-        undefined,
-      );
-      const [answer] = f.store.plannerAnswerHistory().entries;
-      assert.ok(answer?.canOverturn);
-      assert.deepEqual(
-        await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
-          taskRef: answer.taskRef,
-          answerEventId: answer.answerEventId,
-          expectedRevision: answer.revision,
-          text: "Use descending order.",
-        }),
-        { result: { delivery: "pending" } },
-      );
-      assert.equal(
-        f.store.workflowRead((db) => advisory.mismatch(db)),
-        "task-version-changed",
-      );
-      assert.equal(conductor.hasPendingAdvisoryChecks, false);
-    } finally {
-      f.store.settleConductorExecution(advisory, {
-        executionId: advisory.id,
-        outcome: "succeeded",
-      });
-    }
+    assert.equal(conductor.hasPendingAdvisoryChecks, true);
+    assert.equal(await conductor.tick(), true);
+    const advisory = await started.promise;
+    assert.equal(
+      f.store.workflowRead((db) => advisory.mismatch(db)),
+      undefined,
+    );
+    const [answer] = f.store.plannerAnswerHistory().entries;
+    assert.ok(answer?.canOverturn);
+    assert.deepEqual(
+      await dispatchPolicy(f.store, "decision.overturnPlannerAnswer", {
+        taskRef: answer.taskRef,
+        answerEventId: answer.answerEventId,
+        expectedRevision: answer.revision,
+        text: "Use descending order.",
+      }),
+      { result: { delivery: "pending" } },
+    );
+    assert.equal(f.stage().holdReason, "planner-overturn-pending");
+    assert.equal(
+      f.store.workflowRead((db) => advisory.mismatch(db)),
+      "task-version-changed",
+    );
+    assert.equal(conductor.hasPendingAdvisoryChecks, false);
+    verdict.resolve(checkExit(0, `Bearer ${"x".repeat(24)}`));
+    await conductor.waitForCompletion(advisory.id);
     assert.partialDeepStrictEqual(f.stage(), {
       stage: "implement",
       holdReason: null,
       roundTrips: 1,
     });
+    const audit = f.store
+      .listEvents({ subjectId: f.taskId, limit: 40 })
+      .find(({ kind }) => kind === "check.advisory-notice");
+    assert.partialDeepStrictEqual(audit?.data, {
+      code: "credential-leak",
+      head: repo.candidatePin.candidate,
+      prNumber: 1,
+      requiresAcknowledgement: true,
+    });
+    const [notice] = advisoryNotices(f);
+    assert.ok(notice);
+    assert.partialDeepStrictEqual(notice, { prNumber: 1, weight: "action" });
+    const expired = Date.parse(notice.at!) + 8 * 24 * 60 * 60 * 1000;
+    assert.deepEqual(advisoryNotices(f, expired), [notice]);
+    f.store.markInboxSeen([notice.id]);
+    assert.equal(advisoryNotices(f)[0]?.state, "seen");
+    assert.deepEqual(advisoryNotices(f, expired), []);
   } finally {
+    verdict.resolve(checkExit());
     await conductor.stop();
   }
 });
@@ -13493,6 +13648,8 @@ test("a flaky advisory Check resumes only the retry after restart", async () => 
 for (const scenario of [
   "human-review",
   "merge-queue",
+  "different-head",
+  "different-digest",
   "done",
   "withdraw-pending",
   "goal-discard",
@@ -13515,6 +13672,11 @@ for (const scenario of [
     const conductor = await implement(f);
     await conductor.tick();
     await conductor.tick();
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "human-review",
+      reason: "fixture-pr",
+      prNumber: 1,
+    });
     const background = f.conductor(f.store, undefined, true);
     assert.equal(await background.tick(), true);
     await started.promise;
@@ -13533,6 +13695,14 @@ for (const scenario of [
         f.store.transitionV2Task(f.taskId, f.stage().revision, {
           stage: "done",
           reason: "fixture-merged",
+        });
+      if (scenario === "different-head" || scenario === "different-digest")
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "human-review",
+          reason: "fixture-candidate-update",
+          ...(scenario === "different-head"
+            ? { candidateCommit: repo.sameTreeHead() }
+            : { candidateDigest: "f".repeat(64) }),
         });
       if (scenario === "merged-unbound")
         f.store.transitionV2Task(f.taskId, f.stage().revision, {
@@ -13582,7 +13752,9 @@ for (const scenario of [
 
       const before = f.stage();
       const code =
-        scenario === "merge-queue" ? "scan-incomplete" : "credential-leak";
+        scenario === "merge-queue" || scenario === "done"
+          ? "scan-incomplete"
+          : "credential-leak";
       if (code === "scan-incomplete")
         verdict.reject(new CredentialScanIncomplete());
       else verdict.resolve(checkExit(0, `Bearer ${"x".repeat(24)}`));
@@ -13605,10 +13777,44 @@ for (const scenario of [
         assert.deepEqual(f.stage(), before);
       }
       assert.equal(f.stage().roundTrips, 0);
-      const [notice] = advisoryNotices(f);
-      assert.equal(notice?.weight, "info");
-      assert.match(notice?.title ?? "", /認証情報/);
+      const sticky = [
+        "done",
+        "withdraw-pending",
+        "goal-discard",
+        "goal-discard-with-merge-intent",
+        "merged-unbound",
+      ].includes(scenario);
+      const [notice, duplicate] = advisoryNotices(f);
+      assert.ok(notice);
+      assert.equal(duplicate, undefined);
+      assert.equal(notice.weight, sticky ? "action" : "info");
+      assert.equal(notice.subject.taskId, f.taskId);
+      assert.match(notice.title, /認証情報/);
+      assert.ok(notice.title.includes(code));
+      assert.ok(notice.title.includes("advice"));
+      assert.ok(!JSON.stringify(notice).includes("x".repeat(24)));
+      const expired = Date.parse(notice.at!) + 8 * 24 * 60 * 60 * 1000;
+      if (sticky) {
+        assert.equal(notice.prNumber, 1);
+        assert.match(notice.title, /PR #1/);
+        assert.deepEqual(advisoryNotices(f, expired), [notice]);
+        f.store.markInboxSeen([notice.id]);
+        assert.equal(advisoryNotices(f)[0]?.state, "seen");
+      }
+      assert.deepEqual(advisoryNotices(f, expired), []);
       assert.equal(recordedChecks(f).at(-1)?.code, code);
+      const finished = f.store
+        .listEvents({ subjectId: f.taskId, limit: 40 })
+        .find(({ kind }) => kind === "conductor.execution-finished")?.data;
+      assert.partialDeepStrictEqual(finished, { boundaryReason: code });
+      if (
+        scenario === "different-head" ||
+        scenario === "goal-discard-with-merge-intent"
+      )
+        assert.partialDeepStrictEqual(finished, {
+          outcome: "discarded",
+          reason: "task-version-changed",
+        });
     } finally {
       verdict.resolve(checkExit());
       await background.stop();
@@ -13681,7 +13887,10 @@ test("an unexpected advisory preparation failure leaves another Task runnable", 
   failOpen = true;
   assert.equal(await conductor.tick(), true);
   assert.equal(f.stage().stage, "human-review");
-  assert.equal(advisoryNotices(f).length, 1);
+  const [notice, duplicate] = advisoryNotices(f);
+  assert.equal(duplicate, undefined);
+  assert.equal(notice?.weight, "info");
+  assert.match(notice?.title ?? "", /助言検査「advice」で準備に失敗しました$/);
   failOpen = false;
   const goal = approveAnotherGoal(f, "Task after advisory preparation failure");
   const [other] = f.store.listTasks(goal);
@@ -13732,6 +13941,245 @@ test("a completed advisory Check is reused for a new head with the same tree", a
       ),
   );
 });
+
+test("a reused advisory credential finding stops a new head with the same tree", async () => {
+  using repo = checkRepository();
+  let attempts = 0;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async runCheck({ command }) {
+      if (command.argv[0] !== "advice") return checkExit();
+      attempts++;
+      return checkExit(0, `Bearer ${"x".repeat(24)}`);
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "credential-leak");
+  const queued = f.store
+    .listEvents({ subjectId: f.taskId, limit: 60 })
+    .find(({ kind }) => kind === "check.advisory-queued");
+  assert.ok(queued);
+  const old = queued.data as { binding: Record<string, unknown> };
+  const head = repo.sameTreeHead();
+  assert.notEqual(head, old.binding.head);
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "human-review",
+    reason: "fixture-candidate-update",
+    candidateCommit: head,
+    holdReason: null,
+  });
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("check.advisory-queued", "task", f.taskId, {
+      ...old,
+      binding: { ...old.binding, head },
+    }),
+  );
+  assert.equal(await conductor.tick(), true);
+  assert.equal(attempts, 1);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    candidateCommit: head,
+    holdReason: "credential-leak",
+  });
+  const events = f.store.listEvents({ subjectId: f.taskId, limit: 30 });
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "check.advisory-settled")?.data,
+    { status: "reused", head },
+  );
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "check.advisory-notice")?.data,
+    { code: "credential-leak", name: "advice", head },
+  );
+});
+
+test("an advisory Check cannot open its workspace if effect authorization audit fails", async () => {
+  using repo = checkRepository();
+  let monitor = false;
+  let opens = 0;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async onOpen() {
+      if (monitor) opens++;
+    },
+    async runCheck() {
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  const before = f.stage();
+  const runs = recordedChecks(f);
+  monitor = true;
+  f.store.workflowRead((db) =>
+    db.exec(`CREATE TEMP TRIGGER reject_advisory_authorization BEFORE INSERT ON events
+      WHEN NEW.kind = 'conductor.effect-authorized'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.equal(opens, 0);
+  using reopened = openTestStore(f.filename);
+  assert.deepEqual(reopened.store.v2Task(f.taskId), before);
+  assert.deepEqual(
+    recordedChecks({ taskId: f.taskId, store: reopened.store }),
+    runs,
+  );
+});
+
+test("an advisory boundary audit failure rolls back the finding and Task transition", async () => {
+  using repo = checkRepository();
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async runCheck({ command }) {
+      return command.argv[0] === "advice"
+        ? checkExit(0, `Bearer ${"x".repeat(24)}`)
+        : checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  const before = f.stage();
+  f.store.workflowRead((db) =>
+    db.exec(`CREATE TEMP TRIGGER reject_advisory_notice BEFORE INSERT ON events
+      WHEN NEW.kind = 'check.advisory-notice'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+
+  using reopened = openTestStore(f.filename);
+  assert.deepEqual(reopened.store.v2Task(f.taskId), before);
+  assert.partialDeepStrictEqual(
+    recordedChecks({ taskId: f.taskId, store: reopened.store }).at(-1),
+    { mode: "advisory", status: "running", code: null },
+  );
+  assert.equal(f.conductor(reopened.store).hasPendingAdvisoryChecks, true);
+});
+
+test("an advisory environment requires a running attempt in its own reservation", async () => {
+  using repo = checkRepository();
+  let testAdmission = false;
+  let rejected = false;
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    async onOpen() {
+      if (!testAdmission) return;
+      assert.equal(
+        f.store.currentConductorExecution?.target.work,
+        "advisory-check",
+      );
+      assert.throws(() => startAdvisoryEnvironment(f.store, f.taskId), {
+        code: "invalid-transition",
+      });
+      rejected = true;
+    },
+    async runCheck({ command }) {
+      if (command.argv[0] === "advice") {
+        const id = startAdvisoryEnvironment(f.store, f.taskId);
+        f.store.finishExecution(id, "succeeded", {});
+      }
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  testAdmission = true;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(rejected, true);
+  assert.equal(recordedChecks(f).at(-1)?.status, "passed");
+});
+
+test("an advisory Check waits while a foreground turn is parked without a VM lease", async () => {
+  using repo = checkRepository();
+  let advisorySlotRequests = 0;
+  const options: Options = {
+    candidatePin: repo.candidatePin,
+    checkConfiguration: advisoryChecksConfig(repo.gitDir),
+    vmSlots: 2,
+    allowAdvisorySlot() {
+      advisorySlotRequests++;
+      return true;
+    },
+    async runCheck() {
+      return checkExit();
+    },
+  };
+  using f = fixture(options);
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  approveAnotherGoal(f, "A foreground Task waiting for a VM");
+  const background = f.conductor(f.store, undefined, true);
+  try {
+    await background.tickAndWait();
+    options.noSlot = true;
+    assert.equal(await background.tick(), true);
+    await setImmediate();
+    assert.deepEqual(
+      background.executions.map(({ work, status }) => [work, status]),
+      [["stage", "waiting-for-slot"]],
+    );
+    assert.equal(background.hasPendingAdvisoryChecks, true);
+    assert.equal(await background.tick(), false);
+    assert.equal(advisorySlotRequests, 0);
+  } finally {
+    await background.stop();
+  }
+});
+
+for (const [name, change] of [
+  ["head", { candidateCommit: candidate }],
+  ["base", { baseMainCommit: base }],
+  ["candidate digest", { candidateDigest: "f".repeat(64) }],
+  ["Check digest", { checkDigest }],
+  ["credential-leak hold", { holdReason: "credential-leak" }],
+  ["scan-incomplete hold", { holdReason: "scan-incomplete" }],
+  ["stage", { stage: "check" }],
+  ["Goal discard", null],
+] as const) {
+  test(`queued advisory Checks exclude a Task with changed ${name}`, async () => {
+    using repo = checkRepository();
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      checkConfiguration: advisoryChecksConfig(repo.gitDir),
+      async runCheck() {
+        return checkExit();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    await conductor.tick();
+    const names = () =>
+      f.store.workflowRead((db) => pendingAdvisoryCheckNames(db, f.taskId));
+    assert.equal(f.stage().stage, "human-review");
+    assert.equal(conductor.hasPendingAdvisoryChecks, true);
+    assert.deepEqual(names(), ["advice"]);
+    const state = f.stage();
+    if (change)
+      f.store.transitionV2Task(f.taskId, state.revision, {
+        stage: state.stage,
+        reason: "fixture-advisory-ineligible",
+        ...change,
+      });
+    else
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("goal.discard-authorized", "goal", f.goalId, {
+          origin: "operator-ui",
+          workflow: "v2",
+        }),
+      );
+    assert.deepEqual(names(), []);
+    assert.equal(conductor.hasPendingAdvisoryChecks, false);
+  });
+}
 
 test("an advisory for a replaced candidate never takes a slot", async () => {
   using repo = checkRepository();

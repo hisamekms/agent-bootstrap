@@ -1480,24 +1480,31 @@ export class Conductor {
     return store.withoutConductorExecution(() =>
       store.workflowWrite((db, audit) => {
         if (!record(db, audit)) return false;
+        const current = v2Task(db, job.taskId);
+        const requiresAcknowledgement =
+          current &&
+          (current.stage === "done" ||
+            current.holdReason === "withdraw-pending" ||
+            current.holdReason === "planner-overturn-pending" ||
+            current.holdReason === "merged-unbound" ||
+            store.v2GoalDiscardRequested(current.goalId));
         audit.append("check.advisory-notice", "task", job.taskId, {
           name: job.name,
           head: job.binding.head,
           code,
           ...(runId && { runId }),
+          ...(requiresAcknowledgement && {
+            requiresAcknowledgement: true,
+            prNumber: current.prNumber,
+          }),
         });
-        const current = v2Task(db, job.taskId);
         if (
           current &&
-          current.stage !== "done" &&
+          !requiresAcknowledgement &&
           current.stage !== "withdrawn" &&
           current.baseMainCommit === job.binding.base &&
           current.candidateCommit === job.binding.head &&
-          current.candidateDigest === job.candidateDigest &&
-          current.holdReason !== "withdraw-pending" &&
-          current.holdReason !== "planner-overturn-pending" &&
-          current.holdReason !== "merged-unbound" &&
-          !store.v2GoalDiscardRequested(current.goalId)
+          current.candidateDigest === job.candidateDigest
         ) {
           const reason =
             current.holdReason === "credential-leak"
@@ -3651,6 +3658,25 @@ export class Conductor {
     });
   }
 
+  #recoverCheckEnvironmentFailure(
+    state: V2Task,
+    code: string,
+    networkTransient: EnvironmentError["networkTransient"],
+    executionId: string,
+  ) {
+    if (code !== "env-fetch-failed" || !networkTransient) return false;
+    const { servfail, connectFailed, idleTimeouts } = networkTransient.evidence;
+    return this.#recoverActorFailure(
+      state,
+      {
+        id: executionId,
+        code,
+        evidence: { servfail, connectFailed, idleTimeouts },
+      },
+      null,
+    );
+  }
+
   #recoverActorFailure(
     state: V2Task,
     failure: StageFailure,
@@ -4580,7 +4606,14 @@ export class Conductor {
                     : environmentOutputCollisionNote,
               },
             ]);
-          } else {
+          } else if (
+            !this.#recoverCheckEnvironmentFailure(
+              state,
+              error.code,
+              error.networkTransient,
+              conductorExecution.id,
+            )
+          ) {
             this.#advance(task, state, actorFailed(error.code));
           }
           return;
@@ -4886,7 +4919,15 @@ export class Conductor {
                 environmentFailure
             ? environmentFailure
             : "env-missing";
-      this.#advance(task, state, actorFailed(reason));
+      if (
+        !this.#recoverCheckEnvironmentFailure(
+          state,
+          reason,
+          deterministic.networkTransient,
+          conductorExecution.id,
+        )
+      )
+        this.#advance(task, state, actorFailed(reason));
       return;
     }
     if (infrastructure.length) {
@@ -5736,11 +5777,7 @@ export class Conductor {
           reason ||
           !parsed ||
           (parsed.kind === "answer" &&
-            !validPlannerQuestionCitations(
-              note,
-              parsed.citations,
-              repositoryCitations,
-            ))
+            !validPlannerQuestionCitations(note, parsed, repositoryCitations))
         )
           return escalateQuestion(
             db,

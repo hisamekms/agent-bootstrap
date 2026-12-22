@@ -179,6 +179,7 @@ export function parsePlannerQuestionAnswer(
   if (
     !basis ||
     !citations ||
+    new Set(citations).size !== citations.length ||
     citations.some(
       (citation) =>
         citation !== citation.trim() ||

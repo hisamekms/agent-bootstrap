@@ -28,6 +28,7 @@ import {
   humanWaitDeliveryEvent,
   type HumanWaitReminderObservation,
 } from "./human-wait-reminder.ts";
+import { readPlannerAnswerDigest } from "./planner-answer-digest.ts";
 import { planStallEvents, stallAuditIndex } from "./stall-detection.ts";
 import type { StallSettings } from "./stall-settings.ts";
 import {
@@ -3103,6 +3104,7 @@ export class OrchestratorStore {
   observeHumanWaitDigest(
     slot: string,
     observe: (db: Connection) => { count: number; oldestHours?: number },
+    firstSince: string,
   ) {
     const { version, digest } = this.workflowRead((db) => ({
       version: this.#dataVersion(),
@@ -3114,11 +3116,27 @@ export class OrchestratorStore {
            AND subject_id = 'project' AND json_extract(data, '$.slot') = ? LIMIT 1`,
             )
             .get(humanWaitDigestEvent, slot);
-          return claimed ? undefined : observe(db);
+          if (claimed) return;
+          const previous = db
+            .query<{ position: number }>(
+              `SELECT rowid AS position FROM events WHERE kind = ?
+                 AND subject_kind = 'project' AND subject_id = 'project'
+               ORDER BY rowid DESC LIMIT 1`,
+            )
+            .get(humanWaitDigestEvent);
+          const plannerAnswers = readPlannerAnswerDigest(
+            db,
+            previous?.position ?? null,
+            firstSince,
+          );
+          return {
+            ...observe(db),
+            ...(plannerAnswers.length > 0 && { plannerAnswers }),
+          };
         })
         .deferred(),
     }));
-    if (!digest?.count) return;
+    if (!digest || (!digest.count && !digest.plannerAnswers?.length)) return;
     return this.#workflowWrite((_db, audit) => {
       if (this.#dataVersion() !== version)
         throw new OrchestratorStoreError("write-failed");
@@ -16661,15 +16679,22 @@ ${result.tail}`,
           WHERE e.kind = 'task.merge-queue-notice' AND e.at >= ?2
           UNION ALL
           SELECT 'task-v2-advisory-notice', e.id, e.at, t.goal_id, t.id,
-                 NULL, NULL, NULL, 0, json_extract(e.data, '$.code'), NULL, 1, e.position, NULL
+                 NULL, NULL, NULL, 0, json_extract(e.data, '$.code'), NULL, e.info, e.position, NULL
           FROM (
-            SELECT e.*, e.rowid AS position, row_number() OVER (
+            SELECT e.*, row_number() OVER (
               PARTITION BY subject_id, json_extract(data, '$.head'), json_extract(data, '$.name')
-              ORDER BY CASE json_extract(data, '$.code')
-                WHEN 'credential-leak' THEN 0 WHEN 'scan-incomplete' THEN 1 ELSE 2 END, e.rowid
+              ORDER BY info, CASE json_extract(data, '$.code')
+                WHEN 'credential-leak' THEN 0 WHEN 'scan-incomplete' THEN 1 ELSE 2 END, position
             ) AS noticeRank
-            FROM events e WHERE kind = 'check.advisory-notice' AND subject_kind = 'task' AND at >= ?2
-              AND json_extract(data, '$.retry') IS NOT 1
+            FROM (
+              SELECT e.*, e.rowid AS position,
+                (json_extract(e.data, '$.requiresAcknowledgement') IS NOT 1 OR seen.id IS NOT NULL) AS info
+              FROM events e
+              LEFT JOIN inbox_seen seen ON seen.id = 'task-v2-advisory-notice:' || e.id
+              WHERE e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
+                AND json_extract(e.data, '$.retry') IS NOT 1
+            ) e
+            WHERE NOT info OR at >= ?2
           ) e JOIN tasks t ON t.id = e.subject_id
           WHERE e.noticeRank = 1
           UNION ALL
@@ -16756,12 +16781,19 @@ ${result.tail}`,
                                                  'task-v2-held', 'task-v2-review', 'task-v2-merge')
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code,
-               rejectedCount, rejectedPathsJson, workflow,
+               rejectedCount, rejectedPathsJson, workflow, info,
+               CASE WHEN kind = 'task-v2-advisory-notice' THEN (
+                 SELECT json_extract(data, '$.name') FROM events WHERE id = ranked.version
+               ) END AS checkName,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
                ) WHEN kind = 'task-v2-already-applied' THEN (
                  SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
-               ) WHEN kind IN ('task-v2-auto-merge-sample', 'task-v2-merge-queue-notice') THEN (SELECT json_extract(data, '$.number') FROM events WHERE id = ranked.version) END AS prNumber,
+               ) WHEN kind IN ('task-v2-auto-merge-sample', 'task-v2-merge-queue-notice') THEN (
+                 SELECT json_extract(data, '$.number') FROM events WHERE id = ranked.version
+               ) WHEN kind = 'task-v2-advisory-notice' THEN (
+                 SELECT json_extract(data, '$.prNumber') FROM events WHERE id = ranked.version
+               ) END AS prNumber,
                CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
                  SELECT json_extract(value, '$.prUrl') FROM json_each(?5)
                  WHERE json_extract(value, '$.taskId') = ranked.taskId

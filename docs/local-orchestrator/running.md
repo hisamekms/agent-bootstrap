@@ -693,7 +693,10 @@ Push サービスが受理したら `inbox.human-wait-delivered` を記録しま
 ホストの現地時刻で毎日 09:00 と 21:00 に、判断待ちがあれば
 「判断待ち N 件（いちばん古いもの X 時間）」を端末ごとに 1 通送ります。
 時間は切り捨てて表示します。日時のない項目だけの場合は、括弧内の待ち時間を省きます。
-通知を押すとホームの判断待ちを開きます。
+前回のまとめ以降に Planner の回答や人による覆しがあれば、根拠の分類ごとに回答件数、
+覆された件数、今の任せ方を表示します。初回は直前の予定時刻を起点に集計します。
+Planner の件数だけでもまとめを送ります。覆された分類がある場合は、通知の
+「任せ方を開く」または通知本体から任せ方の設定を開けます。それ以外の通知はホームを開きます。
 スリープからの復帰や再起動後も、最新の予定時刻から 3 時間以内で未送信なら送ります。
 まとめは予定枠ごとに `inbox.human-wait-digest` を送信前に記録し、再起動後の二重送信を防ぎます。
 プッシュサービスでのまとめの保管期限は次の予定時刻までです（既定の送信間隔は 12 時間）。
@@ -3072,9 +3075,12 @@ Advisory failures appear in the Workplace inbox and Task timeline, with the
 result stored in the CheckRun. Ordinary failures leave the Task stage and
 retry budget alone. A credential match or incomplete credential scan sends
 the current candidate back to Check on a hard stop. The existing Check
-hold prevents resuming that candidate. Workplace still shows the boundary
-notice for a finished Task, during withdrawal or Goal discard, or while
-the Task is held at `merged-unbound`.
+hold prevents resuming that candidate. If an advisory Check reports
+`credential-leak` or `scan-incomplete` when the Task is `done`, held at
+`withdraw-pending` or `merged-unbound`, or its Goal is being discarded,
+the notice stays in the Workplace inbox as an `action` even after the
+seven-day display window. Select 「確認済みにする」 to return the notice to
+`info`, where notices older than seven days drop out of the inbox.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show

@@ -86,13 +86,14 @@ type Expected = { stage: Stage; roundTripDelta?: 0 | 1; hold?: string };
 const expectedTransitions: Partial<
   Record<Stage, Partial<Record<ConductorEvent["type"], Expected>>>
 > = {
-  plan: { started: { stage: "implement" } },
+  plan: { started: { stage: "implement" }, interrupted: { stage: "plan" } },
   implement: {
     "planner-overturned": { stage: "implement", roundTripDelta: 1 },
     "checkpoint-saved": { stage: "implement" },
     "candidate-pinned": { stage: "check" },
     "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
     "scope-requested": { stage: "implement", roundTripDelta: 1 },
+    interrupted: { stage: "implement" },
   },
   check: {
     "planner-overturned": { stage: "implement", roundTripDelta: 1 },
@@ -101,6 +102,7 @@ const expectedTransitions: Partial<
     "check-passed": { stage: "ai-review" },
     "check-failed": { stage: "implement", roundTripDelta: 1 },
     "check-infra": { stage: "check", hold: "verification-infrastructure" },
+    interrupted: { stage: "check" },
   },
   "ai-review": {
     "planner-overturned": { stage: "implement", roundTripDelta: 1 },
@@ -108,6 +110,7 @@ const expectedTransitions: Partial<
     "review-pass": { stage: "human-review" },
     "review-revise": { stage: "implement", roundTripDelta: 1 },
     "review-concern": { stage: "ai-review", hold: "review-concern" },
+    interrupted: { stage: "ai-review" },
   },
   "human-review": {
     "planner-overturned": { stage: "implement", roundTripDelta: 1 },
@@ -125,18 +128,20 @@ const expectedTransitions: Partial<
   },
 };
 
+const scopeRequest = {
+  type: "scope-requested",
+  requestedBefore: false,
+  excluded: false,
+  hasJournalRoom: true,
+  replanLimitReached: false,
+} as const;
+
 const ordinaryEvents: ConductorEvent[] = [
   { type: "started" },
   { type: "checkpoint-saved" },
   { type: "candidate-pinned" },
   { type: "candidate-rejected" },
-  {
-    type: "scope-requested",
-    requestedBefore: false,
-    excluded: false,
-    hasJournalRoom: true,
-    replanLimitReached: false,
-  },
+  scopeRequest,
   { type: "check-approved" },
   { type: "check-retry" },
   { type: "check-passed" },
@@ -155,9 +160,77 @@ const ordinaryEvents: ConductorEvent[] = [
   { type: "pr-closed" },
 ];
 
+for (const [name, overrides, roundTrips, hold] of [
+  ["previous request", { requestedBefore: true }, 0, "scope-replan"],
+  ["excluded path", { excluded: true }, 0, "scope-replan"],
+  ["no journal room", { hasJournalRoom: false }, 0, "scope-replan"],
+  ["round-trip limit", {}, 3, "scope-replan"],
+  [
+    "replan limit",
+    { requestedBefore: true, replanLimitReached: true },
+    0,
+    "replan-limit",
+  ],
+] as const) {
+  test(`Conductor routes a scope request with ${name}`, () => {
+    assert.deepEqual(
+      decide(
+        { stage: "implement", roundTrips },
+        { ...scopeRequest, ...overrides },
+        { maxRetries: 4 },
+      ),
+      {
+        stage: "implement",
+        reason: "scope-requested",
+        hold,
+        roundTripDelta: 0,
+      },
+    );
+  });
+}
+
+test("Conductor rejects an interruption requesting implementation restart in Plan", () => {
+  assert.throws(
+    () =>
+      decide(
+        { stage: "plan", roundTrips: 0 },
+        { type: "interrupted", restartImplementation: true },
+        interruptionLimits,
+      ),
+    /invalid-transition/,
+  );
+});
+
+for (const [name, holdReason, hold] of [
+  ["sets the interruption hold", null, "interrupted-limit"],
+  [
+    "preserves the existing hold",
+    "verification-infrastructure",
+    "verification-infrastructure",
+  ],
+] as const) {
+  test(`Conductor ${name} when the interruption limit blocks restart`, () => {
+    assert.deepEqual(
+      decide(
+        { ...interruptedCheck, holdReason },
+        {
+          type: "interrupted",
+          restartImplementation: true,
+          limitReached: true,
+        },
+        interruptionLimits,
+      ),
+      { stage: "check", reason: "interrupted", hold, roundTripDelta: 0 },
+    );
+  });
+}
+
 test("Conductor matches the independent typed event transition table and rejects every other pair", () => {
   for (const stage of stages) {
-    for (const event of ordinaryEvents) {
+    for (const event of [
+      ...ordinaryEvents,
+      { type: "interrupted" },
+    ] satisfies ConductorEvent[]) {
       const expected = expectedTransitions[stage]?.[event.type];
       if (expected) {
         assert.deepEqual(
