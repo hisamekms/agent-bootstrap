@@ -151,6 +151,9 @@ second layer.
   mentions new `action` items (ADR D6). This closes the ADR's `info`
   open question.
 - The panel marks items seen with `inbox.markSeen` when they are shown.
+  Advisory Check credential notices that require operator confirmation stay
+  unread until the operator selects 「確認済みにする」, which calls
+  `inbox.markSeen`.
 
 ### P7. Dependencies
 
