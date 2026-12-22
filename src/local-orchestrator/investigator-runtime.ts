@@ -705,9 +705,16 @@ export async function tickInvestigator(
             ? "ab-code"
             : repairClass(diagnosis?.class ?? null);
         let decision = routeDiagnosis(result, routing);
-        const retryReview =
-          reviewConcern &&
-          !reviewConcern.repeated &&
+        const firstReviewConcern = reviewConcern && !reviewConcern.repeated;
+        // Raw Reviewer output is evidence for diagnosis. A fresh Reviewer
+        // must produce actionable findings before a return to the Executor.
+        const rawOnlyExecutorFix =
+          decision.action === "executor-fix" &&
+          firstReviewConcern &&
+          reviewConcern.findings &&
+          !reviewConcern.reviewNotes;
+        const retryReviewFailure =
+          firstReviewConcern &&
           (!failure || failure === "investigator-interrupted") &&
           [
             "unknown-class",
@@ -716,6 +723,7 @@ export async function tickInvestigator(
           ].includes(decision.reason)
             ? decision.reason
             : undefined;
+        const retryReview = retryReviewFailure || rawOnlyExecutorFix;
         const repair =
           investigate &&
           !attachment &&
@@ -861,7 +869,9 @@ export async function tickInvestigator(
             evidenceDigest: contentDigest(diagnosis.evidence),
           }),
           decision,
-          ...((failure ?? retryReview) && { failure: failure ?? retryReview }),
+          ...((failure ?? retryReviewFailure) && {
+            failure: failure ?? retryReviewFailure,
+          }),
         });
         if (diagnosis) {
           const { repairDraft: _draft, ...record } = diagnosis;

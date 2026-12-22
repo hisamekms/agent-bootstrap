@@ -8384,6 +8384,12 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "stage-retry-limit": "段階の再試行上限に到達",
     "repeat-hold": "同じ理由で再度保留",
     "investigator-failed": "調査を完了できなかった",
+    "review-concern-recovery-timeout":
+      "期限内にレビューの懸念への対応を開始できなかった",
+    "missing-goal-note": "Goal ノートが見つからない",
+    "goal-handoff-unavailable": "Goal の引き継ぎを準備できなかった",
+    "credential-leak": "認証情報を検出したため停止",
+    "scan-incomplete": "機密検査を完了できなかった",
     "invalid-diagnosis": "診断の形式が不正",
     "unknown-class": "原因を分類できなかった",
     "unknown-review-concern": "レビューの指摘を分類できず、再レビューする",
