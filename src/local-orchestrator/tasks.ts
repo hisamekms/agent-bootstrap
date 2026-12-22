@@ -3184,7 +3184,14 @@ export async function runTaskActor<T>(
         );
       if (!recorded) failure = "no-changes";
     } catch (error) {
-      if (ctx.v2) throw error;
+      if (
+        ctx.v2 &&
+        (error instanceof HostAuditError ||
+          (error instanceof OrchestratorStoreError &&
+            (error.code === "write-failed" ||
+              error.code === "audit-unavailable")))
+      )
+        throw error;
       failure = "no-changes";
     }
   }
