@@ -922,6 +922,11 @@ const refsMigration = `
     .join("")}
 `;
 const inboxSeenSchema = "CREATE TABLE inbox_seen (id TEXT PRIMARY KEY) STRICT;";
+const advisoryNoticeAcknowledgedSql = `EXISTS (
+  SELECT 1 FROM events ack WHERE ack.subject_id = e.subject_id
+    AND ack.subject_kind = 'task' AND ack.kind = 'check.advisory-notice-acknowledged'
+    AND json_extract(ack.data, '$.noticeEventId') = e.id
+)`;
 export const MAX_TASK_RETRIES = 6;
 
 // Shared by the inbox and the Planner ask lookup. An uncleared boundary hold wins.
@@ -1798,6 +1803,7 @@ const taskTimelineTaskKinds = [
   "task.review-feedback",
   "check.run-finished",
   "check.advisory-notice",
+  "check.advisory-notice-acknowledged",
   "host-check.started",
   "host-check.finished",
   "host-check.passed",
@@ -16492,9 +16498,8 @@ ${result.tail}`,
             ) AS noticeRank
             FROM (
               SELECT e.*, e.rowid AS position,
-                (json_extract(e.data, '$.requiresAcknowledgement') IS NOT 1 OR seen.id IS NOT NULL) AS info
+                (json_extract(e.data, '$.requiresAcknowledgement') IS NOT 1 OR ${advisoryNoticeAcknowledgedSql}) AS info
               FROM events e
-              LEFT JOIN inbox_seen seen ON seen.id = 'task-v2-advisory-notice:' || e.id
               WHERE e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
                 AND json_extract(e.data, '$.retry') IS NOT 1
             ) e
@@ -16640,7 +16645,15 @@ ${result.tail}`,
         new Set(
           this.#db
             .query<{ id: string }>(
-              "SELECT id FROM inbox_seen WHERE id IN (SELECT value FROM json_each(?))",
+              `SELECT requested.value AS id FROM json_each(?) requested
+              LEFT JOIN inbox_seen seen ON seen.id = requested.value
+              LEFT JOIN events e
+                ON e.id = substr(requested.value, length('task-v2-advisory-notice:') + 1)
+                AND requested.value = 'task-v2-advisory-notice:' || e.id
+                AND e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
+                AND json_extract(e.data, '$.requiresAcknowledgement') IS 1
+              WHERE CASE WHEN e.id IS NULL THEN seen.id IS NOT NULL
+                ELSE ${advisoryNoticeAcknowledgedSql} END`,
             )
             .all(JSON.stringify(ids))
             .map(({ id }) => id),
@@ -16653,9 +16666,43 @@ ${result.tail}`,
     this.#write(() => {
       this.#db
         .query(
-          "INSERT OR IGNORE INTO inbox_seen SELECT value FROM json_each(?)",
+          `INSERT OR IGNORE INTO inbox_seen
+          SELECT requested.value FROM json_each(?) requested
+          WHERE NOT EXISTS (
+            SELECT 1 FROM events e
+            WHERE e.id = substr(requested.value, length('task-v2-advisory-notice:') + 1)
+              AND requested.value = 'task-v2-advisory-notice:' || e.id
+              AND e.kind = 'check.advisory-notice' AND e.subject_kind = 'task'
+              AND json_extract(e.data, '$.requiresAcknowledgement') IS 1
+          )`,
         )
         .run(JSON.stringify(ids));
+    });
+  }
+
+  acknowledgeAdvisoryNotice(noticeEventId: string) {
+    return this.workflowWrite((db, audit) => {
+      const notice = db
+        .query<{ taskId: string; acknowledged: number }>(
+          `SELECT e.subject_id AS taskId, ${advisoryNoticeAcknowledgedSql} AS acknowledged
+          FROM events e WHERE e.id = ? AND e.kind = 'check.advisory-notice'
+            AND e.subject_kind = 'task'
+            AND json_extract(e.data, '$.requiresAcknowledgement') IS 1
+            AND json_extract(e.data, '$.retry') IS NOT 1`,
+        )
+        .get(noticeEventId);
+      if (!notice) return false;
+      if (!notice.acknowledged)
+        audit.append(
+          "check.advisory-notice-acknowledged",
+          "task",
+          notice.taskId,
+          {
+            noticeEventId,
+            origin: "operator-ui",
+          },
+        );
+      return true;
     });
   }
 
