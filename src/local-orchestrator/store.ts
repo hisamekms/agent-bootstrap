@@ -429,7 +429,7 @@ import {
   type PathViolation,
 } from "./path-violations.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, lstatSync, openSync } from "node:fs";
+import { closeSync, lstatSync, openSync, writeSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import {
@@ -6283,8 +6283,17 @@ ${text}`,
       if (parentRejections) parentRejections.push(...rejections);
       else
         this.withoutConductorExecution(() => {
-          for (const taskId of rejections)
-            report?.(taskId, holdCommandRejected);
+          for (const taskId of rejections) {
+            try {
+              report?.(taskId, holdCommandRejected);
+            } catch {
+              try {
+                writeSync(2, "task-hold-rejection-notification-failed\n");
+              } catch {
+                // Stderr may be unavailable too. The rejection is already audited.
+              }
+            }
+          }
         });
     }
     return result;

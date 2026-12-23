@@ -41,11 +41,6 @@ export function recordRejectedTaskHold(
     state,
     taskFlowFromAnyState.holdAfterRejectedCommand,
   );
-  if (
-    fallback?.holdReason &&
-    hasRejectedTaskHold(db, state.taskId, state.revision)
-  )
-    return null;
   const stopped = fallback?.holdReason
     ? (transitionV2Task(db, audit, state.taskId, state.revision, {
         ...fallback,
