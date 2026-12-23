@@ -11,7 +11,6 @@ import {
   humanWaitReceipt,
   humanWaitSchedule,
   humanWaitText,
-  recoveryHolds,
   type HumanWaitReminder,
 } from "./human-wait-reminder.ts";
 import {
@@ -35,6 +34,13 @@ const inboxOverlapBytes = 32 * 1024;
 const inboxItemOverlapBytes = 4 * 1024;
 const inboxPlannerAsksBytes = 32 * 1024;
 const inboxPlannerAskBytes = 16 * 1024;
+const goalRecoveryHolds = [
+  "usage-limit",
+  "rate-limited",
+  "rate-limit",
+  "host-network-outage",
+  "transient-stage-retry",
+];
 
 export type ConciergePlannerAskUnavailable = {
   unavailable: true;
@@ -767,9 +773,9 @@ function readInbox(
       weight,
       title,
       at,
-      ...((kind === "task-v2-held" || kind === "goal-v2-held") &&
-        !row.holdCommandRejected &&
-        recoveryHolds.includes(row.code ?? "") && {
+      // Active Tasks with a recorded automatic wait are already excluded by inboxRows.
+      ...(kind === "goal-v2-held" &&
+        goalRecoveryHolds.includes(row.code ?? "") && {
           recoveryWait: true as const,
         }),
       ...(workplaceNext && { workplaceNext }),

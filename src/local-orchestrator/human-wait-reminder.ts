@@ -2,6 +2,7 @@ import type { InboxItem, InboxRow } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import { isHumanDecision } from "./operator-attention.ts";
 import type { Connection, OrchestratorStore } from "./store.ts";
+import { v2RecoveryWaitRecorded } from "./workflow-store.ts";
 
 export const hourMs = 60 * 60_000;
 export const defaultHumanWaitReminderStagesMs = [
@@ -64,14 +65,6 @@ export type HumanWaitReminder = {
   waitedMs: number;
   text: string;
 };
-
-export const recoveryHolds = [
-  "usage-limit",
-  "rate-limited",
-  "rate-limit",
-  "host-network-outage",
-  "transient-stage-retry",
-];
 
 // A Task can leave the inbox during rebase, Check, and AI review while
 // the same unanswered decision is still outstanding. Reconstruct readiness
@@ -236,14 +229,9 @@ function taskWaitStart(db: Connection, taskId: string) {
         OR e.position IN (SELECT position FROM reopened_reviews)
         OR (e.kind = 'task.stage-changed'
           AND json_extract(e.data, '$.hold') NOT IN (
-            SELECT value FROM json_each(?2)
-            UNION ALL SELECT 'withdraw-pending'
-            UNION ALL SELECT 'planner-overturn-pending'
-            UNION ALL SELECT 'investigator-replan'
-            UNION ALL SELECT 'scope-replan'
+            'withdraw-pending', 'planner-overturn-pending', 'investigator-replan', 'scope-replan'
           )
-          AND json_extract(e.data, '$.stop.kind') IS NOT 'recoverable'
-          AND json_extract(e.data, '$.recoveryWait') IS NULL
+          AND NOT ${v2RecoveryWaitRecorded("e.data")}
           AND json_extract(e.data, '$.reason') IS NOT 'investigator-workplace-restart'
           AND (json_extract(e.data, '$.hold') = 'repair-failed'
             OR json_extract(e.data, '$.reason') NOT IN ('repair-action-fixed', 'repair-action-failed')
@@ -273,7 +261,7 @@ function taskWaitStart(db: Connection, taskId: string) {
         coalesce((SELECT position FROM beginning), (SELECT position FROM last_action), 0) AS position
       `,
     )
-    .get(taskId, JSON.stringify(recoveryHolds))!;
+    .get(taskId)!;
 }
 
 export function isHumanWait(store: OrchestratorStore, item: InboxItem) {
