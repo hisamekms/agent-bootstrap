@@ -1,9 +1,14 @@
 import {
+  blockedHostCheckHold,
+  type HostCheckBlock,
+} from "../generated/domain/Workflow.ts";
+import {
   matchesCheckApprovalBinding,
   validCheckApprovalBinding,
   type CheckApprovalBinding,
 } from "./check-approval.ts";
 import type { CheckRunStart } from "./check-runner.ts";
+import { decideTaskFlowChange, taskFlowFromAnyState } from "./conductor.ts";
 import { matchesHostCheckCarryOver } from "./host-check-carry-over.ts";
 import {
   checkApprovalComparisonAudit,
@@ -13,6 +18,7 @@ import type { HostCheckOutcome } from "./host-check-run.ts";
 import type { HostCheckContent } from "./host-checks.ts";
 import { canonicalJson, ContractError, contentDigest } from "./model.ts";
 import type { Connection } from "./store.ts";
+import { recordRejectedTaskHold } from "./task-hold-rejection.ts";
 import {
   beginCheckRun,
   finishCheckRun,
@@ -450,9 +456,6 @@ export function v2HostCheckAuthorization(
 }
 
 type BlockStatus = "interrupted" | "tampered" | "host-fault";
-type BlockReason =
-  "host-check-interrupted" | "host-check-tampered" | "host-check-fault";
-
 type SettleStatus = BlockStatus | "finished" | "lapsed" | "credentials";
 
 export type V2HostCheckJob = {
@@ -673,19 +676,23 @@ function hold(
   db: Connection,
   audit: WorkflowAudit,
   job: Job,
-  reason: BlockReason,
+  block: HostCheckBlock,
 ) {
   const state = v2Task(db, job.taskId);
   if (
     state?.revision === job.revision &&
     state.journalAttempt === job.retries &&
     matchesCandidate(state, job.binding)
-  )
+  ) {
+    const change = decideTaskFlowChange(state, (flow) =>
+      taskFlowFromAnyState.holdBlockedHostCheck(flow, { block }),
+    );
+    if (!change?.holdReason) return recordRejectedTaskHold(db, audit, state);
     transitionV2Task(db, audit, state.taskId, state.revision, {
-      stage: "check",
-      holdReason: reason,
-      reason,
+      ...change,
+      reason: change.holdReason,
     });
+  }
 }
 
 export function finishV2HostCheck(
@@ -718,10 +725,10 @@ export function finishV2HostCheck(
       ? undefined
       : failure;
   const blocked = tampered ? "tampered" : fault ? "host-fault" : undefined;
-  const blockedReason = tampered
-    ? "host-check-tampered"
+  const block: HostCheckBlock | undefined = tampered
+    ? "Tampered"
     : fault
-      ? "host-check-fault"
+      ? "Fault"
       : undefined;
   if (
     !finishCheckRun(db, audit, {
@@ -747,10 +754,10 @@ export function finishV2HostCheck(
     tampered,
     interrupted: false,
   });
-  if (blocked && blockedReason) {
+  if (blocked && block) {
     settle(audit, job, blocked, fault, signal);
-    hold(db, audit, job, blockedReason);
-    return { blockedReason };
+    hold(db, audit, job, block);
+    return { blockedReason: blockedHostCheckHold(block) };
   }
   if (result.code === "credential-leak" || result.code === "scan-incomplete")
     settle(audit, job, "credentials");
@@ -797,7 +804,7 @@ export function interruptV2HostCheck(
       ? { interruptedRunId: job.runId, name: job.name }
       : { beforeCheckIndex: job.index + 1 },
   );
-  hold(db, audit, job, "host-check-interrupted");
+  hold(db, audit, job, "Interrupted");
 }
 
 export function clearV2HostCheck(audit: WorkflowAudit, job: V2HostCheckJob) {

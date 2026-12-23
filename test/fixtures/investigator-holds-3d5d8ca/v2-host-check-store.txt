@@ -1,0 +1,139 @@
+function hold(
+  db: Connection,
+  audit: WorkflowAudit,
+  job: Job,
+  reason: BlockReason,
+) {
+  const state = v2Task(db, job.taskId);
+  if (
+    state?.revision === job.revision &&
+    state.journalAttempt === job.retries &&
+    matchesCandidate(state, job.binding)
+  )
+    transitionV2Task(db, audit, state.taskId, state.revision, {
+      stage: "check",
+      holdReason: reason,
+      reason,
+    });
+}
+
+export function finishV2HostCheck(
+  db: Connection,
+  audit: WorkflowAudit,
+  job: Job,
+  outcome: HostCheckOutcome,
+  tampered: boolean,
+  { status, result, last, approvalInputsChanged }: V2HostCheckFinish,
+) {
+  if (last !== (job.index + 1 === job.checkCount)) return null;
+  const {
+    exitStatus,
+    signal,
+    timedOut,
+    durationMs,
+    stdoutDigest,
+    stderrDigest,
+    cleanupFailed,
+  } = outcome;
+  const failure =
+    outcome.failure ??
+    (exitStatus === null && !signal && !timedOut
+      ? "no-exit-status"
+      : undefined);
+  const fault = cleanupFailed
+    ? "cleanup"
+    : approvalInputsChanged &&
+        (failure === "executable-changed" || failure === "archive-changed")
+      ? undefined
+      : failure;
+  const blocked = tampered ? "tampered" : fault ? "host-fault" : undefined;
+  const blockedReason = tampered
+    ? "host-check-tampered"
+    : fault
+      ? "host-check-fault"
+      : undefined;
+  if (
+    !finishCheckRun(db, audit, {
+      runId: job.runId,
+      status: blocked || approvalInputsChanged ? "error" : status,
+      result,
+    })
+  )
+    return null;
+  audit.append("host-check.v2-finished", "task", job.taskId, {
+    proposalId: job.proposalId,
+    runId: job.runId,
+    name: job.name,
+    role: "host-check",
+    exitStatus,
+    ...(signal && { signal }),
+    timedOut,
+    durationMs,
+    stdoutDigest,
+    stderrDigest,
+    ...(failure && { failure }),
+    ...(cleanupFailed && { cleanupFailed }),
+    tampered,
+    interrupted: false,
+  });
+  if (blocked && blockedReason) {
+    settle(audit, job, blocked, fault, signal);
+    hold(db, audit, job, blockedReason);
+    return { blockedReason };
+  }
+  if (result.code === "credential-leak" || result.code === "scan-incomplete")
+    settle(audit, job, "credentials");
+  else if (approvalInputsChanged) settle(audit, job, "lapsed");
+  else if (last || status !== "passed") settle(audit, job, "finished");
+  return {};
+}
+
+export function lapseV2HostChecks(
+  db: Connection,
+  audit: WorkflowAudit,
+  job: Job,
+) {
+  if (
+    db
+      .query("SELECT 1 FROM check_runs WHERE id = ? AND status = 'running'")
+      .get(job.runId)
+  )
+    return false;
+  settle(audit, job, "lapsed");
+  return true;
+}
+
+export function interruptV2HostCheck(
+  db: Connection,
+  audit: WorkflowAudit,
+  job: Job,
+) {
+  // The batch settlement is the audit for this update. Recovery must be
+  // independent of the normal finish audit that may have just failed.
+  const interrupted = db
+    .query(
+      `UPDATE check_runs SET status = 'interrupted', finished_at = ?
+       WHERE id = ? AND status = 'running' RETURNING id`,
+    )
+    .get(audit.at, job.runId);
+  settle(
+    audit,
+    job,
+    "interrupted",
+    undefined,
+    undefined,
+    interrupted
+      ? { interruptedRunId: job.runId, name: job.name }
+      : { beforeCheckIndex: job.index + 1 },
+  );
+  hold(db, audit, job, "host-check-interrupted");
+}
+
+export function clearV2HostCheck(audit: WorkflowAudit, job: V2HostCheckJob) {
+  audit.append("host-check.v2-cleared", "task", job.taskId, {
+    proposalId: job.proposalId,
+    status: job.status,
+    origin: "operator-ui",
+    ...(job.fault && { fault: job.fault }),
+  });
+}

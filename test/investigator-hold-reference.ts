@@ -1,0 +1,35 @@
+// Restore the functions copied from 3d5d8ca in memory. Keep the normal imports
+// and the rest of each module so both runs use the same store and fixtures.
+import { readFileSync } from "node:fs";
+import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
+
+const methods = {
+  "investigator-runtime": ["class InvestigatorHoldRejected", undefined],
+  "executor-question": [
+    "export function escalateQuestion(",
+    "export function answerExecutorQuestion(",
+  ],
+  "v2-host-check-store": ["function hold(", undefined],
+} as const;
+
+preloadStoreHoldSource(
+  "investigator-hold-reference",
+  /\/local-orchestrator\/(investigator-runtime|executor-question|v2-host-check-store)\.ts$/,
+  (path) => {
+    const name = path.split("/").at(-1)!.slice(0, -3) as keyof typeof methods;
+    const [start, end] = methods[name];
+    const current = readFileSync(path, "utf8");
+    const before = readFileSync(
+      new URL(
+        `./fixtures/investigator-holds-3d5d8ca/${name}.txt`,
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    return (
+      current.slice(0, current.indexOf(start)) +
+      before +
+      (end ? current.slice(current.indexOf(end)) : "")
+    );
+  },
+);

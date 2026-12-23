@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { decideTaskFlowChange, taskFlowFromAnyState } from "./conductor.ts";
 import { v2GoalDiscardOrigin } from "./goal-discard-store.ts";
 import { readGoalNote, writeGoalNote } from "./goal-planning-store.ts";
 import {
@@ -16,6 +17,7 @@ import {
 } from "./question-schema.ts";
 import type { RecoveryCause } from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
+import { recordRejectedTaskHold } from "./task-hold-rejection.ts";
 import {
   plannerOverturnError,
   type TaskActionHostCheck,
@@ -23,6 +25,7 @@ import {
 import {
   MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
+  v2Task,
   v2UnresolvedMergeIntents,
   type V2Task,
   type WorkflowAudit,
@@ -602,15 +605,22 @@ export function escalateQuestion(
   reason: QuestionReason,
   text?: string,
 ) {
+  const current = v2Task(db, state.taskId);
+  const fresh = current?.revision === state.revision ? current : null;
+  const change = decideTaskFlowChange(
+    fresh ?? state,
+    taskFlowFromAnyState.escalateExecutorQuestion,
+  );
+  if (!change?.holdReason)
+    return fresh ? recordRejectedTaskHold(db, audit, fresh) : null;
   audit.append("task.question-escalated", "task", state.taskId, {
     id,
     reason,
     ...(text !== undefined && { text }),
   });
   return transitionV2Task(db, audit, state.taskId, state.revision, {
-    stage: state.stage,
-    holdReason: "executor-question",
-    reason: "executor-question",
+    ...change,
+    reason: change.holdReason,
   });
 }
 

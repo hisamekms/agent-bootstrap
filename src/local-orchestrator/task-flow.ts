@@ -308,6 +308,177 @@ export const taskFlowCommands = {
         ),
       }),
   }),
+  holdReviewConcernHandoff: Workflow.decideHoldReviewConcernHandoffTaskFlow({
+    AiReview: (_, { code }) => ok({ AiReview: setHold(code) }),
+  }),
+  holdInvestigatorLimit: Workflow.decideHoldInvestigatorLimitTaskFlow({
+    Plan: (_, { budgetExhausted, limit }) =>
+      ok({
+        Plan: setHold(Workflow.investigatorLimitHold(budgetExhausted, limit)),
+      }),
+    Implement: (_, { budgetExhausted, limit }) =>
+      ok({
+        Implement: setHold(
+          Workflow.investigatorLimitHold(budgetExhausted, limit),
+        ),
+      }),
+    Check: (_, { budgetExhausted, limit }) =>
+      ok({
+        Check: setHold(Workflow.investigatorLimitHold(budgetExhausted, limit)),
+      }),
+    AiReview: (_, { budgetExhausted, limit }) =>
+      ok({
+        AiReview: setHold(
+          Workflow.investigatorLimitHold(budgetExhausted, limit),
+        ),
+      }),
+    HumanReview: (_, { budgetExhausted, limit }) =>
+      ok({
+        HumanReview: setHold(
+          Workflow.investigatorLimitHold(budgetExhausted, limit),
+        ),
+      }),
+    MergeQueue: (_, { budgetExhausted, limit }) =>
+      ok({
+        MergeQueue: setHold(
+          Workflow.investigatorLimitHold(budgetExhausted, limit),
+        ),
+      }),
+  }),
+  holdRepeatedInvestigatorCause:
+    Workflow.decideHoldRepeatedInvestigatorCauseTaskFlow({
+      Plan: () => ok({ Plan: setHold(Workflow.investigatorHumanHold()) }),
+      Implement: () =>
+        ok({ Implement: setHold(Workflow.investigatorHumanHold()) }),
+      Check: () => ok({ Check: setHold(Workflow.investigatorHumanHold()) }),
+      AiReview: () =>
+        ok({ AiReview: setHold(Workflow.investigatorHumanHold()) }),
+      HumanReview: () =>
+        ok({ HumanReview: setHold(Workflow.investigatorHumanHold()) }),
+      MergeQueue: () =>
+        ok({ MergeQueue: setHold(Workflow.investigatorHumanHold()) }),
+    }),
+  holdInvestigatorConfiguration:
+    Workflow.decideHoldInvestigatorConfigurationTaskFlow({
+      Plan: () => ok({ Plan: setHold(Workflow.configurationInvalidHold()) }),
+      Implement: () =>
+        ok({ Implement: setHold(Workflow.configurationInvalidHold()) }),
+      Check: () => ok({ Check: setHold(Workflow.configurationInvalidHold()) }),
+      AiReview: () =>
+        ok({ AiReview: setHold(Workflow.configurationInvalidHold()) }),
+      HumanReview: () =>
+        ok({ HumanReview: setHold(Workflow.configurationInvalidHold()) }),
+      MergeQueue: () =>
+        ok({ MergeQueue: setHold(Workflow.configurationInvalidHold()) }),
+    }),
+  holdInvestigatorFailure: Workflow.decideHoldInvestigatorFailureTaskFlow({
+    Plan: (_, { code }) => ok({ Plan: setHold(code) }),
+    Implement: (_, { code }) => ok({ Implement: setHold(code) }),
+    Check: (_, { code }) => ok({ Check: setHold(code) }),
+    AiReview: (_, { code }) => ok({ AiReview: setHold(code) }),
+    HumanReview: (_, { code }) => ok({ HumanReview: setHold(code) }),
+    MergeQueue: (_, { code }) => ok({ MergeQueue: setHold(code) }),
+  }),
+  holdInvestigatorRepairFailure:
+    Workflow.decideHoldInvestigatorRepairFailureTaskFlow({
+      Plan: (_, { reason }) =>
+        ok({ Plan: setHold(Workflow.investigatorRepairFailureHold(reason)) }),
+      Implement: (_, { reason }) =>
+        ok({
+          Implement: setHold(Workflow.investigatorRepairFailureHold(reason)),
+        }),
+      Check: (_, { reason }) =>
+        ok({ Check: setHold(Workflow.investigatorRepairFailureHold(reason)) }),
+      AiReview: (_, { reason }) =>
+        ok({
+          AiReview: setHold(Workflow.investigatorRepairFailureHold(reason)),
+        }),
+    }),
+  holdInvestigatorDiagnosis: Workflow.decideHoldInvestigatorDiagnosisTaskFlow({
+    Plan: (_, { replan, reason }) =>
+      ok({ Plan: setHold(Workflow.investigatorDiagnosisHold(replan, reason)) }),
+    Implement: (_, { replan, reason }) =>
+      ok({
+        Implement: setHold(Workflow.investigatorDiagnosisHold(replan, reason)),
+      }),
+    Check: (_, { replan, reason }) =>
+      ok({
+        Check: setHold(Workflow.investigatorDiagnosisHold(replan, reason)),
+      }),
+    AiReview: (_, { replan, reason }) =>
+      ok({
+        AiReview: setHold(Workflow.investigatorDiagnosisHold(replan, reason)),
+      }),
+    HumanReview: (_, { replan, reason }) =>
+      ok({
+        HumanReview: setHold(
+          Workflow.investigatorDiagnosisHold(replan, reason),
+        ),
+      }),
+    MergeQueue: (_, { replan, reason }) =>
+      ok({
+        MergeQueue: setHold(Workflow.investigatorDiagnosisHold(replan, reason)),
+      }),
+  }),
+  holdInvestigatorReplanFailure:
+    Workflow.decideHoldInvestigatorReplanFailureTaskFlow({
+      Plan: (flow, { reason }) =>
+        ok({
+          Plan: setHold(
+            Workflow.investigatorReplanFailureHold(flow.hold, reason),
+          ),
+        }),
+      Implement: (flow, { reason }) =>
+        ok({
+          Implement: setHold(
+            Workflow.investigatorReplanFailureHold(flow.hold, reason),
+          ),
+        }),
+      Check: (flow, { reason }) =>
+        ok({
+          Check: setHold(
+            Workflow.investigatorReplanFailureHold(flow.hold, reason),
+          ),
+        }),
+      AiReview: (flow, { reason }) =>
+        ok({
+          AiReview: setHold(
+            Workflow.investigatorReplanFailureHold(flow.hold, reason),
+          ),
+        }),
+      HumanReview: (flow, { reason }) =>
+        ok({
+          HumanReview: setHold(
+            Workflow.investigatorReplanFailureHold(flow.hold, reason),
+          ),
+        }),
+      MergeQueue: (flow, { reason }) =>
+        ok({
+          MergeQueue: setHold(
+            Workflow.investigatorReplanFailureHold(flow.hold, reason),
+          ),
+        }),
+    }),
+  escalateExecutorQuestion: Workflow.decideEscalateExecutorQuestionTaskFlow({
+    Implement: () =>
+      ok({ Implement: setHold(Workflow.executorQuestionHold()) }),
+  }),
+  holdBlockedHostCheck: Workflow.decideHoldBlockedHostCheckTaskFlow({
+    Check: (_, { block }) =>
+      ok({ Check: setHold(Workflow.blockedHostCheckHold(block)) }),
+  }),
+  holdAfterRejectedCommand: Workflow.decideHoldAfterRejectedCommandTaskFlow({
+    Plan: () => ok({ Plan: setHold(Workflow.conductorErrorHold(false)) }),
+    Implement: () =>
+      ok({ Implement: setHold(Workflow.conductorErrorHold(false)) }),
+    Check: () => ok({ Check: setHold(Workflow.conductorErrorHold(false)) }),
+    AiReview: () =>
+      ok({ AiReview: setHold(Workflow.conductorErrorHold(false)) }),
+    HumanReview: () =>
+      ok({ HumanReview: setHold(Workflow.conductorErrorHold(false)) }),
+    MergeQueue: () =>
+      ok({ MergeQueue: setHold(Workflow.conductorErrorHold(false)) }),
+  }),
   interrupted: Workflow.decideInterruptedTaskFlow(
     // TypeScript does not narrow the generated conditional return type by state.
     interrupt as Workflow.InterruptedTaskFlowDecision,

@@ -346,6 +346,141 @@ context Workflow {
       requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
       requires scopeStop { scopeHold == "scope-replan" || scopeHold == "replan-limit" } else InvalidTaskTransition
       changes hold = scopeHandoffHold(scopeHold, canReplace, repeated)
+
+    command holdReviewConcernHandoff(code: String)
+      AiReview -> AiReview
+      requires concern { hold == "review-concern" } else InvalidTaskTransition
+      requires reviewStop { code == investigatorHumanHold() || code == journalAttemptLimitHold() || code == taskBudgetHold() || investigatorBoundary(code) } else InvalidTaskTransition
+      changes hold = code
+
+    command holdInvestigatorLimit(budgetExhausted: Bool, limit: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires replaceable { investigatorHoldReplaceable(hold) } else InvalidTaskTransition
+      requires limitReached { budgetExhausted || limit == roundTripLimitHold() || limit == collisionLimitHold() } else InvalidTaskTransition
+      changes hold = investigatorLimitHold(budgetExhausted, limit)
+
+    command holdRepeatedInvestigatorCause()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires replaceable { investigatorHoldReplaceable(hold) } else InvalidTaskTransition
+      changes hold = investigatorHumanHold()
+
+    command holdInvestigatorConfiguration()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires replaceable { investigatorHoldReplaceable(hold) } else InvalidTaskTransition
+      changes hold = configurationInvalidHold()
+
+    command holdInvestigatorFailure(code: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires replaceable { investigatorHoldReplaceable(hold) } else InvalidTaskTransition
+      requires failure { investigatorBoundary(code) || code == "auth-required" || code == "usage-limit" } else InvalidTaskTransition
+      changes hold = code
+
+    command holdInvestigatorRepairFailure(reason: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      requires replaceable { investigatorHoldReplaceable(hold) } else InvalidTaskTransition
+      changes hold = investigatorRepairFailureHold(reason)
+
+    command holdInvestigatorDiagnosis(replan: Bool, reason: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires replaceable { investigatorHoldReplaceable(hold) } else InvalidTaskTransition
+      changes hold = investigatorDiagnosisHold(replan, reason)
+
+    command holdInvestigatorReplanFailure(reason: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires replanning {
+        investigatorReplanSource(hold, match (this) { Plan => false, Implement => true, Check => false, AiReview => false, HumanReview => false, MergeQueue => false })
+      } else InvalidTaskTransition
+      changes hold = investigatorReplanFailureHold(before.hold, reason)
+
+    command escalateExecutorQuestion()
+      Implement -> Implement
+      requires questionWait { !taskIsHeld(hold) || executorQuestionAnswerableHold(hold) } else InvalidTaskTransition
+      changes hold = executorQuestionHold()
+
+    command holdBlockedHostCheck(block: HostCheckBlock)
+      Check -> Check
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = blockedHostCheckHold(block)
+
+    command holdAfterRejectedCommand()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = conductorErrorHold(false)
+  }
+
+  function roundTripLimitHold(): String { "round-trip-limit" }
+  function collisionLimitHold(): String { "collision-limit" }
+  function investigatorHumanHold(): String { "investigator-human" }
+  function investigatorReplanHold(): String { "investigator-replan" }
+  function investigatorReplanSource(hold: String, implementing: Bool): Bool {
+    hold == investigatorReplanHold() || (hold == "scope-replan" && implementing)
+  }
+  function investigatorBoundary(code: String): Bool {
+    code == questionAnswerCredentialHold() || code == "scan-incomplete"
+  }
+  function investigatorLimitHold(budgetExhausted: Bool, limit: String): String {
+    budgetExhausted ? taskBudgetHold() : limit
+  }
+  function investigatorHoldReplaceable(hold: String): Bool {
+    taskIsHeld(hold) && hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() &&
+      hold != "merged-unbound" && hold != questionAnswerCredentialHold() && hold != blockedHostCheckHold(HostCheckBlock.Interrupted)
+  }
+  function investigatorRepairFailureHold(reason: String): String {
+    reason == taskBudgetHold() || reason == roundTripLimitHold() || reason == collisionLimitHold() ||
+      reason == journalAttemptLimitHold() ? reason : "repair-failed"
+  }
+  function investigatorDiagnosisHold(replan: Bool, reason: String): String {
+    replan ? investigatorReplanHold() :
+    reason == taskBudgetHold() || reason == stageRetryLimitHold() || reason == roundTripLimitHold() ||
+      reason == "replan-limit" || reason == journalAttemptLimitHold() ? reason : investigatorHumanHold()
+  }
+  function investigatorReplanFailureHold(hold: String, reason: String): String {
+    investigatorBoundary(reason) || reason == configurationInvalidHold() ? reason :
+    hold == "scope-replan" && (reason == "replan-limit" || reason == "replan-retry-limit") ? reason : investigatorHumanHold()
+  }
+
+  enum HostCheckBlock { Interrupted Tampered Fault }
+  function blockedHostCheckHold(block: HostCheckBlock): String {
+    block == HostCheckBlock.Interrupted ? "host-check-interrupted" :
+    block == HostCheckBlock.Tampered ? "host-check-tampered" : "host-check-fault"
   }
 
   // 6 は統合ジャーナルの MAX_REVISIONS。
@@ -377,8 +512,9 @@ context Workflow {
     exhausted ? journalAttemptLimitHold() : hold
   }
 
+  function executorQuestionHold(): String { "executor-question" }
   function executorQuestionAnswerableHold(hold: String): Bool {
-    hold == "executor-question" || hold == "task-budget"
+    hold == executorQuestionHold() || hold == taskBudgetHold()
   }
 
   function questionAnswerCredentialHold(): String { "credential-leak" }
