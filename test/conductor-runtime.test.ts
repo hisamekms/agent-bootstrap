@@ -75,6 +75,7 @@ import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-pa
 import {
   recordGoalWorkflow,
   saveExecutorCheckpoint,
+  transitionV2Task,
   v2CollisionRebuildPending,
 } from "../src/local-orchestrator/workflow-store.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
@@ -7889,9 +7890,15 @@ test("a non-boundary probe exception records its reason and ends the outage", as
 });
 
 for (const stage of ["human-review", "merge-queue"] as const) {
-  for (const expires of [false, true]) {
-    test(`conductor hold probe difference: ${stage} rejects invalid Check config during ${expires ? "expiry" : "backoff"}`, async () => {
+  for (const scenario of [
+    "before expiry",
+    "at expiry",
+    "after a write",
+  ] as const) {
+    test(`conductor hold probe difference: ${stage} rejects invalid Check config ${scenario}`, async (t) => {
       const legacy = process.env.AB_CONDUCTOR_HOLD_REFERENCE === "1";
+      const expires = scenario === "at expiry";
+      const committed = !legacy && scenario === "after a write";
       const startedAt = Date.parse(at);
       const deadline = startedAt + 10 * 60_000;
       let now = startedAt + 30_000;
@@ -7945,8 +7952,36 @@ for (const stage of ["human-review", "merge-queue"] as const) {
         }),
       );
       const conductor = f.conductor();
-      if (legacy) assert.equal(await conductor.tick(), true);
-      else await assert.rejects(conductor.tick(), { code: "invalid-params" });
+      if (committed) {
+        // Exercise a probe that has committed Task fields before unwinding.
+        const write = f.store.conductorWrite.bind(f.store);
+        t.mock.method(
+          f.store,
+          "conductorWrite",
+          (...args: Parameters<typeof write>) => {
+            try {
+              return write(...args);
+            } catch (error) {
+              if (
+                error instanceof OrchestratorStoreError &&
+                error.code === "invalid-params"
+              )
+                write((db, audit) => {
+                  const current = f.stage();
+                  assert.ok(
+                    transitionV2Task(db, audit, f.taskId, current.revision, {
+                      stage: current.stage,
+                      patchId,
+                      reason: "fixture-probe-result",
+                    }),
+                  );
+                });
+              throw error;
+            }
+          },
+        );
+      }
+      assert.equal(await conductor.tick(), true);
 
       const expectedHold = legacy
         ? "check-config-invalid"
@@ -7956,9 +7991,10 @@ for (const stage of ["human-review", "merge-queue"] as const) {
       assert.partialDeepStrictEqual(f.stage(), {
         stage,
         holdReason: expectedHold,
-        revision: before.revision + 2,
-        journalAttempt: legacy ? 3 : before.journalAttempt,
+        revision: before.revision + (committed ? 3 : 2),
+        journalAttempt: legacy || committed ? 3 : before.journalAttempt,
         candidateCommit: before.candidateCommit,
+        patchId: committed ? patchId : before.patchId,
         roundTrips: before.roundTrips,
       });
       const probe = f.store.workflowRead(latestHostOutageProbe)!;
@@ -7979,37 +8015,41 @@ for (const stage of ["human-review", "merge-queue"] as const) {
         recoveryEvents(f, "task.recovery-wait-finished").map(
           ({ result }) => result,
         ),
-        legacy ? ["resume"] : expires ? ["human"] : [],
+        legacy ? ["resume"] : ["human"],
       );
       assert.deepEqual(f.calls, []);
       assert.equal(f.slotRequests(), 0);
 
       if (!legacy) {
+        assert.ok(
+          f.store
+            .listEvents({ subjectId: f.taskId, limit: 30 })
+            .some(({ kind }) => kind === "task.hold-command-rejected"),
+        );
+        assert.deepEqual(f.errors, [
+          { taskId: f.taskId, code: "hold-command-rejected" },
+        ]);
         using reopened = openTestStore(f.filename);
         reopened.store.configureWorkflow("v2");
+        const item = projectInbox({
+          store: reopened.store,
+          target: "test",
+        }).find(
+          ({ kind, subject }) =>
+            kind === "task-v2-held" && subject.taskId === f.taskId,
+        );
+        assert.match(item?.title ?? "", /保留コマンドが拒否されました/);
+        assert.equal(item?.recoveryWait, undefined);
         const restarted = f.conductor(reopened.store);
         assert.equal(await restarted.tick(), false);
         assert.equal(reopened.store.v2Task(f.taskId)?.holdReason, expectedHold);
-        if (!expires) {
-          assert.deepEqual(
-            reopened.store.waitingV2Tasks()[0]?.wait,
-            recoveryWait,
-          );
-          now = probe.retryAtMs!;
-          await assert.rejects(restarted.tick(), { code: "invalid-params" });
-          assert.equal(
-            reopened.store.v2Task(f.taskId)?.holdReason,
-            expectedHold,
-          );
-          assert.partialDeepStrictEqual(
-            reopened.store.workflowRead(latestHostOutageProbe),
-            {
-              finished: 1,
-              result: "failed",
-              probe: { ordinal: 2 },
-            },
-          );
-        }
+        assert.deepEqual(reopened.store.waitingV2Tasks(), []);
+        now = probe.retryAtMs!;
+        assert.equal(await restarted.tick(), false);
+        assert.deepEqual(
+          reopened.store.workflowRead(latestHostOutageProbe),
+          probe,
+        );
       }
     });
   }
@@ -17192,7 +17232,6 @@ async function compareConductorHold(
     );
   const tail = readTail();
   const calls = f.calls.length;
-  let rejection: string | null = null;
   if (failAudit) {
     const hold = expectedHold === null ? "NULL" : `'${expectedHold}'`;
     f.store.workflowRead((db) =>
@@ -17209,12 +17248,7 @@ async function compareConductorHold(
     await assert.rejects(f.conductor().tick(), { code: "write-failed" });
     assert.deepEqual(f.calls, failedCalls);
   } else {
-    if (before.stage === "done" || before.stage === "withdrawn") {
-      await assert.rejects(tick(), { code: "invalid-params" });
-      rejection = "invalid-params";
-    } else {
-      await tick();
-    }
+    await tick();
     assert.equal(stage().holdReason, expectedHold);
   }
   const task = stage();
@@ -17230,6 +17264,7 @@ async function compareConductorHold(
   );
   if (failAudit)
     assert.ok(!events.some(({ kind }) => kind === "task.stage-changed"));
+  assert.ok(!events.some(({ kind }) => kind === "task.hold-command-rejected"));
   if (process.env.AB_CONDUCTOR_HOLD_SNAPSHOTS === "1") {
     const ids = new Map<string, string>();
     const noteDigest = f.store.getGoalNote(f.goalId)?.digest;
@@ -17237,7 +17272,6 @@ async function compareConductorHold(
       {
         label,
         failAudit,
-        rejection,
         before,
         task,
         events,
@@ -17280,39 +17314,101 @@ for (const stage of [
     "transient-stage-retry",
     "host-network-outage",
   ] as const) {
-    test(`conductor hold parity: saved wait at ${stage} (${code})`, async () => {
-      const now = Date.parse(at);
-      using f = fixture({ clock: () => now });
-      const before = f.store.transitionV2Task(f.taskId, 0, {
-        stage,
-        baseMainCommit: base,
-        candidateCommit: candidate,
-        candidateDigest: digest,
-        holdReason: code,
-        reason: code,
-        recoveryWait: {
-          startedAtMs: now - 1_000,
-          stop: {
-            kind: "recoverable",
-            code,
-            deadlineMs: now,
-            condition: {
-              kind: "time",
-              hostResponseId: "fixture",
-              retryAtMs: now,
+    const terminal = stage === "done" || stage === "withdrawn";
+    const kind = terminal ? "terminal wait difference" : "parity";
+    const scenarios =
+      terminal && code === "transient-stage-retry"
+        ? (["expired", "retry due", "retry due during outage"] as const)
+        : (["expired"] as const);
+    for (const scenario of scenarios) {
+      const suffix = scenario === "expired" ? "" : `, ${scenario}`;
+      test(`conductor hold ${kind}: saved wait at ${stage} (${code}${suffix})`, async () => {
+        const now = Date.parse(at);
+        const outage = scenario === "retry due during outage";
+        using f = fixture({
+          clock: () => now,
+          ...(outage && { observedRecovery: true }),
+        });
+        const before = f.store.transitionV2Task(f.taskId, 0, {
+          stage,
+          baseMainCommit: base,
+          candidateCommit: candidate,
+          candidateDigest: digest,
+          holdReason: code,
+          reason: code,
+          recoveryWait: {
+            startedAtMs: now - 1_000,
+            stop: {
+              kind: "recoverable",
+              code,
+              deadlineMs: scenario === "expired" ? now : now + 60_000,
+              condition: {
+                kind: "time",
+                hostResponseId: "fixture",
+                retryAtMs: now,
+              },
             },
           },
-        },
-      })!;
-      const terminal = stage === "done" || stage === "withdrawn";
-      await compareConductorHold(
-        f,
-        `saved-wait-${stage}-${code}`,
-        terminal ? code : "recovery-deadline-passed",
-        false,
-      );
-      if (terminal) assert.deepEqual(f.stage(), before);
-    });
+        })!;
+        if (terminal) {
+          const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
+          if (outage)
+            f.store.workflowWrite((_db, audit) =>
+              audit.append(
+                "project.stall-outage-detected",
+                "project",
+                "project",
+                {
+                  cause: "host-network",
+                  observedAt: at,
+                },
+              ),
+            );
+          const conductor = f.conductor();
+          assert.equal(f.store.waitingV2Tasks()[0]?.state.taskId, f.taskId);
+          if (process.env.AB_CONDUCTOR_HOLD_REFERENCE === "1") {
+            await assert.rejects(conductor.tick(), { code: "invalid-params" });
+            assert.equal(f.store.v2Task(sibling)?.stage, "plan");
+          } else {
+            assert.equal(await conductor.tick(), true);
+            assert.partialDeepStrictEqual(f.store.v2Task(sibling), {
+              stage: outage ? "plan" : "implement",
+              holdReason: outage ? "host-network-outage" : null,
+            });
+            assert.equal(f.store.workflowRead(latestHostOutageProbe), null);
+            assert.deepEqual(
+              recoveryEvents(f, "task.recovery-wait-finished"),
+              [],
+            );
+            assert.deepEqual(f.errors, [
+              { taskId: f.taskId, code: "hold-command-rejected" },
+            ]);
+            using reopened = openTestStore(f.filename);
+            assert.deepEqual(
+              reopened.store.waitingV2Tasks().map(({ state }) => state.taskId),
+              outage ? [sibling] : [],
+            );
+            const rejected = reopened.store
+              .listEvents({ subjectId: f.taskId, limit: 30 })
+              .filter(({ kind }) => kind === "task.hold-command-rejected");
+            assert.equal(rejected.length, 1);
+            assert.deepEqual(rejected[0]?.data, {
+              revision: before.revision,
+              stage,
+              holdReason: code,
+            });
+          }
+          assert.deepEqual(f.stage(), before);
+          return;
+        }
+        await compareConductorHold(
+          f,
+          `saved-wait-${stage}-${code}`,
+          "recovery-deadline-passed",
+          false,
+        );
+      });
+    }
   }
 }
 
@@ -17356,22 +17452,27 @@ for (const guard of ["before-retry", "stale-revision", "no-wait"] as const) {
   });
 }
 
-test("conductor hold guard: a rejected stall stops the scheduler", async (t) => {
+test("conductor hold guard: a rejected stall stops only its Task", async (t) => {
   using f = fixture({
     clock: () => Date.parse(at) + 31 * 60_000,
+    goalConcurrency: 2,
     investigator: {
       investigate: async () => assert.fail("Investigator launched"),
     },
   });
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
   const before = f.stage();
+  assert.equal(before.stage, "implement");
   assert.ok(f.store.beginV2Stage(f.taskId, before.revision));
   f.store.workflowWrite((_db, audit) =>
     audit.append("task.stall-detected", "task", f.taskId, {
-      stage: "plan",
+      stage: before.stage,
       lastProgressAt: at,
       thresholdMs: 30 * 60_000,
     }),
   );
+  const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
   const { actorFailed } = taskFlowFromAnyState;
   t.mock.method(
     taskFlowFromAnyState,
@@ -17379,10 +17480,25 @@ test("conductor hold guard: a rejected stall stops the scheduler", async (t) => 
     (...[flow, params]: Parameters<typeof actorFailed>) =>
       actorFailed({ ...flow, hold: "credential-leak" }, params),
   );
-  await assert.rejects(f.conductor().tick(), { code: "invalid-params" });
-  assert.deepEqual(f.stage(), before);
-  assert.deepEqual(f.calls, []);
-  assert.deepEqual(f.errors, []);
+  const slots = f.slotRequests();
+  assert.equal(await conductor.tick(), true);
+  assert.ok(f.slotRequests() > slots);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    journalAttempt: before.journalAttempt,
+    roundTrips: before.roundTrips,
+    revision: before.revision + 1,
+  });
+  assert.equal(f.store.v2Task(sibling)?.stage, "implement");
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "hold-command-rejected" },
+  ]);
+  assert.ok(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .some(({ kind }) => kind === "task.hold-command-rejected"),
+  );
 });
 
 test("conductor hold guard: a rejected environment hold surfaces after Worker settlement", async (t) => {
@@ -17407,11 +17523,93 @@ test("conductor hold guard: a rejected environment hold surfaces after Worker se
     (...[flow, params]: Parameters<typeof holdEnvironmentResolution>) =>
       holdEnvironmentResolution({ ...flow, hold: "credential-leak" }, params),
   );
-  await assert.rejects(conductor.tick(), { code: "invalid-params" });
-  assert.deepEqual(f.stage(), before);
-  assert.deepEqual(f.errors, []);
+  assert.equal(await conductor.tick(), true);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    journalAttempt: before.journalAttempt,
+    roundTrips: before.roundTrips,
+    revision: before.revision + 1,
+  });
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "hold-command-rejected" },
+  ]);
   assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
   assert.equal(f.store.recentTaskExecutions(f.taskId)[0]?.status, "failed");
+});
+
+test("conductor hold guard: a rejected error hold settles a background turn", async (t) => {
+  const reachedOpen = Promise.withResolvers<void>();
+  const releaseOpen = Promise.withResolvers<void>();
+  using f = fixture({
+    async onOpen() {
+      reachedOpen.resolve();
+      await releaseOpen.promise;
+      throw new Error("fixture-open-failed");
+    },
+    onExecutionError: () => assert.fail("scheduler failed"),
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  const before = f.stage();
+  const { holdConductorError } = taskFlowFromAnyState;
+  t.mock.method(
+    taskFlowFromAnyState,
+    "holdConductorError",
+    (...[flow, params]: Parameters<typeof holdConductorError>) =>
+      holdConductorError({ ...flow, hold: "withdraw-pending" }, params),
+  );
+  assert.equal(await conductor.tick(), true);
+  await reachedOpen.promise;
+  const execution = conductor.executions[0]!;
+  const settled = conductor.waitForCompletion(execution.executionId);
+  releaseOpen.resolve();
+  await settled;
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    revision: before.revision + 1,
+  });
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "fixture-open-failed" },
+    { taskId: f.taskId, code: "hold-command-rejected" },
+  ]);
+  assert.equal(await conductor.tick(), false);
+  await conductor.stop();
+});
+
+test("conductor hold guard: a rejected wait fails closed if its audit cannot commit", async () => {
+  const now = Date.parse(at);
+  using f = fixture({ clock: () => now });
+  const code = "rate-limited";
+  const before = f.store.transitionV2Task(f.taskId, 0, {
+    stage: "done",
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    candidateDigest: digest,
+    reason: code,
+    holdReason: code,
+    recoveryWait: {
+      startedAtMs: now - 1000,
+      stop: {
+        kind: "recoverable",
+        code,
+        deadlineMs: now,
+        condition: { kind: "time", retryAtMs: now, hostResponseId: "fixture" },
+      },
+    },
+  });
+  const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
+  f.store.workflowRead((db) =>
+    db.exec(`CREATE TEMP TRIGGER reject_hold_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'task.hold-command-rejected'
+      BEGIN SELECT RAISE(ABORT, 'injected hold audit failure'); END`),
+  );
+  await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+  assert.deepEqual(f.stage(), before);
+  assert.equal(f.store.v2Task(sibling)?.stage, "plan");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.calls, []);
 });
 
 for (const scenario of [

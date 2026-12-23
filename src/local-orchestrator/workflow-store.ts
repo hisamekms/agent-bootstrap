@@ -364,6 +364,7 @@ type WorkflowEvent =
   | "task.recovery-attempt"
   | "task.recovery-exhausted"
   | "task.recovery-wait-finished"
+  | "task.hold-command-rejected"
   | "task.recovery-duration"
   | "task.recovery-budget-reset"
   | "task.stage-started"
@@ -1046,17 +1047,26 @@ export type RecoveryWait = {
   readonly retryFields?: Pick<V2TaskChange, "journalAttempt">;
 };
 
+export const v2HoldCommandRejected = (taskId: string, revision: string) =>
+  `EXISTS (
+    SELECT 1 FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = ${taskId}
+      AND e.kind = 'task.hold-command-rejected'
+      AND json_extract(e.data, '$.revision') = ${revision}
+  )`;
+
 export function v2RecoveryWait(
   db: Connection,
   task: V2Task,
 ): RecoveryWait | null {
+  // A rejected wait needs operator attention for this version of the Task.
   const row = db
     .query<{ wait: string | null }>(
       `SELECT json_extract(data, '$.recoveryWait') AS wait
-       FROM events WHERE subject_kind = 'task' AND subject_id = ?
-       AND kind = 'task.stage-changed' ORDER BY rowid DESC LIMIT 1`,
+       FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+       AND kind = 'task.stage-changed' AND NOT ${v2HoldCommandRejected("?1", "?2")}
+       ORDER BY rowid DESC LIMIT 1`,
     )
-    .get(task.taskId);
+    .get(task.taskId, task.revision);
   return row?.wait ? (JSON.parse(row.wait) as RecoveryWait) : null;
 }
 

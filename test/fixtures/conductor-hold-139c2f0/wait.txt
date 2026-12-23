@@ -1,3 +1,15 @@
+      if (this.#taskBusy(state.taskId)) continue;
+      const now = this.#now();
+      const result = evaluateResume(
+        wait.stop,
+        now,
+        observation?.recoveredOutageEventIds,
+      );
+      if (
+        result === "wait" ||
+        (result === "resume" && (now < wait.startedAtMs || observation?.outage))
+      )
+        continue;
       const changed = store.workflowWrite((db, audit) => {
         if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
         finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);

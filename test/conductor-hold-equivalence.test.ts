@@ -20,6 +20,9 @@ test(
     assert.equal(current.status, 0, current.output);
     assert.ok(legacy.snapshots.length > 0);
     assert.equal(current.snapshots.length, legacy.snapshots.length);
+    console.log(
+      `${current.snapshots.length} matching Conductor hold snapshots`,
+    );
     for (const [index, row] of current.snapshots.entries()) {
       const actual = JSON.parse(row.slice(snapshotPrefix.length));
       const before = JSON.parse(
@@ -49,12 +52,12 @@ test(
 );
 
 test(
-  "Conductor restores rejected probe holds where the frozen implementation wrote a Check configuration hold",
+  "Conductor isolates terminal waits and restores rejected probe holds",
   { timeout: 65_000 },
   () => {
     for (const preload of ["./test/conductor-hold-reference.ts", undefined]) {
       const result = runConductorHoldTests({
-        pattern: "conductor hold probe difference",
+        pattern: "conductor hold (terminal wait difference|probe difference)",
         ...(preload && { preload }),
       });
       assert.equal(result.status, 0, result.output);

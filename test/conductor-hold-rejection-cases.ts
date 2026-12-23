@@ -39,41 +39,58 @@ const wait: RecoveryWait = {
   },
 };
 
-test("conductor hold rejection: expired wait with a boundary hold", async () => {
-  using f = fixture({ clock: () => now });
-  const before = f.store.transitionV2Task(f.taskId, 0, {
-    stage: "plan",
-    reason: "credential-leak",
-    holdReason: "credential-leak",
-  })!;
-  // Bypass the waiting-list query's hold filter, while leaving the row current.
-  f.store.waitingV2Tasks = () => [{ state: before, wait }];
-  const events = () => f.store.listEvents({ subjectId: f.taskId, limit: 30 });
-  const oldEvents = events();
-  const tick = () => f.conductor().tick();
-  if (legacy) {
-    assert.equal(await tick(), true);
-    assert.partialDeepStrictEqual(f.stage(), {
-      stage: before.stage,
-      holdReason: "recovery-deadline-passed",
-      roundTrips: before.roundTrips,
-      journalAttempt: before.journalAttempt,
-      revision: before.revision + 1,
-    });
-    assert.deepEqual(
-      events()
-        .slice(0, 2)
-        .map(({ kind }) => kind),
-      ["task.stage-changed", "task.recovery-wait-finished"],
-    );
-  } else {
-    await assert.rejects(tick(), { code: "invalid-params" });
-    assert.deepEqual(f.stage(), before);
-    assert.deepEqual(events(), oldEvents);
-  }
-  assert.deepEqual(f.calls, []);
-  assert.deepEqual(f.journal(), []);
-});
+for (const holdReason of [
+  "withdraw-pending",
+  "planner-overturn-pending",
+  "merged-unbound",
+  "credential-leak",
+  "host-check-interrupted",
+]) {
+  test(`conductor hold rejection: expired wait with a boundary hold (${holdReason})`, async () => {
+    using f = fixture({ clock: () => now });
+    const before = f.store.transitionV2Task(f.taskId, 0, {
+      stage: "plan",
+      reason: holdReason,
+      holdReason,
+    })!;
+    // Bypass the waiting-list query's hold filter, while leaving the row current.
+    f.store.waitingV2Tasks = () => [{ state: before, wait }];
+    const events = () => f.store.listEvents({ subjectId: f.taskId, limit: 30 });
+    const oldEvents = events();
+    const tick = () => f.conductor().tick();
+    if (legacy) {
+      assert.equal(await tick(), true);
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: before.stage,
+        holdReason: "recovery-deadline-passed",
+        roundTrips: before.roundTrips,
+        journalAttempt: before.journalAttempt,
+        revision: before.revision + 1,
+      });
+      assert.deepEqual(
+        events()
+          .slice(0, 2)
+          .map(({ kind }) => kind),
+        ["task.stage-changed", "task.recovery-wait-finished"],
+      );
+    } else {
+      assert.equal(await tick(), true);
+      assert.deepEqual(f.stage(), before);
+      assert.deepEqual(events().slice(1), oldEvents);
+      assert.equal(events()[0]?.kind, "task.hold-command-rejected");
+      assert.deepEqual(events()[0]?.data, {
+        revision: before.revision,
+        stage: before.stage,
+        holdReason,
+      });
+      assert.deepEqual(f.errors, [
+        { taskId: f.taskId, code: "hold-command-rejected" },
+      ]);
+    }
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.journal(), []);
+  });
+}
 
 for (const scenario of ["elapsed", "wait", "stage-limit", "budget"] as const) {
   test(`conductor hold rejection: recovery ${scenario} with a saved hold`, () => {

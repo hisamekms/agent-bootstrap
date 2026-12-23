@@ -42,8 +42,8 @@ function restoreReference(path: string) {
     {
       name: "wait",
       start:
-        '      const changed = store.workflowWrite((db, audit) => {\n        if (v2Task(db, state.taskId)?.revision !== state.revision) return null;\n        if (result === "human")',
-      end: "      if (changed) return true;\n    }\n    const outage",
+        "      if (this.#taskBusy(state.taskId)) continue;\n      const now = this.#now();",
+      end: "    }\n    const outage = observation?.outage;",
     },
     {
       name: "configuration",
@@ -62,7 +62,13 @@ function restoreReference(path: string) {
     const last = source.indexOf(end, first);
     assert.ok(first >= 0 && last > first, name);
     assert.equal(source.indexOf(start, first + start.length), -1, name);
-    return { start: first, end: last, text: fixture(name) };
+    return {
+      start: first,
+      end: last,
+      text:
+        fixture(name) +
+        (name === "wait" ? "      if (changed) return true;\n" : ""),
+    };
   });
   return [...methods, ...blocks]
     .sort((left, right) => right.start - left.start)

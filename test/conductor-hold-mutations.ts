@@ -197,14 +197,16 @@ const runtimeMutations: Mutation[] = [
     file: recoveryHoldCases,
     pattern: "conductor hold rejection: expired wait",
     label: "wait deadline writes through command rejection",
-    before: `const change = requireTaskHold(state, (flow) =>
-            taskFlowFromAnyState.holdRecoveryDeadline(flow, {
-              fromWait: true,
-            }),
-          );`,
-    after: `const change = decideTaskFlowChange(state, (flow) =>
-            taskFlowFromAnyState.holdRecoveryDeadline(flow, { fromWait: true }),
-          ) ?? { stage: state.stage, holdReason: "recovery-deadline-passed" };`,
+    before: `if (!change?.holdReason) {
+            this.#recordRejectedHold(db, audit, state.taskId);
+            return "hold-rejected" as const;
+          }`,
+    after: `if (!change?.holdReason) {
+            finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);
+            return transitionV2Task(db, audit, state.taskId, state.revision, {
+              stage: state.stage, reason: "recovery-deadline-passed", holdReason: "recovery-deadline-passed",
+            });
+          }`,
   },
   {
     path: runtimePath,
@@ -253,9 +255,25 @@ const runtimeMutations: Mutation[] = [
   {
     path: runtimePath,
     pattern: "conductor hold guard: a rejected stall",
-    label: "task error handling replaces a rejected hold",
-    before: "    if (error instanceof ConductorHoldRejected) throw error;",
+    label: "task error handling loses rejection audit",
+    before: `    if (error instanceof ConductorHoldRejected)
+      return this.#stopRejectedTask(taskId, execution);`,
     after: "",
+  },
+  {
+    path: runtimePath,
+    pattern: "conductor hold guard: a rejected stall",
+    label: "the scheduler ends its tick after a rejected Task used a slot",
+    before: "                usedVmSlot = false;",
+    after: "",
+  },
+  {
+    path: runtimePath,
+    pattern: "conductor hold guard: a rejected error hold",
+    label: "a rejection from the fallback command escapes to the scheduler",
+    before:
+      "      if (!(failure instanceof ConductorHoldRejected) || probe) throw failure;",
+    after: "      throw failure;",
   },
   {
     path: runtimePath,
@@ -268,15 +286,57 @@ const runtimeMutations: Mutation[] = [
     path: runtimePath,
     pattern: "conductor hold probe difference",
     label: "probe rejection is raised before restoring the recovery hold",
-    before: "          rejectedHold = error;",
+    before: "          holdRejected = turn.holdRejected = true;",
     after: "          throw error;",
   },
   {
     path: runtimePath,
-    pattern: "conductor hold probe difference",
-    label: "probe cleanup hides the hold rejection from the scheduler",
-    before: "        if (rejectedHold) throw rejectedHold;",
+    pattern: "conductor hold probe difference: .*after a write",
+    label: "probe cleanup leaves a committed Task unheld after rejection",
+    before: `          if (holdRejected)
+            this.#recordRejectedHold(db, audit, task.id, restoredHold);`,
     after: "",
+  },
+  {
+    path: "src/local-orchestrator/host-outage-probe.ts",
+    pattern: "conductor hold probe difference: .*before expiry",
+    label: "probe cleanup omits the recorded handoff to a human",
+    before: `  if (rejectedHold)
+    finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "human");`,
+    after: "",
+  },
+  {
+    path: runtimePath,
+    file: recoveryHoldCases,
+    pattern: "conductor hold rejection: expired wait",
+    label: "rejection cleanup overwrites an existing hold",
+    before: `      !state.holdReason &&
+      state.stage !== "done" &&`,
+    after: `      state.stage !== "done" &&`,
+  },
+  {
+    path: runtimePath,
+    pattern: "conductor hold terminal wait difference: .*retry due\\)",
+    label: "a terminal saved wait proceeds to automatic resume",
+    before: `        state.stage === "done" || state.stage === "withdrawn"
+          ? "hold-rejected"
+          : evaluateResume(`,
+    after: "        evaluateResume(",
+  },
+  {
+    path: runtimePath,
+    pattern:
+      "conductor hold terminal wait difference: .*retry due during outage",
+    label: "an outage probe sees an already rejected terminal Task",
+    before: "waiting.filter(({ state }) => !rejectedWaits.has(state.taskId)),",
+    after: "waiting,",
+  },
+  {
+    path: "src/local-orchestrator/workflow-store.ts",
+    pattern: "conductor hold terminal wait difference",
+    label: "a rejected saved wait is eligible again after reopening the store",
+    before: "AND e.kind = 'task.hold-command-rejected'",
+    after: "AND e.kind = 'task.recovery-wait-finished'",
   },
 ];
 const mutations = [
@@ -288,7 +348,10 @@ const mutations = [
 if (import.meta.main) {
   for (const [file, pattern] of [
     [modelTests, "Conductor hold model"],
-    [undefined, "conductor hold (parity|guard|probe difference)"],
+    [
+      undefined,
+      "conductor hold (parity|guard|probe difference|terminal wait difference)",
+    ],
     [recoveryHoldCases, "conductor hold rejection"],
   ] as const) {
     const baseline = runConductorHoldTests({

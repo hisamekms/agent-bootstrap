@@ -153,6 +153,7 @@ import { GitIntegrationError, runLocalGit } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
 import {
   configurationInvalidHold,
+  conductorErrorHold,
   environmentResolutionHold,
   hostOutageHold,
   journalAttemptLimitHold,
@@ -525,6 +526,7 @@ class ConductorTurn {
   completion!: Promise<boolean>;
   ordinaryWait = false;
   interrupted = false;
+  holdRejected = false;
   requestedVm = false;
   vmBlocked = false;
   overtakes = 0;
@@ -586,7 +588,7 @@ class ConductorTurn {
     this.hostProbes.clear();
     if (wait) await step.promise;
     else void step.promise.catch(() => {});
-    return true;
+    return !this.holdRejected;
   }
 }
 
@@ -950,7 +952,7 @@ export class Conductor {
         try {
           const result = settled;
           store.withoutConductorExecution(() =>
-            this.#options.onCompletion?.(result, changed),
+            this.#options.onCompletion?.(result, changed || turn.holdRejected),
           );
         } catch (error) {
           failure = { error };
@@ -1184,14 +1186,19 @@ export class Conductor {
       if (changed) return true;
     }
     const waiting = store.waitingV2Tasks();
+    const rejectedWaits = new Set<string>();
     for (const { state, wait } of waiting) {
       if (this.#taskBusy(state.taskId)) continue;
       const now = this.#now();
-      const result = evaluateResume(
-        wait.stop,
-        now,
-        observation?.recoveredOutageEventIds,
-      );
+      // A terminal Task cannot resume or provide a host outage probe.
+      const result =
+        state.stage === "done" || state.stage === "withdrawn"
+          ? "hold-rejected"
+          : evaluateResume(
+              wait.stop,
+              now,
+              observation?.recoveredOutageEventIds,
+            );
       if (
         result === "wait" ||
         (result === "resume" && (now < wait.startedAtMs || observation?.outage))
@@ -1199,13 +1206,20 @@ export class Conductor {
         continue;
       const changed = store.workflowWrite((db, audit) => {
         if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
-        if (result === "human") {
-          const change = requireTaskHold(state, (flow) =>
-            taskFlowFromAnyState.holdRecoveryDeadline(flow, {
-              fromWait: true,
-            }),
-          );
-          finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);
+        if (result === "hold-rejected" || result === "human") {
+          const change =
+            result === "human"
+              ? decideTaskFlowChange(state, (flow) =>
+                  taskFlowFromAnyState.holdRecoveryDeadline(flow, {
+                    fromWait: true,
+                  }),
+                )
+              : null;
+          if (!change?.holdReason) {
+            this.#recordRejectedHold(db, audit, state.taskId);
+            return "hold-rejected" as const;
+          }
+          finishV2RecoveryWait(db, audit, state.taskId, wait, now, "human");
           return transitionV2Task(db, audit, state.taskId, state.revision, {
             ...change,
             reason: change.holdReason,
@@ -1222,14 +1236,21 @@ export class Conductor {
           ...wait.retryFields,
         });
       });
-      if (changed) return true;
+      if (changed === "hold-rejected") {
+        this.#notifyRejectedHold(state.taskId);
+        rejectedWaits.add(state.taskId);
+      } else if (changed) return true;
     }
     const outage = observation?.outage;
-    if (
-      outage &&
-      (await this.#probeHostOutage(outage, latestProbe, waiting, waitForWork))
-    )
-      return true;
+    const probe = outage
+      ? await this.#probeHostOutage(
+          outage,
+          latestProbe,
+          waiting.filter(({ state }) => !rejectedWaits.has(state.taskId)),
+          waitForWork,
+        )
+      : false;
+    if (probe === true) return true;
     const canContinueInvestigator = () =>
       this.#canContinue() &&
       !store.hostCheckJob() &&
@@ -1269,7 +1290,7 @@ export class Conductor {
       )
     )
       return true;
-    let transitioned = false;
+    let transitioned = rejectedWaits.size > 0 || probe === "hold-rejected";
     let usedVmSlot = false;
     const skipped = new Set(
       this.executions.flatMap(({ taskId, work }) =>
@@ -1431,11 +1452,15 @@ export class Conductor {
                 slotConfigError,
                 turn.execution,
               );
-              if (!stop) {
+              if (stop !== true) {
                 transitioned = true;
                 skipped.add(taskId);
               }
-              return stop;
+              if (stop === "hold-rejected") {
+                turn.holdRejected = true;
+                usedVmSlot = false;
+              }
+              return stop === true;
             }
           },
           choice?.order,
@@ -1448,8 +1473,10 @@ export class Conductor {
         }
       } catch (error) {
         if (launched) throw error;
-        if (this.#handleTaskError(taskId, error, slotConfigError)) return true;
+        if (this.#handleTaskError(taskId, error, slotConfigError) === true)
+          return true;
         transitioned = true;
+        skipped.add(taskId);
         continue;
       }
       const changed = store.v2Task(taskId)?.revision !== revision;
@@ -1926,7 +1953,8 @@ export class Conductor {
     const { retryAtMs } = wait.stop.condition;
     const task = store.getTask(state.taskId);
     if (!task) return false;
-    return this.#launch(
+    let holdRejected = false;
+    const launched = await this.#launch(
       { work: "stage", task: state },
       waitForWork,
       async (turn) => {
@@ -1995,7 +2023,6 @@ export class Conductor {
         }, turn.execution);
         if (!started) return false;
         turn.execution.hostOutageProbe = started.probe;
-        let rejectedHold: ConductorHoldRejected | undefined;
         try {
           try {
             await this.#tickTask(
@@ -2020,11 +2047,12 @@ export class Conductor {
           }
         } catch (error) {
           if (!(error instanceof ConductorHoldRejected)) throw error;
-          // The probe already cleared the wait in a committed transaction.
-          rejectedHold = error;
+          holdRejected = turn.holdRejected = true;
+          conductorResult(store, "failed");
         }
         store.conductorWrite((db, audit) => {
           const latest = latestHostOutageProbe(db);
+          const restoredHold = state.holdReason ?? conductorErrorHold(false);
           if (
             latest?.probe.executionId === started.probe.executionId &&
             !latest.finished
@@ -2039,13 +2067,17 @@ export class Conductor {
               undefined,
               current?.journalAttempt === started.probe.journalAttempt &&
                 current.revision !== started.probe.revision,
+              holdRejected ? { previousHold: restoredHold } : undefined,
             );
           }
+          if (holdRejected)
+            this.#recordRejectedHold(db, audit, task.id, restoredHold);
         }, turn.execution);
-        if (rejectedHold) throw rejectedHold;
-        return true;
+        if (holdRejected) this.#notifyRejectedHold(task.id);
+        return !holdRejected;
       },
     );
+    return holdRejected ? "hold-rejected" : launched;
   }
 
   #launchGoal(
@@ -2371,8 +2403,8 @@ export class Conductor {
     slotConfigError?: ConfigError,
     execution?: ConductorExecution,
   ) {
-    // A rejected hold must not be replaced by a generic conductor-error hold.
-    if (error instanceof ConductorHoldRejected) throw error;
+    if (error instanceof ConductorHoldRejected)
+      return this.#stopRejectedTask(taskId, execution);
     const { onTaskError, store } = this.#options;
     const code =
       error instanceof ConfigError
@@ -2446,9 +2478,61 @@ export class Conductor {
       );
     // The correction invalidates the execution's Task version. The host can
     // still close its own probe while leaving the pending Task revision intact.
-    if (!(pending ? store.withoutConductorExecution(write) : write()))
-      throw error;
+    try {
+      if (!(pending ? store.withoutConductorExecution(write) : write()))
+        throw error;
+    } catch (failure) {
+      if (!(failure instanceof ConductorHoldRejected) || probe) throw failure;
+      return this.#stopRejectedTask(taskId, execution);
+    }
     return pending;
+  }
+
+  #stopRejectedTask(taskId: string, execution?: ConductorExecution) {
+    const { store } = this.#options;
+    conductorResult(store, "failed");
+    store.workflowWrite(
+      (db, audit) => this.#recordRejectedHold(db, audit, taskId),
+      execution,
+    );
+    this.#notifyRejectedHold(taskId);
+    return "hold-rejected" as const;
+  }
+
+  #recordRejectedHold(
+    db: Connection,
+    audit: WorkflowAudit,
+    taskId: string,
+    fallback = conductorErrorHold(false),
+  ) {
+    const state = v2Task(db, taskId);
+    if (!state) return;
+    let stopped = state;
+    // Preserve the stage and any existing hold. An unheld Task needs a
+    // fallback to stay out of scheduling after a rejection.
+    if (
+      !state.holdReason &&
+      state.stage !== "done" &&
+      state.stage !== "withdrawn"
+    )
+      stopped =
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: state.stage,
+          reason: "hold-command-rejected",
+          holdReason: fallback,
+        }) ?? state;
+    audit.append("task.hold-command-rejected", "task", taskId, {
+      revision: stopped.revision,
+      stage: stopped.stage,
+      holdReason: stopped.holdReason,
+    });
+  }
+
+  #notifyRejectedHold(taskId: string) {
+    const { store, onTaskError } = this.#options;
+    store.withoutConductorExecution(() =>
+      onTaskError?.(taskId, "hold-command-rejected"),
+    );
   }
 
   async #tickTask(
