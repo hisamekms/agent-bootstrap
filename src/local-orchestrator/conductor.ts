@@ -117,9 +117,13 @@ const eventCommands = {
   "approval-void": commands.approvalVoid,
   "operator-approve": commands.operatorApprove,
   "operator-revise": commands.operatorRevise,
-  "planner-overturned": commands.operatorOverturnPlanner,
+  "planner-overturned": (
+    flow: Workflow.TaskFlow,
+    limits: { maxRetries: number },
+  ) =>
+    commands.operatorOverturnPlanner(flow, { ...limits, source: "Immediate" }),
   "operator-withdraw": commands.operatorWithdraw,
-  "operator-resume": commands.operatorResume,
+  "operator-resume": commands.resumeHeld,
   "pr-opened": commands.prOpened,
   "pr-merged": commands.prMerged,
   "pr-closed": commands.prClosed,

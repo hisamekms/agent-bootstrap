@@ -815,6 +815,16 @@ for (const [label, stop, nowMs, recovered, expected] of [
   });
 }
 
+test("null host time cannot authorize a generated deadline or resume decision", () => {
+  const now = null as unknown as number;
+  assert.deepEqual(classifyStop(outage, now), {
+    kind: "human-only",
+    code: "host-network-outage",
+    reason: "deadline-expired",
+  });
+  assert.equal(evaluateResume(outageWait, now, ["outage-1"]), "human");
+});
+
 type RecoverableStop = Extract<StopReason, { kind: "recoverable" }>;
 
 for (const [label, deadline] of [

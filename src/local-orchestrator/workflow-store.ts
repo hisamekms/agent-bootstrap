@@ -1098,6 +1098,20 @@ export function v2RecoveryWait(
   return row?.wait ? (JSON.parse(row.wait) as RecoveryWait) : null;
 }
 
+export function v2InvalidRecoveryWait(db: Connection, task: V2Task): boolean {
+  const latest = db
+    .query<{ invalid: number }>(
+      `SELECT json_extract(data, '$.revision') IS ?2
+         AND json_type(data, '$.recoveryWait') IS NOT NULL
+         AND (json_extract(data, '$.hold') IS NOT ?3 OR NOT ${v2RecoveryWaitRecorded("data")}) AS invalid
+       FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+         AND kind = 'task.stage-changed'
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(task.taskId, task.revision, task.holdReason);
+  return latest?.invalid === 1;
+}
+
 export function v2RecoverySnapshot(
   db: Connection,
   taskId: string,

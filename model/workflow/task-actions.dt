@@ -68,11 +68,17 @@ context Workflow {
     stage == TaskActionStage.Check && configured && headMatches && baseMatches
   }
 
+  function taskHoldAllowsOperatorResume(code: String, checking: Bool, plannerOverturnBoundaryHeld: Bool): Bool {
+    taskIsHeld(code) && code != "executor-question" && code != plannerOverturnPendingHold() && code != "merged-unbound" &&
+      !(checking && !plannerOverturnBoundaryHeld && (code == questionAnswerCredentialHold() || code == "scan-incomplete"))
+  }
+
   function resumableTaskActionHold(state: TaskActionState, plannerOverturnBoundaryHeld: Bool): Bool {
-    validTaskActionState(state) && state.hold.kind == TaskActionHold.Held &&
-      !taskActionHoldMatches(state.hold, "executor-question") && !taskActionHoldMatches(state.hold, "planner-overturn-pending") && !taskActionHoldMatches(state.hold, "merged-unbound") &&
-      !(state.stage == TaskActionStage.Check && !plannerOverturnBoundaryHeld &&
-        (taskActionHoldMatches(state.hold, "credential-leak") || taskActionHoldMatches(state.hold, "scan-incomplete")))
+    validTaskActionState(state) && match (state.hold) {
+      Held { code } => taskHoldAllowsOperatorResume(code, state.stage == TaskActionStage.Check, plannerOverturnBoundaryHeld),
+      NoHold => false,
+      Invalid => false
+    }
   }
 
   function taskActionReviewReady(action: TaskAction, state: TaskActionState, hasPr: Bool, publishReady: Bool, latestReviewKind: String, unresolvedMerge: Bool): Bool {

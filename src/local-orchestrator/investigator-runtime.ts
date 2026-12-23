@@ -107,6 +107,7 @@ import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import type { Connection } from "./store.ts";
 import {
   hasRejectedTaskHold,
+  holdCommandRejected,
   recordRejectedTaskHold,
 } from "./task-hold-rejection.ts";
 import {
@@ -1955,7 +1956,7 @@ async function replan(
       [task],
       replacement,
     );
-    if (!reason) return true;
+    if (!reason || reason === holdCommandRejected) return true;
     if (reason === "stale-planner-answer") return retryScopeReplan(reason);
     return fail(scopeLimitReached() ? "replan-limit" : reason);
   } catch (error) {

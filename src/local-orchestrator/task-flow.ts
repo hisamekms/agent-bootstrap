@@ -3,6 +3,8 @@ import { ok, Workflow } from "../generated/domain/index.ts";
 const unchanged = { set: {}, events: {} };
 const setHold = (hold: string) => ({ set: { hold }, events: {} });
 const clearHold = setHold("");
+const resumedWithdrawal = (mergeInFlight: boolean) =>
+  setHold(Workflow.resumedWithdrawalHold(mergeInFlight));
 const plannerOverturnPending = setHold(Workflow.plannerOverturnPendingHold());
 const withdrawalPending = setHold(Workflow.withdrawalPendingHold());
 const approvalInputsUnavailable = setHold(
@@ -37,6 +39,7 @@ const interruptionHold = (
   params: Workflow.InterruptedTaskFlowParams,
 ) => setHold(Workflow.taskInterruptionHold(flow.hold, params.limitReached));
 
+const mergeReviewChoice = Workflow.checkRestartMergeReviewTaskFlowChoice({});
 const interruptionChoice = Workflow.checkInterruptedTaskFlowChoice({});
 const scopeRequestChoice = Workflow.checkScopeRequestedTaskFlowChoice({});
 
@@ -117,7 +120,7 @@ export const taskFlowCommands = {
     HumanReview: withdraw,
     MergeQueue: withdraw,
   }),
-  operatorResume: Workflow.decideOperatorResumeTaskFlow({
+  resumeHeld: Workflow.decideResumeHeldTaskFlow({
     Plan: () => ok({ Plan: clearHold }),
     Implement: () => ok({ Implement: clearHold }),
     Check: () => ok({ Check: clearHold }),
@@ -125,6 +128,54 @@ export const taskFlowCommands = {
     HumanReview: () => ok({ HumanReview: clearHold }),
     MergeQueue: () => ok({ MergeQueue: clearHold }),
   }),
+  resumeWithdrawal: Workflow.decideResumeWithdrawalTaskFlow({
+    Plan: (_, { mergeInFlight }) =>
+      ok({ Plan: resumedWithdrawal(mergeInFlight) }),
+    Implement: (_, { mergeInFlight }) =>
+      ok({ Implement: resumedWithdrawal(mergeInFlight) }),
+    Check: (_, { mergeInFlight }) =>
+      ok({ Check: resumedWithdrawal(mergeInFlight) }),
+    AiReview: (_, { mergeInFlight }) =>
+      ok({ AiReview: resumedWithdrawal(mergeInFlight) }),
+    HumanReview: (_, { mergeInFlight }) =>
+      ok({ HumanReview: resumedWithdrawal(mergeInFlight) }),
+    MergeQueue: (_, { mergeInFlight }) =>
+      ok({ MergeQueue: resumedWithdrawal(mergeInFlight) }),
+  }),
+  resumeCollisionRebuild: Workflow.decideResumeCollisionRebuildTaskFlow({
+    Implement: rebuild,
+  }),
+  resumeEnvironmentResolution:
+    Workflow.decideResumeEnvironmentResolutionTaskFlow({
+      Implement: rebuild,
+    }),
+  resumeMergeMethod: Workflow.decideResumeMergeMethodTaskFlow({
+    MergeQueue: () => ok({ MergeQueue: clearHold }),
+  }),
+  resumeDuringOutage: Workflow.decideResumeDuringOutageTaskFlow({
+    Plan: () => ok({ Plan: unchanged }),
+    Implement: () => ok({ Implement: unchanged }),
+    Check: () => ok({ Check: unchanged }),
+    AiReview: () => ok({ AiReview: unchanged }),
+    HumanReview: () => ok({ HumanReview: unchanged }),
+    MergeQueue: () => ok({ MergeQueue: unchanged }),
+  }),
+  resumePlannerQuestion: Workflow.decideResumePlannerQuestionTaskFlow({
+    Implement: rebuild,
+  }),
+  restartMergeReview: Workflow.decideRestartMergeReviewTaskFlow(
+    (flow, params) =>
+      mergeReviewChoice(flow, params).recheck
+        ? ok({ recheck: clearHold })
+        : ok({ rereview: clearHold }),
+  ),
+  withdrawForPlannerReplacement:
+    Workflow.decideWithdrawForPlannerReplacementTaskFlow({
+      Plan: withdraw,
+      Implement: withdraw,
+      Check: withdraw,
+      AiReview: withdraw,
+    }),
   prOpened: Workflow.decidePrOpenedTaskFlow({
     HumanReview: () => ok({ HumanReview: unchanged }),
   }),

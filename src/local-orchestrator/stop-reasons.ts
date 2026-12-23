@@ -253,6 +253,8 @@ function stopField(input: unknown, key: string): unknown {
   return Object.getOwnPropertyDescriptor(input, key)?.value;
 }
 
+// DomainTrail の Int? は undefined を欠損として扱う。null を含む外部の時刻は
+// 必ず safeTime に通してから生成関数に渡す。
 function safeTime(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value)
     ? value
@@ -381,7 +383,8 @@ export function evaluateResume(
   nowMs: number,
   recoveredOutageEventIds: readonly string[] = [],
 ): "wait" | "resume" | "human" {
-  if (!Number.isSafeInteger(nowMs)) return "human";
+  const now = safeTime(nowMs);
+  if (now === undefined) return "human";
   const deadline = observedRecoveryDeadline(stop.deadlineMs);
   const { condition } = stop;
   if (condition === null || typeof condition !== "object") return "human";
@@ -389,7 +392,7 @@ export function evaluateResume(
     condition.kind === "time" ? safeTime(condition.retryAtMs) : undefined;
   return resumeDecisionNames[
     evaluateStopResume(
-      nowMs,
+      now,
       deadline,
       condition.kind === "time",
       retryAtMs,

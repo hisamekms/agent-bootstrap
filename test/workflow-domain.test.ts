@@ -104,6 +104,15 @@ const sequenceSpec = {
           arbitrary: fc.constant({ ...plan, state: "Implement" as const }),
         },
         {
+          weight: 1,
+          arbitrary: fc.record({
+            id: fc.constant(plan.id),
+            state: fc.constant("MergeQueue" as const),
+            roundTrips: fc.integer({ min: 0, max: 7 }),
+            hold: fc.constantFrom("merge-method-not-allowed", "approval-stale"),
+          }),
+        },
+        {
           weight: 7,
           arbitrary: fc.record({
             id: fc.constant(plan.id),

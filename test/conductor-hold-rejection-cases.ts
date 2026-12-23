@@ -3,6 +3,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import {
+  reservedConductorExecutions,
+  type ConductorExecution,
+} from "../src/local-orchestrator/conductor-execution.ts";
 import type { Connection } from "../src/local-orchestrator/store.ts";
 import type { RecoveryAttempt } from "../src/local-orchestrator/stop-reasons.ts";
 import {
@@ -17,6 +21,10 @@ import {
 import { at, base, digest, fixture } from "./conductor-fixture.ts";
 
 type RecoveryHoldTestMethods = {
+  stopRejectedTask(
+    taskId: string,
+    execution: ConductorExecution,
+  ): "hold-rejected";
   holdExpiredRecovery(state: V2Task): boolean;
   scheduleRecovery(
     db: Connection,
@@ -206,4 +214,48 @@ for (const scenario of ["elapsed", "wait", "stage-limit", "budget"] as const) {
       );
     }
   });
+}
+
+if (!legacy) {
+  for (const prior of ["succeeded", undefined] as const) {
+    test(`conductor hold rejection: failed audit restores result flags (${prior})`, () => {
+      using f = fixture();
+      const before = f.stage();
+      const execution = f.store.reserveConductorExecution(randomUUID(), {
+        work: "stage",
+        task: before,
+      })!;
+      execution.applyingResult = prior !== undefined;
+      if (prior !== undefined) execution.outcome = prior;
+      const events = f.store.listEvents({ limit: 100 });
+      const conductor = f.conductor() as unknown as {
+        recoveryHoldTestMethods: RecoveryHoldTestMethods;
+      };
+      f.store.workflowRead((db) =>
+        db.exec(`CREATE TEMP TRIGGER reject_hold_audit BEFORE INSERT ON events
+        WHEN NEW.kind = 'task.hold-command-rejected'
+        BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+      );
+      try {
+        assert.throws(
+          () =>
+            f.store.runConductorExecution(execution, () =>
+              conductor.recoveryHoldTestMethods.stopRejectedTask(
+                f.taskId,
+                execution,
+              ),
+            ),
+          { code: "write-failed" },
+        );
+        assert.equal(execution.applyingResult, prior !== undefined);
+        assert.equal(execution.outcome, prior);
+        assert.deepEqual(f.stage(), before);
+        assert.deepEqual(f.store.listEvents({ limit: 100 }), events);
+        assert.deepEqual(f.errors, []);
+      } finally {
+        // 書き込み失敗で Store が隔離されたため、テストのプロセス内予約だけを解放する。
+        reservedConductorExecutions.delete(execution.id);
+      }
+    });
+  }
 }
