@@ -1054,6 +1054,37 @@ export const v2HoldCommandRejected = (taskId: string, revision: string) =>
       AND json_extract(e.data, '$.revision') = ${revision}
   )`;
 
+// Validate the persisted wait before using it as automatic work or hiding the hold.
+export function v2RecoveryWaitRecorded(data: string) {
+  const path = (field: string) => `'$.recoveryWait.${field}'`;
+  const value = (field: string) => `json_extract(${data}, ${path(field)})`;
+  const type = (field: string) => `json_type(${data}, ${path(field)})`;
+  const time = (field: string) =>
+    `(${type(field)} IS 'integer' AND ${value(field)} BETWEEN -8640000000000000 AND 8640000000000000)`;
+  const evidence = (field: string) =>
+    `(${type(field)} IS 'text' AND trim(${value(field)}) <> '')`;
+  return `(${value("stop.kind")} IS 'recoverable'
+    AND ${type("stop.code")} IS 'text'
+    AND ${value("stop.code")} IS json_extract(${data}, '$.hold')
+    AND ${time("startedAtMs")} AND ${time("stop.deadlineMs")}
+    AND ((${value("stop.condition.kind")} IS 'time'
+      AND ${time("stop.condition.retryAtMs")} AND ${evidence("stop.condition.hostResponseId")})
+      OR (${value("stop.condition.kind")} IS 'condition'
+      AND ${evidence("stop.condition.outageEventId")}))
+    AND (${type("retryFields")} IS NULL OR (${type("retryFields")} IS 'object'
+      AND NOT EXISTS (SELECT 1 FROM json_each(${data}, ${path("retryFields")})
+        WHERE key <> 'journalAttempt' OR type <> 'integer'
+          OR value NOT BETWEEN 0 AND ${MAX_V2_JOURNAL_ATTEMPT})))
+    AND (${type("resumeRecovery")} IS NULL OR ${type("resumeRecovery")} IS 'true'))`;
+}
+
+export const v2CurrentRecoveryWait = (taskId: string, revision: string) =>
+  `(SELECT CASE WHEN json_extract(e.data, '$.revision') = ${revision}
+       AND ${v2RecoveryWaitRecorded("e.data")} THEN json_extract(e.data, '$.recoveryWait') END
+     FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = ${taskId}
+       AND e.kind = 'task.stage-changed' AND NOT ${v2HoldCommandRejected(taskId, revision)}
+     ORDER BY e.rowid DESC LIMIT 1)`;
+
 export function v2RecoveryWait(
   db: Connection,
   task: V2Task,
@@ -1061,10 +1092,7 @@ export function v2RecoveryWait(
   // A rejected wait needs operator attention for this version of the Task.
   const row = db
     .query<{ wait: string | null }>(
-      `SELECT json_extract(data, '$.recoveryWait') AS wait
-       FROM events WHERE subject_kind = 'task' AND subject_id = ?1
-       AND kind = 'task.stage-changed' AND NOT ${v2HoldCommandRejected("?1", "?2")}
-       ORDER BY rowid DESC LIMIT 1`,
+      `SELECT ${v2CurrentRecoveryWait("?1", "?2")} AS wait`,
     )
     .get(task.taskId, task.revision);
   return row?.wait ? (JSON.parse(row.wait) as RecoveryWait) : null;

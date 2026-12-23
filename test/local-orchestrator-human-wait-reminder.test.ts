@@ -34,6 +34,7 @@ import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import {
   transitionV2Task,
+  type RecoveryWait,
   type WorkflowAudit,
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
@@ -688,7 +689,25 @@ test("a recovery hold is excluded and downtime produces only the highest stage",
   const source = { store, target: fixture.root };
   const goalId = registerGoal(store);
   const recovery = registerTask(store, goalId, "Recovery");
-  holdTask(store, recovery.taskId, "usage-limit");
+  const now = Date.now();
+  store.transitionV2Task(recovery.taskId, 0, {
+    stage: "plan",
+    holdReason: "rate-limited",
+    reason: "rate-limited",
+    recoveryWait: {
+      startedAtMs: now,
+      stop: {
+        kind: "recoverable",
+        code: "rate-limited",
+        deadlineMs: now + hour,
+        condition: {
+          kind: "time",
+          retryAtMs: now + 1000,
+          hostResponseId: "fixture",
+        },
+      },
+    },
+  });
   store.workflowWrite((_db, audit) =>
     audit.append("goal.v2-held", "goal", goalId, { reason: "usage-limit" }),
   );
@@ -715,6 +734,64 @@ test("a recovery hold is excluded and downtime produces only the highest stage",
       ({ subject }) => subject.taskId === recovery.taskId,
     )?.reminder,
   );
+});
+
+test("Tasks held without usable recovery waits stay visible and start human reminders", () => {
+  using fixture = orchestratorFixture("human-wait-recovery-");
+  const { store } = fixture;
+  const source = { store, target: fixture.root };
+  const goalId = registerGoal(store);
+  const now = Date.now();
+  const holds = [
+    "usage-limit",
+    "rate-limit",
+    "rate-limited",
+    "host-network-outage",
+    "transient-stage-retry",
+  ];
+  const taskIds = holds.map((code) => {
+    const { taskId } = registerTask(store, goalId, code);
+    store.transitionV2Task(taskId, 0, {
+      stage: "plan",
+      holdReason: code,
+      reason: code,
+      ...(code === "rate-limited" && {
+        // An old stop classification by itself is not a scheduled wait.
+        stop: {
+          kind: "recoverable",
+          code,
+          deadlineMs: now + hour,
+          condition: {
+            kind: "time",
+            retryAtMs: now + 1000,
+            hostResponseId: "fixture",
+          },
+        },
+      }),
+      ...(code === "host-network-outage" && {
+        recoveryWait: { startedAtMs: now } as RecoveryWait,
+      }),
+    });
+    return taskId;
+  });
+
+  assert.deepEqual(store.waitingV2Tasks(), []);
+  assert.equal(countHumanWaits(source), holds.length);
+  assert.equal(operatorNow(source).yourTurn.count, holds.length);
+  assert.equal(
+    remindHumanWaits(source, undefined, () => now + 2 * hour).size,
+    holds.length,
+  );
+  for (const taskId of taskIds) {
+    const events = store.listEvents({ subjectId: taskId, limit: 10 });
+    const entry = events.find(({ kind }) => kind === "task.stage-changed");
+    const receipt = events.find(({ kind }) => kind === humanWaitReminderEvent);
+    assert.ok(entry);
+    assert.partialDeepStrictEqual(receipt?.data, {
+      since: entry.at,
+      waitId: `task-human-wait:${entry.id}`,
+    });
+  }
 });
 
 for (const legacyAfterHandoff of [false, true]) {

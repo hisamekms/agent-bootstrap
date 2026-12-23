@@ -1729,7 +1729,11 @@ for (const hold of [
       stage: "implement",
       reason: "fixture-hold",
       holdReason:
-        hold === "investigator-replan" ? "investigator-replan" : "needs-scope",
+        hold === "recovery wait"
+          ? "rate-limited"
+          : hold === "investigator-replan"
+            ? "investigator-replan"
+            : "needs-scope",
       ...(hold === "recovery wait" && {
         recoveryWait: {
           startedAtMs: now,
@@ -1737,9 +1741,13 @@ for (const hold of [
             kind: "recoverable",
             code: "rate-limited",
             deadlineMs: now + 3_600_000,
-            condition: { kind: "time", retryAtMs: now + 60_000 },
+            condition: {
+              kind: "time",
+              retryAtMs: now + 60_000,
+              hostResponseId: "fixture",
+            },
           },
-        } as never,
+        } as const,
       }),
     });
     if (hold === "active Investigator")

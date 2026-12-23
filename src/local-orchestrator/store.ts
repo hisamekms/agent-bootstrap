@@ -164,6 +164,7 @@ import {
   recordV2RecoveryDuration,
   resetV2RecoveryBudget,
   v2RecoveryWait,
+  v2CurrentRecoveryWait,
   v2HoldCommandRejected,
   v2PlannerOverturnBoundaryHeld,
   v2RecordedRecoveryUsage,
@@ -1590,10 +1591,7 @@ const v2AutomaticHold = (
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
-  OR (NOT ${v2HoldCommandRejected(`${s}.task_id`, `${s}.revision`)}
-    AND coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
-      WHERE e.subject_kind = 'task' AND e.subject_id = ${s}.task_id
-        AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object')
+  OR ${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`)} IS NOT NULL
   OR EXISTS (SELECT 1 FROM events started
       WHERE started.subject_kind = 'task' AND started.subject_id = ${s}.task_id
         AND started.kind = 'task.investigator-started'

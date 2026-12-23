@@ -1,3 +1,5 @@
+// Run via conductor-hold-equivalence.test.ts or with --preload ./test/conductor-hold-rejection-preload.ts.
+// The preload exposes the private Conductor methods used here.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
