@@ -19,6 +19,7 @@ const investigator = "src/local-orchestrator/investigator-runtime.ts";
 const question = "src/local-orchestrator/executor-question.ts";
 const hostCheck = "src/local-orchestrator/v2-host-check-store.ts";
 const rejected = "src/local-orchestrator/task-hold-rejection.ts";
+const store = "src/local-orchestrator/store.ts";
 const modelTest = "test/investigator-hold-model.test.ts";
 const wiringTest = "test/investigator-holds.test.ts";
 
@@ -43,16 +44,19 @@ function findEdit(path: string, before: string, after: string): Edit {
   return { start, before, after };
 }
 
-function conjunctionClauses(expression: ts.Expression): ts.Expression[] {
+function booleanClauses(
+  expression: ts.Expression,
+  operator: ts.SyntaxKind.AmpersandAmpersandToken | ts.SyntaxKind.BarBarToken,
+): ts.Expression[] {
   while (ts.isParenthesizedExpression(expression))
     expression = expression.expression;
   if (
     ts.isBinaryExpression(expression) &&
-    expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    expression.operatorToken.kind === operator
   )
     return [
-      ...conjunctionClauses(expression.left),
-      ...conjunctionClauses(expression.right),
+      ...booleanClauses(expression.left, operator),
+      ...booleanClauses(expression.right, operator),
     ];
   return [expression];
 }
@@ -107,13 +111,33 @@ function modelMutations() {
   assert.ok(
     sourceGuard && ts.isReturnStatement(sourceGuard) && sourceGuard.expression,
   );
-  for (const clause of conjunctionClauses(sourceGuard.expression))
+  for (const clause of booleanClauses(
+    sourceGuard.expression,
+    ts.SyntaxKind.AmpersandAmpersandToken,
+  ))
     mutations.push({
       path: workflow,
       test: "model",
       pattern: "investigator hold model HoldRepeatedInvestigatorCause",
       label: "investigator source guard " + clause.getText(),
       ...edit(clause, "true"),
+    });
+  const protectedGuard = functions.get("recoveryHoldProtected")?.statements[0];
+  assert.ok(
+    protectedGuard &&
+      ts.isReturnStatement(protectedGuard) &&
+      protectedGuard.expression,
+  );
+  for (const clause of booleanClauses(
+    protectedGuard.expression,
+    ts.SyntaxKind.BarBarToken,
+  ))
+    mutations.push({
+      path: workflow,
+      test: "model",
+      pattern: "investigator hold model HoldBlockedHostCheck",
+      label: "protected recovery hold " + clause.getText(),
+      ...edit(clause, "false"),
     });
   return mutations;
 }
@@ -206,6 +230,42 @@ function wiringMutations() {
       "host tampered from withdraw-pending audit failure false",
       "return recordRejectedTaskHold(db, audit, state);",
       "return null;",
+    ],
+    [
+      rejected,
+      "only one committed hold rejection",
+      "if (hasRejectedTaskHold(db, taskId, revision)) return;",
+      "void revision;",
+    ],
+    [
+      store,
+      "only one committed hold rejection",
+      "this.#pendingRejectedHolds?.push(id);",
+      "void id;",
+    ],
+    [
+      investigator,
+      "only one committed hold rejection",
+      'AND NOT ${v2HoldCommandRejected("s.task_id", "s.revision")}',
+      "AND 1",
+    ],
+    [
+      investigator,
+      "only one committed hold rejection",
+      'AND NOT ${v2HoldCommandRejected("a.subject_id", "json_extract(a.data, \'$.revision\')")}',
+      "AND 1",
+    ],
+    [
+      investigator,
+      "a stale candidate does not apply a failed result",
+      '        if (current?.revision !== state.revision) return null;\n        conductorResult(store, "failed");',
+      '        conductorResult(store, "failed");\n        if (current?.revision !== state.revision) return null;',
+    ],
+    [
+      investigator,
+      "an Investigator selected before a hold rejection",
+      "hasRejectedTaskHold(db, current.taskId, current.revision)",
+      "false",
     ],
   ]) {
     assert.ok(path && scenario && before && after);

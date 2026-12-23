@@ -9,6 +9,7 @@ import { ConfigError } from "../src/config/messages.ts";
 import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
 import { escalateQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { heldDiagnosisContext } from "../src/local-orchestrator/investigator-store.ts";
+import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import {
   MAX_TASK_REPAIRS,
   recordRepair,
@@ -420,8 +421,13 @@ for (const admission of [true, false])
     });
   }
 
-function investigatorTick(f: Fixture, options = regularOptions.investigator) {
+function investigatorTick(
+  f: Fixture,
+  options = regularOptions.investigator,
+  onDispatch?: () => void,
+) {
   const { store } = f;
+  f.conductor();
   return tickInvestigator(
     { store, currentMain: async () => base, ...options },
     { maxAttempts: 10, maxElapsedMs: 60_000 },
@@ -431,6 +437,7 @@ function investigatorTick(f: Fixture, options = regularOptions.investigator) {
     () => true,
     () => true,
     async (target, _acquire, work) => {
+      onDispatch?.();
       const execution = store.workflowRead(
         (db) => new ConductorExecution("fixture-investigator", target, db),
       );
@@ -457,6 +464,49 @@ function seedInterruptedInvestigation(f: Fixture, state: V2Task) {
   );
 }
 
+test("investigator hold parity: a stale candidate does not apply a failed result", async () => {
+  using f = fixture(regularOptions);
+  const { store } = f;
+  const before = task(f, "plan", "actor-failed", { collisions: 3 });
+  const execution = store.workflowRead(
+    (db) =>
+      new ConductorExecution(
+        "fixture-stale-investigator",
+        { work: "investigate", task: before },
+        db,
+      ),
+  );
+  const getTask = store.getTask.bind(store);
+  store.getTask = (taskId) => {
+    store.getTask = getTask;
+    task(f, "plan", "actor-failed");
+    return getTask(taskId);
+  };
+  reservedConductorExecutions.add(execution.id);
+  try {
+    assert.equal(
+      await store.runConductorExecution(execution, () => investigatorTick(f)),
+      false,
+    );
+  } finally {
+    reservedConductorExecutions.delete(execution.id);
+  }
+  assert.equal(f.stage().revision, before.revision + 1);
+  assert.equal(f.stage().holdReason, before.holdReason);
+  const events = store.listEvents({ subjectId: f.taskId, limit: 100 });
+  assert.equal(
+    events.some(({ kind }) => kind === "task.hold-command-rejected"),
+    false,
+  );
+  assert.deepEqual(
+    events
+      .filter(({ kind }) => kind === "conductor.result-applied")
+      .map(({ data }) => (data as { outcome: string }).outcome),
+    ["succeeded"],
+  );
+  assert.deepEqual(f.errors, []);
+});
+
 function assertRejected(f: Fixture, before: V2Task) {
   assert.deepEqual(f.stage(), before);
   const rejection = observations(f).filter(
@@ -471,6 +521,9 @@ function assertRejected(f: Fixture, before: V2Task) {
         holdReason: before.holdReason,
       },
     },
+  ]);
+  assert.deepEqual(f.errors, [
+    { taskId: before.taskId, code: "hold-command-rejected" },
   ]);
 }
 
@@ -555,10 +608,33 @@ test("investigator hold rejection audit rolls back the outcome for a saved run",
   await assert.rejects(investigatorTick(f), { code: "write-failed" });
   assert.deepEqual(f.stage(), before);
   assert.deepEqual(observations(f), prior);
+  assert.deepEqual(f.errors, []);
+});
+
+test("an Investigator selected before a hold rejection leaves that revision held", async () => {
+  using f = fixture();
+  const before = task(f, "check", "actor-failed");
+  seedInterruptedInvestigation(f, before);
+  assert.equal(
+    await investigatorTick(f, undefined, () => {
+      f.store.workflowWrite((db, audit) =>
+        escalateQuestion(
+          db,
+          audit,
+          before,
+          "fixture-question",
+          "planner-failed",
+        ),
+      );
+    }),
+    false,
+  );
+  assertRejected(f, before);
 });
 
 test("investigator hold corrupt: an unheld question at Check receives a fallback", () => {
   using f = fixture();
+  f.conductor();
   const before = task(f, "check", null);
   const prior = observations(f);
   f.store.workflowWrite((db, audit) =>
@@ -592,6 +668,7 @@ for (const hold of [
     const label = `question ${hold} audit failure ${fault}`;
     test(`investigator hold ${accepted ? "parity" : "corrupt"}: ${label}`, () => {
       using f = fixture();
+      f.conductor();
       const before = task(f, "implement", hold);
       const prior = observations(f);
       const escalate = () =>
@@ -614,6 +691,7 @@ for (const hold of [
         assert.throws(escalate, { code: "write-failed" });
         assert.deepEqual(observations(f), prior);
         assert.deepEqual(f.stage(), before);
+        assert.deepEqual(f.errors, []);
       } else if (accepted || legacy) {
         assert.equal(escalate()?.holdReason, "executor-question");
         assert.equal(f.stage().stage, before.stage);
@@ -668,11 +746,18 @@ function hostCheck(f: Fixture, state: V2Task) {
 }
 
 for (const mode of ["tampered", "fault", "interrupted"] as const)
-  for (const hold of [null, "repair-failed", ...protectedHolds])
+  for (const hold of [
+    null,
+    "repair-failed",
+    "transient-stage-retry",
+    ...protectedHolds,
+  ])
     for (const fault of [false, true]) {
+      const protectedHold = protectedHolds.some((reason) => reason === hold);
       const label = `host ${mode} from ${hold} audit failure ${fault}`;
-      test(`investigator hold ${hold ? "corrupt" : "parity"}: ${label}`, () => {
+      test(`investigator hold ${protectedHold ? "corrupt" : "parity"}: ${label}`, () => {
         using f = fixture();
+        f.conductor();
         const before = task(f, "check", hold);
         const job = hostCheck(f, before);
         const prior = observations(f);
@@ -699,13 +784,14 @@ for (const mode of ["tampered", "fault", "interrupted"] as const)
         if (fault) {
           rejectAudit(
             f,
-            hold && !legacy
+            protectedHold && !legacy
               ? "task.hold-command-rejected"
               : "host-check.v2-settled",
           );
           assert.throws(settle, { code: "write-failed" });
           assert.deepEqual(observations(f), prior);
           assert.deepEqual(f.stage(), before);
+          assert.deepEqual(f.errors, []);
           const status = f.store.workflowRead(
             (db) =>
               db
@@ -717,13 +803,71 @@ for (const mode of ["tampered", "fault", "interrupted"] as const)
           assert.equal(status, "running");
         } else {
           settle();
-          if (hold && !legacy) assertRejected(f, before);
+          if (protectedHold && !legacy) assertRejected(f, before);
           else {
             assert.equal(f.stage().holdReason, "host-check-" + mode);
             assert.equal(f.stage().stage, before.stage);
             assert.equal(f.stage().revision, before.revision + 1);
           }
         }
-        if (!hold) snapshot(f, label, prior);
+        if (!protectedHold) snapshot(f, label, prior);
       });
     }
+
+test("only one committed hold rejection is reported per Task revision across callers", async () => {
+  const reported: number[] = [];
+  using f = fixture({
+    onTaskError(taskId) {
+      assert.equal(taskId, f.taskId);
+      assert.equal(f.store.currentConductorExecution, undefined);
+      const current = f.stage();
+      assert.ok(
+        observations(f).some(
+          ({ kind, data }) =>
+            kind === "task.hold-command-rejected" &&
+            (data as { revision: number }).revision === current.revision,
+        ),
+      );
+      reported.push(current.revision);
+    },
+  });
+  f.conductor();
+  const before = task(f, "check", "credential-leak");
+  seedInterruptedInvestigation(f, before);
+  exhaustedRestart(f, before, false);
+  const job = hostCheck(f, before);
+  const escalate = (state: V2Task) =>
+    f.store.workflowWrite((db, audit) =>
+      escalateQuestion(db, audit, state, "fixture-question", "planner-failed"),
+    );
+
+  assert.throws(
+    () =>
+      f.store.workflowWrite(() => {
+        escalate(before);
+        throw new OrchestratorStoreError("invalid-params");
+      }),
+    { code: "invalid-params" },
+  );
+  assert.deepEqual(reported, []);
+  assert.equal(
+    observations(f).some(({ kind }) => kind === "task.hold-command-rejected"),
+    false,
+  );
+
+  escalate(before);
+  f.store.workflowWrite((db, audit) => interruptV2HostCheck(db, audit, job));
+  assert.equal(
+    await investigatorTick(f, undefined, () => {
+      assert.fail("a rejected revision must not reach the Investigator");
+    }),
+    false,
+  );
+  assertRejected(f, before);
+  assert.deepEqual(reported, [before.revision]);
+
+  const next = task(f, "check", "credential-leak");
+  escalate(next);
+  escalate(next);
+  assert.deepEqual(reported, [before.revision, next.revision]);
+});

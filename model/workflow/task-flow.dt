@@ -432,7 +432,7 @@ context Workflow {
 
     command holdBlockedHostCheck(block: HostCheckBlock)
       Check -> Check
-      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      requires replaceable { !recoveryHoldProtected(hold) } else InvalidTaskTransition
       changes hold = blockedHostCheckHold(block)
 
     command holdAfterRejectedCommand()
@@ -460,8 +460,11 @@ context Workflow {
     budgetExhausted ? taskBudgetHold() : limit
   }
   function investigatorHoldReplaceable(hold: String): Bool {
-    taskIsHeld(hold) && hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() &&
-      hold != "merged-unbound" && hold != questionAnswerCredentialHold() && hold != blockedHostCheckHold(HostCheckBlock.Interrupted)
+    taskIsHeld(hold) && !recoveryHoldProtected(hold)
+  }
+  function recoveryHoldProtected(hold: String): Bool {
+    hold == withdrawalPendingHold() || hold == plannerOverturnPendingHold() ||
+      hold == "merged-unbound" || hold == questionAnswerCredentialHold() || hold == blockedHostCheckHold(HostCheckBlock.Interrupted)
   }
   function investigatorRepairFailureHold(reason: String): String {
     reason == taskBudgetHold() || reason == roundTripLimitHold() || reason == collisionLimitHold() ||

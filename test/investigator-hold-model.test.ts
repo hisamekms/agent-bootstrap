@@ -10,6 +10,7 @@ import {
 const held = [
   "actor-failed",
   "unknown-saved-hold",
+  "transient-stage-retry",
   "review-concern",
   "task-budget",
   "executor-question",
@@ -193,7 +194,7 @@ const matrix: Record<string, ModelCase[]> = {
     command: (flow: Parameters<Command>[0]) =>
       commands.holdBlockedHostCheck(flow, { block }),
     permits: (stage: Stage, hold: string | null) =>
-      stage === "check" && hold === null,
+      stage === "check" && (hold === null || !protectedHolds.includes(hold)),
     output,
   })),
   HoldAfterRejectedCommand: [

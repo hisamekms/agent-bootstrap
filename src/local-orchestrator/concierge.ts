@@ -1256,8 +1256,12 @@ export async function startConcierge(
     );
   }
 
-  if (!interactiveOnly)
+  const reportTaskError = (taskId: string, code: string) =>
+    console.error("concierge-conductor-task-failed", taskId, code);
+  if (!interactiveOnly) {
+    store.setTaskHoldRejectionReporter(reportTaskError);
     store.recoverHostCheck(deps.hostCheckPaths?.tryRecoverySlot);
+  }
   const hostCheckJob = store.hostCheckJob();
   if (hostCheckJob?.status === "running")
     throw new Error("Host check job is active");
@@ -1858,8 +1862,7 @@ export async function startConcierge(
             ...(deps.checkConfiguration && {
               checkConfiguration: deps.checkConfiguration,
             }),
-            onTaskError: (taskId, code) =>
-              console.error("concierge-conductor-task-failed", taskId, code),
+            onTaskError: reportTaskError,
             onWake: wake,
             onCompletion(completion, changed) {
               options.wakeTaskPublisher?.();

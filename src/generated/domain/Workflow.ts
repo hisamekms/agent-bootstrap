@@ -7755,7 +7755,7 @@ export interface HoldBlockedHostCheckTaskFlowParams {
 
 /**
  * TaskFlow.holdBlockedHostCheck (Check -> Check)
- * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires replaceable else InvalidTaskTransition: !recoveryHoldProtected(hold)
  * @changes hold
  * @emits nothing
  * @see model/workflow/task-flow.dt:433
@@ -7773,7 +7773,7 @@ export type HoldBlockedHostCheckTaskFlowCommand = (
 /**
  * TaskFlow.holdBlockedHostCheck, decided per source state.
  * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
- * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires replaceable else InvalidTaskTransition: !recoveryHoldProtected(hold)
  * @changes hold
  * Check -> Check — set: hold; carried over: id, roundTrips
  * @see model/workflow/task-flow.dt:433
@@ -7792,8 +7792,8 @@ export type HoldBlockedHostCheckTaskFlowDecision = {
  * The first requirement of TaskFlow.holdBlockedHostCheck that does not hold, in declaration order; `undefined` when all hold.
  * @see model/workflow/task-flow.dt:433
  */
-export function checkHoldBlockedHostCheckTaskFlowRequires(taskFlow: CheckTaskFlow, _params: HoldBlockedHostCheckTaskFlowParams): 'unheld' | undefined {
-    if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
+export function checkHoldBlockedHostCheckTaskFlowRequires(taskFlow: CheckTaskFlow, _params: HoldBlockedHostCheckTaskFlowParams): 'replaceable' | undefined {
+    if (!(!(recoveryHoldProtected(taskFlow.hold)))) return 'replaceable';
     return undefined;
 }
 
@@ -7820,7 +7820,7 @@ export function decideHoldBlockedHostCheckTaskFlow(decision: HoldBlockedHostChec
     const requirements = bindDecision<HoldBlockedHostCheckTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldBlockedHostCheckTaskFlowRequires>>>(checkHoldBlockedHostCheckTaskFlowRequires,
         (failure, _taskFlow, _params) => {
             switch (failure) {
-                case 'unheld':
+                case 'replaceable':
                     return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
             }
             throw new Error('Unreachable requirement failure');
@@ -9413,7 +9413,7 @@ export type TaskFlowTransition = { readonly command: 'started'; readonly before:
 export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Record<string, never>): TransitionValidation {
     const violations: TransitionViolation[] = [];
     const commandSites = { 'started': { file: 'model/workflow/task-flow.dt', line: 37 }, 'baseRetry': { file: 'model/workflow/task-flow.dt', line: 41 }, 'checkpointSaved': { file: 'model/workflow/task-flow.dt', line: 46 }, 'candidatePinned': { file: 'model/workflow/task-flow.dt', line: 50 }, 'candidateRejected': { file: 'model/workflow/task-flow.dt', line: 54 }, 'scopeRequested': { file: 'model/workflow/task-flow.dt', line: 59 }, 'checkApproved': { file: 'model/workflow/task-flow.dt', line: 72 }, 'checkRetry': { file: 'model/workflow/task-flow.dt', line: 76 }, 'checkPassed': { file: 'model/workflow/task-flow.dt', line: 80 }, 'checkFailed': { file: 'model/workflow/task-flow.dt', line: 84 }, 'checkInfra': { file: 'model/workflow/task-flow.dt', line: 89 }, 'reviewPass': { file: 'model/workflow/task-flow.dt', line: 94 }, 'reviewRevise': { file: 'model/workflow/task-flow.dt', line: 98 }, 'reviewConcern': { file: 'model/workflow/task-flow.dt', line: 103 }, 'ruleApprove': { file: 'model/workflow/task-flow.dt', line: 108 }, 'approvalVoid': { file: 'model/workflow/task-flow.dt', line: 112 }, 'operatorApprove': { file: 'model/workflow/task-flow.dt', line: 116 }, 'operatorRevise': { file: 'model/workflow/task-flow.dt', line: 120 }, 'operatorOverturnPlanner': { file: 'model/workflow/task-flow.dt', line: 125 }, 'operatorWithdraw': { file: 'model/workflow/task-flow.dt', line: 130 }, 'operatorResume': { file: 'model/workflow/task-flow.dt', line: 134 }, 'prOpened': { file: 'model/workflow/task-flow.dt', line: 144 }, 'prMerged': { file: 'model/workflow/task-flow.dt', line: 148 }, 'prClosed': { file: 'model/workflow/task-flow.dt', line: 152 }, 'actorFailed': { file: 'model/workflow/task-flow.dt', line: 157 }, 'interrupted': { file: 'model/workflow/task-flow.dt', line: 165 }, 'discardedConductorAttempt': { file: 'model/workflow/task-flow.dt', line: 191 }, 'rejectCredentialQuestionAnswer': { file: 'model/workflow/task-flow.dt', line: 200 }, 'queuePlannerOverturn': { file: 'model/workflow/task-flow.dt', line: 205 }, 'holdPlannerOverturnBoundary': { file: 'model/workflow/task-flow.dt', line: 214 }, 'acceptObservedMerge': { file: 'model/workflow/task-flow.dt', line: 226 }, 'closeObservedMergeAsWithdrawn': { file: 'model/workflow/task-flow.dt', line: 231 }, 'approveHeldChecks': { file: 'model/workflow/task-flow.dt', line: 236 }, 'rejectHeldChecks': { file: 'model/workflow/task-flow.dt', line: 241 }, 'rebuildAfterCollision': { file: 'model/workflow/task-flow.dt', line: 246 }, 'holdUnavailableApprovalInputs': { file: 'model/workflow/task-flow.dt', line: 251 }, 'requestWithdrawal': { file: 'model/workflow/task-flow.dt', line: 261 }, 'holdForWorkflowSuspension': { file: 'model/workflow/task-flow.dt', line: 270 }, 'holdJournalAttemptLimit': { file: 'model/workflow/task-flow.dt', line: 283 }, 'holdRecoveryLimit': { file: 'model/workflow/task-flow.dt', line: 292 }, 'holdRecoveryDeadline': { file: 'model/workflow/task-flow.dt', line: 301 }, 'holdConductorError': { file: 'model/workflow/task-flow.dt', line: 312 }, 'holdEnvironmentResolution': { file: 'model/workflow/task-flow.dt', line: 324 }, 'holdAdvisoryBoundary': { file: 'model/workflow/task-flow.dt', line: 330 }, 'holdPlannerQuestion': { file: 'model/workflow/task-flow.dt', line: 338 }, 'holdScopeHandoff': { file: 'model/workflow/task-flow.dt', line: 344 }, 'holdReviewConcernHandoff': { file: 'model/workflow/task-flow.dt', line: 350 }, 'holdInvestigatorLimit': { file: 'model/workflow/task-flow.dt', line: 356 }, 'holdRepeatedInvestigatorCause': { file: 'model/workflow/task-flow.dt', line: 367 }, 'holdInvestigatorConfiguration': { file: 'model/workflow/task-flow.dt', line: 377 }, 'holdInvestigatorFailure': { file: 'model/workflow/task-flow.dt', line: 387 }, 'holdInvestigatorRepairFailure': { file: 'model/workflow/task-flow.dt', line: 398 }, 'holdInvestigatorDiagnosis': { file: 'model/workflow/task-flow.dt', line: 406 }, 'holdInvestigatorReplanFailure': { file: 'model/workflow/task-flow.dt', line: 416 }, 'escalateExecutorQuestion': { file: 'model/workflow/task-flow.dt', line: 428 }, 'holdBlockedHostCheck': { file: 'model/workflow/task-flow.dt', line: 433 }, 'holdAfterRejectedCommand': { file: 'model/workflow/task-flow.dt', line: 438 } };
-    const requirementSources: Record<string, string> = { ...{ 'unheld': '!taskIsHeld(hold)' }, ...{ 'baseUnavailable': 'hold == ' + String.fromCharCode(34) + 'base-unavailable' + String.fromCharCode(34) + '' }, ...{ 'held': 'taskIsHeld(hold)' }, ...{ 'canInterrupt': 'taskIsHeld(hold) || match (this) { Plan => !restartImplementation, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }' }, ...{ 'discardedResult': 'discarded' }, ...{ 'answerableHold': 'executorQuestionAnswerableHold(hold)' }, ...{ 'pendingOverturn': 'hold == plannerOverturnPendingHold()' }, ...{ 'boundaryHold': 'taskIsHeld(code) && code != ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'unboundMerge': 'hold == ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'awaitingApproval': 'hold == ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'collisionLimit': 'hold == ' + String.fromCharCode(34) + 'collision-limit' + String.fromCharCode(34) + '' }, ...{ 'suspensionReason': 'reason == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': '!taskIsHeld(hold) || (reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + ' && (hold == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || hold == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + '))' }, ...{ 'recoveryLimit': 'code == taskBudgetHold() || code == journalAttemptLimitHold() || code == stageRetryLimitHold()' }, ...{ 'recoveryWait': '!fromWait || recoveryCodeFamily(normalizeStopCode(hold)) != RecoveryCodeFamily.Other' }, ...{ 'beforeWait': 'fromWait || (!taskIsHeld(hold) && match (this) { Plan => true, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false })' }, ...{ 'notWithdrawing': 'hold != withdrawalPendingHold()' }, ...{ 'notOverturning': 'hold != plannerOverturnPendingHold()' }, ...{ 'notInterruptedHostCheck': 'hold != ' + String.fromCharCode(34) + 'host-check-interrupted' + String.fromCharCode(34) + '' }, ...{ 'resolutionStop': 'code == environmentResolutionHold(false) || code == environmentResolutionHold(true)' }, ...{ 'boundaryFinding': 'code == questionAnswerCredentialHold() || code == ' + String.fromCharCode(34) + 'scan-incomplete' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': 'hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'questionStop': 'code == taskBudgetHold() || code == configurationInvalidHold() || code == questionAnswerCredentialHold()' }, ...{ 'scopeStop': 'scopeHold == ' + String.fromCharCode(34) + 'scope-replan' + String.fromCharCode(34) + ' || scopeHold == ' + String.fromCharCode(34) + 'replan-limit' + String.fromCharCode(34) + '' }, ...{ 'concern': 'hold == ' + String.fromCharCode(34) + 'review-concern' + String.fromCharCode(34) + '' }, ...{ 'reviewStop': 'code == investigatorHumanHold() || code == journalAttemptLimitHold() || code == taskBudgetHold() || investigatorBoundary(code)' }, ...{ 'replaceable': 'investigatorHoldReplaceable(hold)' }, ...{ 'limitReached': 'budgetExhausted || limit == roundTripLimitHold() || limit == collisionLimitHold()' }, ...{ 'failure': 'investigatorBoundary(code) || code == ' + String.fromCharCode(34) + 'auth-required' + String.fromCharCode(34) + ' || code == ' + String.fromCharCode(34) + 'usage-limit' + String.fromCharCode(34) + '' }, ...{ 'replanning': 'investigatorReplanSource(hold, match (this) { Plan => false, Implement => true, Check => false, AiReview => false, HumanReview => false, MergeQueue => false })' }, ...{ 'questionWait': '!taskIsHeld(hold) || executorQuestionAnswerableHold(hold)' } };
+    const requirementSources: Record<string, string> = { ...{ 'unheld': '!taskIsHeld(hold)' }, ...{ 'baseUnavailable': 'hold == ' + String.fromCharCode(34) + 'base-unavailable' + String.fromCharCode(34) + '' }, ...{ 'held': 'taskIsHeld(hold)' }, ...{ 'canInterrupt': 'taskIsHeld(hold) || match (this) { Plan => !restartImplementation, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }' }, ...{ 'discardedResult': 'discarded' }, ...{ 'answerableHold': 'executorQuestionAnswerableHold(hold)' }, ...{ 'pendingOverturn': 'hold == plannerOverturnPendingHold()' }, ...{ 'boundaryHold': 'taskIsHeld(code) && code != ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'unboundMerge': 'hold == ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'awaitingApproval': 'hold == ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'collisionLimit': 'hold == ' + String.fromCharCode(34) + 'collision-limit' + String.fromCharCode(34) + '' }, ...{ 'suspensionReason': 'reason == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': '!taskIsHeld(hold) || (reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + ' && (hold == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || hold == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + '))' }, ...{ 'recoveryLimit': 'code == taskBudgetHold() || code == journalAttemptLimitHold() || code == stageRetryLimitHold()' }, ...{ 'recoveryWait': '!fromWait || recoveryCodeFamily(normalizeStopCode(hold)) != RecoveryCodeFamily.Other' }, ...{ 'beforeWait': 'fromWait || (!taskIsHeld(hold) && match (this) { Plan => true, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false })' }, ...{ 'notWithdrawing': 'hold != withdrawalPendingHold()' }, ...{ 'notOverturning': 'hold != plannerOverturnPendingHold()' }, ...{ 'notInterruptedHostCheck': 'hold != ' + String.fromCharCode(34) + 'host-check-interrupted' + String.fromCharCode(34) + '' }, ...{ 'resolutionStop': 'code == environmentResolutionHold(false) || code == environmentResolutionHold(true)' }, ...{ 'boundaryFinding': 'code == questionAnswerCredentialHold() || code == ' + String.fromCharCode(34) + 'scan-incomplete' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': 'hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'questionStop': 'code == taskBudgetHold() || code == configurationInvalidHold() || code == questionAnswerCredentialHold()' }, ...{ 'scopeStop': 'scopeHold == ' + String.fromCharCode(34) + 'scope-replan' + String.fromCharCode(34) + ' || scopeHold == ' + String.fromCharCode(34) + 'replan-limit' + String.fromCharCode(34) + '' }, ...{ 'concern': 'hold == ' + String.fromCharCode(34) + 'review-concern' + String.fromCharCode(34) + '' }, ...{ 'reviewStop': 'code == investigatorHumanHold() || code == journalAttemptLimitHold() || code == taskBudgetHold() || investigatorBoundary(code)' }, ...{ 'replaceable': 'investigatorHoldReplaceable(hold)' }, ...{ 'limitReached': 'budgetExhausted || limit == roundTripLimitHold() || limit == collisionLimitHold()' }, ...{ 'failure': 'investigatorBoundary(code) || code == ' + String.fromCharCode(34) + 'auth-required' + String.fromCharCode(34) + ' || code == ' + String.fromCharCode(34) + 'usage-limit' + String.fromCharCode(34) + '' }, ...{ 'replanning': 'investigatorReplanSource(hold, match (this) { Plan => false, Implement => true, Check => false, AiReview => false, HumanReview => false, MergeQueue => false })' }, ...{ 'questionWait': '!taskIsHeld(hold) || executorQuestionAnswerableHold(hold)' }, ...{ 'replaceable': '!recoveryHoldProtected(hold)' } };
     const invariantSources: Record<string, string> = { ...{ 'integer.roundTrips': 'roundTrips contains only integers' } };
     const invalid = (kind: TransitionViolation['kind'], id: string, expected: string, actual: unknown, source = id): void => { violations.push({ kind, id, source, expected, actual, site: commandSites[t.command] }); };
     const result = (): TransitionValidation => violations.length ? { ok: false, violations } : { ok: true };
@@ -11545,7 +11545,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
                 let failed: string | undefined;
                 if (t.before.state === 'Check') failed = checkHoldBlockedHostCheckTaskFlowRequires(t.before, t.params);
                 if (failed !== undefined) {
-                    const expected: Record<string, string> = { 'unheld': 'Workflow.InvalidTaskTransition' };
+                    const expected: Record<string, string> = { 'replaceable': 'Workflow.InvalidTaskTransition' };
                     const expectedError = expected[failed];
                     if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdBlockedHostCheck:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdBlockedHostCheck:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
                 } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdBlockedHostCheck', 'a declared command error other than a requirement error', t.result.error.type); }
@@ -11624,7 +11624,7 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
     return result();
 }
 
-/** @see model/workflow/task-flow.dt:480 */
+/** @see model/workflow/task-flow.dt:483 */
 export type HostCheckBlock = 'Interrupted' | 'Tampered' | 'Fault';
 
 
@@ -11885,16 +11885,24 @@ export function investigatorLimitHold(budgetExhausted: boolean, limit: string): 
 }
 
 /**
- * @returns taskIsHeld(hold) && hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != "merged-unbound" && hold != questionAnswerCredentialHold() && hold != blockedHostCheckHold(HostCheckBlock.Interrupted)
+ * @returns taskIsHeld(hold) && !recoveryHoldProtected(hold)
  * @see model/workflow/task-flow.dt:462
  */
 export function investigatorHoldReplaceable(hold: string): boolean {
-    return (((((taskIsHeld(hold) && !(hold === withdrawalPendingHold())) && !(hold === plannerOverturnPendingHold())) && !(hold === 'merged-unbound')) && !(hold === questionAnswerCredentialHold())) && !(hold === blockedHostCheckHold('Interrupted')));
+    return (taskIsHeld(hold) && !(recoveryHoldProtected(hold)));
+}
+
+/**
+ * @returns hold == withdrawalPendingHold() || hold == plannerOverturnPendingHold() || hold == "merged-unbound" || hold == questionAnswerCredentialHold() || hold == blockedHostCheckHold(HostCheckBlock.Interrupted)
+ * @see model/workflow/task-flow.dt:465
+ */
+export function recoveryHoldProtected(hold: string): boolean {
+    return (((((hold === withdrawalPendingHold()) || (hold === plannerOverturnPendingHold())) || (hold === 'merged-unbound')) || (hold === questionAnswerCredentialHold())) || (hold === blockedHostCheckHold('Interrupted')));
 }
 
 /**
  * @returns reason == taskBudgetHold() || reason == roundTripLimitHold() || reason == collisionLimitHold() || reason == journalAttemptLimitHold() ? reason : "repair-failed"
- * @see model/workflow/task-flow.dt:466
+ * @see model/workflow/task-flow.dt:469
  */
 export function investigatorRepairFailureHold(reason: string): string {
     return (((((reason === taskBudgetHold()) || (reason === roundTripLimitHold())) || (reason === collisionLimitHold())) || (reason === journalAttemptLimitHold())) ? reason : 'repair-failed');
@@ -11902,7 +11910,7 @@ export function investigatorRepairFailureHold(reason: string): string {
 
 /**
  * @returns replan ? investigatorReplanHold() : reason == taskBudgetHold() || reason == stageRetryLimitHold() || reason == roundTripLimitHold() || reason == "replan-limit" || reason == journalAttemptLimitHold() ? reason : investigatorHumanHold()
- * @see model/workflow/task-flow.dt:470
+ * @see model/workflow/task-flow.dt:473
  */
 export function investigatorDiagnosisHold(replan: boolean, reason: string): string {
     return (replan ? investigatorReplanHold() : ((((((reason === taskBudgetHold()) || (reason === stageRetryLimitHold())) || (reason === roundTripLimitHold())) || (reason === 'replan-limit')) || (reason === journalAttemptLimitHold())) ? reason : investigatorHumanHold()));
@@ -11910,7 +11918,7 @@ export function investigatorDiagnosisHold(replan: boolean, reason: string): stri
 
 /**
  * @returns investigatorBoundary(reason) || reason == configurationInvalidHold() ? reason : hold == "scope-replan" && (reason == "replan-limit" || reason == "replan-retry-limit") ? reason : investigatorHumanHold()
- * @see model/workflow/task-flow.dt:475
+ * @see model/workflow/task-flow.dt:478
  */
 export function investigatorReplanFailureHold(hold: string, reason: string): string {
     return ((investigatorBoundary(reason) || (reason === configurationInvalidHold())) ? reason : (((hold === 'scope-replan') && ((reason === 'replan-limit') || (reason === 'replan-retry-limit'))) ? reason : investigatorHumanHold()));
@@ -11918,7 +11926,7 @@ export function investigatorReplanFailureHold(hold: string, reason: string): str
 
 /**
  * @returns block == HostCheckBlock.Interrupted ? "host-check-interrupted" : block == HostCheckBlock.Tampered ? "host-check-tampered" : "host-check-fault"
- * @see model/workflow/task-flow.dt:481
+ * @see model/workflow/task-flow.dt:484
  */
 export function blockedHostCheckHold(block: HostCheckBlock): string {
     return ((block === 'Interrupted') ? 'host-check-interrupted' : ((block === 'Tampered') ? 'host-check-tampered' : 'host-check-fault'));
@@ -11926,7 +11934,7 @@ export function blockedHostCheckHold(block: HostCheckBlock): string {
 
 /**
  * @returns maxRetries > 6 ? 6 : maxRetries
- * @see model/workflow/task-flow.dt:487
+ * @see model/workflow/task-flow.dt:490
  */
 export function taskRoundLimit(maxRetries: number): number {
     return ((maxRetries > 6) ? 6 : maxRetries);
@@ -11934,7 +11942,7 @@ export function taskRoundLimit(maxRetries: number): number {
 
 /**
  * @returns "journal-attempt-limit"
- * @see model/workflow/task-flow.dt:489
+ * @see model/workflow/task-flow.dt:492
  */
 export function journalAttemptLimitHold(): string {
     return 'journal-attempt-limit';
@@ -11942,7 +11950,7 @@ export function journalAttemptLimitHold(): string {
 
 /**
  * @returns "task-budget"
- * @see model/workflow/task-flow.dt:490
+ * @see model/workflow/task-flow.dt:493
  */
 export function taskBudgetHold(): string {
     return 'task-budget';
@@ -11950,7 +11958,7 @@ export function taskBudgetHold(): string {
 
 /**
  * @returns "stage-retry-limit"
- * @see model/workflow/task-flow.dt:491
+ * @see model/workflow/task-flow.dt:494
  */
 export function stageRetryLimitHold(): string {
     return 'stage-retry-limit';
@@ -11958,7 +11966,7 @@ export function stageRetryLimitHold(): string {
 
 /**
  * @returns "config-invalid"
- * @see model/workflow/task-flow.dt:492
+ * @see model/workflow/task-flow.dt:495
  */
 export function configurationInvalidHold(): string {
     return 'config-invalid';
@@ -11966,7 +11974,7 @@ export function configurationInvalidHold(): string {
 
 /**
  * @returns "stalled"
- * @see model/workflow/task-flow.dt:493
+ * @see model/workflow/task-flow.dt:496
  */
 export function stalledTaskHold(): string {
     return 'stalled';
@@ -11974,7 +11982,7 @@ export function stalledTaskHold(): string {
 
 /**
  * @returns "host-network-outage"
- * @see model/workflow/task-flow.dt:494
+ * @see model/workflow/task-flow.dt:497
  */
 export function hostOutageHold(): string {
     return 'host-network-outage';
@@ -11982,7 +11990,7 @@ export function hostOutageHold(): string {
 
 /**
  * @returns "recovery-deadline-passed"
- * @see model/workflow/task-flow.dt:495
+ * @see model/workflow/task-flow.dt:498
  */
 export function recoveryDeadlinePassedHold(): string {
     return 'recovery-deadline-passed';
@@ -11990,7 +11998,7 @@ export function recoveryDeadlinePassedHold(): string {
 
 /**
  * @returns slotConfigurationError ? configurationInvalidHold() : "conductor-error"
- * @see model/workflow/task-flow.dt:496
+ * @see model/workflow/task-flow.dt:499
  */
 export function conductorErrorHold(slotConfigurationError: boolean): string {
     return (slotConfigurationError ? configurationInvalidHold() : 'conductor-error');
@@ -11998,7 +12006,7 @@ export function conductorErrorHold(slotConfigurationError: boolean): string {
 
 /**
  * @returns interrupted ? "environment-resolve-interrupted" : "environment-resolve-config-changed"
- * @see model/workflow/task-flow.dt:499
+ * @see model/workflow/task-flow.dt:502
  */
 export function environmentResolutionHold(interrupted: boolean): string {
     return (interrupted ? 'environment-resolve-interrupted' : 'environment-resolve-config-changed');
@@ -12006,7 +12014,7 @@ export function environmentResolutionHold(interrupted: boolean): string {
 
 /**
  * @returns hold == questionAnswerCredentialHold() ? hold : code
- * @see model/workflow/task-flow.dt:502
+ * @see model/workflow/task-flow.dt:505
  */
 export function advisoryBoundaryHold(hold: string, code: string): string {
     return ((hold === questionAnswerCredentialHold()) ? hold : code);
@@ -12014,7 +12022,7 @@ export function advisoryBoundaryHold(hold: string, code: string): string {
 
 /**
  * @returns scopeHold == "scope-replan" && !canReplace ? "investigator-human" : scopeHold == "replan-limit" && repeated ? "repeated-scope-request" : scopeHold
- * @see model/workflow/task-flow.dt:506
+ * @see model/workflow/task-flow.dt:509
  */
 export function scopeHandoffHold(scopeHold: string, canReplace: boolean, repeated: boolean): string {
     return (((scopeHold === 'scope-replan') && !(canReplace)) ? 'investigator-human' : (((scopeHold === 'replan-limit') && repeated) ? 'repeated-scope-request' : scopeHold));
@@ -12022,7 +12030,7 @@ export function scopeHandoffHold(scopeHold: string, canReplace: boolean, repeate
 
 /**
  * @returns exhausted ? journalAttemptLimitHold() : hold
- * @see model/workflow/task-flow.dt:511
+ * @see model/workflow/task-flow.dt:514
  */
 export function discardedConductorAttemptHold(hold: string, exhausted: boolean): string {
     return (exhausted ? journalAttemptLimitHold() : hold);
@@ -12030,7 +12038,7 @@ export function discardedConductorAttemptHold(hold: string, exhausted: boolean):
 
 /**
  * @returns "executor-question"
- * @see model/workflow/task-flow.dt:515
+ * @see model/workflow/task-flow.dt:518
  */
 export function executorQuestionHold(): string {
     return 'executor-question';
@@ -12038,7 +12046,7 @@ export function executorQuestionHold(): string {
 
 /**
  * @returns hold == executorQuestionHold() || hold == taskBudgetHold()
- * @see model/workflow/task-flow.dt:516
+ * @see model/workflow/task-flow.dt:519
  */
 export function executorQuestionAnswerableHold(hold: string): boolean {
     return ((hold === executorQuestionHold()) || (hold === taskBudgetHold()));
@@ -12046,7 +12054,7 @@ export function executorQuestionAnswerableHold(hold: string): boolean {
 
 /**
  * @returns "credential-leak"
- * @see model/workflow/task-flow.dt:520
+ * @see model/workflow/task-flow.dt:523
  */
 export function questionAnswerCredentialHold(): string {
     return 'credential-leak';
@@ -12054,7 +12062,7 @@ export function questionAnswerCredentialHold(): string {
 
 /**
  * @returns "planner-overturn-pending"
- * @see model/workflow/task-flow.dt:521
+ * @see model/workflow/task-flow.dt:524
  */
 export function plannerOverturnPendingHold(): string {
     return 'planner-overturn-pending';
@@ -12062,7 +12070,7 @@ export function plannerOverturnPendingHold(): string {
 
 /**
  * @returns "approval-inputs-unavailable"
- * @see model/workflow/task-flow.dt:522
+ * @see model/workflow/task-flow.dt:525
  */
 export function approvalInputsUnavailableHold(): string {
     return 'approval-inputs-unavailable';
@@ -12070,7 +12078,7 @@ export function approvalInputsUnavailableHold(): string {
 
 /**
  * @returns "withdraw-pending"
- * @see model/workflow/task-flow.dt:523
+ * @see model/workflow/task-flow.dt:526
  */
 export function withdrawalPendingHold(): string {
     return 'withdraw-pending';

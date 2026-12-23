@@ -105,7 +105,10 @@ import {
 } from "./stop-reasons.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import type { Connection } from "./store.ts";
-import { recordRejectedTaskHold } from "./task-hold-rejection.ts";
+import {
+  hasRejectedTaskHold,
+  recordRejectedTaskHold,
+} from "./task-hold-rejection.ts";
 import {
   collisionLimit,
   plannerActiveTasks,
@@ -117,6 +120,7 @@ import {
   v2RecoverySnapshot,
   v2RecoveryWait,
   v2ExecutorCheckpoint,
+  v2HoldCommandRejected,
   v2Task,
   v2SlotReleased,
   type V2Task,
@@ -186,7 +190,8 @@ function currentInvestigatorSource(db: Connection, state: V2Task) {
     current?.revision !== state.revision ||
     current.stage !== state.stage ||
     current.holdReason !== state.holdReason ||
-    !investigatorHoldReplaceable(current.holdReason ?? "")
+    !investigatorHoldReplaceable(current.holdReason ?? "") ||
+    hasRejectedTaskHold(db, current.taskId, current.revision)
   )
     throw new InvestigatorHoldRejected();
   return current;
@@ -205,20 +210,6 @@ function requireInvestigatorHold(
   return { ...change, holdReason: change.holdReason };
 }
 
-function rejectedInvestigatorHold(
-  db: Connection,
-  taskId: string,
-  revision: number,
-) {
-  return !!db
-    .query(
-      `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
-        AND kind = 'task.hold-command-rejected'
-        AND json_extract(data, '$.revision') = ? LIMIT 1`,
-    )
-    .get(taskId, revision);
-}
-
 function investigatorOutcomeWriter(
   store: OrchestratorStore,
   state: Pick<V2Task, "taskId" | "revision">,
@@ -230,11 +221,11 @@ function investigatorOutcomeWriter(
     } catch (error) {
       if (!(error instanceof InvestigatorHoldRejected)) throw error;
       // Roll back the proposed outcome and fence that revision from another turn.
-      conductorResult(store, "failed");
       return store.workflowWrite((db, audit) => {
         const current = v2Task(db, state.taskId);
-        if (current?.revision === state.revision)
-          recordRejectedTaskHold(db, audit, current);
+        if (current?.revision !== state.revision) return null;
+        conductorResult(store, "failed");
+        recordRejectedTaskHold(db, audit, current);
         return null;
       }, expected);
     }
@@ -421,9 +412,7 @@ export async function tickInvestigator(
           AND NOT EXISTS (SELECT 1 FROM events f WHERE f.subject_id = a.subject_id
             AND f.subject_kind = 'task' AND f.kind = 'task.repair-action-finished'
             AND json_extract(f.data, '$.executionId') = json_extract(a.data, '$.executionId'))
-          AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
-            AND r.subject_kind = 'task' AND r.kind = 'task.hold-command-rejected'
-            AND json_extract(r.data, '$.revision') = json_extract(a.data, '$.revision'))
+          AND NOT ${v2HoldCommandRejected("a.subject_id", "json_extract(a.data, '$.revision')")}
         ORDER BY a.rowid LIMIT 1`,
       )
       .get(),
@@ -498,14 +487,14 @@ export async function tickInvestigator(
         JOIN tasks t ON t.id = s.task_id
         WHERE g.status = 'active' AND t.status = 'registered' AND s.hold_reason IS NOT NULL
           AND NOT ${v2GoalDiscardAuthorized("g.id")}
+          AND NOT ${v2HoldCommandRejected("s.task_id", "s.revision")}
           AND s.stage NOT IN ('done', 'withdrawn') ORDER BY s.updated_at, s.task_id`,
       )
       .all()
       .flatMap(({ taskId }) => {
         if (taskBusy?.(taskId)) return [];
         const state = v2Task(db, taskId);
-        if (!state || rejectedInvestigatorHold(db, taskId, state.revision))
-          return [];
+        if (!state) return [];
         const run = v2InvestigatorRun(db, state);
         const reviewConcern =
           state.stage === "ai-review" && state.holdReason === "review-concern"
