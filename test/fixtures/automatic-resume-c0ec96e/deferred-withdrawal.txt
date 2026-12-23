@@ -1,0 +1,6 @@
+  #readyDeferredV2Withdrawals() {
+    return deferredV2GoalWithdrawals(this.#db)
+      .map(({ id }) => v2Task(this.#db, id)!)
+      .filter((state) => !deferV2GoalWithdrawal(this.#db, state));
+  }
+

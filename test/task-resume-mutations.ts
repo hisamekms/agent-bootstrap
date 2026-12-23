@@ -25,8 +25,8 @@ const wiring = [
   ],
   [
     "resumed withdrawal after already-applied",
-    "discarding && v2UnresolvedMergeIntents(db, taskId).length,",
-    "true,",
+    "goalDiscarding: Boolean(discarding),\n            unresolvedMerge:\n              Boolean(discarding) &&\n              v2UnresolvedMergeIntents(db, taskId).length > 0,",
+    "goalDiscarding: true, unresolvedMerge: true,",
   ],
   [
     "collision rebuild resumes",

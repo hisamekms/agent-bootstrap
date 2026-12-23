@@ -1,0 +1,23 @@
+          const change =
+            current.stage === "check"
+              ? decideTaskFlowChange(current, (flow) =>
+                  taskFlowFromAnyState.holdAdvisoryBoundary(flow, { code }),
+                )
+              : {
+                  stage: "check" as const,
+                  holdReason:
+                    current.holdReason === "credential-leak"
+                      ? current.holdReason
+                      : code,
+                };
+          if (
+            change?.holdReason &&
+            (current.stage !== change.stage ||
+              current.holdReason !== change.holdReason)
+          )
+            transitionV2Task(db, audit, current.taskId, current.revision, {
+              ...change,
+              reason: v2PlannerOverturnBoundaryHeld(db, current)
+                ? "planner-overturn-boundary"
+                : change.holdReason,
+            });

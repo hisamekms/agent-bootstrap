@@ -1,0 +1,22 @@
+    const discarding = v2GoalDiscardOrigin(db, current.goalId);
+    if (
+      discarding ||
+      v2AlreadyApplied(db, taskId) ||
+      db
+        .query(
+          `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.operator-action'
+       AND json_extract(data, '$.action') = 'withdraw'`,
+        )
+        .get(taskId)
+    )
+      return transitionV2Task(db, audit, taskId, revision, {
+        ...requireOperatorTaskFlowChange(current, (flow) =>
+          taskFlowFromAnyState.resumeWithdrawal(flow, {
+            mergeInFlight: Boolean(
+              discarding && v2UnresolvedMergeIntents(db, taskId).length,
+            ),
+            boundary: pendingCorrection,
+          }),
+        ),
+        reason: "operator-resume",
+      });

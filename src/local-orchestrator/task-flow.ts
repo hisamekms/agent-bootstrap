@@ -3,8 +3,11 @@ import { ok, Workflow } from "../generated/domain/index.ts";
 const unchanged = { set: {}, events: {} };
 const setHold = (hold: string) => ({ set: { hold }, events: {} });
 const clearHold = setHold("");
-const resumedWithdrawal = (mergeInFlight: boolean) =>
-  setHold(Workflow.resumedWithdrawalHold(mergeInFlight));
+const resumedWithdrawal = ({
+  goalDiscarding,
+  unresolvedMerge,
+}: Workflow.ResumeWithdrawalTaskFlowParams) =>
+  setHold(Workflow.resumedWithdrawalHold(goalDiscarding, unresolvedMerge));
 const plannerOverturnPending = setHold(Workflow.plannerOverturnPendingHold());
 const withdrawalPending = setHold(Workflow.withdrawalPendingHold());
 const approvalInputsUnavailable = setHold(
@@ -18,6 +21,11 @@ const rebuild = () =>
   ok<{ Implement: typeof clearHold }>({ Implement: clearHold });
 const discardedHold = (flow: Workflow.TaskFlow, exhausted: boolean) =>
   setHold(Workflow.discardedConductorAttemptHold(flow.hold, exhausted));
+const advisoryBoundary = (
+  flow: Workflow.TaskFlow,
+  { code }: Workflow.HoldAdvisoryBoundaryTaskFlowParams,
+): ReturnType<Workflow.HoldAdvisoryBoundaryTaskFlowDecision["Check"]> =>
+  ok({ Check: setHold(Workflow.advisoryBoundaryHold(flow.hold, code)) });
 
 function retry(
   { roundTrips }: Workflow.TaskFlow,
@@ -129,18 +137,28 @@ export const taskFlowCommands = {
     MergeQueue: () => ok({ MergeQueue: clearHold }),
   }),
   resumeWithdrawal: Workflow.decideResumeWithdrawalTaskFlow({
-    Plan: (_, { mergeInFlight }) =>
-      ok({ Plan: resumedWithdrawal(mergeInFlight) }),
-    Implement: (_, { mergeInFlight }) =>
-      ok({ Implement: resumedWithdrawal(mergeInFlight) }),
-    Check: (_, { mergeInFlight }) =>
-      ok({ Check: resumedWithdrawal(mergeInFlight) }),
-    AiReview: (_, { mergeInFlight }) =>
-      ok({ AiReview: resumedWithdrawal(mergeInFlight) }),
-    HumanReview: (_, { mergeInFlight }) =>
-      ok({ HumanReview: resumedWithdrawal(mergeInFlight) }),
-    MergeQueue: (_, { mergeInFlight }) =>
-      ok({ MergeQueue: resumedWithdrawal(mergeInFlight) }),
+    Plan: (_, params) => ok({ Plan: resumedWithdrawal(params) }),
+    Implement: (_, params) => ok({ Implement: resumedWithdrawal(params) }),
+    Check: (_, params) => ok({ Check: resumedWithdrawal(params) }),
+    AiReview: (_, params) => ok({ AiReview: resumedWithdrawal(params) }),
+    HumanReview: (_, params) => ok({ HumanReview: resumedWithdrawal(params) }),
+    MergeQueue: (_, params) => ok({ MergeQueue: resumedWithdrawal(params) }),
+  }),
+  resumeAutomaticRecovery: Workflow.decideResumeAutomaticRecoveryTaskFlow({
+    Plan: () => ok({ Plan: clearHold }),
+    Implement: () => ok({ Implement: clearHold }),
+    Check: () => ok({ Check: clearHold }),
+    AiReview: () => ok({ AiReview: clearHold }),
+    HumanReview: () => ok({ HumanReview: clearHold }),
+    MergeQueue: () => ok({ MergeQueue: clearHold }),
+  }),
+  startHostOutageProbe: Workflow.decideStartHostOutageProbeTaskFlow({
+    Plan: () => ok({ Plan: clearHold }),
+    Implement: () => ok({ Implement: clearHold }),
+    Check: () => ok({ Check: clearHold }),
+    AiReview: () => ok({ AiReview: clearHold }),
+    HumanReview: () => ok({ HumanReview: clearHold }),
+    MergeQueue: () => ok({ MergeQueue: clearHold }),
   }),
   resumeCollisionRebuild: Workflow.decideResumeCollisionRebuildTaskFlow({
     Implement: rebuild,
@@ -345,8 +363,12 @@ export const taskFlowCommands = {
     Implement: (_, { code }) => ok({ Implement: setHold(code) }),
   }),
   holdAdvisoryBoundary: Workflow.decideHoldAdvisoryBoundaryTaskFlow({
-    Check: (flow, { code }) =>
-      ok({ Check: setHold(Workflow.advisoryBoundaryHold(flow.hold, code)) }),
+    Plan: advisoryBoundary,
+    Implement: advisoryBoundary,
+    Check: advisoryBoundary,
+    AiReview: advisoryBoundary,
+    HumanReview: advisoryBoundary,
+    MergeQueue: advisoryBoundary,
   }),
   holdPlannerQuestion: Workflow.decideHoldPlannerQuestionTaskFlow({
     Implement: (_, { code }) => ok({ Implement: setHold(code) }),

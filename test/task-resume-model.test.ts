@@ -95,7 +95,12 @@ for (const boundary of [false, true]) {
   for (const mergeInFlight of [false, true]) {
     check(
       `requires: withdrawal / boundary ${boundary} / merge ${mergeInFlight}`,
-      (flow) => commands.resumeWithdrawal(flow, { boundary, mergeInFlight }),
+      (flow) =>
+        commands.resumeWithdrawal(flow, {
+          boundary,
+          goalDiscarding: mergeInFlight,
+          unresolvedMerge: mergeInFlight,
+        }),
       (stage, hold) =>
         resumable(stage, hold, boundary)
           ? { holdReason: mergeInFlight ? null : "withdraw-pending" }

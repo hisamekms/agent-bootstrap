@@ -1,0 +1,10 @@
+        finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason:
+            wait.retryFields || wait.resumeRecovery
+              ? "recovery-resumed"
+              : "host-recovery-resumed",
+          holdReason: null,
+          ...wait.retryFields,
+        });

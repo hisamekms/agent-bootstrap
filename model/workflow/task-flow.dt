@@ -27,8 +27,43 @@ context Workflow {
     hold != withdrawalPendingHold() && taskHoldAllowsOperatorResume(hold, checking, boundary)
   }
 
-  function resumedWithdrawalHold(mergeInFlight: Bool): String {
-    mergeInFlight ? "" : withdrawalPendingHold()
+  function resumedWithdrawalHold(goalDiscarding: Bool, unresolvedMerge: Bool): String {
+    goalDiscarding && unresolvedMerge ? "" : withdrawalPendingHold()
+  }
+
+  union AutomaticRecoveryCondition {
+    Timed {
+      retryAtMs: Int
+      hostResponseId: String
+    }
+    Outage {
+      outageEventId: String
+      recovered: Bool
+    }
+  }
+
+  value AutomaticRecoveryWait {
+    code: String
+    startedAtMs: Int
+    deadlineMs: Int
+    condition: AutomaticRecoveryCondition
+  }
+
+  function automaticRetryAttempt(savedAttempt: Int?, currentAttempt: Int, probe: Bool): Int {
+    savedAttempt != null ? savedAttempt : probe ? currentAttempt + 1 : currentAttempt
+  }
+
+  function automaticRecoveryHoldMatches(hold: String, wait: AutomaticRecoveryWait): Bool {
+    hold == wait.code && (hold == "transient-stage-retry" || hold == "rate-limit" ||
+      hold == "rate-limited" || hold == hostOutageHold())
+  }
+
+  function automaticWaitIsDue(wait: AutomaticRecoveryWait, nowMs: Int?): Bool {
+    nowMs != null && nowMs >= wait.startedAtMs && nowMs < wait.deadlineMs &&
+      match (wait.condition) {
+        Timed { retryAtMs, hostResponseId } => hostResponseId != "" && nowMs >= retryAtMs,
+        Outage { outageEventId, recovered } => outageEventId != "" && recovered
+      }
   }
 
   aggregate TaskFlow "Task の段階遷移" {
@@ -170,7 +205,7 @@ context Workflow {
       } else InvalidTaskTransition
       changes hold = ""
 
-    command resumeWithdrawal(mergeInFlight: Bool, boundary: Bool)
+    command resumeWithdrawal(goalDiscarding: Bool, unresolvedMerge: Bool, boundary: Bool)
       Plan -> Plan
       Implement -> Implement
       Check -> Check
@@ -180,7 +215,37 @@ context Workflow {
       requires resumableHold {
         operatorResumeHoldAllowed(hold, match (this) { Plan => false, Implement => false, Check => true, AiReview => false, HumanReview => false, MergeQueue => false }, boundary)
       } else InvalidTaskTransition
-      changes hold = resumedWithdrawalHold(mergeInFlight)
+      changes hold = resumedWithdrawalHold(goalDiscarding, unresolvedMerge)
+
+    command resumeAutomaticRecovery(wait: AutomaticRecoveryWait, nowMs: Int?, hostOutageActive: Bool)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires matchingWait { automaticRecoveryHoldMatches(hold, wait) } else InvalidTaskTransition
+      requires waitDue { automaticWaitIsDue(wait, nowMs) } else InvalidTaskTransition
+      requires hostAvailable { !hostOutageActive } else InvalidTaskTransition
+      changes hold = ""
+
+    command startHostOutageProbe(wait: AutomaticRecoveryWait, selectedAtMs: Int?, launchedAtMs: Int?, outageDeadlineMs: Int?, journalRoom: Bool)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires transientWait {
+        hold == "transient-stage-retry" && hold == wait.code && wait.condition.kind == AutomaticRecoveryCondition.Timed
+      } else InvalidTaskTransition
+      requires waitDue { automaticWaitIsDue(wait, selectedAtMs) } else InvalidTaskTransition
+      requires probeWindow {
+        launchedAtMs != null && outageDeadlineMs != null && launchedAtMs < wait.deadlineMs &&
+        launchedAtMs < outageDeadlineMs && selectedAtMs != null && selectedAtMs < outageDeadlineMs
+      } else InvalidTaskTransition
+      requires journalRoom { journalRoom } else InvalidTaskTransition
+      changes hold = ""
 
     command resumeCollisionRebuild()
       Implement -> Implement
@@ -349,6 +414,9 @@ context Workflow {
       requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
       changes hold = approvalInputsUnavailableHold()
 
+    // ホストが破棄を要求した後は、旧仕様どおり保留の種類を問わず上書きする。
+    // 正しい形式の保留には withdraw-pending、planner-overturn-pending、
+    // merged-unbound、credential-leak、host-check-interrupted も含まれる。
     command requestWithdrawal()
       Plan -> Plan
       Implement -> Implement
@@ -371,6 +439,8 @@ context Workflow {
       } else InvalidTaskTransition
       changes hold = reason
 
+    // 試行上限の判定はホストが行う。上限に達した場合の上書きは
+    // requestWithdrawal と同じく、旧仕様どおり保護の保留も含む。
     command holdJournalAttemptLimit()
       Plan -> Plan
       Implement -> Implement
@@ -419,7 +489,7 @@ context Workflow {
       changes hold = code
 
     command holdAdvisoryBoundary(code: String)
-      Check -> Check
+      Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Check
       requires boundaryFinding { code == questionAnswerCredentialHold() || code == "scan-incomplete" } else InvalidTaskTransition
       requires replaceableHold {
         hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != "merged-unbound"

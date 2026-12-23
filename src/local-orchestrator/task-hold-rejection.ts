@@ -13,6 +13,16 @@ export const holdCommandRejected = "hold-command-rejected";
 
 export type TaskHoldRejectionRequest =
   | {
+      actor: "host";
+      route:
+        | "automatic-recovery"
+        | "host-outage-probe"
+        | "advisory-boundary"
+        | "journal-attempt-limit"
+        | "operator-withdraw"
+        | "goal-discard";
+    }
+  | {
       actor: "operator";
       origin: "cli" | "operator-ui";
       route:
@@ -44,9 +54,9 @@ export function auditRejectedTaskHold(
   { taskId, revision, stage, holdReason }: V2Task,
   request?: TaskHoldRejectionRequest,
 ) {
-  // 同じ revision でも、別経路での拒否は記録する。
+  // 人と Planner の操作は経路ごとに記録する。ホストの自動処理は revision ごとに一度。
   if (
-    request
+    request && request.actor !== "host"
       ? db
           .query(
             `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
@@ -74,7 +84,9 @@ export function recordRejectedTaskHold(
 ) {
   // 壊れた往復回数を含む段階遷移は保存できない。拒否の監査は残す。
   const fallback =
-    Number.isSafeInteger(state.roundTrips) && state.roundTrips >= 0
+    state.holdReason === null &&
+    Number.isSafeInteger(state.roundTrips) &&
+    state.roundTrips >= 0
       ? decideTaskFlowChange(
           state,
           taskFlowFromAnyState.holdAfterRejectedCommand,

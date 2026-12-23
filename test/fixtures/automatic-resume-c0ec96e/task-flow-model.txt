@@ -1,0 +1,38 @@
+    command resumeWithdrawal(mergeInFlight: Bool, boundary: Bool)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires resumableHold {
+        operatorResumeHoldAllowed(hold, match (this) { Plan => false, Implement => false, Check => true, AiReview => false, HumanReview => false, MergeQueue => false }, boundary)
+      } else InvalidTaskTransition
+      changes hold = resumedWithdrawalHold(mergeInFlight)
+
+    command requestWithdrawal()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      changes hold = withdrawalPendingHold()
+
+    command holdJournalAttemptLimit()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      changes hold = journalAttemptLimitHold()
+
+    command holdAdvisoryBoundary(code: String)
+      Check -> Check
+      requires boundaryFinding { code == questionAnswerCredentialHold() || code == "scan-incomplete" } else InvalidTaskTransition
+      requires replaceableHold {
+        hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != "merged-unbound"
+      } else InvalidTaskTransition
+      changes hold = advisoryBoundaryHold(before.hold, code)
+

@@ -1,0 +1,15 @@
+  if (
+    change.journalAttempt !== undefined &&
+    change.journalAttempt > current.journalAttempt &&
+    change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+  ) {
+    const limit = decideTaskFlowChange(
+      current,
+      taskFlowFromAnyState.holdJournalAttemptLimit,
+    );
+    if (!limit) throw new ContractError();
+    change = {
+      ...limit,
+      reason: journalAttemptLimitHold(),
+    };
+  }
