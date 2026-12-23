@@ -242,16 +242,21 @@ function savedWait(mode: "open" | "expired"): RecoveryWait {
   };
 }
 
-function appendCorruptWait(f: Fixture, state: V2Task, retryAtMs: unknown) {
+function appendSavedWait(
+  f: Fixture,
+  state: V2Task,
+  retryAtMs: unknown,
+  hold = state.holdReason,
+) {
   const wait = savedWait("open");
   append(f, "task.stage-changed", {
     revision: state.revision,
-    hold: state.holdReason,
+    hold,
     recoveryWait: {
       ...wait,
       stop: {
         ...wait.stop,
-        code: state.holdReason,
+        code: hold,
         condition: { ...wait.stop.condition, retryAtMs },
       },
     },
@@ -554,7 +559,7 @@ const routes: Route[] = [
     label: `operator resumes with corrupt retry time ${retryAtMs}`,
     prepare(f) {
       const state = seed(f, "check", "transient-stage-retry");
-      appendCorruptWait(f, state, retryAtMs);
+      appendSavedWait(f, state, retryAtMs);
       f.store.workflowWrite((_, audit) =>
         audit.append("project.stall-outage-detected", "project", "project", {
           cause: "host-network",
@@ -814,7 +819,7 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
   test("operator resumes when the saved wait is for another hold", () => {
     using f = fresh();
     const state = seed(f, "check", "transient-stage-retry");
-    appendCorruptWait(f, { ...state, holdReason: "rate-limit" }, 0);
+    appendSavedWait(f, state, 0, "rate-limit");
     assert.deepEqual(f.store.waitingV2Tasks(), []);
     assert.partialDeepStrictEqual(resume(f, state), {
       stage: "check",
@@ -827,6 +832,83 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
         ({ kind }) => kind === "task.recovery-wait-finished",
       ),
     );
+  });
+
+  for (const [hold, retryAtMs, recordedHold] of [
+    ["rate-limited", null, "rate-limited"],
+    ["rate-limit", null, "rate-limit"],
+    ["host-network-outage", null, "host-network-outage"],
+    ["rate-limited", 0, "transient-stage-retry"],
+  ] as const) {
+    const fault = hold === recordedHold ? "corrupt time" : "different hold";
+    test(`operator rejects invalid saved wait / ${hold} / ${fault}`, () => {
+      using f = fresh();
+      const state = seed(f, "check", hold);
+      appendSavedWait(f, state, retryAtMs, recordedHold);
+      assert.deepEqual(f.store.waitingV2Tasks(), []);
+      const before = snapshot(f);
+
+      assert.throws(
+        () => f.store.resumeV2Task(f.taskId, state.revision, "operator-ui"),
+        { code: "invalid-transition" },
+      );
+
+      const after = snapshot(f);
+      assert.deepEqual(after.task, before.task);
+      assert.deepEqual(after.bookkeeping, before.bookkeeping);
+      const events = after.events.slice(before.events.length);
+      assert.deepEqual(
+        events.map(({ kind, subjectId, data }) => ({ kind, subjectId, data })),
+        [
+          {
+            kind: "task.hold-command-rejected",
+            subjectId: f.taskId,
+            data: {
+              revision: state.revision,
+              stage: state.stage,
+              holdReason: hold,
+              request: {
+                actor: "operator",
+                origin: "operator-ui",
+                route: "resume",
+              },
+            },
+          },
+        ],
+      );
+    });
+  }
+
+  test("Inbox shows the hold when the saved wait is for another hold", (t) => {
+    using f = fresh();
+    const state = seed(f, "check", "rate-limited");
+    const heldRows = () =>
+      f.store
+        .inboxRows(false, "")
+        .filter(
+          ({ taskId, kind }) => taskId === f.taskId && kind === "task-v2-held",
+        );
+
+    // 詳細を読めない場合に、受付箱が保留を表示する経路も通す。
+    f.store.workflowWrite((db) =>
+      db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(f.taskId),
+    );
+    assert.throws(() => f.store.v2TaskOperatorView(f.taskId), {
+      code: "read-failed",
+    });
+    t.mock.method(console, "warn", () => {});
+
+    appendSavedWait(f, state, 0);
+    assert.deepEqual(heldRows(), []);
+
+    appendSavedWait(f, state, 0, "transient-stage-retry");
+    const rows = heldRows();
+    assert.equal(rows.length, 1);
+    assert.partialDeepStrictEqual(rows[0], {
+      id: `task-v2-held:${f.taskId}:${state.revision}`,
+      code: state.holdReason,
+      resolved: 0,
+    });
   });
 
   test("operator resume rejection records each channel", () => {

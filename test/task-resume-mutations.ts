@@ -54,6 +54,16 @@ const wiring = [
     "      !wait &&",
   ],
   [
+    "operator rejects invalid saved wait",
+    '      current.holdReason !== "transient-stage-retry" &&\n      !wait &&',
+    '      !["transient-stage-retry", "rate-limited", "rate-limit", "host-network-outage"].includes(current.holdReason ?? "") &&\n      !wait &&',
+  ],
+  [
+    "Inbox shows the hold when the saved wait is for another hold",
+    "${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, `${s}.hold_reason`)}",
+    "${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, \"json_extract(e.data, '$.hold')\")}",
+  ],
+  [
     "operator resume rejection records each channel",
     "          recordRejectedTaskHold(db, audit, current, request);",
     "          recordRejectedTaskHold(db, audit, current);",

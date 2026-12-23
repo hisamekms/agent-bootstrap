@@ -1,6 +1,7 @@
 import { decideTaskFlowChange, taskFlowFromAnyState } from "./conductor.ts";
 import { canonicalJson } from "./model.ts";
 import type { Connection } from "./store.ts";
+import type { V2TaskAction } from "./v2-task-action-rules.ts";
 import {
   transitionV2Task,
   v2HoldCommandRejected,
@@ -11,7 +12,15 @@ import {
 export const holdCommandRejected = "hold-command-rejected";
 
 export type TaskHoldRejectionRequest =
-  | { actor: "operator"; origin: "cli" | "operator-ui"; route: string }
+  | {
+      actor: "operator";
+      origin: "cli" | "operator-ui";
+      route:
+        | V2TaskAction
+        | "overturn-planner-answer"
+        | "overturn-planner-answer-boundary"
+        | "overturn-planner-answer-settlement";
+    }
   | {
       actor: "planner";
       route: "task-replacement";
