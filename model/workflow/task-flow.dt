@@ -288,12 +288,90 @@ context Workflow {
       HumanReview -> HumanReview
       MergeQueue -> MergeQueue
       changes hold = journalAttemptLimitHold()
+
+    command holdRecoveryLimit(code: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      requires recoveryLimit { code == taskBudgetHold() || code == journalAttemptLimitHold() || code == stageRetryLimitHold() } else InvalidTaskTransition
+      changes hold = code
+
+    command holdRecoveryDeadline(fromWait: Bool)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires recoveryWait { !fromWait || recoveryCodeFamily(normalizeStopCode(hold)) != RecoveryCodeFamily.Other } else InvalidTaskTransition
+      requires beforeWait { fromWait || (!taskIsHeld(hold) && match (this) { Plan => true, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }) } else InvalidTaskTransition
+      changes hold = recoveryDeadlinePassedHold()
+
+    command holdConductorError(slotConfigurationError: Bool)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires notWithdrawing { hold != withdrawalPendingHold() } else InvalidTaskTransition
+      requires notOverturning { hold != plannerOverturnPendingHold() } else InvalidTaskTransition
+      requires notInterruptedHostCheck { hold != "host-check-interrupted" } else InvalidTaskTransition
+      changes hold = conductorErrorHold(slotConfigurationError)
+
+    command holdEnvironmentResolution(code: String)
+      Implement -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      requires resolutionStop { code == environmentResolutionHold(false) || code == environmentResolutionHold(true) } else InvalidTaskTransition
+      changes hold = code
+
+    command holdAdvisoryBoundary(code: String)
+      Check -> Check
+      requires boundaryFinding { code == questionAnswerCredentialHold() || code == "scan-incomplete" } else InvalidTaskTransition
+      requires replaceableHold {
+        hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != "merged-unbound"
+      } else InvalidTaskTransition
+      changes hold = advisoryBoundaryHold(before.hold, code)
+
+    command holdPlannerQuestion(code: String)
+      Implement -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      requires questionStop { code == taskBudgetHold() || code == configurationInvalidHold() || code == questionAnswerCredentialHold() } else InvalidTaskTransition
+      changes hold = code
+
+    command holdScopeHandoff(scopeHold: String, canReplace: Bool, repeated: Bool)
+      Implement -> Implement
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      requires scopeStop { scopeHold == "scope-replan" || scopeHold == "replan-limit" } else InvalidTaskTransition
+      changes hold = scopeHandoffHold(scopeHold, canReplace, repeated)
   }
 
   // 6 は統合ジャーナルの MAX_REVISIONS。
   function taskRoundLimit(maxRetries: Int): Int { maxRetries > 6 ? 6 : maxRetries }
 
   function journalAttemptLimitHold(): String { "journal-attempt-limit" }
+  function taskBudgetHold(): String { "task-budget" }
+  function stageRetryLimitHold(): String { "stage-retry-limit" }
+  function configurationInvalidHold(): String { "config-invalid" }
+  function stalledTaskHold(): String { "stalled" }
+  function hostOutageHold(): String { "host-network-outage" }
+  function recoveryDeadlinePassedHold(): String { "recovery-deadline-passed" }
+  function conductorErrorHold(slotConfigurationError: Bool): String {
+    slotConfigurationError ? configurationInvalidHold() : "conductor-error"
+  }
+  function environmentResolutionHold(interrupted: Bool): String {
+    interrupted ? "environment-resolve-interrupted" : "environment-resolve-config-changed"
+  }
+  function advisoryBoundaryHold(hold: String, code: String): String {
+    hold == questionAnswerCredentialHold() ? hold : code
+  }
+
+  function scopeHandoffHold(scopeHold: String, canReplace: Bool, repeated: Bool): String {
+    scopeHold == "scope-replan" && !canReplace ? "investigator-human" :
+    scopeHold == "replan-limit" && repeated ? "repeated-scope-request" : scopeHold
+  }
 
   function discardedConductorAttemptHold(hold: String, exhausted: Bool): String {
     exhausted ? journalAttemptLimitHold() : hold

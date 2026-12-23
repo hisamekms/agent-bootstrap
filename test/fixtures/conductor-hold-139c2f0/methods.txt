@@ -1,0 +1,854 @@
+// conductor-runtime.ts の 139c2f03 の写し
+class Conductor {
+  #handleTaskError(
+    taskId: string,
+    error: unknown,
+    slotConfigError?: ConfigError,
+    execution?: ConductorExecution,
+  ) {
+    const { onTaskError, store } = this.#options;
+    const code =
+      error instanceof ConfigError
+        ? "config-invalid"
+        : conductorErrorCode(error);
+    const fatal =
+      code === "write-failed" ||
+      code === "closed" ||
+      error instanceof HostAuditError ||
+      error instanceof IntegrationJournalWriteError;
+    const current = fatal ? null : store.v2Task(taskId);
+    const pending = current?.holdReason === "planner-overturn-pending";
+    recordConductorBoundary(store, code, execution);
+    if (!pending) {
+      conductorResult(store, "failed");
+      store.withoutConductorExecution(() => onTaskError?.(taskId, code));
+    }
+    if (fatal) throw error;
+    const stop = classifyStop({ code }, this.#now());
+
+    if (pending && stop.kind === "boundary-violation") {
+      // Settle the boundary hold and any probe wait together, after the
+      // fenced execution has finished.
+      const owner = execution ?? store.currentConductorExecution;
+      if (!owner) throw error;
+      owner.boundaryStop ??= stop;
+      return true;
+    }
+
+    const probe = execution?.hostOutageProbe;
+    if (
+      (pending && !probe) ||
+      current?.holdReason === "host-check-interrupted" ||
+      current?.stage === "done" ||
+      current?.stage === "withdrawn" ||
+      current?.holdReason === "withdraw-pending" ||
+      (current && store.v2GoalDiscardRequested(current.goalId))
+    )
+      return true;
+    if (!current) throw error;
+
+    const write = () =>
+      store.workflowWrite(
+        (db, audit) => {
+          if (v2Task(db, taskId)?.revision !== current.revision) return null;
+          const latest = probe && latestHostOutageProbe(db);
+          if (
+            probe &&
+            latest?.probe.executionId === probe.executionId &&
+            !latest.finished
+          ) {
+            if (stop.kind === "boundary-violation")
+              this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
+            else
+              this.#finishProbeStage(db, audit, probe, { stageFailure: code });
+          }
+          if (pending) return current;
+          return transitionV2Task(db, audit, taskId, current.revision, {
+            stage: current.stage,
+            reason: code,
+            holdReason:
+              slotConfigError && slotConfigError === error
+                ? "config-invalid"
+                : "conductor-error",
+            stop,
+          });
+        },
+        pending ? undefined : execution,
+      );
+    // The correction invalidates the execution's Task version. The host can
+    // still close its own probe while leaving the pending Task revision intact.
+    if (!(pending ? store.withoutConductorExecution(write) : write()))
+      throw error;
+    return pending;
+  }
+
+  #holdStalledTask(state: V2Task) {
+    const { store } = this.#options;
+    const { taskId, revision, goalId, stage } = state;
+    if (
+      !this.#options.investigate ||
+      !store.workflowRead((db) => taskStageStalled(db, taskId, stage))
+    )
+      return false;
+    return store.conductorWrite((db, audit) => {
+      if (
+        v2Task(db, taskId)?.revision !== revision ||
+        !isStartableV2Task(db, taskId, store.v2GoalConcurrency) ||
+        store.hostCheckJob() ||
+        goalNoteBoundaryHold(db, goalId) ||
+        readStalls(db).outage ||
+        !taskStageStalled(db, taskId, stage)
+      )
+        return false;
+      return !!this.#applyDirectStageChange(db, audit, state, {
+        stage,
+        reason: "stalled",
+        holdReason: "stalled",
+      });
+    });
+  }
+
+  #waitForHostOutage(
+    state: V2Task,
+    outage: NonNullable<HostRecoveryObservations["outage"]>,
+    resumeRecovery = false,
+    journalAttempt = state.journalAttempt,
+  ) {
+    const now = this.#now();
+    const stop = classifyStop(
+      {
+        code: "host-network-outage",
+        deadlineMs:
+          Math.min(outage.observedAtMs, now) + this.#recoveryDeadlineMs,
+        networkEvent: { id: outage.id },
+      },
+      now,
+    );
+    this.#options.store.transitionConductorTask(state.taskId, state.revision, {
+      stage: state.stage,
+      reason: stop.code,
+      holdReason: stop.code,
+      journalAttempt,
+      stop,
+      ...(stop.kind === "recoverable" && {
+        recoveryWait: {
+          startedAtMs: now,
+          stop,
+          ...(resumeRecovery && { resumeRecovery }),
+        },
+      }),
+    });
+  }
+
+  async #routeScopeRequest(
+    task: Task,
+    state: V2Task,
+    executionId: string,
+    evidence: ScopeRequestEvidence,
+    recovered?: true,
+  ) {
+    const { store, tasks, scan } = this.#options;
+    let request: Awaited<ReturnType<typeof screenedScopeRequest>>;
+    try {
+      const read = tasks.readV2Note?.bind(tasks);
+      if (!read) throw new Error("scope-note-unavailable");
+      request = await screenedScopeRequest(
+        evidence,
+        (digest, limit) => read(task.id, state.journalAttempt, digest, limit),
+        scan,
+      );
+    } catch (error) {
+      this.#advance(task, state, actorFailed(credentialHoldReason(error)));
+      return;
+    }
+    this.#finishActiveRecovery(task.id);
+    store.conductorWrite((db, audit) => {
+      if (
+        v2Task(db, task.id)?.revision !== state.revision ||
+        store.v2GoalDiscardRequested(state.goalId) ||
+        !this.#canContinue()
+      )
+        return;
+      if (recovered && !scopeRequestForExecution(db, task.id, executionId)) {
+        store.recordTaskScopeRequest(
+          task.id,
+          {
+            attempt: task.retries,
+            executionId,
+            paths: evidence.paths,
+            reasonDigest: evidence.reasonDigest,
+            reasonBytes: evidence.reasonBytes,
+          },
+          { v2: true, recovered: true },
+        );
+      }
+      const note = readGoalNote(db, task.goalId);
+      const excluded = requestsExcludedScope(note, request);
+      const requestedBefore = !!db
+        .query(
+          `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+          AND kind = 'task.scope-routed' LIMIT 1`,
+        )
+        .get(task.id);
+      const repeatedScopeRequest = repeatsReplacedScopeRequest(
+        db,
+        task.id,
+        request.paths,
+      );
+      const result = decide(
+        state,
+        {
+          type: "scope-requested",
+          requestedBefore,
+          excluded,
+          hasJournalRoom: state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT,
+          replanLimitReached:
+            consecutiveDiagnosisReplans(db, task.goalId) >=
+              DIAGNOSIS_REPLAN_LIMIT || repeatedScopeRequest,
+        },
+        task.content.budgets,
+      );
+      // A Planner turn cannot recover a Task that it has no authority to replace.
+      const cannotReplace =
+        result.hold === "scope-replan" &&
+        (state.prNumber !== null ||
+          !this.#options.goalPlanner ||
+          !plannerCreatedTask(db, task.id));
+      const hold = cannotReplace
+        ? "investigator-human"
+        : repeatedScopeRequest && result.hold === "replan-limit"
+          ? "repeated-scope-request"
+          : result.hold;
+      const action =
+        cannotReplace ||
+        hold === "replan-limit" ||
+        hold === "repeated-scope-request"
+          ? "human"
+          : result.hold
+            ? "replan"
+            : "reply";
+      audit.append("task.scope-routed", "task", task.id, {
+        action,
+        excluded,
+        ...(hold === "repeated-scope-request" && {
+          repeated: true,
+        }),
+        executionId,
+        revision: state.revision + 1,
+        goalNoteVersion: note?.version ?? null,
+        stop: { kind: "scope-recovery", code: "needs-scope" },
+      });
+      if (action === "reply") {
+        // Use the same unpinned feedback delivery as an Investigator revision.
+        saveV2CheckEvidence(db, task.id, state.revision + 1, "feedback", {
+          notes: scopeReply,
+          diagnosis: true,
+        });
+      }
+      const probe = store.currentConductorExecution?.hostOutageProbe;
+      if (probe) this.#finishProbeStage(db, audit, probe, { executionId });
+      return transitionV2Task(db, audit, task.id, state.revision, {
+        ...(action === "reply" && this.#freshAttempt(state)),
+        stage: result.stage,
+        reason: cannotReplace
+          ? "replacement-requires-human"
+          : (hold ?? result.reason),
+        holdReason: hold ?? null,
+        roundTrips: state.roundTrips + result.roundTripDelta,
+        ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),
+      });
+    });
+  }
+
+  #holdExpiredRecovery(state: V2Task) {
+    const { store } = this.#options;
+    return store.conductorWrite((db, audit) => {
+      if (v2Task(db, state.taskId)?.revision !== state.revision) return false;
+      const snapshot = v2RecoverySnapshot(db, state.taskId);
+      const usage = assessRecoveryBudget(
+        this.#recoveryBudget,
+        snapshot ?? EMPTY_RECOVERY_SNAPSHOT,
+      );
+      if (usage.elapsedMs < this.#recoveryBudget.maxElapsedMs) return false;
+      audit.append("task.recovery-exhausted", "task", state.taskId, {
+        ...usage,
+        exhaustion: "elapsed-time",
+        budget: this.#recoveryBudget,
+      });
+      return !!this.#applyDirectStageChange(db, audit, state, {
+        stage: state.stage,
+        reason: "task-budget",
+        holdReason: "task-budget",
+      });
+    });
+  }
+
+  #scheduleRecovery(
+    db: Connection,
+    audit: WorkflowAudit,
+    state: V2Task,
+    attempt: RecoveryAttempt,
+    change: Omit<Parameters<typeof transitionV2Task>[4], "stage">,
+    stageLimit: (
+      snapshot: NonNullable<ReturnType<typeof v2RecoverySnapshot>>,
+    ) => boolean,
+  ) {
+    const snapshot =
+      v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+    const usage = assessRecoveryBudget(this.#recoveryBudget, snapshot);
+    const journalAttempt =
+      change.journalAttempt ?? change.recoveryWait?.retryFields?.journalAttempt;
+    const limit = usage.exhaustion
+      ? "task-budget"
+      : journalAttempt !== undefined && journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+        ? "journal-attempt-limit"
+        : stageLimit(snapshot)
+          ? "stage-retry-limit"
+          : null;
+    if (limit === "task-budget") {
+      recordV2RecoveryAttempt(
+        db,
+        audit,
+        state.taskId,
+        this.#recoveryBudget,
+        attempt,
+      );
+    } else if (!limit) {
+      const recorded = recordV2RecoveryAttempt(
+        db,
+        audit,
+        state.taskId,
+        this.#recoveryBudget,
+        attempt,
+      );
+      if (recorded.ok)
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          ...change,
+        });
+    }
+    if (limit && limit !== "task-budget")
+      audit.append("task.recovery-exhausted", "task", state.taskId, {
+        ...usage,
+        ...attempt,
+        exhaustion: limit,
+      });
+    const hold = limit ?? "task-budget";
+    return transitionV2Task(db, audit, state.taskId, state.revision, {
+      stage: state.stage,
+      reason: hold,
+      holdReason: hold,
+    });
+  }
+
+  #recoverActorFailure(
+    state: V2Task,
+    failure: StageFailure,
+    run: { id: string } | null,
+  ) {
+    const { store } = this.#options;
+    const probe = store.currentConductorExecution?.hostOutageProbe;
+    const probeNetworkFailure =
+      probe &&
+      failure.evidence &&
+      classifyStop({ code: failure.code }, 0).kind !== "boundary-violation";
+    if (
+      !probeNetworkFailure &&
+      !(failure.code === "env-fetch-failed" && failure.evidence) &&
+      ![
+        "actor-failed",
+        "host-error",
+        "rate-limited",
+        "usage-limit",
+        "verification-failed",
+        "verification-infrastructure",
+      ].includes(failure.code)
+    )
+      return false;
+    const hostResponse = !probeNetworkFailure
+      ? this.#options.observeHostRecovery?.().usageLimit?.(failure.id)
+      : undefined;
+    if (!hostResponse && !failure.usageLimited && !failure.evidence)
+      return false;
+    const now = this.#now();
+    const deadlineMs = now + this.#recoveryDeadlineMs;
+    this.#finishActiveRecovery(state.taskId);
+    const retryFields = { journalAttempt: state.journalAttempt + 1 };
+    store.conductorWrite((db, audit) => {
+      if (v2Task(db, state.taskId)?.revision !== state.revision) return;
+      if (run)
+        finishCheckRun(db, audit, {
+          runId: run.id,
+          status: "error",
+          result: { code: failure.code },
+          executionId: failure.id,
+        });
+      if (probeNetworkFailure) return;
+      if (probe)
+        this.#finishProbeStage(db, audit, probe, {
+          stageFailure: failure.code,
+        });
+      if (hostResponse || failure.usageLimited) {
+        const input: StopInput = {
+          code: "rate-limited",
+          deadlineMs,
+          ...(hostResponse && { hostResponse }),
+        };
+        const stop = classifyStop(input, now);
+        if (
+          stop.kind === "recoverable" &&
+          retryFields.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+        ) {
+          transitionV2Task(db, audit, state.taskId, state.revision, {
+            stage: state.stage,
+            reason: "journal-attempt-limit",
+            holdReason: "journal-attempt-limit",
+          });
+          return;
+        }
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          holdReason: stop.code,
+          reason: stop.code,
+          stop,
+          ...(stop.kind === "recoverable" && {
+            recoveryWait: { startedAtMs: now, stop, retryFields },
+          }),
+        });
+        return;
+      }
+      const { stageRun, legacyStageRun } = this.#stageRun(db, state);
+      const attempts = v2RecoverySnapshot(db, state.taskId)?.attempts ?? [];
+      const history = attempts.filter(
+        ({ kind }) => kind === "transient-stage-retry",
+      );
+      const retry = nextRetry(
+        {
+          stageRetries: history.filter(
+            (entry) =>
+              entry.stageRun === stageRun || entry.stageRun === legacyStageRun,
+          ).length,
+          totalWaitMs: history.reduce(
+            (total, entry) => total + (entry.waitMs ?? 0),
+            0,
+          ),
+        },
+        now,
+      );
+      const stop =
+        retry &&
+        classifyStop(
+          {
+            code: "transient-stage-retry",
+            deadlineMs,
+            hostResponse: { id: failure.id, retryAtMs: retry.retryAt },
+          },
+          now,
+        );
+      const attempt = {
+        kind: "transient-stage-retry",
+        cause: {
+          stage: state.stage,
+          target: state.candidateCommit ?? state.taskId,
+          evidence: contentDigest(failure.evidence),
+        },
+        stageRun,
+        ...(retry && { waitMs: retry.waitMs }),
+      } satisfies RecoveryAttempt;
+      if (stop && stop.kind === "recoverable") {
+        const recoveryWait: RecoveryWait = {
+          startedAtMs: now,
+          stop,
+          retryFields,
+        };
+        this.#scheduleRecovery(
+          db,
+          audit,
+          state,
+          attempt,
+          {
+            reason: stop.code,
+            holdReason: stop.code,
+            recoveryWait,
+          },
+          () => false,
+        );
+      } else if (stop) {
+        const holdReason = "recovery-deadline-passed";
+        finishV2RecoveryWait(
+          db,
+          audit,
+          state.taskId,
+          {
+            startedAtMs: now,
+            stop: { code: "transient-stage-retry", deadlineMs },
+          },
+          now,
+          "human",
+        );
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason: holdReason,
+          holdReason,
+        });
+      } else {
+        this.#scheduleRecovery(
+          db,
+          audit,
+          state,
+          attempt,
+          {
+            reason: "stage-retry-limit",
+            holdReason: "stage-retry-limit",
+          },
+          () => true,
+        );
+      }
+    });
+    return true;
+  }
+
+  #holdResolution(
+    state: V2Task,
+    pin: PinnedCandidate,
+    reason:
+      "environment-resolve-config-changed" | "environment-resolve-interrupted",
+  ) {
+    if (pin.base !== state.baseMainCommit)
+      throw new Error("candidate-mismatch");
+    return this.#transitionStage(state, {
+      stage: state.stage,
+      reason,
+      holdReason: reason,
+      ...pinFields(pin),
+      patchId: null,
+    });
+  }
+
+  async #answerQuestion(
+    state: V2Task,
+    pending: NonNullable<ReturnType<typeof executorQuestion>>,
+    trySlot: ConductorOptions["tryVmJobSlot"],
+    outage: HostRecoveryObservations["outage"],
+    turn: ConductorTurn,
+  ) {
+    const { store, askPlanner, scan } = this.#options;
+    const taskId = state.taskId;
+    const write = <T>(run: (db: Connection, audit: WorkflowAudit) => T) =>
+      store.conductorWrite((db, audit) => {
+        if (v2Task(db, taskId)?.revision === state.revision)
+          return run(db, audit);
+      }, turn.execution);
+    const escalate = (
+      reason: Parameters<typeof escalateQuestion>[4],
+      text?: string,
+    ) =>
+      write((db, audit) =>
+        escalateQuestion(db, audit, state, pending.id, reason, text),
+      );
+    const hold = (db: Connection, audit: WorkflowAudit, code: string) =>
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: state.stage,
+        reason: code,
+        holdReason: code,
+      });
+    if (pending.reason || pending.started) {
+      escalate(pending.reason ?? "planner-interrupted");
+      return;
+    }
+    if (
+      store.workflowRead((db) =>
+        plannerQuestionAsksHuman(db, pending.question?.basis),
+      )
+    ) {
+      escalate("planner-basis-ask-human");
+      return;
+    }
+    if (!store.prepareGoalHandoffs(state.goalId, turn.execution)) return;
+    const note = store.getGoalNote(state.goalId);
+    const { question, cause } = pending;
+    const { baseMainCommit } = state;
+    if (!askPlanner || !note || !question || !cause || !baseMainCommit) {
+      escalate("planner-failed");
+      return;
+    }
+    if (outage) {
+      this.#waitForHostOutage(state, outage);
+      return;
+    }
+    const executionId = randomUUID();
+    const recovery: RecoveryAttempt = {
+      kind: pending.reask ? "planner-reask" : "planner-question",
+      cause,
+      stageRun: executionId,
+    };
+    const exhausted = (db: Connection) =>
+      assessRecoveryBudget(
+        this.#recoveryBudget,
+        v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT,
+      ).exhaustion !== null;
+    if (store.workflowRead(exhausted)) {
+      write((db, audit) => {
+        if (exhausted(db)) {
+          recordV2RecoveryAttempt(
+            db,
+            audit,
+            taskId,
+            this.#recoveryBudget,
+            recovery,
+          );
+          hold(db, audit, "task-budget");
+        }
+      });
+      return;
+    }
+    let release: (() => void) | undefined;
+    try {
+      release = await this.#waitForVmSlot(turn, "base", () =>
+        trySlot("base", true),
+      );
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      write((db, audit) => hold(db, audit, "config-invalid"));
+      return;
+    }
+    if (!release) return;
+    try {
+      const authorized = write((db, audit) => {
+        const current = executorQuestion(db, state);
+        if (
+          !this.#canStart() ||
+          store.hostCheckJob() ||
+          !current?.pending ||
+          current.id !== pending.id ||
+          current.started
+        )
+          return false;
+        if (plannerQuestionAsksHuman(db, question.basis)) {
+          escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-basis-ask-human",
+          );
+          return false;
+        }
+        const budget = recordV2RecoveryAttempt(
+          db,
+          audit,
+          taskId,
+          this.#recoveryBudget,
+          recovery,
+        );
+        if (!budget.ok) {
+          hold(db, audit, "task-budget");
+          return false;
+        }
+        audit.append("task.question-planner-started", "task", taskId, {
+          id: pending.id,
+          executionId,
+          main: state.baseMainCommit,
+          noteVersion: note.version,
+          noteDigest: note.digest,
+        });
+        return true;
+      });
+      if (!authorized) return;
+      const startedAt = this.#durationNow();
+      let raw: unknown;
+      let repositoryCitations: readonly string[] = [];
+      let reason:
+        | "scan-incomplete"
+        | "credential-leak"
+        | "planner-failed"
+        | "invalid-answer"
+        | undefined;
+      try {
+        store.authorizeConductorEffect(true, turn.execution);
+        const result = await askPlanner({
+          taskId,
+          executionId,
+          main: baseMainCommit,
+          note,
+          question,
+        });
+        raw = result.answer;
+        repositoryCitations = result.repositoryCitations ?? [];
+      } catch (error) {
+        if (
+          error instanceof StaleConductorExecution ||
+          error instanceof HostAuditError ||
+          error instanceof OrchestratorStoreError
+        )
+          throw error;
+        reason =
+          error instanceof GoalPlannerFailure && error.code === "invalid-answer"
+            ? "invalid-answer"
+            : error instanceof GoalPlannerFailure &&
+                error.code === "scan-incomplete"
+              ? "scan-incomplete"
+              : error instanceof GoalPlannerFailure &&
+                  error.code === "credential-leak"
+                ? "credential-leak"
+                : "planner-failed";
+      } finally {
+        store.recordConductorQuestionDuration(
+          turn.execution,
+          state,
+          Math.max(0, Math.floor(this.#durationNow() - startedAt)),
+        );
+      }
+      if (!reason) {
+        try {
+          const sources = strictSources(raw);
+          await builtInCredentialScanner(...sources);
+          await scan?.(...sources);
+        } catch (error) {
+          reason = credentialHoldReason(error);
+        }
+      }
+      if (reason) recordConductorBoundary(store, reason);
+      if (reason && reason !== "credential-leak" && !this.#canContinue())
+        return;
+      conductorResult(store, reason ? "failed" : undefined);
+      if (
+        store.settleEditedConductorQuestion(turn.execution, (db, audit) => {
+          if (reason === "credential-leak") hold(db, audit, "credential-leak");
+          else
+            escalateQuestion(
+              db,
+              audit,
+              state,
+              pending.id,
+              "planner-context-changed",
+            );
+        })
+      )
+        return;
+      const parsed = parsePlannerQuestionAnswer(raw);
+      write((db, audit) => {
+        if (reason === "credential-leak")
+          return hold(db, audit, "credential-leak");
+        const snapshot =
+          v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+        if (snapshot.elapsedMs >= this.#recoveryBudget.maxElapsedMs)
+          return hold(db, audit, "task-budget");
+        if (
+          reason ||
+          !parsed ||
+          (parsed.kind === "answer" &&
+            !validPlannerQuestionCitations(note, parsed, repositoryCitations))
+        )
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            reason ?? "invalid-answer",
+          );
+        if (parsed.kind === "escalate")
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-escalated",
+            parsed.text,
+          );
+        if (plannerQuestionAsksHuman(db, parsed.basis))
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "planner-basis-ask-human",
+          );
+        const result = answerExecutorQuestion(
+          db,
+          audit,
+          state,
+          pending,
+          parsed.text,
+          {
+            writer: "planner",
+            executionId,
+            grounding: { basis: parsed.basis, citations: parsed.citations },
+          },
+        );
+        if (!result.ok) {
+          if (result.error === "credential-leak")
+            return hold(db, audit, "credential-leak");
+          return escalateQuestion(
+            db,
+            audit,
+            state,
+            pending.id,
+            "invalid-answer",
+          );
+        }
+        return result.next;
+      });
+    } finally {
+      release();
+    }
+  }
+
+  #recordAdvisoryBoundary(
+    job: AdvisoryCheck,
+    execution: ConductorExecution,
+    code: "credential-leak" | "scan-incomplete",
+    record: (db: Connection, audit: WorkflowAudit) => boolean,
+    runId?: string,
+  ) {
+    const { store } = this.#options;
+    recordConductorBoundary(store, code, execution);
+    // A foreground stage can change while verification is shutting down.
+    // Record the boundary even if the execution can no longer apply results.
+    return store.withoutConductorExecution(() =>
+      store.workflowWrite((db, audit) => {
+        if (!record(db, audit)) return false;
+        const current = v2Task(db, job.taskId);
+        const requiresAcknowledgement =
+          current &&
+          (current.stage === "done" ||
+            current.stage === "withdrawn" ||
+            current.holdReason === "withdraw-pending" ||
+            current.holdReason === "planner-overturn-pending" ||
+            current.holdReason === "merged-unbound" ||
+            store.v2GoalDiscardRequested(current.goalId));
+        audit.append("check.advisory-notice", "task", job.taskId, {
+          name: job.name,
+          head: job.binding.head,
+          code,
+          ...(runId && { runId }),
+          ...(requiresAcknowledgement && {
+            requiresAcknowledgement: true,
+            prNumber: current.prNumber,
+          }),
+        });
+        if (
+          current &&
+          !requiresAcknowledgement &&
+          current.baseMainCommit === job.binding.base &&
+          current.candidateCommit === job.binding.head &&
+          current.candidateDigest === job.candidateDigest
+        ) {
+          const reason =
+            current.holdReason === "credential-leak"
+              ? current.holdReason
+              : code;
+          if (current.stage !== "check" || current.holdReason !== reason)
+            transitionV2Task(db, audit, current.taskId, current.revision, {
+              stage: "check",
+              reason: v2PlannerOverturnBoundaryHeld(db, current)
+                ? "planner-overturn-boundary"
+                : reason,
+              holdReason: reason,
+            });
+        }
+        return true;
+      }),
+    );
+  }
+}

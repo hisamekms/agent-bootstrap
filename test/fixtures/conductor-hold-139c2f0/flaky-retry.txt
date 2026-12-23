@@ -1,0 +1,9 @@
+                if (!result.ok) {
+                  this.#applyDirectStageChange(db, audit, state, {
+                    stage: state.stage,
+                    reason: "task-budget",
+                    holdReason: "task-budget",
+                  });
+                  return null;
+                }
+              }
