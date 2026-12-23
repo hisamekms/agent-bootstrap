@@ -212,6 +212,12 @@ const withdrawalAndResume: [V2TaskAction, ...ActionCase][] = [
   ["withdraw", "with an ordinary hold", { state: heldForCheck }, null],
   [
     "withdraw",
+    "with an invalid stored hold",
+    { state: { ...implement, holdReason: "" } },
+    invalid,
+  ],
+  [
+    "withdraw",
     "with an unbound merge",
     { state: heldForMerge, heldMergeObserved: true },
     invalid,

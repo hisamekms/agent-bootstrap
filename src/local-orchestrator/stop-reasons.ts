@@ -12,6 +12,7 @@ import {
   recoveryCodeFamily,
   recoveryDeadlineStatus,
   recoveryExhaustion,
+  type RecoveryDeadline,
   type RecoveryExhaustion,
   type ResumeDecision,
   type StopKind,
@@ -258,6 +259,14 @@ function safeTime(value: unknown): number | undefined {
     : undefined;
 }
 
+function observedRecoveryDeadline(value: unknown): RecoveryDeadline {
+  if (value === undefined) return { kind: "Missing" };
+  const deadlineMs = safeTime(value);
+  return deadlineMs === undefined
+    ? { kind: "Invalid" }
+    : { kind: "At", deadlineMs };
+}
+
 function evidenceId(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
 }
@@ -294,29 +303,32 @@ export function classifyStop(
 
   if (!Number.isSafeInteger(maxDeadlineMs) || maxDeadlineMs < 0)
     throw new RangeError("Invalid maximum stop deadline");
-  const observedDeadline = stopField(input, "deadlineMs");
-  const requestedDeadline = safeTime(observedDeadline);
-  const now = safeTime(nowMs);
-  const deadlineMs =
-    now === undefined || requestedDeadline === undefined
-      ? 0
-      : capStopDeadline(requestedDeadline, now, maxDeadlineMs);
-  const deadline = recoveryDeadlineStatus(
-    observedDeadline !== undefined,
-    now !== undefined && requestedDeadline !== undefined,
-    now ?? 0,
-    deadlineMs,
+  const requestedDeadline = observedRecoveryDeadline(
+    stopField(input, "deadlineMs"),
   );
+  const now = safeTime(nowMs);
+  const deadline =
+    requestedDeadline.kind === "At" && now !== undefined
+      ? {
+          ...requestedDeadline,
+          deadlineMs: capStopDeadline(
+            requestedDeadline.deadlineMs,
+            now,
+            maxDeadlineMs,
+          ),
+        }
+      : requestedDeadline;
+  const deadlineStatus = recoveryDeadlineStatus(now, deadline);
 
   let hostResponseId: string | undefined;
   let retryAtMs: number | undefined;
   let outageEventId: string | undefined;
-  if (deadline === "Open" && family === "Timed") {
+  if (deadlineStatus === "Open" && family === "Timed") {
     const response = stopField(input, "hostResponse");
     const responseId = stopField(response, "id");
     retryAtMs = safeTime(stopField(response, "retryAtMs"));
     hostResponseId = evidenceId(responseId);
-  } else if (deadline === "Open" && family === "Outage") {
+  } else if (deadlineStatus === "Open" && family === "Outage") {
     outageEventId = evidenceId(
       stopField(stopField(input, "networkEvent"), "id"),
     );
@@ -327,19 +339,17 @@ export function classifyStop(
   const decision = recoverableStopDecision(
     recoveryCode,
     family,
+    now,
     deadline,
-    now ?? 0,
-    deadlineMs,
     hostResponseId !== undefined,
-    retryAtMs !== undefined,
-    retryAtMs ?? 0,
+    retryAtMs,
     outageEventId !== undefined,
   );
-  if (decision === "Recoverable") {
+  if (decision === "Recoverable" && deadline.kind === "At") {
     return {
       kind: "recoverable",
       code: recoveryCode,
-      deadlineMs,
+      deadlineMs: deadline.deadlineMs,
       // A recoverable decision requires the observations for its family.
       condition:
         family === "Timed"
@@ -372,7 +382,7 @@ export function evaluateResume(
   recoveredOutageEventIds: readonly string[] = [],
 ): "wait" | "resume" | "human" {
   if (!Number.isSafeInteger(nowMs)) return "human";
-  const deadlineMs = safeTime(stop.deadlineMs);
+  const deadline = observedRecoveryDeadline(stop.deadlineMs);
   const { condition } = stop;
   if (condition === null || typeof condition !== "object") return "human";
   const retryAtMs =
@@ -380,11 +390,9 @@ export function evaluateResume(
   return resumeDecisionNames[
     evaluateStopResume(
       nowMs,
-      deadlineMs ?? 0,
-      deadlineMs !== undefined,
+      deadline,
       condition.kind === "time",
-      retryAtMs ?? 0,
-      retryAtMs !== undefined,
+      retryAtMs,
       condition.kind === "condition" &&
         recoveredOutageEventIds.includes(condition.outageEventId),
     )

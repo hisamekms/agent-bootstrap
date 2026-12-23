@@ -342,15 +342,49 @@ export type StopKind = 'HumanOnly' | 'Diagnosable' | 'ScopeRecovery' | 'Boundary
 export type RecoveryCodeFamily = 'Timed' | 'Outage' | 'Other';
 
 /** @see model/workflow/stop-reasons.dt:188 */
+export type RecoveryDeadline =
+    | { readonly kind: 'Missing'; }
+    /** @invariant integer.deadlineMs: deadlineMs contains only integers */
+    | {
+          readonly kind: 'At';
+          readonly deadlineMs: number;
+      }
+    | { readonly kind: 'Invalid'; };
+
+/**
+ * Whether two RecoveryDeadline values are equal: by `kind` and the fields of the variant (ADR 0016).
+ * @see model/workflow/stop-reasons.dt:188
+ */
+export function equalRecoveryDeadline(a: RecoveryDeadline, b: RecoveryDeadline): boolean {
+    if (a === b) return true;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'At') {
+        const y = b as Extract<RecoveryDeadline, { readonly kind: 'At' }>;
+        return a.deadlineMs === y.deadlineMs;
+    }
+    return true;
+}
+
+/**
+ * The invariants of RecoveryDeadline (those of the variant a value is in) that a value violates; empty when it holds them all.
+ * @see model/workflow/stop-reasons.dt:188
+ */
+export function checkRecoveryDeadline(recoveryDeadline: RecoveryDeadline): readonly 'integer.deadlineMs'[] {
+    const violated: 'integer.deadlineMs'[] = [];
+    if (recoveryDeadline.kind === 'At' && !Number.isInteger(recoveryDeadline.deadlineMs)) violated.push('integer.deadlineMs');
+    return violated;
+}
+
+/** @see model/workflow/stop-reasons.dt:193 */
 export type RecoveryDeadlineStatus = 'Missing' | 'Expired' | 'Open';
 
-/** @see model/workflow/stop-reasons.dt:189 */
+/** @see model/workflow/stop-reasons.dt:194 */
 export type RecoverableStopDecision = 'Recoverable' | 'DeadlineExpired' | 'UnverifiedResume';
 
-/** @see model/workflow/stop-reasons.dt:190 */
+/** @see model/workflow/stop-reasons.dt:195 */
 export type ResumeDecision = 'Wait' | 'Resume' | 'Human';
 
-/** @see model/workflow/stop-reasons.dt:191 */
+/** @see model/workflow/stop-reasons.dt:196 */
 export type RecoveryExhaustion = 'None' | 'Attempts' | 'ElapsedTime';
 
 /** @see model/workflow/task-actions.dt:2 */
@@ -366,19 +400,41 @@ export type TaskActionResult = 'Allowed' | 'InvalidTransition' | 'GoalDiscarding
 export type PlannerOverturnResult = 'Allowed' | 'InvalidTransition' | 'GoalDiscarding' | 'HostCheckBlocked' | 'MergeInFlight';
 
 /** @see model/workflow/task-actions.dt:18 */
+export type TaskActionHold =
+    | { readonly kind: 'NoHold'; }
+    | {
+          readonly kind: 'Held';
+          readonly code: string;
+      }
+    | { readonly kind: 'Invalid'; };
+
+/**
+ * Whether two TaskActionHold values are equal: by `kind` and the fields of the variant (ADR 0016).
+ * @see model/workflow/task-actions.dt:18
+ */
+export function equalTaskActionHold(a: TaskActionHold, b: TaskActionHold): boolean {
+    if (a === b) return true;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'Held') {
+        const y = b as Extract<TaskActionHold, { readonly kind: 'Held' }>;
+        return a.code === y.code;
+    }
+    return true;
+}
+
+/** @see model/workflow/task-actions.dt:24 */
 export interface TaskActionState {
     readonly stage: TaskActionStage;
-    readonly hold: string;
-    readonly holdValid: boolean;
+    readonly hold: TaskActionHold;
 }
 
 /**
  * Whether two TaskActionState values are equal: by all their fields (ADR 0016).
- * @see model/workflow/task-actions.dt:18
+ * @see model/workflow/task-actions.dt:24
  */
 export function equalTaskActionState(a: TaskActionState, b: TaskActionState): boolean {
     if (a === b) return true;
-    return a.stage === b.stage && a.hold === b.hold && a.holdValid === b.holdValid;
+    return a.stage === b.stage && equalTaskActionHold(a.hold, b.hold);
 }
 
 /** @see model/workflow/task-flow.dt:2 */
@@ -11638,7 +11694,7 @@ export function defaultStopKind(): StopKind {
 
 /**
  * @returns code == "rate-limit" ? "rate-limited" : code
- * @see model/workflow/stop-reasons.dt:193
+ * @see model/workflow/stop-reasons.dt:198
  */
 export function normalizeStopCode(code: string): string {
     return ((code === 'rate-limit') ? 'rate-limited' : code);
@@ -11646,7 +11702,7 @@ export function normalizeStopCode(code: string): string {
 
 /**
  * @returns code == "rate-limited" || code == "transient-stage-retry" ? RecoveryCodeFamily.Timed : code == "host-network-outage" ? RecoveryCodeFamily.Outage : RecoveryCodeFamily.Other
- * @see model/workflow/stop-reasons.dt:197
+ * @see model/workflow/stop-reasons.dt:202
  */
 export function recoveryCodeFamily(code: string): RecoveryCodeFamily {
     return (((code === 'rate-limited') || (code === 'transient-stage-retry')) ? 'Timed' : ((code === 'host-network-outage') ? 'Outage' : 'Other'));
@@ -11654,7 +11710,7 @@ export function recoveryCodeFamily(code: string): RecoveryCodeFamily {
 
 /**
  * @returns maxDeadlineMs <= 86400000 ? maxDeadlineMs : 86400000
- * @see model/workflow/stop-reasons.dt:202
+ * @see model/workflow/stop-reasons.dt:207
  */
 export function maxStopDeadlineMs(maxDeadlineMs: number): number {
     return ((maxDeadlineMs <= 86400000) ? maxDeadlineMs : 86400000);
@@ -11662,39 +11718,47 @@ export function maxStopDeadlineMs(maxDeadlineMs: number): number {
 
 /**
  * @returns requestedMs <= nowMs + maxStopDeadlineMs(maxDeadlineMs) ? requestedMs : nowMs + maxStopDeadlineMs(maxDeadlineMs)
- * @see model/workflow/stop-reasons.dt:206
+ * @see model/workflow/stop-reasons.dt:211
  */
 export function capStopDeadline(requestedMs: number, nowMs: number, maxDeadlineMs: number): number {
     return ((requestedMs <= (nowMs + maxStopDeadlineMs(maxDeadlineMs))) ? requestedMs : (nowMs + maxStopDeadlineMs(maxDeadlineMs)));
 }
 
 /**
- * @returns !hasDeadline ? RecoveryDeadlineStatus.Missing : !validTimes || nowMs >= deadlineMs ? RecoveryDeadlineStatus.Expired : RecoveryDeadlineStatus.Open
- * @see model/workflow/stop-reasons.dt:210
- */
-export function recoveryDeadlineStatus(hasDeadline: boolean, validTimes: boolean, nowMs: number, deadlineMs: number): RecoveryDeadlineStatus {
-    return (!(hasDeadline) ? 'Missing' : ((!(validTimes) || (nowMs >= deadlineMs)) ? 'Expired' : 'Open'));
-}
-
-/**
- * @returns deadline == RecoveryDeadlineStatus.Missing ? RecoverableStopDecision.UnverifiedResume : deadline == RecoveryDeadlineStatus.Expired ? RecoverableStopDecision.DeadlineExpired : family == RecoveryCodeFamily.Timed && hasHostResponse && validRetryTime && (code == "transient-stage-retry" || (nowMs < retryAtMs && retryAtMs < deadlineMs)) ? RecoverableStopDecision.Recoverable : family == RecoveryCodeFamily.Outage && hasOutageEvent ? RecoverableStopDecision.Recoverable : RecoverableStopDecision.UnverifiedResume
+ * @returns nowMs == null || nowMs >= deadlineMs
  * @see model/workflow/stop-reasons.dt:215
  */
-export function recoverableStopDecision(code: string, family: RecoveryCodeFamily, deadline: RecoveryDeadlineStatus, nowMs: number, deadlineMs: number, hasHostResponse: boolean, validRetryTime: boolean, retryAtMs: number, hasOutageEvent: boolean): RecoverableStopDecision {
-    return ((deadline === 'Missing') ? 'UnverifiedResume' : ((deadline === 'Expired') ? 'DeadlineExpired' : (((((family === 'Timed') && hasHostResponse) && validRetryTime) && ((code === 'transient-stage-retry') || ((nowMs < retryAtMs) && (retryAtMs < deadlineMs)))) ? 'Recoverable' : (((family === 'Outage') && hasOutageEvent) ? 'Recoverable' : 'UnverifiedResume'))));
+export function recoveryDeadlinePassed(nowMs: number | undefined, deadlineMs: number): boolean {
+    return (!(nowMs !== undefined) || (nowMs >= deadlineMs));
 }
 
 /**
- * @returns !validDeadline || nowMs >= deadlineMs ? ResumeDecision.Human : (timed ? validRetryTime && nowMs >= retryAtMs : outageRecovered) ? ResumeDecision.Resume : ResumeDecision.Wait
- * @see model/workflow/stop-reasons.dt:224
+ * @returns match (deadline) { Missing => RecoveryDeadlineStatus.Missing, At { deadlineMs } => recoveryDeadlinePassed(nowMs, deadlineMs) ? RecoveryDeadlineStatus.Expired : RecoveryDeadlineStatus.Open, Invalid => RecoveryDeadlineStatus.Expired }
+ * @see model/workflow/stop-reasons.dt:219
  */
-export function evaluateStopResume(nowMs: number, deadlineMs: number, validDeadline: boolean, timed: boolean, retryAtMs: number, validRetryTime: boolean, outageRecovered: boolean): ResumeDecision {
-    return ((!(validDeadline) || (nowMs >= deadlineMs)) ? 'Human' : ((timed ? (validRetryTime && (nowMs >= retryAtMs)) : outageRecovered) ? 'Resume' : 'Wait'));
+export function recoveryDeadlineStatus(nowMs: number | undefined, deadline: RecoveryDeadline): RecoveryDeadlineStatus {
+    return (deadline.kind === 'Missing' ? 'Missing' : deadline.kind === 'At' ? (recoveryDeadlinePassed(nowMs, deadline.deadlineMs) ? 'Expired' : 'Open') : 'Expired');
+}
+
+/**
+ * @returns match (deadline) { Missing => RecoverableStopDecision.UnverifiedResume, At { deadlineMs } => recoveryDeadlinePassed(nowMs, deadlineMs) ? RecoverableStopDecision.DeadlineExpired : family == RecoveryCodeFamily.Timed && hasHostResponse && retryAtMs != null && (code == "transient-stage-retry" || (nowMs != null && nowMs < retryAtMs && retryAtMs < deadlineMs)) ? RecoverableStopDecision.Recoverable : family == RecoveryCodeFamily.Outage && hasOutageEvent ? RecoverableStopDecision.Recoverable : RecoverableStopDecision.UnverifiedResume, Invalid => RecoverableStopDecision.DeadlineExpired }
+ * @see model/workflow/stop-reasons.dt:227
+ */
+export function recoverableStopDecision(code: string, family: RecoveryCodeFamily, nowMs: number | undefined, deadline: RecoveryDeadline, hasHostResponse: boolean, retryAtMs: number | undefined, hasOutageEvent: boolean): RecoverableStopDecision {
+    return (deadline.kind === 'Missing' ? 'UnverifiedResume' : deadline.kind === 'At' ? (recoveryDeadlinePassed(nowMs, deadline.deadlineMs) ? 'DeadlineExpired' : (((((family === 'Timed') && hasHostResponse) && (retryAtMs !== undefined)) && ((code === 'transient-stage-retry') || (((nowMs !== undefined) && (nowMs < retryAtMs)) && (retryAtMs < deadline.deadlineMs)))) ? 'Recoverable' : (((family === 'Outage') && hasOutageEvent) ? 'Recoverable' : 'UnverifiedResume'))) : 'DeadlineExpired');
+}
+
+/**
+ * @returns recoveryDeadlineStatus(nowMs, deadline) != RecoveryDeadlineStatus.Open ? ResumeDecision.Human : (timed ? retryAtMs != null && nowMs >= retryAtMs : outageRecovered) ? ResumeDecision.Resume : ResumeDecision.Wait
+ * @see model/workflow/stop-reasons.dt:239
+ */
+export function evaluateStopResume(nowMs: number, deadline: RecoveryDeadline, timed: boolean, retryAtMs: number | undefined, outageRecovered: boolean): ResumeDecision {
+    return (!(recoveryDeadlineStatus(nowMs, deadline) === 'Open') ? 'Human' : ((timed ? ((retryAtMs !== undefined) && (nowMs >= retryAtMs)) : outageRecovered) ? 'Resume' : 'Wait'));
 }
 
 /**
  * @returns attempts >= maxAttempts ? RecoveryExhaustion.Attempts : elapsedMs >= maxElapsedMs ? RecoveryExhaustion.ElapsedTime : RecoveryExhaustion.None
- * @see model/workflow/stop-reasons.dt:229
+ * @see model/workflow/stop-reasons.dt:244
  */
 export function recoveryExhaustion(attempts: number, maxAttempts: number, elapsedMs: number, maxElapsedMs: number): RecoveryExhaustion {
     return ((attempts >= maxAttempts) ? 'Attempts' : ((elapsedMs >= maxElapsedMs) ? 'ElapsedTime' : 'None'));
@@ -11702,23 +11766,31 @@ export function recoveryExhaustion(attempts: number, maxAttempts: number, elapse
 
 /**
  * @returns !exhausted
- * @see model/workflow/stop-reasons.dt:234
+ * @see model/workflow/stop-reasons.dt:249
  */
 export function recoveryAttemptAllowed(exhausted: boolean): boolean {
     return !(exhausted);
 }
 
 /**
- * @returns state.stage != TaskActionStage.Unknown && state.holdValid
- * @see model/workflow/task-actions.dt:25
+ * @returns match (hold) { Held { code } => code == expectedCode, NoHold => false, Invalid => false }
+ * @see model/workflow/task-actions.dt:29
+ */
+export function taskActionHoldMatches(hold: TaskActionHold, expectedCode: string): boolean {
+    return (hold.kind === 'Held' ? (hold.code === expectedCode) : hold.kind === 'NoHold' ? false : false);
+}
+
+/**
+ * @returns state.stage != TaskActionStage.Unknown && state.hold.kind != TaskActionHold.Invalid
+ * @see model/workflow/task-actions.dt:33
  */
 export function validTaskActionState(state: TaskActionState): boolean {
-    return (!(state.stage === 'Unknown') && state.holdValid);
+    return (!(state.stage === 'Unknown') && !(state.hold.kind === 'Invalid'));
 }
 
 /**
  * @returns running && workflowPresent
- * @see model/workflow/task-actions.dt:29
+ * @see model/workflow/task-actions.dt:37
  */
 export function runningTaskActionHostCheck(running: boolean, workflowPresent: boolean): boolean {
     return (running && workflowPresent);
@@ -11726,66 +11798,66 @@ export function runningTaskActionHostCheck(running: boolean, workflowPresent: bo
 
 /**
  * @returns action != TaskAction.Withdraw && action != TaskAction.Resume && action != TaskAction.AcceptMerged && action != TaskAction.CloseAsWithdrawn
- * @see model/workflow/task-actions.dt:33
+ * @see model/workflow/task-actions.dt:41
  */
 export function taskActionBlockedByGoalDiscard(action: TaskAction): boolean {
     return (((!(action === 'Withdraw') && !(action === 'Resume')) && !(action === 'AcceptMerged')) && !(action === 'CloseAsWithdrawn'));
 }
 
 /**
- * @returns goalDiscarding && taskActionBlockedByGoalDiscard(action) ? TaskActionResult.GoalDiscarding : !validTaskActionState(state) || !revisionMatches || state.stage == TaskActionStage.Done || state.stage == TaskActionStage.Withdrawn || (action == TaskAction.Rebuild && (state.hold != "collision-limit" || state.stage == TaskActionStage.Plan)) || state.hold == "withdraw-pending" || (state.hold == "planner-overturn-pending" && action != TaskAction.Withdraw) || hostCheckPresent ? TaskActionResult.InvalidTransition : TaskActionResult.Allowed
- * @see model/workflow/task-actions.dt:38
+ * @returns goalDiscarding && taskActionBlockedByGoalDiscard(action) ? TaskActionResult.GoalDiscarding : !validTaskActionState(state) || !revisionMatches || state.stage == TaskActionStage.Done || state.stage == TaskActionStage.Withdrawn || (action == TaskAction.Rebuild && (!taskActionHoldMatches(state.hold, "collision-limit") || state.stage == TaskActionStage.Plan)) || taskActionHoldMatches(state.hold, "withdraw-pending") || (taskActionHoldMatches(state.hold, "planner-overturn-pending") && action != TaskAction.Withdraw) || hostCheckPresent ? TaskActionResult.InvalidTransition : TaskActionResult.Allowed
+ * @see model/workflow/task-actions.dt:46
  */
 export function taskActionStateDecision(action: TaskAction, state: TaskActionState, revisionMatches: boolean, goalDiscarding: boolean, hostCheckPresent: boolean): TaskActionResult {
-    return ((goalDiscarding && taskActionBlockedByGoalDiscard(action)) ? 'GoalDiscarding' : ((((((((!(validTaskActionState(state)) || !(revisionMatches)) || (state.stage === 'Done')) || (state.stage === 'Withdrawn')) || ((action === 'Rebuild') && (!(state.hold === 'collision-limit') || (state.stage === 'Plan')))) || (state.hold === 'withdraw-pending')) || ((state.hold === 'planner-overturn-pending') && !(action === 'Withdraw'))) || hostCheckPresent) ? 'InvalidTransition' : 'Allowed'));
+    return ((goalDiscarding && taskActionBlockedByGoalDiscard(action)) ? 'GoalDiscarding' : ((((((((!(validTaskActionState(state)) || !(revisionMatches)) || (state.stage === 'Done')) || (state.stage === 'Withdrawn')) || ((action === 'Rebuild') && (!(taskActionHoldMatches(state.hold, 'collision-limit')) || (state.stage === 'Plan')))) || taskActionHoldMatches(state.hold, 'withdraw-pending')) || (taskActionHoldMatches(state.hold, 'planner-overturn-pending') && !(action === 'Withdraw'))) || hostCheckPresent) ? 'InvalidTransition' : 'Allowed'));
 }
 
 /**
- * @returns runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? PlannerOverturnResult.HostCheckBlocked : !validTaskActionState(state) || hostCheckPresent || (goalStatus != "active" && goalStatus != "done") ? PlannerOverturnResult.InvalidTransition : goalDiscarding ? PlannerOverturnResult.GoalDiscarding : state.stage != TaskActionStage.Done && (goalStatus != "active" || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn || taskIsHeld(state.hold) || !hasJournalRoom) ? PlannerOverturnResult.InvalidTransition : state.stage != TaskActionStage.Done && unresolvedMerge ? PlannerOverturnResult.MergeInFlight : hasAnswer ? PlannerOverturnResult.Allowed : PlannerOverturnResult.InvalidTransition
- * @see model/workflow/task-actions.dt:48
+ * @returns runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? PlannerOverturnResult.HostCheckBlocked : !validTaskActionState(state) || hostCheckPresent || (goalStatus != "active" && goalStatus != "done") ? PlannerOverturnResult.InvalidTransition : goalDiscarding ? PlannerOverturnResult.GoalDiscarding : state.stage != TaskActionStage.Done && (goalStatus != "active" || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn || state.hold.kind == TaskActionHold.Held || !hasJournalRoom) ? PlannerOverturnResult.InvalidTransition : state.stage != TaskActionStage.Done && unresolvedMerge ? PlannerOverturnResult.MergeInFlight : hasAnswer ? PlannerOverturnResult.Allowed : PlannerOverturnResult.InvalidTransition
+ * @see model/workflow/task-actions.dt:56
  */
 export function plannerOverturnDecision(state: TaskActionState, goalStatus: string, hostCheckPresent: boolean, hostCheckRunning: boolean, hostCheckWorkflowPresent: boolean, goalDiscarding: boolean, hasJournalRoom: boolean, unresolvedMerge: boolean, hasAnswer: boolean): PlannerOverturnResult {
-    return (runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? 'HostCheckBlocked' : (((!(validTaskActionState(state)) || hostCheckPresent) || (!(goalStatus === 'active') && !(goalStatus === 'done'))) ? 'InvalidTransition' : (goalDiscarding ? 'GoalDiscarding' : ((!(state.stage === 'Done') && ((((!(goalStatus === 'active') || (state.stage === 'Plan')) || (state.stage === 'Withdrawn')) || taskIsHeld(state.hold)) || !(hasJournalRoom))) ? 'InvalidTransition' : ((!(state.stage === 'Done') && unresolvedMerge) ? 'MergeInFlight' : (hasAnswer ? 'Allowed' : 'InvalidTransition'))))));
+    return (runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? 'HostCheckBlocked' : (((!(validTaskActionState(state)) || hostCheckPresent) || (!(goalStatus === 'active') && !(goalStatus === 'done'))) ? 'InvalidTransition' : (goalDiscarding ? 'GoalDiscarding' : ((!(state.stage === 'Done') && ((((!(goalStatus === 'active') || (state.stage === 'Plan')) || (state.stage === 'Withdrawn')) || (state.hold.kind === 'Held')) || !(hasJournalRoom))) ? 'InvalidTransition' : ((!(state.stage === 'Done') && unresolvedMerge) ? 'MergeInFlight' : (hasAnswer ? 'Allowed' : 'InvalidTransition'))))));
 }
 
 /**
  * @returns stage == TaskActionStage.Check && configured && headMatches && baseMatches
- * @see model/workflow/task-actions.dt:59
+ * @see model/workflow/task-actions.dt:67
  */
 export function taskCheckRequestMatches(stage: TaskActionStage, configured: boolean, headMatches: boolean, baseMatches: boolean): boolean {
     return ((((stage === 'Check') && configured) && headMatches) && baseMatches);
 }
 
 /**
- * @returns validTaskActionState(state) && taskIsHeld(state.hold) && state.hold != "executor-question" && state.hold != "planner-overturn-pending" && state.hold != "merged-unbound" && !(state.stage == TaskActionStage.Check && !plannerOverturnBoundaryHeld && (state.hold == "credential-leak" || state.hold == "scan-incomplete"))
- * @see model/workflow/task-actions.dt:63
+ * @returns validTaskActionState(state) && state.hold.kind == TaskActionHold.Held && !taskActionHoldMatches(state.hold, "executor-question") && !taskActionHoldMatches(state.hold, "planner-overturn-pending") && !taskActionHoldMatches(state.hold, "merged-unbound") && !(state.stage == TaskActionStage.Check && !plannerOverturnBoundaryHeld && (taskActionHoldMatches(state.hold, "credential-leak") || taskActionHoldMatches(state.hold, "scan-incomplete")))
+ * @see model/workflow/task-actions.dt:71
  */
 export function resumableTaskActionHold(state: TaskActionState, plannerOverturnBoundaryHeld: boolean): boolean {
-    return (((((validTaskActionState(state) && taskIsHeld(state.hold)) && !(state.hold === 'executor-question')) && !(state.hold === 'planner-overturn-pending')) && !(state.hold === 'merged-unbound')) && !(((state.stage === 'Check') && !(plannerOverturnBoundaryHeld)) && ((state.hold === 'credential-leak') || (state.hold === 'scan-incomplete'))));
+    return (((((validTaskActionState(state) && (state.hold.kind === 'Held')) && !(taskActionHoldMatches(state.hold, 'executor-question'))) && !(taskActionHoldMatches(state.hold, 'planner-overturn-pending'))) && !(taskActionHoldMatches(state.hold, 'merged-unbound'))) && !(((state.stage === 'Check') && !(plannerOverturnBoundaryHeld)) && (taskActionHoldMatches(state.hold, 'credential-leak') || taskActionHoldMatches(state.hold, 'scan-incomplete'))));
 }
 
 /**
- * @returns !taskIsHeld(state.hold) && hasPr && ((state.stage == TaskActionStage.HumanReview && publishReady) || (action == TaskAction.Revise && state.stage == TaskActionStage.MergeQueue && latestReviewKind == "rule" && !unresolvedMerge))
- * @see model/workflow/task-actions.dt:70
+ * @returns state.hold.kind == TaskActionHold.NoHold && hasPr && ((state.stage == TaskActionStage.HumanReview && publishReady) || (action == TaskAction.Revise && state.stage == TaskActionStage.MergeQueue && latestReviewKind == "rule" && !unresolvedMerge))
+ * @see model/workflow/task-actions.dt:78
  */
 export function taskActionReviewReady(action: TaskAction, state: TaskActionState, hasPr: boolean, publishReady: boolean, latestReviewKind: string, unresolvedMerge: boolean): boolean {
-    return ((!(taskIsHeld(state.hold)) && hasPr) && (((state.stage === 'HumanReview') && publishReady) || ((((action === 'Revise') && (state.stage === 'MergeQueue')) && (latestReviewKind === 'rule')) && !(unresolvedMerge))));
+    return (((state.hold.kind === 'NoHold') && hasPr) && (((state.stage === 'HumanReview') && publishReady) || ((((action === 'Revise') && (state.stage === 'MergeQueue')) && (latestReviewKind === 'rule')) && !(unresolvedMerge))));
 }
 
 /**
  * @returns action == TaskAction.AcceptMerged || action == TaskAction.CloseAsWithdrawn
- * @see model/workflow/task-actions.dt:76
+ * @see model/workflow/task-actions.dt:84
  */
 export function taskActionResolvesMerge(action: TaskAction): boolean {
     return ((action === 'AcceptMerged') || (action === 'CloseAsWithdrawn'));
 }
 
 /**
- * @returns validTaskActionState(state) && (!(action == TaskAction.Approve || action == TaskAction.Revise) || taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge)) && (!(action == TaskAction.ApproveChecks || action == TaskAction.RejectChecks) || (checkRequestMatches && (action != TaskAction.ApproveChecks || checkConfigurationCurrent))) && (action != TaskAction.Resume || resumableTaskActionHold(state, plannerOverturnBoundaryHeld)) && taskActionResolvesMerge(action) == (state.hold == "merged-unbound") && (!taskActionResolvesMerge(action) || heldMergeObserved)
- * @see model/workflow/task-actions.dt:80
+ * @returns validTaskActionState(state) && (!(action == TaskAction.Approve || action == TaskAction.Revise) || taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge)) && (!(action == TaskAction.ApproveChecks || action == TaskAction.RejectChecks) || (checkRequestMatches && (action != TaskAction.ApproveChecks || checkConfigurationCurrent))) && (action != TaskAction.Resume || resumableTaskActionHold(state, plannerOverturnBoundaryHeld)) && taskActionResolvesMerge(action) == taskActionHoldMatches(state.hold, "merged-unbound") && (!taskActionResolvesMerge(action) || heldMergeObserved)
+ * @see model/workflow/task-actions.dt:88
  */
 export function taskActionAllowed(action: TaskAction, state: TaskActionState, hasPr: boolean, publishReady: boolean, latestReviewKind: string, unresolvedMerge: boolean, checkRequestMatches: boolean, checkConfigurationCurrent: boolean, heldMergeObserved: boolean, plannerOverturnBoundaryHeld: boolean): boolean {
-    return (((((validTaskActionState(state) && (!((action === 'Approve') || (action === 'Revise')) || taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge))) && (!((action === 'ApproveChecks') || (action === 'RejectChecks')) || (checkRequestMatches && (!(action === 'ApproveChecks') || checkConfigurationCurrent)))) && (!(action === 'Resume') || resumableTaskActionHold(state, plannerOverturnBoundaryHeld))) && (taskActionResolvesMerge(action) === (state.hold === 'merged-unbound'))) && (!(taskActionResolvesMerge(action)) || heldMergeObserved));
+    return (((((validTaskActionState(state) && (!((action === 'Approve') || (action === 'Revise')) || taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge))) && (!((action === 'ApproveChecks') || (action === 'RejectChecks')) || (checkRequestMatches && (!(action === 'ApproveChecks') || checkConfigurationCurrent)))) && (!(action === 'Resume') || resumableTaskActionHold(state, plannerOverturnBoundaryHeld))) && (taskActionResolvesMerge(action) === taskActionHoldMatches(state.hold, 'merged-unbound'))) && (!(taskActionResolvesMerge(action)) || heldMergeObserved));
 }
 
 /**
