@@ -8021,6 +8021,12 @@ for (const stage of ["human-review", "merge-queue"] as const) {
       assert.equal(f.slotRequests(), 0);
 
       if (!legacy) {
+        const restored = f.stageEvents().at(-1);
+        assert.partialDeepStrictEqual(restored, {
+          revision: f.stage().revision,
+          hold: expectedHold,
+        });
+        assert.equal(Object.hasOwn(restored, "recoveryWait"), false);
         assert.ok(
           f.store
             .listEvents({ subjectId: f.taskId, limit: 30 })
@@ -8031,25 +8037,56 @@ for (const stage of ["human-review", "merge-queue"] as const) {
         ]);
         using reopened = openTestStore(f.filename);
         reopened.store.configureWorkflow("v2");
-        const item = projectInbox({
-          store: reopened.store,
-          target: "test",
-        }).find(
-          ({ kind, subject }) =>
-            kind === "task-v2-held" && subject.taskId === f.taskId,
-        );
-        assert.match(item?.title ?? "", /保留コマンドが拒否されました/);
-        assert.equal(item?.recoveryWait, undefined);
+        const source = { store: reopened.store, target: "test" };
+        const heldItem = () =>
+          projectInbox(source).find(
+            ({ kind, subject }) =>
+              kind === "task-v2-held" && subject.taskId === f.taskId,
+          );
+        assert.match(heldItem()?.title ?? "", /保留コマンドが拒否されました/);
+        assert.equal(heldItem()?.recoveryWait, undefined);
         const restarted = f.conductor(reopened.store);
         assert.equal(await restarted.tick(), false);
         assert.equal(reopened.store.v2Task(f.taskId)?.holdReason, expectedHold);
         assert.deepEqual(reopened.store.waitingV2Tasks(), []);
         now = probe.retryAtMs!;
+
+        const stopped = f.stage();
+        const revision = stopped.revision + 1;
+        const held = reopened.store.transitionV2Task(
+          f.taskId,
+          stopped.revision,
+          {
+            stage,
+            reason: "fixture-fence",
+          },
+        );
+        assert.ok(held);
+        assert.deepEqual(held, {
+          ...stopped,
+          revision,
+          updatedAt: held.updatedAt,
+        });
+        assert.equal(heldItem()?.id, `task-v2-held:${f.taskId}:${revision}`);
+        assert.doesNotMatch(heldItem()!.title, /保留コマンドが拒否されました/);
+        assert.equal(heldItem()?.recoveryWait, undefined);
+        assert.equal(operatorNow(source).yourTurn.count, 1);
+        assert.deepEqual(reopened.store.waitingV2Tasks(), []);
         assert.equal(await restarted.tick(), false);
         assert.deepEqual(
           reopened.store.workflowRead(latestHostOutageProbe),
           probe,
         );
+        reopened.store.workflowWrite((_db, audit) =>
+          audit.append("project.stall-outage-cleared", "project", "project", {
+            cause: "host-network",
+            observedAt: new Date(now).toISOString(),
+          }),
+        );
+        assert.equal(observeHostRecovery(reopened.store).outage, undefined);
+        assert.equal(await restarted.tick(), false);
+        assert.deepEqual(reopened.store.v2Task(f.taskId), held);
+        assert.deepEqual(f.calls, []);
       }
     });
   }
@@ -13512,6 +13549,7 @@ for (const code of ["auth-required", "usage-limit"]) {
     assert.ok(prerequisite);
     assert.equal(prerequisite.weight, "action");
     assert.equal(prerequisite.state, "open");
+    assert.equal(prerequisite.recoveryWait, undefined);
     assert.equal(
       prerequisite.workplaceNext,
       code === "usage-limit"
@@ -13519,7 +13557,7 @@ for (const code of ["auth-required", "usage-limit"]) {
         : "モデルにログインして Task を再開してください。",
     );
     const now = operatorNow(source);
-    assert.equal(now.yourTurn.count, code === "usage-limit" ? 0 : 1);
+    assert.equal(now.yourTurn.count, 1);
     assert.equal(now.repairBanner, null);
   });
 }

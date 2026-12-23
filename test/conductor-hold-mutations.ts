@@ -306,6 +306,13 @@ const runtimeMutations: Mutation[] = [
     after: "",
   },
   {
+    path: "src/local-orchestrator/host-outage-probe.ts",
+    pattern: "conductor hold probe difference: .*before expiry",
+    label: "probe cleanup restores an automatic wait after rejection",
+    before: "!expired && !rejectedHold && { recoveryWait: probe.wait }",
+    after: "!expired && { recoveryWait: probe.wait }",
+  },
+  {
     path: runtimePath,
     file: recoveryHoldCases,
     pattern: "conductor hold rejection: expired wait",
