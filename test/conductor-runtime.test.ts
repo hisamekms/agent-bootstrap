@@ -1,5 +1,6 @@
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
+import { taskFlowFromAnyState } from "../src/local-orchestrator/conductor.ts";
 import {
   recordConductorBoundary,
   reservedConductorExecutions,
@@ -35,6 +36,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
   recordTaskPacingProposal,
   recordV2RecoveryAttempt,
+  recordV2RecoveryDuration,
   restartV2CheckChange,
   v2CheckFeedback,
   v2RecoverySnapshot,
@@ -73,6 +75,7 @@ import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-pa
 import {
   recordGoalWorkflow,
   saveExecutorCheckpoint,
+  transitionV2Task,
   v2CollisionRebuildPending,
 } from "../src/local-orchestrator/workflow-store.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
@@ -4756,89 +4759,103 @@ test("an Executor hold set during needs-scope closes the execution", async () =>
   assert.ok(f.store.recentTaskExecutions(f.taskId)[0]?.finishedAt);
 });
 
-test("a replacement requesting the same path stops even after a sibling resets the Goal replan count", async () => {
-  let calls = 0;
-  let investigations = 0;
-  const planner = replacementPlanner();
-  using f = fixture({
-    goalConcurrency: 2,
-    workerError: new WorkerNeedsScopeError(scopeEvidence),
-    readV2Note: async () => Buffer.from(scopeReason),
-    investigator: {
-      async investigate() {
-        investigations++;
-        return diagnose("human");
-      },
-      goalPlanner: {
-        ...planner,
-        async run(input) {
-          calls++;
-          return planner.run(input);
+for (const failAudit of [false, true])
+  test(`conductor hold parity: a replacement requesting the same path after a sibling resets the Goal replan count (audit failure ${failAudit})`, async () => {
+    let calls = 0;
+    let investigations = 0;
+    const planner = replacementPlanner();
+    using f = fixture({
+      clock: () => Date.parse(at),
+      goalConcurrency: 2,
+      workerError: new WorkerNeedsScopeError(scopeEvidence),
+      readV2Note: async () => Buffer.from(scopeReason),
+      investigator: {
+        async investigate() {
+          investigations++;
+          return diagnose("human");
+        },
+        goalPlanner: {
+          ...planner,
+          async run(input) {
+            calls++;
+            return planner.run(input);
+          },
         },
       },
-    },
-  });
-  const conductor = await enterScopeReplan(f);
-  await conductor.tick();
-  const retirement = f.store.taskRetirement(f.taskId);
-  assert.equal(retirement?.kind, "superseded");
-  const replacement = retirement!.replacement.id;
-  const count = () =>
-    f.store.workflowRead((db) => consecutiveDiagnosisReplans(db, f.goalId));
-  assert.equal(count(), 1);
-  const sibling = secondInvestigatorTask(f);
-  const ready = f.store.v2Task(sibling)!;
-  assert.equal(
-    f.store.transitionV2Task(sibling, ready.revision, {
-      stage: "done",
-      reason: "fixture-sibling-merged",
-      baseMainCommit: base,
-      candidateCommit: candidate,
-      candidateDigest: digest,
-    })?.stage,
-    "done",
-  );
-  assert.equal(count(), 0);
-  const restarted = f.conductor();
-  await restarted.tick();
-  await restarted.tick();
-  assert.partialDeepStrictEqual(f.store.v2Task(replacement), {
-    holdReason: null,
-    roundTrips: 1,
-  });
-  await restarted.tick();
-  const replyRoute = f.store
-    .listEvents({ subjectId: replacement, limit: 30 })
-    .find(
-      ({ kind, data }) =>
-        kind === "task.scope-routed" &&
-        (data as { action?: string }).action === "reply",
+    });
+    const conductor = await enterScopeReplan(f);
+    await conductor.tick();
+    const retirement = f.store.taskRetirement(f.taskId);
+    assert.equal(retirement?.kind, "superseded");
+    const replacement = retirement!.replacement.id;
+    const count = () =>
+      f.store.workflowRead((db) => consecutiveDiagnosisReplans(db, f.goalId));
+    assert.equal(count(), 1);
+    const sibling = secondInvestigatorTask(f);
+    const ready = f.store.v2Task(sibling)!;
+    assert.equal(
+      f.store.transitionV2Task(sibling, ready.revision, {
+        stage: "done",
+        reason: "fixture-sibling-merged",
+        baseMainCommit: base,
+        candidateCommit: candidate,
+        candidateDigest: digest,
+      })?.stage,
+      "done",
     );
-  assert.ok(replyRoute);
-  assert.equal(
-    Object.hasOwn(replyRoute.data as Record<string, unknown>, "repeated"),
-    false,
-  );
-  assert.equal(
-    f.store.v2Task(replacement)?.holdReason,
-    "repeated-scope-request",
-  );
-  const repeatedRoute = f.store
-    .listEvents({ subjectId: replacement, limit: 30 })
-    .find(({ kind }) => kind === "task.scope-routed");
-  assert.equal(
-    (repeatedRoute?.data as { repeated?: boolean } | undefined)?.repeated,
-    true,
-  );
-  assert.equal(
-    (repeatedRoute?.data as { action?: string } | undefined)?.action,
-    "human",
-  );
-  await restarted.tick();
-  await restarted.tick();
-  assert.equal(calls, 1);
-  assert.equal(investigations, 0);
-});
+    assert.equal(count(), 0);
+    const restarted = f.conductor();
+    await restarted.tick();
+    await restarted.tick();
+    assert.partialDeepStrictEqual(f.store.v2Task(replacement), {
+      holdReason: null,
+      roundTrips: 1,
+    });
+    await compareConductorHold(
+      f,
+      "scope-repeated",
+      "repeated-scope-request",
+      failAudit,
+      () => restarted.tick(),
+      replacement,
+    );
+    if (failAudit) {
+      assert.equal(calls, 1);
+      assert.equal(investigations, 0);
+      return;
+    }
+    const replyRoute = f.store
+      .listEvents({ subjectId: replacement, limit: 30 })
+      .find(
+        ({ kind, data }) =>
+          kind === "task.scope-routed" &&
+          (data as { action?: string }).action === "reply",
+      );
+    assert.ok(replyRoute);
+    assert.equal(
+      Object.hasOwn(replyRoute.data as Record<string, unknown>, "repeated"),
+      false,
+    );
+    assert.equal(
+      f.store.v2Task(replacement)?.holdReason,
+      "repeated-scope-request",
+    );
+    const repeatedRoute = f.store
+      .listEvents({ subjectId: replacement, limit: 30 })
+      .find(({ kind }) => kind === "task.scope-routed");
+    assert.equal(
+      (repeatedRoute?.data as { repeated?: boolean } | undefined)?.repeated,
+      true,
+    );
+    assert.equal(
+      (repeatedRoute?.data as { action?: string } | undefined)?.action,
+      "human",
+    );
+    await restarted.tick();
+    await restarted.tick();
+    assert.equal(calls, 1);
+    assert.equal(investigations, 0);
+  });
 
 test("scope request at the journal attempt limit cannot reply", async () => {
   using f = fixture({
@@ -5539,8 +5556,10 @@ function checkRepository(
         GIT_ALLOW_PROTOCOL: "",
         GIT_AUTHOR_NAME: "Fixture",
         GIT_AUTHOR_EMAIL: "fixture@example.test",
+        GIT_AUTHOR_DATE: at,
         GIT_COMMITTER_NAME: "Fixture",
         GIT_COMMITTER_EMAIL: "fixture@example.test",
+        GIT_COMMITTER_DATE: at,
       },
     }).trim();
   const write = (path: string, content: string) => {
@@ -7869,6 +7888,172 @@ test("a non-boundary probe exception records its reason and ends the outage", as
   );
   assert.equal(observeHostRecovery(f.store).outage, undefined);
 });
+
+for (const stage of ["human-review", "merge-queue"] as const) {
+  for (const scenario of [
+    "before expiry",
+    "at expiry",
+    "after a write",
+  ] as const) {
+    test(`conductor hold probe difference: ${stage} rejects invalid Check config ${scenario}`, async (t) => {
+      const legacy = process.env.AB_CONDUCTOR_HOLD_REFERENCE === "1";
+      const expires = scenario === "at expiry";
+      const committed = !legacy && scenario === "after a write";
+      const startedAt = Date.parse(at);
+      const deadline = startedAt + 10 * 60_000;
+      let now = startedAt + 30_000;
+      using repo = checkRepository("invalid-base");
+      using f = fixture({
+        clock: () => now,
+        observedRecovery: true,
+        candidatePin: repo.candidatePin,
+        checkConfiguration: {
+          gitDir: repo.gitDir,
+          readLocal() {
+            const active = f.store.workflowRead(latestHostOutageProbe);
+            assert.equal(active?.finished, 0);
+            assert.equal(f.stage().holdReason, null);
+            if (expires) now = deadline;
+            return {};
+          },
+        },
+        recovery: { recoveryDeadlineMs: deadline - startedAt },
+      });
+      const recoveryWait = {
+        startedAtMs: startedAt,
+        stop: {
+          kind: "recoverable",
+          code: "transient-stage-retry",
+          deadlineMs: deadline,
+          condition: {
+            kind: "time",
+            retryAtMs: now,
+            hostResponseId: "fixture",
+          },
+        },
+        retryFields: { journalAttempt: 3 },
+      } as const;
+      const before = f.store.transitionV2Task(f.taskId, 0, {
+        stage,
+        reason: recoveryWait.stop.code,
+        holdReason: recoveryWait.stop.code,
+        baseMainCommit: repo.candidatePin.base,
+        branch: taskBranch(f.taskId),
+        candidateCommit: repo.candidatePin.candidate,
+        candidateDigest: repo.candidatePin.digest,
+        journalAttempt: 2,
+        roundTrips: 1,
+        recoveryWait,
+      })!;
+      const outage = f.store.workflowWrite((_db, audit) =>
+        audit.append("project.stall-outage-detected", "project", "project", {
+          cause: "host-network",
+          observedAt: at,
+        }),
+      );
+      const conductor = f.conductor();
+      if (committed) {
+        // Exercise a probe that has committed Task fields before unwinding.
+        const write = f.store.conductorWrite.bind(f.store);
+        t.mock.method(
+          f.store,
+          "conductorWrite",
+          (...args: Parameters<typeof write>) => {
+            try {
+              return write(...args);
+            } catch (error) {
+              if (
+                error instanceof OrchestratorStoreError &&
+                error.code === "invalid-params"
+              )
+                write((db, audit) => {
+                  const current = f.stage();
+                  assert.ok(
+                    transitionV2Task(db, audit, f.taskId, current.revision, {
+                      stage: current.stage,
+                      patchId,
+                      reason: "fixture-probe-result",
+                    }),
+                  );
+                });
+              throw error;
+            }
+          },
+        );
+      }
+      assert.equal(await conductor.tick(), true);
+
+      const expectedHold = legacy
+        ? "check-config-invalid"
+        : expires
+          ? "recovery-deadline-passed"
+          : "transient-stage-retry";
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage,
+        holdReason: expectedHold,
+        revision: before.revision + (committed ? 3 : 2),
+        journalAttempt: legacy || committed ? 3 : before.journalAttempt,
+        candidateCommit: before.candidateCommit,
+        patchId: committed ? patchId : before.patchId,
+        roundTrips: before.roundTrips,
+      });
+      const probe = f.store.workflowRead(latestHostOutageProbe)!;
+      assert.partialDeepStrictEqual(probe, {
+        finished: 1,
+        result: "failed",
+        ownerFinished: 1,
+        probe: { taskId: f.taskId, outageEventId: outage },
+      });
+      assert.equal(observeHostRecovery(f.store).outage?.id, outage);
+      assert.equal(
+        f.store
+          .listEvents({ subjectId: f.taskId, limit: 30 })
+          .filter(({ kind }) => kind === "task.check-config-invalid").length,
+        Number(legacy),
+      );
+      assert.deepEqual(
+        recoveryEvents(f, "task.recovery-wait-finished").map(
+          ({ result }) => result,
+        ),
+        legacy ? ["resume"] : ["human"],
+      );
+      assert.deepEqual(f.calls, []);
+      assert.equal(f.slotRequests(), 0);
+
+      if (!legacy) {
+        assert.ok(
+          f.store
+            .listEvents({ subjectId: f.taskId, limit: 30 })
+            .some(({ kind }) => kind === "task.hold-command-rejected"),
+        );
+        assert.deepEqual(f.errors, [
+          { taskId: f.taskId, code: "hold-command-rejected" },
+        ]);
+        using reopened = openTestStore(f.filename);
+        reopened.store.configureWorkflow("v2");
+        const item = projectInbox({
+          store: reopened.store,
+          target: "test",
+        }).find(
+          ({ kind, subject }) =>
+            kind === "task-v2-held" && subject.taskId === f.taskId,
+        );
+        assert.match(item?.title ?? "", /保留コマンドが拒否されました/);
+        assert.equal(item?.recoveryWait, undefined);
+        const restarted = f.conductor(reopened.store);
+        assert.equal(await restarted.tick(), false);
+        assert.equal(reopened.store.v2Task(f.taskId)?.holdReason, expectedHold);
+        assert.deepEqual(reopened.store.waitingV2Tasks(), []);
+        now = probe.retryAtMs!;
+        assert.equal(await restarted.tick(), false);
+        assert.deepEqual(
+          reopened.store.workflowRead(latestHostOutageProbe),
+          probe,
+        );
+      }
+    });
+  }
+}
 
 for (const [failure, superseded] of [
   ["boundary", false],
@@ -17026,3 +17211,885 @@ test("an executable removed during the VM pass returns to host approval", async 
   assert.equal(newRequest.previousPinUnavailable, true);
   assert.ok(recordedChecks(f).every(({ location }) => location !== "host"));
 });
+
+// The comparison process runs these same scheduler turns with the frozen
+// Conductor bodies. Compare persisted rows, ordered audit payloads and journals.
+async function compareConductorHold(
+  f: ReturnType<typeof fixture>,
+  label: string,
+  expectedHold: string | null,
+  failAudit: boolean,
+  tick = () => f.conductor().tick(),
+  taskId = f.taskId,
+) {
+  const stage = () => f.store.v2Task(taskId)!;
+  const before = stage();
+  const readTail = () =>
+    f.store.workflowRead(
+      (db) =>
+        db.query<{ end: number }>("SELECT max(rowid) AS end FROM events").get()!
+          .end,
+    );
+  const tail = readTail();
+  const calls = f.calls.length;
+  if (failAudit) {
+    const hold = expectedHold === null ? "NULL" : `'${expectedHold}'`;
+    f.store.workflowRead((db) =>
+      db.exec(`
+        CREATE TEMP TRIGGER reject_conductor_hold BEFORE INSERT ON events
+        WHEN NEW.kind = 'task.stage-changed'
+          AND json_extract(NEW.data, '$.hold') IS ${hold}
+        BEGIN SELECT RAISE(ABORT, 'injected hold audit failure'); END
+      `),
+    );
+    await assert.rejects(tick(), { code: "write-failed" });
+    assert.deepEqual(stage(), before);
+    const failedCalls = f.calls.slice();
+    await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+    assert.deepEqual(f.calls, failedCalls);
+  } else {
+    await tick();
+    assert.equal(stage().holdReason, expectedHold);
+  }
+  const task = stage();
+  assert.equal(task.stage, before.stage);
+  const events = f.store.workflowRead((db) =>
+    db
+      .query<{ kind: string; data: string }>(
+        `SELECT kind, data FROM events WHERE rowid > ? AND subject_id = ?
+          AND (kind LIKE 'task.%' OR kind LIKE 'check.%') ORDER BY rowid`,
+      )
+      .all(tail, taskId)
+      .map(({ kind, data }) => ({ kind, data: JSON.parse(data) })),
+  );
+  if (failAudit)
+    assert.ok(!events.some(({ kind }) => kind === "task.stage-changed"));
+  assert.ok(!events.some(({ kind }) => kind === "task.hold-command-rejected"));
+  if (process.env.AB_CONDUCTOR_HOLD_SNAPSHOTS === "1") {
+    const ids = new Map<string, string>();
+    const noteDigest = f.store.getGoalNote(f.goalId)?.digest;
+    const snapshot = JSON.stringify(
+      {
+        label,
+        failAudit,
+        before,
+        task,
+        events,
+        journals: Array.from(
+          new Set([before.journalAttempt, task.journalAttempt]),
+          (attempt) => ({ attempt, entries: f.journal(attempt, taskId) }),
+        ),
+        calls: f.calls.slice(calls),
+      },
+      // The store timestamps row writes with the wall clock. Recovery times
+      // in event payloads come from the fixture clock and remain comparable.
+      (key, value) =>
+        key === "updatedAt"
+          ? "audit-clock"
+          : key === "noteDigest" && value === noteDigest
+            ? "current-goal-note-digest"
+            : value,
+    )
+      .replaceAll(taskBranch(taskId), "lo/task-fixture")
+      .replace(
+        /executor-[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/g,
+        (id) => {
+          if (!ids.has(id)) ids.set(id, `id-${ids.size}`);
+          return ids.get(id)!;
+        },
+      );
+    console.log("CONDUCTOR_HOLD " + snapshot);
+  }
+}
+
+for (const stage of [
+  "done",
+  "withdrawn",
+  "human-review",
+  "merge-queue",
+] as const) {
+  for (const code of [
+    "rate-limit",
+    "rate-limited",
+    "transient-stage-retry",
+    "host-network-outage",
+  ] as const) {
+    const terminal = stage === "done" || stage === "withdrawn";
+    const kind = terminal ? "terminal wait difference" : "parity";
+    const scenarios =
+      terminal && code === "transient-stage-retry"
+        ? (["expired", "retry due", "retry due during outage"] as const)
+        : (["expired"] as const);
+    for (const scenario of scenarios) {
+      const suffix = scenario === "expired" ? "" : `, ${scenario}`;
+      test(`conductor hold ${kind}: saved wait at ${stage} (${code}${suffix})`, async () => {
+        const now = Date.parse(at);
+        const outage = scenario === "retry due during outage";
+        using f = fixture({
+          clock: () => now,
+          ...(outage && { observedRecovery: true }),
+        });
+        const before = f.store.transitionV2Task(f.taskId, 0, {
+          stage,
+          baseMainCommit: base,
+          candidateCommit: candidate,
+          candidateDigest: digest,
+          holdReason: code,
+          reason: code,
+          recoveryWait: {
+            startedAtMs: now - 1_000,
+            stop: {
+              kind: "recoverable",
+              code,
+              deadlineMs: scenario === "expired" ? now : now + 60_000,
+              condition: {
+                kind: "time",
+                hostResponseId: "fixture",
+                retryAtMs: now,
+              },
+            },
+          },
+        })!;
+        if (terminal) {
+          const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
+          if (outage)
+            f.store.workflowWrite((_db, audit) =>
+              audit.append(
+                "project.stall-outage-detected",
+                "project",
+                "project",
+                {
+                  cause: "host-network",
+                  observedAt: at,
+                },
+              ),
+            );
+          const conductor = f.conductor();
+          assert.equal(f.store.waitingV2Tasks()[0]?.state.taskId, f.taskId);
+          if (process.env.AB_CONDUCTOR_HOLD_REFERENCE === "1") {
+            await assert.rejects(conductor.tick(), { code: "invalid-params" });
+            assert.equal(f.store.v2Task(sibling)?.stage, "plan");
+          } else {
+            assert.equal(await conductor.tick(), true);
+            assert.partialDeepStrictEqual(f.store.v2Task(sibling), {
+              stage: outage ? "plan" : "implement",
+              holdReason: outage ? "host-network-outage" : null,
+            });
+            assert.equal(f.store.workflowRead(latestHostOutageProbe), null);
+            assert.deepEqual(
+              recoveryEvents(f, "task.recovery-wait-finished"),
+              [],
+            );
+            assert.deepEqual(f.errors, [
+              { taskId: f.taskId, code: "hold-command-rejected" },
+            ]);
+            using reopened = openTestStore(f.filename);
+            assert.deepEqual(
+              reopened.store.waitingV2Tasks().map(({ state }) => state.taskId),
+              outage ? [sibling] : [],
+            );
+            const rejected = reopened.store
+              .listEvents({ subjectId: f.taskId, limit: 30 })
+              .filter(({ kind }) => kind === "task.hold-command-rejected");
+            assert.equal(rejected.length, 1);
+            assert.deepEqual(rejected[0]?.data, {
+              revision: before.revision,
+              stage,
+              holdReason: code,
+            });
+          }
+          assert.deepEqual(f.stage(), before);
+          return;
+        }
+        await compareConductorHold(
+          f,
+          `saved-wait-${stage}-${code}`,
+          "recovery-deadline-passed",
+          false,
+        );
+      });
+    }
+  }
+}
+
+for (const guard of ["before-retry", "stale-revision", "no-wait"] as const) {
+  test(`conductor hold parity: waiting guard ${guard}`, async () => {
+    const now = Date.parse(at);
+    using f = fixture({ clock: () => now });
+    const code = "rate-limited";
+    f.store.transitionV2Task(f.taskId, 0, {
+      stage: "plan",
+      holdReason: code,
+      reason: code,
+      ...(guard !== "no-wait" && {
+        recoveryWait: {
+          startedAtMs: now,
+          stop: {
+            kind: "recoverable" as const,
+            code,
+            deadlineMs: guard === "before-retry" ? now + 10_000 : now,
+            condition: {
+              kind: "time" as const,
+              retryAtMs: now + 1_000,
+              hostResponseId: "fixture",
+            },
+          },
+        },
+      }),
+    });
+    if (guard === "stale-revision") {
+      const stale = f.store.waitingV2Tasks();
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "plan",
+        reason: "fixture-fence",
+      });
+      f.store.waitingV2Tasks = () => stale;
+    }
+    const before = f.stage();
+    await compareConductorHold(f, guard, code, false);
+    assert.deepEqual(f.stage(), before);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+test("conductor hold guard: a rejected stall stops only its Task", async (t) => {
+  using f = fixture({
+    clock: () => Date.parse(at) + 31 * 60_000,
+    goalConcurrency: 2,
+    investigator: {
+      investigate: async () => assert.fail("Investigator launched"),
+    },
+  });
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  const before = f.stage();
+  assert.equal(before.stage, "implement");
+  assert.ok(f.store.beginV2Stage(f.taskId, before.revision));
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.stall-detected", "task", f.taskId, {
+      stage: before.stage,
+      lastProgressAt: at,
+      thresholdMs: 30 * 60_000,
+    }),
+  );
+  const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
+  const { actorFailed } = taskFlowFromAnyState;
+  t.mock.method(
+    taskFlowFromAnyState,
+    "actorFailed",
+    (...[flow, params]: Parameters<typeof actorFailed>) =>
+      actorFailed({ ...flow, hold: "credential-leak" }, params),
+  );
+  const slots = f.slotRequests();
+  assert.equal(await conductor.tick(), true);
+  assert.ok(f.slotRequests() > slots);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    journalAttempt: before.journalAttempt,
+    roundTrips: before.roundTrips,
+    revision: before.revision + 1,
+  });
+  assert.equal(f.store.v2Task(sibling)?.stage, "implement");
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "hold-command-rejected" },
+  ]);
+  assert.ok(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 30 })
+      .some(({ kind }) => kind === "task.hold-command-rejected"),
+  );
+});
+
+test("conductor hold guard: a rejected environment hold surfaces after Worker settlement", async (t) => {
+  using f = fixture({
+    profile: "bun",
+    clock: () => Date.parse(at),
+    resolve: true,
+    splitExecutorVmJobs: true,
+    resolveError: new ConfigError(
+      "vmJobs",
+      "fixture budget",
+      "Change fixture budget",
+    ),
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const before = f.stage();
+  const { holdEnvironmentResolution } = taskFlowFromAnyState;
+  t.mock.method(
+    taskFlowFromAnyState,
+    "holdEnvironmentResolution",
+    (...[flow, params]: Parameters<typeof holdEnvironmentResolution>) =>
+      holdEnvironmentResolution({ ...flow, hold: "credential-leak" }, params),
+  );
+  assert.equal(await conductor.tick(), true);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    journalAttempt: before.journalAttempt,
+    roundTrips: before.roundTrips,
+    revision: before.revision + 1,
+  });
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "hold-command-rejected" },
+  ]);
+  assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+  assert.equal(f.store.recentTaskExecutions(f.taskId)[0]?.status, "failed");
+});
+
+test("conductor hold guard: a rejected error hold settles a background turn", async (t) => {
+  const reachedOpen = Promise.withResolvers<void>();
+  const releaseOpen = Promise.withResolvers<void>();
+  using f = fixture({
+    async onOpen() {
+      reachedOpen.resolve();
+      await releaseOpen.promise;
+      throw new Error("fixture-open-failed");
+    },
+    onExecutionError: () => assert.fail("scheduler failed"),
+  });
+  const conductor = f.conductor(undefined, undefined, true);
+  await conductor.tickAndWait();
+  const before = f.stage();
+  const { holdConductorError } = taskFlowFromAnyState;
+  t.mock.method(
+    taskFlowFromAnyState,
+    "holdConductorError",
+    (...[flow, params]: Parameters<typeof holdConductorError>) =>
+      holdConductorError({ ...flow, hold: "withdraw-pending" }, params),
+  );
+  assert.equal(await conductor.tick(), true);
+  await reachedOpen.promise;
+  const execution = conductor.executions[0]!;
+  const settled = conductor.waitForCompletion(execution.executionId);
+  releaseOpen.resolve();
+  await settled;
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    revision: before.revision + 1,
+  });
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "fixture-open-failed" },
+    { taskId: f.taskId, code: "hold-command-rejected" },
+  ]);
+  assert.equal(await conductor.tick(), false);
+  await conductor.stop();
+});
+
+test("conductor hold guard: a rejected wait fails closed if its audit cannot commit", async () => {
+  const now = Date.parse(at);
+  using f = fixture({ clock: () => now });
+  const code = "rate-limited";
+  const before = f.store.transitionV2Task(f.taskId, 0, {
+    stage: "done",
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    candidateDigest: digest,
+    reason: code,
+    holdReason: code,
+    recoveryWait: {
+      startedAtMs: now - 1000,
+      stop: {
+        kind: "recoverable",
+        code,
+        deadlineMs: now,
+        condition: { kind: "time", retryAtMs: now, hostResponseId: "fixture" },
+      },
+    },
+  });
+  const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
+  f.store.workflowRead((db) =>
+    db.exec(`CREATE TEMP TRIGGER reject_hold_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'task.hold-command-rejected'
+      BEGIN SELECT RAISE(ABORT, 'injected hold audit failure'); END`),
+  );
+  await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+  assert.deepEqual(f.stage(), before);
+  assert.equal(f.store.v2Task(sibling)?.stage, "plan");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.calls, []);
+});
+
+for (const scenario of [
+  "new-finding",
+  "keep-credential",
+  "pending-withdraw",
+  "different-pin",
+  "audit-failure",
+] as const) {
+  test(`conductor hold parity: advisory at Check ${scenario}`, async () => {
+    using repo = checkRepository();
+    const started = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<ExecResult>();
+    using f = fixture({
+      clock: () => Date.parse(at),
+      candidatePin: repo.candidatePin,
+      checkConfiguration: advisoryChecksConfig(repo.gitDir),
+      async runCheck({ command }) {
+        if (command.argv[0] !== "advice") return checkExit();
+        started.resolve();
+        return verdict.promise;
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    await conductor.tick();
+    const background = f.conductor(f.store, undefined, true);
+    assert.equal(await background.tick(), true);
+    const execution = background.executions[0]!;
+    const failAudit = scenario === "audit-failure";
+    try {
+      await started.promise;
+      const keep = scenario === "keep-credential";
+      const hold = keep
+        ? "credential-leak"
+        : scenario === "pending-withdraw"
+          ? "withdraw-pending"
+          : null;
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "check",
+        reason: "fixture-check-overlap",
+        holdReason: hold,
+        ...(scenario === "different-pin" && {
+          candidateDigest: "f".repeat(64),
+        }),
+      });
+      const prior = f.stage();
+      await compareConductorHold(
+        f,
+        "advisory-" + scenario,
+        scenario === "different-pin" ? null : (hold ?? "credential-leak"),
+        failAudit,
+        async () => {
+          const completion = background.waitForCompletion(
+            execution.executionId,
+          );
+          if (keep) verdict.reject(new CredentialScanIncomplete());
+          else verdict.resolve(checkExit(0, `Bearer ${"x".repeat(24)}`));
+          return completion;
+        },
+      );
+      assert.equal(
+        f.stage().revision,
+        prior.revision + Number(scenario === "new-finding"),
+      );
+      assert.equal(
+        recordedChecks(f).at(-1)?.status,
+        failAudit ? "running" : "error",
+      );
+    } finally {
+      verdict.resolve(checkExit());
+      const stopped = background.stop();
+      if (failAudit)
+        await assert.rejects(
+          stopped,
+          (error) =>
+            error instanceof AggregateError &&
+            error.errors.length === 1 &&
+            error.errors[0] instanceof OrchestratorStoreError &&
+            error.errors[0].code === "write-failed",
+        );
+      else await stopped;
+    }
+  });
+}
+
+for (const failAudit of [false, true]) {
+  const audit = failAudit ? " audit failure" : "";
+  for (const code of [
+    "rate-limit",
+    "rate-limited",
+    "transient-stage-retry",
+    "host-network-outage",
+  ] as const) {
+    test(`conductor hold parity: expired waiting ${code}${audit}`, async () => {
+      const now = Date.parse(at);
+      using f = fixture({ clock: () => now });
+      f.store.transitionV2Task(f.taskId, 0, {
+        stage: "plan",
+        reason: code,
+        holdReason: code,
+        journalAttempt: 2,
+        roundTrips: 1,
+        recoveryWait: {
+          startedAtMs: now - 40_000,
+          retryFields: { journalAttempt: 3 },
+          stop: {
+            kind: "recoverable",
+            code,
+            deadlineMs: now,
+            condition: {
+              kind: "time",
+              retryAtMs: now - 1,
+              hostResponseId: "fixture",
+            },
+          },
+        },
+      });
+      await compareConductorHold(
+        f,
+        `deadline-${code}`,
+        "recovery-deadline-passed",
+        failAudit,
+      );
+      assert.equal(f.stage().journalAttempt, 2);
+      assert.equal(f.stage().roundTrips, 1);
+    });
+  }
+
+  for (const expired of [false, true]) {
+    test(`conductor hold parity: host outage (${expired ? "expired" : "waiting"})${audit}`, async () => {
+      const now = Date.parse(at);
+      using f = fixture({
+        clock: () => now,
+        recovery: {
+          recoveryDeadlineMs: 30_000,
+          observeHostRecovery: () => ({
+            outage: {
+              id: "outage",
+              observedAtMs: now - (expired ? 30_000 : 1_000),
+            },
+          }),
+        },
+      });
+      await compareConductorHold(
+        f,
+        `outage-${expired}`,
+        "host-network-outage",
+        failAudit,
+      );
+      assert.equal(f.calls.length, 0);
+      if (!failAudit)
+        assert.equal(Boolean(f.stageEvents().at(-1).recoveryWait), !expired);
+    });
+  }
+
+  test(`conductor hold parity: recorded stall${audit}`, async () => {
+    using f = fixture({
+      clock: () => Date.parse(at) + 31 * 60_000,
+      investigator: {
+        investigate: async () => assert.fail("Investigator launched"),
+      },
+    });
+    assert.ok(f.store.beginV2Stage(f.taskId, f.stage().revision));
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.stall-detected", "task", f.taskId, {
+        stage: "plan",
+        lastProgressAt: at,
+        thresholdMs: 30 * 60_000,
+      }),
+    );
+    await compareConductorHold(f, "stall", "stalled", failAudit);
+    assert.equal(f.calls.length, 0);
+  });
+
+  for (const kind of [
+    "rate-wait",
+    "rate-human",
+    "rate-journal-limit",
+    "transient-wait",
+    "transient-expired",
+    "transient-journal-limit",
+    "stage-limit",
+    "budget",
+    "elapsed",
+  ] as const) {
+    test(`conductor hold parity: actor recovery ${kind}${audit}`, async () => {
+      let now = Date.parse(at);
+      using f = fixture({
+        clock: () => now,
+        observedRecovery: true,
+        recovery: {
+          ...(kind === "transient-expired" && { recoveryDeadlineMs: 0 }),
+          recoveryBudget: {
+            maxAttempts: kind === "budget" ? 1 : 24,
+            maxElapsedMs: 1000,
+          },
+        },
+        workerObservation(id, observed) {
+          if (kind.startsWith("rate-")) {
+            observed.outcome = "failed";
+            observed.failure = {
+              class: "usage-limit",
+              tail: "Reset in 1 second",
+              ...(kind !== "rate-human" && { resetAtMs: now + 1000 }),
+            };
+          } else {
+            transientWorker(() => now)(id, observed);
+          }
+        },
+      });
+      await f.conductor().tick();
+      const state = f.stage();
+      const seed = (reason: string, journalAttempt = state.journalAttempt) =>
+        f.store.transitionV2Task(f.taskId, state.revision, {
+          stage: state.stage,
+          reason,
+          journalAttempt,
+        });
+      if (kind.endsWith("journal-limit"))
+        seed("fixture", MAX_V2_JOURNAL_ATTEMPT);
+      else if (kind === "elapsed") {
+        seed("recovery-resumed", state.journalAttempt + 1);
+        f.store.workflowWrite((db, audit) =>
+          recordV2RecoveryDuration(db, audit, state, 1000),
+        );
+      } else if (kind === "stage-limit" || kind === "budget") {
+        f.store.workflowWrite((db, audit) => {
+          for (let i = 0; i < (kind === "stage-limit" ? 2 : 1); i++)
+            assert.ok(
+              recordV2RecoveryAttempt(
+                db,
+                audit,
+                f.taskId,
+                {
+                  maxAttempts: 24,
+                  maxElapsedMs: 1000,
+                },
+                {
+                  kind: "transient-stage-retry",
+                  cause: {
+                    stage: state.stage,
+                    target: f.taskId,
+                    evidence: digest,
+                  },
+                  stageRun: contentDigest([
+                    state.stage,
+                    state.roundTrips,
+                    state.candidateCommit,
+                  ]),
+                },
+              ).ok,
+            );
+        });
+      }
+      const expected = {
+        "rate-wait": "rate-limited",
+        "rate-human": "rate-limited",
+        "rate-journal-limit": "journal-attempt-limit",
+        "transient-wait": "transient-stage-retry",
+        "transient-expired": "recovery-deadline-passed",
+        "transient-journal-limit": "journal-attempt-limit",
+        "stage-limit": "stage-retry-limit",
+        budget: "task-budget",
+        elapsed: "task-budget",
+      }[kind];
+      await compareConductorHold(f, kind, expected, failAudit);
+      if (kind === "elapsed") assert.ok(!f.calls.includes("worker"));
+    });
+  }
+
+  for (const kind of [
+    "scope-reply",
+    "scope-human",
+    "scope-replan",
+    "scope-limit",
+  ] as const) {
+    test(`conductor hold parity: ${kind}${audit}`, async () => {
+      using f = fixture({
+        clock: () => Date.parse(at),
+        maxRetries: kind === "scope-reply" ? 3 : 1,
+        async runWorker() {
+          const reasonDigest = await f.saveV2Note(
+            f.taskId,
+            f.stage().journalAttempt,
+            scopeReason,
+          );
+          throw new WorkerNeedsScopeError({ ...scopeEvidence, reasonDigest });
+        },
+        ...(kind === "scope-replan" && {
+          investigator: { goalPlanner: replacementPlanner() },
+        }),
+      });
+      await f.conductor().tick();
+      if (kind === "scope-replan") markPlannerTask(f);
+      if (kind === "scope-limit")
+        f.store.workflowWrite((_db, audit) => {
+          for (let i = 0; i < 3; i++)
+            audit.append(
+              "task.diagnosis-withdraw-authorized",
+              "task",
+              f.taskId,
+              {
+                goalId: f.goalId,
+                decision: "replan",
+              },
+            );
+        });
+      const hold = {
+        "scope-reply": null,
+        "scope-human": "investigator-human",
+        "scope-replan": "scope-replan",
+        "scope-limit": "replan-limit",
+      }[kind];
+      await compareConductorHold(f, kind, hold, failAudit);
+      assert.equal(
+        f.stage().roundTrips,
+        Number(!failAudit && kind === "scope-reply"),
+      );
+    });
+  }
+
+  for (const kind of [
+    "missing-base",
+    "slot-config",
+    "check-config",
+    "resolution-base-config",
+    "resolution-config",
+    "resolution-interrupted",
+    "flaky-budget",
+  ] as const) {
+    test(`conductor hold parity: ${kind}${audit}`, async () => {
+      const now = Date.parse(at);
+      using repo =
+        kind === "check-config" ||
+        kind === "resolution-base-config" ||
+        kind === "flaky-budget"
+          ? checkRepository()
+          : undefined;
+      const checks = parseChecksConfig(
+        {
+          definitions: [
+            {
+              ...vmGate,
+              ...(kind === "flaky-budget"
+                ? { flaky: "retry-once" }
+                : { triggers: ["src/"] }),
+            },
+          ],
+        },
+        "local",
+      );
+      let invalidSlot = false;
+      let runs = 0;
+      const options: Options = {
+        clock: () => now,
+        ...(repo && {
+          candidatePin: repo.candidatePin,
+          currentMain: () => repo.base,
+          checkConfiguration: {
+            gitDir: repo.gitDir,
+            readLocal: () => ({ checks }),
+          },
+        }),
+        onSlotRequest() {
+          if (invalidSlot)
+            throw new ConfigError(
+              "vmJobs",
+              "fixture budget",
+              "Change fixture budget",
+            );
+        },
+        async runCheck() {
+          runs++;
+          return checkExit(1, "fixture failure");
+        },
+        recovery: { recoveryBudget: { maxAttempts: 1, maxElapsedMs: 1000 } },
+      };
+      using f = fixture(options);
+      const conductor = f.conductor();
+      await conductor.tick();
+      if (kind === "missing-base") {
+        const state = f.stage();
+        f.store.transitionV2Task(f.taskId, state.revision, {
+          stage: state.stage,
+          branch: null,
+          reason: "fixture-missing-branch",
+        });
+      } else if (kind === "slot-config") {
+        invalidSlot = true;
+      } else if (
+        kind === "resolution-config" ||
+        kind === "resolution-base-config"
+      ) {
+        const state = f.stage();
+        f.store.transitionV2Task(f.taskId, state.revision, {
+          stage: state.stage,
+          reason: "environment-resolution-resumed",
+          journalAttempt: state.journalAttempt + 1,
+          candidateCommit: repo?.candidatePin.candidate ?? candidate,
+          candidateDigest: digest,
+        });
+        options.verificationFingerprint = "f".repeat(64);
+      } else if (kind === "resolution-interrupted") {
+        f.journal().push({
+          kind: "environment.resolve-authorized",
+          run: "fixture",
+          digest,
+          at,
+          separateVmJob: true,
+        });
+      } else if (kind === "flaky-budget") {
+        await conductor.tick();
+        f.store.workflowWrite((db, audit) =>
+          recordV2RecoveryAttempt(
+            db,
+            audit,
+            f.taskId,
+            { maxAttempts: 1, maxElapsedMs: 1000 },
+            {
+              kind: "flaky-check-retry",
+              cause: { stage: "check", target: "fixture", evidence: digest },
+            },
+          ),
+        );
+      }
+      const hold = {
+        "missing-base": "conductor-error",
+        "slot-config": "config-invalid",
+        "check-config": "check-config-invalid",
+        "resolution-base-config": "environment-resolve-config-changed",
+        "resolution-config": "environment-resolve-config-changed",
+        "resolution-interrupted": "environment-resolve-interrupted",
+        "flaky-budget": "task-budget",
+      }[kind];
+      await compareConductorHold(f, kind, hold, failAudit, () =>
+        conductor.tick(),
+      );
+      assert.equal(runs, Number(kind === "flaky-budget"));
+    });
+  }
+
+  for (const kind of [
+    "planner-config",
+    "planner-budget",
+    "planner-credential",
+  ] as const) {
+    test(`conductor hold parity: ${kind}${audit}`, async () => {
+      let now = Date.parse(at);
+      let prepared = false;
+      using f = fixture({
+        questions: [routineQuestion],
+        clock: () => now,
+        recovery: { recoveryBudget: { maxAttempts: 24, maxElapsedMs: 1000 } },
+        onSlotRequest(profile) {
+          if (prepared && profile === "base" && kind === "planner-config")
+            throw new ConfigError(
+              "vmJobs",
+              "fixture budget",
+              "Change fixture budget",
+            );
+        },
+        plannerQuestion: async () => {
+          if (kind === "planner-credential")
+            throw new GoalPlannerFailure("credential-leak");
+          assert.equal(kind, "planner-budget");
+          now += 1000;
+          return plannerAnswer();
+        },
+      });
+      await f.conductor().tick();
+      await f.conductor().tick();
+      prepared = true;
+      const hold = {
+        "planner-config": "config-invalid",
+        "planner-budget": "task-budget",
+        "planner-credential": "credential-leak",
+      }[kind];
+      await compareConductorHold(f, kind, hold, failAudit);
+      assert.equal(f.calls.includes("ask-planner"), kind !== "planner-config");
+    });
+  }
+}

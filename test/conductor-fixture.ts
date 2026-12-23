@@ -148,6 +148,7 @@ export type Options = {
   observedRecovery?: true;
   mainUnavailable?: boolean;
   resolve?: boolean;
+  resolveError?: Error;
   stopAfterResolve?: boolean;
   clock?: () => number;
   rejectionEvidence?: Uint8Array;
@@ -624,6 +625,7 @@ export function fixture(options: Options = {}) {
               ...(options.resolve && {
                 async resolve() {
                   calls.push("resolve");
+                  if (options.resolveError) throw options.resolveError;
                   events.push({
                     kind: "candidate.created",
                     candidate,
@@ -651,8 +653,8 @@ export function fixture(options: Options = {}) {
           .all(taskId)
           .map(({ data }) => JSON.parse(data)),
       );
-    const journal = (attempt = 0) => {
-      const key = journalKey(store, taskId, attempt);
+    const journal = (attempt = 0, id = taskId) => {
+      const key = journalKey(store, id, attempt);
       if (!journals.has(key)) journals.set(key, []);
       return journals.get(key)!;
     };

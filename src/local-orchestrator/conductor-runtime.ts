@@ -151,7 +151,18 @@ import { escapeTerminalControls } from "./display-text.ts";
 import { VerificationConfigError } from "./verification.ts";
 import { GitIntegrationError, runLocalGit } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
-import { taskRoundLimit } from "../generated/domain/Workflow.ts";
+import {
+  configurationInvalidHold,
+  conductorErrorHold,
+  environmentResolutionHold,
+  hostOutageHold,
+  journalAttemptLimitHold,
+  questionAnswerCredentialHold,
+  stageRetryLimitHold,
+  stalledTaskHold,
+  taskBudgetHold,
+  taskRoundLimit,
+} from "../generated/domain/Workflow.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
   VERIFICATION_NOTE_LIMIT_BYTES,
@@ -172,7 +183,12 @@ import {
   type FailedCheckSummary,
 } from "./feedback-bundle.ts";
 import type { ResolvedChecks } from "./checks.ts";
-import { decide, type ConductorEvent } from "./conductor.ts";
+import {
+  decide,
+  decideTaskFlowChange,
+  taskFlowFromAnyState,
+  type ConductorEvent,
+} from "./conductor.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import { readPathViolations } from "./path-violations.ts";
 import {
@@ -243,6 +259,21 @@ type PacingResolution = PacingInput & {
 const NO_VERIFICATION = contentDigest(null);
 
 class CheckRecoveryExhausted extends Error {}
+
+class ConductorHoldRejected extends OrchestratorStoreError {
+  constructor() {
+    super("invalid-params");
+  }
+}
+
+function requireTaskHold(
+  state: V2Task,
+  decideHold: Parameters<typeof decideTaskFlowChange>[1],
+) {
+  const change = decideTaskFlowChange(state, decideHold);
+  if (!change?.holdReason) throw new ConductorHoldRejected();
+  return { ...change, holdReason: change.holdReason };
+}
 
 type StageFailure = {
   id: string;
@@ -495,6 +526,7 @@ class ConductorTurn {
   completion!: Promise<boolean>;
   ordinaryWait = false;
   interrupted = false;
+  holdRejected = false;
   requestedVm = false;
   vmBlocked = false;
   overtakes = 0;
@@ -556,7 +588,7 @@ class ConductorTurn {
     this.hostProbes.clear();
     if (wait) await step.promise;
     else void step.promise.catch(() => {});
-    return true;
+    return !this.holdRejected;
   }
 }
 
@@ -920,7 +952,7 @@ export class Conductor {
         try {
           const result = settled;
           store.withoutConductorExecution(() =>
-            this.#options.onCompletion?.(result, changed),
+            this.#options.onCompletion?.(result, changed || turn.holdRejected),
           );
         } catch (error) {
           failure = { error };
@@ -1154,14 +1186,19 @@ export class Conductor {
       if (changed) return true;
     }
     const waiting = store.waitingV2Tasks();
+    const rejectedWaits = new Set<string>();
     for (const { state, wait } of waiting) {
       if (this.#taskBusy(state.taskId)) continue;
       const now = this.#now();
-      const result = evaluateResume(
-        wait.stop,
-        now,
-        observation?.recoveredOutageEventIds,
-      );
+      // A terminal Task cannot resume or provide a host outage probe.
+      const result =
+        state.stage === "done" || state.stage === "withdrawn"
+          ? "hold-rejected"
+          : evaluateResume(
+              wait.stop,
+              now,
+              observation?.recoveredOutageEventIds,
+            );
       if (
         result === "wait" ||
         (result === "resume" && (now < wait.startedAtMs || observation?.outage))
@@ -1169,27 +1206,51 @@ export class Conductor {
         continue;
       const changed = store.workflowWrite((db, audit) => {
         if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
+        if (result === "hold-rejected" || result === "human") {
+          const change =
+            result === "human"
+              ? decideTaskFlowChange(state, (flow) =>
+                  taskFlowFromAnyState.holdRecoveryDeadline(flow, {
+                    fromWait: true,
+                  }),
+                )
+              : null;
+          if (!change?.holdReason) {
+            this.#recordRejectedHold(db, audit, state.taskId);
+            return "hold-rejected" as const;
+          }
+          finishV2RecoveryWait(db, audit, state.taskId, wait, now, "human");
+          return transitionV2Task(db, audit, state.taskId, state.revision, {
+            ...change,
+            reason: change.holdReason,
+          });
+        }
         finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);
         return transitionV2Task(db, audit, state.taskId, state.revision, {
           stage: state.stage,
           reason:
-            result === "human"
-              ? "recovery-deadline-passed"
-              : wait.retryFields || wait.resumeRecovery
-                ? "recovery-resumed"
-                : "host-recovery-resumed",
-          holdReason: result === "resume" ? null : "recovery-deadline-passed",
-          ...(result === "resume" && wait.retryFields),
+            wait.retryFields || wait.resumeRecovery
+              ? "recovery-resumed"
+              : "host-recovery-resumed",
+          holdReason: null,
+          ...wait.retryFields,
         });
       });
-      if (changed) return true;
+      if (changed === "hold-rejected") {
+        this.#notifyRejectedHold(state.taskId);
+        rejectedWaits.add(state.taskId);
+      } else if (changed) return true;
     }
     const outage = observation?.outage;
-    if (
-      outage &&
-      (await this.#probeHostOutage(outage, latestProbe, waiting, waitForWork))
-    )
-      return true;
+    const probe = outage
+      ? await this.#probeHostOutage(
+          outage,
+          latestProbe,
+          waiting.filter(({ state }) => !rejectedWaits.has(state.taskId)),
+          waitForWork,
+        )
+      : false;
+    if (probe === true) return true;
     const canContinueInvestigator = () =>
       this.#canContinue() &&
       !store.hostCheckJob() &&
@@ -1229,7 +1290,7 @@ export class Conductor {
       )
     )
       return true;
-    let transitioned = false;
+    let transitioned = rejectedWaits.size > 0 || probe === "hold-rejected";
     let usedVmSlot = false;
     const skipped = new Set(
       this.executions.flatMap(({ taskId, work }) =>
@@ -1391,11 +1452,15 @@ export class Conductor {
                 slotConfigError,
                 turn.execution,
               );
-              if (!stop) {
+              if (stop !== true) {
                 transitioned = true;
                 skipped.add(taskId);
               }
-              return stop;
+              if (stop === "hold-rejected") {
+                turn.holdRejected = true;
+                usedVmSlot = false;
+              }
+              return stop === true;
             }
           },
           choice?.order,
@@ -1408,8 +1473,10 @@ export class Conductor {
         }
       } catch (error) {
         if (launched) throw error;
-        if (this.#handleTaskError(taskId, error, slotConfigError)) return true;
+        if (this.#handleTaskError(taskId, error, slotConfigError) === true)
+          return true;
         transitioned = true;
+        skipped.add(taskId);
         continue;
       }
       const changed = store.v2Task(taskId)?.revision !== revision;
@@ -1563,17 +1630,28 @@ export class Conductor {
           current.candidateCommit === job.binding.head &&
           current.candidateDigest === job.candidateDigest
         ) {
-          const reason =
-            current.holdReason === "credential-leak"
-              ? current.holdReason
-              : code;
-          if (current.stage !== "check" || current.holdReason !== reason)
+          const change =
+            current.stage === "check"
+              ? decideTaskFlowChange(current, (flow) =>
+                  taskFlowFromAnyState.holdAdvisoryBoundary(flow, { code }),
+                )
+              : {
+                  stage: "check" as const,
+                  holdReason:
+                    current.holdReason === "credential-leak"
+                      ? current.holdReason
+                      : code,
+                };
+          if (
+            change?.holdReason &&
+            (current.stage !== change.stage ||
+              current.holdReason !== change.holdReason)
+          )
             transitionV2Task(db, audit, current.taskId, current.revision, {
-              stage: "check",
+              ...change,
               reason: v2PlannerOverturnBoundaryHeld(db, current)
                 ? "planner-overturn-boundary"
-                : reason,
-              holdReason: reason,
+                : change.holdReason,
             });
         }
         return true;
@@ -1875,7 +1953,8 @@ export class Conductor {
     const { retryAtMs } = wait.stop.condition;
     const task = store.getTask(state.taskId);
     if (!task) return false;
-    return this.#launch(
+    let holdRejected = false;
+    const launched = await this.#launch(
       { work: "stage", task: state },
       waitForWork,
       async (turn) => {
@@ -1945,27 +2024,35 @@ export class Conductor {
         if (!started) return false;
         turn.execution.hostOutageProbe = started.probe;
         try {
-          await this.#tickTask(
-            task,
-            started.changed,
-            tryVmJobSlot,
-            undefined,
-            turn,
-          );
+          try {
+            await this.#tickTask(
+              task,
+              started.changed,
+              tryVmJobSlot,
+              undefined,
+              turn,
+            );
+          } catch (error) {
+            const code = conductorErrorCode(error);
+            if (
+              error instanceof ConductorHoldRejected ||
+              error instanceof StaleConductorExecution ||
+              error instanceof HostAuditError ||
+              error instanceof IntegrationJournalWriteError ||
+              code === "write-failed" ||
+              code === "closed"
+            )
+              throw error;
+            this.#handleTaskError(task.id, error, undefined, turn.execution);
+          }
         } catch (error) {
-          const code = conductorErrorCode(error);
-          if (
-            error instanceof StaleConductorExecution ||
-            error instanceof HostAuditError ||
-            error instanceof IntegrationJournalWriteError ||
-            code === "write-failed" ||
-            code === "closed"
-          )
-            throw error;
-          this.#handleTaskError(task.id, error, undefined, turn.execution);
+          if (!(error instanceof ConductorHoldRejected)) throw error;
+          holdRejected = turn.holdRejected = true;
+          conductorResult(store, "failed");
         }
         store.conductorWrite((db, audit) => {
           const latest = latestHostOutageProbe(db);
+          const restoredHold = state.holdReason ?? conductorErrorHold(false);
           if (
             latest?.probe.executionId === started.probe.executionId &&
             !latest.finished
@@ -1980,12 +2067,17 @@ export class Conductor {
               undefined,
               current?.journalAttempt === started.probe.journalAttempt &&
                 current.revision !== started.probe.revision,
+              holdRejected ? { previousHold: restoredHold } : undefined,
             );
           }
+          if (holdRejected)
+            this.#recordRejectedHold(db, audit, task.id, restoredHold);
         }, turn.execution);
-        return true;
+        if (holdRejected) this.#notifyRejectedHold(task.id);
+        return !holdRejected;
       },
     );
+    return holdRejected ? "hold-rejected" : launched;
   }
 
   #launchGoal(
@@ -2311,6 +2403,8 @@ export class Conductor {
     slotConfigError?: ConfigError,
     execution?: ConductorExecution,
   ) {
+    if (error instanceof ConductorHoldRejected)
+      return this.#stopRejectedTask(taskId, execution);
     const { onTaskError, store } = this.#options;
     const code =
       error instanceof ConfigError
@@ -2368,13 +2462,15 @@ export class Conductor {
               this.#finishProbeStage(db, audit, probe, { stageFailure: code });
           }
           if (pending) return current;
+          const change = requireTaskHold(current, (flow) =>
+            taskFlowFromAnyState.holdConductorError(flow, {
+              slotConfigurationError:
+                slotConfigError !== undefined && slotConfigError === error,
+            }),
+          );
           return transitionV2Task(db, audit, taskId, current.revision, {
-            stage: current.stage,
+            ...change,
             reason: code,
-            holdReason:
-              slotConfigError && slotConfigError === error
-                ? "config-invalid"
-                : "conductor-error",
             stop,
           });
         },
@@ -2382,9 +2478,61 @@ export class Conductor {
       );
     // The correction invalidates the execution's Task version. The host can
     // still close its own probe while leaving the pending Task revision intact.
-    if (!(pending ? store.withoutConductorExecution(write) : write()))
-      throw error;
+    try {
+      if (!(pending ? store.withoutConductorExecution(write) : write()))
+        throw error;
+    } catch (failure) {
+      if (!(failure instanceof ConductorHoldRejected) || probe) throw failure;
+      return this.#stopRejectedTask(taskId, execution);
+    }
     return pending;
+  }
+
+  #stopRejectedTask(taskId: string, execution?: ConductorExecution) {
+    const { store } = this.#options;
+    conductorResult(store, "failed");
+    store.workflowWrite(
+      (db, audit) => this.#recordRejectedHold(db, audit, taskId),
+      execution,
+    );
+    this.#notifyRejectedHold(taskId);
+    return "hold-rejected" as const;
+  }
+
+  #recordRejectedHold(
+    db: Connection,
+    audit: WorkflowAudit,
+    taskId: string,
+    fallback = conductorErrorHold(false),
+  ) {
+    const state = v2Task(db, taskId);
+    if (!state) return;
+    let stopped = state;
+    // Preserve the stage and any existing hold. An unheld Task needs a
+    // fallback to stay out of scheduling after a rejection.
+    if (
+      !state.holdReason &&
+      state.stage !== "done" &&
+      state.stage !== "withdrawn"
+    )
+      stopped =
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: state.stage,
+          reason: "hold-command-rejected",
+          holdReason: fallback,
+        }) ?? state;
+    audit.append("task.hold-command-rejected", "task", taskId, {
+      revision: stopped.revision,
+      stage: stopped.stage,
+      holdReason: stopped.holdReason,
+    });
+  }
+
+  #notifyRejectedHold(taskId: string) {
+    const { store, onTaskError } = this.#options;
+    store.withoutConductorExecution(() =>
+      onTaskError?.(taskId, "hold-command-rejected"),
+    );
   }
 
   async #tickTask(
@@ -2576,12 +2724,16 @@ export class Conductor {
             task.id,
             checkConfigProblem(error),
           );
+          const change = requireTaskHold(state, (flow) =>
+            resolutionPin
+              ? taskFlowFromAnyState.holdEnvironmentResolution(flow, {
+                  code: environmentResolutionHold(false),
+                })
+              : taskFlowFromAnyState.actorFailed(flow, { code: error.message }),
+          );
           return this.#applyDirectStageChange(db, audit, state, {
-            stage: state.stage,
+            ...change,
             reason: error.message,
-            holdReason: resolutionPin
-              ? "environment-resolve-config-changed"
-              : error.message,
           });
         });
         return;
@@ -2590,7 +2742,7 @@ export class Conductor {
         this.#holdResolution(
           state,
           resolutionPin,
-          "environment-resolve-config-changed",
+          environmentResolutionHold(false),
         );
         return;
       }
@@ -2618,7 +2770,7 @@ export class Conductor {
         this.#holdResolution(
           state,
           resolutionPin,
-          "environment-resolve-config-changed",
+          environmentResolutionHold(false),
         );
       else if (priorFailure && !this.#retryableStagePause(priorFailure.code))
         await this.#recordActorFailure(task, state, priorFailure);
@@ -3136,10 +3288,13 @@ export class Conductor {
         !taskStageStalled(db, taskId, stage)
       )
         return false;
+      const code = stalledTaskHold();
+      const change = requireTaskHold(state, (flow) =>
+        taskFlowFromAnyState.actorFailed(flow, { code }),
+      );
       return !!this.#applyDirectStageChange(db, audit, state, {
-        stage,
-        reason: "stalled",
-        holdReason: "stalled",
+        ...change,
+        reason: code,
       });
     });
   }
@@ -3173,17 +3328,19 @@ export class Conductor {
     const now = this.#now();
     const stop = classifyStop(
       {
-        code: "host-network-outage",
+        code: hostOutageHold(),
         deadlineMs:
           Math.min(outage.observedAtMs, now) + this.#recoveryDeadlineMs,
         networkEvent: { id: outage.id },
       },
       now,
     );
+    const change = requireTaskHold(state, (flow) =>
+      taskFlowFromAnyState.actorFailed(flow, { code: stop.code }),
+    );
     this.#options.store.transitionConductorTask(state.taskId, state.revision, {
-      stage: state.stage,
+      ...change,
       reason: stop.code,
-      holdReason: stop.code,
       journalAttempt,
       stop,
       ...(stop.kind === "recoverable" && {
@@ -3876,16 +4033,22 @@ export class Conductor {
         task.content.budgets,
       );
       // A Planner turn cannot recover a Task that it has no authority to replace.
-      const cannotReplace =
-        result.hold === "scope-replan" &&
-        (state.prNumber !== null ||
-          !this.#options.goalPlanner ||
-          !plannerCreatedTask(db, task.id));
-      const hold = cannotReplace
-        ? "investigator-human"
-        : repeatedScopeRequest && result.hold === "replan-limit"
-          ? "repeated-scope-request"
-          : result.hold;
+      const scopeHold = result.hold;
+      const handoff = scopeHold
+        ? requireTaskHold(state, (flow) =>
+            taskFlowFromAnyState.holdScopeHandoff(flow, {
+              scopeHold,
+              canReplace:
+                scopeHold !== "scope-replan" ||
+                (state.prNumber === null &&
+                  !!this.#options.goalPlanner &&
+                  plannerCreatedTask(db, task.id)),
+              repeated: repeatedScopeRequest,
+            }),
+          )
+        : null;
+      const hold = handoff?.holdReason ?? null;
+      const cannotReplace = hold === "investigator-human";
       const action =
         cannotReplace ||
         hold === "replan-limit" ||
@@ -3916,12 +4079,14 @@ export class Conductor {
       if (probe) this.#finishProbeStage(db, audit, probe, { executionId });
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...(action === "reply" && this.#freshAttempt(state)),
-        stage: result.stage,
+        ...(handoff ?? {
+          stage: result.stage,
+          holdReason: null,
+          roundTrips: state.roundTrips + result.roundTripDelta,
+        }),
         reason: cannotReplace
           ? "replacement-requires-human"
           : (hold ?? result.reason),
-        holdReason: hold ?? null,
-        roundTrips: state.roundTrips + result.roundTripDelta,
         ...(action !== "reply" && { investigatorOriginalHold: "needs-scope" }),
       });
     });
@@ -3942,10 +4107,13 @@ export class Conductor {
         exhaustion: "elapsed-time",
         budget: this.#recoveryBudget,
       });
+      const code = taskBudgetHold();
+      const change = requireTaskHold(state, (flow) =>
+        taskFlowFromAnyState.holdRecoveryLimit(flow, { code }),
+      );
       return !!this.#applyDirectStageChange(db, audit, state, {
-        stage: state.stage,
-        reason: "task-budget",
-        holdReason: "task-budget",
+        ...change,
+        reason: code,
       });
     });
   }
@@ -4019,7 +4187,7 @@ export class Conductor {
     audit: WorkflowAudit,
     state: V2Task,
     attempt: RecoveryAttempt,
-    change: Omit<Parameters<typeof transitionV2Task>[4], "stage">,
+    change: Pick<V2TaskChange, "reason" | "journalAttempt" | "recoveryWait">,
     stageLimit: (
       snapshot: NonNullable<ReturnType<typeof v2RecoverySnapshot>>,
     ) => boolean,
@@ -4030,13 +4198,13 @@ export class Conductor {
     const journalAttempt =
       change.journalAttempt ?? change.recoveryWait?.retryFields?.journalAttempt;
     const limit = usage.exhaustion
-      ? "task-budget"
+      ? taskBudgetHold()
       : journalAttempt !== undefined && journalAttempt > MAX_V2_JOURNAL_ATTEMPT
-        ? "journal-attempt-limit"
+        ? journalAttemptLimitHold()
         : stageLimit(snapshot)
-          ? "stage-retry-limit"
+          ? stageRetryLimitHold()
           : null;
-    if (limit === "task-budget") {
+    if (limit === taskBudgetHold()) {
       recordV2RecoveryAttempt(
         db,
         audit,
@@ -4052,23 +4220,36 @@ export class Conductor {
         this.#recoveryBudget,
         attempt,
       );
-      if (recorded.ok)
+      if (recorded.ok) {
+        const wait = change.recoveryWait;
+        if (wait) {
+          const held = requireTaskHold(state, (flow) =>
+            taskFlowFromAnyState.actorFailed(flow, { code: wait.stop.code }),
+          );
+          return transitionV2Task(db, audit, state.taskId, state.revision, {
+            ...change,
+            ...held,
+          });
+        }
         return transitionV2Task(db, audit, state.taskId, state.revision, {
           stage: state.stage,
           ...change,
         });
+      }
     }
-    if (limit && limit !== "task-budget")
+    if (limit && limit !== taskBudgetHold())
       audit.append("task.recovery-exhausted", "task", state.taskId, {
         ...usage,
         ...attempt,
         exhaustion: limit,
       });
-    const hold = limit ?? "task-budget";
+    const code = limit ?? taskBudgetHold();
+    const held = requireTaskHold(state, (flow) =>
+      taskFlowFromAnyState.holdRecoveryLimit(flow, { code }),
+    );
     return transitionV2Task(db, audit, state.taskId, state.revision, {
-      stage: state.stage,
-      reason: hold,
-      holdReason: hold,
+      ...held,
+      reason: code,
     });
   }
 
@@ -4149,16 +4330,21 @@ export class Conductor {
           stop.kind === "recoverable" &&
           retryFields.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
         ) {
+          const code = journalAttemptLimitHold();
+          const change = requireTaskHold(state, (flow) =>
+            taskFlowFromAnyState.holdRecoveryLimit(flow, { code }),
+          );
           transitionV2Task(db, audit, state.taskId, state.revision, {
-            stage: state.stage,
-            reason: "journal-attempt-limit",
-            holdReason: "journal-attempt-limit",
+            ...change,
+            reason: code,
           });
           return;
         }
+        const change = requireTaskHold(state, (flow) =>
+          taskFlowFromAnyState.actorFailed(flow, { code: stop.code }),
+        );
         transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          holdReason: stop.code,
+          ...change,
           reason: stop.code,
           stop,
           ...(stop.kind === "recoverable" && {
@@ -4218,13 +4404,16 @@ export class Conductor {
           attempt,
           {
             reason: stop.code,
-            holdReason: stop.code,
             recoveryWait,
           },
           () => false,
         );
       } else if (stop) {
-        const holdReason = "recovery-deadline-passed";
+        const change = requireTaskHold(state, (flow) =>
+          taskFlowFromAnyState.holdRecoveryDeadline(flow, {
+            fromWait: false,
+          }),
+        );
         finishV2RecoveryWait(
           db,
           audit,
@@ -4237,9 +4426,8 @@ export class Conductor {
           "human",
         );
         transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          reason: holdReason,
-          holdReason,
+          ...change,
+          reason: change.holdReason,
         });
       } else {
         this.#scheduleRecovery(
@@ -4248,8 +4436,7 @@ export class Conductor {
           state,
           attempt,
           {
-            reason: "stage-retry-limit",
-            holdReason: "stage-retry-limit",
+            reason: stageRetryLimitHold(),
           },
           () => true,
         );
@@ -4303,18 +4490,15 @@ export class Conductor {
     );
   }
 
-  #holdResolution(
-    state: V2Task,
-    pin: PinnedCandidate,
-    reason:
-      "environment-resolve-config-changed" | "environment-resolve-interrupted",
-  ) {
+  #holdResolution(state: V2Task, pin: PinnedCandidate, code: string) {
     if (pin.base !== state.baseMainCommit)
       throw new Error("candidate-mismatch");
+    const change = requireTaskHold(state, (flow) =>
+      taskFlowFromAnyState.holdEnvironmentResolution(flow, { code }),
+    );
     return this.#transitionStage(state, {
-      stage: state.stage,
-      reason,
-      holdReason: reason,
+      ...change,
+      reason: change.holdReason,
       ...pinFields(pin),
       patchId: null,
     });
@@ -4365,6 +4549,7 @@ export class Conductor {
       if (!ready) return;
     }
     let resolutionHeld = false;
+    let resolutionRejection: ConductorHoldRejected | undefined;
     store.authorizeConductorEffect(!splitVmJobs);
     const worker = await runTaskActor(
       store,
@@ -4402,27 +4587,28 @@ export class Conductor {
             if (splitVmJobs && error instanceof ConfigError) {
               // Retain the durable Worker result before settling the execution.
               const latest = workTail(await attempt.journal.read());
-              if (
+              const configChanged =
                 latest?.kind === "candidate.created" &&
                 latest.candidate === pin.candidate &&
-                latest.digest === pin.digest
-              )
-                resolutionHeld = !!this.#holdResolution(
-                  state,
-                  pin,
-                  "environment-resolve-config-changed",
-                );
-              else if (
+                latest.digest === pin.digest;
+              const interrupted =
                 latest?.kind === "environment.resolve-authorized" &&
-                latest.separateVmJob &&
+                !!latest.separateVmJob &&
                 latest.run === id &&
-                latest.digest === pin.digest
-              )
-                resolutionHeld = !!this.#holdResolution(
-                  state,
-                  pin,
-                  "environment-resolve-interrupted",
-                );
+                latest.digest === pin.digest;
+              if (configChanged || interrupted) {
+                try {
+                  resolutionHeld = !!this.#holdResolution(
+                    state,
+                    pin,
+                    environmentResolutionHold(interrupted),
+                  );
+                } catch (holdError) {
+                  if (holdError instanceof ConductorHoldRejected)
+                    resolutionRejection = holdError;
+                  throw holdError;
+                }
+              }
             }
             throw error;
           }
@@ -4449,6 +4635,8 @@ export class Conductor {
       },
       { v2: true, ...(splitVmJobs && { executorAdmission: true }) },
     );
+    // runTaskActor settles the Worker before returning its failure result.
+    if (resolutionRejection) throw resolutionRejection;
     conductorResult(store, worker.failure ? "failed" : undefined);
     if (worker.failure) {
       if (resolutionHeld) return;
@@ -5197,10 +5385,13 @@ export class Conductor {
                   },
                 );
                 if (!result.ok) {
+                  const code = taskBudgetHold();
+                  const change = requireTaskHold(state, (flow) =>
+                    taskFlowFromAnyState.holdRecoveryLimit(flow, { code }),
+                  );
                   this.#applyDirectStageChange(db, audit, state, {
-                    stage: state.stage,
-                    reason: "task-budget",
-                    holdReason: "task-budget",
+                    ...change,
+                    reason: code,
                   });
                   return null;
                 }
@@ -5226,7 +5417,7 @@ export class Conductor {
               return id;
             }, conductorExecution);
             if (!runId) {
-              if (store.v2Task(task.id)?.holdReason === "task-budget")
+              if (store.v2Task(task.id)?.holdReason === taskBudgetHold())
                 throw new CheckRecoveryExhausted();
               throw new CheckStartCancelled();
             }
@@ -6042,12 +6233,15 @@ export class Conductor {
       write((db, audit) =>
         escalateQuestion(db, audit, state, pending.id, reason, text),
       );
-    const hold = (db: Connection, audit: WorkflowAudit, code: string) =>
-      transitionV2Task(db, audit, taskId, state.revision, {
-        stage: state.stage,
+    const hold = (db: Connection, audit: WorkflowAudit, code: string) => {
+      const change = requireTaskHold(state, (flow) =>
+        taskFlowFromAnyState.holdPlannerQuestion(flow, { code }),
+      );
+      return transitionV2Task(db, audit, taskId, state.revision, {
+        ...change,
         reason: code,
-        holdReason: code,
       });
+    };
     if (pending.reason || pending.started) {
       escalate(pending.reason ?? "planner-interrupted");
       return;
@@ -6093,7 +6287,7 @@ export class Conductor {
             this.#recoveryBudget,
             recovery,
           );
-          hold(db, audit, "task-budget");
+          hold(db, audit, taskBudgetHold());
         }
       });
       return;
@@ -6105,7 +6299,7 @@ export class Conductor {
       );
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
-      write((db, audit) => hold(db, audit, "config-invalid"));
+      write((db, audit) => hold(db, audit, configurationInvalidHold()));
       return;
     }
     if (!release) return;
@@ -6138,7 +6332,7 @@ export class Conductor {
           recovery,
         );
         if (!budget.ok) {
-          hold(db, audit, "task-budget");
+          hold(db, audit, taskBudgetHold());
           return false;
         }
         audit.append("task.question-planner-started", "task", taskId, {
@@ -6210,7 +6404,8 @@ export class Conductor {
       conductorResult(store, reason ? "failed" : undefined);
       if (
         store.settleEditedConductorQuestion(turn.execution, (db, audit) => {
-          if (reason === "credential-leak") hold(db, audit, "credential-leak");
+          if (reason === "credential-leak")
+            hold(db, audit, questionAnswerCredentialHold());
           else
             escalateQuestion(
               db,
@@ -6225,11 +6420,11 @@ export class Conductor {
       const parsed = parsePlannerQuestionAnswer(raw);
       write((db, audit) => {
         if (reason === "credential-leak")
-          return hold(db, audit, "credential-leak");
+          return hold(db, audit, questionAnswerCredentialHold());
         const snapshot =
           v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
         if (snapshot.elapsedMs >= this.#recoveryBudget.maxElapsedMs)
-          return hold(db, audit, "task-budget");
+          return hold(db, audit, taskBudgetHold());
         if (
           reason ||
           !parsed ||
@@ -6274,7 +6469,7 @@ export class Conductor {
         );
         if (!result.ok) {
           if (result.error === "credential-leak")
-            return hold(db, audit, "credential-leak");
+            return hold(db, audit, questionAnswerCredentialHold());
           return escalateQuestion(
             db,
             audit,
@@ -6344,7 +6539,7 @@ export class Conductor {
       const pin = await flow.currentCandidate!();
       if (pin.candidate !== event.candidate || pin.digest !== event.digest)
         throw new Error("candidate-mismatch");
-      this.#holdResolution(state, pin, "environment-resolve-interrupted");
+      this.#holdResolution(state, pin, environmentResolutionHold(true));
       return;
     }
     if (!limitReached && state.stage === "implement" && !reuseCandidate) {
@@ -6390,7 +6585,7 @@ export class Conductor {
     ) {
       const pin = await attempt.flow.currentCandidate!();
       if (pin.digest !== tail.digest) throw new Error("candidate-mismatch");
-      this.#holdResolution(state, pin, "environment-resolve-interrupted");
+      this.#holdResolution(state, pin, environmentResolutionHold(true));
       return true;
     }
     if (uncertain(tail)) {

@@ -234,6 +234,80 @@ export const taskFlowCommands = {
     HumanReview: () => ok({ HumanReview: journalAttemptLimit }),
     MergeQueue: () => ok({ MergeQueue: journalAttemptLimit }),
   }),
+  holdRecoveryLimit: Workflow.decideHoldRecoveryLimitTaskFlow({
+    Plan: (_, { code }) => ok({ Plan: setHold(code) }),
+    Implement: (_, { code }) => ok({ Implement: setHold(code) }),
+    Check: (_, { code }) => ok({ Check: setHold(code) }),
+    AiReview: (_, { code }) => ok({ AiReview: setHold(code) }),
+  }),
+  holdRecoveryDeadline: Workflow.decideHoldRecoveryDeadlineTaskFlow({
+    Plan: () => ok({ Plan: setHold(Workflow.recoveryDeadlinePassedHold()) }),
+    Implement: () =>
+      ok({ Implement: setHold(Workflow.recoveryDeadlinePassedHold()) }),
+    Check: () => ok({ Check: setHold(Workflow.recoveryDeadlinePassedHold()) }),
+    AiReview: () =>
+      ok({ AiReview: setHold(Workflow.recoveryDeadlinePassedHold()) }),
+    HumanReview: () =>
+      ok({ HumanReview: setHold(Workflow.recoveryDeadlinePassedHold()) }),
+    MergeQueue: () =>
+      ok({ MergeQueue: setHold(Workflow.recoveryDeadlinePassedHold()) }),
+  }),
+  holdConductorError: Workflow.decideHoldConductorErrorTaskFlow({
+    Plan: (_, params) =>
+      ok({
+        Plan: setHold(
+          Workflow.conductorErrorHold(params.slotConfigurationError),
+        ),
+      }),
+    Implement: (_, params) =>
+      ok({
+        Implement: setHold(
+          Workflow.conductorErrorHold(params.slotConfigurationError),
+        ),
+      }),
+    Check: (_, params) =>
+      ok({
+        Check: setHold(
+          Workflow.conductorErrorHold(params.slotConfigurationError),
+        ),
+      }),
+    AiReview: (_, params) =>
+      ok({
+        AiReview: setHold(
+          Workflow.conductorErrorHold(params.slotConfigurationError),
+        ),
+      }),
+    HumanReview: (_, params) =>
+      ok({
+        HumanReview: setHold(
+          Workflow.conductorErrorHold(params.slotConfigurationError),
+        ),
+      }),
+    MergeQueue: (_, params) =>
+      ok({
+        MergeQueue: setHold(
+          Workflow.conductorErrorHold(params.slotConfigurationError),
+        ),
+      }),
+  }),
+  holdEnvironmentResolution: Workflow.decideHoldEnvironmentResolutionTaskFlow({
+    Implement: (_, { code }) => ok({ Implement: setHold(code) }),
+  }),
+  holdAdvisoryBoundary: Workflow.decideHoldAdvisoryBoundaryTaskFlow({
+    Check: (flow, { code }) =>
+      ok({ Check: setHold(Workflow.advisoryBoundaryHold(flow.hold, code)) }),
+  }),
+  holdPlannerQuestion: Workflow.decideHoldPlannerQuestionTaskFlow({
+    Implement: (_, { code }) => ok({ Implement: setHold(code) }),
+  }),
+  holdScopeHandoff: Workflow.decideHoldScopeHandoffTaskFlow({
+    Implement: (_, { scopeHold, canReplace, repeated }) =>
+      ok({
+        Implement: setHold(
+          Workflow.scopeHandoffHold(scopeHold, canReplace, repeated),
+        ),
+      }),
+  }),
   interrupted: Workflow.decideInterruptedTaskFlow(
     // TypeScript does not narrow the generated conditional return type by state.
     interrupt as Workflow.InterruptedTaskFlowDecision,

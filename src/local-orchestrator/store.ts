@@ -164,6 +164,7 @@ import {
   recordV2RecoveryDuration,
   resetV2RecoveryBudget,
   v2RecoveryWait,
+  v2HoldCommandRejected,
   v2PlannerOverturnBoundaryHeld,
   v2RecordedRecoveryUsage,
   waitingV2TaskIds,
@@ -1589,9 +1590,10 @@ const v2AutomaticHold = (
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
-  OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
+  OR (NOT ${v2HoldCommandRejected(`${s}.task_id`, `${s}.revision`)}
+    AND coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
       WHERE e.subject_kind = 'task' AND e.subject_id = ${s}.task_id
-        AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object'
+        AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object')
   OR EXISTS (SELECT 1 FROM events started
       WHERE started.subject_kind = 'task' AND started.subject_id = ${s}.task_id
         AND started.kind = 'task.investigator-started'
@@ -16960,6 +16962,9 @@ ${result.tail}`,
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code,
                rejectedCount, rejectedPathsJson, workflow, info,
+               CASE WHEN kind = 'task-v2-held' THEN
+                 ${v2HoldCommandRejected("ranked.taskId", "CAST(ranked.version AS INTEGER)")}
+               END AS holdCommandRejected,
                CASE WHEN kind = 'task-v2-advisory-notice' THEN (
                  SELECT json_extract(data, '$.name') FROM events WHERE id = ranked.version
                ) END AS checkName,

@@ -129,6 +129,7 @@ export function finishHostOutageProbe(
   retainJournal = result === "succeeded" ||
     result === "stage-failed" ||
     result === "offline-check-passed",
+  rejectedHold?: { previousHold: string },
 ) {
   const delayMs =
     probe.ordinal === 1
@@ -147,18 +148,22 @@ export function finishHostOutageProbe(
       }),
     ...(successfulExecutionId && { successfulExecutionId }),
   });
+  if (rejectedHold)
+    finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "human");
   if (retainJournal) return;
   const state = v2Task(db, probe.taskId);
   if (state?.revision !== probe.revision) return;
   const expired = now >= probe.deadlineMs;
-  if (expired)
+  if (expired && !rejectedHold)
     finishV2RecoveryWait(db, audit, state.taskId, probe.wait, now, "human");
   transitionV2Task(db, audit, state.taskId, state.revision, {
     stage: state.stage,
     reason: expired ? "recovery-deadline-passed" : "host-outage-probe-finished",
-    holdReason: expired ? "recovery-deadline-passed" : "transient-stage-retry",
+    holdReason: expired
+      ? "recovery-deadline-passed"
+      : (rejectedHold?.previousHold ?? "transient-stage-retry"),
     journalAttempt: probe.previousAttempt,
-    ...(!expired && { recoveryWait: probe.wait }),
+    ...(!expired && !rejectedHold && { recoveryWait: probe.wait }),
   });
 }
 

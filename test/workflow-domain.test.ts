@@ -109,6 +109,10 @@ const sequenceSpec = {
               "collision-limit",
               "publish-disabled",
               "verification-unconfigured",
+              "rate-limit",
+              "transient-stage-retry",
+              "host-check-interrupted",
+              "withdraw-pending",
             ),
           },
         ),
@@ -144,6 +148,52 @@ const sequenceSpec = {
         { reason: "" },
       ),
     },
+    holdRecoveryLimit: {
+      ...generated.commands.holdRecoveryLimit,
+      params: fc.record({
+        code: fc.constantFrom(
+          "task-budget",
+          "stage-retry-limit",
+          "journal-attempt-limit",
+          "",
+        ),
+      }),
+    },
+    holdEnvironmentResolution: {
+      ...generated.commands.holdEnvironmentResolution,
+      params: fc.record({
+        code: fc.constantFrom(
+          "environment-resolve-config-changed",
+          "environment-resolve-interrupted",
+          "",
+        ),
+      }),
+    },
+    holdAdvisoryBoundary: {
+      ...generated.commands.holdAdvisoryBoundary,
+      params: fc.record({
+        code: fc.constantFrom("credential-leak", "scan-incomplete", ""),
+      }),
+    },
+    holdPlannerQuestion: {
+      ...generated.commands.holdPlannerQuestion,
+      params: fc.record({
+        code: fc.constantFrom(
+          "task-budget",
+          "config-invalid",
+          "credential-leak",
+          "",
+        ),
+      }),
+    },
+    holdScopeHandoff: {
+      ...generated.commands.holdScopeHandoff,
+      params: fc.record({
+        scopeHold: fc.constantFrom("scope-replan", "replan-limit", ""),
+        canReplace: fc.boolean(),
+        repeated: fc.boolean(),
+      }),
+    },
   },
   isTransition(
     value: unknown,
@@ -170,21 +220,25 @@ const sequenceSpec = {
   },
 };
 
-test("TaskFlow covers reachable command sequences and requirement failures", async () => {
-  const adapter = pureAdapter(
-    { ...taskFlowCommands, restoreSnapshot },
-    sequenceSpec,
-  );
-  const report = await modelBased(sequenceSpec, adapter, {
-    seed: 42,
-    runs: 6000,
-    maxCommands: 24,
-  });
-  assert.deepEqual(
-    report.coverage
-      .filter(({ status }) => status !== "verified")
-      .map(({ id }) => id),
-    [],
-    formatCoverage(report),
-  );
-});
+test(
+  "TaskFlow covers reachable command sequences and requirement failures",
+  { timeout: 15_000 },
+  async () => {
+    const adapter = pureAdapter(
+      { ...taskFlowCommands, restoreSnapshot },
+      sequenceSpec,
+    );
+    const report = await modelBased(sequenceSpec, adapter, {
+      seed: 42,
+      runs: 16_000,
+      maxCommands: 24,
+    });
+    assert.deepEqual(
+      report.coverage
+        .filter(({ status }) => status !== "verified")
+        .map(({ id }) => id),
+      [],
+      formatCoverage(report),
+    );
+  },
+);

@@ -89,6 +89,7 @@ export interface InboxRow {
   resolved: 0 | 1;
   info: 0 | 1;
   code: string | null;
+  holdCommandRejected: 0 | 1 | null;
   checkName: string | null;
   rejectedCount: number | null;
   rejectedPathsJson: string | null;
@@ -639,6 +640,12 @@ function readInbox(
           ? `Task ${task}`
           : `Goal ${goalRef ?? goalId?.slice(0, 8)}`;
         const code = row.code;
+        if (row.holdCommandRejected) {
+          title = `${subject} が止まっています（保留コマンドが拒否されました）`;
+          workplaceNext = "Task 詳細で保留理由と監査記録を確認してください。";
+          next = `show ${taskId}`;
+          break;
+        }
         if (isTask && code === "check-approval-required") {
           title = `${subject} · 検査定義の変更`;
           workplaceNext = "Task 詳細で検査定義の変更を確認してください。";
@@ -761,6 +768,7 @@ function readInbox(
       title,
       at,
       ...((kind === "task-v2-held" || kind === "goal-v2-held") &&
+        !row.holdCommandRejected &&
         recoveryHolds.includes(row.code ?? "") && {
           recoveryWait: true as const,
         }),

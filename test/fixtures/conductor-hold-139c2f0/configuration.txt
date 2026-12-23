@@ -1,0 +1,7 @@
+          return this.#applyDirectStageChange(db, audit, state, {
+            stage: state.stage,
+            reason: error.message,
+            holdReason: resolutionPin
+              ? "environment-resolve-config-changed"
+              : error.message,
+          });

@@ -5276,6 +5276,968 @@ export function decideHoldJournalAttemptLimitTaskFlow(decision: HoldJournalAttem
 
 
 /**
+ * The parameters of TaskFlow.holdRecoveryLimit, by name.
+ * @see model/workflow/task-flow.dt:292
+ */
+export interface HoldRecoveryLimitTaskFlowParams {
+    readonly code: string;
+}
+
+/**
+ * TaskFlow.holdRecoveryLimit (Plan -> Plan; Implement -> Implement; Check -> Check; AiReview -> AiReview)
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires recoveryLimit else InvalidTaskTransition: code == taskBudgetHold() || code == journalAttemptLimitHold() || code == stageRetryLimitHold()
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:292
+ */
+export type HoldRecoveryLimitTaskFlowCommand = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow>(
+    taskFlow: S,
+    params: HoldRecoveryLimitTaskFlowParams,
+) => {
+    /** @emits nothing */
+    readonly Plan: Result<{
+        readonly Plan: {
+            readonly aggregate: PlanTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Implement: Result<{
+        readonly Implement: {
+            readonly aggregate: ImplementTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Check: Result<{
+        readonly Check: {
+            readonly aggregate: CheckTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly AiReview: Result<{
+        readonly AiReview: {
+            readonly aggregate: AiReviewTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+}[S['state']];
+
+/**
+ * TaskFlow.holdRecoveryLimit, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires recoveryLimit else InvalidTaskTransition: code == taskBudgetHold() || code == journalAttemptLimitHold() || code == stageRetryLimitHold()
+ * @changes hold
+ * Plan -> Plan — set: hold; carried over: id, roundTrips
+ * Implement -> Implement — set: hold; carried over: id, roundTrips
+ * Check -> Check — set: hold; carried over: id, roundTrips
+ * AiReview -> AiReview — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:292
+ */
+export type HoldRecoveryLimitTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Plan: (taskFlow: PlanTaskFlow, params: HoldRecoveryLimitTaskFlowParams) => Result<{
+        readonly Plan: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Implement: (taskFlow: ImplementTaskFlow, params: HoldRecoveryLimitTaskFlowParams) => Result<{
+        readonly Implement: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Check: (taskFlow: CheckTaskFlow, params: HoldRecoveryLimitTaskFlowParams) => Result<{
+        readonly Check: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly AiReview: (taskFlow: AiReviewTaskFlow, params: HoldRecoveryLimitTaskFlowParams) => Result<{
+        readonly AiReview: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdRecoveryLimit that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:292
+ */
+export function checkHoldRecoveryLimitTaskFlowRequires(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow, params: HoldRecoveryLimitTaskFlowParams): 'unheld' | 'recoveryLimit' | undefined {
+    if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
+    if (!(((params.code === taskBudgetHold()) || (params.code === journalAttemptLimitHold())) || (params.code === stageRetryLimitHold()))) return 'recoveryLimit';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdRecoveryLimit that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:292
+ */
+export function checkHoldRecoveryLimitTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow, params: HoldRecoveryLimitTaskFlowParams, value: SuccessOf<HoldRecoveryLimitTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdRecoveryLimit.changes.hold' | 'Workflow.TaskFlow:holdRecoveryLimit->Plan.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryLimit->Plan.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryLimit->Implement.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryLimit->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryLimit->Check.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryLimit->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryLimit->AiReview.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryLimit->AiReview.unchanged.roundTrips'> | undefined {
+    if ('Plan' in value && value.Plan !== undefined && taskFlow.state === 'Plan') {
+        if (value.Plan.aggregate.hold !== params.code) return { id: 'Workflow.TaskFlow:holdRecoveryLimit.changes.hold', outcome: 'Plan', kind: 'changes', field: 'hold', source: 'hold = code' };
+        if (value.Plan.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->Plan.unchanged.id', outcome: 'Plan', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Plan.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->Plan.unchanged.roundTrips', outcome: 'Plan', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
+        if (value.Implement.aggregate.hold !== params.code) return { id: 'Workflow.TaskFlow:holdRecoveryLimit.changes.hold', outcome: 'Implement', kind: 'changes', field: 'hold', source: 'hold = code' };
+        if (value.Implement.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->Implement.unchanged.id', outcome: 'Implement', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Implement.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->Implement.unchanged.roundTrips', outcome: 'Implement', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
+        if (value.Check.aggregate.hold !== params.code) return { id: 'Workflow.TaskFlow:holdRecoveryLimit.changes.hold', outcome: 'Check', kind: 'changes', field: 'hold', source: 'hold = code' };
+        if (value.Check.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->Check.unchanged.id', outcome: 'Check', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Check.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->Check.unchanged.roundTrips', outcome: 'Check', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('AiReview' in value && value.AiReview !== undefined && taskFlow.state === 'AiReview') {
+        if (value.AiReview.aggregate.hold !== params.code) return { id: 'Workflow.TaskFlow:holdRecoveryLimit.changes.hold', outcome: 'AiReview', kind: 'changes', field: 'hold', source: 'hold = code' };
+        if (value.AiReview.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->AiReview.unchanged.id', outcome: 'AiReview', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.AiReview.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryLimit->AiReview.unchanged.roundTrips', outcome: 'AiReview', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdRecoveryLimit command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:292
+ */
+export function decideHoldRecoveryLimitTaskFlow(decision: HoldRecoveryLimitTaskFlowDecision): HoldRecoveryLimitTaskFlowCommand {
+    const targets = { 'Plan': 'Plan', 'Implement': 'Implement', 'Check': 'Check', 'AiReview': 'AiReview' } as const;
+    const requirements = bindDecision<HoldRecoveryLimitTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldRecoveryLimitTaskFlowRequires>>>(checkHoldRecoveryLimitTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'unheld':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'recoveryLimit':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldRecoveryLimitTaskFlowDecision, HoldRecoveryLimitTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldRecoveryLimitTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of TaskFlow.holdRecoveryDeadline, by name.
+ * @see model/workflow/task-flow.dt:301
+ */
+export interface HoldRecoveryDeadlineTaskFlowParams {
+    readonly fromWait: boolean;
+}
+
+/**
+ * TaskFlow.holdRecoveryDeadline (Plan -> Plan; Implement -> Implement; Check -> Check; AiReview -> AiReview; HumanReview -> HumanReview; MergeQueue -> MergeQueue)
+ * @requires recoveryWait else InvalidTaskTransition: !fromWait || recoveryCodeFamily(normalizeStopCode(hold)) != RecoveryCodeFamily.Other
+ * @requires beforeWait else InvalidTaskTransition: fromWait || (!taskIsHeld(hold) && match (this) { Plan => true, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false })
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:301
+ */
+export type HoldRecoveryDeadlineTaskFlowCommand = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow>(
+    taskFlow: S,
+    params: HoldRecoveryDeadlineTaskFlowParams,
+) => {
+    /** @emits nothing */
+    readonly Plan: Result<{
+        readonly Plan: {
+            readonly aggregate: PlanTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Implement: Result<{
+        readonly Implement: {
+            readonly aggregate: ImplementTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Check: Result<{
+        readonly Check: {
+            readonly aggregate: CheckTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly AiReview: Result<{
+        readonly AiReview: {
+            readonly aggregate: AiReviewTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly HumanReview: Result<{
+        readonly HumanReview: {
+            readonly aggregate: HumanReviewTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly MergeQueue: Result<{
+        readonly MergeQueue: {
+            readonly aggregate: MergeQueueTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+}[S['state']];
+
+/**
+ * TaskFlow.holdRecoveryDeadline, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires recoveryWait else InvalidTaskTransition: !fromWait || recoveryCodeFamily(normalizeStopCode(hold)) != RecoveryCodeFamily.Other
+ * @requires beforeWait else InvalidTaskTransition: fromWait || (!taskIsHeld(hold) && match (this) { Plan => true, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false })
+ * @changes hold
+ * Plan -> Plan — set: hold; carried over: id, roundTrips
+ * Implement -> Implement — set: hold; carried over: id, roundTrips
+ * Check -> Check — set: hold; carried over: id, roundTrips
+ * AiReview -> AiReview — set: hold; carried over: id, roundTrips
+ * HumanReview -> HumanReview — set: hold; carried over: id, roundTrips
+ * MergeQueue -> MergeQueue — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:301
+ */
+export type HoldRecoveryDeadlineTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Plan: (taskFlow: PlanTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams) => Result<{
+        readonly Plan: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Implement: (taskFlow: ImplementTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams) => Result<{
+        readonly Implement: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Check: (taskFlow: CheckTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams) => Result<{
+        readonly Check: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly AiReview: (taskFlow: AiReviewTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams) => Result<{
+        readonly AiReview: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly HumanReview: (taskFlow: HumanReviewTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams) => Result<{
+        readonly HumanReview: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly MergeQueue: (taskFlow: MergeQueueTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams) => Result<{
+        readonly MergeQueue: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdRecoveryDeadline that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:301
+ */
+export function checkHoldRecoveryDeadlineTaskFlowRequires(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, params: HoldRecoveryDeadlineTaskFlowParams): 'recoveryWait' | 'beforeWait' | undefined {
+    if (params.fromWait && !(!(recoveryCodeFamily(normalizeStopCode(taskFlow.hold)) === 'Other'))) return 'recoveryWait';
+    if (!(params.fromWait || (!(taskIsHeld(taskFlow.hold)) && (taskFlow.state === 'Plan' ? true : taskFlow.state === 'Implement' ? true : taskFlow.state === 'Check' ? true : taskFlow.state === 'AiReview' ? true : taskFlow.state === 'HumanReview' ? false : false)))) return 'beforeWait';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdRecoveryDeadline that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:301
+ */
+export function checkHoldRecoveryDeadlineTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, _params: HoldRecoveryDeadlineTaskFlowParams, value: SuccessOf<HoldRecoveryDeadlineTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold' | 'Workflow.TaskFlow:holdRecoveryDeadline->Plan.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryDeadline->Plan.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryDeadline->Implement.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryDeadline->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryDeadline->Check.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryDeadline->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryDeadline->AiReview.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryDeadline->AiReview.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryDeadline->HumanReview.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryDeadline->HumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:holdRecoveryDeadline->MergeQueue.unchanged.id' | 'Workflow.TaskFlow:holdRecoveryDeadline->MergeQueue.unchanged.roundTrips'> | undefined {
+    if ('Plan' in value && value.Plan !== undefined && taskFlow.state === 'Plan') {
+        if (value.Plan.aggregate.hold !== recoveryDeadlinePassedHold()) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold', outcome: 'Plan', kind: 'changes', field: 'hold', source: 'hold = recoveryDeadlinePassedHold()' };
+        if (value.Plan.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->Plan.unchanged.id', outcome: 'Plan', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Plan.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->Plan.unchanged.roundTrips', outcome: 'Plan', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
+        if (value.Implement.aggregate.hold !== recoveryDeadlinePassedHold()) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold', outcome: 'Implement', kind: 'changes', field: 'hold', source: 'hold = recoveryDeadlinePassedHold()' };
+        if (value.Implement.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->Implement.unchanged.id', outcome: 'Implement', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Implement.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->Implement.unchanged.roundTrips', outcome: 'Implement', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
+        if (value.Check.aggregate.hold !== recoveryDeadlinePassedHold()) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold', outcome: 'Check', kind: 'changes', field: 'hold', source: 'hold = recoveryDeadlinePassedHold()' };
+        if (value.Check.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->Check.unchanged.id', outcome: 'Check', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Check.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->Check.unchanged.roundTrips', outcome: 'Check', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('AiReview' in value && value.AiReview !== undefined && taskFlow.state === 'AiReview') {
+        if (value.AiReview.aggregate.hold !== recoveryDeadlinePassedHold()) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold', outcome: 'AiReview', kind: 'changes', field: 'hold', source: 'hold = recoveryDeadlinePassedHold()' };
+        if (value.AiReview.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->AiReview.unchanged.id', outcome: 'AiReview', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.AiReview.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->AiReview.unchanged.roundTrips', outcome: 'AiReview', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('HumanReview' in value && value.HumanReview !== undefined && taskFlow.state === 'HumanReview') {
+        if (value.HumanReview.aggregate.hold !== recoveryDeadlinePassedHold()) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold', outcome: 'HumanReview', kind: 'changes', field: 'hold', source: 'hold = recoveryDeadlinePassedHold()' };
+        if (value.HumanReview.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->HumanReview.unchanged.id', outcome: 'HumanReview', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.HumanReview.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->HumanReview.unchanged.roundTrips', outcome: 'HumanReview', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('MergeQueue' in value && value.MergeQueue !== undefined && taskFlow.state === 'MergeQueue') {
+        if (value.MergeQueue.aggregate.hold !== recoveryDeadlinePassedHold()) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline.changes.hold', outcome: 'MergeQueue', kind: 'changes', field: 'hold', source: 'hold = recoveryDeadlinePassedHold()' };
+        if (value.MergeQueue.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->MergeQueue.unchanged.id', outcome: 'MergeQueue', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.MergeQueue.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdRecoveryDeadline->MergeQueue.unchanged.roundTrips', outcome: 'MergeQueue', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdRecoveryDeadline command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:301
+ */
+export function decideHoldRecoveryDeadlineTaskFlow(decision: HoldRecoveryDeadlineTaskFlowDecision): HoldRecoveryDeadlineTaskFlowCommand {
+    const targets = { 'Plan': 'Plan', 'Implement': 'Implement', 'Check': 'Check', 'AiReview': 'AiReview', 'HumanReview': 'HumanReview', 'MergeQueue': 'MergeQueue' } as const;
+    const requirements = bindDecision<HoldRecoveryDeadlineTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldRecoveryDeadlineTaskFlowRequires>>>(checkHoldRecoveryDeadlineTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'recoveryWait':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'beforeWait':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldRecoveryDeadlineTaskFlowDecision, HoldRecoveryDeadlineTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldRecoveryDeadlineTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of TaskFlow.holdConductorError, by name.
+ * @see model/workflow/task-flow.dt:312
+ */
+export interface HoldConductorErrorTaskFlowParams {
+    readonly slotConfigurationError: boolean;
+}
+
+/**
+ * TaskFlow.holdConductorError (Plan -> Plan; Implement -> Implement; Check -> Check; AiReview -> AiReview; HumanReview -> HumanReview; MergeQueue -> MergeQueue)
+ * @requires notWithdrawing else InvalidTaskTransition: hold != withdrawalPendingHold()
+ * @requires notOverturning else InvalidTaskTransition: hold != plannerOverturnPendingHold()
+ * @requires notInterruptedHostCheck else InvalidTaskTransition: hold != "host-check-interrupted"
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:312
+ */
+export type HoldConductorErrorTaskFlowCommand = <S extends PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow>(
+    taskFlow: S,
+    params: HoldConductorErrorTaskFlowParams,
+) => {
+    /** @emits nothing */
+    readonly Plan: Result<{
+        readonly Plan: {
+            readonly aggregate: PlanTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Implement: Result<{
+        readonly Implement: {
+            readonly aggregate: ImplementTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Check: Result<{
+        readonly Check: {
+            readonly aggregate: CheckTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly AiReview: Result<{
+        readonly AiReview: {
+            readonly aggregate: AiReviewTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly HumanReview: Result<{
+        readonly HumanReview: {
+            readonly aggregate: HumanReviewTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly MergeQueue: Result<{
+        readonly MergeQueue: {
+            readonly aggregate: MergeQueueTaskFlow;
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+}[S['state']];
+
+/**
+ * TaskFlow.holdConductorError, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires notWithdrawing else InvalidTaskTransition: hold != withdrawalPendingHold()
+ * @requires notOverturning else InvalidTaskTransition: hold != plannerOverturnPendingHold()
+ * @requires notInterruptedHostCheck else InvalidTaskTransition: hold != "host-check-interrupted"
+ * @changes hold
+ * Plan -> Plan — set: hold; carried over: id, roundTrips
+ * Implement -> Implement — set: hold; carried over: id, roundTrips
+ * Check -> Check — set: hold; carried over: id, roundTrips
+ * AiReview -> AiReview — set: hold; carried over: id, roundTrips
+ * HumanReview -> HumanReview — set: hold; carried over: id, roundTrips
+ * MergeQueue -> MergeQueue — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:312
+ */
+export type HoldConductorErrorTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Plan: (taskFlow: PlanTaskFlow, params: HoldConductorErrorTaskFlowParams) => Result<{
+        readonly Plan: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Implement: (taskFlow: ImplementTaskFlow, params: HoldConductorErrorTaskFlowParams) => Result<{
+        readonly Implement: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly Check: (taskFlow: CheckTaskFlow, params: HoldConductorErrorTaskFlowParams) => Result<{
+        readonly Check: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly AiReview: (taskFlow: AiReviewTaskFlow, params: HoldConductorErrorTaskFlowParams) => Result<{
+        readonly AiReview: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly HumanReview: (taskFlow: HumanReviewTaskFlow, params: HoldConductorErrorTaskFlowParams) => Result<{
+        readonly HumanReview: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+    /** @emits nothing */
+    readonly MergeQueue: (taskFlow: MergeQueueTaskFlow, params: HoldConductorErrorTaskFlowParams) => Result<{
+        readonly MergeQueue: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdConductorError that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:312
+ */
+export function checkHoldConductorErrorTaskFlowRequires(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, _params: HoldConductorErrorTaskFlowParams): 'notWithdrawing' | 'notOverturning' | 'notInterruptedHostCheck' | undefined {
+    if (!(!(taskFlow.hold === withdrawalPendingHold()))) return 'notWithdrawing';
+    if (!(!(taskFlow.hold === plannerOverturnPendingHold()))) return 'notOverturning';
+    if (!(!(taskFlow.hold === 'host-check-interrupted'))) return 'notInterruptedHostCheck';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdConductorError that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:312
+ */
+export function checkHoldConductorErrorTaskFlowEnsures(taskFlow: PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow, params: HoldConductorErrorTaskFlowParams, value: SuccessOf<HoldConductorErrorTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdConductorError.changes.hold' | 'Workflow.TaskFlow:holdConductorError->Plan.unchanged.id' | 'Workflow.TaskFlow:holdConductorError->Plan.unchanged.roundTrips' | 'Workflow.TaskFlow:holdConductorError->Implement.unchanged.id' | 'Workflow.TaskFlow:holdConductorError->Implement.unchanged.roundTrips' | 'Workflow.TaskFlow:holdConductorError->Check.unchanged.id' | 'Workflow.TaskFlow:holdConductorError->Check.unchanged.roundTrips' | 'Workflow.TaskFlow:holdConductorError->AiReview.unchanged.id' | 'Workflow.TaskFlow:holdConductorError->AiReview.unchanged.roundTrips' | 'Workflow.TaskFlow:holdConductorError->HumanReview.unchanged.id' | 'Workflow.TaskFlow:holdConductorError->HumanReview.unchanged.roundTrips' | 'Workflow.TaskFlow:holdConductorError->MergeQueue.unchanged.id' | 'Workflow.TaskFlow:holdConductorError->MergeQueue.unchanged.roundTrips'> | undefined {
+    if ('Plan' in value && value.Plan !== undefined && taskFlow.state === 'Plan') {
+        if (value.Plan.aggregate.hold !== conductorErrorHold(params.slotConfigurationError)) return { id: 'Workflow.TaskFlow:holdConductorError.changes.hold', outcome: 'Plan', kind: 'changes', field: 'hold', source: 'hold = conductorErrorHold(slotConfigurationError)' };
+        if (value.Plan.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdConductorError->Plan.unchanged.id', outcome: 'Plan', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Plan.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdConductorError->Plan.unchanged.roundTrips', outcome: 'Plan', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
+        if (value.Implement.aggregate.hold !== conductorErrorHold(params.slotConfigurationError)) return { id: 'Workflow.TaskFlow:holdConductorError.changes.hold', outcome: 'Implement', kind: 'changes', field: 'hold', source: 'hold = conductorErrorHold(slotConfigurationError)' };
+        if (value.Implement.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdConductorError->Implement.unchanged.id', outcome: 'Implement', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Implement.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdConductorError->Implement.unchanged.roundTrips', outcome: 'Implement', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
+        if (value.Check.aggregate.hold !== conductorErrorHold(params.slotConfigurationError)) return { id: 'Workflow.TaskFlow:holdConductorError.changes.hold', outcome: 'Check', kind: 'changes', field: 'hold', source: 'hold = conductorErrorHold(slotConfigurationError)' };
+        if (value.Check.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdConductorError->Check.unchanged.id', outcome: 'Check', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Check.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdConductorError->Check.unchanged.roundTrips', outcome: 'Check', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('AiReview' in value && value.AiReview !== undefined && taskFlow.state === 'AiReview') {
+        if (value.AiReview.aggregate.hold !== conductorErrorHold(params.slotConfigurationError)) return { id: 'Workflow.TaskFlow:holdConductorError.changes.hold', outcome: 'AiReview', kind: 'changes', field: 'hold', source: 'hold = conductorErrorHold(slotConfigurationError)' };
+        if (value.AiReview.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdConductorError->AiReview.unchanged.id', outcome: 'AiReview', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.AiReview.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdConductorError->AiReview.unchanged.roundTrips', outcome: 'AiReview', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('HumanReview' in value && value.HumanReview !== undefined && taskFlow.state === 'HumanReview') {
+        if (value.HumanReview.aggregate.hold !== conductorErrorHold(params.slotConfigurationError)) return { id: 'Workflow.TaskFlow:holdConductorError.changes.hold', outcome: 'HumanReview', kind: 'changes', field: 'hold', source: 'hold = conductorErrorHold(slotConfigurationError)' };
+        if (value.HumanReview.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdConductorError->HumanReview.unchanged.id', outcome: 'HumanReview', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.HumanReview.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdConductorError->HumanReview.unchanged.roundTrips', outcome: 'HumanReview', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    if ('MergeQueue' in value && value.MergeQueue !== undefined && taskFlow.state === 'MergeQueue') {
+        if (value.MergeQueue.aggregate.hold !== conductorErrorHold(params.slotConfigurationError)) return { id: 'Workflow.TaskFlow:holdConductorError.changes.hold', outcome: 'MergeQueue', kind: 'changes', field: 'hold', source: 'hold = conductorErrorHold(slotConfigurationError)' };
+        if (value.MergeQueue.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdConductorError->MergeQueue.unchanged.id', outcome: 'MergeQueue', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.MergeQueue.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdConductorError->MergeQueue.unchanged.roundTrips', outcome: 'MergeQueue', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdConductorError command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:312
+ */
+export function decideHoldConductorErrorTaskFlow(decision: HoldConductorErrorTaskFlowDecision): HoldConductorErrorTaskFlowCommand {
+    const targets = { 'Plan': 'Plan', 'Implement': 'Implement', 'Check': 'Check', 'AiReview': 'AiReview', 'HumanReview': 'HumanReview', 'MergeQueue': 'MergeQueue' } as const;
+    const requirements = bindDecision<HoldConductorErrorTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldConductorErrorTaskFlowRequires>>>(checkHoldConductorErrorTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'notWithdrawing':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'notOverturning':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'notInterruptedHostCheck':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldConductorErrorTaskFlowDecision, HoldConductorErrorTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldConductorErrorTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of TaskFlow.holdEnvironmentResolution, by name.
+ * @see model/workflow/task-flow.dt:324
+ */
+export interface HoldEnvironmentResolutionTaskFlowParams {
+    readonly code: string;
+}
+
+/**
+ * TaskFlow.holdEnvironmentResolution (Implement -> Implement)
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires resolutionStop else InvalidTaskTransition: code == environmentResolutionHold(false) || code == environmentResolutionHold(true)
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:324
+ */
+export type HoldEnvironmentResolutionTaskFlowCommand = (
+    taskFlow: ImplementTaskFlow,
+    params: HoldEnvironmentResolutionTaskFlowParams,
+) => Result<{
+    readonly Implement: {
+        readonly aggregate: ImplementTaskFlow;
+        readonly events: NoEvents;
+    };
+}, InvalidTaskTransition>;
+
+/**
+ * TaskFlow.holdEnvironmentResolution, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires resolutionStop else InvalidTaskTransition: code == environmentResolutionHold(false) || code == environmentResolutionHold(true)
+ * @changes hold
+ * Implement -> Implement — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:324
+ */
+export type HoldEnvironmentResolutionTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Implement: (taskFlow: ImplementTaskFlow, params: HoldEnvironmentResolutionTaskFlowParams) => Result<{
+        readonly Implement: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdEnvironmentResolution that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:324
+ */
+export function checkHoldEnvironmentResolutionTaskFlowRequires(taskFlow: ImplementTaskFlow, params: HoldEnvironmentResolutionTaskFlowParams): 'unheld' | 'resolutionStop' | undefined {
+    if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
+    if (!((params.code === environmentResolutionHold(false)) || (params.code === environmentResolutionHold(true)))) return 'resolutionStop';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdEnvironmentResolution that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:324
+ */
+export function checkHoldEnvironmentResolutionTaskFlowEnsures(taskFlow: ImplementTaskFlow, params: HoldEnvironmentResolutionTaskFlowParams, value: SuccessOf<HoldEnvironmentResolutionTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdEnvironmentResolution.changes.hold' | 'Workflow.TaskFlow:holdEnvironmentResolution->Implement.unchanged.id' | 'Workflow.TaskFlow:holdEnvironmentResolution->Implement.unchanged.roundTrips'> | undefined {
+    if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
+        if (value.Implement.aggregate.hold !== params.code) return { id: 'Workflow.TaskFlow:holdEnvironmentResolution.changes.hold', outcome: 'Implement', kind: 'changes', field: 'hold', source: 'hold = code' };
+        if (value.Implement.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdEnvironmentResolution->Implement.unchanged.id', outcome: 'Implement', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Implement.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdEnvironmentResolution->Implement.unchanged.roundTrips', outcome: 'Implement', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdEnvironmentResolution command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:324
+ */
+export function decideHoldEnvironmentResolutionTaskFlow(decision: HoldEnvironmentResolutionTaskFlowDecision): HoldEnvironmentResolutionTaskFlowCommand {
+    const targets = { 'Implement': 'Implement' } as const;
+    const requirements = bindDecision<HoldEnvironmentResolutionTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldEnvironmentResolutionTaskFlowRequires>>>(checkHoldEnvironmentResolutionTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'unheld':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'resolutionStop':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldEnvironmentResolutionTaskFlowDecision, HoldEnvironmentResolutionTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldEnvironmentResolutionTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of TaskFlow.holdAdvisoryBoundary, by name.
+ * @see model/workflow/task-flow.dt:330
+ */
+export interface HoldAdvisoryBoundaryTaskFlowParams {
+    readonly code: string;
+}
+
+/**
+ * TaskFlow.holdAdvisoryBoundary (Check -> Check)
+ * @requires boundaryFinding else InvalidTaskTransition: code == questionAnswerCredentialHold() || code == "scan-incomplete"
+ * @requires replaceableHold else InvalidTaskTransition: hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != "merged-unbound"
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:330
+ */
+export type HoldAdvisoryBoundaryTaskFlowCommand = (
+    taskFlow: CheckTaskFlow,
+    params: HoldAdvisoryBoundaryTaskFlowParams,
+) => Result<{
+    readonly Check: {
+        readonly aggregate: CheckTaskFlow;
+        readonly events: NoEvents;
+    };
+}, InvalidTaskTransition>;
+
+/**
+ * TaskFlow.holdAdvisoryBoundary, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires boundaryFinding else InvalidTaskTransition: code == questionAnswerCredentialHold() || code == "scan-incomplete"
+ * @requires replaceableHold else InvalidTaskTransition: hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != "merged-unbound"
+ * @changes hold
+ * Check -> Check — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:330
+ */
+export type HoldAdvisoryBoundaryTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Check: (taskFlow: CheckTaskFlow, params: HoldAdvisoryBoundaryTaskFlowParams) => Result<{
+        readonly Check: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdAdvisoryBoundary that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:330
+ */
+export function checkHoldAdvisoryBoundaryTaskFlowRequires(taskFlow: CheckTaskFlow, params: HoldAdvisoryBoundaryTaskFlowParams): 'boundaryFinding' | 'replaceableHold' | undefined {
+    if (!((params.code === questionAnswerCredentialHold()) || (params.code === 'scan-incomplete'))) return 'boundaryFinding';
+    if (!((!(taskFlow.hold === withdrawalPendingHold()) && !(taskFlow.hold === plannerOverturnPendingHold())) && !(taskFlow.hold === 'merged-unbound'))) return 'replaceableHold';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdAdvisoryBoundary that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:330
+ */
+export function checkHoldAdvisoryBoundaryTaskFlowEnsures(taskFlow: CheckTaskFlow, params: HoldAdvisoryBoundaryTaskFlowParams, value: SuccessOf<HoldAdvisoryBoundaryTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdAdvisoryBoundary.changes.hold' | 'Workflow.TaskFlow:holdAdvisoryBoundary->Check.unchanged.id' | 'Workflow.TaskFlow:holdAdvisoryBoundary->Check.unchanged.roundTrips'> | undefined {
+    if ('Check' in value && value.Check !== undefined && taskFlow.state === 'Check') {
+        if (value.Check.aggregate.hold !== advisoryBoundaryHold(taskFlow.hold, params.code)) return { id: 'Workflow.TaskFlow:holdAdvisoryBoundary.changes.hold', outcome: 'Check', kind: 'changes', field: 'hold', source: 'hold = advisoryBoundaryHold(before.hold, code)' };
+        if (value.Check.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdAdvisoryBoundary->Check.unchanged.id', outcome: 'Check', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Check.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdAdvisoryBoundary->Check.unchanged.roundTrips', outcome: 'Check', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdAdvisoryBoundary command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:330
+ */
+export function decideHoldAdvisoryBoundaryTaskFlow(decision: HoldAdvisoryBoundaryTaskFlowDecision): HoldAdvisoryBoundaryTaskFlowCommand {
+    const targets = { 'Check': 'Check' } as const;
+    const requirements = bindDecision<HoldAdvisoryBoundaryTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldAdvisoryBoundaryTaskFlowRequires>>>(checkHoldAdvisoryBoundaryTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'boundaryFinding':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'replaceableHold':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldAdvisoryBoundaryTaskFlowDecision, HoldAdvisoryBoundaryTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldAdvisoryBoundaryTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of TaskFlow.holdPlannerQuestion, by name.
+ * @see model/workflow/task-flow.dt:338
+ */
+export interface HoldPlannerQuestionTaskFlowParams {
+    readonly code: string;
+}
+
+/**
+ * TaskFlow.holdPlannerQuestion (Implement -> Implement)
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires questionStop else InvalidTaskTransition: code == taskBudgetHold() || code == configurationInvalidHold() || code == questionAnswerCredentialHold()
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:338
+ */
+export type HoldPlannerQuestionTaskFlowCommand = (
+    taskFlow: ImplementTaskFlow,
+    params: HoldPlannerQuestionTaskFlowParams,
+) => Result<{
+    readonly Implement: {
+        readonly aggregate: ImplementTaskFlow;
+        readonly events: NoEvents;
+    };
+}, InvalidTaskTransition>;
+
+/**
+ * TaskFlow.holdPlannerQuestion, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires questionStop else InvalidTaskTransition: code == taskBudgetHold() || code == configurationInvalidHold() || code == questionAnswerCredentialHold()
+ * @changes hold
+ * Implement -> Implement — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:338
+ */
+export type HoldPlannerQuestionTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Implement: (taskFlow: ImplementTaskFlow, params: HoldPlannerQuestionTaskFlowParams) => Result<{
+        readonly Implement: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdPlannerQuestion that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:338
+ */
+export function checkHoldPlannerQuestionTaskFlowRequires(taskFlow: ImplementTaskFlow, params: HoldPlannerQuestionTaskFlowParams): 'unheld' | 'questionStop' | undefined {
+    if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
+    if (!(((params.code === taskBudgetHold()) || (params.code === configurationInvalidHold())) || (params.code === questionAnswerCredentialHold()))) return 'questionStop';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdPlannerQuestion that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:338
+ */
+export function checkHoldPlannerQuestionTaskFlowEnsures(taskFlow: ImplementTaskFlow, params: HoldPlannerQuestionTaskFlowParams, value: SuccessOf<HoldPlannerQuestionTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdPlannerQuestion.changes.hold' | 'Workflow.TaskFlow:holdPlannerQuestion->Implement.unchanged.id' | 'Workflow.TaskFlow:holdPlannerQuestion->Implement.unchanged.roundTrips'> | undefined {
+    if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
+        if (value.Implement.aggregate.hold !== params.code) return { id: 'Workflow.TaskFlow:holdPlannerQuestion.changes.hold', outcome: 'Implement', kind: 'changes', field: 'hold', source: 'hold = code' };
+        if (value.Implement.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdPlannerQuestion->Implement.unchanged.id', outcome: 'Implement', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Implement.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdPlannerQuestion->Implement.unchanged.roundTrips', outcome: 'Implement', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdPlannerQuestion command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:338
+ */
+export function decideHoldPlannerQuestionTaskFlow(decision: HoldPlannerQuestionTaskFlowDecision): HoldPlannerQuestionTaskFlowCommand {
+    const targets = { 'Implement': 'Implement' } as const;
+    const requirements = bindDecision<HoldPlannerQuestionTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldPlannerQuestionTaskFlowRequires>>>(checkHoldPlannerQuestionTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'unheld':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'questionStop':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldPlannerQuestionTaskFlowDecision, HoldPlannerQuestionTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldPlannerQuestionTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of TaskFlow.holdScopeHandoff, by name.
+ * @see model/workflow/task-flow.dt:344
+ */
+export interface HoldScopeHandoffTaskFlowParams {
+    readonly scopeHold: string;
+    readonly canReplace: boolean;
+    readonly repeated: boolean;
+}
+
+/**
+ * TaskFlow.holdScopeHandoff (Implement -> Implement)
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires scopeStop else InvalidTaskTransition: scopeHold == "scope-replan" || scopeHold == "replan-limit"
+ * @changes hold
+ * @emits nothing
+ * @see model/workflow/task-flow.dt:344
+ */
+export type HoldScopeHandoffTaskFlowCommand = (
+    taskFlow: ImplementTaskFlow,
+    params: HoldScopeHandoffTaskFlowParams,
+) => Result<{
+    readonly Implement: {
+        readonly aggregate: ImplementTaskFlow;
+        readonly events: NoEvents;
+    };
+}, InvalidTaskTransition>;
+
+/**
+ * TaskFlow.holdScopeHandoff, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires unheld else InvalidTaskTransition: !taskIsHeld(hold)
+ * @requires scopeStop else InvalidTaskTransition: scopeHold == "scope-replan" || scopeHold == "replan-limit"
+ * @changes hold
+ * Implement -> Implement — set: hold; carried over: id, roundTrips
+ * @see model/workflow/task-flow.dt:344
+ */
+export type HoldScopeHandoffTaskFlowDecision = {
+    /** @emits nothing */
+    readonly Implement: (taskFlow: ImplementTaskFlow, params: HoldScopeHandoffTaskFlowParams) => Result<{
+        readonly Implement: {
+            readonly set: { readonly hold: string };
+            readonly events: NoEvents;
+        };
+    }, InvalidTaskTransition>;
+};
+
+/**
+ * The first requirement of TaskFlow.holdScopeHandoff that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/task-flow.dt:344
+ */
+export function checkHoldScopeHandoffTaskFlowRequires(taskFlow: ImplementTaskFlow, params: HoldScopeHandoffTaskFlowParams): 'unheld' | 'scopeStop' | undefined {
+    if (!(!(taskIsHeld(taskFlow.hold)))) return 'unheld';
+    if (!((params.scopeHold === 'scope-replan') || (params.scopeHold === 'replan-limit'))) return 'scopeStop';
+    return undefined;
+}
+
+/**
+ * The first postcondition of TaskFlow.holdScopeHandoff that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/task-flow.dt:344
+ */
+export function checkHoldScopeHandoffTaskFlowEnsures(taskFlow: ImplementTaskFlow, params: HoldScopeHandoffTaskFlowParams, value: SuccessOf<HoldScopeHandoffTaskFlowCommand>): Postcondition<'Workflow.TaskFlow:holdScopeHandoff.changes.hold' | 'Workflow.TaskFlow:holdScopeHandoff->Implement.unchanged.id' | 'Workflow.TaskFlow:holdScopeHandoff->Implement.unchanged.roundTrips'> | undefined {
+    if ('Implement' in value && value.Implement !== undefined && taskFlow.state === 'Implement') {
+        if (value.Implement.aggregate.hold !== scopeHandoffHold(params.scopeHold, params.canReplace, params.repeated)) return { id: 'Workflow.TaskFlow:holdScopeHandoff.changes.hold', outcome: 'Implement', kind: 'changes', field: 'hold', source: 'hold = scopeHandoffHold(scopeHold, canReplace, repeated)' };
+        if (value.Implement.aggregate.id !== taskFlow.id) return { id: 'Workflow.TaskFlow:holdScopeHandoff->Implement.unchanged.id', outcome: 'Implement', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+        if (value.Implement.aggregate.roundTrips !== taskFlow.roundTrips) return { id: 'Workflow.TaskFlow:holdScopeHandoff->Implement.unchanged.roundTrips', outcome: 'Implement', kind: 'unchanged', field: 'roundTrips', source: 'after.roundTrips == before.roundTrips' };
+    }
+    return undefined;
+}
+/**
+ * Build the TaskFlow.holdScopeHandoff command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/task-flow.dt:344
+ */
+export function decideHoldScopeHandoffTaskFlow(decision: HoldScopeHandoffTaskFlowDecision): HoldScopeHandoffTaskFlowCommand {
+    const targets = { 'Implement': 'Implement' } as const;
+    const requirements = bindDecision<HoldScopeHandoffTaskFlowCommand, NonNullable<ReturnType<typeof checkHoldScopeHandoffTaskFlowRequires>>>(checkHoldScopeHandoffTaskFlowRequires,
+        (failure, _taskFlow, _params) => {
+            switch (failure) {
+                case 'unheld':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+                case 'scopeStop':
+                    return err({ type: 'Workflow.InvalidTaskTransition' } satisfies InvalidTaskTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<HoldScopeHandoffTaskFlowDecision, HoldScopeHandoffTaskFlowCommand>(
+        TaskFlowShape,
+        decision,
+        targets,
+        {
+            ensures: checkHoldScopeHandoffTaskFlowEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
  * Command contracts of TaskFlow. Implement this interface by hand.
  * Commands are pure functions of the aggregate and their parameters: no I/O, no clock, no randomness. IDs and times are passed in as parameters.
  * @see model/workflow/task-flow.dt:21
@@ -5320,6 +6282,13 @@ export interface TaskFlowCommands {
     readonly requestWithdrawal: RequestWithdrawalTaskFlowCommand;
     readonly holdForWorkflowSuspension: HoldForWorkflowSuspensionTaskFlowCommand;
     readonly holdJournalAttemptLimit: HoldJournalAttemptLimitTaskFlowCommand;
+    readonly holdRecoveryLimit: HoldRecoveryLimitTaskFlowCommand;
+    readonly holdRecoveryDeadline: HoldRecoveryDeadlineTaskFlowCommand;
+    readonly holdConductorError: HoldConductorErrorTaskFlowCommand;
+    readonly holdEnvironmentResolution: HoldEnvironmentResolutionTaskFlowCommand;
+    readonly holdAdvisoryBoundary: HoldAdvisoryBoundaryTaskFlowCommand;
+    readonly holdPlannerQuestion: HoldPlannerQuestionTaskFlowCommand;
+    readonly holdScopeHandoff: HoldScopeHandoffTaskFlowCommand;
 }
 
 /**
@@ -5369,6 +6338,13 @@ export const TaskFlowAvailability: Availability = {
         requestWithdrawal: { '*': ['Plan', 'Implement', 'Check', 'AiReview', 'HumanReview', 'MergeQueue'] },
         holdForWorkflowSuspension: { '*': ['Plan', 'Implement', 'Check', 'AiReview', 'HumanReview', 'MergeQueue'] },
         holdJournalAttemptLimit: { '*': ['Plan', 'Implement', 'Check', 'AiReview', 'HumanReview', 'MergeQueue'] },
+        holdRecoveryLimit: { '*': ['Plan', 'Implement', 'Check', 'AiReview'] },
+        holdRecoveryDeadline: { '*': ['Plan', 'Implement', 'Check', 'AiReview', 'HumanReview', 'MergeQueue'] },
+        holdConductorError: { '*': ['Plan', 'Implement', 'Check', 'AiReview', 'HumanReview', 'MergeQueue'] },
+        holdEnvironmentResolution: { '*': ['Implement'] },
+        holdAdvisoryBoundary: { '*': ['Check'] },
+        holdPlannerQuestion: { '*': ['Implement'] },
+        holdScopeHandoff: { '*': ['Implement'] },
     },
 };
 
@@ -6165,6 +7141,153 @@ export type HoldJournalAttemptLimitTaskFlowFromAnyState = (
 ) => ReturnType<HoldJournalAttemptLimitTaskFlowCommand> | Err<HoldJournalAttemptLimitTaskFlowUnavailable>;
 
 /**
+ * Whether TaskFlow.holdRecoveryLimit can be called on the taskFlow in its state (Plan | Implement | Check | AiReview).
+ * @see model/workflow/task-flow.dt:292
+ */
+export const canHoldRecoveryLimitTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow => isAvailable(TaskFlowAvailability, 'holdRecoveryLimit', taskFlow);
+
+/**
+ * The error of TaskFlow.holdRecoveryLimit called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:292
+ */
+export type HoldRecoveryLimitTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdRecoveryLimit', 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview'>;
+
+/**
+ * TaskFlow.holdRecoveryLimit for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview), and `HoldRecoveryLimitTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:292
+ */
+export type HoldRecoveryLimitTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldRecoveryLimitTaskFlowParams,
+) => ReturnType<HoldRecoveryLimitTaskFlowCommand> | Err<HoldRecoveryLimitTaskFlowUnavailable>;
+
+/**
+ * Whether TaskFlow.holdRecoveryDeadline can be called on the taskFlow in its state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue).
+ * @see model/workflow/task-flow.dt:301
+ */
+export const canHoldRecoveryDeadlineTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'holdRecoveryDeadline', taskFlow);
+
+/**
+ * The error of TaskFlow.holdRecoveryDeadline called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:301
+ */
+export type HoldRecoveryDeadlineTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdRecoveryDeadline', 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue'>;
+
+/**
+ * TaskFlow.holdRecoveryDeadline for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue), and `HoldRecoveryDeadlineTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:301
+ */
+export type HoldRecoveryDeadlineTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldRecoveryDeadlineTaskFlowParams,
+) => ReturnType<HoldRecoveryDeadlineTaskFlowCommand> | Err<HoldRecoveryDeadlineTaskFlowUnavailable>;
+
+/**
+ * Whether TaskFlow.holdConductorError can be called on the taskFlow in its state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue).
+ * @see model/workflow/task-flow.dt:312
+ */
+export const canHoldConductorErrorTaskFlow = (taskFlow: TaskFlow): taskFlow is PlanTaskFlow | ImplementTaskFlow | CheckTaskFlow | AiReviewTaskFlow | HumanReviewTaskFlow | MergeQueueTaskFlow => isAvailable(TaskFlowAvailability, 'holdConductorError', taskFlow);
+
+/**
+ * The error of TaskFlow.holdConductorError called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:312
+ */
+export type HoldConductorErrorTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdConductorError', 'Done' | 'Withdrawn', 'Plan' | 'Implement' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue'>;
+
+/**
+ * TaskFlow.holdConductorError for the taskFlow in any state: the command in a source state (Plan | Implement | Check | AiReview | HumanReview | MergeQueue), and `HoldConductorErrorTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:312
+ */
+export type HoldConductorErrorTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldConductorErrorTaskFlowParams,
+) => ReturnType<HoldConductorErrorTaskFlowCommand> | Err<HoldConductorErrorTaskFlowUnavailable>;
+
+/**
+ * Whether TaskFlow.holdEnvironmentResolution can be called on the taskFlow in its state (Implement).
+ * @see model/workflow/task-flow.dt:324
+ */
+export const canHoldEnvironmentResolutionTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'holdEnvironmentResolution', taskFlow);
+
+/**
+ * The error of TaskFlow.holdEnvironmentResolution called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:324
+ */
+export type HoldEnvironmentResolutionTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdEnvironmentResolution', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
+
+/**
+ * TaskFlow.holdEnvironmentResolution for the taskFlow in any state: the command in a source state (Implement), and `HoldEnvironmentResolutionTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:324
+ */
+export type HoldEnvironmentResolutionTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldEnvironmentResolutionTaskFlowParams,
+) => ReturnType<HoldEnvironmentResolutionTaskFlowCommand> | Err<HoldEnvironmentResolutionTaskFlowUnavailable>;
+
+/**
+ * Whether TaskFlow.holdAdvisoryBoundary can be called on the taskFlow in its state (Check).
+ * @see model/workflow/task-flow.dt:330
+ */
+export const canHoldAdvisoryBoundaryTaskFlow = (taskFlow: TaskFlow): taskFlow is CheckTaskFlow => isAvailable(TaskFlowAvailability, 'holdAdvisoryBoundary', taskFlow);
+
+/**
+ * The error of TaskFlow.holdAdvisoryBoundary called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:330
+ */
+export type HoldAdvisoryBoundaryTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdAdvisoryBoundary', 'Plan' | 'Implement' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Check'>;
+
+/**
+ * TaskFlow.holdAdvisoryBoundary for the taskFlow in any state: the command in a source state (Check), and `HoldAdvisoryBoundaryTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:330
+ */
+export type HoldAdvisoryBoundaryTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldAdvisoryBoundaryTaskFlowParams,
+) => ReturnType<HoldAdvisoryBoundaryTaskFlowCommand> | Err<HoldAdvisoryBoundaryTaskFlowUnavailable>;
+
+/**
+ * Whether TaskFlow.holdPlannerQuestion can be called on the taskFlow in its state (Implement).
+ * @see model/workflow/task-flow.dt:338
+ */
+export const canHoldPlannerQuestionTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'holdPlannerQuestion', taskFlow);
+
+/**
+ * The error of TaskFlow.holdPlannerQuestion called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:338
+ */
+export type HoldPlannerQuestionTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdPlannerQuestion', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
+
+/**
+ * TaskFlow.holdPlannerQuestion for the taskFlow in any state: the command in a source state (Implement), and `HoldPlannerQuestionTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:338
+ */
+export type HoldPlannerQuestionTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldPlannerQuestionTaskFlowParams,
+) => ReturnType<HoldPlannerQuestionTaskFlowCommand> | Err<HoldPlannerQuestionTaskFlowUnavailable>;
+
+/**
+ * Whether TaskFlow.holdScopeHandoff can be called on the taskFlow in its state (Implement).
+ * @see model/workflow/task-flow.dt:344
+ */
+export const canHoldScopeHandoffTaskFlow = (taskFlow: TaskFlow): taskFlow is ImplementTaskFlow => isAvailable(TaskFlowAvailability, 'holdScopeHandoff', taskFlow);
+
+/**
+ * The error of TaskFlow.holdScopeHandoff called through `anyStateTaskFlowCommands` on the taskFlow when its state is not one of its source states.
+ * @see model/workflow/task-flow.dt:344
+ */
+export type HoldScopeHandoffTaskFlowUnavailable = CommandUnavailable<'Workflow.TaskFlow', 'holdScopeHandoff', 'Plan' | 'Check' | 'AiReview' | 'HumanReview' | 'MergeQueue' | 'Done' | 'Withdrawn', 'Implement'>;
+
+/**
+ * TaskFlow.holdScopeHandoff for the taskFlow in any state: the command in a source state (Implement), and `HoldScopeHandoffTaskFlowUnavailable` in another.
+ * @see model/workflow/task-flow.dt:344
+ */
+export type HoldScopeHandoffTaskFlowFromAnyState = (
+    taskFlow: TaskFlow,
+    params: HoldScopeHandoffTaskFlowParams,
+) => ReturnType<HoldScopeHandoffTaskFlowCommand> | Err<HoldScopeHandoffTaskFlowUnavailable>;
+
+/**
  * The commands of TaskFlow that take the taskFlow, for the taskFlow in any state: make it with `anyStateTaskFlowCommands`.
  * @see model/workflow/task-flow.dt:21
  */
@@ -6208,6 +7331,13 @@ export interface TaskFlowCommandsFromAnyState {
     readonly requestWithdrawal: RequestWithdrawalTaskFlowFromAnyState;
     readonly holdForWorkflowSuspension: HoldForWorkflowSuspensionTaskFlowFromAnyState;
     readonly holdJournalAttemptLimit: HoldJournalAttemptLimitTaskFlowFromAnyState;
+    readonly holdRecoveryLimit: HoldRecoveryLimitTaskFlowFromAnyState;
+    readonly holdRecoveryDeadline: HoldRecoveryDeadlineTaskFlowFromAnyState;
+    readonly holdConductorError: HoldConductorErrorTaskFlowFromAnyState;
+    readonly holdEnvironmentResolution: HoldEnvironmentResolutionTaskFlowFromAnyState;
+    readonly holdAdvisoryBoundary: HoldAdvisoryBoundaryTaskFlowFromAnyState;
+    readonly holdPlannerQuestion: HoldPlannerQuestionTaskFlowFromAnyState;
+    readonly holdScopeHandoff: HoldScopeHandoffTaskFlowFromAnyState;
 }
 
 /**
@@ -6226,7 +7356,7 @@ export const availableTaskFlowCommands = (taskFlow: TaskFlow): (keyof TaskFlowCo
  * One observed transition of TaskFlow, for validateTaskFlowTransition.
  * @see model/workflow/task-flow.dt:21
  */
-export type TaskFlowTransition = { readonly command: 'started'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<StartedTaskFlowFromAnyState> } | { readonly command: 'baseRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<BaseRetryTaskFlowFromAnyState> } | { readonly command: 'checkpointSaved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckpointSavedTaskFlowFromAnyState> } | { readonly command: 'candidatePinned'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CandidatePinnedTaskFlowFromAnyState> } | { readonly command: 'candidateRejected'; readonly before: TaskFlow; readonly params: CandidateRejectedTaskFlowParams; readonly result: ReturnType<CandidateRejectedTaskFlowFromAnyState> } | { readonly command: 'scopeRequested'; readonly before: TaskFlow; readonly params: ScopeRequestedTaskFlowParams; readonly result: ReturnType<ScopeRequestedTaskFlowFromAnyState> } | { readonly command: 'checkApproved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckApprovedTaskFlowFromAnyState> } | { readonly command: 'checkRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckRetryTaskFlowFromAnyState> } | { readonly command: 'checkPassed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckPassedTaskFlowFromAnyState> } | { readonly command: 'checkFailed'; readonly before: TaskFlow; readonly params: CheckFailedTaskFlowParams; readonly result: ReturnType<CheckFailedTaskFlowFromAnyState> } | { readonly command: 'checkInfra'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckInfraTaskFlowFromAnyState> } | { readonly command: 'reviewPass'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewPassTaskFlowFromAnyState> } | { readonly command: 'reviewRevise'; readonly before: TaskFlow; readonly params: ReviewReviseTaskFlowParams; readonly result: ReturnType<ReviewReviseTaskFlowFromAnyState> } | { readonly command: 'reviewConcern'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewConcernTaskFlowFromAnyState> } | { readonly command: 'ruleApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RuleApproveTaskFlowFromAnyState> } | { readonly command: 'approvalVoid'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ApprovalVoidTaskFlowFromAnyState> } | { readonly command: 'operatorApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorApproveTaskFlowFromAnyState> } | { readonly command: 'operatorRevise'; readonly before: TaskFlow; readonly params: OperatorReviseTaskFlowParams; readonly result: ReturnType<OperatorReviseTaskFlowFromAnyState> } | { readonly command: 'operatorOverturnPlanner'; readonly before: TaskFlow; readonly params: OperatorOverturnPlannerTaskFlowParams; readonly result: ReturnType<OperatorOverturnPlannerTaskFlowFromAnyState> } | { readonly command: 'operatorWithdraw'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorWithdrawTaskFlowFromAnyState> } | { readonly command: 'operatorResume'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorResumeTaskFlowFromAnyState> } | { readonly command: 'prOpened'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrOpenedTaskFlowFromAnyState> } | { readonly command: 'prMerged'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrMergedTaskFlowFromAnyState> } | { readonly command: 'prClosed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrClosedTaskFlowFromAnyState> } | { readonly command: 'actorFailed'; readonly before: TaskFlow; readonly params: ActorFailedTaskFlowParams; readonly result: ReturnType<ActorFailedTaskFlowFromAnyState> } | { readonly command: 'interrupted'; readonly before: TaskFlow; readonly params: InterruptedTaskFlowParams; readonly result: ReturnType<InterruptedTaskFlowFromAnyState> } | { readonly command: 'discardedConductorAttempt'; readonly before: TaskFlow; readonly params: DiscardedConductorAttemptTaskFlowParams; readonly result: ReturnType<DiscardedConductorAttemptTaskFlowFromAnyState> } | { readonly command: 'rejectCredentialQuestionAnswer'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RejectCredentialQuestionAnswerTaskFlowFromAnyState> } | { readonly command: 'queuePlannerOverturn'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<QueuePlannerOverturnTaskFlowFromAnyState> } | { readonly command: 'holdPlannerOverturnBoundary'; readonly before: TaskFlow; readonly params: HoldPlannerOverturnBoundaryTaskFlowParams; readonly result: ReturnType<HoldPlannerOverturnBoundaryTaskFlowFromAnyState> } | { readonly command: 'acceptObservedMerge'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<AcceptObservedMergeTaskFlowFromAnyState> } | { readonly command: 'closeObservedMergeAsWithdrawn'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CloseObservedMergeAsWithdrawnTaskFlowFromAnyState> } | { readonly command: 'approveHeldChecks'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ApproveHeldChecksTaskFlowFromAnyState> } | { readonly command: 'rejectHeldChecks'; readonly before: TaskFlow; readonly params: RejectHeldChecksTaskFlowParams; readonly result: ReturnType<RejectHeldChecksTaskFlowFromAnyState> } | { readonly command: 'rebuildAfterCollision'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RebuildAfterCollisionTaskFlowFromAnyState> } | { readonly command: 'holdUnavailableApprovalInputs'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<HoldUnavailableApprovalInputsTaskFlowFromAnyState> } | { readonly command: 'requestWithdrawal'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RequestWithdrawalTaskFlowFromAnyState> } | { readonly command: 'holdForWorkflowSuspension'; readonly before: TaskFlow; readonly params: HoldForWorkflowSuspensionTaskFlowParams; readonly result: ReturnType<HoldForWorkflowSuspensionTaskFlowFromAnyState> } | { readonly command: 'holdJournalAttemptLimit'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<HoldJournalAttemptLimitTaskFlowFromAnyState> };
+export type TaskFlowTransition = { readonly command: 'started'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<StartedTaskFlowFromAnyState> } | { readonly command: 'baseRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<BaseRetryTaskFlowFromAnyState> } | { readonly command: 'checkpointSaved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckpointSavedTaskFlowFromAnyState> } | { readonly command: 'candidatePinned'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CandidatePinnedTaskFlowFromAnyState> } | { readonly command: 'candidateRejected'; readonly before: TaskFlow; readonly params: CandidateRejectedTaskFlowParams; readonly result: ReturnType<CandidateRejectedTaskFlowFromAnyState> } | { readonly command: 'scopeRequested'; readonly before: TaskFlow; readonly params: ScopeRequestedTaskFlowParams; readonly result: ReturnType<ScopeRequestedTaskFlowFromAnyState> } | { readonly command: 'checkApproved'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckApprovedTaskFlowFromAnyState> } | { readonly command: 'checkRetry'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckRetryTaskFlowFromAnyState> } | { readonly command: 'checkPassed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckPassedTaskFlowFromAnyState> } | { readonly command: 'checkFailed'; readonly before: TaskFlow; readonly params: CheckFailedTaskFlowParams; readonly result: ReturnType<CheckFailedTaskFlowFromAnyState> } | { readonly command: 'checkInfra'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CheckInfraTaskFlowFromAnyState> } | { readonly command: 'reviewPass'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewPassTaskFlowFromAnyState> } | { readonly command: 'reviewRevise'; readonly before: TaskFlow; readonly params: ReviewReviseTaskFlowParams; readonly result: ReturnType<ReviewReviseTaskFlowFromAnyState> } | { readonly command: 'reviewConcern'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ReviewConcernTaskFlowFromAnyState> } | { readonly command: 'ruleApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RuleApproveTaskFlowFromAnyState> } | { readonly command: 'approvalVoid'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ApprovalVoidTaskFlowFromAnyState> } | { readonly command: 'operatorApprove'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorApproveTaskFlowFromAnyState> } | { readonly command: 'operatorRevise'; readonly before: TaskFlow; readonly params: OperatorReviseTaskFlowParams; readonly result: ReturnType<OperatorReviseTaskFlowFromAnyState> } | { readonly command: 'operatorOverturnPlanner'; readonly before: TaskFlow; readonly params: OperatorOverturnPlannerTaskFlowParams; readonly result: ReturnType<OperatorOverturnPlannerTaskFlowFromAnyState> } | { readonly command: 'operatorWithdraw'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorWithdrawTaskFlowFromAnyState> } | { readonly command: 'operatorResume'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<OperatorResumeTaskFlowFromAnyState> } | { readonly command: 'prOpened'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrOpenedTaskFlowFromAnyState> } | { readonly command: 'prMerged'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrMergedTaskFlowFromAnyState> } | { readonly command: 'prClosed'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<PrClosedTaskFlowFromAnyState> } | { readonly command: 'actorFailed'; readonly before: TaskFlow; readonly params: ActorFailedTaskFlowParams; readonly result: ReturnType<ActorFailedTaskFlowFromAnyState> } | { readonly command: 'interrupted'; readonly before: TaskFlow; readonly params: InterruptedTaskFlowParams; readonly result: ReturnType<InterruptedTaskFlowFromAnyState> } | { readonly command: 'discardedConductorAttempt'; readonly before: TaskFlow; readonly params: DiscardedConductorAttemptTaskFlowParams; readonly result: ReturnType<DiscardedConductorAttemptTaskFlowFromAnyState> } | { readonly command: 'rejectCredentialQuestionAnswer'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RejectCredentialQuestionAnswerTaskFlowFromAnyState> } | { readonly command: 'queuePlannerOverturn'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<QueuePlannerOverturnTaskFlowFromAnyState> } | { readonly command: 'holdPlannerOverturnBoundary'; readonly before: TaskFlow; readonly params: HoldPlannerOverturnBoundaryTaskFlowParams; readonly result: ReturnType<HoldPlannerOverturnBoundaryTaskFlowFromAnyState> } | { readonly command: 'acceptObservedMerge'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<AcceptObservedMergeTaskFlowFromAnyState> } | { readonly command: 'closeObservedMergeAsWithdrawn'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<CloseObservedMergeAsWithdrawnTaskFlowFromAnyState> } | { readonly command: 'approveHeldChecks'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<ApproveHeldChecksTaskFlowFromAnyState> } | { readonly command: 'rejectHeldChecks'; readonly before: TaskFlow; readonly params: RejectHeldChecksTaskFlowParams; readonly result: ReturnType<RejectHeldChecksTaskFlowFromAnyState> } | { readonly command: 'rebuildAfterCollision'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RebuildAfterCollisionTaskFlowFromAnyState> } | { readonly command: 'holdUnavailableApprovalInputs'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<HoldUnavailableApprovalInputsTaskFlowFromAnyState> } | { readonly command: 'requestWithdrawal'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<RequestWithdrawalTaskFlowFromAnyState> } | { readonly command: 'holdForWorkflowSuspension'; readonly before: TaskFlow; readonly params: HoldForWorkflowSuspensionTaskFlowParams; readonly result: ReturnType<HoldForWorkflowSuspensionTaskFlowFromAnyState> } | { readonly command: 'holdJournalAttemptLimit'; readonly before: TaskFlow; readonly params: {}; readonly result: ReturnType<HoldJournalAttemptLimitTaskFlowFromAnyState> } | { readonly command: 'holdRecoveryLimit'; readonly before: TaskFlow; readonly params: HoldRecoveryLimitTaskFlowParams; readonly result: ReturnType<HoldRecoveryLimitTaskFlowFromAnyState> } | { readonly command: 'holdRecoveryDeadline'; readonly before: TaskFlow; readonly params: HoldRecoveryDeadlineTaskFlowParams; readonly result: ReturnType<HoldRecoveryDeadlineTaskFlowFromAnyState> } | { readonly command: 'holdConductorError'; readonly before: TaskFlow; readonly params: HoldConductorErrorTaskFlowParams; readonly result: ReturnType<HoldConductorErrorTaskFlowFromAnyState> } | { readonly command: 'holdEnvironmentResolution'; readonly before: TaskFlow; readonly params: HoldEnvironmentResolutionTaskFlowParams; readonly result: ReturnType<HoldEnvironmentResolutionTaskFlowFromAnyState> } | { readonly command: 'holdAdvisoryBoundary'; readonly before: TaskFlow; readonly params: HoldAdvisoryBoundaryTaskFlowParams; readonly result: ReturnType<HoldAdvisoryBoundaryTaskFlowFromAnyState> } | { readonly command: 'holdPlannerQuestion'; readonly before: TaskFlow; readonly params: HoldPlannerQuestionTaskFlowParams; readonly result: ReturnType<HoldPlannerQuestionTaskFlowFromAnyState> } | { readonly command: 'holdScopeHandoff'; readonly before: TaskFlow; readonly params: HoldScopeHandoffTaskFlowParams; readonly result: ReturnType<HoldScopeHandoffTaskFlowFromAnyState> };
 
 /**
  * Checks one observed transition of TaskFlow against its generated contracts.
@@ -6234,8 +7364,8 @@ export type TaskFlowTransition = { readonly command: 'started'; readonly before:
  */
 export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Record<string, never>): TransitionValidation {
     const violations: TransitionViolation[] = [];
-    const commandSites = { 'started': { file: 'model/workflow/task-flow.dt', line: 37 }, 'baseRetry': { file: 'model/workflow/task-flow.dt', line: 41 }, 'checkpointSaved': { file: 'model/workflow/task-flow.dt', line: 46 }, 'candidatePinned': { file: 'model/workflow/task-flow.dt', line: 50 }, 'candidateRejected': { file: 'model/workflow/task-flow.dt', line: 54 }, 'scopeRequested': { file: 'model/workflow/task-flow.dt', line: 59 }, 'checkApproved': { file: 'model/workflow/task-flow.dt', line: 72 }, 'checkRetry': { file: 'model/workflow/task-flow.dt', line: 76 }, 'checkPassed': { file: 'model/workflow/task-flow.dt', line: 80 }, 'checkFailed': { file: 'model/workflow/task-flow.dt', line: 84 }, 'checkInfra': { file: 'model/workflow/task-flow.dt', line: 89 }, 'reviewPass': { file: 'model/workflow/task-flow.dt', line: 94 }, 'reviewRevise': { file: 'model/workflow/task-flow.dt', line: 98 }, 'reviewConcern': { file: 'model/workflow/task-flow.dt', line: 103 }, 'ruleApprove': { file: 'model/workflow/task-flow.dt', line: 108 }, 'approvalVoid': { file: 'model/workflow/task-flow.dt', line: 112 }, 'operatorApprove': { file: 'model/workflow/task-flow.dt', line: 116 }, 'operatorRevise': { file: 'model/workflow/task-flow.dt', line: 120 }, 'operatorOverturnPlanner': { file: 'model/workflow/task-flow.dt', line: 125 }, 'operatorWithdraw': { file: 'model/workflow/task-flow.dt', line: 130 }, 'operatorResume': { file: 'model/workflow/task-flow.dt', line: 134 }, 'prOpened': { file: 'model/workflow/task-flow.dt', line: 144 }, 'prMerged': { file: 'model/workflow/task-flow.dt', line: 148 }, 'prClosed': { file: 'model/workflow/task-flow.dt', line: 152 }, 'actorFailed': { file: 'model/workflow/task-flow.dt', line: 157 }, 'interrupted': { file: 'model/workflow/task-flow.dt', line: 165 }, 'discardedConductorAttempt': { file: 'model/workflow/task-flow.dt', line: 191 }, 'rejectCredentialQuestionAnswer': { file: 'model/workflow/task-flow.dt', line: 200 }, 'queuePlannerOverturn': { file: 'model/workflow/task-flow.dt', line: 205 }, 'holdPlannerOverturnBoundary': { file: 'model/workflow/task-flow.dt', line: 214 }, 'acceptObservedMerge': { file: 'model/workflow/task-flow.dt', line: 226 }, 'closeObservedMergeAsWithdrawn': { file: 'model/workflow/task-flow.dt', line: 231 }, 'approveHeldChecks': { file: 'model/workflow/task-flow.dt', line: 236 }, 'rejectHeldChecks': { file: 'model/workflow/task-flow.dt', line: 241 }, 'rebuildAfterCollision': { file: 'model/workflow/task-flow.dt', line: 246 }, 'holdUnavailableApprovalInputs': { file: 'model/workflow/task-flow.dt', line: 251 }, 'requestWithdrawal': { file: 'model/workflow/task-flow.dt', line: 261 }, 'holdForWorkflowSuspension': { file: 'model/workflow/task-flow.dt', line: 270 }, 'holdJournalAttemptLimit': { file: 'model/workflow/task-flow.dt', line: 283 } };
-    const requirementSources: Record<string, string> = { ...{ 'unheld': '!taskIsHeld(hold)' }, ...{ 'baseUnavailable': 'hold == ' + String.fromCharCode(34) + 'base-unavailable' + String.fromCharCode(34) + '' }, ...{ 'held': 'taskIsHeld(hold)' }, ...{ 'canInterrupt': 'taskIsHeld(hold) || match (this) { Plan => !restartImplementation, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }' }, ...{ 'discardedResult': 'discarded' }, ...{ 'answerableHold': 'executorQuestionAnswerableHold(hold)' }, ...{ 'pendingOverturn': 'hold == plannerOverturnPendingHold()' }, ...{ 'boundaryHold': 'taskIsHeld(code) && code != ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'unboundMerge': 'hold == ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'awaitingApproval': 'hold == ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'collisionLimit': 'hold == ' + String.fromCharCode(34) + 'collision-limit' + String.fromCharCode(34) + '' }, ...{ 'suspensionReason': 'reason == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': '!taskIsHeld(hold) || (reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + ' && (hold == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || hold == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + '))' } };
+    const commandSites = { 'started': { file: 'model/workflow/task-flow.dt', line: 37 }, 'baseRetry': { file: 'model/workflow/task-flow.dt', line: 41 }, 'checkpointSaved': { file: 'model/workflow/task-flow.dt', line: 46 }, 'candidatePinned': { file: 'model/workflow/task-flow.dt', line: 50 }, 'candidateRejected': { file: 'model/workflow/task-flow.dt', line: 54 }, 'scopeRequested': { file: 'model/workflow/task-flow.dt', line: 59 }, 'checkApproved': { file: 'model/workflow/task-flow.dt', line: 72 }, 'checkRetry': { file: 'model/workflow/task-flow.dt', line: 76 }, 'checkPassed': { file: 'model/workflow/task-flow.dt', line: 80 }, 'checkFailed': { file: 'model/workflow/task-flow.dt', line: 84 }, 'checkInfra': { file: 'model/workflow/task-flow.dt', line: 89 }, 'reviewPass': { file: 'model/workflow/task-flow.dt', line: 94 }, 'reviewRevise': { file: 'model/workflow/task-flow.dt', line: 98 }, 'reviewConcern': { file: 'model/workflow/task-flow.dt', line: 103 }, 'ruleApprove': { file: 'model/workflow/task-flow.dt', line: 108 }, 'approvalVoid': { file: 'model/workflow/task-flow.dt', line: 112 }, 'operatorApprove': { file: 'model/workflow/task-flow.dt', line: 116 }, 'operatorRevise': { file: 'model/workflow/task-flow.dt', line: 120 }, 'operatorOverturnPlanner': { file: 'model/workflow/task-flow.dt', line: 125 }, 'operatorWithdraw': { file: 'model/workflow/task-flow.dt', line: 130 }, 'operatorResume': { file: 'model/workflow/task-flow.dt', line: 134 }, 'prOpened': { file: 'model/workflow/task-flow.dt', line: 144 }, 'prMerged': { file: 'model/workflow/task-flow.dt', line: 148 }, 'prClosed': { file: 'model/workflow/task-flow.dt', line: 152 }, 'actorFailed': { file: 'model/workflow/task-flow.dt', line: 157 }, 'interrupted': { file: 'model/workflow/task-flow.dt', line: 165 }, 'discardedConductorAttempt': { file: 'model/workflow/task-flow.dt', line: 191 }, 'rejectCredentialQuestionAnswer': { file: 'model/workflow/task-flow.dt', line: 200 }, 'queuePlannerOverturn': { file: 'model/workflow/task-flow.dt', line: 205 }, 'holdPlannerOverturnBoundary': { file: 'model/workflow/task-flow.dt', line: 214 }, 'acceptObservedMerge': { file: 'model/workflow/task-flow.dt', line: 226 }, 'closeObservedMergeAsWithdrawn': { file: 'model/workflow/task-flow.dt', line: 231 }, 'approveHeldChecks': { file: 'model/workflow/task-flow.dt', line: 236 }, 'rejectHeldChecks': { file: 'model/workflow/task-flow.dt', line: 241 }, 'rebuildAfterCollision': { file: 'model/workflow/task-flow.dt', line: 246 }, 'holdUnavailableApprovalInputs': { file: 'model/workflow/task-flow.dt', line: 251 }, 'requestWithdrawal': { file: 'model/workflow/task-flow.dt', line: 261 }, 'holdForWorkflowSuspension': { file: 'model/workflow/task-flow.dt', line: 270 }, 'holdJournalAttemptLimit': { file: 'model/workflow/task-flow.dt', line: 283 }, 'holdRecoveryLimit': { file: 'model/workflow/task-flow.dt', line: 292 }, 'holdRecoveryDeadline': { file: 'model/workflow/task-flow.dt', line: 301 }, 'holdConductorError': { file: 'model/workflow/task-flow.dt', line: 312 }, 'holdEnvironmentResolution': { file: 'model/workflow/task-flow.dt', line: 324 }, 'holdAdvisoryBoundary': { file: 'model/workflow/task-flow.dt', line: 330 }, 'holdPlannerQuestion': { file: 'model/workflow/task-flow.dt', line: 338 }, 'holdScopeHandoff': { file: 'model/workflow/task-flow.dt', line: 344 } };
+    const requirementSources: Record<string, string> = { ...{ 'unheld': '!taskIsHeld(hold)' }, ...{ 'baseUnavailable': 'hold == ' + String.fromCharCode(34) + 'base-unavailable' + String.fromCharCode(34) + '' }, ...{ 'held': 'taskIsHeld(hold)' }, ...{ 'canInterrupt': 'taskIsHeld(hold) || match (this) { Plan => !restartImplementation, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false }' }, ...{ 'discardedResult': 'discarded' }, ...{ 'answerableHold': 'executorQuestionAnswerableHold(hold)' }, ...{ 'pendingOverturn': 'hold == plannerOverturnPendingHold()' }, ...{ 'boundaryHold': 'taskIsHeld(code) && code != ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'unboundMerge': 'hold == ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'awaitingApproval': 'hold == ' + String.fromCharCode(34) + 'check-approval-required' + String.fromCharCode(34) + '' }, ...{ 'collisionLimit': 'hold == ' + String.fromCharCode(34) + 'collision-limit' + String.fromCharCode(34) + '' }, ...{ 'suspensionReason': 'reason == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + ' || reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': '!taskIsHeld(hold) || (reason == ' + String.fromCharCode(34) + 'workflow-v1-configured' + String.fromCharCode(34) + ' && (hold == ' + String.fromCharCode(34) + 'publish-disabled' + String.fromCharCode(34) + ' || hold == ' + String.fromCharCode(34) + 'verification-unconfigured' + String.fromCharCode(34) + '))' }, ...{ 'recoveryLimit': 'code == taskBudgetHold() || code == journalAttemptLimitHold() || code == stageRetryLimitHold()' }, ...{ 'recoveryWait': '!fromWait || recoveryCodeFamily(normalizeStopCode(hold)) != RecoveryCodeFamily.Other' }, ...{ 'beforeWait': 'fromWait || (!taskIsHeld(hold) && match (this) { Plan => true, Implement => true, Check => true, AiReview => true, HumanReview => false, MergeQueue => false })' }, ...{ 'notWithdrawing': 'hold != withdrawalPendingHold()' }, ...{ 'notOverturning': 'hold != plannerOverturnPendingHold()' }, ...{ 'notInterruptedHostCheck': 'hold != ' + String.fromCharCode(34) + 'host-check-interrupted' + String.fromCharCode(34) + '' }, ...{ 'resolutionStop': 'code == environmentResolutionHold(false) || code == environmentResolutionHold(true)' }, ...{ 'boundaryFinding': 'code == questionAnswerCredentialHold() || code == ' + String.fromCharCode(34) + 'scan-incomplete' + String.fromCharCode(34) + '' }, ...{ 'replaceableHold': 'hold != withdrawalPendingHold() && hold != plannerOverturnPendingHold() && hold != ' + String.fromCharCode(34) + 'merged-unbound' + String.fromCharCode(34) + '' }, ...{ 'questionStop': 'code == taskBudgetHold() || code == configurationInvalidHold() || code == questionAnswerCredentialHold()' }, ...{ 'scopeStop': 'scopeHold == ' + String.fromCharCode(34) + 'scope-replan' + String.fromCharCode(34) + ' || scopeHold == ' + String.fromCharCode(34) + 'replan-limit' + String.fromCharCode(34) + '' } };
     const invariantSources: Record<string, string> = { ...{ 'integer.roundTrips': 'roundTrips contains only integers' } };
     const invalid = (kind: TransitionViolation['kind'], id: string, expected: string, actual: unknown, source = id): void => { violations.push({ kind, id, source, expected, actual, site: commandSites[t.command] }); };
     const result = (): TransitionValidation => violations.length ? { ok: false, violations } : { ok: true };
@@ -7671,6 +8801,258 @@ export function validateTaskFlowTransition(t: TaskFlowTransition, _checks?: Reco
             }
             return result();
         }
+        case 'holdRecoveryLimit': {
+                if (!('before' in t)) { invalid('availability', 'holdRecoveryLimit', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldRecoveryLimitTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdRecoveryLimit', 'before is a source for TaskFlow.holdRecoveryLimit', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Plan') failed = checkHoldRecoveryLimitTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'Implement') failed = checkHoldRecoveryLimitTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'Check') failed = checkHoldRecoveryLimitTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'AiReview') failed = checkHoldRecoveryLimitTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'unheld': 'Workflow.InvalidTaskTransition', 'recoveryLimit': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdRecoveryLimit:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdRecoveryLimit:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdRecoveryLimit', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Plan') { const postcondition = checkHoldRecoveryLimitTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'Implement') { const postcondition = checkHoldRecoveryLimitTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'Check') { const postcondition = checkHoldRecoveryLimitTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'AiReview') { const postcondition = checkHoldRecoveryLimitTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 292 });
+                violations.push(...eventViolations);
+            }
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 292 });
+                violations.push(...eventViolations);
+            }
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 292 });
+                violations.push(...eventViolations);
+            }
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 292 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'holdRecoveryDeadline': {
+                if (!('before' in t)) { invalid('availability', 'holdRecoveryDeadline', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldRecoveryDeadlineTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdRecoveryDeadline', 'before is a source for TaskFlow.holdRecoveryDeadline', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Plan') failed = checkHoldRecoveryDeadlineTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'Implement') failed = checkHoldRecoveryDeadlineTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'Check') failed = checkHoldRecoveryDeadlineTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'AiReview') failed = checkHoldRecoveryDeadlineTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'HumanReview') failed = checkHoldRecoveryDeadlineTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'MergeQueue') failed = checkHoldRecoveryDeadlineTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'recoveryWait': 'Workflow.InvalidTaskTransition', 'beforeWait': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdRecoveryDeadline:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdRecoveryDeadline:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdRecoveryDeadline', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Plan') { const postcondition = checkHoldRecoveryDeadlineTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'Implement') { const postcondition = checkHoldRecoveryDeadlineTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'Check') { const postcondition = checkHoldRecoveryDeadlineTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'AiReview') { const postcondition = checkHoldRecoveryDeadlineTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'HumanReview') { const postcondition = checkHoldRecoveryDeadlineTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'MergeQueue') { const postcondition = checkHoldRecoveryDeadlineTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 301 });
+                violations.push(...eventViolations);
+            }
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 301 });
+                violations.push(...eventViolations);
+            }
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 301 });
+                violations.push(...eventViolations);
+            }
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 301 });
+                violations.push(...eventViolations);
+            }
+            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 301 });
+                violations.push(...eventViolations);
+            }
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 301 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'holdConductorError': {
+                if (!('before' in t)) { invalid('availability', 'holdConductorError', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldConductorErrorTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdConductorError', 'before is a source for TaskFlow.holdConductorError', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Plan') failed = checkHoldConductorErrorTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'Implement') failed = checkHoldConductorErrorTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'Check') failed = checkHoldConductorErrorTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'AiReview') failed = checkHoldConductorErrorTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'HumanReview') failed = checkHoldConductorErrorTaskFlowRequires(t.before, t.params);
+                if (t.before.state === 'MergeQueue') failed = checkHoldConductorErrorTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'notWithdrawing': 'Workflow.InvalidTaskTransition', 'notOverturning': 'Workflow.InvalidTaskTransition', 'notInterruptedHostCheck': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdConductorError:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdConductorError:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdConductorError', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Plan') { const postcondition = checkHoldConductorErrorTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'Implement') { const postcondition = checkHoldConductorErrorTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'Check') { const postcondition = checkHoldConductorErrorTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'AiReview') { const postcondition = checkHoldConductorErrorTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'HumanReview') { const postcondition = checkHoldConductorErrorTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if (t.before.state === 'MergeQueue') { const postcondition = checkHoldConductorErrorTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Plan' in t.result.value && t.result.value['Plan'] !== undefined && ['Plan'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Plan'].events, [], t.before.state, 'Plan', true, { file: 'model/workflow/task-flow.dt', line: 312 });
+                violations.push(...eventViolations);
+            }
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 312 });
+                violations.push(...eventViolations);
+            }
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 312 });
+                violations.push(...eventViolations);
+            }
+            if ('AiReview' in t.result.value && t.result.value['AiReview'] !== undefined && ['AiReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['AiReview'].events, [], t.before.state, 'AiReview', true, { file: 'model/workflow/task-flow.dt', line: 312 });
+                violations.push(...eventViolations);
+            }
+            if ('HumanReview' in t.result.value && t.result.value['HumanReview'] !== undefined && ['HumanReview'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['HumanReview'].events, [], t.before.state, 'HumanReview', true, { file: 'model/workflow/task-flow.dt', line: 312 });
+                violations.push(...eventViolations);
+            }
+            if ('MergeQueue' in t.result.value && t.result.value['MergeQueue'] !== undefined && ['MergeQueue'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['MergeQueue'].events, [], t.before.state, 'MergeQueue', true, { file: 'model/workflow/task-flow.dt', line: 312 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'holdEnvironmentResolution': {
+                if (!('before' in t)) { invalid('availability', 'holdEnvironmentResolution', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldEnvironmentResolutionTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdEnvironmentResolution', 'before is a source for TaskFlow.holdEnvironmentResolution', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Implement') failed = checkHoldEnvironmentResolutionTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'unheld': 'Workflow.InvalidTaskTransition', 'resolutionStop': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdEnvironmentResolution:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdEnvironmentResolution:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdEnvironmentResolution', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Implement') { const postcondition = checkHoldEnvironmentResolutionTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 324 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'holdAdvisoryBoundary': {
+                if (!('before' in t)) { invalid('availability', 'holdAdvisoryBoundary', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldAdvisoryBoundaryTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdAdvisoryBoundary', 'before is a source for TaskFlow.holdAdvisoryBoundary', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Check') failed = checkHoldAdvisoryBoundaryTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'boundaryFinding': 'Workflow.InvalidTaskTransition', 'replaceableHold': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdAdvisoryBoundary:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdAdvisoryBoundary:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdAdvisoryBoundary', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Check') { const postcondition = checkHoldAdvisoryBoundaryTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Check' in t.result.value && t.result.value['Check'] !== undefined && ['Check'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Check'].events, [], t.before.state, 'Check', true, { file: 'model/workflow/task-flow.dt', line: 330 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'holdPlannerQuestion': {
+                if (!('before' in t)) { invalid('availability', 'holdPlannerQuestion', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldPlannerQuestionTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdPlannerQuestion', 'before is a source for TaskFlow.holdPlannerQuestion', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Implement') failed = checkHoldPlannerQuestionTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'unheld': 'Workflow.InvalidTaskTransition', 'questionStop': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdPlannerQuestion:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdPlannerQuestion:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdPlannerQuestion', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Implement') { const postcondition = checkHoldPlannerQuestionTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 338 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'holdScopeHandoff': {
+                if (!('before' in t)) { invalid('availability', 'holdScopeHandoff', 'before aggregate is present', undefined); return result(); }
+                if (!canHoldScopeHandoffTaskFlow(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'holdScopeHandoff', 'before is a source for TaskFlow.holdScopeHandoff', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Implement') failed = checkHoldScopeHandoffTaskFlowRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'unheld': 'Workflow.InvalidTaskTransition', 'scopeStop': 'Workflow.InvalidTaskTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.TaskFlow:holdScopeHandoff:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.TaskFlow:holdScopeHandoff:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'holdScopeHandoff', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Implement') { const postcondition = checkHoldScopeHandoffTaskFlowEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            { const made = Object.values(t.result.value).find((x) => x !== undefined); if (made) {
+              const invariantFailures = checkTaskFlow(made.aggregate);
+              if (invariantFailures.length) for (const id of invariantFailures) invalid('invariant', 'Workflow.TaskFlow:invariant:' + id, 'invariant holds', id, invariantSources[id] ?? id);
+            } }
+            if ('Implement' in t.result.value && t.result.value['Implement'] !== undefined && ['Implement'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Implement'].events, [], t.before.state, 'Implement', true, { file: 'model/workflow/task-flow.dt', line: 344 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
     }
     return result();
 }
@@ -7878,7 +9260,7 @@ export function taskInterruptionHold(hold: string, limitReached: boolean): strin
 
 /**
  * @returns maxRetries > 6 ? 6 : maxRetries
- * @see model/workflow/task-flow.dt:294
+ * @see model/workflow/task-flow.dt:352
  */
 export function taskRoundLimit(maxRetries: number): number {
     return ((maxRetries > 6) ? 6 : maxRetries);
@@ -7886,15 +9268,95 @@ export function taskRoundLimit(maxRetries: number): number {
 
 /**
  * @returns "journal-attempt-limit"
- * @see model/workflow/task-flow.dt:296
+ * @see model/workflow/task-flow.dt:354
  */
 export function journalAttemptLimitHold(): string {
     return 'journal-attempt-limit';
 }
 
 /**
+ * @returns "task-budget"
+ * @see model/workflow/task-flow.dt:355
+ */
+export function taskBudgetHold(): string {
+    return 'task-budget';
+}
+
+/**
+ * @returns "stage-retry-limit"
+ * @see model/workflow/task-flow.dt:356
+ */
+export function stageRetryLimitHold(): string {
+    return 'stage-retry-limit';
+}
+
+/**
+ * @returns "config-invalid"
+ * @see model/workflow/task-flow.dt:357
+ */
+export function configurationInvalidHold(): string {
+    return 'config-invalid';
+}
+
+/**
+ * @returns "stalled"
+ * @see model/workflow/task-flow.dt:358
+ */
+export function stalledTaskHold(): string {
+    return 'stalled';
+}
+
+/**
+ * @returns "host-network-outage"
+ * @see model/workflow/task-flow.dt:359
+ */
+export function hostOutageHold(): string {
+    return 'host-network-outage';
+}
+
+/**
+ * @returns "recovery-deadline-passed"
+ * @see model/workflow/task-flow.dt:360
+ */
+export function recoveryDeadlinePassedHold(): string {
+    return 'recovery-deadline-passed';
+}
+
+/**
+ * @returns slotConfigurationError ? configurationInvalidHold() : "conductor-error"
+ * @see model/workflow/task-flow.dt:361
+ */
+export function conductorErrorHold(slotConfigurationError: boolean): string {
+    return (slotConfigurationError ? configurationInvalidHold() : 'conductor-error');
+}
+
+/**
+ * @returns interrupted ? "environment-resolve-interrupted" : "environment-resolve-config-changed"
+ * @see model/workflow/task-flow.dt:364
+ */
+export function environmentResolutionHold(interrupted: boolean): string {
+    return (interrupted ? 'environment-resolve-interrupted' : 'environment-resolve-config-changed');
+}
+
+/**
+ * @returns hold == questionAnswerCredentialHold() ? hold : code
+ * @see model/workflow/task-flow.dt:367
+ */
+export function advisoryBoundaryHold(hold: string, code: string): string {
+    return ((hold === questionAnswerCredentialHold()) ? hold : code);
+}
+
+/**
+ * @returns scopeHold == "scope-replan" && !canReplace ? "investigator-human" : scopeHold == "replan-limit" && repeated ? "repeated-scope-request" : scopeHold
+ * @see model/workflow/task-flow.dt:371
+ */
+export function scopeHandoffHold(scopeHold: string, canReplace: boolean, repeated: boolean): string {
+    return (((scopeHold === 'scope-replan') && !(canReplace)) ? 'investigator-human' : (((scopeHold === 'replan-limit') && repeated) ? 'repeated-scope-request' : scopeHold));
+}
+
+/**
  * @returns exhausted ? journalAttemptLimitHold() : hold
- * @see model/workflow/task-flow.dt:298
+ * @see model/workflow/task-flow.dt:376
  */
 export function discardedConductorAttemptHold(hold: string, exhausted: boolean): string {
     return (exhausted ? journalAttemptLimitHold() : hold);
@@ -7902,7 +9364,7 @@ export function discardedConductorAttemptHold(hold: string, exhausted: boolean):
 
 /**
  * @returns hold == "executor-question" || hold == "task-budget"
- * @see model/workflow/task-flow.dt:302
+ * @see model/workflow/task-flow.dt:380
  */
 export function executorQuestionAnswerableHold(hold: string): boolean {
     return ((hold === 'executor-question') || (hold === 'task-budget'));
@@ -7910,7 +9372,7 @@ export function executorQuestionAnswerableHold(hold: string): boolean {
 
 /**
  * @returns "credential-leak"
- * @see model/workflow/task-flow.dt:306
+ * @see model/workflow/task-flow.dt:384
  */
 export function questionAnswerCredentialHold(): string {
     return 'credential-leak';
@@ -7918,7 +9380,7 @@ export function questionAnswerCredentialHold(): string {
 
 /**
  * @returns "planner-overturn-pending"
- * @see model/workflow/task-flow.dt:307
+ * @see model/workflow/task-flow.dt:385
  */
 export function plannerOverturnPendingHold(): string {
     return 'planner-overturn-pending';
@@ -7926,7 +9388,7 @@ export function plannerOverturnPendingHold(): string {
 
 /**
  * @returns "approval-inputs-unavailable"
- * @see model/workflow/task-flow.dt:308
+ * @see model/workflow/task-flow.dt:386
  */
 export function approvalInputsUnavailableHold(): string {
     return 'approval-inputs-unavailable';
@@ -7934,7 +9396,7 @@ export function approvalInputsUnavailableHold(): string {
 
 /**
  * @returns "withdraw-pending"
- * @see model/workflow/task-flow.dt:309
+ * @see model/workflow/task-flow.dt:387
  */
 export function withdrawalPendingHold(): string {
     return 'withdraw-pending';
@@ -7983,6 +9445,13 @@ export const commandErrors = {
     'TaskFlow.requestWithdrawal': [],
     'TaskFlow.holdForWorkflowSuspension': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.holdJournalAttemptLimit': [],
+    'TaskFlow.holdRecoveryLimit': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.holdRecoveryDeadline': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.holdConductorError': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.holdEnvironmentResolution': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.holdAdvisoryBoundary': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.holdPlannerQuestion': ['Workflow.InvalidTaskTransition'],
+    'TaskFlow.holdScopeHandoff': ['Workflow.InvalidTaskTransition'],
 } as const;
 
 /** Rules whose never clause each command can violate. */
@@ -8026,6 +9495,13 @@ export const commandRuleRefusals = {
     'TaskFlow.requestWithdrawal': [],
     'TaskFlow.holdForWorkflowSuspension': [],
     'TaskFlow.holdJournalAttemptLimit': [],
+    'TaskFlow.holdRecoveryLimit': [],
+    'TaskFlow.holdRecoveryDeadline': [],
+    'TaskFlow.holdConductorError': [],
+    'TaskFlow.holdEnvironmentResolution': [],
+    'TaskFlow.holdAdvisoryBoundary': [],
+    'TaskFlow.holdPlannerQuestion': [],
+    'TaskFlow.holdScopeHandoff': [],
 } as const;
 
 /** Builds the RuleRefused for a never clause of `rule` that refuses `command`; `root` is the root key of the binding; `command` is the local Aggregate.command key and is returned qualified by context. */
