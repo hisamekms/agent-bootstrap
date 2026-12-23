@@ -28,11 +28,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { journalAttemptLimitHold } from "../generated/domain/Workflow.ts";
 import {
   classifyConductorHold,
-  decideTaskFlowChange,
+  decideStoredTaskFlowChange,
   stages,
   taskFlowFromAnyState,
   type Stage,
 } from "./conductor.ts";
+import { recordRejectedTaskHold } from "./task-hold-rejection.ts";
 import { settleRepairOnTransition } from "./repair-store.ts";
 import {
   CHECK_CONFIG_BYTES,
@@ -1103,17 +1104,37 @@ export function v2RecoveryWait(
   return row?.wait ? (JSON.parse(row.wait) as RecoveryWait) : null;
 }
 
-export function v2InvalidRecoveryWait(db: Connection, task: V2Task): boolean {
+export function v2RecoveryWaitMatches(
+  db: Connection,
+  state: V2Task,
+  expected: RecoveryWait,
+) {
+  const wait = v2RecoveryWait(db, state);
+  if (!wait) return false;
+  try {
+    return canonicalJson(wait) === canonicalJson(expected);
+  } catch (error) {
+    if (error instanceof ContractError) return false;
+    throw error;
+  }
+}
+
+export function v2InvalidRecoveryWait(
+  db: Connection,
+  task: V2Task,
+  includeStale = false,
+): boolean {
   const latest = db
     .query<{ invalid: number }>(
-      `SELECT json_extract(data, '$.revision') IS ?2
-         AND json_type(data, '$.recoveryWait') IS NOT NULL
-         AND (json_extract(data, '$.hold') IS NOT ?3 OR NOT ${v2RecoveryWaitRecorded("data")}) AS invalid
+      `SELECT json_type(data, '$.recoveryWait') IS NOT NULL AND (
+         (?4 AND json_extract(data, '$.revision') IS NOT ?2)
+         OR (json_extract(data, '$.revision') IS ?2
+           AND (json_extract(data, '$.hold') IS NOT ?3 OR NOT ${v2RecoveryWaitRecorded("data")}))) AS invalid
        FROM events WHERE subject_kind = 'task' AND subject_id = ?1
          AND kind = 'task.stage-changed'
        ORDER BY rowid DESC LIMIT 1`,
     )
-    .get(task.taskId, task.revision, task.holdReason);
+    .get(task.taskId, task.revision, task.holdReason, Number(includeStale));
   return latest?.invalid === 1;
 }
 
@@ -2682,11 +2703,17 @@ export function requestV2TaskWithdrawal(
   state: V2Task,
   reason: "operator-withdraw" | "goal-discard",
 ) {
-  const change = decideTaskFlowChange(
+  const change = decideStoredTaskFlowChange(
     state,
     taskFlowFromAnyState.requestWithdrawal,
   );
-  if (!change) throw new ContractError();
+  if (!change) {
+    if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
+    return recordRejectedTaskHold(db, audit, state, {
+      actor: "host",
+      route: reason,
+    });
+  }
   return transitionV2Task(db, audit, state.taskId, state.revision, {
     ...change,
     reason,
@@ -2720,11 +2747,15 @@ export function transitionV2Task(
     change.journalAttempt > current.journalAttempt &&
     change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
   ) {
-    const limit = decideTaskFlowChange(
+    const limit = decideStoredTaskFlowChange(
       current,
       taskFlowFromAnyState.holdJournalAttemptLimit,
     );
-    if (!limit) throw new ContractError();
+    if (!limit)
+      return recordRejectedTaskHold(db, audit, current, {
+        actor: "host",
+        route: "journal-attempt-limit",
+      });
     change = {
       ...limit,
       reason: journalAttemptLimitHold(),

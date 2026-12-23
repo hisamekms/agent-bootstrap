@@ -110,6 +110,7 @@ import {
   DEFAULT_TASK_RECOVERY_BUDGET,
   EMPTY_RECOVERY_SNAPSHOT,
   evaluateResume,
+  safeTime,
   type RecoveryAttempt,
   type StopInput,
   type TaskRecoveryBudget,
@@ -151,6 +152,7 @@ import { escapeTerminalControls } from "./display-text.ts";
 import {
   auditRejectedTaskHold,
   holdCommandRejected,
+  recordRejectedTaskHold,
 } from "./task-hold-rejection.ts";
 import { VerificationConfigError } from "./verification.ts";
 import { GitIntegrationError, runLocalGit } from "../git-integration.ts";
@@ -189,6 +191,7 @@ import {
 import type { ResolvedChecks } from "./checks.ts";
 import {
   decide,
+  decideStoredTaskFlowChange,
   decideTaskFlowChange,
   taskFlowFromAnyState,
   type ConductorEvent,
@@ -214,6 +217,8 @@ import {
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
   v2RecoverySnapshot,
+  v2InvalidRecoveryWait,
+  v2RecoveryWaitMatches,
   v2CollisionRebuildPending,
   v2RebaseSourceStage,
   type RecoveryWait,
@@ -246,6 +251,36 @@ import {
   type V2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
+import {
+  automaticRetryAttempt,
+  type AutomaticRecoveryWait,
+} from "../generated/domain/Workflow.ts";
+
+function automaticRecoveryWait(
+  wait: RecoveryWait,
+  recoveredOutageEventIds: readonly string[] = [],
+): AutomaticRecoveryWait {
+  const { condition, code, deadlineMs } = wait.stop;
+  return {
+    code,
+    startedAtMs: wait.startedAtMs,
+    deadlineMs,
+    condition:
+      condition.kind === "time"
+        ? {
+            kind: "Timed",
+            retryAtMs: condition.retryAtMs,
+            hostResponseId: condition.hostResponseId,
+          }
+        : {
+            kind: "Outage",
+            outageEventId: condition.outageEventId,
+            recovered: recoveredOutageEventIds.includes(
+              condition.outageEventId,
+            ),
+          },
+  };
+}
 
 type PacingInput = NonNullable<ReturnType<typeof v2PacingInput>>;
 type PacingDecision = Extract<
@@ -1191,8 +1226,26 @@ export class Conductor {
       });
       if (changed) return true;
     }
-    const waiting = store.waitingV2Tasks();
     const rejectedWaits = new Set<string>();
+    for (const state of store.unusableV2RecoveryWaits()) {
+      if (this.#taskBusy(state.taskId)) continue;
+      const rejected = store.workflowWrite((db, audit) => {
+        const current = v2Task(db, state.taskId);
+        if (
+          !current ||
+          current.revision !== state.revision ||
+          !v2InvalidRecoveryWait(db, current, true)
+        )
+          return false;
+        auditRejectedTaskHold(db, audit, current, {
+          actor: "host",
+          route: "automatic-recovery",
+        });
+        return true;
+      });
+      if (rejected) rejectedWaits.add(state.taskId);
+    }
+    const waiting = store.waitingV2Tasks();
     for (const { state, wait } of waiting) {
       if (this.#taskBusy(state.taskId)) continue;
       const now = this.#now();
@@ -1211,7 +1264,8 @@ export class Conductor {
       )
         continue;
       const changed = store.workflowWrite((db, audit) => {
-        if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
+        const current = v2Task(db, state.taskId);
+        if (!current || current.revision !== state.revision) return null;
         if (result === "hold-rejected" || result === "human") {
           const change =
             result === "human"
@@ -1231,15 +1285,39 @@ export class Conductor {
             reason: change.holdReason,
           });
         }
+        const nowMs = safeTime(now);
+        const change =
+          nowMs !== undefined && v2RecoveryWaitMatches(db, current, wait)
+            ? decideStoredTaskFlowChange(current, (flow) =>
+                taskFlowFromAnyState.resumeAutomaticRecovery(flow, {
+                  wait: automaticRecoveryWait(
+                    wait,
+                    observation?.recoveredOutageEventIds,
+                  ),
+                  nowMs,
+                  hostOutageActive: Boolean(observation?.outage),
+                }),
+              )
+            : null;
+        if (!change) {
+          recordRejectedTaskHold(db, audit, current, {
+            actor: "host",
+            route: "automatic-recovery",
+          });
+          return "hold-rejected" as const;
+        }
         finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);
         return transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
+          ...change,
           reason:
             wait.retryFields || wait.resumeRecovery
               ? "recovery-resumed"
               : "host-recovery-resumed",
-          holdReason: null,
-          ...wait.retryFields,
+          journalAttempt: automaticRetryAttempt(
+            safeTime(wait.retryFields?.journalAttempt),
+            current.journalAttempt,
+            false,
+          ),
         });
       });
       if (changed === "hold-rejected") {
@@ -1635,22 +1713,19 @@ export class Conductor {
           current.candidateCommit === job.binding.head &&
           current.candidateDigest === job.candidateDigest
         ) {
-          const change =
-            current.stage === "check"
-              ? decideTaskFlowChange(current, (flow) =>
-                  taskFlowFromAnyState.holdAdvisoryBoundary(flow, { code }),
-                )
-              : {
-                  stage: "check" as const,
-                  holdReason:
-                    current.holdReason === "credential-leak"
-                      ? current.holdReason
-                      : code,
-                };
+          const change = decideStoredTaskFlowChange(current, (flow) =>
+            taskFlowFromAnyState.holdAdvisoryBoundary(flow, { code }),
+          );
+          if (!change?.holdReason) {
+            recordRejectedTaskHold(db, audit, current, {
+              actor: "host",
+              route: "advisory-boundary",
+            });
+            return true;
+          }
           if (
-            change?.holdReason &&
-            (current.stage !== change.stage ||
-              current.holdReason !== change.holdReason)
+            current.stage !== change.stage ||
+            current.holdReason !== change.holdReason
           )
             transitionV2Task(db, audit, current.taskId, current.revision, {
               ...change,
@@ -1944,8 +2019,11 @@ export class Conductor {
               wait.stop.deadlineMs,
               outage.observedAtMs + this.#recoveryDeadlineMs,
             ) &&
-          (wait.retryFields?.journalAttempt ?? state.journalAttempt + 1) <=
-            MAX_V2_JOURNAL_ATTEMPT &&
+          automaticRetryAttempt(
+            safeTime(wait.retryFields?.journalAttempt),
+            state.journalAttempt,
+            true,
+          ) <= MAX_V2_JOURNAL_ATTEMPT &&
           store.workflowRead(
             (db) =>
               goalCanRun(db, state.goalId) &&
@@ -1964,9 +2042,10 @@ export class Conductor {
       waitForWork,
       async (turn) => {
         const started = store.conductorWrite((db, audit) => {
+          const current = v2Task(db, state.taskId);
           if (
             readHostNetworkRecovery(db).outage?.id !== outage.id ||
-            v2Task(db, state.taskId)?.revision !== state.revision ||
+            current?.revision !== state.revision ||
             store.hostCheckJob() ||
             !goalCanRun(db, state.goalId) ||
             outageProbeQuestionPending(db, state, wait)
@@ -1989,14 +2068,43 @@ export class Conductor {
             outage.observedAtMs + this.#recoveryDeadlineMs;
           const deadlineMs = Math.min(wait.stop.deadlineMs, outageDeadlineMs);
           if (startedAtMs >= deadlineMs) return null;
+          const journalAttempt = automaticRetryAttempt(
+            safeTime(wait.retryFields?.journalAttempt),
+            current.journalAttempt,
+            true,
+          );
+          const selectedAtMs = safeTime(now);
+          const launchedAtMs = safeTime(startedAtMs);
+          const safeOutageDeadlineMs = safeTime(outageDeadlineMs);
+          const change =
+            selectedAtMs !== undefined &&
+            launchedAtMs !== undefined &&
+            safeOutageDeadlineMs !== undefined &&
+            v2RecoveryWaitMatches(db, current, wait)
+              ? decideStoredTaskFlowChange(current, (flow) =>
+                  taskFlowFromAnyState.startHostOutageProbe(flow, {
+                    wait: automaticRecoveryWait(wait),
+                    selectedAtMs,
+                    launchedAtMs,
+                    outageDeadlineMs: safeOutageDeadlineMs,
+                    journalRoom: journalAttempt <= MAX_V2_JOURNAL_ATTEMPT,
+                  }),
+                )
+              : null;
+          if (!change) {
+            recordRejectedTaskHold(db, audit, current, {
+              actor: "host",
+              route: "host-outage-probe",
+            });
+            return "hold-rejected" as const;
+          }
           const probe: HostOutageProbe = {
             executionId: turn.execution.id,
             outageEventId: outage.id,
             taskId: state.taskId,
             revision: state.revision + 1,
             previousAttempt: state.journalAttempt,
-            journalAttempt:
-              wait.retryFields?.journalAttempt ?? state.journalAttempt + 1,
+            journalAttempt,
             wait,
             outageDeadlineMs,
             deadlineMs,
@@ -2018,15 +2126,18 @@ export class Conductor {
             state.taskId,
             state.revision,
             {
-              stage: state.stage,
+              ...change,
               reason: "host-outage-probe-started",
-              holdReason: null,
               journalAttempt: probe.journalAttempt,
             },
           );
           return changed && { probe, changed };
         }, turn.execution);
         if (!started) return false;
+        if (started === "hold-rejected") {
+          holdRejected = turn.holdRejected = true;
+          return false;
+        }
         turn.execution.hostOutageProbe = started.probe;
         try {
           try {

@@ -1,0 +1,16 @@
+export function requestV2TaskWithdrawal(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  reason: "operator-withdraw" | "goal-discard",
+) {
+  const change = decideTaskFlowChange(
+    state,
+    taskFlowFromAnyState.requestWithdrawal,
+  );
+  if (!change) throw new ContractError();
+  return transitionV2Task(db, audit, state.taskId, state.revision, {
+    ...change,
+    reason,
+  });
+}

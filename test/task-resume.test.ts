@@ -1,6 +1,10 @@
+import { automaticResumeSnapshot } from "./automatic-resume-process.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { stages } from "../src/local-orchestrator/conductor.ts";
+import {
+  stages,
+  taskFlowFromAnyState,
+} from "../src/local-orchestrator/conductor.ts";
 import { reservedConductorExecutions } from "../src/local-orchestrator/conductor-execution.ts";
 import {
   answerExecutorQuestion,
@@ -1083,4 +1087,136 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
       }
     });
   }
+}
+
+function seedWithdrawalResume(
+  f: Fixture,
+  stage: V2Task["stage"],
+  hold: string | null,
+  boundary: boolean,
+  mergeInFlight = true,
+) {
+  const state = seed(f, stage, hold, {
+    ...(boundary && { reason: "planner-overturn-boundary" }),
+    prNumber: 7,
+  });
+  f.store.workflowWrite((_, audit) =>
+    audit.append("goal.discard-authorized", "goal", f.goalId, {
+      workflow: "v2",
+      origin: "cli",
+    }),
+  );
+  if (mergeInFlight)
+    append(f, "task.publish-authorized", {
+      step: "merge",
+      operationId: "pending-merge",
+      head: candidate,
+      base,
+      number: 7,
+    });
+  return state;
+}
+
+for (const stage of stages) {
+  for (const hold of [
+    null,
+    ...protectedHolds,
+    "executor-question",
+    "scan-incomplete",
+    "legacy-actor-hold",
+  ] as const) {
+    for (const boundary of [false, true]) {
+      const label = `automatic resume parity: withdrawal with merge / ${stage} / ${hold} / boundary ${boundary}`;
+      test(label, () => {
+        using f = fresh();
+        const before = seedWithdrawalResume(f, stage, hold, boundary);
+        const count = f.store.listEvents({ limit: 100 }).length;
+        const result = resultOf(() => resume(f, before));
+        const task = f.stage();
+        const denied =
+          !activeStages.includes(stage) ||
+          hold === null ||
+          hold === "withdraw-pending" ||
+          hold === "planner-overturn-pending" ||
+          hold === "merged-unbound" ||
+          hold === "executor-question" ||
+          (stage === "check" &&
+            !boundary &&
+            (hold === "credential-leak" || hold === "scan-incomplete"));
+        if (denied) {
+          assert.deepEqual(result, { error: "invalid-transition" });
+          assert.deepEqual(task, before);
+        } else {
+          assert.partialDeepStrictEqual(task, {
+            stage,
+            holdReason: null,
+            journalAttempt: before.journalAttempt,
+            revision: before.revision + 1,
+          });
+        }
+        const events = f.store
+          .listEvents({ limit: 100 })
+          .toReversed()
+          .slice(count)
+          .map(({ kind, data }) => ({ kind, data }));
+        automaticResumeSnapshot(label, { before, task, events });
+      });
+    }
+  }
+}
+
+for (const fault of [
+  null,
+  "task.operator-action",
+  "task.stage-changed",
+  "task.hold-command-rejected",
+] as const) {
+  test(
+    `automatic resume wiring: Check withdrawal with unresolved merge / ${fault}`,
+    { skip: reference },
+    (t) => {
+      using f = fresh();
+      f.conductor();
+      const before = seedWithdrawalResume(f, "check", "credential-leak", true);
+      const old = snapshot(f);
+      if (fault === null || fault === "task.hold-command-rejected") {
+        const { resumeWithdrawal } = taskFlowFromAnyState;
+        t.mock.method(
+          taskFlowFromAnyState,
+          "resumeWithdrawal",
+          (...[flow, params]: Parameters<typeof resumeWithdrawal>) =>
+            resumeWithdrawal(flow, { ...params, boundary: false }),
+        );
+      }
+      if (fault) rejectAudit(f, fault);
+      assert.throws(() => resume(f, before), {
+        code: fault ? "write-failed" : "invalid-transition",
+      });
+      if (fault) {
+        assert.deepEqual(snapshot(f), old);
+        assert.deepEqual(f.errors, []);
+      } else {
+        assert.deepEqual(f.stage(), before);
+        assert.deepEqual(f.errors, [
+          { taskId: f.taskId, code: "hold-command-rejected" },
+        ]);
+        assert.deepEqual(
+          snapshot(f)
+            .events.slice(old.events.length)
+            .map(({ kind, data }) => ({ kind, data })),
+          [
+            {
+              kind: "task.hold-command-rejected",
+              data: {
+                revision: before.revision,
+                stage: "check",
+                holdReason: "credential-leak",
+                request: { actor: "operator", origin: "cli", route: "resume" },
+              },
+            },
+          ],
+        );
+      }
+    },
+  );
 }

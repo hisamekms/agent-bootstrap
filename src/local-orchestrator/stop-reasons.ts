@@ -255,7 +255,7 @@ function stopField(input: unknown, key: string): unknown {
 
 // DomainTrail の Int? は undefined を欠損として扱う。null を含む外部の時刻は
 // 必ず safeTime に通してから生成関数に渡す。
-function safeTime(value: unknown): number | undefined {
+export function safeTime(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value)
     ? value
     : undefined;

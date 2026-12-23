@@ -33,11 +33,14 @@ function expectHold(
   holdReason: string | null,
   run: Parameters<typeof decideTaskFlowChange>[1],
   expected: string | null,
+  expectedStage = stage,
 ) {
   const roundTrips = 2;
   assert.deepEqual(
     decideTaskFlowChange({ stage, holdReason, roundTrips }, run),
-    expected === null ? null : { stage, holdReason: expected, roundTrips },
+    expected === null
+      ? null
+      : { stage: expectedStage, holdReason: expected, roundTrips },
     JSON.stringify({ stage, holdReason, expected }),
   );
 }
@@ -152,13 +155,14 @@ test("Conductor hold model HoldAdvisoryBoundary", () => {
           stage,
           hold,
           (flow) => commands.holdAdvisoryBoundary(flow, { code }),
-          stage === "check" &&
+          active.includes(stage) &&
             !protectedHolds.includes(hold ?? "") &&
             codes.includes(code)
             ? hold === "credential-leak"
               ? hold
               : code
             : null,
+          "check",
         );
 });
 

@@ -148,12 +148,13 @@ import { containsCredentialToken } from "../outbound-screen.ts";
 import {
   decide,
   decideTaskFlowChange,
-  stages,
+  decideStoredTaskFlowChange,
   taskFlowFromAnyState,
 } from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
+  hasRejectedTaskHold,
   holdCommandRejected,
   recordRejectedTaskHold,
   type TaskHoldRejectionRequest,
@@ -324,7 +325,6 @@ import {
 import { localGoalChangedPaths } from "../git-integration.ts";
 import {
   approvalInputsUnavailableHold,
-  checkHoldCode,
   executorQuestionAnswerableHold,
   journalAttemptLimitHold,
   plannerOverturnPendingHold,
@@ -682,22 +682,6 @@ const plannerOverturnRequest = {
   origin: "operator-ui",
   route: "overturn-planner-answer",
 } as const;
-
-function decideStoredTaskFlowChange(
-  state: V2Task,
-  run: Parameters<typeof decideTaskFlowChange>[1],
-) {
-  if (
-    !stages.includes(state.stage) ||
-    !Number.isSafeInteger(state.roundTrips) ||
-    state.roundTrips < 0 ||
-    (state.holdReason !== null &&
-      (typeof state.holdReason !== "string" ||
-        checkHoldCode(state.holdReason).length > 0))
-  )
-    return null;
-  return decideTaskFlowChange(state, run);
-}
 
 function requireOperatorTaskFlowChange(
   state: V2Task,
@@ -5014,9 +4998,10 @@ ${text}`,
       return transitionV2Task(db, audit, taskId, revision, {
         ...requireOperatorTaskFlowChange(current, (flow) =>
           taskFlowFromAnyState.resumeWithdrawal(flow, {
-            mergeInFlight: Boolean(
-              discarding && v2UnresolvedMergeIntents(db, taskId).length,
-            ),
+            goalDiscarding: Boolean(discarding),
+            unresolvedMerge:
+              Boolean(discarding) &&
+              v2UnresolvedMergeIntents(db, taskId).length > 0,
             boundary: pendingCorrection,
           }),
         ),
@@ -5231,6 +5216,20 @@ ${text}`,
         const state = v2Task(db, taskId);
         const wait = state && v2RecoveryWait(db, state);
         return state && wait ? [{ state, wait }] : [];
+      }),
+    );
+  }
+
+  unusableV2RecoveryWaits() {
+    // 最新の段階記録に待ちが残っていれば、古い revision の記録も知らせる。
+    return this.workflowRead((db) =>
+      waitingV2TaskIds(db).flatMap(({ taskId }) => {
+        const state = v2Task(db, taskId);
+        return state &&
+          !hasRejectedTaskHold(db, taskId, state.revision) &&
+          v2InvalidRecoveryWait(db, state, true)
+          ? [state]
+          : [];
       }),
     );
   }
@@ -14375,7 +14374,16 @@ ${result.tail}`,
   #readyDeferredV2Withdrawals() {
     return deferredV2GoalWithdrawals(this.#db)
       .map(({ id }) => v2Task(this.#db, id)!)
-      .filter((state) => !deferV2GoalWithdrawal(this.#db, state));
+      .filter(
+        (state) =>
+          !deferV2GoalWithdrawal(this.#db, state) &&
+          // 別経路で拒否された Task でも、破棄要求が通る場合は続行する。
+          (!hasRejectedTaskHold(this.#db, state.taskId, state.revision) ||
+            decideStoredTaskFlowChange(
+              state,
+              taskFlowFromAnyState.requestWithdrawal,
+            ) !== null),
+      );
   }
 
   #finalizeReadyV2GoalDiscards(at: string) {

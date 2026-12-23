@@ -1,6 +1,13 @@
+import {
+  automaticResumeReference,
+  automaticResumeSnapshot,
+} from "./automatic-resume-process.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
-import { taskFlowFromAnyState } from "../src/local-orchestrator/conductor.ts";
+import {
+  stages,
+  taskFlowFromAnyState,
+} from "../src/local-orchestrator/conductor.ts";
 import {
   recordConductorBoundary,
   reservedConductorExecutions,
@@ -6825,6 +6832,345 @@ function recoveryEvents(f: ReturnType<typeof fixture>, kind: string) {
       .all(kind, f.taskId)
       .map(({ data }) => JSON.parse(data)),
   );
+}
+
+const automaticWaitCodes = [
+  "transient-stage-retry",
+  "rate-limited",
+  "rate-limit",
+  "host-network-outage",
+] as const;
+
+function seedAutomaticWait(
+  f: ReturnType<typeof fixture>,
+  stage: (typeof stages)[number],
+  code: (typeof automaticWaitCodes)[number],
+  condition: import("../src/local-orchestrator/workflow-store.ts").RecoveryWait["stop"]["condition"],
+  journalAttempt?: number,
+) {
+  const now = Date.parse(at);
+  const state = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage,
+    reason: "fixture",
+    holdReason: code,
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    candidateDigest: digest,
+    journalAttempt: 2,
+    recoveryWait: {
+      startedAtMs: now - 100,
+      stop: { kind: "recoverable", code, deadlineMs: now + 60_000, condition },
+      ...(journalAttempt === undefined
+        ? {}
+        : { retryFields: { journalAttempt } }),
+    },
+  });
+  assert.ok(state);
+  return state;
+}
+
+function automaticResumeAudit(f: ReturnType<typeof fixture>) {
+  return f.store.workflowRead((db) =>
+    db
+      .query<{ kind: string; data: string }>(
+        `SELECT kind, data FROM events
+      WHERE subject_id IN (?, 'project') AND kind IN (
+        'task.stage-changed', 'task.recovery-wait-finished',
+        'project.stall-outage-probe-started', 'check.advisory-notice')
+      ORDER BY rowid`,
+      )
+      .all(f.taskId)
+      .map(({ kind, data }) => ({ kind, data: JSON.parse(data) })),
+  );
+}
+
+const dueCondition = {
+  kind: "time",
+  hostResponseId: "fixture",
+  retryAtMs: Date.parse(at),
+} as const;
+
+function automaticOutage(f: ReturnType<typeof fixture>) {
+  return f.store.workflowWrite((_db, audit) =>
+    audit.append("project.stall-outage-detected", "project", "project", {
+      cause: "host-network",
+      observedAt: at,
+    }),
+  );
+}
+
+for (const stage of stages.slice(0, 6)) {
+  for (const code of automaticWaitCodes) {
+    for (const timed of [true, false]) {
+      const label = `automatic resume parity: wait ${stage} / ${code} / ${timed ? "time" : "condition"}`;
+      test(label, async () => {
+        using f = fixture({
+          clock: () => Date.parse(at),
+          observedRecovery: true,
+        });
+        const condition = timed
+          ? dueCondition
+          : {
+              kind: "condition" as const,
+              outageEventId: automaticOutage(f),
+            };
+        if (!timed)
+          f.store.workflowWrite((_db, audit) =>
+            audit.append("project.stall-outage-cleared", "project", "project", {
+              cause: "host-network",
+              observedAt: at,
+            }),
+          );
+        const savedAttempt = timed ? 0 : undefined;
+        const before = seedAutomaticWait(
+          f,
+          stage,
+          code,
+          condition,
+          savedAttempt,
+        );
+        const tail = automaticResumeAudit(f).length;
+        const changed = await f.conductor().tick();
+        assert.equal(changed, true);
+        const task = f.stage();
+        const event = f.stageEvents().at(-1);
+        assert.partialDeepStrictEqual(task, {
+          stage,
+          holdReason: null,
+          journalAttempt: savedAttempt ?? before.journalAttempt,
+          revision: before.revision + 1,
+        });
+        assert.equal(
+          event.reason,
+          timed ? "recovery-resumed" : "host-recovery-resumed",
+        );
+        const finished = recoveryEvents(f, "task.recovery-wait-finished");
+        assert.partialDeepStrictEqual(finished[0], {
+          originalCode: code,
+          result: "resume",
+        });
+        assert.deepEqual(f.calls, []);
+        const audit = automaticResumeAudit(f).slice(tail);
+        assert.deepEqual(
+          audit.map(({ kind }) => kind),
+          ["task.recovery-wait-finished", "task.stage-changed"],
+        );
+        automaticResumeSnapshot(label, { before, task, audit });
+      });
+    }
+  }
+}
+
+for (const savedAttempt of [undefined, 0, 4]) {
+  const label = `automatic resume parity: probe saved attempt ${savedAttempt}`;
+  test(label, async () => {
+    using f = fixture({ clock: () => Date.parse(at), observedRecovery: true });
+    const outageEventId = automaticOutage(f);
+    const before = seedAutomaticWait(
+      f,
+      "plan",
+      "transient-stage-retry",
+      dueCondition,
+      savedAttempt,
+    );
+    const tail = automaticResumeAudit(f).length;
+    assert.equal(await f.conductor().tick(), true);
+    const probe = f.store.workflowRead(latestHostOutageProbe)?.probe;
+    const event = f
+      .stageEvents()
+      .find(({ reason }) => reason === "host-outage-probe-started");
+    assert.ok(probe);
+    assert.ok(event);
+    assert.equal(probe.outageEventId, outageEventId);
+    assert.equal(probe.journalAttempt, savedAttempt ?? 3);
+    assert.partialDeepStrictEqual(event, {
+      from: "plan",
+      to: "plan",
+      attempt: probe.journalAttempt,
+    });
+    assert.equal(event.hold, undefined);
+    const audit = automaticResumeAudit(f).slice(tail, tail + 2);
+    assert.deepEqual(
+      audit.map(({ kind }) => kind),
+      ["project.stall-outage-probe-started", "task.stage-changed"],
+    );
+    automaticResumeSnapshot(label, { before, probe, audit });
+  });
+}
+
+for (const rejection of [false, true]) {
+  for (const probe of [false, true]) {
+    const route = probe ? "host-outage-probe" : "automatic-recovery";
+    test(`automatic resume wiring: ${route} audit ${rejection ? "rollback" : "commits"}`, async (t) => {
+      using f = fixture({
+        clock: () => Date.parse(at),
+        observedRecovery: true,
+      });
+      if (probe) automaticOutage(f);
+      const before = seedAutomaticWait(
+        f,
+        "plan",
+        "transient-stage-retry",
+        dueCondition,
+      );
+      if (probe) {
+        const { startHostOutageProbe } = taskFlowFromAnyState;
+        t.mock.method(
+          taskFlowFromAnyState,
+          "startHostOutageProbe",
+          (...[flow, params]: Parameters<typeof startHostOutageProbe>) =>
+            startHostOutageProbe({ ...flow, hold: "credential-leak" }, params),
+        );
+      } else {
+        const { resumeAutomaticRecovery } = taskFlowFromAnyState;
+        t.mock.method(
+          taskFlowFromAnyState,
+          "resumeAutomaticRecovery",
+          (...[flow, params]: Parameters<typeof resumeAutomaticRecovery>) =>
+            resumeAutomaticRecovery(
+              { ...flow, hold: "credential-leak" },
+              params,
+            ),
+        );
+      }
+      const conductor = f.conductor();
+      if (rejection) {
+        f.store.workflowRead((db) =>
+          db.exec(`CREATE TEMP TRIGGER reject_auto_hold BEFORE INSERT ON events
+          WHEN NEW.kind = 'task.hold-command-rejected'
+          BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+        );
+        await assert.rejects(conductor.tick(), { code: "write-failed" });
+        assert.deepEqual(f.errors, []);
+      } else {
+        await conductor.tick();
+        assert.deepEqual(f.errors, [
+          { taskId: f.taskId, code: "hold-command-rejected" },
+        ]);
+        using reopened = openTestStore(f.filename);
+        await f.conductor(reopened.store).tick();
+        assert.deepEqual(f.errors, [
+          { taskId: f.taskId, code: "hold-command-rejected" },
+        ]);
+        assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+          {
+            revision: before.revision,
+            stage: before.stage,
+            holdReason: before.holdReason,
+            request: { actor: "host", route },
+          },
+        ]);
+      }
+      assert.deepEqual(f.stage(), before);
+      assert.equal(f.store.workflowRead(latestHostOutageProbe), null);
+      assert.deepEqual(recoveryEvents(f, "task.recovery-wait-finished"), []);
+      assert.deepEqual(f.calls, []);
+    });
+  }
+}
+
+for (const probe of [false, true]) {
+  const route = probe ? "host-outage-probe" : "automatic-recovery";
+  test(`automatic resume wiring: ${route} rechecks the selected wait`, async (t) => {
+    using f = fixture({ clock: () => Date.parse(at), observedRecovery: true });
+    if (probe) automaticOutage(f);
+    const before = seedAutomaticWait(
+      f,
+      "plan",
+      "transient-stage-retry",
+      dueCondition,
+    );
+    const rejection = {
+      revision: before.revision,
+      stage: before.stage,
+      holdReason: before.holdReason,
+      request: { actor: "host", route: "advisory-boundary" },
+    };
+    const tail = automaticResumeAudit(f).length;
+    const readWaiting = f.store.waitingV2Tasks.bind(f.store);
+    const selected = t.mock.method(f.store, "waitingV2Tasks", () => {
+      const waiting = readWaiting();
+      assert.deepEqual(
+        waiting.map(({ state }) => state),
+        [before],
+      );
+      // 別経路の拒否で、Task の revision を変えずに待ちを読めなくする。
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.hold-command-rejected", "task", f.taskId, rejection),
+      );
+      return waiting;
+    });
+
+    await f.conductor().tick();
+
+    assert.equal(selected.mock.callCount(), 1);
+    assert.deepEqual(f.stage(), before);
+    assert.deepEqual(readWaiting(), []);
+    assert.deepEqual(automaticResumeAudit(f).slice(tail), []);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      rejection,
+    ]);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+for (const corrupt of [
+  "hold",
+  "code",
+  "revision",
+  "retry-time",
+  "deadline",
+  "evidence",
+  "attempt",
+  "resume-flag",
+] as const) {
+  const label = `automatic resume parity: corrupt wait ${corrupt}`;
+  test(label, async () => {
+    using f = fixture({ clock: () => Date.parse(at), goalConcurrency: 2 });
+    const before = seedAutomaticWait(f, "plan", "rate-limit", dueCondition);
+    const { wait } = f.store.waitingV2Tasks()[0]!;
+    const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.stage-changed", "task", f.taskId, {
+        reason: "fixture",
+        revision: before.revision - Number(corrupt === "revision"),
+        hold: corrupt === "hold" ? "credential-leak" : before.holdReason,
+        recoveryWait: {
+          ...wait,
+          ...(corrupt === "attempt" && { retryFields: { journalAttempt: 64 } }),
+          ...(corrupt === "resume-flag" && { resumeRecovery: false }),
+          stop: {
+            ...wait.stop,
+            ...(corrupt === "code" && { code: "rate-limited" }),
+            ...(corrupt === "deadline" && { deadlineMs: null }),
+            condition: {
+              ...dueCondition,
+              ...(corrupt === "retry-time" && { retryAtMs: null }),
+              ...(corrupt === "evidence" && { hostResponseId: " " }),
+            },
+          },
+        },
+      }),
+    );
+    assert.deepEqual(f.store.waitingV2Tasks(), []);
+    const conductor = f.conductor();
+    assert.equal(await conductor.tick(), true);
+    assert.deepEqual(f.stage(), before);
+    assert.equal(f.store.v2Task(sibling)?.stage, "implement");
+    const rejected = recoveryEvents(f, "task.hold-command-rejected");
+    assert.equal(rejected.length, Number(!automaticResumeReference));
+    assert.deepEqual(recoveryEvents(f, "task.recovery-wait-finished"), []);
+    if (!automaticResumeReference) {
+      assert.partialDeepStrictEqual(rejected[0], {
+        request: { actor: "host", route: "automatic-recovery" },
+      });
+      await conductor.tick();
+      assert.deepEqual(f.errors, [
+        { taskId: f.taskId, code: "hold-command-rejected" },
+      ]);
+    }
+    automaticResumeSnapshot(label, { task: before, rejected });
+  });
 }
 
 function transientWorker(now: () => number) {
@@ -16238,7 +16584,7 @@ for (const scenario of [
   "goal-discard-with-merge-intent",
   "merged-unbound",
 ] as const) {
-  test(`advisory credential boundary respects the current Task state in ${scenario}`, async () => {
+  test(`automatic resume parity: advisory credential boundary respects the current Task state in ${scenario}`, async () => {
     using repo = checkRepository();
     const verdict = Promise.withResolvers<ExecResult>();
     const started =
@@ -16377,6 +16723,29 @@ for (const scenario of [
         assert.deepEqual(f.stage(), before);
       }
       assert.equal(f.stage().roundTrips, 0);
+      automaticResumeSnapshot("Advisory " + scenario, {
+        before: {
+          stage: before.stage,
+          holdReason: before.holdReason,
+          revision: before.revision,
+        },
+        after: {
+          stage: f.stage().stage,
+          holdReason: f.stage().holdReason,
+          revision: f.stage().revision,
+        },
+        stageEvents: f
+          .stageEvents()
+          .filter((event) => event.revision > before.revision)
+          .map(({ from, to, reason, hold, revision, attempt }) => ({
+            from,
+            to,
+            reason,
+            hold,
+            revision,
+            attempt,
+          })),
+      });
       const sticky = [
         "done",
         "withdraw-pending",
@@ -17657,7 +18026,7 @@ for (const scenario of [
   "different-pin",
   "audit-failure",
 ] as const) {
-  test(`conductor hold parity: advisory at Check ${scenario}`, async () => {
+  test(`conductor hold parity: automatic resume parity: advisory at Check ${scenario}`, async () => {
     using repo = checkRepository();
     const started = Promise.withResolvers<void>();
     const verdict = Promise.withResolvers<ExecResult>();
@@ -17713,6 +18082,10 @@ for (const scenario of [
         f.stage().revision,
         prior.revision + Number(scenario === "new-finding"),
       );
+      automaticResumeSnapshot("Advisory Check " + scenario, {
+        before: { hold: prior.holdReason, revision: prior.revision },
+        after: { hold: f.stage().holdReason, revision: f.stage().revision },
+      });
       assert.equal(
         recordedChecks(f).at(-1)?.status,
         failAudit ? "running" : "error",
@@ -18130,4 +18503,117 @@ for (const failAudit of [false, true]) {
       assert.equal(f.calls.includes("ask-planner"), kind !== "planner-config");
     });
   }
+}
+
+for (const stage of ["check", "human-review"] as const) {
+  for (const audit of [
+    null,
+    "task.stage-changed",
+    "task.hold-command-rejected",
+  ] as const) {
+    test(`automatic resume wiring: advisory ${stage} / ${audit}`, async (t) => {
+      using repo = checkRepository();
+      const verdict = Promise.withResolvers<ExecResult>();
+      const started = Promise.withResolvers<void>();
+      using f = fixture({
+        candidatePin: repo.candidatePin,
+        checkConfiguration: advisoryChecksConfig(repo.gitDir),
+        async runCheck({ command }) {
+          if (command.argv[0] !== "advice") return checkExit();
+          started.resolve();
+          return verdict.promise;
+        },
+      });
+      const conductor = await implement(f);
+      await conductor.tick();
+      await conductor.tick();
+      const background = f.conductor(f.store, undefined, true);
+      assert.equal(await background.tick(), true);
+      const execution = background.executions[0]!;
+      try {
+        await started.promise;
+        const before = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage,
+          reason: "fixture",
+          holdReason: "host-check-interrupted",
+        });
+        assert.ok(before);
+        if (audit !== "task.stage-changed") {
+          const { holdAdvisoryBoundary } = taskFlowFromAnyState;
+          t.mock.method(
+            taskFlowFromAnyState,
+            "holdAdvisoryBoundary",
+            (...[flow, params]: Parameters<typeof holdAdvisoryBoundary>) =>
+              holdAdvisoryBoundary({ ...flow, hold: "merged-unbound" }, params),
+          );
+        }
+        if (audit)
+          f.store.workflowRead((db) =>
+            db.exec(`CREATE TEMP TRIGGER reject_advisory_transition BEFORE INSERT ON events
+            WHEN NEW.kind = '${audit}'
+            BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+          );
+        const completion = background.waitForCompletion(execution.executionId);
+        verdict.reject(new CredentialScanIncomplete());
+        if (audit) {
+          await assert.rejects(completion, { code: "write-failed" });
+          assert.deepEqual(f.errors, []);
+          assert.deepEqual(advisoryNotices(f), []);
+        } else {
+          await completion;
+          assert.deepEqual(f.errors, [
+            { taskId: f.taskId, code: "hold-command-rejected" },
+          ]);
+          assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+            {
+              revision: before.revision,
+              stage,
+              holdReason: before.holdReason,
+              request: { actor: "host", route: "advisory-boundary" },
+            },
+          ]);
+          assert.equal(advisoryNotices(f).length, 1);
+        }
+        assert.deepEqual(f.stage(), before);
+      } finally {
+        verdict.resolve(checkExit());
+        const stopped = background.stop();
+        if (audit)
+          await assert.rejects(
+            stopped,
+            (error) =>
+              error instanceof AggregateError &&
+              error.errors.length === 1 &&
+              error.errors[0] instanceof OrchestratorStoreError &&
+              error.errors[0].code === "write-failed",
+          );
+        else await stopped;
+      }
+    });
+  }
+}
+
+for (const kind of [
+  "task.recovery-wait-finished",
+  "task.stage-changed",
+] as const) {
+  test(`automatic resume wiring: a due timed wait requires ${kind}`, async () => {
+    using f = fixture({ clock: () => Date.parse(at) });
+    const before = seedAutomaticWait(
+      f,
+      "implement",
+      "rate-limit",
+      dueCondition,
+      4,
+    );
+    f.store.workflowRead((db) =>
+      db.exec(`CREATE TEMP TRIGGER reject_timed_wait BEFORE INSERT ON events
+      WHEN NEW.kind = '${kind}'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+    );
+    await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+    assert.deepEqual(f.stage(), before);
+    assert.deepEqual(recoveryEvents(f, "task.recovery-wait-finished"), []);
+    assert.deepEqual(f.calls, []);
+  });
 }

@@ -40,6 +40,11 @@ function restoreReference(path: string) {
   });
   const blocks = [
     {
+      name: "../automatic-resume-c0ec96e/probe-start",
+      start: "          const journalAttempt = automaticRetryAttempt(",
+      end: "\n        }, turn.execution);",
+    },
+    {
       name: "wait",
       start:
         "      if (this.#taskBusy(state.taskId)) continue;\n      const now = this.#now();",

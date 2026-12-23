@@ -197,6 +197,22 @@ export function decideTaskFlowChange(
   };
 }
 
+export function decideStoredTaskFlowChange(
+  state: TaskFlowSnapshot,
+  run: Parameters<typeof decideTaskFlowChange>[1],
+) {
+  if (
+    !stages.includes(state.stage) ||
+    !Number.isSafeInteger(state.roundTrips) ||
+    state.roundTrips < 0 ||
+    (state.holdReason !== null &&
+      (typeof state.holdReason !== "string" ||
+        Workflow.checkHoldCode(state.holdReason).length > 0))
+  )
+    return null;
+  return decideTaskFlowChange(state, run);
+}
+
 export function decide(
   state: TaskFlowSnapshot,
   event: ConductorEvent,

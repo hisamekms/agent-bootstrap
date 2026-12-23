@@ -1,0 +1,36 @@
+          const probe: HostOutageProbe = {
+            executionId: turn.execution.id,
+            outageEventId: outage.id,
+            taskId: state.taskId,
+            revision: state.revision + 1,
+            previousAttempt: state.journalAttempt,
+            journalAttempt:
+              wait.retryFields?.journalAttempt ?? state.journalAttempt + 1,
+            wait,
+            outageDeadlineMs,
+            deadlineMs,
+            ordinal: continuing
+              ? previous.probe.ordinal + 1
+              : retryAtMs - wait.startedAtMs >= 120_000
+                ? 2
+                : 1,
+          };
+          audit.append(
+            "project.stall-outage-probe-started",
+            "project",
+            "project",
+            probe,
+          );
+          const changed = transitionV2Task(
+            db,
+            audit,
+            state.taskId,
+            state.revision,
+            {
+              stage: state.stage,
+              reason: "host-outage-probe-started",
+              holdReason: null,
+              journalAttempt: probe.journalAttempt,
+            },
+          );
+          return changed && { probe, changed };

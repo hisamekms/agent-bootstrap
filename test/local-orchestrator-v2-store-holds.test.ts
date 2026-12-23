@@ -1,17 +1,26 @@
+import {
+  automaticResumeReference,
+  automaticResumeSnapshot,
+} from "./automatic-resume-process.ts";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Workflow } from "../src/generated/domain/index.ts";
 import { pinnedCheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
-import { taskFlowFromAnyState } from "../src/local-orchestrator/conductor.ts";
+import {
+  stages,
+  taskFlowFromAnyState,
+} from "../src/local-orchestrator/conductor.ts";
 import { reservedConductorExecutions } from "../src/local-orchestrator/conductor-execution.ts";
 import {
   answerExecutorQuestion,
   executorQuestion,
   saveExecutorQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
+import { auditRejectedTaskHold } from "../src/local-orchestrator/task-hold-rejection.ts";
 import {
   MAX_V2_JOURNAL_ATTEMPT,
+  recordV2MergeResult,
   requestV2TaskWithdrawal,
   saveV2CheckEvidence,
   type V2Task,
@@ -989,19 +998,166 @@ for (const auditFails of [false, true]) {
   );
 }
 
-test("withdrawal request rejects a terminal task without a journal entry", () => {
+const automaticOverwriteHolds = [
+  null,
+  "withdraw-pending",
+  "planner-overturn-pending",
+  "merged-unbound",
+  "credential-leak",
+  "host-check-interrupted",
+  "fixture-legacy-actor-code",
+] as const;
+
+function applyAutomaticOverwrite(store: Store, state: V2Task, limit: boolean) {
+  return limit
+    ? store.transitionV2Task(state.taskId, state.revision, {
+        stage: "withdrawn",
+        reason: "fixture",
+        holdReason: null,
+        journalAttempt: state.journalAttempt + 1,
+        roundTrips: state.roundTrips + 1,
+      })
+    : store.workflowWrite((db, audit) =>
+        requestV2TaskWithdrawal(db, audit, state, "goal-discard"),
+      );
+}
+
+for (const limit of [true, false]) {
+  const reason = limit ? "journal-attempt-limit" : "goal-discard";
+  const holdReason = limit ? "journal-attempt-limit" : "withdraw-pending";
+  for (const stage of stages.slice(0, 6)) {
+    for (const hold of automaticOverwriteHolds) {
+      const label = `automatic resume parity: overwrite ${reason} ${stage} / ${hold}`;
+      test(label, () => {
+        using f = orchestratorFixture("automatic-hold-overwrite-");
+        const { store } = f;
+        const before = seed(store, stage, hold, {
+          journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+        });
+        const after = journal(store, before)[0]!.id;
+        assert.ok(applyAutomaticOverwrite(store, before, limit));
+        written(
+          store,
+          before,
+          after,
+          reason,
+          { holdReason },
+          ["task.stage-changed"],
+          limit
+            ? { kind: "budget-exhausted", code: "journal-attempt-limit" }
+            : { kind: "human-only", code: "withdraw-pending" },
+        );
+        automaticResumeSnapshot(label, {
+          before,
+          task: store.v2Task(before.taskId),
+          events: since(store, before, after).map(({ kind, data }) => ({
+            kind,
+            data,
+          })),
+        });
+      });
+    }
+  }
+  for (const fault of [
+    null,
+    "task.stage-changed",
+    "task.hold-command-rejected",
+  ] as const) {
+    test(
+      `automatic resume wiring: ${reason} / ${fault}`,
+      { skip: legacy || compareJournal },
+      (t) => {
+        using f = orchestratorFixture("automatic-hold-overwrite-");
+        const { store } = f;
+        const before = seed(store, "check", "credential-leak", {
+          journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+        });
+        const after = journal(store, before)[0]!.id;
+        const apply = () => applyAutomaticOverwrite(store, before, limit);
+        if (fault === "task.stage-changed") {
+          auditFailure(store, before, after, apply);
+          return;
+        }
+        if (limit) {
+          const { holdJournalAttemptLimit } = taskFlowFromAnyState;
+          t.mock.method(
+            taskFlowFromAnyState,
+            "holdJournalAttemptLimit",
+            (flow: Workflow.TaskFlow) =>
+              holdJournalAttemptLimit({ ...flow, state: "Done" }),
+          );
+        } else {
+          const { requestWithdrawal } = taskFlowFromAnyState;
+          t.mock.method(
+            taskFlowFromAnyState,
+            "requestWithdrawal",
+            (flow: Workflow.TaskFlow) =>
+              requestWithdrawal({ ...flow, state: "Done" }),
+          );
+        }
+        if (fault) {
+          store.workflowRead((db) =>
+            db.exec(`CREATE TEMP TRIGGER reject_overwrite_audit BEFORE INSERT ON events
+          WHEN NEW.kind = 'task.hold-command-rejected'
+          BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+          );
+          assert.throws(apply, { code: "write-failed" });
+          unchanged(store, before, after);
+        } else {
+          assert.equal(apply(), null);
+          assert.equal(apply(), null);
+          assert.deepEqual(store.v2Task(before.taskId), before);
+          assert.deepEqual(
+            since(store, before, after).map(({ kind, data }) => ({
+              kind,
+              data,
+            })),
+            [
+              {
+                kind: "task.hold-command-rejected",
+                data: {
+                  revision: before.revision,
+                  stage: before.stage,
+                  holdReason: before.holdReason,
+                  request: { actor: "host", route: reason },
+                },
+              },
+            ],
+          );
+        }
+      },
+    );
+  }
+}
+
+test("automatic resume parity: terminal withdrawal request", () => {
   using f = orchestratorFixture("store-hold-terminal-");
   const { store } = f;
   const state = seed(store, "done");
   const after = journal(store, state)[0]!.id;
-  assert.throws(
-    () =>
-      store.workflowWrite((db, audit) =>
-        requestV2TaskWithdrawal(db, audit, state, "goal-discard"),
-      ),
-    { code: "invalid-params" },
-  );
-  unchanged(store, state, after);
+  const request = () =>
+    store.workflowWrite((db, audit) =>
+      requestV2TaskWithdrawal(db, audit, state, "goal-discard"),
+    );
+  if (legacy || automaticResumeReference) {
+    assert.throws(request, { code: "invalid-params" });
+    assert.deepEqual(store.v2Task(state.taskId), state);
+    assert.deepEqual(since(store, state, after), []);
+  } else {
+    assert.equal(request(), null);
+    assert.deepEqual(store.v2Task(state.taskId), state);
+    assert.deepEqual(
+      since(store, state, after).map(({ kind }) => kind),
+      ["task.hold-command-rejected"],
+    );
+  }
+  automaticResumeSnapshot("terminal withdrawal request", {
+    task: store.v2Task(state.taskId),
+    rejected: since(store, state, after).map(({ kind, data }) => ({
+      kind,
+      data,
+    })),
+  });
 });
 
 test("operator withdrawal and Goal discard preserve an unbound observed merge", () => {
@@ -1101,3 +1257,169 @@ test(
       assert.deepEqual(result, rejected);
   },
 );
+
+test(
+  "automatic resume wiring: deferred Goal discard skips a rejected Task and continues",
+  { skip: legacy },
+  (t) => {
+    using f = orchestratorFixture("automatic-deferred-withdrawal-");
+    const { store } = f;
+    const protectedTask = seed(store, "check", "credential-leak");
+    const otherTask = seed(store, "check", "host-check-interrupted");
+    store.workflowWrite((_db, audit) => {
+      for (const state of [protectedTask, otherTask])
+        audit.append("goal.discard-authorized", "goal", state.goalId, {
+          workflow: "v2",
+          origin: { kind: "operator", channel: "cli" },
+        });
+    });
+    const { requestWithdrawal } = taskFlowFromAnyState;
+    t.mock.method(
+      taskFlowFromAnyState,
+      "requestWithdrawal",
+      (flow: Workflow.TaskFlow) =>
+        requestWithdrawal(
+          flow.hold === "credential-leak" ? { ...flow, state: "Done" } : flow,
+        ),
+    );
+    store.recoverV2GoalDiscards();
+    assert.deepEqual(store.v2Task(protectedTask.taskId), protectedTask);
+    assert.equal(
+      store.v2Task(otherTask.taskId)?.holdReason,
+      "withdraw-pending",
+    );
+    store.recoverV2GoalDiscards();
+    assert.deepEqual(store.v2Task(protectedTask.taskId), protectedTask);
+    assert.equal(
+      journal(store, protectedTask).filter(
+        ({ kind }) => kind === "task.hold-command-rejected",
+      ).length,
+      1,
+    );
+  },
+);
+
+test("automatic resume audit: one host rejection per Task revision across routes", () => {
+  using f = orchestratorFixture("automatic-rejection-");
+  const { store } = f;
+  const before = seed(store, "check", "transient-stage-retry");
+  const other = seed(store, "check", "transient-stage-retry");
+  assert.equal(other.revision, before.revision);
+  const first = { actor: "host", route: "automatic-recovery" } as const;
+  const second = { actor: "host", route: "host-outage-probe" } as const;
+  store.workflowWrite((db, audit) => {
+    auditRejectedTaskHold(db, audit, before, first);
+    auditRejectedTaskHold(db, audit, before, second);
+    auditRejectedTaskHold(db, audit, other, first);
+  });
+  const next = store.transitionV2Task(before.taskId, before.revision, {
+    stage: before.stage,
+    holdReason: before.holdReason,
+    reason: "fixture",
+  });
+  assert.ok(next);
+  store.workflowWrite((db, audit) => {
+    auditRejectedTaskHold(db, audit, next, second);
+    auditRejectedTaskHold(db, audit, next, first);
+  });
+
+  const rejections = (state: V2Task) =>
+    journal(store, state)
+      .filter(({ kind }) => kind === "task.hold-command-rejected")
+      .map(({ data }) => data);
+  assert.deepEqual(rejections(next), [
+    {
+      revision: next.revision,
+      stage: next.stage,
+      holdReason: next.holdReason,
+      request: second,
+    },
+    {
+      revision: before.revision,
+      stage: before.stage,
+      holdReason: before.holdReason,
+      request: first,
+    },
+  ]);
+  assert.deepEqual(rejections(other), [
+    {
+      revision: other.revision,
+      stage: other.stage,
+      holdReason: other.holdReason,
+      request: first,
+    },
+  ]);
+});
+
+for (const request of [
+  { actor: "host", route: "automatic-recovery" },
+  { actor: "operator", origin: "cli", route: "resume" },
+] as const) {
+  const label = `automatic resume parity: deferred withdrawal after ${request.route} rejection`;
+  test(label, () => {
+    using f = orchestratorFixture("automatic-deferred-merge-");
+    const { store } = f;
+    const before = seed(
+      store,
+      "merge-queue",
+      request.actor === "host" ? "rate-limited" : "credential-leak",
+      { prNumber: 7 },
+    );
+    const goal = store.getGoal(before.goalId)!;
+    const intent = {
+      operationId: "pending-merge",
+      head: candidate,
+      base,
+      number: 7,
+      method: "squash",
+      destination: {
+        remote: "origin",
+        repository: "example/docs",
+        base: "main",
+        branch: "ab/fixture",
+      },
+    } as const;
+    store.workflowWrite((_db, audit) => {
+      audit.append("task.publish-authorized", "task", before.taskId, {
+        step: "merge",
+        ...intent,
+      });
+      audit.append("task.hold-command-rejected", "task", before.taskId, {
+        revision: before.revision,
+        stage: before.stage,
+        holdReason: before.holdReason,
+        request,
+      });
+    });
+    assert.equal(
+      store.discardV2Goal(goal.id, goal.ref, "cli").status,
+      "discarding",
+    );
+    store.recoverV2GoalDiscards();
+    assert.deepEqual(store.v2Task(before.taskId), before);
+
+    store.workflowWrite((_db, audit) =>
+      recordV2MergeResult(audit, before.taskId, intent, { state: "abandoned" }),
+    );
+    assert.deepEqual(store.v2Task(before.taskId), before);
+    const after = journal(store, before)[0]!.id;
+    store.recoverV2GoalDiscards();
+
+    const task = store.v2Task(before.taskId);
+    assert.partialDeepStrictEqual(task, {
+      stage: before.stage,
+      holdReason: "withdraw-pending",
+      revision: before.revision + 1,
+    });
+    const events = since(store, before, after).map(({ kind, data }) => ({
+      kind,
+      data,
+    }));
+    assert.deepEqual(
+      events.map(({ kind }) => kind),
+      ["task.stage-changed"],
+    );
+    assert.partialDeepStrictEqual(events[0]!.data, { reason: "goal-discard" });
+    automaticResumeSnapshot(label, { before, task, events });
+  });
+}

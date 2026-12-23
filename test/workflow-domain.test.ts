@@ -84,6 +84,12 @@ function isSnapshotRestored(value: unknown): value is SnapshotRestored {
 }
 
 const generated = WorkflowTests.TaskFlowModelSpec;
+const recoverableWait: Workflow.AutomaticRecoveryWait = {
+  code: "transient-stage-retry",
+  startedAtMs: 0,
+  deadlineMs: 30,
+  condition: { kind: "Timed", retryAtMs: 10, hostResponseId: "fixture" },
+};
 const sequenceSpec = {
   ...generated,
   commands: {
@@ -102,6 +108,15 @@ const sequenceSpec = {
         {
           weight: 1,
           arbitrary: fc.constant({ ...plan, state: "Implement" as const }),
+        },
+        {
+          weight: 2,
+          arbitrary: fc.record({
+            id: fc.constant(plan.id),
+            roundTrips: fc.constant(0),
+            hold: fc.constant("transient-stage-retry"),
+            state: fc.constantFrom(...activeStages),
+          }),
         },
         {
           weight: 1,
@@ -192,6 +207,24 @@ const sequenceSpec = {
           "journal-attempt-limit",
           "",
         ),
+      }),
+    },
+    resumeAutomaticRecovery: {
+      ...generated.commands.resumeAutomaticRecovery,
+      params: fc.record({
+        wait: fc.constant(recoverableWait),
+        nowMs: fc.constantFrom(0, 10),
+        hostOutageActive: fc.boolean(),
+      }),
+    },
+    startHostOutageProbe: {
+      ...generated.commands.startHostOutageProbe,
+      params: fc.record({
+        wait: fc.constant(recoverableWait),
+        selectedAtMs: fc.constantFrom(0, 10),
+        launchedAtMs: fc.constantFrom(10, 40),
+        outageDeadlineMs: fc.constant(40),
+        journalRoom: fc.boolean(),
       }),
     },
     holdEnvironmentResolution: {
@@ -290,7 +323,14 @@ test(
       seed: 42,
       runs: 16_000,
       maxCommands: 24,
-      weights: { holdReviewConcernHandoff: 4, holdEnvironmentResolution: 3 },
+      weights: {
+        holdReviewConcernHandoff: 4,
+        holdEnvironmentResolution: 3,
+        holdRecoveryLimit: 3,
+        holdPlannerQuestion: 3,
+        resumeAutomaticRecovery: 4,
+        startHostOutageProbe: 4,
+      },
     });
     assert.deepEqual(
       report.coverage
