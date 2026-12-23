@@ -49,14 +49,14 @@ const wiring = [
     "taskFlowFromAnyState.resumeHeld,",
   ],
   [
-    "operator resumes with corrupt retry time",
-    '      current.holdReason !== "transient-stage-retry" &&\n      !wait &&',
+    "operator resumes with invalid saved wait",
+    "      !isRecoverableHold(current.holdReason) &&\n      !wait &&",
     "      !wait &&",
   ],
   [
     "operator rejects invalid saved wait",
-    '      current.holdReason !== "transient-stage-retry" &&\n      !wait &&',
-    '      !["transient-stage-retry", "rate-limited", "rate-limit", "host-network-outage"].includes(current.holdReason ?? "") &&\n      !wait &&',
+    "      !isRecoverableHold(current.holdReason) &&\n      !wait &&",
+    '      !isRecoverableHold(current.holdReason) && current.holdReason !== "task-budget" &&\n      !wait &&',
   ],
   [
     "Inbox shows the hold when the saved wait is for another hold",

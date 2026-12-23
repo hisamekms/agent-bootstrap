@@ -249,8 +249,15 @@ function savedWait(mode: "open" | "expired"): RecoveryWait {
 function appendSavedWait(
   f: Fixture,
   state: V2Task,
-  retryAtMs: unknown,
-  hold = state.holdReason,
+  {
+    hold = state.holdReason,
+    retryAtMs = 0,
+    startedAtMs = 0,
+  }: {
+    hold?: string | null;
+    retryAtMs?: unknown;
+    startedAtMs?: number | null;
+  } = {},
 ) {
   const wait = savedWait("open");
   append(f, "task.stage-changed", {
@@ -258,10 +265,14 @@ function appendSavedWait(
     hold,
     recoveryWait: {
       ...wait,
+      startedAtMs,
       stop: {
         ...wait.stop,
         code: hold,
-        condition: { ...wait.stop.condition, retryAtMs },
+        condition:
+          hold === "host-network-outage"
+            ? { kind: "condition", outageEventId: "outage-event" }
+            : { ...wait.stop.condition, retryAtMs },
       },
     },
   });
@@ -563,7 +574,7 @@ const routes: Route[] = [
     label: `operator resumes with corrupt retry time ${retryAtMs}`,
     prepare(f) {
       const state = seed(f, "check", "transient-stage-retry");
-      appendSavedWait(f, state, retryAtMs);
+      appendSavedWait(f, state, { retryAtMs });
       f.store.workflowWrite((_, audit) =>
         audit.append("project.stall-outage-detected", "project", "project", {
           cause: "host-network",
@@ -820,35 +831,58 @@ for (const scenario of corruptCases) {
 }
 
 if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
-  test("operator resumes when the saved wait is for another hold", () => {
-    using f = fresh();
-    const state = seed(f, "check", "transient-stage-retry");
-    appendSavedWait(f, state, 0, "rate-limit");
-    assert.deepEqual(f.store.waitingV2Tasks(), []);
-    assert.partialDeepStrictEqual(resume(f, state), {
-      stage: "check",
-      revision: state.revision + 1,
-      holdReason: null,
-      journalAttempt: 2,
-    });
-    assert.ok(
-      !snapshot(f).events.some(
-        ({ kind }) => kind === "task.recovery-wait-finished",
-      ),
-    );
-  });
-
-  for (const [hold, retryAtMs, recordedHold] of [
-    ["rate-limited", null, "rate-limited"],
-    ["rate-limit", null, "rate-limit"],
-    ["host-network-outage", null, "host-network-outage"],
-    ["rate-limited", 0, "transient-stage-retry"],
+  for (const hold of [
+    "transient-stage-retry",
+    "rate-limited",
+    "rate-limit",
+    "host-network-outage",
   ] as const) {
-    const fault = hold === recordedHold ? "corrupt time" : "different hold";
-    test(`operator rejects invalid saved wait / ${hold} / ${fault}`, () => {
+    for (const [fault, saved] of [
+      ["corrupt time", { startedAtMs: null }],
+      [
+        "different hold",
+        {
+          hold: hold === "rate-limit" ? "transient-stage-retry" : "rate-limit",
+        },
+      ],
+    ] as const) {
+      for (const channel of ["cli", "operator-ui"] as const) {
+        test(`operator resumes with invalid saved wait / ${hold} / ${fault} / ${channel}`, () => {
+          using f = fresh();
+          const state = seed(f, "check", hold);
+          appendSavedWait(f, state, saved);
+          assert.deepEqual(f.store.waitingV2Tasks(), []);
+          const before = snapshot(f);
+
+          assert.partialDeepStrictEqual(
+            f.store.resumeV2Task(f.taskId, state.revision, channel),
+            {
+              stage: "check",
+              revision: state.revision + 1,
+              holdReason: null,
+              journalAttempt: 2,
+            },
+          );
+          const events = snapshot(f).events.slice(before.events.length);
+          assert.deepEqual(
+            events.map(({ kind }) => kind),
+            ["task.operator-action", "task.stage-changed"],
+          );
+          assert.partialDeepStrictEqual(events[0]!.data, {
+            action: "resume",
+            origin: channel,
+            answerer: { kind: "human" },
+          });
+        });
+      }
+    }
+  }
+
+  for (const hold of ["task-budget", "unknown-stop"] as const) {
+    test(`operator rejects invalid saved wait / ${hold}`, () => {
       using f = fresh();
       const state = seed(f, "check", hold);
-      appendSavedWait(f, state, retryAtMs, recordedHold);
+      appendSavedWait(f, state, { retryAtMs: null });
       assert.deepEqual(f.store.waitingV2Tasks(), []);
       const before = snapshot(f);
 
@@ -902,10 +936,10 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
     });
     t.mock.method(console, "warn", () => {});
 
-    appendSavedWait(f, state, 0);
+    appendSavedWait(f, state);
     assert.deepEqual(heldRows(), []);
 
-    appendSavedWait(f, state, 0, "transient-stage-retry");
+    appendSavedWait(f, state, { hold: "transient-stage-retry" });
     const rows = heldRows();
     assert.equal(rows.length, 1);
     assert.partialDeepStrictEqual(rows[0], {
