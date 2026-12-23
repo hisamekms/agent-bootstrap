@@ -148,6 +148,10 @@ import { HostAuditError } from "../trusted-host.ts";
 import type { ChangedPath } from "./host-checks.ts";
 import { ConfigError } from "../config/messages.ts";
 import { escapeTerminalControls } from "./display-text.ts";
+import {
+  auditRejectedTaskHold,
+  holdCommandRejected,
+} from "./task-hold-rejection.ts";
 import { VerificationConfigError } from "./verification.ts";
 import { GitIntegrationError, runLocalGit } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
@@ -666,6 +670,8 @@ export class Conductor {
         "Configure verification before starting the v2 workflow.",
       );
     if (nextTask) store.configureNextTaskSource(nextTask);
+    if (options.onTaskError)
+      store.setTaskHoldRejectionReporter(options.onTaskError);
   }
 
   tick(): Promise<boolean> {
@@ -1237,7 +1243,6 @@ export class Conductor {
         });
       });
       if (changed === "hold-rejected") {
-        this.#notifyRejectedHold(state.taskId);
         rejectedWaits.add(state.taskId);
       } else if (changed) return true;
     }
@@ -2073,7 +2078,6 @@ export class Conductor {
           if (holdRejected)
             this.#recordRejectedHold(db, audit, task.id, restoredHold);
         }, turn.execution);
-        if (holdRejected) this.#notifyRejectedHold(task.id);
         return !holdRejected;
       },
     );
@@ -2495,7 +2499,6 @@ export class Conductor {
       (db, audit) => this.#recordRejectedHold(db, audit, taskId),
       execution,
     );
-    this.#notifyRejectedHold(taskId);
     return "hold-rejected" as const;
   }
 
@@ -2518,21 +2521,10 @@ export class Conductor {
       stopped =
         transitionV2Task(db, audit, taskId, state.revision, {
           stage: state.stage,
-          reason: "hold-command-rejected",
+          reason: holdCommandRejected,
           holdReason: fallback,
         }) ?? state;
-    audit.append("task.hold-command-rejected", "task", taskId, {
-      revision: stopped.revision,
-      stage: stopped.stage,
-      holdReason: stopped.holdReason,
-    });
-  }
-
-  #notifyRejectedHold(taskId: string) {
-    const { store, onTaskError } = this.#options;
-    store.withoutConductorExecution(() =>
-      onTaskError?.(taskId, "hold-command-rejected"),
-    );
+    auditRejectedTaskHold(db, audit, stopped);
   }
 
   async #tickTask(

@@ -152,6 +152,7 @@ import {
 } from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
+import { holdCommandRejected } from "./task-hold-rejection.ts";
 import {
   beginCheckRun,
   deferV2GoalWithdrawal,
@@ -2555,9 +2556,15 @@ export class OrchestratorStore {
 
   readonly #conductorExecution = new AsyncLocalStorage<ConductorExecution>();
   #wakeConductor: (() => void) | undefined;
+  #reportRejectedHold: ((taskId: string, code: string) => void) | undefined;
+  #pendingRejectedHolds: string[] | undefined;
 
   setConductorWake(wake: (() => void) | undefined) {
     this.#wakeConductor = wake;
+  }
+
+  setTaskHoldRejectionReporter(report: (taskId: string, code: string) => void) {
+    this.#reportRejectedHold = report;
   }
 
   get currentConductorExecution() {
@@ -3258,8 +3265,12 @@ export class OrchestratorStore {
   #workflowAudit(at: string): WorkflowAudit {
     return {
       at,
-      append: (kind, subject, id, data) =>
-        this.#event(at, kind, subject, id, data),
+      append: (kind, subject, id, data) => {
+        const event = this.#event(at, kind, subject, id, data);
+        if (kind === "task.hold-command-rejected" && subject === "task")
+          this.#pendingRejectedHolds?.push(id);
+        return event;
+      },
     };
   }
 
@@ -6236,9 +6247,14 @@ ${text}`,
     if (this.#closed) throw new OrchestratorStoreError("closed");
     if (this.#writeFailed && !settlingHostCheck)
       throw new OrchestratorStoreError("write-failed");
+    const report = this.#reportRejectedHold;
+    const parentRejections = this.#pendingRejectedHolds;
+    const rejections = report ? ([] as string[]) : undefined;
+    this.#pendingRejectedHolds = rejections;
     let started = false;
+    let result: T;
     try {
-      return this.#db
+      result = this.#db
         .transaction(() => {
           started = true;
           return write(new Date().toISOString());
@@ -6259,7 +6275,19 @@ ${text}`,
       ))
         this.#writeFailed = true;
       throw new OrchestratorStoreError("write-failed");
+    } finally {
+      this.#pendingRejectedHolds = parentRejections;
     }
+    // Notify after the outer transaction commits, outside any Conductor turn.
+    if (rejections?.length) {
+      if (parentRejections) parentRejections.push(...rejections);
+      else
+        this.withoutConductorExecution(() => {
+          for (const taskId of rejections)
+            report?.(taskId, holdCommandRejected);
+        });
+    }
+    return result;
   }
 
   #writeWithReview<T>(

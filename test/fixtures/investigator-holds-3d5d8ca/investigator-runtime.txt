@@ -1,0 +1,1707 @@
+function finishUnstartedReviewConcern(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  cause: RecoveryCause,
+  hold: string | null,
+  reason: string,
+  failure?: string,
+) {
+  audit.append("task.investigator-finished", "task", state.taskId, {
+    revision: state.revision,
+    executionId: null,
+    cause,
+    decision: hold
+      ? { action: "human", reason }
+      : {
+          action: "retry-stage",
+          reason: "unknown-review-concern",
+          stageRetries: 1,
+        },
+    ...(failure && { failure }),
+  });
+  return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+    stage: state.stage,
+    reason,
+    holdReason: hold,
+    ...(hold
+      ? { investigatorOriginalHold: state.holdReason! }
+      : { journalAttempt: state.journalAttempt + 1 }),
+  });
+}
+
+const workplaceAction = "restart-workplace-component";
+
+function finishWorkplaceRepair(
+  store: OrchestratorStore,
+  {
+    taskId,
+    revision,
+    executionId,
+  }: {
+    taskId: string;
+    revision: number;
+    executionId: string;
+  },
+  fixed: boolean,
+  expected?: ConductorExecution,
+) {
+  return store.workflowWrite((db, audit) => {
+    if (
+      db
+        .query(
+          `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
+        AND kind = 'task.repair-action-finished'
+        AND json_extract(data, '$.executionId') = ?`,
+        )
+        .get(taskId, executionId)
+    )
+      return false;
+    const current = v2Task(db, taskId);
+    const repair = latestRepair(db, taskId);
+    recordRepairActionOutcome(
+      audit,
+      taskId,
+      executionId,
+      workplaceAction,
+      fixed ? "fixed" : "failed",
+    );
+    if (
+      current?.revision !== revision ||
+      repair?.status !== "repairing" ||
+      repair.action !== workplaceAction ||
+      repair.executionId !== executionId
+    )
+      return true;
+    const exhausted =
+      !fixed &&
+      repairActionUsage(db, taskId, workplaceAction).attempts >=
+        repairActionLimits[workplaceAction];
+    const next = transitionV2Task(db, audit, taskId, current.revision, {
+      stage: current.stage,
+      reason: fixed ? "repair-action-fixed" : "repair-action-failed",
+      holdReason: exhausted ? "repair-failed" : current.holdReason,
+      ...(exhausted && { investigatorOriginalHold: current.holdReason! }),
+    })!;
+    recordRepair(
+      audit,
+      next,
+      repair.cause,
+      fixed
+        ? { status: "fixed" }
+        : {
+            status: "failed",
+            reason: exhausted ? "repair-action-limit" : "repair-action-failed",
+            action: workplaceAction,
+          },
+      executionId,
+    );
+    return true;
+  }, expected);
+}
+
+function mustPropagate(error: unknown) {
+  return (
+    error instanceof StaleConductorExecution ||
+    error instanceof HostAuditError ||
+    (error instanceof OrchestratorStoreError &&
+      ["write-failed", "read-failed", "closed"].includes(error.code))
+  );
+}
+
+// Bound the evidence before command assembly. Keep complete records so field-level
+// screening sees decoded text and truncation cannot turn a partial record into data.
+function boundedRecords(values: readonly unknown[], maxBytes: number) {
+  let remaining = maxBytes;
+  return values.flatMap((value) => {
+    const encoded = JSON.stringify(value);
+    if (!encoded) return [];
+    const bytes = Buffer.byteLength(encoded) + 1;
+    if (bytes > remaining) return [];
+    remaining -= bytes;
+    return [value];
+  });
+}
+
+export async function tickInvestigator(
+  options: InvestigatorOptions,
+  budget: TaskRecoveryBudget,
+  now: () => number,
+  durationNow: () => number,
+  trySlot: () => (() => void) | undefined,
+  canContinue: () => boolean,
+  canStart: () => boolean,
+  dispatch: DispatchConductorWork,
+  taskBusy?: (taskId: string) => boolean,
+) {
+  const { store, investigate, scan, goalPlanner } = options;
+  if (store.hostCheckJob()) return false;
+  // A queued authorization can survive a swap. Once a restart is sent,
+  // reconcile it from audited readiness instead of replaying the request.
+  const pendingRestart = store.workflowRead((db) =>
+    db
+      .query<{
+        taskId: string;
+        revision: number;
+        executionId: string;
+        ready: number;
+        started: number;
+      }>(
+        `SELECT a.subject_id AS taskId, json_extract(a.data, '$.revision') AS revision,
+          json_extract(a.data, '$.executionId') AS executionId,
+          EXISTS (SELECT 1 FROM events r WHERE r.kind = 'concierge.on-demand-ready'
+            AND r.subject_kind = 'project' AND r.rowid > a.rowid
+            AND json_extract(r.data, '$.repairExecutionId') =
+              json_extract(a.data, '$.executionId')) AS ready,
+          (json_extract(a.data, '$.deferred') IS NOT 1 OR EXISTS (
+            SELECT 1 FROM events s WHERE s.subject_kind = 'task' AND s.subject_id = a.subject_id
+              AND s.kind = 'task.repair-action-started' AND s.rowid > a.rowid
+              AND json_extract(s.data, '$.executionId') = json_extract(a.data, '$.executionId')
+          )) AS started
+        FROM events a WHERE a.subject_kind = 'task' AND a.kind = 'task.repair-action-authorized'
+          AND json_extract(a.data, '$.action') = 'restart-workplace-component'
+          AND NOT EXISTS (SELECT 1 FROM events f WHERE f.subject_id = a.subject_id
+            AND f.subject_kind = 'task' AND f.kind = 'task.repair-action-finished'
+            AND json_extract(f.data, '$.executionId') = json_extract(a.data, '$.executionId'))
+        ORDER BY a.rowid LIMIT 1`,
+      )
+      .get(),
+  );
+  async function startWorkplaceRepair(
+    restart: Parameters<typeof finishWorkplaceRepair>[1],
+    execution: ConductorExecution,
+  ) {
+    if (!canStart()) return false;
+    const repairWorkplace = options.workplaceRepair;
+    if (!repairWorkplace?.available())
+      return finishWorkplaceRepair(store, restart, false, execution);
+    const ready = store.workflowWrite((db, audit) => {
+      const current = v2Task(db, restart.taskId);
+      const repair = latestRepair(db, restart.taskId);
+      if (
+        !current ||
+        current.revision !== restart.revision ||
+        goalWaiting(store, current.goalId) ||
+        goalNoteBoundaryHold(db, current.goalId) ||
+        store.v2GoalDiscardRequested(current.goalId) ||
+        hasLiveWork(db, restart.taskId) ||
+        repair?.status !== "repairing" ||
+        repair.executionId !== restart.executionId ||
+        repair.action !== workplaceAction
+      )
+        return false;
+      audit.append("task.repair-action-started", "task", restart.taskId, {
+        executionId: restart.executionId,
+        revision: restart.revision,
+        action: workplaceAction,
+      });
+      return true;
+    }, execution);
+    if (!ready) return finishWorkplaceRepair(store, restart, false, execution);
+    let fixed = false;
+    try {
+      store.authorizeConductorEffect(true, execution);
+      fixed = await repairWorkplace.restart(restart.executionId);
+    } catch (error) {
+      if (mustPropagate(error)) throw error;
+    }
+    conductorResult(store, fixed ? undefined : "failed");
+    return finishWorkplaceRepair(store, restart, fixed, execution);
+  }
+
+  if (pendingRestart && !taskBusy?.(pendingRestart.taskId)) {
+    if (pendingRestart.started || pendingRestart.ready)
+      return finishWorkplaceRepair(
+        store,
+        pendingRestart,
+        !!pendingRestart.ready,
+      );
+    const state = store.v2Task(pendingRestart.taskId);
+    if (
+      state &&
+      (await dispatch(
+        { work: "investigate", task: state },
+        trySlot,
+        (_, execution) => startWorkplaceRepair(pendingRestart, execution),
+      ))
+    )
+      return true;
+  }
+  if (!canStart()) return false;
+  const candidates = store.workflowRead((db) =>
+    db
+      .query<{ taskId: string }>(
+        `SELECT s.task_id AS taskId FROM task_stages s JOIN goals g ON g.id = s.goal_id
+        JOIN tasks t ON t.id = s.task_id
+        WHERE g.status = 'active' AND t.status = 'registered' AND s.hold_reason IS NOT NULL
+          AND NOT ${v2GoalDiscardAuthorized("g.id")}
+          AND s.stage NOT IN ('done', 'withdrawn') ORDER BY s.updated_at, s.task_id`,
+      )
+      .all()
+      .flatMap(({ taskId }) => {
+        if (taskBusy?.(taskId)) return [];
+        const state = v2Task(db, taskId);
+        if (!state) return [];
+        const run = v2InvestigatorRun(db, state);
+        const reviewConcern =
+          state.stage === "ai-review" && state.holdReason === "review-concern"
+            ? {
+                ...v2ReviewConcernEvidence(db, state),
+                repeated: v2PriorReviewConcern(db, state),
+              }
+            : undefined;
+        const reviewConcernExpired =
+          reviewConcern &&
+          !run &&
+          !reviewConcernRecoveryPending(state.updatedAt, now());
+        const hostCause = hostRepairCause(state.holdReason);
+        if (
+          !run &&
+          !reviewConcernExpired &&
+          ((!investigate && !replanHold(state.holdReason) && !reviewConcern) ||
+            goalNoteBoundaryHold(db, state.goalId) ||
+            goalWaiting(store, state.goalId) ||
+            v2RecoveryWait(db, state) ||
+            (state.stage === "plan" &&
+              state.holdReason === "base-unavailable") ||
+            hostRetryReasons.has(state.holdReason!))
+        )
+          return [];
+        const held = heldDiagnosisContext(db, state, now());
+        const previous = held.prior.find((entry) =>
+          sameRecoveryCause(entry.cause, held.cause),
+        );
+        const lastRepair = latestRepair(db, taskId);
+        const failedRepairCause =
+          lastRepair?.status === "failed" &&
+          lastRepair.action &&
+          lastRepair.revision === state.revision
+            ? lastRepair.cause
+            : undefined;
+        const repair =
+          run?.repair ??
+          (held.stop.kind === "human-only" &&
+          held.stop.diagnosable &&
+          retryableStages.has(state.stage)
+            ? (hostCause ??
+              failedRepairCause ??
+              repairClass(previous?.diagnosis?.class ?? null))
+            : undefined);
+        const snapshot =
+          v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+        return [
+          {
+            state,
+            context: {
+              ...held,
+              run,
+              reviewConcern,
+              reviewConcernExpired,
+              repair,
+              replacedTaskDiagnosis: diagnosisOrigin(db, state),
+              mayReplaceTask:
+                state.prNumber === null &&
+                retryableStages.has(state.stage) &&
+                !!goalPlanner &&
+                plannerCreatedTask(db, state.taskId),
+              stageRetries: reviewConcern
+                ? 0
+                : snapshot.attempts.filter(
+                    ({ kind, cause }) =>
+                      kind === "investigator-stage-retry" &&
+                      cause.stage === state.stage &&
+                      (cause.stage !== "ai-review" ||
+                        cause.target !== "review-concern"),
+                  ).length,
+              exhausted: !!assessRecoveryBudget(budget, snapshot).exhaustion,
+            },
+          },
+        ];
+      }),
+  );
+  let handedOff = false;
+  const pending = candidates.flatMap(({ state, context }) => {
+    if (replanHold(state.holdReason))
+      return [{ state, context, roundLimit: 0, attachment: false }];
+    if (state.holdReason === "replan-retry-limit") return [];
+    if (state.holdReason === "repeated-scope-request") return [];
+    if (
+      state.holdReason === "replan-limit" &&
+      store.workflowRead(
+        (db) =>
+          scopeRoute(db, state)?.action === "human" ||
+          scopeRoute(db, { ...state, revision: state.revision - 1 })?.action ===
+            "replan",
+      )
+    )
+      return [];
+    const { stop, cause, prior, run, reviewConcern } = context;
+    if (prior[0]?.revision === state.revision) return [];
+    const task = store.getTask(state.taskId);
+    if (!task) return [];
+    const roundLimit = taskRoundLimit(task.content.budgets.maxRetries);
+    const limit =
+      stop.kind === "budget-exhausted"
+        ? stop.code
+        : state.roundTrips >= roundLimit
+          ? "round-trip-limit"
+          : state.collisions >= collisionLimit
+            ? "collision-limit"
+            : null;
+    const eligible = stop.kind === "human-only" && stop.diagnosable;
+    let attachment =
+      stop.kind === "budget-exhausted" && stop.code !== "task-budget";
+    if (!run) {
+      if (context.reviewConcernExpired) {
+        const changed = store.workflowWrite((db, audit) => {
+          if (
+            v2Task(db, state.taskId)?.revision !== state.revision ||
+            store.v2GoalDiscardRequested(state.goalId) ||
+            v2InvestigatorRun(db, state) ||
+            hasLiveWork(db, state.taskId)
+          )
+            return false;
+          return finishUnstartedReviewConcern(
+            db,
+            audit,
+            state,
+            cause,
+            "investigator-human",
+            "review-concern-recovery-timeout",
+          );
+        });
+        if (changed) handedOff = true;
+        return [];
+      }
+      if (reviewConcern?.repeated)
+        return [{ state, context, roundLimit, attachment }];
+      if (!eligible && !attachment) return [];
+      if (eligible && (context.exhausted || limit)) {
+        // Commit the Operator hold before asking for a slot on a later tick.
+        const reason = context.exhausted ? "task-budget" : limit!;
+        if (
+          store.transitionV2Task(state.taskId, state.revision, {
+            stage: state.stage,
+            reason,
+            holdReason: reason,
+            investigatorOriginalHold: state.holdReason!,
+          })
+        )
+          handedOff = true;
+        return [];
+      }
+      if (
+        context.exhausted ||
+        (attachment &&
+          prior[0]?.revision === state.revision - 1 &&
+          prior[0].decision.reason === state.holdReason)
+      )
+        return [];
+      const repeated = prior.find((entry) =>
+        sameRecoveryCause(entry.cause, cause),
+      );
+      if (repeated && !context.repair && !reviewConcern) {
+        if (attachment) return [];
+        const changed = store.workflowWrite((db, audit) => {
+          if (v2Task(db, state.taskId)?.revision !== state.revision) return;
+          audit.append("task.investigator-finished", "task", state.taskId, {
+            revision: state.revision,
+            executionId: repeated.executionId,
+            cause,
+            decision: { action: "human", reason: "repeat-hold" },
+          });
+          return transitionV2Task(db, audit, state.taskId, state.revision, {
+            stage: state.stage,
+            reason: "repeat-hold",
+            holdReason: "investigator-human",
+            investigatorOriginalHold: state.holdReason!,
+          });
+        });
+        if (changed) handedOff = true;
+        return [];
+      }
+    } else {
+      attachment = run.attachment;
+    }
+
+    return [{ state, context, roundLimit, attachment }];
+  });
+  if (handedOff) return true;
+
+  async function runWork(
+    { state, context, roundLimit, attachment }: (typeof pending)[number],
+    acquire: () => Promise<(() => void) | undefined>,
+    execution: ConductorExecution,
+  ) {
+    if (replanHold(state.holdReason))
+      return replan(
+        options,
+        state,
+        now,
+        acquire,
+        canContinue,
+        canStart,
+        execution,
+      );
+    const { stop, cause, run, reviewConcern } = context;
+    const reviewSources = reviewConcernSources(
+      reviewConcern?.notes,
+      reviewConcern?.rawAnswer,
+    );
+    if (
+      !run &&
+      reviewConcern &&
+      (reviewConcern.repeated || !reviewConcern.findings || !investigate)
+    ) {
+      if (!canStart()) return false;
+      let boundary: string | undefined;
+      try {
+        if (reviewSources.length) {
+          await builtInCredentialScanner(...reviewSources);
+          if (scan && scan !== builtInCredentialScanner)
+            await scan(...reviewSources);
+        }
+      } catch (error) {
+        boundary = credentialHoldReason(error);
+      }
+      if (!canStart()) return false;
+      if (boundary) recordConductorBoundary(store, boundary, execution);
+      return store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          goalWaiting(store, state.goalId) ||
+          goalNoteBoundaryHold(db, state.goalId) ||
+          hasLiveWork(db, state.taskId)
+        )
+          return false;
+        let hold: string | null = boundary ?? null;
+        if (!hold) {
+          if (reviewConcern.repeated) hold = "investigator-human";
+          else if (state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT)
+            hold = "journal-attempt-limit";
+          else if (
+            !recordV2RecoveryAttempt(db, audit, state.taskId, budget, {
+              kind: "investigator-stage-retry",
+              cause,
+            }).ok
+          )
+            hold = "task-budget";
+        }
+        return finishUnstartedReviewConcern(
+          db,
+          audit,
+          state,
+          cause,
+          hold,
+          hold === "investigator-human"
+            ? "repeat-hold"
+            : (hold ?? "investigator-stage-retry"),
+          !reviewConcern.repeated && reviewConcern.findings && !investigate
+            ? "investigator-unavailable"
+            : undefined,
+        );
+      }, execution);
+    }
+    let workplaceRestart:
+      Parameters<typeof finishWorkplaceRepair>[1] | undefined;
+    const finish = (
+      launch: Pick<InvestigatorRun, "executionId" | "cause" | "repair">,
+      result: DiagnosisResult | "failed",
+      elapsedMs: number,
+      failure?: string,
+      canResume = false,
+    ) => {
+      if (failure) recordConductorBoundary(store, failure);
+      return store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          v2InvestigatorRun(db, state)?.executionId !== launch.executionId ||
+          store.v2GoalDiscardRequested(state.goalId)
+        )
+          return false;
+        if (elapsedMs > 0)
+          recordV2RecoveryDuration(db, audit, state, elapsedMs);
+        const snapshot =
+          v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+        const routing: DiagnosisState = {
+          stop,
+          taskBudgetExhausted: !!assessRecoveryBudget(budget, snapshot)
+            .exhaustion,
+          roundTrips: state.roundTrips,
+          roundTripLimit: roundLimit,
+          collisions: state.collisions,
+          collisionLimit,
+          stageRetries: context.stageRetries,
+          stageRetryLimit: INVESTIGATOR_STAGE_RETRY_LIMIT,
+          consecutiveReplans: consecutiveDiagnosisReplans(db, state.goalId),
+          mayReplaceTask: context.mayReplaceTask,
+          holds: {
+            policy: "pr6",
+            previouslyDiagnosedCauses: [],
+            currentCause: cause,
+            ...(context.replacedTaskDiagnosis && {
+              replacedTaskDiagnosis: context.replacedTaskDiagnosis,
+            }),
+          },
+        };
+        const diagnosis =
+          result !== "failed" && result.ok ? result.diagnosis : undefined;
+        const draft = diagnosis?.repairDraft && {
+          ...diagnosis.repairDraft,
+          suggestedIntegration:
+            diagnosis.repairDraft.trustBoundary === "clear"
+              ? ("auto-merge" as const)
+              : ("pr-only" as const),
+        };
+        const detectedRepair =
+          diagnosis?.class === "ab-code"
+            ? "ab-code"
+            : repairClass(diagnosis?.class ?? null);
+        let decision = routeDiagnosis(result, routing);
+        const firstReviewConcern = reviewConcern && !reviewConcern.repeated;
+        // Raw Reviewer output is evidence for diagnosis. A fresh Reviewer
+        // must produce actionable findings before a return to the Executor.
+        const rawOnlyExecutorFix =
+          decision.action === "executor-fix" &&
+          firstReviewConcern &&
+          reviewConcern.findings &&
+          !reviewConcern.reviewNotes;
+        const retryReviewFailure =
+          firstReviewConcern &&
+          (!failure || failure === "investigator-interrupted") &&
+          [
+            "unknown-class",
+            "invalid-diagnosis",
+            "investigator-failed",
+          ].includes(decision.reason)
+            ? decision.reason
+            : undefined;
+        const retryReview = retryReviewFailure || rawOnlyExecutorFix;
+        const repair =
+          investigate &&
+          !attachment &&
+          diagnosis?.class !== "task-content" &&
+          !(reviewConcern && (retryReview || diagnosis?.class === "unknown")) &&
+          retryableStages.has(state.stage)
+            ? (launch.repair ?? detectedRepair)
+            : undefined;
+        if (retryReview)
+          decision = {
+            action: "retry-stage",
+            reason: "unknown-review-concern",
+            stageRetries: 1,
+          };
+        const prerequisite = failure && humanRepairPrerequisite(failure);
+        const proposedRepair = repairAction(diagnosis?.recommended);
+        const atRepairLimit =
+          !!repair &&
+          !launch.repair &&
+          repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS;
+        if (repair && !launch.repair && !atRepairLimit)
+          recordRepair(
+            audit,
+            state,
+            repair,
+            { status: "investigating" },
+            launch.executionId,
+          );
+        if (
+          repair &&
+          failure !== "credential-leak" &&
+          failure !== "scan-incomplete"
+        ) {
+          if (atRepairLimit)
+            decision = { action: "human", reason: "repair-attempt-limit" };
+          else if (
+            diagnosis &&
+            proposedRepair &&
+            canContinue() &&
+            !store.hostCheckJob() &&
+            !goalWaiting(store, state.goalId) &&
+            !goalNoteBoundaryHold(db, state.goalId) &&
+            !hasLiveWork(db, state.taskId) &&
+            !executorQuestion(db, state)?.pending &&
+            stop.kind === "human-only" &&
+            stop.diagnosable &&
+            diagnosis.class !== "unknown" &&
+            !routing.taskBudgetExhausted &&
+            state.roundTrips < roundLimit &&
+            state.collisions < collisionLimit
+          ) {
+            if (
+              repairActionUsage(db, state.taskId, proposedRepair).attempts >=
+              repairActionLimits[proposedRepair]
+            )
+              decision = { action: "human", reason: "repair-action-limit" };
+            else if (
+              (proposedRepair === "resume-task" && !canResume) ||
+              (proposedRepair === "release-slot" &&
+                (!canResume ||
+                  !state.baseMainCommit ||
+                  v2SlotReleased(db, state.taskId))) ||
+              (proposedRepair === "restart-task-vm" &&
+                state.stage === "plan") ||
+              (proposedRepair === workplaceAction &&
+                !options.workplaceRepair?.available())
+            )
+              decision = { action: "human", reason: "repair-action-rejected" };
+            else
+              decision =
+                proposedRepair === "retry-stage"
+                  ? {
+                      action: proposedRepair,
+                      reason: "recommended-retry-stage",
+                      stageRetries: context.stageRetries + 1,
+                    }
+                  : {
+                      action: proposedRepair,
+                      reason: "recommended-repair-action",
+                    };
+          } else if (
+            decision.action !== "human" ||
+            diagnosis?.recommended === "replan" ||
+            diagnosis?.recommended === "executor-fix"
+          )
+            decision = { action: "human", reason: "repair-action-rejected" };
+        }
+        if (failure === "credential-leak" || failure === "scan-incomplete")
+          decision = { action: "human", reason: "hard-stop" };
+        if (
+          decision.action === "executor-fix" &&
+          (!state.workSessionId ||
+            !state.baseMainCommit ||
+            !retryableStages.has(state.stage))
+        )
+          decision = {
+            action: "human",
+            reason: "executor-session-unavailable",
+          };
+        if (
+          decision.action === "retry-stage" &&
+          !retryableStages.has(state.stage)
+        )
+          decision = { action: "human", reason: "stage-not-retryable" };
+        if (
+          (decision.action === "retry-stage" ||
+            decision.action === "restart-task-vm" ||
+            decision.action === "executor-fix") &&
+          state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT
+        )
+          decision = { action: "human", reason: "journal-attempt-limit" };
+
+        const roundTripLimitReached =
+          decision.action === "executor-fix" &&
+          decision.roundTrips >= roundLimit;
+        if (roundTripLimitReached)
+          decision = { action: "human", reason: "round-trip-limit" };
+        const requestedAction = repairAction(decision.action);
+        if (requestedAction) {
+          const recorded = recordV2RecoveryAttempt(
+            db,
+            audit,
+            state.taskId,
+            budget,
+            {
+              kind:
+                requestedAction === "retry-stage"
+                  ? "investigator-stage-retry"
+                  : "investigator-repair-action",
+              cause,
+            },
+          );
+          if (!recorded.ok)
+            decision = { action: "human", reason: "task-budget" };
+        }
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision,
+          executionId: launch.executionId,
+          cause: launch.cause,
+          ...(diagnosis && {
+            classification: diagnosis.class,
+            recommended: diagnosis.recommended,
+            evidenceDigest: contentDigest(diagnosis.evidence),
+          }),
+          decision,
+          ...((failure ?? retryReviewFailure) && {
+            failure: failure ?? retryReviewFailure,
+          }),
+        });
+        if (diagnosis) {
+          const { repairDraft: _draft, ...record } = diagnosis;
+          db.query("INSERT INTO v2_diagnoses VALUES (?, ?, ?)").run(
+            launch.executionId,
+            state.taskId,
+            JSON.stringify(record),
+          );
+        }
+        const change = (fields: Parameters<typeof transitionV2Task>[4]) =>
+          transitionV2Task(db, audit, state.taskId, state.revision, fields);
+        if (launch.repair && !investigate) {
+          recordRepair(
+            audit,
+            state,
+            launch.repair,
+            {
+              status: "failed",
+              reason: "investigator-interrupted",
+            },
+            launch.executionId,
+          );
+          if (!reviewConcern) return true;
+        }
+        if (failure === "credential-leak" || failure === "scan-incomplete")
+          return !!change({
+            stage: state.stage,
+            reason: failure,
+            holdReason: failure,
+            investigatorOriginalHold: state.holdReason!,
+          });
+        if (prerequisite && !attachment) {
+          if (repair)
+            recordRepair(
+              audit,
+              { ...state, revision: state.revision + 1 },
+              repair,
+              { status: "failed", reason: prerequisite },
+              launch.executionId,
+            );
+          return !!change({
+            stage: state.stage,
+            reason: prerequisite,
+            holdReason: prerequisite,
+          });
+        }
+        if (repair) {
+          const next = { ...state, revision: state.revision + 1 };
+          const action = repairAction(decision.action);
+          if (action) {
+            audit.append(
+              "task.repair-action-authorized",
+              "task",
+              state.taskId,
+              {
+                action,
+                executionId: launch.executionId,
+                revision: next.revision,
+                stage: state.stage,
+                attempt: state.journalAttempt,
+                ...(action === workplaceAction && {
+                  component: "Concierge",
+                  deferred: true,
+                }),
+              },
+            );
+            recordRepair(
+              audit,
+              next,
+              repair,
+              { status: "repairing", action },
+              launch.executionId,
+            );
+            if (action === workplaceAction) {
+              if (
+                !change({
+                  stage: state.stage,
+                  reason: "investigator-workplace-restart",
+                })
+              )
+                return false;
+              workplaceRestart = {
+                taskId: state.taskId,
+                revision: next.revision,
+                executionId: launch.executionId,
+              };
+              return true;
+            }
+          } else {
+            const reason = failure ?? decision.reason;
+            recordRepair(
+              audit,
+              next,
+              repair,
+              {
+                status: "failed",
+                reason,
+                ...(reason === "repair-action-limit" &&
+                  proposedRepair && { action: proposedRepair }),
+                ...(draft && { draft }),
+              },
+              launch.executionId,
+            );
+            const holdReason =
+              decision.reason === "task-budget" ||
+              decision.reason === "round-trip-limit" ||
+              decision.reason === "collision-limit" ||
+              decision.reason === "journal-attempt-limit"
+                ? decision.reason
+                : "repair-failed";
+            return !!change({
+              stage: state.stage,
+              reason: holdReason,
+              holdReason,
+              investigatorOriginalHold: state.holdReason!,
+            });
+          }
+        }
+        if (attachment) {
+          if (draft)
+            recordRepair(
+              audit,
+              state,
+              "ab-code",
+              {
+                status: "failed",
+                reason: decision.reason,
+                draft,
+              },
+              launch.executionId,
+            );
+          return true;
+        }
+        if (decision.action === "executor-fix") {
+          const notes = buildFeedbackBundle({
+            round: decision.roundTrips,
+            roundLimit,
+            failedChecks: context.checks
+              .filter(({ status }) => status === "failed")
+              .map(({ name, location, result }) => {
+                const details = result
+                  ? (JSON.parse(result) as {
+                      exitCode?: number | null;
+                      lastLines?: string[];
+                    })
+                  : {};
+                return {
+                  name,
+                  location,
+                  exitCode: details?.exitCode ?? null,
+                  tail: Array.isArray(details?.lastLines)
+                    ? details.lastLines.join("\n")
+                    : "",
+                };
+              }),
+            // A diagnosis can quote the raw Reviewer diagnostic in its references.
+            ...(diagnosis && {
+              diagnosis:
+                reviewConcern?.findings && !reviewConcern.reviewNotes
+                  ? { ...diagnosis, evidence: [] }
+                  : diagnosis,
+            }),
+            ...(reviewConcern?.reviewNotes && {
+              review: { review: "concern", notes: reviewConcern.reviewNotes },
+            }),
+          });
+          saveV2CheckEvidence(
+            db,
+            state.taskId,
+            state.revision + 1,
+            "feedback",
+            {
+              notes,
+              candidate: state.candidateCommit,
+              digest: state.candidateDigest,
+              diagnosis: true,
+              previous:
+                v2ExecutorCheckpoint(db, state)?.commit ??
+                state.candidateCommit,
+            },
+          );
+          return !!change({
+            stage: "implement",
+            reason: "investigator-executor-fix",
+            holdReason: null,
+            roundTrips: decision.roundTrips,
+            journalAttempt: state.journalAttempt + 1,
+          });
+        }
+        if (
+          decision.action === "retry-stage" ||
+          decision.action === "restart-task-vm"
+        )
+          return !!change({
+            stage: state.stage,
+            reason:
+              decision.action === "retry-stage"
+                ? "investigator-stage-retry"
+                : "investigator-restart-task-vm",
+            holdReason: null,
+            journalAttempt: state.journalAttempt + 1,
+          });
+        if (
+          decision.action === "resume-task" ||
+          decision.action === "release-slot"
+        )
+          return !!change({
+            stage: state.stage,
+            reason:
+              decision.action === "resume-task"
+                ? "investigator-resume-task"
+                : "investigator-release-slot",
+            holdReason: null,
+          });
+        const hold =
+          decision.action === "replan"
+            ? "investigator-replan"
+            : [
+                  "task-budget",
+                  "stage-retry-limit",
+                  "round-trip-limit",
+                  "replan-limit",
+                  "journal-attempt-limit",
+                ].includes(decision.reason)
+              ? decision.reason
+              : "investigator-human";
+        return !!change({
+          stage: state.stage,
+          reason: decision.reason,
+          holdReason: hold,
+          investigatorOriginalHold: state.holdReason!,
+          ...(roundTripLimitReached && { roundTrips: roundLimit }),
+        });
+      }, execution);
+    };
+
+    if (run) return finish(run, "failed", 0, "investigator-interrupted");
+    if (!investigate || !canStart()) return false;
+    const handOffReviewConcern = (reason: string) =>
+      !!reviewConcern &&
+      store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          v2InvestigatorRun(db, state) ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          hasLiveWork(db, state.taskId)
+        )
+          return false;
+        return finishUnstartedReviewConcern(
+          db,
+          audit,
+          state,
+          cause,
+          "investigator-human",
+          reason,
+        );
+      }, execution);
+    if (reviewConcern && !store.getGoalNote(state.goalId))
+      return handOffReviewConcern("missing-goal-note");
+    if (!store.prepareGoalHandoffs(state.goalId, execution))
+      return handOffReviewConcern("goal-handoff-unavailable");
+    const preparedNote = store.getGoalNote(state.goalId);
+    const exhaustedAction =
+      context.repair &&
+      store.workflowRead((db) => {
+        const repair = latestRepair(db, state.taskId);
+        if (
+          repair?.status !== "failed" ||
+          !repair.action ||
+          repair.revision !== state.revision ||
+          repair.action === workplaceAction
+        )
+          return undefined;
+        if (
+          repairActionUsage(db, state.taskId, repair.action).attempts >=
+          repairActionLimits[repair.action]
+        )
+          return repair.action;
+      });
+    const blockedRepair = !context.repair
+      ? null
+      : exhaustedAction && exhaustedAction !== "retry-stage"
+        ? "repair-action-limit"
+        : !preparedNote
+          ? "missing-goal-note"
+          : store.workflowRead((db) => repairAttempts(db, state.taskId)) >=
+              MAX_TASK_REPAIRS
+            ? "repair-attempt-limit"
+            : null;
+    if (context.repair && blockedRepair) {
+      const repair = context.repair;
+      return store.workflowWrite((db, audit) => {
+        if (
+          v2Task(db, state.taskId)?.revision !== state.revision ||
+          v2InvestigatorRun(db, state) ||
+          store.hostCheckJob() ||
+          goalWaiting(store, state.goalId) ||
+          goalNoteBoundaryHold(db, state.goalId) ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          hasLiveWork(db, state.taskId)
+        )
+          return false;
+        const reason = blockedRepair;
+        recordRepair(
+          audit,
+          { ...state, revision: state.revision + 1 },
+          repair,
+          {
+            status: "failed",
+            reason,
+            ...(exhaustedAction && { action: exhaustedAction }),
+          },
+        );
+        return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason,
+          holdReason: "repair-failed",
+          investigatorOriginalHold: state.holdReason!,
+        });
+      }, execution);
+    }
+    if (!preparedNote) return handOffReviewConcern("missing-goal-note");
+    let release: (() => void) | undefined;
+    try {
+      release = await acquire();
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      return !!store.transitionV2Task(
+        state.taskId,
+        state.revision,
+        {
+          stage: state.stage,
+          reason: "config-invalid",
+          holdReason: "config-invalid",
+          investigatorOriginalHold: state.holdReason!,
+        },
+        execution,
+      );
+    }
+    if (!release) return false;
+    let transitioned: boolean;
+    try {
+      if (!canStart()) return false;
+      const executionId = randomUUID();
+      const launch = {
+        revision: state.revision,
+        executionId,
+        cause,
+        attachment,
+        ...(context.repair && !attachment && { repair: context.repair }),
+      };
+      const recordStart = (boundary?: string) =>
+        canStart() &&
+        store.workflowWrite((db, audit) => {
+          if (
+            v2Task(db, state.taskId)?.revision !== state.revision ||
+            v2InvestigatorRun(db, state) ||
+            store.hostCheckJob() ||
+            goalWaiting(store, state.goalId) ||
+            goalNoteBoundaryHold(db, state.goalId) ||
+            store.v2GoalDiscardRequested(state.goalId) ||
+            hasLiveWork(db, state.taskId) ||
+            (launch.repair &&
+              repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS)
+          )
+            return false;
+          const result = recordV2RecoveryAttempt(
+            db,
+            audit,
+            state.taskId,
+            budget,
+            {
+              kind: "investigator-call",
+              cause,
+            },
+          );
+          if (!result.ok) {
+            if (reviewConcern)
+              return (
+                finishUnstartedReviewConcern(
+                  db,
+                  audit,
+                  state,
+                  cause,
+                  boundary ?? "task-budget",
+                  boundary ?? "task-budget",
+                ) && "held"
+              );
+            return false;
+          }
+          audit.append(
+            "task.investigator-started",
+            "task",
+            state.taskId,
+            launch,
+          );
+          if (launch.repair)
+            recordRepair(
+              audit,
+              state,
+              launch.repair,
+              { status: "investigating" },
+              executionId,
+            );
+          return true;
+        }, execution);
+      const started = durationNow();
+      let result: DiagnosisResult | "failed" = "failed";
+      let failure: string | undefined;
+      let recorded = false;
+      try {
+        const executionTrace = store.workflowRead((db) =>
+          db
+            .query<{ id: string; data: string }>(
+              `SELECT x.id, (
+                SELECT json_group_array(json_object('kind', recent.kind, 'data', json(recent.data)))
+                FROM (SELECT kind, data FROM events e
+                  WHERE e.subject_kind = 'execution' AND e.subject_id = x.id
+                    AND length(e.data) <= 8192 ORDER BY e.rowid DESC LIMIT 12) recent
+              ) AS data
+              FROM (SELECT id FROM executions WHERE task_id = ? ORDER BY rowid DESC LIMIT 3) x`,
+            )
+            .all(state.taskId),
+        );
+        const journal = await options
+          .readInvestigatorJournal?.(state.taskId, state.journalAttempt)
+          .catch(() => undefined);
+        const originalHold =
+          store.workflowRead(
+            (db) => investigatorOriginalHoldDetails(db, state)?.code,
+          ) ?? state.holdReason;
+        const scopeSignal =
+          originalHold === "needs-scope"
+            ? journal?.findLast(
+                (event) =>
+                  event.kind === "scope.requested" && event.status === "valid",
+              )
+            : originalHold === "no-changes"
+              ? journal?.at(-1)
+              : undefined;
+        let scopeRequest:
+          Awaited<ReturnType<typeof screenedScopeRequest>> | undefined;
+        if (
+          scopeSignal?.kind === "scope.requested" &&
+          scopeSignal.status === "valid" &&
+          options.readScopeNote
+        ) {
+          const read = options.readScopeNote;
+          try {
+            scopeRequest = await screenedScopeRequest(
+              scopeSignal,
+              (digest, limit) =>
+                read(state.taskId, state.journalAttempt, digest, limit),
+              scan,
+            );
+          } catch (error) {
+            if (credentialHoldReason(error) === "credential-leak")
+              throw new GoalPlannerFailure("credential-leak");
+          }
+        }
+        const trace = {
+          ...(scopeRequest && { scopeRequest }),
+          ...(options.workplaceRepair?.available() && {
+            workplace: { restartableComponent: "Concierge" },
+          }),
+          task: boundedRecords(
+            store
+              .listEvents({ subjectId: state.taskId, limit: 32 })
+              .filter(({ kind }) => kind !== "task.repair-state"),
+            16 * 1024,
+          ),
+          journal: boundedRecords(journal?.slice(-32) ?? [], 8 * 1024),
+          executions: boundedRecords(
+            executionTrace.map(({ id, data }) => ({
+              id,
+              events: boundedRecords(JSON.parse(data) as unknown[], 4096),
+            })),
+            12 * 1024,
+          ),
+          host: boundedRecords(
+            executionTrace.flatMap(({ id }) => {
+              const invocation = options.readInvestigatorHostTrace?.(id);
+              if (!invocation || typeof invocation !== "object") return [];
+              return Object.entries(invocation).flatMap(([kind, entries]) =>
+                Array.isArray(entries)
+                  ? entries
+                      .slice(-5)
+                      .map((record: unknown) => ({ id, kind, record }))
+                  : [],
+              );
+            }),
+            12 * 1024,
+          ),
+          reviewAnswers:
+            journal
+              ?.slice(
+                journal.findLastIndex(
+                  ({ kind }) => kind === "review.authorized",
+                ) + 1,
+              )
+              .filter(({ kind }) => kind === "review.answer") ?? [],
+        };
+        const checks = boundedRecords(
+          context.checks.map(({ result, ...check }) => ({
+            ...check,
+            result: result && JSON.parse(result),
+          })),
+          20 * 1024,
+        );
+        const guestOutput =
+          (await options.readInvestigatorGuestOutput?.(state.taskId)) ?? null;
+        const input = {
+          executionId,
+          taskId: state.taskId,
+          note: preparedNote,
+          trace,
+          checks,
+          guestOutput,
+          ...(reviewConcern?.findings && {
+            reviewFindings: reviewConcern.findings,
+          }),
+          ...(launch.repair &&
+            launch.repair !== "ab-code" && { repair: launch.repair }),
+        };
+        try {
+          const sources = [
+            ...strictSources({ trace, checks, guestOutput }),
+            ...reviewSources,
+          ];
+          await builtInCredentialScanner(...sources);
+          await scan?.(...sources);
+        } catch (error) {
+          throw new GoalPlannerFailure(credentialHoldReason(error));
+        }
+        // Evidence preparation can outlast a drain and reopening. Only
+        // charge the attempt once this reservation can still launch.
+        const admission = recordStart();
+        if (admission !== true) return admission === "held";
+        recorded = true;
+        store.authorizeConductorEffect(true, execution);
+        const answer = await investigate(input);
+        try {
+          const sources: string[] = typeof answer === "string" ? [answer] : [];
+          let decoded: unknown = answer;
+          if (
+            typeof answer === "string" &&
+            Buffer.byteLength(answer) <= 256 * 1024
+          ) {
+            try {
+              decoded = JSON.parse(answer);
+            } catch {
+              // The schema parser reports invalid JSON after the raw screen.
+            }
+          }
+          containsCredential(decoded, (source) => {
+            sources.push(source);
+            return false;
+          });
+          await builtInCredentialScanner(...sources);
+          await scan?.(...sources);
+        } catch (error) {
+          throw new GoalPlannerFailure(credentialHoldReason(error));
+        }
+        result = parseDiagnosis(answer, builtInCredentialMatch);
+        if (!result.ok && result.error === "credential-leak") {
+          failure = result.error;
+          recordConductorBoundary(store, failure, execution);
+        }
+      } catch (error) {
+        if (mustPropagate(error)) throw error;
+        if (
+          error instanceof GoalPlannerFailure &&
+          (["credential-leak", "scan-incomplete"].includes(error.code) ||
+            humanRepairPrerequisite(error.code))
+        )
+          failure = error.code;
+        if (failure) recordConductorBoundary(store, failure, execution);
+        // A preparation failure still needs a durable outcome while
+        // admission is open.
+        if (!recorded) {
+          const admission = recordStart(
+            failure === "credential-leak" || failure === "scan-incomplete"
+              ? failure
+              : undefined,
+          );
+          if (admission !== true) return admission === "held";
+        }
+      }
+      const recommended =
+        result !== "failed" && result.ok && result.diagnosis.recommended;
+      const canResume =
+        (recommended === "resume-task" || recommended === "release-slot") &&
+        (await options
+          .canResumeRepairAttempt?.(state)
+          .catch((error: unknown) => {
+            if (mustPropagate(error)) throw error;
+            return false;
+          })) === true;
+      conductorResult(store, result === "failed" ? "failed" : undefined);
+      transitioned = finish(
+        launch,
+        result,
+        Math.max(0, Math.floor(durationNow() - started)),
+        failure,
+        canResume,
+      );
+    } finally {
+      release();
+    }
+    if (workplaceRestart && canStart())
+      return startWorkplaceRepair(workplaceRestart, execution);
+    return transitioned;
+  }
+
+  for (const candidate of pending) {
+    const { state } = candidate;
+    const replanning = replanHold(state.holdReason);
+    const sourceKind =
+      state.holdReason === "scope-replan"
+        ? "task.scope-routed"
+        : "task.investigator-finished";
+    const replanningSource =
+      replanning &&
+      store.workflowRead((db) => ({
+        attempt: replanAttemptCount(db, state) + 1,
+        retry: replanRetry(db, state),
+        source: db
+          .query<{ id: string }>(
+            `SELECT id FROM events WHERE subject_id = ?
+        AND kind = ? ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(state.taskId, sourceKind),
+      }));
+    if (
+      replanningSource &&
+      replanningSource.attempt <= REPLAN_ATTEMPT_LIMIT &&
+      replanningSource.retry &&
+      now() < replanningSource.retry.at
+    )
+      continue;
+    const changed = await dispatch(
+      {
+        work: replanning ? "replan" : "investigate",
+        task: state,
+        goalId: state.goalId,
+        ...(replanningSource && {
+          attempt: replanningSource.attempt,
+          ...(replanningSource.retry && {
+            readyAt: replanningSource.retry.at,
+            readyEventId: replanningSource.retry.id,
+          }),
+          ...(replanningSource.source && {
+            triggerEventId: replanningSource.source.id,
+            triggerKind: sourceKind,
+          }),
+        }),
+      },
+      trySlot,
+      (acquire, execution) => runWork(candidate, acquire, execution),
+    );
+    if (changed) return true;
+  }
+  return false;
+}
+
+async function replan(
+  options: InvestigatorOptions,
+  state: V2Task,
+  now: () => number,
+  trySlot: () => Promise<(() => void) | undefined>,
+  canContinue: () => boolean,
+  canStart: () => boolean,
+  conductorExecution: ConductorExecution,
+) {
+  const { store, goalPlanner: planner, scan, currentMain } = options;
+  const fromScope = state.holdReason === "scope-replan";
+  const pending = store.workflowRead((db) => ({
+    attempts: replanAttemptCount(db, state),
+    retryAt: replanRetry(db, state)?.at ?? null,
+    recorded: fromScope ? undefined : v2Diagnosis(db, state.taskId),
+    scope: fromScope ? scopeRoute(db, state) : undefined,
+  }));
+  const diagnosis: Diagnosis | undefined =
+    pending.scope?.action === "replan"
+      ? {
+          class: "task-content",
+          recommended: "replan",
+          evidence: [{ kind: "trace", ref: "Executor needs-scope" }],
+        }
+      : pending.recorded?.diagnosis;
+  let authorizedExecution: string | undefined;
+  const fail = (reason: string, lastFailure?: string) => {
+    recordConductorBoundary(store, reason);
+    return store.workflowWrite((db, audit) => {
+      if (
+        v2Task(db, state.taskId)?.revision !== state.revision ||
+        (authorizedExecution &&
+          !replanAuthorized(
+            db,
+            state.taskId,
+            state.revision,
+            authorizedExecution,
+          ))
+      )
+        return false;
+      audit.append(
+        fromScope ? "task.scope-replan-finished" : "task.investigator-finished",
+        "task",
+        state.taskId,
+        {
+          executionId:
+            pending.recorded?.executionId ??
+            authorizedExecution ??
+            pending.scope?.executionId ??
+            null,
+          cause: pending.recorded?.cause ?? null,
+          revision: state.revision,
+          decision: { action: "human", reason },
+          ...(lastFailure && { lastFailure }),
+        },
+      );
+      const originalHold = fromScope
+        ? "needs-scope"
+        : investigatorOriginalHold(db, state, pending.recorded);
+      return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+        stage: state.stage,
+        reason,
+        ...(originalHold && { investigatorOriginalHold: originalHold }),
+        holdReason:
+          reason === "credential-leak" ||
+          reason === "scan-incomplete" ||
+          reason === "config-invalid"
+            ? reason
+            : fromScope &&
+                (reason === "replan-limit" || reason === "replan-retry-limit")
+              ? reason
+              : "investigator-human",
+      });
+    }, conductorExecution);
+  };
+  const scopeLimitReached = () =>
+    fromScope &&
+    store.workflowRead(
+      (db) =>
+        consecutiveDiagnosisReplans(db, state.goalId) >= DIAGNOSIS_REPLAN_LIMIT,
+    );
+  const scheduleRetry = (executionId: string, reason?: string) =>
+    store.workflowWrite((db, audit) => {
+      if (!replanAuthorized(db, state.taskId, state.revision, executionId))
+        return false;
+      audit.append(
+        "task.diagnosis-replan-retry-scheduled",
+        "task",
+        state.taskId,
+        {
+          revision: state.revision,
+          executionId,
+          retryAtMs: now() + BASE_RETRY_MS,
+          ...(reason && { reason }),
+        },
+      );
+      return true;
+    }, conductorExecution);
+  const retryScopeReplan = (reason: string) => {
+    if (!fromScope || !authorizedExecution) return fail(reason);
+    conductorResult(store, "failed");
+    if (scopeLimitReached()) return fail("replan-limit");
+    if (pending.attempts + 1 >= REPLAN_ATTEMPT_LIMIT)
+      return fail("replan-retry-limit", reason);
+    return scheduleRetry(authorizedExecution, reason);
+  };
+  if (scopeLimitReached()) return fail("replan-limit");
+  if (pending.attempts >= REPLAN_ATTEMPT_LIMIT)
+    return fail("replan-retry-limit");
+  if (!planner || !diagnosis) return fail("replacement-requires-human");
+  if ((pending.retryAt !== null && now() < pending.retryAt) || !canStart())
+    return false;
+  let release: (() => void) | undefined;
+  try {
+    release = await trySlot();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return fail("config-invalid");
+  }
+  if (!release) return false;
+  try {
+    let scopeRequest:
+      Awaited<ReturnType<typeof screenedScopeRequest>> | undefined;
+    if (fromScope) {
+      const evidence =
+        pending.scope &&
+        store.workflowRead((db) =>
+          scopeRequestForExecution(
+            db,
+            state.taskId,
+            pending.scope!.executionId,
+          ),
+        );
+      if (!evidence || !options.readScopeNote) return fail("scan-incomplete");
+      const read = options.readScopeNote;
+      try {
+        scopeRequest = await screenedScopeRequest(
+          evidence,
+          (digest, limit) =>
+            read(state.taskId, state.journalAttempt, digest, limit),
+          scan,
+        );
+      } catch (error) {
+        return fail(credentialHoldReason(error));
+      }
+    }
+    if (!store.prepareGoalHandoffs(state.goalId, conductorExecution))
+      return fail("goal-note-handoff-withheld");
+    const goal = store.getGoal(state.goalId);
+    const note = store.getGoalNote(state.goalId);
+    if (!goal || !note) return fail("missing-goal-note");
+    async function freshMain(finishingWork?: true) {
+      try {
+        return await currentMain({
+          fresh: true,
+          ...(finishingWork && { finishingWork }),
+        });
+      } catch (error) {
+        if (mustPropagate(error)) throw error;
+      }
+    }
+    const main = await freshMain();
+    if (!canStart()) return false;
+    if (scopeLimitReached()) return fail("replan-limit");
+    const executionId = randomUUID();
+    // The execution ID also binds the replacement answer to this one-shot turn.
+    const authorized = store.workflowWrite((db, audit) => {
+      const retryAt = replanRetry(db, state)?.at ?? null;
+      if (
+        v2Task(db, state.taskId)?.revision !== state.revision ||
+        goalNoteBoundaryHold(db, state.goalId) ||
+        replanAttemptCount(db, state) !== pending.attempts ||
+        (retryAt !== null && now() < retryAt) ||
+        !canStart()
+      )
+        return false;
+      audit.append("task.diagnosis-replan-authorized", "task", state.taskId, {
+        revision: state.revision,
+        executionId,
+      });
+      return true;
+    }, conductorExecution);
+    if (!authorized) return false;
+    authorizedExecution = executionId;
+    function waitForMain() {
+      if (fromScope) return retryScopeReplan("base-unavailable");
+      if (
+        !options.hasHostOutage?.() &&
+        pending.attempts + 1 < REPLAN_ATTEMPT_LIMIT
+      )
+        scheduleRetry(executionId);
+      return true;
+    }
+    if (!main) return waitForMain();
+    const replacement = {
+      taskId: state.taskId,
+      revision: state.revision,
+      diagnosis,
+    };
+    store.authorizeConductorEffect(true, conductorExecution);
+    const result = await planner.run({
+      goalId: state.goalId,
+      executionId,
+      conductorExecution,
+      main,
+      note,
+      replan: { ...replacement, ...(scopeRequest && { scopeRequest }) },
+      request: {
+        readNoteVersion: note.version,
+        triggerEventId: executionId,
+        main,
+        goalScope: goal.content.scope,
+        goalConcurrency: store.v2GoalConcurrency,
+        ...store.workflowRead((db) => plannerActiveTasks(db, goal.id)),
+        tasks: store.workflowRead((db) => plannerGoalTasks(db, goal.id)),
+        evidence: store
+          .workflowRead((db) => goalEvidenceCandidates(db, note))
+          .slice(0, 512),
+      },
+    });
+    conductorResult(store);
+    if (!canContinue()) return true;
+    const handoffs = note.sections["findings-handoff"];
+    const parsed = parsePlannerAnswer(result.answer, {
+      scan: builtInCredentialMatch,
+      criterionIds: [],
+      handoffs: {
+        available: handoffs
+          .filter(({ adoption }) => !adoption)
+          .map(({ provenance }) => provenance.sourceRecordId),
+        alreadyAdopted: handoffs
+          .filter(({ adoption }) => adoption)
+          .map(({ provenance }) => provenance.sourceRecordId),
+      },
+    });
+    if (!parsed.ok)
+      return parsed.error === "credential-leak"
+        ? fail(parsed.error)
+        : retryScopeReplan(parsed.error);
+    const { answer } = parsed;
+    if (
+      answer.kind !== "withdraw-and-next" ||
+      answer.taskId !== state.taskId ||
+      answer.tasks.length !== 1 ||
+      answer.readNoteVersion !== note.version ||
+      answer.triggerEventId !== executionId ||
+      result.invocationId !== executionId
+    )
+      return fromScope
+        ? retryScopeReplan("invalid-answer")
+        : fail("replacement-requires-human");
+    const profile = goal.content.scope.profiles[0];
+    if (!profile) return fail("task-constraints");
+    const nextAnswer = { ...answer, kind: "next" as const };
+    const task: TaskContent = plannerTask(goal, answer.tasks[0]!, profile);
+    try {
+      await builtInCredentialScanner(result.answer, ...strictSources(answer));
+      await scan?.(result.answer, ...strictSources(answer));
+      await screenGoalNoteWrite(scan, plannerRationale(nextAnswer));
+    } catch (error) {
+      return fail(credentialHoldReason(error));
+    }
+    await planner.validateTask?.(task, main);
+    const current = await freshMain(true);
+    if (!canContinue()) return true;
+    if (!current) return waitForMain();
+    if (current !== main) return retryScopeReplan("stale-planner-answer");
+    if (conductorExecution)
+      store.assertConductorExecutionCurrent(conductorExecution);
+    const reason = store.recordPlannerTask(
+      goal.id,
+      executionId,
+      result.invocationId,
+      nextAnswer,
+      [task],
+      replacement,
+    );
+    if (!reason) return true;
+    if (reason === "stale-planner-answer") return retryScopeReplan(reason);
+    return fail(scopeLimitReached() ? "replan-limit" : reason);
+  } catch (error) {
+    if (mustPropagate(error)) throw error;
+    const reason =
+      error instanceof GoalPlannerFailure ||
+      error instanceof OrchestratorStoreError
+        ? error.code
+        : error instanceof ContractError
+          ? "task-constraints"
+          : "planner-actor-failed";
+    if (
+      reason !== "credential-leak" &&
+      reason !== "scan-incomplete" &&
+      !canContinue()
+    )
+      return true;
+    if (
+      !(error instanceof GoalPlannerFailure && error.requiresOperator) &&
+      [
+        "stale-planner-answer",
+        "planner-actor-failed",
+        "actor-failed",
+        "timed-out",
+        "invalid-answer",
+        "invalid-json",
+        "task-constraints",
+        "directory-path",
+      ].includes(reason)
+    )
+      return retryScopeReplan(reason);
+    return fail(reason);
+  } finally {
+    release();
+  }
+}

@@ -1,0 +1,873 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  ConductorExecution,
+  reservedConductorExecutions,
+} from "../src/local-orchestrator/conductor-execution.ts";
+import { tickInvestigator } from "../src/local-orchestrator/investigator-runtime.ts";
+import { ConfigError } from "../src/config/messages.ts";
+import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
+import { escalateQuestion } from "../src/local-orchestrator/executor-question.ts";
+import { heldDiagnosisContext } from "../src/local-orchestrator/investigator-store.ts";
+import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
+import {
+  MAX_TASK_REPAIRS,
+  recordRepair,
+} from "../src/local-orchestrator/repair-store.ts";
+import {
+  finishV2HostCheck,
+  interruptV2HostCheck,
+} from "../src/local-orchestrator/v2-host-check-store.ts";
+import {
+  beginCheckRun,
+  MAX_V2_JOURNAL_ATTEMPT,
+  recordV2RecoveryAttempt,
+  recordV2RecoveryDuration,
+  type V2Task,
+} from "../src/local-orchestrator/workflow-store.ts";
+import {
+  at,
+  base,
+  candidate,
+  digest,
+  fixture,
+  type Options,
+} from "./conductor-fixture.ts";
+
+type Fixture = ReturnType<typeof fixture>;
+type Setup = (fixture: Fixture, state: V2Task) => void;
+type AuditFault =
+  | "task.stage-changed"
+  | "task.investigator-finished"
+  | "task.repair-action-finished"
+  | "task.repair-state"
+  | "task.question-escalated"
+  | "host-check.v2-settled"
+  | "task.hold-command-rejected"
+  | "task.scope-replan-finished";
+const now = Date.parse(at);
+const snapshotMode = process.env.AB_INVESTIGATOR_HOLD_SNAPSHOTS === "1";
+const legacy = process.env.AB_INVESTIGATOR_HOLD_LEGACY === "1";
+const protectedHolds = [
+  "withdraw-pending",
+  "planner-overturn-pending",
+  "merged-unbound",
+  "credential-leak",
+  "host-check-interrupted",
+] as const;
+
+function task(
+  f: Fixture,
+  stage: V2Task["stage"],
+  holdReason: string | null,
+  fields = {},
+) {
+  return f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage,
+    reason: "fixture-setup",
+    holdReason,
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    candidateDigest: digest,
+    ...fields,
+  })!;
+}
+
+function rejectAudit(f: Fixture, kind: AuditFault) {
+  f.store.workflowWrite((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER reject_fixture_audit BEFORE INSERT ON events
+    WHEN NEW.kind = '${kind}'
+      ${kind === "task.repair-state" ? "AND json_extract(NEW.data, '$.status') = 'failed'" : ""}
+    BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;
+  `),
+  );
+}
+
+function observations(f: Fixture) {
+  return f.store
+    .listEvents({ subjectId: f.taskId, limit: 100 })
+    .toReversed()
+    .filter(({ kind }) =>
+      /^(task\.(stage-changed|investigator-|scope-replan-|repair-|hold-command-rejected|question-|recovery-attempt|recovery-exhausted)|host-check\.|check\.)/.test(
+        kind,
+      ),
+    )
+    .map(({ kind, data }) => ({ kind, data }));
+}
+
+function snapshot(
+  f: Fixture,
+  label: string,
+  prior: ReturnType<typeof observations>,
+) {
+  if (!snapshotMode) return;
+  const {
+    updatedAt: _updatedAt,
+    taskId: _taskId,
+    goalId: _goalId,
+    ...state
+  } = f.stage();
+  const events = observations(f).slice(prior.length);
+  const value = JSON.stringify({ label, state, events })
+    .replaceAll(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "<id>")
+    .replaceAll(/lo\/task-[0-9a-f]{8}/g, "<branch>")
+    .replaceAll(/executor-[0-9a-f]{64}/g, "<session>")
+    .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>")
+    .replaceAll(/("elapsedMs":)\d+/g, (_match, key: string) => key + "0");
+  console.log("INVESTIGATOR_HOLD " + value);
+}
+
+const humanDiagnosis = {
+  class: "task-content",
+  recommended: "human",
+  evidence: [{ kind: "trace", ref: "Fixture held Task" }],
+};
+
+const regularOptions: Options = {
+  investigator: {
+    async investigate() {
+      return humanDiagnosis;
+    },
+  },
+};
+
+function repeatedCause(f: Fixture, state: V2Task) {
+  f.store.workflowWrite((db, audit) =>
+    audit.append("task.investigator-finished", "task", state.taskId, {
+      revision: state.revision - 1,
+      executionId: "previous-investigation",
+      cause: heldDiagnosisContext(db, state, now).cause,
+      decision: { action: "human", reason: "recommended-human" },
+    }),
+  );
+}
+
+function blockedRepair(f: Fixture, state: V2Task) {
+  f.store.workflowWrite((_db, audit) => {
+    for (let i = 0; i < MAX_TASK_REPAIRS; i++)
+      recordRepair(audit, state, "environment", { status: "investigating" });
+  });
+}
+
+function exhaustedRestart(f: Fixture, state: V2Task, started = true) {
+  const action = "restart-workplace-component";
+  const executionId = "pending-restart";
+  f.store.workflowWrite((_db, audit) => {
+    for (const id of ["old-restart", executionId]) {
+      audit.append("task.repair-action-authorized", "task", state.taskId, {
+        revision: state.revision,
+        action,
+        executionId: id,
+        deferred: true,
+      });
+      if (id === "old-restart")
+        audit.append("task.repair-action-finished", "task", state.taskId, {
+          action,
+          executionId: id,
+          status: "failed",
+        });
+    }
+    recordRepair(
+      audit,
+      state,
+      "environment",
+      { status: "repairing", action },
+      executionId,
+    );
+    if (started)
+      audit.append("task.repair-action-started", "task", state.taskId, {
+        executionId,
+      });
+  });
+}
+
+type InvestigatorCase = {
+  label: string;
+  to: string;
+  from?: string;
+  stage?: V2Task["stage"];
+  options?: Options;
+  fields?: object;
+  setup?: Setup;
+  audit?: AuditFault;
+};
+
+const investigatorCases: InvestigatorCase[] = [
+  {
+    label: "expired review",
+    from: "review-concern",
+    stage: "ai-review",
+    to: "investigator-human",
+    options: { clock: () => Date.now() + 86_400_000 },
+    audit: "task.investigator-finished",
+  },
+  {
+    label: "review journal limit",
+    from: "review-concern",
+    stage: "ai-review",
+    to: "journal-attempt-limit",
+    fields: { journalAttempt: MAX_V2_JOURNAL_ATTEMPT },
+  },
+  {
+    label: "elapsed task budget",
+    to: "task-budget",
+    options: {
+      recovery: { recoveryBudget: { maxElapsedMs: 60_000, maxAttempts: 10 } },
+    },
+    setup: (f, state) =>
+      f.store.workflowWrite((db, audit) => {
+        recordV2RecoveryDuration(db, audit, state, 60_000);
+      }),
+  },
+  {
+    label: "collision limit",
+    to: "collision-limit",
+    fields: { collisions: 3 },
+  },
+  {
+    label: "round trip limit",
+    to: "round-trip-limit",
+    fields: { roundTrips: 3 },
+  },
+  {
+    label: "repeat cause",
+    to: "investigator-human",
+    setup: repeatedCause,
+    audit: "task.investigator-finished",
+  },
+  {
+    label: "slot configuration",
+    to: "config-invalid",
+    options: {
+      onSlotRequest() {
+        throw new ConfigError("vmJobs", "Fixture refusal", "Fixture budget");
+      },
+    },
+  },
+  {
+    label: "diagnosis human",
+    to: "investigator-human",
+    audit: "task.investigator-finished",
+  },
+  {
+    label: "diagnosis credential",
+    to: "credential-leak",
+    options: {
+      investigator: {
+        async investigate() {
+          throw new GoalPlannerFailure("credential-leak");
+        },
+      },
+    },
+    audit: "task.investigator-finished",
+  },
+  {
+    label: "diagnosis prerequisite",
+    from: "env-missing",
+    to: "auth-required",
+    options: {
+      investigator: {
+        async investigate() {
+          throw new GoalPlannerFailure("auth-required");
+        },
+      },
+    },
+    audit: "task.repair-state",
+  },
+  {
+    label: "diagnosis repair failed",
+    from: "env-missing",
+    to: "repair-failed",
+    options: {
+      investigator: {
+        async investigate() {
+          return { ...humanDiagnosis, class: "environment" };
+        },
+      },
+    },
+  },
+  {
+    label: "blocked repair",
+    from: "env-missing",
+    to: "repair-failed",
+    setup: blockedRepair,
+    audit: "task.repair-state",
+  },
+  {
+    label: "workplace restart exhausted",
+    from: "env-missing",
+    to: "repair-failed",
+    setup: exhaustedRestart,
+    audit: "task.repair-action-finished",
+  },
+  {
+    label: "diagnosis replan failure",
+    from: "investigator-replan",
+    to: "investigator-human",
+    audit: "task.investigator-finished",
+  },
+  {
+    label: "scope replan failure",
+    from: "scope-replan",
+    stage: "implement",
+    to: "investigator-human",
+    audit: "task.scope-replan-finished",
+  },
+  {
+    label: "scope replan retry limit",
+    from: "scope-replan",
+    stage: "implement",
+    to: "replan-retry-limit",
+    setup: (f, state) =>
+      f.store.workflowWrite((_db, audit) => {
+        for (const executionId of ["first-replan", "second-replan"])
+          audit.append(
+            "task.diagnosis-replan-authorized",
+            "task",
+            state.taskId,
+            {
+              revision: state.revision,
+              executionId,
+            },
+          );
+      }),
+    audit: "task.scope-replan-finished",
+  },
+];
+
+for (const entry of investigatorCases)
+  for (const fault of [false, true]) {
+    const label = `${entry.label} audit failure ${fault}`;
+    test("investigator hold parity: " + label, async () => {
+      using f = fixture({ ...regularOptions, ...entry.options });
+      const before = task(
+        f,
+        entry.stage ?? "plan",
+        entry.from ?? "actor-failed",
+        entry.fields,
+      );
+      entry.setup?.(f, before);
+      const prior = observations(f);
+      if (fault) {
+        rejectAudit(f, entry.audit ?? "task.stage-changed");
+        await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+        assert.deepEqual(f.stage(), before);
+      } else {
+        assert.equal(await f.conductor().tick(), true);
+        assert.partialDeepStrictEqual(f.stage(), {
+          stage: before.stage,
+          revision: before.revision + 1,
+          journalAttempt: before.journalAttempt,
+          roundTrips: before.roundTrips,
+          holdReason: entry.to,
+        });
+        assert.ok(
+          !observations(f).some(
+            ({ kind }) => kind === "task.hold-command-rejected",
+          ),
+        );
+      }
+      snapshot(f, label, prior);
+    });
+  }
+
+for (const admission of [true, false])
+  for (const fault of [true, false]) {
+    const label = `review ${admission ? "admission budget" : "missing goal note"} audit failure ${fault}`;
+    test("investigator hold parity: " + label, async () => {
+      const recoveryBudget = { maxElapsedMs: 60_000, maxAttempts: 1 };
+      let spendBudget = false;
+      using f = fixture({
+        review: "concern",
+        reviewNotes: "A finding to diagnose.",
+        recovery: { recoveryBudget },
+        investigator: {
+          async investigate() {
+            assert.fail("recovery is blocked before admission");
+          },
+        },
+        async scan() {
+          if (!spendBudget) return;
+          spendBudget = false;
+          f.store.workflowWrite((db, audit) =>
+            recordV2RecoveryAttempt(db, audit, f.taskId, recoveryBudget, {
+              kind: "investigator-call",
+              cause: heldDiagnosisContext(db, f.stage(), now).cause,
+            }),
+          );
+        },
+      });
+      const conductor = f.conductor();
+      for (let i = 0; i < 4; i++) await conductor.tick();
+      const before = f.stage();
+      assert.equal(before.holdReason, "review-concern");
+      if (admission) spendBudget = true;
+      else f.store.getGoalNote = () => null;
+      const prior = observations(f);
+      if (fault) {
+        rejectAudit(f, "task.investigator-finished");
+        await assert.rejects(conductor.tick(), { code: "write-failed" });
+        assert.deepEqual(f.stage(), before);
+      } else {
+        assert.equal(await conductor.tick(), true);
+        assert.partialDeepStrictEqual(f.stage(), {
+          stage: before.stage,
+          journalAttempt: before.journalAttempt,
+          holdReason: admission ? "task-budget" : "investigator-human",
+        });
+      }
+      snapshot(f, label, prior);
+    });
+  }
+
+function investigatorTick(
+  f: Fixture,
+  options = regularOptions.investigator,
+  onDispatch?: () => void,
+) {
+  const { store } = f;
+  f.conductor();
+  return tickInvestigator(
+    { store, currentMain: async () => base, ...options },
+    { maxAttempts: 10, maxElapsedMs: 60_000 },
+    Date.now,
+    () => 0,
+    () => () => {},
+    () => true,
+    () => true,
+    async (target, _acquire, work) => {
+      onDispatch?.();
+      const execution = store.workflowRead(
+        (db) => new ConductorExecution("fixture-investigator", target, db),
+      );
+      reservedConductorExecutions.add(execution.id);
+      try {
+        return await store.runConductorExecution(execution, () =>
+          work(async () => () => {}, execution),
+        );
+      } finally {
+        reservedConductorExecutions.delete(execution.id);
+      }
+    },
+  );
+}
+
+function seedInterruptedInvestigation(f: Fixture, state: V2Task) {
+  f.store.workflowWrite((db, audit) =>
+    audit.append("task.investigator-started", "task", state.taskId, {
+      revision: state.revision,
+      executionId: "interrupted-investigation",
+      cause: heldDiagnosisContext(db, state, now).cause,
+      attachment: false,
+    }),
+  );
+}
+
+test("investigator hold parity: a stale candidate does not apply a failed result", async () => {
+  using f = fixture(regularOptions);
+  const { store } = f;
+  const before = task(f, "plan", "actor-failed", { collisions: 3 });
+  const execution = store.workflowRead(
+    (db) =>
+      new ConductorExecution(
+        "fixture-stale-investigator",
+        { work: "investigate", task: before },
+        db,
+      ),
+  );
+  const getTask = store.getTask.bind(store);
+  store.getTask = (taskId) => {
+    store.getTask = getTask;
+    task(f, "plan", "actor-failed");
+    return getTask(taskId);
+  };
+  reservedConductorExecutions.add(execution.id);
+  try {
+    assert.equal(
+      await store.runConductorExecution(execution, () => investigatorTick(f)),
+      false,
+    );
+  } finally {
+    reservedConductorExecutions.delete(execution.id);
+  }
+  assert.equal(f.stage().revision, before.revision + 1);
+  assert.equal(f.stage().holdReason, before.holdReason);
+  const events = store.listEvents({ subjectId: f.taskId, limit: 100 });
+  assert.equal(
+    events.some(({ kind }) => kind === "task.hold-command-rejected"),
+    false,
+  );
+  assert.deepEqual(
+    events
+      .filter(({ kind }) => kind === "conductor.result-applied")
+      .map(({ data }) => (data as { outcome: string }).outcome),
+    ["succeeded"],
+  );
+  assert.deepEqual(f.errors, []);
+});
+
+function assertRejected(f: Fixture, before: V2Task) {
+  assert.deepEqual(f.stage(), before);
+  const rejection = observations(f).filter(
+    ({ kind }) => kind === "task.hold-command-rejected",
+  );
+  assert.deepEqual(rejection, [
+    {
+      kind: "task.hold-command-rejected",
+      data: {
+        revision: before.revision,
+        stage: before.stage,
+        holdReason: before.holdReason,
+      },
+    },
+  ]);
+  assert.deepEqual(f.errors, [
+    { taskId: before.taskId, code: "hold-command-rejected" },
+  ]);
+}
+
+for (const hold of protectedHolds) {
+  test(`investigator hold corrupt: saved run on ${hold}`, async () => {
+    using f = fixture(regularOptions);
+    const before = task(f, "implement", hold);
+    seedInterruptedInvestigation(f, before);
+    const original = f.store.getTask(f.taskId)!;
+    const sibling = f.store.proposeTask(
+      { ...original.content, title: "Sibling", paths: ["docs/sibling.md"] },
+      { kind: "host" },
+    );
+    assert.equal(sibling.status, "registered");
+    f.store.transitionV2Task(
+      sibling.taskId,
+      f.store.v2Task(sibling.taskId)!.revision,
+      {
+        stage: "plan",
+        reason: "fixture-sibling",
+        holdReason: "actor-failed",
+      },
+    );
+    assert.equal(await investigatorTick(f), true);
+    if (legacy) {
+      assert.equal(f.stage().holdReason, "investigator-human");
+      assert.equal(f.stage().stage, before.stage);
+      return;
+    }
+    assertRejected(f, before);
+    assert.equal(
+      f.store.v2Task(sibling.taskId)?.holdReason,
+      "investigator-human",
+    );
+    assert.equal(await investigatorTick(f), false);
+    assertRejected(f, before);
+  });
+}
+
+test("investigator hold corrupt: a saved restart cannot authorize another effect", async () => {
+  let restarts = 0;
+  using f = fixture();
+  const before = task(f, "implement", "credential-leak");
+  exhaustedRestart(f, before, false);
+  await investigatorTick(f, {
+    workplaceRepair: {
+      available: () => true,
+      async restart() {
+        restarts++;
+        return false;
+      },
+    },
+  });
+  if (legacy) {
+    assert.equal(restarts, 1);
+    assert.equal(f.stage().holdReason, "repair-failed");
+    assert.equal(f.stage().stage, before.stage);
+    return;
+  }
+  assert.equal(restarts, 0);
+  assertRejected(f, before);
+});
+
+test("investigator hold corrupt: a saved replan at Check stays held", async () => {
+  using f = fixture();
+  const before = task(f, "check", "scope-replan");
+  assert.equal(await investigatorTick(f, {}), legacy);
+  if (legacy) {
+    assert.equal(f.stage().holdReason, "investigator-human");
+    assert.equal(f.stage().stage, before.stage);
+  } else {
+    assertRejected(f, before);
+  }
+});
+
+test("investigator hold rejection audit rolls back the outcome for a saved run", async () => {
+  using f = fixture();
+  const before = task(f, "implement", "credential-leak");
+  seedInterruptedInvestigation(f, before);
+  const prior = observations(f);
+  rejectAudit(f, "task.hold-command-rejected");
+  await assert.rejects(investigatorTick(f), { code: "write-failed" });
+  assert.deepEqual(f.stage(), before);
+  assert.deepEqual(observations(f), prior);
+  assert.deepEqual(f.errors, []);
+});
+
+test("an Investigator selected before a hold rejection leaves that revision held", async () => {
+  using f = fixture();
+  const before = task(f, "check", "actor-failed");
+  seedInterruptedInvestigation(f, before);
+  assert.equal(
+    await investigatorTick(f, undefined, () => {
+      f.store.workflowWrite((db, audit) =>
+        escalateQuestion(
+          db,
+          audit,
+          before,
+          "fixture-question",
+          "planner-failed",
+        ),
+      );
+    }),
+    false,
+  );
+  assertRejected(f, before);
+});
+
+test("investigator hold corrupt: an unheld question at Check receives a fallback", () => {
+  using f = fixture();
+  f.conductor();
+  const before = task(f, "check", null);
+  const prior = observations(f);
+  f.store.workflowWrite((db, audit) =>
+    escalateQuestion(db, audit, before, "fixture-question", "planner-failed"),
+  );
+  const hold = legacy ? "executor-question" : "conductor-error";
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: hold,
+    revision: before.revision + 1,
+  });
+  if (!legacy)
+    assert.deepEqual(
+      observations(f)
+        .slice(prior.length)
+        .map(({ kind }) => kind),
+      ["task.stage-changed", "task.hold-command-rejected"],
+    );
+});
+
+for (const hold of [
+  null,
+  "executor-question",
+  "task-budget",
+  "repair-failed",
+  ...protectedHolds,
+])
+  for (const fault of [false, true]) {
+    const accepted =
+      hold === null || hold === "executor-question" || hold === "task-budget";
+    const label = `question ${hold} audit failure ${fault}`;
+    test(`investigator hold ${accepted ? "parity" : "corrupt"}: ${label}`, () => {
+      using f = fixture();
+      f.conductor();
+      const before = task(f, "implement", hold);
+      const prior = observations(f);
+      const escalate = () =>
+        f.store.workflowWrite((db, audit) =>
+          escalateQuestion(
+            db,
+            audit,
+            before,
+            "fixture-question",
+            "planner-task-budget",
+          ),
+        );
+      if (fault) {
+        rejectAudit(
+          f,
+          accepted || legacy
+            ? "task.question-escalated"
+            : "task.hold-command-rejected",
+        );
+        assert.throws(escalate, { code: "write-failed" });
+        assert.deepEqual(observations(f), prior);
+        assert.deepEqual(f.stage(), before);
+        assert.deepEqual(f.errors, []);
+      } else if (accepted || legacy) {
+        assert.equal(escalate()?.holdReason, "executor-question");
+        assert.equal(f.stage().stage, before.stage);
+        assert.equal(f.stage().revision, before.revision + 1);
+      } else {
+        assert.equal(escalate(), null);
+        assertRejected(f, before);
+      }
+      if (accepted) snapshot(f, label, prior);
+    });
+  }
+
+type HostJob = Parameters<typeof finishV2HostCheck>[2];
+function hostCheck(f: Fixture, state: V2Task) {
+  const binding = {
+    head: candidate,
+    base,
+    checkDefinitionVersion: digest,
+    reviewRuleVersion: digest,
+  };
+  const runId = f.store.workflowWrite((db, audit) =>
+    beginCheckRun(db, audit, {
+      taskId: state.taskId,
+      name: "fixture-host-check",
+      location: "host",
+      mode: "gate",
+      digest,
+      commit: candidate,
+      point: "before-ai-review",
+      rerun: false,
+    }),
+  );
+  return {
+    workflow: "v2",
+    status: "running",
+    name: "fixture-host-check",
+    taskId: state.taskId,
+    pid: process.pid,
+    retries: state.journalAttempt,
+    revision: state.revision,
+    runId,
+    proposalId: "fixture-batch",
+    approvalId: "fixture-approval",
+    requestRevision: 0,
+    index: 0,
+    checkCount: 1,
+    digest,
+    binding,
+    fault: null,
+    msbHome: "/fixture",
+  } satisfies HostJob;
+}
+
+for (const mode of ["tampered", "fault", "interrupted"] as const)
+  for (const hold of [
+    null,
+    "repair-failed",
+    "transient-stage-retry",
+    ...protectedHolds,
+  ])
+    for (const fault of [false, true]) {
+      const protectedHold = protectedHolds.some((reason) => reason === hold);
+      const label = `host ${mode} from ${hold} audit failure ${fault}`;
+      test(`investigator hold ${protectedHold ? "corrupt" : "parity"}: ${label}`, () => {
+        using f = fixture();
+        f.conductor();
+        const before = task(f, "check", hold);
+        const job = hostCheck(f, before);
+        const prior = observations(f);
+        const settle = () =>
+          f.store.workflowWrite((db, audit) => {
+            if (mode === "interrupted")
+              return interruptV2HostCheck(db, audit, job);
+            return finishV2HostCheck(
+              db,
+              audit,
+              job,
+              {
+                exitStatus: mode === "fault" ? null : 0,
+                timedOut: false,
+                durationMs: 1,
+                stdoutDigest: digest,
+                stderrDigest: digest,
+                tail: "",
+              },
+              mode === "tampered",
+              { status: "error", result: {}, last: true },
+            );
+          });
+        if (fault) {
+          rejectAudit(
+            f,
+            protectedHold && !legacy
+              ? "task.hold-command-rejected"
+              : "host-check.v2-settled",
+          );
+          assert.throws(settle, { code: "write-failed" });
+          assert.deepEqual(observations(f), prior);
+          assert.deepEqual(f.stage(), before);
+          assert.deepEqual(f.errors, []);
+          const status = f.store.workflowRead(
+            (db) =>
+              db
+                .query<{ status: string }>(
+                  "SELECT status FROM check_runs WHERE id = ?",
+                )
+                .get(job.runId)?.status,
+          );
+          assert.equal(status, "running");
+        } else {
+          settle();
+          if (protectedHold && !legacy) assertRejected(f, before);
+          else {
+            assert.equal(f.stage().holdReason, "host-check-" + mode);
+            assert.equal(f.stage().stage, before.stage);
+            assert.equal(f.stage().revision, before.revision + 1);
+          }
+        }
+        if (!protectedHold) snapshot(f, label, prior);
+      });
+    }
+
+test("only one committed hold rejection is reported per Task revision across callers", async () => {
+  const reported: number[] = [];
+  using f = fixture({
+    onTaskError(taskId) {
+      assert.equal(taskId, f.taskId);
+      assert.equal(f.store.currentConductorExecution, undefined);
+      const current = f.stage();
+      assert.ok(
+        observations(f).some(
+          ({ kind, data }) =>
+            kind === "task.hold-command-rejected" &&
+            (data as { revision: number }).revision === current.revision,
+        ),
+      );
+      reported.push(current.revision);
+    },
+  });
+  f.conductor();
+  const before = task(f, "check", "credential-leak");
+  seedInterruptedInvestigation(f, before);
+  exhaustedRestart(f, before, false);
+  const job = hostCheck(f, before);
+  const escalate = (state: V2Task) =>
+    f.store.workflowWrite((db, audit) =>
+      escalateQuestion(db, audit, state, "fixture-question", "planner-failed"),
+    );
+
+  assert.throws(
+    () =>
+      f.store.workflowWrite(() => {
+        escalate(before);
+        throw new OrchestratorStoreError("invalid-params");
+      }),
+    { code: "invalid-params" },
+  );
+  assert.deepEqual(reported, []);
+  assert.equal(
+    observations(f).some(({ kind }) => kind === "task.hold-command-rejected"),
+    false,
+  );
+
+  escalate(before);
+  f.store.workflowWrite((db, audit) => interruptV2HostCheck(db, audit, job));
+  assert.equal(
+    await investigatorTick(f, undefined, () => {
+      assert.fail("a rejected revision must not reach the Investigator");
+    }),
+    false,
+  );
+  assertRejected(f, before);
+  assert.deepEqual(reported, [before.revision]);
+
+  const next = task(f, "check", "credential-leak");
+  escalate(next);
+  escalate(next);
+  assert.deepEqual(reported, [before.revision, next.revision]);
+});

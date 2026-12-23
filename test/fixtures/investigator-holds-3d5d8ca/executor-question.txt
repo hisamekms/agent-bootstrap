@@ -1,0 +1,20 @@
+export function escalateQuestion(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  id: string,
+  reason: QuestionReason,
+  text?: string,
+) {
+  audit.append("task.question-escalated", "task", state.taskId, {
+    id,
+    reason,
+    ...(text !== undefined && { text }),
+  });
+  return transitionV2Task(db, audit, state.taskId, state.revision, {
+    stage: state.stage,
+    holdReason: "executor-question",
+    reason: "executor-question",
+  });
+}
+

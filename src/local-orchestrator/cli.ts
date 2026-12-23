@@ -1406,6 +1406,9 @@ export async function runCli(
     );
     try {
       const note = (message: string) => io.stderr.write(message + "\n");
+      store.setTaskHoldRejectionReporter((taskId, code) =>
+        note(`${code} ${taskId}`),
+      );
       const targetScan = configuredCredentialScanner(
         directory,
         note,

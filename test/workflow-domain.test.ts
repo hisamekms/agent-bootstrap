@@ -90,33 +90,59 @@ const sequenceSpec = {
     ...generated.commands,
     restoreSnapshot: {
       create: true,
-      params: fc.record({
-        id: fc.constant(plan.id),
-        state: fc.constantFrom(...activeStages),
-        roundTrips: fc.integer({ min: 0, max: 7 }),
-        hold: fc.oneof(
-          { weight: 3, arbitrary: fc.constant("") },
-          {
-            weight: 7,
-            arbitrary: fc.constantFrom(
-              "base-unavailable",
-              "path-violation",
-              "executor-question",
-              "task-budget",
-              "planner-overturn-pending",
-              "merged-unbound",
-              "check-approval-required",
-              "collision-limit",
-              "publish-disabled",
-              "verification-unconfigured",
-              "rate-limit",
-              "transient-stage-retry",
-              "host-check-interrupted",
-              "withdraw-pending",
+      params: fc.oneof(
+        {
+          weight: 1,
+          arbitrary: fc.constant({
+            ...plan,
+            state: "AiReview" as const,
+            hold: "review-concern",
+          }),
+        },
+        {
+          weight: 1,
+          arbitrary: fc.constant({ ...plan, state: "Implement" as const }),
+        },
+        {
+          weight: 7,
+          arbitrary: fc.record({
+            id: fc.constant(plan.id),
+            state: fc.constantFrom(...activeStages),
+            roundTrips: fc.integer({ min: 0, max: 7 }),
+            hold: fc.oneof(
+              { weight: 3, arbitrary: fc.constant("") },
+              {
+                weight: 3,
+                arbitrary: fc.constantFrom(
+                  "review-concern",
+                  "host-check-interrupted",
+                ),
+              },
+              {
+                weight: 7,
+                arbitrary: fc.constantFrom(
+                  "base-unavailable",
+                  "path-violation",
+                  "executor-question",
+                  "task-budget",
+                  "planner-overturn-pending",
+                  "merged-unbound",
+                  "check-approval-required",
+                  "collision-limit",
+                  "publish-disabled",
+                  "verification-unconfigured",
+                  "rate-limit",
+                  "transient-stage-retry",
+                  "withdraw-pending",
+                  "scope-replan",
+                  "investigator-replan",
+                  "actor-failed",
+                ),
+              },
             ),
-          },
-        ),
-      }),
+          }),
+        },
+      ),
       idFromParams: (snapshot: Workflow.TaskFlow) => snapshot.id,
       available: () => true,
       outcomes: activeStages.map((stage) => ({
@@ -194,6 +220,28 @@ const sequenceSpec = {
         repeated: fc.boolean(),
       }),
     },
+    holdReviewConcernHandoff: {
+      ...generated.commands.holdReviewConcernHandoff,
+      params: fc.record({
+        code: fc.oneof(
+          { weight: 1, arbitrary: fc.constant("investigator-human") },
+          { weight: 3, arbitrary: fc.constant("") },
+        ),
+      }),
+    },
+    holdInvestigatorLimit: {
+      ...generated.commands.holdInvestigatorLimit,
+      params: fc.record({
+        budgetExhausted: fc.boolean(),
+        limit: fc.constantFrom("round-trip-limit", "collision-limit", ""),
+      }),
+    },
+    holdInvestigatorFailure: {
+      ...generated.commands.holdInvestigatorFailure,
+      params: fc.record({
+        code: fc.constantFrom("auth-required", "credential-leak", ""),
+      }),
+    },
   },
   isTransition(
     value: unknown,
@@ -232,6 +280,7 @@ test(
       seed: 42,
       runs: 16_000,
       maxCommands: 24,
+      weights: { holdReviewConcernHandoff: 4, holdEnvironmentResolution: 3 },
     });
     assert.deepEqual(
       report.coverage
