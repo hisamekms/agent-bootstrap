@@ -25,7 +25,14 @@ import type {
 } from "./check-approval.ts";
 import type { CheckApprovalComparison } from "./check-approval-comparison.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { classifyConductorHold, stages, type Stage } from "./conductor.ts";
+import { journalAttemptLimitHold } from "../generated/domain/Workflow.ts";
+import {
+  classifyConductorHold,
+  decideTaskFlowChange,
+  stages,
+  taskFlowFromAnyState,
+  type Stage,
+} from "./conductor.ts";
 import { settleRepairOnTransition } from "./repair-store.ts";
 import {
   CHECK_CONFIG_BYTES,
@@ -2618,10 +2625,14 @@ export function requestV2TaskWithdrawal(
   state: V2Task,
   reason: "operator-withdraw" | "goal-discard",
 ) {
+  const change = decideTaskFlowChange(
+    state,
+    taskFlowFromAnyState.requestWithdrawal,
+  );
+  if (!change) throw new ContractError();
   return transitionV2Task(db, audit, state.taskId, state.revision, {
-    stage: state.stage,
+    ...change,
     reason,
-    holdReason: "withdraw-pending",
   });
 }
 
@@ -2651,12 +2662,17 @@ export function transitionV2Task(
     change.journalAttempt !== undefined &&
     change.journalAttempt > current.journalAttempt &&
     change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
-  )
+  ) {
+    const limit = decideTaskFlowChange(
+      current,
+      taskFlowFromAnyState.holdJournalAttemptLimit,
+    );
+    if (!limit) throw new ContractError();
     change = {
-      stage: current.stage,
-      reason: "journal-attempt-limit",
-      holdReason: "journal-attempt-limit",
+      ...limit,
+      reason: journalAttemptLimitHold(),
     };
+  }
   const {
     reason,
     stage,

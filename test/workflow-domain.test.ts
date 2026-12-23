@@ -94,7 +94,24 @@ const sequenceSpec = {
         id: fc.constant(plan.id),
         state: fc.constantFrom(...activeStages),
         roundTrips: fc.integer({ min: 0, max: 7 }),
-        hold: fc.constantFrom("", "base-unavailable", "path-violation"),
+        hold: fc.oneof(
+          { weight: 3, arbitrary: fc.constant("") },
+          {
+            weight: 7,
+            arbitrary: fc.constantFrom(
+              "base-unavailable",
+              "path-violation",
+              "executor-question",
+              "task-budget",
+              "planner-overturn-pending",
+              "merged-unbound",
+              "check-approval-required",
+              "collision-limit",
+              "publish-disabled",
+              "verification-unconfigured",
+            ),
+          },
+        ),
       }),
       idFromParams: (snapshot: Workflow.TaskFlow) => snapshot.id,
       available: () => true,
@@ -108,6 +125,23 @@ const sequenceSpec = {
       params: fc.constantFrom(
         { code: "base-unavailable" },
         { code: "path-violation" },
+      ),
+    },
+    holdPlannerOverturnBoundary: {
+      ...generated.commands.holdPlannerOverturnBoundary,
+      params: fc.constantFrom(
+        { code: "path-violation" },
+        { code: "" },
+        { code: "check-approval-required" },
+      ),
+    },
+    holdForWorkflowSuspension: {
+      ...generated.commands.holdForWorkflowSuspension,
+      params: fc.constantFrom(
+        { reason: "publish-disabled" },
+        { reason: "verification-unconfigured" },
+        { reason: "workflow-v1-configured" },
+        { reason: "" },
       ),
     },
   },

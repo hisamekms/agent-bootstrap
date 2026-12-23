@@ -187,8 +187,124 @@ context Workflow {
       outcome stayInHumanReview: HumanReview -> HumanReview
       outcome stayInMergeQueue: MergeQueue -> MergeQueue
     }
+
+    command discardedConductorAttempt(discarded: Bool, exhausted: Bool)
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires discardedResult { discarded } else InvalidTaskTransition
+      changes hold = discardedConductorAttemptHold(before.hold, exhausted)
+
+    command rejectCredentialQuestionAnswer()
+      Implement -> Implement
+      requires answerableHold { executorQuestionAnswerableHold(hold) } else InvalidTaskTransition
+      changes hold = questionAnswerCredentialHold()
+
+    command queuePlannerOverturn()
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = plannerOverturnPendingHold()
+
+    command holdPlannerOverturnBoundary(code: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires pendingOverturn { hold == plannerOverturnPendingHold() } else InvalidTaskTransition
+      requires boundaryHold { taskIsHeld(code) && code != "check-approval-required" } else InvalidTaskTransition
+      changes hold = code
+
+    // 修正中に旧 PR のマージを観測した場合も、その観測を人が確定できる。
+    command acceptObservedMerge()
+      Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Done
+      requires unboundMerge { hold == "merged-unbound" } else InvalidTaskTransition
+      changes hold = ""
+
+    command closeObservedMergeAsWithdrawn()
+      Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Withdrawn
+      requires unboundMerge { hold == "merged-unbound" } else InvalidTaskTransition
+      changes hold = ""
+
+    command approveHeldChecks()
+      Check -> Check
+      requires awaitingApproval { hold == "check-approval-required" } else InvalidTaskTransition
+      changes hold = ""
+
+    command rejectHeldChecks(maxRetries: Int)
+      Check -> Implement
+      requires awaitingApproval { hold == "check-approval-required" } else InvalidTaskTransition
+      changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
+
+    command rebuildAfterCollision()
+      Implement | Check | AiReview | HumanReview | MergeQueue -> Implement
+      requires collisionLimit { hold == "collision-limit" } else InvalidTaskTransition
+      changes hold = ""
+
+    command holdUnavailableApprovalInputs()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      changes hold = approvalInputsUnavailableHold()
+
+    command requestWithdrawal()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      changes hold = withdrawalPendingHold()
+
+    command holdForWorkflowSuspension(reason: String)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires suspensionReason { reason == "publish-disabled" || reason == "verification-unconfigured" || reason == "workflow-v1-configured" } else InvalidTaskTransition
+      requires replaceableHold {
+        !taskIsHeld(hold) || (reason == "workflow-v1-configured" && (hold == "publish-disabled" || hold == "verification-unconfigured"))
+      } else InvalidTaskTransition
+      changes hold = reason
+
+    command holdJournalAttemptLimit()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      changes hold = journalAttemptLimitHold()
   }
 
   // 6 は統合ジャーナルの MAX_REVISIONS。
   function taskRoundLimit(maxRetries: Int): Int { maxRetries > 6 ? 6 : maxRetries }
+
+  function journalAttemptLimitHold(): String { "journal-attempt-limit" }
+
+  function discardedConductorAttemptHold(hold: String, exhausted: Bool): String {
+    exhausted ? journalAttemptLimitHold() : hold
+  }
+
+  function executorQuestionAnswerableHold(hold: String): Bool {
+    hold == "executor-question" || hold == "task-budget"
+  }
+
+  function questionAnswerCredentialHold(): String { "credential-leak" }
+  function plannerOverturnPendingHold(): String { "planner-overturn-pending" }
+  function approvalInputsUnavailableHold(): String { "approval-inputs-unavailable" }
+  function withdrawalPendingHold(): String { "withdraw-pending" }
 }

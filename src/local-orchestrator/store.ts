@@ -145,7 +145,11 @@ import {
   type CheckConfiguration,
 } from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
-import { decide, type ConductorDecision } from "./conductor.ts";
+import {
+  decide,
+  decideTaskFlowChange,
+  taskFlowFromAnyState,
+} from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
@@ -309,7 +313,14 @@ import {
   type ScopeRequestEvidence,
 } from "./scope-request.ts";
 import { localGoalChangedPaths } from "../git-integration.ts";
-import { taskRoundLimit } from "../generated/domain/Workflow.ts";
+import {
+  approvalInputsUnavailableHold,
+  executorQuestionAnswerableHold,
+  journalAttemptLimitHold,
+  plannerOverturnPendingHold,
+  questionAnswerCredentialHold,
+  taskRoundLimit,
+} from "../generated/domain/Workflow.ts";
 import { strictSources } from "./proposal-screening.ts";
 
 import type { CheckRunStart } from "./check-runner.ts";
@@ -3015,14 +3026,23 @@ export class OrchestratorStore {
           ) LIMIT 1`,
         )
         .get(state.taskId, state.stage, state.journalAttempt);
-      if (!result) return false;
       const exhausted = state.journalAttempt >= MAX_V2_JOURNAL_ATTEMPT;
+      const change = decideTaskFlowChange(state, (flow) =>
+        taskFlowFromAnyState.discardedConductorAttempt(flow, {
+          discarded: Boolean(result),
+          exhausted,
+        }),
+      );
+      if (!change) {
+        if (result) throw new ContractError();
+        return false;
+      }
       return !!transitionV2Task(db, audit, state.taskId, state.revision, {
-        stage: state.stage,
-        reason: exhausted ? "journal-attempt-limit" : "conductor-stale-result",
-        ...(exhausted
-          ? { holdReason: "journal-attempt-limit" }
-          : { journalAttempt: state.journalAttempt + 1 }),
+        ...change,
+        reason: exhausted
+          ? journalAttemptLimitHold()
+          : "conductor-stale-result",
+        ...(!exhausted && { journalAttempt: state.journalAttempt + 1 }),
       });
     });
   }
@@ -3774,22 +3794,27 @@ export class OrchestratorStore {
     if (!this.hasV2Work()) return;
     this.workflowWrite((db, audit) => {
       for (const state of db
-        .query<{
-          taskId: string;
-          stage: V2TaskChange["stage"];
-          revision: number;
-        }>(
-          `SELECT s.task_id AS taskId, s.stage, s.revision FROM task_stages s
+        .query<
+          Pick<
+            V2Task,
+            "taskId" | "stage" | "revision" | "holdReason" | "roundTrips"
+          >
+        >(
+          `SELECT s.task_id AS taskId, s.stage, s.revision,
+                  s.hold_reason AS holdReason, s.round_trips AS roundTrips FROM task_stages s
          JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
-          AND s.stage NOT IN ('done', 'withdrawn')
-          AND (s.hold_reason IS NULL OR (? = 'workflow-v1-configured'
-            AND s.hold_reason IN ('publish-disabled', 'verification-unconfigured')))`,
+          AND s.stage NOT IN ('done', 'withdrawn')`,
         )
-        .all(reason)) {
+        .all()) {
+        // An empty saved hold is malformed. Only SQL NULL means no hold.
+        if (state.holdReason === "") continue;
+        const change = decideTaskFlowChange(state, (flow) =>
+          taskFlowFromAnyState.holdForWorkflowSuspension(flow, { reason }),
+        );
+        if (!change) continue;
         transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
+          ...change,
           reason,
-          holdReason: reason,
         });
       }
     });
@@ -4053,8 +4078,7 @@ export class OrchestratorStore {
         this.#hostCheckJob() ||
         !question?.pending ||
         question.id !== questionId ||
-        (state.holdReason !== "executor-question" &&
-          state.holdReason !== "task-budget")
+        !executorQuestionAnswerableHold(state.holdReason ?? "")
       )
         throw new OrchestratorStoreError("invalid-transition");
       if (
@@ -4062,10 +4086,14 @@ export class OrchestratorStore {
         builtInCredentialMatch(text) ||
         containsCredentialToken(text)
       ) {
+        const change = decideTaskFlowChange(
+          state,
+          taskFlowFromAnyState.rejectCredentialQuestionAnswer,
+        );
+        if (!change) throw new OrchestratorStoreError("invalid-transition");
         transitionV2Task(db, audit, state.taskId, revision, {
-          stage: state.stage,
-          holdReason: "credential-leak",
-          reason: "credential-leak",
+          ...change,
+          reason: questionAnswerCredentialHold(),
         });
         return null;
       }
@@ -4183,10 +4211,14 @@ export class OrchestratorStore {
 ${text}`,
       );
       if (conductorReserved(db, { taskId, includeAdvisory: true })) {
+        const change = decideTaskFlowChange(
+          state,
+          taskFlowFromAnyState.queuePlannerOverturn,
+        );
+        if (!change) throw new OrchestratorStoreError("invalid-transition");
         transitionV2Task(db, audit, taskId, state.revision, {
-          stage: state.stage,
-          reason: "planner-overturn-pending",
-          holdReason: "planner-overturn-pending",
+          ...change,
+          reason: plannerOverturnPendingHold(),
         });
         return { ok: true as const, delivery: "pending" as const };
       }
@@ -4213,7 +4245,7 @@ ${text}`,
     },
   ) {
     const state = v2Task(db, taskId);
-    if (state?.holdReason !== "planner-overturn-pending") return;
+    if (state?.holdReason !== plannerOverturnPendingHold()) return;
     // An interrupted execution may have detected a boundary before recording
     // its result. Leave the correction for the operator in that case.
     const stop = recovered
@@ -4265,10 +4297,15 @@ ${text}`,
           "human",
         );
       }
+      const change = decideTaskFlowChange(state, (flow) =>
+        taskFlowFromAnyState.holdPlannerOverturnBoundary(flow, {
+          code: boundary.code,
+        }),
+      );
+      if (!change) throw new OrchestratorStoreError("invalid-transition");
       transitionV2Task(db, audit, taskId, state.revision, {
-        stage: state.stage,
+        ...change,
         reason: "planner-overturn-boundary",
-        holdReason: boundary.code,
         stop: boundary,
       });
       return;
@@ -4625,10 +4662,16 @@ ${text}`,
             correctionId: id,
             number: observed.number,
           });
+        const change = decideTaskFlowChange(
+          state,
+          action === "accept-merged"
+            ? taskFlowFromAnyState.acceptObservedMerge
+            : taskFlowFromAnyState.closeObservedMergeAsWithdrawn,
+        );
+        if (!change) throw new OrchestratorStoreError("invalid-transition");
         return transitionV2Task(db, audit, task.id, revision, {
-          stage: action === "accept-merged" ? "done" : "withdrawn",
+          ...change,
           reason: action,
-          holdReason: null,
           ...(action === "accept-merged" && {
             candidateCommit: observed.head,
             ...(state.candidateCommit !== observed.head && {
@@ -4641,19 +4684,20 @@ ${text}`,
       }
       if (action === "resume") return this.#resumeV2Task(db, audit, state);
       if (decidingChecks) {
-        const result = decide(
-          { ...state, holdReason: null },
-          {
-            type:
-              action === "reject-checks" ? "check-failed" : "check-approved",
-          },
-          task.content.budgets,
+        const change = decideTaskFlowChange(
+          state,
+          action === "reject-checks"
+            ? (flow) =>
+                taskFlowFromAnyState.rejectHeldChecks(
+                  flow,
+                  task.content.budgets,
+                )
+            : taskFlowFromAnyState.approveHeldChecks,
         );
+        if (!change) throw new OrchestratorStoreError("invalid-transition");
         return transitionV2Task(db, audit, task.id, revision, {
-          stage: result.stage,
+          ...change,
           reason: action,
-          holdReason: result.hold ?? null,
-          roundTrips: state.roundTrips + result.roundTripDelta,
         });
       }
       if (action === "withdraw")
@@ -4664,26 +4708,31 @@ ${text}`,
           reason: "collision-limit",
           decision: "operator-rebuild",
         });
-      const result: ConductorDecision =
+      const change =
         action === "rebuild"
-          ? {
-              stage: "implement",
-              reason: "operator-rebuild",
-              roundTripDelta: 0,
-            }
-          : decide(
+          ? decideTaskFlowChange(
               state,
-              {
-                type:
-                  action === "approve" ? "operator-approve" : "operator-revise",
-              },
-              task.content.budgets,
+              taskFlowFromAnyState.rebuildAfterCollision,
+            )
+          : decideTaskFlowChange(
+              state,
+              action === "approve"
+                ? taskFlowFromAnyState.operatorApprove
+                : (flow) =>
+                    taskFlowFromAnyState.operatorRevise(
+                      flow,
+                      task.content.budgets,
+                    ),
             );
+      if (!change) throw new OrchestratorStoreError("invalid-transition");
       const changed = transitionV2Task(db, audit, task.id, revision, {
-        stage: result.stage,
-        reason: result.reason,
-        holdReason: result.hold ?? null,
-        roundTrips: state.roundTrips + result.roundTripDelta,
+        ...change,
+        reason:
+          action === "approve"
+            ? "operator-approve"
+            : action === "revise"
+              ? "operator-revise"
+              : "operator-rebuild",
         ...((action === "revise" || action === "rebuild") && {
           journalAttempt: state.journalAttempt + 1,
           candidateCommit: null,
@@ -4760,10 +4809,14 @@ ${text}`,
         });
       }
       if (versions.inputsUnavailable) {
+        const change = decideTaskFlowChange(
+          state,
+          taskFlowFromAnyState.holdUnavailableApprovalInputs,
+        );
+        if (!change) return null;
         return transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          reason: "approval-inputs-unavailable",
-          holdReason: "approval-inputs-unavailable",
+          ...change,
+          reason: approvalInputsUnavailableHold(),
         });
       }
       if (v2MergeApproval(db, state, versions)) return null;
