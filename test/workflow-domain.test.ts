@@ -279,7 +279,8 @@ const sequenceSpec = {
 
 test(
   "TaskFlow covers reachable command sequences and requirement failures",
-  { timeout: 15_000 },
+  // CI では 16,000 回の試行に 15 秒を超えることがある。
+  { timeout: 60_000 },
   async () => {
     const adapter = pureAdapter(
       { ...taskFlowCommands, restoreSnapshot },
