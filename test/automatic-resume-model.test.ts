@@ -139,6 +139,28 @@ test("requires: StartHostOutageProbe waitDue", () => {
   );
 });
 
+test("automatic wait: retry due before the wait started", () => {
+  const wait: AutomaticRecoveryWait = {
+    ...timed,
+    condition: { kind: "Timed", retryAtMs: 5, hostResponseId: "fixture" },
+  };
+  assert.deepEqual(
+    {
+      resume: check(saved, (flow) =>
+        commands.resumeAutomaticRecovery(flow, { ...resume, wait, nowMs: 7 }),
+      ),
+      probe: check(saved, (flow) =>
+        commands.startHostOutageProbe(flow, {
+          ...probe,
+          wait,
+          selectedAtMs: 7,
+        }),
+      ),
+    },
+    { resume: null, probe: null },
+  );
+});
+
 test("requires: StartHostOutageProbe probeWindow", () => {
   for (const params of [
     { ...probe, launchedAtMs: 30 },

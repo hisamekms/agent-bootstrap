@@ -17,6 +17,7 @@ import {
   executorQuestion,
   saveExecutorQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
+import { auditRejectedTaskHold } from "../src/local-orchestrator/task-hold-rejection.ts";
 import {
   MAX_V2_JOURNAL_ATTEMPT,
   recordV2MergeResult,
@@ -1297,6 +1298,58 @@ test(
     );
   },
 );
+
+test("automatic resume audit: one host rejection per Task revision across routes", () => {
+  using f = orchestratorFixture("automatic-rejection-");
+  const { store } = f;
+  const before = seed(store, "check", "transient-stage-retry");
+  const other = seed(store, "check", "transient-stage-retry");
+  assert.equal(other.revision, before.revision);
+  const first = { actor: "host", route: "automatic-recovery" } as const;
+  const second = { actor: "host", route: "host-outage-probe" } as const;
+  store.workflowWrite((db, audit) => {
+    auditRejectedTaskHold(db, audit, before, first);
+    auditRejectedTaskHold(db, audit, before, second);
+    auditRejectedTaskHold(db, audit, other, first);
+  });
+  const next = store.transitionV2Task(before.taskId, before.revision, {
+    stage: before.stage,
+    holdReason: before.holdReason,
+    reason: "fixture",
+  });
+  assert.ok(next);
+  store.workflowWrite((db, audit) => {
+    auditRejectedTaskHold(db, audit, next, second);
+    auditRejectedTaskHold(db, audit, next, first);
+  });
+
+  const rejections = (state: V2Task) =>
+    journal(store, state)
+      .filter(({ kind }) => kind === "task.hold-command-rejected")
+      .map(({ data }) => data);
+  assert.deepEqual(rejections(next), [
+    {
+      revision: next.revision,
+      stage: next.stage,
+      holdReason: next.holdReason,
+      request: second,
+    },
+    {
+      revision: before.revision,
+      stage: before.stage,
+      holdReason: before.holdReason,
+      request: first,
+    },
+  ]);
+  assert.deepEqual(rejections(other), [
+    {
+      revision: other.revision,
+      stage: other.stage,
+      holdReason: other.holdReason,
+      request: first,
+    },
+  ]);
+});
 
 for (const request of [
   { actor: "host", route: "automatic-recovery" },

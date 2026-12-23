@@ -141,6 +141,41 @@ function removeRequirement(
   );
 }
 
+const guardMutations = new Map<string, readonly [RegExp, string, string]>([
+  [
+    "guard:resume-wait-recheck",
+    [
+      /\/src\/local-orchestrator\/conductor-runtime\.ts$/,
+      "nowMs !== undefined && v2RecoveryWaitMatches(db, current, wait)",
+      "nowMs !== undefined",
+    ],
+  ],
+  [
+    "guard:probe-wait-recheck",
+    [
+      /\/src\/local-orchestrator\/conductor-runtime\.ts$/,
+      "safeOutageDeadlineMs !== undefined &&\n            v2RecoveryWaitMatches(db, current, wait)",
+      "safeOutageDeadlineMs !== undefined",
+    ],
+  ],
+  [
+    "guard:wait-start-time",
+    [
+      /\/src\/generated\/domain\/Workflow\.ts$/,
+      " && (nowMs >= wait.startedAtMs)",
+      "",
+    ],
+  ],
+  [
+    "guard:host-rejection-per-route",
+    [
+      /\/src\/local-orchestrator\/task-hold-rejection\.ts$/,
+      'request && request.actor !== "host"',
+      "request",
+    ],
+  ],
+]);
+
 if (selection === "reference" || selection?.startsWith("wiring:")) {
   preloadStoreHoldSource(
     "automatic-resume-reference",
@@ -156,4 +191,13 @@ if (selection === "reference" || selection?.startsWith("wiring:")) {
     (path) =>
       removeRequirement(readFileSync(path, "utf8"), command, requirement),
   );
+} else if (selection?.startsWith("guard:")) {
+  const mutation = guardMutations.get(selection);
+  assert.ok(mutation, selection);
+  const [filter, original, replacement] = mutation;
+  preloadStoreHoldSource(selection, filter, (path) => {
+    const source = readFileSync(path, "utf8");
+    assert.equal(source.split(original).length, 2, selection);
+    return source.replace(original, replacement);
+  });
 }

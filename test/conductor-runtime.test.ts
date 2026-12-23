@@ -7069,6 +7069,51 @@ for (const rejection of [false, true]) {
   }
 }
 
+for (const probe of [false, true]) {
+  const route = probe ? "host-outage-probe" : "automatic-recovery";
+  test(`automatic resume wiring: ${route} rechecks the selected wait`, async (t) => {
+    using f = fixture({ clock: () => Date.parse(at), observedRecovery: true });
+    if (probe) automaticOutage(f);
+    const before = seedAutomaticWait(
+      f,
+      "plan",
+      "transient-stage-retry",
+      dueCondition,
+    );
+    const rejection = {
+      revision: before.revision,
+      stage: before.stage,
+      holdReason: before.holdReason,
+      request: { actor: "host", route: "advisory-boundary" },
+    };
+    const tail = automaticResumeAudit(f).length;
+    const readWaiting = f.store.waitingV2Tasks.bind(f.store);
+    const selected = t.mock.method(f.store, "waitingV2Tasks", () => {
+      const waiting = readWaiting();
+      assert.deepEqual(
+        waiting.map(({ state }) => state),
+        [before],
+      );
+      // 別経路の拒否で、Task の revision を変えずに待ちを読めなくする。
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.hold-command-rejected", "task", f.taskId, rejection),
+      );
+      return waiting;
+    });
+
+    await f.conductor().tick();
+
+    assert.equal(selected.mock.callCount(), 1);
+    assert.deepEqual(f.stage(), before);
+    assert.deepEqual(readWaiting(), []);
+    assert.deepEqual(automaticResumeAudit(f).slice(tail), []);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      rejection,
+    ]);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
 for (const corrupt of [
   "hold",
   "code",

@@ -47,6 +47,29 @@ const wiring = [
   ],
 ] as const;
 
+const guards = [
+  [
+    "resume-wait-recheck",
+    conductor,
+    "automatic resume wiring: automatic-recovery rechecks the selected wait",
+  ],
+  [
+    "probe-wait-recheck",
+    conductor,
+    "automatic resume wiring: host-outage-probe rechecks the selected wait",
+  ],
+  [
+    "wait-start-time",
+    "test/automatic-resume-model.test.ts",
+    "automatic wait: retry due before the wait started",
+  ],
+  [
+    "host-rejection-per-route",
+    store,
+    "automatic resume audit: one host rejection per Task revision across routes",
+  ],
+] as const;
+
 function assertKilled(selection: string, file: string, pattern: string) {
   const baseline = runAutomaticResumeTests("current", [file], pattern);
   assert.equal(baseline.status, 0, baseline.output);
@@ -68,7 +91,9 @@ for (const [command, requirement] of requires)
   );
 for (const [route, file, pattern] of wiring)
   assertKilled("wiring:" + route, file, pattern);
+for (const [guard, file, pattern] of guards)
+  assertKilled("guard:" + guard, file, pattern);
 
 console.log(
-  `${requires.length} requires and ${wiring.length} wiring mutations detected`,
+  `${requires.length} requires, ${wiring.length} wiring and ${guards.length} guard mutations detected`,
 );
