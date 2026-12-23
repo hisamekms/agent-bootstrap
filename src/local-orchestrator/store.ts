@@ -173,12 +173,14 @@ import {
   v2RecoveryWait,
   v2CurrentRecoveryWait,
   v2HoldCommandRejected,
+  v2StageRecordRejected,
   v2InvalidRecoveryWait,
   v2PlannerOverturnBoundaryHeld,
   v2RecordedRecoveryUsage,
   waitingV2TaskIds,
   goalWorkflow,
   initV2Task,
+  invalidV2TaskStages,
   isStartableV2Task,
   recordCheckConfiguration,
   recordFootprint,
@@ -190,6 +192,8 @@ import {
   taskPacingProposalSchema,
   recordTaskPacingProposal,
   transitionV2Task,
+  validateStoredV2TaskStage,
+  validStoredV2TaskStage,
   v2Task,
   v2ChecksCurrent,
   v2CollisionRebuildPending,
@@ -2626,6 +2630,10 @@ export class OrchestratorStore {
     sessionId?: string,
   ) {
     const reserved = this.#workflowWrite((db, audit) => {
+      if (target.task) {
+        const task = v2Task(db, target.task.taskId);
+        if (task && !validateStoredV2TaskStage(db, audit, task)) return;
+      }
       if (
         conductorReserved(db, {
           taskId: target.task?.taskId,
@@ -2881,7 +2889,11 @@ export class OrchestratorStore {
       throw new StaleConductorExecution("workplace-drain-active");
     if (execution.abort.signal.aborted)
       throw new StaleConductorExecution("interrupted");
-    this.workflowWrite((_db, audit) => {
+    const authorized = this.workflowWrite((db, audit) => {
+      if (execution.target.task) {
+        const task = v2Task(db, execution.target.task.taskId);
+        if (task && !validateStoredV2TaskStage(db, audit, task)) return false;
+      }
       audit.append(
         "conductor.effect-authorized",
         execution.subject,
@@ -2892,7 +2904,9 @@ export class OrchestratorStore {
           version: execution.expected,
         },
       );
+      return true;
     }, execution);
+    if (!authorized) throw new StaleConductorExecution("stage-record");
     if (running) execution.status = "running";
   }
 
@@ -5159,6 +5173,17 @@ ${text}`,
 
   get v2GoalConcurrency(): number {
     return this.#maxActiveTasksPerGoal;
+  }
+
+  auditInvalidV2TaskStages() {
+    const invalid = this.workflowRead(invalidV2TaskStages);
+    if (!invalid.length) return;
+    this.workflowWrite((db, audit) => {
+      for (const task of invalid) {
+        const current = v2Task(db, task.taskId);
+        if (current) validateStoredV2TaskStage(db, audit, current);
+      }
+    });
   }
 
   nextStartableV2Task(skip?: ReadonlySet<string>) {
@@ -10876,14 +10901,17 @@ ${text}`,
     options: V2HostCheckStart,
     expected?: ConductorExecution,
   ) {
-    return this.workflowWrite((db, audit) => {
+    const runId = this.workflowWrite((db, audit) => {
       this.#assertGoalNotDiscarding(state.goalId);
+      const stage = v2Task(db, state.taskId);
       if (
-        !matchesV2HostCheckState(v2Task(db, state.taskId), state) ||
+        !stage ||
+        !matchesV2HostCheckState(stage, state) ||
         this.#goal(state.goalId)?.status !== "active" ||
         this.#v2ReviewRulesVersion() !== binding.reviewRuleVersion
       )
         throw new OrchestratorStoreError("stale-task-stage");
+      if (!validateStoredV2TaskStage(db, audit, stage)) return null;
       const current = this.#hostCheckJob();
       if (current && options.index === 0)
         throw new OrchestratorStoreError("session-busy");
@@ -10900,6 +10928,8 @@ ${text}`,
       if (!runId) throw new OrchestratorStoreError("approval-forbidden");
       return runId;
     }, expected);
+    if (runId === null) throw new OrchestratorStoreError("stale-task-stage");
+    return runId;
   }
 
   finishV2HostCheck(
@@ -13274,7 +13304,7 @@ ${result.tail}`,
     const targets = approvalProposalId
       ? this.#proposalReviewTargets(approvalProposalId)
       : [];
-    return this.#writeWithReview(targets, (at) => {
+    const execution = this.#writeWithReview(targets, (at) => {
       const task =
         requestedTaskId === null ? null : required(this.#task(requestedTaskId));
       const taskId = task?.id ?? null;
@@ -13325,6 +13355,12 @@ ${result.tail}`,
           throw new OrchestratorStoreError("invalid-transition");
       }
       const v2 = task && goalWorkflow(this.#db, task.goalId) === "v2";
+      const current = v2 ? v2Task(this.#db, task.id) : null;
+      if (
+        current &&
+        !validateStoredV2TaskStage(this.#db, this.#workflowAudit(at), current)
+      )
+        return null;
       if (mode === "advisory-check") {
         const execution = this.requireConductorExecution();
         if (
@@ -13364,7 +13400,7 @@ ${result.tail}`,
           this.#hostCheckJob() ||
           this.#goalWaiting(task.goalId) ||
           !isStartableV2Task(this.#db, task.id, this.#maxActiveTasksPerGoal) ||
-          v2Task(this.#db, task.id)?.stage !== stage
+          current?.stage !== stage
         )
           throw new OrchestratorStoreError("invalid-transition");
       } else if (
@@ -13392,6 +13428,8 @@ ${result.tail}`,
         approvalProposalId,
       );
     });
+    if (!execution) throw new OrchestratorStoreError("invalid-transition");
+    return execution;
   }
 
   #queueExecution(
@@ -14376,6 +14414,7 @@ ${result.tail}`,
       .map(({ id }) => v2Task(this.#db, id)!)
       .filter(
         (state) =>
+          validStoredV2TaskStage(state) &&
           !deferV2GoalWithdrawal(this.#db, state) &&
           // 別経路で拒否された Task でも、破棄要求が通る場合は続行する。
           (!hasRejectedTaskHold(this.#db, state.taskId, state.revision) ||
@@ -17019,9 +17058,11 @@ ${result.tail}`,
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           JOIN goals g ON g.id = s.goal_id
           WHERE (?3 OR (?1 AND g.status <> 'active'))
-            AND s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
-            AND NOT ${repairOwnsHold("s")}
-            AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
+            AND (${v2StageRecordRejected("s.task_id", "s.revision")} OR (
+              s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+              AND NOT ${repairOwnsHold("s")}
+              AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
+            ))
           UNION ALL
           SELECT json_extract(wait.value, '$.kind'),
                  CAST(s.revision AS TEXT), json_extract(wait.value, '$.at'), s.goal_id, s.task_id,

@@ -1,0 +1,209 @@
+// リポジトリのルートで bun test/task-stage-record-mutations.ts を実行する。
+// 変異は Bun の preload で適用し、作業ツリーの生成物を書き換えない。
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
+
+const workflow = "src/generated/domain/Workflow.ts";
+const store = "src/local-orchestrator/workflow-store.ts";
+const orchestrator = "src/local-orchestrator/store.ts";
+const model = readFileSync(workflow, "utf8");
+const tree = ts.createSourceFile(workflow, model, ts.ScriptTarget.Latest);
+const testArgs = [
+  "--test-name-pattern",
+  "stage record|malformed|unreadable stored hold|^requires:|^automatic wait:|outage probe checks the question at its journal attempt|pending Executor question leaves the outage probe|stall monitor uses the journal limit",
+  "test/task-stage-records.test.ts",
+  "test/automatic-resume-model.test.ts",
+  "test/conductor-runtime.test.ts",
+];
+
+function removeGuard(fn: string, rule: string) {
+  const declaration = tree.statements.find(
+    (node): node is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(node) && node.name?.text === fn,
+  );
+  const guard = declaration?.body?.statements.find(
+    (node): node is ts.IfStatement =>
+      ts.isIfStatement(node) &&
+      node.thenStatement.getText(tree).includes(`'${rule}'`),
+  );
+  assert.ok(guard, fn + " " + rule);
+  return {
+    label: fn + " " + rule,
+    path: workflow,
+    before: guard.getText(tree),
+    after: "",
+  };
+}
+
+const invariants = [
+  "knownStage",
+  "baseRequired",
+  "candidateRequired",
+  "uniqueBranch",
+  "storedJournalAttempt",
+  "positivePrNumber",
+  "storedRoundTrips",
+  "storedCollisions",
+].map((rule) => removeGuard("checkTaskStageRecord", rule));
+const requirements = [
+  ...["matchingWait", "waitDue", "hostAvailable"].map((rule) =>
+    removeGuard("checkResumeAutomaticRecoveryTaskFlowRequires", rule),
+  ),
+  ...["transientWait", "waitDue", "probeWindow", "journalRoom"].map((rule) =>
+    removeGuard("checkStartHostOutageProbeTaskFlowRequires", rule),
+  ),
+];
+const boundaries = [
+  {
+    label: "inclusive wait start",
+    path: workflow,
+    before: "(nowMs >= wait.startedAtMs)",
+    after: "(nowMs > wait.startedAtMs)",
+  },
+  {
+    label: "over-budget journal increase",
+    path: workflow,
+    before: "(requestedAttempt > maxJournalAttempt())",
+    after: "(requestedAttempt >= maxJournalAttempt())",
+  },
+  {
+    label: "legacy journal value 64 can remain unchanged",
+    path: workflow,
+    before: "(requestedAttempt > currentAttempt)",
+    after: "(requestedAttempt >= currentAttempt)",
+  },
+];
+const probe = "automaticRetryAttempt(\n";
+const wiring = [
+  {
+    label: "skip stage record validation on write",
+    path: store,
+    before: "!checkTaskStageRecord({",
+    after: "!(() => [])({",
+  },
+  {
+    label: "allow a write from a malformed saved stage",
+    path: store,
+    before: "!validateStoredV2TaskStage(db, audit, current) ||",
+    after: "",
+  },
+  {
+    label: "start a malformed saved stage",
+    path: store,
+    before: "!validateStoredV2TaskStage(db, audit, task) ||",
+    after: "",
+  },
+  {
+    label: "leave a malformed Task in the Goal's slot queue",
+    path: store,
+    before:
+      'AND NOT ${v2StageRecordRejected("task_stages.task_id", "task_stages.revision")}',
+    after: "",
+  },
+  {
+    label: "ignore the malformed-stage audit",
+    path: store,
+    before: 'if (rejected)\n    audit.append("task.hold-command-rejected"',
+    after: 'if (false)\n    audit.append("task.hold-command-rejected"',
+  },
+  {
+    label: "bypass the journal-limit hold",
+    path: store,
+    before: "journalAttemptLimitExceeded(\n",
+    after: "false && journalAttemptLimitExceeded(\n",
+  },
+  {
+    label: "authorize effects for a malformed saved stage",
+    path: orchestrator,
+    before:
+      "if (task && !validateStoredV2TaskStage(db, audit, task)) return false;",
+    after: "",
+  },
+  {
+    label: "skip the stage record at direct execution creation",
+    path: orchestrator,
+    before:
+      "!validateStoredV2TaskStage(this.#db, this.#workflowAudit(at), current)",
+    after: "false",
+  },
+  ...["host-outage-probe", "stall-detection"].map((file) => ({
+    label: file + " uses the non-probe attempt",
+    path: `src/local-orchestrator/${file}.ts`,
+    before:
+      probe +
+      "        safeTime(wait.retryFields?.journalAttempt),\n" +
+      "        state.journalAttempt,\n" +
+      "        true,",
+    after:
+      "automaticRetryAttempt(safeTime(wait.retryFields?.journalAttempt), state.journalAttempt, false,",
+  })),
+];
+const mutations = [...invariants, ...requirements, ...boundaries, ...wiring];
+
+function run(index?: number) {
+  const execution = spawnSync(
+    process.execPath,
+    [
+      "test",
+      ...(index === undefined
+        ? []
+        : ["--preload", "./test/task-stage-record-mutations.ts"]),
+      ...testArgs,
+    ],
+    {
+      cwd: import.meta.dirname + "/..",
+      env: { ...process.env, AB_STAGE_RECORD_MUTATION: index?.toString() },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  assert.ifError(execution.error);
+  return execution;
+}
+
+if (import.meta.main) {
+  const baseline = run();
+  assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
+  let detected = 0;
+  for (const [index, mutation] of mutations.entries()) {
+    const result = run(index);
+    const failed = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(result.stderr)?.[1];
+    if (
+      result.status === 1 &&
+      failed &&
+      !result.stderr.includes("Unhandled error between tests")
+    ) {
+      detected++;
+      console.log("FAILS AS EXPECTED " + mutation.label + " — " + failed);
+    } else {
+      console.error(
+        "NOT DETECTED " + mutation.label + "\n" + result.stdout + result.stderr,
+      );
+    }
+  }
+  console.log(
+    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${boundaries.length} model boundaries, ${wiring.length} wiring)`,
+  );
+  assert.equal(detected, mutations.length);
+} else {
+  const mutation = mutations[Number(process.env.AB_STAGE_RECORD_MUTATION)];
+  assert.ok(mutation);
+  preloadStoreHoldSource(
+    "task-stage-record-mutation",
+    new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
+    (path) => {
+      const source = readFileSync(path, "utf8");
+      const start = source.indexOf(mutation.before);
+      assert.ok(start >= 0, mutation.label);
+      assert.equal(
+        source.indexOf(mutation.before, start + mutation.before.length),
+        -1,
+        mutation.label,
+      );
+      return source.replace(mutation.before, mutation.after);
+    },
+  );
+}

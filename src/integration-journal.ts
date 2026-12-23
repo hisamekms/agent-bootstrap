@@ -1,4 +1,5 @@
 import { environmentPath } from "./environments/bun.ts";
+import { maxRevisions } from "./generated/domain/Workflow.ts";
 import {
   reviewAnswerRejections,
   reviewCorrectionRejections,
@@ -69,7 +70,7 @@ export function isExecutorFailureReason(
   return executorFailureReasons.some((reason) => reason === value);
 }
 /** Revised candidates allowed after the first one. */
-export const MAX_REVISIONS = 6;
+export const MAX_REVISIONS = maxRevisions();
 const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
 

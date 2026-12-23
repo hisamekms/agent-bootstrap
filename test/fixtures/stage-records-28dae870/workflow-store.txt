@@ -1,0 +1,179 @@
+const branchPattern = /^lo\/task-[0-9a-f]{8}$/;
+const holdPattern = /^[a-z0-9-]{1,64}$/;
+const terminalStages: readonly Stage[] = ["done", "withdrawn"];
+export const collisionLimit = 3;
+export const MAX_EXECUTOR_CHECKPOINTS_PER_ROUND = 8;
+export const MAX_V2_JOURNAL_ATTEMPT = 63;
+
+export function transitionV2Task(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  revision: number,
+  change: V2TaskChange,
+): V2Task | null {
+  const current = v2Task(db, identifier(taskId));
+  if (!current || current.revision !== count(revision)) return null;
+  if (
+    change.journalAttempt !== undefined &&
+    change.journalAttempt > current.journalAttempt &&
+    change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+  ) {
+    const limit = decideStoredTaskFlowChange(
+      current,
+      taskFlowFromAnyState.holdJournalAttemptLimit,
+    );
+    if (!limit)
+      return recordRejectedTaskHold(db, audit, current, {
+        actor: "host",
+        route: "journal-attempt-limit",
+      });
+    change = {
+      ...limit,
+      reason: journalAttemptLimitHold(),
+    };
+  }
+  const {
+    reason,
+    stage,
+    holdReason = current.holdReason,
+    branch = current.branch,
+    baseMainCommit = current.baseMainCommit,
+    candidateCommit = current.candidateCommit,
+    candidateDigest = current.candidateDigest,
+    patchId = current.patchId,
+    journalAttempt = current.journalAttempt,
+    prNumber = current.prNumber,
+    roundTrips = current.roundTrips,
+    collisions = current.collisions,
+    workSessionId = current.workSessionId,
+    checkDigest = current.checkDigest,
+  } = change;
+  oneOf(stage, stages);
+  if (terminalStages.includes(current.stage)) throw new ContractError();
+  string(reason, 1, 256);
+  if (
+    holdReason !== null &&
+    (holdReason === "undefined" || !holdPattern.test(string(holdReason, 1, 64)))
+  )
+    throw new ContractError();
+  if (branch !== null && !branchPattern.test(branch)) throw new ContractError();
+  if (baseMainCommit !== null) gitCommit(baseMainCommit);
+  if (candidateCommit !== null) gitCommit(candidateCommit);
+  if (checkDigest !== null) digest64(checkDigest);
+  if (!stagesWithoutBase.includes(stage) && baseMainCommit === null)
+    throw new ContractError();
+  if (candidateStages.includes(stage) && candidateCommit === null)
+    throw new ContractError();
+  if (
+    branch !== null &&
+    db
+      .query("SELECT 1 FROM task_stages WHERE branch = ? AND task_id <> ?")
+      .get(branch, taskId)
+  )
+    throw new ContractError();
+  if (candidateDigest !== null) string(candidateDigest, 1, 200);
+  if (patchId !== null) string(patchId, 1, 200);
+  if (workSessionId !== null) identifier(workSessionId);
+  integer(journalAttempt, 0, 64);
+  if (prNumber !== null) integer(prNumber, 1, maxInteger);
+  count(roundTrips);
+  count(collisions);
+  const task: V2Task = {
+    ...current,
+    stage,
+    holdReason,
+    branch,
+    baseMainCommit,
+    candidateCommit,
+    candidateDigest,
+    patchId,
+    journalAttempt,
+    prNumber,
+    roundTrips,
+    collisions,
+    workSessionId,
+    checkDigest,
+    revision: revision + 1,
+    updatedAt: audit.at,
+  };
+  // A merge intent without a result may already have reached GitHub, and an
+  // accepted one may still complete there. Neither is abandoned while the PR
+  // can still merge: the publisher settles them from a terminal observation
+  // or a fresh read (TaskPublisher #settleUnknownMerges). Once the PR is
+  // closed or the Task is terminal, no outstanding request can merge it.
+  if (
+    (current.stage === "merge-queue" || current.holdReason === "pr-closed") &&
+    (stage === "withdrawn" || stage === "done" || holdReason === "pr-closed")
+  ) {
+    for (const intent of v2UnresolvedMergeIntents(db, taskId)) {
+      if (!intent.acceptedAt)
+        recordV2MergeResult(audit, taskId, intent, {
+          state: "abandoned",
+          reason,
+        });
+    }
+  }
+  auditStage(
+    audit,
+    current.stage,
+    task,
+    reason,
+    change.recoveryWait,
+    change.stop,
+    change.investigatorOriginalHold,
+  );
+  const { changes } = db
+    .query(
+      `UPDATE task_stages SET stage = ?, hold_reason = ?, branch = ?, base_main_commit = ?,
+    candidate_commit = ?, candidate_digest = ?, patch_id = ?, journal_attempt = ?, pr_number = ?, round_trips = ?,
+    collisions = ?, work_session_id = ?, check_digest = ?, revision = revision + 1, updated_at = ?
+    WHERE task_id = ? AND revision = ?`,
+    )
+    .run(
+      stage,
+      holdReason,
+      branch,
+      baseMainCommit,
+      candidateCommit,
+      candidateDigest,
+      patchId,
+      journalAttempt,
+      prNumber,
+      roundTrips,
+      collisions,
+      workSessionId,
+      checkDigest,
+      audit.at,
+      taskId,
+      revision,
+    );
+  if (changes !== 1)
+    throw new Error("Stage revision changed during transaction");
+  settleRepairOnTransition(
+    db,
+    audit,
+    current,
+    task,
+    reason,
+    change.stop ?? change.recoveryWait?.stop,
+  );
+  if (goalWorkflow(db, task.goalId) === "v2") {
+    const status =
+      stage === "done"
+        ? "succeeded"
+        : stage === "withdrawn"
+          ? "cancelled"
+          : "registered";
+    db.query("UPDATE tasks SET status = ? WHERE id = ? AND status <> ?").run(
+      status,
+      taskId,
+      status,
+    );
+    if (terminalStages.includes(stage)) {
+      appendTerminalTaskNotes(db, audit, task.goalId, taskId);
+      finalizeV2GoalDiscard(db, audit, task.goalId);
+    }
+  }
+  return task;
+}

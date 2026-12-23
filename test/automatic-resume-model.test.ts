@@ -161,6 +161,38 @@ test("automatic wait: retry due before the wait started", () => {
   );
 });
 
+test("automatic wait: the start instant is included", () => {
+  for (const condition of [
+    { kind: "Timed", retryAtMs: timed.startedAtMs, hostResponseId: "fixture" },
+    { kind: "Outage", outageEventId: "fixture", recovered: true },
+  ] as const) {
+    const wait = { ...timed, condition };
+    const hold =
+      condition.kind === "Outage" ? "host-network-outage" : wait.code;
+    assert.deepEqual(
+      check(active(hold), (flow) =>
+        commands.resumeAutomaticRecovery(flow, {
+          ...resume,
+          nowMs: timed.startedAtMs,
+          wait: { ...wait, code: hold },
+        }),
+      ),
+      { ...saved, holdReason: null },
+    );
+    if (condition.kind === "Timed")
+      assert.deepEqual(
+        check(saved, (flow) =>
+          commands.startHostOutageProbe(flow, {
+            ...probe,
+            selectedAtMs: timed.startedAtMs,
+            wait,
+          }),
+        ),
+        { ...saved, holdReason: null },
+      );
+  }
+});
+
 test("requires: StartHostOutageProbe probeWindow", () => {
   for (const params of [
     { ...probe, launchedAtMs: 30 },

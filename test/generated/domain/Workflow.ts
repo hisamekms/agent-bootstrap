@@ -119,7 +119,7 @@ export function contract(impl: Implementation, options: Options = {}): testing.S
             ...(impl.make.JournalAttempt ? testing.primitiveCases({
                 type: 'Workflow.JournalAttempt',
                 base: 'Int',
-                hints: { ge: 0, le: 64 },
+                hints: { ge: 0 },
                 invariants: ['integer', 'valid'],
                 declared: [],
                 check: () => Workflow.checkJournalAttempt,

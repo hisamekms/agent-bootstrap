@@ -75,7 +75,7 @@ function restoreReference(path: string) {
       if (routeEnabled("journal"))
         source = replaceRegion(
           source,
-          "  if (\n    change.journalAttempt !== undefined",
+          "  // 旧ガードと同じく、上限の判定は変更値の型・範囲の検証に先行する。",
           "\n  const {",
           fixture("journal-limit"),
         );

@@ -439,7 +439,7 @@ context Workflow {
       } else InvalidTaskTransition
       changes hold = reason
 
-    // 試行上限の判定はホストが行う。上限に達した場合の上書きは
+    // journalAttemptLimitExceeded の場合の上書きは
     // requestWithdrawal と同じく、旧仕様どおり保護の保留も含む。
     command holdJournalAttemptLimit()
       Plan -> Plan
@@ -647,8 +647,8 @@ context Workflow {
     block == HostCheckBlock.Tampered ? "host-check-tampered" : "host-check-fault"
   }
 
-  // 6 は統合ジャーナルの MAX_REVISIONS。
-  function taskRoundLimit(maxRetries: Int): Int { maxRetries > 6 ? 6 : maxRetries }
+  function maxRevisions(): Int { 6 }
+  function taskRoundLimit(maxRetries: Int): Int { maxRetries > maxRevisions() ? maxRevisions() : maxRetries }
 
   function journalAttemptLimitHold(): String { "journal-attempt-limit" }
   function taskBudgetHold(): String { "task-budget" }
@@ -685,4 +685,58 @@ context Workflow {
   function plannerOverturnPendingHold(): String { "planner-overturn-pending" }
   function approvalInputsUnavailableHold(): String { "approval-inputs-unavailable" }
   function withdrawalPendingHold(): String { "withdraw-pending" }
+
+  // 段階遷移コマンドの結果と、ホストが記録に書く行の制約は別。
+  // 書き込む段階に必要な証拠はコマンドの後でホストがそろえる。
+  value TaskStageRecord "Task の段階記録" {
+    stage: String
+    hasBase: Bool
+    hasCandidate: Bool
+    branchConflict: Bool
+    journalAttempt: Int
+    prNumber: Int?
+    roundTrips: Int
+    collisions: Int
+
+    invariant knownStage {
+      stage == "plan" || stage == "implement" || stage == "check" || stage == "ai-review" ||
+      stage == "human-review" || stage == "merge-queue" || terminalTaskStage(stage)
+    }
+    invariant baseRequired { hasBase || stage == "plan" || stage == "withdrawn" }
+    invariant candidateRequired {
+      hasCandidate || (stage != "human-review" && stage != "merge-queue" && stage != "done")
+    }
+    invariant uniqueBranch { !branchConflict }
+    invariant storedJournalAttempt {
+      journalAttempt >= 0 && journalAttempt <= maxStoredJournalAttempt()
+    }
+    invariant positivePrNumber { validStagePrNumber(prNumber) }
+    invariant storedRoundTrips { validStageCount(roundTrips) }
+    invariant storedCollisions { validStageCount(collisions) }
+  }
+
+  function maxJournalAttempt(): Int { 63 }
+  // 既存の保存値には 64 を許す。増加を止める上限とは別。
+  function maxStoredJournalAttempt(): Int { 64 }
+  function maxExecutorCheckpointsPerRound(): Int { 8 }
+  function maxTaskCollisions(): Int { 3 }
+
+  function journalAttemptLimitExceeded(currentAttempt: Int, requestedAttempt: Int): Bool {
+    requestedAttempt > currentAttempt && requestedAttempt > maxJournalAttempt()
+  }
+
+  function terminalTaskStage(stage: String): Bool { stage == "done" || stage == "withdrawn" }
+
+  function validStageCount(count: Int): Bool { count >= 0 && count <= 9007199254740991 }
+  function validStagePrNumber(prNumber: Int?): Bool {
+    prNumber == null || (prNumber > 0 && validStageCount(prNumber))
+  }
+
+  // 旧ストアの文字数は UTF-16 コード単位で数える。
+  function validStageText(utf16Length: Int, hasNul: Bool): Bool {
+    utf16Length in 1..200 && !hasNul
+  }
+  function validStageChangeReason(utf16Length: Int, hasNul: Bool): Bool {
+    utf16Length in 1..256 && !hasNul
+  }
 }

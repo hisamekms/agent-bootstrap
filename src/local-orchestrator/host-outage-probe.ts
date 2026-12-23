@@ -1,5 +1,7 @@
 import type { Connection } from "./store.ts";
 import { executorQuestion } from "./executor-question.ts";
+import { automaticRetryAttempt } from "../generated/domain/Workflow.ts";
+import { safeTime } from "./stop-reasons.ts";
 import {
   finishV2RecoveryWait,
   transitionV2Task,
@@ -31,8 +33,11 @@ export function outageProbeQuestionPending(
     state.stage === "implement" &&
     executorQuestion(db, {
       ...state,
-      journalAttempt:
-        wait.retryFields?.journalAttempt ?? state.journalAttempt + 1,
+      journalAttempt: automaticRetryAttempt(
+        safeTime(wait.retryFields?.journalAttempt),
+        state.journalAttempt,
+        true,
+      ),
     })?.pending === true
   );
 }

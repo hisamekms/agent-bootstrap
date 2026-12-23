@@ -138,7 +138,10 @@ import {
   type ActorResult,
 } from "../src/local-orchestrator/tasks.ts";
 import { observeHostRecovery } from "../src/local-orchestrator/host-recovery.ts";
-import { latestHostOutageProbe } from "../src/local-orchestrator/host-outage-probe.ts";
+import {
+  latestHostOutageProbe,
+  outageProbeQuestionPending,
+} from "../src/local-orchestrator/host-outage-probe.ts";
 import { BASE_RETRY_MS } from "../src/local-orchestrator/stop-reasons.ts";
 import {
   goalAcceptanceTask,
@@ -7424,6 +7427,32 @@ for (const result of [
   });
 }
 
+for (const saved of [undefined, 0]) {
+  test(`outage probe checks the question at its journal attempt (saved=${saved})`, () => {
+    using f = fixture({ clock: () => Date.parse(at) });
+    const state = seedAutomaticWait(
+      f,
+      "implement",
+      "transient-stage-retry",
+      dueCondition,
+      saved,
+    );
+    const wait = f.store.waitingV2Tasks()[0]!.wait;
+    const pending = () =>
+      f.store.workflowRead((db) => outageProbeQuestionPending(db, state, wait));
+    assert.equal(pending(), false);
+    f.store.workflowWrite((db, audit) =>
+      saveExecutorQuestion(
+        db,
+        audit,
+        { ...state, journalAttempt: saved ?? state.journalAttempt + 1 },
+        routineQuestion,
+      ),
+    );
+    assert.equal(pending(), true);
+  });
+}
+
 test("a pending Executor question leaves the outage probe to another Task", async () => {
   let now = Date.now();
   let online = false;
@@ -7515,6 +7544,53 @@ test("the stall monitor reevaluates an outage when the only retry is awaiting a 
     await conductor.tick();
   assert.ok(f.calls.includes("ask-planner"));
 });
+
+for (const savedAttempt of [undefined, MAX_V2_JOURNAL_ATTEMPT]) {
+  test(`the stall monitor uses the journal limit for a probe (saved=${savedAttempt})`, () => {
+    const now = Date.parse(at);
+    using f = fixture({ clock: () => now, observedRecovery: true });
+    const outageEventId = automaticOutage(f);
+    const state = seedAutomaticWait(
+      f,
+      "plan",
+      "transient-stage-retry",
+      dueCondition,
+      savedAttempt,
+    );
+    const wait = f.store.waitingV2Tasks()[0]!.wait;
+    assert.ok(
+      f.store.transitionV2Task(f.taskId, state.revision, {
+        stage: "plan",
+        reason: "fixture",
+        journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+        recoveryWait: wait,
+      }),
+    );
+    f.store.workflowWrite((_db, audit) => {
+      const executionId = "prior-probe";
+      audit.append("project.stall-outage-probe-started", "project", "project", {
+        executionId,
+        taskId: f.taskId,
+        outageEventId,
+        outageDeadlineMs: now + 60_000,
+      });
+      audit.append(
+        "project.stall-outage-probe-finished",
+        "project",
+        "project",
+        {
+          executionId,
+          result: "failed",
+        },
+      );
+    });
+    f.store.observeTaskStalls({}, () => now);
+    assert.equal(
+      Boolean(observeHostRecovery(f.store).outage),
+      savedAttempt !== undefined,
+    );
+  });
+}
 
 for (const questionCount of [1, 2]) {
   test(`the stall monitor clears an outage after a failed probe with pending questions (${questionCount} Tasks)`, async () => {
