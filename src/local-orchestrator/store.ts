@@ -156,6 +156,7 @@ import type { NextTaskSource } from "./next-task.ts";
 import {
   holdCommandRejected,
   recordRejectedTaskHold,
+  type TaskHoldRejectionRequest,
 } from "./task-hold-rejection.ts";
 import {
   beginCheckRun,
@@ -675,6 +676,12 @@ class OperatorTaskFlowRejected extends OrchestratorStoreError {
     this.state = state;
   }
 }
+
+const plannerOverturnRequest = {
+  actor: "operator",
+  origin: "operator-ui",
+  route: "overturn-planner-answer",
+} as const;
 
 function decideStoredTaskFlowChange(
   state: V2Task,
@@ -1633,7 +1640,7 @@ const v2AutomaticHold = (
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
-  OR ${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`)} IS NOT NULL
+  OR ${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, `${s}.hold_reason`)} IS NOT NULL
   OR EXISTS (SELECT 1 FROM events started
       WHERE started.subject_kind = 'task' AND started.subject_id = ${s}.task_id
         AND started.kind = 'task.investigator-started'
@@ -4205,7 +4212,7 @@ export class OrchestratorStore {
     validateRetryNote(text);
     if (builtInCredentialMatch(text) || containsCredentialToken(text))
       return { ok: false as const, error: "credential-leak" as const };
-    return this.#writeV2OperatorChange((db, audit) => {
+    return this.#writeV2OperatorChange(plannerOverturnRequest, (db, audit) => {
       const taskId = this.#taskId(identifier(taskKey));
       const current = v2Task(db, taskId);
       if (
@@ -4324,7 +4331,10 @@ ${text}`,
         }),
       );
     if (boundary && !boundaryChange)
-      return recordRejectedTaskHold(db, audit, state);
+      return recordRejectedTaskHold(db, audit, state, {
+        ...plannerOverturnRequest,
+        route: "overturn-planner-answer-boundary",
+      });
     // A recovered execution may have stopped before settling its Check run.
     for (const { id: runId } of db
       .query<{ id: string }>(
@@ -4385,7 +4395,11 @@ ${text}`,
       }),
     );
     if (!revised) {
-      if (source === "Pending") return recordRejectedTaskHold(db, audit, state);
+      if (source === "Pending")
+        return recordRejectedTaskHold(db, audit, state, {
+          ...plannerOverturnRequest,
+          route: "overturn-planner-answer-settlement",
+        });
       throw new OperatorTaskFlowRejected(state);
     }
     const rebuildPending = v2CollisionRebuildPending(db, state);
@@ -4580,7 +4594,12 @@ ${text}`,
       )
         throw new OrchestratorStoreError("retry-note-credential");
     } else if (note !== undefined) throw new ContractError();
-    return this.#writeV2OperatorChange((db, audit) => {
+    const request = {
+      actor: "operator",
+      origin: channel,
+      route: action,
+    } as const;
+    return this.#writeV2OperatorChange(request, (db, audit) => {
       // A running v2 host Check takes precedence over Task lookup errors.
       const hostCheck = this.#hostCheckJob();
       const hostCheckError = runningV2HostCheckError(hostCheck);
@@ -4832,6 +4851,7 @@ ${text}`,
   }
 
   #writeV2OperatorChange<T>(
+    request: TaskHoldRejectionRequest,
     write: (db: Connection, audit: WorkflowAudit) => T,
   ) {
     try {
@@ -4842,7 +4862,7 @@ ${text}`,
       this.workflowWrite((db, audit) => {
         const current = v2Task(db, error.state.taskId);
         if (current?.revision === error.state.revision)
-          recordRejectedTaskHold(db, audit, current);
+          recordRejectedTaskHold(db, audit, current, request);
       });
       throw error;
     }
@@ -5058,18 +5078,17 @@ ${text}`,
       return resumed;
     }
     const wait = v2RecoveryWait(db, current);
-    // 待機記録のない旧データは再開できる。不正な待機記録は保留のまま人に回す。
+    // 一時障害の待機記録が壊れていても、人は保留を解除できる。
     if (
-      wait
-        ? wait.stop.code !== current.holdReason
-        : v2InvalidRecoveryWait(db, current)
+      current.holdReason !== "transient-stage-retry" &&
+      !wait &&
+      v2InvalidRecoveryWait(db, current)
     )
       throw new OperatorTaskFlowRejected(current);
     if (wait) {
       const now = Date.parse(audit.at);
       if (
         current.holdReason === "transient-stage-retry" &&
-        wait.stop.code === "transient-stage-retry" &&
         now < wait.stop.deadlineMs &&
         readHostNetworkRecovery(db).outage
       ) {
@@ -6075,7 +6094,12 @@ ${text}`,
           taskFlowFromAnyState.withdrawForPlannerReplacement,
         );
       if (old && !withdrawal) {
-        recordRejectedTaskHold(db, audit, old);
+        recordRejectedTaskHold(db, audit, old, {
+          actor: "planner",
+          route: "task-replacement",
+          executionId,
+          invocationId,
+        });
         return holdCommandRejected;
       }
       const provenance: GoalNoteProvenance = {

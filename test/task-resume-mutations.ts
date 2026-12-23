@@ -49,6 +49,31 @@ const wiring = [
     "taskFlowFromAnyState.resumeHeld,",
   ],
   [
+    "operator resumes with corrupt retry time",
+    '      current.holdReason !== "transient-stage-retry" &&\n      !wait &&',
+    "      !wait &&",
+  ],
+  [
+    "operator resume rejection records each channel",
+    "          recordRejectedTaskHold(db, audit, current, request);",
+    "          recordRejectedTaskHold(db, audit, current);",
+  ],
+  [
+    "direct Planner overturn rejection records Workplace",
+    'route: "overturn-planner-answer",',
+    'route: "wrong-route",',
+  ],
+  [
+    "Planner overturn boundary rejection records Workplace",
+    'route: "overturn-planner-answer-boundary",',
+    'route: "wrong-route",',
+  ],
+  [
+    "corrupt: Planner scope replacement from Check",
+    '          actor: "planner",\n          route: "task-replacement",',
+    '          actor: "planner",\n          route: "wrong-route",',
+  ],
+  [
     "planner question budget with an attempted answer false",
     "taskFlowFromAnyState.resumePlannerQuestion,\n          ),",
     "taskFlowFromAnyState.resumePlannerQuestion,\n          ), journalAttempt: current.journalAttempt + 1,",

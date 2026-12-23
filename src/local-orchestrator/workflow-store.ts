@@ -1078,8 +1078,13 @@ export function v2RecoveryWaitRecorded(data: string) {
     AND (${type("resumeRecovery")} IS NULL OR ${type("resumeRecovery")} IS 'true'))`;
 }
 
-export const v2CurrentRecoveryWait = (taskId: string, revision: string) =>
+export const v2CurrentRecoveryWait = (
+  taskId: string,
+  revision: string,
+  hold: string,
+) =>
   `(SELECT CASE WHEN json_extract(e.data, '$.revision') = ${revision}
+       AND json_extract(e.data, '$.hold') IS ${hold}
        AND ${v2RecoveryWaitRecorded("e.data")} THEN json_extract(e.data, '$.recoveryWait') END
      FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = ${taskId}
        AND e.kind = 'task.stage-changed' AND NOT ${v2HoldCommandRejected(taskId, revision)}
@@ -1092,9 +1097,9 @@ export function v2RecoveryWait(
   // A rejected wait needs operator attention for this version of the Task.
   const row = db
     .query<{ wait: string | null }>(
-      `SELECT ${v2CurrentRecoveryWait("?1", "?2")} AS wait`,
+      `SELECT ${v2CurrentRecoveryWait("?1", "?2", "?3")} AS wait`,
     )
-    .get(task.taskId, task.revision);
+    .get(task.taskId, task.revision, task.holdReason);
   return row?.wait ? (JSON.parse(row.wait) as RecoveryWait) : null;
 }
 

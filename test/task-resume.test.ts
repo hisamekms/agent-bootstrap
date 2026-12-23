@@ -226,7 +226,7 @@ function mergeReview(
   return state;
 }
 
-function savedWait(mode: "open" | "expired" | "invalid"): RecoveryWait {
+function savedWait(mode: "open" | "expired"): RecoveryWait {
   return {
     startedAtMs: 0,
     stop: {
@@ -235,11 +235,27 @@ function savedWait(mode: "open" | "expired" | "invalid"): RecoveryWait {
       deadlineMs: mode === "expired" ? 1 : 8_000_000_000_000,
       condition: {
         kind: "time",
-        retryAtMs: mode === "invalid" ? (null as unknown as number) : 0,
+        retryAtMs: 0,
         hostResponseId: "host-response",
       },
     },
   };
+}
+
+function appendCorruptWait(f: Fixture, state: V2Task, retryAtMs: unknown) {
+  const wait = savedWait("open");
+  append(f, "task.stage-changed", {
+    revision: state.revision,
+    hold: state.holdReason,
+    recoveryWait: {
+      ...wait,
+      stop: {
+        ...wait.stop,
+        code: state.holdReason,
+        condition: { ...wait.stop.condition, retryAtMs },
+      },
+    },
+  });
 }
 
 function questionForBudget(f: Fixture, started: boolean) {
@@ -283,12 +299,12 @@ function answeredQuestion(
   const before = seed(f, stage, null, { roundTrips });
   return {
     before,
-    overturn: () =>
+    overturn: (revision = before.revision) =>
       f.store.overturnPlannerAnswer(
         f.taskId,
         answer.id,
         "Use descending order.",
-        before.revision,
+        revision,
       ),
   };
 }
@@ -315,10 +331,25 @@ function pendingOverturn(f: Fixture) {
   };
 }
 
+function corruptRoundTrips(f: Fixture) {
+  f.store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        "UPDATE task_stages SET round_trips = -1, revision = revision + 1 WHERE task_id = ?",
+      ).run(f.taskId);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+  return f.stage();
+}
+
 function plannerReplacement(f: Fixture, stage: V2Task["stage"], hold: string) {
   const before = seed(f, stage, hold);
   const task = f.store.getTask(f.taskId)!;
   const executionId = "planner-replacement";
+  const invocationId = "planner-invocation";
   f.store.workflowWrite((_, audit) => {
     audit.append("goal.planner-settled", "goal", f.goalId, {
       proposalId: task.proposalId,
@@ -352,7 +383,7 @@ function plannerReplacement(f: Fixture, stage: V2Task["stage"], hold: string) {
     f.store.recordPlannerTask(
       f.goalId,
       executionId,
-      executionId,
+      invocationId,
       answer,
       [plannerTask(goal, answer.tasks[0]!, "base")],
       {
@@ -518,6 +549,22 @@ const routes: Route[] = [
       mode === "outage"
         ? ["task.operator-action"]
         : ["task.operator-action", "task.recovery-wait-finished"],
+  })),
+  ...[null, "invalid"].map((retryAtMs): Route => ({
+    label: `operator resumes with corrupt retry time ${retryAtMs}`,
+    prepare(f) {
+      const state = seed(f, "check", "transient-stage-retry");
+      appendCorruptWait(f, state, retryAtMs);
+      f.store.workflowWrite((_, audit) =>
+        audit.append("project.stall-outage-detected", "project", "project", {
+          cause: "host-network",
+        }),
+      );
+      assert.deepEqual(f.store.waitingV2Tasks(), []);
+      return { apply: () => resume(f, state) };
+    },
+    output: { stage: "check", holdReason: null, journalAttempt: 2 },
+    audit: ["task.operator-action"],
   })),
   ...[false, true].map((started): Route => ({
     label: `planner question budget with an attempted answer ${started}`,
@@ -707,24 +754,17 @@ const corruptCases = [
     label: "corrupt: Planner scope replacement from Check",
     prepare: (f: Fixture) => plannerReplacement(f, "check", "scope-replan"),
     legacyStage: "withdrawn",
-  },
-  {
-    label: "corrupt: operator resume with null wait time",
-    prepare(f: Fixture) {
-      // 保存時の検査を通った行に、不完全な古い監査レコードが残った場合。
-      const state = seed(f, "check", "transient-stage-retry");
-      append(f, "task.stage-changed", {
-        revision: state.revision,
-        hold: state.holdReason,
-        recoveryWait: savedWait("invalid"),
-      });
-      return () => resume(f, state);
+    request: {
+      actor: "planner",
+      route: "task-replacement",
+      executionId: "planner-replacement",
+      invocationId: "planner-invocation",
     },
-    legacyStage: "check",
   },
 ] as const;
 
-for (const { label, prepare, legacyStage } of corruptCases) {
+for (const scenario of corruptCases) {
+  const { label, prepare, legacyStage } = scenario;
   test(label, () => {
     using f = fresh();
     f.conductor(); // Store の拒否通知を fixture が受け取る。
@@ -741,10 +781,17 @@ for (const { label, prepare, legacyStage } of corruptCases) {
       assert.deepEqual(after.task, before.task);
       assert.deepEqual(after.note, before.note);
       assert.deepEqual(after.bookkeeping, before.bookkeeping);
+      const events = after.events.slice(before.events.length);
       assert.deepEqual(
-        after.events.slice(before.events.length).map(({ kind }) => kind),
+        events.map(({ kind }) => kind),
         ["task.hold-command-rejected"],
       );
+      assert.deepEqual(events[0]!.data, {
+        revision: before.task.revision,
+        stage: before.task.stage,
+        holdReason: before.task.holdReason,
+        ...("request" in scenario && { request: scenario.request }),
+      });
       assert.deepEqual(f.errors, [
         { taskId: f.taskId, code: "hold-command-rejected" },
       ]);
@@ -764,6 +811,136 @@ for (const { label, prepare, legacyStage } of corruptCases) {
 }
 
 if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
+  test("operator resumes when the saved wait is for another hold", () => {
+    using f = fresh();
+    const state = seed(f, "check", "transient-stage-retry");
+    appendCorruptWait(f, { ...state, holdReason: "rate-limit" }, 0);
+    assert.deepEqual(f.store.waitingV2Tasks(), []);
+    assert.partialDeepStrictEqual(resume(f, state), {
+      stage: "check",
+      revision: state.revision + 1,
+      holdReason: null,
+      journalAttempt: 2,
+    });
+    assert.ok(
+      !snapshot(f).events.some(
+        ({ kind }) => kind === "task.recovery-wait-finished",
+      ),
+    );
+  });
+
+  test("operator resume rejection records each channel", () => {
+    using f = fresh();
+    const state = seed(f, "check", "check-approval-required", {
+      reason: "planner-overturn-boundary",
+    });
+    const before = snapshot(f);
+    for (const channel of ["cli", "cli", "operator-ui"] as const)
+      assert.throws(
+        () => f.store.resumeV2Task(f.taskId, state.revision, channel),
+        { code: "invalid-transition" },
+      );
+    const after = snapshot(f);
+    assert.deepEqual(after.task, before.task);
+    assert.deepEqual(after.bookkeeping, before.bookkeeping);
+    const events = after.events.slice(before.events.length);
+    assert.deepEqual(
+      events.map(({ kind }) => kind),
+      ["task.hold-command-rejected", "task.hold-command-rejected"],
+    );
+    assert.deepEqual(
+      events.map(({ data }) => data),
+      ["cli", "operator-ui"].map((origin) => ({
+        revision: state.revision,
+        stage: state.stage,
+        holdReason: state.holdReason,
+        request: { actor: "operator", origin, route: "resume" },
+      })),
+    );
+  });
+
+  test("operator rejection leaves no partial action when audit fails", () => {
+    using f = fresh();
+    const state = seed(f, "check", "check-approval-required", {
+      reason: "planner-overturn-boundary",
+    });
+    const before = snapshot(f);
+    rejectAudit(f, "task.hold-command-rejected");
+    assert.throws(() => resume(f, state), { code: "write-failed" });
+    assert.deepEqual(snapshot(f), before);
+  });
+
+  test("direct Planner overturn rejection records Workplace", () => {
+    using f = fresh();
+    const { overturn } = answeredQuestion(f, "check");
+    const state = corruptRoundTrips(f);
+    const before = snapshot(f);
+
+    assert.throws(() => overturn(state.revision), {
+      code: "invalid-transition",
+    });
+
+    const after = snapshot(f);
+    assert.deepEqual(after.task, state);
+    assert.deepEqual(after.note, before.note);
+    assert.deepEqual(after.bookkeeping, before.bookkeeping);
+    assert.deepEqual(
+      after.events
+        .slice(before.events.length)
+        .map(({ kind, data }) => ({ kind, data })),
+      [
+        {
+          kind: "task.hold-command-rejected",
+          data: {
+            revision: state.revision,
+            stage: state.stage,
+            holdReason: null,
+            request: {
+              actor: "operator",
+              origin: "operator-ui",
+              route: "overturn-planner-answer",
+            },
+          },
+        },
+      ],
+    );
+  });
+
+  test("Planner overturn boundary rejection records Workplace", () => {
+    using f = fresh();
+    const { settle, execution } = pendingOverturn(f);
+    try {
+      const state = corruptRoundTrips(f);
+      execution.boundaryStop = {
+        kind: "boundary-violation",
+        code: "credential-leak",
+      };
+      const before = snapshot(f);
+
+      assert.partialDeepStrictEqual(settle(), { outcome: "discarded" });
+
+      const after = snapshot(f);
+      assert.deepEqual(after.task, state);
+      const events = after.events.slice(before.events.length);
+      assert.deepEqual(
+        events.map(({ kind }) => kind),
+        ["conductor.execution-finished", "task.hold-command-rejected"],
+      );
+      assert.deepEqual(events[1]!.data, {
+        revision: state.revision,
+        stage: state.stage,
+        holdReason: "planner-overturn-pending",
+        request: {
+          actor: "operator",
+          origin: "operator-ui",
+          route: "overturn-planner-answer-boundary",
+        },
+      });
+    } finally {
+      reservedConductorExecutions.delete(execution.id);
+    }
+  });
+
   for (const fault of [false, true]) {
     test(`corrupt pending Planner overturn at Plan / audit fails ${fault}`, () => {
       using f = fresh();
@@ -784,6 +961,21 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
         assert.deepEqual(f.errors, [
           { taskId: f.taskId, code: "hold-command-rejected" },
         ]);
+        assert.deepEqual(
+          snapshot(f).events.findLast(
+            ({ kind }) => kind === "task.hold-command-rejected",
+          )?.data,
+          {
+            revision: state.revision,
+            stage: state.stage,
+            holdReason: state.holdReason,
+            request: {
+              actor: "operator",
+              origin: "operator-ui",
+              route: "overturn-planner-answer-settlement",
+            },
+          },
+        );
 
         const oldTask = f.store.getTask(f.taskId)!;
         const receipt = f.store.proposeTask(

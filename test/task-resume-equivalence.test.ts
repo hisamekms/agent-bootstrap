@@ -30,7 +30,6 @@ test(
     assert.deepEqual(differences, [
       "corrupt: automatic restart with credential-leak",
       "corrupt: Planner scope replacement from Check",
-      "corrupt: operator resume with null wait time",
     ]);
     console.log(
       `${after.snapshots.length - differences.length} matching Task resume snapshots, ${differences.length} corrupt inputs fenced`,
