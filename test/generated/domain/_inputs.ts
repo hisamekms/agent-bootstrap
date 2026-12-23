@@ -27,6 +27,7 @@ export interface $WorkflowArbitraries {
     readonly BudgetExhaustedStopCode: fc.Arbitrary<Workflow.BudgetExhaustedStopCode>;
     readonly StopKind: fc.Arbitrary<Workflow.StopKind>;
     readonly RecoveryCodeFamily: fc.Arbitrary<Workflow.RecoveryCodeFamily>;
+    readonly RecoveryDeadline: fc.Arbitrary<Workflow.RecoveryDeadline>;
     readonly RecoveryDeadlineStatus: fc.Arbitrary<Workflow.RecoveryDeadlineStatus>;
     readonly RecoverableStopDecision: fc.Arbitrary<Workflow.RecoverableStopDecision>;
     readonly ResumeDecision: fc.Arbitrary<Workflow.ResumeDecision>;
@@ -35,6 +36,7 @@ export interface $WorkflowArbitraries {
     readonly TaskActionStage: fc.Arbitrary<Workflow.TaskActionStage>;
     readonly TaskActionResult: fc.Arbitrary<Workflow.TaskActionResult>;
     readonly PlannerOverturnResult: fc.Arbitrary<Workflow.PlannerOverturnResult>;
+    readonly TaskActionHold: fc.Arbitrary<Workflow.TaskActionHold>;
     readonly TaskActionState: fc.Arbitrary<Workflow.TaskActionState>;
     readonly PlanTaskFlow: fc.Arbitrary<Workflow.PlanTaskFlow>;
     readonly ImplementTaskFlow: fc.Arbitrary<Workflow.ImplementTaskFlow>;
@@ -106,6 +108,7 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         BudgetExhaustedStopCode: () => given.BudgetExhaustedStopCode ?? fc.constantFrom<Workflow.BudgetExhaustedStopCode>('BudgetExceeded', 'CheckpointLimit', 'CleanRebaseLimit', 'CollisionLimit', 'InterruptedLimit', 'JournalAttemptLimit', 'ReplanLimit', 'RepeatedScopeRequest', 'ReplanRetryLimit', 'RevisionLimit', 'RoundTripLimit', 'StageRetryLimit', 'TaskBudget'),
         StopKind: () => given.StopKind ?? fc.constantFrom<Workflow.StopKind>('HumanOnly', 'Diagnosable', 'ScopeRecovery', 'BoundaryViolation', 'BudgetExhausted'),
         RecoveryCodeFamily: () => given.RecoveryCodeFamily ?? fc.constantFrom<Workflow.RecoveryCodeFamily>('Timed', 'Outage', 'Other'),
+        RecoveryDeadline: () => given.RecoveryDeadline ?? testing.cast<Workflow.RecoveryDeadline>(fc.oneof(fc.record({ kind: fc.constant('Missing' as const) }), fc.record({ kind: fc.constant('At' as const), deadlineMs: testing.cast<number>(scalar.Int) }), fc.record({ kind: fc.constant('Invalid' as const) }))),
         RecoveryDeadlineStatus: () => given.RecoveryDeadlineStatus ?? fc.constantFrom<Workflow.RecoveryDeadlineStatus>('Missing', 'Expired', 'Open'),
         RecoverableStopDecision: () => given.RecoverableStopDecision ?? fc.constantFrom<Workflow.RecoverableStopDecision>('Recoverable', 'DeadlineExpired', 'UnverifiedResume'),
         ResumeDecision: () => given.ResumeDecision ?? fc.constantFrom<Workflow.ResumeDecision>('Wait', 'Resume', 'Human'),
@@ -114,7 +117,8 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         TaskActionStage: () => given.TaskActionStage ?? fc.constantFrom<Workflow.TaskActionStage>('Plan', 'Implement', 'Check', 'AiReview', 'HumanReview', 'MergeQueue', 'Done', 'Withdrawn', 'Unknown'),
         TaskActionResult: () => given.TaskActionResult ?? fc.constantFrom<Workflow.TaskActionResult>('Allowed', 'InvalidTransition', 'GoalDiscarding'),
         PlannerOverturnResult: () => given.PlannerOverturnResult ?? fc.constantFrom<Workflow.PlannerOverturnResult>('Allowed', 'InvalidTransition', 'GoalDiscarding', 'HostCheckBlocked', 'MergeInFlight'),
-        TaskActionState: () => given.TaskActionState ?? testing.cast<Workflow.TaskActionState>(fc.record({ stage: a.TaskActionStage, hold: testing.cast<string>(scalar.String), holdValid: testing.cast<boolean>(scalar.Bool) })),
+        TaskActionHold: () => given.TaskActionHold ?? testing.cast<Workflow.TaskActionHold>(fc.oneof(fc.record({ kind: fc.constant('NoHold' as const) }), fc.record({ kind: fc.constant('Held' as const), code: testing.cast<string>(scalar.String) }), fc.record({ kind: fc.constant('Invalid' as const) }))),
+        TaskActionState: () => given.TaskActionState ?? testing.cast<Workflow.TaskActionState>(fc.record({ stage: a.TaskActionStage, hold: a.TaskActionHold })),
         PlanTaskFlow: () => testing.withExamples(given.PlanTaskFlow ?? testing.cast<Workflow.PlanTaskFlow>(fc.record({ state: fc.constant('Plan' as const), id: a.TaskId, roundTrips: testing.cast<number>(scalar.Int), hold: testing.cast<string>(scalar.String) })), options.examples?.TaskFlow?.states?.Plan, () => [], 'Workflow.PlanTaskFlow'),
         ImplementTaskFlow: () => testing.withExamples(given.ImplementTaskFlow ?? testing.cast<Workflow.ImplementTaskFlow>(fc.record({ state: fc.constant('Implement' as const), id: a.TaskId, roundTrips: testing.cast<number>(scalar.Int), hold: testing.cast<string>(scalar.String) })), options.examples?.TaskFlow?.states?.Implement, () => [], 'Workflow.ImplementTaskFlow'),
         CheckTaskFlow: () => testing.withExamples(given.CheckTaskFlow ?? testing.cast<Workflow.CheckTaskFlow>(fc.record({ state: fc.constant('Check' as const), id: a.TaskId, roundTrips: testing.cast<number>(scalar.Int), hold: testing.cast<string>(scalar.String) })), options.examples?.TaskFlow?.states?.Check, () => [], 'Workflow.CheckTaskFlow'),

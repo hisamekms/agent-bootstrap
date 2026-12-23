@@ -50,6 +50,14 @@ function* conditions(
   const node = withoutParens(expression);
   const logical = logicalExpression(node);
   if (ts.isConditionalExpression(node)) {
+    // match の生成結果では、残りの枝が同じ真偽値を返すことがある。
+    const branch = withoutParens(node.whenTrue).kind;
+    if (
+      (branch === ts.SyntaxKind.TrueKeyword ||
+        branch === ts.SyntaxKind.FalseKeyword) &&
+      branch === withoutParens(node.whenFalse).kind
+    )
+      return;
     // 拒否する枝は飛ばし、許可する枝はその前提を外す。
     const allowed =
       ts.isStringLiteral(node.whenTrue) && node.whenTrue.text === "Allowed";

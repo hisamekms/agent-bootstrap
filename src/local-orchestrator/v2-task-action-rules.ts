@@ -9,6 +9,7 @@ import {
   taskCheckRequestMatches,
   type PlannerOverturnResult,
   type TaskAction,
+  type TaskActionHold,
   type TaskActionStage,
   type TaskActionState,
 } from "../generated/domain/Workflow.ts";
@@ -52,15 +53,18 @@ function modelTaskStage(stage: V2Task["stage"] | undefined): TaskActionStage {
 
 type StageAndHold = Pick<V2Task, "stage" | "holdReason">;
 
+function modelTaskHold(hold: unknown): TaskActionHold {
+  // SQL の NULL は保留なし。欠損値や不正なコードとは区別する。
+  if (hold === null) return { kind: "NoHold" };
+  return typeof hold === "string" && checkHoldCode(hold).length === 0
+    ? { kind: "Held", code: hold }
+    : { kind: "Invalid" };
+}
+
 function modelTaskState(state: StageAndHold | null): TaskActionState {
-  const hold = state?.holdReason;
   return {
     stage: modelTaskStage(state?.stage),
-    hold: typeof hold === "string" ? hold : "",
-    // SQL の NULL は保留なし。欠損値や不正なコードとは区別する。
-    holdValid:
-      hold === null ||
-      (typeof hold === "string" && checkHoldCode(hold).length === 0),
+    hold: modelTaskHold(state?.holdReason),
   };
 }
 
