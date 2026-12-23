@@ -220,7 +220,10 @@ import {
   v2CheckFeedback,
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
-import { REVIEW_CONCERN_RECOVERY_MS } from "./stop-reasons.ts";
+import {
+  isRecoverableHold,
+  REVIEW_CONCERN_RECOVERY_MS,
+} from "./stop-reasons.ts";
 import {
   finishHostOutageProbe,
   latestHostOutageProbe,
@@ -5063,9 +5066,9 @@ ${text}`,
       return resumed;
     }
     const wait = v2RecoveryWait(db, current);
-    // 一時障害の待機記録が壊れていても、人は保留を解除できる。
+    // 回復待ちの記録が壊れていても、人は保留を解除できる。
     if (
-      current.holdReason !== "transient-stage-retry" &&
+      !isRecoverableHold(current.holdReason) &&
       !wait &&
       v2InvalidRecoveryWait(db, current)
     )
