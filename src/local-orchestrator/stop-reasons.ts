@@ -185,6 +185,12 @@ type TimedRecoveryCode =
 
 type RecoverableCode = TimedRecoveryCode | "host-network-outage";
 
+export function isRecoverableHold(hold: string | null): boolean {
+  return (
+    hold !== null && recoveryCodeFamily(normalizeStopCode(hold)) !== "Other"
+  );
+}
+
 export type ResumeCondition =
   | {
       readonly kind: "time";
