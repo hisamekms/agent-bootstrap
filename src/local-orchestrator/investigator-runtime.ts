@@ -221,13 +221,25 @@ function investigatorOutcomeWriter(
     } catch (error) {
       if (!(error instanceof InvestigatorHoldRejected)) throw error;
       // Roll back the proposed outcome and fence that revision from another turn.
-      return store.workflowWrite((db, audit) => {
-        const current = v2Task(db, state.taskId);
-        if (current?.revision !== state.revision) return null;
-        conductorResult(store, "failed");
-        recordRejectedTaskHold(db, audit, current);
-        return null;
-      }, expected);
+      const execution = store.currentConductorExecution;
+      const applyingResult = execution?.applyingResult ?? false;
+      const outcome = execution?.outcome;
+      try {
+        return store.workflowWrite((db, audit) => {
+          const current = v2Task(db, state.taskId);
+          if (current?.revision !== state.revision) return null;
+          conductorResult(store, "failed");
+          recordRejectedTaskHold(db, audit, current);
+          return null;
+        }, expected);
+      } catch (recordError) {
+        if (execution) {
+          execution.applyingResult = applyingResult;
+          if (outcome === undefined) delete execution.outcome;
+          else execution.outcome = outcome;
+        }
+        throw recordError;
+      }
     }
   };
 }

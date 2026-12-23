@@ -15,6 +15,10 @@ import {
   recordRepair,
 } from "../src/local-orchestrator/repair-store.ts";
 import {
+  auditRejectedTaskHold,
+  recordRejectedTaskHold,
+} from "../src/local-orchestrator/task-hold-rejection.ts";
+import {
   finishV2HostCheck,
   interruptV2HostCheck,
 } from "../src/local-orchestrator/v2-host-check-store.ts";
@@ -37,6 +41,7 @@ import {
 type Fixture = ReturnType<typeof fixture>;
 type Setup = (fixture: Fixture, state: V2Task) => void;
 type AuditFault =
+  | "conductor.result-applied"
   | "task.stage-changed"
   | "task.investigator-finished"
   | "task.repair-action-finished"
@@ -424,7 +429,7 @@ for (const admission of [true, false])
 function investigatorTick(
   f: Fixture,
   options = regularOptions.investigator,
-  onDispatch?: () => void,
+  onDispatch?: (execution: ConductorExecution) => void,
 ) {
   const { store } = f;
   f.conductor();
@@ -437,10 +442,10 @@ function investigatorTick(
     () => true,
     () => true,
     async (target, _acquire, work) => {
-      onDispatch?.();
       const execution = store.workflowRead(
         (db) => new ConductorExecution("fixture-investigator", target, db),
       );
+      onDispatch?.(execution);
       reservedConductorExecutions.add(execution.id);
       try {
         return await store.runConductorExecution(execution, () =>
@@ -599,17 +604,30 @@ test("investigator hold corrupt: a saved replan at Check stays held", async () =
   }
 });
 
-test("investigator hold rejection audit rolls back the outcome for a saved run", async () => {
-  using f = fixture();
-  const before = task(f, "implement", "credential-leak");
-  seedInterruptedInvestigation(f, before);
-  const prior = observations(f);
-  rejectAudit(f, "task.hold-command-rejected");
-  await assert.rejects(investigatorTick(f), { code: "write-failed" });
-  assert.deepEqual(f.stage(), before);
-  assert.deepEqual(observations(f), prior);
-  assert.deepEqual(f.errors, []);
-});
+for (const kind of [
+  "task.hold-command-rejected",
+  "conductor.result-applied",
+] as const)
+  test(`investigator hold rejection rolls back the outcome when ${kind} fails`, async () => {
+    using f = fixture();
+    const before = task(f, "implement", "credential-leak");
+    seedInterruptedInvestigation(f, before);
+    const prior = observations(f);
+    let execution: ConductorExecution | undefined;
+    rejectAudit(f, kind);
+    await assert.rejects(
+      investigatorTick(f, undefined, (dispatched) => {
+        execution = dispatched;
+      }),
+      { code: "write-failed" },
+    );
+    assert.ok(execution);
+    assert.equal(execution.applyingResult, false);
+    assert.equal(execution.outcome, undefined);
+    assert.deepEqual(f.stage(), before);
+    assert.deepEqual(observations(f), prior);
+    assert.deepEqual(f.errors, []);
+  });
 
 test("an Investigator selected before a hold rejection leaves that revision held", async () => {
   using f = fixture();
@@ -653,6 +671,31 @@ test("investigator hold corrupt: an unheld question at Check receives a fallback
         .map(({ kind }) => kind),
       ["task.stage-changed", "task.hold-command-rejected"],
     );
+});
+
+test("a previously rejected unheld revision still receives a fallback hold", () => {
+  using f = fixture();
+  const before = task(f, "check", null);
+  f.store.workflowWrite((db, audit) =>
+    auditRejectedTaskHold(db, audit, before),
+  );
+  assert.deepEqual(f.stage(), before);
+
+  f.store.workflowWrite((db, audit) =>
+    recordRejectedTaskHold(db, audit, before),
+  );
+
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: before.stage,
+    holdReason: "conductor-error",
+    revision: before.revision + 1,
+  });
+  assert.deepEqual(
+    observations(f)
+      .filter(({ kind }) => kind === "task.hold-command-rejected")
+      .map(({ data }) => (data as { revision: number }).revision),
+    [before.revision, before.revision + 1],
+  );
 });
 
 for (const hold of [
@@ -870,4 +913,43 @@ test("only one committed hold rejection is reported per Task revision across cal
   escalate(next);
   escalate(next);
   assert.deepEqual(reported, [before.revision, next.revision]);
+});
+
+test("a throwing hold rejection reporter preserves the committed Host Check result", () => {
+  using f = fixture({
+    onTaskError() {
+      throw new Error("fixture stderr failure");
+    },
+  });
+  f.conductor();
+  const before = task(f, "check", "withdraw-pending");
+  const job = hostCheck(f, before);
+
+  const result = f.store.workflowWrite((db, audit) =>
+    finishV2HostCheck(
+      db,
+      audit,
+      job,
+      {
+        exitStatus: 0,
+        timedOut: false,
+        durationMs: 1,
+        stdoutDigest: digest,
+        stderrDigest: digest,
+        tail: "",
+      },
+      true,
+      { status: "error", result: {}, last: true },
+    ),
+  );
+
+  assert.deepEqual(result, { blockedReason: "host-check-tampered" });
+  assertRejected(f, before);
+  assert.ok(
+    observations(f).some(
+      ({ kind, data }) =>
+        kind === "host-check.v2-settled" &&
+        (data as { status: string }).status === "tampered",
+    ),
+  );
 });
