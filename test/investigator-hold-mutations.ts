@@ -258,8 +258,8 @@ function wiringMutations() {
     [
       investigator,
       "a stale candidate does not apply a failed result",
-      '        if (current?.revision !== state.revision) return null;\n        conductorResult(store, "failed");',
-      '        conductorResult(store, "failed");\n        if (current?.revision !== state.revision) return null;',
+      '          if (current?.revision !== state.revision) return null;\n          conductorResult(store, "failed");',
+      '          conductorResult(store, "failed");\n          if (current?.revision !== state.revision) return null;',
     ],
     [
       investigator,
