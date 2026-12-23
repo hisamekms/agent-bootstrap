@@ -59,6 +59,16 @@ const wiring = [
     '      !isRecoverableHold(current.holdReason) && current.holdReason !== "task-budget" &&\n      !wait &&',
   ],
   [
+    "operator rejects invalid saved wait / host-check-interrupted",
+    "      !isRecoverableHold(current.holdReason) &&\n      !wait &&",
+    '      !isRecoverableHold(current.holdReason) && current.holdReason !== "host-check-interrupted" &&\n      !wait &&',
+  ],
+  [
+    "operator rejects invalid saved wait / implement / credential-leak",
+    "      !isRecoverableHold(current.holdReason) &&\n      !wait &&",
+    '      !isRecoverableHold(current.holdReason) && current.holdReason !== "credential-leak" &&\n      !wait &&',
+  ],
+  [
     "Inbox shows the hold when the saved wait is for another hold",
     "${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, `${s}.hold_reason`)}",
     "${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, \"json_extract(e.data, '$.hold')\")}",

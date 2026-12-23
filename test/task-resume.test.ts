@@ -878,43 +878,164 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
     }
   }
 
-  for (const hold of ["task-budget", "unknown-stop"] as const) {
-    test(`operator rejects invalid saved wait / ${hold}`, () => {
-      using f = fresh();
-      const state = seed(f, "check", hold);
-      appendSavedWait(f, state, { retryAtMs: null });
-      assert.deepEqual(f.store.waitingV2Tasks(), []);
-      const before = snapshot(f);
+  const recoveryHolds = new Set([
+    "transient-stage-retry",
+    "rate-limited",
+    "rate-limit",
+    "host-network-outage",
+  ]);
+  const preAuditRejectHolds = new Set([
+    "withdraw-pending",
+    "planner-overturn-pending",
+    "merged-unbound",
+    "credential-leak",
+    "executor-question",
+    "scan-incomplete",
+  ]);
+  const corruptWaitRejectHolds = [
+    ...protectedHolds,
+    ...holdCases.filter(
+      (hold): hold is Exclude<(typeof holdCases)[number], null> =>
+        hold !== null && !recoveryHolds.has(hold),
+    ),
+  ];
+  for (const hold of new Set(corruptWaitRejectHolds)) {
+    for (const [fault, saved] of [
+      ["corrupt retry time", { retryAtMs: null }],
+      ["wait for another hold", { hold: "transient-stage-retry" }],
+    ] as const) {
+      test(`operator rejects invalid saved wait / ${hold} / ${fault}`, () => {
+        using f = fresh();
+        const state = seed(f, "check", hold);
+        appendSavedWait(f, state, saved);
+        assert.deepEqual(f.store.waitingV2Tasks(), []);
+        const before = snapshot(f);
 
-      assert.throws(
-        () => f.store.resumeV2Task(f.taskId, state.revision, "operator-ui"),
-        { code: "invalid-transition" },
-      );
+        assert.throws(
+          () => f.store.resumeV2Task(f.taskId, state.revision, "operator-ui"),
+          { code: "invalid-transition" },
+        );
 
-      const after = snapshot(f);
-      assert.deepEqual(after.task, before.task);
-      assert.deepEqual(after.bookkeeping, before.bookkeeping);
-      const events = after.events.slice(before.events.length);
-      assert.deepEqual(
-        events.map(({ kind, subjectId, data }) => ({ kind, subjectId, data })),
-        [
-          {
-            kind: "task.hold-command-rejected",
-            subjectId: f.taskId,
-            data: {
-              revision: state.revision,
-              stage: state.stage,
-              holdReason: hold,
-              request: {
-                actor: "operator",
-                origin: "operator-ui",
-                route: "resume",
+        const after = snapshot(f);
+        assert.deepEqual(after.task, before.task);
+        assert.deepEqual(after.bookkeeping, before.bookkeeping);
+        assert.deepEqual(
+          after.events
+            .slice(before.events.length)
+            .map(({ kind, subjectId, data }) => ({ kind, subjectId, data })),
+          preAuditRejectHolds.has(hold)
+            ? []
+            : [
+                {
+                  kind: "task.hold-command-rejected",
+                  subjectId: f.taskId,
+                  data: {
+                    revision: state.revision,
+                    stage: state.stage,
+                    holdReason: hold,
+                    request: {
+                      actor: "operator",
+                      origin: "operator-ui",
+                      route: "resume",
+                    },
+                  },
+                },
+              ],
+        );
+      });
+    }
+  }
+
+  for (const hold of ["credential-leak", "scan-incomplete"] as const) {
+    for (const [fault, saved] of [
+      ["corrupt retry time", { retryAtMs: null }],
+      ["wait for another hold", { hold: "transient-stage-retry" }],
+    ] as const) {
+      test(`operator rejects invalid saved wait / implement / ${hold} / ${fault}`, () => {
+        using f = fresh();
+        const state = seed(f, "implement", hold);
+        appendSavedWait(f, state, saved);
+        const before = snapshot(f);
+        assert.throws(
+          () => f.store.resumeV2Task(f.taskId, state.revision, "operator-ui"),
+          { code: "invalid-transition" },
+        );
+        const after = snapshot(f);
+        assert.deepEqual(after.task, before.task);
+        assert.deepEqual(after.bookkeeping, before.bookkeeping);
+        assert.deepEqual(
+          after.events
+            .slice(before.events.length)
+            .map(({ kind, subjectId, data }) => ({ kind, subjectId, data })),
+          [
+            {
+              kind: "task.hold-command-rejected",
+              subjectId: f.taskId,
+              data: {
+                revision: state.revision,
+                stage: state.stage,
+                holdReason: hold,
+                request: {
+                  actor: "operator",
+                  origin: "operator-ui",
+                  route: "resume",
+                },
               },
             },
-          },
-        ],
-      );
-    });
+          ],
+        );
+      });
+    }
+  }
+
+  for (const [hold, prepare, expected] of [
+    [
+      "approval-stale",
+      (f: Fixture) => mergeReview(f, "approval-stale", true),
+      { stage: "ai-review", holdReason: null },
+    ],
+    [
+      "environment-resolve-interrupted",
+      (f: Fixture) => seed(f, "implement", "environment-resolve-interrupted"),
+      { stage: "implement", holdReason: null },
+    ],
+    [
+      "environment-resolve-config-changed",
+      (f: Fixture) =>
+        seed(f, "implement", "environment-resolve-config-changed"),
+      { stage: "implement", holdReason: null },
+    ],
+    [
+      "merge-method-not-allowed",
+      (f: Fixture) =>
+        mergeReview(f, "merge-method-not-allowed", true, false, true),
+      { stage: "merge-queue", holdReason: null },
+    ],
+  ] as const) {
+    for (const [fault, saved] of [
+      ["corrupt retry time", { retryAtMs: null }],
+      ["wait for another hold", { hold: "transient-stage-retry" }],
+    ] as const) {
+      test(`operator resumes early hold despite invalid saved wait / ${hold} / ${fault}`, () => {
+        using f = fresh();
+        const state = prepare(f);
+        appendSavedWait(f, state, saved);
+        const before = snapshot(f);
+        const resumed = f.store.resumeV2Task(
+          f.taskId,
+          state.revision,
+          "operator-ui",
+        );
+        assert.partialDeepStrictEqual(resumed, expected);
+        const after = snapshot(f);
+        assert.deepEqual(
+          after.events.slice(before.events.length).map(({ kind }) => kind),
+          hold === "merge-method-not-allowed"
+            ? ["task.operator-action", "task.stage-changed", "task.merge-ready"]
+            : ["task.operator-action", "task.stage-changed"],
+        );
+      });
+    }
   }
 
   test("Inbox shows the hold when the saved wait is for another hold", (t) => {
