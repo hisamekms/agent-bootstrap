@@ -2494,11 +2494,23 @@ export class Conductor {
 
   #stopRejectedTask(taskId: string, execution?: ConductorExecution) {
     const { store } = this.#options;
-    conductorResult(store, "failed");
-    store.workflowWrite(
-      (db, audit) => this.#recordRejectedHold(db, audit, taskId),
-      execution,
-    );
+    const current = store.currentConductorExecution;
+    const applyingResult = current?.applyingResult ?? false;
+    const outcome = current?.outcome;
+    try {
+      conductorResult(store, "failed");
+      store.workflowWrite(
+        (db, audit) => this.#recordRejectedHold(db, audit, taskId),
+        execution,
+      );
+    } catch (error) {
+      if (current) {
+        current.applyingResult = applyingResult;
+        if (outcome === undefined) delete current.outcome;
+        else current.outcome = outcome;
+      }
+      throw error;
+    }
     return "hold-rejected" as const;
   }
 

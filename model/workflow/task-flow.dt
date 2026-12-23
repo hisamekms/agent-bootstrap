@@ -18,6 +18,19 @@ context Workflow {
     taskIsHeld(hold) ? hold : limitReached ? "interrupted-limit" : ""
   }
 
+  enum PlannerOverturnSource { Immediate Pending Boundary }
+  enum MergeReviewRestart { ApprovalInvalidated OperatorResume }
+
+  // 旧版と同様、アクターが返した未登録の保留コードも人が再開できる。
+  // 境界からの再開には、呼び出し元が同じ revision の訂正記録を確かめる。
+  function operatorResumeHoldAllowed(hold: String, checking: Bool, boundary: Bool): Bool {
+    hold != withdrawalPendingHold() && taskHoldAllowsOperatorResume(hold, checking, boundary)
+  }
+
+  function resumedWithdrawalHold(mergeInFlight: Bool): String {
+    mergeInFlight ? "" : withdrawalPendingHold()
+  }
+
   aggregate TaskFlow "Task の段階遷移" {
     id: TaskId
     roundTrips: Int
@@ -122,23 +135,101 @@ context Workflow {
       requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
       changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
 
-    command operatorOverturnPlanner(maxRetries: Int)
+    command operatorOverturnPlanner(maxRetries: Int, source: PlannerOverturnSource)
       Implement | Check | AiReview | HumanReview | MergeQueue -> Implement
-      requires unheld { !taskIsHeld(hold) } else InvalidTaskTransition
+      requires authorizedSource {
+        source == PlannerOverturnSource.Immediate ? !taskIsHeld(hold) :
+        source == PlannerOverturnSource.Pending ? hold == plannerOverturnPendingHold() :
+        source == PlannerOverturnSource.Boundary && operatorResumeHoldAllowed(hold, false, true) && hold != "check-approval-required"
+      } else InvalidTaskTransition
       changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
 
     command operatorWithdraw()
       Plan | Implement | Check | AiReview | HumanReview | MergeQueue -> Withdrawn
       changes hold = ""
 
-    command operatorResume()
+    command resumeHeld()
       Plan -> Plan
       Implement -> Implement
       Check -> Check
       AiReview -> AiReview
       HumanReview -> HumanReview
       MergeQueue -> MergeQueue
-      requires held { taskIsHeld(hold) } else InvalidTaskTransition
+      requires resumableHold {
+        operatorResumeHoldAllowed(hold, match (this) { Plan => false, Implement => false, Check => true, AiReview => false, HumanReview => false, MergeQueue => false }, false)
+      } else InvalidTaskTransition
+      requires ordinaryRoute {
+        match (this) {
+          Plan => true,
+          Implement => hold != environmentResolutionHold(true) && hold != environmentResolutionHold(false),
+          Check => true,
+          AiReview => true,
+          HumanReview => true,
+          MergeQueue => hold != "approval-stale" && hold != "merge-method-not-allowed"
+        }
+      } else InvalidTaskTransition
+      changes hold = ""
+
+    command resumeWithdrawal(mergeInFlight: Bool, boundary: Bool)
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires resumableHold {
+        operatorResumeHoldAllowed(hold, match (this) { Plan => false, Implement => false, Check => true, AiReview => false, HumanReview => false, MergeQueue => false }, boundary)
+      } else InvalidTaskTransition
+      changes hold = resumedWithdrawalHold(mergeInFlight)
+
+    command resumeCollisionRebuild()
+      Implement -> Implement
+      requires resumableHold { operatorResumeHoldAllowed(hold, false, false) } else InvalidTaskTransition
+      changes hold = ""
+
+    command resumeEnvironmentResolution()
+      Implement -> Implement
+      requires environmentResolution {
+        hold == environmentResolutionHold(true) || hold == environmentResolutionHold(false)
+      } else InvalidTaskTransition
+      changes hold = ""
+
+    command resumeMergeMethod()
+      MergeQueue -> MergeQueue
+      requires methodHeld { hold == "merge-method-not-allowed" } else InvalidTaskTransition
+      changes hold = ""
+
+    command resumeDuringOutage()
+      Plan -> Plan
+      Implement -> Implement
+      Check -> Check
+      AiReview -> AiReview
+      HumanReview -> HumanReview
+      MergeQueue -> MergeQueue
+      requires transientWait { hold == "transient-stage-retry" } else InvalidTaskTransition
+
+    command resumePlannerQuestion()
+      Implement -> Implement
+      requires budgetExhausted { hold == taskBudgetHold() } else InvalidTaskTransition
+      changes hold = ""
+
+    command restartMergeReview(source: MergeReviewRestart, checksCurrent: Bool, reviewRulesChanged: Bool) {
+      requires restartableHold {
+        source == MergeReviewRestart.OperatorResume ? hold == "approval-stale" : source == MergeReviewRestart.ApprovalInvalidated && !taskIsHeld(hold)
+      } else InvalidTaskTransition
+      outcome recheck: MergeQueue -> Check
+        select { !checksCurrent || reviewRulesChanged }
+        changes hold = ""
+      outcome rereview: MergeQueue -> AiReview
+        select { checksCurrent && !reviewRulesChanged }
+        changes hold = ""
+    }
+
+    command withdrawForPlannerReplacement()
+      Plan | Implement | Check | AiReview -> Withdrawn
+      requires replanning {
+        investigatorReplanSource(hold, match (this) { Plan => false, Implement => true, Check => false, AiReview => false })
+      } else InvalidTaskTransition
       changes hold = ""
 
     command prOpened()

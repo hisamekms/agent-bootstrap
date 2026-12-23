@@ -16,6 +16,7 @@ export function exposeRecoveryHoldMethods(source: string) {
       return {
         holdExpiredRecovery: this.#holdExpiredRecovery.bind(this),
         scheduleRecovery: this.#scheduleRecovery.bind(this),
+        stopRejectedTask: this.#stopRejectedTask.bind(this),
       };
     }
   `,

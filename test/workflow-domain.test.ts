@@ -104,6 +104,15 @@ const sequenceSpec = {
           arbitrary: fc.constant({ ...plan, state: "Implement" as const }),
         },
         {
+          weight: 1,
+          arbitrary: fc.record({
+            id: fc.constant(plan.id),
+            state: fc.constant("MergeQueue" as const),
+            roundTrips: fc.integer({ min: 0, max: 7 }),
+            hold: fc.constantFrom("merge-method-not-allowed", "approval-stale"),
+          }),
+        },
+        {
           weight: 7,
           arbitrary: fc.record({
             id: fc.constant(plan.id),
@@ -270,7 +279,8 @@ const sequenceSpec = {
 
 test(
   "TaskFlow covers reachable command sequences and requirement failures",
-  { timeout: 15_000 },
+  // CI では 16,000 回の試行に 15 秒を超えることがある。
+  { timeout: 60_000 },
   async () => {
     const adapter = pureAdapter(
       { ...taskFlowCommands, restoreSnapshot },

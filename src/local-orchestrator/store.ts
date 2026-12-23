@@ -148,11 +148,16 @@ import { containsCredentialToken } from "../outbound-screen.ts";
 import {
   decide,
   decideTaskFlowChange,
+  stages,
   taskFlowFromAnyState,
 } from "./conductor.ts";
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
-import { holdCommandRejected } from "./task-hold-rejection.ts";
+import {
+  holdCommandRejected,
+  recordRejectedTaskHold,
+  type TaskHoldRejectionRequest,
+} from "./task-hold-rejection.ts";
 import {
   beginCheckRun,
   deferV2GoalWithdrawal,
@@ -167,6 +172,7 @@ import {
   v2RecoveryWait,
   v2CurrentRecoveryWait,
   v2HoldCommandRejected,
+  v2InvalidRecoveryWait,
   v2PlannerOverturnBoundaryHeld,
   v2RecordedRecoveryUsage,
   waitingV2TaskIds,
@@ -318,11 +324,13 @@ import {
 import { localGoalChangedPaths } from "../git-integration.ts";
 import {
   approvalInputsUnavailableHold,
+  checkHoldCode,
   executorQuestionAnswerableHold,
   journalAttemptLimitHold,
   plannerOverturnPendingHold,
   questionAnswerCredentialHold,
   taskRoundLimit,
+  type PlannerOverturnSource,
 } from "../generated/domain/Workflow.ts";
 import { strictSources } from "./proposal-screening.ts";
 
@@ -658,6 +666,46 @@ export class OrchestratorStoreError extends Error {
     this.name = "OrchestratorStoreError";
     this.code = code;
   }
+}
+
+class OperatorTaskFlowRejected extends OrchestratorStoreError {
+  readonly state: V2Task;
+
+  constructor(state: V2Task) {
+    super("invalid-transition");
+    this.state = state;
+  }
+}
+
+const plannerOverturnRequest = {
+  actor: "operator",
+  origin: "operator-ui",
+  route: "overturn-planner-answer",
+} as const;
+
+function decideStoredTaskFlowChange(
+  state: V2Task,
+  run: Parameters<typeof decideTaskFlowChange>[1],
+) {
+  if (
+    !stages.includes(state.stage) ||
+    !Number.isSafeInteger(state.roundTrips) ||
+    state.roundTrips < 0 ||
+    (state.holdReason !== null &&
+      (typeof state.holdReason !== "string" ||
+        checkHoldCode(state.holdReason).length > 0))
+  )
+    return null;
+  return decideTaskFlowChange(state, run);
+}
+
+function requireOperatorTaskFlowChange(
+  state: V2Task,
+  run: Parameters<typeof decideTaskFlowChange>[1],
+) {
+  const change = decideStoredTaskFlowChange(state, run);
+  if (!change) throw new OperatorTaskFlowRejected(state);
+  return change;
 }
 
 export function assertAvailableProposalActor(
@@ -1592,7 +1640,7 @@ const v2AutomaticHold = (
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
   OR ${repairInProgress(s)}
-  OR ${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`)} IS NOT NULL
+  OR ${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, `${s}.hold_reason`)} IS NOT NULL
   OR EXISTS (SELECT 1 FROM events started
       WHERE started.subject_kind = 'task' AND started.subject_id = ${s}.task_id
         AND started.kind = 'task.investigator-started'
@@ -4164,7 +4212,7 @@ export class OrchestratorStore {
     validateRetryNote(text);
     if (builtInCredentialMatch(text) || containsCredentialToken(text))
       return { ok: false as const, error: "credential-leak" as const };
-    return this.workflowWrite((db, audit) => {
+    return this.#writeV2OperatorChange(plannerOverturnRequest, (db, audit) => {
       const taskId = this.#taskId(identifier(taskKey));
       const current = v2Task(db, taskId);
       if (
@@ -4222,21 +4270,22 @@ export class OrchestratorStore {
 ${text}`,
       );
       if (conductorReserved(db, { taskId, includeAdvisory: true })) {
-        const change = decideTaskFlowChange(
+        const change = requireOperatorTaskFlowChange(
           state,
           taskFlowFromAnyState.queuePlannerOverturn,
         );
-        if (!change) throw new OrchestratorStoreError("invalid-transition");
         transitionV2Task(db, audit, taskId, state.revision, {
           ...change,
           reason: plannerOverturnPendingHold(),
         });
         return { ok: true as const, delivery: "pending" as const };
       }
-      const revised = this.#applyPlannerOverturn(db, audit, state);
+      const revised = this.#applyPlannerOverturn(db, audit, state, "Immediate");
       return {
         ok: true as const,
-        delivery: revised.hold ? ("held" as const) : ("revision" as const),
+        delivery: revised?.holdReason
+          ? ("held" as const)
+          : ("revision" as const),
       };
     });
   }
@@ -4274,6 +4323,18 @@ ${text}`,
       stop;
     const reserved = conductorReserved(db, { taskId, includeAdvisory: true });
     if (reserved && !boundary) return;
+    const boundaryChange =
+      boundary &&
+      decideStoredTaskFlowChange(state, (flow) =>
+        taskFlowFromAnyState.holdPlannerOverturnBoundary(flow, {
+          code: boundary.code,
+        }),
+      );
+    if (boundary && !boundaryChange)
+      return recordRejectedTaskHold(db, audit, state, {
+        ...plannerOverturnRequest,
+        route: "overturn-planner-answer-boundary",
+      });
     // A recovered execution may have stopped before settling its Check run.
     for (const { id: runId } of db
       .query<{ id: string }>(
@@ -4282,7 +4343,7 @@ ${text}`,
       )
       .all(taskId, Number(reserved)))
       finishCheckRun(db, audit, { runId, status: "interrupted" });
-    if (boundary) {
+    if (boundary && boundaryChange) {
       const probe = execution?.hostOutageProbe;
       const latest = probe && latestHostOutageProbe(db);
       if (
@@ -4308,37 +4369,43 @@ ${text}`,
           "human",
         );
       }
-      const change = decideTaskFlowChange(state, (flow) =>
-        taskFlowFromAnyState.holdPlannerOverturnBoundary(flow, {
-          code: boundary.code,
-        }),
-      );
-      if (!change) throw new OrchestratorStoreError("invalid-transition");
       transitionV2Task(db, audit, taskId, state.revision, {
-        ...change,
+        ...boundaryChange,
         reason: "planner-overturn-boundary",
         stop: boundary,
       });
       return;
     }
-    this.#applyPlannerOverturn(db, audit, state);
+    this.#applyPlannerOverturn(db, audit, state, "Pending");
   }
 
-  #applyPlannerOverturn(db: Connection, audit: WorkflowAudit, state: V2Task) {
+  #applyPlannerOverturn(
+    db: Connection,
+    audit: WorkflowAudit,
+    state: V2Task,
+    source: PlannerOverturnSource,
+  ) {
     const { taskId } = state;
-    const budgets = taskRecord(required(this.#task(taskId))).content.budgets;
-    // The pending hold fences the old execution after the operator action was authorized.
-    const revised = decide(
-      { ...state, holdReason: null },
-      { type: "planner-overturned" },
-      budgets,
+    const { maxRetries } = taskRecord(required(this.#task(taskId))).content
+      .budgets;
+    const revised = decideStoredTaskFlowChange(state, (flow) =>
+      taskFlowFromAnyState.operatorOverturnPlanner(flow, {
+        maxRetries,
+        source,
+      }),
     );
+    if (!revised) {
+      if (source === "Pending")
+        return recordRejectedTaskHold(db, audit, state, {
+          ...plannerOverturnRequest,
+          route: "overturn-planner-answer-settlement",
+        });
+      throw new OperatorTaskFlowRejected(state);
+    }
     const rebuildPending = v2CollisionRebuildPending(db, state);
     const changed = transitionV2Task(db, audit, taskId, state.revision, {
-      stage: revised.stage,
-      reason: revised.reason,
-      holdReason: revised.hold ?? null,
-      roundTrips: state.roundTrips + revised.roundTripDelta,
+      ...revised,
+      reason: "planner-overturned",
       journalAttempt: state.journalAttempt + 1,
       candidateCommit: null,
       candidateDigest: null,
@@ -4527,7 +4594,12 @@ ${text}`,
       )
         throw new OrchestratorStoreError("retry-note-credential");
     } else if (note !== undefined) throw new ContractError();
-    return this.workflowWrite((db, audit) => {
+    const request = {
+      actor: "operator",
+      origin: channel,
+      route: action,
+    } as const;
+    return this.#writeV2OperatorChange(request, (db, audit) => {
       // A running v2 host Check takes precedence over Task lookup errors.
       const hostCheck = this.#hostCheckJob();
       const hostCheckError = runningV2HostCheckError(hostCheck);
@@ -4592,6 +4664,8 @@ ${text}`,
       const resolvingMerge =
         action === "accept-merged" || action === "close-as-withdrawn";
       const observed = resolvingMerge ? v2HeldMerge(db, state) : null;
+      const pendingCorrection =
+        action === "resume" && v2PlannerOverturnBoundaryHeld(db, state);
       const decisionError = v2TaskActionDecision(action, {
         state,
         publishReady,
@@ -4600,8 +4674,7 @@ ${text}`,
         checkRequestMatches,
         checkConfigurationCurrent,
         heldMergeObserved: Boolean(observed),
-        plannerOverturnBoundaryHeld:
-          action === "resume" && v2PlannerOverturnBoundaryHeld(db, state),
+        plannerOverturnBoundaryHeld: pendingCorrection,
       });
       if (decisionError) throw new OrchestratorStoreError(decisionError);
       if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
@@ -4693,7 +4766,8 @@ ${text}`,
           }),
         });
       }
-      if (action === "resume") return this.#resumeV2Task(db, audit, state);
+      if (action === "resume")
+        return this.#resumeV2Task(db, audit, state, pendingCorrection);
       if (decidingChecks) {
         const change = decideTaskFlowChange(
           state,
@@ -4776,6 +4850,24 @@ ${text}`,
     });
   }
 
+  #writeV2OperatorChange<T>(
+    request: TaskHoldRejectionRequest,
+    write: (db: Connection, audit: WorkflowAudit) => T,
+  ) {
+    try {
+      return this.workflowWrite(write);
+    } catch (error) {
+      if (!(error instanceof OperatorTaskFlowRejected)) throw error;
+      // 操作の書き込みを巻き戻してから、拒否を現在の Task に記録する。
+      this.workflowWrite((db, audit) => {
+        const current = v2Task(db, error.state.taskId);
+        if (current?.revision === error.state.revision)
+          recordRejectedTaskHold(db, audit, current, request);
+      });
+      throw error;
+    }
+  }
+
   resumeV2Task(taskId: string, revision: number, channel: unknown) {
     return this.operatorV2TaskAction(taskId, revision, "resume", channel);
   }
@@ -4794,47 +4886,48 @@ ${text}`,
 
   restartV2MergeApproval(state: V2Task) {
     return this.workflowWrite((db, audit) => {
+      const current = v2Task(db, state.taskId);
       if (
-        v2Task(db, state.taskId)?.revision !== state.revision ||
+        current?.revision !== state.revision ||
         this.#hostCheckJob() ||
-        goalNoteBoundaryHold(db, state.goalId)
+        goalNoteBoundaryHold(db, current.goalId)
       )
         return null;
-      const versions = this.v2MergeVersions(state);
+      const versions = this.v2MergeVersions(current);
       if (
-        this.v2RuleRevisionChanged(db, state, versions.goalAutoMerge.revision)
+        this.v2RuleRevisionChanged(db, current, versions.goalAutoMerge.revision)
       ) {
-        const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-        audit.append("task.approval-invalidated", "task", state.taskId, {
+        const change = decideStoredTaskFlowChange(
+          current,
+          taskFlowFromAnyState.approvalVoid,
+        );
+        if (!change) return recordRejectedTaskHold(db, audit, current);
+        const tuple = v2MergeTuple(current, versions.reviewRulesVersion);
+        audit.append("task.approval-invalidated", "task", current.taskId, {
           changed: ["goalAutoMergeRevision"],
           tuple,
         });
-        const decision = decide(
-          state,
-          { type: "approval-void" },
-          { maxRetries: 0 },
-        );
-        return transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: decision.stage,
-          reason: decision.reason,
+        return transitionV2Task(db, audit, current.taskId, current.revision, {
+          ...change,
+          reason: "approval-void",
         });
       }
       if (versions.inputsUnavailable) {
         const change = decideTaskFlowChange(
-          state,
+          current,
           taskFlowFromAnyState.holdUnavailableApprovalInputs,
         );
         if (!change) return null;
-        return transitionV2Task(db, audit, state.taskId, state.revision, {
+        return transitionV2Task(db, audit, current.taskId, current.revision, {
           ...change,
           reason: approvalInputsUnavailableHold(),
         });
       }
-      if (v2MergeApproval(db, state, versions)) return null;
+      if (v2MergeApproval(db, current, versions)) return null;
       return this.#restartV2MergeReview(
         db,
         audit,
-        state,
+        current,
         versions,
         "approval-invalidated",
       );
@@ -4859,7 +4952,22 @@ ${text}`,
         tuple[key as keyof typeof tuple] !== old?.[key as keyof typeof tuple],
     );
     const checksCurrent = v2ChecksCurrent(db, state, versions);
-    const recheck = !checksCurrent || changed.includes("reviewRulesVersion");
+    const reviewRulesChanged = changed.includes("reviewRulesVersion");
+    const change = decideStoredTaskFlowChange(state, (flow) =>
+      taskFlowFromAnyState.restartMergeReview(flow, {
+        source:
+          reason === "operator-resume"
+            ? "OperatorResume"
+            : "ApprovalInvalidated",
+        checksCurrent,
+        reviewRulesChanged,
+      }),
+    );
+    if (!change) {
+      if (reason === "operator-resume")
+        throw new OperatorTaskFlowRejected(state);
+      return recordRejectedTaskHold(db, audit, state);
+    }
     if (reason === "approval-invalidated") {
       if (!checksCurrent && !changed.includes("checkVersion"))
         changed.push("checkVersion");
@@ -4868,7 +4976,7 @@ ${text}`,
         tuple,
       });
     }
-    if (recheck) {
+    if (change.stage === "check") {
       const legacy = this.#readV2CheckVersions?.();
       audit.append("task.verification-pinned", "task", taskId, {
         verificationDigest:
@@ -4878,18 +4986,18 @@ ${text}`,
       });
     }
     return transitionV2Task(db, audit, taskId, revision, {
-      stage: recheck ? "check" : "ai-review",
+      ...change,
       reason,
-      holdReason: null,
       journalAttempt: state.journalAttempt + 1,
-      ...(recheck && { checkDigest: null, patchId: null }),
+      ...(change.stage === "check" && { checkDigest: null, patchId: null }),
     });
   }
 
   #resumeV2Task(
     db: Connection,
     audit: WorkflowAudit,
-    current: NonNullable<ReturnType<typeof v2Task>>,
+    current: V2Task,
+    pendingCorrection: boolean,
   ) {
     const { stage, taskId, revision } = current;
     const discarding = v2GoalDiscardOrigin(db, current.goalId);
@@ -4904,14 +5012,16 @@ ${text}`,
         .get(taskId)
     )
       return transitionV2Task(db, audit, taskId, revision, {
-        stage,
+        ...requireOperatorTaskFlowChange(current, (flow) =>
+          taskFlowFromAnyState.resumeWithdrawal(flow, {
+            mergeInFlight: Boolean(
+              discarding && v2UnresolvedMergeIntents(db, taskId).length,
+            ),
+            boundary: pendingCorrection,
+          }),
+        ),
         reason: "operator-resume",
-        holdReason:
-          discarding && v2UnresolvedMergeIntents(db, taskId).length
-            ? null
-            : "withdraw-pending",
       });
-    const pendingCorrection = v2PlannerOverturnBoundaryHeld(db, current);
     if (stage === "merge-queue" && current.holdReason === "approval-stale")
       return this.#restartV2MergeReview(
         db,
@@ -4922,9 +5032,11 @@ ${text}`,
       );
     if (!pendingCorrection && v2CollisionRebuildPending(db, current))
       return transitionV2Task(db, audit, taskId, revision, {
-        stage,
+        ...requireOperatorTaskFlowChange(
+          current,
+          taskFlowFromAnyState.resumeCollisionRebuild,
+        ),
         reason: "operator-resume",
-        holdReason: null,
       });
     if (
       stage === "implement" &&
@@ -4932,9 +5044,11 @@ ${text}`,
         current.holdReason === "environment-resolve-config-changed")
     )
       return transitionV2Task(db, audit, taskId, revision, {
-        stage,
+        ...requireOperatorTaskFlowChange(
+          current,
+          taskFlowFromAnyState.resumeEnvironmentResolution,
+        ),
         reason: "environment-resolution-resumed",
-        holdReason: null,
         journalAttempt: current.journalAttempt + 1,
       });
     if (
@@ -4942,9 +5056,11 @@ ${text}`,
       current.holdReason === "merge-method-not-allowed"
     ) {
       const resumed = transitionV2Task(db, audit, taskId, revision, {
-        stage,
+        ...requireOperatorTaskFlowChange(
+          current,
+          taskFlowFromAnyState.resumeMergeMethod,
+        ),
         reason: "operator-resume",
-        holdReason: null,
       })!;
       const approval = v2MergeApproval(
         db,
@@ -4962,17 +5078,26 @@ ${text}`,
       return resumed;
     }
     const wait = v2RecoveryWait(db, current);
+    // 一時障害の待機記録が壊れていても、人は保留を解除できる。
+    if (
+      current.holdReason !== "transient-stage-retry" &&
+      !wait &&
+      v2InvalidRecoveryWait(db, current)
+    )
+      throw new OperatorTaskFlowRejected(current);
     if (wait) {
       const now = Date.parse(audit.at);
       if (
         current.holdReason === "transient-stage-retry" &&
-        wait.stop.code === "transient-stage-retry" &&
         now < wait.stop.deadlineMs &&
         readHostNetworkRecovery(db).outage
       ) {
         // Keep the scheduled retry eligible for the outage probe.
         return transitionV2Task(db, audit, taskId, revision, {
-          stage,
+          ...requireOperatorTaskFlowChange(
+            current,
+            taskFlowFromAnyState.resumeDuringOutage,
+          ),
           reason: "operator-resume",
           recoveryWait: wait,
         });
@@ -5003,9 +5128,11 @@ ${text}`,
             "planner-task-budget",
           );
         return transitionV2Task(db, audit, taskId, revision, {
-          stage,
+          ...requireOperatorTaskFlowChange(
+            current,
+            taskFlowFromAnyState.resumePlannerQuestion,
+          ),
           reason: "operator-resume",
-          holdReason: null,
         });
       }
     }
@@ -5022,7 +5149,7 @@ ${text}`,
         decision: "operator-resume",
       });
     if (pendingCorrection) {
-      this.#applyPlannerOverturn(db, audit, current);
+      this.#applyPlannerOverturn(db, audit, current, "Boundary");
       return v2Task(db, taskId);
     }
     const feedback =
@@ -5030,9 +5157,11 @@ ${text}`,
     const rerun =
       stage === "implement" || stage === "check" || stage === "ai-review";
     return transitionV2Task(db, audit, taskId, revision, {
-      stage,
+      ...requireOperatorTaskFlowChange(
+        current,
+        taskFlowFromAnyState.resumeHeld,
+      ),
       reason: "operator-resume",
-      holdReason: null,
       ...(rerun && { journalAttempt: current.journalAttempt + 1 }),
       ...(stage === "implement" &&
         !feedback && {
@@ -5958,6 +6087,21 @@ ${text}`,
           ).ok)
       )
         return "replacement-requires-human";
+      const withdrawal =
+        old &&
+        decideStoredTaskFlowChange(
+          old,
+          taskFlowFromAnyState.withdrawForPlannerReplacement,
+        );
+      if (old && !withdrawal) {
+        recordRejectedTaskHold(db, audit, old, {
+          actor: "planner",
+          route: "task-replacement",
+          executionId,
+          invocationId,
+        });
+        return holdCommandRejected;
+      }
       const provenance: GoalNoteProvenance = {
         writer: "planner",
         trust: "ai-judgment",
@@ -6043,7 +6187,7 @@ ${text}`,
         return receipt;
       });
       const receipt = receipts[0]!;
-      if (old && replacement) {
+      if (old && replacement && withdrawal) {
         if (receipt.status !== "registered")
           throw new OrchestratorStoreError("replacement-requires-human");
         audit.append("task.diagnosis-withdraw-authorized", "task", old.taskId, {
@@ -6052,12 +6196,11 @@ ${text}`,
           diagnosisClass: replacement.diagnosis.class,
         });
         transitionV2Task(db, audit, old.taskId, old.revision, {
-          stage: "withdrawn",
+          ...withdrawal,
           reason:
             old.holdReason === "scope-replan"
               ? "scope-replan"
               : "diagnosis-replan",
-          holdReason: null,
         });
         this.#run(
           "INSERT INTO task_withdrawals VALUES (?, ?)",

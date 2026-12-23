@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { runTaskResumeTests } from "./task-resume-process.ts";
+import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
+
+const commands = [
+  "ResumeHeld",
+  "ResumeHeld:ordinaryRoute",
+  "ResumeWithdrawal",
+  "ResumeCollisionRebuild",
+  "ResumeEnvironmentResolution",
+  "ResumeMergeMethod",
+  "ResumeDuringOutage",
+  "ResumePlannerQuestion",
+  "RestartMergeReview",
+  "OperatorOverturnPlanner",
+  "WithdrawForPlannerReplacement",
+];
+const wiring = [
+  [
+    "ordinary Implement resume",
+    "taskFlowFromAnyState.resumeHeld,",
+    "taskFlowFromAnyState.resumeEnvironmentResolution,",
+  ],
+  [
+    "resumed withdrawal after already-applied",
+    "discarding && v2UnresolvedMergeIntents(db, taskId).length,",
+    "true,",
+  ],
+  [
+    "collision rebuild resumes",
+    "taskFlowFromAnyState.resumeCollisionRebuild,",
+    "taskFlowFromAnyState.resumeEnvironmentResolution,",
+  ],
+  [
+    "environment-resolve-interrupted",
+    "taskFlowFromAnyState.resumeEnvironmentResolution,",
+    "taskFlowFromAnyState.resumeMergeMethod,",
+  ],
+  [
+    "merge method resumes",
+    "taskFlowFromAnyState.resumeMergeMethod,",
+    "taskFlowFromAnyState.resumePlannerQuestion,",
+  ],
+  [
+    "operator recovery wait outage",
+    "taskFlowFromAnyState.resumeDuringOutage,",
+    "taskFlowFromAnyState.resumeHeld,",
+  ],
+  [
+    "operator resumes with corrupt retry time",
+    '      current.holdReason !== "transient-stage-retry" &&\n      !wait &&',
+    "      !wait &&",
+  ],
+  [
+    "operator rejects invalid saved wait",
+    '      current.holdReason !== "transient-stage-retry" &&\n      !wait &&',
+    '      !["transient-stage-retry", "rate-limited", "rate-limit", "host-network-outage"].includes(current.holdReason ?? "") &&\n      !wait &&',
+  ],
+  [
+    "Inbox shows the hold when the saved wait is for another hold",
+    "${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, `${s}.hold_reason`)}",
+    "${v2CurrentRecoveryWait(`${s}.task_id`, `${s}.revision`, \"json_extract(e.data, '$.hold')\")}",
+  ],
+  [
+    "operator resume rejection records each channel",
+    "          recordRejectedTaskHold(db, audit, current, request);",
+    "          recordRejectedTaskHold(db, audit, current);",
+  ],
+  [
+    "direct Planner overturn rejection records Workplace",
+    'route: "overturn-planner-answer",',
+    'route: "wrong-route",',
+  ],
+  [
+    "Planner overturn boundary rejection records Workplace",
+    'route: "overturn-planner-answer-boundary",',
+    'route: "wrong-route",',
+  ],
+  [
+    "corrupt: Planner scope replacement from Check",
+    '          actor: "planner",\n          route: "task-replacement",',
+    '          actor: "planner",\n          route: "wrong-route",',
+  ],
+  [
+    "planner question budget with an attempted answer false",
+    "taskFlowFromAnyState.resumePlannerQuestion,\n          ),",
+    "taskFlowFromAnyState.resumePlannerQuestion,\n          ), journalAttempt: current.journalAttempt + 1,",
+  ],
+  [
+    "restart review operator / check-version",
+    "        checksCurrent,\n        reviewRulesChanged,",
+    "        checksCurrent: !checksCurrent,\n        reviewRulesChanged,",
+  ],
+  [
+    "pending Planner overturn after settlement",
+    'this.#applyPlannerOverturn(db, audit, state, "Pending")',
+    'this.#applyPlannerOverturn(db, audit, state, "Immediate")',
+  ],
+  [
+    "resume Planner boundary credential-leak",
+    'this.#applyPlannerOverturn(db, audit, current, "Boundary")',
+    'this.#applyPlannerOverturn(db, audit, current, "Pending")',
+  ],
+  [
+    "Planner replacement from implement",
+    "...withdrawal,",
+    "...withdrawal, holdReason: old.holdReason,",
+  ],
+] as const;
+const modelFile = "test/task-resume-model.test.ts";
+const storeFile = "test/task-resume.test.ts";
+
+function removeRequirement(source: string, name: string) {
+  const [command, requirement] = name.split(":");
+  const tree = ts.createSourceFile(
+    "Workflow.ts",
+    source,
+    ts.ScriptTarget.Latest,
+  );
+  const check = tree.statements.find(
+    (node): node is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(node) &&
+      node.name?.text === "check" + command + "TaskFlowRequires",
+  );
+  const condition = check?.body?.statements
+    .filter(ts.isIfStatement)
+    .find(
+      (statement) =>
+        !requirement ||
+        statement.thenStatement.getText(tree) === `return '${requirement}';`,
+    )?.expression;
+  assert.ok(condition, command);
+  return (
+    source.slice(0, condition.getStart(tree)) +
+    "false" +
+    source.slice(condition.end)
+  );
+}
+
+export function preloadTaskResumeMutation(selection: string) {
+  const command = commands.find((name) => selection === "requires:" + name);
+  if (command) {
+    preloadStoreHoldSource(
+      "resume-requires-mutation",
+      /\/src\/generated\/domain\/Workflow\.ts$/,
+      (path) => removeRequirement(readFileSync(path, "utf8"), command),
+    );
+    return;
+  }
+  const mutation = wiring.find(([label]) => selection === "wiring:" + label);
+  assert.ok(mutation, selection);
+  const [label, before, after] = mutation;
+  preloadStoreHoldSource(
+    "resume-wiring-mutation",
+    /\/src\/local-orchestrator\/store\.ts$/,
+    (path) => {
+      const source = readFileSync(path, "utf8");
+      assert.equal(source.split(before).length, 2, label);
+      return source.replace(before, after);
+    },
+  );
+}
+
+if (import.meta.main) {
+  const baseline = runTaskResumeTests(undefined, modelFile, "requires:");
+  assert.equal(baseline.status, 0, baseline.output);
+  const storeBaseline = runTaskResumeTests(undefined, storeFile, ".");
+  assert.equal(storeBaseline.status, 0, storeBaseline.output);
+  let detected = 0;
+  for (const [file, mutations] of [
+    [
+      modelFile,
+      commands.map((command) => [`requires:${command}`, "requires:"] as const),
+    ],
+    [storeFile, wiring.map(([label]) => [`wiring:${label}`, label] as const)],
+  ] as const) {
+    for (const [selection, pattern] of mutations) {
+      const { status, output } = runTaskResumeTests(selection, file, pattern);
+      if (
+        status === 1 &&
+        /^\(fail\) (?!<unknown>)/m.test(output) &&
+        !output.includes("Unhandled error between tests")
+      ) {
+        detected++;
+        console.log("FAILS AS EXPECTED " + selection);
+      } else {
+        console.error("NOT DETECTED " + selection + "\n" + output);
+      }
+    }
+  }
+  const total = commands.length + wiring.length;
+  console.log(
+    `Detected ${detected}/${total} (${commands.length} requirements, ${wiring.length} store wiring)`,
+  );
+  assert.equal(detected, total);
+}
