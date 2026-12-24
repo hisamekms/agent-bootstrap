@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   checkRequestConfigurationMatches,
-  approvalGateCheckVersionMatches,
   legacyApprovalRulesMatch,
   mergeAuthorizationCurrent,
 } from "../src/generated/domain/Workflow.ts";
 import {
+  approvalText,
   matchesCheckApprovalBinding,
   validCheckApprovalBinding,
   type CheckApprovalBinding,
@@ -25,6 +26,7 @@ import type {
 import {
   v2ApprovedChecks,
   v2CheckApprovalLineage,
+  v2CheckGateEvidence,
   v2ChecksCurrent,
   v2MergeApproval,
   v2MergeAuthorization,
@@ -33,6 +35,11 @@ import {
   type V2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
 import * as legacy from "./fixtures/approvals-e2d8851e.ts";
+import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
+import {
+  appendLegacyFixtureEvent,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
 
 const base = "a".repeat(40);
 const head = "b".repeat(40);
@@ -439,7 +446,7 @@ test("approval parity: merge tuples, review provenance, Goal revisions and obser
 test("approval parity: current Check evidence and human-only merge authorization", () => {
   using saved = events();
   for (const config of [undefined, digest, rules])
-    for (const check of [null, "", digest, rules]) {
+    for (const check of [null, "", digest, rules, 0, false] as const) {
       saved.reset();
       if (config)
         saved.add(
@@ -449,13 +456,19 @@ test("approval parity: current Check evidence and human-only merge authorization
         );
       for (const expectedVersion of [undefined, digest, rules]) {
         const configured = {
-          checkVersion: check,
+          checkVersion: check as string | null,
           ...(expectedVersion && { verificationVersion: expectedVersion }),
         };
         assert.equal(
           v2ChecksCurrent(saved.db, state, configured),
           legacy.v2ChecksCurrent(saved.db, state, configured),
           JSON.stringify({ config, configured }),
+        );
+        const matching = { ...state, checkDigest: configured.checkVersion };
+        assert.equal(
+          v2ChecksCurrent(saved.db, matching, configured),
+          legacy.v2ChecksCurrent(saved.db, matching, configured),
+          JSON.stringify({ matching, configured }),
         );
         saved.add(
           "task.operator-action",
@@ -526,51 +539,271 @@ test("approval parity: current Check evidence and human-only merge authorization
       }
 });
 
-test("approval parity: host evidence and the last check before sending match the legacy expressions", () => {
-  for (const config of [undefined, "", digest, rules])
-    for (const currentRules of [undefined, "", rules, digest]) {
-      for (const hasGates of [false, true])
-        assert.equal(
-          approvalGateCheckVersionMatches(
-            hasGates,
-            config,
-            digest,
-            currentRules,
-            rules,
-          ),
-          hasGates && config === digest && currentRules === rules,
-        );
+test("approval parity: displayed Check configuration and legacy review-rule versions", () => {
+  const savedVersions = [undefined, null, "", digest, rules, 0, false, 1, []];
+  for (const config of savedVersions)
+    for (const savedRules of savedVersions) {
+      const request = {
+        ...binding,
+        configVersion: config as string,
+        reviewRuleVersion: savedRules as string,
+      };
       assert.equal(
-        checkRequestConfigurationMatches(currentRules, rules, config, digest),
-        currentRules === rules && config === digest,
-      );
-      assert.equal(
-        legacyApprovalRulesMatch(currentRules, rules),
-        !(currentRules && currentRules !== rules),
+        checkRequestConfigurationMatches(
+          approvalText(request.reviewRuleVersion),
+          rules,
+          approvalText(request.configVersion),
+          digest,
+        ),
+        legacy.checkRequestConfigurationCurrent(request, {}, rules, () => ({
+          configVersion: digest,
+        })),
+        JSON.stringify({ config, savedRules }),
       );
     }
-  for (const goalActive of [false, true])
-    for (const ready of [false, true])
-      for (const currentApproval of [undefined, "approval", "other"])
-        for (const currentAuthorization of [
-          undefined,
-          "authorization",
-          "other",
-        ])
-          assert.equal(
-            mergeAuthorizationCurrent(
-              goalActive,
-              ready,
-              "approval",
-              currentApproval,
-              "authorization",
-              currentAuthorization,
-            ),
-            goalActive &&
-              currentApproval === "approval" &&
-              ready &&
-              currentAuthorization === "authorization",
-          );
+
+  for (const savedRules of savedVersions) {
+    const checkedUnder = savedRules as string | null | undefined;
+    const previous = legacy.legacyCheckVersion(versions, checkedUnder, rules);
+    const current = legacyApprovalRulesMatch(checkedUnder ?? undefined, rules)
+      ? digest
+      : null;
+    if (savedRules === 0 || savedRules === false) {
+      assert.equal(previous, digest);
+      assert.equal(current, null);
+    } else assert.equal(current, previous, JSON.stringify({ savedRules }));
+  }
+});
+
+test("approval parity: the final merge precheck reads the current approval and authorization", () => {
+  using saved = events();
+  for (const ready of [false, true])
+    for (const decision of [undefined, human, rule]) {
+      saved.reset();
+      if (decision)
+        saved.add(
+          decision === rule ? "task.rule-approval" : "task.operator-action",
+          { ...v2MergeTuple(state, rules), ...decision },
+        );
+      if (ready)
+        saved.add("task.merge-ready", { approvalId: "approval" }, "ready");
+      const currentApproval = v2MergeApproval(saved.db, state, versions);
+      const currentAuthorization = v2MergeAuthorization(
+        saved.db,
+        state,
+        versions,
+        currentApproval,
+      );
+      for (const status of [undefined, "active", "cancelled"])
+        for (const approvalId of ["approval", "other"])
+          for (const authorizationId of [
+            "goal-auto-merge:approval:10",
+            "rule:approval:10",
+            "other",
+          ]) {
+            const store = { getGoal: () => (status ? { status } : undefined) };
+            assert.equal(
+              mergeAuthorizationCurrent(
+                status === "active",
+                currentApproval?.ready === 1,
+                approvalId,
+                currentApproval?.id,
+                authorizationId,
+                currentAuthorization?.id,
+              ),
+              legacy.canSendMerge(
+                saved.db,
+                state,
+                versions,
+                store,
+                { id: approvalId },
+                { id: authorizationId },
+              ),
+              JSON.stringify({
+                decision,
+                ready,
+                status,
+                approvalId,
+                authorizationId,
+              }),
+            );
+          }
+    }
+});
+
+test("approval parity: configured gate evidence binds Check versions and rejects malformed lists", () => {
+  using fixture = orchestratorFixture("approval-gates-");
+  const { root, store } = fixture;
+  initConfigRepo(root);
+  const commit = fixtureGit(root, "rev-parse", "HEAD");
+  const current = {
+    ...state,
+    baseMainCommit: commit,
+    candidateCommit: commit,
+  };
+  store.configureV2MergeVersions(
+    () => ({ checkVersion: digest }),
+    () => undefined,
+  );
+  store.configureV2Checks({
+    gitDir: join(root, ".git"),
+    readLocal: () => ({}),
+  });
+  const pinned = store.v2PinnedCheckConfiguration(current)!;
+  const reviewRuleVersion = store.v2ReviewRulesVersion(current.goalId);
+  const evidence = {
+    ...binding,
+    base: current.baseMainCommit,
+    head: current.candidateCommit,
+    configVersion: pinned.configVersion,
+    reviewRuleVersion,
+    approvalRequired: false,
+    gates: ["lint"],
+    skippedGates: ["unit"],
+  };
+  assert.equal(store.v2MergeVersions(current).checkVersion, digest);
+  const append = (overrides: object) =>
+    store.workflowWrite((db, audit) =>
+      appendLegacyFixtureEvent(
+        db,
+        audit.at,
+        "task.checks-passed",
+        "task",
+        taskId,
+        {
+          ...evidence,
+          ...overrides,
+        },
+      ),
+    );
+  for (const overrides of [
+    {},
+    { head: nextHead },
+    { checkDefinitionVersion: rules },
+    { skippedGates: undefined },
+    { skippedGates: null },
+    { gates: [] },
+    ...[undefined, null, "", 0, false, rules, ["lint"]].flatMap((value) => [
+      { configVersion: value },
+      { reviewRuleVersion: value },
+    ]),
+  ]) {
+    append(overrides);
+    store.workflowRead((db) => {
+      const previous = legacy.v2CheckGateEvidence(db, current);
+      assert.ok(previous);
+      assert.deepEqual(v2CheckGateEvidence(db, current), {
+        ...previous,
+        skippedGates: previous.skippedGates ?? [],
+      });
+      assert.equal(
+        store.v2MergeVersions(current).checkVersion,
+        legacy.checkVersionFromGates(
+          previous,
+          pinned,
+          reviewRuleVersion,
+          current,
+        ),
+        JSON.stringify(overrides),
+      );
+    });
+  }
+
+  for (const overrides of [
+    { gates: "lint" },
+    { gates: ["lint", false] },
+    { skippedGates: "unit" },
+    { skippedGates: [1] },
+  ]) {
+    append(overrides);
+    store.workflowRead((db) => {
+      const previous = legacy.v2CheckGateEvidence(db, current);
+      assert.equal(
+        legacy.checkVersionFromGates(
+          previous,
+          pinned,
+          reviewRuleVersion,
+          current,
+        ),
+        digest,
+      );
+      assert.equal(store.v2MergeVersions(current).checkVersion, null);
+      assert.deepEqual(v2CheckGateEvidence(db, current)?.gates, []);
+    });
+  }
+  for (const gates of [undefined, null, 0, false, {}]) {
+    append({ gates });
+    assert.equal(store.v2MergeVersions(current).checkVersion, null);
+  }
+});
+
+test("approval parity: the review tier preserves stored Goal-revision invalidation", async () => {
+  using fixture = orchestratorFixture("approval-voided-");
+  const { store } = fixture;
+  const old = new legacy.LegacyApprovalStore();
+  const current = store.v2MergeVersions(state);
+  const field = "goalAutoMergeRevision";
+  const tuple = v2MergeTuple(state, rules);
+  for (const [subject, changed, savedTuple, difference] of [
+    ["task", undefined, tuple, "same"],
+    ["task", null, tuple, "same"],
+    ["task", [], tuple, "same"],
+    ["task", ["head"], tuple, "same"],
+    ["task", [field], tuple, "same"],
+    ["task", [field], { ...tuple, base: nextBase }, "same"],
+    ["task", [field], { ...tuple, head: nextHead }, "same"],
+    ["task", [field], { ...tuple, journalAttempt: "1" }, "same"],
+    ["goal", [field], tuple, "same"],
+    ["task", [false], tuple, "rejected"],
+    ["task", "head", tuple, "rejected"],
+    ["task", false, tuple, "legacy-error"],
+    ["task", 0, tuple, "legacy-error"],
+    ["task", { field }, tuple, "legacy-error"],
+  ] as const) {
+    store.workflowWrite((db, audit) =>
+      appendLegacyFixtureEvent(
+        db,
+        audit.at,
+        "task.approval-invalidated",
+        subject,
+        taskId,
+        { changed, tuple: savedTuple },
+      ),
+    );
+    const tier = await store.evaluateV2ReviewTier(
+      state,
+      undefined,
+      current,
+      undefined,
+    );
+    const voided = tier.reasons.includes("rule-approval-void");
+    const previous = () =>
+      store.workflowRead((db) => old.v2ApprovalVoided(db, state));
+    if (difference === "legacy-error")
+      assert.throws(previous, { code: "read-failed" });
+    else assert.equal(Boolean(previous()), difference === "same" && voided);
+    if (difference !== "same") assert.equal(voided, true);
+  }
+});
+
+test("approval parity: stored rule approvals compare the Goal revision without coercion", async () => {
+  using saved = events();
+  const { OrchestratorStore: Store } =
+    await import("../src/local-orchestrator/store.ts");
+  const current = Store.prototype.v2RuleRevisionChanged;
+  const old = new legacy.LegacyApprovalStore();
+  for (const kind of ["task.rule-approval", "task.operator-action"])
+    for (const revision of [undefined, null, false, 0, 10, 11, "10", [], {}]) {
+      saved.reset();
+      saved.add(kind, { ...human, goalAutoMergeRevision: revision });
+      for (const goalRevision of [0, 10, 11]) {
+        assert.equal(
+          current(saved.db, state, goalRevision),
+          old.v2RuleRevisionChanged(saved.db, state, goalRevision),
+          JSON.stringify({ kind, revision, goalRevision }),
+        );
+      }
+    }
 });
 
 test("approval parity: rule carry requires the same Check, patch, rules and Goal switch", async () => {
@@ -625,6 +858,7 @@ test("approval parity: rule carry requires the same Check, patch, rules and Goal
       { humanPathPolicyUnavailable: true },
       { pinnedChecks: undefined },
       { goalAutoMerge: { ...full.goalAutoMerge, method: "off" as const } },
+      { tierRule: { mode: "human-only" } },
     ]) {
       const inputs = { ...full, ...overrides } as ReturnType<
         OrchestratorStore["v2MergeVersions"]

@@ -105,6 +105,7 @@ const modelPredicates = [
     "sameApprovalText(savedPatch, patch)",
     "true",
   ),
+  mutateFunction("carriesRuleMergeApproval", "(tier === 'ai-tier')", "true"),
 ];
 
 const wiring = [
@@ -120,6 +121,17 @@ const wiring = [
     path: "src/local-orchestrator/workflow-store.ts",
     before: 'if (step === "Rejected") return;',
     after: "",
+  },
+  {
+    label: "store uses unvalidated gate evidence",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: `gates:
+      validSkipped &&
+      Array.isArray(gates) &&
+      gates.every((gate) => typeof gate === "string")
+        ? gates
+        : [],`,
+    after: "gates: gates ?? [],",
   },
   {
     label: "store accepts an approval rejected by the model",

@@ -2045,8 +2045,8 @@ export function v2ChecksCurrent(
   versions: { checkVersion: string | null; verificationVersion?: string },
 ) {
   return approvalChecksCurrent(
-    state.checkDigest ?? undefined,
-    versions.checkVersion ?? undefined,
+    approvalText(state.checkDigest),
+    approvalText(versions.checkVersion),
     versions.verificationVersion === undefined
       ? undefined
       : v2PlannedVerificationDigest(db, state.taskId),
@@ -2093,8 +2093,13 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
     )
     .get(taskId);
   if (!row) return null;
-  const data = ((row.subjectKind === "task" ? JSON.parse(row.data) : null) ??
-    {}) as ApprovalData & {
+  const saved = JSON.parse(row.data);
+  // 別主体の判断は承認には使わず、失効の判定に必要な情報だけを残す。
+  const data = (
+    row.subjectKind === "task"
+      ? (saved ?? {})
+      : { changed: saved?.changed, tuple: saved?.tuple }
+  ) as ApprovalData & {
     action?: string;
     changed?: string[];
     tuple?: ReturnType<typeof v2MergeTuple>;

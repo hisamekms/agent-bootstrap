@@ -446,7 +446,127 @@ export function v2MergeAuthorization(
   };
 }
 
+// 各呼び出し元の判定を、設定・状態の取得から切り離して固定する。
+export function v2CheckGateEvidence(db: Connection, state: V2Task) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE subject_id = ? AND kind = 'task.checks-passed'
+      AND json_extract(data, '$.head') = ? AND json_extract(data, '$.base') = ?
+      AND json_extract(data, '$.checkDefinitionVersion') = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.candidateCommit,
+      state.baseMainCommit,
+      state.checkDigest,
+    );
+  return row
+    ? (JSON.parse(row.data) as CheckApprovalBinding & {
+        configVersion: string;
+        approvalRequired: boolean;
+        gates: string[];
+        skippedGates?: string[];
+      })
+    : null;
+}
+
+export function checkVersionFromGates(
+  evidence: ReturnType<typeof v2CheckGateEvidence>,
+  current: { configVersion: string },
+  reviewRulesVersion: string,
+  state: V2Task,
+) {
+  const checkVersion =
+    evidence?.gates.length &&
+    evidence.configVersion === current.configVersion &&
+    evidence.reviewRuleVersion === reviewRulesVersion
+      ? state.checkDigest
+      : null;
+  return checkVersion;
+}
+
+export function legacyCheckVersion(
+  legacy: { checkVersion: string | null },
+  checkedUnder: string | null | undefined,
+  reviewRulesVersion: string,
+) {
+  return {
+    ...legacy,
+    ...(checkedUnder &&
+      checkedUnder !== reviewRulesVersion && { checkVersion: null }),
+  }.checkVersion;
+}
+
+export function checkRequestConfigurationCurrent(
+  checkApproval: Pick<
+    CheckApprovalBinding,
+    "base" | "head" | "reviewRuleVersion"
+  > & {
+    configVersion: string;
+  },
+  checkConfiguration: object,
+  reviewRulesVersion: string,
+  pinnedCheckConfiguration: (
+    configuration: object,
+    base: string,
+    head: string,
+  ) => { configVersion: string },
+) {
+  const checkConfigurationCurrent =
+    checkApproval.reviewRuleVersion === reviewRulesVersion &&
+    pinnedCheckConfiguration(
+      checkConfiguration,
+      checkApproval.base,
+      checkApproval.head,
+    ).configVersion === checkApproval.configVersion;
+  return checkConfigurationCurrent;
+}
+
+export function canSendMerge(
+  db: Connection,
+  state: V2Task,
+  currentVersions: Parameters<typeof v2MergeApproval>[2],
+  store: { getGoal(id: string): { status: string } | undefined },
+  approval: { id: string },
+  authorization: { id: string },
+) {
+  const currentApproval = v2MergeApproval(db, state, currentVersions);
+  if (
+    store.getGoal(state.goalId)?.status !== "active" ||
+    currentApproval?.id !== approval.id ||
+    currentApproval.ready !== 1 ||
+    v2MergeAuthorization(db, state, currentVersions, currentApproval)?.id !==
+      authorization.id
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export class LegacyApprovalStore {
+  v2ApprovalVoided(db: Connection, state: V2Task) {
+    return this.#v2ApprovalVoided(db, state);
+  }
+
+  #v2ApprovalVoided(db: Connection, state: V2Task) {
+    const latest = v2LatestReviewDecision(db, state.taskId)?.data;
+    return (
+      latest?.changed?.includes("goalAutoMergeRevision") &&
+      latest.tuple?.journalAttempt === state.journalAttempt &&
+      latest.tuple?.head === state.candidateCommit &&
+      latest.tuple?.base === state.baseMainCommit
+    );
+  }
+
+  v2RuleRevisionChanged(db: Connection, state: V2Task, goalRevision: number) {
+    const latest = v2LatestReviewDecision(db, state.taskId);
+    return (
+      latest?.kind === "rule" &&
+      latest.data.goalAutoMergeRevision !== goalRevision
+    );
+  }
+
   v2CarryApproval(
     db: Connection,
     state: V2Task,
