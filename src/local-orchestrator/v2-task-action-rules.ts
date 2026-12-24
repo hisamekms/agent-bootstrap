@@ -1,3 +1,4 @@
+// Workplace imports this module into its browser bundle.
 import {
   checkHoldCode,
   checkRequestCommitMatches,
@@ -14,7 +15,6 @@ import {
   type TaskActionStage,
   type TaskActionState,
 } from "../generated/domain/Workflow.ts";
-import { approvalText } from "./check-approval.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
 import type {
   V2CheckApprovalRequest,
@@ -159,15 +159,17 @@ export function v2TaskCheckRequestMatches(
   request: Pick<V2CheckApprovalRequest, "head" | "base"> | null,
   configured: boolean,
 ) {
+  const head = request?.head;
+  const base = request?.base;
   return taskCheckRequestMatches(
     modelTaskStage(state.stage),
     configured,
     checkRequestCommitMatches(
-      approvalText(request?.head),
+      typeof head === "string" ? head : undefined,
       state.candidateCommit ?? undefined,
     ),
     checkRequestCommitMatches(
-      approvalText(request?.base),
+      typeof base === "string" ? base : undefined,
       state.baseMainCommit ?? undefined,
     ),
   );
