@@ -4,6 +4,7 @@ import type { CheckRunStart } from "../src/local-orchestrator/check-runner.ts";
 import type { HostCheckOutcome } from "../src/local-orchestrator/host-check-run.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
+import { taskHostCheckAction } from "../src/local-orchestrator/operator-api.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import {
   saveV2HostCheckRequest,
@@ -11,6 +12,7 @@ import {
 } from "../src/local-orchestrator/v2-host-check-store.ts";
 import { transitionV2Task } from "../src/local-orchestrator/workflow-store.ts";
 import {
+  corruptStageCollisions,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -28,6 +30,7 @@ const carryOver = {
 };
 const stdoutDigest = "e".repeat(64);
 const stderrDigest = "f".repeat(64);
+const budgets = { maxRetries: 3, maxExecutionMs: 1000, maxTokens: 500 };
 const pass: HostCheckOutcome = {
   exitStatus: 0,
   durationMs: 1,
@@ -37,7 +40,7 @@ const pass: HostCheckOutcome = {
   tail: "",
 };
 
-function fixture() {
+function fixture(maxTasks = 1) {
   const database = orchestratorFixture("v2-host-check-");
   const { store } = database;
   store.configureWorkflow("v2");
@@ -51,8 +54,8 @@ function fixture() {
         actors: ["Executor"],
         profiles: ["base"],
         paths: ["docs/"],
-        maxTasks: 1,
-        budgets: { maxRetries: 3, maxExecutionMs: 1000, maxTokens: 500 },
+        maxTasks,
+        budgets,
       },
     },
     { kind: "operator" },
@@ -705,3 +708,259 @@ test("v2 host start rolls back consumption and the run if its audit event fails"
     authorization,
   );
 });
+
+for (const decision of ["approve", "reject"] as const) {
+  test(`a malformed stage record rejects host Check ${decision} without deciding the request`, async () => {
+    using env = fixture();
+    const { store, state, taskId } = env;
+    env.open(env.request());
+    corruptStageCollisions(store, taskId);
+    const current = state();
+    const request = store.v2HostCheckRequest(taskId);
+    assert.ok(request);
+    const before = store.listEvents({ limit: 100 });
+    const evidence = () =>
+      store.workflowRead((db) =>
+        db
+          .query(
+            "SELECT * FROM v2_check_evidence WHERE task_id = ? ORDER BY revision, kind",
+          )
+          .all(taskId),
+      );
+    const priorEvidence = evidence();
+    let wakes = 0;
+    const reply = await taskHostCheckAction(
+      store,
+      {
+        taskId,
+        revision: current.revision,
+        decision,
+        approvalDigest: request.pin.digest,
+        acknowledgeExposure: true,
+      },
+      {
+        refreshV2HostCheckRequest: async (id) => store.v2HostCheckRequest(id),
+        wakeV2HostCheck: () => {
+          wakes++;
+        },
+      },
+    );
+    assert.deepEqual(state(), current);
+    assert.deepEqual(store.v2HostCheckRequest(taskId), request);
+    assert.deepEqual(evidence(), priorEvidence);
+    assert.equal(wakes, 0);
+    assert.deepEqual(reply, { error: { code: "invalid-params" } });
+    const [rejection, ...events] = store.listEvents({ limit: 100 });
+    assert.deepEqual(events, before);
+    assert.partialDeepStrictEqual(rejection, {
+      kind: "task.hold-command-rejected",
+      subjectId: taskId,
+      data: {
+        revision: current.revision,
+        request: {
+          actor: "operator",
+          origin: "operator-ui",
+          route: `${decision}-host-check`,
+        },
+      },
+    });
+  });
+}
+
+test("v2 host start audits a malformed stage before consuming the approval", () => {
+  using env = fixture();
+  const { store, state, taskId } = env;
+  const approval = env.request();
+  env.open(approval);
+  env.answer(approval);
+  const { binding, pin } = approval;
+  const approved = state();
+  const authorization = store.v2HostCheckAuthorization(approved, binding, pin);
+  assert.ok(authorization);
+  corruptStageCollisions(store, taskId);
+  assert.throws(
+    () =>
+      store.beginV2HostCheck(approved, binding, pin, run(approval), {
+        index: 0,
+        msbHome: null,
+        authorization,
+      }),
+    { code: "stale-task-stage" },
+  );
+  assert.equal(store.hostCheckJob(), null);
+  assert.equal(
+    store.workflowRead((db) =>
+      db.query("SELECT id FROM check_runs WHERE location = 'host'").get(),
+    ),
+    null,
+  );
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: taskId, limit: 100 })
+      .filter(
+        ({ kind }) =>
+          kind === "host-check.v2-started" ||
+          kind === "task.hold-command-rejected",
+      )
+      .map(({ kind }) => kind),
+    ["task.hold-command-rejected"],
+  );
+});
+
+for (const action of [
+  "interrupt",
+  "recover",
+  "tampered",
+  "host-fault",
+  "quarantined interrupt",
+] as const) {
+  test(`v2 host Check settles a malformed stage record on ${action}`, () => {
+    using env = fixture(2);
+    const { store, state, taskId } = env;
+    const sibling = store.proposeTask(
+      {
+        goalId: state().goalId,
+        title: "Sibling Task",
+        description: "",
+        acceptance: ["Continue after the host check"],
+        paths: ["docs/sibling.md"],
+        actor: "Executor",
+        profile: "base",
+        dependsOn: [],
+        budgets,
+      },
+      { kind: "host" },
+    );
+    assert.equal(sibling.status, "registered");
+
+    const approval = env.request();
+    env.open(approval);
+    env.answer(approval);
+    const approved = state();
+    const { binding, pin } = approval;
+    const authorization = store.v2HostCheckAuthorization(
+      approved,
+      binding,
+      pin,
+    )!;
+    const runId = store.beginV2HostCheck(
+      approved,
+      binding,
+      pin,
+      run(approval),
+      {
+        index: 0,
+        msbHome: null,
+        authorization,
+      },
+    );
+    assert.equal(store.nextStartableV2Task(), null);
+    corruptStageCollisions(store, taskId);
+    const corrupted = state();
+
+    if (action === "recover") store.close();
+    using recovered =
+      action === "recover" ? openTestStore(env.filename) : undefined;
+    const active = recovered?.store ?? store;
+    assert.equal(active.hostCheckJob()?.status, "running");
+    const finish = (
+      outcome: HostCheckOutcome,
+      tampered: boolean,
+      code: string,
+    ) =>
+      store.finishV2HostCheck(approved, runId, outcome, tampered, {
+        status: "error",
+        result: { code },
+        last: true,
+      });
+
+    const blocked = action === "tampered" || action === "host-fault";
+    if (blocked) {
+      const tampered = action === "tampered";
+      const outcome: HostCheckOutcome = tampered
+        ? pass
+        : { ...pass, failure: "setup" };
+      assert.equal(
+        finish(outcome, tampered, action),
+        tampered ? "host-check-tampered" : "host-check-fault",
+      );
+    } else if (action === "recover") {
+      let released = false;
+      active.recoverHostCheck(() => () => {
+        released = true;
+      });
+      assert.equal(released, true);
+    } else {
+      if (action === "quarantined interrupt") {
+        store.workflowWrite((db) =>
+          db.exec(`CREATE TRIGGER reject_host_finish BEFORE INSERT ON events
+            WHEN NEW.kind = 'host-check.v2-finished'
+            BEGIN SELECT RAISE(ABORT, 'injected host finish audit failure'); END`),
+        );
+        assert.throws(() => finish(pass, true, "tampered"), {
+          code: "write-failed",
+        });
+        assert.equal(store.hostCheckJob()?.status, "running");
+      }
+      active.interruptV2HostChecks(approved, runId);
+    }
+
+    const status = blocked ? action : "interrupted";
+    assert.partialDeepStrictEqual(active.blockedHostCheck(), {
+      proposalId: runId,
+      status,
+    });
+    assert.deepEqual(
+      active.workflowRead((db) =>
+        db.query("SELECT status FROM check_runs WHERE id = ?").get(runId),
+      ),
+      { status: blocked ? "error" : "interrupted" },
+    );
+    const events = active.listEvents({ subjectId: taskId, limit: 30 });
+    const settlements = events.filter(
+      ({ kind }) => kind === "host-check.v2-settled",
+    );
+    assert.equal(settlements.length, 1);
+    assert.partialDeepStrictEqual(settlements[0]?.data, {
+      proposalId: runId,
+      status,
+      ...(!blocked && { interruptedRunId: runId }),
+    });
+    const finishes = events.filter(
+      ({ kind }) => kind === "host-check.v2-finished",
+    );
+    assert.equal(finishes.length, blocked ? 1 : 0);
+    if (blocked)
+      assert.partialDeepStrictEqual(finishes[0]?.data, {
+        runId,
+        tampered: action === "tampered",
+      });
+    const rejections = events.filter(
+      ({ kind }) => kind === "task.hold-command-rejected",
+    );
+    assert.equal(rejections.length, 1);
+    assert.partialDeepStrictEqual(rejections[0]?.data, {
+      revision: approved.revision,
+      request: { actor: "host", route: "stage-record" },
+    });
+    assert.deepEqual(active.v2Task(taskId), corrupted);
+
+    if (action === "quarantined interrupt") {
+      assert.throws(() => active.workflowWrite(() => {}), {
+        code: "write-failed",
+      });
+      active.close();
+    }
+    using reopened =
+      action === "quarantined interrupt"
+        ? openTestStore(env.filename)
+        : undefined;
+    const cleared = reopened?.store ?? active;
+    assert.deepEqual(cleared.clearInterruptedHostCheck(runId, "operator-ui"), {
+      id: runId,
+    });
+    assert.equal(cleared.hostCheckJob(), null);
+    assert.equal(cleared.nextStartableV2Task()?.taskId, sibling.taskId);
+    assert.equal(cleared.beginV2Stage(sibling.taskId, 0), true);
+  });
+}

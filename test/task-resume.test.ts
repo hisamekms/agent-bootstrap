@@ -14,6 +14,7 @@ import {
 import { plannerTask } from "../src/local-orchestrator/goal-planning.ts";
 import type { PlannerAnswer } from "../src/local-orchestrator/planner-answer.ts";
 import {
+  beginCheckRun,
   MAX_V2_JOURNAL_ATTEMPT,
   v2MergeTuple,
   type RecoveryWait,
@@ -1135,7 +1136,7 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
           data: {
             revision: state.revision,
             stage: state.stage,
-            holdReason: null,
+            holdReason: state.holdReason,
             request: {
               actor: "operator",
               origin: "operator-ui",
@@ -1145,6 +1146,46 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
         },
       ],
     );
+  });
+
+  test("pending Planner overturn leaves a running Check untouched when the stage record is malformed", () => {
+    using f = fresh();
+    const { settle, execution } = pendingOverturn(f);
+    try {
+      const state = corruptRoundTrips(f);
+      const runId = f.store.workflowWrite((db, audit) =>
+        beginCheckRun(db, audit, {
+          taskId: f.taskId,
+          name: "verification",
+          mode: "gate",
+          point: "before-ai-review",
+          location: "verification-vm",
+          commit: state.candidateCommit!,
+        }),
+      );
+      const prior = snapshot(f);
+      assert.partialDeepStrictEqual(settle(), { outcome: "discarded" });
+      const after = snapshot(f);
+      assert.deepEqual(after.task, state);
+      assert.deepEqual(after.note, prior.note);
+      assert.deepEqual(after.bookkeeping, prior.bookkeeping);
+      assert.deepEqual(
+        f.store.workflowRead((db) =>
+          db.query("SELECT status FROM check_runs WHERE id = ?").get(runId),
+        ),
+        { status: "running" },
+      );
+      const events = after.events.slice(prior.events.length);
+      assert.deepEqual(
+        events.map(({ kind }) => kind),
+        ["conductor.execution-finished", "task.hold-command-rejected"],
+      );
+      assert.partialDeepStrictEqual(events[1]?.data, {
+        request: { actor: "host", route: "stage-record" },
+      });
+    } finally {
+      reservedConductorExecutions.delete(execution.id);
+    }
   });
 
   test("Planner overturn boundary rejection records Workplace", () => {

@@ -212,6 +212,7 @@ import {
 } from "./tasks.ts";
 import {
   beginCheckRun,
+  currentV2TaskForWrite,
   isStartableV2Task,
   finishV2RecoveryWait,
   recordV2RecoveryAttempt,
@@ -243,6 +244,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
   v2LegacyVerificationReviewRules,
   v2PlannerOverturnBoundaryHeld,
+  validateStoredV2TaskStage,
   v2Task,
   v2SlotReleased,
   v2GoalSlotReadyEvent,
@@ -931,7 +933,8 @@ export class Conductor {
         if (error instanceof StaleConductorExecution) {
           if (error.message === "workplace-drain-active")
             execution.admissionClosed = true;
-          execution.outcome = "interrupted";
+          execution.outcome =
+            error.message === "stage-record" ? "failed" : "interrupted";
         } else {
           execution.outcome = "failed";
           failure = { error };
@@ -1169,6 +1172,7 @@ export class Conductor {
       tryVmJobSlot,
       goalPlanner,
     } = this.#options;
+    store.auditInvalidV2TaskStages();
     type Choice = { order: ConductorReadyOrder } & (
       { task: V2Task } | { run: () => Promise<boolean> }
     );
@@ -1265,7 +1269,9 @@ export class Conductor {
         continue;
       const changed = store.workflowWrite((db, audit) => {
         const current = v2Task(db, state.taskId);
-        if (!current || current.revision !== state.revision) return null;
+        if (current?.revision !== state.revision) return null;
+        if (!validateStoredV2TaskStage(db, audit, current))
+          return "hold-rejected" as const;
         if (result === "hold-rejected" || result === "human") {
           const change =
             result === "human"
@@ -1717,6 +1723,10 @@ export class Conductor {
             taskFlowFromAnyState.holdAdvisoryBoundary(flow, { code }),
           );
           if (!change?.holdReason) {
+            if (!validateStoredV2TaskStage(db, audit, current)) {
+              execution.rejectStageRecord();
+              return false;
+            }
             recordRejectedTaskHold(db, audit, current, {
               actor: "host",
               route: "advisory-boundary",
@@ -1726,13 +1736,22 @@ export class Conductor {
           if (
             current.stage !== change.stage ||
             current.holdReason !== change.holdReason
-          )
-            transitionV2Task(db, audit, current.taskId, current.revision, {
-              ...change,
-              reason: v2PlannerOverturnBoundaryHeld(db, current)
-                ? "planner-overturn-boundary"
-                : change.holdReason,
-            });
+          ) {
+            const changed = transitionV2Task(
+              db,
+              audit,
+              current.taskId,
+              current.revision,
+              {
+                ...change,
+                reason: v2PlannerOverturnBoundaryHeld(db, current)
+                  ? "planner-overturn-boundary"
+                  : change.holdReason,
+              },
+            );
+            if (!changed) execution.rejectStageRecord();
+            return !!changed;
+          }
         }
         return true;
       }),
@@ -2571,12 +2590,16 @@ export class Conductor {
             latest?.probe.executionId === probe.executionId &&
             !latest.finished
           ) {
-            if (stop.kind === "boundary-violation")
-              this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
-            else
-              this.#finishProbeStage(db, audit, probe, { stageFailure: code });
+            const finished =
+              stop.kind === "boundary-violation"
+                ? this.#finishUnconfirmedProbe(db, audit, probe, true, "human")
+                : this.#finishProbeStage(db, audit, probe, {
+                    stageFailure: code,
+                  });
+            if (!finished) return current;
           }
           if (pending) return current;
+          if (!validateStoredV2TaskStage(db, audit, current)) return null;
           const change = requireTaskHold(current, (flow) =>
             taskFlowFromAnyState.holdConductorError(flow, {
               slotConfigurationError:
@@ -2594,8 +2617,11 @@ export class Conductor {
     // The correction invalidates the execution's Task version. The host can
     // still close its own probe while leaving the pending Task revision intact.
     try {
-      if (!(pending ? store.withoutConductorExecution(write) : write()))
+      if (!(pending ? store.withoutConductorExecution(write) : write())) {
+        if ((execution ?? store.currentConductorExecution)?.stageRecordRejected)
+          return true;
         throw error;
+      }
     } catch (failure) {
       if (!(failure instanceof ConductorHoldRejected) || probe) throw failure;
       return this.#stopRejectedTask(taskId, execution);
@@ -3420,9 +3446,11 @@ export class Conductor {
     const now = this.#durationNow();
     const durationMs = Math.floor(now - active.startedAt);
     if (!(durationMs > 0)) return;
-    this.#options.store.conductorWrite((db, audit) =>
-      recordV2RecoveryDuration(db, audit, active.state, durationMs),
-    );
+    this.#options.store.conductorWrite((db, audit) => {
+      const current = v2Task(db, taskId);
+      if (!current || !validateStoredV2TaskStage(db, audit, current)) return;
+      recordV2RecoveryDuration(db, audit, active.state, durationMs);
+    });
     active.startedAt += durationMs;
   }
 
@@ -3473,11 +3501,13 @@ export class Conductor {
   }
 
   #canStart() {
+    const execution = this.#options.store.currentConductorExecution;
     return (
       this.#canContinue() &&
       this.#admissionOpen &&
       this.#options.canStartWork?.() !== false &&
-      !this.#options.store.currentConductorExecution?.admissionClosed
+      !execution?.admissionClosed &&
+      !execution?.stageRecordRejected
     );
   }
 
@@ -3505,8 +3535,11 @@ export class Conductor {
     recordConductorBoundary(store, result.reason);
     this.#finishActiveRecovery(state.taskId);
     return store.conductorWrite((db, audit) => {
+      const current = v2Task(db, task.id);
+      if (current && !validateStoredV2TaskStage(db, audit, current))
+        return null;
       if (
-        v2Task(db, task.id)?.revision !== state.revision ||
+        current?.revision !== state.revision ||
         ((checkRunId ||
           (event.type === "actor-failed" &&
             event.code === "host-check-required")) &&
@@ -3526,20 +3559,29 @@ export class Conductor {
           event.type === "actor-failed" &&
           classifyStop({ code: event.code }, 0).kind === "boundary-violation";
         if (boundary) {
-          this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
+          if (!this.#finishUnconfirmedProbe(db, audit, probe, true, "human"))
+            return null;
         } else if (recovered) {
-          this.#finishProbeStage(db, audit, probe, { executionId: recovered });
+          if (
+            !this.#finishProbeStage(db, audit, probe, {
+              executionId: recovered,
+            })
+          )
+            return null;
         } else if (
           result.roundTripDelta ||
           event.type === "review-concern" ||
           (event.type === "actor-failed" &&
             !this.#retryableStagePause(event.code))
         ) {
-          this.#finishProbeStage(db, audit, probe, {
-            stageFailure: result.reason,
-          });
+          if (
+            !this.#finishProbeStage(db, audit, probe, {
+              stageFailure: result.reason,
+            })
+          )
+            return null;
         } else if (event.type === "check-passed") {
-          this.#finishProbeStage(db, audit, probe);
+          if (!this.#finishProbeStage(db, audit, probe)) return null;
         } else {
           if (checkRunId)
             finishCheckRun(db, audit, {
@@ -3567,7 +3609,7 @@ export class Conductor {
     evidence?: HostNetworkProbeEvidence,
   ) {
     const now = this.#now();
-    finishHostOutageProbe(
+    const finished = finishHostOutageProbe(
       db,
       audit,
       probe,
@@ -3579,6 +3621,7 @@ export class Conductor {
           : "succeeded",
       evidence && "executionId" in evidence ? evidence.executionId : undefined,
     );
+    if (!finished) return false;
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "resume");
     if (evidence)
       endHostNetworkOutageFromProbe(
@@ -3588,6 +3631,7 @@ export class Conductor {
         evidence,
         now,
       );
+    return true;
   }
 
   #finishUnconfirmedProbe(
@@ -3598,7 +3642,7 @@ export class Conductor {
     result: "resume" | "human",
   ) {
     const now = this.#now();
-    finishHostOutageProbe(
+    const finished = finishHostOutageProbe(
       db,
       audit,
       probe,
@@ -3607,7 +3651,9 @@ export class Conductor {
       undefined,
       retainJournal,
     );
+    if (!finished) return false;
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, result);
+    return true;
   }
 
   #applyDirectStageChange(
@@ -3628,15 +3674,16 @@ export class Conductor {
     if (
       changed &&
       probe?.taskId === state.taskId &&
-      probe.revision === state.revision
-    )
-      this.#finishUnconfirmedProbe(
+      probe.revision === state.revision &&
+      !this.#finishUnconfirmedProbe(
         db,
         audit,
         probe,
         changed.journalAttempt === probe.journalAttempt,
         "resume",
-      );
+      )
+    )
+      return null;
     return changed;
   }
 
@@ -4103,10 +4150,13 @@ export class Conductor {
     this.#finishActiveRecovery(task.id);
     store.conductorWrite((db, audit) => {
       if (
-        v2Task(db, task.id)?.revision !== state.revision ||
+        !currentV2TaskForWrite(db, audit, state) ||
         store.v2GoalDiscardRequested(state.goalId) ||
         !this.#canContinue()
       )
+        return;
+      const probe = store.currentConductorExecution?.hostOutageProbe;
+      if (probe && !this.#finishProbeStage(db, audit, probe, { executionId }))
         return;
       if (recovered && !scopeRequestForExecution(db, task.id, executionId)) {
         store.recordTaskScopeRequest(
@@ -4190,8 +4240,6 @@ export class Conductor {
           diagnosis: true,
         });
       }
-      const probe = store.currentConductorExecution?.hostOutageProbe;
-      if (probe) this.#finishProbeStage(db, audit, probe, { executionId });
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...(action === "reply" && this.#freshAttempt(state)),
         ...(handoff ?? {
@@ -4260,13 +4308,16 @@ export class Conductor {
     const { store } = this.#options;
     this.#finishActiveRecovery(state.taskId);
     store.conductorWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision) return;
-      before?.(db, audit);
+      if (!currentV2TaskForWrite(db, audit, state)) return;
       const probe = store.currentConductorExecution?.hostOutageProbe;
-      if (probe)
-        this.#finishProbeStage(db, audit, probe, {
+      if (
+        probe &&
+        !this.#finishProbeStage(db, audit, probe, {
           stageFailure: "verification-infrastructure",
-        });
+        })
+      )
+        return;
+      before?.(db, audit);
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",
@@ -4421,7 +4472,15 @@ export class Conductor {
     this.#finishActiveRecovery(state.taskId);
     const retryFields = { journalAttempt: state.journalAttempt + 1 };
     store.conductorWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision) return;
+      if (!currentV2TaskForWrite(db, audit, state)) return;
+      if (
+        !probeNetworkFailure &&
+        probe &&
+        !this.#finishProbeStage(db, audit, probe, {
+          stageFailure: failure.code,
+        })
+      )
+        return;
       if (run)
         finishCheckRun(db, audit, {
           runId: run.id,
@@ -4430,10 +4489,6 @@ export class Conductor {
           executionId: failure.id,
         });
       if (probeNetworkFailure) return;
-      if (probe)
-        this.#finishProbeStage(db, audit, probe, {
-          stageFailure: failure.code,
-        });
       if (hostResponse || failure.usageLimited) {
         const input: StopInput = {
           code: "rate-limited",
@@ -6583,6 +6638,10 @@ export class Conductor {
           },
         );
         if (!result.ok) {
+          if (result.error === "stage-record-rejected") {
+            conductorResult(store, "failed");
+            return null;
+          }
           if (result.error === "credential-leak")
             return hold(db, audit, questionAnswerCredentialHold());
           return escalateQuestion(

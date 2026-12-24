@@ -1,4 +1,6 @@
 import type { Connection } from "./store.ts";
+import { automaticRetryAttempt } from "../generated/domain/Workflow.ts";
+import { safeTime } from "./stop-reasons.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
 import {
@@ -319,8 +321,11 @@ function hasOutageProbeCandidate(
       wait.stop.condition.kind === "time" &&
       Math.max(now, wait.startedAtMs, wait.stop.condition.retryAtMs) <
         wait.stop.deadlineMs &&
-      (wait.retryFields?.journalAttempt ?? state.journalAttempt + 1) <=
-        MAX_V2_JOURNAL_ATTEMPT &&
+      automaticRetryAttempt(
+        safeTime(wait.retryFields?.journalAttempt),
+        state.journalAttempt,
+        true,
+      ) <= MAX_V2_JOURNAL_ATTEMPT &&
       !goalNoteBoundaryHold(db, state.goalId) &&
       !outageProbeQuestionPending(db, state, wait) &&
       !isWaitingForDependency(taskId)

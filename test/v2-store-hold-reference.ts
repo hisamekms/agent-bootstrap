@@ -46,13 +46,25 @@ function withLegacyBodies(path: string) {
     };
   });
   assert.ok(replacements.length, file);
-  return replacements
+  const restored = replacements
     .sort((a, b) => b.start - a.start)
     .reduce(
       (source, { start, end, text }) =>
         source.slice(0, start) + text + source.slice(end),
       current,
     );
+  if (file !== "workflow-store.ts") return restored;
+  // 旧遷移本体が参照する形式ガードも旧版の写しから補う。
+  const patterns = readFileSync(
+    join(
+      import.meta.dirname,
+      "fixtures/stage-records-28dae870/workflow-store.txt",
+    ),
+    "utf8",
+  )
+    .split("\n")
+    .slice(0, 2);
+  return patterns.join("\n") + "\n" + restored;
 }
 
 preloadStoreHoldSource(

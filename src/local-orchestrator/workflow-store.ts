@@ -25,7 +25,24 @@ import type {
 } from "./check-approval.ts";
 import type { CheckApprovalComparison } from "./check-approval-comparison.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { journalAttemptLimitHold } from "../generated/domain/Workflow.ts";
+import {
+  checkBranchName,
+  checkCommitId,
+  checkDigest64,
+  checkHoldCode,
+  checkTaskId,
+  checkTaskStageRecord,
+  journalAttemptLimitExceeded,
+  journalAttemptLimitHold,
+  maxExecutorCheckpointsPerRound,
+  maxJournalAttempt,
+  maxStoredJournalAttempt,
+  maxTaskCollisions,
+  terminalTaskStage,
+  validStageChangeReason,
+  validStageCount,
+  validStageText,
+} from "../generated/domain/Workflow.ts";
 import {
   classifyConductorHold,
   decideStoredTaskFlowChange,
@@ -62,6 +79,7 @@ import {
   accountRecoveryAttempt,
   EMPTY_RECOVERY_SNAPSHOT,
   sameRecoveryCause,
+  safeTime,
   type RecoveryAttempt,
   type StopReason,
   type TaskRecoveryBudget,
@@ -78,7 +96,7 @@ const candidateStages: readonly Stage[] = [
 ];
 export type { Stage } from "./conductor.ts";
 const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
-const terminalStages: readonly Stage[] = ["done", "withdrawn"];
+const terminalStages = stages.filter(terminalTaskStage);
 const terminalStageList = sqlList(terminalStages);
 const runnableStageList = sqlList(["plan", "implement", "check", "ai-review"]);
 const footprintKinds = ["predicted", "actual"] as const;
@@ -104,8 +122,6 @@ const maxPaths = 1024;
 const maxPathListBytes = 256 * 1024;
 const maxResultBytes = 4096;
 const maxInteger = Number.MAX_SAFE_INTEGER;
-const branchPattern = /^lo\/task-[0-9a-f]{8}$/;
-const holdPattern = /^[a-z0-9-]{1,64}$/;
 const digestPattern = /^[0-9a-f]{64}$/;
 
 function sqlList(values: readonly string[]) {
@@ -163,7 +179,7 @@ export const workflowSchema = `
     candidate_commit TEXT CHECK (${hexCheck("candidate_commit", "40, 64")}),
     candidate_digest TEXT CHECK (${shortTextCheck("candidate_digest")}),
     patch_id TEXT CHECK (${shortTextCheck("patch_id")}),
-    journal_attempt INTEGER NOT NULL DEFAULT 0 CHECK (journal_attempt BETWEEN 0 AND 64),
+    journal_attempt INTEGER NOT NULL DEFAULT 0 CHECK (journal_attempt BETWEEN 0 AND ${maxStoredJournalAttempt()}),
     pr_number INTEGER CHECK (pr_number IS NULL OR pr_number > 0),
     round_trips INTEGER NOT NULL DEFAULT 0 CHECK (round_trips >= 0),
     collisions INTEGER NOT NULL DEFAULT 0 CHECK (collisions >= 0),
@@ -429,6 +445,11 @@ type WorkflowEvent =
 
 export interface WorkflowAudit {
   at: string;
+  rejectStageRecord?(taskId: string, record?: RejectedStageRecord): void;
+  releaseProbeOnStageRollback?(
+    executionId: string,
+    release: (audit: WorkflowAudit) => void,
+  ): void;
   append(
     kind: WorkflowEvent,
     subject: "goal" | "task" | "project",
@@ -436,6 +457,8 @@ export interface WorkflowAudit {
     data: object,
   ): string;
 }
+
+export type RejectedStageRecord = { revision: number; recordRevision: string };
 
 function digest64(value: string) {
   if (!digestPattern.test(value)) throw new ContractError();
@@ -614,7 +637,7 @@ type CollisionInput = {
   extraRoundTrips?: number;
 };
 
-export const collisionLimit = 3;
+export const collisionLimit = maxTaskCollisions();
 
 export function recordCollision(
   db: Connection,
@@ -1031,6 +1054,102 @@ export interface V2Task extends TaskStageFields {
   updatedAt: string;
 }
 
+function validOptionalStageString(
+  value: unknown,
+  check: (text: string) => readonly string[],
+): boolean {
+  return value === null || (typeof value === "string" && !check(value).length);
+}
+
+function validStageRecordFields(
+  fields: TaskStageFields,
+  branchConflict = false,
+): boolean {
+  const {
+    stage,
+    holdReason,
+    branch,
+    baseMainCommit,
+    candidateCommit,
+    checkDigest,
+    candidateDigest,
+    patchId,
+    workSessionId,
+    journalAttempt,
+    prNumber,
+    roundTrips,
+    collisions,
+  } = fields;
+  const safePrNumber = safeTime(prNumber);
+  return (
+    validOptionalStageString(holdReason, checkHoldCode) &&
+    validOptionalStageString(branch, checkBranchName) &&
+    validOptionalStageString(baseMainCommit, checkCommitId) &&
+    validOptionalStageString(candidateCommit, checkCommitId) &&
+    validOptionalStageString(checkDigest, checkDigest64) &&
+    [candidateDigest, patchId].every(
+      (value) =>
+        value === null ||
+        (typeof value === "string" &&
+          validStageText(value.length, value.includes("\0"))),
+    ) &&
+    validOptionalStageString(workSessionId, checkTaskId) &&
+    (prNumber === null || safePrNumber !== undefined) &&
+    !checkTaskStageRecord({
+      stage,
+      hasBase: baseMainCommit !== null,
+      hasCandidate: candidateCommit !== null,
+      branchConflict,
+      journalAttempt,
+      ...(safePrNumber !== undefined && { prNumber: safePrNumber }),
+      roundTrips,
+      collisions,
+    }).length
+  );
+}
+
+export function validStoredV2TaskStage(task: V2Task): boolean {
+  return (
+    safeTime(task.revision) !== undefined &&
+    validStageCount(task.revision) &&
+    validStageRecordFields(task)
+  );
+}
+
+export function validateStoredV2TaskStage(
+  db: Connection,
+  audit: WorkflowAudit,
+  task: V2Task,
+): boolean {
+  if (validStoredV2TaskStage(task)) return true;
+  // Number で表せない revision でも SQLite の元の値で通知を一度に抑える。
+  const rejected = db
+    .query<{ revision: string }>(
+      `SELECT CAST(s.revision AS TEXT) AS revision FROM task_stages s WHERE s.task_id = ?
+      AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}`,
+    )
+    .get(task.taskId);
+  const record = rejected && {
+    revision: task.revision,
+    recordRevision: rejected.revision,
+  };
+  if (audit.rejectStageRecord)
+    audit.rejectStageRecord(task.taskId, record ?? undefined);
+  else if (record) appendStageRecordRejection(audit, task.taskId, record);
+  return false;
+}
+
+export function appendStageRecordRejection(
+  audit: WorkflowAudit,
+  taskId: string,
+  record: RejectedStageRecord,
+) {
+  audit.append("task.hold-command-rejected", "task", taskId, {
+    ...record,
+    request: { actor: "host", route: "stage-record" },
+  });
+}
+
 export type V2TaskChange = {
   [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined;
 } & {
@@ -1052,7 +1171,16 @@ export const v2HoldCommandRejected = (taskId: string, revision: string) =>
   `EXISTS (
     SELECT 1 FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = ${taskId}
       AND e.kind = 'task.hold-command-rejected'
-      AND json_extract(e.data, '$.revision') = ${revision}
+      AND (json_extract(e.data, '$.revision') = ${revision}
+        OR json_extract(e.data, '$.recordRevision') = CAST(${revision} AS TEXT))
+  )`;
+
+export const v2StageRecordRejected = (taskId: string, revision: string) =>
+  `EXISTS (
+    SELECT 1 FROM events e WHERE e.subject_kind = 'task' AND e.subject_id = ${taskId}
+      AND e.kind = 'task.hold-command-rejected'
+      AND json_extract(e.data, '$.recordRevision') = CAST(${revision} AS TEXT)
+      AND json_extract(e.data, '$.request.route') = 'stage-record'
   )`;
 
 // Validate the persisted wait before using it as automatic work or hiding the hold.
@@ -1095,6 +1223,7 @@ export function v2RecoveryWait(
   db: Connection,
   task: V2Task,
 ): RecoveryWait | null {
+  if (!validStoredV2TaskStage(task)) return null;
   // A rejected wait needs operator attention for this version of the Task.
   const row = db
     .query<{ wait: string | null }>(
@@ -1268,16 +1397,40 @@ export function waitingV2TaskIds(db: Connection) {
     .all();
 }
 
-export function v2Task(db: Connection, taskId: string): V2Task | null {
-  return db
-    .query<V2Task>(
-      `SELECT task_id AS taskId, goal_id AS goalId, stage, hold_reason AS holdReason,
+const taskStageRows = `SELECT task_id AS taskId, goal_id AS goalId, stage, hold_reason AS holdReason,
     branch, base_main_commit AS baseMainCommit, candidate_commit AS candidateCommit, candidate_digest AS candidateDigest,
     patch_id AS patchId, journal_attempt AS journalAttempt, pr_number AS prNumber, round_trips AS roundTrips,
     collisions, work_session_id AS workSessionId, check_digest AS checkDigest, revision, updated_at AS updatedAt
-    FROM task_stages WHERE task_id = ?`,
+    FROM task_stages s`;
+
+export function v2Task(db: Connection, taskId: string): V2Task | null {
+  return db.query<V2Task>(`${taskStageRows} WHERE s.task_id = ?`).get(taskId);
+}
+
+// 使用する書き込みトランザクション内で、段階に付随する記録より先に確認する。
+export function currentV2TaskForWrite(
+  db: Connection,
+  audit: WorkflowAudit,
+  expected: Pick<V2Task, "taskId" | "revision">,
+): V2Task | null {
+  const current = v2Task(db, expected.taskId);
+  return current?.revision === expected.revision &&
+    validateStoredV2TaskStage(db, audit, current)
+    ? current
+    : null;
+}
+
+export function invalidV2TaskStages(db: Connection) {
+  return db
+    .query<V2Task>(
+      `${taskStageRows} WHERE EXISTS (
+        SELECT 1 FROM goals g JOIN goal_workflows w ON w.goal_id = g.id
+        WHERE g.id = s.goal_id AND g.status = 'active' AND w.workflow = 'v2'
+      ) AND s.stage NOT IN (${terminalStageList})
+        AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}`,
     )
-    .get(taskId);
+    .all()
+    .filter((task) => !validStoredV2TaskStage(task));
 }
 
 export function v2PublishEvidence(db: Connection, state: V2Task) {
@@ -1430,8 +1583,9 @@ export interface ExecutorCheckpoint {
   readonly note: string | null;
 }
 
-export const MAX_EXECUTOR_CHECKPOINTS_PER_ROUND = 8;
-export const MAX_V2_JOURNAL_ATTEMPT = 63;
+export const MAX_EXECUTOR_CHECKPOINTS_PER_ROUND =
+  maxExecutorCheckpointsPerRound();
+export const MAX_V2_JOURNAL_ATTEMPT = maxJournalAttempt();
 
 export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
   return (
@@ -2382,6 +2536,7 @@ export function v2MergePrecheck(
     .get(taskId, decisive?.revision ?? null, decisive?.authorizationId ?? null);
 }
 
+// 拒否した段階記録は開始候補から外す。実行が残る間だけ別に枠を数える。
 function firstV2Tasks() {
   return `
     WITH slots AS MATERIALIZED (
@@ -2390,6 +2545,7 @@ function firstV2Tasks() {
         (SELECT min(rowid) FROM events WHERE subject_kind = 'task'
           AND subject_id = task_id AND kind = 'task.stage-changed') AS registered
       FROM task_stages WHERE stage NOT IN (${terminalStageList})
+        AND NOT ${v2StageRecordRejected("task_stages.task_id", "task_stages.revision")}
     )
     SELECT s.task_id AS taskId FROM slots AS s
     JOIN tasks AS t ON t.id = s.task_id
@@ -2397,7 +2553,7 @@ function firstV2Tasks() {
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.status = 'active' AND t.status = 'registered'
       AND NOT ${v2GoalDiscardAuthorized("g.id")}
-      AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR (
+      AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR ((
         SELECT COUNT(*) FROM slots AS sibling
         WHERE sibling.goal_id = s.goal_id
           AND sibling.hold_reason IS NOT 'executor-question'
@@ -2405,7 +2561,15 @@ function firstV2Tasks() {
           AND ((sibling.base_main_commit IS NOT NULL AND sibling.released IS NULL)
             OR coalesce(sibling.released, sibling.registered) <
                coalesce(s.released, s.registered))
-      ) < ?)
+      ) + (
+        SELECT COUNT(*) FROM task_stages AS quarantined
+        WHERE quarantined.goal_id = s.goal_id
+          AND EXISTS (
+            SELECT 1 FROM executions AS e WHERE e.task_id = quarantined.task_id
+              AND e.status IN ('queued', 'running')
+          )
+          AND ${v2StageRecordRejected("quarantined.task_id", "quarantined.revision")}
+      )) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
           AND e.status IN ('queued', 'running') AND e.mode <> 'advisory-check'
@@ -2564,10 +2728,11 @@ export function beginV2Stage(
   const task = v2Task(db, identifier(taskId));
   if (
     !task ||
-    task.revision !== count(revision) ||
-    !isStartableV2Task(db, taskId, maxActiveTasksPerGoal)
+    !validateStoredV2TaskStage(db, audit, task) ||
+    task.revision !== count(revision)
   )
     return false;
+  if (!isStartableV2Task(db, taskId, maxActiveTasksPerGoal)) return false;
   audit.append("task.stage-started", "task", taskId, {
     stage: task.stage,
     revision,
@@ -2649,6 +2814,7 @@ export function initV2Task(
     revision: 0,
     updatedAt: audit.at,
   };
+  if (!validStoredV2TaskStage(task)) throw new ContractError();
   auditStage(audit, null, task, "initialized");
   db.query(
     `INSERT INTO task_stages (task_id, goal_id, stage, updated_at)
@@ -2714,6 +2880,16 @@ export function requestV2TaskWithdrawal(
       route: reason,
     });
   }
+  // Goal の一括処理では、書き込み対象から既に壊れた行を除いて兄弟 Task を進める。
+  if (
+    reason === "goal-discard" &&
+    !validateStoredV2TaskStage(
+      db,
+      { at: audit.at, append: audit.append },
+      state,
+    )
+  )
+    return null;
   return transitionV2Task(db, audit, state.taskId, state.revision, {
     ...change,
     reason,
@@ -2741,11 +2917,18 @@ export function transitionV2Task(
   change: V2TaskChange,
 ): V2Task | null {
   const current = v2Task(db, identifier(taskId));
-  if (!current || current.revision !== count(revision)) return null;
   if (
-    change.journalAttempt !== undefined &&
-    change.journalAttempt > current.journalAttempt &&
-    change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+    !current ||
+    !validateStoredV2TaskStage(db, audit, current) ||
+    current.revision !== count(revision)
+  )
+    return null;
+  // 旧ガードと同じく、上限の判定は変更値の型・範囲の検証に先行する。
+  if (
+    journalAttemptLimitExceeded(
+      current.journalAttempt,
+      change.journalAttempt ?? current.journalAttempt,
+    )
   ) {
     const limit = decideStoredTaskFlowChange(
       current,
@@ -2777,36 +2960,6 @@ export function transitionV2Task(
     workSessionId = current.workSessionId,
     checkDigest = current.checkDigest,
   } = change;
-  oneOf(stage, stages);
-  if (terminalStages.includes(current.stage)) throw new ContractError();
-  string(reason, 1, 256);
-  if (
-    holdReason !== null &&
-    (holdReason === "undefined" || !holdPattern.test(string(holdReason, 1, 64)))
-  )
-    throw new ContractError();
-  if (branch !== null && !branchPattern.test(branch)) throw new ContractError();
-  if (baseMainCommit !== null) gitCommit(baseMainCommit);
-  if (candidateCommit !== null) gitCommit(candidateCommit);
-  if (checkDigest !== null) digest64(checkDigest);
-  if (!stagesWithoutBase.includes(stage) && baseMainCommit === null)
-    throw new ContractError();
-  if (candidateStages.includes(stage) && candidateCommit === null)
-    throw new ContractError();
-  if (
-    branch !== null &&
-    db
-      .query("SELECT 1 FROM task_stages WHERE branch = ? AND task_id <> ?")
-      .get(branch, taskId)
-  )
-    throw new ContractError();
-  if (candidateDigest !== null) string(candidateDigest, 1, 200);
-  if (patchId !== null) string(patchId, 1, 200);
-  if (workSessionId !== null) identifier(workSessionId);
-  integer(journalAttempt, 0, 64);
-  if (prNumber !== null) integer(prNumber, 1, maxInteger);
-  count(roundTrips);
-  count(collisions);
   const task: V2Task = {
     ...current,
     stage,
@@ -2825,6 +2978,19 @@ export function transitionV2Task(
     revision: revision + 1,
     updatedAt: audit.at,
   };
+  if (
+    terminalTaskStage(current.stage) ||
+    typeof reason !== "string" ||
+    !validStageChangeReason(reason.length, reason.includes("\0")) ||
+    !validStageRecordFields(
+      task,
+      typeof branch === "string" &&
+        !!db
+          .query("SELECT 1 FROM task_stages WHERE branch = ? AND task_id <> ?")
+          .get(branch, taskId),
+    )
+  )
+    throw new ContractError();
   // A merge intent without a result may already have reached GitHub, and an
   // accepted one may still complete there. Neither is abandoned while the PR
   // can still merge: the publisher settles them from a terminal observation

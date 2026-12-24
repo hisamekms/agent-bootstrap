@@ -12,6 +12,7 @@ import {
   recoveryCodeFamily,
   recoveryDeadlineStatus,
   recoveryExhaustion,
+  stopDeadlineLimitMs,
   type RecoveryDeadline,
   type RecoveryExhaustion,
   type ResumeDecision,
@@ -252,7 +253,7 @@ export type StopReason =
       readonly deadlineMs: number;
     };
 
-export const DEFAULT_MAX_STOP_DEADLINE_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_STOP_DEADLINE_MS = stopDeadlineLimitMs();
 
 function stopField(input: unknown, key: string): unknown {
   if (input === null || typeof input !== "object") return undefined;

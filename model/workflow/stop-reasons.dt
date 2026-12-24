@@ -205,7 +205,7 @@ context Workflow {
   }
 
   function maxStopDeadlineMs(maxDeadlineMs: Int): Int {
-    maxDeadlineMs <= 86400000 ? maxDeadlineMs : 86400000
+    maxDeadlineMs <= stopDeadlineLimitMs() ? maxDeadlineMs : stopDeadlineLimitMs()
   }
 
   function capStopDeadline(requestedMs: Int, nowMs: Int, maxDeadlineMs: Int): Int {
@@ -249,4 +249,6 @@ context Workflow {
   function recoveryAttemptAllowed(exhausted: Bool): Bool {
     !exhausted
   }
+
+  function stopDeadlineLimitMs(): Int { 86400000 }
 }

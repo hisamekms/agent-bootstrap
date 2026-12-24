@@ -7,5 +7,5 @@ context Workflow "Task と Goal のワークフロー" {
   primitive BranchName "Task ブランチ名": String { value.matches("^lo/task-[0-9a-f]{8}$") }
   primitive CommitId "Git コミット ID": String { value.matches("^([0-9a-f]{40}|[0-9a-f]{64})$") }
   primitive Digest64 "小文字の16進ダイジェスト": String { value.matches("^[0-9a-f]{64}$") }
-  primitive JournalAttempt "ジャーナルの試行番号": Int { value in 0..64 }
+  primitive JournalAttempt "ジャーナルの試行番号": Int { value >= 0 && value <= maxStoredJournalAttempt() }
 }

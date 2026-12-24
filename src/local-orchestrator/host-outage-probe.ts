@@ -1,8 +1,11 @@
 import type { Connection } from "./store.ts";
 import { executorQuestion } from "./executor-question.ts";
+import { automaticRetryAttempt } from "../generated/domain/Workflow.ts";
+import { safeTime } from "./stop-reasons.ts";
 import {
   finishV2RecoveryWait,
   transitionV2Task,
+  validateStoredV2TaskStage,
   v2Task,
   type RecoveryWait,
   type V2Task,
@@ -31,8 +34,11 @@ export function outageProbeQuestionPending(
     state.stage === "implement" &&
     executorQuestion(db, {
       ...state,
-      journalAttempt:
-        wait.retryFields?.journalAttempt ?? state.journalAttempt + 1,
+      journalAttempt: automaticRetryAttempt(
+        safeTime(wait.retryFields?.journalAttempt),
+        state.journalAttempt,
+        true,
+      ),
     })?.pending === true
   );
 }
@@ -114,17 +120,39 @@ export function networkRecoveredByProbe(
     .get(taskId, executionId, reviewConcernId ?? null)?.id;
 }
 
+type ProbeResult =
+  | "failed"
+  | "interrupted"
+  | "offline-check-passed"
+  | "stage-failed"
+  | "succeeded";
+
+function appendProbeFinish(
+  audit: WorkflowAudit,
+  probe: HostOutageProbe,
+  retryAtMs: number,
+  result: ProbeResult,
+  retainJournal: boolean,
+  successfulExecutionId?: string,
+) {
+  audit.append("project.stall-outage-probe-finished", "project", "project", {
+    executionId: probe.executionId,
+    outageEventId: probe.outageEventId,
+    taskId: probe.taskId,
+    journalAttempt: probe.journalAttempt,
+    result,
+    ...(retainJournal && { retainJournal }),
+    ...(result !== "succeeded" && result !== "stage-failed" && { retryAtMs }),
+    ...(successfulExecutionId && { successfulExecutionId }),
+  });
+}
+
 export function finishHostOutageProbe(
   db: Connection,
   audit: WorkflowAudit,
   probe: HostOutageProbe,
   now: number,
-  result:
-    | "failed"
-    | "interrupted"
-    | "offline-check-passed"
-    | "stage-failed"
-    | "succeeded",
+  result: ProbeResult,
   successfulExecutionId?: string,
   retainJournal = result === "succeeded" ||
     result === "stage-failed" ||
@@ -135,28 +163,37 @@ export function finishHostOutageProbe(
     probe.ordinal === 1
       ? 120_000
       : Math.min(60_000 * 2 ** Math.min(probe.ordinal - 2, 4), 600_000);
-  audit.append("project.stall-outage-probe-finished", "project", "project", {
-    executionId: probe.executionId,
-    outageEventId: probe.outageEventId,
-    taskId: probe.taskId,
-    journalAttempt: probe.journalAttempt,
+  const retryAtMs = now + delayMs;
+  appendProbeFinish(
+    audit,
+    probe,
+    retryAtMs,
     result,
-    ...(retainJournal && { retainJournal }),
-    ...(result !== "succeeded" &&
-      result !== "stage-failed" && {
-        retryAtMs: now + delayMs,
-      }),
-    ...(successfulExecutionId && { successfulExecutionId }),
-  });
+    retainJournal,
+    successfulExecutionId,
+  );
+  // 障害の解除も巻き戻る場合は、次のプローブに再試行時刻を残す。
+  // 巻き戻し後の再生は別のトランザクションで行う。Task はプローブの試行番号に残るので、
+  // その番号からプローブのジャーナルを引けるよう、failed でも retainJournal を引き継ぐ。
+  audit.releaseProbeOnStageRollback?.(probe.executionId, (audit) =>
+    appendProbeFinish(
+      audit,
+      probe,
+      retryAtMs,
+      result === "succeeded" || result === "stage-failed" ? "failed" : result,
+      retainJournal,
+    ),
+  );
+  // 無効な Task でも共有の試行枠は解放し、Task の待ちの記録は残す。
+  const state = v2Task(db, probe.taskId);
+  if (!state || !validateStoredV2TaskStage(db, audit, state)) return false;
   if (rejectedHold)
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "human");
-  if (retainJournal) return;
-  const state = v2Task(db, probe.taskId);
-  if (state?.revision !== probe.revision) return;
+  if (retainJournal || state.revision !== probe.revision) return true;
   const expired = now >= probe.deadlineMs;
   if (expired && !rejectedHold)
     finishV2RecoveryWait(db, audit, state.taskId, probe.wait, now, "human");
-  transitionV2Task(db, audit, state.taskId, state.revision, {
+  return !!transitionV2Task(db, audit, state.taskId, state.revision, {
     stage: state.stage,
     reason: expired ? "recovery-deadline-passed" : "host-outage-probe-finished",
     holdReason: expired

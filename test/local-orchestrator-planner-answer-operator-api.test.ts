@@ -31,6 +31,7 @@ import {
 } from "../src/local-orchestrator/workflow-store.ts";
 import { validTaskChanges } from "../src/operator-ui/web/protocol.ts";
 import {
+  corruptStageCollisions,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -233,6 +234,51 @@ test("operator Planner correction replaces the canonical record, counts one revi
   );
 });
 
+test("a malformed stage record rejects Planner correction without changing the Goal note or retry notes", async () => {
+  using fixture = orchestratorFixture("planner-answer-stage-record-");
+  const { store } = fixture;
+  const { taskId, goalId, taskRef } = setup(store);
+  const [entry] = (await history(store)).entries;
+  assert.ok(entry?.canOverturn);
+  corruptStageCollisions(store, taskId);
+  const state = store.v2Task(taskId);
+  const note = store.getGoalNote(goalId);
+  const before = store.listEvents({ limit: 100 });
+  const retryNotes = () =>
+    store.workflowRead((db) =>
+      db
+        .query(
+          "SELECT * FROM task_retry_notes WHERE task_id = ? ORDER BY attempt",
+        )
+        .all(taskId),
+    );
+  const retries = retryNotes();
+  const reply = await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
+    taskRef,
+    answerEventId: entry.answerEventId,
+    expectedRevision: entry.revision,
+    text: "Use descending order.",
+  });
+  assert.deepEqual(store.getGoalNote(goalId), note);
+  assert.deepEqual(retryNotes(), retries);
+  assert.deepEqual(store.v2Task(taskId), state);
+  assert.deepEqual(reply, { error: { code: "invalid-params" } });
+  const [rejection, ...events] = store.listEvents({ limit: 100 });
+  assert.deepEqual(events, before);
+  assert.partialDeepStrictEqual(rejection, {
+    kind: "task.hold-command-rejected",
+    subjectId: taskId,
+    data: {
+      revision: entry.revision,
+      request: {
+        actor: "operator",
+        origin: "operator-ui",
+        route: "overturn-planner-answer",
+      },
+    },
+  });
+});
+
 test("Planner correction rejects a revision from a stale history card", async () => {
   using fixture = orchestratorFixture("planner-answer-stale-");
   const { store } = fixture;
@@ -277,6 +323,7 @@ for (const [scenario, code] of [
   ["interrupted-host-check", "invalid-transition"],
   ["plan", "invalid-transition"],
   ["withdrawn", "invalid-transition"],
+  ["withdrawn-malformed-stage-record", "invalid-transition"],
 ] as const) {
   test(`Planner correction refuses ${scenario}`, async () => {
     using fixture = orchestratorFixture("planner-answer-guard-");
@@ -348,13 +395,16 @@ for (const [scenario, code] of [
         }
         case "plan":
         case "withdrawn":
+        case "withdrawn-malformed-stage-record":
           transitionV2Task(db, audit, taskId, state.revision, {
-            stage: scenario,
+            stage: scenario === "plan" ? "plan" : "withdrawn",
             reason: "fixture-stage",
           });
           break;
       }
     });
+    if (scenario === "withdrawn-malformed-stage-record")
+      corruptStageCollisions(store, taskId);
     const note = store.getGoalNote(goalId);
     const state = store.v2Task(taskId);
     assert.deepEqual(
@@ -717,7 +767,7 @@ test("a pending Planner correction survives Conductor restart and waits for the 
   );
 });
 
-async function mergedCorrection(store: Store) {
+async function mergedCorrection(store: Store, corrupt = false) {
   const { goalId, taskId, taskRef } = setup(store);
   const head = "b".repeat(40);
   const { merged, mergeId } = store.workflowWrite((db, audit) => {
@@ -769,6 +819,7 @@ async function mergedCorrection(store: Store) {
     });
   }
   assert.equal(complete("original-completion"), true);
+  if (corrupt) corruptStageCollisions(store, taskId);
   const [entry] = (await history(store)).entries;
   assert.ok(entry);
   const { answerEventId } = entry;
@@ -781,7 +832,10 @@ async function mergedCorrection(store: Store) {
     }),
     { result: { delivery: "planning" } },
   );
-  assert.deepEqual(store.v2Task(taskId), merged);
+  assert.deepEqual(
+    store.v2Task(taskId),
+    corrupt ? { ...merged, collisions: -1 } : merged,
+  );
   assert.equal(store.getGoal(goalId)?.status, "active");
 
   function plan(run: GoalPlanner["run"]) {
@@ -840,6 +894,11 @@ async function mergedCorrection(store: Store) {
   }
   return { goalId, complete, plan, evidence, registerRepair };
 }
+
+test("a merged Planner correction reopens Goal planning with a malformed terminal stage record", async () => {
+  using fixture = orchestratorFixture("planner-answer-terminal-stage-record-");
+  await mergedCorrection(fixture.store, true);
+});
 
 test("the store refuses Goal completion before a Planner correction has a repair Task", async () => {
   using fixture = orchestratorFixture("planner-answer-completion-");

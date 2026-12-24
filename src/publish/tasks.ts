@@ -78,6 +78,8 @@ import {
   v2MergeCommitPending,
   restartV2CheckChange,
   transitionV2Task,
+  validateStoredV2TaskStage,
+  v2StageRecordRejected,
   v2Task,
   v2TaskPullRequestCheck,
   v2MergeApproval,
@@ -363,6 +365,7 @@ class ChangedTask extends OrchestratorStoreError {
 
 const maxBranchDeleteFailures = 10;
 const publishableTaskStages = `g.status = 'active' AND s.stage NOT IN ('done','withdrawn')
+  AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}
   AND (s.hold_reason = 'withdraw-pending' OR (
        ${v2GoalDiscardAuthorized("g.id")} AND s.hold_reason IS NOT 'merged-unbound'
        AND ${hasV2UnresolvedMergeIntent("s.task_id")}) OR (
@@ -756,6 +759,7 @@ export class TaskPublisher {
     const { store, directory, canStart } = this.#o;
     if (store.hostCheckJob()) return;
     if (canStart?.() === false) return this.#reconcileForUpdate();
+    store.auditInvalidV2TaskStages();
     store.recoverV2GoalDiscards();
     const hasActiveStates = this.#hasActiveStates();
     if (
@@ -1040,9 +1044,11 @@ export class TaskPublisher {
     write: (audit: WorkflowAudit, db: Connection) => T,
   ): T {
     const { store } = this.#o;
-    return store.workflowWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision)
-        throw new ChangedTask();
+    const rejected = Symbol();
+    const result = store.workflowWrite((db, audit) => {
+      const current = v2Task(db, state.taskId);
+      if (current?.revision !== state.revision) throw new ChangedTask();
+      if (!validateStoredV2TaskStage(db, audit, current)) return rejected;
       if (
         store.hostCheckJob() ||
         (state.stage !== "withdrawn" &&
@@ -1053,6 +1059,8 @@ export class TaskPublisher {
         throw new ChangedTask();
       return write(audit, db);
     });
+    if (result === rejected) throw new ChangedTask();
+    return result;
   }
 
   #transition(
@@ -1062,7 +1070,12 @@ export class TaskPublisher {
   ) {
     const { store } = this.#o;
     const changed = store.workflowWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
+      const current = v2Task(db, state.taskId);
+      if (
+        current?.revision !== state.revision ||
+        !validateStoredV2TaskStage(db, audit, current)
+      )
+        return null;
       if (store.hostCheckJob()) return null;
       before?.(audit);
       const resolved = typeof change === "function" ? change(audit) : change;
@@ -3299,11 +3312,18 @@ export class TaskPublisher {
           answerer: alreadyAppliedAnswerer,
         });
         rebase.result({ base: main, head: null, result: result.result }, audit);
-        return transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          reason: result.result,
-          holdReason: "withdraw-pending",
-        })!;
+        const changed = transitionV2Task(
+          db,
+          audit,
+          state.taskId,
+          state.revision,
+          {
+            stage: state.stage,
+            reason: result.result,
+            holdReason: "withdraw-pending",
+          },
+        );
+        if (!changed) throw new ChangedTask();
       });
       this.#o.wakeConductor?.();
       this.wake();

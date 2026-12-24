@@ -1,6 +1,6 @@
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import type { Connection } from "./store.ts";
-import type { WorkflowAudit } from "./workflow-store.ts";
+import { v2StageRecordRejected, type WorkflowAudit } from "./workflow-store.ts";
 import type { CheckApprovalBinding } from "./check-approval.ts";
 
 export type AdvisoryCheck = {
@@ -17,6 +17,7 @@ const pending = `
   FROM task_stages s CROSS JOIN events q INDEXED BY events_subject ON q.subject_id = s.task_id
   WHERE q.kind = 'check.advisory-queued' AND q.subject_kind = 'task'
     AND NOT ${v2GoalDiscardAuthorized("s.goal_id")}
+    AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}
     AND s.hold_reason IS NOT 'planner-overturn-pending'
     AND s.hold_reason IS NOT 'credential-leak' AND s.hold_reason IS NOT 'scan-incomplete'
     AND s.hold_reason IS NOT 'unknown-stop'

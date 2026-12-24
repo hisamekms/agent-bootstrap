@@ -286,6 +286,7 @@ export class ConductorExecution {
   expected: ReturnType<typeof version>;
   status: "preparing" | "running" | "waiting-for-slot" = "preparing";
   applyingResult = false;
+  stageRecordRejected = false;
   outcome?: ConductorOutcome;
   discardReason?: string;
   boundaryStop?: Extract<StopReason, { kind: "boundary-violation" }>;
@@ -304,6 +305,12 @@ export class ConductorExecution {
     const observation = this.vmJobObservation;
     this.vmJobObservation = undefined;
     return observation;
+  }
+
+  rejectStageRecord() {
+    this.stageRecordRejected = true;
+    this.applyingResult = false;
+    this.outcome = "failed";
   }
 
   constructor(id: string, target: ConductorTarget, db: Connection) {

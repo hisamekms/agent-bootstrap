@@ -27,6 +27,10 @@ export type TaskHoldRejectionRequest =
       origin: "cli" | "operator-ui";
       route:
         | V2TaskAction
+        | "merge"
+        | "answer-executor-question"
+        | "approve-host-check"
+        | "reject-host-check"
         | "overturn-planner-answer"
         | "overturn-planner-answer-boundary"
         | "overturn-planner-answer-settlement";
@@ -51,7 +55,13 @@ export function hasRejectedTaskHold(
 export function auditRejectedTaskHold(
   db: Connection,
   audit: WorkflowAudit,
-  { taskId, revision, stage, holdReason }: V2Task,
+  {
+    taskId,
+    revision,
+    stage,
+    holdReason,
+  }: Pick<V2Task, "taskId" | "revision"> &
+    Partial<Pick<V2Task, "stage" | "holdReason">>,
   request?: TaskHoldRejectionRequest,
 ) {
   // 人と Planner の操作は経路ごとに記録する。ホストの自動処理は revision ごとに一度。
@@ -70,8 +80,8 @@ export function auditRejectedTaskHold(
     return;
   audit.append("task.hold-command-rejected", "task", taskId, {
     revision,
-    stage,
-    holdReason,
+    ...(stage !== undefined && { stage }),
+    ...(holdReason !== undefined && { holdReason }),
     ...(request && { request }),
   });
 }
