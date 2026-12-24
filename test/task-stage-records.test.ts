@@ -422,6 +422,47 @@ test("stage record containment differences for malformed saved rows", () => {
 });
 
 test(
+  "a stage record rejection rolls back the outer write even when the rejection is already audited",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-rollback-");
+    const { store } = fixture;
+    const [taskId, siblingId] = registerTasks(store);
+    const broken = corrupt(store, taskId, "collisions = -1");
+    const sibling = store.v2Task(siblingId)!;
+    const before = store.listEvents({ limit: 100 });
+    const notices: string[] = [];
+    store.setTaskHoldRejectionReporter((id) => notices.push(id));
+
+    for (let i = 0; i < 2; i++) {
+      store.workflowWrite((_db, audit) => {
+        assert.ok(
+          store.transitionV2Task(siblingId, sibling.revision, {
+            stage: "plan",
+            reason: "fixture",
+          }),
+        );
+        store.transitionV2Task(taskId, broken.revision, {
+          stage: "plan",
+          reason: "fixture",
+        });
+        audit.append("task.recovery-exhausted", "task", taskId, {});
+      });
+      assert.deepEqual(store.v2Task(taskId), broken);
+      assert.deepEqual(store.v2Task(siblingId), sibling);
+      const events = store.listEvents({ limit: 100 });
+      assert.deepEqual(events.slice(1), before);
+      assert.partialDeepStrictEqual(events[0], {
+        kind: "task.hold-command-rejected",
+        data: { request: { actor: "host", route: "stage-record" } },
+      });
+    }
+    assert.deepEqual(notices, [taskId]);
+    assert.equal(store.beginV2Stage(siblingId, sibling.revision), true);
+  },
+);
+
+test(
   "a malformed revision stays excluded even when its SQLite integer rounds in JavaScript",
   { skip: collecting },
   () => {
@@ -821,66 +862,79 @@ test(
   },
 );
 
-test(
-  "finishing an expired outage probe for a malformed stage record leaves the Task wait untouched",
-  { skip: collecting },
-  () => {
-    using fixture = orchestratorFixture("stage-record-probe-");
-    const { store } = fixture;
-    const [taskId] = registerTasks(store);
-    const now = Date.parse(at);
-    const wait: HostOutageProbe["wait"] = {
-      startedAtMs: now - 2000,
-      stop: {
-        kind: "recoverable",
-        code: "transient-stage-retry",
-        deadlineMs: now - 1000,
-        condition: {
-          kind: "time",
-          retryAtMs: now - 1500,
-          hostResponseId: "fixture",
+for (const retainJournal of [false, true]) {
+  test(
+    `finishing an expired outage probe for a malformed stage record leaves the Task wait untouched (retainJournal=${retainJournal})`,
+    { skip: collecting },
+    () => {
+      using fixture = orchestratorFixture("stage-record-probe-");
+      const { store } = fixture;
+      const [taskId] = registerTasks(store);
+      const now = Date.parse(at);
+      const wait: HostOutageProbe["wait"] = {
+        startedAtMs: now - 2000,
+        stop: {
+          kind: "recoverable",
+          code: "transient-stage-retry",
+          deadlineMs: now - 1000,
+          condition: {
+            kind: "time",
+            retryAtMs: now - 1500,
+            hostResponseId: "fixture",
+          },
         },
-      },
-    };
-    const state = store.transitionV2Task(taskId, 0, {
-      stage: "implement",
-      reason: "host-outage-probe",
-      baseMainCommit: base,
-      journalAttempt: 1,
-    });
-    assert.ok(state);
-    const probe: HostOutageProbe = {
-      executionId: randomUUID(),
-      outageEventId: randomUUID(),
-      taskId,
-      revision: state.revision,
-      journalAttempt: state.journalAttempt,
-      previousAttempt: 0,
-      wait,
-      outageDeadlineMs: now + 5000,
-      deadlineMs: wait.stop.deadlineMs,
-      ordinal: 1,
-    };
-    store.workflowWrite((_db, audit) =>
-      audit.append(
-        "project.stall-outage-probe-started",
-        "project",
-        "project",
-        probe,
-      ),
-    );
-    corruptStageCollisions(store, taskId);
-    const before = store.listEvents({ subjectId: taskId, limit: 100 });
-    store.workflowWrite((db, audit) =>
-      finishHostOutageProbe(db, audit, probe, now, "interrupted"),
-    );
-    assert.deepEqual(store.v2Task(taskId), { ...state, collisions: -1 });
-    assert.equal(store.workflowRead(latestHostOutageProbe)?.finished, 1);
-    const events = store.listEvents({ subjectId: taskId, limit: 100 });
-    assert.deepEqual(events.slice(1), before);
-    assert.equal(events[0]?.kind, "task.hold-command-rejected");
-  },
-);
+      };
+      const state = store.transitionV2Task(taskId, 0, {
+        stage: "implement",
+        reason: "host-outage-probe",
+        baseMainCommit: base,
+        journalAttempt: 1,
+      });
+      assert.ok(state);
+      const probe: HostOutageProbe = {
+        executionId: randomUUID(),
+        outageEventId: randomUUID(),
+        taskId,
+        revision: state.revision,
+        journalAttempt: state.journalAttempt,
+        previousAttempt: 0,
+        wait,
+        outageDeadlineMs: now + 5000,
+        deadlineMs: wait.stop.deadlineMs,
+        ordinal: 1,
+      };
+      store.workflowWrite((_db, audit) =>
+        audit.append(
+          "project.stall-outage-probe-started",
+          "project",
+          "project",
+          probe,
+        ),
+      );
+      corruptStageCollisions(store, taskId);
+      const before = store.listEvents({ subjectId: taskId, limit: 100 });
+      assert.equal(
+        store.workflowWrite((db, audit) =>
+          finishHostOutageProbe(
+            db,
+            audit,
+            probe,
+            now,
+            "interrupted",
+            undefined,
+            retainJournal,
+          ),
+        ),
+        false,
+      );
+      assert.deepEqual(store.v2Task(taskId), { ...state, collisions: -1 });
+      assert.equal(store.workflowRead(latestHostOutageProbe)?.finished, 1);
+      const events = store.listEvents({ subjectId: taskId, limit: 100 });
+      assert.deepEqual(events.slice(1), before);
+      assert.equal(events[0]?.kind, "task.hold-command-rejected");
+    },
+  );
+}
 
 test(
   "a malformed unheld stage is audited once and does not take its sibling's slot",

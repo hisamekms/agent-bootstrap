@@ -93,79 +93,50 @@ const operatorStageGuard =
   'if (state && !validStoredV2TaskStage(state))\n        throw new OperatorTaskFlowRejected(state, "invalid-params");';
 const hostOutcomes = [
   {
-    label: "mark a rejected stage result as applied",
+    label:
+      "commit the original write before appending the stage record rejection",
     path: orchestrator,
-    before: "!stageRejected &&\n        (execution.applyingResult ||",
-    after: "(execution.applyingResult ||",
+    before: "throw rollbackStageRecordWrite;",
+    after: "rejected = { error: rollbackStageRecordWrite };",
   },
   {
-    label:
-      "write stage feedback or a Check result before validating the saved stage",
-    path: conductor,
-    before: "if (current && !validateStoredV2TaskStage(db, audit, current))",
-    after: "if (false)",
-  },
-  {
-    label: "finish an expired wait before validating the saved stage",
-    path: conductor,
-    before: "const current = currentV2TaskForWrite(db, audit, state);",
-    after: "const current = v2Task(db, state.taskId);",
-  },
-  {
-    label: "route a scope request before validating the saved stage",
+    label: "allow a wait rejected for a malformed stage into probe selection",
     path: conductor,
     before:
-      "!currentV2TaskForWrite(db, audit, state) ||\n        store.v2GoalDiscardRequested",
-    after:
-      "v2Task(db, state.taskId)?.revision !== state.revision ||\n        store.v2GoalDiscardRequested",
+      'if (!validateStoredV2TaskStage(db, audit, current))\n          return "hold-rejected" as const;',
+    after: "if (!validateStoredV2TaskStage(db, audit, current)) return null;",
   },
   {
-    label: "retry Verification before validating the saved stage",
+    label: "charge active recovery for a malformed saved stage",
     path: conductor,
     before:
-      "if (!currentV2TaskForWrite(db, audit, state)) return;\n      const probe",
-    after:
-      "if (v2Task(db, state.taskId)?.revision !== state.revision) return;\n      const probe",
+      "if (!current || !validateStoredV2TaskStage(db, audit, current)) return;",
+    after: "",
   },
   {
-    label:
-      "record recovery from an actor failure before validating the saved stage",
-    path: conductor,
-    before:
-      "if (!currentV2TaskForWrite(db, audit, state)) return;\n      if (\n        !probeNetworkFailure",
-    after:
-      "if (v2Task(db, state.taskId)?.revision !== state.revision) return;\n      if (\n        !probeNetworkFailure",
-  },
-  {
-    label: "record an Investigator outcome before validating the saved stage",
+    label: "start Investigator recovery for a malformed saved stage",
     path: investigator,
     before:
-      "!currentV2TaskForWrite(db, audit, state) ||\n          v2InvestigatorRun(db, state)?.executionId !== launch.executionId",
+      "!currentV2TaskForWrite(db, audit, state) ||\n            v2InvestigatorRun",
     after:
-      "v2Task(db, state.taskId)?.revision !== state.revision ||\n          v2InvestigatorRun(db, state)?.executionId !== launch.executionId",
+      "v2Task(db, state.taskId)?.revision !== state.revision ||\n            v2InvestigatorRun",
   },
   {
-    label:
-      "record a Planner replacement failure before validating the saved stage",
+    label: "schedule the Planner retry for a malformed saved stage",
     path: investigator,
     before:
-      "!currentV2TaskForWrite(db, audit, state) ||\n        (authorizedExecution &&",
+      "!currentV2TaskForWrite(db, audit, state) ||\n        !replanAuthorized",
     after:
-      "v2Task(db, state.taskId)?.revision !== state.revision ||\n        (authorizedExecution &&",
+      "v2Task(db, state.taskId)?.revision !== state.revision ||\n        !replanAuthorized",
   },
-  ...[
-    ["scope", "{ executionId }"],
-    [
-      "infrastructure retry",
-      '{\n          stageFailure: "verification-infrastructure",\n        }',
-    ],
-    ["actor failure", "{\n          stageFailure: failure.code,\n        }"],
-  ].map(([route, evidence]) => ({
-    label: `record the ${route} outcome after a rejected probe settlement`,
-    path: conductor,
-    before: `!this.#finishProbeStage(db, audit, probe, ${evidence})`,
-    after: `!this.#finishProbeStage(db, audit, probe, ${evidence}) && false`,
-  })),
+  {
+    label: "authorize a Planner replacement for a malformed saved stage",
+    path: investigator,
+    before:
+      "!currentV2TaskForWrite(db, audit, state) ||\n        goalNoteBoundaryHold",
+    after:
+      "v2Task(db, state.taskId)?.revision !== state.revision ||\n        goalNoteBoundaryHold",
+  },
 ];
 const wiring = [
   ...hostOutcomes,
@@ -210,8 +181,10 @@ const wiring = [
   {
     label: "ignore the malformed-stage audit",
     path: store,
-    before: 'if (rejected)\n    audit.append("task.hold-command-rejected"',
-    after: 'if (false)\n    audit.append("task.hold-command-rejected"',
+    before:
+      'audit.append("task.hold-command-rejected", "task", taskId, {\n    ...record,',
+    after:
+      'if (false) audit.append("task.hold-command-rejected", "task", taskId, {\n    ...record,',
   },
   {
     label: "ignore the exact SQLite revision for a hold rejection",
@@ -266,12 +239,10 @@ const wiring = [
     after: "",
   },
   {
-    label: "record a Planner answer before validating the saved stage",
-    path: "src/local-orchestrator/executor-question.ts",
-    before:
-      '!validateStoredV2TaskStage(db, audit, current)\n  )\n    return { ok: false, error: "stage-record-rejected" } as const;',
-    after:
-      'false\n  )\n    return { ok: false, error: "stage-record-rejected" } as const;',
+    label: "repeat Advisory work after a stage record rejection",
+    path: "src/local-orchestrator/v2-advisory-checks.ts",
+    before: 'AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}',
+    after: "",
   },
   {
     label: "decide a host Check before validating the saved stage",
@@ -315,15 +286,6 @@ const wiring = [
       "if (!state || !validateStoredV2TaskStage(db, audit, state)) return false;",
     after: "if (!state) return false;",
   },
-  ...['"resume"', "result"].map((result) => ({
-    label: `finish the ${result} wait after a rejected probe settlement`,
-    path: "src/local-orchestrator/conductor-runtime.ts",
-    before:
-      "if (!finished) return false;\n    finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, " +
-      result +
-      ");",
-    after: `finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, ${result});`,
-  })),
   {
     label: "bypass the journal-limit hold",
     path: store,
@@ -377,11 +339,12 @@ const wiring = [
     after: "",
   },
   {
-    label: "record a merge observation after the stage becomes malformed",
-    path: publisher,
+    label: "leave a committed outage probe reserved after rollback",
+    path: orchestrator,
     before:
-      "current?.revision !== state.revision ||\n        !validateStoredV2TaskStage(db, audit, current)",
-    after: "current?.revision !== state.revision",
+      "if (active && !active.finished)\n        for (const event of probeFinishes)",
+    after:
+      "if (false && active && !active.finished)\n        for (const event of probeFinishes)",
   },
   ...["host-outage-probe", "stall-detection"].map((file) => ({
     label: file + " uses the non-probe attempt",

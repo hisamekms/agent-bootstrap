@@ -933,7 +933,8 @@ export class Conductor {
         if (error instanceof StaleConductorExecution) {
           if (error.message === "workplace-drain-active")
             execution.admissionClosed = true;
-          execution.outcome = "interrupted";
+          execution.outcome =
+            error.message === "stage-record" ? "failed" : "interrupted";
         } else {
           execution.outcome = "failed";
           failure = { error };
@@ -1267,8 +1268,10 @@ export class Conductor {
       )
         continue;
       const changed = store.workflowWrite((db, audit) => {
-        const current = currentV2TaskForWrite(db, audit, state);
-        if (!current) return null;
+        const current = v2Task(db, state.taskId);
+        if (current?.revision !== state.revision) return null;
+        if (!validateStoredV2TaskStage(db, audit, current))
+          return "hold-rejected" as const;
         if (result === "hold-rejected" || result === "human") {
           const change =
             result === "human"
@@ -1720,6 +1723,10 @@ export class Conductor {
             taskFlowFromAnyState.holdAdvisoryBoundary(flow, { code }),
           );
           if (!change?.holdReason) {
+            if (!validateStoredV2TaskStage(db, audit, current)) {
+              execution.rejectStageRecord();
+              return false;
+            }
             recordRejectedTaskHold(db, audit, current, {
               actor: "host",
               route: "advisory-boundary",
@@ -1729,13 +1736,22 @@ export class Conductor {
           if (
             current.stage !== change.stage ||
             current.holdReason !== change.holdReason
-          )
-            transitionV2Task(db, audit, current.taskId, current.revision, {
-              ...change,
-              reason: v2PlannerOverturnBoundaryHeld(db, current)
-                ? "planner-overturn-boundary"
-                : change.holdReason,
-            });
+          ) {
+            const changed = transitionV2Task(
+              db,
+              audit,
+              current.taskId,
+              current.revision,
+              {
+                ...change,
+                reason: v2PlannerOverturnBoundaryHeld(db, current)
+                  ? "planner-overturn-boundary"
+                  : change.holdReason,
+              },
+            );
+            if (!changed) execution.rejectStageRecord();
+            return !!changed;
+          }
         }
         return true;
       }),
@@ -2583,6 +2599,7 @@ export class Conductor {
             if (!finished) return current;
           }
           if (pending) return current;
+          if (!validateStoredV2TaskStage(db, audit, current)) return null;
           const change = requireTaskHold(current, (flow) =>
             taskFlowFromAnyState.holdConductorError(flow, {
               slotConfigurationError:
@@ -2600,8 +2617,11 @@ export class Conductor {
     // The correction invalidates the execution's Task version. The host can
     // still close its own probe while leaving the pending Task revision intact.
     try {
-      if (!(pending ? store.withoutConductorExecution(write) : write()))
+      if (!(pending ? store.withoutConductorExecution(write) : write())) {
+        if ((execution ?? store.currentConductorExecution)?.stageRecordRejected)
+          return true;
         throw error;
+      }
     } catch (failure) {
       if (!(failure instanceof ConductorHoldRejected) || probe) throw failure;
       return this.#stopRejectedTask(taskId, execution);
@@ -3481,11 +3501,13 @@ export class Conductor {
   }
 
   #canStart() {
+    const execution = this.#options.store.currentConductorExecution;
     return (
       this.#canContinue() &&
       this.#admissionOpen &&
       this.#options.canStartWork?.() !== false &&
-      !this.#options.store.currentConductorExecution?.admissionClosed
+      !execution?.admissionClosed &&
+      !execution?.stageRecordRejected
     );
   }
 
@@ -3652,15 +3674,16 @@ export class Conductor {
     if (
       changed &&
       probe?.taskId === state.taskId &&
-      probe.revision === state.revision
-    )
-      this.#finishUnconfirmedProbe(
+      probe.revision === state.revision &&
+      !this.#finishUnconfirmedProbe(
         db,
         audit,
         probe,
         changed.journalAttempt === probe.journalAttempt,
         "resume",
-      );
+      )
+    )
+      return null;
     return changed;
   }
 
@@ -4235,7 +4258,7 @@ export class Conductor {
   #holdExpiredRecovery(state: V2Task) {
     const { store } = this.#options;
     return store.conductorWrite((db, audit) => {
-      if (!currentV2TaskForWrite(db, audit, state)) return false;
+      if (v2Task(db, state.taskId)?.revision !== state.revision) return false;
       const snapshot = v2RecoverySnapshot(db, state.taskId);
       const usage = assessRecoveryBudget(
         this.#recoveryBudget,

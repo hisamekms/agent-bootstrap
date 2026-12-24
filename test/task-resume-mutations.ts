@@ -116,7 +116,14 @@ const wiring = [
   ],
   [
     "pending Planner overturn leaves a running Check untouched when the stage record is malformed",
-    "if (!validateStoredV2TaskStage(db, audit, state)) return;",
+    `if (
+      !validateStoredV2TaskStage(
+        db,
+        { at: audit.at, append: audit.append },
+        state,
+      )
+    )
+      return;`,
     "",
   ],
   [

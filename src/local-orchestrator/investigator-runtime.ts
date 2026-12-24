@@ -205,10 +205,8 @@ function requireInvestigatorHold(
   state: V2Task,
   command: Parameters<typeof decideTaskFlowChange>[1],
 ) {
-  const change = decideTaskFlowChange(
-    currentInvestigatorSource(db, state),
-    command,
-  );
+  currentInvestigatorSource(db, state);
+  const change = decideTaskFlowChange(state, command);
   if (!change?.holdReason) throw new InvestigatorHoldRejected();
   return { ...change, holdReason: change.holdReason };
 }
@@ -632,7 +630,7 @@ export async function tickInvestigator(
       if (context.reviewConcernExpired) {
         const changed = writeOutcome((db, audit) => {
           if (
-            !currentV2TaskForWrite(db, audit, state) ||
+            v2Task(db, state.taskId)?.revision !== state.revision ||
             store.v2GoalDiscardRequested(state.goalId) ||
             v2InvestigatorRun(db, state) ||
             hasLiveWork(db, state.taskId)
@@ -684,7 +682,7 @@ export async function tickInvestigator(
       if (repeated && !context.repair && !reviewConcern) {
         if (attachment) return [];
         const changed = writeOutcome((db, audit) => {
-          if (!currentV2TaskForWrite(db, audit, state)) return;
+          if (v2Task(db, state.taskId)?.revision !== state.revision) return;
           const change = requireInvestigatorHold(
             db,
             state,
@@ -754,7 +752,7 @@ export async function tickInvestigator(
       if (boundary) recordConductorBoundary(store, boundary, execution);
       return !!writeOutcome((db, audit) => {
         if (
-          !currentV2TaskForWrite(db, audit, state) ||
+          v2Task(db, state.taskId)?.revision !== state.revision ||
           store.v2GoalDiscardRequested(state.goalId) ||
           goalWaiting(store, state.goalId) ||
           goalNoteBoundaryHold(db, state.goalId) ||
@@ -1253,7 +1251,7 @@ export async function tickInvestigator(
       !!reviewConcern &&
       !!writeOutcome((db, audit) => {
         if (
-          !currentV2TaskForWrite(db, audit, state) ||
+          v2Task(db, state.taskId)?.revision !== state.revision ||
           v2InvestigatorRun(db, state) ||
           store.v2GoalDiscardRequested(state.goalId) ||
           hasLiveWork(db, state.taskId)
@@ -1304,7 +1302,7 @@ export async function tickInvestigator(
       const repair = context.repair;
       return !!writeOutcome((db, audit) => {
         if (
-          !currentV2TaskForWrite(db, audit, state) ||
+          v2Task(db, state.taskId)?.revision !== state.revision ||
           v2InvestigatorRun(db, state) ||
           store.hostCheckJob() ||
           goalWaiting(store, state.goalId) ||

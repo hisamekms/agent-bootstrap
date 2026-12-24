@@ -445,7 +445,7 @@ type WorkflowEvent =
 
 export interface WorkflowAudit {
   at: string;
-  rejectStageRecord?(taskId: string): void;
+  rejectStageRecord?(taskId: string, record?: RejectedStageRecord): void;
   append(
     kind: WorkflowEvent,
     subject: "goal" | "task" | "project",
@@ -453,6 +453,8 @@ export interface WorkflowAudit {
     data: object,
   ): string;
 }
+
+export type RejectedStageRecord = { revision: number; recordRevision: string };
 
 function digest64(value: string) {
   if (!digestPattern.test(value)) throw new ContractError();
@@ -1116,7 +1118,6 @@ export function validateStoredV2TaskStage(
   task: V2Task,
 ): boolean {
   if (validStoredV2TaskStage(task)) return true;
-  audit.rejectStageRecord?.(task.taskId);
   // Number で表せない revision でも SQLite の元の値で通知を一度に抑える。
   const rejected = db
     .query<{ revision: string }>(
@@ -1124,13 +1125,25 @@ export function validateStoredV2TaskStage(
       AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}`,
     )
     .get(task.taskId);
-  if (rejected)
-    audit.append("task.hold-command-rejected", "task", task.taskId, {
-      revision: task.revision,
-      recordRevision: rejected.revision,
-      request: { actor: "host", route: "stage-record" },
-    });
+  const record = rejected && {
+    revision: task.revision,
+    recordRevision: rejected.revision,
+  };
+  if (audit.rejectStageRecord)
+    audit.rejectStageRecord(task.taskId, record ?? undefined);
+  else if (record) appendStageRecordRejection(audit, task.taskId, record);
   return false;
+}
+
+export function appendStageRecordRejection(
+  audit: WorkflowAudit,
+  taskId: string,
+  record: RejectedStageRecord,
+) {
+  audit.append("task.hold-command-rejected", "task", taskId, {
+    ...record,
+    request: { actor: "host", route: "stage-record" },
+  });
 }
 
 export type V2TaskChange = {
@@ -2863,6 +2876,16 @@ export function requestV2TaskWithdrawal(
       route: reason,
     });
   }
+  // Goal の一括処理では、書き込み対象から既に壊れた行を除いて兄弟 Task を進める。
+  if (
+    reason === "goal-discard" &&
+    !validateStoredV2TaskStage(
+      db,
+      { at: audit.at, append: audit.append },
+      state,
+    )
+  )
+    return null;
   return transitionV2Task(db, audit, state.taskId, state.revision, {
     ...change,
     reason,

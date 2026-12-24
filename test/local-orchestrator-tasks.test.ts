@@ -1,4 +1,5 @@
 import {
+  corruptStageCollisions,
   seedLegacyRetry,
   seedLegacyTaskPolicy,
 } from "./local-orchestrator-fixture.ts";
@@ -13559,6 +13560,7 @@ for (const scenario of [
   "journal-attempt-limit",
   "executor-goal-note-scan",
   "reviewer-goal-note-scan",
+  "stage record malformed during Goal note scan",
   "stale-task-stage",
   "limit",
 ] as const) {
@@ -13765,7 +13767,8 @@ for (const scenario of [
         environment;
       let screenIncomplete = false;
       const noteScanActor =
-        scenario === "executor-goal-note-scan"
+        scenario === "executor-goal-note-scan" ||
+        scenario === "stage record malformed during Goal note scan"
           ? "executor"
           : scenario === "reviewer-goal-note-scan"
             ? "reviewer"
@@ -14022,8 +14025,11 @@ for (const scenario of [
                 Buffer.from(sources[0] ?? "")
                   .toString()
                   .includes(`"actor":"${noteScanActor}"`)
-              )
+              ) {
+                if (scenario === "stage record malformed during Goal note scan")
+                  corruptStageCollisions(store, taskId);
                 throw new Error("fixture Goal note scanner unavailable");
+              }
               if (
                 scenario === "question-scan-incomplete" &&
                 sources.some(
@@ -14735,6 +14741,29 @@ for (const scenario of [
         const workerCount = workers.length;
         assert.equal(reviews, 0);
         await conductor.tick();
+        if (scenario === "stage record malformed during Goal note scan") {
+          assert.deepEqual(stage(), { ...initial, collisions: -1 });
+          assert.equal(workers.length, workerCount);
+          assert.equal(audit("goal.note-withheld"), undefined);
+          assert.partialDeepStrictEqual(
+            audit("task.hold-command-rejected")?.data,
+            {
+              request: { actor: "host", route: "stage-record" },
+            },
+          );
+          const finish = audit("conductor.execution-finished");
+          assert.partialDeepStrictEqual(finish?.data, { outcome: "failed" });
+          assert.notEqual(
+            (
+              audit("conductor.result-applied")?.data as {
+                executionId?: string;
+              }
+            )?.executionId,
+            (finish?.data as { executionId?: string })?.executionId,
+          );
+          assert.equal(store.goalBoundaryHeld(stage().goalId), false);
+          return;
+        }
         assert.equal(stage().holdReason, null);
         assert.equal(stage().journalAttempt, initial.journalAttempt + 1);
         using restarted = openTestStore(fixture.filename);

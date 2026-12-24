@@ -161,6 +161,7 @@ import {
   type TaskHoldRejectionRequest,
 } from "./task-hold-rejection.ts";
 import {
+  appendStageRecordRejection,
   beginCheckRun,
   deferV2GoalWithdrawal,
   finalizeV2GoalDiscard,
@@ -222,6 +223,7 @@ import {
   type V2TaskChange,
   type Workflow,
   type WorkflowAudit,
+  type RejectedStageRecord,
   v2CheckFeedback,
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
@@ -688,6 +690,17 @@ class OperatorTaskFlowRejected extends OrchestratorStoreError {
     this.state = state;
   }
 }
+
+const rollbackStageRecordWrite = Symbol();
+
+type StageRecordWrite = {
+  rejected: Map<string, RejectedStageRecord[]>;
+  probeFinishes: Parameters<WorkflowAudit["append"]>[];
+  executions: Map<
+    ConductorExecution,
+    { expected: ConductorExecution["expected"]; applyingResult: boolean }
+  >;
+};
 
 const plannerOverturnRequest = {
   actor: "operator",
@@ -2602,6 +2615,7 @@ export class OrchestratorStore {
   #wakeConductor: (() => void) | undefined;
   #reportRejectedHold: ((taskId: string, code: string) => void) | undefined;
   #pendingRejectedHolds: string[] | undefined;
+  #stageRecordWrite: StageRecordWrite | undefined;
 
   setConductorWake(wake: (() => void) | undefined) {
     this.#wakeConductor = wake;
@@ -2893,6 +2907,8 @@ export class OrchestratorStore {
 
   authorizeConductorEffect(running = true, expected?: ConductorExecution) {
     const execution = this.requireConductorExecution(expected);
+    if (execution.stageRecordRejected)
+      throw new StaleConductorExecution("stage-record");
     if (execution.admissionClosed)
       throw new StaleConductorExecution("workplace-drain-active");
     if (execution.abort.signal.aborted)
@@ -2952,13 +2968,11 @@ export class OrchestratorStore {
             },
             { failure: "failed" },
           );
-        const settled: ConductorCompletion = reason
-          ? {
-              executionId: completion.executionId,
-              outcome: "discarded",
-              reason,
-            }
-          : completion;
+        const settled: ConductorCompletion = execution.stageRecordRejected
+          ? { executionId: execution.id, outcome: "failed" }
+          : reason
+            ? { executionId: execution.id, outcome: "discarded", reason }
+            : completion;
         if (endedVmWait)
           audit.append(
             "conductor.vm-slot-wait-ended",
@@ -3124,19 +3138,19 @@ export class OrchestratorStore {
       ? this.requireConductorExecution(expected)
       : this.currentConductorExecution;
     if (!execution) return this.#workflowWrite(write);
-    const { result, next, stageRejected } = this.#workflowWrite((db, audit) => {
+    const { result, next } = this.#workflowWrite((db, audit) => {
       execution.assertCurrent(db);
-      let stageRejected = false;
-      const result = write(db, {
-        ...audit,
-        rejectStageRecord(taskId) {
-          if (taskId === execution.target.task?.taskId) stageRejected = true;
-        },
-      });
+      const transaction = this.#stageRecordWrite!;
+      if (!transaction.executions.has(execution))
+        transaction.executions.set(execution, {
+          expected: execution.expected,
+          applyingResult: execution.applyingResult,
+        });
+      const result = write(db, audit);
+      if (transaction.rejected.size) return { result, next: null };
       const next = execution.readVersion(db);
-      // The rejection commits with the audit, without applying the result.
       if (
-        !stageRejected &&
+        !execution.stageRecordRejected &&
         (execution.applyingResult ||
           JSON.stringify(next) !== JSON.stringify(execution.expected))
       )
@@ -3151,11 +3165,12 @@ export class OrchestratorStore {
             outcome: execution.outcome ?? "succeeded",
           },
         );
-      return { result, next, stageRejected };
+      return { result, next };
     });
-    execution.expected = next;
-    execution.applyingResult = false;
-    if (stageRejected) execution.outcome = "failed";
+    if (next) {
+      execution.expected = next;
+      execution.applyingResult = false;
+    }
     return result;
   }
 
@@ -3326,15 +3341,55 @@ export class OrchestratorStore {
   }
 
   #workflowAudit(at: string): WorkflowAudit {
+    const transaction = this.#stageRecordWrite;
     return {
       at,
+      ...(transaction && {
+        rejectStageRecord: (taskId: string, record?: RejectedStageRecord) => {
+          const records = transaction.rejected.get(taskId) ?? [];
+          if (record) records.push(record);
+          transaction.rejected.set(taskId, records);
+        },
+      }),
       append: (kind, subject, id, data) => {
         const event = this.#event(at, kind, subject, id, data);
+        if (kind === "project.stall-outage-probe-finished")
+          transaction?.probeFinishes.push([kind, subject, id, data]);
         if (kind === "task.hold-command-rejected" && subject === "task")
           this.#pendingRejectedHolds?.push(id);
         return event;
       },
     };
+  }
+
+  #recordRolledBackStageWrite({ rejected, probeFinishes }: StageRecordWrite) {
+    if (
+      ![...rejected.values()].some((records) => records.length) &&
+      !probeFinishes.length
+    )
+      return;
+    this.#workflowWrite((db, audit) => {
+      const recorded = db.query(
+        `SELECT 1 WHERE ${v2StageRecordRejected("?1", "?2")}`,
+      );
+      for (const [taskId, records] of rejected)
+        for (const record of records)
+          if (!recorded.get(taskId, record.recordRevision))
+            appendStageRecordRejection(audit, taskId, record);
+
+      // A probe started in a committed turn owns a shared slot.
+      const active = probeFinishes.length ? latestHostOutageProbe(db) : null;
+      if (active && !active.finished)
+        for (const event of probeFinishes) {
+          if (
+            "executionId" in event[3] &&
+            event[3].executionId === active.probe.executionId
+          ) {
+            audit.append(...event);
+            break;
+          }
+        }
+    });
   }
 
   #workflowWrite<T>(
@@ -3867,25 +3922,28 @@ export class OrchestratorStore {
   ) {
     if (!this.hasV2Work()) return;
     this.workflowWrite((db, audit) => {
-      for (const state of db
-        .query<
-          Pick<
-            V2Task,
-            "taskId" | "stage" | "revision" | "holdReason" | "roundTrips"
-          >
-        >(
-          `SELECT s.task_id AS taskId, s.stage, s.revision,
-                  s.hold_reason AS holdReason, s.round_trips AS roundTrips FROM task_stages s
+      for (const { taskId } of db
+        .query<{ taskId: string }>(
+          `SELECT s.task_id AS taskId FROM task_stages s
          JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
           AND s.stage NOT IN ('done', 'withdrawn')`,
         )
         .all()) {
+        const state = v2Task(db, taskId)!;
         // An empty saved hold is malformed. Only SQL NULL means no hold.
         if (state.holdReason === "") continue;
         const change = decideTaskFlowChange(state, (flow) =>
           taskFlowFromAnyState.holdForWorkflowSuspension(flow, { reason }),
         );
         if (!change) continue;
+        if (
+          !validateStoredV2TaskStage(
+            db,
+            { at: audit.at, append: audit.append },
+            state,
+          )
+        )
+          continue;
         transitionV2Task(db, audit, state.taskId, state.revision, {
           ...change,
           reason,
@@ -4381,7 +4439,15 @@ ${text}`,
         ...plannerOverturnRequest,
         route: "overturn-planner-answer-boundary",
       });
-    if (!validateStoredV2TaskStage(db, audit, state)) return;
+    // 壊れた訂正を適用せず、先に記録した Conductor の終了で予約を解放する。
+    if (
+      !validateStoredV2TaskStage(
+        db,
+        { at: audit.at, append: audit.append },
+        state,
+      )
+    )
+      return;
     // A recovered execution may have stopped before settling its Check run.
     for (const { id: runId } of db
       .query<{ id: string }>(
@@ -6490,32 +6556,61 @@ ${text}`,
     const parentRejections = this.#pendingRejectedHolds;
     const rejections = report ? ([] as string[]) : undefined;
     this.#pendingRejectedHolds = rejections;
+    const parentStageWrite = this.#stageRecordWrite;
+    const stageWrite: StageRecordWrite = parentStageWrite ?? {
+      rejected: new Map(),
+      probeFinishes: [],
+      executions: new Map(),
+    };
+    this.#stageRecordWrite = stageWrite;
     let started = false;
-    let result: T;
+    let result!: T;
+    let rejected: { error: unknown } | undefined;
     try {
-      result = this.#db
+      this.#db
         .transaction(() => {
           started = true;
-          return write(new Date().toISOString());
+          result = write(new Date().toISOString());
+          // ネストした書き込みの拒否も、外側の SQLite トランザクションで巻き戻す。
+          if (!parentStageWrite && stageWrite.rejected.size)
+            throw rollbackStageRecordWrite;
         })
         .immediate();
     } catch (error) {
-      if (
+      if (!parentStageWrite)
+        for (const [execution, version] of stageWrite.executions)
+          Object.assign(execution, version);
+      const refused =
         error instanceof OrchestratorStoreError ||
         error instanceof GoalTextTooLargeError ||
-        error instanceof StaleConductorExecution
-      )
-        throw error;
-      // SQLite rolls back callback failures. Quarantine the writer if a commit failed ambiguously.
-      if (!(
-        allowBusyAtStart &&
-        !started &&
-        (error as { code?: string } | null)?.code === "SQLITE_BUSY"
-      ))
-        this.#writeFailed = true;
-      throw new OrchestratorStoreError("write-failed");
+        error instanceof StaleConductorExecution;
+      if (
+        !parentStageWrite &&
+        stageWrite.rejected.size &&
+        (error === rollbackStageRecordWrite || refused)
+      ) {
+        rejected = { error };
+      } else {
+        if (refused) throw error;
+        // SQLite rolls back callback failures. Quarantine the writer if a commit failed ambiguously.
+        if (!(
+          allowBusyAtStart &&
+          !started &&
+          (error as { code?: string } | null)?.code === "SQLITE_BUSY"
+        ))
+          this.#writeFailed = true;
+        throw new OrchestratorStoreError("write-failed");
+      }
     } finally {
       this.#pendingRejectedHolds = parentRejections;
+      this.#stageRecordWrite = parentStageWrite;
+    }
+    if (rejected) {
+      this.#recordRolledBackStageWrite(stageWrite);
+      for (const execution of stageWrite.executions.keys())
+        execution.rejectStageRecord();
+      if (rejected.error !== rollbackStageRecordWrite) throw rejected.error;
+      return result;
     }
     // Notify after the outer transaction commits, outside any Conductor turn.
     if (rejections?.length) {
