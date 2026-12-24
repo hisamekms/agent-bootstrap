@@ -11,6 +11,7 @@ import {
 import {
   finishHostOutageProbe,
   latestHostOutageProbe,
+  v2AttemptJournalName,
   type HostOutageProbe,
 } from "../src/local-orchestrator/host-outage-probe.ts";
 import { ContractError } from "../src/local-orchestrator/model.ts";
@@ -862,6 +863,54 @@ test(
   },
 );
 
+function startStoredOutageProbe(
+  store: OrchestratorStore,
+  taskId: string,
+  now: number,
+  deadlineMs: number,
+) {
+  const state = store.transitionV2Task(taskId, 0, {
+    stage: "implement",
+    reason: "host-outage-probe",
+    baseMainCommit: base,
+    journalAttempt: 1,
+  });
+  assert.ok(state);
+  const probe: HostOutageProbe = {
+    executionId: randomUUID(),
+    outageEventId: randomUUID(),
+    taskId,
+    revision: state.revision,
+    journalAttempt: state.journalAttempt,
+    previousAttempt: 0,
+    wait: {
+      startedAtMs: now - 2000,
+      stop: {
+        kind: "recoverable",
+        code: "transient-stage-retry",
+        deadlineMs,
+        condition: {
+          kind: "time",
+          retryAtMs: now - 1500,
+          hostResponseId: "fixture",
+        },
+      },
+    },
+    outageDeadlineMs: now + 5000,
+    deadlineMs,
+    ordinal: 1,
+  };
+  store.workflowWrite((_db, audit) =>
+    audit.append(
+      "project.stall-outage-probe-started",
+      "project",
+      "project",
+      probe,
+    ),
+  );
+  return { state, probe };
+}
+
 for (const retainJournal of [false, true]) {
   test(
     `finishing an expired outage probe for a malformed stage record leaves the Task wait untouched (retainJournal=${retainJournal})`,
@@ -871,45 +920,11 @@ for (const retainJournal of [false, true]) {
       const { store } = fixture;
       const [taskId] = registerTasks(store);
       const now = Date.parse(at);
-      const wait: HostOutageProbe["wait"] = {
-        startedAtMs: now - 2000,
-        stop: {
-          kind: "recoverable",
-          code: "transient-stage-retry",
-          deadlineMs: now - 1000,
-          condition: {
-            kind: "time",
-            retryAtMs: now - 1500,
-            hostResponseId: "fixture",
-          },
-        },
-      };
-      const state = store.transitionV2Task(taskId, 0, {
-        stage: "implement",
-        reason: "host-outage-probe",
-        baseMainCommit: base,
-        journalAttempt: 1,
-      });
-      assert.ok(state);
-      const probe: HostOutageProbe = {
-        executionId: randomUUID(),
-        outageEventId: randomUUID(),
+      const { state, probe } = startStoredOutageProbe(
+        store,
         taskId,
-        revision: state.revision,
-        journalAttempt: state.journalAttempt,
-        previousAttempt: 0,
-        wait,
-        outageDeadlineMs: now + 5000,
-        deadlineMs: wait.stop.deadlineMs,
-        ordinal: 1,
-      };
-      store.workflowWrite((_db, audit) =>
-        audit.append(
-          "project.stall-outage-probe-started",
-          "project",
-          "project",
-          probe,
-        ),
+        now,
+        now - 1000,
       );
       corruptStageCollisions(store, taskId);
       const before = store.listEvents({ subjectId: taskId, limit: 100 });
@@ -935,6 +950,91 @@ for (const retainJournal of [false, true]) {
     },
   );
 }
+
+test(
+  "a malformed sibling stage record rolls back probe success and retains the probe journal",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-sibling-probe-");
+    const { store } = fixture;
+    const [taskId, siblingId] = registerTasks(store);
+    const now = Date.parse(at);
+    const { state, probe } = startStoredOutageProbe(
+      store,
+      taskId,
+      now,
+      now + 5000,
+    );
+    corruptStageCollisions(store, siblingId);
+    const sibling = store.v2Task(siblingId)!;
+    const before = store.listEvents({ subjectId: taskId, limit: 100 });
+
+    store.workflowWrite((db, audit) => {
+      assert.equal(
+        finishHostOutageProbe(db, audit, probe, now, "succeeded", randomUUID()),
+        true,
+      );
+      assert.ok(
+        transitionV2Task(db, audit, taskId, state.revision, {
+          stage: "check",
+          reason: "fixture",
+        }),
+      );
+      assert.equal(
+        transitionV2Task(db, audit, siblingId, sibling.revision, {
+          stage: "implement",
+          reason: "fixture",
+          baseMainCommit: base,
+        }),
+        null,
+      );
+    });
+
+    assert.deepEqual(store.v2Task(taskId), state);
+    assert.deepEqual(store.v2Task(siblingId), sibling);
+    assert.deepEqual(
+      store.listEvents({ subjectId: taskId, limit: 100 }),
+      before,
+    );
+    assert.partialDeepStrictEqual(store.workflowRead(latestHostOutageProbe), {
+      finished: 1,
+      result: "failed",
+      retryAtMs: now + 120_000,
+    });
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: "project", limit: 100 })
+        .filter(({ kind }) => kind === "project.stall-outage-probe-finished")
+        .map(({ data }) => data),
+      [
+        {
+          executionId: probe.executionId,
+          outageEventId: probe.outageEventId,
+          taskId,
+          journalAttempt: probe.journalAttempt,
+          result: "failed",
+          retainJournal: true,
+          retryAtMs: now + 120_000,
+        },
+      ],
+    );
+    assert.equal(
+      store.workflowRead((db) =>
+        v2AttemptJournalName(db, taskId, state.journalAttempt),
+      ),
+      `v2-${state.journalAttempt}-probe-${probe.executionId}`,
+    );
+    const rejections = store
+      .listEvents({ limit: 100 })
+      .filter(({ kind }) => kind === "task.hold-command-rejected");
+    assert.partialDeepStrictEqual(rejections, [
+      {
+        subjectId: siblingId,
+        data: { request: { actor: "host", route: "stage-record" } },
+      },
+    ]);
+  },
+);
 
 test(
   "workflow suspension audits a malformed stage record and holds the sibling in the same write",

@@ -173,6 +173,7 @@ export function finishHostOutageProbe(
     successfulExecutionId,
   );
   // 障害の解除も巻き戻る場合は、次のプローブに再試行時刻を残す。
+  // 開始時に確定した試行番号からプローブのジャーナルを引けるよう、failed でも retainJournal を引き継ぐ。
   audit.releaseProbeOnStageRollback?.(probe.executionId, (audit) =>
     appendProbeFinish(
       audit,

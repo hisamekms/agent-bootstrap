@@ -16796,6 +16796,102 @@ for (const scenario of [
   });
 }
 
+for (const status of ["interrupted", "tampered"] as const) {
+  test(`v2 host check settles a stage record malformed during the runner as ${status}`, async () => {
+    using repo = checkRepository();
+    const interrupted = status === "interrupted";
+    // revision は実行の照合に使い、PR 番号は改変検知のスナップショットに含む。
+    const field = interrupted ? "revision" : "pr_number";
+    const invalid = 9_007_199_254_740_992;
+    let runId: string | undefined;
+    using f = hostGateFixture(repo, {
+      run() {
+        assert.equal(f.store.requireConductorExecution().subjectId, f.taskId);
+        const job = f.store.hostCheckJob();
+        assert.ok(job && "workflow" in job);
+        runId = job.runId;
+        f.store.withoutConductorExecution(() =>
+          f.store.workflowWrite((db) => {
+            const guard = db
+              .query<{ sql: string }>(
+                "SELECT sql FROM sqlite_schema WHERE name = 'task_stages_revision_update'",
+              )
+              .get()!;
+            db.exec("DROP TRIGGER task_stages_revision_update");
+            db.query(
+              `UPDATE task_stages SET ${field} = ? WHERE task_id = ?`,
+            ).run(invalid, f.taskId);
+            db.exec(guard.sql);
+          }),
+        );
+        return hostOutcome(0);
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    await f.answer();
+    const approved = f.stage();
+    const sibling = f.store.proposeTask(
+      {
+        ...goalAcceptanceTask(f.store.getGoal(f.goalId)!),
+        title: "Continue after host check settlement",
+      },
+      { kind: "host" },
+    );
+    assert.equal(sibling.status, "registered");
+
+    await conductor.tick();
+
+    assert.ok(runId);
+    assert.deepEqual(f.order, ["vm", "native"]);
+    assert.equal(f.slotHeld(), false);
+    assert.partialDeepStrictEqual(f.store.blockedHostCheck(), {
+      proposalId: runId,
+      status,
+    });
+    assert.partialDeepStrictEqual(recordedChecks(f).at(-1), {
+      location: "host",
+      status: interrupted ? "interrupted" : "error",
+      code: interrupted ? null : "tampered",
+    });
+    assert.partialDeepStrictEqual(recoveryEvents(f, "host-check.v2-settled"), [
+      {
+        proposalId: runId,
+        status,
+        ...(interrupted && { interruptedRunId: runId }),
+      },
+    ]);
+    assert.partialDeepStrictEqual(
+      recoveryEvents(f, "host-check.v2-finished"),
+      interrupted ? [] : [{ runId, tampered: true }],
+    );
+    if (interrupted)
+      assert.partialDeepStrictEqual(
+        recoveryEvents(f, "conductor.execution-finished").at(-1),
+        { outcome: "discarded", reason: "task-version-changed" },
+      );
+    const corrupted = {
+      ...approved,
+      ...(interrupted ? { revision: invalid } : { prNumber: invalid }),
+    };
+    assert.deepEqual(f.stage(), corrupted);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      {
+        revision: corrupted.revision,
+        recordRevision: String(corrupted.revision),
+        request: { actor: "host", route: "stage-record" },
+      },
+    ]);
+
+    assert.deepEqual(f.store.clearInterruptedHostCheck(runId, "operator-ui"), {
+      id: runId,
+    });
+    assert.equal(await conductor.tick(), true);
+    assert.equal(f.store.v2Task(sibling.taskId)?.stage, "implement");
+    assert.deepEqual(f.stage(), corrupted);
+  });
+}
+
 for (const authority of [
   "auto-merge",
   "other Task action",
