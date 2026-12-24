@@ -312,6 +312,21 @@ const wiring = [
     after: "",
   },
   {
+    label: "attempt a host Check hold after rejecting the saved Task stage",
+    path: "src/local-orchestrator/v2-host-check-store.ts",
+    before:
+      "!validateStoredV2TaskStage(\n      db,\n      { at: audit.at, append: audit.append },\n      state,\n    )",
+    after: "false",
+  },
+  {
+    label: "roll back workflow suspension for siblings of a malformed stage",
+    path: orchestrator,
+    before:
+      "            { at: audit.at, append: audit.append },\n            state,\n          )\n        )\n          continue;",
+    after:
+      "            audit,\n            state,\n          )\n        )\n          continue;",
+  },
+  {
     label: "skip the stage record at direct execution creation",
     path: orchestrator,
     before:
@@ -342,9 +357,16 @@ const wiring = [
     label: "leave a committed outage probe reserved after rollback",
     path: orchestrator,
     before:
-      "if (active && !active.finished)\n        for (const event of probeFinishes)",
+      "if (active && !active.finished)\n        probeReleases.get(active.probe.executionId)?.(audit);",
     after:
-      "if (false && active && !active.finished)\n        for (const event of probeFinishes)",
+      "if (false && active && !active.finished)\n        probeReleases.get(active.probe.executionId)?.(audit);",
+  },
+  {
+    label: "release a probe after rollback without scheduling its next retry",
+    path: "src/local-orchestrator/host-outage-probe.ts",
+    before:
+      'result === "succeeded" || result === "stage-failed" ? "failed" : result,',
+    after: "result,",
   },
   ...["host-outage-probe", "stall-detection"].map((file) => ({
     label: file + " uses the non-probe attempt",

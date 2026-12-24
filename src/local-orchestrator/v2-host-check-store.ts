@@ -24,6 +24,7 @@ import {
   finishCheckRun,
   saveV2CheckEvidence,
   transitionV2Task,
+  validateStoredV2TaskStage,
   v2CheckApprovalLineage,
   v2Task,
   type V2Task,
@@ -679,8 +680,18 @@ function hold(
   block: HostCheckBlock,
 ) {
   const state = v2Task(db, job.taskId);
+  // Task の遷移を拒否しても、実行済みのホスト検査の決着は残す。
   if (
-    state?.revision === job.revision &&
+    !state ||
+    !validateStoredV2TaskStage(
+      db,
+      { at: audit.at, append: audit.append },
+      state,
+    )
+  )
+    return;
+  if (
+    state.revision === job.revision &&
     state.journalAttempt === job.retries &&
     matchesCandidate(state, job.binding)
   ) {

@@ -695,7 +695,7 @@ const rollbackStageRecordWrite = Symbol();
 
 type StageRecordWrite = {
   rejected: Map<string, RejectedStageRecord[]>;
-  probeFinishes: Parameters<WorkflowAudit["append"]>[];
+  probeReleases: Map<string, (audit: WorkflowAudit) => void>;
   executions: Map<
     ConductorExecution,
     { expected: ConductorExecution["expected"]; applyingResult: boolean }
@@ -3350,11 +3350,13 @@ export class OrchestratorStore {
           if (record) records.push(record);
           transaction.rejected.set(taskId, records);
         },
+        releaseProbeOnStageRollback: (executionId, release) => {
+          if (!transaction.probeReleases.has(executionId))
+            transaction.probeReleases.set(executionId, release);
+        },
       }),
       append: (kind, subject, id, data) => {
         const event = this.#event(at, kind, subject, id, data);
-        if (kind === "project.stall-outage-probe-finished")
-          transaction?.probeFinishes.push([kind, subject, id, data]);
         if (kind === "task.hold-command-rejected" && subject === "task")
           this.#pendingRejectedHolds?.push(id);
         return event;
@@ -3362,10 +3364,10 @@ export class OrchestratorStore {
     };
   }
 
-  #recordRolledBackStageWrite({ rejected, probeFinishes }: StageRecordWrite) {
+  #recordRolledBackStageWrite({ rejected, probeReleases }: StageRecordWrite) {
     if (
       ![...rejected.values()].some((records) => records.length) &&
-      !probeFinishes.length
+      !probeReleases.size
     )
       return;
     this.#workflowWrite((db, audit) => {
@@ -3378,17 +3380,9 @@ export class OrchestratorStore {
             appendStageRecordRejection(audit, taskId, record);
 
       // A probe started in a committed turn owns a shared slot.
-      const active = probeFinishes.length ? latestHostOutageProbe(db) : null;
+      const active = probeReleases.size ? latestHostOutageProbe(db) : null;
       if (active && !active.finished)
-        for (const event of probeFinishes) {
-          if (
-            "executionId" in event[3] &&
-            event[3].executionId === active.probe.executionId
-          ) {
-            audit.append(...event);
-            break;
-          }
-        }
+        probeReleases.get(active.probe.executionId)?.(audit);
     });
   }
 
@@ -6559,7 +6553,7 @@ ${text}`,
     const parentStageWrite = this.#stageRecordWrite;
     const stageWrite: StageRecordWrite = parentStageWrite ?? {
       rejected: new Map(),
-      probeFinishes: [],
+      probeReleases: new Map(),
       executions: new Map(),
     };
     this.#stageRecordWrite = stageWrite;

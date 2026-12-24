@@ -937,6 +937,40 @@ for (const retainJournal of [false, true]) {
 }
 
 test(
+  "workflow suspension audits a malformed stage record and holds the sibling in the same write",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-suspend-");
+    const { store } = fixture;
+    const [taskId, siblingId] = registerTasks(store);
+    const corruptState = corrupt(store, taskId, "collisions = -1");
+    const sibling = store.v2Task(siblingId)!;
+
+    store.holdSuspendedV2Tasks("publish-disabled");
+    store.holdSuspendedV2Tasks("publish-disabled");
+
+    assert.deepEqual(store.v2Task(taskId), corruptState);
+    assert.partialDeepStrictEqual(store.v2Task(siblingId), {
+      revision: sibling.revision + 1,
+      holdReason: "publish-disabled",
+    });
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: taskId, limit: 30 })
+        .filter(({ kind }) => kind === "task.hold-command-rejected"),
+      [
+        {
+          data: {
+            revision: corruptState.revision,
+            request: { actor: "host", route: "stage-record" },
+          },
+        },
+      ],
+    );
+  },
+);
+
+test(
   "a malformed unheld stage is audited once and does not take its sibling's slot",
   { skip: collecting },
   () => {

@@ -7714,12 +7714,13 @@ for (const mode of ["scope", "infrastructure", "actor failure"] as const) {
     }
     assert.ok(observed);
     const { taskId, evidence } = observed;
-    const { probe, finished, result } = f.store.workflowRead(
+    const { probe, finished, result, retryAtMs } = f.store.workflowRead(
       latestHostOutageProbe,
     )!;
     assert.equal(probe.taskId, taskId);
     assert.equal(finished, 1);
-    assert.equal(result, mode === "scope" ? "succeeded" : "stage-failed");
+    assert.equal(result, "failed");
+    assert.equal(retryAtMs, now + 120_000);
     assert.partialDeepStrictEqual(f.store.v2Task(taskId), {
       revision: probe.revision,
       collisions: 9007199254740992,
@@ -7733,6 +7734,19 @@ for (const mode of ["scope", "infrastructure", "actor failure"] as const) {
       { request: { actor: "host", route: "stage-record" } },
     );
     assert.ok(observeHostRecovery(f.store).outage);
+    const sibling = f.store
+      .waitingV2Tasks()
+      .find(
+        ({ state, wait }) =>
+          state.taskId !== taskId && wait.stop.code === "transient-stage-retry",
+      );
+    assert.ok(sibling);
+    now = retryAtMs;
+    probing = workersOffline = false;
+    assert.equal(await conductor.tick(), true);
+    const nextProbe = f.store.workflowRead(latestHostOutageProbe)!;
+    assert.notEqual(nextProbe.probe.executionId, probe.executionId);
+    assert.equal(nextProbe.probe.taskId, sibling.state.taskId);
   });
 }
 

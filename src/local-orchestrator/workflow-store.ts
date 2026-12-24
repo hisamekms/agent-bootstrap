@@ -446,6 +446,10 @@ type WorkflowEvent =
 export interface WorkflowAudit {
   at: string;
   rejectStageRecord?(taskId: string, record?: RejectedStageRecord): void;
+  releaseProbeOnStageRollback?(
+    executionId: string,
+    release: (audit: WorkflowAudit) => void,
+  ): void;
   append(
     kind: WorkflowEvent,
     subject: "goal" | "task" | "project",

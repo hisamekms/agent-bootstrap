@@ -120,17 +120,39 @@ export function networkRecoveredByProbe(
     .get(taskId, executionId, reviewConcernId ?? null)?.id;
 }
 
+type ProbeResult =
+  | "failed"
+  | "interrupted"
+  | "offline-check-passed"
+  | "stage-failed"
+  | "succeeded";
+
+function appendProbeFinish(
+  audit: WorkflowAudit,
+  probe: HostOutageProbe,
+  retryAtMs: number,
+  result: ProbeResult,
+  retainJournal: boolean,
+  successfulExecutionId?: string,
+) {
+  audit.append("project.stall-outage-probe-finished", "project", "project", {
+    executionId: probe.executionId,
+    outageEventId: probe.outageEventId,
+    taskId: probe.taskId,
+    journalAttempt: probe.journalAttempt,
+    result,
+    ...(retainJournal && { retainJournal }),
+    ...(result !== "succeeded" && result !== "stage-failed" && { retryAtMs }),
+    ...(successfulExecutionId && { successfulExecutionId }),
+  });
+}
+
 export function finishHostOutageProbe(
   db: Connection,
   audit: WorkflowAudit,
   probe: HostOutageProbe,
   now: number,
-  result:
-    | "failed"
-    | "interrupted"
-    | "offline-check-passed"
-    | "stage-failed"
-    | "succeeded",
+  result: ProbeResult,
   successfulExecutionId?: string,
   retainJournal = result === "succeeded" ||
     result === "stage-failed" ||
@@ -141,19 +163,25 @@ export function finishHostOutageProbe(
     probe.ordinal === 1
       ? 120_000
       : Math.min(60_000 * 2 ** Math.min(probe.ordinal - 2, 4), 600_000);
-  audit.append("project.stall-outage-probe-finished", "project", "project", {
-    executionId: probe.executionId,
-    outageEventId: probe.outageEventId,
-    taskId: probe.taskId,
-    journalAttempt: probe.journalAttempt,
+  const retryAtMs = now + delayMs;
+  appendProbeFinish(
+    audit,
+    probe,
+    retryAtMs,
     result,
-    ...(retainJournal && { retainJournal }),
-    ...(result !== "succeeded" &&
-      result !== "stage-failed" && {
-        retryAtMs: now + delayMs,
-      }),
-    ...(successfulExecutionId && { successfulExecutionId }),
-  });
+    retainJournal,
+    successfulExecutionId,
+  );
+  // 障害の解除も巻き戻る場合は、次のプローブに再試行時刻を残す。
+  audit.releaseProbeOnStageRollback?.(probe.executionId, (audit) =>
+    appendProbeFinish(
+      audit,
+      probe,
+      retryAtMs,
+      result === "succeeded" || result === "stage-failed" ? "failed" : result,
+      retainJournal,
+    ),
+  );
   // 無効な Task でも共有の試行枠は解放し、Task の待ちの記録は残す。
   const state = v2Task(db, probe.taskId);
   if (!state || !validateStoredV2TaskStage(db, audit, state)) return false;
