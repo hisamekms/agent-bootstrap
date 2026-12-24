@@ -98,6 +98,30 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   };
 };
 
+// 保存済みの待ち・予約・承認との revision の照合は通る破損行を作る。
+export function corruptStageCollisions(
+  store: OrchestratorStore,
+  taskId: string,
+) {
+  store.workflowWrite((db) => {
+    const revisionTrigger = db
+      .query<{ sql: string }>(
+        "SELECT sql FROM sqlite_schema WHERE name = 'task_stages_revision_update'",
+      )
+      .get()!;
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.exec("DROP TRIGGER task_stages_revision_update");
+      db.query("UPDATE task_stages SET collisions = -1 WHERE task_id = ?").run(
+        taskId,
+      );
+      db.exec(revisionTrigger.sql);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+}
+
 /**
  * Registration refuses credential-like Task text, so a test of the read-side
  * screens writes it into stored Task and proposal content, as rows from

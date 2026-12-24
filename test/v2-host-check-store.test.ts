@@ -11,6 +11,7 @@ import {
 } from "../src/local-orchestrator/v2-host-check-store.ts";
 import { transitionV2Task } from "../src/local-orchestrator/workflow-store.ts";
 import {
+  corruptStageCollisions,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -703,5 +704,45 @@ test("v2 host start rolls back consumption and the run if its audit event fails"
   assert.deepEqual(
     store.v2HostCheckAuthorization(state(), binding, pin),
     authorization,
+  );
+});
+
+test("v2 host start audits a malformed stage before consuming the approval", () => {
+  using env = fixture();
+  const { store, state, taskId } = env;
+  const approval = env.request();
+  env.open(approval);
+  env.answer(approval);
+  const { binding, pin } = approval;
+  const approved = state();
+  const authorization = store.v2HostCheckAuthorization(approved, binding, pin);
+  assert.ok(authorization);
+  corruptStageCollisions(store, taskId);
+  assert.throws(
+    () =>
+      store.beginV2HostCheck(approved, binding, pin, run(approval), {
+        index: 0,
+        msbHome: null,
+        authorization,
+      }),
+    { code: "stale-task-stage" },
+  );
+  assert.equal(store.hostCheckJob(), null);
+  assert.equal(
+    store.workflowRead((db) =>
+      db.query("SELECT id FROM check_runs WHERE location = 'host'").get(),
+    ),
+    null,
+  );
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: taskId, limit: 100 })
+      .filter(
+        ({ kind }) =>
+          kind === "host-check.v2-started" ||
+          kind === "task.hold-command-rejected",
+      )
+      .map(({ kind }) => kind),
+    ["task.hold-command-rejected"],
   );
 });

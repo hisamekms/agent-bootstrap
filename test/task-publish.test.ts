@@ -117,6 +117,7 @@ import {
 } from "../src/publish/tasks.ts";
 import {
   appendLegacyFixtureEvent,
+  corruptStageCollisions,
   orchestratorFixture,
   openTestStore,
   reopenAfterSchedulerStop,
@@ -2768,6 +2769,159 @@ function registerHumanTask(f: ReturnType<typeof fixture>) {
   assert.ok(registration.taskId);
   return fixture({ db: f, goalId: f.goalId, taskId: registration.taskId });
 }
+
+test("a malformed stage record is skipped while the same Goal publishes its sibling", async () => {
+  using f = fixture();
+  const sibling = registerHumanTask(f);
+  f.ready();
+  sibling.ready();
+  corruptStageCollisions(f.store, f.taskId);
+  const saved = f.stage();
+  const lookUp = sibling.provider.findPullRequest;
+  sibling.provider.findPullRequest = async (dest, ...args) => {
+    assert.equal(
+      dest.branch,
+      `ab/${f.store.getTask(sibling.taskId)!.ref.toLowerCase()}-${sibling.taskId.slice(0, 8)}`,
+    );
+    return lookUp(dest, ...args);
+  };
+  const publisher = sibling.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.deepEqual(sibling.mutations, ["export", "push", "create-pr"]);
+  assert.ok(sibling.pr());
+  assert.deepEqual(f.stage(), saved);
+  assert.ok(!f.events().some(({ kind }) => kind === "task.publish-authorized"));
+  assert.deepEqual(
+    f
+      .events()
+      .filter(({ kind }) => kind === "task.hold-command-rejected")
+      .map(({ data }) => data),
+    [
+      {
+        revision: saved.revision,
+        recordRevision: String(saved.revision),
+        request: { actor: "host", route: "stage-record" },
+      },
+    ],
+  );
+});
+
+test("a stage record that becomes malformed after export cannot authorize a push", async () => {
+  using f = fixture();
+  f.ready();
+  const saved = f.stage();
+  const git: TaskPublishGit = {
+    ...f.git,
+    async export(...args) {
+      await f.git.export(...args);
+      corruptStageCollisions(f.store, f.taskId);
+    },
+  };
+  const publisher = f.publisher(f.store, git);
+  await publisher.tick();
+  await publisher.tick();
+  assert.deepEqual(f.mutations, ["export"]);
+  assert.equal(f.branchHead(), null);
+  assert.equal(f.pr(), null);
+  assert.deepEqual(f.stage(), { ...saved, collisions: -1 });
+  assert.deepEqual(
+    f
+      .events()
+      .filter(({ kind }) => kind === "task.publish-authorized")
+      .map(({ data }) => (data as { step?: string }).step),
+    ["export"],
+  );
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.hold-command-rejected")
+      .length,
+    1,
+  );
+});
+
+test("a stage record that becomes malformed during polling cannot record a merge observation", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  f.merge();
+  const saved = f.stage();
+  const read = f.provider.readPullRequest;
+  f.provider.readPullRequest = async (...args) => {
+    const pr = await read(...args);
+    corruptStageCollisions(f.store, f.taskId);
+    return pr;
+  };
+  await publisher.tick();
+  assert.deepEqual(f.stage(), { ...saved, collisions: -1 });
+  assert.ok(
+    !f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-authorized" &&
+          (data as { step?: string }).step === "observe-merge",
+      ),
+  );
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.hold-command-rejected")
+      .length,
+    1,
+  );
+});
+
+test("an audit failure for a malformed stage record stops publication before authorization", async () => {
+  using f = fixture();
+  f.ready();
+  corruptStageCollisions(f.store, f.taskId);
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER refuse_stage_record_audit BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.hold-command-rejected'
+    BEGIN SELECT RAISE(ABORT, 'stage record audit unavailable'); END;
+  `),
+  );
+  await assert.rejects(f.publisher().tick(), { code: "write-failed" });
+  assert.deepEqual(f.mutations, []);
+  assert.ok(
+    !f
+      .events()
+      .some(
+        ({ kind }) =>
+          kind === "task.publish-authorized" ||
+          kind === "task.hold-command-rejected",
+      ),
+  );
+});
+
+test("Goal discard waits for an invalid Task record and withdraws its valid sibling", async () => {
+  using f = fixture();
+  const sibling = registerHumanTask(f);
+  corruptStageCollisions(f.store, f.taskId);
+  const saved = f.stage();
+  const { id, ref } = f.store.getGoal(f.goalId)!;
+  assert.equal(
+    f.store.discardV2Goal(id, ref, "operator-ui").status,
+    "discarding",
+  );
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(sibling.stage().stage, "withdrawn");
+  assert.deepEqual(f.stage(), saved);
+  assert.deepEqual(f.mutations, []);
+  assert.equal(
+    f.store.discardV2Goal(id, ref, "operator-ui").status,
+    "discarding",
+  );
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.hold-command-rejected")
+      .length,
+    1,
+  );
+});
 
 for (const origin of ["Planner", "human"] as const) {
   test(`an already-applied ${origin} Task closes its PR and gives the Goal a planning turn`, async () => {

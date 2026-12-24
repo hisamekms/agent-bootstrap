@@ -148,6 +148,7 @@ import {
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
 import {
+  corruptStageCollisions,
   openTestStore,
   orchestratorFixture,
   reopenAfterSchedulerStop,
@@ -6892,6 +6893,37 @@ const dueCondition = {
   hostResponseId: "fixture",
   retryAtMs: Date.parse(at),
 } as const;
+
+test("a malformed stage record cannot resume an otherwise due recovery wait", async () => {
+  using f = fixture({ clock: () => Date.parse(at), observedRecovery: true });
+  const saved = seedAutomaticWait(
+    f,
+    "implement",
+    "transient-stage-retry",
+    dueCondition,
+    3,
+  );
+  assert.equal(f.store.waitingV2Tasks().length, 1);
+  corruptStageCollisions(f.store, f.taskId);
+  assert.deepEqual(f.store.waitingV2Tasks(), []);
+  const conductor = f.conductor();
+  try {
+    await conductor.tick();
+    await conductor.tick();
+    assert.deepEqual(f.stage(), { ...saved, collisions: -1 });
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(recoveryEvents(f, "task.recovery-wait-finished"), []);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      {
+        revision: saved.revision,
+        recordRevision: String(saved.revision),
+        request: { actor: "host", route: "stage-record" },
+      },
+    ]);
+  } finally {
+    await conductor.stop();
+  }
+});
 
 function automaticOutage(f: ReturnType<typeof fixture>) {
   return f.store.workflowWrite((_db, audit) =>

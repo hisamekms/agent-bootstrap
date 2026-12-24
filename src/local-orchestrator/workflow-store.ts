@@ -2503,6 +2503,7 @@ export function v2MergePrecheck(
     .get(taskId, decisive?.revision ?? null, decisive?.authorizationId ?? null);
 }
 
+// 拒否した段階記録は開始候補から外す。実行が残る間だけ別に枠を数える。
 function firstV2Tasks() {
   return `
     WITH slots AS MATERIALIZED (
@@ -2519,7 +2520,7 @@ function firstV2Tasks() {
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.status = 'active' AND t.status = 'registered'
       AND NOT ${v2GoalDiscardAuthorized("g.id")}
-      AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR (
+      AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR ((
         SELECT COUNT(*) FROM slots AS sibling
         WHERE sibling.goal_id = s.goal_id
           AND sibling.hold_reason IS NOT 'executor-question'
@@ -2527,7 +2528,15 @@ function firstV2Tasks() {
           AND ((sibling.base_main_commit IS NOT NULL AND sibling.released IS NULL)
             OR coalesce(sibling.released, sibling.registered) <
                coalesce(s.released, s.registered))
-      ) < ?)
+      ) + (
+        SELECT COUNT(*) FROM task_stages AS quarantined
+        WHERE quarantined.goal_id = s.goal_id
+          AND EXISTS (
+            SELECT 1 FROM executions AS e WHERE e.task_id = quarantined.task_id
+              AND e.status IN ('queued', 'running')
+          )
+          AND ${v2StageRecordRejected("quarantined.task_id", "quarantined.revision")}
+      )) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
           AND e.status IN ('queued', 'running') AND e.mode <> 'advisory-check'

@@ -19,7 +19,10 @@ import {
   type V2TaskChange,
   type WorkflowAudit,
 } from "../src/local-orchestrator/workflow-store.ts";
-import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import {
+  corruptStageCollisions,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
 
 const at = "2026-12-22T00:00:00.000Z";
 const base = "a".repeat(40);
@@ -503,6 +506,67 @@ test(
   },
 );
 
+for (const status of ["queued", "running"] as const) {
+  test(
+    `a malformed stage still takes a Goal slot while its execution is ${status}`,
+    { skip: collecting },
+    () => {
+      using fixture = orchestratorFixture("stage-record-live-slot-");
+      const { store } = fixture;
+      const [taskId, siblingId] = registerTasks(store);
+      assert.equal(store.v2GoalConcurrency, 1);
+      assert.ok(
+        store.transitionV2Task(taskId, 0, {
+          stage: "implement",
+          reason: "fixture",
+          baseMainCommit: base,
+        }),
+      );
+      const executionId = store.createExecution({
+        actor: "Executor",
+        mode: "task",
+        requestedBy: { kind: "host" },
+        taskId,
+      }).id;
+      if (status === "running") store.startExecution(executionId);
+      corruptStageCollisions(store, taskId);
+      store.auditInvalidV2TaskStages();
+      assert.equal(store.nextStartableV2Task(), null);
+      assert.equal(store.beginV2Stage(siblingId, 0), false);
+      assert.equal(store.getExecution(executionId)?.status, status);
+      store.finishExecution(executionId, "cancelled");
+      assert.equal(store.nextStartableV2Task()?.taskId, siblingId);
+      assert.equal(store.beginV2Stage(siblingId, 0), true);
+    },
+  );
+}
+
+test(
+  "reserving a Conductor turn audits a malformed stage without creating a reservation",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-reserve-");
+    const { store } = fixture;
+    const [taskId] = registerTasks(store);
+    const task = corrupt(store, taskId, "collisions = -1");
+    assert.equal(
+      store.reserveConductorExecution(randomUUID(), { work: "stage", task }),
+      undefined,
+    );
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: taskId, limit: 100 })
+        .filter(
+          ({ kind }) =>
+            kind === "conductor.execution-started" ||
+            kind === "task.hold-command-rejected",
+        )
+        .map(({ kind }) => kind),
+      ["task.hold-command-rejected"],
+    );
+  },
+);
+
 test(
   "an audit failure leaves the malformed stage and cannot authorize launch",
   { skip: collecting },
@@ -549,17 +613,7 @@ test(
     assert.ok(execution);
     try {
       // SQLite の古い異常を再現し、予約時の revision と同じ行でも検証する。
-      store.workflowWrite((db) => {
-        db.exec("DROP TRIGGER task_stages_revision_update");
-        db.exec("PRAGMA ignore_check_constraints = ON");
-        try {
-          db.query(
-            "UPDATE task_stages SET collisions = -1 WHERE task_id = ?",
-          ).run(taskId);
-        } finally {
-          db.exec("PRAGMA ignore_check_constraints = OFF");
-        }
-      });
+      corruptStageCollisions(store, taskId);
       assert.throws(
         () =>
           store.runConductorExecution(execution, () =>

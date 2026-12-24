@@ -9,6 +9,7 @@ import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 const workflow = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/workflow-store.ts";
 const orchestrator = "src/local-orchestrator/store.ts";
+const publisher = "src/publish/tasks.ts";
 const model = readFileSync(workflow, "utf8");
 const tree = ts.createSourceFile(workflow, model, ts.ScriptTarget.Latest);
 const testArgs = [
@@ -17,6 +18,8 @@ const testArgs = [
   "test/task-stage-records.test.ts",
   "test/automatic-resume-model.test.ts",
   "test/conductor-runtime.test.ts",
+  "test/task-publish.test.ts",
+  "test/v2-host-check-store.test.ts",
 ];
 
 function removeGuard(fn: string, rule: string) {
@@ -104,6 +107,19 @@ const wiring = [
     after: "",
   },
   {
+    label: "free a Goal slot while a malformed Task still has a live execution",
+    path: store,
+    before:
+      'AND ${v2StageRecordRejected("quarantined.task_id", "quarantined.revision")}',
+    after: "AND 0",
+  },
+  {
+    label: "expose a recovery wait for a malformed stage",
+    path: store,
+    before: "if (!validStoredV2TaskStage(task)) return null;",
+    after: "",
+  },
+  {
     label: "ignore the malformed-stage audit",
     path: store,
     before: 'if (rejected)\n    audit.append("task.hold-command-rejected"',
@@ -123,11 +139,49 @@ const wiring = [
     after: "",
   },
   {
+    label: "reserve a Conductor turn for a malformed stage",
+    path: orchestrator,
+    before: "if (task && !validateStoredV2TaskStage(db, audit, task)) return;",
+    after: "",
+  },
+  {
+    label: "consume a host Check approval for a malformed stage",
+    path: orchestrator,
+    before: "if (!validateStoredV2TaskStage(db, audit, stage)) return null;",
+    after: "",
+  },
+  {
     label: "skip the stage record at direct execution creation",
     path: orchestrator,
     before:
       "!validateStoredV2TaskStage(this.#db, this.#workflowAudit(at), current)",
     after: "false",
+  },
+  {
+    label: "sweep no malformed records before publication",
+    path: publisher,
+    before: "store.auditInvalidV2TaskStages();",
+    after: "",
+  },
+  {
+    label: "poll an already-rejected stage for publication",
+    path: publisher,
+    before: 'AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}',
+    after: "",
+  },
+  {
+    label: "authorize publication after the stage becomes malformed",
+    path: publisher,
+    before:
+      "if (!validateStoredV2TaskStage(db, audit, current)) return rejected;",
+    after: "",
+  },
+  {
+    label: "record a merge observation after the stage becomes malformed",
+    path: publisher,
+    before:
+      "current?.revision !== state.revision ||\n        !validateStoredV2TaskStage(db, audit, current)",
+    after: "current?.revision !== state.revision",
   },
   ...["host-outage-probe", "stall-detection"].map((file) => ({
     label: file + " uses the non-probe attempt",
