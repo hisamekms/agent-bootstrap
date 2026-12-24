@@ -5230,8 +5230,13 @@ export class Conductor {
       checkDefinitionVersion: approval.approvalDigest,
       reviewRuleVersion,
     };
+    let invalidApprovalId: string | undefined;
     const approved = approval.required
-      ? store.workflowRead((db) => v2ApprovedChecks(db, state))
+      ? store.workflowRead((db) =>
+          v2ApprovedChecks(db, state, (id) => {
+            invalidApprovalId = id;
+          }),
+        )
       : undefined;
     const rebased = approved?.lineage === "rebase" ? approved : undefined;
     let rebaseComparison: CheckApprovalComparison | undefined;
@@ -5283,6 +5288,7 @@ export class Conductor {
         approval,
         binding,
         rebaseComparison,
+        invalidApprovalId,
       );
       return;
     }
@@ -5938,6 +5944,7 @@ export class Conductor {
     approval: Awaited<ReturnType<typeof detectCheckApproval>>,
     binding: CheckApprovalBinding,
     rebaseComparison?: CheckApprovalComparison,
+    invalidApprovalId?: string,
   ) {
     const { checkConfiguration, scan = builtInCredentialScanner } =
       this.#options;
@@ -6001,6 +6008,12 @@ export class Conductor {
           audit.append("task.check-approval-lapsed", "task", task.id, {
             ...binding,
             ...checkApprovalComparisonAudit(rebaseComparison),
+          });
+        else if (invalidApprovalId)
+          audit.append("task.check-approval-lapsed", "task", task.id, {
+            ...binding,
+            approvalId: invalidApprovalId,
+            reason: "approval-binding-invalid",
           });
         audit.append("task.check-approval-required", "task", task.id, {
           ...request,

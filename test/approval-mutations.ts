@@ -1,0 +1,265 @@
+// bun test/approval-mutations.ts
+// DomainTrail が生成したガードとホストの配線を preload で置き換える。
+// モデル、生成物、テスト対象のファイルは書き換えない。
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
+
+const workflow = "src/generated/domain/Workflow.ts";
+const model = readFileSync(workflow, "utf8");
+const tree = ts.createSourceFile(workflow, model, ts.ScriptTarget.Latest);
+
+function modelFunction(name: string) {
+  const declaration = tree.statements.find(
+    (node): node is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(node) && node.name?.text === name,
+  );
+  assert.ok(declaration?.body, name);
+  return declaration.body;
+}
+
+function removeGuard(fn: string, rule: string) {
+  const guard = modelFunction(fn).statements.find(
+    (node) =>
+      ts.isIfStatement(node) && node.getText(tree).includes(`'${rule}'`),
+  );
+  assert.ok(guard, fn + " " + rule);
+  return {
+    label: fn + " " + rule,
+    path: workflow,
+    before: guard.getText(tree),
+    after: "",
+  };
+}
+
+function mutateFunction(fn: string, before: string, after: string) {
+  const body = modelFunction(fn).getText(tree);
+  assert.ok(body.includes(before), fn + " " + before);
+  assert.equal(body.split(before).length, 2, fn + " " + before);
+  return {
+    label: fn + " " + before,
+    path: workflow,
+    before: body,
+    after: body.replace(before, after),
+  };
+}
+
+const invariants = [
+  "baseCommit",
+  "headCommit",
+  "checkVersion",
+  "reviewVersion",
+].map((rule) => removeGuard("checkCheckApprovalRecord", rule));
+const requirements = [
+  "queued",
+  "checks",
+  "validTuple",
+  "boundTuple",
+  "reviewDecision",
+].map((rule) =>
+  removeGuard("checkBindMergeApprovalMergeApprovalGateRequires", rule),
+);
+const modelPredicates = [
+  ...[
+    "checkApprovalBindingMatches",
+    "mergeApprovalTupleMatches",
+    "strictQueueApprovalCarries",
+  ].flatMap((fn) =>
+    ["base", "head"].map((pin) =>
+      mutateFunction(fn, `(approved.${pin} === current.${pin})`, "true"),
+    ),
+  ),
+  mutateFunction("queueApprovalNext", "(hasApprovals && allCarry)", "allCarry"),
+  mutateFunction(
+    "checkApprovalStep",
+    "((next.base === previous.base) && (next.head === previous.head))",
+    "(next.head === previous.head)",
+  ),
+  mutateFunction("checkApprovalStep", "(next.head === previous.head)", "true"),
+  mutateFunction(
+    "checkApprovalStep",
+    "(next.attempt === (previous.attempt + 1))",
+    "true",
+  ),
+  mutateFunction("humanApprovalRecorded", "(answerer === 'human')", "true"),
+  mutateFunction("automaticMergeAuthorized", "!(humanOnly)", "true"),
+  mutateFunction(
+    "mergeReviewDecisionAllowed",
+    "!(policy.humanPathPolicyUnavailable)",
+    "true",
+  ),
+  mutateFunction(
+    "mergeReviewDecisionAllowed",
+    "sameApprovalNumber(decision.goalRevision, policy.goalRevision)",
+    "true",
+  ),
+  mutateFunction(
+    "mergeAuthorizationCurrent",
+    "sameApprovalText(authorizationId, currentAuthorizationId)",
+    "true",
+  ),
+  mutateFunction(
+    "carriesRuleMergeApproval",
+    "sameApprovalText(savedPatch, patch)",
+    "true",
+  ),
+];
+
+const wiring = [
+  {
+    label: "Check ignores the binding invariants",
+    path: "src/local-orchestrator/check-approval.ts",
+    before:
+      "return checkCheckApprovalRecord(checkApprovalRecord(binding)).length === 0;",
+    after: "return true;",
+  },
+  {
+    label: "Check ignores a rejected lineage step",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: 'if (step === "Rejected") return;',
+    after: "",
+  },
+  {
+    label: "store accepts an approval rejected by the model",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "return rejected === undefined ? approval : null;",
+    after: "return approval;",
+  },
+  {
+    label: "store accepts an invalidation as a human approval",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: 'if (row.kind === "task.approval-invalidated") delete data.action;',
+    after: "",
+  },
+  {
+    label: "Publisher skips the final approval and authorization check",
+    path: "src/publish/tasks.ts",
+    before: "!mergeAuthorizationCurrent(",
+    after: "false && !mergeAuthorizationCurrent(",
+    test: [
+      "merge approval rejects a corrupted binding",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "review tier ignores a humanPaths match",
+    path: "src/local-orchestrator/store.ts",
+    before: 'if (human.length) reasons.push("human-review-paths");',
+    after: "",
+    test: [
+      "requires a human for human-review-paths",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Conductor ignores the Check approval binding",
+    path: "src/local-orchestrator/conductor-runtime.ts",
+    before: "!matchesCheckApprovalBinding(approved.binding, binding)",
+    after: "false",
+    test: [
+      "Check approval requests.*checkApproval.reviewRuleVersion",
+      "test/conductor-runtime.test.ts",
+    ],
+  },
+  {
+    label: "store reports a stale Check approval as malformed",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "if (lineage) return { approvalId: row.id, binding, lineage };",
+    after:
+      "if (lineage) return { approvalId: row.id, binding, lineage };\n  onInvalid?.(row.id);",
+  },
+  {
+    label: "Conductor reports a valid but stale Check binding as malformed",
+    path: "src/local-orchestrator/conductor-runtime.ts",
+    before: "        invalidApprovalId,\n",
+    after: "        invalidApprovalId ?? approved?.approvalId,\n",
+    test: [
+      "Check approval requests.*checkApproval.reviewRuleVersion",
+      "test/conductor-runtime.test.ts",
+    ],
+  },
+];
+
+const mutations: readonly {
+  label: string;
+  path: string;
+  before: string;
+  after: string;
+  test?: readonly string[];
+}[] = [...invariants, ...requirements, ...modelPredicates, ...wiring];
+const testArgs = [
+  "--test-name-pattern",
+  "approval parity:|approval rejection:|merge approval rejects|Check approval requests|requires a human for human-review-paths",
+  "test/approval-equivalence.test.ts",
+  "test/conductor-runtime.test.ts",
+  "test/task-publish.test.ts",
+];
+
+function run(index?: number) {
+  const mutation = index === undefined ? undefined : mutations[index];
+  const selection = mutation?.test;
+  const args =
+    index === undefined
+      ? testArgs
+      : selection
+        ? ["--test-name-pattern", ...selection]
+        : ["test/approval-equivalence.test.ts"];
+  const result = spawnSync(
+    process.execPath,
+    [
+      "test",
+      ...(index === undefined
+        ? []
+        : ["--preload", "./test/approval-mutations.ts"]),
+      ...args,
+    ],
+    {
+      cwd: import.meta.dirname + "/..",
+      env: { ...process.env, AB_APPROVAL_MUTATION: index?.toString() },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  assert.ifError(result.error);
+  return result;
+}
+
+if (import.meta.main) {
+  const baseline = run();
+  assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
+  let detected = 0;
+  for (const [index, mutation] of mutations.entries()) {
+    const result = run(index);
+    const failed = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(result.stderr)?.[1];
+    if (
+      result.status === 1 &&
+      failed &&
+      !result.stderr.includes("Unhandled error between tests")
+    ) {
+      detected++;
+      console.log("FAILS AS EXPECTED " + mutation.label + " — " + failed);
+    } else {
+      console.error(
+        "NOT DETECTED " + mutation.label + "\n" + result.stdout + result.stderr,
+      );
+    }
+  }
+  console.log(
+    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} model predicates, ${wiring.length} wiring)`,
+  );
+  assert.equal(detected, mutations.length);
+} else {
+  const mutation = mutations[Number(process.env.AB_APPROVAL_MUTATION)];
+  assert.ok(mutation);
+  preloadStoreHoldSource(
+    "approval-mutation",
+    new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
+    (path) => {
+      const source = readFileSync(path, "utf8");
+      assert.equal(source.split(mutation.before).length, 2, mutation.label);
+      return source.replace(mutation.before, mutation.after);
+    },
+  );
+}

@@ -26,7 +26,8 @@ export interface Options extends Generation {
 
 /** What `contract` tests: the constructors of domain primitives and the commands of aggregates, each optional. */
 export interface Implementation {
-    readonly make?: { readonly TaskId?: Workflow.MakeTaskId; readonly GoalId?: Workflow.MakeGoalId; readonly HoldCode?: Workflow.MakeHoldCode; readonly BranchName?: Workflow.MakeBranchName; readonly CommitId?: Workflow.MakeCommitId; readonly Digest64?: Workflow.MakeDigest64; readonly JournalAttempt?: Workflow.MakeJournalAttempt };
+    readonly make?: { readonly MergeApprovalId?: Workflow.MakeMergeApprovalId; readonly TaskId?: Workflow.MakeTaskId; readonly GoalId?: Workflow.MakeGoalId; readonly HoldCode?: Workflow.MakeHoldCode; readonly BranchName?: Workflow.MakeBranchName; readonly CommitId?: Workflow.MakeCommitId; readonly Digest64?: Workflow.MakeDigest64; readonly JournalAttempt?: Workflow.MakeJournalAttempt };
+    readonly MergeApprovalGate?: Workflow.MergeApprovalGateCommands;
     readonly TaskFlow?: Workflow.TaskFlowCommands;
 }
 
@@ -34,6 +35,21 @@ export interface Implementation {
 export function arbitraries(options: Omit<Partial<Options>, 'declared'> & Pick<Generation, 'declared'> = {}): Arbitraries {
     return $inputs.$WorkflowArbitraries(options);
 }
+
+/** Model-based transition spec for MergeApprovalGate, composed from the generated contracts and arbitraries. */
+export const MergeApprovalGateModelSpec: testing.ModelBasedSpec<Workflow.MergeApprovalGate, Workflow.MergeApprovalGate['id'], ReturnType<typeof Workflow.validateMergeApprovalGateTransition>, { bindMergeApproval: Workflow.BindMergeApprovalMergeApprovalGateParams }, NonNullable<Parameters<typeof Workflow.validateMergeApprovalGateTransition>[1]>, Workflow.MergeApprovalGateTransition> = {
+    aggregate: 'Workflow.MergeApprovalGate',
+    states: ['Pending', 'Bound'],
+    commands: { bindMergeApproval: { create: false, kind: 'transition', sourceStates: ['Pending'], outcomes: [{ name: 'Bound', targetState: 'Bound', sourceStates: ['Pending'], checkIds: { requires: ['Workflow.MergeApprovalGate:bindMergeApproval:requires:queued', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:checks', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:validTuple', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:boundTuple', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:reviewDecision'], ensures: ['Workflow.MergeApprovalGate:bindMergeApproval->Bound.unchanged.id'], invariant: [] } }], checkIds: { requires: ['Workflow.MergeApprovalGate:bindMergeApproval:requires:queued', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:checks', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:validTuple', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:boundTuple', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:reviewDecision'], choice: [], ensures: ['Workflow.MergeApprovalGate:bindMergeApproval->Bound.unchanged.id'], invariant: [] }, params: arbitraries().BindMergeApprovalMergeApprovalGateParams, available: (aggregate) => aggregate !== undefined && Workflow.canBindMergeApprovalMergeApprovalGate(aggregate), requires: (aggregate, params, _checks) => aggregate === undefined || !Workflow.canBindMergeApprovalMergeApprovalGate(aggregate) ? undefined : Workflow.checkBindMergeApprovalMergeApprovalGateRequires(aggregate, params), }, },
+    checksRequired: false,
+    idOf: (aggregate) => aggregate.id,
+    isTransition: (value): value is Workflow.MergeApprovalGateTransition => typeof value === 'object' && value !== null && 'command' in value && typeof value.command === 'string' && Object.hasOwn({ 'bindMergeApproval': true }, value.command) && 'params' in value && 'result' in value,
+    isResult: (value): value is Workflow.MergeApprovalGateTransition['result'] => typeof value === 'object' && value !== null && 'ok' in value && typeof value.ok === 'boolean',
+    aggregateOf: (result) => { if (!result.ok) throw new Error('Cannot extract an aggregate from an error result'); const outcome = Object.values(result.value).find((value) => 'aggregate' in value); if (!outcome) throw new Error('Successful result has no aggregate outcome'); return outcome.aggregate; },
+    eventsOf: (result) => result.ok ? Object.values(result.value).flatMap((outcome) => 'events' in outcome ? Object.values(outcome.events).flatMap((event) => Array.isArray(event) ? event : [event]) : []) : [],
+    validate: (transition) => Workflow.validateMergeApprovalGateTransition(transition),
+    equal: (a, b) => testing.deepEqual(a, b),
+};
 
 /** Model-based transition spec for TaskFlow, composed from the generated contracts and arbitraries. */
 export const TaskFlowModelSpec: testing.ModelBasedSpec<Workflow.TaskFlow, Workflow.TaskFlow['id'], ReturnType<typeof Workflow.validateTaskFlowTransition>, { started: {}; baseRetry: {}; checkpointSaved: {}; candidatePinned: {}; candidateRejected: Workflow.CandidateRejectedTaskFlowParams; scopeRequested: Workflow.ScopeRequestedTaskFlowParams; checkApproved: {}; checkRetry: {}; checkPassed: {}; checkFailed: Workflow.CheckFailedTaskFlowParams; checkInfra: {}; reviewPass: {}; reviewRevise: Workflow.ReviewReviseTaskFlowParams; reviewConcern: {}; ruleApprove: {}; approvalVoid: {}; operatorApprove: {}; operatorRevise: Workflow.OperatorReviseTaskFlowParams; operatorOverturnPlanner: Workflow.OperatorOverturnPlannerTaskFlowParams; operatorWithdraw: {}; resumeHeld: {}; resumeWithdrawal: Workflow.ResumeWithdrawalTaskFlowParams; resumeAutomaticRecovery: Workflow.ResumeAutomaticRecoveryTaskFlowParams; startHostOutageProbe: Workflow.StartHostOutageProbeTaskFlowParams; resumeCollisionRebuild: {}; resumeEnvironmentResolution: {}; resumeMergeMethod: {}; resumeDuringOutage: {}; resumePlannerQuestion: {}; restartMergeReview: Workflow.RestartMergeReviewTaskFlowParams; withdrawForPlannerReplacement: {}; prOpened: {}; prMerged: {}; prClosed: {}; actorFailed: Workflow.ActorFailedTaskFlowParams; interrupted: Workflow.InterruptedTaskFlowParams; discardedConductorAttempt: Workflow.DiscardedConductorAttemptTaskFlowParams; rejectCredentialQuestionAnswer: {}; queuePlannerOverturn: {}; holdPlannerOverturnBoundary: Workflow.HoldPlannerOverturnBoundaryTaskFlowParams; acceptObservedMerge: {}; closeObservedMergeAsWithdrawn: {}; approveHeldChecks: {}; rejectHeldChecks: Workflow.RejectHeldChecksTaskFlowParams; rebuildAfterCollision: {}; holdUnavailableApprovalInputs: {}; requestWithdrawal: {}; holdForWorkflowSuspension: Workflow.HoldForWorkflowSuspensionTaskFlowParams; holdJournalAttemptLimit: {}; holdRecoveryLimit: Workflow.HoldRecoveryLimitTaskFlowParams; holdRecoveryDeadline: Workflow.HoldRecoveryDeadlineTaskFlowParams; holdConductorError: Workflow.HoldConductorErrorTaskFlowParams; holdEnvironmentResolution: Workflow.HoldEnvironmentResolutionTaskFlowParams; holdAdvisoryBoundary: Workflow.HoldAdvisoryBoundaryTaskFlowParams; holdPlannerQuestion: Workflow.HoldPlannerQuestionTaskFlowParams; holdScopeHandoff: Workflow.HoldScopeHandoffTaskFlowParams; holdReviewConcernHandoff: Workflow.HoldReviewConcernHandoffTaskFlowParams; holdInvestigatorLimit: Workflow.HoldInvestigatorLimitTaskFlowParams; holdRepeatedInvestigatorCause: {}; holdInvestigatorConfiguration: {}; holdInvestigatorFailure: Workflow.HoldInvestigatorFailureTaskFlowParams; holdInvestigatorRepairFailure: Workflow.HoldInvestigatorRepairFailureTaskFlowParams; holdInvestigatorDiagnosis: Workflow.HoldInvestigatorDiagnosisTaskFlowParams; holdInvestigatorReplanFailure: Workflow.HoldInvestigatorReplanFailureTaskFlowParams; escalateExecutorQuestion: {}; holdBlockedHostCheck: Workflow.HoldBlockedHostCheckTaskFlowParams; holdAfterRejectedCommand: {} }, NonNullable<Parameters<typeof Workflow.validateTaskFlowTransition>[1]>, Workflow.TaskFlowTransition> = {
@@ -62,6 +78,15 @@ export function contract(impl: Implementation, options: Options = {}): testing.S
     const scalar = testing.scalars(options.seed ?? testing.DEFAULT_SEED);
     return testing.suite('Workflow', [
         impl.make && testing.suite('domain primitives', [
+            ...(impl.make.MergeApprovalId ? testing.primitiveCases({
+                type: 'Workflow.MergeApprovalId',
+                base: 'String',
+                hints: {},
+                invariants: ['valid'],
+                declared: [],
+                check: () => Workflow.checkMergeApprovalId,
+                make: impl.make.MergeApprovalId,
+            }, options) : []),
             ...(impl.make.TaskId ? testing.primitiveCases({
                 type: 'Workflow.TaskId',
                 base: 'String',
@@ -125,6 +150,22 @@ export function contract(impl: Implementation, options: Options = {}): testing.S
                 check: () => Workflow.checkJournalAttempt,
                 make: impl.make.JournalAttempt,
             }, options) : []),
+        ]),
+        impl.MergeApprovalGate && testing.suite('MergeApprovalGate', [
+            ...testing.commandCases({
+                name: 'MergeApprovalGate.bindMergeApproval',
+                run: impl.MergeApprovalGate.bindMergeApproval,
+                ensures: Workflow.checkBindMergeApprovalMergeApprovalGateEnsures,
+                input: () => fc.tuple(fc.oneof(a.PendingMergeApprovalGate), fc.record({ stage: testing.cast<string>(scalar.String), checksCurrent: testing.cast<boolean>(scalar.Bool), approved: a.MergeApprovalTuple, current: a.MergeApprovalTuple, decision: a.MergeReviewDecision, policy: a.MergeApprovalPolicy })),
+                examples: options.examples?.MergeApprovalGate?.commands?.bindMergeApproval ?? [],
+                factory: false,
+                requires: [{ name: 'queued', error: 'Workflow.MergeApprovalRejected' }, { name: 'checks', error: 'Workflow.MergeApprovalRejected' }, { name: 'validTuple', error: 'Workflow.MergeApprovalRejected' }, { name: 'boundTuple', error: 'Workflow.MergeApprovalRejected' }, { name: 'reviewDecision', error: 'Workflow.MergeApprovalRejected' }],
+                declaredRequires: [],
+                firstFailing: () => Workflow.checkBindMergeApprovalMergeApprovalGateRequires,
+                declaredInvariants: [],
+                stateful: true,
+                counted: [],
+            }, options),
         ]),
         impl.TaskFlow && testing.suite('TaskFlow', [
             ...testing.commandCases({

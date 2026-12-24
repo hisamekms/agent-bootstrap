@@ -4,6 +4,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
+  queueApprovalCarries,
+  queueApprovalNext,
+  strictQueueApprovalCarries,
+} from "../generated/domain/Workflow.ts";
+import {
   commitMessage,
   GitIntegrationError,
   pipeLocalGit,
@@ -458,22 +463,17 @@ export function carriesMergeQueueApproval(
   approval: ApprovalBinding,
   candidate: QueueApprovalCandidate,
 ): boolean {
-  return (
-    candidate.sameIdentity &&
-    approval.patchId === candidate.patchId &&
-    approval.checkDefinitionVersion === candidate.checkDefinitionVersion &&
-    approval.reviewRuleVersion === candidate.reviewRuleVersion
-  );
+  return queueApprovalCarries(approval, candidate, candidate.sameIdentity);
 }
 
 export function carriesStrictMergeQueueApproval(
   approval: ApprovalBinding,
   candidate: QueueApprovalCandidate,
 ): boolean {
-  return (
-    approval.base === candidate.base &&
-    approval.head === candidate.head &&
-    carriesMergeQueueApproval(approval, candidate)
+  return strictQueueApprovalCarries(
+    approval,
+    candidate,
+    candidate.sameIdentity,
   );
 }
 
@@ -503,27 +503,33 @@ export function decideMergeQueueResult<T extends ApprovalBinding>(
   readonly carriedApprovals: readonly T[];
   readonly rerunGateChecks: boolean;
 } {
-  if (result.result !== "clean")
-    return {
-      next: result.result === "conflict" ? "implement" : "no-op",
-      carriedApprovals: [],
-      rerunGateChecks: false,
+  let allCarry = false;
+  if (result.result === "clean") {
+    const candidate = {
+      base: result.ontoMain,
+      head: result.rebasedCommit,
+      patchId: result.patchIdAfter,
+      sameIdentity: result.sameIdentity,
+      checkDefinitionVersion: versions.checkDefinition,
+      reviewRuleVersion: versions.reviewRule,
     };
-  const candidate = {
-    base: result.ontoMain,
-    head: result.rebasedCommit,
-    patchId: result.patchIdAfter,
-    sameIdentity: result.sameIdentity,
-    checkDefinitionVersion: versions.checkDefinition,
-    reviewRuleVersion: versions.reviewRule,
-  };
-  const allCarry =
-    approvals.length > 0 &&
-    approvals.every((approval) => carries(approval, candidate));
+    allCarry = approvals.every((approval) => carries(approval, candidate));
+  }
+  const decision = queueApprovalNext(
+    result.result,
+    approvals.length > 0,
+    allCarry,
+  );
+  const next = {
+    Check: "check",
+    Review: "review",
+    Implement: "implement",
+    NoOp: "no-op",
+  } as const;
   return {
-    next: allCarry ? "check" : "review",
-    carriedApprovals: allCarry ? [...approvals] : [],
-    rerunGateChecks: true,
+    next: next[decision],
+    carriedApprovals: decision === "Check" ? [...approvals] : [],
+    rerunGateChecks: decision === "Check" || decision === "Review",
   };
 }
 

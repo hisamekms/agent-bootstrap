@@ -6,11 +6,10 @@ import {
   v2GoalDiscardAuthorized,
 } from "./goal-discard-store.ts";
 import type { ReviewAutoMerge, ReviewTier } from "./review-tier.ts";
-import {
-  isTaskMergeMethod,
-  type BaseEnforcement,
-  type PublishDestination,
-  type TaskMergeMethod,
+import type {
+  BaseEnforcement,
+  PublishDestination,
+  TaskMergeMethod,
 } from "../publish/port.ts";
 import type { PacingCandidate } from "./pacing.ts";
 import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
@@ -19,29 +18,42 @@ import {
   EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
   type FeedbackBundleInput,
 } from "./feedback-bundle.ts";
-import type {
-  CheckApprovalBinding,
-  pinnedCheckConfiguration,
+import {
+  approvalText,
+  validCheckApprovalBinding,
+  type CheckApprovalBinding,
+  type pinnedCheckConfiguration,
 } from "./check-approval.ts";
 import type { CheckApprovalComparison } from "./check-approval-comparison.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  approvalChecksCurrent,
+  automaticMergeAuthorized,
+  checkApprovalAnchorMatches,
+  checkApprovalStep,
+  checkBindMergeApprovalMergeApprovalGateRequires,
   checkBranchName,
   checkCommitId,
   checkDigest64,
   checkHoldCode,
   checkTaskId,
   checkTaskStageRecord,
+  humanApprovalRecorded,
+  humanReviewApprovalRecorded,
   journalAttemptLimitExceeded,
   journalAttemptLimitHold,
+  makeMergeApprovalId,
   maxExecutorCheckpointsPerRound,
   maxJournalAttempt,
   maxStoredJournalAttempt,
   maxTaskCollisions,
   terminalTaskStage,
+  validCheckApprovalAnchor,
+  validMergeApprovalTuple,
   validStageChangeReason,
   validStageCount,
   validStageText,
+  type MergeApprovalTuple,
 } from "../generated/domain/Workflow.ts";
 import {
   classifyConductorHold,
@@ -1824,6 +1836,19 @@ export function v2CheckApprovalRequest(db: Connection, state: V2Task) {
     : request;
 }
 
+function modelCheckApprovalAnchor(
+  base: unknown,
+  head: unknown,
+  attempt: unknown,
+) {
+  const number = safeTime(attempt);
+  return {
+    base: approvalText(base) ?? "",
+    head: approvalText(head) ?? "",
+    ...(number !== undefined && { attempt: number }),
+  };
+}
+
 // Retries can advance the journal attempt while keeping the pinned candidate.
 // A new base or head must come from a clean rebase to keep this lineage.
 export function v2CheckApprovalLineage(
@@ -1842,39 +1867,47 @@ export function v2CheckApprovalLineage(
      ORDER BY next.rowid`,
     )
     .all(approvalId, state.taskId);
-  let { base, head } = source;
-  let attempt = sourceAttempt;
+  let current = modelCheckApprovalAnchor(
+    source.base,
+    source.head,
+    sourceAttempt,
+  );
   let rebased = false;
   for (const { data } of transitions) {
-    const next = JSON.parse(data);
-    if (next.base === base && next.candidate === head) {
-      if (!Number.isSafeInteger(next.attempt) || next.attempt < attempt) return;
-      attempt = next.attempt;
-      continue;
-    }
-    if (
-      next.reason !== "clean-rebase" ||
-      next.to !== "check" ||
-      next.base === base ||
-      typeof next.base !== "string" ||
-      typeof next.candidate !== "string" ||
-      next.attempt !== attempt + 1
-    )
-      return;
-    base = next.base;
-    head = next.candidate;
-    attempt = next.attempt;
-    rebased = true;
+    const event = JSON.parse(data);
+    const next = modelCheckApprovalAnchor(
+      event?.base,
+      event?.candidate,
+      event?.attempt,
+    );
+    const step = checkApprovalStep(
+      current,
+      next,
+      approvalText(event?.reason) ?? "",
+      approvalText(event?.to) ?? "",
+    );
+    if (step === "Rejected") return;
+    rebased ||= step === "Rebase";
+    current = next;
   }
   if (
-    base === state.baseMainCommit &&
-    head === state.candidateCommit &&
-    attempt === state.journalAttempt
+    checkApprovalAnchorMatches(
+      current,
+      modelCheckApprovalAnchor(
+        state.baseMainCommit,
+        state.candidateCommit,
+        state.journalAttempt,
+      ),
+    )
   )
     return rebased ? "rebase" : "same";
 }
 
-export function v2ApprovedChecks(db: Connection, state: V2Task) {
+export function v2ApprovedChecks(
+  db: Connection,
+  state: V2Task,
+  onInvalid?: (approvalId: string) => void,
+) {
   const row = db
     .query<{ id: string; data: string }>(
       `SELECT a.id, a.data FROM events a WHERE a.subject_kind = 'task'
@@ -1890,8 +1923,25 @@ export function v2ApprovedChecks(db: Connection, state: V2Task) {
     .get(state.taskId);
   if (!row) return;
   const action = JSON.parse(row.data);
-  if (action.action !== "approve-checks" || !action.checkApproval) return;
+  if (action.action !== "approve-checks") return;
   const binding: CheckApprovalBinding = action.checkApproval;
+  if (
+    !humanApprovalRecorded(
+      approvalText(action.answerer?.kind) ?? "",
+      approvalText(action.origin) ?? "",
+    ) ||
+    !validCheckApprovalBinding(binding) ||
+    !validCheckApprovalAnchor(
+      modelCheckApprovalAnchor(
+        binding.base,
+        binding.head,
+        action.journalAttempt,
+      ),
+    )
+  ) {
+    onInvalid?.(row.id);
+    return;
+  }
   const lineage = v2CheckApprovalLineage(
     db,
     state,
@@ -1916,14 +1966,30 @@ export function v2CheckGateEvidence(db: Connection, state: V2Task) {
       state.baseMainCommit,
       state.checkDigest,
     );
-  return row
-    ? (JSON.parse(row.data) as CheckApprovalBinding & {
-        configVersion: string;
-        approvalRequired: boolean;
-        gates: string[];
-        skippedGates?: string[];
-      })
-    : null;
+  if (!row) return null;
+  const evidence = JSON.parse(row.data) as CheckApprovalBinding & {
+    configVersion: string;
+    approvalRequired: boolean;
+    gates?: string[];
+    skippedGates?: string[];
+  };
+  const gates = evidence.gates;
+  const skipped = evidence.skippedGates;
+  const validSkipped =
+    skipped == null ||
+    (Array.isArray(skipped) &&
+      skipped.every((gate) => typeof gate === "string"));
+  // Keep malformed evidence present so it cannot fall back to legacy checks.
+  return {
+    ...evidence,
+    gates:
+      validSkipped &&
+      Array.isArray(gates) &&
+      gates.every((gate) => typeof gate === "string")
+        ? gates
+        : [],
+    skippedGates: validSkipped ? (skipped ?? []) : [],
+  };
 }
 
 export function v2TaskPullRequestCheck(
@@ -1978,12 +2044,13 @@ export function v2ChecksCurrent(
   state: V2Task,
   versions: { checkVersion: string | null; verificationVersion?: string },
 ) {
-  return (
-    !!versions.checkVersion &&
-    versions.checkVersion === state.checkDigest &&
-    (versions.verificationVersion === undefined ||
-      versions.verificationVersion ===
-        v2PlannedVerificationDigest(db, state.taskId))
+  return approvalChecksCurrent(
+    state.checkDigest ?? undefined,
+    versions.checkVersion ?? undefined,
+    versions.verificationVersion === undefined
+      ? undefined
+      : v2PlannedVerificationDigest(db, state.taskId),
+    versions.verificationVersion,
   );
 }
 
@@ -2010,12 +2077,14 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
     .query<{
       id: string;
       kind: string;
+      subjectKind: string;
       data: string;
       ready: number;
     }>(
-      `SELECT a.id, a.kind, a.data, EXISTS (
+      `SELECT a.id, a.kind, a.subject_kind AS subjectKind, a.data, EXISTS (
        SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
-         AND r.kind = 'task.merge-ready' AND json_extract(r.data, '$.approvalId') = a.id
+         AND r.subject_kind = 'task' AND r.kind = 'task.merge-ready'
+         AND json_extract(r.data, '$.approvalId') = a.id
      ) AS ready FROM events a
      WHERE a.subject_id = ? AND (
        a.kind = 'task.rule-approval' OR a.kind = 'task.approval-invalidated' OR
@@ -2024,6 +2093,15 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
     )
     .get(taskId);
   if (!row) return null;
+  const data = ((row.subjectKind === "task" ? JSON.parse(row.data) : null) ??
+    {}) as ApprovalData & {
+    action?: string;
+    changed?: string[];
+    tuple?: ReturnType<typeof v2MergeTuple>;
+    origin?: string;
+    answerer?: { kind: string; rule?: string; carried?: true };
+  };
+  if (row.kind === "task.approval-invalidated") delete data.action;
   return {
     id: row.id,
     ready: row.ready,
@@ -2031,13 +2109,22 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
       row.kind === "task.rule-approval"
         ? ("rule" as const)
         : ("human" as const),
-    data: JSON.parse(row.data) as ApprovalData & {
-      action?: string;
-      changed?: string[];
-      tuple?: ReturnType<typeof v2MergeTuple>;
-      origin?: string;
-      answerer?: { kind: string; rule?: string; carried?: true };
-    },
+    data,
+  };
+}
+
+function modelMergeTuple(
+  tuple: Partial<ReturnType<typeof v2MergeTuple>>,
+): MergeApprovalTuple {
+  const prNumber = safeTime(tuple.prNumber);
+  const journalAttempt = safeTime(tuple.journalAttempt);
+  return {
+    base: approvalText(tuple.base) ?? "",
+    head: approvalText(tuple.head) ?? "",
+    checkVersion: approvalText(tuple.checkVersion) ?? "",
+    reviewRulesVersion: approvalText(tuple.reviewRulesVersion) ?? "",
+    ...(prNumber !== undefined && { prNumber }),
+    ...(journalAttempt !== undefined && { journalAttempt }),
   };
 }
 
@@ -2047,40 +2134,54 @@ export function v2MergeApproval(
   versions: MergeVersions,
   observedRuleApprovalId?: string,
 ) {
-  if (
-    state.stage !== "merge-queue" ||
-    !state.prNumber ||
-    !v2ChecksCurrent(db, state, versions)
-  )
-    return null;
   const approval = v2LatestReviewDecision(db, state.taskId);
   if (!approval) return null;
+  const id = makeMergeApprovalId(approval.id);
+  if (!id.ok) return null;
   const { data } = approval;
-  if (approval.kind === "rule") {
-    if (
-      data.answerer?.kind !== "rule" ||
-      data.answerer.rule !== "ai-tier" ||
-      versions.tierRule?.mode !== "ai-tier" ||
-      versions.humanPathPolicyUnavailable ||
-      (observedRuleApprovalId !== undefined
-        ? approval.id !== observedRuleApprovalId
-        : state.collisions > 0 ||
-          !isTaskMergeMethod(versions.goalAutoMerge?.method) ||
-          data.goalAutoMergeRevision !== versions.goalAutoMerge?.revision)
-    )
-      return null;
-  } else if (
-    data.action !== "approve" ||
-    data.answerer?.kind !== "human" ||
-    (data.origin !== "cli" && data.origin !== "operator-ui")
-  )
-    return null;
-  const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-  return (Object.keys(tuple) as (keyof typeof tuple)[]).every(
-    (key) => data[key] === tuple[key],
-  )
-    ? approval
-    : null;
+  const answerer = approvalText(data.answerer?.kind) ?? "";
+  const approvedRevision = safeTime(data.goalAutoMergeRevision);
+  const goalRevision = safeTime(versions.goalAutoMerge?.revision);
+  const rejected = checkBindMergeApprovalMergeApprovalGateRequires(
+    { id: id.value, state: "Pending" },
+    {
+      stage: state.stage,
+      checksCurrent: v2ChecksCurrent(db, state, versions),
+      approved: modelMergeTuple(data),
+      current: modelMergeTuple(
+        v2MergeTuple(state, versions.reviewRulesVersion),
+      ),
+      decision:
+        approval.kind === "rule"
+          ? {
+              kind: "Rule",
+              answerer,
+              rule: approvalText(data.answerer?.rule) ?? "",
+              approvalId: approval.id,
+              aiReviewRunId: approvalText(data.aiReviewRunId) ?? "",
+              ...(approvedRevision !== undefined && {
+                goalRevision: approvedRevision,
+              }),
+            }
+          : {
+              kind: "Human",
+              answerer,
+              action: approvalText(data.action) ?? "",
+              origin: approvalText(data.origin) ?? "",
+            },
+      policy: {
+        tier: versions.tierRule?.mode ?? "",
+        humanPathPolicyUnavailable: Boolean(
+          versions.humanPathPolicyUnavailable,
+        ),
+        hadCollisions: state.collisions > 0,
+        goalMergeMethod: versions.goalAutoMerge?.method ?? "",
+        ...(goalRevision !== undefined && { goalRevision }),
+        ...(observedRuleApprovalId !== undefined && { observedRuleApprovalId }),
+      },
+    },
+  );
+  return rejected === undefined ? approval : null;
 }
 
 export function v2ReviewTierEvidence(
@@ -2158,7 +2259,22 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
   const row = v2RebaseApprovalEvidence(db, state);
   if (!row?.approvalId) return null;
   const approval = v2LatestReviewDecision(db, state.taskId);
-  return approval?.id === row.approvalId ? approval : null;
+  if (
+    approval?.id !== row.approvalId ||
+    !validMergeApprovalTuple(modelMergeTuple(approval.data))
+  )
+    return null;
+  if (approval.kind === "rule") return approval;
+  const { action, answerer, origin, humanReasons } = approval.data;
+  return humanReviewApprovalRecorded(
+    approvalText(action) ?? "",
+    approvalText(answerer?.kind) ?? "",
+    approvalText(origin) ?? "",
+  ) &&
+    Array.isArray(humanReasons) &&
+    humanReasons.every((reason) => typeof reason === "string")
+    ? approval
+    : null;
 }
 
 export function v2MergeTuple(state: V2Task, reviewRulesVersion: string) {
@@ -2232,7 +2348,13 @@ export function v2MergeAuthorization(
           ? ("human" as const)
           : ("carried-human" as const),
     };
-  if (humanOnly || !isTaskMergeMethod(versions.goalAutoMerge?.method))
+  if (
+    !automaticMergeAuthorized(
+      humanOnly,
+      versions.goalAutoMerge?.method,
+      safeTime(versions.goalAutoMerge?.revision),
+    )
+  )
     return null;
   const { revision, method } = versions.goalAutoMerge!;
   const trigger =

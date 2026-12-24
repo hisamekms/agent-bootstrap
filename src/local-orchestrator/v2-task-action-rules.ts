@@ -1,5 +1,6 @@
 import {
   checkHoldCode,
+  checkRequestCommitMatches,
   plannerOverturnDecision,
   resumableTaskActionHold,
   runningTaskActionHostCheck,
@@ -13,6 +14,7 @@ import {
   type TaskActionStage,
   type TaskActionState,
 } from "../generated/domain/Workflow.ts";
+import { approvalText } from "./check-approval.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
 import type {
   V2CheckApprovalRequest,
@@ -152,17 +154,6 @@ export function plannerOverturnError(facts: {
   ];
 }
 
-function pinnedCommitMatches(
-  requested: string | undefined,
-  pinned: string | null,
-) {
-  return (
-    typeof requested === "string" &&
-    requested.length > 0 &&
-    requested === pinned
-  );
-}
-
 export function v2TaskCheckRequestMatches(
   state: Pick<V2Task, "stage" | "candidateCommit" | "baseMainCommit">,
   request: Pick<V2CheckApprovalRequest, "head" | "base"> | null,
@@ -171,8 +162,14 @@ export function v2TaskCheckRequestMatches(
   return taskCheckRequestMatches(
     modelTaskStage(state.stage),
     configured,
-    pinnedCommitMatches(request?.head, state.candidateCommit),
-    pinnedCommitMatches(request?.base, state.baseMainCommit),
+    checkRequestCommitMatches(
+      approvalText(request?.head),
+      state.candidateCommit ?? undefined,
+    ),
+    checkRequestCommitMatches(
+      approvalText(request?.base),
+      state.baseMainCommit ?? undefined,
+    ),
   );
 }
 

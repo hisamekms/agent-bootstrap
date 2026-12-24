@@ -4801,6 +4801,7 @@ for (const scenario of [
       1,
     );
     assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+    assert.deepEqual(f.mergeCalls, []);
     f.action("approve");
     await publisher.tick();
     assert.deepEqual(f.mergeCalls, [{ number: 7, method: "merge", head }]);
@@ -4854,6 +4855,27 @@ async function prepareAiTier(
   f.provider.baseEnforcement = async () => "strict";
   return { repo, base, head, configuration };
 }
+
+test("merge approval rejects the automatic tier after a malformed invalidation", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.approval-invalidated", "task", f.taskId, {
+      changed: { field: "goalAutoMergeRevision" },
+    }),
+  );
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.ok(
+    f.store
+      .v2TaskOperatorView(f.taskId)
+      ?.reviewTier?.reasons.includes("rule-approval-void"),
+  );
+  assert.deepEqual(f.mergeCalls, []);
+});
 
 for (const trigger of [
   "ai-tier",
@@ -10274,6 +10296,109 @@ test("a latest approval from an untrusted origin cannot authorize a merge", asyn
   await publisher.tick();
   assert.deepEqual(f.mergeCalls, []);
 });
+
+for (const [label, update, changed] of [
+  ["base", "json_set(data, '$.base', printf('%040d', 9))", "base"],
+  ["head", "json_set(data, '$.head', printf('%040d', 9))", "head"],
+  [
+    "Check version",
+    "json_set(data, '$.checkVersion', 'stale')",
+    "checkVersion",
+  ],
+  ["decision shape", "json_set(data, '$.answerer', json('[]'))", "decision"],
+  ["missing approval", "json_remove(data, '$.action')", "base"],
+] as const) {
+  test(`merge approval rejects a saved ${label} and audits the affected Task`, async () => {
+    using f = fixture();
+    await prepareMergeWait(f);
+    f.authorizeMerge();
+    const approval = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action")!;
+    f.store.workflowRead((db) => {
+      db.exec("DROP TRIGGER events_no_update");
+      db.query(`UPDATE events SET data = ${update} WHERE id = ?`).run(
+        approval.id,
+      );
+    });
+    const before = f.stage();
+    assert.throws(
+      () =>
+        f.store.operatorV2TaskMerge(
+          f.taskId,
+          before.revision,
+          "squash",
+          "operator-ui",
+        ),
+      { code: "invalid-transition" },
+    );
+    assert.deepEqual(f.stage(), before);
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.hold-command-rejected")
+        ?.data,
+      {
+        revision: before.revision,
+        request: { actor: "operator", route: "merge" },
+      },
+    );
+    await f.publisher().tick();
+    assert.deepEqual(f.mergeCalls, []);
+    assert.notEqual(f.stage().stage, "merge-queue");
+    const invalidated = f
+      .events()
+      .find(({ kind }) => kind === "task.approval-invalidated");
+    assert.ok(
+      (invalidated?.data as { changed: string[] })?.changed.includes(changed),
+    );
+    const sibling = registerHumanTask(f);
+    sibling.ready();
+    assert.equal(sibling.stage().stage, "human-review");
+  });
+}
+
+for (const auditFails of [false, true]) {
+  test(`merge approval rejects a corrupted binding during the final precheck (audit fails ${auditFails})`, async () => {
+    using f = fixture();
+    await prepareMergeWait(f);
+    f.authorizeMerge();
+    const approval = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action")!;
+    f.provider.baseEnforcement = async () => {
+      f.store.workflowRead((db) => {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET data = json_remove(data, '$.head') WHERE id = ?",
+        ).run(approval.id);
+        if (auditFails)
+          db.exec(`CREATE TEMP TRIGGER reject_precheck BEFORE INSERT ON events
+            WHEN NEW.kind = 'task.merge-precheck'
+            BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`);
+      });
+      return "strict";
+    };
+    const cycle = f.publisher().tick();
+    if (auditFails) await assert.rejects(cycle, { code: "write-failed" });
+    else {
+      await cycle;
+      assert.partialDeepStrictEqual(
+        f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+        { matched: false, reason: "approval-or-authorization-changed" },
+      );
+    }
+    assert.deepEqual(f.mergeCalls, []);
+    assert.equal(f.stage().stage, "merge-queue");
+    assert.ok(
+      !f
+        .events()
+        .some(
+          ({ kind, data }) =>
+            kind === "task.publish-authorized" &&
+            (data as { step: string }).step === "merge",
+        ),
+    );
+  });
+}
 
 test("resume after a rejected method waits for a replacement authorization", async () => {
   using f = fixture();
