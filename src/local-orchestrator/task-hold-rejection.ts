@@ -27,6 +27,7 @@ export type TaskHoldRejectionRequest =
       origin: "cli" | "operator-ui";
       route:
         | V2TaskAction
+        | "merge"
         | "answer-executor-question"
         | "approve-host-check"
         | "reject-host-check"

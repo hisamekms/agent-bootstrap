@@ -692,29 +692,57 @@ test(
   },
 );
 
+for (const [assignment, route] of [
+  ["collisions = -1", "stage-record"],
+  ["round_trips = -1", "goal-discard"],
+  ["stage = 'unrecognized'", "goal-discard"],
+] as const) {
+  test(
+    `Goal discard withdraws the sibling of a malformed stage record with ${assignment}`,
+    { skip: collecting },
+    () => {
+      using fixture = orchestratorFixture("stage-record-discard-request-");
+      const { store } = fixture;
+      const [taskId, siblingId] = registerTasks(store);
+      const state = corrupt(store, taskId, assignment);
+      const { ref } = store.getGoal(state.goalId)!;
+      assert.equal(
+        store.discardV2Goal(state.goalId, ref, "operator-ui").status,
+        "discarding",
+      );
+      assert.equal(store.v2GoalDiscardRequested(state.goalId), true);
+      assert.deepEqual(store.v2Task(taskId), state);
+      assert.equal(store.v2Task(siblingId)?.holdReason, "withdraw-pending");
+      assert.partialDeepStrictEqual(
+        store.listEvents({ subjectId: taskId, limit: 1 })[0],
+        {
+          kind: "task.hold-command-rejected",
+          data: { request: { actor: "host", route } },
+        },
+      );
+    },
+  );
+}
+
 test(
-  "Goal discard accepts the request and withdraws the sibling of a malformed stage record",
+  "Goal discard rolls back all writes when a stage record has an overlong hold",
   { skip: collecting },
   () => {
-    using fixture = orchestratorFixture("stage-record-discard-request-");
+    using fixture = orchestratorFixture("stage-record-discard-overlong-");
     const { store } = fixture;
-    const [taskId, siblingId] = registerTasks(store);
-    const state = corrupt(store, taskId, "collisions = -1");
+    const [siblingId, taskId] = registerTasks(store);
+    const state = corrupt(store, taskId, "hold_reason = printf('%09000d', 0)");
+    const sibling = store.v2Task(siblingId);
     const { ref } = store.getGoal(state.goalId)!;
-    assert.equal(
-      store.discardV2Goal(state.goalId, ref, "operator-ui").status,
-      "discarding",
-    );
-    assert.equal(store.v2GoalDiscardRequested(state.goalId), true);
+    const events = store.listEvents({ limit: 100 });
+
+    assert.throws(() => store.discardV2Goal(state.goalId, ref, "operator-ui"), {
+      code: "invalid-params",
+    });
+    assert.equal(store.v2GoalDiscardRequested(state.goalId), false);
     assert.deepEqual(store.v2Task(taskId), state);
-    assert.equal(store.v2Task(siblingId)?.holdReason, "withdraw-pending");
-    assert.partialDeepStrictEqual(
-      store.listEvents({ subjectId: taskId, limit: 1 })[0],
-      {
-        kind: "task.hold-command-rejected",
-        data: { request: { actor: "host", route: "stage-record" } },
-      },
-    );
+    assert.deepEqual(store.v2Task(siblingId), sibling);
+    assert.deepEqual(store.listEvents({ limit: 100 }), events);
   },
 );
 

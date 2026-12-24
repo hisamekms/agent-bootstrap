@@ -2572,10 +2572,13 @@ export class Conductor {
             latest?.probe.executionId === probe.executionId &&
             !latest.finished
           ) {
-            if (stop.kind === "boundary-violation")
-              this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
-            else
-              this.#finishProbeStage(db, audit, probe, { stageFailure: code });
+            const finished =
+              stop.kind === "boundary-violation"
+                ? this.#finishUnconfirmedProbe(db, audit, probe, true, "human")
+                : this.#finishProbeStage(db, audit, probe, {
+                    stageFailure: code,
+                  });
+            if (!finished) return current;
           }
           if (pending) return current;
           const change = requireTaskHold(current, (flow) =>
@@ -3527,20 +3530,29 @@ export class Conductor {
           event.type === "actor-failed" &&
           classifyStop({ code: event.code }, 0).kind === "boundary-violation";
         if (boundary) {
-          this.#finishUnconfirmedProbe(db, audit, probe, true, "human");
+          if (!this.#finishUnconfirmedProbe(db, audit, probe, true, "human"))
+            return null;
         } else if (recovered) {
-          this.#finishProbeStage(db, audit, probe, { executionId: recovered });
+          if (
+            !this.#finishProbeStage(db, audit, probe, {
+              executionId: recovered,
+            })
+          )
+            return null;
         } else if (
           result.roundTripDelta ||
           event.type === "review-concern" ||
           (event.type === "actor-failed" &&
             !this.#retryableStagePause(event.code))
         ) {
-          this.#finishProbeStage(db, audit, probe, {
-            stageFailure: result.reason,
-          });
+          if (
+            !this.#finishProbeStage(db, audit, probe, {
+              stageFailure: result.reason,
+            })
+          )
+            return null;
         } else if (event.type === "check-passed") {
-          this.#finishProbeStage(db, audit, probe);
+          if (!this.#finishProbeStage(db, audit, probe)) return null;
         } else {
           if (checkRunId)
             finishCheckRun(db, audit, {
@@ -3568,7 +3580,7 @@ export class Conductor {
     evidence?: HostNetworkProbeEvidence,
   ) {
     const now = this.#now();
-    finishHostOutageProbe(
+    const finished = finishHostOutageProbe(
       db,
       audit,
       probe,
@@ -3580,6 +3592,7 @@ export class Conductor {
           : "succeeded",
       evidence && "executionId" in evidence ? evidence.executionId : undefined,
     );
+    if (!finished) return false;
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "resume");
     if (evidence)
       endHostNetworkOutageFromProbe(
@@ -3589,6 +3602,7 @@ export class Conductor {
         evidence,
         now,
       );
+    return true;
   }
 
   #finishUnconfirmedProbe(
@@ -3599,7 +3613,7 @@ export class Conductor {
     result: "resume" | "human",
   ) {
     const now = this.#now();
-    finishHostOutageProbe(
+    const finished = finishHostOutageProbe(
       db,
       audit,
       probe,
@@ -3608,7 +3622,9 @@ export class Conductor {
       undefined,
       retainJournal,
     );
+    if (!finished) return false;
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, result);
+    return true;
   }
 
   #applyDirectStageChange(
@@ -6584,6 +6600,10 @@ export class Conductor {
           },
         );
         if (!result.ok) {
+          if (result.error === "stage-record-rejected") {
+            conductorResult(store, "failed");
+            return null;
+          }
           if (result.error === "credential-leak")
             return hold(db, audit, questionAnswerCredentialHold());
           return escalateQuestion(

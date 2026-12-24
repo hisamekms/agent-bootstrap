@@ -163,14 +163,45 @@ const wiring = [
     label: "correct a Planner answer before validating the saved stage",
     path: orchestrator,
     before:
-      'if (current && !validStoredV2TaskStage(current))\n        throw new OperatorTaskFlowRejected(current, "invalid-params");',
+      "!validStoredV2TaskStage(current) &&\n        (!rejectedRoundTrips ||",
+    after: "false && (!rejectedRoundTrips ||",
+  },
+  {
+    label: "reject Planner correction at a malformed terminal stage",
+    path: orchestrator,
+    before: "!terminalTaskStage(current.stage) &&",
     after: "",
+  },
+  {
+    label: "authorize direct merge before validating the saved stage",
+    path: orchestrator,
+    before:
+      operatorStageGuard + "\n      if (state) this.#assertGoalNotDiscarding",
+    after: "if (state) this.#assertGoalNotDiscarding",
+  },
+  {
+    label: "settle a Workplace repair before validating the saved stage",
+    path: "src/local-orchestrator/investigator-runtime.ts",
+    before:
+      'if (\n      current?.revision === revision &&\n      !validateStoredV2TaskStage(db, audit, current)\n    ) {\n      conductorResult(store, "failed");\n      return false;\n    }',
+    after: "",
+  },
+  {
+    label: "record a Planner answer before validating the saved stage",
+    path: "src/local-orchestrator/executor-question.ts",
+    before:
+      '!validateStoredV2TaskStage(db, audit, current)\n  )\n    return { ok: false, error: "stage-record-rejected" } as const;',
+    after:
+      'false\n  )\n    return { ok: false, error: "stage-record-rejected" } as const;',
   },
   {
     label: "decide a host Check before validating the saved stage",
     path: orchestrator,
-    before: operatorStageGuard + "\n      if (",
-    after: "if (",
+    before:
+      "this.#assertGoalNotDiscarding(task.goalId);\n      const state = v2Task(db, task.id);\n      " +
+      operatorStageGuard,
+    after:
+      "this.#assertGoalNotDiscarding(task.goalId);\n      const state = v2Task(db, task.id);",
   },
   {
     label: "copy the malformed stage and hold to the operator rejection audit",
@@ -202,9 +233,18 @@ const wiring = [
     label: "finish a Task recovery wait before validating the saved stage",
     path: "src/local-orchestrator/host-outage-probe.ts",
     before:
-      "if (state && !validateStoredV2TaskStage(db, audit, state)) return;",
-    after: "",
+      "if (!state || !validateStoredV2TaskStage(db, audit, state)) return false;",
+    after: "if (!state) return false;",
   },
+  ...['"resume"', "result"].map((result) => ({
+    label: `finish the ${result} wait after a rejected probe settlement`,
+    path: "src/local-orchestrator/conductor-runtime.ts",
+    before:
+      "if (!finished) return false;\n    finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, " +
+      result +
+      ");",
+    after: `finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, ${result});`,
+  })),
   {
     label: "bypass the journal-limit hold",
     path: store,
@@ -250,7 +290,8 @@ const wiring = [
     after: "",
   },
   {
-    label: "authorize publication after the stage becomes malformed",
+    label:
+      "authorize publication or record an already-applied rebase after the stage becomes malformed",
     path: publisher,
     before:
       "if (!validateStoredV2TaskStage(db, audit, current)) return rejected;",

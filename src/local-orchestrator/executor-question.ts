@@ -25,6 +25,7 @@ import {
 import {
   MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
+  validateStoredV2TaskStage,
   v2Task,
   v2UnresolvedMergeIntents,
   type V2Task,
@@ -607,6 +608,7 @@ export function escalateQuestion(
 ) {
   const current = v2Task(db, state.taskId);
   const fresh = current?.revision === state.revision ? current : null;
+  if (fresh && !validateStoredV2TaskStage(db, audit, fresh)) return null;
   const change = decideTaskFlowChange(
     fresh ?? state,
     taskFlowFromAnyState.escalateExecutorQuestion,
@@ -638,6 +640,12 @@ export function answerExecutorQuestion(
         grounding: PlannerQuestionGrounding;
       },
 ) {
+  const current = v2Task(db, state.taskId);
+  if (
+    current?.revision !== state.revision ||
+    !validateStoredV2TaskStage(db, audit, current)
+  )
+    return { ok: false, error: "stage-record-rejected" } as const;
   const note = readGoalNote(db, state.goalId);
   if (!note) throw new Error("missing-goal-note");
   const provenance: GoalNoteProvenance = {

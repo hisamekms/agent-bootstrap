@@ -8308,6 +8308,52 @@ test("a boundary exception during a host outage probe audits the end of its wait
   assert.ok(observeHostRecovery(f.store).outage);
 });
 
+for (const boundary of [false, true]) {
+  test(`a malformed stage record leaves its probe wait open on ${boundary ? "boundary failure" : "stage failure"}`, async () => {
+    let now = Date.now();
+    let probing = false;
+    using f = fixture({
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      workerObservation: transientWorker(() => now),
+      async onOpen() {
+        if (!probing) return;
+        const { hostOutageProbe } = f.store.requireConductorExecution();
+        assert.ok(hostOutageProbe);
+        corruptStageCollisions(f.store, hostOutageProbe.taskId);
+        throw boundary
+          ? new ClaudeRunError("credential-leak")
+          : new Error("verification-config-changed");
+      },
+    });
+    const conductor = f.conductor();
+    await detectOutage(f, conductor, () => now);
+    now += 30_000;
+    probing = true;
+
+    assert.equal(await conductor.tick(), true);
+
+    const { probe, finished } = f.store.workflowRead(latestHostOutageProbe)!;
+    assert.equal(finished, 1);
+    assert.partialDeepStrictEqual(f.store.v2Task(probe.taskId), {
+      revision: probe.revision,
+      journalAttempt: probe.journalAttempt,
+      holdReason: null,
+      collisions: -1,
+    });
+    const events = f.store.listEvents({ subjectId: probe.taskId, limit: 30 });
+    assert.ok(
+      !events.some(({ kind }) => kind === "task.recovery-wait-finished"),
+    );
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+      { request: { actor: "host", route: "stage-record" } },
+    );
+    assert.ok(observeHostRecovery(f.store).outage);
+  });
+}
+
 test("a non-boundary probe exception records its reason and ends the outage", async () => {
   let now = Date.now();
   let probing = false;
@@ -11878,6 +11924,37 @@ test("a screened Planner answer is recorded while the Conductor drains", async (
   assert.equal(restarted.store.v2Task(f.taskId)?.stage, "check");
 });
 
+test("a malformed stage record leaves a screened Planner answer unwritten", async () => {
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => {
+      corruptStageCollisions(f.store, f.taskId);
+      return plannerAnswer("Use the base order.");
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const note = f.store.getGoalNote(f.goalId);
+  const state = f.stage();
+
+  await conductor.tick();
+
+  assert.deepEqual(f.stage(), { ...state, collisions: -1 });
+  assert.deepEqual(f.store.getGoalNote(f.goalId), note);
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.question?.pending, true);
+  const events = f.store.listEvents({ subjectId: f.taskId, limit: 30 });
+  assert.ok(
+    !events.some(({ kind }) =>
+      ["policy.gray-allowed", "task.question-answered"].includes(kind),
+    ),
+  );
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+    { request: { actor: "host", route: "stage-record" } },
+  );
+});
+
 test("Planner elapsed time counts against the Task recovery budget", async () => {
   let time = Date.parse(at);
   const turnDurationMs = 1100;
@@ -13781,6 +13858,39 @@ test("Workplace reconciles a ready Concierge after losing the repair outcome wri
   const now = operatorNow({ store: recovered.store, target: "fixture" });
   assert.equal(now.repairs[0]?.status, "fixed");
   assert.equal(now.repairBanner, null);
+});
+
+test("Workplace repair rejects a malformed stage record and leaves another Task writable", async () => {
+  let saved: ReturnType<typeof env.stage> | undefined;
+  using env = fixture({
+    investigator: {
+      investigate: async () =>
+        diagnose("restart-workplace-component", "infrastructure"),
+      workplaceRepair: {
+        available: () => true,
+        async restart() {
+          corruptStageCollisions(env.store, env.taskId);
+          saved = env.stage();
+          return true;
+        },
+      },
+    },
+  });
+  holdForDiagnosis(env, "env-missing");
+
+  await env.conductor().tick();
+
+  assert.ok(saved);
+  assert.deepEqual(env.stage(), saved);
+  const events = env.store.listEvents({ subjectId: env.taskId, limit: 30 });
+  assert.ok(!events.some(({ kind }) => kind === "task.repair-action-finished"));
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+    { request: { actor: "host", route: "stage-record" } },
+  );
+  const sibling = secondInvestigatorTask(env);
+  holdForDiagnosis(env, "host-error", sibling);
+  assert.equal(env.store.v2Task(sibling)?.holdReason, "host-error");
 });
 
 test("Repair records a local ab Task draft and never registers it", async () => {

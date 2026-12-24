@@ -3312,11 +3312,18 @@ export class TaskPublisher {
           answerer: alreadyAppliedAnswerer,
         });
         rebase.result({ base: main, head: null, result: result.result }, audit);
-        return transitionV2Task(db, audit, state.taskId, state.revision, {
-          stage: state.stage,
-          reason: result.result,
-          holdReason: "withdraw-pending",
-        })!;
+        const changed = transitionV2Task(
+          db,
+          audit,
+          state.taskId,
+          state.revision,
+          {
+            stage: state.stage,
+            reason: result.result,
+            holdReason: "withdraw-pending",
+          },
+        );
+        if (!changed) throw new ChangedTask();
       });
       this.#o.wakeConductor?.();
       this.wake();

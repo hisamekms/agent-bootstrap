@@ -118,6 +118,7 @@ import {
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
   saveV2CheckEvidence,
+  validateStoredV2TaskStage,
   v2RecoverySnapshot,
   v2RecoveryWait,
   v2ExecutorCheckpoint,
@@ -314,6 +315,13 @@ function finishWorkplaceRepair(
     )
       return false;
     const current = v2Task(db, taskId);
+    if (
+      current?.revision === revision &&
+      !validateStoredV2TaskStage(db, audit, current)
+    ) {
+      conductorResult(store, "failed");
+      return false;
+    }
     const repair = latestRepair(db, taskId);
     recordRepairActionOutcome(
       audit,
@@ -344,7 +352,8 @@ function finishWorkplaceRepair(
       ...change,
       reason: fixed ? "repair-action-fixed" : "repair-action-failed",
       ...(exhausted && { investigatorOriginalHold: current.holdReason! }),
-    })!;
+    });
+    if (!next) throw new InvestigatorHoldRejected();
     recordRepair(
       audit,
       next,

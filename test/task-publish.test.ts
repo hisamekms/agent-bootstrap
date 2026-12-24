@@ -2770,6 +2770,81 @@ function registerHumanTask(f: ReturnType<typeof fixture>) {
   return fixture({ db: f, goalId: f.goalId, taskId: registration.taskId });
 }
 
+test("direct merge rejects a malformed stage record and leaves the store writable", async () => {
+  using f = fixture();
+  await prepareMergeWait(f);
+  const before = f.stage();
+  assert.equal(before.stage, "merge-queue");
+  const reviewDigest = f.store.v2TaskOperatorView(f.taskId)?.merge
+    ?.reviewDigest;
+  assert.ok(reviewDigest);
+  corruptStageCollisions(f.store, f.taskId);
+  const events = f.events();
+
+  for (const revision of [before.revision, before.revision - 1])
+    assert.throws(
+      () =>
+        f.store.operatorV2TaskMerge(
+          f.taskId,
+          revision,
+          "squash",
+          "operator-ui",
+          reviewDigest,
+        ),
+      { code: "invalid-params" },
+    );
+
+  assert.deepEqual(f.stage(), { ...before, collisions: -1 });
+  const [rejection, ...remaining] = f.events();
+  assert.deepEqual(remaining, events);
+  assert.partialDeepStrictEqual(rejection, {
+    kind: "task.hold-command-rejected",
+    data: {
+      revision: before.revision,
+      request: { actor: "operator", origin: "operator-ui", route: "merge" },
+    },
+  });
+  const sibling = registerHumanTask(f);
+  sibling.ready();
+  assert.equal(sibling.stage().stage, "human-review");
+});
+
+test("a stage record made malformed by rebase leaves the already-applied decision unwritten", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  const before = f.stage();
+  f.main(newMain);
+  f.git.rebase = async (_, ontoMain, authorize) => {
+    authorize();
+    corruptStageCollisions(f.store, f.taskId);
+    return { result: "already-applied", ontoMain, patchIdBefore: digest };
+  };
+
+  await publisher.tick();
+
+  assert.deepEqual(f.stage(), { ...before, collisions: -1 });
+  assert.ok(
+    !f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.already-applied" ||
+          (kind === "task.publish-result" &&
+            (data as { step?: string }).step === "rebase"),
+      ),
+  );
+  assert.partialDeepStrictEqual(f.events()[0], {
+    kind: "task.hold-command-rejected",
+    data: { request: { actor: "host", route: "stage-record" } },
+  });
+  const sibling = registerHumanTask(f);
+  sibling.ready();
+  assert.equal(sibling.stage().stage, "human-review");
+});
+
 test("a malformed stage record is skipped while the same Goal publishes its sibling", async () => {
   using f = fixture();
   const sibling = registerHumanTask(f);

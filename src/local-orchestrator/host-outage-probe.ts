@@ -156,15 +156,14 @@ export function finishHostOutageProbe(
   });
   // 無効な Task でも共有の試行枠は解放し、Task の待ちの記録は残す。
   const state = v2Task(db, probe.taskId);
-  if (state && !validateStoredV2TaskStage(db, audit, state)) return;
+  if (!state || !validateStoredV2TaskStage(db, audit, state)) return false;
   if (rejectedHold)
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "human");
-  if (retainJournal) return;
-  if (state?.revision !== probe.revision) return;
+  if (retainJournal || state.revision !== probe.revision) return true;
   const expired = now >= probe.deadlineMs;
   if (expired && !rejectedHold)
     finishV2RecoveryWait(db, audit, state.taskId, probe.wait, now, "human");
-  transitionV2Task(db, audit, state.taskId, state.revision, {
+  return !!transitionV2Task(db, audit, state.taskId, state.revision, {
     stage: state.stage,
     reason: expired ? "recovery-deadline-passed" : "host-outage-probe-finished",
     holdReason: expired

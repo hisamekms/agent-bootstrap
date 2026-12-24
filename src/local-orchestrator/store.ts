@@ -338,6 +338,7 @@ import {
   plannerOverturnPendingHold,
   questionAnswerCredentialHold,
   taskRoundLimit,
+  terminalTaskStage,
   type PlannerOverturnSource,
 } from "../generated/domain/Workflow.ts";
 import { strictSources } from "./proposal-screening.ts";
@@ -4173,6 +4174,7 @@ export class OrchestratorStore {
         origin,
       });
       if (!result.ok) throw new OrchestratorStoreError("invalid-transition");
+      if (!result.next) throw new OperatorTaskFlowRejected(state);
       const card = question.question?.card;
       if (card)
         recordHumanDecision(
@@ -4227,7 +4229,18 @@ export class OrchestratorStore {
     return this.#writeV2OperatorChange(plannerOverturnRequest, (db, audit) => {
       const taskId = this.#taskId(identifier(taskKey));
       const current = v2Task(db, taskId);
-      if (current && !validStoredV2TaskStage(current))
+      // 往復回数だけが -1 の場合は、旧実装の TaskFlow 拒否を維持する。
+      const rejectedRoundTrips =
+        current?.roundTrips === -1 &&
+        validStoredV2TaskStage({ ...current, roundTrips: 0 });
+      if (
+        current &&
+        !terminalTaskStage(current.stage) &&
+        !validStoredV2TaskStage(current) &&
+        (!rejectedRoundTrips ||
+          (expectedRevision !== undefined &&
+            current.revision !== expectedRevision))
+      )
         throw new OperatorTaskFlowRejected(current, "invalid-params");
       if (
         expectedRevision !== undefined &&
@@ -4249,6 +4262,8 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError(availability.error);
       const { state, answer } = availability;
       const merged = state.stage === "done";
+      if (!merged && rejectedRoundTrips)
+        throw new OperatorTaskFlowRejected(state);
       const correction = replacePlannerAnswer(
         db,
         audit,
@@ -4288,10 +4303,11 @@ ${text}`,
           state,
           taskFlowFromAnyState.queuePlannerOverturn,
         );
-        transitionV2Task(db, audit, taskId, state.revision, {
+        const queued = transitionV2Task(db, audit, taskId, state.revision, {
           ...change,
           reason: plannerOverturnPendingHold(),
         });
+        if (!queued) throw new OperatorTaskFlowRejected(state);
         return { ok: true as const, delivery: "pending" as const };
       }
       const revised = this.#applyPlannerOverturn(db, audit, state, "Immediate");
@@ -4344,11 +4360,19 @@ ${text}`,
           code: boundary.code,
         }),
       );
-    if (boundary && !boundaryChange)
+    // 従来の TaskFlow 拒否は段階と保留を含めて記録する。
+    if (
+      boundary &&
+      !boundaryChange &&
+      (validStoredV2TaskStage(state) ||
+        (state.roundTrips === -1 &&
+          validStoredV2TaskStage({ ...state, roundTrips: 0 })))
+    )
       return recordRejectedTaskHold(db, audit, state, {
         ...plannerOverturnRequest,
         route: "overturn-planner-answer-boundary",
       });
+    if (!validateStoredV2TaskStage(db, audit, state)) return;
     // A recovered execution may have stopped before settling its Check run.
     for (const { id: runId } of db
       .query<{ id: string }>(
@@ -4363,8 +4387,7 @@ ${text}`,
       if (
         probe &&
         latest?.probe.executionId === probe.executionId &&
-        !latest.finished
-      ) {
+        !latest.finished &&
         finishHostOutageProbe(
           db,
           audit,
@@ -4373,7 +4396,8 @@ ${text}`,
           "failed",
           undefined,
           true,
-        );
+        )
+      ) {
         finishV2RecoveryWait(
           db,
           audit,
@@ -4426,9 +4450,13 @@ ${text}`,
       patchId: null,
       checkDigest: null,
     });
+    if (!changed) {
+      if (source !== "Pending") throw new OperatorTaskFlowRejected(state);
+      return null;
+    }
     if (
       rebuildPending &&
-      changed?.stage === "implement" &&
+      changed.stage === "implement" &&
       changed.journalAttempt > state.journalAttempt
     )
       audit.append("task.collision-rebuild-carried", "task", taskId, {
@@ -4518,9 +4546,16 @@ ${text}`,
       throw new OrchestratorStoreError("approval-forbidden");
     if (!isTaskMergeMethod(method))
       throw new OrchestratorStoreError("merge-method-unsupported");
-    return this.workflowWrite((db, audit) => {
+    const request = {
+      actor: "operator",
+      origin: channel,
+      route: "merge",
+    } as const;
+    return this.#writeV2OperatorChange(request, (db, audit) => {
       this.#assertNoRunningV2HostCheck();
       const state = v2Task(db, this.#taskId(identifier(taskId)));
+      if (state && !validStoredV2TaskStage(state))
+        throw new OperatorTaskFlowRejected(state, "invalid-params");
       if (state) this.#assertGoalNotDiscarding(state.goalId);
       if (
         !state ||
@@ -4569,7 +4604,8 @@ ${text}`,
       const updated = transitionV2Task(db, audit, state.taskId, revision, {
         stage: state.stage,
         reason: "merge-authorized",
-      })!;
+      });
+      if (!updated) throw new OperatorTaskFlowRejected(state);
       return { queued: true as const, revision: updated.revision };
     });
   }
@@ -5086,7 +5122,8 @@ ${text}`,
           taskFlowFromAnyState.resumeMergeMethod,
         ),
         reason: "operator-resume",
-      })!;
+      });
+      if (!resumed) throw new OperatorTaskFlowRejected(current);
       const approval = v2MergeApproval(
         db,
         resumed,

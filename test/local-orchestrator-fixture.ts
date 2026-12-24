@@ -104,18 +104,20 @@ export function corruptStageCollisions(
   taskId: string,
 ) {
   store.workflowWrite((db) => {
-    const revisionTrigger = db
+    const stageTriggers = db
       .query<{ sql: string }>(
-        "SELECT sql FROM sqlite_schema WHERE name = 'task_stages_revision_update'",
+        `SELECT sql FROM sqlite_schema WHERE name IN
+         ('task_stages_revision_update', 'task_stages_no_terminal_update')`,
       )
-      .get()!;
+      .all();
     db.exec("PRAGMA ignore_check_constraints = ON");
     try {
-      db.exec("DROP TRIGGER task_stages_revision_update");
+      db.exec(`DROP TRIGGER task_stages_revision_update;
+        DROP TRIGGER task_stages_no_terminal_update`);
       db.query("UPDATE task_stages SET collisions = -1 WHERE task_id = ?").run(
         taskId,
       );
-      db.exec(revisionTrigger.sql);
+      for (const { sql } of stageTriggers) db.exec(sql);
     } finally {
       db.exec("PRAGMA ignore_check_constraints = OFF");
     }

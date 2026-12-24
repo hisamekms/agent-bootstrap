@@ -84,6 +84,12 @@ const wiring = [
     'route: "wrong-route",',
   ],
   [
+    "direct Planner overturn rejection records Workplace for a negative round-trip count",
+    "if (!merged && rejectedRoundTrips)\n        throw new OperatorTaskFlowRejected(state);",
+    'if (!merged && rejectedRoundTrips)\n        throw new OperatorTaskFlowRejected(state, "invalid-params");',
+    "direct Planner overturn rejection records Workplace",
+  ],
+  [
     "Planner overturn boundary rejection records Workplace",
     'route: "overturn-planner-answer-boundary",',
     'route: "wrong-route",',
@@ -107,6 +113,11 @@ const wiring = [
     "pending Planner overturn after settlement",
     'this.#applyPlannerOverturn(db, audit, state, "Pending")',
     'this.#applyPlannerOverturn(db, audit, state, "Immediate")',
+  ],
+  [
+    "pending Planner overturn leaves a running Check untouched when the stage record is malformed",
+    "if (!validateStoredV2TaskStage(db, audit, state)) return;",
+    "",
   ],
   [
     "resume Planner boundary credential-leak",
@@ -184,7 +195,13 @@ if (import.meta.main) {
       modelFile,
       commands.map((command) => [`requires:${command}`, "requires:"] as const),
     ],
-    [storeFile, wiring.map(([label]) => [`wiring:${label}`, label] as const)],
+    [
+      storeFile,
+      wiring.map(
+        ([label, , , pattern]) =>
+          [`wiring:${label}`, pattern ?? label] as const,
+      ),
+    ],
   ] as const) {
     for (const [selection, pattern] of mutations) {
       const { status, output } = runTaskResumeTests(selection, file, pattern);
