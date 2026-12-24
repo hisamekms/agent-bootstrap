@@ -9,6 +9,8 @@ import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 const workflow = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/workflow-store.ts";
 const orchestrator = "src/local-orchestrator/store.ts";
+const conductor = "src/local-orchestrator/conductor-runtime.ts";
+const investigator = "src/local-orchestrator/investigator-runtime.ts";
 const publisher = "src/publish/tasks.ts";
 const model = readFileSync(workflow, "utf8");
 const tree = ts.createSourceFile(workflow, model, ts.ScriptTarget.Latest);
@@ -89,7 +91,84 @@ const boundaries = [
 const probe = "automaticRetryAttempt(\n";
 const operatorStageGuard =
   'if (state && !validStoredV2TaskStage(state))\n        throw new OperatorTaskFlowRejected(state, "invalid-params");';
+const hostOutcomes = [
+  {
+    label: "mark a rejected stage result as applied",
+    path: orchestrator,
+    before: "!stageRejected &&\n        (execution.applyingResult ||",
+    after: "(execution.applyingResult ||",
+  },
+  {
+    label:
+      "write stage feedback or a Check result before validating the saved stage",
+    path: conductor,
+    before: "if (current && !validateStoredV2TaskStage(db, audit, current))",
+    after: "if (false)",
+  },
+  {
+    label: "finish an expired wait before validating the saved stage",
+    path: conductor,
+    before: "const current = currentV2TaskForWrite(db, audit, state);",
+    after: "const current = v2Task(db, state.taskId);",
+  },
+  {
+    label: "route a scope request before validating the saved stage",
+    path: conductor,
+    before:
+      "!currentV2TaskForWrite(db, audit, state) ||\n        store.v2GoalDiscardRequested",
+    after:
+      "v2Task(db, state.taskId)?.revision !== state.revision ||\n        store.v2GoalDiscardRequested",
+  },
+  {
+    label: "retry Verification before validating the saved stage",
+    path: conductor,
+    before:
+      "if (!currentV2TaskForWrite(db, audit, state)) return;\n      const probe",
+    after:
+      "if (v2Task(db, state.taskId)?.revision !== state.revision) return;\n      const probe",
+  },
+  {
+    label:
+      "record recovery from an actor failure before validating the saved stage",
+    path: conductor,
+    before:
+      "if (!currentV2TaskForWrite(db, audit, state)) return;\n      if (\n        !probeNetworkFailure",
+    after:
+      "if (v2Task(db, state.taskId)?.revision !== state.revision) return;\n      if (\n        !probeNetworkFailure",
+  },
+  {
+    label: "record an Investigator outcome before validating the saved stage",
+    path: investigator,
+    before:
+      "!currentV2TaskForWrite(db, audit, state) ||\n          v2InvestigatorRun(db, state)?.executionId !== launch.executionId",
+    after:
+      "v2Task(db, state.taskId)?.revision !== state.revision ||\n          v2InvestigatorRun(db, state)?.executionId !== launch.executionId",
+  },
+  {
+    label:
+      "record a Planner replacement failure before validating the saved stage",
+    path: investigator,
+    before:
+      "!currentV2TaskForWrite(db, audit, state) ||\n        (authorizedExecution &&",
+    after:
+      "v2Task(db, state.taskId)?.revision !== state.revision ||\n        (authorizedExecution &&",
+  },
+  ...[
+    ["scope", "{ executionId }"],
+    [
+      "infrastructure retry",
+      '{\n          stageFailure: "verification-infrastructure",\n        }',
+    ],
+    ["actor failure", "{\n          stageFailure: failure.code,\n        }"],
+  ].map(([route, evidence]) => ({
+    label: `record the ${route} outcome after a rejected probe settlement`,
+    path: conductor,
+    before: `!this.#finishProbeStage(db, audit, probe, ${evidence})`,
+    after: `!this.#finishProbeStage(db, audit, probe, ${evidence}) && false`,
+  })),
+];
 const wiring = [
+  ...hostOutcomes,
   {
     label: "skip stage record validation on write",
     path: store,

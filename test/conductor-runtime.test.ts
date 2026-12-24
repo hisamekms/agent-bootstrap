@@ -274,6 +274,94 @@ test("a stage audit injection rolls back the row and fences the verification sid
   );
 });
 
+function stageRecordOutcomeEvidence(
+  f: ReturnType<typeof fixture>,
+  taskId = f.taskId,
+) {
+  return f.store.workflowRead((db) => ({
+    feedback: db
+      .query("SELECT * FROM v2_check_evidence WHERE task_id = ?")
+      .all(taskId),
+    diagnoses: db
+      .query("SELECT * FROM v2_diagnoses WHERE task_id = ?")
+      .all(taskId),
+    events: db
+      .query(
+        `SELECT kind, data FROM events WHERE subject_id = ? AND kind IN (
+          'footprint.recorded', 'check.run-finished', 'task.check-feedback',
+          'task.review-feedback', 'task.scope-routed', 'task.investigator-finished',
+          'task.scope-replan-finished', 'task.diagnosis-replan-retry-scheduled',
+          'task.repair-state', 'task.repair-action-authorized', 'task.recovery-duration',
+          'task.recovery-attempt', 'task.recovery-wait-finished', 'conductor.result-applied')
+        ORDER BY rowid`,
+      )
+      .all(taskId),
+  }));
+}
+
+async function assertStageRecordOutcomeContained(
+  f: ReturnType<typeof fixture>,
+  conductor: ReturnType<typeof f.conductor>,
+  saved: ReturnType<typeof f.stage>,
+  evidence: ReturnType<typeof stageRecordOutcomeEvidence>,
+) {
+  const assertRejected = () => {
+    assert.deepEqual(f.stage(), { ...saved, collisions: -1 });
+    assert.deepEqual(stageRecordOutcomeEvidence(f), evidence);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      {
+        revision: saved.revision,
+        recordRevision: String(saved.revision),
+        request: { actor: "host", route: "stage-record" },
+      },
+    ]);
+  };
+  assertRejected();
+  const sibling = secondInvestigatorTask(f);
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(sibling)?.stage, "implement");
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.store.v2Task(sibling)?.stage, "check");
+  assertRejected();
+}
+
+for (const [label, stage, check, review] of [
+  ["Worker", "implement", "pass", "pass"],
+  ["Verification pass", "check", "pass", "pass"],
+  ["Verification revise", "check", "revise", "pass"],
+  ["Verification infrastructure retry", "check", "infra", "pass"],
+  ["Review revise", "ai-review", "pass", "revise"],
+  ["Review concern", "ai-review", "pass", "concern"],
+] as const) {
+  test(`a stage record malformed during ${label} leaves the host outcome unwritten`, async () => {
+    let saved: ReturnType<typeof f.stage> | undefined;
+    const corrupt = () => {
+      if (saved) return;
+      saved = f.stage();
+      corruptStageCollisions(f.store, f.taskId);
+    };
+    using f = fixture({
+      goalConcurrency: 2,
+      check,
+      review,
+      ...(stage === "implement" && { workerObservation: corrupt }),
+      ...(stage === "check" && { verifyObservation: corrupt }),
+      ...(stage === "ai-review" && { reviewerObservation: corrupt }),
+    });
+    const conductor = f.conductor();
+    for (let turn = 0; turn < stages.indexOf(stage); turn++)
+      assert.equal(await conductor.tick(), true);
+    assert.equal(f.stage().stage, stage);
+    const evidence = stageRecordOutcomeEvidence(f);
+
+    await conductor.tick();
+
+    assert.ok(saved);
+    assert.equal(saved.stage, stage);
+    await assertStageRecordOutcomeContained(f, conductor, saved, evidence);
+  });
+}
+
 test("a scope grant audit failure prevents the candidate from reaching Check", async () => {
   using f = fixture({
     changes: [{ path: "elsewhere/explanation.md", newMode: "100644" }],
@@ -4595,6 +4683,32 @@ function journalScopeRequest(f: InvestigatorFixture) {
   );
 }
 
+test("a stage record malformed during scope routing leaves the host outcome unwritten", async () => {
+  let saved: ReturnType<typeof f.stage> | undefined;
+  using f = fixture({
+    goalConcurrency: 2,
+    async runWorker(taskId) {
+      if (taskId === f.taskId) throw new WorkerNeedsScopeError(scopeEvidence);
+    },
+    async readV2Note() {
+      assert.equal(saved, undefined);
+      saved = f.stage();
+      f.store.withoutConductorExecution(() =>
+        corruptStageCollisions(f.store, f.taskId),
+      );
+      return Buffer.from(scopeReason);
+    },
+  });
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  const evidence = stageRecordOutcomeEvidence(f);
+
+  await conductor.tick();
+
+  assert.ok(saved);
+  await assertStageRecordOutcomeContained(f, conductor, saved, evidence);
+});
+
 test("v2 routes repeated needs-scope directly to Planner and applies the consecutive Goal limit", async () => {
   let replans = 0;
   let diagnoses = 0;
@@ -5013,6 +5127,38 @@ async function enterScopeReplan(f: InvestigatorFixture) {
   assert.equal(f.stage().holdReason, "scope-replan");
   return conductor;
 }
+
+test("a stage record malformed during a Planner replacement leaves the failure outcome unwritten", async () => {
+  let saved: ReturnType<typeof f.stage> | undefined;
+  let evidence: ReturnType<typeof stageRecordOutcomeEvidence> | undefined;
+  using f = fixture({
+    goalConcurrency: 2,
+    async runWorker(taskId) {
+      if (taskId === f.taskId) throw new WorkerNeedsScopeError(scopeEvidence);
+    },
+    readV2Note: async () => Buffer.from(scopeReason),
+    investigator: {
+      goalPlanner: {
+        ...replacementPlanner(),
+        async run() {
+          saved = f.stage();
+          evidence = stageRecordOutcomeEvidence(f);
+          f.store.withoutConductorExecution(() =>
+            corruptStageCollisions(f.store, f.taskId),
+          );
+          throw new GoalPlannerFailure("planner-actor-failed", true);
+        },
+      },
+    },
+  });
+  const conductor = await enterScopeReplan(f);
+
+  await conductor.tick();
+
+  assert.ok(saved);
+  assert.ok(evidence);
+  await assertStageRecordOutcomeContained(f, conductor, saved, evidence);
+});
 
 for (const [failure, reason] of [
   ["main advances", "stale-planner-answer"],
@@ -6925,6 +7071,29 @@ test("a malformed stage record cannot resume an otherwise due recovery wait", as
   }
 });
 
+test("a stage record malformed during an expired wait leaves the host outcome unwritten", async () => {
+  using f = fixture({ clock: () => Date.parse(at) + 60_000 });
+  const saved = seedAutomaticWait(
+    f,
+    "implement",
+    "transient-stage-retry",
+    dueCondition,
+  );
+  const evidence = stageRecordOutcomeEvidence(f);
+  const readWaiting = f.store.waitingV2Tasks.bind(f.store);
+  f.store.waitingV2Tasks = () => {
+    const waiting = readWaiting();
+    assert.equal(waiting[0]?.state.revision, saved.revision);
+    f.store.waitingV2Tasks = readWaiting;
+    corruptStageCollisions(f.store, f.taskId);
+    return waiting;
+  };
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), false);
+
+  await assertStageRecordOutcomeContained(f, conductor, saved, evidence);
+});
+
 function automaticOutage(f: ReturnType<typeof fixture>) {
   return f.store.workflowWrite((_db, audit) =>
     audit.append("project.stall-outage-detected", "project", "project", {
@@ -7269,6 +7438,123 @@ async function detectOutage(
   );
   assert.ok(observeHostRecovery(f.store).outage);
   return sibling;
+}
+
+for (const mode of ["scope", "infrastructure", "actor failure"] as const) {
+  test(`a stage record malformed during probe settlement stops the ${mode} outcome`, async () => {
+    let now = Date.now();
+    let probing = false;
+    let workersOffline = mode === "scope";
+    let observed:
+      | {
+          taskId: string;
+          evidence: ReturnType<typeof stageRecordOutcomeEvidence>;
+        }
+      | undefined;
+    const capture = () => {
+      const { hostOutageProbe } = f.store.requireConductorExecution();
+      assert.ok(hostOutageProbe);
+      const { taskId } = hostOutageProbe;
+      observed = { taskId, evidence: stageRecordOutcomeEvidence(f, taskId) };
+    };
+    using f = fixture({
+      clock: () => now,
+      observedRecovery: true,
+      goalConcurrency: 3,
+      workerObservation(id, result) {
+        if (workersOffline && !probing) transientWorker(() => now)(id, result);
+      },
+      ...(mode === "scope" && {
+        async runWorker() {
+          if (!probing) return;
+          capture();
+          throw new WorkerNeedsScopeError(scopeEvidence);
+        },
+        readV2Note: async () => Buffer.from(scopeReason),
+      }),
+      ...(mode !== "scope" && {
+        check: "infra" as const,
+        verifyObservation(id, result) {
+          if (!probing) {
+            transientWorker(() => now)(id, result);
+            return;
+          }
+          capture();
+          if (mode === "actor failure") {
+            result.outcome = "failed";
+            result.failure = { class: "usage-limit", tail: "usage limited" };
+          }
+        },
+      }),
+    });
+    const conductor = f.conductor();
+    if (mode === "scope") {
+      await detectOutage(f, conductor, () => now);
+      now += 30_000;
+    } else {
+      for (let turn = 0; turn < 3; turn++) await conductor.tick();
+      const retry = f.store.v2TaskOperatorView(f.taskId)?.recoveryWait?.stop
+        .condition;
+      assert.ok(retry?.kind === "time");
+      addOutageTask(f, "First Executor network fault");
+      addOutageTask(f, "Second Executor network fault");
+      now += 100;
+      workersOffline = true;
+      for (let turn = 0; turn < 4; turn++) await conductor.tick();
+      assert.equal(
+        f.store.observeTaskStalls({}, () => Math.max(Date.now(), now)),
+        true,
+      );
+      now = retry.retryAtMs;
+    }
+    // 結果の入り口では正しい行を返し、probe 枠の終了監査を書いた時点で壊す。
+    // SQLite の整数には入るが、段階の回数としては範囲外の値を使う。
+    const guard = f.store.workflowRead((db) => {
+      const row = db
+        .query<{ sql: string }>(
+          "SELECT sql FROM sqlite_schema WHERE name = 'task_stages_revision_update'",
+        )
+        .get()!;
+      db.exec(`DROP TRIGGER task_stages_revision_update;
+        CREATE TEMP TRIGGER corrupt_probe_stage AFTER INSERT ON events
+        WHEN NEW.kind = 'project.stall-outage-probe-finished'
+        BEGIN
+          UPDATE task_stages SET collisions = 9007199254740992
+          WHERE task_id = json_extract(NEW.data, '$.taskId');
+        END;`);
+      return row.sql;
+    });
+    try {
+      probing = true;
+      await conductor.tick();
+    } finally {
+      f.store.workflowRead((db) => {
+        db.exec("DROP TRIGGER corrupt_probe_stage");
+        db.exec(guard);
+      });
+    }
+    assert.ok(observed);
+    const { taskId, evidence } = observed;
+    const { probe, finished, result } = f.store.workflowRead(
+      latestHostOutageProbe,
+    )!;
+    assert.equal(probe.taskId, taskId);
+    assert.equal(finished, 1);
+    assert.equal(result, mode === "scope" ? "succeeded" : "stage-failed");
+    assert.partialDeepStrictEqual(f.store.v2Task(taskId), {
+      revision: probe.revision,
+      collisions: 9007199254740992,
+      holdReason: null,
+    });
+    assert.deepEqual(stageRecordOutcomeEvidence(f, taskId), evidence);
+    assert.partialDeepStrictEqual(
+      f.store
+        .listEvents({ subjectId: taskId, limit: 30 })
+        .find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+      { request: { actor: "host", route: "stage-record" } },
+    );
+    assert.ok(observeHostRecovery(f.store).outage);
+  });
 }
 
 for (const action of ["reply", "replan", "audit-failure"] as const) {
@@ -9727,6 +10013,30 @@ test("a zero transient wait deadline produces a deadline hold without a budget c
   );
 });
 
+test("a stage record malformed during a transient failure leaves the deadline outcome unwritten", async () => {
+  const now = Date.parse(at);
+  let saved: ReturnType<typeof f.stage> | undefined;
+  using f = fixture({
+    clock: () => now,
+    goalConcurrency: 2,
+    recovery: { recoveryDeadlineMs: 0 },
+    workerObservation(id, observed) {
+      if (saved) return;
+      saved = f.stage();
+      transientWorker(() => now)(id, observed);
+      corruptStageCollisions(f.store, f.taskId);
+    },
+  });
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  const evidence = stageRecordOutcomeEvidence(f);
+
+  await conductor.tick();
+
+  assert.ok(saved);
+  await assertStageRecordOutcomeContained(f, conductor, saved, evidence);
+});
+
 test("an infrastructure retry allowance belongs to the current Check visit", async () => {
   const options: Options = { check: "infra", maxRetries: 1 };
   using f = fixture(options);
@@ -12085,6 +12395,38 @@ function holdForDiagnosis(
 function routing(env: InvestigatorFixture, taskId = env.taskId) {
   return env.store.workflowRead((db) => v2Diagnosis(db, taskId)?.decision);
 }
+
+test("a stage record malformed during Investigator execution leaves the host outcome unwritten", async () => {
+  let saved: ReturnType<typeof f.stage> | undefined;
+  let evidence: ReturnType<typeof stageRecordOutcomeEvidence> | undefined;
+  using f = fixture({
+    goalConcurrency: 2,
+    investigator: {
+      async investigate() {
+        saved = f.stage();
+        evidence = stageRecordOutcomeEvidence(f);
+        f.store.withoutConductorExecution(() =>
+          corruptStageCollisions(f.store, f.taskId),
+        );
+        return diagnose("restart-workplace-component", "infrastructure");
+      },
+      workplaceRepair: {
+        available: () => true,
+        async restart() {
+          return assert.fail("A malformed stage cannot authorize the repair");
+        },
+      },
+    },
+  });
+  holdForDiagnosis(f, "env-missing");
+  const conductor = f.conductor();
+
+  await conductor.tick();
+
+  assert.ok(saved);
+  assert.ok(evidence);
+  await assertStageRecordOutcomeContained(f, conductor, saved, evidence);
+});
 
 for (const hasEvidence of [true, false]) {
   test(`Executor environment preparation handles ${hasEvidence ? "a host-observed fetch failure" : "a build failure without host evidence"}`, async () => {

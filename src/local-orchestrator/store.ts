@@ -3124,13 +3124,21 @@ export class OrchestratorStore {
       ? this.requireConductorExecution(expected)
       : this.currentConductorExecution;
     if (!execution) return this.#workflowWrite(write);
-    const { result, next } = this.#workflowWrite((db, audit) => {
+    const { result, next, stageRejected } = this.#workflowWrite((db, audit) => {
       execution.assertCurrent(db);
-      const result = write(db, audit);
+      let stageRejected = false;
+      const result = write(db, {
+        ...audit,
+        rejectStageRecord(taskId) {
+          if (taskId === execution.target.task?.taskId) stageRejected = true;
+        },
+      });
       const next = execution.readVersion(db);
+      // The rejection commits with the audit, without applying the result.
       if (
-        execution.applyingResult ||
-        JSON.stringify(next) !== JSON.stringify(execution.expected)
+        !stageRejected &&
+        (execution.applyingResult ||
+          JSON.stringify(next) !== JSON.stringify(execution.expected))
       )
         audit.append(
           "conductor.result-applied",
@@ -3143,10 +3151,11 @@ export class OrchestratorStore {
             outcome: execution.outcome ?? "succeeded",
           },
         );
-      return { result, next };
+      return { result, next, stageRejected };
     });
     execution.expected = next;
     execution.applyingResult = false;
+    if (stageRejected) execution.outcome = "failed";
     return result;
   }
 

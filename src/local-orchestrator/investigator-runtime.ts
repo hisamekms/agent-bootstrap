@@ -112,6 +112,7 @@ import {
 } from "./task-hold-rejection.ts";
 import {
   collisionLimit,
+  currentV2TaskForWrite,
   plannerActiveTasks,
   MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
@@ -631,7 +632,7 @@ export async function tickInvestigator(
       if (context.reviewConcernExpired) {
         const changed = writeOutcome((db, audit) => {
           if (
-            v2Task(db, state.taskId)?.revision !== state.revision ||
+            !currentV2TaskForWrite(db, audit, state) ||
             store.v2GoalDiscardRequested(state.goalId) ||
             v2InvestigatorRun(db, state) ||
             hasLiveWork(db, state.taskId)
@@ -683,7 +684,7 @@ export async function tickInvestigator(
       if (repeated && !context.repair && !reviewConcern) {
         if (attachment) return [];
         const changed = writeOutcome((db, audit) => {
-          if (v2Task(db, state.taskId)?.revision !== state.revision) return;
+          if (!currentV2TaskForWrite(db, audit, state)) return;
           const change = requireInvestigatorHold(
             db,
             state,
@@ -753,7 +754,7 @@ export async function tickInvestigator(
       if (boundary) recordConductorBoundary(store, boundary, execution);
       return !!writeOutcome((db, audit) => {
         if (
-          v2Task(db, state.taskId)?.revision !== state.revision ||
+          !currentV2TaskForWrite(db, audit, state) ||
           store.v2GoalDiscardRequested(state.goalId) ||
           goalWaiting(store, state.goalId) ||
           goalNoteBoundaryHold(db, state.goalId) ||
@@ -800,7 +801,7 @@ export async function tickInvestigator(
       if (failure) recordConductorBoundary(store, failure);
       return !!writeOutcome((db, audit) => {
         if (
-          v2Task(db, state.taskId)?.revision !== state.revision ||
+          !currentV2TaskForWrite(db, audit, state) ||
           v2InvestigatorRun(db, state)?.executionId !== launch.executionId ||
           store.v2GoalDiscardRequested(state.goalId)
         )
@@ -1252,7 +1253,7 @@ export async function tickInvestigator(
       !!reviewConcern &&
       !!writeOutcome((db, audit) => {
         if (
-          v2Task(db, state.taskId)?.revision !== state.revision ||
+          !currentV2TaskForWrite(db, audit, state) ||
           v2InvestigatorRun(db, state) ||
           store.v2GoalDiscardRequested(state.goalId) ||
           hasLiveWork(db, state.taskId)
@@ -1303,7 +1304,7 @@ export async function tickInvestigator(
       const repair = context.repair;
       return !!writeOutcome((db, audit) => {
         if (
-          v2Task(db, state.taskId)?.revision !== state.revision ||
+          !currentV2TaskForWrite(db, audit, state) ||
           v2InvestigatorRun(db, state) ||
           store.hostCheckJob() ||
           goalWaiting(store, state.goalId) ||
@@ -1369,7 +1370,7 @@ export async function tickInvestigator(
         canStart() &&
         writeOutcome((db, audit) => {
           if (
-            v2Task(db, state.taskId)?.revision !== state.revision ||
+            !currentV2TaskForWrite(db, audit, state) ||
             v2InvestigatorRun(db, state) ||
             store.hostCheckJob() ||
             goalWaiting(store, state.goalId) ||
@@ -1715,7 +1716,7 @@ async function replan(
     recordConductorBoundary(store, reason);
     return !!writeOutcome((db, audit) => {
       if (
-        v2Task(db, state.taskId)?.revision !== state.revision ||
+        !currentV2TaskForWrite(db, audit, state) ||
         (authorizedExecution &&
           !replanAuthorized(
             db,
@@ -1763,7 +1764,10 @@ async function replan(
     );
   const scheduleRetry = (executionId: string, reason?: string) =>
     store.workflowWrite((db, audit) => {
-      if (!replanAuthorized(db, state.taskId, state.revision, executionId))
+      if (
+        !currentV2TaskForWrite(db, audit, state) ||
+        !replanAuthorized(db, state.taskId, state.revision, executionId)
+      )
         return false;
       audit.append(
         "task.diagnosis-replan-retry-scheduled",
@@ -1856,7 +1860,7 @@ async function replan(
     const authorized = writeOutcome((db, audit) => {
       const retryAt = replanRetry(db, state)?.at ?? null;
       if (
-        v2Task(db, state.taskId)?.revision !== state.revision ||
+        !currentV2TaskForWrite(db, audit, state) ||
         goalNoteBoundaryHold(db, state.goalId) ||
         replanAttemptCount(db, state) !== pending.attempts ||
         (retryAt !== null && now() < retryAt) ||

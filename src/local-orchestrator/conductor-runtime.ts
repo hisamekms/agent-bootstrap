@@ -212,6 +212,7 @@ import {
 } from "./tasks.ts";
 import {
   beginCheckRun,
+  currentV2TaskForWrite,
   isStartableV2Task,
   finishV2RecoveryWait,
   recordV2RecoveryAttempt,
@@ -243,6 +244,7 @@ import {
   MAX_V2_JOURNAL_ATTEMPT,
   v2LegacyVerificationReviewRules,
   v2PlannerOverturnBoundaryHeld,
+  validateStoredV2TaskStage,
   v2Task,
   v2SlotReleased,
   v2GoalSlotReadyEvent,
@@ -1265,8 +1267,8 @@ export class Conductor {
       )
         continue;
       const changed = store.workflowWrite((db, audit) => {
-        const current = v2Task(db, state.taskId);
-        if (!current || current.revision !== state.revision) return null;
+        const current = currentV2TaskForWrite(db, audit, state);
+        if (!current) return null;
         if (result === "hold-rejected" || result === "human") {
           const change =
             result === "human"
@@ -3424,9 +3426,11 @@ export class Conductor {
     const now = this.#durationNow();
     const durationMs = Math.floor(now - active.startedAt);
     if (!(durationMs > 0)) return;
-    this.#options.store.conductorWrite((db, audit) =>
-      recordV2RecoveryDuration(db, audit, active.state, durationMs),
-    );
+    this.#options.store.conductorWrite((db, audit) => {
+      const current = v2Task(db, taskId);
+      if (!current || !validateStoredV2TaskStage(db, audit, current)) return;
+      recordV2RecoveryDuration(db, audit, active.state, durationMs);
+    });
     active.startedAt += durationMs;
   }
 
@@ -3509,8 +3513,11 @@ export class Conductor {
     recordConductorBoundary(store, result.reason);
     this.#finishActiveRecovery(state.taskId);
     return store.conductorWrite((db, audit) => {
+      const current = v2Task(db, task.id);
+      if (current && !validateStoredV2TaskStage(db, audit, current))
+        return null;
       if (
-        v2Task(db, task.id)?.revision !== state.revision ||
+        current?.revision !== state.revision ||
         ((checkRunId ||
           (event.type === "actor-failed" &&
             event.code === "host-check-required")) &&
@@ -4120,10 +4127,13 @@ export class Conductor {
     this.#finishActiveRecovery(task.id);
     store.conductorWrite((db, audit) => {
       if (
-        v2Task(db, task.id)?.revision !== state.revision ||
+        !currentV2TaskForWrite(db, audit, state) ||
         store.v2GoalDiscardRequested(state.goalId) ||
         !this.#canContinue()
       )
+        return;
+      const probe = store.currentConductorExecution?.hostOutageProbe;
+      if (probe && !this.#finishProbeStage(db, audit, probe, { executionId }))
         return;
       if (recovered && !scopeRequestForExecution(db, task.id, executionId)) {
         store.recordTaskScopeRequest(
@@ -4207,8 +4217,6 @@ export class Conductor {
           diagnosis: true,
         });
       }
-      const probe = store.currentConductorExecution?.hostOutageProbe;
-      if (probe) this.#finishProbeStage(db, audit, probe, { executionId });
       return transitionV2Task(db, audit, task.id, state.revision, {
         ...(action === "reply" && this.#freshAttempt(state)),
         ...(handoff ?? {
@@ -4227,7 +4235,7 @@ export class Conductor {
   #holdExpiredRecovery(state: V2Task) {
     const { store } = this.#options;
     return store.conductorWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision) return false;
+      if (!currentV2TaskForWrite(db, audit, state)) return false;
       const snapshot = v2RecoverySnapshot(db, state.taskId);
       const usage = assessRecoveryBudget(
         this.#recoveryBudget,
@@ -4277,13 +4285,16 @@ export class Conductor {
     const { store } = this.#options;
     this.#finishActiveRecovery(state.taskId);
     store.conductorWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision) return;
-      before?.(db, audit);
+      if (!currentV2TaskForWrite(db, audit, state)) return;
       const probe = store.currentConductorExecution?.hostOutageProbe;
-      if (probe)
-        this.#finishProbeStage(db, audit, probe, {
+      if (
+        probe &&
+        !this.#finishProbeStage(db, audit, probe, {
           stageFailure: "verification-infrastructure",
-        });
+        })
+      )
+        return;
+      before?.(db, audit);
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",
@@ -4438,7 +4449,15 @@ export class Conductor {
     this.#finishActiveRecovery(state.taskId);
     const retryFields = { journalAttempt: state.journalAttempt + 1 };
     store.conductorWrite((db, audit) => {
-      if (v2Task(db, state.taskId)?.revision !== state.revision) return;
+      if (!currentV2TaskForWrite(db, audit, state)) return;
+      if (
+        !probeNetworkFailure &&
+        probe &&
+        !this.#finishProbeStage(db, audit, probe, {
+          stageFailure: failure.code,
+        })
+      )
+        return;
       if (run)
         finishCheckRun(db, audit, {
           runId: run.id,
@@ -4447,10 +4466,6 @@ export class Conductor {
           executionId: failure.id,
         });
       if (probeNetworkFailure) return;
-      if (probe)
-        this.#finishProbeStage(db, audit, probe, {
-          stageFailure: failure.code,
-        });
       if (hostResponse || failure.usageLimited) {
         const input: StopInput = {
           code: "rate-limited",

@@ -445,6 +445,7 @@ type WorkflowEvent =
 
 export interface WorkflowAudit {
   at: string;
+  rejectStageRecord?(taskId: string): void;
   append(
     kind: WorkflowEvent,
     subject: "goal" | "task" | "project",
@@ -1115,6 +1116,7 @@ export function validateStoredV2TaskStage(
   task: V2Task,
 ): boolean {
   if (validStoredV2TaskStage(task)) return true;
+  audit.rejectStageRecord?.(task.taskId);
   // Number で表せない revision でも SQLite の元の値で通知を一度に抑える。
   const rejected = db
     .query<{ revision: string }>(
@@ -1386,6 +1388,19 @@ const taskStageRows = `SELECT task_id AS taskId, goal_id AS goalId, stage, hold_
 
 export function v2Task(db: Connection, taskId: string): V2Task | null {
   return db.query<V2Task>(`${taskStageRows} WHERE s.task_id = ?`).get(taskId);
+}
+
+// 使用する書き込みトランザクション内で、段階に付随する記録より先に確認する。
+export function currentV2TaskForWrite(
+  db: Connection,
+  audit: WorkflowAudit,
+  expected: Pick<V2Task, "taskId" | "revision">,
+): V2Task | null {
+  const current = v2Task(db, expected.taskId);
+  return current?.revision === expected.revision &&
+    validateStoredV2TaskStage(db, audit, current)
+    ? current
+    : null;
 }
 
 export function invalidV2TaskStages(db: Connection) {
