@@ -75,8 +75,8 @@ const wiring = [
   ],
   [
     "operator resume rejection records each channel",
-    "          recordRejectedTaskHold(db, audit, current, request);",
-    "          recordRejectedTaskHold(db, audit, current);",
+    "} else recordRejectedTaskHold(db, audit, current, request);",
+    "} else recordRejectedTaskHold(db, audit, current);",
   ],
   [
     "direct Planner overturn rejection records Workplace",

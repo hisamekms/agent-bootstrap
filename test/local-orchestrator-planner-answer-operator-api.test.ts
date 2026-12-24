@@ -31,6 +31,7 @@ import {
 } from "../src/local-orchestrator/workflow-store.ts";
 import { validTaskChanges } from "../src/operator-ui/web/protocol.ts";
 import {
+  corruptStageCollisions,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -231,6 +232,51 @@ test("operator Planner correction replaces the canonical record, counts one revi
     (await history(store)).stats.find(({ basis }) => basis === routing.basis),
     { ...routing, total: 1, overturned: 1 },
   );
+});
+
+test("a malformed stage record rejects Planner correction without changing the Goal note or retry notes", async () => {
+  using fixture = orchestratorFixture("planner-answer-stage-record-");
+  const { store } = fixture;
+  const { taskId, goalId, taskRef } = setup(store);
+  const [entry] = (await history(store)).entries;
+  assert.ok(entry?.canOverturn);
+  corruptStageCollisions(store, taskId);
+  const state = store.v2Task(taskId);
+  const note = store.getGoalNote(goalId);
+  const before = store.listEvents({ limit: 100 });
+  const retryNotes = () =>
+    store.workflowRead((db) =>
+      db
+        .query(
+          "SELECT * FROM task_retry_notes WHERE task_id = ? ORDER BY attempt",
+        )
+        .all(taskId),
+    );
+  const retries = retryNotes();
+  const reply = await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
+    taskRef,
+    answerEventId: entry.answerEventId,
+    expectedRevision: entry.revision,
+    text: "Use descending order.",
+  });
+  assert.deepEqual(store.getGoalNote(goalId), note);
+  assert.deepEqual(retryNotes(), retries);
+  assert.deepEqual(store.v2Task(taskId), state);
+  assert.deepEqual(reply, { error: { code: "invalid-params" } });
+  const [rejection, ...events] = store.listEvents({ limit: 100 });
+  assert.deepEqual(events, before);
+  assert.partialDeepStrictEqual(rejection, {
+    kind: "task.hold-command-rejected",
+    subjectId: taskId,
+    data: {
+      revision: entry.revision,
+      request: {
+        actor: "operator",
+        origin: "operator-ui",
+        route: "overturn-planner-answer",
+      },
+    },
+  });
 });
 
 test("Planner correction rejects a revision from a stale history card", async () => {

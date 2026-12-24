@@ -29,8 +29,8 @@ test("stage records have zero differences from origin/main 28dae870", () => {
     );
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    const passed = result.stderr.match(/^\(pass\) .*$/gm);
-    assert.equal(passed?.length, 9, result.stderr);
+    const passed = /^\s*(\d+) pass$/m.exec(result.stderr);
+    assert.equal(Number(passed?.[1]), 9, result.stderr);
     return result.stdout
       .split("\n")
       .filter((line) => line.startsWith("STAGE_RECORD "))

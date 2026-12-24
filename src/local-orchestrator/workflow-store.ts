@@ -1394,7 +1394,8 @@ export function invalidV2TaskStages(db: Connection) {
       `${taskStageRows} WHERE EXISTS (
         SELECT 1 FROM goals g JOIN goal_workflows w ON w.goal_id = g.id
         WHERE g.id = s.goal_id AND g.status = 'active' AND w.workflow = 'v2'
-      ) AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}`,
+      ) AND s.stage NOT IN (${terminalStageList})
+        AND NOT ${v2StageRecordRejected("s.task_id", "s.revision")}`,
     )
     .all()
     .filter((task) => !validStoredV2TaskStage(task));

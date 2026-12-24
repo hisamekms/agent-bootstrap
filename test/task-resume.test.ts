@@ -1118,7 +1118,7 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
     const before = snapshot(f);
 
     assert.throws(() => overturn(state.revision), {
-      code: "invalid-transition",
+      code: "invalid-params",
     });
 
     const after = snapshot(f);
@@ -1134,8 +1134,6 @@ if (!reference && process.env.AB_TASK_RESUME_COMPARE !== "1") {
           kind: "task.hold-command-rejected",
           data: {
             revision: state.revision,
-            stage: state.stage,
-            holdReason: null,
             request: {
               actor: "operator",
               origin: "operator-ui",

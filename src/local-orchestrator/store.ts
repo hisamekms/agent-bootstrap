@@ -154,6 +154,7 @@ import {
 import { BASE_PROTECTED_PATHS, type ResolvedChecks } from "./checks.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import {
+  auditRejectedTaskHold,
   hasRejectedTaskHold,
   holdCommandRejected,
   recordRejectedTaskHold,
@@ -678,8 +679,11 @@ export class OrchestratorStoreError extends Error {
 class OperatorTaskFlowRejected extends OrchestratorStoreError {
   readonly state: V2Task;
 
-  constructor(state: V2Task) {
-    super("invalid-transition");
+  constructor(
+    state: V2Task,
+    code: "invalid-transition" | "invalid-params" = "invalid-transition",
+  ) {
+    super(code);
     this.state = state;
   }
 }
@@ -4128,9 +4132,16 @@ export class OrchestratorStore {
     oneOf(origin, ["cli", "operator-ui"]);
     if (!credentialHit && !validQuestionAnswerText(text))
       throw new ContractError();
-    return this.workflowWrite((db, audit) => {
+    const request = {
+      actor: "operator",
+      origin,
+      route: "answer-executor-question",
+    } as const;
+    return this.#writeV2OperatorChange(request, (db, audit) => {
       this.#assertNoRunningV2HostCheck();
       const state = v2Task(db, this.#taskId(identifier(taskId)));
+      if (state && !validStoredV2TaskStage(state))
+        throw new OperatorTaskFlowRejected(state, "invalid-params");
       const question = state && executorQuestion(db, state);
       if (
         !state ||
@@ -4216,6 +4227,8 @@ export class OrchestratorStore {
     return this.#writeV2OperatorChange(plannerOverturnRequest, (db, audit) => {
       const taskId = this.#taskId(identifier(taskKey));
       const current = v2Task(db, taskId);
+      if (current && !validStoredV2TaskStage(current))
+        throw new OperatorTaskFlowRejected(current, "invalid-params");
       if (
         expectedRevision !== undefined &&
         current?.revision !== expectedRevision
@@ -4607,6 +4620,8 @@ ${text}`,
       if (hostCheckError) throw new OrchestratorStoreError(hostCheckError);
       const task = taskRecord(required(this.#task(identifier(taskId))));
       const state = v2Task(db, task.id);
+      if (state && !validStoredV2TaskStage(state))
+        throw new OperatorTaskFlowRejected(state, "invalid-params");
       const stateError = v2TaskActionStateError(action, {
         state,
         revision,
@@ -4862,8 +4877,16 @@ ${text}`,
       // 操作の書き込みを巻き戻してから、拒否を現在の Task に記録する。
       this.workflowWrite((db, audit) => {
         const current = v2Task(db, error.state.taskId);
-        if (current?.revision === error.state.revision)
-          recordRejectedTaskHold(db, audit, current, request);
+        if (current?.revision !== error.state.revision) return;
+        if (error.code === "invalid-params") {
+          // 不正な stage や holdReason の値を監査に転記しない。
+          auditRejectedTaskHold(
+            db,
+            audit,
+            { taskId: current.taskId, revision: current.revision },
+            request,
+          );
+        } else recordRejectedTaskHold(db, audit, current, request);
       });
       throw error;
     }
@@ -10815,13 +10838,20 @@ ${text}`,
       (input.decision === "approve" && input.acknowledgeExposure !== true)
     )
       throw new OrchestratorStoreError("invalid-params");
-    return this.workflowWrite((db, audit) => {
+    const rejection = {
+      actor: "operator",
+      origin: input.origin,
+      route: `${input.decision}-host-check`,
+    } as const;
+    return this.#writeV2OperatorChange(rejection, (db, audit) => {
       this.#assertNoRunningV2HostCheck();
       const task = taskRecord(
         required(this.#task(this.#taskId(identifier(taskId)))),
       );
       this.#assertGoalNotDiscarding(task.goalId);
       const state = v2Task(db, task.id);
+      if (state && !validStoredV2TaskStage(state))
+        throw new OperatorTaskFlowRejected(state, "invalid-params");
       if (
         !state ||
         state.revision !== revision ||
@@ -17061,8 +17091,9 @@ ${result.tail}`,
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           JOIN goals g ON g.id = s.goal_id
           WHERE (?3 OR (?1 AND g.status <> 'active'))
+            AND s.stage NOT IN ('done', 'withdrawn')
             AND (${v2StageRecordRejected("s.task_id", "s.revision")} OR (
-              s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+              s.hold_reason IS NOT NULL
               AND NOT ${repairOwnsHold("s")}
               AND (s.hold_reason <> 'withdraw-pending' OR NOT ${v2GoalDiscardAuthorized("s.goal_id")})
             ))

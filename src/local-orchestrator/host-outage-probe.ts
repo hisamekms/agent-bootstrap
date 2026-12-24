@@ -5,6 +5,7 @@ import { safeTime } from "./stop-reasons.ts";
 import {
   finishV2RecoveryWait,
   transitionV2Task,
+  validateStoredV2TaskStage,
   v2Task,
   type RecoveryWait,
   type V2Task,
@@ -153,10 +154,12 @@ export function finishHostOutageProbe(
       }),
     ...(successfulExecutionId && { successfulExecutionId }),
   });
+  // 無効な Task でも共有の試行枠は解放し、Task の待ちの記録は残す。
+  const state = v2Task(db, probe.taskId);
+  if (state && !validateStoredV2TaskStage(db, audit, state)) return;
   if (rejectedHold)
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "human");
   if (retainJournal) return;
-  const state = v2Task(db, probe.taskId);
   if (state?.revision !== probe.revision) return;
   const expired = now >= probe.deadlineMs;
   if (expired && !rejectedHold)

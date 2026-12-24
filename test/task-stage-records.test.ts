@@ -4,7 +4,20 @@ import { test } from "node:test";
 import { automaticRetryAttempt } from "../src/generated/domain/Workflow.ts";
 import { MAX_REVISIONS } from "../src/integration-journal.ts";
 import { stages, type Stage } from "../src/local-orchestrator/conductor.ts";
+import {
+  executorQuestion,
+  saveExecutorQuestion,
+} from "../src/local-orchestrator/executor-question.ts";
+import {
+  finishHostOutageProbe,
+  latestHostOutageProbe,
+  type HostOutageProbe,
+} from "../src/local-orchestrator/host-outage-probe.ts";
 import { ContractError } from "../src/local-orchestrator/model.ts";
+import {
+  taskQuestionAction,
+  taskReviewAction,
+} from "../src/local-orchestrator/operator-api.ts";
 import {
   DEFAULT_MAX_STOP_DEADLINE_MS,
   safeTime,
@@ -431,6 +444,413 @@ test(
     assert.partialDeepStrictEqual(rejections[0]?.data, {
       recordRevision: "9007199254740993",
     });
+    // The inbox compares against the exact SQLite revision, not the rounded JSON number.
+    assert.partialDeepStrictEqual(
+      store.inboxRows(false, at, true).find((row) => row.taskId === taskId),
+      { kind: "task-v2-held", holdCommandRejected: 1 },
+    );
+  },
+);
+
+test(
+  "a stage record audit requires the stage-record route",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-route-");
+    const { store } = fixture;
+    const [taskId] = registerTasks(store);
+    const state = corrupt(store, taskId, "collisions = -1");
+    store.workflowWrite((_db, audit) =>
+      audit.append("task.hold-command-rejected", "task", taskId, {
+        revision: state.revision,
+        recordRevision: String(state.revision),
+        request: { actor: "host", route: "goal-discard" },
+      }),
+    );
+    store.auditInvalidV2TaskStages();
+    store.auditInvalidV2TaskStages();
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: taskId, limit: 100 })
+        .filter(({ kind }) => kind === "task.hold-command-rejected")
+        .map(
+          ({ data }) => (data as { request: { route: string } }).request.route,
+        ),
+      ["stage-record", "goal-discard"],
+    );
+  },
+);
+
+test(
+  "a stage record with only a saved journal attempt of 65 is rejected",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-attempt-");
+    const { store } = fixture;
+    const [taskId] = registerTasks(store);
+    const state = corrupt(store, taskId, "journal_attempt = 65");
+    assert.equal(
+      store.transitionV2Task(taskId, state.revision, {
+        stage: "plan",
+        reason: "otherwise-valid",
+        journalAttempt: 64,
+      }),
+      null,
+    );
+    assert.deepEqual(store.v2Task(taskId), state);
+    assert.partialDeepStrictEqual(
+      store.listEvents({ subjectId: taskId, limit: 1 })[0],
+      {
+        kind: "task.hold-command-rejected",
+        data: { recordRevision: String(state.revision) },
+      },
+    );
+  },
+);
+
+for (const [action, stage, holdReason] of [
+  ["withdraw", "implement", null],
+  ["resume", "implement", "task-budget"],
+  ["approve", "human-review", null],
+  ["revise", "human-review", null],
+  ["rebuild", "implement", "collision-limit"],
+] as const) {
+  test(
+    `a malformed stage record rejects operator ${action} and commits only the rejection audit`,
+    { skip: collecting },
+    async () => {
+      using fixture = orchestratorFixture("stage-record-operator-");
+      const { store } = fixture;
+      const [taskId] = registerTasks(store);
+      const review = stage === "human-review";
+      const state = store.transitionV2Task(taskId, 0, {
+        stage,
+        reason: "fixture",
+        baseMainCommit: base,
+        holdReason,
+        ...(review && { candidateCommit: candidate, prNumber: 1 }),
+      });
+      assert.ok(state);
+      if (review)
+        store.workflowWrite((_db, audit) =>
+          audit.append("task.publish-ready", "task", taskId, {
+            head: candidate,
+            base,
+            number: state.prNumber,
+            journalAttempt: state.journalAttempt,
+            checkVersion: state.checkDigest,
+            patchId: "fixture-patch",
+          }),
+        );
+      corruptStageCollisions(store, taskId);
+      const rows = () =>
+        store.workflowRead((db) =>
+          ["tasks", "task_stages", "task_retry_notes", "v2_recovery"].map(
+            (table) => db.query(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+          ),
+        );
+      const before = rows();
+      const auditBefore = store.listEvents({ limit: 100 });
+      const act = (revision: number) =>
+        taskReviewAction(
+          store,
+          {
+            id: taskId,
+            revision,
+            action,
+            ...(action === "revise" && {
+              note: "Add a test for the missing case.",
+            }),
+          },
+          "operator-ui",
+        );
+      assert.deepEqual(await act(state.revision), {
+        error: { code: "invalid-params" },
+      });
+      assert.deepEqual(rows(), before);
+      const events = store.listEvents({ limit: 100 });
+      assert.deepEqual(events.slice(1), auditBefore);
+      assert.partialDeepStrictEqual(events[0], {
+        kind: "task.hold-command-rejected",
+        subjectId: taskId,
+        data: {
+          revision: state.revision,
+          request: { actor: "operator", origin: "operator-ui", route: action },
+        },
+      });
+      const repaired = corrupt(store, taskId, "collisions = 0");
+      const reply = await act(repaired.revision);
+      assert.ok("result" in reply && reply.result, JSON.stringify(reply));
+    },
+  );
+}
+
+test(
+  "operator rejection of a malformed stage record does not copy the invalid hold to the audit",
+  { skip: collecting },
+  async () => {
+    using fixture = orchestratorFixture("stage-record-operator-audit-");
+    const { store } = fixture;
+    const [taskId] = registerTasks(store);
+    const state = corrupt(store, taskId, "hold_reason = printf('%09000d', 0)");
+    assert.deepEqual(
+      await taskReviewAction(
+        store,
+        { id: taskId, revision: state.revision, action: "withdraw" },
+        "operator-ui",
+      ),
+      { error: { code: "invalid-params" } },
+    );
+    const rejection = store.listEvents({ subjectId: taskId, limit: 1 })[0];
+    assert.equal(rejection?.kind, "task.hold-command-rejected");
+    assert.deepEqual(rejection.data, {
+      revision: state.revision,
+      request: { actor: "operator", origin: "operator-ui", route: "withdraw" },
+    });
+  },
+);
+
+test(
+  "a malformed stage record leaves the Executor question pending after rejecting the operator answer",
+  { skip: collecting },
+  async () => {
+    using fixture = orchestratorFixture("stage-record-question-");
+    const { store } = fixture;
+    const [taskId] = registerTasks(store);
+    const state = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: base,
+      holdReason: "executor-question",
+    });
+    assert.ok(state);
+    const question = store.workflowWrite((db, audit) => {
+      saveExecutorQuestion(
+        db,
+        audit,
+        state,
+        {
+          kind: "specification",
+          basis: "repo-doc",
+          target: "example order",
+          evidence: "The existing example is ascending.",
+          text: "Which order should the example use?",
+          card: {
+            type: "spec-choice",
+            question: "Which order?",
+            options: [{ label: "Ascending", outcome: "Use ascending order" }],
+            points: [],
+          },
+        },
+        "executor-fixture",
+      );
+      return executorQuestion(db, state);
+    });
+    assert.ok(question?.pending);
+    corruptStageCollisions(store, taskId);
+    const note = store.getGoalNote(state.goalId);
+    const decisions = store.humanDecisionSnapshot();
+    const before = store.listEvents({ limit: 100 });
+    const input = {
+      id: taskId,
+      revision: state.revision,
+      questionId: question.id,
+      text: "Use ascending order.",
+      selectedLabel: "Ascending",
+    };
+    const reply = await taskQuestionAction(store, input, "cli");
+    assert.deepEqual(store.getGoalNote(state.goalId), note);
+    assert.deepEqual(store.humanDecisionSnapshot(), decisions);
+    assert.deepEqual(store.v2Task(taskId), { ...state, collisions: -1 });
+    assert.deepEqual(
+      store.workflowRead((db) => executorQuestion(db, state)),
+      question,
+    );
+    assert.deepEqual(reply, { error: { code: "invalid-params" } });
+    const [rejection, ...events] = store.listEvents({ limit: 100 });
+    assert.deepEqual(events, before);
+    assert.partialDeepStrictEqual(rejection, {
+      kind: "task.hold-command-rejected",
+      subjectId: taskId,
+      data: {
+        revision: state.revision,
+        request: {
+          actor: "operator",
+          origin: "cli",
+          route: "answer-executor-question",
+        },
+      },
+    });
+
+    const repaired = corrupt(store, taskId, "collisions = 0");
+    const retried = await taskQuestionAction(
+      store,
+      { ...input, revision: repaired.revision },
+      "cli",
+    );
+    assert.ok("result" in retried && retried.result, JSON.stringify(retried));
+  },
+);
+
+test(
+  "Goal discard accepts the request and withdraws the sibling of a malformed stage record",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-discard-request-");
+    const { store } = fixture;
+    const [taskId, siblingId] = registerTasks(store);
+    const state = corrupt(store, taskId, "collisions = -1");
+    const { ref } = store.getGoal(state.goalId)!;
+    assert.equal(
+      store.discardV2Goal(state.goalId, ref, "operator-ui").status,
+      "discarding",
+    );
+    assert.equal(store.v2GoalDiscardRequested(state.goalId), true);
+    assert.deepEqual(store.v2Task(taskId), state);
+    assert.equal(store.v2Task(siblingId)?.holdReason, "withdraw-pending");
+    assert.partialDeepStrictEqual(
+      store.listEvents({ subjectId: taskId, limit: 1 })[0],
+      {
+        kind: "task.hold-command-rejected",
+        data: { request: { actor: "host", route: "stage-record" } },
+      },
+    );
+  },
+);
+
+test(
+  "Goal discard recovery skips a malformed stage record and continues with a sibling",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-discard-");
+    const { store } = fixture;
+    const [taskId, siblingId] = registerTasks(store);
+    const state = corrupt(store, taskId, "collisions = -1");
+    store.workflowWrite((_db, audit) =>
+      audit.append("goal.discard-authorized", "goal", state.goalId, {
+        workflow: "v2",
+        origin: { kind: "operator", channel: "operator-ui" },
+        deferred: [taskId, siblingId],
+      }),
+    );
+    const before = store.listEvents({ subjectId: taskId, limit: 100 });
+    store.recoverV2GoalDiscards();
+    assert.deepEqual(store.v2Task(taskId), state);
+    assert.deepEqual(
+      store.listEvents({ subjectId: taskId, limit: 100 }),
+      before,
+    );
+    assert.equal(store.v2Task(siblingId)?.holdReason, "withdraw-pending");
+
+    store.auditInvalidV2TaskStages();
+    const repaired = corrupt(store, taskId, "collisions = 0");
+    store.recoverV2GoalDiscards();
+    assert.partialDeepStrictEqual(store.v2Task(taskId), {
+      holdReason: "withdraw-pending",
+      revision: repaired.revision + 1,
+    });
+  },
+);
+
+test(
+  "terminal stage records stay out of the audit sweep and the held inbox",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-terminal-");
+    const { store } = fixture;
+    const [done, withdrawn] = registerTasks(store);
+    for (const [taskId, stage] of [
+      [done, "done"],
+      [withdrawn, "withdrawn"],
+    ] as const) {
+      const state = corrupt(
+        store,
+        taskId,
+        `stage = '${stage}', base_main_commit = '${base}',
+         candidate_commit = '${candidate}', collisions = -1`,
+      );
+      assert.equal(store.getGoal(state.goalId)?.status, "active");
+      const before = store.listEvents({ subjectId: taskId, limit: 100 });
+      store.auditInvalidV2TaskStages();
+      assert.deepEqual(
+        store.listEvents({ subjectId: taskId, limit: 100 }),
+        before,
+      );
+      // Simulate a stage-record rejection already written by an earlier version.
+      store.workflowWrite((_db, audit) =>
+        audit.append("task.hold-command-rejected", "task", taskId, {
+          revision: state.revision,
+          recordRevision: String(state.revision),
+          request: { actor: "host", route: "stage-record" },
+        }),
+      );
+      assert.ok(
+        !store
+          .inboxRows(false, at, true)
+          .some((row) => row.taskId === taskId && row.kind === "task-v2-held"),
+      );
+    }
+  },
+);
+
+test(
+  "finishing an expired outage probe for a malformed stage record leaves the Task wait untouched",
+  { skip: collecting },
+  () => {
+    using fixture = orchestratorFixture("stage-record-probe-");
+    const { store } = fixture;
+    const [taskId] = registerTasks(store);
+    const now = Date.parse(at);
+    const wait: HostOutageProbe["wait"] = {
+      startedAtMs: now - 2000,
+      stop: {
+        kind: "recoverable",
+        code: "transient-stage-retry",
+        deadlineMs: now - 1000,
+        condition: {
+          kind: "time",
+          retryAtMs: now - 1500,
+          hostResponseId: "fixture",
+        },
+      },
+    };
+    const state = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "host-outage-probe",
+      baseMainCommit: base,
+      journalAttempt: 1,
+    });
+    assert.ok(state);
+    const probe: HostOutageProbe = {
+      executionId: randomUUID(),
+      outageEventId: randomUUID(),
+      taskId,
+      revision: state.revision,
+      journalAttempt: state.journalAttempt,
+      previousAttempt: 0,
+      wait,
+      outageDeadlineMs: now + 5000,
+      deadlineMs: wait.stop.deadlineMs,
+      ordinal: 1,
+    };
+    store.workflowWrite((_db, audit) =>
+      audit.append(
+        "project.stall-outage-probe-started",
+        "project",
+        "project",
+        probe,
+      ),
+    );
+    corruptStageCollisions(store, taskId);
+    const before = store.listEvents({ subjectId: taskId, limit: 100 });
+    store.workflowWrite((db, audit) =>
+      finishHostOutageProbe(db, audit, probe, now, "interrupted"),
+    );
+    assert.deepEqual(store.v2Task(taskId), { ...state, collisions: -1 });
+    assert.equal(store.workflowRead(latestHostOutageProbe)?.finished, 1);
+    const events = store.listEvents({ subjectId: taskId, limit: 100 });
+    assert.deepEqual(events.slice(1), before);
+    assert.equal(events[0]?.kind, "task.hold-command-rejected");
   },
 );
 

@@ -20,6 +20,7 @@ const testArgs = [
   "test/conductor-runtime.test.ts",
   "test/task-publish.test.ts",
   "test/v2-host-check-store.test.ts",
+  "test/local-orchestrator-planner-answer-operator-api.test.ts",
 ];
 
 function removeGuard(fn: string, rule: string) {
@@ -78,8 +79,16 @@ const boundaries = [
     before: "(requestedAttempt > currentAttempt)",
     after: "(requestedAttempt >= currentAttempt)",
   },
+  {
+    label: "allow saved journal attempt 65",
+    path: workflow,
+    before: "(taskStageRecord.journalAttempt <= maxStoredJournalAttempt())",
+    after: "(taskStageRecord.journalAttempt <= maxStoredJournalAttempt() + 1)",
+  },
 ];
 const probe = "automaticRetryAttempt(\n";
+const operatorStageGuard =
+  'if (state && !validStoredV2TaskStage(state))\n        throw new OperatorTaskFlowRejected(state, "invalid-params");';
 const wiring = [
   {
     label: "skip stage record validation on write",
@@ -124,6 +133,77 @@ const wiring = [
     path: store,
     before: 'if (rejected)\n    audit.append("task.hold-command-rejected"',
     after: 'if (false)\n    audit.append("task.hold-command-rejected"',
+  },
+  {
+    label: "ignore the exact SQLite revision for a hold rejection",
+    path: store,
+    before:
+      " OR json_extract(e.data, '$.recordRevision') = CAST(${revision} AS TEXT)",
+    after: "",
+  },
+  {
+    label: "accept any hold rejection as a stage record audit",
+    path: store,
+    before: "AND json_extract(e.data, '$.request.route') = 'stage-record'",
+    after: "",
+  },
+  {
+    label: "write operator actions before validating the saved stage",
+    path: orchestrator,
+    before: operatorStageGuard + "\n      const stateError =",
+    after: "const stateError =",
+  },
+  {
+    label: "answer an Executor question before validating the saved stage",
+    path: orchestrator,
+    before: operatorStageGuard + "\n      const question =",
+    after: "const question =",
+  },
+  {
+    label: "correct a Planner answer before validating the saved stage",
+    path: orchestrator,
+    before:
+      'if (current && !validStoredV2TaskStage(current))\n        throw new OperatorTaskFlowRejected(current, "invalid-params");',
+    after: "",
+  },
+  {
+    label: "decide a host Check before validating the saved stage",
+    path: orchestrator,
+    before: operatorStageGuard + "\n      if (",
+    after: "if (",
+  },
+  {
+    label: "copy the malformed stage and hold to the operator rejection audit",
+    path: orchestrator,
+    before:
+      "{ taskId: current.taskId, revision: current.revision },\n            request,",
+    after: "current,\n            request,",
+  },
+  {
+    label: "retry Goal discard on a malformed stage",
+    path: orchestrator,
+    before: "validStoredV2TaskStage(state) &&",
+    after: "",
+  },
+  {
+    label: "sweep terminal stage records",
+    path: store,
+    before: ") AND s.stage NOT IN (${terminalStageList})\n        AND NOT",
+    after: ") AND NOT",
+  },
+  {
+    label: "show a terminal stage record rejection in the inbox",
+    path: orchestrator,
+    before:
+      "AND s.stage NOT IN ('done', 'withdrawn')\n            AND (${v2StageRecordRejected",
+    after: "AND (${v2StageRecordRejected",
+  },
+  {
+    label: "finish a Task recovery wait before validating the saved stage",
+    path: "src/local-orchestrator/host-outage-probe.ts",
+    before:
+      "if (state && !validateStoredV2TaskStage(db, audit, state)) return;",
+    after: "",
   },
   {
     label: "bypass the journal-limit hold",
@@ -209,7 +289,11 @@ function run(index?: number) {
     ],
     {
       cwd: import.meta.dirname + "/..",
-      env: { ...process.env, AB_STAGE_RECORD_MUTATION: index?.toString() },
+      env: {
+        ...process.env,
+        CLAUDECODE: undefined,
+        AB_STAGE_RECORD_MUTATION: index?.toString(),
+      },
       encoding: "utf8",
       timeout: 30_000,
     },

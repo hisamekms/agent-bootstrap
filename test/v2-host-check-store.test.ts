@@ -4,6 +4,7 @@ import type { CheckRunStart } from "../src/local-orchestrator/check-runner.ts";
 import type { HostCheckOutcome } from "../src/local-orchestrator/host-check-run.ts";
 import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
+import { taskHostCheckAction } from "../src/local-orchestrator/operator-api.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import {
   saveV2HostCheckRequest,
@@ -706,6 +707,64 @@ test("v2 host start rolls back consumption and the run if its audit event fails"
     authorization,
   );
 });
+
+for (const decision of ["approve", "reject"] as const) {
+  test(`a malformed stage record rejects host Check ${decision} without deciding the request`, async () => {
+    using env = fixture();
+    const { store, state, taskId } = env;
+    env.open(env.request());
+    corruptStageCollisions(store, taskId);
+    const current = state();
+    const request = store.v2HostCheckRequest(taskId);
+    assert.ok(request);
+    const before = store.listEvents({ limit: 100 });
+    const evidence = () =>
+      store.workflowRead((db) =>
+        db
+          .query(
+            "SELECT * FROM v2_check_evidence WHERE task_id = ? ORDER BY revision, kind",
+          )
+          .all(taskId),
+      );
+    const priorEvidence = evidence();
+    let wakes = 0;
+    const reply = await taskHostCheckAction(
+      store,
+      {
+        taskId,
+        revision: current.revision,
+        decision,
+        approvalDigest: request.pin.digest,
+        acknowledgeExposure: true,
+      },
+      {
+        refreshV2HostCheckRequest: async (id) => store.v2HostCheckRequest(id),
+        wakeV2HostCheck: () => {
+          wakes++;
+        },
+      },
+    );
+    assert.deepEqual(state(), current);
+    assert.deepEqual(store.v2HostCheckRequest(taskId), request);
+    assert.deepEqual(evidence(), priorEvidence);
+    assert.equal(wakes, 0);
+    assert.deepEqual(reply, { error: { code: "invalid-params" } });
+    const [rejection, ...events] = store.listEvents({ limit: 100 });
+    assert.deepEqual(events, before);
+    assert.partialDeepStrictEqual(rejection, {
+      kind: "task.hold-command-rejected",
+      subjectId: taskId,
+      data: {
+        revision: current.revision,
+        request: {
+          actor: "operator",
+          origin: "operator-ui",
+          route: `${decision}-host-check`,
+        },
+      },
+    });
+  });
+}
 
 test("v2 host start audits a malformed stage before consuming the approval", () => {
   using env = fixture();
