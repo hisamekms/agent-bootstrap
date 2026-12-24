@@ -16854,17 +16854,17 @@ for (const status of ["interrupted", "tampered"] as const) {
       status: interrupted ? "interrupted" : "error",
       code: interrupted ? null : "tampered",
     });
-    assert.partialDeepStrictEqual(recoveryEvents(f, "host-check.v2-settled"), [
-      {
-        proposalId: runId,
-        status,
-        ...(interrupted && { interruptedRunId: runId }),
-      },
-    ]);
-    assert.partialDeepStrictEqual(
-      recoveryEvents(f, "host-check.v2-finished"),
-      interrupted ? [] : [{ runId, tampered: true }],
-    );
+    const settled = recoveryEvents(f, "host-check.v2-settled");
+    assert.equal(settled.length, 1);
+    assert.partialDeepStrictEqual(settled[0], {
+      proposalId: runId,
+      status,
+      ...(interrupted && { interruptedRunId: runId }),
+    });
+    const finished = recoveryEvents(f, "host-check.v2-finished");
+    assert.equal(finished.length, interrupted ? 0 : 1);
+    if (!interrupted)
+      assert.partialDeepStrictEqual(finished[0], { runId, tampered: true });
     if (interrupted)
       assert.partialDeepStrictEqual(
         recoveryEvents(f, "conductor.execution-finished").at(-1),
@@ -17308,13 +17308,13 @@ test("an unacknowledged advisory notice wins deduplication over an older info no
       requiresAcknowledgement: true,
     });
   });
-  assert.partialDeepStrictEqual(advisoryNotices(f), [
-    {
-      id: `task-v2-advisory-notice:${sticky}`,
-      weight: "action",
-      state: "open",
-    },
-  ]);
+  const notices = advisoryNotices(f);
+  assert.equal(notices.length, 1);
+  assert.partialDeepStrictEqual(notices[0], {
+    id: `task-v2-advisory-notice:${sticky}`,
+    weight: "action",
+    state: "open",
+  });
 });
 
 test("legacy seen rows and failed audit writes cannot acknowledge advisory notices", () => {

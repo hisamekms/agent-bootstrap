@@ -1027,12 +1027,11 @@ test(
     const rejections = store
       .listEvents({ limit: 100 })
       .filter(({ kind }) => kind === "task.hold-command-rejected");
-    assert.partialDeepStrictEqual(rejections, [
-      {
-        subjectId: siblingId,
-        data: { request: { actor: "host", route: "stage-record" } },
-      },
-    ]);
+    assert.equal(rejections.length, 1);
+    assert.partialDeepStrictEqual(rejections[0], {
+      subjectId: siblingId,
+      data: { request: { actor: "host", route: "stage-record" } },
+    });
   },
 );
 
@@ -1054,19 +1053,14 @@ test(
       revision: sibling.revision + 1,
       holdReason: "publish-disabled",
     });
-    assert.partialDeepStrictEqual(
-      store
-        .listEvents({ subjectId: taskId, limit: 30 })
-        .filter(({ kind }) => kind === "task.hold-command-rejected"),
-      [
-        {
-          data: {
-            revision: corruptState.revision,
-            request: { actor: "host", route: "stage-record" },
-          },
-        },
-      ],
-    );
+    const rejections = store
+      .listEvents({ subjectId: taskId, limit: 30 })
+      .filter(({ kind }) => kind === "task.hold-command-rejected");
+    assert.equal(rejections.length, 1);
+    assert.partialDeepStrictEqual(rejections[0]?.data, {
+      revision: corruptState.revision,
+      request: { actor: "host", route: "stage-record" },
+    });
   },
 );
 

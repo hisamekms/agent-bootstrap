@@ -917,37 +917,32 @@ for (const action of [
       { status: blocked ? "error" : "interrupted" },
     );
     const events = active.listEvents({ subjectId: taskId, limit: 30 });
-    assert.partialDeepStrictEqual(
-      events.filter(({ kind }) => kind === "host-check.v2-settled"),
-      [
-        {
-          data: {
-            proposalId: runId,
-            status,
-            ...(!blocked && { interruptedRunId: runId }),
-          },
-        },
-      ],
+    const settlements = events.filter(
+      ({ kind }) => kind === "host-check.v2-settled",
     );
+    assert.equal(settlements.length, 1);
+    assert.partialDeepStrictEqual(settlements[0]?.data, {
+      proposalId: runId,
+      status,
+      ...(!blocked && { interruptedRunId: runId }),
+    });
     const finishes = events.filter(
       ({ kind }) => kind === "host-check.v2-finished",
     );
+    assert.equal(finishes.length, blocked ? 1 : 0);
     if (blocked)
-      assert.partialDeepStrictEqual(finishes, [
-        { data: { runId, tampered: action === "tampered" } },
-      ]);
-    else assert.deepEqual(finishes, []);
-    assert.partialDeepStrictEqual(
-      events.filter(({ kind }) => kind === "task.hold-command-rejected"),
-      [
-        {
-          data: {
-            revision: approved.revision,
-            request: { actor: "host", route: "stage-record" },
-          },
-        },
-      ],
+      assert.partialDeepStrictEqual(finishes[0]?.data, {
+        runId,
+        tampered: action === "tampered",
+      });
+    const rejections = events.filter(
+      ({ kind }) => kind === "task.hold-command-rejected",
     );
+    assert.equal(rejections.length, 1);
+    assert.partialDeepStrictEqual(rejections[0]?.data, {
+      revision: approved.revision,
+      request: { actor: "host", route: "stage-record" },
+    });
     assert.deepEqual(active.v2Task(taskId), corrupted);
 
     if (action === "quarantined interrupt") {
