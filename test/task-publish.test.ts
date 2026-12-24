@@ -99,6 +99,7 @@ import {
   v2BaseFenced,
   v2CleanRebaseReruns,
   v2LatestReviewDecision,
+  v2MergeApproval,
   v2RecordedRecoveryUsage,
   v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -123,6 +124,7 @@ import {
   reopenAfterSchedulerStop,
   startTestScheduler,
 } from "./local-orchestrator-fixture.ts";
+import { v2MergeApproval as legacyMergeApproval } from "./fixtures/approvals-e2d8851e.ts";
 
 const { spyOn } = createRequire(import.meta.url)("bun:test") as {
   spyOn(
@@ -6015,6 +6017,32 @@ test("legacy verification keeps an otherwise eligible candidate in human review"
   assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
 });
 
+test("legacy verification loses its Check version when review rules change", () => {
+  using f = fixture();
+  f.ready();
+  const state = f.stage();
+  const versions = () => f.store.v2MergeVersions(state);
+  const { reviewRulesVersion } = versions();
+  const finished = f.events().find(({ kind }) => kind === "check.run-finished");
+  assert.ok(finished);
+  const { runId } = finished.data as { runId: string };
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("check.vm-authorized", "task", f.taskId, {
+      runId,
+      legacyVerification: true,
+      base: state.baseMainCommit,
+      head: state.candidateCommit,
+      checkDefinitionVersion: state.checkDigest,
+      reviewRuleVersion: reviewRulesVersion,
+    }),
+  );
+  assert.equal(versions().pinnedChecks, undefined);
+  assert.equal(versions().checkVersion, checkVersion);
+  f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 0 });
+  assert.notEqual(versions().reviewRulesVersion, reviewRulesVersion);
+  assert.equal(versions().checkVersion, null);
+});
+
 test("review-rule versions ignore sampling and human-only limits, and bind AI limits and mode", () => {
   using f = fixture();
   const version = () => f.store.v2ReviewRulesVersion(f.goalId);
@@ -8406,6 +8434,99 @@ test("no merge observation authorization is written on repeat polls", async () =
     1,
   );
 });
+
+test("only a Task merge-ready event can mark its approval ready", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  const approval = f
+    .events()
+    .find(({ kind }) => kind === "task.operator-action");
+  assert.ok(approval);
+  f.store.workflowWrite((db, audit) =>
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "task.merge-ready",
+      "goal",
+      f.taskId,
+      {
+        approvalId: approval.id,
+      },
+    ),
+  );
+  const decision = () =>
+    f.store.workflowRead((db) => v2LatestReviewDecision(db, f.taskId));
+  assert.partialDeepStrictEqual(decision(), { id: approval.id, ready: 0 });
+  await publisher.tick();
+  assert.partialDeepStrictEqual(decision(), { id: approval.id, ready: 1 });
+});
+
+for (const [kind, subjectKind] of [
+  ["task.operator-action", "goal"],
+  ["task.approval-invalidated", "task"],
+] as const) {
+  test(`clean rebase preserves human review after ${kind} on ${subjectKind}`, async () => {
+    using f = fixture();
+    const { repo, base, head, configuration } = await prepareAiTier(f);
+    goalSwitch(f, "squash");
+    const publisher = f.publisher();
+    await publisher.tick();
+    f.action("approve");
+    const approval = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action");
+    assert.ok(approval);
+    f.store.workflowWrite((db, audit) =>
+      appendLegacyFixtureEvent(db, audit.at, kind, subjectKind, f.taskId, {
+        ...(approval.data as object),
+      }),
+    );
+    const queued = f.stage();
+    const versions = f.store.v2MergeVersions(queued);
+    f.store.workflowRead((db) => {
+      assert.equal(legacyMergeApproval(db, queued, versions)?.kind, "human");
+      assert.equal(v2MergeApproval(db, queued, versions), null);
+    });
+
+    repo.git("switch", "--quiet", "-c", "advanced", base);
+    repo.write("unrelated", "main update\n");
+    const onto = repo.commit("docs: update main");
+    await importGoalBase(repo.checkout, configuration.gitDir, onto);
+    const local = localGit(f.root, taskBranch(f.taskId));
+    await local.initializePrivateBranch(base, f.taskId);
+    await local.pinTaskCandidate(f.taskId, base, head);
+    f.git.rebase = taskPublishGit(f.root, repo.checkout).rebase;
+    f.main(onto);
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      baseMainCommit: onto,
+    });
+    const updated = f.events().find(({ kind }) => kind === "task.base-updated");
+    assert.ok(updated);
+    assert.partialDeepStrictEqual(updated.data, {
+      humanApproval: true,
+      journalAttempt: f.stage().journalAttempt,
+    });
+    assert.ok(!Object.hasOwn(updated.data as object, "carryApprovalId"));
+
+    const conductor = reviewConductor(f, [], base, head, configuration.gitDir);
+    await conductor.tick();
+    await conductor.tick();
+    await publisher.tick();
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+      stage: "human-review",
+      wait: { waitingFor: "human-review" },
+      reviewTier: { tier: "human", reasons: ["human-approval-not-carried"] },
+    });
+    assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+    assert.deepEqual(f.mergeCalls, []);
+  });
+}
 
 test("a clean rebase after resuming starts a fresh rebase count", async () => {
   using f = fixture();

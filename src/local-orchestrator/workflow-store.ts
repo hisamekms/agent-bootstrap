@@ -1979,7 +1979,8 @@ export function v2CheckGateEvidence(db: Connection, state: V2Task) {
     skipped == null ||
     (Array.isArray(skipped) &&
       skipped.every((gate) => typeof gate === "string"));
-  // Keep malformed evidence present so it cannot fall back to legacy checks.
+  // Keep malformed evidence present to block legacy verification for merge.
+  // The PR description can still display a historical verification result.
   return {
     ...evidence,
     gates:
@@ -2072,8 +2073,8 @@ type ApprovalData = ReturnType<typeof v2MergeTuple> & {
   carriedFrom?: string;
 };
 
-export function v2LatestReviewDecision(db: Connection, taskId: string) {
-  const row = db
+function latestReviewDecisionRow(db: Connection, taskId: string) {
+  return db
     .query<{
       id: string;
       kind: string;
@@ -2092,6 +2093,10 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
      ) ORDER BY a.rowid DESC LIMIT 1`,
     )
     .get(taskId);
+}
+
+export function v2LatestReviewDecision(db: Connection, taskId: string) {
+  const row = latestReviewDecisionRow(db, taskId);
   if (!row) return null;
   const saved = JSON.parse(row.data);
   // 別主体の判断は承認には使わず、失効の判定に必要な情報だけを残す。
@@ -2258,6 +2263,24 @@ function v2RebaseApprovalEvidence(db: Connection, state: V2Task) {
 
 export function v2RebaseRequiresHumanReview(db: Connection, state: V2Task) {
   return v2RebaseApprovalEvidence(db, state)?.humanApproval === 1;
+}
+
+export function v2RebaseMustKeepHumanReview(db: Connection, state: V2Task) {
+  if (v2RebaseRequiresHumanReview(db, state)) return true;
+  if (state.stage !== "merge-queue") return false;
+  const row = latestReviewDecisionRow(db, state.taskId);
+  if (!row || row.kind === "task.rule-approval") return false;
+  // Read the saved decision before discarding fields that cannot bind an
+  // approval. Even that evidence can require another human review.
+  const saved = JSON.parse(row.data);
+  return (
+    saved?.action === "approve" &&
+    saved.answerer?.kind === "human" &&
+    saved.base === state.baseMainCommit &&
+    saved.head === state.candidateCommit &&
+    saved.prNumber === state.prNumber &&
+    saved.journalAttempt === state.journalAttempt
+  );
 }
 
 export function v2RebaseApprovalSource(db: Connection, state: V2Task) {

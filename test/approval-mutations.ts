@@ -146,6 +146,39 @@ const wiring = [
     after: "",
   },
   {
+    label: "clean rebase remembers human review from the filtered decision",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "const saved = JSON.parse(row.data);\n  return (\n    saved?.action",
+    after: `const saved = v2LatestReviewDecision(db, state.taskId)?.data;
+  return (
+    saved?.action`,
+    test: ["clean rebase preserves human review", "test/task-publish.test.ts"],
+  },
+  {
+    label:
+      "store treats a merge-ready event on another subject as Task evidence",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "AND r.subject_kind = 'task' AND r.kind = 'task.merge-ready'",
+    after: "AND r.kind = 'task.merge-ready'",
+    test: ["only a Task merge-ready event", "test/task-publish.test.ts"],
+  },
+  {
+    label: "store keeps the legacy Check version after the review rules change",
+    path: "src/local-orchestrator/store.ts",
+    before: `...(!legacyApprovalRulesMatch(
+          checkedUnder ?? undefined,
+          reviewRulesVersion,
+        ) && {
+          checkVersion: null,
+        }),`,
+    after: "",
+    test: [
+      "legacy verification loses its Check version",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
     label: "Publisher skips the final approval and authorization check",
     path: "src/publish/tasks.ts",
     before: "!mergeAuthorizationCurrent(",
@@ -203,7 +236,16 @@ const mutations: readonly {
 }[] = [...invariants, ...requirements, ...modelPredicates, ...wiring];
 const testArgs = [
   "--test-name-pattern",
-  "approval parity:|approval rejection:|merge approval rejects|Check approval requests|requires a human for human-review-paths",
+  [
+    "approval parity:",
+    "approval rejection:",
+    "merge approval rejects",
+    "Check approval requests",
+    "requires a human for human-review-paths",
+    "clean rebase preserves human review",
+    "only a Task merge-ready event",
+    "legacy verification loses its Check version",
+  ].join("|"),
   "test/approval-equivalence.test.ts",
   "test/conductor-runtime.test.ts",
   "test/task-publish.test.ts",

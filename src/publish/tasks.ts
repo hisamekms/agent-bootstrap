@@ -87,6 +87,7 @@ import {
   v2HumanMergeAuthorization,
   v2LatestReviewDecision,
   v2RebaseApprovalSource,
+  v2RebaseMustKeepHumanReview,
   v2RebaseRequiresHumanReview,
   v2ReviewTierEvidence,
   v2MergePrecheck,
@@ -3410,22 +3411,9 @@ export class TaskPublisher {
         clean && state.stage === "merge-queue"
           ? v2MergeApproval(db, state, store.v2MergeVersions(state))
           : null;
-      const latest =
-        clean && state.stage === "merge-queue"
-          ? v2LatestReviewDecision(db, state.taskId)
-          : null;
       // Remember the human review path even when the old approval has gone
       // stale or main moves again before the new approval can be bound.
-      const humanApproval =
-        clean &&
-        ((latest?.kind === "human" &&
-          latest.data.action === "approve" &&
-          latest.data.answerer?.kind === "human" &&
-          latest.data.base === state.baseMainCommit &&
-          latest.data.head === state.candidateCommit &&
-          latest.data.prNumber === state.prNumber &&
-          latest.data.journalAttempt === state.journalAttempt) ||
-          v2RebaseRequiresHumanReview(db, state));
+      const humanApproval = clean && v2RebaseMustKeepHumanReview(db, state);
       const carryApprovalId =
         clean &&
         (approval?.kind === "human" ||
