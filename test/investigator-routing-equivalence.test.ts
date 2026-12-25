@@ -301,6 +301,79 @@ test("investigator routing rejection: a missing class cannot advance", () => {
   }
 });
 
+test("investigator routing rejection: an empty class cannot advance", () => {
+  const classification = "" as Diagnosis["class"];
+  const answer = diagnosed("executor-fix", classification);
+  for (const holds of [
+    base.holds,
+    {
+      policy: "pr5",
+      previouslyDiagnosed: false,
+      replacedTaskClass: classification,
+    },
+    {
+      policy: "pr6",
+      currentCause: current,
+      previouslyDiagnosedCauses: [],
+      replacedTaskDiagnosis: { class: classification, cause: current },
+    },
+  ] satisfies DiagnosisState["holds"][])
+    assert.deepEqual(routeDiagnosis(answer, { ...base, holds }), {
+      action: "human",
+      reason: "invalid-diagnosis",
+    });
+});
+
+test("investigator routing rejection: a null class cannot match a replacement", () => {
+  const classification = null as unknown as Diagnosis["class"];
+  const state = {
+    ...base,
+    holds: {
+      policy: "pr6",
+      currentCause: current,
+      previouslyDiagnosedCauses: [],
+      replacedTaskDiagnosis: { class: classification, cause: current },
+    },
+  } as const;
+  assert.deepEqual(
+    routeDiagnosis(diagnosed("executor-fix", classification), state),
+    {
+      action: "human",
+      reason: "invalid-diagnosis",
+    },
+  );
+});
+
+test("investigator routing rejection: null causes go to the operator", () => {
+  const missing = null as unknown as typeof current;
+  for (const [currentCause, previouslyDiagnosedCauses] of [
+    [missing, [current]],
+    [current, [current, missing]],
+  ] as const) {
+    const state = {
+      ...base,
+      holds: { policy: "pr6", currentCause, previouslyDiagnosedCauses },
+    } as const;
+    assert.deepEqual(routeDiagnosis(diagnosed("executor-fix"), state), {
+      action: "human",
+      reason: "investigator-routing-record",
+    });
+  }
+});
+
+test("investigator routing rejection: malformed counters on human-only and budget stops", () => {
+  const answer = diagnosed("executor-fix");
+  for (const code of ["human-review", "round-trip-limit"]) {
+    const stop = classifyStop({ code }, 0);
+    const state = { ...base, stop, collisions: -1 };
+    assert.equal(reference.routeDiagnosis(answer, state).action, "human");
+    assert.deepEqual(routeDiagnosis(answer, state), {
+      action: "human",
+      reason: "investigator-routing-record",
+    });
+  }
+});
+
 test("investigator routing rejection: only a boolean true makes a stop diagnosable", () => {
   const stop = {
     kind: "human-only",

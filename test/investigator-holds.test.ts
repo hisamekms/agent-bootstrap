@@ -434,7 +434,11 @@ function investigatorTick(
   options:
     | Pick<
         Parameters<typeof tickInvestigator>[0],
-        "goalPlanner" | "investigate" | "scan" | "workplaceRepair"
+        | "goalPlanner"
+        | "investigate"
+        | "scan"
+        | "workplaceRepair"
+        | "readInvestigatorGuestOutput"
       >
     | undefined = regularOptions.investigator,
   onDispatch?: (execution: ConductorExecution) => void,
@@ -467,13 +471,17 @@ function investigatorTick(
   );
 }
 
-function seedInterruptedInvestigation(f: Fixture, state: V2Task) {
+function seedInterruptedInvestigation(
+  f: Fixture,
+  state: V2Task,
+  attachment = false,
+) {
   f.store.workflowWrite((db, audit) =>
     audit.append("task.investigator-started", "task", state.taskId, {
       revision: state.revision,
       executionId: "interrupted-investigation",
       cause: heldDiagnosisContext(db, state, now).cause,
-      attachment: false,
+      attachment,
     }),
   );
 }
@@ -650,6 +658,8 @@ for (const [holdReason, history] of [
   ["collision-limit", "attached"],
   ["round-trip-limit", "exhausted"],
   ["collision-limit", "repeated"],
+  ["round-trip-limit", "10 attempts with null elapsed time"],
+  ["collision-limit", "11 attempts including a missing cause"],
 ] as const) {
   test(`investigator routing wiring: skips ${holdReason} with ${history} evidence and older invalid history`, async () => {
     using f = fixture(regularOptions);
@@ -663,11 +673,33 @@ for (const [holdReason, history] of [
       });
       if (history === "exhausted") {
         recordV2RecoveryDuration(db, audit, state, 60_000);
+      } else if (
+        history === "10 attempts with null elapsed time" ||
+        history === "11 attempts including a missing cause"
+      ) {
+        const attempt = {
+          kind: "investigator-call",
+          cause: heldDiagnosisContext(db, state, now).cause,
+        };
+        const attempts: Partial<typeof attempt>[] = Array.from(
+          { length: 10 },
+          () => attempt,
+        );
+        const elapsedMs =
+          history === "10 attempts with null elapsed time" ? null : 0;
+        if (elapsedMs === 0) attempts.push({ kind: attempt.kind });
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+          state.taskId,
+          JSON.stringify({ attempts, elapsedMs }),
+        );
       } else {
         audit.append("task.investigator-finished", "task", state.taskId, {
           revision: state.revision - (history === "attached" ? 1 : 2),
           executionId: "previous-investigation",
-          cause: heldDiagnosisContext(db, state, now).cause,
+          cause: {
+            ...heldDiagnosisContext(db, state, now).cause,
+            ...(history === "attached" && { evidence: "sha256:previous" }),
+          },
           decision: {
             action: "human",
             reason: history === "attached" ? holdReason : "recommended-human",
@@ -690,6 +722,29 @@ for (const [holdReason, history] of [
     assert.deepEqual(f.errors, []);
   });
 }
+
+test("investigator routing wiring: finishes the interrupted attachment even when the budget is spent", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "round-trip-limit");
+  seedInterruptedInvestigation(f, state, true);
+  f.store.workflowWrite((db, audit) =>
+    recordV2RecoveryDuration(db, audit, state, 60_000),
+  );
+  const before = observations(f);
+  assert.equal(await investigatorTick(f), true);
+  assert.equal(await investigatorTick(f), false);
+  assert.deepEqual(f.stage(), state);
+  assert.partialDeepStrictEqual(observations(f).slice(before.length), [
+    {
+      kind: "task.investigator-finished",
+      data: {
+        executionId: "interrupted-investigation",
+        failure: "investigator-interrupted",
+        decision: { action: "human", reason: "round-trip-limit" },
+      },
+    },
+  ]);
+});
 
 test("investigator routing wiring: skips a finished diagnosis at the same revision", async () => {
   using f = fixture(regularOptions);
@@ -1037,10 +1092,103 @@ test("investigator routing storage rejection: a corrupted recovery record rolls 
   ]);
 });
 
+for (const timing of [
+  "before candidate selection",
+  "during evidence preparation",
+] as const) {
+  test(`investigator routing protection: screens evidence when records break ${timing}`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "plan", "actor-failed");
+    if (timing === "before candidate selection")
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "old-investigation",
+          cause: { stage: "", target: "", evidence: "" },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      );
+    const before = observations(f);
+    const evidence = `Bearer ${"x".repeat(24)}`;
+    let calls = 0;
+    assert.equal(
+      await investigatorTick(f, {
+        async readInvestigatorGuestOutput() {
+          if (timing === "during evidence preparation")
+            f.store.withoutConductorExecution(() =>
+              f.store.workflowWrite((db) => {
+                db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(
+                  state.taskId,
+                );
+              }),
+            );
+          return evidence;
+        },
+        async investigate() {
+          calls++;
+          return humanDiagnosis;
+        },
+      }),
+      true,
+    );
+    assert.equal(calls, 0);
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: state.stage,
+      holdReason: "credential-leak",
+      revision: state.revision + 1,
+    });
+    const events = observations(f).slice(before.length);
+    assert.deepEqual(
+      events.map(({ kind }) => kind),
+      ["task.investigator-finished", "task.stage-changed"],
+    );
+    assert.partialDeepStrictEqual(events[0]?.data, {
+      revision: state.revision,
+      executionId: null,
+      cause: { stage: "plan", target: "actor-failed" },
+      failure: "credential-leak",
+      decision: { action: "human", reason: "hard-stop" },
+    });
+    assert.ok(!JSON.stringify(events).includes(evidence));
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("investigator routing protection: a saved boundary stop finishes after recovery history breaks", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "scan-incomplete", {
+    stop: classifyStop({ code: "scan-incomplete" }, now),
+  });
+  seedInterruptedInvestigation(f, state, true);
+  const before = observations(f);
+  assert.equal(
+    await investigatorTick(f, undefined, () => {
+      f.store.workflowWrite((db) => {
+        db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(
+          state.taskId,
+        );
+      });
+    }),
+    true,
+  );
+  assert.deepEqual(f.stage(), state);
+  assert.partialDeepStrictEqual(observations(f).slice(before.length), [
+    {
+      kind: "task.investigator-finished",
+      data: {
+        executionId: "interrupted-investigation",
+        failure: "investigator-interrupted",
+        decision: { action: "human", reason: "hard-stop" },
+      },
+    },
+  ]);
+  assert.deepEqual(f.errors, []);
+});
+
 for (const failure of ["credential-leak", "scan-incomplete"] as const) {
   test(`investigator routing protection: records ${failure} when recovery history breaks during diagnosis`, async () => {
     using f = fixture(regularOptions);
-    const state = task(f, "plan", "actor-failed");
+    const state = task(f, "plan", "host-error");
     const answer =
       failure === "credential-leak"
         ? `Bearer ${"x".repeat(24)}`
@@ -1080,6 +1228,7 @@ for (const failure of ["credential-leak", "scan-incomplete"] as const) {
       ({ kind }) => kind === "task.investigator-started",
     )?.data as { executionId: string; cause: unknown } | undefined;
     assert.ok(started);
+    assert.partialDeepStrictEqual(started, { repair: "infrastructure" });
     assert.partialDeepStrictEqual(
       events.find(({ kind }) => kind === "task.investigator-finished")?.data,
       {

@@ -278,7 +278,12 @@ export function routeDiagnosis(
   };
   if (
     checkInvestigatorRoutingCounts(counts).length ||
-    checkRouteDiagnosisInvestigatorRoutingRequires(pendingRouting, params)
+    checkRouteDiagnosisInvestigatorRoutingRequires(pendingRouting, params) ||
+    (holds.policy === "pr6" &&
+      (!validInvestigatorCause(holds.currentCause) ||
+        !holds.previouslyDiagnosedCauses.every(validInvestigatorCause) ||
+        (holds.replacedTaskDiagnosis &&
+          !validInvestigatorCause(holds.replacedTaskDiagnosis.cause))))
   )
     return { action: "human", reason: "investigator-routing-record" };
 

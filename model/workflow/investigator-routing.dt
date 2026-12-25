@@ -120,8 +120,9 @@ context Workflow {
       Invalid { credentialLeak } => "invalid-diagnosis",
       Diagnosed { classification, recommended } =>
         classification != null && classification == "unknown" ? "unknown-class" :
+        classification != null && classification == "" ? "invalid-diagnosis" :
         repeatedReplacement ? "repeat-replacement-class" :
-        classification == null || classification == "" ? "invalid-diagnosis" :
+        classification == null ? "invalid-diagnosis" :
         recommended == "executor-fix" ? "recommended-executor-fix" :
         recommended == "replan" ?
           (consecutiveReplans != null && consecutiveReplans >= diagnosisReplanLimit() ? "replan-limit" :

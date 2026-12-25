@@ -2,6 +2,7 @@ import type { CheckWhere } from "./checks.ts";
 import { normalizeStopCode } from "../generated/domain/Workflow.ts";
 import { contentDigest } from "./model.ts";
 import {
+  assessRecoveryBudget,
   classifyStop,
   EMPTY_RECOVERY_SNAPSHOT,
   isRecoverableHold,
@@ -9,6 +10,7 @@ import {
   safeTime,
   type RecoveryCause,
   type StopReason,
+  type TaskRecoveryBudget,
   type TaskRecoverySnapshot,
 } from "./stop-reasons.ts";
 import {
@@ -405,6 +407,22 @@ export function investigatorRecoverySnapshot(
   )
     return null;
   return { attempts, elapsedMs };
+}
+
+export function investigatorAttachmentExhausted(
+  db: Connection,
+  taskId: string,
+  budget: TaskRecoveryBudget,
+) {
+  const stored = storedV2RecoverySnapshot(db, taskId);
+  if (!stored || typeof stored !== "object") return false;
+  const { attempts, elapsedMs } = stored as Record<string, unknown>;
+  if (!Array.isArray(attempts)) return false;
+  // 添付の要否だけは、内訳が壊れていても保存された試行の件数で判定する。
+  return !!assessRecoveryBudget(budget, {
+    attempts,
+    elapsedMs: Math.max(0, safeTime(elapsedMs) ?? 0),
+  }).exhaustion;
 }
 
 export function heldDiagnosisContext(

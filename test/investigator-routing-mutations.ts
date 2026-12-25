@@ -72,6 +72,13 @@ const modelPredicates: Mutation[] = [
     before: "(stageRetries >= stageRetryLimit)",
     after: "(stageRetries > stageRetryLimit)",
   },
+  {
+    label: "空文字の診断分類を許す",
+    path: model,
+    before:
+      "((answer.classification !== undefined) && (answer.classification === ''))",
+    after: "false",
+  },
 ];
 const queueStageGuard =
   'AND NOT ${v2StageRecordRejected("task_stages.task_id", "task_stages.revision")}';
@@ -105,6 +112,12 @@ const wiring: Mutation[] = [
     path: adapter,
     before: "safeTime(state.roundTripLimit)",
     after: "state.roundTripLimit",
+  },
+  {
+    label: "欠損した診断分類を置き換え元と比べる",
+    path: adapter,
+    before: "diagnosis.class != null &&",
+    after: "",
   },
   {
     label: "不正な保存履歴を候補から除外しない",
@@ -147,10 +160,28 @@ const wiring: Mutation[] = [
     path: runtime,
     before: "const previous = held.prior.find(",
     after: `if (attachment && held.malformedRoutingRecord) {
-          rejected.push(state);
+          rejected.push({ state });
           return [];
         }
         const previous = held.prior.find(`,
+  },
+  {
+    label: "壊れた回復記録の試行件数を添付の上限判定に使わない",
+    path: runtime,
+    before: "investigatorAttachmentExhausted(db, taskId, budget)",
+    after: "false",
+  },
+  {
+    label: "停止理由を添付済みかどうかの判定に使わない",
+    path: runtime,
+    before: "held.prior[0].decision?.reason === state.holdReason",
+    after: "false",
+  },
+  {
+    label: "中断した添付の実行も上限で飛ばす",
+    path: runtime,
+    before: "!replanning &&\n          !run &&",
+    after: "!replanning &&",
   },
   {
     label: "同じ revision で完了した診断を繰り返す",
@@ -179,9 +210,20 @@ const wiring: Mutation[] = [
   {
     label: "候補の拒否時に段階の検査を飛ばす",
     path: runtime,
-    before:
-      "      if (!validateStoredV2TaskStage(db, audit, current)) return;\n      recordRejectedTaskHold(",
-    after: "      recordRejectedTaskHold(",
+    before: "if (!validateStoredV2TaskStage(db, audit, current)) return false;",
+    after: "",
+  },
+  {
+    label: "証拠を走査せず候補を拒否する",
+    path: runtime,
+    before: "    if (evidence) {\n      try {",
+    after: "    if (false) {\n      try {",
+  },
+  {
+    label: "証拠の準備中に回復記録が壊れたら保護の保留も拒否する",
+    path: runtime,
+    before: "if (!boundary) throw new InvestigatorHoldRejected(true);",
+    after: "throw new InvestigatorHoldRejected(true);",
   },
   {
     label: "モデルの記録拒否を保留の変更として扱う",
@@ -202,6 +244,19 @@ const wiring: Mutation[] = [
     before:
       'const hardStop = !!boundary || stop.kind === "boundary-violation";',
     after: "const hardStop = false;",
+  },
+  {
+    label: "保存した境界違反の停止理由を保護に使わない",
+    path: runtime,
+    before:
+      'const hardStop = !!boundary || stop.kind === "boundary-violation";',
+    after: "const hardStop = !!boundary;",
+  },
+  {
+    label: "境界違反の結果を修復の振り分けにも渡す",
+    path: runtime,
+    before: "          !boundary &&\n          diagnosis?.class",
+    after: "          diagnosis?.class",
   },
   {
     label: "ハードストップより先に回数を検査する",

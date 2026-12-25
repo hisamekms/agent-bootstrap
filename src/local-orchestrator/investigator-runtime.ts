@@ -59,6 +59,7 @@ import {
   consecutiveDiagnosisReplans,
   diagnosisOrigin,
   heldDiagnosisContext,
+  investigatorAttachmentExhausted,
   investigatorOriginalHold,
   investigatorOriginalHoldDetails,
   investigatorRecoverySnapshot,
@@ -301,6 +302,30 @@ function finishUnstartedReviewConcern(
   });
 }
 
+function finishUnstartedInvestigatorBoundary(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  cause: RecoveryCause,
+  failure: string,
+) {
+  const change = requireInvestigatorHold(db, state, (flow) =>
+    taskFlowFromAnyState.holdInvestigatorFailure(flow, { code: failure }),
+  );
+  audit.append("task.investigator-finished", "task", state.taskId, {
+    revision: state.revision,
+    executionId: null,
+    cause,
+    decision: { action: "human", reason: "hard-stop" },
+    failure,
+  });
+  return !!transitionV2Task(db, audit, state.taskId, state.revision, {
+    ...change,
+    reason: failure,
+    investigatorOriginalHold: state.holdReason!,
+  });
+}
+
 const workplaceAction = "restart-workplace-component";
 
 function finishWorkplaceRepair(
@@ -413,6 +438,122 @@ function boundedRecords(values: readonly unknown[], maxBytes: number) {
   });
 }
 
+async function readScreenedInvestigatorEvidence(
+  options: InvestigatorOptions,
+  state: V2Task,
+  checkRecords: ReturnType<typeof heldDiagnosisContext>["checks"],
+  reviewSources: string[],
+) {
+  const { store, scan } = options;
+  const executionTrace = store.workflowRead((db) =>
+    db
+      .query<{ id: string; data: string }>(
+        `SELECT x.id, (
+          SELECT json_group_array(json_object('kind', recent.kind, 'data', json(recent.data)))
+          FROM (SELECT kind, data FROM events e
+            WHERE e.subject_kind = 'execution' AND e.subject_id = x.id
+              AND length(e.data) <= 8192 ORDER BY e.rowid DESC LIMIT 12) recent
+        ) AS data
+        FROM (SELECT id FROM executions WHERE task_id = ? ORDER BY rowid DESC LIMIT 3) x`,
+      )
+      .all(state.taskId),
+  );
+  const journal = await options
+    .readInvestigatorJournal?.(state.taskId, state.journalAttempt)
+    .catch(() => undefined);
+  const originalHold =
+    store.workflowRead(
+      (db) => investigatorOriginalHoldDetails(db, state)?.code,
+    ) ?? state.holdReason;
+  const scopeSignal =
+    originalHold === "needs-scope"
+      ? journal?.findLast(
+          (event) =>
+            event.kind === "scope.requested" && event.status === "valid",
+        )
+      : originalHold === "no-changes"
+        ? journal?.at(-1)
+        : undefined;
+  let scopeRequest:
+    Awaited<ReturnType<typeof screenedScopeRequest>> | undefined;
+  if (
+    scopeSignal?.kind === "scope.requested" &&
+    scopeSignal.status === "valid" &&
+    options.readScopeNote
+  ) {
+    const read = options.readScopeNote;
+    try {
+      scopeRequest = await screenedScopeRequest(
+        scopeSignal,
+        (digest, limit) =>
+          read(state.taskId, state.journalAttempt, digest, limit),
+        scan,
+      );
+    } catch (error) {
+      if (credentialHoldReason(error) === "credential-leak")
+        throw new GoalPlannerFailure("credential-leak");
+    }
+  }
+  const trace = {
+    ...(scopeRequest && { scopeRequest }),
+    ...(options.workplaceRepair?.available() && {
+      workplace: { restartableComponent: "Concierge" },
+    }),
+    task: boundedRecords(
+      store
+        .listEvents({ subjectId: state.taskId, limit: 32 })
+        .filter(({ kind }) => kind !== "task.repair-state"),
+      16 * 1024,
+    ),
+    journal: boundedRecords(journal?.slice(-32) ?? [], 8 * 1024),
+    executions: boundedRecords(
+      executionTrace.map(({ id, data }) => ({
+        id,
+        events: boundedRecords(JSON.parse(data) as unknown[], 4096),
+      })),
+      12 * 1024,
+    ),
+    host: boundedRecords(
+      executionTrace.flatMap(({ id }) => {
+        const invocation = options.readInvestigatorHostTrace?.(id);
+        if (!invocation || typeof invocation !== "object") return [];
+        return Object.entries(invocation).flatMap(([kind, entries]) =>
+          Array.isArray(entries)
+            ? entries.slice(-5).map((record: unknown) => ({ id, kind, record }))
+            : [],
+        );
+      }),
+      12 * 1024,
+    ),
+    reviewAnswers:
+      journal
+        ?.slice(
+          journal.findLastIndex(({ kind }) => kind === "review.authorized") + 1,
+        )
+        .filter(({ kind }) => kind === "review.answer") ?? [],
+  };
+  const checks = boundedRecords(
+    checkRecords.map(({ result, ...check }) => ({
+      ...check,
+      result: result && JSON.parse(result),
+    })),
+    20 * 1024,
+  );
+  const guestOutput =
+    (await options.readInvestigatorGuestOutput?.(state.taskId)) ?? null;
+  try {
+    const sources = [
+      ...strictSources({ trace, checks, guestOutput }),
+      ...reviewSources,
+    ];
+    await builtInCredentialScanner(...sources);
+    await scan?.(...sources);
+  } catch (error) {
+    throw new GoalPlannerFailure(credentialHoldReason(error));
+  }
+  return { trace, checks, guestOutput };
+}
+
 export async function tickInvestigator(
   options: InvestigatorOptions,
   budget: TaskRecoveryBudget,
@@ -521,7 +662,15 @@ export async function tickInvestigator(
     }
   }
   if (!canStart()) return false;
-  const rejected: V2Task[] = [];
+  const rejected: {
+    state: V2Task;
+    evidence?: Pick<
+      ReturnType<typeof heldDiagnosisContext>,
+      "cause" | "checks"
+    > & {
+      reviewSources: string[];
+    };
+  }[] = [];
   const candidates = store.workflowRead((db) =>
     db
       .query<{ taskId: string }>(
@@ -538,7 +687,7 @@ export async function tickInvestigator(
         const state = v2Task(db, taskId);
         if (!state) return [];
         if (!validStoredV2TaskStage(state)) {
-          rejected.push(state);
+          rejected.push({ state });
           return [];
         }
         if (
@@ -609,6 +758,8 @@ export async function tickInvestigator(
           !reviewConcern?.repeated &&
           attachment &&
           (exhausted ||
+            (!snapshot &&
+              investigatorAttachmentExhausted(db, taskId, budget)) ||
             (held.prior[0]?.revision === state.revision - 1 &&
               held.prior[0].decision?.reason === state.holdReason) ||
             (previous && !reviewConcern))
@@ -625,7 +776,17 @@ export async function tickInvestigator(
               run.executionId === "" ||
               typeof run.attachment !== "boolean"))
         ) {
-          rejected.push(state);
+          rejected.push({
+            state,
+            evidence: {
+              cause: held.cause,
+              checks: held.checks,
+              reviewSources: reviewConcernSources(
+                reviewConcern?.notes,
+                reviewConcern?.rawAnswer,
+              ),
+            },
+          });
           return [];
         }
         const lastRepair = latestRepair(db, taskId);
@@ -677,17 +838,57 @@ export async function tickInvestigator(
         ];
       }),
   );
-  for (const state of rejected)
-    store.workflowWrite((db, audit) => {
+  let handedOff = false;
+  for (const { state, evidence } of rejected) {
+    let boundary: string | undefined;
+    // 振り分けを拒否する前にも、ホストで証拠を走査して保護の保留を優先する。
+    if (evidence) {
+      try {
+        await readScreenedInvestigatorEvidence(
+          options,
+          state,
+          evidence.checks,
+          evidence.reviewSources,
+        );
+      } catch (error) {
+        if (mustPropagate(error)) throw error;
+        if (
+          error instanceof GoalPlannerFailure &&
+          investigatorBoundary(error.code)
+        )
+          boundary = error.code;
+      }
+      if (!canStart()) return handedOff;
+    }
+    const writeOutcome = investigatorOutcomeWriter(store, state);
+    const changed = writeOutcome((db, audit) => {
       const current = v2Task(db, state.taskId);
-      if (current?.revision !== state.revision) return;
-      if (!validateStoredV2TaskStage(db, audit, current)) return;
+      if (current?.revision !== state.revision || taskBusy?.(state.taskId))
+        return;
+      if (!validateStoredV2TaskStage(db, audit, current)) return false;
+      if (boundary && evidence) {
+        if (
+          store.hostCheckJob() ||
+          store.v2GoalDiscardRequested(state.goalId) ||
+          hasLiveWork(db, state.taskId) ||
+          hasRejectedTaskHold(db, state.taskId, state.revision)
+        )
+          return false;
+        return finishUnstartedInvestigatorBoundary(
+          db,
+          audit,
+          state,
+          evidence.cause,
+          boundary,
+        );
+      }
       recordRejectedTaskHold(db, audit, current, {
         actor: "host",
         route: "investigator-routing",
       });
     });
-  let handedOff = false;
+    if (changed) handedOff = true;
+  }
   const pending = candidates.flatMap(({ state, context }) => {
     if (replanHold(state.holdReason))
       return [{ state, context, roundLimit: 0, attachment: false }];
@@ -950,6 +1151,7 @@ export async function tickInvestigator(
         const repair =
           investigate &&
           !attachment &&
+          !boundary &&
           diagnosis?.class !== "task-content" &&
           !(reviewConcern && (retryReview || diagnosis?.class === "unknown")) &&
           retryableStages.has(state.stage)
@@ -975,7 +1177,7 @@ export async function tickInvestigator(
             { status: "investigating" },
             launch.executionId,
           );
-        if (repair && !boundary) {
+        if (repair) {
           if (atRepairLimit)
             decision = { action: "human", reason: "repair-attempt-limit" };
           else if (
@@ -1116,16 +1318,6 @@ export async function tickInvestigator(
           );
           if (!reviewConcern) return true;
         }
-        if (boundary)
-          return !!change({
-            ...requireInvestigatorHold(db, state, (flow) =>
-              taskFlowFromAnyState.holdInvestigatorFailure(flow, {
-                code: boundary,
-              }),
-            ),
-            reason: boundary,
-            investigatorOriginalHold: state.holdReason!,
-          });
         if (prerequisite && !attachment) {
           if (repair)
             recordRepair(
@@ -1213,6 +1405,16 @@ export async function tickInvestigator(
             });
           }
         }
+        if (boundary)
+          return !!change({
+            ...requireInvestigatorHold(db, state, (flow) =>
+              taskFlowFromAnyState.holdInvestigatorFailure(flow, {
+                code: boundary,
+              }),
+            ),
+            reason: boundary,
+            investigatorOriginalHold: state.holdReason!,
+          });
         if (attachment) {
           if (draft)
             recordRepair(
@@ -1458,7 +1660,18 @@ export async function tickInvestigator(
           )
             return false;
           currentInvestigatorSource(db, state);
-          requireInvestigatorRecoverySnapshot(db, state.taskId);
+          if (!investigatorRecoverySnapshot(db, state.taskId)) {
+            if (!boundary) throw new InvestigatorHoldRejected(true);
+            return (
+              finishUnstartedInvestigatorBoundary(
+                db,
+                audit,
+                state,
+                cause,
+                boundary,
+              ) && "held"
+            );
+          }
           const result = recordV2RecoveryAttempt(
             db,
             audit,
@@ -1504,129 +1717,23 @@ export async function tickInvestigator(
       let failure: string | undefined;
       let recorded = false;
       try {
-        const executionTrace = store.workflowRead((db) =>
-          db
-            .query<{ id: string; data: string }>(
-              `SELECT x.id, (
-                SELECT json_group_array(json_object('kind', recent.kind, 'data', json(recent.data)))
-                FROM (SELECT kind, data FROM events e
-                  WHERE e.subject_kind = 'execution' AND e.subject_id = x.id
-                    AND length(e.data) <= 8192 ORDER BY e.rowid DESC LIMIT 12) recent
-              ) AS data
-              FROM (SELECT id FROM executions WHERE task_id = ? ORDER BY rowid DESC LIMIT 3) x`,
-            )
-            .all(state.taskId),
+        const evidence = await readScreenedInvestigatorEvidence(
+          options,
+          state,
+          context.checks,
+          reviewSources,
         );
-        const journal = await options
-          .readInvestigatorJournal?.(state.taskId, state.journalAttempt)
-          .catch(() => undefined);
-        const originalHold =
-          store.workflowRead(
-            (db) => investigatorOriginalHoldDetails(db, state)?.code,
-          ) ?? state.holdReason;
-        const scopeSignal =
-          originalHold === "needs-scope"
-            ? journal?.findLast(
-                (event) =>
-                  event.kind === "scope.requested" && event.status === "valid",
-              )
-            : originalHold === "no-changes"
-              ? journal?.at(-1)
-              : undefined;
-        let scopeRequest:
-          Awaited<ReturnType<typeof screenedScopeRequest>> | undefined;
-        if (
-          scopeSignal?.kind === "scope.requested" &&
-          scopeSignal.status === "valid" &&
-          options.readScopeNote
-        ) {
-          const read = options.readScopeNote;
-          try {
-            scopeRequest = await screenedScopeRequest(
-              scopeSignal,
-              (digest, limit) =>
-                read(state.taskId, state.journalAttempt, digest, limit),
-              scan,
-            );
-          } catch (error) {
-            if (credentialHoldReason(error) === "credential-leak")
-              throw new GoalPlannerFailure("credential-leak");
-          }
-        }
-        const trace = {
-          ...(scopeRequest && { scopeRequest }),
-          ...(options.workplaceRepair?.available() && {
-            workplace: { restartableComponent: "Concierge" },
-          }),
-          task: boundedRecords(
-            store
-              .listEvents({ subjectId: state.taskId, limit: 32 })
-              .filter(({ kind }) => kind !== "task.repair-state"),
-            16 * 1024,
-          ),
-          journal: boundedRecords(journal?.slice(-32) ?? [], 8 * 1024),
-          executions: boundedRecords(
-            executionTrace.map(({ id, data }) => ({
-              id,
-              events: boundedRecords(JSON.parse(data) as unknown[], 4096),
-            })),
-            12 * 1024,
-          ),
-          host: boundedRecords(
-            executionTrace.flatMap(({ id }) => {
-              const invocation = options.readInvestigatorHostTrace?.(id);
-              if (!invocation || typeof invocation !== "object") return [];
-              return Object.entries(invocation).flatMap(([kind, entries]) =>
-                Array.isArray(entries)
-                  ? entries
-                      .slice(-5)
-                      .map((record: unknown) => ({ id, kind, record }))
-                  : [],
-              );
-            }),
-            12 * 1024,
-          ),
-          reviewAnswers:
-            journal
-              ?.slice(
-                journal.findLastIndex(
-                  ({ kind }) => kind === "review.authorized",
-                ) + 1,
-              )
-              .filter(({ kind }) => kind === "review.answer") ?? [],
-        };
-        const checks = boundedRecords(
-          context.checks.map(({ result, ...check }) => ({
-            ...check,
-            result: result && JSON.parse(result),
-          })),
-          20 * 1024,
-        );
-        const guestOutput =
-          (await options.readInvestigatorGuestOutput?.(state.taskId)) ?? null;
         const input = {
           executionId,
           taskId: state.taskId,
           note: preparedNote,
-          trace,
-          checks,
-          guestOutput,
+          ...evidence,
           ...(reviewConcern?.findings && {
             reviewFindings: reviewConcern.findings,
           }),
           ...(launch.repair &&
             launch.repair !== "ab-code" && { repair: launch.repair }),
         };
-        try {
-          const sources = [
-            ...strictSources({ trace, checks, guestOutput }),
-            ...reviewSources,
-          ];
-          await builtInCredentialScanner(...sources);
-          await scan?.(...sources);
-        } catch (error) {
-          throw new GoalPlannerFailure(credentialHoldReason(error));
-        }
         // Evidence preparation can outlast a drain and reopening. Only
         // charge the attempt once this reservation can still launch.
         const admission = recordStart();
