@@ -64,6 +64,7 @@ export function restoreGoalLifecycle(id: string, value: unknown) {
 }
 
 export const goalStatusRejected = "goal.status-record-rejected";
+export const invalidGoalStatus = "invalid-goal-status";
 
 export function readGoalStatus(db: Connection, id: string) {
   return db
@@ -85,7 +86,7 @@ export function validateStoredGoalStatus(
   if (validStoredGoalStatus(status)) return true;
   if (!db.query(`SELECT 1 WHERE ${goalStatusRejectedSql("?")}`).get(goalId))
     audit.append(goalStatusRejected, "goal", goalId, {
-      reason: "invalid-goal-status",
+      reason: invalidGoalStatus,
     });
   return false;
 }

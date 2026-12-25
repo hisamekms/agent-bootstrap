@@ -49,6 +49,7 @@ import {
   goalIsActive,
   goalLifecycle,
   goalStatusRejected,
+  invalidGoalStatus,
   invalidGoalStatuses,
   knownGoalStatusSql,
   modelGoalStatus,
@@ -13498,6 +13499,7 @@ ${result.tail}`,
         runs.length === 1 &&
         (first.status === "failed" || first.status === "timed-out") &&
         first.code !== "interrupted" &&
+        first.code !== invalidGoalStatus &&
         !isInstructionLayerCode(first.code)
       );
     });
@@ -14030,6 +14032,10 @@ ${result.tail}`,
       if (goalId) this.assertCurrentGoal(goalId);
       if (row.status !== "queued")
         throw new OrchestratorStoreError("invalid-transition");
+      const correlation = {
+        ...parseOrigin(JSON.parse(row.requestedByJson)),
+        executionId: id,
+      };
       const goal = goalId && this.#goal(goalId);
       if (
         goal &&
@@ -14039,8 +14045,25 @@ ${result.tail}`,
           goal.id,
           goal.status,
         )
-      )
+      ) {
+        // Commit the failure and audit before returning the start refusal.
+        const result = { code: invalidGoalStatus };
+        this.#run(
+          "UPDATE executions SET status = 'failed', result_json = ?, finished_at = ? WHERE id = ?",
+          canonicalJson(result),
+          at,
+          id,
+        );
+        this.#event(
+          at,
+          "execution.finished",
+          "execution",
+          id,
+          { status: "failed", ...result },
+          correlation,
+        );
         return false;
+      }
       this.#run(
         "UPDATE executions SET status = 'running', started_at = ? WHERE id = ?",
         at,
@@ -14057,7 +14080,7 @@ ${result.tail}`,
               model: identifier(agent.model),
             }
           : {},
-        { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
+        correlation,
       );
       return true;
     });

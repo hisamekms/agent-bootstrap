@@ -11,6 +11,8 @@ const store = "src/local-orchestrator/store.ts";
 const workflow = "src/local-orchestrator/workflow-store.ts";
 const runner = "src/local-orchestrator/runner.ts";
 const runnerTest = "test/local-orchestrator-runner.test.ts";
+const refusedRunTest =
+  "drain fails refused Planner and approval executions and runs the next job with VM slot ";
 const tree = ts.createSourceFile(
   model,
   readFileSync(model, "utf8"),
@@ -105,10 +107,21 @@ const wiring: Mutation[] = [
   {
     label: "起動時に不正な Goal を拒否しない",
     path: store,
-    before:
-      "return false;\n      this.#run(\n        \"UPDATE executions SET status = 'running',",
+    before: "goal.status,\n        )\n      ) {\n        // Commit the failure",
     after:
-      "{}\n      this.#run(\n        \"UPDATE executions SET status = 'running',",
+      "goal.status,\n        ) && false\n      ) {\n        // Commit the failure",
+  },
+  {
+    label: "起動拒否を失敗で終えない",
+    path: store,
+    before:
+      "UPDATE executions SET status = 'failed', result_json = ?, finished_at = ? WHERE id = ?",
+    after:
+      "UPDATE executions SET status = 'queued', result_json = ?, finished_at = ? WHERE id = ?",
+    target: {
+      file: runnerTest,
+      name: `${refusedRunTest}(available|ConfigError)`,
+    },
   },
   {
     label: "不正な Goal に Conductor の予約を作る",
@@ -175,7 +188,19 @@ const wiring: Mutation[] = [
     after: 'error.code === "goal-inactive"\n      )\n        throw error;',
     target: {
       file: runnerTest,
-      name: "drain keeps a refused Planner and approval queued and runs the next execution",
+      name: `${refusedRunTest}available`,
+    },
+  },
+  {
+    label: "VM 枠の設定エラー経路で起動拒否を投げ直す",
+    path: runner,
+    before:
+      'startError.code === "goal-inactive"\n              )\n                continue;',
+    after:
+      'startError.code === "goal-inactive"\n              )\n                throw startError;',
+    target: {
+      file: runnerTest,
+      name: `${refusedRunTest}ConfigError`,
     },
   },
   {
