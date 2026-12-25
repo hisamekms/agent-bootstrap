@@ -1,0 +1,135 @@
+context Workflow {
+  function diagnosisReplanLimit(): Int { 2 }
+
+  function investigatorStageRetryLimit(): Int { 1 }
+
+  function nextDiagnosisReplanCount(count: Int, merged: Bool): Int {
+    merged ? 0 : count + 1
+  }
+
+  function nextInvestigatorStageRetryCount(count: Int): Int { count + 1 }
+
+  value InvestigatorCause {
+    stage: String
+    target: String
+    evidence: String
+
+    invariant stagePresent { stage != "" }
+    invariant targetPresent { target != "" }
+    invariant evidencePresent { evidence != "" }
+  }
+
+  function investigatorCauseMatches(prior: InvestigatorCause, current: InvestigatorCause): Bool {
+    prior.stage == current.stage && prior.target == current.target && prior.evidence == current.evidence
+  }
+
+  function investigatorClassMatches(prior: String?, current: String): Bool {
+    prior != null && prior == current
+  }
+
+  // 置き換え前後では証拠が変わっても、同じ分類・段階・対象なら繰り返しとみなす。
+  function investigatorReplacementMatches(priorClass: String, currentClass: String, prior: InvestigatorCause, current: InvestigatorCause): Bool {
+    priorClass == currentClass && prior.stage == current.stage && prior.target == current.target
+  }
+
+  union InvestigatorStop {
+    Open
+    Boundary
+    HumanOnly { diagnosable: Bool }
+    Exhausted
+    Recoverable
+  }
+
+  union InvestigatorAnswer {
+    Failed
+    Invalid { credentialLeak: Bool }
+    Diagnosed { classification: String recommended: String }
+  }
+
+  value InvestigatorRoutingCounts {
+    roundTrips: Int?
+    collisions: Int?
+
+    invariant savedRoundTrips { validInvestigatorCount(roundTrips) }
+    invariant savedCollisions { validInvestigatorCount(collisions) }
+  }
+
+  function validInvestigatorCount(count: Int?): Bool {
+    count != null && validStageCount(count)
+  }
+
+  value InvestigatorRoutingLimits {
+    roundTrips: Int?
+    collisions: Int?
+    stageRetries: Int?
+  }
+
+  error InvalidInvestigatorRouting
+  id InvestigatorRoutingId: String { value != "" }
+
+  aggregate InvestigatorRouting {
+    id: InvestigatorRoutingId
+    initial Pending
+    state Pending
+    state Routed
+
+    command routeDiagnosis(limits: InvestigatorRoutingLimits, stageRetries: Int?, consecutiveReplans: Int?)
+      Pending -> Routed
+      requires roundTripLimit { validInvestigatorCount(limits.roundTrips) } else InvalidInvestigatorRouting
+      requires collisionLimit { validInvestigatorCount(limits.collisions) } else InvalidInvestigatorRouting
+      requires stageRetryCount { validInvestigatorCount(stageRetries) && validInvestigatorCount(limits.stageRetries) } else InvalidInvestigatorRouting
+      requires replanCount { validInvestigatorCount(consecutiveReplans) } else InvalidInvestigatorRouting
+  }
+
+  // 空文字は共通の保留条件に該当せず、診断結果を調べることを表す。
+  function investigatorCommonRoute(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: Bool, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): String {
+    match (answer) {
+      Invalid { credentialLeak } => credentialLeak,
+      Failed => false,
+      Diagnosed { classification, recommended } => false
+    } ? "hard-stop" :
+    match (stop) {
+      Boundary => "hard-stop",
+      HumanOnly { diagnosable } => diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : "human-only-stop",
+      Exhausted => "recorded-budget-stop",
+      Recoverable => investigatorBudgetRoute(budgetExhausted, counts, limits),
+      Open => investigatorBudgetRoute(budgetExhausted, counts, limits)
+    }
+  }
+
+  function investigatorBudgetRoute(exhausted: Bool, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): String {
+    exhausted ? taskBudgetHold() :
+    counts.roundTrips != null && limits.roundTrips != null && counts.roundTrips >= limits.roundTrips ? roundTripLimitHold() :
+    counts.collisions != null && limits.collisions != null && counts.collisions >= limits.collisions ? collisionLimitHold() : ""
+  }
+
+  function investigatorAnswerRoute(answer: InvestigatorAnswer, repeatHold: Bool, repeatedReplacement: Bool, mayReplaceTask: Bool, stageRetries: Int?, stageRetryLimit: Int?, consecutiveReplans: Int?): String {
+    repeatHold ? "repeat-hold" :
+    match (answer) {
+      Failed => "investigator-failed",
+      Invalid { credentialLeak } => "invalid-diagnosis",
+      Diagnosed { classification, recommended } =>
+        classification == "unknown" ? "unknown-class" :
+        repeatedReplacement ? "repeat-replacement-class" :
+        recommended == "executor-fix" ? "recommended-executor-fix" :
+        recommended == "replan" ?
+          (consecutiveReplans != null && consecutiveReplans >= diagnosisReplanLimit() ? "replan-limit" :
+            mayReplaceTask ? "recommended-replan" : "replacement-requires-human") :
+        recommended == "retry-stage" ?
+          (stageRetries != null && stageRetryLimit != null && stageRetries >= stageRetryLimit ? stageRetryLimitHold() : "recommended-retry-stage") :
+        recommended == "human" ? "recommended-human" : "repair-action-rejected"
+    }
+  }
+
+  function investigatorRouteReason(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: Bool, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits, repeatHold: Bool, repeatedReplacement: Bool, mayReplaceTask: Bool, stageRetries: Int?, consecutiveReplans: Int?): String {
+    investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) != "" ?
+      investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) :
+    match (stop) {
+      Recoverable => "recoverable-stop",
+      Open => investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans),
+      HumanOnly { diagnosable } => investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans),
+      Boundary => "hard-stop",
+      Exhausted => "recorded-budget-stop"
+    }
+  }
+}

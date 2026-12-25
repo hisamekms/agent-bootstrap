@@ -1279,15 +1279,23 @@ export function v2InvalidRecoveryWait(
   return latest?.invalid === 1;
 }
 
+export function storedV2RecoverySnapshot(
+  db: Connection,
+  taskId: string,
+): unknown {
+  const row = db
+    .query<{ data: string }>("SELECT data FROM v2_recovery WHERE task_id = ?")
+    .get(taskId);
+  return row ? JSON.parse(row.data) : undefined;
+}
+
 export function v2RecoverySnapshot(
   db: Connection,
   taskId: string,
 ): TaskRecoverySnapshot | null {
-  const row = db
-    .query<{ data: string }>("SELECT data FROM v2_recovery WHERE task_id = ?")
-    .get(taskId);
-  if (!row) return null;
-  const snapshot = JSON.parse(row.data) as TaskRecoverySnapshot;
+  const snapshot = storedV2RecoverySnapshot(db, taskId) as
+    TaskRecoverySnapshot | undefined;
+  if (snapshot === undefined) return null;
   // Older snapshots recorded wall time, which cannot establish active duration.
   return { attempts: snapshot.attempts, elapsedMs: snapshot.elapsedMs ?? 0 };
 }

@@ -1,0 +1,244 @@
+// リポジトリのルートで bun test/investigator-routing-mutations.ts を実行する。
+// 変異は Bun の preload で適用し、生成物は書き換えない。
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
+
+const model = "src/generated/domain/Workflow.ts";
+const adapter = "src/local-orchestrator/investigator.ts";
+const runtime = "src/local-orchestrator/investigator-runtime.ts";
+const store = "src/local-orchestrator/investigator-store.ts";
+
+type Mutation = {
+  label: string;
+  path: string;
+  before: string;
+  after: string;
+};
+
+const generated = readFileSync(model, "utf8");
+function omitGuard(rule: string, failure: "push" | "return"): Mutation {
+  const marker =
+    failure === "push" ? `violated.push('${rule}');` : `return '${rule}';`;
+  const before = generated
+    .split("\n")
+    .find(
+      (line) => line.trimStart().startsWith("if (") && line.endsWith(marker),
+    );
+  assert.ok(before, rule);
+  return { label: rule, path: model, before, after: "" };
+}
+
+const invariants = [
+  "stagePresent",
+  "targetPresent",
+  "evidencePresent",
+  "savedRoundTrips",
+  "savedCollisions",
+].map((rule) => omitGuard(rule, "push"));
+const requirements = [
+  "roundTripLimit",
+  "collisionLimit",
+  "stageRetryCount",
+  "replanCount",
+].map((rule) => omitGuard(rule, "return"));
+const modelPredicates: Mutation[] = [
+  {
+    label: "同じ Task で証拠を比較しない",
+    path: model,
+    before:
+      "return (((prior.stage === current.stage) && (prior.target === current.target)) && (prior.evidence === current.evidence));",
+    after:
+      "return (prior.stage === current.stage) && (prior.target === current.target);",
+  },
+  {
+    label: "置き換え Task で証拠まで比較する",
+    path: model,
+    before:
+      "return (((priorClass === currentClass) && (prior.stage === current.stage)) && (prior.target === current.target));",
+    after:
+      "return priorClass === currentClass && investigatorCauseMatches(prior, current);",
+  },
+  {
+    label: "再計画を上限と同じ回数で許す",
+    path: model,
+    before: "(consecutiveReplans >= diagnosisReplanLimit())",
+    after: "(consecutiveReplans > diagnosisReplanLimit())",
+  },
+  {
+    label: "段階を上限と同じ回数で再試行する",
+    path: model,
+    before: "(stageRetries >= stageRetryLimit)",
+    after: "(stageRetries > stageRetryLimit)",
+  },
+];
+const queueStageGuard =
+  'AND NOT ${v2StageRecordRejected("task_stages.task_id", "task_stages.revision")}';
+const routingRejection = `EXISTS (
+    SELECT 1 FROM events e WHERE e.subject_kind = 'task'
+      AND e.subject_id = task_stages.task_id
+      AND e.kind = 'task.hold-command-rejected'
+      AND json_extract(e.data, '$.revision') = task_stages.revision
+      AND json_extract(e.data, '$.request.route') = 'investigator-routing'
+  )`;
+const liveExecution = `EXISTS (
+    SELECT 1 FROM executions e WHERE e.task_id = task_stages.task_id
+      AND e.status IN ('queued', 'running')
+  )`;
+const wiring: Mutation[] = [
+  {
+    label: "保存した回数の invariant を迂回する",
+    path: adapter,
+    before: "checkInvestigatorRoutingCounts(counts).length ||",
+    after: "",
+  },
+  {
+    label: "振り分けコマンドの requires を迂回する",
+    path: adapter,
+    before:
+      "checkRouteDiagnosisInvestigatorRoutingRequires(pendingRouting, params)",
+    after: "false",
+  },
+  {
+    label: "文字列の往復上限を生成関数に渡す",
+    path: adapter,
+    before: "safeTime(state.roundTripLimit)",
+    after: "state.roundTripLimit",
+  },
+  {
+    label: "不正な保存履歴を候補から除外しない",
+    path: runtime,
+    before: "held.malformedRoutingRecord ||",
+    after: "",
+  },
+  {
+    label: "不正な置き換え元を候補から除外しない",
+    path: runtime,
+    before: "replacedTaskDiagnosis === null ||",
+    after: "",
+  },
+  {
+    label: "診断後の回復記録の拒否を無視する",
+    path: runtime,
+    before: "if (!snapshot) throw new InvestigatorHoldRejected(true);",
+    after: "",
+  },
+  {
+    label: "実行が残っていない拒否 Task の Goal 枠を解放する",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: queueStageGuard,
+    after: `${queueStageGuard} AND NOT (${routingRejection} AND NOT ${liveExecution})`,
+  },
+  {
+    label: "拒否した Task の実行中に Goal の枠を解放する",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: queueStageGuard,
+    after: `${queueStageGuard} AND NOT (${routingRejection} AND ${liveExecution})`,
+  },
+  {
+    label: "対象外で人を待つ Task の振り分けも拒否する",
+    path: runtime,
+    before: "!eligible &&\n              !attachment",
+    after: "false",
+  },
+  {
+    label: "不正な記録を監査に残さない",
+    path: runtime,
+    before:
+      '      recordRejectedTaskHold(db, audit, current, {\n        actor: "host",\n        route: "investigator-routing",\n      });',
+    after: "",
+  },
+  {
+    label: "振り分けに診断結果を渡さない",
+    path: runtime,
+    before: "routeDiagnosis(result, routing)",
+    after: 'routeDiagnosis("failed", routing)',
+  },
+  {
+    label: "保存された停止理由を検査しない",
+    path: store,
+    before: "!validRecordedStop(savedStop, state.holdReason, now)",
+    after: "false",
+  },
+  {
+    label: "保存された停止理由を保留コードで検査する",
+    path: store,
+    before: "const observed = classifyStop({ code }, now);",
+    after: "const observed = classifyStop({ code: hold }, now);",
+  },
+];
+const mutations = [
+  ...invariants,
+  ...requirements,
+  ...modelPredicates,
+  ...wiring,
+];
+
+function run(index?: number) {
+  const result = spawnSync(
+    process.execPath,
+    [
+      "test",
+      ...(index === undefined
+        ? []
+        : ["--preload", "./test/investigator-routing-mutations.ts"]),
+      "--test-name-pattern",
+      "^investigator routing ",
+      "test/investigator-routing-equivalence.test.ts",
+      "test/investigator-holds.test.ts",
+    ],
+    {
+      cwd: import.meta.dirname + "/..",
+      env: {
+        ...process.env,
+        AB_INVESTIGATOR_ROUTING_MUTATION: index?.toString(),
+      },
+      encoding: "utf8",
+      timeout: 20_000,
+    },
+  );
+  assert.ifError(result.error);
+  return result;
+}
+
+if (import.meta.main) {
+  const baseline = run();
+  assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
+  let detected = 0;
+  for (const [index, mutation] of mutations.entries()) {
+    const result = run(index);
+    const failed = /^\(fail\) (investigator routing [^\n]+)/m.exec(
+      result.stderr,
+    )?.[1];
+    if (
+      result.status === 1 &&
+      failed &&
+      !result.stderr.includes("Unhandled error between tests")
+    ) {
+      detected++;
+      console.log("FAILS AS EXPECTED " + mutation.label + " — " + failed);
+    } else {
+      console.error(
+        "NOT DETECTED " + mutation.label + "\n" + result.stdout + result.stderr,
+      );
+    }
+  }
+  console.log(
+    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} model predicates, ${wiring.length} wiring)`,
+  );
+  assert.equal(detected, mutations.length);
+} else {
+  const mutation =
+    mutations[Number(process.env.AB_INVESTIGATOR_ROUTING_MUTATION)];
+  assert.ok(mutation);
+  preloadStoreHoldSource(
+    "investigator-routing-mutation",
+    new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
+    (path) => {
+      const source = readFileSync(path, "utf8");
+      assert.equal(source.split(mutation.before).length, 2, mutation.label);
+      return source.replace(mutation.before, mutation.after);
+    },
+  );
+}

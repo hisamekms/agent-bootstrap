@@ -19,6 +19,7 @@ export type TaskHoldRejectionRequest =
         | "host-outage-probe"
         | "advisory-boundary"
         | "journal-attempt-limit"
+        | "investigator-routing"
         | "operator-withdraw"
         | "goal-discard";
     }

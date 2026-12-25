@@ -26,8 +26,9 @@ export interface Options extends Generation {
 
 /** What `contract` tests: the constructors of domain primitives and the commands of aggregates, each optional. */
 export interface Implementation {
-    readonly make?: { readonly MergeApprovalId?: Workflow.MakeMergeApprovalId; readonly TaskId?: Workflow.MakeTaskId; readonly GoalId?: Workflow.MakeGoalId; readonly HoldCode?: Workflow.MakeHoldCode; readonly BranchName?: Workflow.MakeBranchName; readonly CommitId?: Workflow.MakeCommitId; readonly Digest64?: Workflow.MakeDigest64; readonly JournalAttempt?: Workflow.MakeJournalAttempt };
+    readonly make?: { readonly MergeApprovalId?: Workflow.MakeMergeApprovalId; readonly TaskId?: Workflow.MakeTaskId; readonly GoalId?: Workflow.MakeGoalId; readonly HoldCode?: Workflow.MakeHoldCode; readonly BranchName?: Workflow.MakeBranchName; readonly CommitId?: Workflow.MakeCommitId; readonly Digest64?: Workflow.MakeDigest64; readonly JournalAttempt?: Workflow.MakeJournalAttempt; readonly InvestigatorRoutingId?: Workflow.MakeInvestigatorRoutingId };
     readonly MergeApprovalGate?: Workflow.MergeApprovalGateCommands;
+    readonly InvestigatorRouting?: Workflow.InvestigatorRoutingCommands;
     readonly TaskFlow?: Workflow.TaskFlowCommands;
 }
 
@@ -48,6 +49,21 @@ export const MergeApprovalGateModelSpec: testing.ModelBasedSpec<Workflow.MergeAp
     aggregateOf: (result) => { if (!result.ok) throw new Error('Cannot extract an aggregate from an error result'); const outcome = Object.values(result.value).find((value) => 'aggregate' in value); if (!outcome) throw new Error('Successful result has no aggregate outcome'); return outcome.aggregate; },
     eventsOf: (result) => result.ok ? Object.values(result.value).flatMap((outcome) => 'events' in outcome ? Object.values(outcome.events).flatMap((event) => Array.isArray(event) ? event : [event]) : []) : [],
     validate: (transition) => Workflow.validateMergeApprovalGateTransition(transition),
+    equal: (a, b) => testing.deepEqual(a, b),
+};
+
+/** Model-based transition spec for InvestigatorRouting, composed from the generated contracts and arbitraries. */
+export const InvestigatorRoutingModelSpec: testing.ModelBasedSpec<Workflow.InvestigatorRouting, Workflow.InvestigatorRouting['id'], ReturnType<typeof Workflow.validateInvestigatorRoutingTransition>, { routeDiagnosis: Workflow.RouteDiagnosisInvestigatorRoutingParams }, NonNullable<Parameters<typeof Workflow.validateInvestigatorRoutingTransition>[1]>, Workflow.InvestigatorRoutingTransition> = {
+    aggregate: 'Workflow.InvestigatorRouting',
+    states: ['Pending', 'Routed'],
+    commands: { routeDiagnosis: { create: false, kind: 'transition', sourceStates: ['Pending'], outcomes: [{ name: 'Routed', targetState: 'Routed', sourceStates: ['Pending'], checkIds: { requires: ['Workflow.InvestigatorRouting:routeDiagnosis:requires:roundTripLimit', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:collisionLimit', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:stageRetryCount', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:replanCount'], ensures: ['Workflow.InvestigatorRouting:routeDiagnosis->Routed.unchanged.id'], invariant: [] } }], checkIds: { requires: ['Workflow.InvestigatorRouting:routeDiagnosis:requires:roundTripLimit', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:collisionLimit', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:stageRetryCount', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:replanCount'], choice: [], ensures: ['Workflow.InvestigatorRouting:routeDiagnosis->Routed.unchanged.id'], invariant: [] }, params: arbitraries().RouteDiagnosisInvestigatorRoutingParams, available: (aggregate) => aggregate !== undefined && Workflow.canRouteDiagnosisInvestigatorRouting(aggregate), requires: (aggregate, params, _checks) => aggregate === undefined || !Workflow.canRouteDiagnosisInvestigatorRouting(aggregate) ? undefined : Workflow.checkRouteDiagnosisInvestigatorRoutingRequires(aggregate, params), }, },
+    checksRequired: false,
+    idOf: (aggregate) => aggregate.id,
+    isTransition: (value): value is Workflow.InvestigatorRoutingTransition => typeof value === 'object' && value !== null && 'command' in value && typeof value.command === 'string' && Object.hasOwn({ 'routeDiagnosis': true }, value.command) && 'params' in value && 'result' in value,
+    isResult: (value): value is Workflow.InvestigatorRoutingTransition['result'] => typeof value === 'object' && value !== null && 'ok' in value && typeof value.ok === 'boolean',
+    aggregateOf: (result) => { if (!result.ok) throw new Error('Cannot extract an aggregate from an error result'); const outcome = Object.values(result.value).find((value) => 'aggregate' in value); if (!outcome) throw new Error('Successful result has no aggregate outcome'); return outcome.aggregate; },
+    eventsOf: (result) => result.ok ? Object.values(result.value).flatMap((outcome) => 'events' in outcome ? Object.values(outcome.events).flatMap((event) => Array.isArray(event) ? event : [event]) : []) : [],
+    validate: (transition) => Workflow.validateInvestigatorRoutingTransition(transition),
     equal: (a, b) => testing.deepEqual(a, b),
 };
 
@@ -150,6 +166,15 @@ export function contract(impl: Implementation, options: Options = {}): testing.S
                 check: () => Workflow.checkJournalAttempt,
                 make: impl.make.JournalAttempt,
             }, options) : []),
+            ...(impl.make.InvestigatorRoutingId ? testing.primitiveCases({
+                type: 'Workflow.InvestigatorRoutingId',
+                base: 'String',
+                hints: {},
+                invariants: ['valid'],
+                declared: [],
+                check: () => Workflow.checkInvestigatorRoutingId,
+                make: impl.make.InvestigatorRoutingId,
+            }, options) : []),
         ]),
         impl.MergeApprovalGate && testing.suite('MergeApprovalGate', [
             ...testing.commandCases({
@@ -162,6 +187,22 @@ export function contract(impl: Implementation, options: Options = {}): testing.S
                 requires: [{ name: 'queued', error: 'Workflow.MergeApprovalRejected' }, { name: 'checks', error: 'Workflow.MergeApprovalRejected' }, { name: 'validTuple', error: 'Workflow.MergeApprovalRejected' }, { name: 'boundTuple', error: 'Workflow.MergeApprovalRejected' }, { name: 'reviewDecision', error: 'Workflow.MergeApprovalRejected' }],
                 declaredRequires: [],
                 firstFailing: () => Workflow.checkBindMergeApprovalMergeApprovalGateRequires,
+                declaredInvariants: [],
+                stateful: true,
+                counted: [],
+            }, options),
+        ]),
+        impl.InvestigatorRouting && testing.suite('InvestigatorRouting', [
+            ...testing.commandCases({
+                name: 'InvestigatorRouting.routeDiagnosis',
+                run: impl.InvestigatorRouting.routeDiagnosis,
+                ensures: Workflow.checkRouteDiagnosisInvestigatorRoutingEnsures,
+                input: () => fc.tuple(fc.oneof(a.PendingInvestigatorRouting), fc.record({ limits: a.InvestigatorRoutingLimits, stageRetries: testing.cast<number>(scalar.Int), consecutiveReplans: testing.cast<number>(scalar.Int) }, { requiredKeys: ['limits'] })),
+                examples: options.examples?.InvestigatorRouting?.commands?.routeDiagnosis ?? [],
+                factory: false,
+                requires: [{ name: 'roundTripLimit', error: 'Workflow.InvalidInvestigatorRouting' }, { name: 'collisionLimit', error: 'Workflow.InvalidInvestigatorRouting' }, { name: 'stageRetryCount', error: 'Workflow.InvalidInvestigatorRouting' }, { name: 'replanCount', error: 'Workflow.InvalidInvestigatorRouting' }],
+                declaredRequires: [],
+                firstFailing: () => Workflow.checkRouteDiagnosisInvestigatorRoutingRequires,
                 declaredInvariants: [],
                 stateful: true,
                 counted: [],

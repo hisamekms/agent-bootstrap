@@ -18,6 +18,7 @@ import {
   auditRejectedTaskHold,
   recordRejectedTaskHold,
 } from "../src/local-orchestrator/task-hold-rejection.ts";
+import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
 import {
   finishV2HostCheck,
   interruptV2HostCheck,
@@ -468,6 +469,402 @@ function seedInterruptedInvestigation(f: Fixture, state: V2Task) {
     }),
   );
 }
+
+function addInvestigatorTask(f: Fixture, name: string) {
+  const original = f.store.getTask(f.taskId)!;
+  const receipt = f.store.proposeTask(
+    { ...original.content, title: name, paths: [`docs/${name}.md`] },
+    { kind: "host" },
+  );
+  assert.equal(receipt.status, "registered");
+  return receipt;
+}
+
+test("investigator routing wiring: legacy records use the held code and existing attempt count", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "plan", "actor-failed");
+  f.store.workflowWrite((db, audit) => {
+    db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+      state.taskId,
+      JSON.stringify({ attempts: [] }),
+    );
+    audit.append("task.stage-changed", "task", state.taskId, {
+      revision: state.revision,
+      hold: state.holdReason,
+    });
+  });
+  assert.equal(await investigatorTick(f), true);
+  assert.equal(f.stage().holdReason, "investigator-human");
+  assert.partialDeepStrictEqual(
+    observations(f).findLast(
+      ({ kind }) => kind === "task.investigator-finished",
+    )?.data,
+    { decision: { action: "human", reason: "recommended-human" } },
+  );
+});
+
+for (const [code, canDiagnose] of [
+  ["host-error", true],
+  ["session-busy", true],
+  ["missing-v2-base", false],
+] as const) {
+  test(`investigator routing wiring: conductor-error uses the saved ${code} stop`, async () => {
+    using f = fixture(regularOptions);
+    const stop = classifyStop({ code }, now);
+    const state = task(f, "implement", "conductor-error", {
+      reason: code,
+      stop,
+    });
+    assert.partialDeepStrictEqual(
+      observations(f).findLast(({ kind }) => kind === "task.stage-changed")
+        ?.data,
+      { hold: "conductor-error", stop },
+    );
+    let diagnoses = 0;
+    const changed = await investigatorTick(f, {
+      async investigate() {
+        diagnoses++;
+        return { ...humanDiagnosis, recommended: "retry-stage" };
+      },
+    });
+    assert.deepEqual(f.errors, []);
+    assert.ok(
+      !observations(f).some(
+        ({ kind }) => kind === "task.hold-command-rejected",
+      ),
+    );
+    assert.equal(changed, canDiagnose);
+    assert.equal(diagnoses, canDiagnose ? 1 : 0);
+    if (canDiagnose)
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: state.stage,
+        holdReason: null,
+        journalAttempt: state.journalAttempt + 1,
+      });
+    else assert.deepEqual(f.stage(), state);
+  });
+}
+
+for (const status of ["none", "queued", "running"] as const) {
+  test(`investigator routing storage rejection: the only Goal slot with execution ${status}`, async () => {
+    using f = fixture({ ...regularOptions, goalConcurrency: 1 });
+    const { store } = f;
+    task(f, "implement", null);
+    const execution =
+      status === "none"
+        ? undefined
+        : store.createExecution({
+            actor: "Executor",
+            mode: "task",
+            requestedBy: { kind: "host" },
+            taskId: f.taskId,
+          });
+    if (execution && status === "running") store.startExecution(execution.id);
+    const state = task(f, "implement", "actor-failed");
+    const sibling = addInvestigatorTask(f, "healthy");
+    store.workflowWrite((_db, audit) =>
+      audit.append("task.stage-changed", "task", state.taskId, {
+        revision: state.revision,
+        hold: state.holdReason,
+        stop: null,
+      }),
+    );
+    assert.equal(store.nextStartableV2Task(), null);
+    assert.equal(await investigatorTick(f), false);
+    assert.equal(store.nextStartableV2Task(), null);
+    if (execution) {
+      store.finishExecution(execution.id, "cancelled");
+    }
+    assert.equal(store.nextStartableV2Task(), null);
+    assert.equal(
+      store.beginV2Stage(
+        sibling.taskId,
+        store.v2Task(sibling.taskId)!.revision,
+      ),
+      false,
+    );
+    assert.deepEqual(f.stage(), state);
+    assert.deepEqual(f.errors, [
+      { taskId: state.taskId, code: "hold-command-rejected" },
+    ]);
+  });
+}
+
+for (const [holdReason, stop] of [
+  ["human-review-required", null],
+  [
+    "executor-question",
+    { kind: "human-only", code: "executor-question", diagnosable: true },
+  ],
+  ["investigator-human", undefined],
+  ["task-budget", undefined],
+  ["replan-retry-limit", undefined],
+  ["repeated-scope-request", undefined],
+  ["replan-limit", undefined],
+] as const) {
+  test(`investigator routing wiring: leaves ${holdReason} with the operator`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "implement", holdReason);
+    f.store.workflowWrite((db, audit) => {
+      db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(state.taskId);
+      if (stop !== undefined)
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop,
+        });
+      if (holdReason === "replan-limit")
+        audit.append("task.scope-routed", "task", state.taskId, {
+          revision: state.revision,
+          action: "human",
+        });
+    });
+    assert.equal(
+      await investigatorTick(f, {
+        async investigate() {
+          assert.fail("Task is waiting for the operator");
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(f.stage(), state);
+    assert.ok(
+      !observations(f).some(
+        ({ kind }) => kind === "task.hold-command-rejected",
+      ),
+    );
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const [name, seed] of [
+  ...[
+    ["null recovery snapshot", null],
+    ["non-array recovery attempts", { attempts: "[]" }],
+    ["null recovery attempt", { attempts: [null] }],
+    ["string recovery elapsed time", { attempts: [], elapsedMs: "0" }],
+  ].map(([name, snapshot]): [string, Setup] => [
+    String(name),
+    (f, state) =>
+      f.store.workflowWrite((db) => {
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+          state.taskId,
+          JSON.stringify(snapshot),
+        );
+      }),
+  ]),
+  [
+    "null stop",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop: null,
+        }),
+      ),
+  ],
+  [
+    "wrong kind for the saved stop code",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop: { kind: "boundary-violation", code: "actor-failed" },
+        }),
+      ),
+  ],
+  [
+    "wrong diagnosable flag for the saved stop code",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop: {
+            kind: "human-only",
+            code: "actor-failed",
+            diagnosable: false,
+          },
+        }),
+      ),
+  ],
+  [
+    "missing historical cause",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "empty historical evidence",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          cause: { stage: state.stage, target: state.holdReason, evidence: "" },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "empty historical stage",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          cause: {
+            stage: "",
+            target: state.holdReason,
+            evidence: "sha256:prior",
+          },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "empty historical target",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          cause: { stage: state.stage, target: "", evidence: "sha256:prior" },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "non-boolean saved run attachment",
+    (f, state) =>
+      f.store.workflowWrite((db, audit) =>
+        audit.append("task.investigator-started", "task", state.taskId, {
+          revision: state.revision,
+          executionId: "interrupted-investigation",
+          cause: heldDiagnosisContext(db, state, now).cause,
+          attachment: "false",
+        }),
+      ),
+  ],
+  [
+    "non-string replacement target",
+    (f, state) => {
+      const prior = addInvestigatorTask(f, "replaced");
+      f.store.workflowWrite((db, audit) => {
+        db.query("INSERT INTO task_supersessions VALUES (?, ?, ?, ?)").run(
+          prior.taskId,
+          state.taskId,
+          f.store.getTask(state.taskId)!.proposalId,
+          audit.at,
+        );
+        audit.append("task.investigator-finished", "task", prior.taskId, {
+          revision: 0,
+          executionId: "previous-investigation",
+          cause: { stage: state.stage, target: 12, evidence: "sha256:prior" },
+          decision: { action: "replan", reason: "recommended-replan" },
+        });
+        audit.append(
+          "task.diagnosis-withdraw-authorized",
+          "task",
+          prior.taskId,
+          {
+            replacementTaskId: state.taskId,
+            executionId: "previous-investigation",
+            diagnosisClass: "task-content",
+          },
+        );
+      });
+    },
+  ],
+] satisfies [string, Setup][]) {
+  test(`investigator routing storage rejection: ${name} leaves its sibling eligible`, async () => {
+    const investigated: string[] = [];
+    using f = fixture(regularOptions);
+    const state = task(f, "plan", "actor-failed");
+    seed(f, state);
+    const sibling = addInvestigatorTask(f, "healthy");
+    f.store.transitionV2Task(
+      sibling.taskId,
+      f.store.v2Task(sibling.taskId)!.revision,
+      {
+        stage: "plan",
+        reason: "fixture-sibling",
+        holdReason: "actor-failed",
+      },
+    );
+    const options = {
+      async investigate(input: { taskId: string }) {
+        investigated.push(input.taskId);
+        return humanDiagnosis;
+      },
+    };
+    assert.equal(await investigatorTick(f, options), true);
+    assert.equal(await investigatorTick(f, options), false);
+    assert.deepEqual(investigated, [sibling.taskId]);
+    assert.deepEqual(f.stage(), state);
+    assert.equal(
+      f.store.v2Task(sibling.taskId)?.holdReason,
+      "investigator-human",
+    );
+    assert.deepEqual(
+      observations(f)
+        .filter(({ kind }) => kind === "task.hold-command-rejected")
+        .map(({ data }) => data),
+      [
+        {
+          revision: state.revision,
+          stage: state.stage,
+          holdReason: state.holdReason,
+          request: { actor: "host", route: "investigator-routing" },
+        },
+      ],
+    );
+    assert.deepEqual(f.errors, [
+      { taskId: state.taskId, code: "hold-command-rejected" },
+    ]);
+  });
+}
+
+test("investigator routing storage rejection: a corrupted recovery record rolls back the outcome", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "plan", "actor-failed");
+  assert.equal(
+    await investigatorTick(f, {
+      async investigate() {
+        f.store.withoutConductorExecution(() =>
+          f.store.workflowWrite((db) => {
+            db.query(
+              "UPDATE v2_recovery SET data = 'null' WHERE task_id = ?",
+            ).run(f.taskId);
+          }),
+        );
+        return humanDiagnosis;
+      },
+    }),
+    false,
+  );
+  assert.deepEqual(f.stage(), state);
+  const events = observations(f);
+  assert.ok(events.some(({ kind }) => kind === "task.investigator-started"));
+  assert.ok(events.some(({ kind }) => kind === "task.hold-command-rejected"));
+  assert.ok(
+    !events.some(
+      ({ kind }) =>
+        kind === "task.investigator-finished" ||
+        kind === "task.recovery-duration",
+    ),
+  );
+  assert.deepEqual(f.errors, [
+    { taskId: state.taskId, code: "hold-command-rejected" },
+  ]);
+});
 
 test("investigator hold parity: a stale candidate does not apply a failed result", async () => {
   using f = fixture(regularOptions);
