@@ -99,6 +99,7 @@ import {
   v2BaseFenced,
   v2CleanRebaseReruns,
   v2LatestReviewDecision,
+  v2MergeApproval,
   v2RecordedRecoveryUsage,
   v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -123,6 +124,7 @@ import {
   reopenAfterSchedulerStop,
   startTestScheduler,
 } from "./local-orchestrator-fixture.ts";
+import { v2MergeApproval as legacyMergeApproval } from "./fixtures/approvals-e2d8851e.ts";
 
 const { spyOn } = createRequire(import.meta.url)("bun:test") as {
   spyOn(
@@ -4801,6 +4803,7 @@ for (const scenario of [
       1,
     );
     assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+    assert.deepEqual(f.mergeCalls, []);
     f.action("approve");
     await publisher.tick();
     assert.deepEqual(f.mergeCalls, [{ number: 7, method: "merge", head }]);
@@ -4854,6 +4857,27 @@ async function prepareAiTier(
   f.provider.baseEnforcement = async () => "strict";
   return { repo, base, head, configuration };
 }
+
+test("merge approval rejects the automatic tier after a malformed invalidation", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.approval-invalidated", "task", f.taskId, {
+      changed: { field: "goalAutoMergeRevision" },
+    }),
+  );
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.ok(
+    f.store
+      .v2TaskOperatorView(f.taskId)
+      ?.reviewTier?.reasons.includes("rule-approval-void"),
+  );
+  assert.deepEqual(f.mergeCalls, []);
+});
 
 for (const trigger of [
   "ai-tier",
@@ -5991,6 +6015,32 @@ test("legacy verification keeps an otherwise eligible candidate in human review"
     },
   );
   assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+});
+
+test("legacy verification loses its Check version when review rules change", () => {
+  using f = fixture();
+  f.ready();
+  const state = f.stage();
+  const versions = () => f.store.v2MergeVersions(state);
+  const { reviewRulesVersion } = versions();
+  const finished = f.events().find(({ kind }) => kind === "check.run-finished");
+  assert.ok(finished);
+  const { runId } = finished.data as { runId: string };
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("check.vm-authorized", "task", f.taskId, {
+      runId,
+      legacyVerification: true,
+      base: state.baseMainCommit,
+      head: state.candidateCommit,
+      checkDefinitionVersion: state.checkDigest,
+      reviewRuleVersion: reviewRulesVersion,
+    }),
+  );
+  assert.equal(versions().pinnedChecks, undefined);
+  assert.equal(versions().checkVersion, checkVersion);
+  f.changeAutoMergeRule({ mode: "ai-tier", sampleRate: 0 });
+  assert.notEqual(versions().reviewRulesVersion, reviewRulesVersion);
+  assert.equal(versions().checkVersion, null);
 });
 
 test("review-rule versions ignore sampling and human-only limits, and bind AI limits and mode", () => {
@@ -8385,6 +8435,99 @@ test("no merge observation authorization is written on repeat polls", async () =
   );
 });
 
+test("only a Task merge-ready event can mark its approval ready", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  const approval = f
+    .events()
+    .find(({ kind }) => kind === "task.operator-action");
+  assert.ok(approval);
+  f.store.workflowWrite((db, audit) =>
+    appendLegacyFixtureEvent(
+      db,
+      audit.at,
+      "task.merge-ready",
+      "goal",
+      f.taskId,
+      {
+        approvalId: approval.id,
+      },
+    ),
+  );
+  const decision = () =>
+    f.store.workflowRead((db) => v2LatestReviewDecision(db, f.taskId));
+  assert.partialDeepStrictEqual(decision(), { id: approval.id, ready: 0 });
+  await publisher.tick();
+  assert.partialDeepStrictEqual(decision(), { id: approval.id, ready: 1 });
+});
+
+for (const [kind, subjectKind] of [
+  ["task.operator-action", "goal"],
+  ["task.approval-invalidated", "task"],
+] as const) {
+  test(`clean rebase preserves human review after ${kind} on ${subjectKind}`, async () => {
+    using f = fixture();
+    const { repo, base, head, configuration } = await prepareAiTier(f);
+    goalSwitch(f, "squash");
+    const publisher = f.publisher();
+    await publisher.tick();
+    f.action("approve");
+    const approval = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action");
+    assert.ok(approval);
+    f.store.workflowWrite((db, audit) =>
+      appendLegacyFixtureEvent(db, audit.at, kind, subjectKind, f.taskId, {
+        ...(approval.data as object),
+      }),
+    );
+    const queued = f.stage();
+    const versions = f.store.v2MergeVersions(queued);
+    f.store.workflowRead((db) => {
+      assert.equal(legacyMergeApproval(db, queued, versions)?.kind, "human");
+      assert.equal(v2MergeApproval(db, queued, versions), null);
+    });
+
+    repo.git("switch", "--quiet", "-c", "advanced", base);
+    repo.write("unrelated", "main update\n");
+    const onto = repo.commit("docs: update main");
+    await importGoalBase(repo.checkout, configuration.gitDir, onto);
+    const local = localGit(f.root, taskBranch(f.taskId));
+    await local.initializePrivateBranch(base, f.taskId);
+    await local.pinTaskCandidate(f.taskId, base, head);
+    f.git.rebase = taskPublishGit(f.root, repo.checkout).rebase;
+    f.main(onto);
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      baseMainCommit: onto,
+    });
+    const updated = f.events().find(({ kind }) => kind === "task.base-updated");
+    assert.ok(updated);
+    assert.partialDeepStrictEqual(updated.data, {
+      humanApproval: true,
+      journalAttempt: f.stage().journalAttempt,
+    });
+    assert.ok(!Object.hasOwn(updated.data as object, "carryApprovalId"));
+
+    const conductor = reviewConductor(f, [], base, head, configuration.gitDir);
+    await conductor.tick();
+    await conductor.tick();
+    await publisher.tick();
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+      stage: "human-review",
+      wait: { waitingFor: "human-review" },
+      reviewTier: { tier: "human", reasons: ["human-approval-not-carried"] },
+    });
+    assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+    assert.deepEqual(f.mergeCalls, []);
+  });
+}
+
 test("a clean rebase after resuming starts a fresh rebase count", async () => {
   using f = fixture();
   f.ready();
@@ -10274,6 +10417,109 @@ test("a latest approval from an untrusted origin cannot authorize a merge", asyn
   await publisher.tick();
   assert.deepEqual(f.mergeCalls, []);
 });
+
+for (const [label, update, changed] of [
+  ["base", "json_set(data, '$.base', printf('%040d', 9))", "base"],
+  ["head", "json_set(data, '$.head', printf('%040d', 9))", "head"],
+  [
+    "Check version",
+    "json_set(data, '$.checkVersion', 'stale')",
+    "checkVersion",
+  ],
+  ["decision shape", "json_set(data, '$.answerer', json('[]'))", "decision"],
+  ["missing approval", "json_remove(data, '$.action')", "base"],
+] as const) {
+  test(`merge approval rejects a saved ${label} and audits the affected Task`, async () => {
+    using f = fixture();
+    await prepareMergeWait(f);
+    f.authorizeMerge();
+    const approval = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action")!;
+    f.store.workflowRead((db) => {
+      db.exec("DROP TRIGGER events_no_update");
+      db.query(`UPDATE events SET data = ${update} WHERE id = ?`).run(
+        approval.id,
+      );
+    });
+    const before = f.stage();
+    assert.throws(
+      () =>
+        f.store.operatorV2TaskMerge(
+          f.taskId,
+          before.revision,
+          "squash",
+          "operator-ui",
+        ),
+      { code: "invalid-transition" },
+    );
+    assert.deepEqual(f.stage(), before);
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.hold-command-rejected")
+        ?.data,
+      {
+        revision: before.revision,
+        request: { actor: "operator", route: "merge" },
+      },
+    );
+    await f.publisher().tick();
+    assert.deepEqual(f.mergeCalls, []);
+    assert.notEqual(f.stage().stage, "merge-queue");
+    const invalidated = f
+      .events()
+      .find(({ kind }) => kind === "task.approval-invalidated");
+    assert.ok(
+      (invalidated?.data as { changed: string[] })?.changed.includes(changed),
+    );
+    const sibling = registerHumanTask(f);
+    sibling.ready();
+    assert.equal(sibling.stage().stage, "human-review");
+  });
+}
+
+for (const auditFails of [false, true]) {
+  test(`merge approval rejects a corrupted binding during the final precheck (audit fails ${auditFails})`, async () => {
+    using f = fixture();
+    await prepareMergeWait(f);
+    f.authorizeMerge();
+    const approval = f
+      .events()
+      .find(({ kind }) => kind === "task.operator-action")!;
+    f.provider.baseEnforcement = async () => {
+      f.store.workflowRead((db) => {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET data = json_remove(data, '$.head') WHERE id = ?",
+        ).run(approval.id);
+        if (auditFails)
+          db.exec(`CREATE TEMP TRIGGER reject_precheck BEFORE INSERT ON events
+            WHEN NEW.kind = 'task.merge-precheck'
+            BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`);
+      });
+      return "strict";
+    };
+    const cycle = f.publisher().tick();
+    if (auditFails) await assert.rejects(cycle, { code: "write-failed" });
+    else {
+      await cycle;
+      assert.partialDeepStrictEqual(
+        f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+        { matched: false, reason: "approval-or-authorization-changed" },
+      );
+    }
+    assert.deepEqual(f.mergeCalls, []);
+    assert.equal(f.stage().stage, "merge-queue");
+    assert.ok(
+      !f
+        .events()
+        .some(
+          ({ kind, data }) =>
+            kind === "task.publish-authorized" &&
+            (data as { step: string }).step === "merge",
+        ),
+    );
+  });
+}
 
 test("resume after a rejected method waits for a replacement authorization", async () => {
   using f = fixture();

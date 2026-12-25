@@ -5932,6 +5932,109 @@ async function implement(f: ReturnType<typeof fixture>) {
   return conductor;
 }
 
+test("Check approval requests audit a stale displayed request without writing an approval", async () => {
+  using repo = checkRepository("definition");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const before = f.stage();
+  assert.equal(before.holdReason, "check-approval-required");
+  f.store.workflowRead((db) =>
+    db
+      .query(
+        `UPDATE v2_check_evidence
+        SET data = json_set(data, '$.configVersion', 'stale')
+        WHERE task_id = ? AND kind = 'approval' AND revision = ?`,
+      )
+      .run(f.taskId, before.revision),
+  );
+  assert.throws(
+    () =>
+      f.store.operatorV2TaskAction(
+        f.taskId,
+        before.revision,
+        "approve-checks",
+        "cli",
+      ),
+    { code: "invalid-transition" },
+  );
+  assert.deepEqual(f.stage(), before);
+  const events = f.store.listEvents({ subjectId: f.taskId, limit: 50 });
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+    {
+      revision: before.revision,
+      request: { actor: "operator", route: "approve-checks" },
+    },
+  );
+  assert.ok(!events.some(({ kind }) => kind === "task.operator-action"));
+});
+
+for (const [field, value, condition] of [
+  ["checkApproval.head", "invalid", "malformed"],
+  ["checkApproval.base", "invalid", "malformed"],
+  ["checkApproval.checkDefinitionVersion", false, "malformed"],
+  ["journalAttempt", null, "malformed"],
+  ["origin", "concierge", "malformed"],
+  ["checkApproval.head", "f".repeat(40), "stale"],
+  ["checkApproval.base", "f".repeat(40), "stale"],
+  ["checkApproval.reviewRuleVersion", "previous-version", "stale"],
+  ["journalAttempt", 2, "stale"],
+] as const) {
+  test(`Check approval requests human review again for a ${condition} saved ${field}`, async () => {
+    using repo = checkRepository("definition");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async runCheck() {
+        return checkExit();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      f.stage().revision,
+      "approve-checks",
+      "cli",
+    );
+    const approval = f.store
+      .listEvents({ subjectId: f.taskId, limit: 50 })
+      .find(({ kind }) => kind === "task.operator-action")!;
+    f.store.workflowRead((db) => {
+      db.exec("DROP TRIGGER events_no_update");
+      db.query(
+        "UPDATE events SET data = json_set(data, ?, json(?)) WHERE id = ?",
+      ).run("$." + field, JSON.stringify(value), approval.id);
+    });
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    assert.deepEqual(recordedChecks(f), []);
+    const lapsed = f.store
+      .listEvents({ subjectId: f.taskId, limit: 50 })
+      .find(({ kind }) => kind === "task.check-approval-lapsed");
+    if (condition === "malformed")
+      assert.partialDeepStrictEqual(lapsed?.data, {
+        approvalId: approval.id,
+        reason: "approval-binding-invalid",
+      });
+    else assert.equal(lapsed, undefined);
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      f.stage().revision,
+      "approve-checks",
+      "cli",
+    );
+    await conductor.tick();
+    assert.equal(f.stage().stage, "ai-review");
+  });
+}
+
 for (const change of ["definition", "input"] as const) {
   test(`a changed Check ${change} waits for human approval before running the pinned candidate`, async () => {
     using repo = checkRepository(change);
@@ -16088,7 +16191,11 @@ test(
     assert.equal(checks, 1);
     const events = f.store.listEvents({ subjectId: f.taskId, limit: 100 });
     assert.ok(
-      events.every(({ kind }) => kind !== "task.check-approval-carried"),
+      events.every(
+        ({ kind }) =>
+          kind !== "task.check-approval-carried" &&
+          kind !== "task.check-approval-lapsed",
+      ),
     );
   },
 );

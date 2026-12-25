@@ -138,11 +138,13 @@ import {
 import { matchesAnswer } from "./policy-answer-schema.ts";
 import type { Config } from "../config/layers.ts";
 import {
+  approvalText,
   CandidateCheckDeclarationError,
   matchesCheckApprovalBinding,
   type CheckApprovalBinding,
   pinnedCheckConfiguration,
   type CheckConfiguration,
+  validCheckApprovalBinding,
 } from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import {
@@ -230,6 +232,7 @@ import {
 import {
   isRecoverableHold,
   REVIEW_CONCERN_RECOVERY_MS,
+  safeTime,
 } from "./stop-reasons.ts";
 import {
   finishHostOutageProbe,
@@ -334,11 +337,16 @@ import {
 } from "./scope-request.ts";
 import { localGoalChangedPaths } from "../git-integration.ts";
 import {
+  approvalGateCheckVersionMatches,
   approvalInputsUnavailableHold,
+  carriesRuleMergeApproval,
+  checkRequestConfigurationMatches,
   executorQuestionAnswerableHold,
   journalAttemptLimitHold,
+  legacyApprovalRulesMatch,
   plannerOverturnPendingHold,
   questionAnswerCredentialHold,
+  ruleApprovalRevisionChanged,
   taskRoundLimit,
   terminalTaskStage,
   type PlannerOverturnSource,
@@ -690,6 +698,8 @@ class OperatorTaskFlowRejected extends OrchestratorStoreError {
     this.state = state;
   }
 }
+
+class OperatorApprovalRejected extends OperatorTaskFlowRejected {}
 
 const rollbackStageRecordWrite = Symbol();
 
@@ -3585,12 +3595,15 @@ export class OrchestratorStore {
           current.candidateChecks ||
           current.definitionChanged
         ) {
-          const checkVersion =
-            evidence?.gates.length &&
-            evidence.configVersion === current.configVersion &&
-            evidence.reviewRuleVersion === reviewRulesVersion
-              ? state.checkDigest
-              : null;
+          const checkVersion = approvalGateCheckVersionMatches(
+            Boolean(evidence?.gates.length),
+            approvalText(evidence?.configVersion),
+            current.configVersion,
+            approvalText(evidence?.reviewRuleVersion),
+            reviewRulesVersion,
+          )
+            ? state.checkDigest
+            : null;
           // The legacy verification suite is not used by configured Checks.
           return {
             checkVersion,
@@ -3613,8 +3626,12 @@ export class OrchestratorStore {
       );
       return {
         ...legacy,
-        ...(checkedUnder &&
-          checkedUnder !== reviewRulesVersion && { checkVersion: null }),
+        ...(!legacyApprovalRulesMatch(
+          checkedUnder ?? undefined,
+          reviewRulesVersion,
+        ) && {
+          checkVersion: null,
+        }),
         reviewRulesVersion,
         tierRule,
         goalAutoMerge,
@@ -3683,11 +3700,18 @@ export class OrchestratorStore {
 
   #v2ApprovalVoided(db: Connection, state: V2Task) {
     const latest = v2LatestReviewDecision(db, state.taskId)?.data;
+    const changed = latest?.changed;
+    if (changed == null) return false;
+    if (
+      !Array.isArray(changed) ||
+      changed.some((field) => typeof field !== "string")
+    )
+      return true;
     return (
-      latest?.changed?.includes("goalAutoMergeRevision") &&
-      latest.tuple?.journalAttempt === state.journalAttempt &&
-      latest.tuple?.head === state.candidateCommit &&
-      latest.tuple?.base === state.baseMainCommit
+      changed.includes("goalAutoMergeRevision") &&
+      latest?.tuple?.journalAttempt === state.journalAttempt &&
+      latest?.tuple?.head === state.candidateCommit &&
+      latest?.tuple?.base === state.baseMainCommit
     );
   }
 
@@ -3837,21 +3861,28 @@ export class OrchestratorStore {
     versions: ReturnType<OrchestratorStore["v2MergeVersions"]>,
   ) {
     const source = v2RebaseApprovalSource(db, state);
-    if (
-      source?.kind !== "rule" ||
-      !source.data.aiReviewRunId ||
-      source.data.patchId !== state.patchId ||
-      source.data.checkVersion !== state.checkDigest ||
-      source.data.reviewRulesVersion !== versions.reviewRulesVersion ||
-      source.data.goalAutoMergeRevision !== versions.goalAutoMerge.revision ||
-      !isTaskMergeMethod(versions.goalAutoMerge.method) ||
-      versions.tierRule.mode !== "ai-tier" ||
-      !versions.pinnedChecks ||
-      versions.humanPathPolicyUnavailable ||
-      !v2ChecksCurrent(db, state, versions)
+    if (source?.kind !== "rule") return null;
+    const { data } = source;
+    return carriesRuleMergeApproval(
+      approvalText(data.answerer?.kind) ?? "",
+      approvalText(data.answerer?.rule) ?? "",
+      Boolean(approvalText(data.aiReviewRunId)),
+      approvalText(data.patchId),
+      state.patchId ?? undefined,
+      approvalText(data.checkVersion),
+      state.checkDigest ?? undefined,
+      approvalText(data.reviewRulesVersion),
+      versions.reviewRulesVersion,
+      safeTime(data.goalAutoMergeRevision),
+      safeTime(versions.goalAutoMerge.revision),
+      versions.goalAutoMerge.method,
+      versions.tierRule.mode,
+      Boolean(versions.pinnedChecks),
+      versions.humanPathPolicyUnavailable,
+      v2ChecksCurrent(db, state, versions),
     )
-      return null;
-    return source;
+      ? source
+      : null;
   }
 
   /** True defers the review actor to the publisher or to the next tick. */
@@ -4636,7 +4667,7 @@ ${text}`,
         throw new OrchestratorStoreError("invalid-transition");
       const versions = this.v2MergeVersions(state);
       const approval = v2MergeApproval(db, state, versions);
-      if (!approval) throw new OrchestratorStoreError("invalid-transition");
+      if (!approval) throw new OperatorApprovalRejected(state);
       const authorization = v2MergeAuthorization(
         db,
         state,
@@ -4772,12 +4803,17 @@ ${text}`,
       ) {
         try {
           checkConfigurationCurrent =
-            checkApproval.reviewRuleVersion === this.#v2ReviewRulesVersion() &&
-            pinnedCheckConfiguration(
-              checkConfiguration,
-              checkApproval.base,
-              checkApproval.head,
-            ).configVersion === checkApproval.configVersion;
+            validCheckApprovalBinding(checkApproval) &&
+            checkRequestConfigurationMatches(
+              approvalText(checkApproval.reviewRuleVersion),
+              this.#v2ReviewRulesVersion(),
+              approvalText(checkApproval.configVersion),
+              pinnedCheckConfiguration(
+                checkConfiguration,
+                checkApproval.base,
+                checkApproval.head,
+              ).configVersion,
+            );
         } catch {
           // A changed or unreadable configuration makes the displayed request stale.
         }
@@ -4797,7 +4833,16 @@ ${text}`,
         heldMergeObserved: Boolean(observed),
         plannerOverturnBoundaryHeld: pendingCorrection,
       });
-      if (decisionError) throw new OrchestratorStoreError(decisionError);
+      if (decisionError) {
+        if (
+          action === "approve-checks" &&
+          decisionError === "invalid-transition" &&
+          state.holdReason === "check-approval-required" &&
+          (!checkRequestMatches || !checkConfigurationCurrent)
+        )
+          throw new OperatorApprovalRejected(state);
+        throw new OrchestratorStoreError(decisionError);
+      }
       if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
         throw new OrchestratorStoreError("merge-in-flight");
       const approvalVersions =
@@ -4991,6 +5036,8 @@ ${text}`,
             { taskId: current.taskId, revision: current.revision },
             request,
           );
+        } else if (error instanceof OperatorApprovalRejected) {
+          auditRejectedTaskHold(db, audit, current, request);
         } else recordRejectedTaskHold(db, audit, current, request);
       });
       throw error;
@@ -5007,9 +5054,10 @@ ${text}`,
     goalRevision = this.goalAutoMerge(state.goalId).revision,
   ) {
     const latest = v2LatestReviewDecision(db, state.taskId);
-    return (
-      latest?.kind === "rule" &&
-      latest.data.goalAutoMergeRevision !== goalRevision
+    return ruleApprovalRevisionChanged(
+      latest?.kind === "rule",
+      safeTime(latest?.data.goalAutoMergeRevision),
+      safeTime(goalRevision),
     );
   }
 

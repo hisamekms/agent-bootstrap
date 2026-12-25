@@ -2,6 +2,10 @@ import {
   ProjectDeclarationReadError,
   readDeclarationAtCommit,
 } from "../config/projects.ts";
+import {
+  checkApprovalBindingMatches,
+  checkCheckApprovalRecord,
+} from "../generated/domain/Workflow.ts";
 import { ConfigError } from "../config/messages.ts";
 import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
@@ -162,21 +166,34 @@ export function matchesCheckApprovalBinding(
   current: CheckApprovalBinding,
 ): boolean {
   return (
-    approved.base === current.base &&
-    approved.head === current.head &&
-    approved.checkDefinitionVersion === current.checkDefinitionVersion &&
-    approved.reviewRuleVersion === current.reviewRuleVersion &&
-    validCheckApprovalBinding(current)
+    validCheckApprovalBinding(current) &&
+    checkApprovalBindingMatches(
+      checkApprovalRecord(approved),
+      checkApprovalRecord(current),
+    )
   );
 }
 
 export function validCheckApprovalBinding(binding: CheckApprovalBinding) {
-  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-  return (
-    fullSha.test(binding.base) &&
-    fullSha.test(binding.head) &&
-    [binding.checkDefinitionVersion, binding.reviewRuleVersion].every(
-      (version) => typeof version === "string" && version.trim().length > 0,
-    )
-  );
+  return checkCheckApprovalRecord(checkApprovalRecord(binding)).length === 0;
+}
+
+function checkApprovalRecord(binding: CheckApprovalBinding) {
+  const base = approvalText(binding?.base) ?? "";
+  const head = approvalText(binding?.head) ?? "";
+  const checkDefinitionVersion =
+    approvalText(binding?.checkDefinitionVersion) ?? "";
+  const reviewRuleVersion = approvalText(binding?.reviewRuleVersion) ?? "";
+  return {
+    base,
+    head,
+    checkDefinitionVersion,
+    reviewRuleVersion,
+    checkVersionPresent: checkDefinitionVersion.trim().length > 0,
+    reviewVersionPresent: reviewRuleVersion.trim().length > 0,
+  };
+}
+
+export function approvalText(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }

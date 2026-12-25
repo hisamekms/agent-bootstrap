@@ -1,0 +1,206 @@
+context Workflow {
+  // バージョンは元の文字列で比較する。空白だけかどうかはホストの
+  // String.trim() で調べる。
+  value CheckApprovalRecord {
+    base: String
+    head: String
+    checkDefinitionVersion: String
+    reviewRuleVersion: String
+    checkVersionPresent: Bool
+    reviewVersionPresent: Bool
+
+    invariant baseCommit { approvalCommit(base) }
+    invariant headCommit { approvalCommit(head) }
+    invariant checkVersion { checkVersionPresent }
+    invariant reviewVersion { reviewVersionPresent }
+  }
+
+  function approvalCommit(commit: String): Bool {
+    commit.matches("^([a-f0-9]{40}|[a-f0-9]{64})$")
+  }
+
+  function checkApprovalBindingMatches(approved: CheckApprovalRecord, current: CheckApprovalRecord): Bool {
+    approved.base == current.base && approved.head == current.head &&
+      approved.checkDefinitionVersion == current.checkDefinitionVersion &&
+      approved.reviewRuleVersion == current.reviewRuleVersion
+  }
+
+  function sameApprovalText(left: String?, right: String?): Bool {
+    left == null ? right == null : right != null && left == right
+  }
+
+  function sameApprovalNumber(left: Int?, right: Int?): Bool {
+    left == null ? right == null : right != null && left == right
+  }
+
+  function checkRequestCommitMatches(requested: String?, pinned: String?): Bool {
+    requested != null && requested != "" && sameApprovalText(requested, pinned)
+  }
+
+  function checkRequestConfigurationMatches(approvedRule: String?, currentRule: String, approvedConfig: String?, currentConfig: String): Bool {
+    sameApprovalText(approvedRule, currentRule) && sameApprovalText(approvedConfig, currentConfig)
+  }
+
+  value CheckApprovalAnchor {
+    base: String
+    head: String
+    attempt: Int?
+  }
+
+  enum CheckApprovalStep { Retry Rebase Rejected }
+
+  function validCheckApprovalAnchor(anchor: CheckApprovalAnchor): Bool {
+    approvalCommit(anchor.base) && approvalCommit(anchor.head) &&
+      anchor.attempt != null && anchor.attempt >= 0 && anchor.attempt <= maxStoredJournalAttempt()
+  }
+
+  function checkApprovalAnchorMatches(approved: CheckApprovalAnchor, current: CheckApprovalAnchor): Bool {
+    validCheckApprovalAnchor(approved) && validCheckApprovalAnchor(current) &&
+      approved.base == current.base && approved.head == current.head && sameApprovalNumber(approved.attempt, current.attempt)
+  }
+
+  function checkApprovalStep(previous: CheckApprovalAnchor, next: CheckApprovalAnchor, reason: String, stage: String): CheckApprovalStep {
+    previous.attempt == null || next.attempt == null || !validCheckApprovalAnchor(previous) || !validCheckApprovalAnchor(next) ? CheckApprovalStep.Rejected :
+    next.base == previous.base && next.head == previous.head ?
+      (next.attempt >= previous.attempt ? CheckApprovalStep.Retry : CheckApprovalStep.Rejected) :
+    reason == "clean-rebase" && stage == "check" && next.base != previous.base &&
+      next.attempt == previous.attempt + 1 ? CheckApprovalStep.Rebase : CheckApprovalStep.Rejected
+  }
+
+  value QueueApprovalBinding {
+    base: String
+    head: String
+    patchId: String
+    checkDefinitionVersion: String
+    reviewRuleVersion: String
+  }
+
+  function queueApprovalCarries(approved: QueueApprovalBinding, current: QueueApprovalBinding, sameIdentity: Bool): Bool {
+    sameIdentity && approved.patchId == current.patchId &&
+      approved.checkDefinitionVersion == current.checkDefinitionVersion && approved.reviewRuleVersion == current.reviewRuleVersion
+  }
+
+  function strictQueueApprovalCarries(approved: QueueApprovalBinding, current: QueueApprovalBinding, sameIdentity: Bool): Bool {
+    approved.base == current.base && approved.head == current.head &&
+      queueApprovalCarries(approved, current, sameIdentity)
+  }
+
+  enum QueueApprovalNext { Check Review Implement NoOp }
+
+  function queueApprovalNext(result: String, hasApprovals: Bool, allCarry: Bool): QueueApprovalNext {
+    result == "clean" ? (hasApprovals && allCarry ? QueueApprovalNext.Check : QueueApprovalNext.Review) :
+    result == "conflict" ? QueueApprovalNext.Implement : QueueApprovalNext.NoOp
+  }
+
+  function approvalChecksCurrent(savedCheck: String?, check: String?, plannedVerification: String?, verification: String?): Bool {
+    check != null && check != "" && sameApprovalText(savedCheck, check) &&
+      (verification == null || sameApprovalText(verification, plannedVerification))
+  }
+
+  function approvalGateCheckVersionMatches(hasGates: Bool, savedConfig: String?, config: String, savedRules: String?, rules: String): Bool {
+    hasGates && sameApprovalText(savedConfig, config) && sameApprovalText(savedRules, rules)
+  }
+
+  function legacyApprovalRulesMatch(savedRules: String?, rules: String): Bool {
+    savedRules == null || savedRules == "" || savedRules == rules
+  }
+
+  value MergeApprovalTuple {
+    base: String
+    head: String
+    checkVersion: String
+    reviewRulesVersion: String
+    prNumber: Int?
+    journalAttempt: Int?
+  }
+
+  function validMergeApprovalTuple(tuple: MergeApprovalTuple): Bool {
+    approvalCommit(tuple.base) && approvalCommit(tuple.head) &&
+      tuple.checkVersion != "" &&
+      tuple.reviewRulesVersion != "" &&
+      tuple.prNumber != null && tuple.prNumber > 0 &&
+      tuple.journalAttempt != null && tuple.journalAttempt >= 0 && tuple.journalAttempt <= maxStoredJournalAttempt()
+  }
+
+  function mergeApprovalTupleMatches(approved: MergeApprovalTuple, current: MergeApprovalTuple): Bool {
+    approved.base == current.base && approved.head == current.head &&
+      approved.checkVersion == current.checkVersion && approved.reviewRulesVersion == current.reviewRulesVersion &&
+      sameApprovalNumber(approved.prNumber, current.prNumber) && sameApprovalNumber(approved.journalAttempt, current.journalAttempt)
+  }
+
+  union MergeReviewDecision {
+    Human { action: String answerer: String origin: String }
+    Rule { answerer: String rule: String approvalId: String aiReviewRunId: String goalRevision: Int? }
+  }
+
+  value MergeApprovalPolicy {
+    tier: String
+    humanPathPolicyUnavailable: Bool
+    hadCollisions: Bool
+    goalMergeMethod: String
+    goalRevision: Int?
+    observedRuleApprovalId: String?
+  }
+
+  function approvalMergeMethodAllowed(method: String?): Bool {
+    method != null && (method == "squash" || method == "merge")
+  }
+
+  function humanApprovalRecorded(answerer: String, origin: String): Bool {
+    answerer == "human" && (origin == "cli" || origin == "operator-ui")
+  }
+
+  function humanReviewApprovalRecorded(action: String, answerer: String, origin: String): Bool {
+    action == "approve" && humanApprovalRecorded(answerer, origin)
+  }
+
+  function mergeReviewDecisionAllowed(decision: MergeReviewDecision, policy: MergeApprovalPolicy): Bool {
+    match (decision) {
+      Human { action, answerer, origin } =>
+        humanReviewApprovalRecorded(action, answerer, origin),
+      Rule { answerer, rule, approvalId, aiReviewRunId, goalRevision } =>
+        answerer == "rule" && rule == "ai-tier" && aiReviewRunId != "" && policy.tier == "ai-tier" && !policy.humanPathPolicyUnavailable &&
+        goalRevision != null && goalRevision >= 0 &&
+        (policy.observedRuleApprovalId != null ? approvalId == policy.observedRuleApprovalId :
+          !policy.hadCollisions && approvalMergeMethodAllowed(policy.goalMergeMethod) && sameApprovalNumber(goalRevision, policy.goalRevision))
+    }
+  }
+
+  error MergeApprovalRejected
+
+  id MergeApprovalId: String { value != "" }
+
+  aggregate MergeApprovalGate {
+    id: MergeApprovalId
+
+    initial Pending
+    state Pending
+    state Bound
+
+    command bindMergeApproval(stage: String, checksCurrent: Bool, approved: MergeApprovalTuple, current: MergeApprovalTuple, decision: MergeReviewDecision, policy: MergeApprovalPolicy)
+      Pending -> Bound
+      requires queued { stage == "merge-queue" } else MergeApprovalRejected
+      requires checks { checksCurrent } else MergeApprovalRejected
+      requires validTuple { validMergeApprovalTuple(current) } else MergeApprovalRejected
+      requires boundTuple { mergeApprovalTupleMatches(approved, current) } else MergeApprovalRejected
+      requires reviewDecision { mergeReviewDecisionAllowed(decision, policy) } else MergeApprovalRejected
+  }
+
+  function automaticMergeAuthorized(humanOnly: Bool, goalMergeMethod: String?, goalRevision: Int?): Bool {
+    !humanOnly && approvalMergeMethodAllowed(goalMergeMethod) && goalRevision != null && goalRevision >= 0
+  }
+
+  function mergeAuthorizationCurrent(goalActive: Bool, ready: Bool, approvalId: String, currentApprovalId: String?, authorizationId: String, currentAuthorizationId: String?): Bool {
+    goalActive && ready && sameApprovalText(approvalId, currentApprovalId) && sameApprovalText(authorizationId, currentAuthorizationId)
+  }
+
+  function ruleApprovalRevisionChanged(ruleApproval: Bool, approvalRevision: Int?, goalRevision: Int?): Bool {
+    ruleApproval && (approvalRevision == null || !sameApprovalNumber(approvalRevision, goalRevision))
+  }
+
+  function carriesRuleMergeApproval(answerer: String, rule: String, hasReviewRun: Bool, savedPatch: String?, patch: String?, savedCheck: String?, check: String?, savedRules: String?, rules: String, savedGoalRevision: Int?, goalRevision: Int?, method: String?, tier: String, pinnedChecks: Bool, humanPathPolicyUnavailable: Bool, checksCurrent: Bool): Bool {
+    answerer == "rule" && rule == "ai-tier" && hasReviewRun && savedPatch != null && savedPatch != "" && sameApprovalText(savedPatch, patch) && sameApprovalText(savedCheck, check) && sameApprovalText(savedRules, rules) &&
+      savedGoalRevision != null && savedGoalRevision >= 0 && sameApprovalNumber(savedGoalRevision, goalRevision) && approvalMergeMethodAllowed(method) &&
+      tier == "ai-tier" && pinnedChecks && !humanPathPolicyUnavailable && checksCurrent
+  }
+}

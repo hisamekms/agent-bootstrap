@@ -4,6 +4,523 @@ import type { Availability, CommandUnavailable, Err, NoChanges, NoEvents, Postco
 import { availableCommands, decide, decideNamed, err, eventContractViolations, fromAnyState, isAvailable, ok, sameOptional, bindDecision } from './_runtime.js';
 
 /**
+ * @invariant baseCommit: approvalCommit(base)
+ * @invariant headCommit: approvalCommit(head)
+ * @invariant checkVersion: checkVersionPresent
+ * @invariant reviewVersion: reviewVersionPresent
+ * @see model/workflow/approvals.dt:4
+ */
+export interface CheckApprovalRecord {
+    readonly base: string;
+    readonly head: string;
+    readonly checkDefinitionVersion: string;
+    readonly reviewRuleVersion: string;
+    readonly checkVersionPresent: boolean;
+    readonly reviewVersionPresent: boolean;
+}
+
+/**
+ * Whether two CheckApprovalRecord values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/approvals.dt:4
+ */
+export function equalCheckApprovalRecord(a: CheckApprovalRecord, b: CheckApprovalRecord): boolean {
+    if (a === b) return true;
+    return a.base === b.base && a.head === b.head && a.checkDefinitionVersion === b.checkDefinitionVersion && a.reviewRuleVersion === b.reviewRuleVersion && a.checkVersionPresent === b.checkVersionPresent && a.reviewVersionPresent === b.reviewVersionPresent;
+}
+
+/**
+ * The invariants of CheckApprovalRecord that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/approvals.dt:4
+ */
+export function checkCheckApprovalRecord(checkApprovalRecord: CheckApprovalRecord): readonly ('baseCommit' | 'headCommit' | 'checkVersion' | 'reviewVersion')[] {
+    const violated: ('baseCommit' | 'headCommit' | 'checkVersion' | 'reviewVersion')[] = [];
+    if (!(approvalCommit(checkApprovalRecord.base))) violated.push('baseCommit');
+    if (!(approvalCommit(checkApprovalRecord.head))) violated.push('headCommit');
+    if (!(checkApprovalRecord.checkVersionPresent)) violated.push('checkVersion');
+    if (!(checkApprovalRecord.reviewVersionPresent)) violated.push('reviewVersion');
+    return violated;
+}
+
+/**
+ * @invariant integer.attempt: attempt contains only integers
+ * @see model/workflow/approvals.dt:44
+ */
+export interface CheckApprovalAnchor {
+    readonly base: string;
+    readonly head: string;
+    readonly attempt?: number;
+}
+
+/**
+ * Whether two CheckApprovalAnchor values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/approvals.dt:44
+ */
+export function equalCheckApprovalAnchor(a: CheckApprovalAnchor, b: CheckApprovalAnchor): boolean {
+    if (a === b) return true;
+    return a.base === b.base && a.head === b.head && sameOptional(a.attempt, b.attempt, ($0: number, $1: number) => $0 === $1);
+}
+
+/**
+ * The invariants of CheckApprovalAnchor that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/approvals.dt:44
+ */
+export function checkCheckApprovalAnchor(checkApprovalAnchor: CheckApprovalAnchor): readonly 'integer.attempt'[] {
+    const violated: 'integer.attempt'[] = [];
+    if (checkApprovalAnchor.attempt !== undefined && !Number.isInteger(checkApprovalAnchor.attempt)) violated.push('integer.attempt');
+    return violated;
+}
+
+/** @see model/workflow/approvals.dt:50 */
+export type CheckApprovalStep = 'Retry' | 'Rebase' | 'Rejected';
+
+/** @see model/workflow/approvals.dt:70 */
+export interface QueueApprovalBinding {
+    readonly base: string;
+    readonly head: string;
+    readonly patchId: string;
+    readonly checkDefinitionVersion: string;
+    readonly reviewRuleVersion: string;
+}
+
+/**
+ * Whether two QueueApprovalBinding values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/approvals.dt:70
+ */
+export function equalQueueApprovalBinding(a: QueueApprovalBinding, b: QueueApprovalBinding): boolean {
+    if (a === b) return true;
+    return a.base === b.base && a.head === b.head && a.patchId === b.patchId && a.checkDefinitionVersion === b.checkDefinitionVersion && a.reviewRuleVersion === b.reviewRuleVersion;
+}
+
+/** @see model/workflow/approvals.dt:88 */
+export type QueueApprovalNext = 'Check' | 'Review' | 'Implement' | 'NoOp';
+
+/**
+ * @invariant integer.prNumber: prNumber contains only integers
+ * @invariant integer.journalAttempt: journalAttempt contains only integers
+ * @see model/workflow/approvals.dt:108
+ */
+export interface MergeApprovalTuple {
+    readonly base: string;
+    readonly head: string;
+    readonly checkVersion: string;
+    readonly reviewRulesVersion: string;
+    readonly prNumber?: number;
+    readonly journalAttempt?: number;
+}
+
+/**
+ * Whether two MergeApprovalTuple values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/approvals.dt:108
+ */
+export function equalMergeApprovalTuple(a: MergeApprovalTuple, b: MergeApprovalTuple): boolean {
+    if (a === b) return true;
+    return a.base === b.base && a.head === b.head && a.checkVersion === b.checkVersion && a.reviewRulesVersion === b.reviewRulesVersion && sameOptional(a.prNumber, b.prNumber, ($2: number, $3: number) => $2 === $3) && sameOptional(a.journalAttempt, b.journalAttempt, ($4: number, $5: number) => $4 === $5);
+}
+
+/**
+ * The invariants of MergeApprovalTuple that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/approvals.dt:108
+ */
+export function checkMergeApprovalTuple(mergeApprovalTuple: MergeApprovalTuple): readonly ('integer.prNumber' | 'integer.journalAttempt')[] {
+    const violated: ('integer.prNumber' | 'integer.journalAttempt')[] = [];
+    if (mergeApprovalTuple.prNumber !== undefined && !Number.isInteger(mergeApprovalTuple.prNumber)) violated.push('integer.prNumber');
+    if (mergeApprovalTuple.journalAttempt !== undefined && !Number.isInteger(mergeApprovalTuple.journalAttempt)) violated.push('integer.journalAttempt');
+    return violated;
+}
+
+/** @see model/workflow/approvals.dt:131 */
+export type MergeReviewDecision =
+    | {
+          readonly kind: 'Human';
+          readonly action: string;
+          readonly answerer: string;
+          readonly origin: string;
+      }
+    /** @invariant integer.goalRevision: goalRevision contains only integers */
+    | {
+          readonly kind: 'Rule';
+          readonly answerer: string;
+          readonly rule: string;
+          readonly approvalId: string;
+          readonly aiReviewRunId: string;
+          readonly goalRevision?: number;
+      };
+
+/**
+ * Whether two MergeReviewDecision values are equal: by `kind` and the fields of the variant (ADR 0016).
+ * @see model/workflow/approvals.dt:131
+ */
+export function equalMergeReviewDecision(a: MergeReviewDecision, b: MergeReviewDecision): boolean {
+    if (a === b) return true;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'Human') {
+        const y = b as Extract<MergeReviewDecision, { readonly kind: 'Human' }>;
+        return a.action === y.action && a.answerer === y.answerer && a.origin === y.origin;
+    }
+    if (a.kind === 'Rule') {
+        const y = b as Extract<MergeReviewDecision, { readonly kind: 'Rule' }>;
+        return a.answerer === y.answerer && a.rule === y.rule && a.approvalId === y.approvalId && a.aiReviewRunId === y.aiReviewRunId && sameOptional(a.goalRevision, y.goalRevision, ($6: number, $7: number) => $6 === $7);
+    }
+    return true;
+}
+
+/**
+ * The invariants of MergeReviewDecision (those of the variant a value is in) that a value violates; empty when it holds them all.
+ * @see model/workflow/approvals.dt:131
+ */
+export function checkMergeReviewDecision(mergeReviewDecision: MergeReviewDecision): readonly 'integer.goalRevision'[] {
+    const violated: 'integer.goalRevision'[] = [];
+    if (mergeReviewDecision.kind === 'Rule' && mergeReviewDecision.goalRevision !== undefined && !Number.isInteger(mergeReviewDecision.goalRevision)) violated.push('integer.goalRevision');
+    return violated;
+}
+
+/**
+ * @invariant integer.goalRevision: goalRevision contains only integers
+ * @see model/workflow/approvals.dt:136
+ */
+export interface MergeApprovalPolicy {
+    readonly tier: string;
+    readonly humanPathPolicyUnavailable: boolean;
+    readonly hadCollisions: boolean;
+    readonly goalMergeMethod: string;
+    readonly goalRevision?: number;
+    readonly observedRuleApprovalId?: string;
+}
+
+/**
+ * Whether two MergeApprovalPolicy values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/approvals.dt:136
+ */
+export function equalMergeApprovalPolicy(a: MergeApprovalPolicy, b: MergeApprovalPolicy): boolean {
+    if (a === b) return true;
+    return a.tier === b.tier && a.humanPathPolicyUnavailable === b.humanPathPolicyUnavailable && a.hadCollisions === b.hadCollisions && a.goalMergeMethod === b.goalMergeMethod && sameOptional(a.goalRevision, b.goalRevision, ($8: number, $9: number) => $8 === $9) && sameOptional(a.observedRuleApprovalId, b.observedRuleApprovalId, ($10: string, $11: string) => $10 === $11);
+}
+
+/**
+ * The invariants of MergeApprovalPolicy that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/approvals.dt:136
+ */
+export function checkMergeApprovalPolicy(mergeApprovalPolicy: MergeApprovalPolicy): readonly 'integer.goalRevision'[] {
+    const violated: 'integer.goalRevision'[] = [];
+    if (mergeApprovalPolicy.goalRevision !== undefined && !Number.isInteger(mergeApprovalPolicy.goalRevision)) violated.push('integer.goalRevision');
+    return violated;
+}
+
+/** @see model/workflow/approvals.dt:169 */
+export interface MergeApprovalRejected {
+    readonly type: 'Workflow.MergeApprovalRejected';
+}
+
+/**
+ * Identifier of MergeApprovalId.
+ * @invariant valid: value != ""
+ * Make it with `makeMergeApprovalId`; never `as MergeApprovalId` (see dt guide lint).
+ * @see model/workflow/approvals.dt:171
+ */
+export type MergeApprovalId = string & { readonly __domain: 'Workflow.MergeApprovalId' };
+
+/**
+ * A value that violates an invariant of MergeApprovalId.
+ * @see model/workflow/approvals.dt:171
+ */
+export interface InvalidMergeApprovalId {
+    readonly type: 'Workflow.InvalidMergeApprovalId';
+    readonly value: string;
+    /** The violated invariant. */
+    readonly invariant: 'valid';
+}
+
+/**
+ * Creates a MergeApprovalId, checking its invariants: generated as `makeMergeApprovalId`, or written by hand.
+ * @see model/workflow/approvals.dt:171
+ */
+export type MakeMergeApprovalId = (value: string) => Result<MergeApprovalId, InvalidMergeApprovalId>;
+
+/**
+ * The invariants of MergeApprovalId that a value violates, in declaration order; empty when it is a MergeApprovalId.
+ * @see model/workflow/approvals.dt:171
+ */
+export function checkMergeApprovalId(value: string): readonly InvalidMergeApprovalId['invariant'][] {
+    const violated: InvalidMergeApprovalId['invariant'][] = [];
+    if (!(!(value === ''))) violated.push('valid');
+    return violated;
+}
+
+/**
+ * Creates a MergeApprovalId, checking its invariants with `checkMergeApprovalId`: the first one violated is reported.
+ * @see model/workflow/approvals.dt:171
+ */
+export const makeMergeApprovalId: MakeMergeApprovalId = (value) => {
+    const [invariant] = checkMergeApprovalId(value);
+    if (invariant === undefined) return ok(value as MergeApprovalId);
+    return err({ type: 'Workflow.InvalidMergeApprovalId', value, invariant });
+};
+
+/**
+ * Fields shared by every state of MergeApprovalGate.
+ * @see model/workflow/approvals.dt:173
+ */
+export interface MergeApprovalGateCommon {
+    readonly id: MergeApprovalId;
+}
+
+/** @see model/workflow/approvals.dt:177 */
+export interface PendingMergeApprovalGate extends MergeApprovalGateCommon {
+    readonly state: 'Pending';
+}
+
+/** @see model/workflow/approvals.dt:178 */
+export interface BoundMergeApprovalGate extends MergeApprovalGateCommon {
+    readonly state: 'Bound';
+}
+
+/** @see model/workflow/approvals.dt:173 */
+export type MergeApprovalGate = PendingMergeApprovalGate | BoundMergeApprovalGate;
+
+/**
+ * Restores a trusted MergeApprovalGate value after caller-side decoding, validation and migration.
+ * This function does not validate persisted data, invariants or kind–state pairs.
+ * @see model/workflow/approvals.dt:173
+ */
+export const restoreMergeApprovalGate = (trusted: MergeApprovalGate): MergeApprovalGate => trusted;
+
+/**
+ * The fields of MergeApprovalGate as data for `decide`: the common fields, and the fields of each state on top of them.
+ * @see model/workflow/approvals.dt:173
+ */
+export const MergeApprovalGateShape: Shape = {
+    fields: ['id'],
+    states: { Pending: [], Bound: [] },
+};
+
+/**
+ * The invariants of MergeApprovalGate (those of every state) that an aggregate violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/approvals.dt:173
+ */
+export function checkMergeApprovalGateCommon(_mergeApprovalGate: MergeApprovalGateCommon): readonly never[] {
+    return [];
+}
+
+/**
+ * The parameters of MergeApprovalGate.bindMergeApproval, by name.
+ * @see model/workflow/approvals.dt:180
+ */
+export interface BindMergeApprovalMergeApprovalGateParams {
+    readonly stage: string;
+    readonly checksCurrent: boolean;
+    readonly approved: MergeApprovalTuple;
+    readonly current: MergeApprovalTuple;
+    readonly decision: MergeReviewDecision;
+    readonly policy: MergeApprovalPolicy;
+}
+
+/**
+ * MergeApprovalGate.bindMergeApproval (Pending -> Bound)
+ * @requires queued else MergeApprovalRejected: stage == "merge-queue"
+ * @requires checks else MergeApprovalRejected: checksCurrent
+ * @requires validTuple else MergeApprovalRejected: validMergeApprovalTuple(current)
+ * @requires boundTuple else MergeApprovalRejected: mergeApprovalTupleMatches(approved, current)
+ * @requires reviewDecision else MergeApprovalRejected: mergeReviewDecisionAllowed(decision, policy)
+ * @changes none — the command changes no common field
+ * @emits nothing
+ * @see model/workflow/approvals.dt:180
+ */
+export type BindMergeApprovalMergeApprovalGateCommand = (
+    mergeApprovalGate: PendingMergeApprovalGate,
+    params: BindMergeApprovalMergeApprovalGateParams,
+) => Result<{
+    readonly Bound: {
+        readonly aggregate: BoundMergeApprovalGate;
+        readonly events: NoEvents;
+    };
+}, MergeApprovalRejected>;
+
+/**
+ * MergeApprovalGate.bindMergeApproval, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires queued else MergeApprovalRejected: stage == "merge-queue"
+ * @requires checks else MergeApprovalRejected: checksCurrent
+ * @requires validTuple else MergeApprovalRejected: validMergeApprovalTuple(current)
+ * @requires boundTuple else MergeApprovalRejected: mergeApprovalTupleMatches(approved, current)
+ * @requires reviewDecision else MergeApprovalRejected: mergeReviewDecisionAllowed(decision, policy)
+ * @changes none — the command changes no common field
+ * Pending -> Bound — set: nothing; carried over: id
+ * @see model/workflow/approvals.dt:180
+ */
+export type BindMergeApprovalMergeApprovalGateDecision = {
+    /** @emits nothing */
+    readonly Pending: (mergeApprovalGate: PendingMergeApprovalGate, params: BindMergeApprovalMergeApprovalGateParams) => Result<{
+        readonly Bound: {
+            readonly set: NoChanges;
+            readonly events: NoEvents;
+        };
+    }, MergeApprovalRejected>;
+};
+
+/**
+ * The first requirement of MergeApprovalGate.bindMergeApproval that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/approvals.dt:180
+ */
+export function checkBindMergeApprovalMergeApprovalGateRequires(_mergeApprovalGate: PendingMergeApprovalGate, params: BindMergeApprovalMergeApprovalGateParams): 'queued' | 'checks' | 'validTuple' | 'boundTuple' | 'reviewDecision' | undefined {
+    if (!(params.stage === 'merge-queue')) return 'queued';
+    if (!(params.checksCurrent)) return 'checks';
+    if (!(validMergeApprovalTuple(params.current))) return 'validTuple';
+    if (!(mergeApprovalTupleMatches(params.approved, params.current))) return 'boundTuple';
+    if (!(mergeReviewDecisionAllowed(params.decision, params.policy))) return 'reviewDecision';
+    return undefined;
+}
+
+/**
+ * The first postcondition of MergeApprovalGate.bindMergeApproval that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/approvals.dt:180
+ */
+export function checkBindMergeApprovalMergeApprovalGateEnsures(mergeApprovalGate: PendingMergeApprovalGate, _params: BindMergeApprovalMergeApprovalGateParams, value: SuccessOf<BindMergeApprovalMergeApprovalGateCommand>): Postcondition<'Workflow.MergeApprovalGate:bindMergeApproval->Bound.unchanged.id'> | undefined {
+    if ('Bound' in value && value.Bound !== undefined && mergeApprovalGate.state === 'Pending') {
+        if (value.Bound.aggregate.id !== mergeApprovalGate.id) return { id: 'Workflow.MergeApprovalGate:bindMergeApproval->Bound.unchanged.id', outcome: 'Bound', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+    }
+    return undefined;
+}
+/**
+ * Build the MergeApprovalGate.bindMergeApproval command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/approvals.dt:180
+ */
+export function decideBindMergeApprovalMergeApprovalGate(decision: BindMergeApprovalMergeApprovalGateDecision): BindMergeApprovalMergeApprovalGateCommand {
+    const targets = { 'Bound': 'Bound' } as const;
+    const requirements = bindDecision<BindMergeApprovalMergeApprovalGateCommand, NonNullable<ReturnType<typeof checkBindMergeApprovalMergeApprovalGateRequires>>>(checkBindMergeApprovalMergeApprovalGateRequires,
+        (failure, _mergeApprovalGate, _params) => {
+            switch (failure) {
+                case 'queued':
+                    return err({ type: 'Workflow.MergeApprovalRejected' } satisfies MergeApprovalRejected);
+                case 'checks':
+                    return err({ type: 'Workflow.MergeApprovalRejected' } satisfies MergeApprovalRejected);
+                case 'validTuple':
+                    return err({ type: 'Workflow.MergeApprovalRejected' } satisfies MergeApprovalRejected);
+                case 'boundTuple':
+                    return err({ type: 'Workflow.MergeApprovalRejected' } satisfies MergeApprovalRejected);
+                case 'reviewDecision':
+                    return err({ type: 'Workflow.MergeApprovalRejected' } satisfies MergeApprovalRejected);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<BindMergeApprovalMergeApprovalGateDecision, BindMergeApprovalMergeApprovalGateCommand>(
+        MergeApprovalGateShape,
+        decision,
+        targets,
+        {
+            ensures: checkBindMergeApprovalMergeApprovalGateEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * Command contracts of MergeApprovalGate. Implement this interface by hand.
+ * Commands are pure functions of the aggregate and their parameters: no I/O, no clock, no randomness. IDs and times are passed in as parameters.
+ * @see model/workflow/approvals.dt:173
+ */
+export interface MergeApprovalGateCommands {
+    readonly bindMergeApproval: BindMergeApprovalMergeApprovalGateCommand;
+}
+
+/**
+ * Where the commands of MergeApprovalGate can be called: the source states of each command.
+ * Data for `isAvailable`, `availableCommands` and `fromAnyState` of the runtime.
+ * @see model/workflow/approvals.dt:173
+ */
+export const MergeApprovalGateAvailability: Availability = {
+    aggregate: 'Workflow.MergeApprovalGate',
+    commands: {
+        bindMergeApproval: { '*': ['Pending'] },
+    },
+};
+
+/**
+ * Whether MergeApprovalGate.bindMergeApproval can be called on the mergeApprovalGate in its state (Pending).
+ * @see model/workflow/approvals.dt:180
+ */
+export const canBindMergeApprovalMergeApprovalGate = (mergeApprovalGate: MergeApprovalGate): mergeApprovalGate is PendingMergeApprovalGate => isAvailable(MergeApprovalGateAvailability, 'bindMergeApproval', mergeApprovalGate);
+
+/**
+ * The error of MergeApprovalGate.bindMergeApproval called through `anyStateMergeApprovalGateCommands` on the mergeApprovalGate when its state is not one of its source states.
+ * @see model/workflow/approvals.dt:180
+ */
+export type BindMergeApprovalMergeApprovalGateUnavailable = CommandUnavailable<'Workflow.MergeApprovalGate', 'bindMergeApproval', 'Bound', 'Pending'>;
+
+/**
+ * MergeApprovalGate.bindMergeApproval for the mergeApprovalGate in any state: the command in a source state (Pending), and `BindMergeApprovalMergeApprovalGateUnavailable` in another.
+ * @see model/workflow/approvals.dt:180
+ */
+export type BindMergeApprovalMergeApprovalGateFromAnyState = (
+    mergeApprovalGate: MergeApprovalGate,
+    params: BindMergeApprovalMergeApprovalGateParams,
+) => ReturnType<BindMergeApprovalMergeApprovalGateCommand> | Err<BindMergeApprovalMergeApprovalGateUnavailable>;
+
+/**
+ * The commands of MergeApprovalGate that take the mergeApprovalGate, for the mergeApprovalGate in any state: make it with `anyStateMergeApprovalGateCommands`.
+ * @see model/workflow/approvals.dt:173
+ */
+export interface MergeApprovalGateCommandsFromAnyState {
+    readonly bindMergeApproval: BindMergeApprovalMergeApprovalGateFromAnyState;
+}
+
+/**
+ * The hand-written commands of MergeApprovalGate for the mergeApprovalGate in any state: each returns its `…Unavailable` error, without calling the command, when the mergeApprovalGate is not in one of its source states.
+ * @see model/workflow/approvals.dt:173
+ */
+export const anyStateMergeApprovalGateCommands = (commands: MergeApprovalGateCommands): MergeApprovalGateCommandsFromAnyState => fromAnyState(MergeApprovalGateAvailability, commands) as MergeApprovalGateCommandsFromAnyState;
+
+/**
+ * The commands that can be called on the mergeApprovalGate in its state, in declaration order (for example, to offer them in a UI).
+ * @see model/workflow/approvals.dt:173
+ */
+export const availableMergeApprovalGateCommands = (mergeApprovalGate: MergeApprovalGate): (keyof MergeApprovalGateCommandsFromAnyState)[] => availableCommands(MergeApprovalGateAvailability, mergeApprovalGate) as (keyof MergeApprovalGateCommandsFromAnyState)[];
+
+/**
+ * One observed transition of MergeApprovalGate, for validateMergeApprovalGateTransition.
+ * @see model/workflow/approvals.dt:173
+ */
+export type MergeApprovalGateTransition = { readonly command: 'bindMergeApproval'; readonly before: MergeApprovalGate; readonly params: BindMergeApprovalMergeApprovalGateParams; readonly result: ReturnType<BindMergeApprovalMergeApprovalGateFromAnyState> };
+
+/**
+ * Checks one observed transition of MergeApprovalGate against its generated contracts.
+ * @see model/workflow/approvals.dt:173
+ */
+export function validateMergeApprovalGateTransition(t: MergeApprovalGateTransition, _checks?: Record<string, never>): TransitionValidation {
+    const violations: TransitionViolation[] = [];
+    const commandSites = { 'bindMergeApproval': { file: 'model/workflow/approvals.dt', line: 180 } };
+    const requirementSources: Record<string, string> = { ...{ 'queued': 'stage == ' + String.fromCharCode(34) + 'merge-queue' + String.fromCharCode(34) + '' }, ...{ 'checks': 'checksCurrent' }, ...{ 'validTuple': 'validMergeApprovalTuple(current)' }, ...{ 'boundTuple': 'mergeApprovalTupleMatches(approved, current)' }, ...{ 'reviewDecision': 'mergeReviewDecisionAllowed(decision, policy)' } };
+    const invalid = (kind: TransitionViolation['kind'], id: string, expected: string, actual: unknown, source = id): void => { violations.push({ kind, id, source, expected, actual, site: commandSites[t.command] }); };
+    const result = (): TransitionValidation => violations.length ? { ok: false, violations } : { ok: true };
+    const transitionErrorType = (value: unknown): string | undefined => { if (!value || typeof value !== 'object' || !('error' in value)) return undefined; const error = value.error; return error && typeof error === 'object' && 'type' in error && typeof error.type === 'string' ? error.type : undefined; };
+    switch (t.command) {
+        case 'bindMergeApproval': {
+                if (!('before' in t)) { invalid('availability', 'bindMergeApproval', 'before aggregate is present', undefined); return result(); }
+                if (!canBindMergeApprovalMergeApprovalGate(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'bindMergeApproval', 'before is a source for MergeApprovalGate.bindMergeApproval', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Pending') failed = checkBindMergeApprovalMergeApprovalGateRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'queued': 'Workflow.MergeApprovalRejected', 'checks': 'Workflow.MergeApprovalRejected', 'validTuple': 'Workflow.MergeApprovalRejected', 'boundTuple': 'Workflow.MergeApprovalRejected', 'reviewDecision': 'Workflow.MergeApprovalRejected' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.MergeApprovalGate:bindMergeApproval:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'bindMergeApproval', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Pending') { const postcondition = checkBindMergeApprovalMergeApprovalGateEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if ('Bound' in t.result.value && t.result.value['Bound'] !== undefined && ['Pending'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Bound'].events, [], t.before.state, 'Bound', true, { file: 'model/workflow/approvals.dt', line: 180 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+    }
+    return result();
+}
+
+/**
  * Task ID
  * @invariant valid: value.length in 1..200 && value.matches("^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
  * Make it with `makeTaskId`; never `as TaskId` (see dt guide lint).
@@ -13935,7 +14452,7 @@ export interface TaskStageRecord {
  */
 export function equalTaskStageRecord(a: TaskStageRecord, b: TaskStageRecord): boolean {
     if (a === b) return true;
-    return a.stage === b.stage && a.hasBase === b.hasBase && a.hasCandidate === b.hasCandidate && a.branchConflict === b.branchConflict && a.journalAttempt === b.journalAttempt && sameOptional(a.prNumber, b.prNumber, ($0: number, $1: number) => $0 === $1) && a.roundTrips === b.roundTrips && a.collisions === b.collisions;
+    return a.stage === b.stage && a.hasBase === b.hasBase && a.hasCandidate === b.hasCandidate && a.branchConflict === b.branchConflict && a.journalAttempt === b.journalAttempt && sameOptional(a.prNumber, b.prNumber, ($12: number, $13: number) => $12 === $13) && a.roundTrips === b.roundTrips && a.collisions === b.collisions;
 }
 
 /**
@@ -13959,6 +14476,206 @@ export function checkTaskStageRecord(taskStageRecord: TaskStageRecord): readonly
     return violated;
 }
 
+
+/**
+ * @returns commit.matches("^([a-f0-9]{40}|[a-f0-9]{64})$")
+ * @see model/workflow/approvals.dt:18
+ */
+export function approvalCommit(commit: string): boolean {
+    return new RegExp('^([a-f0-9]{40}|[a-f0-9]{64})$', 'u').test(commit);
+}
+
+/**
+ * @returns approved.base == current.base && approved.head == current.head && approved.checkDefinitionVersion == current.checkDefinitionVersion && approved.reviewRuleVersion == current.reviewRuleVersion
+ * @see model/workflow/approvals.dt:22
+ */
+export function checkApprovalBindingMatches(approved: CheckApprovalRecord, current: CheckApprovalRecord): boolean {
+    return ((((approved.base === current.base) && (approved.head === current.head)) && (approved.checkDefinitionVersion === current.checkDefinitionVersion)) && (approved.reviewRuleVersion === current.reviewRuleVersion));
+}
+
+/**
+ * @returns left == null ? right == null : right != null && left == right
+ * @see model/workflow/approvals.dt:28
+ */
+export function sameApprovalText(left: string | undefined, right: string | undefined): boolean {
+    return (!(left !== undefined) ? !(right !== undefined) : ((right !== undefined) && (left === right)));
+}
+
+/**
+ * @returns left == null ? right == null : right != null && left == right
+ * @see model/workflow/approvals.dt:32
+ */
+export function sameApprovalNumber(left: number | undefined, right: number | undefined): boolean {
+    return (!(left !== undefined) ? !(right !== undefined) : ((right !== undefined) && (left === right)));
+}
+
+/**
+ * @returns requested != null && requested != "" && sameApprovalText(requested, pinned)
+ * @see model/workflow/approvals.dt:36
+ */
+export function checkRequestCommitMatches(requested: string | undefined, pinned: string | undefined): boolean {
+    return (((requested !== undefined) && !(requested === '')) && sameApprovalText(requested, pinned));
+}
+
+/**
+ * @returns sameApprovalText(approvedRule, currentRule) && sameApprovalText(approvedConfig, currentConfig)
+ * @see model/workflow/approvals.dt:40
+ */
+export function checkRequestConfigurationMatches(approvedRule: string | undefined, currentRule: string, approvedConfig: string | undefined, currentConfig: string): boolean {
+    return (sameApprovalText(approvedRule, currentRule) && sameApprovalText(approvedConfig, currentConfig));
+}
+
+/**
+ * @returns approvalCommit(anchor.base) && approvalCommit(anchor.head) && anchor.attempt != null && anchor.attempt >= 0 && anchor.attempt <= maxStoredJournalAttempt()
+ * @see model/workflow/approvals.dt:52
+ */
+export function validCheckApprovalAnchor(anchor: CheckApprovalAnchor): boolean {
+    return ((((approvalCommit(anchor.base) && approvalCommit(anchor.head)) && (anchor.attempt !== undefined)) && (anchor.attempt >= 0)) && (anchor.attempt <= maxStoredJournalAttempt()));
+}
+
+/**
+ * @returns validCheckApprovalAnchor(approved) && validCheckApprovalAnchor(current) && approved.base == current.base && approved.head == current.head && sameApprovalNumber(approved.attempt, current.attempt)
+ * @see model/workflow/approvals.dt:57
+ */
+export function checkApprovalAnchorMatches(approved: CheckApprovalAnchor, current: CheckApprovalAnchor): boolean {
+    return ((((validCheckApprovalAnchor(approved) && validCheckApprovalAnchor(current)) && (approved.base === current.base)) && (approved.head === current.head)) && sameApprovalNumber(approved.attempt, current.attempt));
+}
+
+/**
+ * @returns previous.attempt == null || next.attempt == null || !validCheckApprovalAnchor(previous) || !validCheckApprovalAnchor(next) ? CheckApprovalStep.Rejected : next.base == previous.base && next.head == previous.head ? (next.attempt >= previous.attempt ? CheckApprovalStep.Retry : CheckApprovalStep.Rejected) : reason == "clean-rebase" && stage == "check" && next.base != previous.base && next.attempt == previous.attempt + 1 ? CheckApprovalStep.Rebase : CheckApprovalStep.Rejected
+ * @see model/workflow/approvals.dt:62
+ */
+export function checkApprovalStep(previous: CheckApprovalAnchor, next: CheckApprovalAnchor, reason: string, stage: string): CheckApprovalStep {
+    return ((((!(previous.attempt !== undefined) || !(next.attempt !== undefined)) || !(validCheckApprovalAnchor(previous))) || !(validCheckApprovalAnchor(next))) ? 'Rejected' : (((next.base === previous.base) && (next.head === previous.head)) ? ((next.attempt >= previous.attempt) ? 'Retry' : 'Rejected') : (((((reason === 'clean-rebase') && (stage === 'check')) && !(next.base === previous.base)) && (next.attempt === (previous.attempt + 1))) ? 'Rebase' : 'Rejected')));
+}
+
+/**
+ * @returns sameIdentity && approved.patchId == current.patchId && approved.checkDefinitionVersion == current.checkDefinitionVersion && approved.reviewRuleVersion == current.reviewRuleVersion
+ * @see model/workflow/approvals.dt:78
+ */
+export function queueApprovalCarries(approved: QueueApprovalBinding, current: QueueApprovalBinding, sameIdentity: boolean): boolean {
+    return (((sameIdentity && (approved.patchId === current.patchId)) && (approved.checkDefinitionVersion === current.checkDefinitionVersion)) && (approved.reviewRuleVersion === current.reviewRuleVersion));
+}
+
+/**
+ * @returns approved.base == current.base && approved.head == current.head && queueApprovalCarries(approved, current, sameIdentity)
+ * @see model/workflow/approvals.dt:83
+ */
+export function strictQueueApprovalCarries(approved: QueueApprovalBinding, current: QueueApprovalBinding, sameIdentity: boolean): boolean {
+    return (((approved.base === current.base) && (approved.head === current.head)) && queueApprovalCarries(approved, current, sameIdentity));
+}
+
+/**
+ * @returns result == "clean" ? (hasApprovals && allCarry ? QueueApprovalNext.Check : QueueApprovalNext.Review) : result == "conflict" ? QueueApprovalNext.Implement : QueueApprovalNext.NoOp
+ * @see model/workflow/approvals.dt:90
+ */
+export function queueApprovalNext(result: string, hasApprovals: boolean, allCarry: boolean): QueueApprovalNext {
+    return ((result === 'clean') ? ((hasApprovals && allCarry) ? 'Check' : 'Review') : ((result === 'conflict') ? 'Implement' : 'NoOp'));
+}
+
+/**
+ * @returns check != null && check != "" && sameApprovalText(savedCheck, check) && (verification == null || sameApprovalText(verification, plannedVerification))
+ * @see model/workflow/approvals.dt:95
+ */
+export function approvalChecksCurrent(savedCheck: string | undefined, check: string | undefined, plannedVerification: string | undefined, verification: string | undefined): boolean {
+    return ((((check !== undefined) && !(check === '')) && sameApprovalText(savedCheck, check)) && (!(verification !== undefined) || sameApprovalText(verification, plannedVerification)));
+}
+
+/**
+ * @returns hasGates && sameApprovalText(savedConfig, config) && sameApprovalText(savedRules, rules)
+ * @see model/workflow/approvals.dt:100
+ */
+export function approvalGateCheckVersionMatches(hasGates: boolean, savedConfig: string | undefined, config: string, savedRules: string | undefined, rules: string): boolean {
+    return ((hasGates && sameApprovalText(savedConfig, config)) && sameApprovalText(savedRules, rules));
+}
+
+/**
+ * @returns savedRules == null || savedRules == "" || savedRules == rules
+ * @see model/workflow/approvals.dt:104
+ */
+export function legacyApprovalRulesMatch(savedRules: string | undefined, rules: string): boolean {
+    return ((!(savedRules !== undefined) || (savedRules === '')) || (savedRules === rules));
+}
+
+/**
+ * @returns approvalCommit(tuple.base) && approvalCommit(tuple.head) && tuple.checkVersion != "" && tuple.reviewRulesVersion != "" && tuple.prNumber != null && tuple.prNumber > 0 && tuple.journalAttempt != null && tuple.journalAttempt >= 0 && tuple.journalAttempt <= maxStoredJournalAttempt()
+ * @see model/workflow/approvals.dt:117
+ */
+export function validMergeApprovalTuple(tuple: MergeApprovalTuple): boolean {
+    return ((((((((approvalCommit(tuple.base) && approvalCommit(tuple.head)) && !(tuple.checkVersion === '')) && !(tuple.reviewRulesVersion === '')) && (tuple.prNumber !== undefined)) && (tuple.prNumber > 0)) && (tuple.journalAttempt !== undefined)) && (tuple.journalAttempt >= 0)) && (tuple.journalAttempt <= maxStoredJournalAttempt()));
+}
+
+/**
+ * @returns approved.base == current.base && approved.head == current.head && approved.checkVersion == current.checkVersion && approved.reviewRulesVersion == current.reviewRulesVersion && sameApprovalNumber(approved.prNumber, current.prNumber) && sameApprovalNumber(approved.journalAttempt, current.journalAttempt)
+ * @see model/workflow/approvals.dt:125
+ */
+export function mergeApprovalTupleMatches(approved: MergeApprovalTuple, current: MergeApprovalTuple): boolean {
+    return ((((((approved.base === current.base) && (approved.head === current.head)) && (approved.checkVersion === current.checkVersion)) && (approved.reviewRulesVersion === current.reviewRulesVersion)) && sameApprovalNumber(approved.prNumber, current.prNumber)) && sameApprovalNumber(approved.journalAttempt, current.journalAttempt));
+}
+
+/**
+ * @returns method != null && (method == "squash" || method == "merge")
+ * @see model/workflow/approvals.dt:145
+ */
+export function approvalMergeMethodAllowed(method: string | undefined): boolean {
+    return ((method !== undefined) && ((method === 'squash') || (method === 'merge')));
+}
+
+/**
+ * @returns answerer == "human" && (origin == "cli" || origin == "operator-ui")
+ * @see model/workflow/approvals.dt:149
+ */
+export function humanApprovalRecorded(answerer: string, origin: string): boolean {
+    return ((answerer === 'human') && ((origin === 'cli') || (origin === 'operator-ui')));
+}
+
+/**
+ * @returns action == "approve" && humanApprovalRecorded(answerer, origin)
+ * @see model/workflow/approvals.dt:153
+ */
+export function humanReviewApprovalRecorded(action: string, answerer: string, origin: string): boolean {
+    return ((action === 'approve') && humanApprovalRecorded(answerer, origin));
+}
+
+/**
+ * @returns match (decision) { Human { action, answerer, origin } => humanReviewApprovalRecorded(action, answerer, origin), Rule { answerer, rule, approvalId, aiReviewRunId, goalRevision } => answerer == "rule" && rule == "ai-tier" && aiReviewRunId != "" && policy.tier == "ai-tier" && !policy.humanPathPolicyUnavailable && goalRevision != null && goalRevision >= 0 && (policy.observedRuleApprovalId != null ? approvalId == policy.observedRuleApprovalId : !policy.hadCollisions && approvalMergeMethodAllowed(policy.goalMergeMethod) && sameApprovalNumber(goalRevision, policy.goalRevision)) }
+ * @see model/workflow/approvals.dt:157
+ */
+export function mergeReviewDecisionAllowed(decision: MergeReviewDecision, policy: MergeApprovalPolicy): boolean {
+    return (decision.kind === 'Human' ? humanReviewApprovalRecorded(decision.action, decision.answerer, decision.origin) : ((((((((decision.answerer === 'rule') && (decision.rule === 'ai-tier')) && !(decision.aiReviewRunId === '')) && (policy.tier === 'ai-tier')) && !(policy.humanPathPolicyUnavailable)) && (decision.goalRevision !== undefined)) && (decision.goalRevision >= 0)) && ((policy.observedRuleApprovalId !== undefined) ? (decision.approvalId === policy.observedRuleApprovalId) : ((!(policy.hadCollisions) && approvalMergeMethodAllowed(policy.goalMergeMethod)) && sameApprovalNumber(decision.goalRevision, policy.goalRevision)))));
+}
+
+/**
+ * @returns !humanOnly && approvalMergeMethodAllowed(goalMergeMethod) && goalRevision != null && goalRevision >= 0
+ * @see model/workflow/approvals.dt:189
+ */
+export function automaticMergeAuthorized(humanOnly: boolean, goalMergeMethod: string | undefined, goalRevision: number | undefined): boolean {
+    return (((!(humanOnly) && approvalMergeMethodAllowed(goalMergeMethod)) && (goalRevision !== undefined)) && (goalRevision >= 0));
+}
+
+/**
+ * @returns goalActive && ready && sameApprovalText(approvalId, currentApprovalId) && sameApprovalText(authorizationId, currentAuthorizationId)
+ * @see model/workflow/approvals.dt:193
+ */
+export function mergeAuthorizationCurrent(goalActive: boolean, ready: boolean, approvalId: string, currentApprovalId: string | undefined, authorizationId: string, currentAuthorizationId: string | undefined): boolean {
+    return (((goalActive && ready) && sameApprovalText(approvalId, currentApprovalId)) && sameApprovalText(authorizationId, currentAuthorizationId));
+}
+
+/**
+ * @returns ruleApproval && (approvalRevision == null || !sameApprovalNumber(approvalRevision, goalRevision))
+ * @see model/workflow/approvals.dt:197
+ */
+export function ruleApprovalRevisionChanged(ruleApproval: boolean, approvalRevision: number | undefined, goalRevision: number | undefined): boolean {
+    return (ruleApproval && (!(approvalRevision !== undefined) || !(sameApprovalNumber(approvalRevision, goalRevision))));
+}
+
+/**
+ * @returns answerer == "rule" && rule == "ai-tier" && hasReviewRun && savedPatch != null && savedPatch != "" && sameApprovalText(savedPatch, patch) && sameApprovalText(savedCheck, check) && sameApprovalText(savedRules, rules) && savedGoalRevision != null && savedGoalRevision >= 0 && sameApprovalNumber(savedGoalRevision, goalRevision) && approvalMergeMethodAllowed(method) && tier == "ai-tier" && pinnedChecks && !humanPathPolicyUnavailable && checksCurrent
+ * @see model/workflow/approvals.dt:201
+ */
+export function carriesRuleMergeApproval(answerer: string, rule: string, hasReviewRun: boolean, savedPatch: string | undefined, patch: string | undefined, savedCheck: string | undefined, check: string | undefined, savedRules: string | undefined, rules: string, savedGoalRevision: number | undefined, goalRevision: number | undefined, method: string | undefined, tier: string, pinnedChecks: boolean, humanPathPolicyUnavailable: boolean, checksCurrent: boolean): boolean {
+    return ((((((((((((((((answerer === 'rule') && (rule === 'ai-tier')) && hasReviewRun) && (savedPatch !== undefined)) && !(savedPatch === '')) && sameApprovalText(savedPatch, patch)) && sameApprovalText(savedCheck, check)) && sameApprovalText(savedRules, rules)) && (savedGoalRevision !== undefined)) && (savedGoalRevision >= 0)) && sameApprovalNumber(savedGoalRevision, goalRevision)) && approvalMergeMethodAllowed(method)) && (tier === 'ai-tier')) && pinnedChecks) && !(humanPathPolicyUnavailable)) && checksCurrent);
+}
 
 /**
  * @returns StopKind.BoundaryViolation
@@ -14576,10 +15293,11 @@ export function validStageChangeReason(utf16Length: number, hasNul: boolean): bo
     return ((1 <= utf16Length && utf16Length <= 256) && !(hasNul));
 }
 /** Aggregates of Workflow. */
-export type Aggregate = TaskFlow;
+export type Aggregate = MergeApprovalGate | TaskFlow;
 
 /** Error `type` values each command decision can return, as declared by the model. */
 export const commandErrors = {
+    'MergeApprovalGate.bindMergeApproval': ['Workflow.MergeApprovalRejected'],
     'TaskFlow.started': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.baseRetry': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.checkpointSaved': ['Workflow.InvalidTaskTransition'],
@@ -14651,6 +15369,7 @@ export const commandErrors = {
 
 /** Rules whose never clause each command can violate. */
 export const commandRuleRefusals = {
+    'MergeApprovalGate.bindMergeApproval': [],
     'TaskFlow.started': [],
     'TaskFlow.baseRetry': [],
     'TaskFlow.checkpointSaved': [],

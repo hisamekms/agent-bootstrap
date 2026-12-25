@@ -1,5 +1,7 @@
+// Workplace imports this module into its browser bundle.
 import {
   checkHoldCode,
+  checkRequestCommitMatches,
   plannerOverturnDecision,
   resumableTaskActionHold,
   runningTaskActionHostCheck,
@@ -152,27 +154,24 @@ export function plannerOverturnError(facts: {
   ];
 }
 
-function pinnedCommitMatches(
-  requested: string | undefined,
-  pinned: string | null,
-) {
-  return (
-    typeof requested === "string" &&
-    requested.length > 0 &&
-    requested === pinned
-  );
-}
-
 export function v2TaskCheckRequestMatches(
   state: Pick<V2Task, "stage" | "candidateCommit" | "baseMainCommit">,
   request: Pick<V2CheckApprovalRequest, "head" | "base"> | null,
   configured: boolean,
 ) {
+  const head = request?.head;
+  const base = request?.base;
   return taskCheckRequestMatches(
     modelTaskStage(state.stage),
     configured,
-    pinnedCommitMatches(request?.head, state.candidateCommit),
-    pinnedCommitMatches(request?.base, state.baseMainCommit),
+    checkRequestCommitMatches(
+      typeof head === "string" ? head : undefined,
+      state.candidateCommit ?? undefined,
+    ),
+    checkRequestCommitMatches(
+      typeof base === "string" ? base : undefined,
+      state.baseMainCommit ?? undefined,
+    ),
   );
 }
 

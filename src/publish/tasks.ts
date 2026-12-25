@@ -26,6 +26,7 @@ import {
   type CommitConvention,
 } from "../commit-convention.ts";
 import { ConfigError } from "../config/messages.ts";
+import { mergeAuthorizationCurrent } from "../generated/domain/Workflow.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   BaseCheckConfigurationError,
@@ -86,6 +87,7 @@ import {
   v2HumanMergeAuthorization,
   v2LatestReviewDecision,
   v2RebaseApprovalSource,
+  v2RebaseMustKeepHumanReview,
   v2RebaseRequiresHumanReview,
   v2ReviewTierEvidence,
   v2MergePrecheck,
@@ -2684,12 +2686,21 @@ export class TaskPublisher {
         if (this.#o.canStart?.() === false) throw new ChangedTask();
         const currentVersions = store.v2MergeVersions(state);
         const currentApproval = v2MergeApproval(db, state, currentVersions);
+        const currentAuthorization = v2MergeAuthorization(
+          db,
+          state,
+          currentVersions,
+          currentApproval,
+        );
         if (
-          store.getGoal(state.goalId)?.status !== "active" ||
-          currentApproval?.id !== approval.id ||
-          currentApproval.ready !== 1 ||
-          v2MergeAuthorization(db, state, currentVersions, currentApproval)
-            ?.id !== authorization.id
+          !mergeAuthorizationCurrent(
+            store.getGoal(state.goalId)?.status === "active",
+            currentApproval?.ready === 1,
+            approval.id,
+            currentApproval?.id,
+            authorization.id,
+            currentAuthorization?.id,
+          )
         ) {
           recordV2FailedMergePrecheck(
             db,
@@ -3400,22 +3411,9 @@ export class TaskPublisher {
         clean && state.stage === "merge-queue"
           ? v2MergeApproval(db, state, store.v2MergeVersions(state))
           : null;
-      const latest =
-        clean && state.stage === "merge-queue"
-          ? v2LatestReviewDecision(db, state.taskId)
-          : null;
       // Remember the human review path even when the old approval has gone
       // stale or main moves again before the new approval can be bound.
-      const humanApproval =
-        clean &&
-        ((latest?.kind === "human" &&
-          latest.data.action === "approve" &&
-          latest.data.answerer?.kind === "human" &&
-          latest.data.base === state.baseMainCommit &&
-          latest.data.head === state.candidateCommit &&
-          latest.data.prNumber === state.prNumber &&
-          latest.data.journalAttempt === state.journalAttempt) ||
-          v2RebaseRequiresHumanReview(db, state));
+      const humanApproval = clean && v2RebaseMustKeepHumanReview(db, state);
       const carryApprovalId =
         clean &&
         (approval?.kind === "human" ||
