@@ -759,17 +759,18 @@ for (const [name, recovery] of [
         recovery,
       );
     });
+    const before = observations(f);
     assert.equal(await investigatorTick(f), false);
     assert.deepEqual(f.stage(), state);
-    assert.partialDeepStrictEqual(observations(f).slice(-1), [
-      {
-        kind: "task.hold-command-rejected",
-        data: {
-          revision: state.revision,
-          request: { actor: "host", route: "investigator-routing" },
-        },
-      },
-    ]);
+    const events = observations(f).slice(before.length);
+    assert.deepEqual(
+      events.map(({ kind }) => kind),
+      ["task.hold-command-rejected"],
+    );
+    assert.partialDeepStrictEqual(events[0]?.data, {
+      revision: state.revision,
+      request: { actor: "host", route: "investigator-routing" },
+    });
   });
 }
 
@@ -1228,6 +1229,13 @@ for (const [name, duringScreen] of [
         mode: "gate",
         point: "before-ai-review",
         commit: candidate,
+      }),
+  ],
+  [
+    "a host check job starts",
+    (f) =>
+      Object.defineProperty(f.store, "hostCheckJob", {
+        value: () => ({ status: "running" }),
       }),
   ],
 ] satisfies [string, Setup][]) {

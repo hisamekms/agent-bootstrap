@@ -145,6 +145,13 @@ const wiring: Mutation[] = [
     after: "",
   },
   {
+    label: "保護の保留前に始まったホスト検査ジョブを検査しない",
+    path: runtime,
+    before:
+      "if (\n          store.hostCheckJob() ||\n          store.v2GoalDiscardRequested(state.goalId) ||",
+    after: "if (\n          store.v2GoalDiscardRequested(state.goalId) ||",
+  },
+  {
     label: "実行が残っていない拒否 Task の Goal 枠を解放する",
     path: "src/local-orchestrator/workflow-store.ts",
     before: queueStageGuard,
