@@ -45,6 +45,19 @@ import {
   v2GoalDiscardTasks,
 } from "./goal-discard-store.ts";
 import {
+  activeGoalStatusSql,
+  goalIsActive,
+  goalLifecycle,
+  goalStatusRejected,
+  invalidGoalStatuses,
+  knownGoalStatusSql,
+  modelGoalStatus,
+  restoreGoalLifecycle,
+  storedGoalStatus,
+  type StoredGoalStatus,
+  validateStoredGoalStatus,
+} from "./goal-status.ts";
+import {
   defaultReviewAutoMerge,
   reviewDiff,
   type ReviewAutoMerge,
@@ -342,6 +355,9 @@ import {
   carriesRuleMergeApproval,
   checkRequestConfigurationMatches,
   executorQuestionAnswerableHold,
+  goalAllowsDiscardRequest,
+  goalAllowsExecutionCreation,
+  initialStoredGoalStatus,
   journalAttemptLimitHold,
   legacyApprovalRulesMatch,
   plannerOverturnPendingHold,
@@ -1547,7 +1563,7 @@ type RegisteredRow = {
   createdAt: string;
 };
 type GoalRow = RegisteredRow & {
-  status: "active" | "done" | "cancelled";
+  status: StoredGoalStatus;
   planningCommit: string | null;
   baseCommit: string | null;
 };
@@ -2666,6 +2682,10 @@ export class OrchestratorStore {
         const task = v2Task(db, target.task.taskId);
         if (task && !validateStoredV2TaskStage(db, audit, task)) return;
       }
+      const goalId = target.goalId ?? target.task?.goalId;
+      const goal = goalId && this.#goal(goalId);
+      if (goal && !validateStoredGoalStatus(db, audit, goal.id, goal.status))
+        return;
       if (
         conductorReserved(db, {
           taskId: target.task?.taskId,
@@ -2928,6 +2948,10 @@ export class OrchestratorStore {
         const task = v2Task(db, execution.target.task.taskId);
         if (task && !validateStoredV2TaskStage(db, audit, task)) return false;
       }
+      const goalId = execution.target.goalId ?? execution.target.task?.goalId;
+      const goal = goalId && this.#goal(goalId);
+      if (goal && !validateStoredGoalStatus(db, audit, goal.id, goal.status))
+        return goalStatusRejected;
       audit.append(
         "conductor.effect-authorized",
         execution.subject,
@@ -2940,6 +2964,10 @@ export class OrchestratorStore {
       );
       return true;
     }, execution);
+    if (authorized === goalStatusRejected) {
+      execution.discardReason = authorized;
+      throw new StaleConductorExecution(authorized);
+    }
     if (!authorized) throw new StaleConductorExecution("stage-record");
     if (running) execution.status = "running";
   }
@@ -4318,7 +4346,7 @@ export class OrchestratorStore {
     validateRetryNote(text);
     if (builtInCredentialMatch(text) || containsCredentialToken(text))
       return { ok: false as const, error: "credential-leak" as const };
-    return this.#writeV2OperatorChange(plannerOverturnRequest, (db, audit) => {
+    const write = (db: Connection, audit: WorkflowAudit) => {
       const taskId = this.#taskId(identifier(taskKey));
       const current = v2Task(db, taskId);
       // 往復回数だけが -1 の場合は、旧実装の TaskFlow 拒否を維持する。
@@ -4350,8 +4378,14 @@ export class OrchestratorStore {
         this.#hostCheckJob(),
         id,
       );
-      if (!availability.ok)
+      if (!availability.ok) {
+        if (
+          current &&
+          !validateStoredGoalStatus(db, audit, current.goalId, goalStatus)
+        )
+          return { invalidGoalStatus: availability.error } as const;
         throw new OrchestratorStoreError(availability.error);
+      }
       const { state, answer } = availability;
       const merged = state.stage === "done";
       if (!merged && rejectedRoundTrips)
@@ -4366,7 +4400,10 @@ export class OrchestratorStore {
       );
       if (!correction.ok) return correction;
       if (merged) {
-        if (goalStatus === "done") {
+        const lifecycle = restoreGoalLifecycle(state.goalId, goalStatus);
+        const reopened =
+          lifecycle && goalLifecycle.reopen(lifecycle, { merged });
+        if (reopened?.ok) {
           audit.append(
             "goal.planner-correction-reopened",
             "goal",
@@ -4375,7 +4412,8 @@ export class OrchestratorStore {
               correctionId: correction.correctionId,
             },
           );
-          db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(
+          db.query("UPDATE goals SET status = ? WHERE id = ?").run(
+            storedGoalStatus(reopened.value.Active.aggregate.state),
             state.goalId,
           );
         }
@@ -4409,7 +4447,11 @@ ${text}`,
           ? ("held" as const)
           : ("revision" as const),
       };
-    });
+    };
+    const result = this.#writeV2OperatorChange(plannerOverturnRequest, write);
+    if ("invalidGoalStatus" in result && result.invalidGoalStatus)
+      throw new OrchestratorStoreError(result.invalidGoalStatus);
+    return result;
   }
 
   #finishPendingPlannerOverturn(
@@ -5366,6 +5408,17 @@ ${text}`,
     });
   }
 
+  auditInvalidGoalStatuses() {
+    const invalid = this.workflowRead(invalidGoalStatuses);
+    if (!invalid.length) return;
+    this.#workflowWrite((db, audit) => {
+      for (const { id } of invalid) {
+        const goal = this.#goal(id);
+        if (goal) validateStoredGoalStatus(db, audit, id, goal.status);
+      }
+    });
+  }
+
   nextStartableV2Task(skip?: ReadonlySet<string>) {
     return this.workflowRead((db) => {
       // A recorded host check pauses the target, including host-only stages.
@@ -5543,7 +5596,7 @@ ${text}`,
       state.revision === revision &&
       !state.holdReason &&
       this.#task(taskId)?.status === "registered" &&
-      this.#goal(state.goalId)?.status === "active" &&
+      goalIsActive(this.#goal(state.goalId)?.status) &&
       !v2GoalDiscardOrigin(this.#db, state.goalId) &&
       !this.#hostCheckJob() &&
       !this.#goalWaiting(state.goalId) &&
@@ -6117,7 +6170,16 @@ ${text}`,
   // The Conductor calls this only after it verifies every reference against main.
   completeV2Goal(goalId: string, evidence: GoalCompletionEvidence): boolean {
     return this.workflowWrite((db, audit) => {
-      if (v2GoalDiscardOrigin(db, goalId)) return false;
+      const goal = this.#goal(goalId);
+      if (!goal || !validateStoredGoalStatus(db, audit, goalId, goal.status))
+        return false;
+      const lifecycle = restoreGoalLifecycle(goalId, goal.status);
+      const completed =
+        lifecycle &&
+        goalLifecycle.complete(lifecycle, {
+          discarding: Boolean(v2GoalDiscardOrigin(db, goalId)),
+        });
+      if (!completed?.ok) return false;
       if (
         goalWorkflow(db, goalId) !== "v2" ||
         planningTrigger(db, goalId) !== evidence.triggerEventId ||
@@ -6141,7 +6203,10 @@ ${text}`,
         evidence.noteVersion,
         JSON.stringify(evidence),
       );
-      db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
+      db.query("UPDATE goals SET status = ? WHERE id = ?").run(
+        storedGoalStatus(completed.value.Done.aggregate.state),
+        goalId,
+      );
       audit.append("goal.planner-settled", "goal", goalId, {
         triggerEventId: evidence.triggerEventId,
         executionId: evidence.executionId,
@@ -8419,7 +8484,7 @@ ${text}`,
 
   #activeGoal(id: string): GoalContent {
     const row = required(this.#goal(id));
-    if (row.status !== "active")
+    if (!goalIsActive(row.status))
       throw new OrchestratorStoreError("goal-inactive");
     return goalRecord(row).content;
   }
@@ -9195,13 +9260,14 @@ ${text}`,
       const goalId = randomUUID();
       this.#run(
         `INSERT INTO goals (id, proposal_id, content_json, digest, status, created_at, planning_commit, ref)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, (
+         VALUES (?, ?, ?, ?, ?, ?, ?, (
            SELECT 'G' || (coalesce(max(CAST(substr(ref, 2) AS INTEGER)), 0) + 1) FROM goals
          ))`,
         goalId,
         id,
         row.contentJson,
         row.digest,
+        initialStoredGoalStatus(),
         at,
         planningCommit,
       );
@@ -9285,7 +9351,8 @@ ${text}`,
     return (
       task.status === "registered" &&
       task.content.actor === "Executor" &&
-      goal?.status === "active" &&
+      goal !== null &&
+      goalIsActive(goal.status) &&
       goalWorkflow(this.#db, task.goalId) !== "v2" &&
       (goal.planningCommit !== null ||
         goal.baseCommit !== null ||
@@ -9384,6 +9451,17 @@ ${text}`,
       if (this.#hostCheckJob()) return null;
       const task = taskRecord(required(this.#task(identifier(taskId))));
       const { id } = task;
+      const goal = this.#goal(task.goalId);
+      if (
+        goal &&
+        !validateStoredGoalStatus(
+          this.#db,
+          this.#workflowAudit(at),
+          goal.id,
+          goal.status,
+        )
+      )
+        return null;
       if (!this.#ready(task)) return null;
       if (mismatchesToolchain(task.content.profile, this.toolchainProfile)) {
         this.#setTaskStatus(id, "failed", "toolchain-profile", at);
@@ -10698,7 +10776,7 @@ ${text}`,
           `
         SELECT h.execution_id AS executionId, h.content_json AS contentJson
         FROM host_check_inputs h JOIN tasks t ON h.task_id = t.id JOIN goals g ON t.goal_id = g.id
-        WHERE t.status = 'awaiting-host-check' AND g.status = 'active' ORDER BY h.rowid
+        WHERE t.status = 'awaiting-host-check' AND ${activeGoalStatusSql("g.status")} ORDER BY h.rowid
       `,
         )
         .all()
@@ -10784,7 +10862,7 @@ ${text}`,
           AND status IN ('pending', 'approved') AND EXISTS (
             SELECT 1 FROM tasks t JOIN goals g ON g.id = t.goal_id
             WHERE t.id = json_extract(proposals.content_json, '$.taskId')
-              AND t.status = 'awaiting-host-check' AND g.status = 'active'
+              AND t.status = 'awaiting-host-check' AND ${activeGoalStatusSql("g.status")}
           ) ORDER BY rowid
       `,
         )
@@ -10811,7 +10889,7 @@ ${text}`,
             `
       SELECT 1 FROM proposals p JOIN tasks t ON t.id = json_extract(p.content_json, '$.taskId')
       JOIN goals g ON t.goal_id = g.id WHERE p.kind = 'host-check' AND p.status = 'approved'
-        AND t.status = 'awaiting-host-check' AND g.status = 'active' LIMIT 1
+        AND t.status = 'awaiting-host-check' AND ${activeGoalStatusSql("g.status")} LIMIT 1
     `,
           )
           .get(),
@@ -11096,7 +11174,7 @@ ${text}`,
     return this.workflowRead((db) =>
       matchesV2HostCheckState(v2Task(db, state.taskId), state) &&
       !this.#hostCheckJob() &&
-      this.#goal(state.goalId)?.status === "active" &&
+      goalIsActive(this.#goal(state.goalId)?.status) &&
       this.#v2ReviewRulesVersion() === binding.reviewRuleVersion
         ? v2HostCheckAuthorization(db, state, binding, pin)
         : undefined,
@@ -11120,10 +11198,13 @@ ${text}`,
     const runId = this.workflowWrite((db, audit) => {
       this.#assertGoalNotDiscarding(state.goalId);
       const stage = v2Task(db, state.taskId);
+      const goal = this.#goal(state.goalId);
+      if (goal && !validateStoredGoalStatus(db, audit, goal.id, goal.status))
+        return null;
       if (
         !stage ||
         !matchesV2HostCheckState(stage, state) ||
-        this.#goal(state.goalId)?.status !== "active" ||
+        !goalIsActive(goal?.status) ||
         this.#v2ReviewRulesVersion() !== binding.reviewRuleVersion
       )
         throw new OrchestratorStoreError("stale-task-stage");
@@ -13247,7 +13328,7 @@ ${result.tail}`,
   goalMergeCompletion(key: string) {
     return this.#read(() => {
       const goal = this.#goal(identifier(key));
-      if (goal?.status !== "active") return null;
+      if (!goal || !goalIsActive(goal.status)) return null;
       const { id, ref, baseCommit } = goal;
       const record = this.goalPublishRecord(id);
       // Queued or running work for the Goal must finish first.
@@ -13284,7 +13365,7 @@ ${result.tail}`,
   #canCompleteMergedGoal(goal: GoalRow, record: GoalPublishRecord) {
     const pr = record.pr;
     return (
-      goal.status === "active" &&
+      goalIsActive(goal.status) &&
       pr?.state === "merged" &&
       !mergedHeadDiffers(
         record,
@@ -13535,11 +13616,20 @@ ${result.tail}`,
       }
       if (approvalProposalId !== null)
         this.assertCurrentProposal(approvalProposalId);
-      if (
-        goalId !== null &&
-        required(this.#goal(goalId)).status === "cancelled"
-      )
-        throw new OrchestratorStoreError("goal-inactive");
+      if (goalId !== null) {
+        const { status } = required(this.#goal(goalId));
+        if (
+          !validateStoredGoalStatus(
+            this.#db,
+            this.#workflowAudit(at),
+            goalId,
+            status,
+          )
+        )
+          return "goal-inactive" as const;
+        if (!goalAllowsExecutionCreation(modelGoalStatus(status)))
+          throw new OrchestratorStoreError("goal-inactive");
+      }
       if (approvalProposalId !== null) {
         const proposal = this.getProposalForAgentApproval(approvalProposalId, {
           allowRejectOnly: true,
@@ -13644,6 +13734,8 @@ ${result.tail}`,
         approvalProposalId,
       );
     });
+    if (execution === "goal-inactive")
+      throw new OrchestratorStoreError(execution);
     if (!execution) throw new OrchestratorStoreError("invalid-transition");
     return execution;
   }
@@ -13932,12 +14024,23 @@ ${result.tail}`,
 
   startExecution(executionId: string, agent?: ExecutionAgent): void {
     const id = identifier(executionId);
-    this.#write((at) => {
+    const started = this.#write((at) => {
       const row = required(this.#execution(id));
       const goalId = row.taskId ? this.#task(row.taskId)?.goalId : row.goalId;
       if (goalId) this.assertCurrentGoal(goalId);
       if (row.status !== "queued")
         throw new OrchestratorStoreError("invalid-transition");
+      const goal = goalId && this.#goal(goalId);
+      if (
+        goal &&
+        !validateStoredGoalStatus(
+          this.#db,
+          this.#workflowAudit(at),
+          goal.id,
+          goal.status,
+        )
+      )
+        return false;
       this.#run(
         "UPDATE executions SET status = 'running', started_at = ? WHERE id = ?",
         at,
@@ -13956,7 +14059,9 @@ ${result.tail}`,
           : {},
         { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
       );
+      return true;
     });
+    if (!started) throw new OrchestratorStoreError("goal-inactive");
   }
 
   recordExecutionInstructionLayers(
@@ -14441,7 +14546,7 @@ ${result.tail}`,
       const { id, status, planningCommit, baseCommit } = required(
         this.#goal(key),
       );
-      if (activeOnly && status !== "active") return false;
+      if (activeOnly && !goalIsActive(status)) return false;
       const pinned = baseCommit ?? planningCommit;
       if (pinned !== null && pinned !== value) {
         if (activeOnly) return true;
@@ -14531,16 +14636,21 @@ ${result.tail}`,
   discardV2Goal(goalKey: string, confirm: string, channel: unknown) {
     if (channel !== "operator-ui" && channel !== "cli")
       throw new OrchestratorStoreError("approval-forbidden");
-    return this.workflowWrite((db, audit) => {
+    const result = this.workflowWrite((db, audit) => {
       this.#assertNoRunningV2HostCheck();
       const { id, ref, status } = required(this.#goal(identifier(goalKey)));
       if (goalWorkflow(db, id) !== "v2")
         throw new OrchestratorStoreError("invalid-params");
       if (confirm !== ref)
         throw new OrchestratorStoreError("confirmation-mismatch");
-      if (!v2GoalDiscardOrigin(db, id)) {
-        if (status !== "active")
-          throw new OrchestratorStoreError("goal-inactive");
+      const authorized = Boolean(v2GoalDiscardOrigin(db, id));
+      if (!validateStoredGoalStatus(db, audit, id, status)) {
+        if (authorized) finalizeV2GoalDiscard(db, audit, id);
+        return null;
+      }
+      if (!goalAllowsDiscardRequest(modelGoalStatus(status), authorized))
+        throw new OrchestratorStoreError("goal-inactive");
+      if (!authorized) {
         const tasks: string[] = [];
         const deferred: string[] = [];
         for (const { id: taskId } of v2GoalDiscardTasks(db, id)) {
@@ -14612,6 +14722,8 @@ ${result.tail}`,
             : ("discarding" as const),
       };
     });
+    if (!result) throw new OrchestratorStoreError("goal-inactive");
+    return result;
   }
 
   recoverV2GoalDiscards() {
@@ -15804,7 +15916,8 @@ ${result.tail}`,
         this.#db
           .query<GoalRow>(
             `SELECT ${goalColumns} FROM goals
-             WHERE (?1 IS NULL OR (?1 = 'discarding' AND status = 'active'
+             WHERE ${knownGoalStatusSql("goals.status")}
+               AND (?1 IS NULL OR (?1 = 'discarding' AND status = 'active'
                    AND ${v2GoalDiscardAuthorized("goals.id")})
                OR (status = ?1 AND (NOT ?2 OR ?1 <> 'active'
                    OR NOT ${v2GoalDiscardAuthorized("goals.id")})))
@@ -17337,6 +17450,12 @@ ${result.tail}`,
                  0, json_extract(e.data, '$.reason'), NULL, 0, e.rowid, NULL
           ${openV2GoalHoldSql}
           UNION ALL
+          SELECT 'goal-v2-held', e.id, e.at, g.id, NULL,
+                 NULL, NULL, json_extract(g.content_json, '$.title'),
+                 0, 'invalid-goal-status', NULL, 0, e.rowid, NULL
+          FROM events e JOIN goals g ON g.id = e.subject_id
+          WHERE e.kind = '${goalStatusRejected}' AND e.subject_kind = 'goal'
+          UNION ALL
           SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,
                  p.id, NULL, json_extract(g.content_json, '$.title'),
                  0, 'pending-task-proposal', NULL, 0, NULL, NULL
@@ -17368,6 +17487,7 @@ ${result.tail}`,
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
           SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice', 'task-v2-advisory-notice') THEN 0
+            WHEN kind = 'goal-v2-held' AND code = 'invalid-goal-status' THEN ${knownGoalStatusSql("g.status")}
             WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
             WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN (history.goalId IS NOT NULL AND g.status IS NOT 'active')
@@ -17381,7 +17501,7 @@ ${result.tail}`,
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
           -- Budget findings currently come from a Goal or a Task, which always has a Goal.
           -- Keep Goal-less findings visible if a future execution has its own budget.
-          WHERE (NOT ?6 OR w.workflow = 'v2'
+          WHERE (NOT ?6 OR w.workflow = 'v2' OR code = 'invalid-goal-status'
             OR (history.goalId IS NULL AND kind IN ('goal-registration', 'execution-over-budget')))
             AND (NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held'))
         ), ranked AS (
@@ -17396,7 +17516,7 @@ ${result.tail}`,
           } AS rank
           FROM items WHERE (?1 OR NOT resolved)
             AND (resolved OR kind <> 'integration' OR workflow IS NOT 'v2')
-            AND (resolved OR kind = 'task-v2-held'
+            AND (resolved OR kind = 'task-v2-held' OR code = 'invalid-goal-status'
               OR (kind = 'task-v2-advisory-notice' AND code IN ('credential-leak', 'scan-incomplete'))
               OR NOT ${v2GoalDiscardAuthorized("items.goalId")})
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))

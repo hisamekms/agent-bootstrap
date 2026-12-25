@@ -1,4 +1,5 @@
 import { ConfigError } from "../config/messages.ts";
+import { goalIsActive } from "./goal-status.ts";
 import { recordConductorBoundary } from "./conductor-execution.ts";
 import { replanAuthorized, v2InvestigatorRun } from "./investigator-store.ts";
 import { executorQuestion } from "./executor-question.ts";
@@ -955,6 +956,7 @@ export class ActorRunner {
       const skippedIntegrations = new Set<string>();
       try {
         if (this.#deps.store.hostCheckJob()) return;
+        if (legacy) this.#deps.store.auditInvalidGoalStatuses();
         if (
           legacy &&
           this.#deps.tasks?.resumeHostChecks &&
@@ -991,7 +993,16 @@ export class ActorRunner {
             this.#queue.shift();
             if (this.#deps.store.getExecution(job.id)?.status !== "queued")
               continue;
-            this.#deps.store.startExecution(job.id);
+            try {
+              this.#deps.store.startExecution(job.id);
+            } catch (startError) {
+              if (
+                startError instanceof OrchestratorStoreError &&
+                startError.code === "goal-inactive"
+              )
+                continue;
+              throw startError;
+            }
             this.#deps.store.finishExecution(job.id, "failed", {
               code: "config-invalid",
               next: `${error.message} ${error.next}`,
@@ -1056,7 +1067,7 @@ export class ActorRunner {
     const retry = this.#baseRetries.get(goalId);
     try {
       const goal = store.getGoal(goalId);
-      if (!goal || goal.status !== "active") {
+      if (!goal || !goalIsActive(goal.status)) {
         this.#baseRetries.delete(goalId);
         return false;
       }
@@ -1247,7 +1258,7 @@ export class ActorRunner {
   #activeGoal(id: string) {
     const goal = this.#deps.store.getGoal(id);
     if (!goal) throw new OrchestratorStoreError("not-found");
-    if (goal.status !== "active")
+    if (!goalIsActive(goal.status))
       throw new OrchestratorStoreError("goal-inactive");
     this.#deps.store.assertGoalScheduling(id);
     return goal;
@@ -2277,6 +2288,11 @@ export class ActorRunner {
         job.kind === "planner" ? (plannerHarness ?? harness) : harness,
       );
     } catch (error) {
+      if (
+        error instanceof OrchestratorStoreError &&
+        error.code === "goal-inactive"
+      )
+        return;
       if (
         error instanceof OrchestratorStoreError &&
         error.code === "invalid-transition"
