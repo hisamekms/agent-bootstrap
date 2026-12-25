@@ -746,6 +746,33 @@ test("investigator routing wiring: finishes the interrupted attachment even when
   ]);
 });
 
+for (const [name, recovery] of [
+  ["null recovery snapshot", "null"],
+  ["non-array recovery attempts", '{"attempts":"[]"}'],
+] as const) {
+  test(`investigator routing storage rejection: ${name} cannot exhaust a round-trip-limit attachment`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "implement", "round-trip-limit");
+    f.store.workflowWrite((db) => {
+      db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+        state.taskId,
+        recovery,
+      );
+    });
+    assert.equal(await investigatorTick(f), false);
+    assert.deepEqual(f.stage(), state);
+    assert.partialDeepStrictEqual(observations(f).slice(-1), [
+      {
+        kind: "task.hold-command-rejected",
+        data: {
+          revision: state.revision,
+          request: { actor: "host", route: "investigator-routing" },
+        },
+      },
+    ]);
+  });
+}
+
 test("investigator routing wiring: skips a finished diagnosis at the same revision", async () => {
   using f = fixture(regularOptions);
   const state = task(f, "plan", "actor-failed");
@@ -1092,11 +1119,13 @@ test("investigator routing storage rejection: a corrupted recovery record rolls 
   ]);
 });
 
-for (const timing of [
-  "before candidate selection",
-  "during evidence preparation",
+for (const [timing, failure] of [
+  ["before candidate selection", "credential-leak"],
+  ["before candidate selection", "scan-incomplete"],
+  ["during evidence preparation", "credential-leak"],
+  ["during evidence preparation", "scan-incomplete"],
 ] as const) {
-  test(`investigator routing protection: screens evidence when records break ${timing}`, async () => {
+  test(`investigator routing protection: records ${failure} when records break ${timing}`, async () => {
     using f = fixture(regularOptions);
     const state = task(f, "plan", "actor-failed");
     if (timing === "before candidate selection")
@@ -1109,32 +1138,45 @@ for (const timing of [
         }),
       );
     const before = observations(f);
-    const evidence = `Bearer ${"x".repeat(24)}`;
+    const evidence =
+      failure === "credential-leak"
+        ? `Bearer ${"x".repeat(24)}`
+        : "fixture guest output";
     let calls = 0;
+    let dispatches = 0;
     assert.equal(
-      await investigatorTick(f, {
-        async readInvestigatorGuestOutput() {
-          if (timing === "during evidence preparation")
-            f.store.withoutConductorExecution(() =>
-              f.store.workflowWrite((db) => {
-                db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(
-                  state.taskId,
-                );
-              }),
-            );
-          return evidence;
+      await investigatorTick(
+        f,
+        {
+          async readInvestigatorGuestOutput() {
+            if (timing === "during evidence preparation")
+              f.store.withoutConductorExecution(() =>
+                f.store.workflowWrite((db) => {
+                  db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(
+                    state.taskId,
+                  );
+                }),
+              );
+            return evidence;
+          },
+          async scan(...sources) {
+            if (failure === "scan-incomplete" && sources.includes(evidence))
+              throw new CredentialScanIncomplete();
+          },
+          async investigate() {
+            calls++;
+            return humanDiagnosis;
+          },
         },
-        async investigate() {
-          calls++;
-          return humanDiagnosis;
-        },
-      }),
+        () => dispatches++,
+      ),
       true,
     );
     assert.equal(calls, 0);
+    assert.equal(dispatches, timing === "before candidate selection" ? 0 : 1);
     assert.partialDeepStrictEqual(f.stage(), {
       stage: state.stage,
-      holdReason: "credential-leak",
+      holdReason: failure,
       revision: state.revision + 1,
     });
     const events = observations(f).slice(before.length);
@@ -1146,11 +1188,83 @@ for (const timing of [
       revision: state.revision,
       executionId: null,
       cause: { stage: "plan", target: "actor-failed" },
-      failure: "credential-leak",
+      failure,
       decision: { action: "human", reason: "hard-stop" },
     });
     assert.ok(!JSON.stringify(events).includes(evidence));
     assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const [name, duringScreen] of [
+  [
+    "the revision is already rejected",
+    (f, state) =>
+      f.store.workflowWrite((db, audit) =>
+        recordRejectedTaskHold(db, audit, state, {
+          actor: "host",
+          route: "investigator-routing",
+        }),
+      ),
+  ],
+  [
+    "Goal discard is requested",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("goal.discard-authorized", "goal", state.goalId, {
+          workflow: "v2",
+          origin: { kind: "operator", channel: "operator-ui" },
+          deferred: [state.taskId],
+        }),
+      ),
+  ],
+  [
+    "a gate check starts",
+    (f, state) =>
+      f.store.beginCheckRun({
+        taskId: state.taskId,
+        name: "fixture-gate-check",
+        location: "host",
+        mode: "gate",
+        point: "before-ai-review",
+        commit: candidate,
+      }),
+  ],
+] satisfies [string, Setup][]) {
+  test(`investigator routing protection: a rejected candidate leaves the hold unchanged when ${name} during screening`, async (t) => {
+    using f = fixture(regularOptions);
+    const { store } = f;
+    const state = task(f, "check", "actor-failed");
+    store.workflowWrite((db) => {
+      db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(state.taskId);
+    });
+    const taskEvents = { subjectId: state.taskId, limit: 100 };
+    let before: ReturnType<typeof store.listEvents> | undefined;
+    const write = t.mock.method(store, "workflowWrite");
+    assert.equal(
+      await investigatorTick(
+        f,
+        {
+          async readInvestigatorGuestOutput() {
+            duringScreen(f, state);
+            before = store.listEvents(taskEvents);
+            write.mock.resetCalls();
+            return `Bearer ${"x".repeat(24)}`;
+          },
+          async investigate() {
+            assert.fail("A rejected candidate cannot run the Investigator");
+          },
+        },
+        () => assert.fail("A rejected candidate cannot dispatch work"),
+      ),
+      false,
+    );
+    assert.ok(before);
+    assert.deepEqual(f.stage(), state);
+    assert.deepEqual(store.listEvents(taskEvents), before);
+    // The source guard also rejects that revision. The earlier check must
+    // return directly without the rollback and second rejection transaction.
+    assert.equal(write.mock.callCount(), 1);
   });
 }
 

@@ -120,6 +120,13 @@ const wiring: Mutation[] = [
     after: "",
   },
   {
+    label: "モデルの振り分け前に置き換え元の cause を検査しない",
+    path: adapter,
+    before:
+      "(holds.replacedTaskDiagnosis &&\n          !validInvestigatorCause(holds.replacedTaskDiagnosis.cause))",
+    after: "false",
+  },
+  {
     label: "不正な保存履歴を候補から除外しない",
     path: runtime,
     before: "held.malformedRoutingRecord ||",
@@ -172,6 +179,18 @@ const wiring: Mutation[] = [
     after: "false",
   },
   {
+    label: "null の回復記録を添付の予算切れとして扱う",
+    path: store,
+    before: 'if (!stored || typeof stored !== "object") return false;',
+    after: 'if (!stored || typeof stored !== "object") return true;',
+  },
+  {
+    label: "配列でない試行記録を添付の予算切れとして扱う",
+    path: store,
+    before: "if (!Array.isArray(attempts)) return false;",
+    after: "if (!Array.isArray(attempts)) return true;",
+  },
+  {
     label: "停止理由を添付済みかどうかの判定に使わない",
     path: runtime,
     before: "held.prior[0].decision?.reason === state.holdReason",
@@ -220,10 +239,37 @@ const wiring: Mutation[] = [
     after: "    if (false) {\n      try {",
   },
   {
+    label: "拒否済みの revision でも保護の保留を書こうとする",
+    path: runtime,
+    before:
+      "hasLiveWork(db, state.taskId) ||\n          hasRejectedTaskHold(db, state.taskId, state.revision)",
+    after: "hasLiveWork(db, state.taskId)",
+  },
+  {
+    label: "Goal の破棄要求後も拒否した候補に保護の保留を書く",
+    path: runtime,
+    before:
+      "store.v2GoalDiscardRequested(state.goalId) ||\n          hasLiveWork(db, state.taskId) ||",
+    after: "hasLiveWork(db, state.taskId) ||",
+  },
+  {
+    label: "実行中の作業がある拒否候補にも保護の保留を書く",
+    path: runtime,
+    before:
+      "hasLiveWork(db, state.taskId) ||\n          hasRejectedTaskHold(db, state.taskId, state.revision)",
+    after: "hasRejectedTaskHold(db, state.taskId, state.revision)",
+  },
+  {
     label: "証拠の準備中に回復記録が壊れたら保護の保留も拒否する",
     path: runtime,
     before: "if (!boundary) throw new InvestigatorHoldRejected(true);",
     after: "throw new InvestigatorHoldRejected(true);",
+  },
+  {
+    label: "証拠の準備中の scan-incomplete を境界として渡さない",
+    path: runtime,
+    before: 'failure === "credential-leak" || failure === "scan-incomplete"',
+    after: 'failure === "credential-leak"',
   },
   {
     label: "モデルの記録拒否を保留の変更として扱う",

@@ -361,6 +361,25 @@ test("investigator routing rejection: null causes go to the operator", () => {
   }
 });
 
+test("investigator routing rejection: a malformed replacement cause cannot match", () => {
+  const holds: DiagnosisState["holds"] = {
+    policy: "pr6",
+    currentCause: current,
+    previouslyDiagnosedCauses: [],
+    replacedTaskDiagnosis: {
+      class: "task-content",
+      cause: { ...current, evidence: "" },
+    },
+  };
+  assert.deepEqual(
+    routeDiagnosis(diagnosed("executor-fix"), { ...base, holds }),
+    {
+      action: "human",
+      reason: "investigator-routing-record",
+    },
+  );
+});
+
 test("investigator routing rejection: malformed counters on human-only and budget stops", () => {
   const answer = diagnosed("executor-fix");
   for (const code of ["human-review", "round-trip-limit"]) {
