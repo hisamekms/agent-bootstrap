@@ -904,7 +904,7 @@ export type InvestigatorAnswer =
       }
     | {
           readonly kind: 'Diagnosed';
-          readonly classification: string;
+          readonly classification?: string;
           readonly recommended: string;
       };
 
@@ -921,7 +921,7 @@ export function equalInvestigatorAnswer(a: InvestigatorAnswer, b: InvestigatorAn
     }
     if (a.kind === 'Diagnosed') {
         const y = b as Extract<InvestigatorAnswer, { readonly kind: 'Diagnosed' }>;
-        return a.classification === y.classification && a.recommended === y.recommended;
+        return sameOptional(a.classification, y.classification, ($12: string, $13: string) => $12 === $13) && a.recommended === y.recommended;
     }
     return true;
 }
@@ -944,7 +944,7 @@ export interface InvestigatorRoutingCounts {
  */
 export function equalInvestigatorRoutingCounts(a: InvestigatorRoutingCounts, b: InvestigatorRoutingCounts): boolean {
     if (a === b) return true;
-    return sameOptional(a.roundTrips, b.roundTrips, ($12: number, $13: number) => $12 === $13) && sameOptional(a.collisions, b.collisions, ($14: number, $15: number) => $14 === $15);
+    return sameOptional(a.roundTrips, b.roundTrips, ($14: number, $15: number) => $14 === $15) && sameOptional(a.collisions, b.collisions, ($16: number, $17: number) => $16 === $17);
 }
 
 /**
@@ -978,7 +978,7 @@ export interface InvestigatorRoutingLimits {
  */
 export function equalInvestigatorRoutingLimits(a: InvestigatorRoutingLimits, b: InvestigatorRoutingLimits): boolean {
     if (a === b) return true;
-    return sameOptional(a.roundTrips, b.roundTrips, ($16: number, $17: number) => $16 === $17) && sameOptional(a.collisions, b.collisions, ($18: number, $19: number) => $18 === $19) && sameOptional(a.stageRetries, b.stageRetries, ($20: number, $21: number) => $20 === $21);
+    return sameOptional(a.roundTrips, b.roundTrips, ($18: number, $19: number) => $18 === $19) && sameOptional(a.collisions, b.collisions, ($20: number, $21: number) => $20 === $21) && sameOptional(a.stageRetries, b.stageRetries, ($22: number, $23: number) => $22 === $23);
 }
 
 /**
@@ -14918,7 +14918,7 @@ export interface TaskStageRecord {
  */
 export function equalTaskStageRecord(a: TaskStageRecord, b: TaskStageRecord): boolean {
     if (a === b) return true;
-    return a.stage === b.stage && a.hasBase === b.hasBase && a.hasCandidate === b.hasCandidate && a.branchConflict === b.branchConflict && a.journalAttempt === b.journalAttempt && sameOptional(a.prNumber, b.prNumber, ($22: number, $23: number) => $22 === $23) && a.roundTrips === b.roundTrips && a.collisions === b.collisions;
+    return a.stage === b.stage && a.hasBase === b.hasBase && a.hasCandidate === b.hasCandidate && a.branchConflict === b.branchConflict && a.journalAttempt === b.journalAttempt && sameOptional(a.prNumber, b.prNumber, ($24: number, $25: number) => $24 === $25) && a.roundTrips === b.roundTrips && a.collisions === b.collisions;
 }
 
 /**
@@ -15184,11 +15184,11 @@ export function investigatorCauseMatches(prior: InvestigatorCause, current: Inve
 }
 
 /**
- * @returns prior != null && prior == current
+ * @returns prior == null ? current == null : current != null && prior == current
  * @see model/workflow/investigator-routing.dt:26
  */
-export function investigatorClassMatches(prior: string | undefined, current: string): boolean {
-    return ((prior !== undefined) && (prior === current));
+export function investigatorClassMatches(prior: string | undefined, current: string | undefined): boolean {
+    return (!(prior !== undefined) ? !(current !== undefined) : ((current !== undefined) && (prior === current)));
 }
 
 /**
@@ -15208,32 +15208,40 @@ export function validInvestigatorCount(count: number | undefined): boolean {
 }
 
 /**
- * @returns match (answer) { Invalid { credentialLeak } => credentialLeak, Failed => false, Diagnosed { classification, recommended } => false } ? "hard-stop" : match (stop) { Boundary => "hard-stop", HumanOnly { diagnosable } => diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : "human-only-stop", Exhausted => "recorded-budget-stop", Recoverable => investigatorBudgetRoute(budgetExhausted, counts, limits), Open => investigatorBudgetRoute(budgetExhausted, counts, limits) }
- * @see model/workflow/investigator-routing.dt:85
+ * @returns (match (answer) { Invalid { credentialLeak } => credentialLeak, Failed => false, Diagnosed { classification, recommended } => false }) || (match (stop) { Boundary => true, Open => false, HumanOnly { diagnosable } => false, Exhausted => false, Recoverable => false })
+ * @see model/workflow/investigator-routing.dt:84
+ */
+export function investigatorHardStop(stop: InvestigatorStop, answer: InvestigatorAnswer): boolean {
+    return ((answer.kind === 'Invalid' ? answer.credentialLeak : answer.kind === 'Failed' ? false : false) || (stop.kind === 'Boundary' ? true : stop.kind === 'Open' ? false : stop.kind === 'HumanOnly' ? false : stop.kind === 'Exhausted' ? false : false));
+}
+
+/**
+ * @returns investigatorHardStop(stop, answer) ? "hard-stop" : match (stop) { Boundary => "hard-stop", HumanOnly { diagnosable } => diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : "human-only-stop", Exhausted => "recorded-budget-stop", Recoverable => investigatorBudgetRoute(budgetExhausted, counts, limits), Open => investigatorBudgetRoute(budgetExhausted, counts, limits) }
+ * @see model/workflow/investigator-routing.dt:99
  */
 export function investigatorCommonRoute(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): string {
-    return ((answer.kind === 'Invalid' ? answer.credentialLeak : answer.kind === 'Failed' ? false : false) ? 'hard-stop' : (stop.kind === 'Boundary' ? 'hard-stop' : stop.kind === 'HumanOnly' ? (stop.diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : 'human-only-stop') : stop.kind === 'Exhausted' ? 'recorded-budget-stop' : stop.kind === 'Recoverable' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : investigatorBudgetRoute(budgetExhausted, counts, limits)));
+    return (investigatorHardStop(stop, answer) ? 'hard-stop' : (stop.kind === 'Boundary' ? 'hard-stop' : stop.kind === 'HumanOnly' ? (stop.diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : 'human-only-stop') : stop.kind === 'Exhausted' ? 'recorded-budget-stop' : stop.kind === 'Recoverable' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : investigatorBudgetRoute(budgetExhausted, counts, limits)));
 }
 
 /**
  * @returns exhausted ? taskBudgetHold() : counts.roundTrips != null && limits.roundTrips != null && counts.roundTrips >= limits.roundTrips ? roundTripLimitHold() : counts.collisions != null && limits.collisions != null && counts.collisions >= limits.collisions ? collisionLimitHold() : ""
- * @see model/workflow/investigator-routing.dt:100
+ * @see model/workflow/investigator-routing.dt:110
  */
 export function investigatorBudgetRoute(exhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): string {
     return (exhausted ? taskBudgetHold() : ((((counts.roundTrips !== undefined) && (limits.roundTrips !== undefined)) && (counts.roundTrips >= limits.roundTrips)) ? roundTripLimitHold() : ((((counts.collisions !== undefined) && (limits.collisions !== undefined)) && (counts.collisions >= limits.collisions)) ? collisionLimitHold() : '')));
 }
 
 /**
- * @returns repeatHold ? "repeat-hold" : match (answer) { Failed => "investigator-failed", Invalid { credentialLeak } => "invalid-diagnosis", Diagnosed { classification, recommended } => classification == "unknown" ? "unknown-class" : repeatedReplacement ? "repeat-replacement-class" : recommended == "executor-fix" ? "recommended-executor-fix" : recommended == "replan" ? (consecutiveReplans != null && consecutiveReplans >= diagnosisReplanLimit() ? "replan-limit" : mayReplaceTask ? "recommended-replan" : "replacement-requires-human") : recommended == "retry-stage" ? (stageRetries != null && stageRetryLimit != null && stageRetries >= stageRetryLimit ? stageRetryLimitHold() : "recommended-retry-stage") : recommended == "human" ? "recommended-human" : "repair-action-rejected" }
- * @see model/workflow/investigator-routing.dt:106
+ * @returns repeatHold ? "repeat-hold" : match (answer) { Failed => "investigator-failed", Invalid { credentialLeak } => "invalid-diagnosis", Diagnosed { classification, recommended } => classification != null && classification == "unknown" ? "unknown-class" : repeatedReplacement ? "repeat-replacement-class" : classification == null || classification == "" ? "invalid-diagnosis" : recommended == "executor-fix" ? "recommended-executor-fix" : recommended == "replan" ? (consecutiveReplans != null && consecutiveReplans >= diagnosisReplanLimit() ? "replan-limit" : mayReplaceTask ? "recommended-replan" : "replacement-requires-human") : recommended == "retry-stage" ? (stageRetries != null && stageRetryLimit != null && stageRetries >= stageRetryLimit ? stageRetryLimitHold() : "recommended-retry-stage") : recommended == "human" ? "recommended-human" : "repair-action-rejected" }
+ * @see model/workflow/investigator-routing.dt:116
  */
 export function investigatorAnswerRoute(answer: InvestigatorAnswer, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, stageRetryLimit: number | undefined, consecutiveReplans: number | undefined): string {
-    return (repeatHold ? 'repeat-hold' : (answer.kind === 'Failed' ? 'investigator-failed' : answer.kind === 'Invalid' ? 'invalid-diagnosis' : ((answer.classification === 'unknown') ? 'unknown-class' : (repeatedReplacement ? 'repeat-replacement-class' : ((answer.recommended === 'executor-fix') ? 'recommended-executor-fix' : ((answer.recommended === 'replan') ? (((consecutiveReplans !== undefined) && (consecutiveReplans >= diagnosisReplanLimit())) ? 'replan-limit' : (mayReplaceTask ? 'recommended-replan' : 'replacement-requires-human')) : ((answer.recommended === 'retry-stage') ? ((((stageRetries !== undefined) && (stageRetryLimit !== undefined)) && (stageRetries >= stageRetryLimit)) ? stageRetryLimitHold() : 'recommended-retry-stage') : ((answer.recommended === 'human') ? 'recommended-human' : 'repair-action-rejected'))))))));
+    return (repeatHold ? 'repeat-hold' : (answer.kind === 'Failed' ? 'investigator-failed' : answer.kind === 'Invalid' ? 'invalid-diagnosis' : (((answer.classification !== undefined) && (answer.classification === 'unknown')) ? 'unknown-class' : (repeatedReplacement ? 'repeat-replacement-class' : ((!(answer.classification !== undefined) || (answer.classification === '')) ? 'invalid-diagnosis' : ((answer.recommended === 'executor-fix') ? 'recommended-executor-fix' : ((answer.recommended === 'replan') ? (((consecutiveReplans !== undefined) && (consecutiveReplans >= diagnosisReplanLimit())) ? 'replan-limit' : (mayReplaceTask ? 'recommended-replan' : 'replacement-requires-human')) : ((answer.recommended === 'retry-stage') ? ((((stageRetries !== undefined) && (stageRetryLimit !== undefined)) && (stageRetries >= stageRetryLimit)) ? stageRetryLimitHold() : 'recommended-retry-stage') : ((answer.recommended === 'human') ? 'recommended-human' : 'repair-action-rejected')))))))));
 }
 
 /**
  * @returns investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) != "" ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : match (stop) { Recoverable => "recoverable-stop", Open => investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans), HumanOnly { diagnosable } => investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans), Boundary => "hard-stop", Exhausted => "recorded-budget-stop" }
- * @see model/workflow/investigator-routing.dt:124
+ * @see model/workflow/investigator-routing.dt:135
  */
 export function investigatorRouteReason(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, consecutiveReplans: number | undefined): string {
     return (!(investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) === '') ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : (stop.kind === 'Recoverable' ? 'recoverable-stop' : stop.kind === 'Open' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : stop.kind === 'HumanOnly' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : stop.kind === 'Boundary' ? 'hard-stop' : 'recorded-budget-stop'));

@@ -16,6 +16,7 @@ import {
   diagnosisReplanLimit,
   investigatorCauseMatches,
   investigatorClassMatches,
+  investigatorHardStop,
   investigatorReplacementMatches,
   investigatorRouteReason,
   investigatorStageRetryLimit,
@@ -224,7 +225,7 @@ function routingAnswer(result: DiagnosisResult | "failed"): InvestigatorAnswer {
     };
   return {
     kind: "Diagnosed",
-    classification: result.diagnosis.class,
+    classification: result.diagnosis.class ?? undefined,
     recommended: result.diagnosis.recommended,
   };
 }
@@ -250,6 +251,11 @@ export function routeDiagnosis(
   state: DiagnosisState,
 ): DiagnosisDecision {
   const { stop, holds } = state;
+  const modeledStop = routingStop(stop);
+  const answer = routingAnswer(result);
+  if (investigatorHardStop(modeledStop, answer))
+    return { action: "human", reason: "hard-stop" };
+
   const roundTrips = safeTime(state.roundTrips);
   const collisions = safeTime(state.collisions);
   const roundTripLimit = safeTime(state.roundTripLimit);
@@ -276,7 +282,6 @@ export function routeDiagnosis(
   )
     return { action: "human", reason: "investigator-routing-record" };
 
-  const answer = routingAnswer(result);
   const repeatHold =
     holds.policy === "pr5"
       ? holds.previouslyDiagnosed
@@ -285,19 +290,22 @@ export function routeDiagnosis(
         );
   const replaced =
     holds.policy === "pr6" ? holds.replacedTaskDiagnosis : undefined;
+  const diagnosis =
+    result !== "failed" && result.ok ? result.diagnosis : undefined;
   const repeatedReplacement =
-    answer.kind === "Diagnosed" &&
+    !!diagnosis &&
     (holds.policy === "pr5"
-      ? investigatorClassMatches(holds.replacedTaskClass, answer.classification)
+      ? investigatorClassMatches(holds.replacedTaskClass, diagnosis.class)
       : !!replaced &&
+        diagnosis.class != null &&
         investigatorReplacementMatches(
           replaced.class,
-          answer.classification,
+          diagnosis.class,
           replaced.cause,
           holds.currentCause,
         ));
   const reason = investigatorRouteReason(
-    routingStop(stop),
+    modeledStop,
     answer,
     state.taskBudgetExhausted,
     counts,

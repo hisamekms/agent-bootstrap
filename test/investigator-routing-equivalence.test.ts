@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { investigatorClassMatches } from "../src/generated/domain/Workflow.ts";
 import { stopCodesByKind } from "../src/generated/domain/stop-codes.ts";
 import {
   DIAGNOSIS_REPLAN_LIMIT,
@@ -232,4 +233,85 @@ test("investigator routing rejection: malformed stored numbers never advance", (
         label,
       );
     }
+});
+
+test("investigator routing protection: hard stops precede malformed counters", () => {
+  const invalid = { ...base, roundTrips: -1 };
+  const answer = diagnosed("executor-fix");
+  for (const decision of [
+    routeDiagnosis({ ok: false, error: "credential-leak" }, invalid),
+    routeDiagnosis(answer, {
+      ...invalid,
+      stop: classifyStop({ code: "scan-incomplete" }, 0),
+    }),
+  ])
+    assert.deepEqual(decision, { action: "human", reason: "hard-stop" });
+});
+
+test("investigator routing rejection: a missing class cannot advance", () => {
+  const missingClasses = [undefined, null] as const;
+  for (const classification of missingClasses) {
+    const answer = diagnosed("executor-fix");
+    assert.ok(answer.ok);
+    const missingClass: DiagnosisResult = {
+      ok: true,
+      diagnosis: {
+        ...answer.diagnosis,
+        class: classification as unknown as Diagnosis["class"],
+      },
+    };
+    for (const replacedTaskClass of missingClasses) {
+      const matches = replacedTaskClass === classification;
+      assert.equal(
+        investigatorClassMatches(
+          replacedTaskClass as undefined,
+          classification as undefined,
+        ),
+        matches,
+      );
+      const state = {
+        ...base,
+        holds: { policy: "pr5", previouslyDiagnosed: false, replacedTaskClass },
+      } as unknown as DiagnosisState;
+      const actual = routeDiagnosis(missingClass, state);
+      if (matches) {
+        assert.deepEqual(actual, reference.routeDiagnosis(missingClass, state));
+        assert.deepEqual(actual, {
+          action: "human",
+          reason: "repeat-replacement-class",
+        });
+      } else
+        assert.deepEqual(actual, {
+          action: "human",
+          reason: "invalid-diagnosis",
+        });
+    }
+    const pr6 = {
+      ...base,
+      holds: {
+        policy: "pr6",
+        previouslyDiagnosedCauses: [],
+        currentCause: current,
+      },
+    } as const;
+    assert.deepEqual(routeDiagnosis(missingClass, pr6), {
+      action: "human",
+      reason: "invalid-diagnosis",
+    });
+  }
+});
+
+test("investigator routing rejection: only a boolean true makes a stop diagnosable", () => {
+  const stop = {
+    kind: "human-only",
+    code: "actor-failed",
+    diagnosable: "true",
+  } as unknown as StopReason;
+  assert.deepEqual(
+    routeDiagnosis(diagnosed("executor-fix"), { ...base, stop }),
+    {
+      action: "human",
+      reason: "human-only-stop",
+    },
+  );
 });

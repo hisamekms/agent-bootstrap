@@ -143,6 +143,74 @@ const wiring: Mutation[] = [
     after: "false",
   },
   {
+    label: "添付の候補を絞る前に保存履歴を拒否する",
+    path: runtime,
+    before: "const previous = held.prior.find(",
+    after: `if (attachment && held.malformedRoutingRecord) {
+          rejected.push(state);
+          return [];
+        }
+        const previous = held.prior.find(`,
+  },
+  {
+    label: "同じ revision で完了した診断を繰り返す",
+    path: runtime,
+    before: "held.prior[0]?.revision === state.revision ||",
+    after: "false ||",
+  },
+  {
+    label: "保存した実行の原因を検査しない",
+    path: runtime,
+    before: "!validInvestigatorCause(run.cause) ||",
+    after: "",
+  },
+  {
+    label: "保存した実行 ID の型を検査しない",
+    path: runtime,
+    before: 'typeof run.executionId !== "string" ||',
+    after: "",
+  },
+  {
+    label: "保存した空の実行 ID を許す",
+    path: runtime,
+    before: 'run.executionId === "" ||',
+    after: "",
+  },
+  {
+    label: "候補の拒否時に段階の検査を飛ばす",
+    path: runtime,
+    before:
+      "      if (!validateStoredV2TaskStage(db, audit, current)) return;\n      recordRejectedTaskHold(",
+    after: "      recordRejectedTaskHold(",
+  },
+  {
+    label: "モデルの記録拒否を保留の変更として扱う",
+    path: runtime,
+    before:
+      'if (decision.reason === "investigator-routing-record")\n          throw new InvestigatorHoldRejected(true);',
+    after: "",
+  },
+  {
+    label: "段階の再試行回数を振り分けに渡さない",
+    path: runtime,
+    before: "stageRetries: context.stageRetries,",
+    after: "stageRetries: 0,",
+  },
+  {
+    label: "保護の保留でも壊れた回復記録を拒否する",
+    path: runtime,
+    before:
+      'const hardStop = !!boundary || stop.kind === "boundary-violation";',
+    after: "const hardStop = false;",
+  },
+  {
+    label: "ハードストップより先に回数を検査する",
+    path: adapter,
+    before:
+      'if (investigatorHardStop(modeledStop, answer))\n    return { action: "human", reason: "hard-stop" };',
+    after: "",
+  },
+  {
     label: "不正な記録を監査に残さない",
     path: runtime,
     before:

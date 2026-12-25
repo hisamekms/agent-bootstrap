@@ -23,8 +23,8 @@ context Workflow {
     prior.stage == current.stage && prior.target == current.target && prior.evidence == current.evidence
   }
 
-  function investigatorClassMatches(prior: String?, current: String): Bool {
-    prior != null && prior == current
+  function investigatorClassMatches(prior: String?, current: String?): Bool {
+    prior == null ? current == null : current != null && prior == current
   }
 
   // 置き換え前後では証拠が変わっても、同じ分類・段階・対象なら繰り返しとみなす。
@@ -43,7 +43,7 @@ context Workflow {
   union InvestigatorAnswer {
     Failed
     Invalid { credentialLeak: Bool }
-    Diagnosed { classification: String recommended: String }
+    Diagnosed { classification: String? recommended: String }
   }
 
   value InvestigatorRoutingCounts {
@@ -81,13 +81,23 @@ context Workflow {
       requires replanCount { validInvestigatorCount(consecutiveReplans) } else InvalidInvestigatorRouting
   }
 
-  // 空文字は共通の保留条件に該当せず、診断結果を調べることを表す。
-  function investigatorCommonRoute(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: Bool, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): String {
-    match (answer) {
+  function investigatorHardStop(stop: InvestigatorStop, answer: InvestigatorAnswer): Bool {
+    (match (answer) {
       Invalid { credentialLeak } => credentialLeak,
       Failed => false,
       Diagnosed { classification, recommended } => false
-    } ? "hard-stop" :
+    }) || (match (stop) {
+      Boundary => true,
+      Open => false,
+      HumanOnly { diagnosable } => false,
+      Exhausted => false,
+      Recoverable => false
+    })
+  }
+
+  // 空文字は共通の保留条件に該当せず、診断結果を調べることを表す。
+  function investigatorCommonRoute(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: Bool, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): String {
+    investigatorHardStop(stop, answer) ? "hard-stop" :
     match (stop) {
       Boundary => "hard-stop",
       HumanOnly { diagnosable } => diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : "human-only-stop",
@@ -109,8 +119,9 @@ context Workflow {
       Failed => "investigator-failed",
       Invalid { credentialLeak } => "invalid-diagnosis",
       Diagnosed { classification, recommended } =>
-        classification == "unknown" ? "unknown-class" :
+        classification != null && classification == "unknown" ? "unknown-class" :
         repeatedReplacement ? "repeat-replacement-class" :
+        classification == null || classification == "" ? "invalid-diagnosis" :
         recommended == "executor-fix" ? "recommended-executor-fix" :
         recommended == "replan" ?
           (consecutiveReplans != null && consecutiveReplans >= diagnosisReplanLimit() ? "replan-limit" :
