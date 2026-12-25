@@ -9,11 +9,22 @@ import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 const model = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/store.ts";
 const workflow = "src/local-orchestrator/workflow-store.ts";
+const runner = "src/local-orchestrator/runner.ts";
+const runnerTest = "test/local-orchestrator-runner.test.ts";
 const tree = ts.createSourceFile(
   model,
   readFileSync(model, "utf8"),
   ts.ScriptTarget.Latest,
 );
+
+type TestTarget = { file: string; name: string };
+type Mutation = {
+  label: string;
+  path: string;
+  before: string;
+  after: string;
+  target?: TestTarget;
+};
 
 function removeGuard(fn: string, rule: string) {
   const declaration = tree.statements.find(
@@ -40,7 +51,7 @@ const terminalCheckCleanup =
   'for (const { id: runId } of runningTerminalTaskChecks(db, goalId))\n    finishCheckRun(db, audit, { runId, status: "interrupted" });';
 const discardStatusGuard =
   "const goal = readGoalStatus(db, goalId);\n  if (goal && !validateStoredGoalStatus(db, audit, goalId, goal.status)) return;";
-const wiring = [
+const wiring: Mutation[] = [
   {
     label: "初期状態を誤って保存する",
     path: store,
@@ -138,6 +149,36 @@ const wiring = [
     after: "const invalid = [];",
   },
   {
+    label: "Conductor の tick で不正な Goal を走査しない",
+    path: "src/local-orchestrator/conductor-runtime.ts",
+    before: "store.auditInvalidGoalStatuses();",
+    after: "",
+    target: {
+      file: "test/conductor-runtime.test.ts",
+      name: "Conductor tick audits a Goal excluded from scheduling by its invalid status",
+    },
+  },
+  {
+    label: "旧形式の drain で不正な Goal を走査しない",
+    path: runner,
+    before: "if (legacy) this.#deps.store.auditInvalidGoalStatuses();",
+    after: "",
+    target: {
+      file: runnerTest,
+      name: "legacy drain audits a Goal excluded from scheduling by its invalid status",
+    },
+  },
+  {
+    label: "runner が起動拒否を投げ直す",
+    path: runner,
+    before: 'error.code === "goal-inactive"\n      )\n        return;',
+    after: 'error.code === "goal-inactive"\n      )\n        throw error;',
+    target: {
+      file: runnerTest,
+      name: "drain keeps a refused Planner and approval queued and runs the next execution",
+    },
+  },
+  {
     label: "状態の拒否を Workplace に表示しない",
     path: store,
     before:
@@ -151,9 +192,9 @@ const wiring = [
     after: "WHERE 1",
   },
 ];
-const mutations = [...invariants, ...requires, ...wiring];
+const mutations: Mutation[] = [...invariants, ...requires, ...wiring];
 
-function run(index?: number) {
+function run(index?: number, target?: TestTarget) {
   const result = spawnSync(
     process.execPath,
     [
@@ -161,7 +202,8 @@ function run(index?: number) {
       ...(index === undefined
         ? []
         : ["--preload", "./test/goal-status-mutations.ts"]),
-      "test/goal-status.test.ts",
+      ...(target ? ["--test-name-pattern", target.name] : []),
+      target?.file ?? "test/goal-status.test.ts",
     ],
     {
       env: { ...process.env, AB_GOAL_STATUS_MUTATION: index?.toString() },
@@ -178,7 +220,11 @@ if (import.meta.main) {
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
   for (const [index, mutation] of mutations.entries()) {
-    const result = run(index);
+    if (mutation.target) {
+      const baseline = run(undefined, mutation.target);
+      assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
+    }
+    const result = run(index, mutation.target);
     const failed = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(result.stderr)?.[1];
     if (
       result.status === 1 &&

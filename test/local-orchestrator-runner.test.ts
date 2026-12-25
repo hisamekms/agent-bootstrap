@@ -57,6 +57,7 @@ import {
 } from "../src/local-orchestrator/operator-read.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 import {
+  corruptGoalStatus,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -2001,6 +2002,58 @@ test("Concurrent drains share one worker and serialize Planner with Reviewer", a
   await firstDrain;
   assert.deepEqual(calls, [plannerId, reviewerId]);
   assert.equal(store.getProposal(proposal.id)?.status, "rejected");
+});
+
+test("legacy drain audits a Goal excluded from scheduling by its invalid status", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  store.configureWorkflow("v1");
+  const goalId = registerGoal(store);
+  corruptGoalStatus(store, goalId);
+  const rejection = () =>
+    store
+      .listEvents({ subjectId: goalId, limit: 30 })
+      .find(({ kind }) => kind === "goal.status-record-rejected");
+  assert.equal(rejection(), undefined);
+  await runner(store).drain();
+  assert.deepEqual(rejection()?.data, { reason: "invalid-goal-status" });
+});
+
+test("drain keeps a refused Planner and approval queued and runs the next execution", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  store.setGoalPolicy(goalId, "task-registration", "agent", "operator-ui");
+  const proposal = store.proposeTask({ ...task, goalId }, plannerOrigin);
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  store.recordSessionSnapshot(sessionId, "a".repeat(40));
+  const calls: string[] = [];
+  const work = runner(store, {
+    runPlanner: async (_, id) => {
+      calls.push(id);
+      return response(id, { goals: [goal] });
+    },
+    runReviewer: async (_, id) => {
+      calls.push(id);
+      return response(id, { decision: "approve", reasons: [] });
+    },
+  });
+  const plannerId = await work.requestPlanner({
+    ...goalRequest,
+    sessionId,
+    goalId,
+  });
+  const approvalId = await work.requestApproval(proposal.id);
+  const nextId = await work.requestPlanner({ ...goalRequest, sessionId });
+  corruptGoalStatus(store, goalId);
+
+  await work.drain();
+
+  assert.deepEqual(calls, [nextId]);
+  assert.equal(store.getExecution(plannerId)?.status, "queued");
+  assert.equal(store.getExecution(approvalId)?.status, "queued");
+  assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  assert.equal(store.getExecution(nextId)?.status, "succeeded");
 });
 
 test("Planner refuses file count, per-file size, total size and traversal before invoking the host", async () => {
